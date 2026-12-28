@@ -20,7 +20,7 @@ Module._load = function (name) {
 };
 
 const { MemoryStore } = require('../src/lib/store');
-const { recordDeviceHeartbeat, listDevices, getDeviceCommandResult } = require('../src/lib/deviceRegistry');
+const { recordDeviceHeartbeat, listDevices, dispatchDeviceCommand, getDeviceCommandResult } = require('../src/lib/deviceRegistry');
 const { handleHostReadonlyAsk, handleHostReadonlyAskReadback } = require('../src/functions/hostReadonlyAsk');
 
 function setupEnv() {
@@ -83,6 +83,16 @@ test('Layer 1 & 2: device heartbeat persists sanitized diagnostics and get_diagn
   assert.equal(dev.diagnostics.audioFrontend.vadBackend, 'silero-onnx');
   assert.equal(dev.diagnostics.lastDiagnostics.lastError, 'Azure TTS failed with status 401');
   assert.equal(dev.diagnostics.asrTelemetry.byProvider['volcengine-ws:seed-asr-realtime-2.0'].e2fMs.p50, 180);
+
+  const dispatched = await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan-dell-7400',
+    action: 'get_diagnostics',
+    payload: { relayId: 'stackchan-dell-7400', logLimit: 20, asrLimit: 10 },
+    requestedBy: 'host:host-a',
+    now,
+  });
+  assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+  assert.equal(dispatched.command.action, 'get_diagnostics');
 
   const cmdRes = await getDeviceCommandResult(store, { deviceId: 'stackchan-dell-7400', commandId: 'cmd_diag_1', now });
   assert.equal(cmdRes.ok, true);
@@ -148,30 +158,47 @@ test('Layer 3: direct worker-to-worker readonly ask enforces auth, ACL, no-self-
   assert.equal(aclRes.status, 403);
   assert.equal(aclRes.jsonBody.code, 'TARGET_HOST_FORBIDDEN');
 
-  // 4. Valid direct readonly ask dispatches SUPER_MASTER_ASK with strict readonly flags
-  const sent = [];
-  const okRes = await handleHostReadonlyAsk(
-    makeReq({ params: { hostId: 'host-b' }, body: { sourceSessionId: 's_src_1', question: 'Check stackchan-gateway systemd status' } }),
+  // 4. Web PubSub delivery failure ({ sent: false }) returns 502 instead of false 202
+  const failDispatchRes = await handleHostReadonlyAsk(
+    makeReq({ params: { hostId: 'host-b' }, body: { sourceSessionId: 's_src_1', question: 'Check service' } }),
     {
       store,
       nowImpl: () => now,
-      sendToGroupImpl: async (group, env) => { sent.push({ group, env }); },
+      sendToGroupImpl: async () => ({ sent: false, error: 'pubsub down' }),
+    },
+  );
+  assert.equal(failDispatchRes.status, 502);
+  assert.equal(failDispatchRes.jsonBody.code, 'DISPATCH_FAILED');
+
+  // 5. Valid direct readonly ask dispatches SUPER_MASTER_ASK with { group, message }, timeoutMs, and strict readonly flags
+  const sent = [];
+  const okRes = await handleHostReadonlyAsk(
+    makeReq({ params: { hostId: 'host-b' }, body: { sourceSessionId: 's_src_1', question: 'Check stackchan-gateway systemd status', timeoutSeconds: 50 } }),
+    {
+      store,
+      nowImpl: () => now,
+      sendToGroupImpl: async ({ group, message }) => {
+        sent.push({ group, message });
+        return { sent: true };
+      },
     },
   );
   assert.equal(okRes.status, 202, JSON.stringify(okRes.jsonBody));
   assert.equal(okRes.jsonBody.ok, true);
   assert.ok(okRes.jsonBody.runId.startsWith('hrq_'));
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].env.payload.executionMode, 'readonly');
-  assert.equal(sent[0].env.payload.allowWrite, false);
-  assert.equal(sent[0].env.payload.hopCount, 1);
+  assert.equal(sent[0].group, 'host:host-b');
+  assert.equal(sent[0].message.payload.executionMode, 'readonly');
+  assert.equal(sent[0].message.payload.allowWrite, false);
+  assert.equal(sent[0].message.payload.hopCount, 1);
+  assert.equal(sent[0].message.payload.timeoutMs, 50_000);
 
-  // 5. Simulate target host reply written to store, then read back via GET endpoint
+  // 6. Simulate real target host reply via handleSuperMasterRunReply format (results[0].status = 'ok', run.status stays 'running')
   const runId = okRes.jsonBody.runId;
   const run = await store.getSuperMasterRun(runId);
-  run.status = 'completed';
-  run.results[0].status = 'completed';
+  run.results[0].status = 'ok';
   run.results[0].answer = 'stackchan-gateway is active (running).';
+  run.results[0].checkedAt = new Date(now + 1200).toISOString();
   await store.saveSuperMasterRun(run);
 
   const readRes = await handleHostReadonlyAskReadback(
@@ -181,6 +208,7 @@ test('Layer 3: direct worker-to-worker readonly ask enforces auth, ACL, no-self-
   assert.equal(readRes.status, 200);
   assert.equal(readRes.jsonBody.status, 'completed');
   assert.equal(readRes.jsonBody.answer, 'stackchan-gateway is active (running).');
+  assert.ok(readRes.jsonBody.completedAt);
 
   // Wrong host cannot read back another host's run
   const wrongHostRes = await handleHostReadonlyAskReadback(

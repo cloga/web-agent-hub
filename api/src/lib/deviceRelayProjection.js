@@ -433,7 +433,7 @@ function selectRelayCommandTargets({
   }
   if (LIVE_HARDWARE_ACTIONS.has(action)) {
     const reqRelay = action === 'get_diagnostics' ? sanitizeDeviceId(payload?.relayId || '') : '';
-    if (reqRelay && siblingRelays.some((r) => r.deviceId === reqRelay)) return [reqRelay];
+    if (reqRelay && (reqRelay === existing.deviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates
       .filter((r) => Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0)

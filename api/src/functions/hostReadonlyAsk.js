@@ -160,6 +160,7 @@ async function handleHostReadonlyAsk(request, { store: injectedStore = null, sen
     allowWrite: false,
     disableSkills: true,
     hopCount: hopCount + 1,
+    timeoutMs: timeoutSec * 1000,
     deadlineAt,
     member: {
       memberId: member.memberId,
@@ -175,7 +176,14 @@ async function handleHostReadonlyAsk(request, { store: injectedStore = null, sen
   });
 
   try {
-    await sendToGroupImpl(hostGroup(targetHostId), envelope);
+    const dispatch = await sendToGroupImpl({ group: hostGroup(targetHostId), message: envelope });
+    if (!dispatch || dispatch.sent !== true) {
+      return {
+        status: 502,
+        headers: NO_STORE_HEADERS,
+        jsonBody: { ok: false, code: 'DISPATCH_FAILED', error: dispatch?.error || 'Web PubSub failed to deliver readonly ask to target host.' },
+      };
+    }
   } catch (err) {
     return {
       status: 502,
@@ -220,8 +228,9 @@ async function handleHostReadonlyAskReadback(request, { store: injectedStore = n
   }
 
   const entry = Array.isArray(run.results) && run.results.length > 0 ? run.results[0] : null;
-  const entryStatus = String(entry?.status || run.status || 'running');
-  const terminal = ['completed', 'failed', 'timeout', 'cancelled', 'error'].includes(entryStatus)
+  const rawEntryStatus = String(entry?.status || run.status || 'running');
+  const mappedEntryStatus = rawEntryStatus === 'ok' ? 'completed' : rawEntryStatus;
+  const terminal = ['completed', 'failed', 'timeout', 'cancelled', 'error'].includes(mappedEntryStatus)
     || ['completed', 'failed', 'partial', 'timeout'].includes(String(run.status || ''));
 
   return {
@@ -232,12 +241,12 @@ async function handleHostReadonlyAskReadback(request, { store: injectedStore = n
       runId,
       targetHostId: entry?.hostId || (Array.isArray(run.targets) ? run.targets[0] : ''),
       targetDisplayName: entry?.displayName || '',
-      status: terminal ? (entryStatus === 'pending' ? String(run.status) : entryStatus) : 'running',
+      status: terminal ? (mappedEntryStatus === 'pending' ? String(run.status) : mappedEntryStatus) : 'running',
       answer: String(entry?.answer || ''),
       sources: Array.isArray(entry?.sources) ? entry.sources : [],
       error: String(entry?.error || ''),
       createdAt: run.createdAt || '',
-      completedAt: run.completedAt || '',
+      completedAt: run.completedAt || (terminal ? (entry?.checkedAt || '') : ''),
     },
   };
 }

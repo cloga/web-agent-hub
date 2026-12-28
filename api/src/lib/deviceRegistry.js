@@ -22,7 +22,7 @@ const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
-  'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
+  'capture_photo', 'get_diagnostics', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
   'set_relay_mode', 'move_head', 'set_led',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
