@@ -2663,8 +2663,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                 label: '火山豆包语音 (TTS / ASR)',
                 builtIn: true,
                 configured: false,
-                fields: { appId: '', token: '', cluster: '', defaultVoice: '', asrResourceId: '' },
-                secretFields: ['token'],
+                fields: { appId: '', token: '', cluster: '', defaultVoice: '', asrResourceId: '', realtimeApiKey: '', realtimeModel: '', realtimeEndpoint: '' },
+                secretFields: ['token', 'realtimeApiKey'],
                 allowWorkerFetch: false,
                 allowedHosts: [],
               },
@@ -2691,6 +2691,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             ],
           }),
         }));
+        let savedVolcPutBody = null;
+        await page.route('**/api/capabilities/keys/volcengine_speech', (route) => {
+          savedVolcPutBody = route.request().postDataJSON();
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, key: { keyId: 'volcengine_speech', configured: true } }),
+          });
+        });
+
         await page.route('**/api/capabilities/keys/deepseek', (route) => {
           savedPutBody = route.request().postDataJSON();
           return route.fulfill({
@@ -2736,6 +2746,23 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await azureCard.locator('details.cv-manual-fold > summary').click();
         await azureCard.getByRole('button', { name: '保存', exact: true }).click();
         await azureCard.getByText('覆盖环境变量并写入密钥库时，请填写完整密钥', { exact: true }).waitFor();
+
+        const volcCard = panel.locator('.cv-card[data-key-id="volcengine_speech"]');
+        assert.equal(await volcCard.locator('details[data-cv-advanced-fold]').evaluate((el) => el.open), false);
+        await volcCard.locator('input[data-field-name="realtimeApiKey"]').fill('volc-single-key-999');
+        await volcCard.locator('select[data-field-name="defaultVoice"]').selectOption('zh_female_vv_uranus_bigtts');
+        await volcCard.locator('select[data-field-name="realtimeModel"]').selectOption('seed-asr-realtime-2.5-261225');
+        await volcCard.getByRole('button', { name: '保存', exact: true }).click();
+        await volcCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
+        assert.deepEqual(savedVolcPutBody, {
+          fields: {
+            realtimeApiKey: 'volc-single-key-999',
+            defaultVoice: 'zh_female_vv_uranus_bigtts',
+            realtimeModel: 'seed-asr-realtime-2.5-261225',
+          },
+          allowWorkerFetch: false,
+          allowedHosts: [],
+        });
 
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');

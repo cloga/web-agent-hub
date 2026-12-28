@@ -14,6 +14,7 @@ const DEFAULT_MAX_SPEAKERS = 4;
 const MIN_MAX_SPEAKERS = 2;
 const MAX_MAX_SPEAKERS = 8;
 const DEFAULT_VOLCENGINE_TTS_ENDPOINT = 'https://openspeech.bytedance.com/api/v1/tts';
+const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 const DEFAULT_VOLCENGINE_ASR_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
@@ -124,14 +125,18 @@ function resolveSpeechConfig(env = process.env) {
   }
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
   const ttsEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_ENDPOINT);
+  const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
   const asrEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_ASR_URL, DEFAULT_VOLCENGINE_ASR_ENDPOINT);
+  const hasLegacyVolc = Boolean(volcAppId && volcToken && ttsEndpoint && asrEndpoint);
   const volcengine = {
-    configured: Boolean(volcAppId && volcToken && ttsEndpoint && asrEndpoint),
+    configured: Boolean(hasLegacyVolc || (volcRealtimeApiKey && ttsV3Endpoint && asrEndpoint)),
+    hasLegacyAuth: hasLegacyVolc,
     appId: volcAppId,
     token: volcToken,
     ttsCluster: String(env.HUB_VOLCENGINE_SPEECH_CLUSTER || 'volcano_tts').trim() || 'volcano_tts',
     defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || 'zh_female_cancan_mars_bigtts').trim() || 'zh_female_cancan_mars_bigtts',
     ttsEndpoint,
+    ttsV3Endpoint,
     asrEndpoint,
     asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || 'volc.bigasr.auc_turbo').trim() || 'volc.bigasr.auc_turbo',
     realtimeApiKey: volcRealtimeApiKey,
@@ -168,6 +173,7 @@ const SPEECH_VOICE_CATALOG = Object.freeze({
     { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）', lang: 'zh-CN' },
     { id: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（亲切自然 · 女）', lang: 'zh-CN' },
     { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（沉稳温暖 · 男）', lang: 'zh-CN' },
+    { id: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0（自然双语 · 女）', lang: 'zh-CN' },
   ]),
 });
 
@@ -259,6 +265,54 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
   return { ok: true, provider: 'azure', audio, contentType: AZURE_FORMAT_CONTENT_TYPE[format] || 'audio/mpeg' };
 }
 
+async function synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs) {
+  const speedRatio = parseVolcengineSpeedRatio(rate);
+  const speechRate = Math.max(-50, Math.min(100, Math.round((speedRatio - 1) * 100)));
+  const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
+  const payload = {
+    user: { uid: 'web-agent-hub' },
+    req_params: {
+      text,
+      speaker: resolvedVoice,
+      audio_params: {
+        format: encoding,
+        sample_rate: encoding === 'ogg_opus' ? 16000 : 24000,
+        ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+      },
+    },
+  };
+  const res = await fetchWithTimeout(fetchImpl, config.volcengine.ttsV3Endpoint, {
+    method: 'POST',
+    headers: {
+      'X-Api-Key': config.volcengine.realtimeApiKey,
+      'X-Api-Resource-Id': resourceId,
+      'X-Api-Request-Id': crypto.randomUUID(),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  }, timeoutMs);
+  if (!res || !res.ok) throw new Error(`Volcengine v3 TTS failed with status ${res ? res.status : 'unknown'}.`);
+  const rawText = await res.text();
+  const chunks = [];
+  for (const line of String(rawText || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+    if (!jsonText) continue;
+    let obj;
+    try { obj = JSON.parse(jsonText); } catch { continue; }
+    if (obj && typeof obj.code === 'number' && obj.code !== 0 && obj.code !== 20000000) {
+      throw new Error(`Volcengine v3 TTS error (${obj.code}): ${obj.message || 'failed'}`);
+    }
+    if (obj && typeof obj.data === 'string' && obj.data) {
+      chunks.push(Buffer.from(obj.data, 'base64'));
+    }
+  }
+  const audio = Buffer.concat(chunks);
+  if (audio.length === 0) throw new Error('Volcengine v3 TTS returned empty audio.');
+  return { ok: true, provider: 'volcengine', audio, contentType: VOLCENGINE_FORMAT_CONTENT_TYPE[encoding] || 'audio/mpeg' };
+}
+
 async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, config, fetchImpl, timeoutMs) {
   const resolvedEncoding = resolveProviderOutputFormat(outputFormat, 'volcengine');
   const encoding = resolvedEncoding && ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolvedEncoding)
@@ -267,6 +321,9 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
     ? voice
     : config.volcengine.defaultVoice;
+  if (!config.volcengine.hasLegacyAuth && config.volcengine.realtimeApiKey) {
+    return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
+  }
   const payload = {
     app: { appid: config.volcengine.appId, token: config.volcengine.token, cluster: config.volcengine.ttsCluster },
     user: { uid: 'web-agent-hub' },
@@ -526,12 +583,17 @@ async function transcribeWithAzure(
 }
 
 async function transcribeWithVolcengine({ audioBuffer, diarization = true }, config, fetchImpl, timeoutMs) {
+  const authHeaders = config.volcengine.hasLegacyAuth
+    ? {
+      'X-Api-App-Key': config.volcengine.appId,
+      'X-Api-Access-Key': config.volcengine.token,
+    }
+    : { 'X-Api-Key': config.volcengine.realtimeApiKey };
   const res = await fetchWithTimeout(fetchImpl, config.volcengine.asrEndpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Api-App-Key': config.volcengine.appId,
-      'X-Api-Access-Key': config.volcengine.token,
+      ...authHeaders,
       'X-Api-Resource-Id': config.volcengine.asrResourceId,
       'X-Api-Request-Id': crypto.randomUUID(),
     },

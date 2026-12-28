@@ -800,6 +800,65 @@ test('Token: issues Volcengine Realtime ASR credential for host/owner and blocks
   assert.equal(guestRes.status, 403);
 });
 
+test('Volcengine single API Key mode powers v3 HTTP TTS and Flash ASR without legacy App ID/Token', async () => {
+  const env = makeEnv({
+    HUB_VOLCENGINE_ASR_API_KEY: 'volc-single-api-key',
+    HUB_VOLCENGINE_TTS_VOICE: 'zh_female_vv_uranus_bigtts',
+  });
+  const store = new MemoryStore();
+  assert.equal(getSpeechCapabilities(env).providers.volcengine.configured, true);
+
+  const ttsChunk1 = Buffer.from('mp3-part-1').toString('base64');
+  const ttsChunk2 = Buffer.from('-part-2').toString('base64');
+  let ttsHeaders = null;
+  let ttsBody = null;
+  const ttsRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '你好火山', provider: 'volcengine' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+        ttsHeaders = init.headers;
+        ttsBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return `${JSON.stringify({ code: 0, data: ttsChunk1 })}\n${JSON.stringify({ code: 0, data: ttsChunk2 })}\n${JSON.stringify({ code: 20000000, message: 'OK' })}\n`;
+          },
+        };
+      },
+    },
+  );
+  assert.equal(ttsRes.status, 200);
+  assert.equal(ttsHeaders['X-Api-Key'], 'volc-single-api-key');
+  assert.equal(ttsHeaders['X-Api-Resource-Id'], 'seed-tts-2.0');
+  assert.equal(ttsBody.req_params.speaker, 'zh_female_vv_uranus_bigtts');
+  assert.equal(Buffer.from(ttsRes.body).toString('utf8'), 'mp3-part-1-part-2');
+
+  let sttHeaders = null;
+  const sttRes = await handlePostSpeechStt(
+    makeReq({ memberId: 'owner', env, body: { audioBase64: Buffer.from('RIFFdemo').toString('base64'), provider: 'volcengine' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (url, init) => {
+        sttHeaders = init.headers;
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { result: { text: '单密钥识别成功' } }; },
+        };
+      },
+    },
+  );
+  assert.equal(sttRes.status, 200);
+  assert.equal(sttHeaders['X-Api-Key'], 'volc-single-api-key');
+  assert.equal(sttHeaders['X-Api-App-Key'], undefined);
+  assert.equal(sttRes.jsonBody.text, '单密钥识别成功');
+});
+
 test('SSML helpers validate parameters and escape XML entities', () => {
   assert.equal(escapeXml('<tag attr="1">&\'2\'</tag>'), '&lt;tag attr=&quot;1&quot;&gt;&amp;&apos;2&apos;&lt;/tag&gt;');
   assert.throws(() => buildAzureSsml('hi', { voice: 'bad voice!' }), /voice/i);

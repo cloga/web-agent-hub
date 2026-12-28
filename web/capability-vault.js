@@ -3,16 +3,52 @@
 
   const FIELD_LABELS = {
     key: 'Key', region: 'Region', defaultVoice: '默认音色', defaultLanguage: '默认语言',
-    appId: 'App ID', token: 'Token', cluster: 'Cluster', asrResourceId: 'ASR Resource ID',
+    realtimeApiKey: 'API Key（新版控制台统一密钥）', realtimeModel: '流式 ASR 模型',
+    realtimeEndpoint: '流式 ASR 地址（可选）',
+    appId: 'App ID（旧版控制台）', token: 'Access Token（旧版控制台）', cluster: 'Cluster（旧版）', asrResourceId: 'ASR Resource ID（可选）',
     apiKey: 'API Key', baseUrl: 'Base URL', note: '备注',
   };
   const PLACEHOLDERS = {
     region: '如 eastasia', defaultVoice: '如 zh-CN-XiaoxiaoNeural', defaultLanguage: '如 zh-CN',
-    appId: '输入 App ID', cluster: '如 volcano_tts', baseUrl: 'https://api.deepseek.com',
+    realtimeApiKey: '输入豆包语音 API Key（单 Key 同时驱动 TTS 与流式 ASR）',
+    realtimeEndpoint: '留空使用官方默认 wss://openspeech.bytedance.com/...',
+    appId: '旧版控制台 App ID（仅旧版必填）', cluster: '默认 volcano_tts',
+    asrResourceId: '默认 volc.bigasr.auc_turbo', baseUrl: 'https://api.deepseek.com',
   };
+  const VOLCENGINE_VOICES = [
+    { value: '', label: '默认（灿灿 · 温暖自然 · 女）' },
+    { value: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）' },
+    { value: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思（活泼爽朗 · 女）' },
+    { value: 'zh_male_aojiaobazong_moon_bigtts', label: '傲娇霸总（磁性低沉 · 男）' },
+    { value: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）' },
+    { value: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（亲切自然 · 女）' },
+    { value: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（沉稳温暖 · 男）' },
+    { value: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0（自然双语 · 女）' },
+  ];
+  const VOLCENGINE_REALTIME_MODELS = [
+    { value: '', label: '默认（seed-asr-realtime-2.0 · ¥1/小时）' },
+    { value: 'seed-asr-realtime-2.0', label: 'seed-asr-realtime-2.0（标准转写 · ¥1/小时）' },
+    { value: 'seed-asr-realtime-2.5-261225', label: 'seed-asr-realtime-2.5-261225（支持智能整理）' },
+  ];
   const BUILT_IN = {
-    azure_speech: { label: 'Azure Speech (TTS / STT)', fields: ['key', 'region', 'defaultVoice', 'defaultLanguage'], secret: ['key'] },
-    volcengine_speech: { label: '火山豆包语音 (TTS / ASR)', fields: ['appId', 'token', 'cluster', 'defaultVoice', 'asrResourceId'], secret: ['token'] },
+    azure_speech: {
+      label: 'Azure Speech (TTS / STT)',
+      fields: ['key', 'region', 'defaultVoice', 'defaultLanguage'],
+      secret: ['key'],
+      foldWorkerFetch: true,
+    },
+    volcengine_speech: {
+      label: '火山豆包语音 (TTS / ASR)',
+      fields: ['realtimeApiKey', 'defaultVoice', 'realtimeModel', 'appId', 'token', 'cluster', 'asrResourceId', 'realtimeEndpoint'],
+      advancedFields: ['appId', 'token', 'cluster', 'asrResourceId', 'realtimeEndpoint'],
+      secret: ['realtimeApiKey', 'token'],
+      anySecret: true,
+      foldWorkerFetch: true,
+      selectOptions: {
+        defaultVoice: VOLCENGINE_VOICES,
+        realtimeModel: VOLCENGINE_REALTIME_MODELS,
+      },
+    },
     deepseek: { label: 'DeepSeek API', fields: ['apiKey', 'baseUrl'], secret: ['apiKey'] },
   };
 
@@ -67,10 +103,14 @@
       names.push(name);
     }
     if (names.length === 0) { names.push('apiKey'); secretSet.add('apiKey'); }
+    const advancedSet = new Set(Array.isArray(tpl?.advancedFields) ? tpl.advancedFields : []);
+    const selectMap = tpl?.selectOptions || {};
     return names.map((name) => ({
       name,
       label: FIELD_LABELS[name] || name,
       secret: secretSet.has(name),
+      advanced: advancedSet.has(name),
+      options: Array.isArray(selectMap[name]) ? selectMap[name] : null,
       placeholder: PLACEHOLDERS[name] || '',
     }));
   }
@@ -372,37 +412,65 @@
       if (activeAzureFlow) renderAzureDeviceFlowBox(flowBox, feedbackEl);
     } else if (keyId === 'volcengine_speech') {
       const authBar = el('div', 'cv-auth-bar');
-      const consoleLink = el('a', 'cv-btn cv-btn-secondary cv-link-btn', '前往火山豆包语音控制台获取 App ID / Token ↗');
-      consoleLink.href = 'https://console.volcengine.com/speech/app';
+      const consoleLink = el('a', 'cv-btn cv-btn-secondary cv-link-btn', '前往火山豆包语音控制台获取 API Key ↗');
+      consoleLink.href = 'https://console.volcengine.com/speech/new/setting/apikeys';
       consoleLink.target = '_blank';
       consoleLink.rel = 'noopener noreferrer';
       authBar.append(consoleLink);
       card.append(authBar);
     }
 
+    const tpl = BUILT_IN[keyId] || {};
     const form = el('form', 'cv-form');
     const fieldInputs = [];
-    for (const spec of specs) {
+    const primarySpecs = specs.filter((s) => !s.advanced);
+    const advancedSpecs = specs.filter((s) => s.advanced);
+
+    const buildFieldNode = (spec) => {
       const fieldWrap = el('label', 'cv-field');
       fieldWrap.append(el('span', 'cv-label', spec.label));
-      const input = el('input', 'cv-input');
-      input.dataset.fieldName = spec.name;
-      input.autocomplete = 'off';
-      if (spec.secret) {
-        input.type = 'password';
-        const masked = hasVaultOverride ? getFieldVal(item, spec.name, true) : '';
-        input.placeholder = masked
-          ? `已保存：${masked}（留空保留原值）`
-          : (source === 'env' ? '当前由环境变量生效；如需覆盖请填入完整密钥' : '输入密钥');
+      let input;
+      if (spec.options) {
+        input = el('select', 'cv-input cv-select');
+        input.dataset.fieldName = spec.name;
+        const currentVal = getFieldVal(item, spec.name, false);
+        const hasMatch = spec.options.some((opt) => opt.value === currentVal);
+        for (const opt of spec.options) {
+          const optEl = document.createElement('option');
+          optEl.value = opt.value;
+          optEl.textContent = opt.label;
+          input.append(optEl);
+        }
+        if (currentVal && !hasMatch) {
+          const customOpt = document.createElement('option');
+          customOpt.value = currentVal;
+          customOpt.textContent = `当前自定义：${currentVal}`;
+          input.append(customOpt);
+        }
+        input.value = currentVal;
       } else {
-        input.type = 'text';
-        input.value = getFieldVal(item, spec.name, false);
-        if (spec.placeholder) input.placeholder = spec.placeholder;
+        input = el('input', 'cv-input');
+        input.dataset.fieldName = spec.name;
+        if (spec.secret) {
+          input.type = 'password';
+          input.autocomplete = 'new-password';
+          const masked = hasVaultOverride ? getFieldVal(item, spec.name, true) : '';
+          input.placeholder = masked
+            ? `已保存：${masked}（留空保留原值）`
+            : (source === 'env' ? '当前由环境变量生效；如需覆盖请填入完整密钥' : (spec.placeholder || '输入密钥'));
+        } else {
+          input.type = 'text';
+          input.autocomplete = 'off';
+          input.value = getFieldVal(item, spec.name, false);
+          if (spec.placeholder) input.placeholder = spec.placeholder;
+        }
       }
       fieldInputs.push({ spec, input, initial: input.value });
       fieldWrap.append(input);
-      form.append(fieldWrap);
-    }
+      return fieldWrap;
+    };
+
+    for (const spec of primarySpecs) form.append(buildFieldNode(spec));
 
     const allowLabel = el('label', 'cv-checkbox-label');
     const allowCheckbox = el('input', 'cv-checkbox');
@@ -410,7 +478,6 @@
     allowCheckbox.checked = Boolean(item.allowWorkerFetch);
     allowCheckbox.dataset.cvAllowWorker = 'true';
     allowLabel.append(allowCheckbox, el('span', '', '允许宿主机 Worker 按需拉取'));
-    form.append(allowLabel);
 
     const savedSet = new Set(Array.isArray(item.allowedHosts) ? item.allowedHosts.map((s) => String(s || '').trim()).filter(Boolean) : []);
     const hostOptions = lastHosts.slice();
@@ -446,7 +513,22 @@
     allowCheckbox.addEventListener('change', () => {
       hostsPicker.classList.toggle('hidden', !allowCheckbox.checked);
     });
-    form.append(hostsPicker);
+
+    if (advancedSpecs.length > 0 || tpl.foldWorkerFetch) {
+      const advFold = el('details', 'cv-advanced-fold');
+      advFold.dataset.cvAdvancedFold = 'true';
+      const summaryLabel = advancedSpecs.length > 0
+        ? '高级 / 旧版兼容与宿主机拉取权限（可选）'
+        : '高级：宿主机 Worker 拉取权限（可选）';
+      advFold.append(el('summary', 'cv-manual-summary', summaryLabel));
+      const advBody = el('div', 'cv-advanced-body');
+      for (const spec of advancedSpecs) advBody.append(buildFieldNode(spec));
+      advBody.append(allowLabel, hostsPicker);
+      advFold.append(advBody);
+      form.append(advFold);
+    } else {
+      form.append(allowLabel, hostsPicker);
+    }
 
     const actions = el('div', 'cv-actions');
     const saveBtn = el('button', 'cv-btn cv-btn-primary', '保存');
@@ -466,14 +548,24 @@
       event.preventDefault();
       const fields = {};
       let missingSecret = false;
+      let providedSecretCount = 0;
+      let totalSecretCount = 0;
       for (const { spec, input, initial } of fieldInputs) {
         const val = input.value.trim();
         if (spec.secret) {
-          if (val) fields[spec.name] = val;
-          else if (!hasVaultOverride) missingSecret = true;
+          totalSecretCount += 1;
+          if (val) {
+            fields[spec.name] = val;
+            providedSecretCount += 1;
+          } else if (!hasVaultOverride && !tpl.anySecret) {
+            missingSecret = true;
+          }
         } else if (val || initial) {
           fields[spec.name] = val;
         }
+      }
+      if (tpl.anySecret && totalSecretCount > 0 && providedSecretCount === 0 && !hasVaultOverride) {
+        missingSecret = true;
       }
       if (missingSecret) {
         feedbackEl.className = 'cv-feedback is-error';

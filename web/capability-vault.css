@@ -90,6 +90,21 @@
   font-size: 13.5px;
 }
 
+.cv-select { cursor: pointer; }
+
+.cv-advanced-fold {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  background: var(--surface-muted);
+}
+
+.cv-advanced-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .cv-input:focus-visible,
 .cv-btn:focus-visible,
 .cv-checkbox:focus-visible {

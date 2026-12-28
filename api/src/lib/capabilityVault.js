@@ -139,10 +139,14 @@ function getEnvFallbackFields(keyId, env = process.env) {
   if (keyId === 'volcengine_speech') {
     const appId = String(env.HUB_VOLCENGINE_SPEECH_APP_ID || '').trim();
     const token = String(env.HUB_VOLCENGINE_SPEECH_TOKEN || '').trim();
-    if (!appId || !token) return null;
+    const realtimeApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || '').trim();
+    if ((!appId || !token) && !realtimeApiKey) return null;
     return {
       appId,
       token,
+      realtimeApiKey,
+      realtimeModel: String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || '').trim(),
+      realtimeEndpoint: String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim(),
       cluster: String(env.HUB_VOLCENGINE_SPEECH_CLUSTER || '').trim(),
       defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || '').trim(),
       asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || '').trim(),
