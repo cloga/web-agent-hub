@@ -132,8 +132,12 @@ export function createSpeakerGazeController({
   scanTimeoutMs = 3_500,
   logger = console,
 } = {}) {
-  const clampedDefaultPitch = clamp(Math.round(Number(defaultPitch) || DEFAULT_GAZE_PITCH), 8, 45);
-  const clampedIdlePitch = clamp(Math.round(Number(idlePitch) || DEFAULT_IDLE_PITCH), 0, 45);
+  const parseFiniteOr = (raw, fallback) => (
+    raw !== '' && raw !== null && raw !== undefined && typeof raw !== 'boolean' && Number.isFinite(Number(raw))
+      ? Number(raw) : fallback
+  );
+  const clampedDefaultPitch = clamp(Math.round(parseFiniteOr(defaultPitch, DEFAULT_GAZE_PITCH)), 8, 45);
+  const clampedIdlePitch = clamp(Math.round(parseFiniteOr(idlePitch, DEFAULT_IDLE_PITCH)), 0, 45);
   const devices = new Map();
 
   const getOrCreate = (deviceId) => {
@@ -180,14 +184,21 @@ export function createSpeakerGazeController({
     return { yaw: 0, pitch: clampedDefaultPitch };
   };
 
-  const applyStatePosture = (device, state, { force = false, pan = null } = {}) => {
-    if (!enabled || !device || device?.conn?.readyState !== 'open') return false;
+  const applyStatePosture = (device, state, { force = false, pan = null, tilt = null } = {}) => {
+    const hasExplicitPan = pan !== null && pan !== undefined && pan !== '' && typeof pan !== 'boolean' && Number.isFinite(Number(pan));
+    const hasExplicitTilt = tilt !== null && tilt !== undefined && tilt !== '' && typeof tilt !== 'boolean' && Number.isFinite(Number(tilt));
+    const hasExplicitMotion = hasExplicitPan || hasExplicitTilt;
+    if ((!enabled && !hasExplicitMotion) || !device || device?.conn?.readyState !== 'open') return false;
     const st = getOrCreate(device.id);
     const normState = String(state || '').toLowerCase();
 
     let desired = null;
-    if (pan !== null && pan !== undefined && Number.isFinite(Number(pan))) {
-      desired = { yaw: clamp(Math.round(Number(pan)), -90, 90), pitch: st.pitch, speed: 200 };
+    if (hasExplicitMotion) {
+      desired = {
+        yaw: hasExplicitPan ? clamp(Math.round(Number(pan)), -90, 90) : st.yaw,
+        pitch: hasExplicitTilt ? clamp(Math.round(Number(tilt)), 0, 90) : st.pitch,
+        speed: 200,
+      };
     } else if (normState === 'listening') {
       desired = { yaw: st.yaw, pitch: st.pitch, speed: 220 };
     } else if (normState === 'thinking') {
@@ -216,6 +227,7 @@ export function createSpeakerGazeController({
   };
 
   const trackSpeakerVisually = async (device, { force = false } = {}) => {
+    const key = String(device?.id || 'default');
     const st = getOrCreate(device?.id);
     if (!enabled || !visualTrackingEnabled) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'disabled' };
     if (!device || device?.conn?.readyState !== 'open' || !device.mcpSupported) {
@@ -243,10 +255,18 @@ export function createSpeakerGazeController({
       const rgb = await decodeJpeg(jpeg, { width: 64, height: 48 });
       if (!rgb) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'decode_failed' };
 
+      if (device?.conn?.readyState !== 'open' || devices.get(key) !== st) {
+        return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_disconnected' };
+      }
+
       const gaze = estimateSpeakerGazeFromRgb(rgb, 64, 48, { yaw: st.yaw, pitch: st.pitch });
       if (!gaze.found) return { ok: true, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_face' };
 
-      st.yaw = gaze.yaw; st.pitch = gaze.pitch; st.lastSentYaw = gaze.yaw; st.lastSentPitch = gaze.pitch;
+      st.yaw = gaze.yaw; st.pitch = gaze.pitch;
+      if (!force && (st.lastState === 'idle' || st.lastState === 'standby')) {
+        return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch, deferred: true };
+      }
+      st.lastSentYaw = gaze.yaw; st.lastSentPitch = gaze.pitch;
       moveHead?.({ yaw: gaze.yaw, pitch: gaze.pitch, speed: 180, deviceId: device.id });
       return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch };
     } catch (err) {

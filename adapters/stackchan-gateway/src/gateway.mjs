@@ -274,11 +274,7 @@ export function createStackChanGateway(options = {}) {
       }
       if (hasMotion) {
         if (dev.mcpSupported) {
-          if (pan !== null && pan !== undefined && (tilt === null || tilt === undefined)) {
-            speakerGaze.applyStatePosture(dev, 'speaking', { pan, force: true });
-          } else {
-            hardwareCtrl.moveHead({ yaw: pan, pitch: tilt ?? speakerGaze.getTarget(dev.id).pitch, speed: 200, deviceId: dev.id, fromGaze: true });
-          }
+          speakerGaze.applyStatePosture(dev, 'speaking', { pan, tilt, force: true });
         } else if (supportsStackChanFrames(dev)) {
           const motion = { ...(pan !== null && pan !== undefined ? { pan: Number(pan) } : {}), ...(tilt !== null && tilt !== undefined ? { tilt: Number(tilt) } : {}) };
           dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, motion));

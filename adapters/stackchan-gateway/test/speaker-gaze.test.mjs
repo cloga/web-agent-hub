@@ -259,3 +259,46 @@ test('createSpeakerGazeController: trackSpeakerVisually success, cooldown, concu
   assert.equal(noFrame.found, false);
   assert.equal(noFrame.reason, 'no_frame');
 });
+
+test('createSpeakerGazeController: idlePitch=0, explicit pan/tilt when disabled, and post-await disconnect/idle guards', async () => {
+  const moves = [];
+  const disabledCtrl = createSpeakerGazeController({
+    moveHead: (cmd) => moves.push(cmd),
+    enabled: false,
+    idlePitch: 0,
+  });
+  const dev = { id: 'dev-guard', mcpSupported: true, conn: { readyState: 'open' } };
+  assert.equal(disabledCtrl.applyStatePosture(dev, 'listening'), false);
+  assert.equal(disabledCtrl.applyStatePosture(dev, 'speaking', { pan: 35, tilt: 30, force: true }), true);
+  assert.deepEqual(moves.at(-1), { yaw: 35, pitch: 30, speed: 200, deviceId: 'dev-guard' });
+
+  const zeroMoves = [];
+  let releaseFrame;
+  const zeroCtrl = createSpeakerGazeController({
+    moveHead: (cmd) => zeroMoves.push(cmd),
+    idlePitch: '0',
+    requestMcpPhoto: () => true,
+    waitForFrame: () => new Promise((resolve) => { releaseFrame = () => resolve([{ jpeg: Buffer.from([0xff, 0xd8]) }]); }),
+    decodeJpeg: async () => makeRgbFrame(64, 48, [{ x: 0.65, y: 0.15, w: 0.25, h: 0.3 }]),
+  });
+  zeroCtrl.applyStatePosture(dev, 'idle');
+  assert.equal(zeroMoves.at(-1).pitch, 0);
+
+  // Non-forced scan completing while idle should defer movement instead of snapping up
+  const scanIdle = zeroCtrl.trackSpeakerVisually(dev);
+  await Promise.resolve();
+  releaseFrame();
+  const idleRes = await scanIdle;
+  assert.equal(idleRes.found, true);
+  assert.equal(idleRes.deferred, true);
+  assert.equal(zeroMoves.length, 1);
+
+  // Disconnected/cleared device mid-scan must not move a reconnected session
+  const scanDisc = zeroCtrl.trackSpeakerVisually(dev, { force: true });
+  await Promise.resolve();
+  zeroCtrl.clearDevice('dev-guard');
+  releaseFrame();
+  const discRes = await scanDisc;
+  assert.equal(discRes.reason, 'device_disconnected');
+  assert.equal(zeroMoves.length, 1);
+});
