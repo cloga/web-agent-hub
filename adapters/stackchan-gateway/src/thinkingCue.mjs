@@ -188,6 +188,7 @@ export function createThinkingCueController({
       stopKeepalive();
       if (device?.conn?.readyState !== 'open') return;
       device.conn.sendJson(buildTtsState('stop'));
+      if (signal?.reason && typeof signal.reason === 'object') signal.reason.ttsStopSent = true;
     };
 
     const cancel = () => {

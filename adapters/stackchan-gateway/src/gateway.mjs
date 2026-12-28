@@ -256,11 +256,30 @@ export function createStackChanGateway(options = {}) {
 
   function speakToDevice(device, text, opts = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
+    let handedOffClosed = false;
+    const closeHandedOffOnce = () => {
+      if (!opts?.ttsAlreadyStarted || handedOffClosed) return;
+      handedOffClosed = true;
+      if (device?.conn?.readyState === 'open') {
+        device.conn.sendJson(buildTtsState('stop'));
+        if (opts?.signal?.reason && typeof opts.signal.reason === 'object') opts.signal.reason.ttsStopSent = true;
+      }
+    };
+    const onQueuedAbort = () => closeHandedOffOnce();
+    if (opts?.ttsAlreadyStarted && opts?.signal) {
+      if (opts.signal.aborted) closeHandedOffOnce();
+      else opts.signal.addEventListener('abort', onQueuedAbort, { once: true });
+    }
     const run = async () => {
-      if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+      if (opts?.ttsAlreadyStarted && opts?.signal) opts.signal.removeEventListener('abort', onQueuedAbort);
+      if (opts?.signal?.aborted) {
+        closeHandedOffOnce();
+        return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+      }
       device._speakingNow = true;
       try {
-        const res = await deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger });
+        const effectiveOpts = opts?.ttsAlreadyStarted ? { ...opts, ttsAlreadyStarted: !handedOffClosed } : opts;
+        const res = await deliverSpeechToDevice(device, text, { ...effectiveOpts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger });
         if (res?.ttsErrors > 0) telemetry.ttsErrors += res.ttsErrors;
         return res;
       } catch (err) { telemetry.ttsErrors += 1; throw err; } finally { device._speakingNow = false; }
@@ -448,8 +467,9 @@ export function createStackChanGateway(options = {}) {
     abortDeviceAsr(device);
     device.listening = false;
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
+    const abortErr = new Error('Device barge-in abort');
     if (device.activeTurnAbort) {
-      device.activeTurnAbort.abort(new Error('Device barge-in abort'));
+      device.activeTurnAbort.abort(abortErr);
       device.activeTurnAbort = null;
     }
     const targetSessionId = device.activeTurnSessionId || '';
@@ -461,7 +481,7 @@ export function createStackChanGateway(options = {}) {
     if (hadActiveTurn) logger.warn?.(logMsg);
     else logger.info?.(logMsg);
     if (device.conn.readyState === 'open') {
-      device.conn.sendJson(buildTtsState('stop'));
+      if (!abortErr.ttsStopSent) device.conn.sendJson(buildTtsState('stop'));
     } else if (!device.activeTurnAbort) {
       hardwareCtrl.stopPulse(device);
     }

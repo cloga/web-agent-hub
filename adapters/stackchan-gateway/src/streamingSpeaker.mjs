@@ -130,6 +130,7 @@ export function createStreamingSpeaker({
   let suppressMidTurnStreaming = false;
   let pendingRaw = '';
   let startedTts = false;
+  let handedOffTts = false;
   let emittedSpeakingFeedback = false;
   let stoppedTts = false;
   let firstSpeechHookRan = false;
@@ -142,11 +143,32 @@ export function createStreamingSpeaker({
   let ttsStartAt = null;
   let firstAudioAt = null;
   let ttsFirstMs = null;
+  let suppressKeepaliveTimer = null;
+
+  const stopSuppressKeepalive = () => {
+    if (suppressKeepaliveTimer) {
+      clearInterval(suppressKeepaliveTimer);
+      suppressKeepaliveTimer = null;
+    }
+  };
+  const startSuppressKeepalive = () => {
+    if (suppressKeepaliveTimer || !startedTts || stoppedTts || effectiveSignal.aborted || device?.conn?.readyState !== 'open') return;
+    suppressKeepaliveTimer = setInterval(() => {
+      if (!startedTts || stoppedTts || finishing || effectiveSignal.aborted || device?.conn?.readyState !== 'open') {
+        stopSuppressKeepalive();
+        return;
+      }
+      device.conn.sendJson(buildTtsState('sentence_start', '正在处理，请稍候…'));
+    }, 4500);
+    suppressKeepaliveTimer.unref?.();
+  };
 
   const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
   const internalAbort = new AbortController();
   const onExternalAbort = () => {
+    stopSuppressKeepalive();
     if (!internalAbort.signal.aborted) internalAbort.abort(signal?.reason || new Error('Aborted'));
+    if (handedOffTts && startedTts && !stoppedTts) ensureTtsStopped();
     notifyWorker();
   };
   if (signal) {
@@ -227,10 +249,12 @@ export function createStreamingSpeaker({
   }
 
   function ensureTtsStopped() {
+    stopSuppressKeepalive();
     if (!startedTts || stoppedTts) return;
     stoppedTts = true;
     if (device?.conn?.readyState === 'open') {
       device.conn.sendJson(buildTtsState('stop'));
+      if (signal?.reason && typeof signal.reason === 'object') signal.reason.ttsStopSent = true;
     }
   }
 
@@ -279,7 +303,10 @@ export function createStreamingSpeaker({
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             if (ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
             const handoff = await runBeforeFirstSpeech();
-            if (handoff?.ttsAlreadyStarted) startedTts = true;
+            if (handoff?.ttsAlreadyStarted) {
+              startedTts = true;
+              handedOffTts = true;
+            }
             if (suppressMidTurnStreaming || effectiveSignal.aborted || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
             device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
@@ -322,9 +349,23 @@ export function createStreamingSpeaker({
           if (!effectiveSignal.aborted && device?.conn?.readyState === 'open') {
             await pacer.drain(effectiveSignal);
           }
-          ensureTtsStopped();
-          if (suppressMidTurnStreaming && !finishing && !effectiveSignal.aborted && device?.conn?.readyState === 'open') {
-            hardwareCtrl?.setFeedbackState?.(device, 'thinking');
+          const keepHandedOffSessionOpen = handedOffTts
+            && suppressMidTurnStreaming
+            && !effectiveSignal.aborted
+            && device?.conn?.readyState === 'open';
+          if (keepHandedOffSessionOpen) {
+            // Preserve the open tts:start session handed off from thinkingCue so
+            // Xiaozhi auto-mode firmware does not receive a mid-turn tts:stop and
+            // auto-send listen:start -> stopTurn while tools are still executing.
+            if (!finishing) {
+              hardwareCtrl?.setFeedbackState?.(device, 'thinking');
+              startSuppressKeepalive();
+            }
+          } else {
+            ensureTtsStopped();
+            if (suppressMidTurnStreaming && !finishing && !effectiveSignal.aborted && device?.conn?.readyState === 'open') {
+              hardwareCtrl?.setFeedbackState?.(device, 'thinking');
+            }
           }
         }
       }
@@ -445,11 +486,13 @@ export function createStreamingSpeaker({
   }
 
   async function finish(finalContent, { fallbackSpeak } = {}) {
+    stopSuppressKeepalive();
     const hasStreamedAny = emittedSpeakingFeedback || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
     if (!hasStreamedAny || suppressMidTurnStreaming) {
       finishing = true;
       notifyWorker();
       if (workerPromise) await workerPromise;
+      stopSuppressKeepalive();
       detachExternalAbort();
       if (!effectiveSignal.aborted && typeof fallbackSpeak === 'function') {
         let ttsAlreadyStarted = false;

@@ -834,6 +834,192 @@ test('gateway integration: single tts:start handoff prevents Xiaozhi auto-mode f
   assert.equal(supersedeSeq.filter((e) => e === 'stop:').length, 2, `must emit exactly one stop per TTS session: ${JSON.stringify(supersedeSeq)}`);
 });
 
+test('Critic R1 regressions (#1118): tool suppression preserves handed-off tts:start under Xiaozhi auto-mode, and supersession mid-fallback or queued on _speakChain always emits tts:stop', async (t) => {
+  // Regression 1: thinkingCue -> pre-tool delta -> onTool (suppressMidTurnStreaming) -> fallbackSpeak under Xiaozhi auto-mode simulator
+  let onDeltaCb = null;
+  let onToolCb = null;
+  let toolReady = Promise.withResolvers();
+  let releaseToolTurn = Promise.withResolvers();
+  let synthStarted = null;
+  let synthBlocker = null;
+  const stopTurnCalls = [];
+  let mode = 'tool_suppress';
+
+  const hubClient = {
+    async sendTurn() { return { turnId: `t_r1_${mode}` }; },
+    async subscribeTurnDeltas(_sid, _tid, { onDelta, onTool } = {}) {
+      onDeltaCb = onDelta;
+      onToolCb = onTool;
+      return { close() { onDeltaCb = null; onToolCb = null; } };
+    },
+    async waitForTurnReply(_sid, _tid, { signal } = {}) {
+      if (mode === 'tool_suppress') {
+        await new Promise((r) => setTimeout(r, 90));
+        onDeltaCb?.({ delta: '好的我先查一下情况。', textEpoch: 0, textEnd: 10 });
+        await new Promise((r) => setTimeout(r, 10));
+        onToolCb?.({ label: '正在调用工具…', totalCount: 1, activeCount: 1, phase: 'start', name: 'check' });
+        toolReady.resolve();
+        await new Promise((resolve, reject) => {
+          releaseToolTurn.promise.then(resolve);
+          signal?.addEventListener?.('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return { status: 'completed', content: '查完了，一切正常。', message: {} };
+      }
+      await new Promise((r) => setTimeout(r, 90));
+      return { status: 'completed', content: '这是兜底最终回复。', message: {} };
+    },
+    async stopTurn(sid) { stopTurnCalls.push(sid); },
+  };
+
+  const speechProvider = {
+    configured: true,
+    getProvider: () => 'azure',
+    getAsrProvider: () => 'azure',
+    getTtsProvider: () => 'azure',
+    getVoice: () => 'zh-CN-XiaoxiaoNeural',
+    async transcribe() { return { text: '查一下状态', provider: 'azure' }; },
+    async synthesize(text) {
+      if (synthBlocker && text.includes('兜底')) {
+        const p = synthBlocker;
+        synthBlocker = null;
+        synthStarted?.resolve();
+        await p.promise;
+      }
+      return { audio: wrapPcm16AsWav(Buffer.alloc(320)), contentType: 'audio/wav' };
+    },
+  };
+  const audioCodec = {
+    decodeOpusToPcm16: async () => Buffer.alloc(640),
+    encodeAudioToOpus: async () => Array.from({ length: 4 }, (_, i) => Buffer.from([0xf8, i])),
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    defaultSessionId: 's_r1_regressions',
+    speechProvider,
+    hubClient,
+    audioCodec,
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: true,
+    downlinkPrebufferFrames: 1,
+    thinkingCueController: createThinkingCueController({
+      speechProvider,
+      audioCodec,
+      downlinkPacing: true,
+      downlinkPrebufferFrames: 1,
+      delayMs: 30,
+      enabled: true,
+      phrases: { normal: ['嗯，我想想。'], tool: ['好，我查一下。'] },
+      logger: { debug() {}, warn() {} },
+    }),
+    logger: { log() {}, warn() {}, error() {}, debug() {} },
+  });
+  const addr = await gateway.start();
+  t.after(async () => { await gateway.stop(); });
+
+  const dev = await connectMockDevice({ port: addr.port, deviceId: 'sc-r1' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 2, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 20 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+  await gateway.warmThinkingCues();
+
+  // Case 1: Pre-tool delta + onTool suppression while handed-off tts:start is open under Xiaozhi auto-mode simulator
+  mode = 'tool_suppress';
+  dev.reset();
+  stopTurnCalls.length = 0;
+  let autoListenSent = 0;
+  const origPush = dev.textMessages.push.bind(dev.textMessages);
+  dev.textMessages.push = (msg) => {
+    const res = origPush(msg);
+    if (msg?.type === 'tts' && msg?.state === 'stop') {
+      autoListenSent += 1;
+      dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    }
+    return res;
+  };
+  try {
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    dev.sendBinary(Buffer.from([0xf8, 0x01]));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+    // Wait deterministically for tool suppression to settle before releasing tool completion
+    await toolReady.promise;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(autoListenSent, 0, 'suppressMidTurnStreaming on handed-off session must NOT emit mid-turn tts:stop');
+    assert.equal(stopTurnCalls.length, 0, 'must NOT trigger false stopTurn during tool execution');
+    releaseToolTurn.resolve();
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && (m.text || '').includes('查完了'));
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  } finally {
+    dev.textMessages.push = origPush;
+  }
+  const toolTts = dev.textMessages.filter((m) => m.type === 'tts').map((m) => `${m.state}:${m.text || ''}`);
+  assert.equal(toolTts.filter((e) => e === 'start:').length, 1, `single tts:start across cue+tool+fallback: ${JSON.stringify(toolTts)}`);
+  assert.equal(toolTts.filter((e) => e === 'stop:').length, 1, `single final tts:stop across cue+tool+fallback: ${JSON.stringify(toolTts)}`);
+  assert.equal(stopTurnCalls.length, 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(gateway.getDiagnostics().telemetry.lastTurn.ok, true);
+
+  // Case 2a: Fallback speakToDevice({ signal, ttsAlreadyStarted: true }) aborted mid-synthesize by non-speaking inline '别说了'
+  mode = 'fallback_abort';
+  dev.reset();
+  const blockSynth = Promise.withResolvers();
+  synthStarted = Promise.withResolvers();
+  synthBlocker = blockSynth;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendBinary(Buffer.from([0xf8, 0x02]));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  // Wait deterministically for cue to open tts:start AND fallback speakToDevice to enter blocked synthesize()
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'start');
+  await synthStarted.promise;
+  // Supersede with non-speaking '别说了' while fallback synthesize is blocked
+  dev.sendJson({ type: 'listen', state: 'stop', text: '别说了' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  blockSynth.resolve();
+  await new Promise((r) => setTimeout(r, 40));
+  const abortTts = dev.textMessages.filter((m) => m.type === 'tts');
+  assert.equal(abortTts.filter((m) => m.state === 'start').length, 1);
+  assert.equal(abortTts.filter((m) => m.state === 'stop').length, 1, 'aborted fallback speakToDevice with ttsAlreadyStarted must emit synchronous tts:stop');
+
+  // Case 2b: Fallback speakToDevice({ signal, ttsAlreadyStarted: true }) queued on _speakChain behind in-flight gw.speak() and aborted by '别说了' before run() starts
+  dev.reset();
+  const blockSpeak = Promise.withResolvers();
+  const speakEntered = Promise.withResolvers();
+  const origSynth = speechProvider.synthesize;
+  speechProvider.synthesize = async (text) => {
+    if (text.includes('插队播报')) {
+      speakEntered.resolve();
+      await blockSpeak.promise;
+    }
+    return origSynth(text);
+  };
+  try {
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    dev.sendBinary(Buffer.from([0xf8, 0x03]));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'start');
+    // Occupy device._speakChain with a slow gw.speak() before the turn reply reaches fallback speakToDevice
+    const bgSpeak = gateway.speak({ deviceId: 'sc-r1', text: '插队播报占住队列。' });
+    await speakEntered.promise;
+    await new Promise((r) => setTimeout(r, 110));
+    // Now fallback speakToDevice({ ttsAlreadyStarted: true }) is queued behind bgSpeak; supersede with '别说了'
+    dev.sendJson({ type: 'listen', state: 'stop', text: '别说了' });
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+    blockSpeak.resolve();
+    await bgSpeak;
+    await new Promise((r) => setTimeout(r, 40));
+  } finally {
+    speechProvider.synthesize = origSynth;
+  }
+  const queuedTts = dev.textMessages.filter((m) => m.type === 'tts');
+  assert.equal(
+    queuedTts.filter((m) => m.state === 'start').length,
+    queuedTts.filter((m) => m.state === 'stop').length,
+    `queued speakToDevice abort must close its handed-off tts:start cleanly: ${JSON.stringify(queuedTts)}`,
+  );
+});
+
 test('build-release & index config include speedPresets, thinkingCue, and env flags', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/speedPresets.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/thinkingCue.mjs'));

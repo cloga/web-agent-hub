@@ -312,7 +312,19 @@ export async function speakToDevice(
   const clearSubtitleTimers = () => {
     while (subtitleTimers.length > 0) clearTimeout(subtitleTimers.pop());
   };
-  const onSignalAbort = () => clearSubtitleTimers();
+  let ttsStopSent = false;
+  const emitStopOnce = () => {
+    if (ttsStopSent) return;
+    ttsStopSent = true;
+    if (device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('stop'));
+      if (signal?.reason && typeof signal.reason === 'object') signal.reason.ttsStopSent = true;
+    }
+  };
+  const onSignalAbort = () => {
+    clearSubtitleTimers();
+    emitStopOnce();
+  };
   signal?.addEventListener?.('abort', onSignalAbort, { once: true });
   let pendingPreAudioEndText = '';
 
@@ -443,13 +455,16 @@ export async function speakToDevice(
           if (hasPreAudio && spokenSentences > 0) {
             device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
           }
-          device.conn.sendJson(buildTtsState('stop'));
+          emitStopOnce();
           const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
           else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'))));
+        } else if (ttsAlreadyStarted) {
+          emitStopOnce();
         }
       } else {
         clearSubtitleTimers();
+        if (ttsAlreadyStarted) emitStopOnce();
       }
     } else {
       clearSubtitleTimers();
