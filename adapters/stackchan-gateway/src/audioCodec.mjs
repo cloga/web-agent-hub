@@ -425,19 +425,17 @@ export function createDownlinkPacer({
       const now = nowImpl();
       if (windowStart === null) {
         windowStart = now;
+      } else if (windowSent > 0 && now >= windowStart + windowSent * safeFrameMs) {
+        // Device playback buffer has completely drained during an upstream stall:
+        // re-anchor windowStart/windowSent so up to burstCount frames burst to refill it.
+        windowStart = now;
+        windowSent = 0;
       }
       if (windowSent >= burstCount) {
         const targetTime = windowStart + (windowSent - burstCount + 1) * safeFrameMs;
-        // If upstream stalled longer than a full prebuffer window, the device buffer drained:
-        // re-anchor windowStart and windowSent so up to burstCount frames burst to refill the jitter buffer.
-        if (now - targetTime > burstCount * safeFrameMs) {
-          windowStart = now;
-          windowSent = 0;
-        } else {
-          const delayMs = targetTime - now;
-          if (delayMs > 0) {
-            await abortableSleep(delayMs, signal, sleepImpl);
-          }
+        const delayMs = targetTime - now;
+        if (delayMs > 0) {
+          await abortableSleep(delayMs, signal, sleepImpl);
         }
       }
       totalSent += 1;

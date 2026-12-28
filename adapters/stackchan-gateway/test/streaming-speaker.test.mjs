@@ -495,6 +495,40 @@ test('createDownlinkPacer eliminates inter-sentence drain gaps and prepareDownli
   assert.deepEqual(stallSleeps, [60], 'after underrun stall, pacer must refill prebufferFrames before resuming 60ms pacing');
   await stallPacer.drain();
   assert.deepEqual(stallSleeps, [60, 300], 'drain should wait 3*60ms + 120ms tail margin');
+
+  // Short-sentence underrun (< prebufferFrames): 1-frame sentence 1 -> 400ms stall -> 5-frame & 10-frame sentence 2
+  let shortNow = 0;
+  const shortSleeps = [];
+  const shortPacer = createDownlinkPacer({
+    frameDurationMs: 60,
+    prebufferFrames: 5,
+    pacing: true,
+    sleepImpl: async (ms) => { shortSleeps.push(ms); shortNow += ms; },
+    nowImpl: () => shortNow,
+  });
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: [Buffer.from([0x18, 0])], pacer: shortPacer, drain: false });
+  shortNow += 400; // > 1 * 60ms -> buffer drained
+  const fivePkts = Array.from({ length: 5 }, (_, i) => Buffer.from([0x18, i]));
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: fivePkts, pacer: shortPacer, drain: false });
+  assert.deepEqual(shortSleeps, [], '5-frame refill after short-sentence stall bursts cleanly');
+  await shortPacer.drain();
+  assert.deepEqual(shortSleeps, [420], 'drain after 5-frame refill must wait full 5*60 + 120ms without truncation');
+
+  // Also ensure 10-frame sentence 2 after short-sentence stall bursts exactly 5 frames (no double-burst)
+  let shortNow2 = 0;
+  const shortSleeps2 = [];
+  const shortPacer2 = createDownlinkPacer({
+    frameDurationMs: 60,
+    prebufferFrames: 5,
+    pacing: true,
+    sleepImpl: async (ms) => { shortSleeps2.push(ms); shortNow2 += ms; },
+    nowImpl: () => shortNow2,
+  });
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: [Buffer.from([0x18, 0])], pacer: shortPacer2, drain: false });
+  shortNow2 += 400;
+  const tenPkts = Array.from({ length: 10 }, (_, i) => Buffer.from([0x18, i]));
+  await sendDownlinkAudio(dev, Buffer.alloc(0), { preparedPackets: tenPkts, pacer: shortPacer2, drain: false });
+  assert.deepEqual(shortSleeps2, [60, 60, 60, 60, 60], '10-frame sentence after short-sentence stall bursts 5 frames then paces 5 intervals');
 });
 
 test('createStreamingSpeaker falls back cleanly to finalContent when opening prefix was missed', async () => {
