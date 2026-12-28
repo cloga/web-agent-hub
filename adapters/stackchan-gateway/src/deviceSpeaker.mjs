@@ -298,6 +298,7 @@ export async function speakToDevice(
     logger,
     pacing: downlinkPacing,
     prebufferFrames: downlinkPrebufferFrames,
+    expectedAudioEpoch: myEpoch,
   };
   const subtitleTimers = [];
   const clearSubtitleTimers = () => {
@@ -313,7 +314,7 @@ export async function speakToDevice(
         prepareDownlinkPackets(device, preAudio, { codec: audioCodec, volume, logger }),
         startDelayPromise,
       ]);
-      if (!signal?.aborted && device.conn.readyState === 'open') {
+      if (!isAborted() && device.conn.readyState === 'open') {
         const rawChunks = cleanText
           ? extractSpokenSentences(cleanText, { maxChars: 2000, maxSentences: 30 }).sentences
           : [];
@@ -334,7 +335,7 @@ export async function speakToDevice(
             const delayMs = Math.max(1, Math.min(totalDurationMs - 1, Math.round((totalDurationMs * cumWeight) / totalWeight)));
             const chunkText = subtitleChunks[idx];
             const timer = setTimeout(() => {
-              if (!signal?.aborted && device.conn.readyState === 'open') {
+              if (!isAborted() && device.conn.readyState === 'open') {
                 device.conn.sendJson(buildTtsState('sentence_start', chunkText));
               }
             }, delayMs);
@@ -355,12 +356,12 @@ export async function speakToDevice(
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
       const synthOpts = voice ? { style, voice } : { style };
       const prepareItem = async (sentence) => {
-        if (!canSynth || signal?.aborted || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
+        if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();
         try {
           const synth = await speechProvider.synthesize(sentence, synthOpts);
           const synthMs = Math.max(0, Date.now() - synthStart);
-          if (signal?.aborted || device.conn.readyState !== 'open' || !synth?.audio?.length) {
+          if (isAborted() || device.conn.readyState !== 'open' || !synth?.audio?.length) {
             return { audio: null, preparedPackets: null, synthMs };
           }
           const preparedPackets = await prepareDownlinkPackets(device, synth.audio, { codec: audioCodec, volume, logger });

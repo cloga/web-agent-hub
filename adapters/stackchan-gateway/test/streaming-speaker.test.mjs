@@ -1138,6 +1138,41 @@ test('shared audioEpoch guard prevents stale streamingSpeaker and speakToDevice 
     directSentCountBefore,
     'preempted speakToDevice must not emit a late tts:stop',
   );
+
+  // Verify paced mid-stream preemption stops Opus packet emission immediately on hasPreAudio without signal
+  const pacedBin = [];
+  const pacedJson = [];
+  const pacedDev = {
+    id: 'dev-paced-epoch',
+    audioFormat: 'opus',
+    audioFrameDurationMs: 20,
+    audioEpoch: 0,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: {
+      readyState: 'open',
+      sendJson: (m) => pacedJson.push(m),
+      sendBinary: (b) => {
+        pacedBin.push(b);
+        if (pacedBin.length === 2) pacedDev.audioEpoch += 1;
+      },
+    },
+  };
+  const tenPackets = Array.from({ length: 10 }, (_, i) => Buffer.from([0x08, i]));
+  const pacedRes = await speakToDevice(pacedDev, '第一段。第二段。第三段。', {
+    audio: Buffer.from('ID3\x03mp3-preaudio'),
+    audioCodec: { async encodeAudioToOpus() { return tenPackets; } },
+    downlinkPacing: true,
+    downlinkPrebufferFrames: 1,
+    ttsStartSubtitleDelayMs: 0,
+  });
+  assert.equal(pacedRes.sentPackets, 2, 'sendDownlinkAudio must stop sending packets as soon as device.audioEpoch advances');
+  assert.equal(pacedBin.length, 2);
+  assert.equal(
+    pacedJson.filter((m) => m.type === 'tts' && m.state === 'stop').length,
+    0,
+    'preempted hasPreAudio speakToDevice must not emit a late tts:stop',
+  );
 });
 
 

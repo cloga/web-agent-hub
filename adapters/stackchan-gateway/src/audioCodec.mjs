@@ -495,12 +495,14 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   logger = console,
   pacing = true,
   prebufferFrames = DEFAULT_PREBUFFER_FRAMES,
+  expectedAudioEpoch = null,
   sleepImpl = defaultSleep,
   nowImpl = Date.now,
 } = {}) {
+  const isStaleOrAborted = () => Boolean(signal?.aborted) || (expectedAudioEpoch !== null && Number(device?.audioEpoch || 0) !== expectedAudioEpoch);
   const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
   const hasPrepared = Array.isArray(preparedPackets) && preparedPackets.length > 0;
-  if ((!hasPrepared && buf.length === 0) || signal?.aborted || device?.conn?.readyState !== 'open') return 0;
+  if ((!hasPrepared && buf.length === 0) || isStaleOrAborted() || device?.conn?.readyState !== 'open') return 0;
 
   const useStackChanEnvelope = device?.usesStackChanFrames === true
     || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
@@ -527,20 +529,20 @@ export async function sendDownlinkAudio(device, audioBuffer, {
       const shouldDrain = drain !== undefined ? Boolean(drain) : !pacer;
       let sent = 0;
       for (let i = 0; i < packets.length; i += 1) {
-        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        if (isStaleOrAborted() || device.conn.readyState !== 'open') break;
         await activePacer.paceNext(signal);
-        if (signal?.aborted || device.conn.readyState !== 'open') break;
+        if (isStaleOrAborted() || device.conn.readyState !== 'open') break;
         sendPacket(packets[i]);
         sent += 1;
       }
-      if (shouldDrain && sent > 0 && !signal?.aborted && device.conn.readyState === 'open') {
+      if (shouldDrain && sent > 0 && !isStaleOrAborted() && device.conn.readyState === 'open') {
         await activePacer.drain(signal);
       }
       return sent;
     }
   }
 
-  if (signal?.aborted || device.conn.readyState !== 'open') return 0;
+  if (isStaleOrAborted() || device.conn.readyState !== 'open') return 0;
   sendPacket(buf);
   return 1;
 }

@@ -237,6 +237,7 @@ export function createThinkingCueController({
                 preparedPackets: packets,
                 pacing: downlinkPacing,
                 prebufferFrames: downlinkPrebufferFrames,
+                expectedAudioEpoch: cueEpoch,
                 signal: cueAbort.signal,
                 drain: true,
                 logger,

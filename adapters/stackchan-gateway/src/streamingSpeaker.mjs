@@ -312,6 +312,7 @@ export function createStreamingSpeaker({
               if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
                 ...downlinkOpts,
+                expectedAudioEpoch: audioEpoch,
                 preparedPackets: prepared.preparedPackets,
               });
               sentPackets += pktCount;
