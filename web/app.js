@@ -3446,13 +3446,13 @@
       inner.appendChild(badge);
 
       row.appendChild(inner);
-      if ((reorderCtx && reorderCtx.enabled) || host.updateAvailable) {
+      if ((reorderCtx && reorderCtx.enabled) || (host.online && host.updateAvailable)) {
         const moreBtn = createSidebarMoreButton({
           label: nav('moreActions', host.displayName || host.hostId),
-          hasUpdate: Boolean(host.updateAvailable),
+          hasUpdate: Boolean(host.online && host.updateAvailable),
           onOpen: (btn) => {
             const menuItems = [];
-            if (host.updateAvailable) {
+            if (host.online && host.updateAvailable) {
               menuItems.push({
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),
@@ -3564,7 +3564,7 @@
       const container = showMachineHeaders ? document.createElement('div') : machinesList;
       if (showMachineHeaders) {
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
-        const updatableHosts = mGroup.hosts.filter((h) => h && h.updateAvailable);
+        const updatableHosts = mGroup.hosts.filter((h) => h && h.online && h.updateAvailable);
         container.className = `machine-group${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
         const machineHasCollapsedActive = Boolean(
@@ -3850,13 +3850,13 @@
 
       header.appendChild(toggleBtn);
       header.appendChild(addHostBtn);
-      if (host.updateAvailable || agentReorderCtx.enabled) {
+      if ((host.online && host.updateAvailable) || agentReorderCtx.enabled) {
         const moreBtn = createSidebarMoreButton({
-          label: [nav('moreActions', fullHostName), host.updateAvailable && nav('update')].filter(Boolean).join(' · '),
-          hasUpdate: Boolean(host.updateAvailable),
+          label: [nav('moreActions', fullHostName), host.online && host.updateAvailable && nav('update')].filter(Boolean).join(' · '),
+          hasUpdate: Boolean(host.online && host.updateAvailable),
           onOpen: (btn) => {
             const menuItems = [];
-            if (host.updateAvailable) {
+            if (host.online && host.updateAvailable) {
               menuItems.push({
                 label: nav('viewUpdates'),
                 meta: host.recommendedVersion ? `v${host.recommendedVersion}` : nav('update'),

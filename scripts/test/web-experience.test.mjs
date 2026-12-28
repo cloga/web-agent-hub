@@ -447,6 +447,38 @@ function hostUpdateFixture() {
   return { ...context, host };
 }
 
+test('offline hosts with updateAvailable do not trigger sidebar or settings update badges', () => {
+  assert.equal(hostUpdateUi.includes('state.hosts.filter((h) => h && h.online && h.updateAvailable)'), true);
+  assert.equal(app.includes('mGroup.hosts.filter((h) => h && h.online && h.updateAvailable)'), true);
+  const fnStart = hostUpdateUi.indexOf('    function renderDevicesUpdateBadge(');
+  const fnEnd = hostUpdateUi.indexOf('    function normalizeMachineKey(');
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const classes = new Set();
+  const devicesBtn = {
+    title: '',
+    attrs: {},
+    classList: {
+      toggle(cls, force) { if (force) classes.add(cls); else classes.delete(cls); },
+      contains(cls) { return classes.has(cls); },
+    },
+    setAttribute(k, v) { this.attrs[k] = v; },
+  };
+  const state = {
+    hosts: [
+      { hostId: 'offline-1', online: false, updateAvailable: true },
+      { hostId: 'online-current', online: true, updateAvailable: false },
+    ],
+  };
+  const ctx = vm.createContext({ els: { devicesBtn }, state, nav: (k, n) => `${k}:${n ?? ''}` });
+  vm.runInContext(hostUpdateUi.slice(fnStart, fnEnd), ctx);
+  ctx.renderDevicesUpdateBadge();
+  assert.equal(devicesBtn.classList.contains('has-update'), false);
+
+  state.hosts.push({ hostId: 'online-outdated', online: true, updateAvailable: true });
+  ctx.renderDevicesUpdateBadge();
+  assert.equal(devicesBtn.classList.contains('has-update'), true);
+});
+
 test('host update deferrals stay compact and explain the delay in the tooltip', () => {
   const { els, host, renderHostUpdateBanner, state } = hostUpdateFixture();
   for (const role of ['owner', 'member']) {
