@@ -189,7 +189,7 @@ export function createStackChanGateway(options = {}) {
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
-  const autoVisualGaze = options.visualGazeTracking === true || process.env.STACKCHAN_VISUAL_GAZE === 'true';
+  const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
     moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), requestMcpPhoto: hardwareCtrl.requestMcpPhoto,
     waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
