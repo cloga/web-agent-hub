@@ -2,6 +2,7 @@ import { materializeAttachments } from '../attachments.mjs';
 
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   'list_devices',
+  'device_get_diagnostics',
   'device_take_photo',
   'device_move_head',
   'device_set_led',
@@ -168,7 +169,80 @@ export function buildDeviceSensoryTools(bridge, {
             activeSessionId: d.activeSession?.sessionId || '',
             ...(d.activeRelay?.displayName ? { activeRelay: d.activeRelay.displayName } : {}),
             ...(Array.isArray(d.relays) && d.relays.length > 0 ? { relayCount: d.relays.length } : {}),
+            ...(d.diagnostics ? { diagnostics: d.diagnostics } : {}),
           })),
+        };
+      },
+    },
+    {
+      name: 'device_get_diagnostics',
+      description: 'Zero-LLM direct read-only RPC to fetch live diagnostics from a connected StackChan/device gateway (audioFrontend denoising/Silero VAD status, ASR telemetry summary + recent turns, lastError, and sanitized recent gateway logs) without routing through Chief.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          deviceId: { type: 'string', description: 'Optional target deviceId (defaults to accessible StackChan).' },
+          relayId: { type: 'string', description: 'Optional specific LAN relay deviceId (e.g. stackchan-dell-7400).' },
+          logLimit: { type: 'integer', minimum: 1, maximum: 60, description: 'Number of recent sanitized log lines to return (default 40).' },
+          asrLimit: { type: 'integer', minimum: 1, maximum: 30, description: 'Number of recent ASR telemetry turn records to return (default 20).' },
+        },
+      },
+      async execute({ deviceId = '', relayId = '', logLimit = 40, asrLimit = 20 } = {}) {
+        notify('直连拉取设备实时诊断、ASR 遥测与近期日志（零 LLM）…');
+        const safeLogLimit = Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 40)));
+        const safeAsrLimit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 20)));
+        const payload = {
+          logLimit: safeLogLimit,
+          asrLimit: safeAsrLimit,
+          ...(relayId ? { relayId: String(relayId).trim() } : {}),
+        };
+        const dispatched = await dispatchDeviceCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'get_diagnostics',
+          payload,
+        });
+        if (!dispatched.ok) return dispatched;
+        if (!dispatched.deviceOnline) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            deviceOnline: false,
+            error: 'Target device is currently offline.',
+          };
+        }
+        if (!dispatched.commandId) return dispatched;
+        const waited = await waitForDeviceCommandResult(bridge, {
+          sessionId: sid,
+          deviceId: dispatched.deviceId,
+          commandId: dispatched.commandId,
+          timeoutMs: 10_000,
+          pollIntervalMs: 250,
+          signal,
+        });
+        if (!waited.ok) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            commandId: dispatched.commandId,
+            status: waited.status,
+            error: waited.error || 'Timed out waiting for device diagnostics.',
+          };
+        }
+        const cmdRes = waited.result || {};
+        if (cmdRes.ok === false) {
+          return {
+            ok: false,
+            deviceId: dispatched.deviceId,
+            commandId: dispatched.commandId,
+            error: cmdRes.error || 'Device diagnostics command failed.',
+          };
+        }
+        return {
+          ok: true,
+          deviceId: dispatched.deviceId,
+          diagnostics: cmdRes.diagnostics || null,
+          completedAt: cmdRes.completedAt || '',
         };
       },
     },

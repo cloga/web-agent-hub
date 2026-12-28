@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry,
+  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
@@ -22,7 +22,7 @@ const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
-  'capture_photo', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
+  'capture_photo', 'get_diagnostics', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
   'set_relay_mode', 'move_head', 'set_led',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
@@ -377,6 +377,7 @@ function projectDevice(record, now) {
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     telemetry: sanitizeDeviceTelemetry(record.telemetry),
+    diagnostics: sanitizeDeviceDiagnostics(record.diagnostics),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
@@ -500,6 +501,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
+      diagnostics: sanitizeDeviceDiagnostics(body?.diagnostics),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,

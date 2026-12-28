@@ -3,7 +3,7 @@
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
 const CONFIG_FANOUT_ACTIONS = new Set(['bind_compute', 'bind_session', 'set_speech_provider', 'set_volume', 'set_relay_mode']);
-const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf']);
+const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics']);
 
 function cleanText(raw, maxLen = 120) {
   return typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
@@ -91,6 +91,77 @@ function sanitizeDeviceTelemetry(raw) {
     overlaps: counters.overlaps ?? 0,
     disconnects: counters.disconnects ?? 0,
     lastTurn,
+  };
+}
+
+function sanitizeLatencySeries(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  return {
+    count: sanitizeBoundedNonNegInt(raw.count) ?? 0,
+    p50: sanitizeBoundedNonNegInt(raw.p50, 3_600_000),
+    p90: sanitizeBoundedNonNegInt(raw.p90, 3_600_000),
+    avg: sanitizeBoundedNonNegInt(raw.avg, 3_600_000),
+  };
+}
+
+function sanitizeDeviceDiagnostics(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  let audioFrontend = null;
+  if (isPlainObjectLocal(raw.audioFrontend)) {
+    const af = raw.audioFrontend;
+    audioFrontend = {
+      highpassHz: sanitizeBoundedNonNegInt(af.highpassHz, 2000) ?? 0,
+      denoiseAvailable: Boolean(af.denoiseAvailable),
+      denoiseBackend: cleanText(af.denoiseBackend, 40),
+      vadAvailable: Boolean(af.vadAvailable),
+      vadBackend: cleanText(af.vadBackend, 40),
+    };
+  }
+  let lastDiagnostics = null;
+  if (isPlainObjectLocal(raw.lastDiagnostics)) {
+    const ld = raw.lastDiagnostics;
+    lastDiagnostics = {
+      lastSttAt: sanitizeIsoLocal(ld.lastSttAt),
+      lastVadReason: cleanText(ld.lastVadReason, 40),
+      lastVadMethod: cleanText(ld.lastVadMethod, 40),
+      lastDenoiseMs: sanitizeBoundedNonNegInt(ld.lastDenoiseMs, 60_000),
+      lastError: cleanText(ld.lastError, 200),
+    };
+  }
+  let asrTelemetry = null;
+  if (isPlainObjectLocal(raw.asrTelemetry)) {
+    const at = raw.asrTelemetry;
+    const byProvider = {};
+    if (isPlainObjectLocal(at.byProvider)) {
+      for (const [k, v] of Object.entries(at.byProvider).slice(0, 8)) {
+        if (!isPlainObjectLocal(v)) continue;
+        const safeKey = cleanText(k, 80);
+        if (!safeKey) continue;
+        byProvider[safeKey] = {
+          provider: cleanText(v.provider, 40),
+          model: cleanText(v.model, 80),
+          total: sanitizeBoundedNonNegInt(v.total) ?? 0,
+          ok: sanitizeBoundedNonNegInt(v.ok) ?? 0,
+          failed: sanitizeBoundedNonNegInt(v.failed) ?? 0,
+          fallbacks: sanitizeBoundedNonNegInt(v.fallbacks) ?? 0,
+          ttftMs: sanitizeLatencySeries(v.ttftMs),
+          e2fMs: sanitizeLatencySeries(v.e2fMs),
+        };
+      }
+    }
+    asrTelemetry = {
+      total: sanitizeBoundedNonNegInt(at.total) ?? 0,
+      ok: sanitizeBoundedNonNegInt(at.ok) ?? 0,
+      failed: sanitizeBoundedNonNegInt(at.failed) ?? 0,
+      fallbacks: sanitizeBoundedNonNegInt(at.fallbacks) ?? 0,
+      byProvider,
+    };
+  }
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry) return null;
+  return {
+    ...(audioFrontend ? { audioFrontend } : {}),
+    ...(lastDiagnostics ? { lastDiagnostics } : {}),
+    ...(asrTelemetry ? { asrTelemetry } : {}),
   };
 }
 
@@ -306,6 +377,7 @@ function projectLogicalDevices(rawDevices) {
       werewolf: hwRelayRecord?.werewolf || pickObj('werewolf'),
       voiceCommands: hwRelayRecord?.voiceCommands || pickObj('voiceCommands'),
       telemetry: hwRelayRecord?.telemetry || pickObj('telemetry'),
+      diagnostics: hwRelayRecord?.diagnostics || pickObj('diagnostics'),
       cachedFirmware: hwRelayRecord?.cachedFirmware || pickObj('cachedFirmware') || firstOnlineRelay?.cachedFirmware || null,
       relayMode,
       preferredRelayHostId,
@@ -360,6 +432,8 @@ function selectRelayCommandTargets({
     return [safeDeviceId, ...siblingRelays.filter(isOnline).map((r) => r.deviceId)];
   }
   if (LIVE_HARDWARE_ACTIONS.has(action)) {
+    const reqRelay = action === 'get_diagnostics' ? sanitizeDeviceId(payload?.relayId || '') : '';
+    if (reqRelay && (reqRelay === existing.deviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates
       .filter((r) => Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0)
@@ -387,6 +461,7 @@ module.exports = {
   LIVE_HARDWARE_ACTIONS,
   sanitizeDeviceRole,
   sanitizeDeviceTelemetry,
+  sanitizeDeviceDiagnostics,
   isLoopbackOrUnspecifiedHostname,
   isPrivateLanHostname,
   isPrivateLanUrl,
