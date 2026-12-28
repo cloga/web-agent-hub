@@ -11720,7 +11720,7 @@
     renderMessages();
   }
 
-  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '新对话', relayOnly, modelPreference = null } = {}) {
+  async function createNewSession({ hostId, workspaceId = '', workspaceTitle = '', title = '', relayOnly, modelPreference = null } = {}) {
     const targetHostId = hostId || state.selectedHostId;
     if (embedMode) {
       const host = state.hosts.find((entry) => entry.hostId === targetHostId && entry.online);
@@ -11730,12 +11730,13 @@
       if (!workspace) throw new Error('工作区不属于当前站点仓库。');
       workspaceTitle = workspace.title || host.workspaceTitle;
     }
+    const effectiveTitle = String(title || '').trim();
     const effectiveRelayOnly = typeof relayOnly === 'boolean' ? relayOnly : (typeof relaySection !== 'undefined' && relaySection.isDraftEnabled());
     const data = await api('/api/sessions', {
       method: 'POST',
       body: JSON.stringify({
         hostId: targetHostId,
-        title,
+        ...(effectiveTitle ? { title: effectiveTitle } : {}),
         workspaceId,
         workspaceTitle,
         ...(effectiveRelayOnly ? { relayOnly: true } : {}),

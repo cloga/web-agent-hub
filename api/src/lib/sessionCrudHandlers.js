@@ -29,7 +29,7 @@ const {
 } = require('./groupChat');
 const { getStore } = require('./store');
 const { createFavoriteResolver, projectFavorites, applyFavoriteEdit } = require('./sessionFavorites');
-const { tryReuseEmptyDirectSession, enforceWorkspaceSessionRetention } = require('./sessionRetention');
+const { resolveDirectSessionTitle, tryReuseEmptyDirectSession, enforceWorkspaceSessionRetention } = require('./sessionRetention');
 const { recordDirectChatPreferenceDefaults, resolveInheritedChatPreferences } = require('./workspaceChatDefaults');
 const { sendToGroup } = require('./webPubSub');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
@@ -515,9 +515,10 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       memberId: member.memberId, hostId, workspaceId, hostRecord, resolvedAdapterType,
       explicitChatPreferences, isSuperMaster, dshSessionId, sessionRole: body.sessionRole,
     });
+    const { title: resolvedTitle, defaultTitle: defaultDirectTitle } = resolveDirectSessionTitle({ rawTitle: body.title, workspaceTitle, workspacePath, isSuperMaster });
     const reused = await tryReuseEmptyDirectSession({
       store, memberId: member.memberId, hostId, workspaceId, relayOnly: effectiveRelayOnly, host: hostRecord, hostMap,
-      initialChatPreferences, body, isRoom: false, isSuperMaster, dshSessionId, hasInitialPrefs, rawSourceSessionId,
+      initialChatPreferences, body, isRoom: false, isSuperMaster, dshSessionId, hasInitialPrefs, rawSourceSessionId, defaultTitle: defaultDirectTitle,
     });
     if (reused) {
       if (recordDeviceSession) await recordDeviceSession(reused.sessionId);
@@ -528,7 +529,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
       memberId: member.memberId,
       hostId,
-      title: body.title || (isSuperMaster ? 'Super Master' : '新对话'),
+      title: resolvedTitle,
       agentType: resolveSessionAgentType(resolvedAdapterType),
       ...(resolvedAdapterLabel ? { adapterLabel: resolvedAdapterLabel } : {}),
       ...(effectiveRelayOnly ? { relayOnly: true } : {}),
