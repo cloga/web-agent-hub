@@ -488,9 +488,18 @@
   function getDevicePresence(d) {
     if (!d?.online) return 'offline';
     if (getHardwareCount(d) > 0) return 'online';
+    if (!isCameraDevice(d) && d?.hardwareReachable === false) return 'offline';
+    if (!isCameraDevice(d) && d?.hardwareReachable === true) return 'ready';
+    return 'standby';
+  }
+  function formatLastSeenTitle(d, en = false) {
     const ms = Date.parse(d?.lastHardwareSeenAt || '');
-    const ageMs = Number.isFinite(ms) ? Date.now() - ms : NaN;
-    return (!isCameraDevice(d) && Number.isFinite(ageMs) && ageMs >= -MAX_CLOCK_SKEW_MS && ageMs <= READY_HARDWARE_WINDOW_MS) ? 'ready' : 'standby';
+    if (!Number.isFinite(ms)) return '';
+    const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+    if (mins < 1) return en ? 'Last connected just now' : '上次连接：刚刚';
+    if (mins < 60) return en ? `Last connected ${mins}m ago` : `上次连接：${mins} 分钟前`;
+    const hrs = Math.round(mins / 60);
+    return en ? `Last connected ${hrs}h ago` : `上次连接：${hrs} 小时前`;
   }
   function getPresenceLabels(d, en = false) {
     const isCamera = isCameraDevice(d);
@@ -498,13 +507,13 @@
     const hwCount = getHardwareCount(d);
     const sidebar = presence === 'offline' ? (en ? 'Offline' : '离线')
       : (presence === 'ready' ? (en ? 'Standby' : '待命')
-        : (presence === 'standby' ? (en ? 'Waiting' : '待连接')
+        : (presence === 'standby' ? (en ? 'Idle' : '未连接')
           : (isCamera ? (en ? 'Online' : '在线') : (hwCount > 1 ? (en ? `${hwCount} active` : `${hwCount} 台对话中`) : (en ? 'Active' : '对话中')))));
-    const badge = presence === 'online' ? (isCamera ? '在线' : '对话中') : (presence === 'ready' ? '待命' : (presence === 'standby' ? '待连接' : '离线'));
+    const badge = presence === 'online' ? (isCamera ? '在线' : '对话中') : (presence === 'ready' ? '待命' : (presence === 'standby' ? '未连接' : '离线'));
     const hardware = isCamera
       ? (hwCount > 0 ? '已连摄像头' : '未连摄像头')
-      : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : (presence === 'ready' ? '待机省电（唤醒秒连）' : '未连硬件'));
-    return { presence, hwCount, sidebar, badge, hardware };
+      : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : (presence === 'ready' ? '局域网在线（唤醒秒连）' : (d?.online && d?.hardwareReachable === false ? '未连硬件（局域网离线）' : '未连硬件')));
+    return { presence, hwCount, sidebar, badge, hardware, title: presence === 'online' ? '' : formatLastSeenTitle(d, en) };
   }
 
   window.DeviceWorkspaceUi = {

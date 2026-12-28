@@ -2528,10 +2528,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stackchanGroup.locator('.sidebar-device-type-dot').count(), 1);
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"]').evaluate((el) => el.classList.contains('is-online')), true);
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-standby')), true);
-        // When an idle StackChan has a recent lastHardwareSeenAt, it shows calm Ready (is-ready) instead of amber Waiting (is-standby)
-        deviceList[1].lastHardwareSeenAt = new Date().toISOString();
+        // When an idle StackChan is confirmed LAN-reachable, it shows Standby (is-ready); when confirmed unreachable, Offline (is-offline)
+        deviceList[1].hardwareReachable = true;
         await page.evaluate(() => window.DeviceControlUi.refresh());
         assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-ready')), true);
+        deviceList[1].hardwareReachable = false;
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-living"]').evaluate((el) => el.classList.contains('is-offline')), true);
         const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
         const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);

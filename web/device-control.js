@@ -110,7 +110,7 @@
       const list = createEl('div', 'sidebar-device-list');
       const en = isEnglish();
       for (const { kind, items } of groupDevicesByType(devices)) {
-        const onlineCount = items.filter((d) => { const p = getDevicePresence(d); return p === 'online' || p === 'ready'; }).length;
+        const onlineCount = items.filter((d) => getDevicePresence(d) === 'online').length;
         const expanded = items.length > 0 && !collapsedTypes.has(kind);
         const typeLabel = getDeviceTypeLabel(kind);
 
@@ -159,10 +159,11 @@
         if (expanded) {
           const instances = createEl('div', 'sidebar-device-instances');
           for (const device of items) {
-            const { presence, sidebar: metaLabel } = window.DeviceWorkspaceUi.getPresenceLabels(device, en);
+            const { presence, sidebar: metaLabel, title: presenceTitle } = window.DeviceWorkspaceUi.getPresenceLabels(device, en);
             const itemRow = createEl('button', `sidebar-device-row is-${presence}`);
             itemRow.type = 'button';
             itemRow.dataset.deviceId = String(device.deviceId || '');
+            if (presenceTitle) itemRow.title = presenceTitle;
             const dot = createEl('span', 'sidebar-device-dot');
             dot.setAttribute('aria-hidden', 'true');
             const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);

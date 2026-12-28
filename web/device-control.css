@@ -247,7 +247,7 @@
 }
 .sidebar-device-row.is-online .sidebar-device-dot { background: var(--online); }
 .sidebar-device-row.is-ready .sidebar-device-dot { background: transparent; border: 1.5px solid var(--online); box-sizing: border-box; }
-.sidebar-device-row.is-standby .sidebar-device-dot { background: var(--attention); }
+.sidebar-device-row.is-standby .sidebar-device-dot { background: transparent; border: 1.5px solid var(--offline); box-sizing: border-box; }
 .sidebar-device-name {
   flex: 1 1 auto;
   min-width: 0;

@@ -219,14 +219,16 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.ok(hbRes.jsonBody.device.lastHardwareSeenAt, 'records lastHardwareSeenAt when hardware is connected');
   assert.deepEqual(hbRes.jsonBody.commands, []);
 
-  // Subsequent idle heartbeat with empty connectedHardware preserves lastHardwareSeenAt and rejects far-future timestamps
+  // Subsequent idle heartbeat with empty connectedHardware preserves lastHardwareSeenAt, rejects far-future timestamps, and persists hardwareReachable
   const hbIdle = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
-    json: async () => ({ displayName: 'Living Room Stack-chan', connectedHardware: [], lastHardwareSeenAt: '2099-01-01T00:00:00.000Z' }),
+    json: async () => ({ displayName: 'Living Room Stack-chan', connectedHardware: [], lastHardwareSeenAt: '2099-01-01T00:00:00.000Z', hardwareReachable: false, hardwareReachableCheckedAt: '2026-12-28T05:50:00.000Z' }),
   });
   assert.equal(hbIdle.status, 200);
   assert.equal(hbIdle.jsonBody.device.connectedHardware.length, 0);
   assert.equal(hbIdle.jsonBody.device.lastHardwareSeenAt, hbRes.jsonBody.device.lastHardwareSeenAt);
+  assert.equal(hbIdle.jsonBody.device.hardwareReachable, false);
+  assert.equal(hbIdle.jsonBody.device.hardwareReachableCheckedAt, '2026-12-28T05:50:00.000Z');
 
   // Cross-host takeover of another host's deviceId is rejected with 403
   const otherHostRes = await recordDeviceHeartbeat(store, {
