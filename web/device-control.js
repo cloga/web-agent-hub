@@ -413,7 +413,11 @@
     }
 
     const binding = getComputeBinding(device);
-    const updateDraft = (patch) => draftBindings.set(device.deviceId, { ...getComputeBinding(device), ...patch });
+    let applyFooter = null;
+    const updateDraft = (patch) => {
+      draftBindings.set(device.deviceId, { ...getComputeBinding(device), ...patch });
+      window.DeviceWorkspaceUi?.updateConfigApplyFooter?.(applyFooter, true);
+    };
     const hostList = allHosts.slice();
     if (binding.hostId && !hostList.some((h) => h.hostId === binding.hostId)) {
       hostList.unshift({ hostId: binding.hostId, displayName: binding.hostId, runtimeTag: '', osTag: '', online: false, models: [] });
@@ -475,17 +479,10 @@
     if (boundId && !filteredSessions.some((s) => s.sessionId === boundId)) {
       filteredSessions.unshift({ sessionId: boundId, title: String(device?.activeSession?.alias || boundId).trim() || boundId });
     }
-    const applyBtn = makeActionBtn('应用配置', true, () => {
-      const cur = getComputeBinding(device);
-      if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
-      sendCompute(cur, '已下发算力大脑配置');
-    });
-    applyBtn.classList.add('device-config-btn');
     const sessionRow = createEl('div', 'device-config-row');
     sessionRow.append(
       createEl('span', 'device-config-label', '会话'),
       makeSelect('data-device-session-select', '绑定会话（可选）', [['', '自动（跟随该算力，可选）'], ...filteredSessions.map((s) => [s.sessionId, s.title || s.sessionId])], boundId, (val) => updateDraft({ sessionId: val })),
-      applyBtn,
     );
     grid.appendChild(sessionRow);
 
@@ -509,6 +506,17 @@
 
     const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, `已下发音量调整 (${v}%)`) });
     if (volRow) grid.appendChild(volRow);
+
+    applyFooter = window.DeviceWorkspaceUi?.buildConfigApplyFooter?.({
+      isDirty: draftBindings.has(device.deviceId),
+      isBusy,
+      onApply: () => {
+        const cur = getComputeBinding(device);
+        if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
+        sendCompute(cur, '已下发算力大脑配置');
+      },
+    });
+    if (applyFooter) grid.appendChild(applyFooter);
     return grid;
   }
 

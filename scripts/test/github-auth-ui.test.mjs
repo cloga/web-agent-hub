@@ -2557,7 +2557,28 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.ok(computeOptionLabels.some((t) => t.includes('Home DSH (DSH · Linux · 在线)')));
         assert.ok(computeOptionLabels.some((t) => t.includes('Work Copilot (Copilot · Windows · 在线)')));
 
+        const applyFooterPos = await popover.evaluate((el) => {
+          const sessionSelect = el.querySelector('[data-device-session-select]');
+          const sessionRow = sessionSelect?.closest('.device-config-row');
+          const volSlider = el.querySelector('[data-device-volume-slider]');
+          const footer = el.querySelector('[data-device-config-footer]');
+          const applyBtn = footer?.querySelector('[data-device-apply-config-btn]');
+          const actions = el.querySelector('.device-actions');
+          if (!sessionRow || !volSlider || !footer || !applyBtn || !actions) return null;
+          return {
+            applyInsideSessionRow: Boolean(sessionRow.querySelector('[data-device-apply-config-btn]')),
+            footerBelowVolume: footer.getBoundingClientRect().top >= volSlider.getBoundingClientRect().bottom - 1,
+            footerAboveActions: footer.getBoundingClientRect().bottom <= actions.getBoundingClientRect().top + 1,
+          };
+        });
+        assert.deepEqual(applyFooterPos, {
+          applyInsideSessionRow: false,
+          footerBelowVolume: true,
+          footerAboveActions: true,
+        }, `应用配置 must sit in the full-form footer below volume and above actions at ${width}px`);
+
         await popover.locator('[data-device-compute-select]').selectOption('home-dsh');
+        await popover.locator('[data-device-config-footer-hint].is-dirty').getByText('有未应用的算力配置更改', { exact: true }).waitFor();
         await popover.locator('[data-device-model-select]').selectOption('gemini-4-neon');
         await popover.locator('[data-device-reasoning-select]').selectOption('high');
         await popover.locator('[data-device-context-select]').selectOption('long_context');
@@ -2566,6 +2587,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.locator('[data-device-session-select]').selectOption('s_chief_1');
         await popover.getByRole('button', { name: '应用配置', exact: true }).click();
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
+        assert.equal(await popover.locator('[data-device-config-footer-hint].is-dirty').count(), 0);
         assert.equal(await popover.locator('[data-device-tool-policy-select]').inputValue(), 'full_with_approval');
 
         await popover.locator('[data-device-speed-preset-btn="fast"]').click();
