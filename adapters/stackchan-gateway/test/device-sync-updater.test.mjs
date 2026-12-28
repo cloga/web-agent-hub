@@ -1056,7 +1056,35 @@ test('Public cloud /xiaozhi/ota/ signs app.bin URL with short-lived HMAC and rej
     await gw.handleHttpRequest(tamperedCall.req, tamperedCall.res);
     assert.equal(tamperedCall.result().statusCode, 401);
 
-    // 4. Expired signature is rejected by verifyOtaDownloadSignature
+    // 4. Reverse-proxied public requests (private/loopback socket IP behind ingress) still require valid signature
+    const proxiedUnsigned = createMockReqRes({
+      method: 'HEAD',
+      url: '/xiaozhi/ota/app.bin',
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.42' },
+      remoteAddress: '10.0.0.5',
+    });
+    await gw.handleHttpRequest(proxiedUnsigned.req, proxiedUnsigned.res);
+    assert.equal(proxiedUnsigned.result().statusCode, 401);
+
+    const proxiedTampered = createMockReqRes({
+      method: 'HEAD',
+      url: `/xiaozhi/ota/app.bin?exp=${fwUrl.searchParams.get('exp')}&sig=${'f'.repeat(32)}`,
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https' },
+      remoteAddress: '127.0.0.1',
+    });
+    await gw.handleHttpRequest(proxiedTampered.req, proxiedTampered.res);
+    assert.equal(proxiedTampered.result().statusCode, 401);
+
+    const proxiedSigned = createMockReqRes({
+      method: 'HEAD',
+      url: `${fwUrl.pathname}${fwUrl.search}`,
+      headers: { host: 'stackchan-cloud.example.test', 'x-forwarded-proto': 'https', 'x-forwarded-for': '203.0.113.42' },
+      remoteAddress: '10.0.0.5',
+    });
+    await gw.handleHttpRequest(proxiedSigned.req, proxiedSigned.res);
+    assert.equal(proxiedSigned.result().statusCode, 200);
+
+    // 5. Expired signature is rejected by verifyOtaDownloadSignature
     const pastQuery = signOtaDownloadParams(otaToken, { nowMs: Date.now() - 30 * 60 * 1000, ttlMs: 60 * 1000 });
     assert.equal(verifyOtaDownloadSignature(new URL(`https://stackchan-cloud.example.test/xiaozhi/ota/app.bin?${pastQuery}`), otaToken), false);
     assert.ok(warns.every((line) => !line.includes(otaToken)));

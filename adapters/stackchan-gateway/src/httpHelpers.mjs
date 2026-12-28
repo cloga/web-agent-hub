@@ -243,13 +243,31 @@ export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now(
   return safeTokenEqual(sig, expected);
 }
 
+function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
+  if (!isPrivateOrLoopbackAddress(req?.socket?.remoteAddress)) return false;
+  if (req?.headers?.['x-forwarded-for'] || req?.headers?.['x-forwarded-proto']) return false;
+  const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
+  if (pubBase) {
+    try {
+      if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) return false;
+    } catch { return false; }
+  }
+  const reqHost = String(req?.headers?.host || '').trim();
+  if (reqHost) {
+    try {
+      if (!isPrivateOrLoopbackHostname(new URL(`http://${reqHost}`).hostname)) return false;
+    } catch { return false; }
+  }
+  return true;
+}
+
 export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) {
   const logger = otaConfig.logger === undefined ? console : otaConfig.logger;
   const method = String(req.method || 'GET').toUpperCase();
   const client = formatClientAddr(req);
   // xiaozhi-esp32 Ota::Upgrade() performs a plain GET without Device-Id or Authorization headers.
-  // Allow private LAN / loopback downloads directly, or valid short-lived HMAC-signed URLs / otaToken on public IPs.
-  const isPrivateClient = isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
+  // Allow direct private LAN / loopback downloads, or valid short-lived HMAC-signed URLs / otaToken on public or proxied deployments.
+  const isPrivateClient = isDirectPrivateLanAppBinRequest(req, otaConfig);
   const hasValidSig = verifyOtaDownloadSignature(reqUrl, otaConfig.otaToken || '');
   if (!isPrivateClient && !hasValidSig && !checkOtaRequestAuth(req, res, reqUrl, {
     otaToken: otaConfig.otaToken || '',
@@ -364,7 +382,7 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
     const cached = getCachedFirmware();
     if (cached?.version && cached?.filePath && httpOrigin) {
       effFwVersion = cached.version;
-      let needsSig = !isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
+      let needsSig = !isDirectPrivateLanAppBinRequest(req, { publicBaseUrl });
       if (!needsSig) {
         try { needsSig = !isPrivateOrLoopbackHostname(new URL(httpOrigin).hostname); } catch { /* ignore */ }
       }
