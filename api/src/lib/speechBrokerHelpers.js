@@ -201,7 +201,6 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs, { provider = ''
     err.name = 'AbortError';
     controller.abort(err);
   }, ms);
-  timer.unref?.();
   try {
     const res = await fetchImpl(url, { ...init, redirect: 'error', signal: controller.signal });
     if (typeof consumeResponse === 'function') {

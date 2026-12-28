@@ -66,7 +66,6 @@ async function fetchTextWithAbort(fetchImpl, url, init, timeoutMs) {
   const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_VALIDATION_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(makeAbortError(ms)), ms);
-  timer.unref?.();
   try {
     const res = await fetchImpl(url, { ...init, redirect: 'error', signal: controller.signal });
     const text = await readTextWithAbort(res, controller.signal, ms);

@@ -210,7 +210,6 @@ function probeVolcengineRealtimeWs({
         message: `豆包实时 ASR 握手超时（${ms}ms）`,
       });
     }, ms);
-    timer.unref?.();
 
     req = transport.request({
       hostname: u.hostname,
