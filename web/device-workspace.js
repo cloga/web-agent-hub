@@ -617,6 +617,30 @@
     return row;
   }
 
+  const CONFIG_FOOTER_CLEAN_TEXT = '语音、中继与音量即时生效；算力配置点击应用';
+  const CONFIG_FOOTER_DIRTY_TEXT = '有未应用的算力配置更改';
+
+  function updateConfigApplyFooter(footer, isDirty) {
+    const hint = footer?.querySelector?.('[data-device-config-footer-hint]');
+    if (!hint) return;
+    hint.textContent = isDirty ? CONFIG_FOOTER_DIRTY_TEXT : CONFIG_FOOTER_CLEAN_TEXT;
+    hint.classList.toggle('is-dirty', Boolean(isDirty));
+  }
+
+  function buildConfigApplyFooter({ isDirty = false, isBusy = false, onApply } = {}) {
+    const footer = el('div', 'device-config-footer');
+    footer.setAttribute('data-device-config-footer', '');
+    const hint = el('span', `device-config-footer-hint${isDirty ? ' is-dirty' : ''}`, isDirty ? CONFIG_FOOTER_DIRTY_TEXT : CONFIG_FOOTER_CLEAN_TEXT);
+    hint.setAttribute('data-device-config-footer-hint', '');
+    const btn = el('button', 'device-action-btn is-primary device-config-btn', '应用配置');
+    btn.type = 'button';
+    btn.setAttribute('data-device-apply-config-btn', '');
+    btn.disabled = Boolean(isBusy);
+    btn.addEventListener('click', () => onApply?.());
+    footer.append(hint, btn);
+    return footer;
+  }
+
   window.DeviceWorkspaceUi = {
     createDeviceIcon,
     createCameraIcon,
@@ -633,6 +657,8 @@
     formatSpeedPresetLabel,
     syncSpeedPresetWithReasoning,
     buildSpeedPresetRow,
+    buildConfigApplyFooter,
+    updateConfigApplyFooter,
     getHardwareCount,
     getDevicePresence,
     getPresenceLabels,
