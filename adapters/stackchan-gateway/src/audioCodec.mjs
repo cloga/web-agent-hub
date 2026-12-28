@@ -4,7 +4,7 @@ import { wrapPcm16AsWav } from './speech.mjs';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const OGG_CAPTURE_PATTERN = Buffer.from('OggS', 'ascii');
-const DEFAULT_PREBUFFER_FRAMES = 6;
+const DEFAULT_PREBUFFER_FRAMES = 3;
 
 const defaultSleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, Math.max(0, ms));

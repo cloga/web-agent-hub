@@ -247,6 +247,108 @@ test('TTS: provider=auto fails over from Azure 500 to Volcengine', async () => {
   assert.equal(urls.length, 2);
 });
 
+test('TTS: provider-agnostic opus outputFormat maps per provider and supports auto failover', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+  const fakeOgg = Buffer.from('OggS-opus-audio');
+
+  // 1. Azure resolves case-insensitive trimmed 'opus' to ogg-16khz-16bit-mono-opus (audio/ogg)
+  const azureCalls = [];
+  const azureRes = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: 'opus azure', provider: 'azure', outputFormat: ' Opus ' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (url, init) => {
+        azureCalls.push({ url, init });
+        return { ok: true, status: 200, async arrayBuffer() { return fakeOgg; } };
+      },
+    },
+  );
+  assert.equal(azureRes.status, 200);
+  assert.equal(azureRes.headers['Content-Type'], 'audio/ogg');
+  assert.equal(azureRes.headers['X-Speech-Provider'], 'azure');
+  assert.deepEqual(azureRes.body, fakeOgg);
+  assert.equal(azureCalls.length, 1);
+  assert.equal(azureCalls[0].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
+
+  // 2. Volcengine resolves 'opus' to ogg_opus (audio/ogg)
+  const volcCalls = [];
+  const volcRes = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: 'opus volc', provider: 'volcengine', outputFormat: 'opus' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (url, init) => {
+        volcCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { code: 3000, data: fakeOgg.toString('base64') }; },
+        };
+      },
+    },
+  );
+  assert.equal(volcRes.status, 200);
+  assert.equal(volcRes.headers['Content-Type'], 'audio/ogg');
+  assert.equal(volcRes.headers['X-Speech-Provider'], 'volcengine');
+  assert.deepEqual(volcRes.body, fakeOgg);
+  assert.equal(volcCalls.length, 1);
+  assert.equal(JSON.parse(volcCalls[0].init.body).audio.encoding, 'ogg_opus');
+
+  // 3. provider=auto + outputFormat='opus' falls back cleanly from Azure failure to Volcengine
+  const failoverCalls = [];
+  const failoverRes = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: 'opus failover', provider: 'auto', outputFormat: 'OPUS' },
+    }),
+    {
+      store,
+      env,
+      fetchImpl: async (url, init) => {
+        failoverCalls.push({ url, init });
+        if (url.includes('tts.speech.microsoft.com')) {
+          return { ok: false, status: 500 };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { code: 3000, data: fakeOgg.toString('base64') }; },
+        };
+      },
+    },
+  );
+  assert.equal(failoverRes.status, 200);
+  assert.equal(failoverRes.headers['Content-Type'], 'audio/ogg');
+  assert.equal(failoverRes.headers['X-Speech-Provider'], 'volcengine');
+  assert.deepEqual(failoverRes.body, fakeOgg);
+  assert.equal(failoverCalls.length, 2);
+  assert.equal(failoverCalls[0].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
+  assert.equal(JSON.parse(failoverCalls[1].init.body).audio.encoding, 'ogg_opus');
+
+  // 4. Invalid outputFormat still returns 400 INVALID_OUTPUT_FORMAT
+  const invalidRes = await handlePostSpeechTts(
+    makeReq({
+      memberId: 'owner',
+      env,
+      body: { text: 'bad format', provider: 'auto', outputFormat: 'flac' },
+    }),
+    { store, env },
+  );
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.jsonBody.code, 'INVALID_OUTPUT_FORMAT');
+});
+
 test('TTS: returns 503 when unconfigured and 400 on empty or too-long text', async () => {
   const unconfiguredEnv = makeEnv();
   const configuredEnv = makeConfiguredEnv();

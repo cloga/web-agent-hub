@@ -61,7 +61,7 @@ export function createStackChanGateway(options = {}) {
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
-    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 6,
+    pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 3,
     updateStatus = null, getUpdateStatus = null, logger = console,
   } = options;
 

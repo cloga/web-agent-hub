@@ -66,7 +66,7 @@ function inferAudioContentType(outputFormat, headerValue) {
   const lower = String(outputFormat || '').toLowerCase();
   if (lower.includes('mp3')) return 'audio/mpeg';
   if (lower.includes('riff') || lower.includes('wav')) return 'audio/wav';
-  if (lower.includes('ogg')) return 'audio/ogg';
+  if (lower.includes('ogg') || lower.includes('opus')) return 'audio/ogg';
   if (lower.includes('pcm')) return 'audio/pcm';
   return 'application/octet-stream';
 }
@@ -86,7 +86,7 @@ export function createAzureSpeechProvider({
   region = '',
   sttLanguage = 'zh-CN',
   ttsVoice = 'zh-CN-XiaoxiaoNeural',
-  ttsOutputFormat = 'audio-16khz-32kbitrate-mono-mp3',
+  ttsOutputFormat = 'ogg-16khz-16bit-mono-opus',
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
 } = {}) {
@@ -248,7 +248,7 @@ export function createHubSpeechProvider({
   speechProvider = 'auto',
   sttLanguage = 'zh-CN',
   ttsVoice = '',
-  ttsOutputFormat = '',
+  ttsOutputFormat = 'opus',
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
 } = {}) {
@@ -395,8 +395,8 @@ export function createHubSpeechProvider({
 
     const arrayBuf = await res.arrayBuffer();
     const audio = Buffer.from(arrayBuf);
-    const contentType =
-      (typeof res.headers?.get === 'function' ? res.headers.get('content-type') : '') || 'audio/mpeg';
+    const headerType = typeof res.headers?.get === 'function' ? res.headers.get('content-type') : '';
+    const contentType = headerType || (outputFormat ? inferAudioContentType(outputFormat, '') : 'audio/mpeg');
     const resolvedProvider =
       (typeof res.headers?.get === 'function' ? res.headers.get('x-speech-provider') : '') || provider;
     return {

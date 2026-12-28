@@ -35,6 +35,79 @@ test('splitCompletedStreamingSentences splits only on confirmed boundaries and h
   });
 });
 
+test('splitCompletedStreamingSentences earlySplit cuts first clause at >=12 chars and holds shorter/unclosed clauses', () => {
+  // Too short (< 12 chars before comma) -> do not early split
+  assert.deepEqual(splitCompletedStreamingSentences('好的没问题，继续说', { earlySplit: true }), {
+    readyRaw: '',
+    remainder: '好的没问题，继续说',
+  });
+  // >= 12 chars before Chinese comma / semicolon -> early split
+  assert.deepEqual(
+    splitCompletedStreamingSentences('我刚才帮你检查了一下全部服务，目前都正常', { earlySplit: true }),
+    { readyRaw: '我刚才帮你检查了一下全部服务，', remainder: '目前都正常' },
+  );
+  assert.deepEqual(
+    splitCompletedStreamingSentences('第一项检查已经全部通过了；第二项正在跑', { earlySplit: true }),
+    { readyRaw: '第一项检查已经全部通过了；', remainder: '第二项正在跑' },
+  );
+  // English comma + space with >= 12 chars
+  assert.deepEqual(
+    splitCompletedStreamingSentences('All services are healthy, and latency dropped', { earlySplit: true }),
+    { readyRaw: 'All services are healthy,', remainder: ' and latency dropped' },
+  );
+  // Default earlySplit=false does NOT cut at comma
+  assert.deepEqual(
+    splitCompletedStreamingSentences('我刚才帮你检查了一下全部服务，目前都正常'),
+    { readyRaw: '', remainder: '我刚才帮你检查了一下全部服务，目前都正常' },
+  );
+  // Unclosed code fence still blocks earlySplit
+  assert.deepEqual(
+    splitCompletedStreamingSentences('我刚才帮你检查了一下代码，\n```js\nconst a = 1;', { earlySplit: true }),
+    { readyRaw: '', remainder: '我刚才帮你检查了一下代码，\n```js\nconst a = 1;' },
+  );
+});
+
+test('createStreamingSpeaker early-splits only the first clause and disables early-split once first chunk is queued', async () => {
+  const synthCalls = [];
+  const device = {
+    id: 'dev-early',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioFrameDurationMs: 60,
+    mcpSupported: true,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  };
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider: {
+      configured: true,
+      async synthesize(text) {
+        synthCalls.push(text);
+        return { audio: Buffer.from('OggS') };
+      },
+    },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
+    downlinkPacing: false,
+  });
+
+  // First clause >= 12 chars triggers immediate early-split on Chinese comma
+  speaker.pushDelta({ delta: '我刚才帮你检查了一下全部服务，接下来还要看日志', textEpoch: 0, textEnd: 22 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(synthCalls, ['我刚才帮你检查了一下全部服务，']);
+
+  // Second clause with comma >= 12 chars must NOT early-split because first chunk is already queued/spoken
+  speaker.pushDelta({ delta: '和监控指标是否都恢复正常，暂时不要结束', textEpoch: 0, textEnd: 40 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(synthCalls, ['我刚才帮你检查了一下全部服务，']);
+
+  const res = await speaker.finish('我刚才帮你检查了一下全部服务，接下来还要看日志和监控指标是否都恢复正常，暂时不要结束。');
+  assert.equal(res.streamed, true);
+  assert.deepEqual(synthCalls, [
+    '我刚才帮你检查了一下全部服务，',
+    '接下来还要看日志和监控指标是否都恢复正常，暂时不要结束。',
+  ]);
+});
+
 test('createStreamingSpeaker jump-starts TTS on first sentence before finish() and appends missing final tail', async () => {
   const sentJson = [];
   const synthCalls = [];

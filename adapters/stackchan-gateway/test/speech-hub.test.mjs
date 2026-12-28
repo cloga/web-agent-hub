@@ -301,7 +301,7 @@ describe('speech.mjs', () => {
           NBest: [{ Display: '切换到总管', Confidence: 0.96 }],
         });
       }
-      return makeBinaryResponse(200, Buffer.from('FAKE_MP3_BYTES'), 'audio/mpeg');
+      return makeBinaryResponse(200, Buffer.from('FAKE_OPUS_BYTES'), '');
     };
 
     const provider = createAzureSpeechProvider({
@@ -321,11 +321,11 @@ describe('speech.mjs', () => {
     assert.equal(calls[0].init.headers['Ocp-Apim-Subscription-Key'], 'test-key-123');
 
     const tts = await provider.synthesize('你好世界', { style: 'friendly' });
-    assert.equal(tts.contentType, 'audio/mpeg');
-    assert.equal(tts.audio.toString('utf8'), 'FAKE_MP3_BYTES');
+    assert.equal(tts.contentType, 'audio/ogg');
+    assert.equal(tts.audio.toString('utf8'), 'FAKE_OPUS_BYTES');
     assert.equal(calls[1].url, 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1');
     assert.equal(calls[1].init.headers['Content-Type'], 'application/ssml+xml');
-    assert.equal(calls[1].init.headers['X-Microsoft-OutputFormat'], 'audio-16khz-32kbitrate-mono-mp3');
+    assert.equal(calls[1].init.headers['X-Microsoft-OutputFormat'], 'ogg-16khz-16bit-mono-opus');
     assert.equal(calls[1].init.headers['User-Agent'], 'web-agent-hub-stackchan-gateway');
     assert.match(calls[1].init.body, /<mstts:express-as style="friendly">你好世界<\/mstts:express-as>/);
 
@@ -374,7 +374,7 @@ describe('speech.mjs', () => {
         });
       }
       if (url.endsWith('/api/speech/tts')) {
-        return makeBinaryResponse(200, Buffer.from('HUB_MP3_PAYLOAD'), 'audio/mpeg', {
+        return makeBinaryResponse(200, Buffer.from('HUB_OPUS_PAYLOAD'), '', {
           'x-speech-provider': 'azure',
         });
       }
@@ -417,13 +417,13 @@ describe('speech.mjs', () => {
     assert.equal(calls[0].body.provider, 'volcengine');
 
     const tts = await viaFactory.synthesize('你好世界', { style: 'cheerful', rate: '+5%' });
-    assert.equal(tts.audio.toString('utf8'), 'HUB_MP3_PAYLOAD');
-    assert.equal(tts.contentType, 'audio/mpeg');
+    assert.equal(tts.audio.toString('utf8'), 'HUB_OPUS_PAYLOAD');
+    assert.equal(tts.contentType, 'audio/ogg');
     assert.equal(tts.provider, 'azure');
     assert.equal(calls[1].url, 'https://hub.example.test/api/speech/tts');
     assert.equal(calls[1].body.text, '你好世界');
     assert.equal(calls[1].body.voice, 'zh-CN-XiaoxiaoNeural');
-    assert.equal(calls[1].body.outputFormat, undefined, 'default Hub TTS should omit Azure-specific outputFormat');
+    assert.equal(calls[1].body.outputFormat, 'opus', 'default Hub TTS should request low-latency opus format');
     assert.equal(calls[1].body.style, 'cheerful');
     assert.equal(calls[1].body.rate, '+5%');
     assert.equal(calls[1].body.provider, 'auto');
