@@ -9,7 +9,7 @@ const {
   getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
 } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
-const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
+const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
@@ -58,6 +58,11 @@ async function handlePostDeviceHeartbeat(request) {
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
   }
+  const relayRouting = resolveRelayRoutingForDevice({
+    devices: result.allDevices || [result.device],
+    device: result.device,
+    cloudWsUrl: process.env.HUB_STACKCHAN_CLOUD_WS_URL || '',
+  });
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
@@ -66,6 +71,7 @@ async function handlePostDeviceHeartbeat(request) {
       device: result.device,
       commands: result.commands,
       ...(result.restoreConfig ? { restoreConfig: result.restoreConfig } : {}),
+      ...(relayRouting ? { relayRouting } : {}),
     },
   };
 }

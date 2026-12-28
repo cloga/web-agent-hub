@@ -1093,3 +1093,214 @@ test('Public cloud /xiaozhi/ota/ signs app.bin URL with short-lived HMAC and rej
   }
 });
 
+test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/ota/app.bin and triggers one-shot MCP self.reboot on set_relay_mode', async () => {
+  const { PassThrough } = await import('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-relay-handoff-'));
+  try {
+    const binPath = path.join(tmpDir, 'stackchan-app.bin');
+    const fakeApp = Buffer.concat([Buffer.from([0xe9, 0x04, 0x02, 0x20]), crypto.randomBytes(256)]);
+    const fakeSha = crypto.createHash('sha256').update(fakeApp).digest('hex');
+    fs.writeFileSync(binPath, fakeApp);
+
+    const logs = [];
+    const gw = createStackChanGateway({
+      host: '127.0.0.1',
+      port: 0,
+      deviceToken: 'lan-dev-tok',
+      lanUrl: 'http://192.168.31.150:18790',
+      getCachedFirmware: () => ({ version: '1.6.2.8', sha256: fakeSha, size: fakeApp.length, filePath: binPath }),
+      handoffPostTurnDelayMs: 0,
+      logger: { log: (m) => logs.push(String(m)), warn: (m) => logs.push(String(m)) },
+    });
+
+    // 1. Default active state serves 200 on /xiaozhi/ota/
+    assert.equal(gw.getStatus().relayRouting.otaStandby, false);
+    const activeOta = createMockReqRes({
+      method: 'POST',
+      url: '/xiaozhi/ota/',
+      headers: { host: '192.168.31.150:18790', 'device-id': 'dc:b4:d9:77:28:7c' },
+      remoteAddress: '192.168.31.81',
+    });
+    await gw.handleHttpRequest(activeOta.req, activeOta.res);
+    assert.equal(activeOta.result().statusCode, 200);
+
+    // 2. Heartbeat switches relay to standby -> /xiaozhi/ota/ returns 503 with Connection: close, /xiaozhi/ota/app.bin stays 200
+    let serverMode = 'standby';
+    let sentSwitchCmd = false;
+    const sync = createHubDeviceSync({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-tok',
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      gateway: gw,
+      fetchImpl: async () => {
+        if (serverMode === 'standby') {
+          const cmds = sentSwitchCmd ? [] : [{ commandId: 'cmd_switch_1', action: 'set_relay_mode', payload: { mode: 'lan', relayHostId: 'home-pc' } }];
+          sentSwitchCmd = true;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              commands: cmds,
+              relayRouting: {
+                selected: false,
+                otaStandby: true,
+                relayMode: 'lan',
+                tier: 'preferred_lan',
+                selectedRelayDeviceId: 'stackchan-home-pc',
+                selectedRelayHostId: 'home-pc',
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            commands: [],
+            relayRouting: {
+              selected: true,
+              otaStandby: false,
+              relayMode: 'lan',
+              tier: 'sibling_lan',
+              selectedRelayDeviceId: 'stackchan-dell-7400',
+              selectedRelayHostId: 'dell-7400',
+            },
+          }),
+        };
+      },
+      logger: { log() {}, warn() {} },
+    });
+
+    const beat1 = await sync.beat();
+    assert.equal(beat1.ok, true);
+    await new Promise((r) => setTimeout(r, 20)); // allow follow-up command-ack heartbeat to settle
+    assert.equal(gw.getStatus().relayRouting.otaStandby, true);
+    assert.equal(gw.getStatus().relayRouting.selectedRelayHostId, 'home-pc');
+
+    const standbyOta = createMockReqRes({
+      method: 'POST',
+      url: '/xiaozhi/ota/',
+      headers: { host: '192.168.31.150:18790', 'device-id': 'dc:b4:d9:77:28:7c' },
+      remoteAddress: '192.168.31.81',
+    });
+    await gw.handleHttpRequest(standbyOta.req, standbyOta.res);
+    const sRes = standbyOta.result();
+    assert.equal(sRes.statusCode, 503);
+    assert.equal(sRes.json.standby, true);
+    assert.equal(sRes.json.selectedRelayHostId, 'home-pc');
+    assert.equal(String(sRes.headers.Connection || '').toLowerCase(), 'close');
+    assert.equal(sRes.headers['Cache-Control'], 'no-store');
+    assert.ok(logs.some((l) => l.includes('[stackchan-ota] standby 503 POST /xiaozhi/ota/')));
+
+    // /xiaozhi/ota/app.bin stays 200 for in-flight firmware transfers even while standby
+    const binReq = new EventEmitter();
+    binReq.method = 'HEAD';
+    binReq.url = '/xiaozhi/ota/app.bin';
+    binReq.headers = { host: '192.168.31.150:18790' };
+    binReq.socket = { remoteAddress: '192.168.31.81' };
+    const binRes = new PassThrough();
+    let binStatus = 0;
+    binRes.writeHead = (code) => { binStatus = code; binRes.headersSent = true; };
+    await gw.handleHttpRequest(binReq, binRes);
+    assert.equal(binStatus, 200);
+
+    // 3. When Hub switches selection back (e.g. home-pc offline fallback), /xiaozhi/ota/ resumes 200
+    serverMode = 'active';
+    await sync.beat();
+    assert.equal(gw.getStatus().relayRouting.otaStandby, false);
+    const recoveredOta = createMockReqRes({
+      method: 'POST',
+      url: '/xiaozhi/ota/',
+      headers: { host: '192.168.31.150:18790', 'device-id': 'dc:b4:d9:77:28:7c' },
+      remoteAddress: '192.168.31.81',
+    });
+    await gw.handleHttpRequest(recoveredOta.req, recoveredOta.res);
+    assert.equal(recoveredOta.result().statusCode, 200);
+
+    // 4. Live connected MCP hardware: deferred while listening, triggered once when idle, never loops
+    const addr = await gw.start();
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?token=lan-dev-tok&deviceId=esp-handoff`);
+      const received = [];
+      await new Promise((resolve, reject) => {
+        ws.addEventListener('open', () => {
+          ws.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } }));
+        });
+        ws.addEventListener('message', (ev) => {
+          if (typeof ev.data === 'string') {
+            const msg = JSON.parse(ev.data);
+            received.push(msg);
+            if (msg.type === 'hello') resolve();
+          }
+        });
+        ws.addEventListener('error', reject);
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // While device is actively listening, handoff reboot is deferred (never interrupts speech)
+      ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+      await new Promise((r) => setTimeout(r, 30));
+      const deferred = gw.setRelayRouting({
+        selected: false,
+        otaStandby: true,
+        relayMode: 'cloud',
+        tier: 'cloud_selected',
+        selectedRelayDeviceId: '',
+        selectedRelayHostId: '',
+      }, { triggerHandoffReboot: true });
+      assert.equal(deferred.rebootedDevices, 0);
+      assert.equal(deferred.handoffPending, true);
+
+      // Once listening stops and turn finishes, deferred one-shot self.reboot fires automatically
+      ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+      await new Promise((r) => setTimeout(r, 60));
+      const rebootCallsAfterTurn = received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot');
+      assert.equal(rebootCallsAfterTurn.length, 1);
+
+      // Subsequent non-command heartbeat update must NOT send a duplicate self.reboot
+      const r2 = gw.setRelayRouting({
+        selected: false,
+        otaStandby: true,
+        relayMode: 'cloud',
+        tier: 'cloud_selected',
+      });
+      assert.equal(r2.rebootedDevices, 0);
+      assert.equal(r2.handoffPending, false);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot').length, 1);
+
+      // Cloud gateway (selected=false, otaStandby=false) keeps /xiaozhi/ota/ 200 AND triggers immediate one-shot self.reboot when idle
+      const rCloud = gw.setRelayRouting({
+        selected: false,
+        otaStandby: false,
+        relayMode: 'lan',
+        tier: 'preferred_lan',
+        selectedRelayDeviceId: 'stackchan-dell-7400',
+        selectedRelayHostId: 'dell-7400',
+      }, { triggerHandoffReboot: true });
+      assert.equal(rCloud.rebootedDevices, 1);
+      assert.equal(rCloud.otaStandby, false);
+      const cloudOtaCheck = createMockReqRes({
+        method: 'POST',
+        url: '/xiaozhi/ota/',
+        headers: { host: '192.168.31.150:18790' },
+        remoteAddress: '192.168.31.81',
+      });
+      await gw.handleHttpRequest(cloudOtaCheck.req, cloudOtaCheck.res);
+      assert.equal(cloudOtaCheck.result().statusCode, 200);
+
+      ws.close();
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      await gw.stop();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+

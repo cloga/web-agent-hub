@@ -169,6 +169,9 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       }
       return { ok: true, deviceCount: syncedDevices };
     },
+    rebootDevice(device) {
+      return sendMcpToolCall(device, 'self.reboot', {});
+    },
   };
 }
 

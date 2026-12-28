@@ -512,10 +512,13 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     };
     registry.devices[deviceId] = record;
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
+      const projected = projectDevice(record, now);
+      const allDevices = Object.values(registry.devices).map((r) => projectDevice(r, now));
       return {
         ok: true,
-        device: projectDevice(record, now),
+        device: projected,
         commands,
+        allDevices,
         ...(restoreConfig ? { restoreConfig } : {}),
       };
     }

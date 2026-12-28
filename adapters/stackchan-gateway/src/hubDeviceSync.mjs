@@ -106,8 +106,22 @@ export function createHubDeviceSync({
           return typeof gateway.setVolume === 'function'
             ? gateway.setVolume(payload.volume)
             : { ok: false, error: 'Gateway does not support setVolume.' };
-        case 'set_relay_mode':
-          return { ok: true, mode: payload.mode === 'cloud' ? 'cloud' : 'lan' };
+        case 'set_relay_mode': {
+          const mode = payload.mode === 'cloud' ? 'cloud' : 'lan';
+          if (typeof gateway.setRelayRouting === 'function' && cmd?.__relayRouting) {
+            const handoff = gateway.setRelayRouting(cmd.__relayRouting, {
+              triggerHandoffReboot: cmd.__relayRouting.selected === false,
+            });
+            return {
+              ok: true,
+              mode,
+              selected: handoff?.selected !== false,
+              otaStandby: Boolean(handoff?.otaStandby),
+              ...(handoff?.rebootedDevices ? { rebootedDevices: handoff.rebootedDevices } : {}),
+            };
+          }
+          return { ok: true, mode };
+        }
         case 'move_head':
           return typeof gateway.moveHead === 'function'
             ? gateway.moveHead(payload)
@@ -225,11 +239,18 @@ export function createHubDeviceSync({
         await applyRestoreConfig(data.restoreConfig);
       }
 
+      const relayRouting = data?.relayRouting && typeof data.relayRouting === 'object' && !Array.isArray(data.relayRouting)
+        ? data.relayRouting
+        : null;
+      if (relayRouting && typeof gateway.setRelayRouting === 'function') {
+        gateway.setRelayRouting(relayRouting);
+      }
+
       const commands = Array.isArray(data?.commands) ? data.commands : [];
       const results = [];
       for (const cmd of commands) {
         if (stopped) break;
-        const result = await executeCommand(cmd);
+        const result = await executeCommand(relayRouting ? { ...cmd, __relayRouting: relayRouting } : cmd);
         const commandId = String(cmd?.commandId || cmd?.id || '').trim();
         const action = String(cmd?.type || cmd?.action || '').trim();
         results.push({ id: commandId || null, type: action, result });

@@ -6,11 +6,12 @@ const {
   isPrivateLanUrl,
   toWebSocketUrl,
   selectStackChanRelayTarget,
+  resolveRelayRoutingForDevice,
   buildHubOtaResponse,
 } = require('../src/lib/deviceOtaRouter');
-const { handleDeviceOtaBootstrap } = require('../src/functions/devices');
-const { recordDeviceHeartbeat, enqueueDeviceCommand, listDevices, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
-const { MemoryStore } = require('../src/lib/store');
+const { handleDeviceOtaBootstrap, handlePostDeviceHeartbeat } = require('../src/functions/devices');
+const { recordDeviceHeartbeat, enqueueDeviceCommand, dispatchDeviceCommand, listDevices, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 
 test('isPrivateLanUrl accepts RFC1918 and .local but rejects loopback and public URLs', () => {
   assert.equal(isPrivateLanUrl('http://192.168.1.50:18790'), true);
@@ -363,4 +364,112 @@ test('buildHubOtaResponse auto-advertises cached LAN relay firmware app.bin when
   assert.equal(boot.jsonBody.firmware.url, 'http://192.168.1.50:18790/xiaozhi/ota/app.bin');
   assert.equal(boot.jsonBody.firmware.force, undefined);
 });
+
+test('resolveRelayRoutingForDevice and handlePostDeviceHeartbeat compute authoritative otaStandby across LAN/cloud switches and fallback', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  const now = Date.now();
+  const cloudWsUrl = 'wss://cloud-gw.example.test/ws';
+
+  // Register cloud canonical device + two online LAN relays
+  await recordDeviceHeartbeat(store, {
+    hostId: 'cloud-host',
+    body: { deviceId: 'stackchan', displayName: 'StackChan', kind: 'stackchan', role: 'device' },
+    now,
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.31.150:18790' },
+    now,
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-pc',
+    body: { deviceId: 'stackchan-home-pc', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.31.200:18790' },
+    now,
+  });
+
+  // 1. Pin preferred LAN relay to home-pc -> dell-7400 becomes otaStandby=true, home-pc stays selected=true, cloud never enters otaStandby
+  await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'lan', relayHostId: 'home-pc' },
+    requestedBy: 'owner',
+    now,
+  });
+  const devicesPref = await listDevices(store, { now });
+  const dellPref = resolveRelayRoutingForDevice({ devices: devicesPref, device: devicesPref.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl });
+  const homePref = resolveRelayRoutingForDevice({ devices: devicesPref, device: devicesPref.find((d) => d.deviceId === 'stackchan-home-pc'), cloudWsUrl });
+  const cloudPref = resolveRelayRoutingForDevice({ devices: devicesPref, device: devicesPref.find((d) => d.deviceId === 'stackchan'), cloudWsUrl });
+
+  assert.deepEqual(dellPref, {
+    selected: false,
+    otaStandby: true,
+    relayMode: 'lan',
+    tier: 'preferred_lan',
+    selectedRelayDeviceId: 'stackchan-home-pc',
+    selectedRelayHostId: 'home-pc',
+  });
+  assert.deepEqual(homePref, {
+    selected: true,
+    otaStandby: false,
+    relayMode: 'lan',
+    tier: 'preferred_lan',
+    selectedRelayDeviceId: 'stackchan-home-pc',
+    selectedRelayHostId: 'home-pc',
+  });
+  assert.equal(cloudPref.selected, false);
+  assert.equal(cloudPref.otaStandby, false);
+
+  // 2. When preferred home-pc goes offline, dell-7400 automatically becomes active fallback (selected=true, otaStandby=false)
+  const later = now + 90_000;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.31.150:18790' },
+    now: later,
+  });
+  const devicesFallback = await listDevices(store, { now: later });
+  const dellFallback = resolveRelayRoutingForDevice({ devices: devicesFallback, device: devicesFallback.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl });
+  assert.equal(dellFallback.selected, true);
+  assert.equal(dellFallback.otaStandby, false);
+  assert.equal(dellFallback.tier, 'sibling_lan');
+
+  // 3. Switching to cloud marks all LAN relays otaStandby=true and cloud selected=true
+  await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud', relayHostId: '' },
+    requestedBy: 'owner',
+    now,
+  });
+  const devicesCloud = await listDevices(store, { now });
+  const dellCloud = resolveRelayRoutingForDevice({ devices: devicesCloud, device: devicesCloud.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl });
+  const cloudSelected = resolveRelayRoutingForDevice({ devices: devicesCloud, device: devicesCloud.find((d) => d.deviceId === 'stackchan'), cloudWsUrl });
+  assert.equal(dellCloud.selected, false);
+  assert.equal(dellCloud.otaStandby, true);
+  assert.equal(dellCloud.tier, 'cloud_selected');
+  assert.equal(cloudSelected.selected, true);
+  assert.equal(cloudSelected.otaStandby, false);
+
+  // 4. End-to-end handlePostDeviceHeartbeat emits relayRouting alongside drained set_relay_mode command
+  const prevTokens = process.env.HUB_HOST_TOKENS_JSON;
+  const prevCloudUrl = process.env.HUB_STACKCHAN_CLOUD_WS_URL;
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'dell-7400': 'tok-dell', 'home-pc': 'tok-home' });
+  process.env.HUB_STACKCHAN_CLOUD_WS_URL = cloudWsUrl;
+  t.after(() => {
+    if (prevTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevTokens;
+    if (prevCloudUrl === undefined) delete process.env.HUB_STACKCHAN_CLOUD_WS_URL; else process.env.HUB_STACKCHAN_CLOUD_WS_URL = prevCloudUrl;
+  });
+  const hbRes = await handlePostDeviceHeartbeat({
+    headers: { 'x-hub-host-id': 'dell-7400', 'x-hub-host-token': 'tok-dell' },
+    json: async () => ({ deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.31.150:18790' }),
+  });
+  assert.equal(hbRes.status, 200);
+  assert.equal(hbRes.jsonBody.relayRouting.selected, false);
+  assert.equal(hbRes.jsonBody.relayRouting.otaStandby, true);
+  assert.equal(hbRes.jsonBody.relayRouting.tier, 'cloud_selected');
+  assert.ok(hbRes.jsonBody.commands.some((c) => c.action === 'set_relay_mode' && c.payload.mode === 'cloud'));
+});
+
 
