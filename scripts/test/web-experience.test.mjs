@@ -479,6 +479,69 @@ test('offline hosts with updateAvailable do not trigger sidebar or settings upda
   assert.equal(devicesBtn.classList.contains('has-update'), true);
 });
 
+test('DeviceWorkspaceUi groups compute hosts by active LAN relay machine, hides unrelated offline hosts, and recommends same-machine compute on relay switch', () => {
+  const dwSrc = fs.readFileSync(new URL('../../web/device-workspace.js', import.meta.url), 'utf8');
+  const win = {};
+  const ctx = vm.createContext({ window: win, document: { createElement: () => ({}) } });
+  vm.runInContext(dwSrc, ctx);
+  const { groupComputeHostsByRelay, resolveRelayMachineName } = win.DeviceWorkspaceUi;
+
+  const device = {
+    relayMode: 'lan',
+    preferredRelayHostId: 'stackchan-dell-7400',
+    activeRelay: 'dell-7400',
+    relays: [
+      { hostId: 'stackchan-dell-7400', displayName: 'dell-7400', online: true, hardwareCount: 1 },
+      { hostId: 'stackchan-lochen', displayName: 'lochen', online: true, hardwareCount: 0 },
+    ],
+  };
+  const hosts = [
+    { hostId: 'desktop-corp', displayName: '公司台式机', machine: 'DESKTOP-75CQMHL', runtimeTag: 'Copilot', osTag: 'Windows', online: true },
+    { hostId: 'home-dell-7400-copilot', displayName: 'home-dell-7400-copilot', machine: 'dell-7400', runtimeTag: 'Copilot', osTag: 'Linux', online: true },
+    { hostId: 'home-dell-7400-dsh', displayName: 'home-dell-7400-dsh', machine: 'dell-7400', runtimeTag: 'DSH', osTag: 'Linux', online: true },
+    { hostId: 'home-copilot', displayName: '家里的github copilot', machine: 'lochen', runtimeTag: 'Copilot', osTag: 'Windows', online: true },
+    { hostId: 'home-dsh', displayName: '家里 DSH 助手', machine: 'LAPTOP-NKJ377HB', runtimeTag: 'DSH', osTag: 'Windows', online: false },
+  ];
+
+  assert.equal(resolveRelayMachineName(device), 'dell-7400');
+  const g1 = groupComputeHostsByRelay(device, hosts, 'home-dell-7400-dsh');
+  assert.equal(g1.relayMachine, 'dell-7400');
+  assert.deepEqual(Array.from(g1.sameMachine, (h) => h.hostId), ['home-dell-7400-copilot', 'home-dell-7400-dsh']);
+  assert.deepEqual(Array.from(g1.otherOnline, (h) => h.hostId), ['desktop-corp', 'home-copilot']);
+  assert.equal(g1.offlineBound, null, 'unrelated offline hosts must be hidden');
+  assert.equal(g1.recommendedHostId, 'home-dell-7400-dsh', 'prefer same-machine online DSH host');
+
+  // Bound offline host is preserved in offlineBound so selection is not lost
+  const gOffline = groupComputeHostsByRelay(device, hosts, 'home-dsh');
+  assert.equal(gOffline.offlineBound?.hostId, 'home-dsh');
+
+  // Switching LAN relay to lochen recommends lochen same-machine host
+  const gSwitch = groupComputeHostsByRelay(device, hosts, 'home-dell-7400-dsh', { mode: 'lan', relayHostId: 'stackchan-lochen' });
+  assert.equal(gSwitch.relayMachine, 'lochen');
+  assert.deepEqual(Array.from(gSwitch.sameMachine, (h) => h.hostId), ['home-copilot']);
+  assert.equal(gSwitch.recommendedHostId, 'home-copilot');
+
+  // Default auto LAN mode (preferredRelayHostId='') with object-shaped device.activeRelay from /api/devices
+  const autoLanDevice = {
+    relayMode: 'lan',
+    preferredRelayHostId: '',
+    activeRelay: { relayId: 'stackchan-dell-7400', hostId: 'stackchan-dell-7400', displayName: 'dell-7400', online: true },
+    relays: device.relays,
+  };
+  assert.equal(resolveRelayMachineName(autoLanDevice), 'dell-7400');
+  const gAuto = groupComputeHostsByRelay(autoLanDevice, hosts, '');
+  assert.equal(gAuto.relayMachine, 'dell-7400');
+  assert.deepEqual(Array.from(gAuto.sameMachine, (h) => h.hostId), ['home-dell-7400-copilot', 'home-dell-7400-dsh']);
+  assert.equal(gAuto.recommendedHostId, 'home-dell-7400-dsh');
+
+  // Cloud relay disables same-machine grouping while still hiding offline hosts
+  const gCloud = groupComputeHostsByRelay(device, hosts, '', { mode: 'cloud', relayHostId: '' });
+  assert.equal(gCloud.relayMachine, '');
+  assert.equal(gCloud.sameMachine.length, 0);
+  assert.equal(gCloud.otherOnline.length, 4);
+  assert.equal(gCloud.offlineBound, null);
+});
+
 test('host update deferrals stay compact and explain the delay in the tooltip', () => {
   const { els, host, renderHostUpdateBanner, state } = hostUpdateFixture();
   for (const role of ['owner', 'member']) {

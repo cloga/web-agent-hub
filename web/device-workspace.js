@@ -150,6 +150,121 @@
     return box;
   }
 
+  function stripRelayPrefix(raw) {
+    return String(raw || '').trim().replace(/^stackchan-/i, '');
+  }
+
+  function resolveRelayMachineName(device, override = null) {
+    const mode = String(override?.mode ?? device?.relayMode ?? '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
+    if (mode === 'cloud') return '';
+    const preferredHost = String(
+      override && Object.prototype.hasOwnProperty.call(override, 'relayHostId')
+        ? (override.relayHostId || '')
+        : (device?.preferredRelayHostId || ''),
+    ).trim();
+    const relays = Array.isArray(device?.relays) ? device.relays : [];
+    if (preferredHost) {
+      const matched = relays.find((r) => String(r?.hostId || '').trim() === preferredHost || String(r?.relayId || '').trim() === preferredHost);
+      return String(matched?.displayName || stripRelayPrefix(preferredHost)).trim();
+    }
+    const rawActive = device?.activeRelay;
+    const activeRelay = rawActive && typeof rawActive === 'object'
+      ? String(rawActive.displayName || stripRelayPrefix(rawActive.hostId || rawActive.relayId)).trim()
+      : stripRelayPrefix(rawActive);
+    if (activeRelay) return activeRelay;
+    const firstOnline = relays.find((r) => r?.online);
+    if (firstOnline) return String(firstOnline.displayName || stripRelayPrefix(firstOnline.hostId || firstOnline.relayId)).trim();
+    return '';
+  }
+
+  function isHostOnRelayMachine(host, relayMachine) {
+    const normRelay = String(relayMachine || '').trim().toLowerCase();
+    if (!normRelay || !host) return false;
+    const machine = String(host.machine || '').trim().toLowerCase();
+    if (machine) return machine === normRelay;
+    const hid = String(host.hostId || '').trim().toLowerCase();
+    return normRelay.length >= 3 && hid.includes(normRelay);
+  }
+
+  function groupComputeHostsByRelay(device, hostList, selectedHostId = '', relayOverride = null) {
+    const list = Array.isArray(hostList) ? hostList : [];
+    const relayMachine = resolveRelayMachineName(device, relayOverride);
+    const selectedId = String(selectedHostId || '').trim();
+    const sameMachine = [];
+    const otherOnline = [];
+    let offlineBound = null;
+
+    for (const h of list) {
+      if (!h || !h.hostId) continue;
+      const isSelected = Boolean(selectedId && h.hostId === selectedId);
+      const onRelay = relayMachine ? isHostOnRelayMachine(h, relayMachine) : false;
+      if (h.online) {
+        if (onRelay) sameMachine.push(h);
+        else otherOnline.push(h);
+      } else if (isSelected) {
+        offlineBound = h;
+      }
+    }
+    const preferredLocal = sameMachine.find((h) => String(h.runtimeTag || '').toUpperCase() === 'DSH') || sameMachine[0] || null;
+    return {
+      relayMachine,
+      sameMachine,
+      otherOnline,
+      offlineBound,
+      recommendedHostId: preferredLocal ? preferredLocal.hostId : '',
+    };
+  }
+
+  function formatComputeHostOptionLabel(h) {
+    const tags = [h.runtimeTag, h.osTag, h.online ? '在线' : '离线'].filter(Boolean).join(' · ');
+    return tags ? `${h.displayName} (${tags})` : h.displayName;
+  }
+
+  function buildComputeSelectRow(device, { hostList = [], selectedHostId = '', isBusy = false, onChange = null } = {}) {
+    const grouped = groupComputeHostsByRelay(device, hostList, selectedHostId);
+    const effectiveSelected = String(selectedHostId || '').trim();
+    const select = document.createElement('select');
+    select.className = 'device-select';
+    select.setAttribute('data-device-compute-select', '');
+    select.setAttribute('aria-label', '算力节点');
+    select.disabled = Boolean(isBusy);
+
+    const addOption = (parent, value, label) => {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      if (value === effectiveSelected) opt.selected = true;
+      parent.appendChild(opt);
+    };
+
+    addOption(select, '', '选择算力节点（Compute）');
+    if (grouped.relayMachine && grouped.sameMachine.length > 0) {
+      const localGroup = document.createElement('optgroup');
+      localGroup.label = `当前中继同机（推荐 · ${grouped.relayMachine}）`;
+      for (const h of grouped.sameMachine) addOption(localGroup, h.hostId, formatComputeHostOptionLabel(h));
+      select.appendChild(localGroup);
+      if (grouped.otherOnline.length > 0) {
+        const remoteGroup = document.createElement('optgroup');
+        remoteGroup.label = '其他在线算力（跨机）';
+        for (const h of grouped.otherOnline) addOption(remoteGroup, h.hostId, formatComputeHostOptionLabel(h));
+        select.appendChild(remoteGroup);
+      }
+    } else {
+      for (const h of grouped.otherOnline) addOption(select, h.hostId, formatComputeHostOptionLabel(h));
+    }
+    if (grouped.offlineBound) {
+      const offGroup = document.createElement('optgroup');
+      offGroup.label = '当前已绑定（离线）';
+      addOption(offGroup, grouped.offlineBound.hostId, formatComputeHostOptionLabel(grouped.offlineBound));
+      select.appendChild(offGroup);
+    }
+
+    select.addEventListener('change', () => onChange?.(select.value));
+    const row = el('div', 'device-config-row');
+    row.append(el('span', 'device-config-label', '算力'), select);
+    return { row, grouped };
+  }
+
   function buildRelayModeRow(device, { isBusy = false, onChange = null } = {}) {
     const mode = String(device?.relayMode || '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
     const preferredHost = mode === 'lan' ? String(device?.preferredRelayHostId || '').trim() : '';
@@ -649,6 +764,9 @@
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
     buildRelayModeRow,
+    buildComputeSelectRow,
+    groupComputeHostsByRelay,
+    resolveRelayMachineName,
     buildVolumeRow,
     normalizeSpeechCapabilities,
     buildSpeechConfigRows,

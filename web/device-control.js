@@ -189,13 +189,14 @@
       const rawOs = String(h?.osPlatform || h?.osDistro || h?.platform || h?.os || '').trim().toLowerCase();
       const osTag = rawOs.includes('win') ? 'Windows' : (rawOs.includes('linux') || rawOs.includes('ubuntu') ? 'Linux' : (rawOs.includes('darwin') || rawOs.includes('mac') ? 'macOS' : ''));
       const displayName = String(h?.displayName || h?.alias || '').trim() || hostId;
+      const machine = String(h?.machine || h?.hostname || '').trim();
       const models = Array.isArray(h?.models)
         ? h.models.map((m) => (typeof m === 'string'
           ? { id: m.trim(), label: m.trim() }
           : { id: String(m?.id || m?.name || '').trim(), label: String(m?.label || m?.name || m?.id || '').trim() }))
           .filter((m) => m.id)
         : [];
-      out.push({ hostId, displayName, runtimeTag, osTag, online: Boolean(h?.online), models });
+      out.push({ hostId, displayName, machine, runtimeTag, osTag, online: Boolean(h?.online), models });
     }
     return out.sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));
   }
@@ -340,8 +341,10 @@
         draftBindings.delete(device.deviceId);
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
+      return res.ok;
     } catch (err) {
       setFeedback(err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令', 'error');
+      return false;
     } finally { isBusy = false; renderViews(); }
   }
 
@@ -420,18 +423,22 @@
     };
     const hostList = allHosts.slice();
     if (binding.hostId && !hostList.some((h) => h.hostId === binding.hostId)) {
-      hostList.unshift({ hostId: binding.hostId, displayName: binding.hostId, runtimeTag: '', osTag: '', online: false, models: [] });
+      hostList.unshift({ hostId: binding.hostId, displayName: binding.hostId, machine: '', runtimeTag: '', osTag: '', online: false, models: [] });
     }
-    const computeOpts = [['', '选择算力节点（Compute）'], ...hostList.map((h) => {
-      const tags = [h.runtimeTag, h.osTag, h.online ? '在线' : '离线'].filter(Boolean).join(' · ');
-      return [h.hostId, tags ? `${h.displayName} (${tags})` : h.displayName];
-    })];
-    const computeRow = createEl('div', 'device-config-row');
-    computeRow.append(
-      createEl('span', 'device-config-label', '算力'),
-      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => { updateDraft({ hostId: val, model: '', sessionId: '' }); renderViews(); }),
-    );
-    grid.appendChild(computeRow);
+    const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
+      isBusy,
+      onChange: async (mode, relayHostId = '') => {
+        const curHost = getComputeBinding(device).hostId;
+        const linked = mode === 'lan' ? window.DeviceWorkspaceUi?.groupComputeHostsByRelay?.(device, hostList, curHost, { mode, relayHostId }) : null;
+        const autoLink = Boolean(linked?.recommendedHostId && !linked.sameMachine?.some((h) => h.hostId === curHost));
+        const baseMsg = mode === 'cloud' ? '已切换为云端中继（备选）' : (relayHostId ? `已指定 LAN 中继：${relayHostId}` : '已切换为局域网优先（默认）');
+        const ok = await sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
+        if (ok && autoLink) { updateDraft({ hostId: linked.recommendedHostId, model: '', sessionId: '' }); renderViews(); }
+      },
+    });
+    if (relayRow) grid.appendChild(relayRow);
+    const builtCompute = window.DeviceWorkspaceUi?.buildComputeSelectRow?.(device, { hostList, selectedHostId: binding.hostId, isBusy, onChange: (val) => { updateDraft({ hostId: val, model: '', sessionId: '' }); renderViews(); } });
+    if (builtCompute?.row) grid.appendChild(builtCompute.row);
 
     const selectedHost = hostList.find((h) => h.hostId === binding.hostId) || null;
     const modelList = selectedHost?.models?.length ? selectedHost.models.slice() : [];
@@ -494,15 +501,6 @@
       onSelectSpeech: (payload, msg) => sendCommand(device, 'set_speech_provider', payload, msg),
     });
     if (speechRows) grid.appendChild(speechRows);
-
-    const relayRow = window.DeviceWorkspaceUi?.buildRelayModeRow?.(device, {
-      isBusy,
-      onChange: (mode, relayHostId = '') => sendCommand(
-        device, 'set_relay_mode', { mode, relayHostId },
-        mode === 'cloud' ? '已切换为云端中继（备选）' : (relayHostId ? `已指定 LAN 中继：${relayHostId}` : '已切换为局域网优先（默认）'),
-      ),
-    });
-    if (relayRow) grid.appendChild(relayRow);
 
     const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, `已下发音量调整 (${v}%)`) });
     if (volRow) grid.appendChild(volRow);
