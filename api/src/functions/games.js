@@ -96,32 +96,25 @@ function buildAzureTtsSsml({ text, voice = MODERATOR_VOICE, rate = '+5%' }) {
 }
 
 // In-process waiters for instant resolution when host replies to /api/games/{gameId}/agent-reply
-const gameTurnWaiters = new Map(); // turnId -> { resolve, payload }
+const gameTurnWaiters = new Map(); // turnId -> { waiters?: Set<fn>, resolved?: boolean, payload?: any }
 
 function notifyGameTurnWaiter(turnId, replyPayload) {
-  const waiter = gameTurnWaiters.get(turnId);
-  if (waiter) {
-    gameTurnWaiters.delete(turnId);
-    try {
-      waiter.resolve(replyPayload);
-    } catch {}
-    return true;
-  }
-  // Cache briefly in case reply arrives before wait begins
+  const entry = gameTurnWaiters.get(turnId);
+  const waiters = entry?.waiters ? [...entry.waiters] : [];
   gameTurnWaiters.set(turnId, { resolved: true, payload: replyPayload });
   setTimeout(() => {
     const cur = gameTurnWaiters.get(turnId);
-    if (cur && cur.resolved) gameTurnWaiters.delete(turnId);
+    if (cur && cur.resolved && cur.payload === replyPayload) gameTurnWaiters.delete(turnId);
   }, 60000).unref?.();
-  return false;
+  for (const fn of waiters) {
+    try { fn(replyPayload); } catch {}
+  }
+  return waiters.length > 0;
 }
 
 async function waitForGameTurnReply(store, gameId, turnId, timeoutMs) {
   const existing = gameTurnWaiters.get(turnId);
-  if (existing && existing.resolved) {
-    gameTurnWaiters.delete(turnId);
-    return existing.payload;
-  }
+  if (existing && existing.resolved) return existing.payload;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -130,11 +123,17 @@ async function waitForGameTurnReply(store, gameId, turnId, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       clearInterval(poller);
-      gameTurnWaiters.delete(turnId);
+      const cur = gameTurnWaiters.get(turnId);
+      if (cur?.waiters) {
+        cur.waiters.delete(finish);
+        if (cur.waiters.size === 0) gameTurnWaiters.delete(turnId);
+      }
       resolve(val);
     };
 
-    gameTurnWaiters.set(turnId, { resolve: finish });
+    const cur = gameTurnWaiters.get(turnId);
+    if (cur?.waiters) cur.waiters.add(finish);
+    else gameTurnWaiters.set(turnId, { waiters: new Set([finish]) });
 
     // Poll store in case reply hit another Azure Functions worker instance
     const poller = setInterval(async () => {
