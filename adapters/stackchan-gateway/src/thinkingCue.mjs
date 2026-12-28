@@ -162,6 +162,7 @@ export function createThinkingCueController({
     let fired = false;
     let sentStart = false;
     let sentStop = false;
+    let cueEpoch = null;
     let playingPromise = null;
     let timer = null;
     const cueAbort = new AbortController();
@@ -174,6 +175,7 @@ export function createThinkingCueController({
       if (!sentStart || sentStop) return;
       sentStop = true;
       if (device?.conn?.readyState !== 'open') return;
+      if (cueEpoch !== null && Number(device?.audioEpoch || 0) !== cueEpoch) return;
       if (includeSentenceEnd && phrase) {
         device.conn.sendJson(buildTtsState('sentence_end', phrase));
       }
@@ -223,6 +225,8 @@ export function createThinkingCueController({
                 return;
               }
               sentStart = true;
+              cueEpoch = (Number(device.audioEpoch) || 0) + 1;
+              device.audioEpoch = cueEpoch;
               device.conn.sendJson(buildTtsState('start'));
               device.conn.sendJson(buildTtsState('sentence_start', phrase));
               await sendDownlinkAudio(device, Buffer.alloc(0), {
@@ -233,6 +237,7 @@ export function createThinkingCueController({
                 preparedPackets: packets,
                 pacing: downlinkPacing,
                 prebufferFrames: downlinkPrebufferFrames,
+                expectedAudioEpoch: cueEpoch,
                 signal: cueAbort.signal,
                 drain: true,
                 logger,

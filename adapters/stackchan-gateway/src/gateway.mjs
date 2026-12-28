@@ -258,6 +258,10 @@ export function createStackChanGateway(options = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
     const run = async () => {
       if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+      if (device?.activeStreamSpeaker) {
+        device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
+        await device.activeStreamSpeaker.abort?.().catch(() => {});
+      }
       device._speakingNow = true;
       try {
         const res = await deliverSpeechToDevice(device, text, { ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger });
@@ -447,6 +451,8 @@ export function createStackChanGateway(options = {}) {
     stopDeviceVad(device);
     abortDeviceAsr(device);
     device.listening = false;
+    device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
+    if (device.activeStreamSpeaker) void device.activeStreamSpeaker.abort?.().catch(() => {});
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
     if (device.activeTurnAbort) {
       device.activeTurnAbort.abort(new Error('Device barge-in abort'));
