@@ -418,11 +418,22 @@ export function createStreamingAsrManager({
                 if (isPartialFlicker(lastPartial, partial)) partialFlickerCount += 1;
                 lastPartial = partial;
                 partialsCount += 1;
-                try { onPartial?.(partial); } catch { /* ignore */ }
+                const liveText = finalParts.length > 0 ? `${finalParts.join('')}${partial}` : partial;
+                try { onPartial?.(liveText); } catch { /* ignore */ }
               }
             } else if (msg.path === 'speech.phrase' && msg.body?.RecognitionStatus === 'Success') {
               const phrase = String(msg.body?.DisplayText || msg.body?.NBest?.[0]?.Display || '').trim();
-              if (phrase) { finalParts.push(phrase); finalReceivedAt = nowImpl(); }
+              if (phrase) {
+                finalParts.push(phrase);
+                lastPartial = '';
+                finalReceivedAt = nowImpl();
+                if (!eofSent) {
+                  const liveText = finalParts.join('').trim();
+                  if (liveText) {
+                    try { onPartial?.(liveText); } catch { /* ignore */ }
+                  }
+                }
+              }
             } else if (msg.path === 'turn.end') {
               turnEnded = true;
               if (finalReceivedAt === null) finalReceivedAt = nowImpl();

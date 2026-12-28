@@ -19,7 +19,7 @@ import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speak
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
-import { createAutoListenVad } from './vad.mjs';
+import { createUplinkListenController } from './continuationWatch.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
@@ -100,8 +100,9 @@ export function createStackChanGateway(options = {}) {
   const lastDiagnostics = {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
-    lastVadMethod: '', lastDenoiseMs: null, lastError: '',
+    lastVadMethod: '', lastVadSilenceMs: null, lastDenoiseMs: null, lastError: '',
     lastAbortReason: '', lastAbortAt: null,
+    lastContinuationAt: null,
     lastNoiseDroppedText: '', lastNoiseDroppedAt: null,
     lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
@@ -111,10 +112,16 @@ export function createStackChanGateway(options = {}) {
     lastTtsError: lastDiagnostics.lastTtsError ? { ...lastDiagnostics.lastTtsError } : null,
     lastTurnError: lastDiagnostics.lastTurnError ? { ...lastDiagnostics.lastTurnError } : null,
   });
-  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, lastTurn: null };
+  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null };
 
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
-  const stopDeviceVad = (device) => { if (device?.vad) { device.vad.stop(); device.vad = null; } };
+  const continuationCaptureEnabled = options.continuationCapture !== undefined
+    ? Boolean(options.continuationCapture)
+    : !['0', 'false', 'off', 'no'].includes(String(process.env.STACKCHAN_CONTINUATION_CAPTURE ?? 'true').trim().toLowerCase());
+  const parsedMaxContMerges = Number(options.maxContinuationMerges);
+  const maxContinuationMerges = Number.isFinite(parsedMaxContMerges) && parsedMaxContMerges >= 0
+    ? Math.min(8, Math.floor(parsedMaxContMerges))
+    : 3;
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
   const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({ logFile: options.e2eTelemetryFile ?? process.env.STACKCHAN_E2E_TELEMETRY_FILE ?? '', logger });
@@ -131,46 +138,36 @@ export function createStackChanGateway(options = {}) {
   const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
-  const abortDeviceAsr = (device) => { device?.asrSession?.abort?.(); if (device) { device.asrSession = null; device.lastPartialTranscript = ''; } };
-  const startDeviceAsr = (device) => {
-    abortDeviceAsr(device);
-    if (streamingAsr.isAvailable()) device.asrSession = streamingAsr.startSession(device, { onPartial: (t) => { device.lastPartialTranscript = String(t || ''); stage.updateSubtitle({ author: '我 (识别中)', text: t, emotion: 'listening', session: sessionRouter.getActiveSession() }); } });
-  };
-
-  function startAutoVad(device) {
-    stopDeviceVad(device);
-    const vadHpState = createHighpassState();
-    device.vad = createAutoListenVad({
-      device, audioCodec, speechDetector: audioFrontend.createVadSession(),
-      getPartialTranscript: () => device.lastPartialTranscript || '',
-      preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: vadHpState }),
-      ...(vad && typeof vad === 'object' ? vad : {}), keepListeningOnNoSpeech: true, logger,
-      onWindowMetrics: ({ rms, method }) => {
-        if (method) lastDiagnostics.lastVadMethod = String(method);
-        if (typeof rms === 'number' && Number.isFinite(rms)) {
-          const rounded = Math.round(rms * 10) / 10;
-          lastDiagnostics.lastVadRms = rounded;
-          if (lastDiagnostics.peakVadRms === null || rounded > lastDiagnostics.peakVadRms) lastDiagnostics.peakVadRms = rounded;
-        }
-      },
-      onNoSpeech: () => { device.lastVadReason = 'no_speech'; lastDiagnostics.lastVadReason = 'no_speech'; },
-      onSpeechEnd: (reason) => { if (device.listening) void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason }); },
-    });
-    device.vad.start();
-  }
-
-  function resumeAutoListening(device) {
-    if (device.mode !== 'auto' || device.conn.readyState !== 'open' || device.listening) return;
-    device.audioChunks = [];
-    device.audioBytes = 0;
-    device.listening = true;
-    hardwareCtrl.setFeedbackState(device, 'listening');
-    if (captureCameraOnListen && supportsStackChanFrames(device)) {
-      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
-    }
-    startDeviceAsr(device);
-    startAutoVad(device);
-  }
+  const {
+    stopDeviceVad,
+    stopContinuationWatch,
+    resetContinuationState,
+    abortDeviceAsr,
+    startDeviceAsr,
+    startAutoVad,
+    startContinuationWatch,
+    resumeContinuationListening,
+    resumeAutoListening,
+    pushUplinkAudio,
+  } = createUplinkListenController({
+    audioCodec,
+    audioFrontend,
+    streamingAsr,
+    vad,
+    continuationCaptureEnabled,
+    maxContinuationMerges,
+    maxAudioBytesPerUtterance,
+    captureCameraOnListen,
+    supportsStackChanFrames,
+    getHardwareCtrl: () => hardwareCtrl,
+    stage,
+    sessionRouter,
+    lastDiagnostics,
+    onVadSpeechEnd: (device, reason, meta) => {
+      if (device.listening) void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason, vadMeta: meta });
+    },
+    logger,
+  });
 
   function selectTargetDevices(deviceId = '') {
     if (!deviceId) return Array.from(devices.values());
@@ -316,6 +313,7 @@ export function createStackChanGateway(options = {}) {
     if (device._speakingNow) telemetry.overlaps += 1;
     const run = async () => {
       if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+      stopContinuationWatch(device);
       if (device?.activeStreamSpeaker) {
         device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
         await device.activeStreamSpeaker.abort?.().catch(() => {});
@@ -515,6 +513,7 @@ export function createStackChanGateway(options = {}) {
 
   async function abortDeviceTurn(device, { setIdle = true, reason = 'unknown' } = {}) {
     stopDeviceVad(device);
+    resetContinuationState(device);
     abortDeviceAsr(device);
     device.listening = false;
     device.suppressAutoListenUntil = 0;
@@ -556,6 +555,7 @@ export function createStackChanGateway(options = {}) {
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, downlinkPacing, downlinkPrebufferFrames,
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, releaseDialogFocus, resumeAutoListening,
+    startContinuationWatch, stopContinuationWatch, resetContinuationState, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, speakerProfiles, speakerGaze, hardwareCtrl,
@@ -627,6 +627,7 @@ export function createStackChanGateway(options = {}) {
       releaseDialogFocus(device, 'restart');
       device.dialogFocus = audioFocus.acquire(AUDIO_CHANNELS.DIALOG, { owner: device.id });
       stopDeviceVad(device);
+      resetContinuationState(device);
       device.mode = msg.mode || device.mode;
       device.audioChunks = [];
       device.audioBytes = 0;
@@ -662,26 +663,12 @@ export function createStackChanGateway(options = {}) {
     const decoded = device.usesStackChanFrames === false ? null : decodeStackChanFrame(buf);
     if (!decoded) {
       device.usesStackChanFrames = false;
-      if (device.listening && device.audioBytes + buf.length <= maxAudioBytesPerUtterance) {
-        const copy = Buffer.from(buf);
-        device.audioChunks.push(copy);
-        device.audioBytes += copy.length;
-        device.uplinkFrames = (device.uplinkFrames || 0) + 1;
-        device.vad?.onFrame();
-        device.asrSession?.pushChunk(copy);
-      }
+      pushUplinkAudio(device, buf);
       return;
     }
     device.usesStackChanFrames = true;
     if (decoded.msgType === STACKCHAN_MSG.OPUS) {
-      if (device.listening && device.audioBytes + decoded.payload.length <= maxAudioBytesPerUtterance) {
-        const copy = Buffer.from(decoded.payload);
-        device.audioChunks.push(copy);
-        device.audioBytes += copy.length;
-        device.uplinkFrames = (device.uplinkFrames || 0) + 1;
-        device.vad?.onFrame();
-        device.asrSession?.pushChunk(copy);
-      }
+      pushUplinkAudio(device, decoded.payload);
     } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
       visionBuffer.push(decoded.payload, { deviceId: device.id }); cameraStream.pushFrame(decoded.payload, { deviceId: device.id });
     } else if (decoded.msgType === STACKCHAN_MSG.PING) {
@@ -739,7 +726,9 @@ export function createStackChanGateway(options = {}) {
       firmwareVersion: '', supportedEmotions: null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
       listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
-      lastVadReason: '', vad: null, asrSession: null, dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
+      lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, lastPartialTranscript: '', lastPartialAt: 0,
+      continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
+      dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
@@ -750,7 +739,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
       telemetry.disconnects += 1;
-      stopDeviceVad(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device);
+      stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device);
       speakerGaze.clearDevice(id); releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
@@ -773,7 +762,7 @@ export function createStackChanGateway(options = {}) {
   const stop = () => new Promise((resolve) => {
     relayHandoff.stop(); lanPresence.stop(); cameraStream.close(); homework.destroy();
     for (const dev of Array.from(devices.values())) {
-      stopDeviceVad(dev); abortDeviceAsr(dev); dev.listening = false;
+      stopDeviceVad(dev); resetContinuationState(dev); abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
       try { dev.conn?.close?.(1001, 'Gateway shutting down'); } catch { /* ignore */ }

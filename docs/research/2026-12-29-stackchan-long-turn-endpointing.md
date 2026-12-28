@@ -1,0 +1,45 @@
+# StackChan Long-Turn Conversational Endpointing Benchmark & Guardrails
+
+- **verified_at**: `2026-12-29`
+- **recheck_trigger**: Revisit if Volcengine Realtime ASR adds native Chinese semantic EOU scoring, if `stackchan-gateway` adopts a local ONNX turn-completion model (e.g., Smart Turn v3+), or if live `telemetry.continuations` / premature cutoff reports recur on long turns.
+- **related_assets**:
+  - `adapters/stackchan-gateway/src/vad.mjs`
+  - `adapters/stackchan-gateway/src/audioFrontend.mjs`
+  - `adapters/stackchan-gateway/src/gateway.mjs`
+  - `adapters/stackchan-gateway/src/gatewayAsrTurn.mjs`
+  - `adapters/stackchan-gateway/src/volcengineStreamingAsr.mjs`
+  - `adapters/stackchan-gateway/src/streamingAsr.mjs`
+  - `adapters/stackchan-gateway/src/index.mjs`
+
+## 1. Verified Benchmarks
+
+1. **LiveKit Agents — Turn-Taking Tuning & Turn Handling Options**
+   - Sources: https://docs.livekit.io/agents/logic/turns/tuning/ (crawled 2026-12-23), https://docs.livekit.io/reference/agents/turn-handling-options/ (crawled 2026-12-26)
+   - Key contracts: Separates endpointing delay range (`min_delay` 0.5s to `max_delay` 3.0s), adapts delay dynamically to conversational context, uses preemptive generation before final turn confirmation (canceling on user continuation), and guards against false interruptions.
+2. **Pipecat / Daily — Smart Turn v3**
+   - Sources: https://raw.githubusercontent.com/pipecat-ai/smart-turn/main/README.md (crawled 2026-11-07), https://github.com/Teraflop-Inc/pipecat-docs/blob/main/pipecat-cloud/guides/smart-turn.mdx (crawled 2026-12-01)
+   - Key contracts: Uses lightweight Silero VAD to isolate pause boundaries and evaluates turn completion over the utterance context only at silence windows rather than relying on a single fixed acoustic silence timer.
+3. **OpenAI Realtime API — Semantic VAD**
+   - Source: https://developers.openai.com/api/docs/guides/realtime-vad (crawled 2026-12-27)
+   - Key contracts: Contrasts fixed acoustic `server_vad` with `semantic_vad`, which keeps short definitive statements fast while extending silence patience substantially when words trail off or leave syntax incomplete.
+4. **Volcengine Doubao Realtime ASR v3 — Manual vs. Server VAD Framing**
+   - Source: https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition (updated 2026-12-22)
+   - Key contracts: In manual segmentation mode (`turn_detection: null`), the server auto-commits around 50s (hard cap 60s, *including silence*) and emits per-segment `partial` and `completed` events. Streaming idle silence across `no_speech` windows leaks stale background speech into the next turn and risks hitting the 50–60s cliff mid-utterance.
+
+## 2. Adopted Guardrails & Executable Contracts
+
+1. **Exact sub-frame Silero silence accounting (`audioFrontend.mjs`, `vad.mjs`)**: Track 32ms sub-frame `anySpeech` and `trailingSilenceMs` inside `acceptPcm16()` so a 300ms Opus evaluation window where speech stops near the end counts only exact trailing silence (e.g., 96ms), eliminating the previous ~200ms phantom silence inflation.
+2. **60-second long-utterance envelope (`vad.mjs`, `audioFrontend.mjs`)**: Raise default `DEFAULT_MAX_UTTERANCE_MS` from `15_000` to `60_000` and Silero `maxSpeechDuration` from `15` to `60` (`bufferSizeInSeconds: 65`) so continuous storytelling/explanations are not guillotined at 15s while staying aligned with Volcengine's 60s segment ceiling.
+3. **Length- & Chinese-syntax-aware tiered endpointing (`computeSemanticSilenceMs`)**:
+   - Short self-contained queries/acks (`<=16` chars, e.g., `现在几点了？`, `好的`, `换成灿灿吧`): fast-cut at `700ms`.
+   - Short neutral turns: `1100ms` base.
+   - Multi-clause / long turns (`>=3.2s` speech, `>=18` chars, or `>=2` clauses): declarative `。` waits `1550ms` (never fast-cut at 700ms between sentences); explicit closing questions (`？` / `对吗？`) hand off at `1100ms`.
+   - Incomplete clauses — dangling punctuation, stutters, thinking fillers (`怎么说呢`/`其实吧`/`就是啊`), bare numerals (`摸了十`), verb+aspect `了` (`摸了`), truncated `的+1字` (`对话的频`), and conjunctions: `2100ms` (`2500ms` inside long/continued turns), plus a `350ms` ASR partial-freshness grace window.
+4. **Idle `no_speech` ASR deferral & cumulative multi-segment partials (`gateway.mjs`, `volcengineStreamingAsr.mjs`, `streamingAsr.mjs`)**: Abort idle streaming ASR sessions when `no_speech` fires and wake a fresh session on `onSpeechStart` with bounded pre-roll replay; prepend completed segments to live `onPartial` updates before `finish()`.
+5. **Pre-TTS Continuation Capture & Turn Merge (`gateway.mjs`, `gatewayAsrTurn.mjs`)**: Because `xiaozhi-esp32` in `mode: "auto"` keeps streaming uplink Opus until `tts:start`, keep a stricter secondary continuation watcher (`minSpeechFrames >= 3`, capped at 3 merges) armed during STT + LLM thinking. If the user resumes speaking before `tts:start`, abort the premature turn (`hubClient.stopTurn`), carry/stitch the prior audio or transcript, and resume listening with long-turn patience; if the continuation audio yields empty/noise STT, recover and dispatch the saved prefix without loss.
+
+## 3. Rejected / Deferred Alternatives (Why)
+
+- **Volcengine `turn_detection.type = "server_vad"`**: Rejected because fixed server-side acoustic silence (`silence_duration_ms: 800`) cannot distinguish mid-sentence Chinese thinking pauses from finished short commands and removes local sub-frame/continuation control.
+- **Globally increasing static VAD silence to 2.5–3.0s**: Rejected because it would penalize every short voice command (`现在几点了？`, `大声点`) with +1.5–2.0s dead air.
+- **Bundling Smart Turn v3 ONNX weights into `stackchan-gateway`**: Deferred because the gateway is a zero-dependency Node package deployed to modest LAN hosts; sub-frame Silero + semantic tiered endpointing + pre-TTS continuation merge resolves premature cutoffs at zero added latency and zero model footprint. Revisit if production `telemetry.continuations` remains high.

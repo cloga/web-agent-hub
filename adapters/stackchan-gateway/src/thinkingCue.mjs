@@ -185,6 +185,7 @@ export function createThinkingCueController({
     volume = null,
     isDeepOrTool = false,
     shouldCancel = null,
+    onBeforeSpeak = null,
   } = {}) {
     const timerActive = isEnabled && effectiveDelayMs > 0;
     if ((!timerActive && !isToolCueEnabled) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
@@ -248,6 +249,7 @@ export function createThinkingCueController({
               if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
                 return;
               }
+              try { onBeforeSpeak?.(); } catch { /* ignore */ }
               sentStart = true;
               cueEpoch = (Number(device.audioEpoch) || 0) + 1;
               device.audioEpoch = cueEpoch;

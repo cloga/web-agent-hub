@@ -11,7 +11,13 @@ import {
 } from '../src/audioCodec.mjs';
 import { createStackChanGateway, PIPELINE_MODES } from '../src/gateway.mjs';
 import { decodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
-import { computePcm16Rms, computeSemanticSilenceMs, createAutoListenVad } from '../src/vad.mjs';
+import {
+  computePcm16Rms,
+  computeSemanticSilenceMs,
+  createAutoListenVad,
+  DEFAULT_MAX_UTTERANCE_MS,
+  joinContinuationTranscript,
+} from '../src/vad.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 
 function makePcm16Tone(amplitude, sampleCount = 960) {
@@ -273,7 +279,8 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   assert.equal(noSpeechReason, 'no_speech');
 });
 
-test('low-latency defaults: sendDownlinkAudio prebuffer=5 frames and createAutoListenVad silenceDurationMs=900ms', async () => {
+test('low-latency defaults: sendDownlinkAudio prebuffer=5 frames and createAutoListenVad silenceDurationMs=1100ms / maxUtteranceMs=60s', async () => {
+  assert.equal(DEFAULT_MAX_UTTERANCE_MS, 60_000);
   // 1. Default prebufferFrames is 5 (300ms at 60ms/frame): first 5 burst, frames 6..7 pace at 60ms, drain=300+120=420ms
   const packets = Array.from({ length: 7 }, (_, i) => Buffer.from([0x18, i]));
   const sleeps = [];
@@ -296,19 +303,20 @@ test('low-latency defaults: sendDownlinkAudio prebuffer=5 frames and createAutoL
   });
   assert.deepEqual(sleeps, [60, 60, 420], 'default prebufferFrames should be 5 (300ms + 120ms tail drain)');
 
-  // 2. Default VAD silenceDurationMs is 900ms: 14 DTX frames (840ms) stays active; +2 DTX frames (960ms >= 900ms) ends
+  // 2. Default VAD silenceDurationMs is 1100ms: 18 DTX frames (1080ms) stays active; +2 DTX frames (1200ms >= 1100ms) ends
   const loudPcm = makePcm16Tone(5000, 960);
   const vadDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
   const speechFrame = Buffer.alloc(40, 0xaa);
   const dtxFrame = Buffer.from([0xf8, 0x00, 0x01]);
   let endedReason = null;
+  let endedMeta = null;
   const vad = createAutoListenVad({
     device: vadDevice,
     audioCodec: { decodeOpusToPcm16: async () => loudPcm },
     windowFrames: 2,
     minSpeechFrames: 2,
     noSpeechTimeoutMs: 5000,
-    onSpeechEnd: (reason) => { endedReason = reason; },
+    onSpeechEnd: (reason, meta) => { endedReason = reason; endedMeta = meta; },
   });
   vad.start();
   vadDevice.audioChunks.push(speechFrame, speechFrame);
@@ -316,48 +324,79 @@ test('low-latency defaults: sendDownlinkAudio prebuffer=5 frames and createAutoL
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(vad.hasSpeech(), true);
 
-  // 14 frames = 840ms < 900ms -> still active
-  for (let i = 0; i < 14; i += 1) vadDevice.audioChunks.push(dtxFrame);
+  // 18 frames = 1080ms < 1100ms -> still active
+  for (let i = 0; i < 18; i += 1) vadDevice.audioChunks.push(dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, null, '840ms silence should not end before 900ms default');
+  assert.equal(endedReason, null, '1080ms silence should not end before 1100ms default');
 
-  // +2 frames = 960ms >= 900ms -> triggers 'silence'
+  // +2 frames = 1200ms >= 1100ms -> triggers 'silence'
   vadDevice.audioChunks.push(dtxFrame, dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, 'silence', '960ms silence should trigger 900ms default');
+  assert.equal(endedReason, 'silence', '1200ms silence should trigger 1100ms default');
+  assert.equal(endedMeta?.silenceThresholdMs, 1100);
   vad.stop();
 });
 
-test('semantic endpointing extends silence on incomplete clauses and fast-cuts complete sentences', async () => {
-  // Pure unit checks on real observed Chinese utterances
-  assert.equal(computeSemanticSilenceMs('现在几点了？'), 650);
-  assert.equal(computeSemanticSilenceMs('换成灿灿吧'), 650);
-  assert.equal(computeSemanticSilenceMs('帮我查一下天气'), 900);
-  assert.equal(computeSemanticSilenceMs(''), 900);
-  assert.equal(computeSemanticSilenceMs('那明天 A 股的'), 1500);
-  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得'), 1500);
-  assert.equal(computeSemanticSilenceMs('我的意思是我觉得你现在想'), 1500);
-  assert.equal(computeSemanticSilenceMs('但是那个我我'), 1500);
-  assert.equal(computeSemanticSilenceMs('这个音色，'), 1500);
+test('semantic endpointing protects long utterances, Chinese mid-sentence pauses, ASR partial lag, and fast-cuts short complete turns', async () => {
+  // Short self-contained queries & acknowledgments fast-cut at 700ms
+  assert.equal(computeSemanticSilenceMs('现在几点了？'), 700);
+  assert.equal(computeSemanticSilenceMs('换成灿灿吧'), 700);
+  assert.equal(computeSemanticSilenceMs('好的'), 700);
+  assert.equal(computeSemanticSilenceMs('谢谢'), 700);
+  // Short neutral queries use 1100ms base
+  assert.equal(computeSemanticSilenceMs('帮我查一下天气'), 1100);
+  assert.equal(computeSemanticSilenceMs('音量调到五十'), 1100);
+  assert.equal(computeSemanticSilenceMs(''), 1100);
+  // Real production cut-off regressions: dangling numerals, aspect '了', truncated '的+1字', fillers, stutters -> 2100ms
+  assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了十'), 2100);
+  assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了'), 2100);
+  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频'), 2100);
+  assert.equal(computeSemanticSilenceMs('嗯，怎么说呢'), 2100);
+  assert.equal(computeSemanticSilenceMs('其实吧'), 2100);
+  assert.equal(computeSemanticSilenceMs('就是啊'), 2100);
+  assert.equal(computeSemanticSilenceMs('那明天 A 股的'), 2100);
+  assert.equal(computeSemanticSilenceMs('我的意思是我觉得你现在想'), 2100);
+  assert.equal(computeSemanticSilenceMs('但是那个我我'), 2100);
+  assert.equal(computeSemanticSilenceMs('这个音色，'), 2100);
+  // Multi-sentence / long turns: declarative period waits 1550ms (no 700ms fast-cut!), closing question hands off at 1100ms, dangling long clause waits 2500ms
+  assert.equal(computeSemanticSilenceMs('我昨天去医院检查了一下，大夫说情况不太好。'), 1550);
+  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得有点慢，对吗？'), 1100);
+  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得'), 2500);
+  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频', { speechDurationMs: 4240 }), 2500);
+  assert.equal(computeSemanticSilenceMs('', { speechDurationMs: 3600 }), 1550);
+  assert.equal(computeSemanticSilenceMs('补充一下背景。', { continuationMode: true }), 1550);
 
-  // Live VAD integration: dangling clause waits until 1500ms, then user finishes sentence -> fast-cuts at 650ms
+  // joinContinuationTranscript stitches CJK directly and spaces ASCII words
+  assert.equal(
+    joinContinuationTranscript('不是，我的意思你你可能太长对话的频', '率太高了，我还没说完'),
+    '不是，我的意思你你可能太长对话的频率太高了，我还没说完',
+  );
+  assert.equal(joinContinuationTranscript('小明在一个袋子里摸了十', '个红球和五个白球'), '小明在一个袋子里摸了十个红球和五个白球');
+  assert.equal(joinContinuationTranscript('tell me', 'more about it'), 'tell me more about it');
+
+  // Live VAD integration: dangling long clause waits past 2040ms, then explicit closing question hands off cleanly at 1100ms,
+  // and fresh ASR partial updates hold off premature silence cutoff during partialGraceMs.
   const loudPcm = makePcm16Tone(5000, 960);
   const vadDevice = { audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60, audioChunks: [] };
   const speechFrame = Buffer.alloc(40, 0xaa);
   const dtxFrame = Buffer.from([0xf8, 0x00, 0x01]);
   let partialText = '你能看一下最近的数据吗？我觉得';
+  let fakeNow = 10_000;
+  let partialUpdatedAt = 9_000;
   let endedReason = null;
 
   const vad = createAutoListenVad({
     device: vadDevice,
     audioCodec: { decodeOpusToPcm16: async () => loudPcm },
     getPartialTranscript: () => partialText,
+    getPartialUpdatedAt: () => partialUpdatedAt,
+    nowImpl: () => fakeNow,
     windowFrames: 2,
     minSpeechFrames: 2,
     noSpeechTimeoutMs: 5000,
-    inactivityTimeoutMs: 1200,
+    inactivityTimeoutMs: 3000,
     onSpeechEnd: (reason) => { endedReason = reason; },
   });
   vad.start();
@@ -368,27 +407,31 @@ test('semantic endpointing extends silence on incomplete clauses and fast-cuts c
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(vad.hasSpeech(), true);
 
-  // 18 DTX frames = 1080ms (> 900ms base, < 1500ms incomplete) -> must NOT cut off dangling "我觉得"
-  for (let i = 0; i < 18; i += 1) vadDevice.audioChunks.push(dtxFrame);
+  // 34 DTX frames = 2040ms (< 2500ms long incomplete threshold) -> must NOT cut off dangling "我觉得"
+  for (let i = 0; i < 34; i += 1) vadDevice.audioChunks.push(dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, null, '1080ms pause on dangling clause "我觉得" must not prematurely end');
+  assert.equal(endedReason, null, '2040ms pause on long dangling clause "我觉得" must not prematurely end');
 
-  // User resumes speaking and completes the sentence -> silence resets, then 12 frames (720ms >= 650ms) fast-cuts
+  // User resumes speaking and finishes with a closing question -> threshold drops to 1100ms
   partialText = '你能看一下最近的数据吗？我觉得有点慢，对吗？';
+  partialUpdatedAt = 9_950; // just updated 50ms ago (< 350ms partialGraceMs)
   vadDevice.audioChunks.push(speechFrame, speechFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
 
-  for (let i = 0; i < 10; i += 1) vadDevice.audioChunks.push(dtxFrame); // 600ms < 650ms
+  // 20 DTX frames = 1200ms (>= 1100ms), but partial just updated 50ms ago -> partialGraceMs holds off cutoff!
+  for (let i = 0; i < 20; i += 1) vadDevice.audioChunks.push(dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, null, '600ms silence should stay active before 650ms complete threshold');
+  assert.equal(endedReason, null, 'fresh ASR partial within 350ms grace window must hold off premature silence end');
 
-  vadDevice.audioChunks.push(dtxFrame, dtxFrame); // 720ms >= 650ms
+  // Advance clock past partialGraceMs (400ms since last partial) + 2 more DTX frames -> ends cleanly
+  fakeNow = 10_400;
+  vadDevice.audioChunks.push(dtxFrame, dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(endedReason, 'silence', '720ms silence on complete question must fast-cut');
+  assert.equal(endedReason, 'silence', 'settled closing question should end cleanly after 1100ms');
   vad.stop();
 });
 
@@ -776,4 +819,313 @@ test('auto mode resumes listening on empty STT transcript while explicit listen:
   dev.sendJson({ type: 'listen', state: 'stop' });
   await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
   assert.equal(gateway.getStatus().connectedDevices[0].listening, false, 'explicit listen:stop must stop listening in auto mode');
+});
+
+test('auto mode aborts idle streaming ASR on no_speech and wakes fresh ASR with bounded pre-roll replay on real speech', async (t) => {
+  const speechPcm = makePcm16Tone(500, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  const sessions = [];
+
+  const streamingAsrManager = {
+    isAvailable: () => true,
+    startSession(_device, { onPartial } = {}) {
+      const rec = { chunks: [], aborted: false, finished: false };
+      sessions.push(rec);
+      return {
+        backend: 'volcengine',
+        pushChunk(c) { rec.chunks.push(c); },
+        abort() { rec.aborted = true; },
+        async finish() {
+          rec.finished = true;
+          onPartial?.('空闲重启后正常识别');
+          return { ok: true, text: '空闲重启后正常识别', provider: 'volcengine-ws', usedStreaming: true };
+        },
+      };
+    },
+  };
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[1] === 0x44) ? speechPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x09, 0x0a])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    getAsrProvider: () => 'volcengine',
+    async synthesize() {
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    pipelineMode: 'echo',
+    speechProvider,
+    audioCodec,
+    streamingAsrManager,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, preRollFrames: 3, silenceDurationMs: 180, noSpeechTimeoutMs: 500, inactivityTimeoutMs: 2000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-idle-asr-reset' });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  assert.equal(sessions.length, 1, 'initial ASR session starts on listen:start');
+
+  // Stream idle frames past noSpeechTimeoutMs (500ms) -> idle ASR session MUST abort
+  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  await new Promise((r) => setTimeout(r, 620));
+  assert.equal(sessions[0].aborted, true, 'idle ASR session must be aborted on no_speech to prevent stale buffer accumulation');
+
+  // More silent frames during idle must NOT start a new ASR session
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  dev.sendBinary(Buffer.alloc(32, 0x00));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(sessions.length, 1);
+
+  // Real speech arrives -> fresh ASR session starts onSpeechStart, replays bounded pre-roll + speech frames, and transcribes cleanly
+  dev.sendBinary(Buffer.alloc(32, 0x44));
+  dev.sendBinary(Buffer.alloc(32, 0x44));
+  await new Promise((r) => setTimeout(r, 40));
+  for (let i = 0; i < 5; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'stt' && m.text === '空闲重启后正常识别');
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sessions.length, 2, 'fresh ASR session must wake when speech resumes');
+  assert.equal(sessions[1].finished, true);
+  assert.ok(sessions[1].chunks.length >= 2 && sessions[1].chunks.length <= 12, `replayed pre-roll + speech should be bounded, got ${sessions[1].chunks.length}`);
+});
+
+test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinking, merges transcript, and recovers prefix on false-positive noise', async (t) => {
+  const speechPcm = makePcm16Tone(4000, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  const sentTurns = [];
+  const stoppedSessions = [];
+  const transcribeTexts = [
+    '不是，我的意思你你可能太长对话的频',
+    '率太高了，我还没说完',
+    '小明在一个袋子里摸了十个球',
+    '', // false-positive noise on continuation -> must recover saved prefix!
+  ];
+  let sttIdx = 0;
+  let turn1Started = Promise.withResolvers();
+  let turn3Started = Promise.withResolvers();
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[1] === 0x55) ? speechPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x11, 0x12])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe() {
+      const text = transcribeTexts[sttIdx] ?? '';
+      sttIdx += 1;
+      return { text, confidence: text ? 0.96 : 0 };
+    },
+    async synthesize() {
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+  const hubClient = {
+    async sendTurn(sessionId, opts) {
+      sentTurns.push({ sessionId, prompt: opts.prompt });
+      if (sentTurns.length === 1) turn1Started.resolve();
+      if (sentTurns.length === 3) turn3Started.resolve();
+      return { turnId: `t_cont_${sentTurns.length}` };
+    },
+    async waitForTurnReply(_sessionId, turnId, { signal } = {}) {
+      // Premature turns (#1 and #3) think slowly so user continuation arrives before tts:start
+      const delayMs = (turnId === 't_cont_1' || turnId === 't_cont_3') ? 1500 : 20;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, delayMs);
+        signal?.addEventListener?.('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
+      });
+      return { status: 'completed', content: turnId === 't_cont_2' ? '收到，完整句子我听明白了。' : '好的，十个球我记住了。' };
+    },
+    async stopTurn(sessionId) {
+      stoppedSessions.push(sessionId);
+    },
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    defaultSessionId: 's_cont_test',
+    pipelineMode: 'agent',
+    speechProvider,
+    hubClient,
+    audioCodec,
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 3000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-continuation' });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  // Case 1: User speaks Part 1 -> VAD cuts -> LLM #1 starts thinking -> user resumes Part 2 BEFORE tts:start!
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+
+  // Part 1 speech + silence
+  dev.sendBinary(Buffer.alloc(32, 0x55));
+  dev.sendBinary(Buffer.alloc(32, 0x55));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await turn1Started.promise;
+  // Premature TTS must NOT have started yet
+  assert.equal(dev.textMessages.some((m) => m.type === 'tts' && m.state === 'start'), false);
+
+  // User continues speaking Part 2 (4 speech frames >= minSpeechFrames=3 in continuationWatch)
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
+  await new Promise((r) => setTimeout(r, 40));
+  // Now user finishes Part 2 with silence (>= longUtterance threshold ~254ms -> 6 frames = 360ms)
+  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('完整句子我听明白了'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  assert.equal(sentTurns.length, 2, 'premature turn #1 should be superseded by merged turn #2');
+  assert.ok(sentTurns[1].prompt.includes('不是，我的意思你你可能太长对话的频率太高了，我还没说完'), `merged prompt mismatch: ${sentTurns[1].prompt}`);
+  assert.ok(stoppedSessions.includes('s_cont_test'), 'premature LLM turn must be cancelled via stopTurn');
+  assert.equal(gateway.getStatus().telemetry.continuations, 1);
+  assert.ok(gateway.getStatus().lastDiagnostics.lastContinuationAt);
+
+  // Case 2: False-positive continuation sound whose STT is empty MUST recover saved prefix instead of dropping it
+  dev.textMessages.length = 0;
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  dev.sendBinary(Buffer.alloc(32, 0x55));
+  dev.sendBinary(Buffer.alloc(32, 0x55));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await turn3Started.promise;
+  // False-positive sound triggers continuation watch, followed by silence -> STT returns ''
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
+  await new Promise((r) => setTimeout(r, 40));
+  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('十个球我记住了'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sentTurns.length, 4);
+  assert.ok(sentTurns[3].prompt.includes('小明在一个袋子里摸了十个球'), 'saved prefix must never be dropped on empty continuation STT');
+});
+
+test('pre-TTS continuation capture during in-flight STT merges raw audio into a single Hub turn', async (t) => {
+  const speechPcm = makePcm16Tone(4000, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  const sentTurns = [];
+  const wavSizes = [];
+  let firstSttEntered = Promise.withResolvers();
+  let releaseFirstStt = Promise.withResolvers();
+  let sttCalls = 0;
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[1] === 0x66) ? speechPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x21, 0x22])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe(wavBuf) {
+      sttCalls += 1;
+      wavSizes.push(wavBuf.length);
+      if (sttCalls === 1) {
+        firstSttEntered.resolve();
+        await releaseFirstStt.promise;
+        return { text: '被中止的半句', confidence: 0.9 };
+      }
+      return { text: '一整段完整合并后的长语音', confidence: 0.98 };
+    },
+    async synthesize() {
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+  const hubClient = {
+    async sendTurn(sessionId, opts) {
+      sentTurns.push({ sessionId, prompt: opts.prompt });
+      return { turnId: `t_raw_${sentTurns.length}` };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: '一次到位，没抢话。' };
+    },
+    async stopTurn() {},
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    defaultSessionId: 's_raw_merge',
+    pipelineMode: 'agent',
+    speechProvider,
+    hubClient,
+    audioCodec,
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 3000 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const dev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-raw-merge' });
+  t.after(() => dev.close());
+
+  dev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+
+  // Part 1 triggers VAD -> enters slow STT #1
+  dev.sendBinary(Buffer.alloc(32, 0x66));
+  dev.sendBinary(Buffer.alloc(32, 0x66));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  await firstSttEntered.promise;
+
+  // User resumes speaking WHILE STT #1 is still in flight
+  for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x66));
+  await new Promise((r) => setTimeout(r, 40));
+  releaseFirstStt.resolve();
+  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('一次到位'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  assert.equal(sentTurns.length, 1, 'Hub must receive ONLY ONE turn when user continues before STT completes');
+  assert.ok(sentTurns[0].prompt.includes('一整段完整合并后的长语音'));
+  assert.ok(wavSizes.length === 2 && wavSizes[1] >= wavSizes[0], 'second STT must include merged raw audio from Part 1 + Part 2');
 });

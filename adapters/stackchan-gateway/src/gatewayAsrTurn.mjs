@@ -6,6 +6,7 @@ import { prepareUplinkWav } from './audioCodec.mjs';
 import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
+import { joinContinuationTranscript } from './vad.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -56,6 +57,10 @@ export function createGatewayAsrTurnHandler({
   abortDeviceAsr,
   releaseDialogFocus,
   resumeAutoListening,
+  startContinuationWatch = null,
+  stopContinuationWatch = null,
+  resetContinuationState = null,
+  resumeContinuationListening = null,
   schedulePostTurn,
   getDevicePipelineMode,
   getSpeechProvider,
@@ -253,12 +258,16 @@ export function createGatewayAsrTurnHandler({
 
   return async function handleListenStop(device, msg) {
     const inlineText = String(msg?.text || '').trim();
-    if (!device.listening && device.audioChunks.length === 0 && !inlineText) {
+    const savedPrefix = String(device.continuationPrefix || '').trim();
+    device.continuationPrefix = '';
+    if (!device.listening && device.audioChunks.length === 0 && !inlineText && !savedPrefix) {
+      stopContinuationWatch?.(device);
       abortDeviceAsr(device);
       releaseDialogFocus(device, 'empty');
       return;
     }
     stopDeviceVad(device);
+    stopContinuationWatch?.(device);
     const asrSession = device.asrSession;
     device.asrSession = null;
     device.listening = false;
@@ -270,12 +279,16 @@ export function createGatewayAsrTurnHandler({
     const vadReason = String(msg?.vadReason || 'manual');
     device.lastVadReason = vadReason;
     lastDiagnostics.lastVadReason = vadReason;
+    if (explicitStop) {
+      device.continuationCount = 0;
+      device.continuationMode = false;
+    }
 
     const rawChunks = device.audioChunks;
     device.audioChunks = [];
     device.audioBytes = 0;
 
-    if (vadReason === 'no_speech' && !inlineText) {
+    if (vadReason === 'no_speech' && !inlineText && !savedPrefix) {
       asrSession?.abort?.();
       if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
         resumeAutoListening(device);
@@ -294,8 +307,12 @@ export function createGatewayAsrTurnHandler({
     hardwareCtrl.setFeedbackState(device, 'thinking');
 
     const turnStartedAt = Date.now();
+    const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
+    const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
     let sttMs = 0, wavLen = 0, uplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '';
+    let resolvedTranscript = '';
+    let continuationTriggered = false;
     let cueHandle = null;
     const stopActiveCue = async () => {
       if (!cueHandle) return;
@@ -304,29 +321,84 @@ export function createGatewayAsrTurnHandler({
       h.cancel();
       await h.waitForIdle();
     };
+    const canWatchContinuation = !explicitStop
+      && !(vadReason === 'no_speech' && savedPrefix)
+      && device.mode === 'auto'
+      && (vadReason === 'silence' || vadReason === 'inactivity')
+      && getDevicePipelineMode(device) === 'agent'
+      && !werewolf.isActive()
+      && typeof startContinuationWatch === 'function'
+      && typeof resumeContinuationListening === 'function';
+    if (canWatchContinuation) {
+      startContinuationWatch(device, {
+        onContinued: (carriedChunks) => {
+          if (continuationTriggered || abortController.signal.aborted || device.activeTurnAbort !== abortController) return;
+          continuationTriggered = true;
+          telemetry.continuations = (telemetry.continuations || 0) + 1;
+          lastDiagnostics.lastContinuationAt = new Date().toISOString();
+          logger?.info?.(
+            `[stackchan-gateway] User continued speaking pre-TTS (sttDone=${Boolean(resolvedTranscript)}, carriedFrames=${carriedChunks.length})`,
+          );
+          const sessionToStop = device.activeTurnSessionId || currentTurnSessionId || '';
+          const activeCue = cueHandle;
+          cueHandle = null;
+          activeCue?.cancel?.();
+          device.activeTurnAbort = null;
+          device.activeTurnSessionId = '';
+          abortController.abort(new Error('User continued speaking'));
+          asrSession?.abort?.();
+          if (sessionToStop && typeof hubClient?.stopTurn === 'function') {
+            void hubClient.stopTurn(sessionToStop).catch((err) => {
+              logger?.warn?.(`[stackchan-gateway] stopTurn on continuation failed: ${err?.message || err}`);
+            });
+          }
+          if (resolvedTranscript) {
+            resumeContinuationListening(device, {
+              carriedChunks,
+              prefixText: resolvedTranscript,
+              priorAudioMs,
+            });
+          } else {
+            resumeContinuationListening(device, {
+              carriedChunks,
+              prefixText: savedPrefix,
+              priorAudioMs,
+              rawPrefixChunks: rawChunks,
+            });
+          }
+        },
+      });
+    }
     try {
       let transcript = inlineText;
       let sttResult = null;
-      if (!transcript && rawChunks.length > 0 && (speechProvider?.configured || asrSession)) {
+      if (!transcript && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || asrSession)) {
         const sttOut = await runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt });
-        if (sttOut.aborted || sttOut.failed) return;
+        if (sttOut.aborted || sttOut.failed || continuationTriggered) return;
         ({ transcript, sttResult, sttMs, wavLen, uplinkWav, speakerMatch, asrTurnSummary } = sttOut);
       } else {
         asrSession?.abort?.();
       }
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || continuationTriggered) return;
 
-      device.conn.sendJson(buildSttMessage(transcript));
-      if (!transcript) {
+      const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
+      if (isNoiseOrEmpty && savedPrefix) {
+        transcript = savedPrefix;
+        stopContinuationWatch?.(device);
+      } else if (!isNoiseOrEmpty && savedPrefix) {
+        transcript = joinContinuationTranscript(savedPrefix, transcript);
+      } else if (!transcript) {
+        device.conn.sendJson(buildSttMessage(''));
+        stopContinuationWatch?.(device);
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
           resumeAutoListening(device);
           return;
         }
         hardwareCtrl.setFeedbackState(device, 'idle');
         return;
-      }
-
-      if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
+      } else if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
+        device.conn.sendJson(buildSttMessage(transcript));
+        stopContinuationWatch?.(device);
         telemetry.noiseFiltered = (telemetry.noiseFiltered || 0) + 1;
         lastDiagnostics.lastNoiseDroppedText = transcript.slice(0, 40);
         lastDiagnostics.lastNoiseDroppedAt = new Date().toISOString();
@@ -339,12 +411,18 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
+      resolvedTranscript = transcript;
+      if (abortController.signal.aborted || continuationTriggered) return;
+      device.conn.sendJson(buildSttMessage(transcript));
+
       const effectivePipelineMode = getDevicePipelineMode(device);
       if (effectivePipelineMode === 'stt_only') {
+        resetContinuationState?.(device);
         hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
       if (effectivePipelineMode === 'echo') {
+        resetContinuationState?.(device);
         const echoText = `听到你说：${transcript}`;
         if (!device.pipelineModeOverride) {
           clearStaleWerewolfUi();
@@ -356,18 +434,21 @@ export function createGatewayAsrTurnHandler({
 
       const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl, homeworkActive: Boolean(homework?.isActive?.()) });
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
+        resetContinuationState?.(device);
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
 
       if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        resetContinuationState?.(device);
         const wwRes = await werewolf.handleVoiceInput(transcript);
         if (wwRes?.unbound) clearWerewolfUi();
         return;
       }
 
       if (layer1Cmd.matched) {
+        resetContinuationState?.(device);
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
@@ -378,6 +459,7 @@ export function createGatewayAsrTurnHandler({
 
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
+        resetContinuationState?.(device);
         await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
         return;
       }
@@ -396,6 +478,7 @@ export function createGatewayAsrTurnHandler({
         signal: abortController.signal,
         volume: hardwareCtrl.getVolume(),
         isDeepOrTool: turnExec.effectivePreset === 'deep' || turnExec.toolEscaped,
+        onBeforeSpeak: () => resetContinuationState?.(device),
       }) || null;
       const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
       if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
@@ -421,14 +504,18 @@ export function createGatewayAsrTurnHandler({
         device,
         signal: abortController.signal,
       });
-      if (!dispatched || abortController.signal.aborted) return;
+      if (!dispatched || abortController.signal.aborted || continuationTriggered) return;
       currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
       const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
-        onBeforeFirstSpeech: cueHandle ? stopActiveCue : null,
+        onBeforeFirstSpeech: async () => {
+          resetContinuationState?.(device);
+          if (cueHandle) await stopActiveCue();
+        },
         onToolEvent: (ev) => {
+          if (cueHandle) resetContinuationState?.(device);
           cueHandle?.triggerToolCue?.(ev);
           const label = String(ev?.label || '').trim();
           if (label) {
@@ -437,6 +524,7 @@ export function createGatewayAsrTurnHandler({
         },
         logger, agentDispatchAt,
       });
+      if (continuationTriggered || abortController.signal.aborted) return;
       telemetry.turns += 1;
       if (typeof recordGatewayE2eTurn === 'function') {
         telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, {
@@ -464,19 +552,23 @@ export function createGatewayAsrTurnHandler({
       }
     } catch (err) {
       await stopActiveCue();
-      if (!abortController.signal.aborted) {
+      if (!abortController.signal.aborted && !continuationTriggered) {
         await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
       }
     } finally {
       await stopActiveCue();
-      if (device.activeTurnAbort === abortController) {
-        hardwareCtrl.stopPulse(device);
-        device.activeTurnAbort = null;
-        device.activeTurnSessionId = '';
-        device.suppressAutoListenUntil = 0;
-        if (!device.listening) {
-          releaseDialogFocus(device, 'turn_end');
-          schedulePostTurn('post_turn');
+      if (!continuationTriggered) {
+        stopContinuationWatch?.(device);
+        if (device.activeTurnAbort === abortController) {
+          resetContinuationState?.(device);
+          hardwareCtrl.stopPulse(device);
+          device.activeTurnAbort = null;
+          device.activeTurnSessionId = '';
+          device.suppressAutoListenUntil = 0;
+          if (!device.listening) {
+            releaseDialogFocus(device, 'turn_end');
+            schedulePostTurn('post_turn');
+          }
         }
       }
     }
