@@ -11,6 +11,7 @@ const { getStore } = require('./store');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { sendToGroup } = require('./webPubSub');
+const { decideTurnCompaction, extractSessionCompactionContext } = require('./compactionDecide');
 
 const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
 const TTFT_WARNING_MS = 45 * 1000;
@@ -70,7 +71,7 @@ function extractMessageTtftMs(msg) {
   return num;
 }
 
-function evaluateDirectPhaseRolloverRecommendation(session, messages = []) {
+function evaluateDirectPhaseRolloverRecommendation(session, messages = [], options = {}) {
   if (!isDirectChatPhaseSession(session) || isArchivedDirectPhase(session)) return null;
   const bytes = finiteNonNeg(session.journalBytes);
   const overJournal = bytes !== null && bytes >= JOURNAL_WARNING_BYTES;
@@ -91,13 +92,34 @@ function evaluateDirectPhaseRolloverRecommendation(session, messages = []) {
     }
   }
   const overTtft = slowCount >= TTFT_WARNING_MIN_SLOW;
-  if (!overJournal && !overTtft) return null;
-  const reason = overJournal && overTtft ? 'journal_and_ttft' : (overJournal ? 'journal_size' : 'slow_ttft');
+  const compactionContext = extractSessionCompactionContext(session, messages, options);
+  const compaction = compactionContext ? decideTurnCompaction(compactionContext) : null;
+  const overCompaction = Boolean(compaction?.shouldCompact);
+  if (!overJournal && !overTtft && !overCompaction) {
+    if (compaction && options?.includeDiagnostics === true) {
+      return {
+        recommended: false,
+        reason: compaction.reason,
+        overJournal: false,
+        overTtft: false,
+        overCompaction: false,
+        ttftSlowCount: slowCount,
+        ttftWindow: checkedCount,
+        maxTtftSec: 0,
+        compaction,
+      };
+    }
+    return null;
+  }
+  const reason = overJournal && overTtft
+    ? 'journal_and_ttft'
+    : (overJournal ? 'journal_size' : (overTtft ? 'slow_ttft' : 'compaction_pressure'));
   return {
     recommended: true,
     reason,
     overJournal,
     overTtft,
+    ...(compaction ? { overCompaction, compaction } : {}),
     ttftSlowCount: slowCount,
     ttftWindow: checkedCount,
     maxTtftSec: overTtft ? Math.round(maxSlowTtftMs / 1000) : 0,

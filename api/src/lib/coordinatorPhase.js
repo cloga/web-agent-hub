@@ -9,6 +9,7 @@ const { hasSuperMasterPhaseQueueWork, isOrdinarySuperMaster,
 const { rolloverSuperMaster, withSuperMasterLease } = require('./superMasterSessions');
 const { sendToGroup } = require('./webPubSub');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
+const { decideTurnCompaction, extractSessionCompactionContext } = require('./compactionDecide');
 
 function automaticPhaseInfo({ session, previousSession }) {
   return { sessionId: session.sessionId, previousSessionId: previousSession.sessionId,
@@ -106,5 +107,18 @@ async function rolloverCoordinatorAfterTurn(store, session) {
   }
 }
 
-module.exports = { prepareBackgroundCoordinatorPhase, prepareCoordinatorIngress, rolloverCoordinatorAfterTurn,
-  rolloverCoordinatorIfNeeded, withAutomaticPhase };
+function evaluateCoordinatorCompactionRecommendation(session, messages = [], options = {}) {
+  if (!session || session.archivedAt || !(isOrdinarySuperMaster(session) || isProjectCoordinator(session))) return null;
+  const compactionContext = extractSessionCompactionContext(session, messages, options);
+  if (!compactionContext) return null;
+  const compaction = decideTurnCompaction(compactionContext);
+  if (!compaction.shouldCompact && options?.includeDiagnostics !== true) return null;
+  return {
+    recommended: compaction.shouldCompact,
+    reason: compaction.shouldCompact ? 'compaction_pressure' : compaction.reason,
+    compaction,
+  };
+}
+
+module.exports = { evaluateCoordinatorCompactionRecommendation, prepareBackgroundCoordinatorPhase,
+  prepareCoordinatorIngress, rolloverCoordinatorAfterTurn, rolloverCoordinatorIfNeeded, withAutomaticPhase };

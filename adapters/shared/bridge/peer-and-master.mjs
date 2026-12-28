@@ -386,4 +386,269 @@ export const peerAndMasterMethods = {
     }
     await this._startOrQueueTurn(peerTurnEnv);
   },
+
+  async readRoomMessagePage({
+    sessionId,
+    messageId,
+    offset = 0,
+    limit = 8192,
+    expectedSha256 = '',
+    participantId = '',
+    ackOnEof = false,
+  } = {}) {
+    if (!sessionId || !messageId) {
+      return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Missing sessionId or messageId' };
+    }
+    const qs = new URLSearchParams({
+      offset: String(Math.max(0, Math.floor(Number(offset) || 0))),
+      limit: String(Math.max(1, Math.floor(Number(limit) || 8192))),
+    });
+    if (expectedSha256) qs.set('expectedSha256', String(expectedSha256));
+    if (participantId) qs.set('participantId', String(participantId));
+    if (ackOnEof) qs.set('ackOnEof', '1');
+    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/page?${qs.toString()}`;
+    try {
+      const resp = await this._fetchWithTimeout(url, {
+        method: 'GET',
+        headers: {
+          'X-Hub-Host-Token': this.hostToken,
+          'X-Hub-Host-Id': this.hostId,
+        },
+      }, this.httpTimeoutMs);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: resp.status,
+          code: data.code || `HTTP_${resp.status}`,
+          error: data.error || `HTTP ${resp.status}`,
+          ...data,
+        };
+      }
+      return { ok: true, status: resp.status, ...data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        code: 'NETWORK_ERROR',
+        error: err && err.message ? err.message : 'Network error reading message page',
+      };
+    }
+  },
+
+  async readRoomArtifactPage({
+    sessionId,
+    artifactId,
+    offset = 0,
+    limit = 8192,
+    expectedSha256 = '',
+  } = {}) {
+    if (!sessionId || !artifactId) {
+      return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Missing sessionId or artifactId' };
+    }
+    const qs = new URLSearchParams({
+      offset: String(Math.max(0, Math.floor(Number(offset) || 0))),
+      limit: String(Math.max(1, Math.floor(Number(limit) || 8192))),
+    });
+    if (expectedSha256) qs.set('expectedSha256', String(expectedSha256));
+    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/page?${qs.toString()}`;
+    try {
+      const resp = await this._fetchWithTimeout(url, {
+        method: 'GET',
+        headers: {
+          'X-Hub-Host-Token': this.hostToken,
+          'X-Hub-Host-Id': this.hostId,
+        },
+      }, this.httpTimeoutMs);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: resp.status,
+          code: data.code || `HTTP_${resp.status}`,
+          error: data.error || `HTTP ${resp.status}`,
+          ...data,
+        };
+      }
+      return { ok: true, status: resp.status, ...data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        code: 'NETWORK_ERROR',
+        error: err && err.message ? err.message : 'Network error reading artifact page',
+      };
+    }
+  },
+
+  async ackParticipantReadCursor({ sessionId, participantId, readMessageIds = [] } = {}) {
+    if (!sessionId || !participantId) {
+      return { ok: false, status: 400, error: 'Missing sessionId or participantId' };
+    }
+    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/cursors/${encodeURIComponent(participantId)}`;
+    try {
+      const resp = await this._fetchWithTimeout(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hub-Host-Token': this.hostToken,
+          'X-Hub-Host-Id': this.hostId,
+        },
+        body: JSON.stringify({
+          readMessageIds: Array.isArray(readMessageIds) ? readMessageIds : [],
+        }),
+      }, this.httpTimeoutMs);
+      const data = await resp.json().catch(() => ({}));
+      return resp.ok ? { ok: true, status: resp.status, ...data } : { ok: false, status: resp.status, ...data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: err && err.message ? err.message : 'Network error acknowledging read cursor',
+      };
+    }
+  },
+
+  async readRoomMessageFull({
+    sessionId,
+    messageId,
+    expectedSha256 = '',
+    pageSizeBytes = 8192,
+    maxPages = 64,
+    participantId = '',
+    ackOnEof = false,
+  } = {}) {
+    const chunks = [];
+    let offset = 0;
+    let pinnedSha = expectedSha256 || '';
+    let totalBytes = 0;
+    let pagesRead = 0;
+
+    while (pagesRead < maxPages) {
+      const page = await this.readRoomMessagePage({
+        sessionId,
+        messageId,
+        offset,
+        limit: pageSizeBytes,
+        expectedSha256: pinnedSha,
+        participantId,
+        ackOnEof,
+      });
+      if (!page.ok) {
+        return {
+          ok: false,
+          complete: false,
+          status: page.status || 0,
+          code: page.code || 'READ_ERROR',
+          error: page.error || 'Failed to read message page',
+          partialBytes: offset,
+          pagesRead,
+        };
+      }
+      pagesRead += 1;
+      if (page.sha256) pinnedSha = pinnedSha || page.sha256;
+      totalBytes = Number.isFinite(Number(page.totalBytes)) ? Number(page.totalBytes) : totalBytes;
+      chunks.push(String(page.content || ''));
+      if (page.eof || !page.hasMore) {
+        return {
+          ok: true,
+          complete: true,
+          content: chunks.join(''),
+          totalBytes,
+          sha256: pinnedSha,
+          pagesRead,
+        };
+      }
+      const nextOffset = Number(page.nextOffset);
+      if (!Number.isInteger(nextOffset) || nextOffset <= offset) {
+        return {
+          ok: false,
+          complete: false,
+          status: 500,
+          code: 'INVALID_PAGINATION',
+          error: 'Pagination cursor did not advance',
+          partialBytes: offset,
+          pagesRead,
+        };
+      }
+      offset = nextOffset;
+    }
+
+    return {
+      ok: false,
+      complete: false,
+      status: 0,
+      code: 'MAX_PAGES_EXCEEDED',
+      error: `Message exceeded max ${maxPages} pages`,
+      partialBytes: offset,
+      pagesRead,
+    };
+  },
+
+  async _hydrateGroupTimeline({ sessionId, participantId, groupTimeline, onTool } = {}) {
+    if (!groupTimeline || typeof groupTimeline !== 'object') {
+      return { appendix: '', confirmedReadMessageIds: [], unreadWarnings: [] };
+    }
+    const confirmed = new Set(
+      Array.isArray(groupTimeline.inlinedMessageIds)
+        ? groupTimeline.inlinedMessageIds.filter(Boolean)
+        : [],
+    );
+    const indexedMessages = Array.isArray(groupTimeline.indexedMessages)
+      ? groupTimeline.indexedMessages.filter((m) => m && m.messageId)
+      : [];
+    if (indexedMessages.length === 0) {
+      return { appendix: '', confirmedReadMessageIds: Array.from(confirmed), unreadWarnings: [] };
+    }
+
+    const pageSizeBytes = Number(groupTimeline.pageSizeBytes) || 8192;
+    const maxToHydrate = Math.max(1, Number(this.maxHydratedTimelineMessages) || 16);
+    if (typeof onTool === 'function') {
+      onTool(`正在按需分页读取 ${Math.min(indexedMessages.length, maxToHydrate)} 条未载入群消息…`);
+    }
+
+    const sections = [];
+    const unreadWarnings = [];
+    for (let i = 0; i < indexedMessages.length; i += 1) {
+      const entry = indexedMessages[i];
+      if (i >= maxToHydrate) {
+        const warn = `seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | 原因=超出单轮自动拉取上限`;
+        unreadWarnings.push({ messageId: entry.messageId, code: 'DEFERRED', reason: warn });
+        sections.push(
+          `### [未读全 / 未核实] ${warn}\n（此消息尚未载入，游标未推进；禁止将其当成“没说过”，回复中必须显式标注「未读全 / 未核实」。）`,
+        );
+        continue;
+      }
+
+      const full = await this.readRoomMessageFull({
+        sessionId,
+        messageId: entry.messageId,
+        expectedSha256: entry.sha256 || '',
+        pageSizeBytes,
+        participantId,
+        ackOnEof: false,
+      });
+      if (full.ok && full.complete) {
+        confirmed.add(entry.messageId);
+        sections.push(
+          `### [已分页读全] seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | ${full.totalBytes} B (${full.pagesRead} 页)\n${full.content}`,
+        );
+      } else {
+        const reason = `${full.code || full.status || 'READ_ERROR'}: ${full.error || '读取失败'}`;
+        unreadWarnings.push({ messageId: entry.messageId, code: full.code || 'READ_ERROR', reason });
+        sections.push(
+          `### [未读全 / 未核实] seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | 原因=${reason}\n（分页读取未完成，游标未推进；禁止将此消息当成“没说过”，回复中必须显式标注「未读全 / 未核实」。）`,
+        );
+      }
+    }
+
+    const appendix = sections.length > 0
+      ? `[按需分页读取的群时间线原文]\n${sections.join('\n\n')}`
+      : '';
+    return {
+      appendix,
+      confirmedReadMessageIds: Array.from(confirmed),
+      unreadWarnings,
+    };
+  },
 };

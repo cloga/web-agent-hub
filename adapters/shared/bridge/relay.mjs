@@ -645,6 +645,7 @@ export const relayMethods = {
       ...(usageEligible && this.adapterType === 'copilot-cli' && result?.copilotUsage
         ? { copilotUsage: result.copilotUsage } : {}),
     };
+    const terminalMark = waiting ? '?' : (deliveryFields?.deliveryState === 'has_result' ? '✓' : '!');
 
     if (this._isRelayOnlyTurn(payload, sessionId)) {
       if (effectiveExternalSessionId) {
@@ -710,37 +711,45 @@ export const relayMethods = {
         relayOnly: true,
       });
       void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: requestedModel, modelObserved: confirmedModel, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
+      activeState?.rearviewChain?.close(terminalMark);
       return;
     }
 
     const persistStartedAt = Date.now();
-    const persisted = await this._persistMessageWithRetry(sessionId, {
-      ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
-      turnId,
-      role: 'assistant',
-      ...(!waiting
-        ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
-      content: completionText,
-      ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(completionText)
-        ? { deliveryEvidence } : {}),
-      attachments: outputAttachments,
-      ...enrichmentFields,
-      durationMs,
-      ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
-      ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
-      // Snapshot rows contain only bounded display metadata, never tool inputs or outputs.
-      ...(directToolOnly ? { toolEvents: activeState.trace.snapshot().tools } : {}),
-      turnTelemetry,
-      ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
-      ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
-      ...(participantId ? { participantId } : {}),
-      ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
-      ...nativeContextReceiptFields(nativeContextEligible, result),
-      ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
-      ...(requestedModel ? { requestedModel } : {}),
-      modelConfirmed,
-      ...deliveryFields,
-    }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
+    let persisted;
+    try {
+      persisted = await this._persistMessageWithRetry(sessionId, {
+        ...(!waiting ? mainWorkOrderReceiptFields(deliveryBinding, turnId) : {}),
+        turnId,
+        role: 'assistant',
+        ...(!waiting
+          ? { status: deliveryFields.deliveryState === 'has_result' ? 'completed' : 'failed' } : {}),
+        content: completionText,
+        ...(deliveryEvidence && deliveryFields.deliveryState === 'has_result' && !/\[WORK_ORDER_BLOCKED\]/i.test(completionText)
+          ? { deliveryEvidence } : {}),
+        attachments: outputAttachments,
+        ...enrichmentFields,
+        durationMs,
+        ...(recordedTriageDecision ? { triageDecision: recordedTriageDecision } : {}),
+        ...(toolTrace.traceIncomplete ? {} : { toolCallCount: toolTrace.totalCount }),
+        // Snapshot rows contain only bounded display metadata, never tool inputs or outputs.
+        ...(directToolOnly ? { toolEvents: activeState.trace.snapshot().tools } : {}),
+        turnTelemetry,
+        ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
+        ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
+        ...(participantId ? { participantId } : {}),
+        ...(effectiveExternalSessionId ? { externalSessionId: effectiveExternalSessionId } : {}),
+        ...nativeContextReceiptFields(nativeContextEligible, result),
+        ...(confirmedModel ? { effectiveModel: confirmedModel } : {}),
+        ...(requestedModel ? { requestedModel } : {}),
+        modelConfirmed,
+        ...deliveryFields,
+      }, waiting ? waitPersistOptions : { maxAttempts: 5, baseDelayMs: 1000 });
+      activeState?.rearviewChain?.markWaypoint('persist', '✓');
+    } catch (persistErr) {
+      activeState?.rearviewChain?.markWaypoint('persist', '!');
+      throw persistErr;
+    }
     const persistMs = Math.max(0, Date.now() - persistStartedAt);
     const doneTurnTelemetry = { ...turnTelemetry, persistMs };
     turnTrace.finish({
@@ -755,6 +764,7 @@ export const relayMethods = {
       toolCalls: turnTelemetry.toolCalls,
       toolFailures: turnTelemetry.toolFailures,
     });
+    activeState?.rearviewChain?.close(terminalMark);
 
     if (waiting) {
       this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });

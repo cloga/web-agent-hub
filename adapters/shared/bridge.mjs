@@ -17,6 +17,13 @@ import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEdit
 import { collectNewDeliverables, extractReferencedDeliverables, formatAttachmentPromptPrefix, uploadDeliverables } from './attachments.mjs';
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
 import { createTurnTraceTracker } from './turnTrace.mjs';
+import {
+  createRearviewLedger,
+  observeRearviewApprovalOutcome,
+  observeRearviewQuestionError,
+  observeRearviewSubagentEvent,
+  observeRearviewToolLifecycle,
+} from './rearview.mjs';
 import { createTurnRunawayGuard } from './runawayGuard.mjs';
 import { buildTurnStepTelemetry, createSubagentStepCounter, recordSubagentToolTrace } from './stepTelemetry.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
@@ -165,7 +172,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.135',
+    version = '0.2.136',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -228,6 +235,8 @@ export class WebAgentHubBridge {
     githubBindings = {},
     inspectGitWorkspaceImpl = inspectGitWorkspace,
     runTurnPreflightImpl = runTurnPreflight,
+    rearview = null,
+    rearviewOptions = {},
   }) {
     this.hubUrl = String(hubUrl || '').replace(/\/+$/, '');
     this.hostId = String(hostId || 'home-pc');
@@ -280,6 +289,7 @@ export class WebAgentHubBridge {
       workspaces: this.workspaceMode === 'local' ? Object.values(this.workspacesMap) : [],
       managedRoot: this.workspaceMode === 'local' ? this.managedReposRoot : '',
     });
+    this.rearview = rearview || createRearviewLedger({ ...rearviewOptions, logger: this.logger });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatCollectTimeoutMs = Math.max(100, Number(heartbeatCollectTimeoutMs) || 8000);
@@ -1138,6 +1148,8 @@ export class WebAgentHubBridge {
       if (!(limit > 0) || idleMs < limit || approvals.has(turnId)) continue;
       entry.reaped = true;
       reaped.push(turnId);
+      entry.activityState?.rearviewChain?.markWaypoint('cancel', '?');
+      entry.activityState?.rearviewChain?.close('?');
       this.activeTurns.delete(turnId);
       const queueKey = resolveTurnQueueKey(entry.sessionId, entry.participantId);
       const steeredTurnIds = [...(entry.steeredTurnIds || [])].slice(0, 10);
@@ -1238,6 +1250,8 @@ export class WebAgentHubBridge {
       if (state.closing) return this.activeTurns.get(state.turnId)?.settledPromise;
       state.closing = true;
       state.interrupted = true;
+      state.rearviewChain?.markWaypoint('cancel', '?');
+      state.rearviewChain?.close('?');
       const wasCancelled = state.signal?.aborted === true;
       state.cancel?.();
       const steeredTurnIds = [...(state.steeredTurnIds || [])].slice(0, 10);
@@ -1362,21 +1376,29 @@ export class WebAgentHubBridge {
       pending.reject(new Error('Web hub bridge stopped before user answered.'));
     }
     this.pendingQuestions.clear();
+    for (const entry of [...this._preparingTurns.values(), ...this.activeTurns.values()]) {
+      try { entry?.cancel?.(); } catch {}
+    }
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
+    this.rearview?.dispose?.();
   }
 
   async requestWebApproval({ sessionId, participantId = '', turnId, member, toolName, title = '', summary, permissionRequest, executionMode = 'hitl', localEditPolicy = '', forcePrompt = false, timeoutMs = 300000, signal }) {
-    if (signal && signal.aborted) return 'cancelled';
-    if (executionMode === 'no_tools') return 'rejected';
+    const recordApproval = (outcome) => {
+      observeRearviewApprovalOutcome(this.activeTurns.get(turnId)?.activityState?.rearviewChain, outcome);
+      return outcome;
+    };
+    if (signal && signal.aborted) return recordApproval('cancelled');
+    if (executionMode === 'no_tools') return recordApproval('rejected');
     if (!forcePrompt && (executionMode === 'readonly' || isSuperMasterRestrictedLocalEditPolicy(localEditPolicy))) {
-      return isPermissionAllowedUnderLocalEditPolicy({ ...permissionRequest, toolName }, 'readonly')
+      return recordApproval(isPermissionAllowedUnderLocalEditPolicy({ ...permissionRequest, toolName }, 'readonly')
         ? 'allowed-once'
-        : 'rejected';
+        : 'rejected');
     }
-    if (!forcePrompt && executionMode === 'autopilot') return 'allowed-once';
+    if (!forcePrompt && executionMode === 'autopilot') return recordApproval('allowed-once');
 
     if (!forcePrompt) {
       const effectivePolicy = executionMode === 'readonly'
@@ -1385,8 +1407,8 @@ export class WebAgentHubBridge {
       const decision = evaluateApprovalPolicy({
         approvalPolicy: effectivePolicy, role: member && member.role, toolName, summary,
       });
-      if (decision.action === 'allow') return 'allowed-once';
-      if (decision.action === 'reject') return 'rejected';
+      if (decision.action === 'allow') return recordApproval('allowed-once');
+      if (decision.action === 'reject') return recordApproval('rejected');
     }
 
     const approvalId = `apr_${crypto.randomBytes(6).toString('hex')}`;
@@ -1399,7 +1421,7 @@ export class WebAgentHubBridge {
         if (signal) signal.removeEventListener('abort', onAbort);
         this.pendingApprovals.delete(approvalId);
         this._touchTurnActivity(turnId);
-        resolve(outcome);
+        resolve(recordApproval(outcome));
         this._checkDrainComplete();
       };
       const onAbort = () => finish('cancelled');
@@ -1421,7 +1443,9 @@ export class WebAgentHubBridge {
   }
 
   async requestWebQuestions({ sessionId, participantId = '', turnId, questions, timeoutMs = 300000, signal }) {
+    const active = this.activeTurns.get(turnId);
     if (signal && signal.aborted) {
+      active?.activityState?.rearviewChain?.markWaypoint('question', '?');
       throw new Error('User question was aborted.');
     }
     const items = Array.isArray(questions) ? questions : [];
@@ -1430,7 +1454,6 @@ export class WebAgentHubBridge {
     }
 
     const questionId = `q_${crypto.randomBytes(6).toString('hex')}`;
-    const active = this.activeTurns.get(turnId);
     return new Promise((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
@@ -1443,12 +1466,14 @@ export class WebAgentHubBridge {
       const finishResolve = (val) => {
         if (settled) return;
         settled = true;
+        active?.activityState?.rearviewChain?.markWaypoint('question', '✓');
         cleanup();
         resolve(val);
       };
       const finishReject = (err) => {
         if (settled) return;
         settled = true;
+        observeRearviewQuestionError(active?.activityState?.rearviewChain, err, signal?.aborted === true);
         cleanup();
         reject(err);
       };
@@ -2328,10 +2353,22 @@ export class WebAgentHubBridge {
     } catch (error) {
       if (this._preparingTurns.get(env.turnId) !== activeState) throw error;
       if (activeState.interrupted) return;
+      if (activeState.rearviewChain && !activeState.rearviewChain.closed) {
+        if (abortController.signal.aborted) {
+          activeState.rearviewChain.markWaypoint('cancel', '✓');
+          activeState.rearviewChain.close('?');
+        } else {
+          activeState.rearviewChain.markWaypoint('turn', '!');
+          activeState.rearviewChain.close('!');
+        }
+      }
       this.logger.warn('[web-agent-hub] turn preparation failed:', error?.message || error);
       await this._reportUnstartedTurn(env, abortController.signal.aborted
         ? '已取消准备中的任务' : `任务准备失败：${error?.message || '未知错误'}`);
     } finally {
+      if (activeState.rearviewChain && !activeState.rearviewChain.closed) {
+        activeState.rearviewChain.close('?');
+      }
       interactiveWrap?.stop();
       this._preparingTurns.delete(env.turnId);
       if (this.activeSessionTurns.get(queueKey) === activeState) {
@@ -2376,7 +2413,12 @@ export class WebAgentHubBridge {
     activeState.relayOnly = isRelayOnly;
     const preflightInput = { executionMode, taskType: String(payload.taskType || '').trim().toLowerCase(), workOrderId: payload.workOrderId };
     const requiresPreflight = this.workspaceMode === 'local' && needsTurnPreflight(preflightInput);
+    const rearviewChain = this.rearview?.startChain?.({ sessionId }) || null;
+    rearviewChain?.markWaypoint('turn', '✓');
+    activeState.rearviewChain = rearviewChain;
     const reportPreflightFailure = async (reason) => {
+      rearviewChain?.markWaypoint('turn', '!');
+      rearviewChain?.close('!');
       const code = 'INFRA_PREFLIGHT_FAILED';
       const message = `[WORK_ORDER_BLOCKED] [${code}] ${reason}: host preflight failed before starting the runner.`;
       const turnTelemetry = interactiveTelemetry(Date.now() - activeState.startedAt);
@@ -2442,6 +2484,8 @@ export class WebAgentHubBridge {
     } catch (err) {
       const reason = workspacePreflightReason(err);
       if (requiresPreflight && reason) return reportPreflightFailure(reason);
+      rearviewChain?.markWaypoint('turn', '!');
+      rearviewChain?.close('!');
       const msg = err && err.message ? err.message : '工作目录校验失败';
       this.publishToSession(sessionId, 'turn.error', turnId, {
         message: msg,
@@ -2578,6 +2622,7 @@ export class WebAgentHubBridge {
       this._publishToolProgress(sessionId, turnId, label, {
         ...(participantId ? { participantId } : {}),
       }, lifecycle);
+      observeRearviewToolLifecycle(rearviewChain, lifecycle);
       if (lifecycle?.phase === 'start') {
         runawayGuard?.observeRootToolStart(lifecycle.name, lifecycle.id, lifecycle.runaway?.argsHash);
       } else if (lifecycle?.phase === 'finish') {
@@ -2586,9 +2631,16 @@ export class WebAgentHubBridge {
     };
     try {
       const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-      const downloaded = await this._prepareTurnAttachments(rawAttachments, workspaceDir, turnId, {
-        isRelayOnly, emitTool, ordinaryDirectChat,
-      });
+      let downloaded;
+      try {
+        downloaded = await this._prepareTurnAttachments(rawAttachments, workspaceDir, turnId, {
+          isRelayOnly, emitTool, ordinaryDirectChat,
+        });
+        if (rawAttachments.length > 0) rearviewChain?.markWaypoint('attachment', '✓');
+      } catch (attachErr) {
+        if (rawAttachments.length > 0) rearviewChain?.markWaypoint('attachment', '!');
+        throw attachErr;
+      }
       touchActivity();
       const timelineHydration = await this._hydrateGroupTimeline({
         sessionId,
@@ -2835,7 +2887,7 @@ export class WebAgentHubBridge {
         },
         ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
         ...(runawayGuard ? { runawayGuard } : {}),
-        onSubagentEvent: (event) => { recordSubagentToolTrace(subagentToolTrace, event, passiveStepCounter); return runawayGuard?.observeSubagentEvent(event); },
+        onSubagentEvent: (event) => { observeRearviewSubagentEvent(rearviewChain, event); recordSubagentToolTrace(subagentToolTrace, event, passiveStepCounter); return runawayGuard?.observeSubagentEvent(event); },
         ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
@@ -2869,12 +2921,18 @@ export class WebAgentHubBridge {
       const deliveryEvidence = prReadyTool?.finish();
       if (result && result.externalSessionId) dshSessionId = String(result.externalSessionId);
       batcher.dispose();
-      if (activeTurnEntry.reaped || activeState.interrupted) return;
+      if (activeTurnEntry.reaped || activeState.interrupted) {
+        rearviewChain?.markWaypoint('cancel', '?');
+        rearviewChain?.close('?');
+        return;
+      }
       if (activeState.runawayBreachError) {
         if (result?.text && !fullText) fullText = result.text;
         throw activeState.runawayBreachError;
       }
       if (abortController.signal.aborted) throw new Error('Turn cancelled before completion.');
+      activeState.providerCompleted = true;
+      rearviewChain?.markWaypoint('provider', '✓');
       touchActivity();
       const runnerText = result?.text || fullText;
       const finalText = [
@@ -2916,6 +2974,7 @@ export class WebAgentHubBridge {
         });
       }
       const outputAttachments = [...explicitAttachments, ...uploadedDeliverables];
+      if (outputAttachments.length > 0) rearviewChain?.markWaypoint('attachment', '✓');
       const effectiveExternalSessionId = (result && result.externalSessionId)
         ? String(result.externalSessionId)
         : (dshSessionId || '');
@@ -2994,6 +3053,8 @@ export class WebAgentHubBridge {
       interactiveWrap?.stop();
       batcher.dispose();
       if (activeTurnEntry.reaped || activeState.interrupted) {
+        rearviewChain?.markWaypoint('cancel', '?');
+        rearviewChain?.close('?');
         if (isRelayOnly) void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: payload.model, finishReason: 'stopped', durationMs: Math.max(0, Date.now() - startedAt), toolTrace: activeState.trace.summary() });
         return;
       }
@@ -3003,6 +3064,13 @@ export class WebAgentHubBridge {
       const effectiveExternalSessionId = String((err && err.externalSessionId) || dshSessionId || '').trim();
       const timedOut = runawayBreach ? false : Boolean(err && err.timedOut);
       const finishReason = timedOut ? 'timed_out' : (abortController.signal.aborted && !runawayBreach ? 'stopped' : 'failed');
+      if (finishReason === 'stopped') {
+        rearviewChain?.markWaypoint('cancel', '✓');
+        rearviewChain?.close('?');
+      } else {
+        if (!activeState.providerCompleted) rearviewChain?.markWaypoint('provider', '!');
+        rearviewChain?.close('!');
+      }
       const durationMs = Math.max(0, Date.now() - startedAt);
       const baseTurnTelemetry = interactiveTelemetry(durationMs);
       const stepTelemetry = buildTurnStepTelemetry(runawayGuard, subagentToolTrace, { passiveCounter: passiveStepCounter, rootToolCalls: activeState.trace.summary().totalCount });
@@ -3070,271 +3138,6 @@ export class WebAgentHubBridge {
       this.activeTurns.delete(turnId);
       if (resolveSettled) resolveSettled();
     }
-  }
-
-  async readRoomMessagePage({
-    sessionId,
-    messageId,
-    offset = 0,
-    limit = 8192,
-    expectedSha256 = '',
-    participantId = '',
-    ackOnEof = false,
-  } = {}) {
-    if (!sessionId || !messageId) {
-      return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Missing sessionId or messageId' };
-    }
-    const qs = new URLSearchParams({
-      offset: String(Math.max(0, Math.floor(Number(offset) || 0))),
-      limit: String(Math.max(1, Math.floor(Number(limit) || 8192))),
-    });
-    if (expectedSha256) qs.set('expectedSha256', String(expectedSha256));
-    if (participantId) qs.set('participantId', String(participantId));
-    if (ackOnEof) qs.set('ackOnEof', '1');
-    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/page?${qs.toString()}`;
-    try {
-      const resp = await this._fetchWithTimeout(url, {
-        method: 'GET',
-        headers: {
-          'X-Hub-Host-Token': this.hostToken,
-          'X-Hub-Host-Id': this.hostId,
-        },
-      }, this.httpTimeoutMs);
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          code: data.code || `HTTP_${resp.status}`,
-          error: data.error || `HTTP ${resp.status}`,
-          ...data,
-        };
-      }
-      return { ok: true, status: resp.status, ...data };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        code: 'NETWORK_ERROR',
-        error: err && err.message ? err.message : 'Network error reading message page',
-      };
-    }
-  }
-
-  async readRoomArtifactPage({
-    sessionId,
-    artifactId,
-    offset = 0,
-    limit = 8192,
-    expectedSha256 = '',
-  } = {}) {
-    if (!sessionId || !artifactId) {
-      return { ok: false, status: 400, code: 'BAD_REQUEST', error: 'Missing sessionId or artifactId' };
-    }
-    const qs = new URLSearchParams({
-      offset: String(Math.max(0, Math.floor(Number(offset) || 0))),
-      limit: String(Math.max(1, Math.floor(Number(limit) || 8192))),
-    });
-    if (expectedSha256) qs.set('expectedSha256', String(expectedSha256));
-    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/page?${qs.toString()}`;
-    try {
-      const resp = await this._fetchWithTimeout(url, {
-        method: 'GET',
-        headers: {
-          'X-Hub-Host-Token': this.hostToken,
-          'X-Hub-Host-Id': this.hostId,
-        },
-      }, this.httpTimeoutMs);
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          code: data.code || `HTTP_${resp.status}`,
-          error: data.error || `HTTP ${resp.status}`,
-          ...data,
-        };
-      }
-      return { ok: true, status: resp.status, ...data };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        code: 'NETWORK_ERROR',
-        error: err && err.message ? err.message : 'Network error reading artifact page',
-      };
-    }
-  }
-
-  async ackParticipantReadCursor({ sessionId, participantId, readMessageIds = [] } = {}) {
-    if (!sessionId || !participantId) {
-      return { ok: false, status: 400, error: 'Missing sessionId or participantId' };
-    }
-    const url = `${this.hubUrl}/api/sessions/${encodeURIComponent(sessionId)}/cursors/${encodeURIComponent(participantId)}`;
-    try {
-      const resp = await this._fetchWithTimeout(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Hub-Host-Token': this.hostToken,
-          'X-Hub-Host-Id': this.hostId,
-        },
-        body: JSON.stringify({
-          readMessageIds: Array.isArray(readMessageIds) ? readMessageIds : [],
-        }),
-      }, this.httpTimeoutMs);
-      const data = await resp.json().catch(() => ({}));
-      return resp.ok ? { ok: true, status: resp.status, ...data } : { ok: false, status: resp.status, ...data };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        error: err && err.message ? err.message : 'Network error acknowledging read cursor',
-      };
-    }
-  }
-
-  async readRoomMessageFull({
-    sessionId,
-    messageId,
-    expectedSha256 = '',
-    pageSizeBytes = 8192,
-    maxPages = 64,
-    participantId = '',
-    ackOnEof = false,
-  } = {}) {
-    const chunks = [];
-    let offset = 0;
-    let pinnedSha = expectedSha256 || '';
-    let totalBytes = 0;
-    let pagesRead = 0;
-
-    while (pagesRead < maxPages) {
-      const page = await this.readRoomMessagePage({
-        sessionId,
-        messageId,
-        offset,
-        limit: pageSizeBytes,
-        expectedSha256: pinnedSha,
-        participantId,
-        ackOnEof,
-      });
-      if (!page.ok) {
-        return {
-          ok: false,
-          complete: false,
-          status: page.status || 0,
-          code: page.code || 'READ_ERROR',
-          error: page.error || 'Failed to read message page',
-          partialBytes: offset,
-          pagesRead,
-        };
-      }
-      pagesRead += 1;
-      if (page.sha256) pinnedSha = pinnedSha || page.sha256;
-      totalBytes = Number.isFinite(Number(page.totalBytes)) ? Number(page.totalBytes) : totalBytes;
-      chunks.push(String(page.content || ''));
-      if (page.eof || !page.hasMore) {
-        return {
-          ok: true,
-          complete: true,
-          content: chunks.join(''),
-          totalBytes,
-          sha256: pinnedSha,
-          pagesRead,
-        };
-      }
-      const nextOffset = Number(page.nextOffset);
-      if (!Number.isInteger(nextOffset) || nextOffset <= offset) {
-        return {
-          ok: false,
-          complete: false,
-          status: 500,
-          code: 'INVALID_PAGINATION',
-          error: 'Pagination cursor did not advance',
-          partialBytes: offset,
-          pagesRead,
-        };
-      }
-      offset = nextOffset;
-    }
-
-    return {
-      ok: false,
-      complete: false,
-      status: 0,
-      code: 'MAX_PAGES_EXCEEDED',
-      error: `Message exceeded max ${maxPages} pages`,
-      partialBytes: offset,
-      pagesRead,
-    };
-  }
-
-  async _hydrateGroupTimeline({ sessionId, participantId, groupTimeline, onTool } = {}) {
-    if (!groupTimeline || typeof groupTimeline !== 'object') {
-      return { appendix: '', confirmedReadMessageIds: [], unreadWarnings: [] };
-    }
-    const confirmed = new Set(
-      Array.isArray(groupTimeline.inlinedMessageIds)
-        ? groupTimeline.inlinedMessageIds.filter(Boolean)
-        : [],
-    );
-    const indexedMessages = Array.isArray(groupTimeline.indexedMessages)
-      ? groupTimeline.indexedMessages.filter((m) => m && m.messageId)
-      : [];
-    if (indexedMessages.length === 0) {
-      return { appendix: '', confirmedReadMessageIds: Array.from(confirmed), unreadWarnings: [] };
-    }
-
-    const pageSizeBytes = Number(groupTimeline.pageSizeBytes) || 8192;
-    const maxToHydrate = Math.max(1, Number(this.maxHydratedTimelineMessages) || 16);
-    if (typeof onTool === 'function') {
-      onTool(`正在按需分页读取 ${Math.min(indexedMessages.length, maxToHydrate)} 条未载入群消息…`);
-    }
-
-    const sections = [];
-    const unreadWarnings = [];
-    for (let i = 0; i < indexedMessages.length; i += 1) {
-      const entry = indexedMessages[i];
-      if (i >= maxToHydrate) {
-        const warn = `seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | 原因=超出单轮自动拉取上限`;
-        unreadWarnings.push({ messageId: entry.messageId, code: 'DEFERRED', reason: warn });
-        sections.push(
-          `### [未读全 / 未核实] ${warn}\n（此消息尚未载入，游标未推进；禁止将其当成“没说过”，回复中必须显式标注「未读全 / 未核实」。）`,
-        );
-        continue;
-      }
-
-      const full = await this.readRoomMessageFull({
-        sessionId,
-        messageId: entry.messageId,
-        expectedSha256: entry.sha256 || '',
-        pageSizeBytes,
-        participantId,
-        ackOnEof: false,
-      });
-      if (full.ok && full.complete) {
-        confirmed.add(entry.messageId);
-        sections.push(
-          `### [已分页读全] seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | ${full.totalBytes} B (${full.pagesRead} 页)\n${full.content}`,
-        );
-      } else {
-        const reason = `${full.code || full.status || 'READ_ERROR'}: ${full.error || '读取失败'}`;
-        unreadWarnings.push({ messageId: entry.messageId, code: full.code || 'READ_ERROR', reason });
-        sections.push(
-          `### [未读全 / 未核实] seq #${entry.seq || '?'} | messageId=${entry.messageId} | 作者=${entry.senderName || '未知'} | 原因=${reason}\n（分页读取未完成，游标未推进；禁止将此消息当成“没说过”，回复中必须显式标注「未读全 / 未核实」。）`,
-        );
-      }
-    }
-
-    const appendix = sections.length > 0
-      ? `[按需分页读取的群时间线原文]\n${sections.join('\n\n')}`
-      : '';
-    return {
-      appendix,
-      confirmedReadMessageIds: Array.from(confirmed),
-      unreadWarnings,
-    };
   }
 }
 
