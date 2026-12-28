@@ -129,6 +129,34 @@ test('decideTurnCompaction preserves same-family wireRatio/stored usage and disc
   assert.equal(crossTruePos.effectiveWireRatio, 1.0);
   assert.equal(crossTruePos.effectiveTokens, 170_000);
   assert.equal(crossTruePos.shouldCompact, true);
+
+  // Cross-family switch with estimatedTokens: 0 or omitted MUST NOT fall back to stale storedUsageTokens.
+  const crossZeroEstimate = decideTurnCompaction({
+    estimatedTokens: 0,
+    storedUsageTokens: 185_000,
+    wireRatio: 1.4,
+    contextWindow: 200_000,
+    thresholdRatio: 0.8,
+    prevModel: 'gemini-2.5-pro',
+    nextModel: 'claude-sonnet-4',
+  });
+  assert.equal(crossZeroEstimate.crossModelFamily, true);
+  assert.equal(crossZeroEstimate.effectiveWireRatio, 1.0);
+  assert.equal(crossZeroEstimate.effectiveTokens, 0);
+  assert.equal(crossZeroEstimate.shouldCompact, false);
+
+  const crossOmittedEstimate = decideTurnCompaction({
+    storedUsageTokens: 185_000,
+    wireRatio: 1.4,
+    contextWindow: 200_000,
+    thresholdRatio: 0.8,
+    prevModel: 'gemini-2.5-pro',
+    nextModel: 'claude-sonnet-4',
+  });
+  assert.equal(crossOmittedEstimate.crossModelFamily, true);
+  assert.equal(crossOmittedEstimate.effectiveWireRatio, 1.0);
+  assert.equal(crossOmittedEstimate.effectiveTokens, 0);
+  assert.equal(crossOmittedEstimate.shouldCompact, false);
 });
 
 test('decideTurnCompaction suspended thrash phase suppresses compaction until re-arm hysteresis threshold', () => {
@@ -184,6 +212,59 @@ test('decideTurnCompaction suspended thrash phase suppresses compaction until re
   assert.equal(dropped.nextThrashPhase, 'normal');
   assert.equal(dropped.nextSuspendedAtTokens, null);
 
+  // Cross-family switch from larger context window (Gemini 1M suspended at 850k) to smaller
+  // context window (Claude 200k at 195k): stale anchor > new contextWindow must expire and re-arm.
+  const shrunkWindow = decideTurnCompaction({
+    estimatedTokens: 195_000,
+    storedUsageTokens: 850_000,
+    wireRatio: 1.2,
+    contextWindow: 200_000,
+    thresholdRatio: 0.8,
+    prevModel: 'gemini-2.5-pro',
+    nextModel: 'claude-sonnet-4',
+    thrashPhase: 'suspended',
+    thrashSuspendedAtTokens: 850_000,
+  });
+  assert.equal(shrunkWindow.crossModelFamily, true);
+  assert.equal(shrunkWindow.effectiveWireRatio, 1.0);
+  assert.equal(shrunkWindow.effectiveTokens, 195_000);
+  assert.equal(shrunkWindow.shouldCompact, true);
+  assert.equal(shrunkWindow.nextThrashPhase, 'normal');
+  assert.equal(shrunkWindow.nextSuspendedAtTokens, null);
+
+  // Same-family steady-state overflow above contextWindow preserves suspendedAt + 1 anti-thrash guard.
+  const sameFamilyOverflow = decideTurnCompaction({
+    estimatedTokens: 205_000,
+    storedUsageTokens: 205_000,
+    wireRatio: 1.0,
+    contextWindow: 200_000,
+    thresholdRatio: 0.8,
+    prevModel: 'claude-sonnet-4',
+    nextModel: 'claude-sonnet-4',
+    thrashPhase: 'suspended',
+    thrashSuspendedAtTokens: 205_000,
+  });
+  assert.equal(sameFamilyOverflow.shouldCompact, false);
+  assert.equal(sameFamilyOverflow.nextThrashPhase, 'suspended');
+  assert.equal(sameFamilyOverflow.nextSuspendedAtTokens, 205_000);
+  assert.equal(sameFamilyOverflow.reason, 'thrash_suspended');
+
+  // Cross-family switch with anchor within the new contextWindow preserves hysteresis.
+  const crossWithinWindow = decideTurnCompaction({
+    estimatedTokens: 170_000,
+    storedUsageTokens: 170_000,
+    wireRatio: 1.0,
+    contextWindow: 200_000,
+    thresholdRatio: 0.8,
+    prevModel: 'gemini-2.5-pro',
+    nextModel: 'claude-sonnet-4',
+    thrashPhase: 'suspended',
+    thrashSuspendedAtTokens: 165_000,
+  });
+  assert.equal(crossWithinWindow.shouldCompact, false);
+  assert.equal(crossWithinWindow.nextThrashPhase, 'suspended');
+  assert.equal(crossWithinWindow.nextSuspendedAtTokens, 165_000);
+
   // Invalid contextWindow fails safe.
   const invalidCw = decideTurnCompaction({ estimatedTokens: 100_000, contextWindow: 0 });
   assert.equal(invalidCw.shouldCompact, false);
@@ -207,6 +288,21 @@ test('evaluateDirectPhaseRolloverRecommendation integrates cross-family anti-thr
 
   // Existing 2-arg call without compaction options preserves exact legacy behavior.
   assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, messages), null);
+
+  // 2-arg call with persisted session compactionState (omitted estimatedTokens) on cross-family switch
+  // MUST NOT falsely trigger compaction_pressure using Gemini's stale 185k stored usage.
+  assert.equal(
+    evaluateDirectPhaseRolloverRecommendation(
+      { ...baseSession, compactionState: { thresholdRatio: 0.8, wireRatio: 1.4 } },
+      messages,
+    ),
+    null,
+  );
+  // 3-arg call with omitted estimatedTokens also discards Gemini's stale stored usage.
+  assert.equal(
+    evaluateDirectPhaseRolloverRecommendation(baseSession, messages, { thresholdRatio: 0.8 }),
+    null,
+  );
 
   // Cross-family switch from gemini-2.5-pro (185k stored) to claude-sonnet-4 (105k estimated, stale wireRatio 1.5):
   // does NOT falsely recommend rollover, and exposes diagnostics when requested.

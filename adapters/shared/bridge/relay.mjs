@@ -645,6 +645,7 @@ export const relayMethods = {
       ...(usageEligible && this.adapterType === 'copilot-cli' && result?.copilotUsage
         ? { copilotUsage: result.copilotUsage } : {}),
     };
+    const terminalMark = waiting ? '?' : (deliveryFields?.deliveryState === 'has_result' ? '✓' : '!');
 
     if (this._isRelayOnlyTurn(payload, sessionId)) {
       if (effectiveExternalSessionId) {
@@ -710,7 +711,7 @@ export const relayMethods = {
         relayOnly: true,
       });
       void emitTurnTelemetryBeacon(this, { sessionId, turnId, storageMode: 'relay', modelRequested: requestedModel, modelObserved: confirmedModel, finishReason: 'completed', durationMs, turnTelemetry: doneTurnTelemetry, toolTrace });
-      activeState?.rearviewChain?.close('✓');
+      activeState?.rearviewChain?.close(terminalMark);
       return;
     }
 
@@ -763,7 +764,7 @@ export const relayMethods = {
       toolCalls: turnTelemetry.toolCalls,
       toolFailures: turnTelemetry.toolFailures,
     });
-    activeState?.rearviewChain?.close(waiting ? '?' : '✓');
+    activeState?.rearviewChain?.close(terminalMark);
 
     if (waiting) {
       this.publishToSession(sessionId, 'turn.state', turnId, { active: false, deliveryState: 'in_flight' });

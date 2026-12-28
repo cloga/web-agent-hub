@@ -370,3 +370,122 @@ test('WebAgentHubBridge records attachment and question waypoints on success and
   assert.equal(frozen.includes('secret plan'), false);
   assert.equal(frozen.includes('report.pdf'), false);
 });
+
+test('createRearviewLedger.dispose() closes remaining open chains honestly with ? and flushes to disk', (t) => {
+  const dir = makeTestDir(t, 'rearview-dispose-open');
+  const recorded = [];
+  const ledger = createRearviewLedger({
+    dir,
+    enabled: true,
+    flushIntervalMs: 60_000,
+    staleCheckIntervalMs: 0,
+    onRecord: (rec) => recorded.push(rec),
+  });
+
+  const openChain = ledger.startChain({ sessionId: 'sess-dispose-open' });
+  openChain.markWaypoint('turn', '✓');
+  openChain.beginWaypoint('call-in-flight', 'shell');
+  assert.equal(ledger.openCount, 1);
+
+  ledger.dispose();
+
+  assert.equal(ledger.openCount, 0);
+  assert.equal(ledger.bufferedCount, 0);
+  assert.equal(openChain.closed, true);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].chain, 'turn>shell?');
+  assert.equal(recorded[0].mark, '?');
+
+  const frozen = freezeSnapshot(ledger.filePath);
+  assert.match(frozen, /turn>shell\?  \?$/);
+  assert.equal(frozen.includes('sess-dispose-open'), false);
+});
+
+test('WebAgentHubBridge honors terminal deliveryLifecycle states in Rearview receipts (failed -> !, waiting -> ?, normal -> ✓)', async (t) => {
+  const runDeliveryCase = async ({ relayOnly, deliveryLifecycle }) => {
+    const dir = makeTestDir(t, `rearview-dl-${relayOnly ? 'relay' : 'cloud'}`);
+    const recorded = [];
+    const ledger = createRearviewLedger({
+      dir,
+      enabled: true,
+      flushIntervalMs: 0,
+      onRecord: (rec) => recorded.push(rec),
+    });
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: 'copilot-dl-host',
+      hostToken: 'fixture-token',
+      displayName: 'Copilot DL',
+      adapterType: 'copilot-cli',
+      relayOnly,
+      workspacesBaseRoot: dir,
+      rearview: ledger,
+      runTurnPreflightImpl: async () => ({ ok: true }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, messageId: 'm-dl' }) }),
+      runner: {
+        async runTurn() {
+          return {
+            text: 'delivery status update',
+            ...(deliveryLifecycle ? { deliveryLifecycle } : {}),
+          };
+        },
+      },
+    });
+    t.after(() => bridge.stop());
+    bridge.publishToSession = () => true;
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      hostId: 'copilot-dl-host',
+      sessionId: 'sess-dl-1',
+      turnId: 'turn-dl-1',
+      payload: {
+        prompt: 'run work',
+        workOrderId: 'wo-1',
+        executionMode: 'autopilot',
+        member: { memberId: 'owner-1', role: 'owner' },
+      },
+    }, { fromHub: true });
+
+    assert.equal(recorded.length, 1);
+    return recorded[0];
+  };
+
+  const authoritativeFailed = {
+    kind: 'background_job',
+    ref: 'job-42',
+    status: 'failed',
+    error: 'background check failed',
+    source: { adapter: 'copilot-cli', channel: 'runner', authoritative: true, deliveryBound: true },
+    binding: { workOrderId: 'wo-1', sessionId: 'sess-dl-1', turnId: 'turn-dl-1' },
+  };
+  const authoritativeWaiting = {
+    kind: 'background_job',
+    ref: 'job-43',
+    status: 'in_progress',
+    source: { adapter: 'copilot-cli', channel: 'runner', authoritative: true, deliveryBound: true },
+    binding: { workOrderId: 'wo-1', sessionId: 'sess-dl-1', turnId: 'turn-dl-1' },
+  };
+
+  const cloudFail = await runDeliveryCase({ relayOnly: false, deliveryLifecycle: authoritativeFailed });
+  assert.equal(cloudFail.chain, 'turn>provider>persist');
+  assert.equal(cloudFail.mark, '!');
+  const relayFail = await runDeliveryCase({ relayOnly: true, deliveryLifecycle: authoritativeFailed });
+  assert.equal(relayFail.chain, 'turn>provider');
+  assert.equal(relayFail.mark, '!');
+
+  const cloudWait = await runDeliveryCase({ relayOnly: false, deliveryLifecycle: authoritativeWaiting });
+  assert.equal(cloudWait.chain, 'turn>provider>persist');
+  assert.equal(cloudWait.mark, '?');
+  const relayWait = await runDeliveryCase({ relayOnly: true, deliveryLifecycle: authoritativeWaiting });
+  assert.equal(relayWait.chain, 'turn>provider');
+  assert.equal(relayWait.mark, '?');
+
+  const cloudOk = await runDeliveryCase({ relayOnly: false, deliveryLifecycle: null });
+  assert.equal(cloudOk.chain, 'turn>provider>persist');
+  assert.equal(cloudOk.mark, '✓');
+  const relayOk = await runDeliveryCase({ relayOnly: true, deliveryLifecycle: null });
+  assert.equal(relayOk.chain, 'turn>provider');
+  assert.equal(relayOk.mark, '✓');
+});

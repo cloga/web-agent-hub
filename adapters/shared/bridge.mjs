@@ -1309,7 +1309,6 @@ export class WebAgentHubBridge {
   stop() {
     this.stopped = true;
     this.hostTelemetry.stop();
-    this.rearview?.dispose?.();
     this._prestartQueuePressure.clear(); this._syncHistoryInFlight.clear();
     this.azureAuth.dispose();
     this.githubAuth.dispose();
@@ -1377,10 +1376,14 @@ export class WebAgentHubBridge {
       pending.reject(new Error('Web hub bridge stopped before user answered.'));
     }
     this.pendingQuestions.clear();
+    for (const entry of [...this._preparingTurns.values(), ...this.activeTurns.values()]) {
+      try { entry?.cancel?.(); } catch {}
+    }
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
+    this.rearview?.dispose?.();
   }
 
   async requestWebApproval({ sessionId, participantId = '', turnId, member, toolName, title = '', summary, permissionRequest, executionMode = 'hitl', localEditPolicy = '', forcePrompt = false, timeoutMs = 300000, signal }) {

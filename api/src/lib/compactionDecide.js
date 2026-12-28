@@ -109,11 +109,11 @@ function decideTurnCompaction(input = {}) {
   const calibratedEstimate = Math.round(estimated * effectiveWireRatio);
 
   // Same-family: trust the higher of calibrated heuristic estimate and observed provider usage.
-  // Cross-family: do not blindly trust the previous family's stored token count when a heuristic
-  // estimate is available (only fall back to stored if no heuristic estimate was supplied).
+  // Cross-family: unconditionally discard the previous family's stale stored token count and use
+  // only the fresh heuristic estimate (never falling back to previous-family stored usage).
   let effectiveTokens;
   if (crossModelFamily) {
-    effectiveTokens = estimated > 0 ? Math.round(estimated) : (stored !== null ? Math.round(stored) : 0);
+    effectiveTokens = Math.round(estimated);
   } else if (stored !== null && stored > 0) {
     effectiveTokens = Math.max(Math.round(stored), calibratedEstimate);
   } else {
@@ -145,41 +145,45 @@ function decideTurnCompaction(input = {}) {
 
   if (isSuspended) {
     const anchorTokens = suspendedAt !== null ? Math.round(suspendedAt) : thresholdTokens;
-    const reArmThreshold = thrashReArmThresholdTokens(cw, anchorTokens);
+    // A stale suspension anchor from a larger previous-family context window cannot
+    // meaningfully gate a smaller-window model; expire it and fall through to normal evaluation.
+    if (!(crossModelFamily && anchorTokens > cw)) {
+      const reArmThreshold = thrashReArmThresholdTokens(cw, anchorTokens);
 
-    if (effectiveTokens < thresholdTokens) {
+      if (effectiveTokens < thresholdTokens) {
+        return {
+          shouldCompact: false,
+          effectiveTokens,
+          effectiveWireRatio,
+          crossModelFamily,
+          nextThrashPhase: 'normal',
+          nextSuspendedAtTokens: null,
+          reason: crossModelFamily ? 'cross_model_below_threshold_rearmed' : 'below_threshold_rearmed',
+        };
+      }
+
+      if (effectiveTokens >= reArmThreshold) {
+        return {
+          shouldCompact: true,
+          effectiveTokens,
+          effectiveWireRatio,
+          crossModelFamily,
+          nextThrashPhase: 'normal',
+          nextSuspendedAtTokens: null,
+          reason: crossModelFamily ? 'rearmed_cross_model_threshold' : 'rearmed_threshold',
+        };
+      }
+
       return {
         shouldCompact: false,
         effectiveTokens,
         effectiveWireRatio,
         crossModelFamily,
-        nextThrashPhase: 'normal',
-        nextSuspendedAtTokens: null,
-        reason: crossModelFamily ? 'cross_model_below_threshold_rearmed' : 'below_threshold_rearmed',
+        nextThrashPhase: 'suspended',
+        nextSuspendedAtTokens: anchorTokens,
+        reason: 'thrash_suspended',
       };
     }
-
-    if (effectiveTokens >= reArmThreshold) {
-      return {
-        shouldCompact: true,
-        effectiveTokens,
-        effectiveWireRatio,
-        crossModelFamily,
-        nextThrashPhase: 'normal',
-        nextSuspendedAtTokens: null,
-        reason: crossModelFamily ? 'rearmed_cross_model_threshold' : 'rearmed_threshold',
-      };
-    }
-
-    return {
-      shouldCompact: false,
-      effectiveTokens,
-      effectiveWireRatio,
-      crossModelFamily,
-      nextThrashPhase: 'suspended',
-      nextSuspendedAtTokens: anchorTokens,
-      reason: 'thrash_suspended',
-    };
   }
 
   if (effectiveTokens >= thresholdTokens) {

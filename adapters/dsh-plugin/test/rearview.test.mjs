@@ -212,3 +212,74 @@ test('DSH shared bridge records persist failure honestly with persist! and chain
   assert.equal(recorded[0].chain, 'turn>provider>persist!');
   assert.equal(recorded[0].mark, '!');
 });
+
+test('DSH WebAgentHubBridge.stop() during an active turn flushes open Rearview chain honestly with ? to disk', async (t) => {
+  const dir = makeTestDir(t, 'dsh-rearview-stop-open');
+  const recorded = [];
+  const ledger = createRearviewLedger({
+    dir,
+    enabled: true,
+    flushIntervalMs: 60_000,
+    staleCheckIntervalMs: 0,
+    onRecord: (rec) => recorded.push(rec),
+  });
+
+  let markTurnStarted;
+  const turnStarted = new Promise((resolve) => { markTurnStarted = resolve; });
+  let observedSignalAborted = false;
+
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'dsh-rearview-stop',
+    hostToken: 'fixture-token',
+    displayName: 'DSH Rearview Stop',
+    adapterType: 'dsh',
+    workspacesBaseRoot: dir,
+    rearview: ledger,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    runner: {
+      async runTurn(ctx) {
+        ctx.onTool?.('Running shell…', { id: 'dsh-stop-call', phase: 'start', name: 'bash' });
+        const approvalPromise = ctx.onApproval?.({ toolName: 'bash', summary: 'secret command' });
+        markTurnStarted();
+        await approvalPromise;
+        await new Promise((resolve) => {
+          if (ctx.signal.aborted) {
+            observedSignalAborted = true;
+            resolve();
+            return;
+          }
+          ctx.signal.addEventListener('abort', () => {
+            observedSignalAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        throw new Error('aborted on stop');
+      },
+    },
+  });
+  bridge.publishToSession = () => true;
+
+  const turnPromise = bridge.handleEnvelope({
+    v: '1.0',
+    type: 'turn.start',
+    hostId: 'dsh-rearview-stop',
+    sessionId: 'sess-dsh-stop-1',
+    turnId: 'turn-dsh-stop-1',
+    payload: { prompt: 'run secret task', executionMode: 'hitl', member: { memberId: 'family-1', role: 'family' } },
+  }, { fromHub: true });
+
+  await turnStarted;
+  bridge.stop();
+  await turnPromise;
+
+  assert.equal(observedSignalAborted, true);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].chain, 'turn>approval?>shell?');
+  assert.equal(recorded[0].mark, '?');
+
+  const frozen = freezeSnapshot(ledger.filePath);
+  assert.match(frozen, /turn>approval\?>shell\?  \?$/);
+  assert.equal(frozen.includes('sess-dsh-stop-1'), false);
+  assert.equal(frozen.includes('secret'), false);
+});

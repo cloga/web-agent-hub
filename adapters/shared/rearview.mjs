@@ -480,8 +480,11 @@ export function createRearviewLedger({
   };
 
   const dispose = () => {
-    disposed = true;
     stopStaleTimer();
+    for (const chain of Array.from(openChains.values())) {
+      chain.close('?');
+    }
+    disposed = true;
     flush();
   };
 
@@ -537,5 +540,5 @@ export function observeRearviewApprovalOutcome(chain, outcome) {
 export function observeRearviewQuestionError(chain, err, aborted = false) {
   if (!chain) return;
   const msg = String(err?.message || '');
-  chain.markWaypoint('question', (aborted || /cancel|abort/i.test(msg)) ? '?' : '!');
+  chain.markWaypoint('question', (aborted || /cancel|abort|stopped/i.test(msg)) ? '?' : '!');
 }
