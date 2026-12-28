@@ -27,7 +27,7 @@ const ALLOWED_DEVICE_COMMANDS = Object.freeze([
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
-const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
 

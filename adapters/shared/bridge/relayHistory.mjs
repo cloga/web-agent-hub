@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 const DIRECT_REASONING_ADAPTERS = new Set(['copilot-cli', 'dsh']);
-const CONCRETE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const CONCRETE_REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 export function buildRelayReasoningMeta({
   sessionId = '',

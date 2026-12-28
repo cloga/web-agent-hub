@@ -2665,7 +2665,7 @@ export class WebAgentHubBridge {
         this.onSessionBound(boundDshId, String(sessionId));
       }
       const rawReasoningEffort = String(payload.reasoningEffort || '').trim().toLowerCase();
-      const reasoningEffort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
+      const reasoningEffort = ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(rawReasoningEffort)
         ? rawReasoningEffort
         : '';
       const fleetMode = payload.fleetMode === true && executionMode !== 'readonly' && !watchBatchReport;

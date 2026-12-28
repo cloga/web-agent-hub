@@ -5430,6 +5430,7 @@
     high: '高',
     medium: '中',
     low: '低',
+    none: '关闭',
     auto: '模型默认',
   });
 
@@ -5439,6 +5440,7 @@
     high: '高',
     medium: '中',
     low: '低',
+    none: '关闭',
     auto: '默认',
   });
 
@@ -5517,6 +5519,8 @@
       savingMap: savingComposerPreferences,
       closeMenu: closeComposerMenu,
     });
+    const noneOpt = els.smReasoningOptions?.querySelector('[data-effort="none"]');
+    if (noneOpt) noneOpt.classList.toggle('hidden', Boolean(active?.isSuperMaster || isProjectLead(active)));
   }
 
   async function loadSuperMasterPolicy() {
@@ -13415,7 +13419,8 @@
     }
     const nextEffort = e.target.closest('[data-effort]')?.dataset.effort;
     if (!canEditComposerReasoning(session) || (nextEffort !== 'inherit' && !Object.hasOwn(SM_REASONING_LABELS, nextEffort))
-      || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')) return;
+      || (!session.isSuperMaster && !isProjectLead(session) && nextEffort === 'adaptive')
+      || ((session.isSuperMaster || isProjectLead(session)) && nextEffort === 'none')) return;
     const once = getComposerReasoningOverride(session);
     if (once && (nextEffort === 'inherit' || (session.isSuperMaster && nextEffort === 'auto'))) return;
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu, true);

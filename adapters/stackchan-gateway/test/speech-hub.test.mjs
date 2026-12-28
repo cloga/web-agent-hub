@@ -130,6 +130,30 @@ describe('SessionRouter', () => {
     assert.equal(r3.getActiveSession().sessionId, 's_fallback');
   });
 
+  it('normalizes and persists computeBinding reasoningEffort="none"', () => {
+    const stateFile = path.join(tmpRoot, 'router-compute-none.json');
+    const r1 = createSessionRouter({ defaultSessionId: 's_init', stateFile });
+    const bound = r1.bindCompute({
+      hostId: 'work-dsh',
+      sessionId: 's_none_1',
+      model: 'gpt-5',
+      reasoningEffort: 'NONE',
+    });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.computeBinding.reasoningEffort, 'none');
+
+    const r2 = createSessionRouter({ defaultSessionId: 's_init', stateFile });
+    assert.equal(r2.getComputeBinding().reasoningEffort, 'none');
+
+    const invalid = r2.bindCompute({
+      hostId: 'work-dsh',
+      sessionId: 's_none_1',
+      model: 'gpt-5',
+      reasoningEffort: 'turbo',
+    });
+    assert.equal(invalid.computeBinding.reasoningEffort, '');
+  });
+
   it('rejects invalid sessionIds cleanly without throwing', () => {
     const router = createSessionRouter();
     assert.equal(router.bindSession('').ok, false);

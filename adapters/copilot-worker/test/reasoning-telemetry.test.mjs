@@ -662,3 +662,84 @@ test('runner (SDK): locks ttftMs on first tool call or reasoning delta before sl
   assert.equal(typeof res.telemetry.ttftMs, 'number');
   assert.ok(res.telemetry.ttftMs < 90, `expected ttftMs locked at tool start before 120ms wait, got ${res.telemetry.ttftMs}ms`);
 });
+
+test('runner (SDK): forwards reasoningEffort="none", preserves it in relay meta, and falls back to default when model rejects "none"', async () => {
+  const { buildRelayReasoningMeta } = await import('../../shared/bridge/relayHistory.mjs');
+  const createCalls = [];
+  const effortSwitches = [];
+  let sendCount = 0;
+  let currentEffort = '';
+  const fakeSdk = {
+    CopilotClient: class FakeClient {
+      async start() {}
+      async stop() {}
+      async ping() {}
+      async createSession(opts) {
+        createCalls.push({ ...opts });
+        currentEffort = opts.reasoningEffort || '';
+        let listener = null;
+        return {
+          sessionId: 'sdk-none-1',
+          on(fn) { listener = fn; return () => {}; },
+          rpc: {
+            model: {
+              async setReasoningEffort({ reasoningEffort }) {
+                effortSwitches.push(reasoningEffort);
+                currentEffort = reasoningEffort;
+              },
+            },
+          },
+          async sendAndWait() {
+            sendCount += 1;
+            if (currentEffort === 'none') {
+              listener?.({
+                type: 'session.error',
+                data: { message: "Execution failed: Reasoning effort 'none' is not supported for model 'claude-opus-4.7'." },
+              });
+              return;
+            }
+            listener?.({ type: 'assistant.message_delta', data: { deltaContent: 'fallback-ok' } });
+            listener?.({ type: 'assistant.message', data: { content: 'fallback-ok' } });
+          },
+          async disconnect() {},
+        };
+      }
+    },
+  };
+
+  const runner = createCopilotRunner({
+    sdkLoader: async () => fakeSdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const res = await runner.runTurn({
+    sessionId: `sess-none-${Date.now()}`,
+    turnId: 'turn-none-1',
+    prompt: 'check none',
+    model: 'claude-opus-4.7',
+    reasoningEffort: 'none',
+    executionMode: 'readonly',
+    member: { memberId: 'owner-1', role: 'owner' },
+    onDelta: () => {},
+    onTool: () => {},
+  });
+
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0].reasoningEffort, 'none');
+  assert.equal(sendCount, 2);
+  assert.deepEqual(effortSwitches, ['']);
+  assert.equal(res.text, 'fallback-ok');
+  assert.equal(res.telemetry.requestedEffort, 'none');
+  assert.equal(res.telemetry.configuredEffort, undefined);
+  assert.equal(res.telemetry.effortFallback, true);
+
+  const relayMeta = buildRelayReasoningMeta({
+    sessionId: 's_none',
+    hostId: 'h1',
+    displayName: 'Host',
+    adapterType: 'copilot-cli',
+    turnTelemetry: { requestedEffort: 'none', configuredEffort: 'none', effortFallback: false },
+  });
+  assert.equal(relayMeta.requestedEffort, 'none');
+  assert.equal(relayMeta.configuredEffort, 'none');
+});
+

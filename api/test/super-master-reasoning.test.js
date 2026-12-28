@@ -1155,3 +1155,76 @@ test('Pure Relay turns and sessionQueue validate and persist contextTier (#804)'
   assert.equal((await resolveQueuedContextTier(store, relaySession, 'invalid')).ok, false);
 });
 
+test('chatPreferences accepts reasoningEffort=none for dsh and copilot-cli direct chats without altering Super Master policy (#1039)', () => {
+  const {
+    DIRECT_CHAT_REASONING_EFFORTS,
+    parseChatPreferenceEdits,
+    applyChatPreferenceEdits,
+    resolveDirectChatReasoning,
+  } = require('../src/lib/chatPreferences');
+
+  assert.equal(DIRECT_CHAT_REASONING_EFFORTS.includes('none'), true);
+
+  const edits = parseChatPreferenceEdits({
+    reasoning: { expectedRevision: 0, value: { mode: 'pinned', effort: 'none' } },
+  });
+  assert.ok(edits);
+  const saved = applyChatPreferenceEdits(undefined, edits);
+  assert.deepEqual(saved.reasoning, { revision: 1, value: { mode: 'pinned', effort: 'none' } });
+
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const pinnedSession = { agentType: adapterType, chatPreferences: saved };
+    assert.deepEqual(
+      resolveDirectChatReasoning({ session: pinnedSession, hostAdapterType: adapterType }),
+      { ok: true, reasoningEffort: 'none', isOneTurnOverride: false, selectedMode: 'none' },
+    );
+    assert.deepEqual(
+      resolveDirectChatReasoning({
+        session: { agentType: adapterType },
+        hostAdapterType: adapterType,
+        bodyReasoningEffort: 'none',
+      }),
+      { ok: true, reasoningEffort: 'none', isOneTurnOverride: true, selectedMode: 'none' },
+    );
+  }
+
+  // Unsupported runtime still rejects explicit 'none' fail-closed and ignores pinned 'none'
+  const unsupportedOverride = resolveDirectChatReasoning({
+    session: { agentType: 'legacy' },
+    hostAdapterType: 'legacy',
+    bodyReasoningEffort: 'none',
+  });
+  assert.equal(unsupportedOverride.ok, false);
+  assert.equal(unsupportedOverride.code, 'REASONING_EFFORT_UNSUPPORTED');
+  assert.deepEqual(
+    resolveDirectChatReasoning({ session: { agentType: 'legacy', chatPreferences: saved }, hostAdapterType: 'legacy' }),
+    { ok: true, reasoningEffort: '', isOneTurnOverride: false, selectedMode: '' },
+  );
+
+  // Super Master reasoning policy remains strictly unchanged (does not accept 'none')
+  assert.equal(validateSuperMasterPolicyInput({ reasoningEffort: 'none' }).ok, false);
+
+  // Cloud-persisted direct-chat telemetry preserves 'none' for reply provenance
+  const entryNone = { role: 'assistant', content: 'fast reply' };
+  attachReplyReasoningMeta(entryNone, {
+    session: { isSuperMaster: false, agentType: 'dsh' },
+    hostAuth: { hostId: 'h-dsh', adapterType: 'dsh', agentNode: { displayName: 'Work DSH' } },
+    sessionId: 's-direct-none',
+    turnTelemetry: {
+      durationMs: 120,
+      requestedEffort: 'none',
+      configuredEffort: 'none',
+      configuredModel: 'deepseek-official/deepseek-flash',
+      effortFallback: false,
+      responseEvidence: { source: 'primary-assistant-response', model: 'deepseek-official/deepseek-flash', effort: 'none' },
+    },
+    fallbackDurationMs: 120,
+    allowResponseEvidence: true,
+    leasedSuperMaster: false,
+    routing: null,
+  });
+  assert.equal(entryNone.reasoningMeta.requestedEffort, 'none');
+  assert.equal(entryNone.reasoningMeta.configuredEffort, 'none');
+  assert.equal(entryNone.reasoningMeta.responseEvidence.effort, 'none');
+});
+
