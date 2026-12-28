@@ -126,17 +126,21 @@
         chevBtn.title = chevTitle;
         chevBtn.setAttribute('aria-label', chevTitle);
         chevBtn.appendChild(createChevronIcon());
-        chevBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (items.length === 0) return;
+        const toggleTypeCollapse = () => {
           if (collapsedTypes.has(kind)) collapsedTypes.delete(kind);
           else collapsedTypes.add(kind);
           updateSidebarTrigger();
+        };
+        chevBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (items.length === 0) return;
+          toggleTypeCollapse();
         });
 
         const typeBtn = createEl('button', 'sidebar-device-type-btn');
         typeBtn.type = 'button';
         typeBtn.dataset.deviceTypeTrigger = kind;
+        if (items.length > 0) typeBtn.setAttribute('aria-expanded', String(expanded));
         const iconEl = kind === 'camera' ? createCameraIcon() : createDeviceIcon();
         iconEl.classList.add('sidebar-device-type-icon');
         const countEl = createEl('span', `sidebar-device-type-count${onlineCount > 0 ? ' is-online' : ''}`, String(items.length));
@@ -149,8 +153,9 @@
         }
         typeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (items.length > 0) { toggleTypeCollapse(); return; }
           closeMobileSidebarIfOpen();
-          open({ kind, focusSetup: items.length === 0 });
+          open({ kind, focusSetup: true });
         });
 
         row.append(chevBtn, typeBtn);
