@@ -1,12 +1,23 @@
 import crypto from 'node:crypto';
+import {
+  DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_MODEL,
+  isVolcengineTts3Voice,
+  parseTrustedVolcengineTts3WsBase,
+  parseTrustedVolcengineTts3HttpBase,
+  parseVolcengineTts3StreamLine,
+  openVolcengineTts3BidirectionalSession,
+} from './volcengineTts3Ws.mjs';
 
+export { isVolcengineTts3Voice };
 export const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 export const DEFAULT_AZURE_VOICE = 'zh-CN-XiaoxiaoNeural';
 export const DEFAULT_VOLCENGINE_VOICE = 'zh_female_cancan_mars_bigtts';
 
 const AZURE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-/i;
 const AZURE_REGION_RE = /^[a-z0-9-]{2,32}$/;
-const VOLCENGINE_VOICE_RE = /^(?:zh_|en_|BV|ICL_|S_)/i;
+const VOLCENGINE_VOICE_RE = /^(?:zh_|en_|multi_|BV|ICL_|S_)/i;
 const VOLCENGINE_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 
@@ -111,6 +122,7 @@ export function createDirectSpeechClient({
   buildAzureSsml,
   fetchWithTimeout,
   fetchImpl = globalThis.fetch,
+  wsImpl = globalThis.WebSocket,
   timeoutMs = 15_000,
   nowImpl = Date.now,
 } = {}) {
@@ -131,11 +143,19 @@ export function createDirectSpeechClient({
     const region = AZURE_REGION_RE.test(rawRegion) ? rawRegion : '';
     const rawTtsEndpoint = String(issued?.ttsEndpoint || '').trim();
     const ttsEndpoint = key === 'volcengine' ? parseTrustedVolcengineTtsUrl(rawTtsEndpoint) : '';
+    const tts3WsEndpoint = key === 'volcengine'
+      ? (parseTrustedVolcengineTts3WsBase(issued?.tts3WsEndpoint) || DEFAULT_VOLCENGINE_TTS3_WS_BASE)
+      : '';
+    const tts3HttpEndpoint = key === 'volcengine'
+      ? (parseTrustedVolcengineTts3HttpBase(issued?.tts3HttpEndpoint) || DEFAULT_VOLCENGINE_TTS3_HTTP_BASE)
+      : '';
     const entry = {
       provider: key,
       token: String(issued?.token || '').trim(),
       region,
       ttsEndpoint,
+      tts3WsEndpoint,
+      tts3HttpEndpoint,
       defaultVoice: String(issued?.defaultVoice || '').trim(),
       defaultLanguage: String(issued?.defaultLanguage || '').trim(),
       expiresAt: now + ttlSec * 1000,
@@ -216,31 +236,55 @@ export function createDirectSpeechClient({
       const resolvedVoice = voice && VOLCENGINE_VOICE_RE.test(voice)
         ? voice
         : (cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
+      const useTts3 = isVolcengineTts3Voice(resolvedVoice);
       const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
-      const endpoint = cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
-      const payload = {
-        user: { uid: 'web-agent-hub-gateway' },
-        req_params: {
-          text,
-          speaker: resolvedVoice,
-          audio_params: {
-            format: encoding,
-            sample_rate: sampleRate,
-            ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
-          },
-        },
-      };
+      const endpoint = useTts3
+        ? `${cred.tts3HttpEndpoint || DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(resolvedVoice)}/streaming`
+        : (cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
+      const tts3Fmt = encoding === 'wav' ? 'pcm' : encoding;
+      const tts3Sr = tts3Fmt === 'ogg_opus' ? 48000 : (tts3Fmt === 'pcm' ? 16000 : sampleRate);
+      const payload = useTts3
+        ? {
+            model_id: DEFAULT_VOLCENGINE_TTS3_MODEL,
+            text,
+            language_code: 'zh',
+            output_format: tts3Fmt === 'pcm'
+              ? { format: 'pcm', sample_rate: tts3Sr }
+              : { format: tts3Fmt, sample_rate: tts3Sr, bit_rate: 64000 },
+            voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: 0 },
+            text_normalization: true,
+            enable_inline_tag: false,
+          }
+        : {
+            user: { uid: 'web-agent-hub-gateway' },
+            req_params: {
+              text,
+              speaker: resolvedVoice,
+              audio_params: {
+                format: encoding,
+                sample_rate: sampleRate,
+                ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+              },
+            },
+          };
+      const reqHeaders = useTts3
+        ? {
+            'X-Api-Key': cred.token,
+            'X-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          }
+        : {
+            'X-Api-Key': cred.token,
+            'X-Api-Resource-Id': resourceId,
+            'X-Api-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          };
       const res = await fetchWithTimeout(
         fetchImpl,
         endpoint,
         {
           method: 'POST',
-          headers: {
-            'X-Api-Key': cred.token,
-            'X-Api-Resource-Id': resourceId,
-            'X-Api-Request-Id': crypto.randomUUID(),
-            'Content-Type': 'application/json',
-          },
+          headers: reqHeaders,
           body: JSON.stringify(payload),
         },
         timeoutMs,
@@ -258,17 +302,34 @@ export function createDirectSpeechClient({
       }
       const rawText = await res.text();
       const chunks = [];
+      const lineParser = useTts3 ? parseVolcengineTts3StreamLine : parseVolcengineStreamLine;
       for (const line of String(rawText || '').split(/\r?\n/)) {
-        const audioChunk = parseVolcengineStreamLine(line, res.status);
+        const audioChunk = lineParser(line, res.status);
         if (audioChunk && audioChunk.length > 0) chunks.push(audioChunk);
       }
-      const audio = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+      let audio = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
       if (audio.length === 0) {
         throw makeDirectError('Volcengine direct TTS returned empty audio.', {
           provider: 'volcengine',
           status: res.status,
           code: 'SPEECH_EMPTY_AUDIO',
         });
+      }
+      if (useTts3 && encoding === 'wav') {
+        const hdr = Buffer.alloc(44);
+        hdr.write('RIFF', 0, 'ascii');
+        hdr.writeUInt32LE(36 + audio.length, 4);
+        hdr.write('WAVEfmt ', 8, 'ascii');
+        hdr.writeUInt32LE(16, 16);
+        hdr.writeUInt16LE(1, 20);
+        hdr.writeUInt16LE(1, 22);
+        hdr.writeUInt32LE(tts3Sr, 24);
+        hdr.writeUInt32LE(tts3Sr * 2, 28);
+        hdr.writeUInt16LE(2, 32);
+        hdr.writeUInt16LE(16, 34);
+        hdr.write('data', 36, 'ascii');
+        hdr.writeUInt32LE(audio.length, 40);
+        audio = Buffer.concat([hdr, audio]);
       }
       return { audio, contentType, provider: 'volcengine', direct: true };
     }
@@ -296,20 +357,46 @@ export function createDirectSpeechClient({
       const resolvedVoice = voice && VOLCENGINE_VOICE_RE.test(voice)
         ? voice
         : (cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
+      const useTts3 = isVolcengineTts3Voice(resolvedVoice);
+      const lineParser = useTts3 ? parseVolcengineTts3StreamLine : parseVolcengineStreamLine;
       const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
-      const endpoint = cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
-      const payload = {
-        user: { uid: 'web-agent-hub-gateway' },
-        req_params: {
-          text,
-          speaker: resolvedVoice,
-          audio_params: {
-            format: 'pcm',
-            sample_rate: safeSr,
-            ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
-          },
-        },
-      };
+      const endpoint = useTts3
+        ? `${cred.tts3HttpEndpoint || DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(resolvedVoice)}/streaming`
+        : (cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
+      const payload = useTts3
+        ? {
+            model_id: DEFAULT_VOLCENGINE_TTS3_MODEL,
+            text,
+            language_code: 'zh',
+            output_format: { format: 'pcm', sample_rate: safeSr },
+            voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: 0 },
+            text_normalization: true,
+            enable_inline_tag: false,
+          }
+        : {
+            user: { uid: 'web-agent-hub-gateway' },
+            req_params: {
+              text,
+              speaker: resolvedVoice,
+              audio_params: {
+                format: 'pcm',
+                sample_rate: safeSr,
+                ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+              },
+            },
+          };
+      const reqHeaders = useTts3
+        ? {
+            'X-Api-Key': cred.token,
+            'X-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          }
+        : {
+            'X-Api-Key': cred.token,
+            'X-Api-Resource-Id': resourceId,
+            'X-Api-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          };
 
       const reqCtrl = new AbortController();
       let timeoutErr = null;
@@ -345,12 +432,7 @@ export function createDirectSpeechClient({
       try {
         res = await fetchImpl(endpoint, {
           method: 'POST',
-          headers: {
-            'X-Api-Key': cred.token,
-            'X-Api-Resource-Id': resourceId,
-            'X-Api-Request-Id': crypto.randomUUID(),
-            'Content-Type': 'application/json',
-          },
+          headers: reqHeaders,
           body: JSON.stringify(payload),
           signal: reqCtrl.signal,
         });
@@ -442,7 +524,7 @@ export function createDirectSpeechClient({
               carry = lines.pop() || '';
               for (const line of lines) {
                 if (reqCtrl.signal.aborted) break;
-                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                const audioChunk = lineParser(line, httpStatus);
                 if (audioChunk && audioChunk.length > 0) {
                   emittedBytes += audioChunk.length;
                   yield audioChunk;
@@ -454,7 +536,7 @@ export function createDirectSpeechClient({
             if (tail && !reqCtrl.signal.aborted) {
               for (const line of tail.split(/\r?\n/)) {
                 if (reqCtrl.signal.aborted) break;
-                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                const audioChunk = lineParser(line, httpStatus);
                 if (audioChunk && audioChunk.length > 0) {
                   emittedBytes += audioChunk.length;
                   yield audioChunk;
@@ -480,7 +562,7 @@ export function createDirectSpeechClient({
               carry = lines.pop() || '';
               for (const line of lines) {
                 if (reqCtrl.signal.aborted) break;
-                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                const audioChunk = lineParser(line, httpStatus);
                 if (audioChunk && audioChunk.length > 0) {
                   emittedBytes += audioChunk.length;
                   yield audioChunk;
@@ -492,7 +574,7 @@ export function createDirectSpeechClient({
             if (tail && !reqCtrl.signal.aborted) {
               for (const line of tail.split(/\r?\n/)) {
                 if (reqCtrl.signal.aborted) break;
-                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                const audioChunk = lineParser(line, httpStatus);
                 if (audioChunk && audioChunk.length > 0) {
                   emittedBytes += audioChunk.length;
                   yield audioChunk;
@@ -508,7 +590,7 @@ export function createDirectSpeechClient({
               streamDone = true;
               for (const line of rawText.split(/\r?\n/)) {
                 if (reqCtrl.signal.aborted) break;
-                const audioChunk = parseVolcengineStreamLine(line, httpStatus);
+                const audioChunk = lineParser(line, httpStatus);
                 if (audioChunk && audioChunk.length > 0) {
                   emittedBytes += audioChunk.length;
                   yield audioChunk;
@@ -617,12 +699,48 @@ export function createDirectSpeechClient({
     throw makeDirectError('Azure direct STT failed after token refresh.', { provider: 'azure', status: 401 });
   }
 
+  async function openVolcengineTts3Bidirectional({
+    voice = '',
+    rate = '',
+    sampleRate = 16000,
+    languageCode = 'zh',
+    signal = null,
+    allowLoopbackWs = false,
+  } = {}) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    }
+    const cred = await getCredential('volcengine');
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    }
+    const resolvedVoice = voice && VOLCENGINE_VOICE_RE.test(voice)
+      ? voice
+      : (cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
+    if (!isVolcengineTts3Voice(resolvedVoice)) return null;
+    const speedRatio = parseVolcengineSpeedRatio(rate);
+    return openVolcengineTts3BidirectionalSession({
+      apiKey: cred.token,
+      voice: resolvedVoice,
+      wsBaseUrl: cred.tts3WsEndpoint || DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+      sampleRate,
+      speed: Math.max(0.5, Math.min(2.0, speedRatio)),
+      languageCode,
+      signal,
+      inactivityTimeoutMs: timeoutMs,
+      allowLoopbackWs,
+      wsImpl,
+      onAuthError: () => invalidateCredential('volcengine'),
+    });
+  }
+
   return {
     getCredential,
     invalidateCredential,
     synthesizeAzureDirect,
     synthesizeVolcengineDirect,
     synthesizeVolcengineDirectStream,
+    openVolcengineTts3Bidirectional,
     transcribeAzureDirect,
   };
 }

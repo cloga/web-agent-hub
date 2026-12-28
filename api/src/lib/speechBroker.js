@@ -29,6 +29,10 @@ const {
   buildAzureSsml,
   parseVolcengineSpeedRatio,
   inferTtsProviderFromVoice,
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  isVolcengineTts3Voice,
+  synthesizeWithVolcengine3Http,
   clampMaxSpeakers,
   parseNonNegativeMs,
   normalizeSpeakerSegments,
@@ -83,6 +87,8 @@ function resolveSpeechConfig(env = process.env) {
   );
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
   const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
+  const tts3HttpEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS3_HTTP_URL, DEFAULT_VOLCENGINE_TTS3_HTTP_BASE).replace(/\/+$/, '');
+  const tts3WsEndpoint = parseVolcengineRealtimeUrl(env.HUB_VOLCENGINE_TTS3_WS_URL, DEFAULT_VOLCENGINE_TTS3_WS_BASE, { allowLoopbackWs: false }).replace(/\/+$/, '');
   const volcConfigured = Boolean(volcApiKey && ttsV3Endpoint);
   const volcRealtimeConfigured = Boolean(volcApiKey && volcRealtimeEndpoint);
   const volcVerified = vaultMeta?.volcengine?.verified && typeof vaultMeta.volcengine.verified === 'object'
@@ -96,6 +102,8 @@ function resolveSpeechConfig(env = process.env) {
     apiKey: volcApiKey,
     defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || 'zh_female_cancan_mars_bigtts').trim() || 'zh_female_cancan_mars_bigtts',
     ttsV3Endpoint,
+    tts3HttpEndpoint,
+    tts3WsEndpoint,
     realtimeApiKey: volcApiKey,
     realtimeEndpoint: volcRealtimeEndpoint,
     realtimeModel: volcRealtimeModel,
@@ -313,6 +321,9 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
     ? voice
     : config.volcengine.defaultVoice;
+  if (isVolcengineTts3Voice(resolvedVoice) && config.volcengine.tts3HttpEndpoint) {
+    return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
+  }
   return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
 }
 
@@ -688,6 +699,8 @@ async function issueSpeechToken(
       region: '',
       endpoint: config.volcengine.realtimeEndpoint,
       ttsEndpoint: config.volcengine.ttsV3Endpoint,
+      tts3WsEndpoint: config.volcengine.tts3WsEndpoint,
+      tts3HttpEndpoint: config.volcengine.tts3HttpEndpoint,
       defaultVoice: config.volcengine.defaultVoice,
       model: config.volcengine.realtimeModel,
       expiresInSeconds: 600,

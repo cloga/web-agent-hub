@@ -1,108 +1,24 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
-import { extractSpokenSentences } from './spokenFilter.mjs';
+import {
+  extractSpokenSentences,
+  VOICE_TURN_PROMPT_PREFIX,
+  isRealToolExecutionEvent,
+  buildVoiceTurnPrompt,
+  splitCompletedStreamingSentences,
+} from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
-import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
+import {
+  canUseDirectStreamingTts,
+  streamDirectTtsToDevice,
+  canUseBidirectionalTts,
+  createBidirectionalTtsDownlinkSession,
+} from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
+
+export { VOICE_TURN_PROMPT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
 const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;
-
-export const VOICE_TURN_PROMPT_PREFIX =
-  '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；调用工具排查期间不要输出中间进度或英文过程说明，直接静默执行工具，最后只输出最终口语结论；如需展示长内容请简述要点并提示在网页端查看。'
-  + '（本机内置免等待语音口令：模式「快速模式 / 均衡模式 / 深入思考模式」、声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，用户询问用法时可直接告知。）';
-
-export function isRealToolExecutionEvent(ev) {
-  if (!ev || typeof ev !== 'object') return false;
-  if (Number(ev.totalCount) > 0 || Number(ev.activeCount) > 0) return true;
-  const phase = String(ev.phase || '').trim().toLowerCase();
-  if (phase === 'start' || phase === 'finish') return true;
-  if (String(ev.name || '').trim()) return true;
-  const label = String(ev.label || '').trim();
-  if (/(?:^|：|:)\s*正在调用\s+\S/.test(label)) return true;
-  return false;
-}
-
-export function buildVoiceTurnPrompt(
-  transcript,
-  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '' } = {},
-) {
-  const clean = String(transcript || '').trim();
-  const cleanFormatted = String(formattedText || '').trim();
-  const cleanSpeaker = String(speakerName || '').trim();
-  const cleanPresetHint = String(presetHint || '').trim();
-  if (!clean && !cleanFormatted) return '';
-  const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
-  const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
-  if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
-  const prefix = cleanPresetHint ? `${VOICE_TURN_PROMPT_PREFIX}\n${cleanPresetHint}` : VOICE_TURN_PROMPT_PREFIX;
-  if (isMultiSpeaker) {
-    const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
-    return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
-  }
-  if (cleanSpeaker) {
-    return `${prefix}\n\n用户语音（说话人：${cleanSpeaker}）：${clean}`;
-  }
-  return `${prefix}\n\n用户语音：${clean}`;
-}
-
-export function splitCompletedStreamingSentences(buffer, { earlySplit = false, earlyMinChars = 12 } = {}) {
-  const text = String(buffer || '');
-  if (!text) return { readyRaw: '', remainder: '' };
-
-  // Never split inside an unclosed fenced code block
-  const fenceMatches = text.match(/```/g);
-  if (fenceMatches && fenceMatches.length % 2 === 1) {
-    return { readyRaw: '', remainder: text };
-  }
-
-  const safeEarlyMinChars = Math.max(1, Math.floor(Number(earlyMinChars) || 12));
-  let cutIndex = -1;
-  let earlyCutIndex = -1;
-  let lineStart = 0;
-  let inCodeFence = false;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.startsWith('```', i)) {
-      inCodeFence = !inCodeFence;
-      i += 2;
-      continue;
-    }
-    const ch = text[i];
-    if (inCodeFence) {
-      if (ch === '\n') lineStart = i + 1;
-      continue;
-    }
-    if (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?') {
-      cutIndex = i + 1;
-    } else if (ch === '.' && i + 1 < text.length && /\s/.test(text[i + 1])) {
-      cutIndex = i + 1;
-    } else if (ch === '\n') {
-      const line = text.slice(lineStart, i).trim();
-      if (line.length >= 12 && /[\p{L}\p{N}]/u.test(line)) {
-        cutIndex = i + 1;
-      }
-      lineStart = i + 1;
-    } else if (earlySplit && earlyCutIndex === -1 && cutIndex === -1) {
-      const isClausePunct =
-        ch === '，' ||
-        ch === '；' ||
-        ch === '：' ||
-        ((ch === ';' || ch === ':' || ch === ',') && i + 1 < text.length && /\s/.test(text[i + 1]));
-      if (isClausePunct) {
-        const prefix = text.slice(0, i).trim();
-        if (prefix.length >= safeEarlyMinChars && /[\p{L}\p{N}]/u.test(prefix)) {
-          earlyCutIndex = i + 1;
-        }
-      }
-    }
-  }
-
-  const finalCut = cutIndex > 0 ? cutIndex : earlyCutIndex;
-  if (finalCut <= 0) return { readyRaw: '', remainder: text };
-  return {
-    readyRaw: text.slice(0, finalCut),
-    remainder: text.slice(finalCut),
-  };
-}
 
 export function createStreamingSpeaker({
   device,
@@ -187,7 +103,41 @@ export function createStreamingSpeaker({
   let enqueuedSentences = 0;
   let coalesceBuf = '';
   let activeStreamAbort = null;
+  let bidiSentences = [];
+  let bidiSubtitle = '';
   const allowDirectStream = canUseDirectStreamingTts({ device, speechProvider, audioCodec });
+  const bidi = canSynth && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
+    ? createBidirectionalTtsDownlinkSession({
+        device,
+        synthOpts,
+        speechProvider,
+        audioCodec,
+        volume,
+        pacer,
+        encodeFrame: encodeStackChanFrame,
+        opusMsgType: STACKCHAN_MSG.OPUS,
+        expectedAudioEpoch: () => audioEpoch,
+        signal: effectiveSignal,
+        pacing: downlinkPacing,
+        prebufferFrames: downlinkPrebufferFrames,
+        logger,
+        onBeforeFirstPacket: async () => {
+          if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+          await runBeforeFirstSpeech();
+          if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
+          ensureTtsStarted();
+          if (isStaleEpoch()) return false;
+          bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
+          if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_start', bidiSubtitle));
+          return true;
+        },
+        onFirstPacket: ({ firstPacketMs }) => {
+          if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
+          if (firstAudioAt === null) firstAudioAt = Date.now();
+        },
+      })
+    : null;
+  const countAllocatedSentences = () => spokenSentences + queue.length + inFlightCount + bidiSentences.length;
 
   function recordTtsFailure(err) {
     ttsErrors += 1;
@@ -420,12 +370,34 @@ export function createStreamingSpeaker({
     })();
   }
 
+  function drainBidiFallbackToQueue() {
+    if (bidiSentences.length === 0) return;
+    const pending = bidiSentences.splice(0);
+    for (let idx = 0; idx < pending.length; idx += 1) {
+      const s = pending[idx];
+      const useStream = queue.length === 0 && inFlightCount === 0 && spokenSentences === 0 && idx === 0 && allowDirectStream && canSynth;
+      queue.push({ sentence: s, streamDirect: useStream, prep: useStream ? null : prepareSentence(s) });
+    }
+  }
+
   function pushToQueue(sentence) {
     if (!sentence || effectiveSignal.aborted) return 0;
-    if (spokenSentences + queue.length + inFlightCount >= maxSentences) return 0;
+    if (countAllocatedSentences() >= maxSentences) return 0;
     spokenChars += sentence.length + 1;
     const isFirstSentence = enqueuedSentences === 0;
     enqueuedSentences += 1;
+    if (bidi && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(sentence)) {
+      bidiSentences.push(sentence);
+      if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+        if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+        bidiSubtitle = sentence;
+        device.conn.sendJson(buildTtsState('sentence_start', sentence));
+      }
+      return 1;
+    }
+    if (bidiSentences.length > 0 && !startedTts) {
+      drainBidiFallbackToQueue();
+    }
     if (isFirstSentence && allowDirectStream && canSynth) {
       queue.push({ sentence, streamDirect: true, prep: null });
     } else {
@@ -439,7 +411,7 @@ export function createStreamingSpeaker({
     coalesceBuf = '';
     if (!text) return 0;
     const added = pushToQueue(text);
-    if (added > 0) {
+    if (added > 0 && queue.length > 0) {
       startWorkerIfNeeded();
       notifyWorker();
     }
@@ -447,10 +419,10 @@ export function createStreamingSpeaker({
   }
 
   function enqueueRawChunk(rawChunk, { flush = false } = {}) {
-    if (!rawChunk || effectiveSignal.aborted || spokenSentences + queue.length + inFlightCount >= maxSentences) {
+    if (!rawChunk || effectiveSignal.aborted || countAllocatedSentences() >= maxSentences) {
       return flush ? flushCoalesced() : 0;
     }
-    const remainingSentences = Math.max(0, maxSentences - (spokenSentences + queue.length + inFlightCount));
+    const remainingSentences = Math.max(0, maxSentences - countAllocatedSentences());
     const remainingChars = Math.max(0, maxChars - spokenChars - coalesceBuf.length);
     if (remainingSentences === 0 || remainingChars <= 0) {
       return flush ? flushCoalesced() : 0;
@@ -462,7 +434,7 @@ export function createStreamingSpeaker({
     let added = 0;
     for (const sentence of sentences) {
       if (!sentence) continue;
-      if (spokenSentences + queue.length + inFlightCount >= maxSentences) break;
+      if (countAllocatedSentences() >= maxSentences) break;
       // Keep sentence #1 instant for minimum TTFA; coalesce short fragments from sentence #2 onward
       if (enqueuedSentences === 0 && !coalesceBuf) {
         added += pushToQueue(sentence);
@@ -484,7 +456,7 @@ export function createStreamingSpeaker({
       added += pushToQueue(coalesceBuf);
       coalesceBuf = '';
     }
-    if (added > 0) {
+    if (added > 0 && queue.length > 0) {
       startWorkerIfNeeded();
       notifyWorker();
     }
@@ -496,6 +468,7 @@ export function createStreamingSpeaker({
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
+    bidi?.interrupt?.();
     if (activeStreamAbort && !activeStreamAbort.signal.aborted) {
       activeStreamAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));
     }
@@ -533,7 +506,7 @@ export function createStreamingSpeaker({
     epochFullText += delta;
     pendingRaw += delta;
     const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, {
-      earlySplit: spokenSentences === 0 && queue.length === 0 && inFlightCount === 0,
+      earlySplit: countAllocatedSentences() === 0,
     });
     if (readyRaw) {
       pendingRaw = remainder;
@@ -542,9 +515,11 @@ export function createStreamingSpeaker({
   }
 
   async function finish(finalContent, { fallbackSpeak } = {}) {
-    const hasStreamedAny = startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0 || Boolean(coalesceBuf);
+    const hasStreamedAny = startedTts || countAllocatedSentences() > 0 || Boolean(coalesceBuf);
     if (!hasStreamedAny || suppressMidTurnStreaming) {
       finishing = true;
+      bidi?.interrupt?.();
+      await bidi?.waitSettled?.();
       notifyWorker();
       if (workerPromise) await workerPromise;
       ensureTtsStopped();
@@ -568,6 +543,27 @@ export function createStreamingSpeaker({
       pendingRaw = '';
     }
     finishing = true;
+    if (bidi && bidi.hasSentText()) {
+      const bidiRes = await bidi.finish();
+      if (bidiRes.fallbackNeeded && bidiSentences.length > 0 && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch()) {
+        drainBidiFallbackToQueue();
+        startWorkerIfNeeded();
+      } else {
+        sentPackets += bidiRes.sentPackets;
+        if (typeof device.downlinkPackets === 'number') device.downlinkPackets += bidiRes.sentPackets;
+        if (bidiRes.error) recordTtsFailure(bidiRes.error);
+        if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+          device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+          bidiSubtitle = '';
+          spokenSentences += bidiSentences.length;
+        }
+        if (startedTts && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+          await pacer.drain(effectiveSignal);
+        }
+      }
+    } else {
+      bidi?.abort?.();
+    }
     notifyWorker();
     if (workerPromise) await workerPromise;
     ensureTtsStopped();
@@ -603,7 +599,9 @@ export function createStreamingSpeaker({
   async function abort() {
     finishing = true;
     queue.length = 0;
+    bidi?.interrupt?.();
     if (!internalAbort.signal.aborted) internalAbort.abort(new Error('Streaming speaker aborted'));
+    await bidi?.waitSettled?.();
     notifyWorker();
     if (workerPromise) await workerPromise;
     ensureTtsStopped();
@@ -615,7 +613,7 @@ export function createStreamingSpeaker({
     notifyTool,
     finish,
     abort,
-    hasStreamed: () => !suppressMidTurnStreaming && (startedTts || queue.length > 0 || inFlightCount > 0 || spokenSentences > 0),
+    hasStreamed: () => !suppressMidTurnStreaming && (startedTts || countAllocatedSentences() > 0),
   };
   return speakerApi;
 }

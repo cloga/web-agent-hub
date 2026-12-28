@@ -17,6 +17,8 @@ const {
 } = require('./volcengineRealtimeProbe');
 
 const DEFAULT_VOLCENGINE_TTS_VOICE = 'zh_female_cancan_mars_bigtts';
+const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
+const isVolcengineTts3Voice = (voice) => /_v3_uranus_/i.test(String(voice || '').trim());
 
 const REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -195,7 +197,17 @@ async function probeVolcengineV3Tts({
   allowLoopbackHttp = false,
 } = {}) {
   const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_VALIDATION_TIMEOUT_MS;
-  const ttsUrl = parseVolcengineHttpsUrl(endpoint, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT, { allowLoopbackHttp });
+  const useTts3 = isVolcengineTts3Voice(voice);
+  const rawTargetUrl = useTts3
+    ? (endpoint && endpoint !== DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT
+      ? `${String(endpoint).replace(/\/+$/, '')}/${encodeURIComponent(voice)}/streaming`
+      : `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(voice)}/streaming`)
+    : endpoint;
+  const ttsUrl = parseVolcengineHttpsUrl(
+    rawTargetUrl,
+    useTts3 ? `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(voice)}/streaming` : DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
+    { allowLoopbackHttp },
+  );
   if (!ttsUrl) {
     return {
       ok: false,
@@ -206,27 +218,41 @@ async function probeVolcengineV3Tts({
     };
   }
   const resourceId = /_uranus_|_v2_/i.test(voice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
-  const payload = {
-    user: { uid: 'web-agent-hub-probe' },
-    req_params: {
-      text: '测试',
-      speaker: voice,
-      audio_params: { format: 'mp3', sample_rate: 24000 },
-    },
-  };
+  const payload = useTts3
+    ? {
+        model_id: 'doubao-seed-tts-3.0',
+        text: '测试',
+        language_code: 'zh',
+        output_format: { format: 'mp3', sample_rate: 24000, bit_rate: 64000 },
+      }
+    : {
+        user: { uid: 'web-agent-hub-probe' },
+        req_params: {
+          text: '测试',
+          speaker: voice,
+          audio_params: { format: 'mp3', sample_rate: 24000 },
+        },
+      };
 
   let ok;
   let status;
   let rawText;
   try {
+    const reqHeaders = useTts3
+      ? {
+          'X-Api-Key': apiKey,
+          'X-Request-Id': crypto.randomUUID(),
+          'Content-Type': 'application/json',
+        }
+      : {
+          'X-Api-Key': apiKey,
+          'X-Api-Resource-Id': resourceId,
+          'X-Api-Request-Id': crypto.randomUUID(),
+          'Content-Type': 'application/json',
+        };
     const fetched = await fetchTextWithAbort(fetchImpl, ttsUrl, {
       method: 'POST',
-      headers: {
-        'X-Api-Key': apiKey,
-        'X-Api-Resource-Id': resourceId,
-        'X-Api-Request-Id': crypto.randomUUID(),
-        'Content-Type': 'application/json',
-      },
+      headers: reqHeaders,
       body: JSON.stringify(payload),
     }, ms);
     ok = fetched.ok;
@@ -263,6 +289,18 @@ async function probeVolcengineV3Tts({
     if (!jsonText) continue;
     let obj;
     try { obj = JSON.parse(jsonText); } catch { continue; }
+    if (obj && (obj.event === 'error' || obj.error)) {
+      const errObj = obj.error && typeof obj.error === 'object' ? obj.error : obj;
+      const codeStr = String(errObj.code || errObj.type || 'SPEECH_UPSTREAM_ERROR').trim();
+      const detail = sanitizeSnippet(errObj.message || '', [apiKey], 200);
+      return {
+        ok: false,
+        code: codeStr,
+        status,
+        voice,
+        message: formatVolcengineTtsError(codeStr, detail, status),
+      };
+    }
     const rawCode = obj?.header?.code ?? obj?.code;
     if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
       const codeStr = String(rawCode).trim();
@@ -275,8 +313,11 @@ async function probeVolcengineV3Tts({
         message: formatVolcengineTtsError(codeStr, detail, status),
       };
     }
-    if (typeof obj?.data === 'string' && obj.data.trim()) {
-      const buf = Buffer.from(obj.data.trim(), 'base64');
+    const b64Audio = typeof obj?.audio === 'string' && obj.audio.trim()
+      ? obj.audio.trim()
+      : (typeof obj?.data === 'string' && obj.data.trim() ? obj.data.trim() : '');
+    if (b64Audio) {
+      const buf = Buffer.from(b64Audio, 'base64');
       audioBytes += buf.length;
     }
   }
