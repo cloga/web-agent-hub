@@ -925,17 +925,26 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       assert.ok(otaWarns.every((line) => !line.includes('wrong-secret') && !line.includes('strict-ota-tok')));
 
       const otaRes = await fetch(`http://127.0.0.1:${addr.port}/xiaozhi/ota/?token=strict-ota-tok`, {
-        headers: { 'Device-Id': 'aa:bb:cc:dd:ee:ff' },
+        method: 'POST',
+        headers: { 'Device-Id': 'aa:bb:cc:dd:ee:ff', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ application: { version: '1.6.2.6' }, board: { type: 'm5stack-stackchan' } }),
       });
       assert.equal(otaRes.status, 200);
+      assert.equal(String(otaRes.headers.get('connection') || '').toLowerCase(), 'close');
+      assert.equal(otaRes.headers.get('cache-control'), 'no-store');
       const otaJson = await otaRes.json();
       assert.equal(otaJson.firmware.version, '1.6.2.99');
       assert.equal(otaJson.firmware.url, `http://127.0.0.1:${addr.port}/xiaozhi/ota/app.bin`);
-      assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] check GET /xiaozhi/ota/') && line.includes('device=aa:bb:cc:dd:ee:ff') && line.includes('fw=1.6.2.99')));
+      assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] check POST /xiaozhi/ota/')
+        && line.includes('device=aa:bb:cc:dd:ee:ff')
+        && line.includes('cur=1.6.2.6')
+        && line.includes('reqBytes=')
+        && line.includes('fw=1.6.2.99')));
 
       // xiaozhi-esp32 Ota::Upgrade() fetches app.bin with NO Device-Id or Authorization headers over LAN
       const binRes = await fetch(otaJson.firmware.url);
       assert.equal(binRes.status, 200);
+      assert.equal(String(binRes.headers.get('connection') || '').toLowerCase(), 'close');
       assert.equal(Number(binRes.headers.get('content-length')), fakeApp.length);
       const downloaded = Buffer.from(await binRes.arrayBuffer());
       assert.equal(downloaded.equals(fakeApp), true);
