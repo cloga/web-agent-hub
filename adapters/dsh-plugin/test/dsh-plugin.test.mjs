@@ -1408,18 +1408,18 @@ test('DSH: missing scoped filtering fails closed before sending a restricted pro
     signal: new AbortController().signal,
   }), /Update DSH/);
 
-  // Legacy DSH 0.1.x with schemas() but missing presentAs() must still fail closed
-  const legacyNoPresentAs = {
-    session: { id: 'legacy-dsh' },
-    ctx: { tools: { schemas: () => [], restrict: () => () => {}, guard: () => () => {} } },
-    followup() { assert.fail('Must not send'); },
-  };
-  ctx.agents = { get: () => legacyNoPresentAs };
-  await assert.rejects(runner.runTurn({
-    sessionId: 'legacy-dsh',
-    executionMode: 'readonly',
-    signal: new AbortController().signal,
-  }), /Update DSH/);
+  // Legacy DSH 0.1.x with schemas() (even alongside getAll()) but missing presentAs() must still fail closed
+  for (const tools of [
+    { schemas: () => [], restrict: () => () => {}, guard: () => () => {} },
+    { schemas: () => [], getAll: () => [], restrict: () => () => {}, guard: () => () => {} },
+  ]) {
+    ctx.agents = { get: () => ({ session: { id: 'legacy-dsh' }, ctx: { tools }, followup() { assert.fail('Must not send'); } }) };
+    await assert.rejects(runner.runTurn({
+      sessionId: 'legacy-dsh',
+      executionMode: 'readonly',
+      signal: new AbortController().signal,
+    }), /Restricted modes require DSH scoped tools\.restrict\/guard\/presentAs support/);
+  }
   await runner.dispose();
 });
 
@@ -1477,6 +1477,27 @@ test('DSH 0.3.0+: readonly and no_tools modes work with getAll/restrict/guard wi
   assert.deepEqual(deltas, ['DSH 0.3.0 readonly OK.']);
   assert.equal(allow, undefined, 'restrict must be disposed after turn');
   assert.equal(guard, undefined, 'guard must be disposed after turn');
+
+  // no_tools mode hides all tools and denies even read-only tools like view
+  agent.followup = () => {
+    assert.deepEqual(scopedTools.getAll(agent), []);
+    assert.match(guard({ name: 'view' }), /Read-only/);
+    ctx.emit('agent/assistant-stream', {
+      agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'DSH 0.3.0 no_tools OK.' } },
+    });
+  };
+  const noToolsDeltas = [];
+  await runner.runTurn({
+    sessionId: 'dsh-030-readonly',
+    executionMode: 'no_tools',
+    prompt: 'Check no_tools on DSH 0.3.0',
+    signal: new AbortController().signal,
+    onDelta: (d) => noToolsDeltas.push(d),
+    onTool() {},
+  });
+  assert.deepEqual(noToolsDeltas, ['DSH 0.3.0 no_tools OK.']);
+  assert.equal(allow, undefined, 'restrict must be disposed after no_tools turn');
+  assert.equal(guard, undefined, 'guard must be disposed after no_tools turn');
 
   // Scope-local unsafe tool visible via getAll() must fail closed and clean up disposers
   local.set('run_code', { name: 'run_code' });

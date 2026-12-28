@@ -1006,7 +1006,7 @@ export function createCordisRunner(ctx) {
           if (!scopedTools || typeof scopedTools.restrict !== 'function'
             || typeof scopedTools.guard !== 'function'
             || (!supportsLegacy01x && !supportsDsh030)) {
-            throw new Error('Restricted modes require DSH scoped tools.restrict/guard with schemas+presentAs (0.1.x) or getAll (0.3.0+). Update DSH before retrying.');
+            throw new Error('Restricted modes require DSH scoped tools.restrict/guard/presentAs support (or DSH 0.3.0+ restrict/guard/getAll). Update DSH before retrying.');
           }
           const listScopedTools = hasSchemas ? () => scopedTools.schemas(agent) : () => scopedTools.getAll(agent);
           try {
