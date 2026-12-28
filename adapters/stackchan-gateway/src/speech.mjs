@@ -575,10 +575,10 @@ export function createHubSpeechProvider({
 
   function canOpenBidirectionalTtsStream({ voice = activeVoice, provider = activeTtsProvider } = {}) {
     if (!configured || !enableDirectSpeech) return false;
-    const cachedVolcVoice = String(capabilitiesCache?.data?.providers?.volcengine?.defaultVoice || '').trim();
-    const effectiveVoice = String(voice || activeVoice || cachedVolcVoice || '').trim();
-    const targetProvider = inferDirectTtsProvider({ provider, voice: effectiveVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
+    const explicitVoice = String(voice || activeVoice || '').trim();
+    const targetProvider = inferDirectTtsProvider({ provider, voice: explicitVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
     if (targetProvider !== 'volcengine') return false;
+    const effectiveVoice = explicitVoice || String(capabilitiesCache?.data?.providers?.volcengine?.defaultVoice || '').trim();
     if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
     return true;
   }

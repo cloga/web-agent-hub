@@ -360,6 +360,31 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
   assert.equal(c1.length, 1);
   assert.equal(c1[0][0], 0x08);
   assert.ok(requests.some((r) => r.url === 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'));
+
+  // 4. auto + empty voice with Hub defaultProvider=azure must NOT claim canOpenBidirectionalTtsStream even if volcengine.defaultVoice is 3.0
+  const autoAzureProvider = createHubSpeechProvider({
+    hubUrl: 'https://hub.example',
+    hostToken: 'ht',
+    speechProvider: 'auto',
+    ttsVoice: '',
+    directSpeech: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        defaultProvider: 'azure',
+        providers: {
+          azure: { configured: true, defaultVoice: 'zh-CN-XiaoxiaoNeural' },
+          volcengine: { configured: true, defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+        },
+      }),
+    }),
+    wsImpl: MockWebSocket,
+  });
+  await autoAzureProvider.getCapabilities();
+  assert.equal(autoAzureProvider.canOpenBidirectionalTtsStream(), false);
+  assert.equal(await autoAzureProvider.openBidirectionalTtsStream(), null);
 });
 
 test('streamingSpeaker pre-warms 3.0 bidirectional WS on creation, lazily spawns encoder on text, and streams multi-sentence reply over 1 WS', async () => {
@@ -485,7 +510,7 @@ test('streamingSpeaker interrupts pre-warmed 3.0 WS on notifyTool and falls back
   assert.equal(fallbackText, '工具查询完成，全部正常。');
   assert.equal(resTool.streamed, false);
 
-  // Case 2: ENOENT pre-packet falls back in exact sentence order to buffered synthesize()
+  // Case 2: ENOENT pre-packet falls back IMMEDIATELY before finish() and preserves exact sentence order
   MockWebSocket.instances = [];
   const devFb = makeOpenDevice();
   const enoent = Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' });
@@ -517,6 +542,10 @@ test('streamingSpeaker interrupts pre-warmed 3.0 WS on notifyTool and falls back
   wsFb.emitOpen();
   wsFb.emitJson({ event: 'ready' });
   speakerFb.pushDelta({ delta: '第一句顺序回退测试需要足够长。' });
+  // Must trigger fallback synthesis of S1 IMMEDIATELY before finish() or S2 arrives!
+  const deadlineFb = Date.now() + 500;
+  while (synthOrder.length === 0 && Date.now() < deadlineFb) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(synthOrder.length, 1, 'Pre-audio ENOENT must start fallback synthesis of S1 before finish()');
   speakerFb.pushDelta({ delta: '第二句顺序回退测试紧随其后。' });
   const resFb = await speakerFb.finish('第一句顺序回退测试需要足够长。第二句顺序回退测试紧随其后。');
   assert.equal(resFb.sentPackets, 2);

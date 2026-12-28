@@ -555,8 +555,8 @@ export function createBidirectionalTtsDownlinkSession({
   let pumpPromise = null;
   const preOpenTexts = [];
 
-  const notifyFallbackOnce = (err = null) => {
-    if (fallbackNotified || aborted || isStaleOrAborted() || sentPackets > 0 || beforeHookRan) return;
+  const notifyFallbackOnce = (err = null, { force = false } = {}) => {
+    if (fallbackNotified || (!force && aborted) || isStaleOrAborted() || sentPackets > 0 || beforeHookRan) return;
     fallbackNotified = true;
     try { onFallbackNeeded?.({ error: err }); } catch { /* ignore */ }
   };
@@ -702,19 +702,20 @@ export function createBidirectionalTtsDownlinkSession({
             sentPackets += 1;
           }
         } catch (encErr) {
+          const wasAborted = aborted;
           teardownNow(true);
           await feedPcm;
           if (producerError) {
             if (sentPackets === 0 && !beforeHookRan) {
               logger?.warn?.(`[stackchan-gateway] bidirectional 3.0 WS failed before audio, falling back: ${producerError?.message || producerError}`);
-              notifyFallbackOnce(producerError);
+              notifyFallbackOnce(producerError, { force: !wasAborted });
               return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: producerError };
             }
             return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: producerError };
           }
           if (sentPackets === 0 && !beforeHookRan && (encErr?.code === 'ENOENT' || encErr?.code === 'FFMPEG_STREAM_ERROR')) {
             logger?.warn?.(`[stackchan-gateway] bidirectional streaming TTS encoder unavailable, falling back: ${encErr?.message || encErr}`);
-            notifyFallbackOnce(null);
+            notifyFallbackOnce(null, { force: !wasAborted });
             return { handled: false, fallbackNeeded: true, sentPackets: 0, firstPacketMs: null, error: null };
           }
           return { handled: true, fallbackNeeded: false, sentPackets, firstPacketMs, error: encErr };
