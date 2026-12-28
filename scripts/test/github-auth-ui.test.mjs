@@ -2230,6 +2230,51 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               activeSession: { sessionId: 'old-session', alias: '客厅助手' },
               werewolf: { active: true, round: 3 },
               lanUrl: 'http://192.168.1.50:8765',
+              diagnostics: {
+                audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
+                asrTelemetry: {
+                  total: 4, ok: 4, failed: 0, fallbacks: 0, emptyCount: 0,
+                  byProvider: {
+                    'volcengine:seed-asr-2.0': {
+                      provider: 'volcengine', model: 'seed-asr-2.0', total: 4, ok: 4, failed: 0, fallbacks: 0,
+                      ttftMs: { count: 4, p50: 110, p90: 180, avg: 125 },
+                      e2fMs: { count: 4, p50: 230, p90: 340, avg: 255 },
+                    },
+                  },
+                },
+                e2eTelemetry: {
+                  total: 4, ok: 4, failed: 0, streamedCount: 3, toolTurnCount: 1,
+                  series: {
+                    denoiseMs: { count: 4, p50: 12, p90: 16, avg: 13 },
+                    sttMs: { count: 4, p50: 230, p90: 340, avg: 255 },
+                    agentTtftMs: { count: 4, p50: 420, p90: 680, avg: 490 },
+                    agentTotalMs: { count: 4, p50: 980, p90: 1520, avg: 1090 },
+                    ttsFirstMs: { count: 4, p50: 210, p90: 310, avg: 235 },
+                    ttfaMs: { count: 4, p50: 890, p90: 1280, avg: 970 },
+                    totalMs: { count: 4, p50: 1860, p90: 2450, avg: 1980 },
+                  },
+                  byModel: {
+                    'gemini-4-neon': {
+                      model: 'gemini-4-neon', total: 4, ok: 4, failed: 0,
+                      agentTtftMs: { count: 4, p50: 420, p90: 680, avg: 490 },
+                      agentTotalMs: { count: 4, p50: 980, p90: 1520, avg: 1090 },
+                      ttfaMs: { count: 4, p50: 890, p90: 1280, avg: 970 },
+                      totalMs: { count: 4, p50: 1860, p90: 2450, avg: 1980 },
+                    },
+                  },
+                  byTtsProvider: {
+                    volcengine: {
+                      provider: 'volcengine', total: 4, ok: 4, failed: 0, streamedCount: 3,
+                      ttsFirstMs: { count: 4, p50: 210, p90: 310, avg: 235 },
+                      ttsTotalMs: { count: 4, p50: 760, p90: 980, avg: 810 },
+                    },
+                  },
+                  recent: [{
+                    ts: '2026-12-28T04:59:55.000Z', ok: true, asrProvider: 'volcengine', model: 'gemini-4-neon', ttsProvider: 'volcengine',
+                    sttMs: 230, agentTotalMs: 980, ttfaMs: 890, totalMs: 1860,
+                  }],
+                },
+              },
             }],
           }),
         }));
@@ -2295,6 +2340,50 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             status: 200,
             contentType: 'application/json',
             body: JSON.stringify({ ok: true }),
+          });
+        });
+        const ttsRequests = [];
+        const sttRequests = [];
+        await page.route('**/api/speech/tts', (route) => {
+          ttsRequests.push(route.request().postDataJSON());
+          const wav = Buffer.alloc(44 + 3200);
+          wav.write('RIFF', 0);
+          wav.writeUInt32LE(36 + 3200, 4);
+          wav.write('WAVE', 8);
+          wav.write('fmt ', 12);
+          wav.writeUInt32LE(16, 16);
+          wav.writeUInt16LE(1, 20);
+          wav.writeUInt16LE(1, 22);
+          wav.writeUInt32LE(16000, 24);
+          wav.writeUInt32LE(32000, 28);
+          wav.writeUInt16LE(2, 32);
+          wav.writeUInt16LE(16, 34);
+          wav.write('data', 36);
+          wav.writeUInt32LE(3200, 40);
+          return route.fulfill({
+            status: 200,
+            contentType: 'audio/wav',
+            headers: { 'X-Speech-Provider': 'volcengine', 'X-Speech-Latency-Ms': '145' },
+            body: wav,
+          });
+        });
+        await page.route('**/api/speech/stt', (route) => {
+          const body = route.request().postDataJSON();
+          sttRequests.push(body);
+          const p = body.provider || 'azure';
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              provider: p === 'auto' ? 'volcengine' : p,
+              text: '你好小智，今天天气怎么样，帮我看看桌上有什么。',
+              confidence: p === 'azure' ? 0.96 : null,
+              latencyMs: p === 'azure' ? 420 : 190,
+              segments: [],
+              speakerCount: 1,
+              formattedText: '你好小智，今天天气怎么样，帮我看看桌上有什么。',
+            }),
           });
         });
 
@@ -2398,6 +2487,30 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
+
+        // Inline ASR test panel: A/B loopback compares Azure vs Volcengine without mic hardware
+        await popover.locator('[data-device-asr-test-btn="dell-7400"]').click();
+        const asrPanel = popover.locator('[data-device-asr-test-panel="dell-7400"]');
+        await asrPanel.waitFor({ state: 'visible' });
+        await asrPanel.locator('[data-asr-test-mode="dell-7400"]').selectOption('compare');
+        await asrPanel.locator('[data-asr-test-loopback="dell-7400"]').click();
+        await asrPanel.getByText('合成环回 ASR 测试完成', { exact: true }).waitFor();
+        assert.equal(ttsRequests.length, 1);
+        assert.equal(ttsRequests[0].outputFormat, 'wav');
+        assert.deepEqual(sttRequests.map((r) => r.provider).sort(), ['azure', 'volcengine']);
+        assert.equal(await asrPanel.locator('.dt-result-item').count(), 2);
+        assert.equal(await asrPanel.getByText('字准 100%', { exact: true }).count(), 2);
+        assert.equal(await asrPanel.locator('audio.dt-audio-preview').count(), 1);
+
+        // Collapsible E2E telemetry dashboard renders P50/P90, ASR, Model & TTS comparisons without overflow
+        const telPanel = popover.locator('[data-device-telemetry-panel="dell-7400"]');
+        await telPanel.waitFor({ state: 'visible' });
+        await telPanel.locator('summary').click();
+        await telPanel.getByText('全链路统计（P50 / P90）', { exact: true }).waitFor();
+        await telPanel.getByText('ASR 引擎对比', { exact: true }).waitFor();
+        await telPanel.getByText('Agent 模型 & TTS 对比', { exact: true }).waitFor();
+        await telPanel.getByText('最近对话轮次', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ASR test & E2E telemetry overflow`);
 
         const cheat = popover.locator('[data-voice-command-cheat-sheet]');
         assert.equal(await cheat.count(), 1);
@@ -2579,6 +2692,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await drawer.locator('[data-device-asr-select]').count(), 0);
         assert.equal(await drawer.locator('[data-device-tts-select]').count(), 0);
         assert.equal(await drawer.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
+        assert.equal(await drawer.locator('[data-device-asr-test-btn]').count(), 0);
+        assert.equal(await drawer.locator('[data-device-telemetry-panel]').count(), 0);
         const barLayoutOk = await sessionBar.evaluate((el) => {
           const rect = el.getBoundingClientRect();
           const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select')].every((ctrl) => {

@@ -1028,5 +1028,187 @@ test('sanitizeDeviceTelemetry validates bounded counters/lastTurn, heartbeat per
   assert.deepEqual(projected.devices[0].telemetry, relayTelemetry);
 });
 
+test('heartbeat and projection preserve rich E2E telemetry & diagnostics while stripping raw PII fields', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-28T05:00:00.000Z');
+  const hb = await recordDeviceHeartbeat(store, {
+    hostId: 'dell-relay',
+    now,
+    body: {
+      deviceId: 'stackchan-dell',
+      displayName: 'StackChan (dell LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.50:18790',
+      connectedHardware: [{ deviceId: 'esp32-1', mode: 'auto', listening: false, lastSeenAt: new Date(now).toISOString() }],
+      telemetry: {
+        turns: 3,
+        sttErrors: 0,
+        ttsErrors: 0,
+        overlaps: 0,
+        disconnects: 0,
+        lastTurn: {
+          sttMs: 210,
+          ttfaMs: 820,
+          totalMs: 1940,
+          sttBytes: 32044,
+          ok: true,
+          updatedAt: '2026-12-28T04:59:55.000Z',
+          asrProvider: 'volcengine',
+          asrModel: 'seed-asr-2.0',
+          asrUsedStreaming: true,
+          ttsProvider: 'volcengine',
+          model: 'gpt-5-mini',
+          denoiseMs: 12,
+          agentTtftMs: 360,
+          agentTotalMs: 980,
+          ttsFirstMs: 220,
+          ttsTotalMs: 750,
+          toolCalls: 1,
+          streamed: true,
+          spokenSentences: 2,
+          secretPrompt: 'MUST_BE_STRIPPED',
+        },
+      },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
+        e2eTelemetry: {
+          total: 3,
+          ok: 3,
+          failed: 0,
+          streamedCount: 2,
+          toolTurnCount: 1,
+          series: {
+            denoiseMs: { count: 3, p50: 12, p90: 18, avg: 13 },
+            sttMs: { count: 3, p50: 210, p90: 320, avg: 230 },
+            agentTtftMs: { count: 3, p50: 360, p90: 540, avg: 410 },
+            agentTotalMs: { count: 3, p50: 980, p90: 1450, avg: 1080 },
+            ttsFirstMs: { count: 3, p50: 220, p90: 310, avg: 240 },
+            ttfaMs: { count: 3, p50: 820, p90: 1200, avg: 900 },
+            totalMs: { count: 3, p50: 1940, p90: 2600, avg: 2100 },
+          },
+          byModel: {
+            'gpt-5-mini': {
+              model: 'gpt-5-mini',
+              total: 3,
+              ok: 3,
+              failed: 0,
+              agentTtftMs: { count: 3, p50: 360, p90: 540, avg: 410 },
+              agentTotalMs: { count: 3, p50: 980, p90: 1450, avg: 1080 },
+              ttfaMs: { count: 3, p50: 820, p90: 1200, avg: 900 },
+              totalMs: { count: 3, p50: 1940, p90: 2600, avg: 2100 },
+            },
+          },
+          byTtsProvider: {
+            volcengine: {
+              provider: 'volcengine',
+              total: 3,
+              ok: 3,
+              failed: 0,
+              streamedCount: 2,
+              ttsFirstMs: { count: 3, p50: 220, p90: 310, avg: 240 },
+              ttsTotalMs: { count: 3, p50: 750, p90: 990, avg: 800 },
+            },
+          },
+          recent: [
+            {
+              ts: '2026-12-28T04:59:55.000Z',
+              ok: true,
+              asrProvider: 'volcengine',
+              model: 'gpt-5-mini',
+              ttsProvider: 'volcengine',
+              sttMs: 210,
+              agentTtftMs: 360,
+              agentTotalMs: 980,
+              ttsFirstMs: 220,
+              ttfaMs: 820,
+              totalMs: 1940,
+              rawTranscript: 'SHOULD_NOT_SURVIVE',
+            },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(hb.ok, true);
+  const rawList = await listDevices(store, { now });
+  const projected = projectLogicalDevices(rawList);
+  const dev = projected.devices[0];
+  assert.equal(dev.telemetry.lastTurn.ttfaMs, 820);
+  assert.equal(dev.telemetry.lastTurn.agentTtftMs, 360);
+  assert.equal(dev.telemetry.lastTurn.ttsFirstMs, 220);
+  assert.equal(dev.telemetry.lastTurn.model, 'gpt-5-mini');
+  assert.equal('secretPrompt' in dev.telemetry.lastTurn, false);
+  assert.equal(dev.diagnostics.e2eTelemetry.series.ttfaMs.p50, 820);
+  assert.equal(dev.diagnostics.e2eTelemetry.byModel['gpt-5-mini'].total, 3);
+  assert.equal(dev.diagnostics.e2eTelemetry.byTtsProvider.volcengine.streamedCount, 2);
+  assert.equal(dev.diagnostics.e2eTelemetry.recent.length, 1);
+  assert.equal('rawTranscript' in dev.diagnostics.e2eTelemetry.recent[0], false);
+
+  // Verify get_diagnostics RPC commandResults preserve sanitized e2eTelemetry and strip raw PII
+  const { handleGetDeviceCommandResult } = require('../src/functions/devices');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevHostTokens = process.env.HUB_HOST_TOKENS_JSON;
+  process.env.HUB_SESSION_SECRET = 'diag-e2e-rpc-secret-0123456789abcd';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner', passcode: 'pass' }]);
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'dell-relay': 'tok-relay', 'agent-host': 'tok-agent' });
+  resetStoreForTest(store);
+  try {
+    const ownerSession = await store.createSession({ memberId: 'owner', hostId: 'agent-host', title: 'Diag Check' });
+    const cmdRes = await handlePostDeviceCommand({
+      headers: { 'x-hub-host-token': 'tok-agent' },
+      params: { deviceId: 'stackchan-dell' },
+      json: async () => ({ sessionId: ownerSession.sessionId, action: 'get_diagnostics', payload: { asrLimit: 5, logLimit: 5 } }),
+    });
+    assert.equal(cmdRes.status, 202);
+    const commandId = cmdRes.jsonBody.command.commandId;
+    await handlePostDeviceHeartbeat({
+      headers: { 'x-hub-host-token': 'tok-relay' },
+      json: async () => ({
+        deviceId: 'stackchan-dell',
+        role: 'relay',
+        lanUrl: 'http://192.168.1.50:18790',
+        commandResults: [{
+          commandId,
+          action: 'get_diagnostics',
+          ok: true,
+          diagnostics: {
+            audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero' },
+            e2eTelemetry: {
+              summary: {
+                total: 2, ok: 2, failed: 0, streamedCount: 1, toolTurnCount: 1,
+                series: { ttfaMs: { count: 2, p50: 780, p90: 1120, avg: 950 } },
+                byModel: { 'gpt-5-mini': { model: 'gpt-5-mini', total: 2, ok: 2, failed: 0 } },
+                byTtsProvider: { volcengine: { provider: 'volcengine', total: 2, ok: 2, failed: 0, streamedCount: 1 } },
+                recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, rawPrompt: 'STRIP_ME' }],
+              },
+              recent: [{ ts: '2026-12-28T04:59:55.000Z', ok: true, model: 'gpt-5-mini', ttfaMs: 780, secretReply: 'STRIP_ME_TOO' }],
+            },
+            recentLogs: [{ ts: '2026-12-28T04:59:55.000Z', level: 'info', message: 'turn ok' }],
+          },
+        }],
+      }),
+    });
+    const diagRes = await handleGetDeviceCommandResult({
+      headers: { 'x-hub-host-token': 'tok-agent' },
+      params: { deviceId: 'stackchan-dell', commandId },
+      url: `http://localhost/api/devices/stackchan-dell/commands/${commandId}?sessionId=${ownerSession.sessionId}`,
+    });
+    assert.equal(diagRes.status, 200);
+    assert.equal(diagRes.jsonBody.status, 'completed');
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.total, 2);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.series.ttfaMs.p50, 780);
+    assert.equal('rawPrompt' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.summary.recent[0], false);
+    assert.equal(diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent.length, 1);
+    assert.equal('secretReply' in diagRes.jsonBody.result.diagnostics.e2eTelemetry.recent[0], false);
+  } finally {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET; else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON; else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevHostTokens === undefined) delete process.env.HUB_HOST_TOKENS_JSON; else process.env.HUB_HOST_TOKENS_JSON = prevHostTokens;
+  }
+});
+
 
 

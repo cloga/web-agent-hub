@@ -70,15 +70,48 @@ function sanitizeDeviceTelemetry(raw) {
     const ttfaMs = sanitizeBoundedNonNegInt(lt.ttfaMs, 3_600_000);
     const totalMs = sanitizeBoundedNonNegInt(lt.totalMs, 3_600_000);
     const sttBytes = sanitizeBoundedNonNegInt(lt.sttBytes, 100_000_000);
+    const denoiseMs = sanitizeBoundedNonNegInt(lt.denoiseMs, 60_000);
+    const audioDurationMs = sanitizeBoundedNonNegInt(lt.audioDurationMs, 3_600_000);
+    const asrConnectMs = sanitizeBoundedNonNegInt(lt.asrConnectMs, 3_600_000);
+    const asrTtftMs = sanitizeBoundedNonNegInt(lt.asrTtftMs, 3_600_000);
+    const asrE2fMs = sanitizeBoundedNonNegInt(lt.asrE2fMs, 3_600_000);
+    const agentTtftMs = sanitizeBoundedNonNegInt(lt.agentTtftMs, 3_600_000);
+    const agentTotalMs = sanitizeBoundedNonNegInt(lt.agentTotalMs, 3_600_000);
+    const ttsFirstMs = sanitizeBoundedNonNegInt(lt.ttsFirstMs, 3_600_000);
+    const ttsTotalMs = sanitizeBoundedNonNegInt(lt.ttsTotalMs, 3_600_000);
+    const toolCalls = sanitizeBoundedNonNegInt(lt.toolCalls, 1000);
+    const spokenSentences = sanitizeBoundedNonNegInt(lt.spokenSentences, 1000);
     const updatedAt = sanitizeIsoLocal(lt.updatedAt);
     const asrProvider = cleanText(lt.asrProvider, 40);
+    const asrModel = cleanText(lt.asrModel, 80);
     const ttsProvider = cleanText(lt.ttsProvider, 40);
+    const ttsVoice = cleanText(lt.ttsVoice, 80);
+    const model = cleanText(lt.model, 80);
+    const vadMethod = cleanText(lt.vadMethod, 40);
     const hasOk = typeof lt.ok === 'boolean';
     if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk || asrProvider || ttsProvider) {
       lastTurn = {
         sttMs, ttfaMs, totalMs, sttBytes, ok: Boolean(lt.ok), updatedAt,
         ...(asrProvider ? { asrProvider } : {}),
+        ...(asrModel ? { asrModel } : {}),
+        ...(typeof lt.asrUsedStreaming === 'boolean' ? { asrUsedStreaming: lt.asrUsedStreaming } : {}),
+        ...(typeof lt.asrFallback === 'boolean' ? { asrFallback: lt.asrFallback } : {}),
+        ...(asrConnectMs !== null ? { asrConnectMs } : {}),
+        ...(asrTtftMs !== null ? { asrTtftMs } : {}),
+        ...(asrE2fMs !== null ? { asrE2fMs } : {}),
         ...(ttsProvider ? { ttsProvider } : {}),
+        ...(ttsVoice ? { ttsVoice } : {}),
+        ...(model ? { model } : {}),
+        ...(vadMethod ? { vadMethod } : {}),
+        ...(denoiseMs !== null ? { denoiseMs } : {}),
+        ...(audioDurationMs !== null ? { audioDurationMs } : {}),
+        ...(agentTtftMs !== null ? { agentTtftMs } : {}),
+        ...(agentTotalMs !== null ? { agentTotalMs } : {}),
+        ...(ttsFirstMs !== null ? { ttsFirstMs } : {}),
+        ...(ttsTotalMs !== null ? { ttsTotalMs } : {}),
+        ...(toolCalls !== null ? { toolCalls } : {}),
+        ...(typeof lt.streamed === 'boolean' ? { streamed: lt.streamed } : {}),
+        ...(spokenSentences !== null ? { spokenSentences } : {}),
       };
     }
   }
@@ -101,6 +134,99 @@ function sanitizeLatencySeries(raw) {
     p50: sanitizeBoundedNonNegInt(raw.p50, 3_600_000),
     p90: sanitizeBoundedNonNegInt(raw.p90, 3_600_000),
     avg: sanitizeBoundedNonNegInt(raw.avg, 3_600_000),
+  };
+}
+
+function sanitizeE2eRecentRecord(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  return {
+    ts: sanitizeIsoLocal(raw.ts),
+    ok: Boolean(raw.ok),
+    ...(cleanText(raw.error, 120) ? { error: cleanText(raw.error, 120) } : {}),
+    asrProvider: cleanText(raw.asrProvider, 40),
+    asrModel: cleanText(raw.asrModel, 80),
+    asrUsedStreaming: Boolean(raw.asrUsedStreaming),
+    asrFallback: Boolean(raw.asrFallback),
+    denoiseMs: sanitizeBoundedNonNegInt(raw.denoiseMs, 60_000),
+    sttMs: sanitizeBoundedNonNegInt(raw.sttMs, 3_600_000),
+    audioDurationMs: sanitizeBoundedNonNegInt(raw.audioDurationMs, 3_600_000),
+    transcriptChars: sanitizeBoundedNonNegInt(raw.transcriptChars, 100_000) ?? 0,
+    model: cleanText(raw.model, 80),
+    agentTtftMs: sanitizeBoundedNonNegInt(raw.agentTtftMs, 3_600_000),
+    agentTotalMs: sanitizeBoundedNonNegInt(raw.agentTotalMs, 3_600_000),
+    toolCalls: sanitizeBoundedNonNegInt(raw.toolCalls, 1000),
+    replyChars: sanitizeBoundedNonNegInt(raw.replyChars, 100_000) ?? 0,
+    ttsProvider: cleanText(raw.ttsProvider, 40),
+    ttsVoice: cleanText(raw.ttsVoice, 80),
+    ttsFirstMs: sanitizeBoundedNonNegInt(raw.ttsFirstMs, 3_600_000),
+    ttsTotalMs: sanitizeBoundedNonNegInt(raw.ttsTotalMs, 3_600_000),
+    streamed: Boolean(raw.streamed),
+    spokenSentences: sanitizeBoundedNonNegInt(raw.spokenSentences, 1000) ?? 0,
+    ttfaMs: sanitizeBoundedNonNegInt(raw.ttfaMs, 3_600_000),
+    totalMs: sanitizeBoundedNonNegInt(raw.totalMs, 3_600_000),
+  };
+}
+
+function sanitizeE2eTelemetry(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  const seriesRaw = isPlainObjectLocal(raw.series) ? raw.series : {};
+  const series = {
+    denoiseMs: sanitizeLatencySeries(seriesRaw.denoiseMs),
+    sttMs: sanitizeLatencySeries(seriesRaw.sttMs),
+    agentTtftMs: sanitizeLatencySeries(seriesRaw.agentTtftMs),
+    agentTotalMs: sanitizeLatencySeries(seriesRaw.agentTotalMs),
+    ttsFirstMs: sanitizeLatencySeries(seriesRaw.ttsFirstMs),
+    ttfaMs: sanitizeLatencySeries(seriesRaw.ttfaMs),
+    totalMs: sanitizeLatencySeries(seriesRaw.totalMs),
+  };
+  const byModel = {};
+  if (isPlainObjectLocal(raw.byModel)) {
+    for (const [k, v] of Object.entries(raw.byModel).slice(0, 8)) {
+      if (!isPlainObjectLocal(v)) continue;
+      const safeKey = cleanText(k, 80);
+      if (!safeKey) continue;
+      byModel[safeKey] = {
+        model: cleanText(v.model, 80) || safeKey,
+        total: sanitizeBoundedNonNegInt(v.total) ?? 0,
+        ok: sanitizeBoundedNonNegInt(v.ok) ?? 0,
+        failed: sanitizeBoundedNonNegInt(v.failed) ?? 0,
+        agentTtftMs: sanitizeLatencySeries(v.agentTtftMs),
+        agentTotalMs: sanitizeLatencySeries(v.agentTotalMs),
+        ttfaMs: sanitizeLatencySeries(v.ttfaMs),
+        totalMs: sanitizeLatencySeries(v.totalMs),
+      };
+    }
+  }
+  const byTtsProvider = {};
+  if (isPlainObjectLocal(raw.byTtsProvider)) {
+    for (const [k, v] of Object.entries(raw.byTtsProvider).slice(0, 8)) {
+      if (!isPlainObjectLocal(v)) continue;
+      const safeKey = cleanText(k, 80);
+      if (!safeKey) continue;
+      byTtsProvider[safeKey] = {
+        provider: cleanText(v.provider, 40) || safeKey,
+        total: sanitizeBoundedNonNegInt(v.total) ?? 0,
+        ok: sanitizeBoundedNonNegInt(v.ok) ?? 0,
+        failed: sanitizeBoundedNonNegInt(v.failed) ?? 0,
+        streamedCount: sanitizeBoundedNonNegInt(v.streamedCount) ?? 0,
+        ttsFirstMs: sanitizeLatencySeries(v.ttsFirstMs),
+        ttsTotalMs: sanitizeLatencySeries(v.ttsTotalMs),
+      };
+    }
+  }
+  const recent = Array.isArray(raw.recent)
+    ? raw.recent.slice(0, 8).map(sanitizeE2eRecentRecord).filter(Boolean)
+    : [];
+  return {
+    total: sanitizeBoundedNonNegInt(raw.total) ?? 0,
+    ok: sanitizeBoundedNonNegInt(raw.ok) ?? 0,
+    failed: sanitizeBoundedNonNegInt(raw.failed) ?? 0,
+    streamedCount: sanitizeBoundedNonNegInt(raw.streamedCount) ?? 0,
+    toolTurnCount: sanitizeBoundedNonNegInt(raw.toolTurnCount) ?? 0,
+    series,
+    byModel,
+    byTtsProvider,
+    recent,
   };
 }
 
@@ -144,8 +270,10 @@ function sanitizeDeviceDiagnostics(raw) {
           ok: sanitizeBoundedNonNegInt(v.ok) ?? 0,
           failed: sanitizeBoundedNonNegInt(v.failed) ?? 0,
           fallbacks: sanitizeBoundedNonNegInt(v.fallbacks) ?? 0,
+          emptyCount: sanitizeBoundedNonNegInt(v.emptyCount) ?? 0,
           ttftMs: sanitizeLatencySeries(v.ttftMs),
           e2fMs: sanitizeLatencySeries(v.e2fMs),
+          totalMs: sanitizeLatencySeries(v.totalMs),
         };
       }
     }
@@ -154,14 +282,17 @@ function sanitizeDeviceDiagnostics(raw) {
       ok: sanitizeBoundedNonNegInt(at.ok) ?? 0,
       failed: sanitizeBoundedNonNegInt(at.failed) ?? 0,
       fallbacks: sanitizeBoundedNonNegInt(at.fallbacks) ?? 0,
+      emptyCount: sanitizeBoundedNonNegInt(at.emptyCount) ?? 0,
       byProvider,
     };
   }
-  if (!audioFrontend && !lastDiagnostics && !asrTelemetry) return null;
+  const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry);
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry) return null;
   return {
     ...(audioFrontend ? { audioFrontend } : {}),
     ...(lastDiagnostics ? { lastDiagnostics } : {}),
     ...(asrTelemetry ? { asrTelemetry } : {}),
+    ...(e2eTelemetry ? { e2eTelemetry } : {}),
   };
 }
 
@@ -462,6 +593,8 @@ module.exports = {
   sanitizeDeviceRole,
   sanitizeDeviceTelemetry,
   sanitizeDeviceDiagnostics,
+  sanitizeE2eTelemetry,
+  sanitizeE2eRecentRecord,
   isLoopbackOrUnspecifiedHostname,
   isPrivateLanHostname,
   isPrivateLanUrl,

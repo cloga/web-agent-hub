@@ -269,7 +269,11 @@
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     renderViews();
     if (feedbackText) {
-      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderViews(); }, 4000);
+      feedbackTimer = setTimeout(() => {
+        feedbackText = ''; feedbackKind = ''; feedbackTimer = null;
+        if (window.DeviceTelemetryUi?.isInteractiveBusy?.()) document.querySelectorAll('.device-feedback').forEach((el) => { el.textContent = ''; el.className = 'device-feedback hidden'; });
+        else renderViews();
+      }, 4000);
     }
   }
 
@@ -352,6 +356,7 @@
       if (res.ok) {
         devices = devices.filter((d) => d.deviceId !== device.deviceId);
         draftBindings.delete(device.deviceId);
+        window.DeviceTelemetryUi?.stopDevice?.(device.deviceId, { dispose: true });
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
         updateTriggerButton();
@@ -563,9 +568,10 @@
       sendCommand(device, 'capture_photo', sid ? { sessionId: sid, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令');
     }));
     if (!isCamera) {
-      actions.appendChild(makeActionBtn('测试播报', false, () => {
-        sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令');
-      }));
+      actions.appendChild(makeActionBtn('测试播报', false, () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令')));
+      const asrBtn = makeActionBtn('测试 ASR', Boolean(window.DeviceTelemetryUi?.isAsrTestOpen?.(device.deviceId)), () => { window.DeviceTelemetryUi?.toggleAsrTest?.(device.deviceId); renderViews(); });
+      asrBtn.dataset.deviceAsrTestBtn = device.deviceId;
+      actions.appendChild(asrBtn);
     }
     const stageUrl = buildSafeStageUrl(device.lanUrl);
     if (stageUrl) {
@@ -589,6 +595,10 @@
 
     card.appendChild(actions);
     if (!isCamera) {
+      const asrPanel = window.DeviceTelemetryUi?.buildAsrTestPanel?.(device, { speechCapabilities, onToggle: () => renderViews() });
+      if (asrPanel) card.appendChild(asrPanel);
+      const telSection = window.DeviceTelemetryUi?.buildTelemetrySection?.(device, { onRefresh: () => refresh() });
+      if (telSection) card.appendChild(telSection);
       const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
       card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
     }
@@ -648,6 +658,7 @@
       onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
       onToggleSettings: () => {
         pendingDeleteDeviceId = '';
+        if (drawerOpen) window.DeviceTelemetryUi?.stopDevice?.(device.deviceId);
         sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
         renderSessionBar();
       },
@@ -661,6 +672,7 @@
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
       pendingDeleteDeviceId = '';
+      window.DeviceTelemetryUi?.stopAll?.();
     }
     renderSessionBar();
   }
@@ -760,6 +772,7 @@
   }
 
   function close() {
+    window.DeviceTelemetryUi?.stopAll?.();
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
     renderViews();
@@ -771,7 +784,7 @@
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {

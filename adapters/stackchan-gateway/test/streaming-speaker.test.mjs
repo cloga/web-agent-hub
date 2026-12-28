@@ -212,6 +212,138 @@ test('createStreamingSpeaker jump-starts TTS on first sentence before finish() a
   assert.deepEqual(feedbackStates, ['speaking', 'idle']);
 });
 
+test('runStreamingTurnReply returns accurate E2E stage metrics for both streaming and post-tool fallback turns', async () => {
+  const { runStreamingTurnReply } = await import('../src/streamingSpeaker.mjs');
+  const makeDevice = (id) => ({
+    id,
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioFrameDurationMs: 60,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  });
+
+  // Case 1: Streaming reply
+  const dispatchAt1 = Date.now() - 25;
+  const hubStream = {
+    async subscribeTurnDeltas(_sid, _tid, { onDelta }) {
+      setTimeout(() => onDelta({ delta: '你好，今天是晴天。', textEpoch: 0, textEnd: 9 }), 10);
+      return { close() {} };
+    },
+    async waitForTurnReply() {
+      await new Promise((r) => setTimeout(r, 35));
+      return {
+        status: 'completed',
+        content: '你好，今天是晴天。',
+        message: { turnTelemetry: { effectiveModel: 'gpt-5-mini', toolCalls: 0 } },
+      };
+    },
+  };
+  const streamOut = await runStreamingTurnReply({
+    hubClient: hubStream,
+    sessionId: 's_1',
+    turnId: 't_stream',
+    device: makeDevice('dev-m1'),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => ({ spokenSentences: 1, sentPackets: 1, ttsFirstMs: 5, ttsTotalMs: 10, firstAudioAt: Date.now() }),
+    speechProvider: {
+      configured: true,
+      async synthesize() {
+        await new Promise((r) => setTimeout(r, 12));
+        return { audio: Buffer.from('a') };
+      },
+    },
+    audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
+    downlinkPacing: false,
+    agentDispatchAt: dispatchAt1,
+  });
+  assert.equal(streamOut.completed, true);
+  assert.equal(streamOut.metrics.streamed, true);
+  assert.equal(streamOut.metrics.model, 'gpt-5-mini');
+  assert.equal(streamOut.metrics.toolCalls, 0);
+  assert.ok(typeof streamOut.metrics.agentTtftMs === 'number' && streamOut.metrics.agentTtftMs >= 20);
+  assert.ok(typeof streamOut.metrics.agentTotalMs === 'number' && streamOut.metrics.agentTotalMs >= streamOut.metrics.agentTtftMs);
+  assert.ok(typeof streamOut.metrics.ttsFirstMs === 'number' && streamOut.metrics.ttsFirstMs >= 8);
+  assert.ok(typeof streamOut.metrics.firstAudioAt === 'number' && streamOut.metrics.firstAudioAt >= dispatchAt1);
+
+  // Case 2: Tool turn suppresses streaming and captures fallbackSpeak metrics
+  const dispatchAt2 = Date.now() - 15;
+  const fallbackAudioAt = Date.now() + 30;
+  const hubTool = {
+    async subscribeTurnDeltas(_sid, _tid, { onTool }) {
+      setTimeout(() => onTool({ phase: 'start', name: 'search', totalCount: 1 }), 5);
+      return { close() {} };
+    },
+    async waitForTurnReply() {
+      await new Promise((r) => setTimeout(r, 20));
+      return {
+        status: 'completed',
+        content: '已经查好了，一切正常。',
+        message: { turnTelemetry: { effectiveModel: 'claude-sonnet', toolCalls: 2, ttftMs: 140 } },
+      };
+    },
+  };
+  const toolOut = await runStreamingTurnReply({
+    hubClient: hubTool,
+    sessionId: 's_1',
+    turnId: 't_tool',
+    device: makeDevice('dev-m2'),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => ({ spokenSentences: 1, sentPackets: 3, ttsFirstMs: 88, ttsTotalMs: 210, firstAudioAt: fallbackAudioAt }),
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('a') }; } },
+    downlinkPacing: false,
+    agentDispatchAt: dispatchAt2,
+  });
+  assert.equal(toolOut.completed, true);
+  assert.equal(toolOut.metrics.streamed, false);
+  assert.equal(toolOut.metrics.model, 'claude-sonnet');
+  assert.equal(toolOut.metrics.toolCalls, 2);
+  assert.equal(toolOut.metrics.agentTtftMs, 140);
+  assert.equal(toolOut.metrics.ttsFirstMs, 88);
+  assert.equal(toolOut.metrics.firstAudioAt, fallbackAudioAt);
+
+  // Case 3: Real Hub persisted message schema (effectiveModel, toolCallCount, reasoningMeta) + null/''/boolean non-coercion
+  const hubRealSchema = {
+    async subscribeTurnDeltas(_sid, _tid, { onTool }) {
+      setTimeout(() => onTool({ phase: 'start', name: 'web_search', totalCount: 3 }), 5);
+      return { close() {} };
+    },
+    async waitForTurnReply() {
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        status: 'completed',
+        content: '这是真实 Hub 消息结构。',
+        message: {
+          effectiveModel: 'gpt-5.4-mini',
+          toolCallCount: null,
+          reasoningMeta: {
+            configuredModel: 'fallback-model',
+            responseEvidence: { model: 'evidence-model' },
+            toolCalls: '',
+            ttftMs: 215,
+          },
+          turnTelemetry: { toolCalls: false, ttftMs: null },
+        },
+      };
+    },
+  };
+  const realOut = await runStreamingTurnReply({
+    hubClient: hubRealSchema,
+    sessionId: 's_1',
+    turnId: 't_real',
+    device: makeDevice('dev-m3'),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => null },
+    speakToDevice: async () => ({ spokenSentences: 1, sentPackets: 2, ttsFirstMs: 50, ttsTotalMs: 120, firstAudioAt: Date.now() }),
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from('a') }; } },
+    downlinkPacing: false,
+  });
+  assert.equal(realOut.metrics.model, 'gpt-5.4-mini');
+  assert.equal(realOut.metrics.toolCalls, 3);
+  assert.equal(realOut.metrics.agentTtftMs, 215);
+});
+
 test('runStreamingTurnReply cleanly aborts in-flight streaming worker on waitForTurnReply error', async () => {
   const sentJson = [];
   const device = {

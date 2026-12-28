@@ -165,6 +165,7 @@ export function createHubDeviceSync({
               lastDiagnostics: st?.lastDiagnostics || null,
               telemetry: st?.telemetry || null,
               asrTelemetry: { summary: st?.asrTelemetry || null, recent: [] },
+              e2eTelemetry: { summary: st?.e2eTelemetry || null, recent: [] },
               recentLogs: [],
             },
           };
@@ -227,6 +228,7 @@ export function createHubDeviceSync({
           audioFrontend: status?.audioFrontend || null,
           lastDiagnostics: status?.lastDiagnostics || null,
           asrTelemetry: status?.asrTelemetry || null,
+          e2eTelemetry: status?.e2eTelemetry || null,
         },
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus: status?.updateStatus ?? null,

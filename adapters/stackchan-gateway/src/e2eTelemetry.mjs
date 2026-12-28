@@ -1,0 +1,350 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const DEFAULT_MAX_ENTRIES = 100;
+const RECENT_SUMMARY_LIMIT = 8;
+
+function toFiniteNonNeg(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+function cleanStr(value, maxLen = 80) {
+  const s = String(value || '').trim();
+  return s ? s.slice(0, maxLen) : '';
+}
+
+function computePercentile(sorted, p) {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
+export function summarizeLatencySeries(values) {
+  const clean = values.filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (clean.length === 0) return { count: 0, p50: null, p90: null, avg: null };
+  clean.sort((a, b) => a - b);
+  const sum = clean.reduce((acc, v) => acc + v, 0);
+  return {
+    count: clean.length,
+    p50: computePercentile(clean, 50),
+    p90: computePercentile(clean, 90),
+    avg: Math.round(sum / clean.length),
+  };
+}
+
+/**
+ * Normalize a single voice-turn end-to-end telemetry record (timings & metadata only; no raw speech/reply PII).
+ */
+export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
+  const audioBytes = toFiniteNonNeg(raw.audioBytes) ?? 0;
+  const estimatedAudioMs = audioBytes > 0 ? Math.round((audioBytes / 32000) * 1000) : null;
+  return {
+    ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
+    ok: Boolean(raw.ok),
+    ...(raw.error ? { error: cleanStr(raw.error, 120) } : {}),
+    vadMethod: cleanStr(raw.vadMethod, 40),
+    denoiseMs: toFiniteNonNeg(raw.denoiseMs),
+    asrProvider: cleanStr(raw.asrProvider, 40),
+    asrModel: cleanStr(raw.asrModel, 80),
+    asrUsedStreaming: Boolean(raw.asrUsedStreaming),
+    asrFallback: Boolean(raw.asrFallback),
+    asrConnectMs: toFiniteNonNeg(raw.asrConnectMs),
+    asrTtftMs: toFiniteNonNeg(raw.asrTtftMs),
+    asrE2fMs: toFiniteNonNeg(raw.asrE2fMs),
+    sttMs: toFiniteNonNeg(raw.sttMs),
+    audioBytes,
+    audioDurationMs: toFiniteNonNeg(raw.audioDurationMs) ?? estimatedAudioMs,
+    transcriptChars: toFiniteNonNeg(raw.transcriptChars) ?? 0,
+    model: cleanStr(raw.model, 80),
+    reasoningEffort: cleanStr(raw.reasoningEffort, 32),
+    executionMode: cleanStr(raw.executionMode, 32),
+    agentTtftMs: toFiniteNonNeg(raw.agentTtftMs),
+    agentTotalMs: toFiniteNonNeg(raw.agentTotalMs),
+    toolCalls: toFiniteNonNeg(raw.toolCalls),
+    replyChars: toFiniteNonNeg(raw.replyChars) ?? 0,
+    ttsProvider: cleanStr(raw.ttsProvider, 40),
+    ttsVoice: cleanStr(raw.ttsVoice, 80),
+    ttsFirstMs: toFiniteNonNeg(raw.ttsFirstMs),
+    ttsTotalMs: toFiniteNonNeg(raw.ttsTotalMs),
+    streamed: Boolean(raw.streamed),
+    spokenSentences: toFiniteNonNeg(raw.spokenSentences) ?? 0,
+    sentPackets: toFiniteNonNeg(raw.sentPackets) ?? 0,
+    ttfaMs: toFiniteNonNeg(raw.ttfaMs),
+    totalMs: toFiniteNonNeg(raw.totalMs),
+  };
+}
+
+/**
+ * Rolling end-to-end (ASR + Agent + TTS) telemetry collector with P50/P90 series,
+ * per-model & per-TTS-provider breakdowns, and optional JSONL persistence.
+ */
+export function createE2eTelemetryStore({
+  maxEntries = DEFAULT_MAX_ENTRIES,
+  logFile = '',
+  logger = console,
+  nowImpl = Date.now,
+} = {}) {
+  const cap = Math.max(10, Math.min(2000, Math.floor(Number(maxEntries) || DEFAULT_MAX_ENTRIES)));
+  const resolvedLogFile = String(logFile || '').trim();
+  const entries = [];
+  let dirReady = false;
+  let logWarned = false;
+
+  function persistLine(record) {
+    if (!resolvedLogFile) return;
+    try {
+      if (!dirReady) {
+        fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
+        dirReady = true;
+      }
+      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, 'utf8');
+    } catch (err) {
+      if (!logWarned) {
+        logWarned = true;
+        logger?.warn?.(`[e2e-telemetry] failed to write JSONL log (${resolvedLogFile}): ${err?.message || err}`);
+      }
+    }
+  }
+
+  function record(raw) {
+    const item = normalizeE2eTurnRecord(raw, nowImpl);
+    entries.push(item);
+    if (entries.length > cap) entries.splice(0, entries.length - cap);
+    persistLine(item);
+    return item;
+  }
+
+  function getSummary() {
+    let okCount = 0;
+    let failedCount = 0;
+    let streamedCount = 0;
+    let toolTurnCount = 0;
+    const denoiseList = [];
+    const sttList = [];
+    const agentTtftList = [];
+    const agentTotalList = [];
+    const ttsFirstList = [];
+    const ttfaList = [];
+    const totalList = [];
+    const modelGroups = new Map();
+    const ttsGroups = new Map();
+
+    for (const item of entries) {
+      if (item.ok) okCount += 1;
+      else failedCount += 1;
+      if (item.streamed) streamedCount += 1;
+      if (item.toolCalls && item.toolCalls > 0) toolTurnCount += 1;
+
+      if (item.denoiseMs !== null) denoiseList.push(item.denoiseMs);
+      if (item.sttMs !== null) sttList.push(item.sttMs);
+      if (item.agentTtftMs !== null) agentTtftList.push(item.agentTtftMs);
+      if (item.agentTotalMs !== null) agentTotalList.push(item.agentTotalMs);
+      if (item.ttsFirstMs !== null) ttsFirstList.push(item.ttsFirstMs);
+      if (item.ttfaMs !== null) ttfaList.push(item.ttfaMs);
+      if (item.totalMs !== null) totalList.push(item.totalMs);
+
+      const mKey = item.model || 'default';
+      let mg = modelGroups.get(mKey);
+      if (!mg) {
+        mg = { model: mKey, total: 0, ok: 0, failed: 0, agentTtftMs: [], agentTotalMs: [], ttfaMs: [], totalMs: [] };
+        modelGroups.set(mKey, mg);
+      }
+      mg.total += 1;
+      if (item.ok) mg.ok += 1;
+      else mg.failed += 1;
+      if (item.agentTtftMs !== null) mg.agentTtftMs.push(item.agentTtftMs);
+      if (item.agentTotalMs !== null) mg.agentTotalMs.push(item.agentTotalMs);
+      if (item.ttfaMs !== null) mg.ttfaMs.push(item.ttfaMs);
+      if (item.totalMs !== null) mg.totalMs.push(item.totalMs);
+
+      const tKey = item.ttsProvider || 'unknown';
+      let tg = ttsGroups.get(tKey);
+      if (!tg) {
+        tg = { provider: tKey, total: 0, ok: 0, failed: 0, streamedCount: 0, ttsFirstMs: [], ttsTotalMs: [] };
+        ttsGroups.set(tKey, tg);
+      }
+      tg.total += 1;
+      if (item.ok) tg.ok += 1;
+      else tg.failed += 1;
+      if (item.streamed) tg.streamedCount += 1;
+      if (item.ttsFirstMs !== null) tg.ttsFirstMs.push(item.ttsFirstMs);
+      if (item.ttsTotalMs !== null) tg.ttsTotalMs.push(item.ttsTotalMs);
+    }
+
+    const byModel = {};
+    for (const [k, g] of modelGroups.entries()) {
+      byModel[k] = {
+        model: g.model,
+        total: g.total,
+        ok: g.ok,
+        failed: g.failed,
+        agentTtftMs: summarizeLatencySeries(g.agentTtftMs),
+        agentTotalMs: summarizeLatencySeries(g.agentTotalMs),
+        ttfaMs: summarizeLatencySeries(g.ttfaMs),
+        totalMs: summarizeLatencySeries(g.totalMs),
+      };
+    }
+
+    const byTtsProvider = {};
+    for (const [k, g] of ttsGroups.entries()) {
+      byTtsProvider[k] = {
+        provider: g.provider,
+        total: g.total,
+        ok: g.ok,
+        failed: g.failed,
+        streamedCount: g.streamedCount,
+        ttsFirstMs: summarizeLatencySeries(g.ttsFirstMs),
+        ttsTotalMs: summarizeLatencySeries(g.ttsTotalMs),
+      };
+    }
+
+    return {
+      total: entries.length,
+      ok: okCount,
+      failed: failedCount,
+      streamedCount,
+      toolTurnCount,
+      logFile: resolvedLogFile || null,
+      series: {
+        denoiseMs: summarizeLatencySeries(denoiseList),
+        sttMs: summarizeLatencySeries(sttList),
+        agentTtftMs: summarizeLatencySeries(agentTtftList),
+        agentTotalMs: summarizeLatencySeries(agentTotalList),
+        ttsFirstMs: summarizeLatencySeries(ttsFirstList),
+        ttfaMs: summarizeLatencySeries(ttfaList),
+        totalMs: summarizeLatencySeries(totalList),
+      },
+      byModel,
+      byTtsProvider,
+      lastTurn: entries.length > 0 ? { ...entries[entries.length - 1] } : null,
+      recent: entries.slice(-RECENT_SUMMARY_LIMIT).reverse(),
+    };
+  }
+
+  function getRecent(limit = 50) {
+    const n = Math.max(1, Math.min(cap, Math.floor(Number(limit) || 50)));
+    return entries.slice(-n).reverse();
+  }
+
+  function reset() {
+    entries.length = 0;
+  }
+
+  return { record, getSummary, getRecent, reset };
+}
+
+/**
+ * Record a completed or failed gateway voice turn and build the compact `telemetry.lastTurn` snapshot.
+ */
+export function recordGatewayE2eTurn(store, {
+  turnStartedAt = 0,
+  sttMs = 0,
+  wavLen = 0,
+  transcript = '',
+  sttResult = null,
+  asrTurnSummary = null,
+  lastDiagnostics = null,
+  computeBinding = null,
+  speechProvider = null,
+  reply = null,
+  completed = false,
+  turnMetrics = null,
+  error = null,
+  nowImpl = Date.now,
+} = {}) {
+  const now = nowImpl();
+  const totalMs = turnStartedAt > 0 ? Math.max(0, now - turnStartedAt) : null;
+  const firstAudioAt = Number(turnMetrics?.firstAudioAt);
+  const ttfaMs = turnStartedAt > 0 && Number.isFinite(firstAudioAt) && firstAudioAt >= turnStartedAt
+    ? Math.max(0, firstAudioAt - turnStartedAt)
+    : null;
+  const usedAsr = cleanStr(asrTurnSummary?.asrProvider || sttResult?.provider || speechProvider?.getLastAsrProvider?.() || speechProvider?.getAsrProvider?.(), 40);
+  const usedTts = cleanStr(speechProvider?.getLastTtsProvider?.() || speechProvider?.getTtsProvider?.(), 40);
+  const ttsVoice = cleanStr(speechProvider?.getVoice?.(), 80);
+  const msg = reply?.message || null;
+  const rm = msg?.reasoningMeta || null;
+  const model = cleanStr(
+    turnMetrics?.model
+    || msg?.effectiveModel
+    || rm?.responseEvidence?.model
+    || rm?.configuredModel
+    || msg?.turnTelemetry?.effectiveModel
+    || msg?.model
+    || computeBinding?.model
+    || '',
+    80,
+  );
+  const resolvedToolCalls = turnMetrics?.toolCalls
+    ?? toFiniteNonNeg(rm?.toolCalls)
+    ?? toFiniteNonNeg(msg?.toolCallCount)
+    ?? toFiniteNonNeg(msg?.turnTelemetry?.toolCalls)
+    ?? toFiniteNonNeg(msg?.toolTrace?.totalCount)
+    ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null);
+  const resolvedAgentTtftMs = turnMetrics?.agentTtftMs
+    ?? toFiniteNonNeg(rm?.ttftMs)
+    ?? toFiniteNonNeg(msg?.turnTelemetry?.ttftMs);
+  const audioBytes = Math.max(0, Number(wavLen || 0) - 44);
+  const recInput = {
+    ts: new Date(now).toISOString(),
+    ok: Boolean(completed && !error),
+    ...(error ? { error: String(error?.message || error).slice(0, 120) } : {}),
+    vadMethod: lastDiagnostics?.lastVadMethod || '',
+    denoiseMs: lastDiagnostics?.lastDenoiseMs ?? null,
+    asrProvider: usedAsr,
+    asrModel: asrTurnSummary?.asrModel || '',
+    asrUsedStreaming: Boolean(asrTurnSummary?.asrUsedStreaming),
+    asrFallback: Boolean(asrTurnSummary?.asrFallback),
+    asrConnectMs: asrTurnSummary?.asrConnectMs ?? null,
+    asrTtftMs: asrTurnSummary?.asrTtftMs ?? null,
+    asrE2fMs: asrTurnSummary?.asrE2fMs ?? null,
+    sttMs,
+    audioBytes,
+    transcriptChars: String(transcript || '').length,
+    model,
+    reasoningEffort: computeBinding?.reasoningEffort || '',
+    executionMode: computeBinding?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly',
+    agentTtftMs: resolvedAgentTtftMs,
+    agentTotalMs: turnMetrics?.agentTotalMs ?? null,
+    toolCalls: resolvedToolCalls,
+    replyChars: String(reply?.content || '').length,
+    ttsProvider: usedTts,
+    ttsVoice,
+    ttsFirstMs: turnMetrics?.ttsFirstMs ?? null,
+    ttsTotalMs: turnMetrics?.ttsTotalMs ?? null,
+    streamed: Boolean(turnMetrics?.streamed),
+    spokenSentences: turnMetrics?.spokenSentences ?? 0,
+    sentPackets: turnMetrics?.sentPackets ?? 0,
+    ttfaMs,
+    totalMs,
+  };
+  const record = store && typeof store.record === 'function'
+    ? store.record(recInput)
+    : normalizeE2eTurnRecord(recInput, nowImpl);
+  const lastTurn = {
+    sttMs: record.sttMs,
+    ttfaMs: record.ttfaMs,
+    totalMs: record.totalMs,
+    sttBytes: Math.max(0, Number(wavLen || 0)),
+    ok: record.ok,
+    updatedAt: record.ts,
+    ...(record.asrProvider ? { asrProvider: record.asrProvider } : {}),
+    ...(record.asrModel ? { asrModel: record.asrModel } : {}),
+    ...(record.ttsProvider ? { ttsProvider: record.ttsProvider } : {}),
+    ...(record.ttsVoice ? { ttsVoice: record.ttsVoice } : {}),
+    ...(record.model ? { model: record.model } : {}),
+    ...(record.vadMethod ? { vadMethod: record.vadMethod } : {}),
+    ...(record.denoiseMs !== null ? { denoiseMs: record.denoiseMs } : {}),
+    ...(record.audioDurationMs !== null ? { audioDurationMs: record.audioDurationMs } : {}),
+    ...(record.agentTtftMs !== null ? { agentTtftMs: record.agentTtftMs } : {}),
+    ...(record.agentTotalMs !== null ? { agentTotalMs: record.agentTotalMs } : {}),
+    ...(record.ttsFirstMs !== null ? { ttsFirstMs: record.ttsFirstMs } : {}),
+    ...(record.ttsTotalMs !== null ? { ttsTotalMs: record.ttsTotalMs } : {}),
+    ...(record.toolCalls !== null ? { toolCalls: record.toolCalls } : {}),
+    streamed: record.streamed,
+    spokenSentences: record.spokenSentences,
+    ...(asrTurnSummary || {}),
+  };
+  return { record, lastTurn };
+}

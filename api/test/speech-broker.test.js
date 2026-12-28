@@ -464,11 +464,14 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
   );
   assert.equal(azureRes.status, 200);
   assert.equal(azureUrls.length, 2);
-  assert.deepEqual(azureRes.jsonBody, {
+  assert.equal(typeof azureRes.jsonBody.latencyMs, 'number');
+  assert.ok(azureRes.jsonBody.latencyMs >= 0);
+  assert.deepEqual({ ...azureRes.jsonBody, latencyMs: 0 }, {
     ok: true,
     provider: 'azure',
     text: 'Hello world.',
     confidence: 0.94,
+    latencyMs: 0,
     segments: [],
     speakerCount: 0,
     formattedText: 'Hello world.',
@@ -491,11 +494,13 @@ test('STT: parses Azure detailed response, Volcengine flash ASR, and auto failov
     { store, env, fetchImpl: volcFetch },
   );
   assert.equal(volcRes.status, 200);
-  assert.deepEqual(volcRes.jsonBody, {
+  assert.equal(typeof volcRes.jsonBody.latencyMs, 'number');
+  assert.deepEqual({ ...volcRes.jsonBody, latencyMs: 0 }, {
     ok: true,
     provider: 'volcengine',
     text: '你好世界',
     confidence: null,
+    latencyMs: 0,
     segments: [],
     speakerCount: 0,
     formattedText: '你好世界',
@@ -572,11 +577,13 @@ test('STT: Azure Fast Transcription multipart request and multi-speaker diarizat
   assert.ok(audioPart && typeof audioPart.arrayBuffer === 'function');
   assert.equal(audioPart.type, 'audio/wav');
 
-  assert.deepEqual(res.jsonBody, {
+  assert.equal(typeof res.jsonBody.latencyMs, 'number');
+  assert.deepEqual({ ...res.jsonBody, latencyMs: 0 }, {
     ok: true,
     provider: 'azure',
     text: '你好，请问有什么可以帮您？我想查一下明天的天气。',
     confidence: 0.94,
+    latencyMs: 0,
     speakerCount: 2,
     segments: [
       { speaker: '1', text: '你好，', startMs: 100, endMs: 600 },
@@ -585,6 +592,46 @@ test('STT: Azure Fast Transcription multipart request and multi-speaker diarizat
     ],
     formattedText: '[说话人1] 你好，请问有什么可以帮您？\n[说话人2] 我想查一下明天的天气。',
   });
+});
+
+test('TTS: outputFormat "wav" alias maps cleanly for both Azure (riff-16khz-16bit-mono-pcm) and Volcengine (16kHz wav)', async () => {
+  const env = makeConfiguredEnv();
+  const store = new MemoryStore();
+
+  let azureFormatHeader = '';
+  const azRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '你好', provider: 'azure', outputFormat: 'wav' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (_url, init) => {
+        azureFormatHeader = init.headers['X-Microsoft-OutputFormat'];
+        return { ok: true, status: 200, async arrayBuffer() { return Uint8Array.from([82, 73, 70, 70]).buffer; } };
+      },
+    },
+  );
+  assert.equal(azRes.status, 200);
+  assert.equal(azureFormatHeader, 'riff-16khz-16bit-mono-pcm');
+  assert.equal(azRes.headers['Content-Type'], 'audio/wav');
+  assert.match(azRes.headers['X-Speech-Latency-Ms'], /^\d+$/);
+
+  let volcPayload = null;
+  const vcRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '你好', provider: 'volcengine', outputFormat: 'wav' } }),
+    {
+      store,
+      env,
+      fetchImpl: async (_url, init) => {
+        volcPayload = JSON.parse(init.body);
+        const chunk = Buffer.from('RIFFwav').toString('base64');
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: chunk })}\n`; } };
+      },
+    },
+  );
+  assert.equal(vcRes.status, 200);
+  assert.equal(vcRes.headers['Content-Type'], 'audio/wav');
+  assert.equal(volcPayload.req_params.audio_params.format, 'wav');
+  assert.equal(volcPayload.req_params.audio_params.sample_rate, 16000);
 });
 
 test('STT: Volcengine BigModel sends ITN/punc/DDC/diarization flags and parses utterances', async () => {
@@ -632,11 +679,13 @@ test('STT: Volcengine BigModel sends ITN/punc/DDC/diarization flags and parses u
     show_utterances: true,
     enable_speaker_info: true,
   });
-  assert.deepEqual(res.jsonBody, {
+  assert.equal(typeof res.jsonBody.latencyMs, 'number');
+  assert.deepEqual({ ...res.jsonBody, latencyMs: 0 }, {
     ok: true,
     provider: 'volcengine',
     text: '我们先讨论架构。好的没问题。',
     confidence: null,
+    latencyMs: 0,
     speakerCount: 2,
     segments: [
       { speaker: '1', text: '我们先讨论架构。', startMs: 120, endMs: 1450 },
