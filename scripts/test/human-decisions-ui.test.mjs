@@ -244,10 +244,10 @@ test('HumanDecisionsUi renders pending badge, opens drawer, jumps to session, an
   const requests = [];
   const sampleDecisions = [
     {
-      id: 'dec_1',
+      decisionId: 'dec_1',
       title: 'Approve L3 PR merge',
       summary: 'Protected path changed in PR #123.',
-      category: 'l3_approval',
+      category: 'l3_merge',
       sourceSessionId: 's_origin_1',
       sourceSessionTitle: 'Release Coordinator',
       prUrl: 'https://github.com/cloga/web-agent-hub/pull/123',
@@ -260,7 +260,7 @@ test('HumanDecisionsUi renders pending badge, opens drawer, jumps to session, an
       status: 'pending',
     },
     {
-      id: 'dec_2',
+      decisionId: 'dec_2',
       title: 'Unsafe URL check',
       summary: 'Should not render javascript: link.',
       sourceSessionId: 's_origin_2',
@@ -288,7 +288,7 @@ test('HumanDecisionsUi renders pending badge, opens drawer, jumps to session, an
           return {
             ok: true,
             writeBackOk: true,
-            decision: { ...sampleDecisions[0], status: 'resolved', chosenOption: 'approve' },
+            decision: { ...sampleDecisions[0], status: 'resolved', chosenOption: { id: 'approve', label: '批准合并', style: 'primary' } },
           };
         },
       };

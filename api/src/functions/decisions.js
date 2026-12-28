@@ -29,11 +29,15 @@ async function resolveCallerForCreate(request, store, sessionIdHint = '') {
     let session = null;
     if (sid && typeof store.getSession === 'function') {
       const candidate = await store.getSession(sid);
-      if (candidate && (directMember.role === ROLES.OWNER || candidate.memberId === directMember.memberId)) {
-        session = candidate;
+      if (!candidate) {
+        return { forbidden: true, status: 404, error: 'Source session not found.' };
       }
+      if (directMember.role !== ROLES.OWNER && candidate.memberId !== directMember.memberId) {
+        return { forbidden: true, status: 403, error: 'Forbidden: cannot attach another member session.' };
+      }
+      session = candidate;
     }
-    return { member: directMember, viaHost: false, sessionId: sid, session };
+    return { member: directMember, viaHost: false, sessionId: session ? sid : '', session };
   }
 
   const hostAuth = await authenticateHostRequestAsync(request, store, process.env);
@@ -61,6 +65,9 @@ async function handleCreateHumanDecision(request) {
   const caller = await resolveCallerForCreate(request, store, body.sessionId || body.sourceSessionId || '');
   if (!caller) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
+  }
+  if (caller.forbidden) {
+    return { status: caller.status || 403, headers: NO_STORE_HEADERS, jsonBody: { error: caller.error || 'Forbidden' } };
   }
 
   const result = await createHumanDecision(store, {
@@ -149,7 +156,10 @@ async function handleResolveHumanDecision(request) {
   if (item.sourceSessionId && !alreadyResolved) {
     try {
       const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
-      if (session && !session.archivedAt && typeof store.appendMessage === 'function') {
+      const canWriteSession = Boolean(
+        session && !session.archivedAt && (member.role === ROLES.OWNER || session.memberId === member.memberId),
+      );
+      if (canWriteSession && typeof store.appendMessage === 'function') {
         const chosenLabel = item.status === 'dismissed'
           ? '已忽略'
           : (item.chosenOption?.label || item.chosenOption?.id || '');

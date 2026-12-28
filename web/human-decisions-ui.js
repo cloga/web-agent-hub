@@ -278,11 +278,16 @@
     close();
   }
 
+  function getDecisionId(decision) {
+    return String(decision?.decisionId || decision?.id || '').trim();
+  }
+
   function renderCard(decision) {
+    const decisionId = getDecisionId(decision);
     const card = document.createElement('article');
     const status = decision.status || 'pending';
     card.className = `hd-card is-${status}`;
-    card.setAttribute('data-decision-id', String(decision.id || ''));
+    card.setAttribute('data-decision-id', decisionId);
 
     const title = document.createElement('h3');
     title.className = 'hd-card-title';
@@ -345,10 +350,15 @@
       if (status === 'dismissed') {
         statusChip.textContent = '已忽略';
       } else {
-        const chosenOpt = Array.isArray(decision.options)
-          ? decision.options.find((opt) => opt && opt.id === decision.chosenOption)
-          : null;
-        const chosenLabel = (chosenOpt && chosenOpt.label) || decision.chosenOption || '';
+        let chosenLabel = '';
+        if (decision.chosenOption && typeof decision.chosenOption === 'object') {
+          chosenLabel = String(decision.chosenOption.label || decision.chosenOption.id || '');
+        } else if (typeof decision.chosenOption === 'string' && decision.chosenOption) {
+          const chosenOpt = Array.isArray(decision.options)
+            ? decision.options.find((opt) => opt && opt.id === decision.chosenOption)
+            : null;
+          chosenLabel = (chosenOpt && chosenOpt.label) || decision.chosenOption;
+        }
         statusChip.textContent = chosenLabel ? `已拍板：${chosenLabel}` : '已处理';
       }
       meta.appendChild(statusChip);
@@ -361,7 +371,7 @@
     if (status === 'pending') {
       const actions = document.createElement('div');
       actions.className = 'hd-actions';
-      const isSubmitting = state.submittingIds.has(decision.id);
+      const isSubmitting = state.submittingIds.has(decisionId);
       const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
 
       for (const opt of options) {
@@ -376,7 +386,7 @@
         optBtn.disabled = isSubmitting;
         optBtn.setAttribute('data-option-id', String(opt.id));
         optBtn.addEventListener('click', () => {
-          resolveDecision(decision.id, {
+          resolveDecision(decisionId, {
             optionId: opt.id,
             note: '',
             action: 'resolve',
@@ -393,7 +403,7 @@
       dismissBtn.disabled = isSubmitting;
       dismissBtn.setAttribute('data-action', 'dismiss');
       dismissBtn.addEventListener('click', () => {
-        resolveDecision(decision.id, {
+        resolveDecision(decisionId, {
           optionId: null,
           note: '',
           action: 'dismiss',
@@ -500,12 +510,12 @@
 
       const updated = data.decision && typeof data.decision === 'object' ? data.decision : null;
       state.decisions = state.decisions.map((item) => {
-        if (!item || item.id !== id) return item;
+        if (!item || getDecisionId(item) !== id) return item;
         if (updated) return { ...item, ...updated };
         return {
           ...item,
           status: action === 'dismiss' ? 'dismissed' : 'resolved',
-          chosenOption: optionId,
+          chosenOption: optionId ? { id: optionId, label: label || optionId } : null,
           note,
           resolvedAt: new Date().toISOString(),
         };
@@ -586,20 +596,6 @@
         refresh();
       }
     });
-
-    const appView = document.getElementById('app-view');
-    if (appView && typeof root.MutationObserver === 'function') {
-      let wasVisible = isAppVisible();
-      const observer = new root.MutationObserver(() => {
-        const nowVisible = isAppVisible();
-        if (nowVisible && !wasVisible) {
-          updateBadge();
-          refresh();
-        }
-        wasVisible = nowVisible;
-      });
-      observer.observe(appView, { attributes: true, attributeFilter: ['class'] });
-    }
 
     startPolling();
     updateBadge();

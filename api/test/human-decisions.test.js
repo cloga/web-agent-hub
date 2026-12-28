@@ -375,6 +375,17 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(ownerList.status, 200);
   assert.equal(ownerList.jsonBody.pendingCount, 1);
 
+  // Non-owner cannot attach another member's sessionId when creating a decision (prevents cross-member write-back injection)
+  const bobForge = await handleCreateHumanDecision({
+    headers: bobHeaders,
+    json: async () => ({
+      sessionId: 'sess_alice',
+      title: 'Forged cross-member write-back',
+      summary: 'Attempt to inject message into Alice session',
+    }),
+  });
+  assert.equal(bobForge.status, 403);
+
   // Non-owner cannot resolve another member's decision
   const bobResolve = await handleResolveHumanDecision({
     headers: bobHeaders,
@@ -436,16 +447,18 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(msgsAfterDismiss.length, 2);
   assert.equal(msgsAfterDismiss[1].content, '[待你拍板已处理] Pick icon → 已忽略');
 
-  // Resolve with missing source session still succeeds with writeBackOk: false
+  // Resolve after source session is archived still succeeds with writeBackOk: false
+  await store.createSession({ sessionId: 'sess_temp_archive', memberId: 'owner', hostId: 'host-a', title: 'Temp Session' });
   const orphanCreate = await handleCreateHumanDecision({
     headers: ownerHeaders,
     json: async () => ({
-      sourceSessionId: 'sess_nonexistent',
+      sourceSessionId: 'sess_temp_archive',
       title: 'Orphan decision',
-      summary: 'Source session does not exist',
+      summary: 'Source session archived before resolve',
     }),
   });
   assert.equal(orphanCreate.status, 201);
+  await store.updateSession('sess_temp_archive', { archivedAt: new Date().toISOString() });
   const orphanResolve = await handleResolveHumanDecision({
     headers: ownerHeaders,
     params: { decisionId: orphanCreate.jsonBody.decision.decisionId },

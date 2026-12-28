@@ -93,7 +93,7 @@ export function buildHumanDecisionTools(bridge, {
         }
         return {
           ok: true,
-          decisionId: res.data.decision.id,
+          decisionId: res.data.decision.decisionId || res.data.decision.id,
           status: res.data.decision.status,
           title: res.data.decision.title,
         };

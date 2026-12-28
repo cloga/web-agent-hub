@@ -3,7 +3,8 @@
 const crypto = require('node:crypto');
 const { ROLES, sanitizeId } = require('./protocol');
 
-const MAX_DECISIONS = 120;
+const MAX_DECISIONS = 20;
+const MAX_REGISTRY_JSON_CHARS = 28_000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_CATEGORIES = Object.freeze(['l3_merge', 'design_choice', 'host_action', 'other']);
 const ALLOWED_STATUSES = Object.freeze(['pending', 'resolved', 'dismissed']);
@@ -109,13 +110,19 @@ function validateOptions(raw) {
   return { ok: true, value: out };
 }
 
-function evictResolvedIfNeeded(items) {
-  while (Object.keys(items).length >= MAX_DECISIONS) {
+function evictResolvedIfNeeded(items, incomingDecision = null) {
+  const needsEviction = () => {
+    const count = Object.keys(items).length + (incomingDecision ? 1 : 0);
+    if (count > MAX_DECISIONS) return true;
+    const probe = incomingDecision ? { ...items, [incomingDecision.decisionId]: incomingDecision } : items;
+    return JSON.stringify({ items: probe }).length > MAX_REGISTRY_JSON_CHARS;
+  };
+  while (needsEviction()) {
     let oldestKey = '';
     let oldestStamp = '';
     for (const [key, item] of Object.entries(items)) {
       if (!item || item.status === 'pending') continue;
-      const stamp = String(item.resolvedAt || item.createdAt || '');
+      const stamp = `${String(item.resolvedAt || item.createdAt || '')}|${key}`;
       if (!oldestKey || stamp < oldestStamp) {
         oldestKey = key;
         oldestStamp = stamp;
@@ -197,12 +204,9 @@ async function createHumanDecision(store, input = {}) {
       }
     }
 
-    if (!evictResolvedIfNeeded(items)) {
-      return { ok: false, status: 409, error: 'Decision inbox is full of pending items.' };
-    }
-
     const decisionId = `dec_${nowMs.toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
     const decision = {
+      id: decisionId,
       decisionId,
       memberId: safeMemberId,
       sourceSessionId: safeSourceSessionId,
@@ -222,6 +226,10 @@ async function createHumanDecision(store, input = {}) {
       createdAt: nowIso,
       resolvedAt: '',
     };
+
+    if (!evictResolvedIfNeeded(items, decision)) {
+      return { ok: false, status: 409, error: 'Decision inbox is full of pending items.' };
+    }
 
     items[decisionId] = decision;
     const saved = await store.saveHumanDecisions(etag, { items });
