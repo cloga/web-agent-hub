@@ -196,16 +196,24 @@ test('sw.js handles push collapse tags and notificationclick focuses existing wi
   assert.equal(resOpened.action, 'opened');
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), ['/?session=s_99']);
 
-  // Security: sanitize protocol-relative, backslash-prefixed, cross-origin, embed, and control-char URLs
+  // Security: sanitize protocol-relative, backslash-prefixed, cross-origin, post-parse WHATWG URL bypasses, embed, and control-char URLs
   const { sanitizeNotificationUrl } = sandbox.__HubPwaSw;
   const backslash = String.fromCharCode(92);
+  const dblSlash = '/' + '/';
   for (const unsafeUrl of [
-    '/' + '/evil.example/phish',
+    `${dblSlash}evil.example/phish`,
     `/${backslash}evil.example/phish`,
     'https://evil.example/phish',
     'javascript:alert(1)',
+    `blob:https://hub.example${dblSlash}evil.example/phish`,
+    `/.${dblSlash}evil.example/phish`,
+    `/a/..${dblSlash}evil.example/phish`,
+    `https://hub.example${dblSlash}evil.example/phish`,
     '/embed?site=alpha',
     '/embed.html',
+    '/embed/foo',
+    '/EMBED',
+    '/Embed.html',
     '/\tevil.example',
   ]) {
     assert.equal(
@@ -216,6 +224,15 @@ test('sw.js handles push collapse tags and notificationclick focuses existing wi
     const unsafePush = buildPushNotification({ title: 'T', body: 'B', sessionId: 's_99', url: unsafeUrl }, 'https://hub.example');
     assert.equal(unsafePush.options.data.url, '/?session=s_99');
 
+    // Verify end-to-end buildPushNotification -> handleNotificationClick never opens an external URL
+    const e2eOpened = [];
+    await handleNotificationClick(
+      { notification: { close: () => {}, data: unsafePush.options.data } },
+      { matchAll: async () => [], openWindow: async (u) => { e2eOpened.push(u); } },
+      'https://hub.example',
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(e2eOpened)), ['/?session=s_99']);
+
     const clickOpened = [];
     await handleNotificationClick(
       { notification: { close: () => {}, data: { sessionId: 's_99', url: unsafeUrl } } },
@@ -224,6 +241,11 @@ test('sw.js handles push collapse tags and notificationclick focuses existing wi
     );
     assert.deepEqual(JSON.parse(JSON.stringify(clickOpened)), ['/?session=s_99']);
   }
+  assert.equal(
+    sanitizeNotificationUrl('/?session=s_99', 's_99', 'javascript:alert(1)'),
+    '/?session=s_99',
+    'non-http(s) scopeOrigin must fail closed to fallback',
+  );
   assert.equal(
     sanitizeNotificationUrl('/?session=s_99#m1', 's_99', 'https://hub.example'),
     '/?session=s_99#m1',

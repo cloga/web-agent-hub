@@ -79,19 +79,35 @@ function sanitizeNotificationUrl(rawUrl, sessionId, scopeOrigin) {
   ) {
     return fallback;
   }
-  const baseOrigin = (typeof scopeOrigin === 'string' && /^https?:\/\//i.test(scopeOrigin))
-    ? scopeOrigin
-    : 'https://hub.invalid';
-  let parsed;
+  let base;
   try {
-    parsed = new URL(trimmed, baseOrigin);
+    base = new URL(typeof scopeOrigin === 'string' && scopeOrigin.trim() ? scopeOrigin.trim() : 'https://hub.invalid');
   } catch {
     return fallback;
   }
-  if (parsed.origin !== baseOrigin) return fallback;
-  const normPath = parsed.pathname.replace(/\/+$/, '') || '/';
-  if (normPath === '/embed' || normPath === '/embed.html') return fallback;
-  return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') return fallback;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed, base.origin);
+  } catch {
+    return fallback;
+  }
+  if (parsed.protocol !== base.protocol || parsed.origin !== base.origin) return fallback;
+  if (!parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) return fallback;
+
+  const lowerPath = (parsed.pathname.replace(/\/+$/, '') || '/').toLowerCase();
+  if (lowerPath === '/embed' || lowerPath === '/embed.html' || lowerPath.startsWith('/embed/')) return fallback;
+
+  const candidate = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (!candidate.startsWith('/') || candidate.startsWith('//')) return fallback;
+  try {
+    const reparsed = new URL(candidate, base.origin);
+    if (reparsed.origin !== base.origin || reparsed.protocol !== base.protocol) return fallback;
+  } catch {
+    return fallback;
+  }
+  return candidate;
 }
 
 function buildPushNotification(payload, scopeOrigin = '') {
