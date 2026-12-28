@@ -160,12 +160,24 @@ export function createThinkingCueController({
 
     let cancelled = false;
     let fired = false;
+    let sentStart = false;
+    let sentStop = false;
     let playingPromise = null;
     let timer = null;
     const cueAbort = new AbortController();
 
     const cleanupTurnSignal = () => {
       signal?.removeEventListener?.('abort', onTurnAbort);
+    };
+
+    const emitStopOnce = ({ includeSentenceEnd = false, phrase = '' } = {}) => {
+      if (!sentStart || sentStop) return;
+      sentStop = true;
+      if (device?.conn?.readyState !== 'open') return;
+      if (includeSentenceEnd && phrase) {
+        device.conn.sendJson(buildTtsState('sentence_end', phrase));
+      }
+      device.conn.sendJson(buildTtsState('stop'));
     };
 
     const cancel = () => {
@@ -179,6 +191,7 @@ export function createThinkingCueController({
       if (!cueAbort.signal.aborted) {
         cueAbort.abort(new Error('Thinking cue cancelled'));
       }
+      emitStopOnce();
     };
 
     const onTurnAbort = () => cancel();
@@ -205,13 +218,12 @@ export function createThinkingCueController({
           }
           device.conn.sendJson(buildEmotionMessage('doubtful'));
           if (Array.isArray(packets) && packets.length > 0) {
-            let sentStart = false;
             try {
               if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
                 return;
               }
-              device.conn.sendJson(buildTtsState('start'));
               sentStart = true;
+              device.conn.sendJson(buildTtsState('start'));
               device.conn.sendJson(buildTtsState('sentence_start', phrase));
               await sendDownlinkAudio(device, Buffer.alloc(0), {
                 encodeFrame: encodeStackChanFrame,
@@ -226,12 +238,10 @@ export function createThinkingCueController({
                 logger,
               });
             } finally {
-              if (sentStart && device?.conn?.readyState === 'open') {
-                if (!cancelled && !cueAbort.signal.aborted && !signal?.aborted) {
-                  device.conn.sendJson(buildTtsState('sentence_end', phrase));
-                }
-                device.conn.sendJson(buildTtsState('stop'));
-              }
+              emitStopOnce({
+                includeSentenceEnd: !cancelled && !cueAbort.signal.aborted && !signal?.aborted,
+                phrase,
+              });
             }
           } else {
             const bubble = isDeepOrTool ? '好，我查一下…' : '正在想…';

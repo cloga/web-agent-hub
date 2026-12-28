@@ -285,10 +285,22 @@ test('voiceCommands & sessionRouter: parse/execute speed presets, prevent false 
     assert.deepEqual(parseLayer1VoiceCommand('深入思考模式', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' });
     assert.deepEqual(parseLayer1VoiceCommand('切换到深度思考', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' });
     assert.deepEqual(parseLayer1VoiceCommand('deep thinking mode', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' });
+    assert.deepEqual(parseLayer1VoiceCommand('当前模式', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' });
+    assert.deepEqual(parseLayer1VoiceCommand('当前速度模式', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' });
+    assert.deepEqual(parseLayer1VoiceCommand('查看当前模式', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' });
     assert.deepEqual(parseLayer1VoiceCommand('现在是什么模式啊', deps), { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' });
 
-    // Non-false-positive natural sentences containing 快速 / 深度
+    // Non-false-positive bare words and natural sentences containing 快速 / 均衡 / 标准 / 深度
     for (const natural of [
+      '快速',
+      '极速',
+      '畅聊',
+      '均衡',
+      '平衡',
+      '标准',
+      '深入',
+      '深度',
+      '认真思考',
       '快速回答一下这个问题',
       '怎么快速模式开发',
       '帮我深度分析一下这个问题',
@@ -722,6 +734,29 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
   const errCueStop = errSeq.indexOf('stop:');
   const errSpeechStart = errSeq.indexOf('start:', 1);
   assert.ok(errCueStop > 0 && errSpeechStart > errCueStop, `cue must emit tts:stop before error speech tts:start: ${JSON.stringify(errSeq)}`);
+
+  // 4. Mid-cue turn supersession by inline Layer-1 voice command -> cue synchronously emits tts:stop strictly before superseding turn tts:start
+  failTurn = false;
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'start' });
+  dev.sendBinary(Buffer.from([0xf8, 0x04]));
+  dev.sendJson({ type: 'listen', state: 'stop' });
+  // Wait until thinking cue has started playing its cached Opus sentence
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && /想/.test(m.text || ''));
+  // Supersede mid-cue with an immediate inline Layer-1 speed preset command
+  dev.sendJson({ type: 'listen', state: 'stop', text: '快速模式' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && (m.text || '').includes('已切换到快速模式'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop' && dev.textMessages.filter((x) => x.type === 'tts' && x.state === 'stop').length >= 2);
+  const supersedeSeq = dev.textMessages.filter((m) => m.type === 'tts').map((m) => `${m.state}:${m.text || ''}`);
+  const cueStopIdx = supersedeSeq.indexOf('stop:');
+  const nextStartIdx = supersedeSeq.indexOf('start:', 1);
+  const nextSentenceIdx = supersedeSeq.findIndex((e) => e.startsWith('sentence_start:已切换到快速模式'));
+  const nextStopIdx = supersedeSeq.indexOf('stop:', nextStartIdx + 1);
+  assert.ok(
+    cueStopIdx > 0 && nextStartIdx > cueStopIdx && nextSentenceIdx > nextStartIdx && nextStopIdx > nextSentenceIdx,
+    `cancelled cue tts:stop must strictly precede superseding turn tts:start: ${JSON.stringify(supersedeSeq)}`,
+  );
+  assert.equal(supersedeSeq.filter((e) => e === 'stop:').length, 2, `must emit exactly one stop per TTS session: ${JSON.stringify(supersedeSeq)}`);
 });
 
 test('build-release & index config include speedPresets, thinkingCue, and env flags', () => {

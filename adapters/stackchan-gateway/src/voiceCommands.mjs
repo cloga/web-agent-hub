@@ -163,16 +163,16 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:(?:你)?(?:会|支持|有)(?:哪些|什么)(?:语音)?口令|语音帮助|口令帮助|语音口令(?:清单)?)[呀啊吧吗呢。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'voice_help', type: 'voice_help', topic: 'all' };
     }
-    if (/^(?:请|帮我)?(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)?(?:快速|极速|快问快答|畅聊)(?:模式)?$|^(?:回答|说话|响应)快(?:一点|点|些)$|^fast\s*mode$/iu.test(cleaned)) {
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)(?:快速|极速|快问快答|畅聊)(?:模式)?|(?:快速|极速|快问快答|畅聊)模式|快问快答|(?:回答|说话|响应)快(?:一点|点|些))$|^fast\s*mode$/iu.test(cleaned)) {
       return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'fast' };
     }
-    if (/^(?:请|帮我)?(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?|恢复)?(?:均衡|平衡|标准)(?:模式)?$|^balanced\s*mode$/iu.test(cleaned)) {
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?|恢复)(?:均衡|平衡|标准)(?:模式)?|(?:均衡|平衡|标准)模式)$|^balanced\s*mode$/iu.test(cleaned)) {
       return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'balanced' };
     }
-    if (/^(?:请|帮我)?(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)?(?:深入思考|深度思考|深入|深度|认真思考)(?:模式)?$|^deep\s*(?:think(?:ing)?\s*)?mode$/iu.test(cleaned)) {
+    if (/^(?:请|帮我)?(?:(?:切(?:换)?(?:到|成|为)?|开启?|进入|用|设为?)(?:深入思考|深度思考|深入|深度|认真思考)(?:模式)?|(?:深入思考|深度思考|深入|深度|认真思考)模式)$|^deep\s*(?:think(?:ing)?\s*)?mode$/iu.test(cleaned)) {
       return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'set', preset: 'deep' };
     }
-    if (/^(?:现在|当前)(?:是)?(?:什么|哪个)(?:响应|速度|思考)?模式[呀啊吗呢。！？!?.]*$/u.test(cleaned)) {
+    if (/^(?:(?:请|帮我)?(?:查看|查一下)?(?:现在|当前)(?:的)?(?:响应|速度|思考)?模式|(?:现在|当前)(?:是)?(?:什么|哪个|哪种)(?:响应|速度|思考)?模式)[呀啊吗呢。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'speed_preset', type: 'speed_preset', action: 'query' };
     }
     if (typeof parseStageVoiceControl === 'function') {
