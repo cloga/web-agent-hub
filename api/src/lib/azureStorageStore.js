@@ -41,10 +41,8 @@ const {
   dispatchAddress, currentExecutor, sweepTableRows, observeCommittedOperations,
 } = require('./storeShared');
 const { sanitizeAdapterType, sanitizeHostModels, messageRichFields, sessionCloudFields, agentNodeCloudFields, hostUpsertCloudFields, assertSessionAllowsCloudMessage } = require('./cloudAgentSanitizers');
-
-const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' };
-const DEVICE_REGISTRY_ROW = { partitionKey: 'devices', rowKey: 'registry' };
-const CAPABILITY_VAULT_ROW = { partitionKey: 'vault', rowKey: 'capabilities' };
+const BRANDING_ROW = { partitionKey: 'maintenance', rowKey: 'branding' }, DEVICE_REGISTRY_ROW = { partitionKey: 'devices', rowKey: 'registry' };
+const HUMAN_DECISIONS_ROW = { partitionKey: 'decisions', rowKey: 'human-decisions' }, CAPABILITY_VAULT_ROW = { partitionKey: 'vault', rowKey: 'capabilities' };
 
 class AzureStorageStore {
   async _getJsonRow({ partitionKey, rowKey }, label) {
@@ -68,6 +66,8 @@ class AzureStorageStore {
   saveBrandingSettings(expectedEtag, value) { return this._saveJsonRow(BRANDING_ROW, expectedEtag, value); }
   async getDeviceRegistry() { return (await this._getJsonRow(DEVICE_REGISTRY_ROW, 'Device registry')) || { etag: undefined, value: { devices: {} } }; }
   saveDeviceRegistry(expectedEtag, value) { return this._saveJsonRow(DEVICE_REGISTRY_ROW, expectedEtag, value); }
+  async getHumanDecisions() { return (await this._getJsonRow(HUMAN_DECISIONS_ROW, 'Human decisions')) || { etag: undefined, value: { items: {} } }; }
+  saveHumanDecisions(expectedEtag, value) { return this._saveJsonRow(HUMAN_DECISIONS_ROW, expectedEtag, value); }
   async getCapabilityVault() { return (await this._getJsonRow(CAPABILITY_VAULT_ROW, 'Capability vault')) || { etag: undefined, value: { keys: {} } }; }
   saveCapabilityVault(expectedEtag, value) { return this._saveJsonRow(CAPABILITY_VAULT_ROW, expectedEtag, value); }
 

@@ -172,6 +172,87 @@ test('shared memory tool is readonly and binds its request to the executing turn
   assert.deepEqual(calls, [['POST', '/api/sessions/session/turns/turn/memory', { ids: ['h000000000042'] }]]);
 });
 
+test('request_human_decision is allowed under readonly policy and posts expected payload to /api/decisions', async () => {
+  const { buildHumanDecisionTools, DECISION_TOOL_NAMES } = await import('../../shared/bridge/decision-tools.mjs');
+  assert.deepEqual(DECISION_TOOL_NAMES, ['request_human_decision']);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'readonly'), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'readonly', { serverName: 'untrusted' }), false);
+
+  const apiCalls = [];
+  const toolEvents = [];
+  const tools = buildHumanDecisionTools({
+    _hubApiRequest: async (method, url, body, opts) => {
+      apiCalls.push({ method, url, body, opts });
+      if (body.title === 'fail-me') {
+        return { ok: false, httpStatus: 500, error: 'Decision store unavailable' };
+      }
+      return {
+        ok: true,
+        httpStatus: 201,
+        data: {
+          ok: true,
+          decision: {
+            id: 'dec_123',
+            status: 'pending',
+            title: body.title,
+          },
+        },
+      };
+    },
+  }, {
+    sessionId: 's_dec_1',
+    turnId: 't_dec_1',
+    onTool: (label) => toolEvents.push(label),
+  });
+
+  const decisionTool = tools.find((toolItem) => toolItem.name === 'request_human_decision');
+  assert.ok(decisionTool);
+
+  const okRes = await decisionTool.execute({
+    title: 'Approve L3 merge #901',
+    summary: 'Updates humanBoundaryGate.js with green CI.',
+    category: 'l3_merge',
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/901',
+    prNumber: 901,
+    headSha: '0123456789abcdef0123456789abcdef01234567',
+    options: [
+      { id: 'approve', label: '批准合并', style: 'primary' },
+      { id: 'reject', label: '暂不合并', style: 'danger' },
+    ],
+  });
+  assert.deepEqual(okRes, {
+    ok: true,
+    decisionId: 'dec_123',
+    status: 'pending',
+    title: 'Approve L3 merge #901',
+  });
+  assert.deepEqual(toolEvents, ['写入全局「待你拍板」收件箱…']);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].method, 'POST');
+  assert.equal(apiCalls[0].url, '/api/decisions');
+  assert.deepEqual(apiCalls[0].opts, { timeoutMs: 10_000 });
+  assert.deepEqual(apiCalls[0].body, {
+    sessionId: 's_dec_1',
+    sourceTurnId: 't_dec_1',
+    title: 'Approve L3 merge #901',
+    summary: 'Updates humanBoundaryGate.js with green CI.',
+    category: 'l3_merge',
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/901',
+    prNumber: 901,
+    headSha: '0123456789abcdef0123456789abcdef01234567',
+    options: [
+      { id: 'approve', label: '批准合并', style: 'primary' },
+      { id: 'reject', label: '暂不合并', style: 'danger' },
+    ],
+  });
+
+  const failRes = await decisionTool.execute({ title: 'fail-me', summary: 'Should surface error' });
+  assert.deepEqual(failRes, { ok: false, error: 'Decision store unavailable' });
+
+  const invalidRes = await decisionTool.execute({ title: '   ', summary: '' });
+  assert.equal(invalidRes.ok, false);
+});
+
 test('Project Lead local tool policy fails closed without an explicit trusted grant', async () => {
   const { resolveTurnLocalEditPolicy } = await import('../../shared/policy.mjs');
   const lead = { sessionRole: 'project_coordinator' };

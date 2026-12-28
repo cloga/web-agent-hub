@@ -41,6 +41,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge.mjs',
   'adapters/shared/bridge/hub-memory.mjs',
   'adapters/shared/bridge/chief-handoff.mjs',
+  'adapters/shared/bridge/decision-tools.mjs',
   'adapters/shared/bridge/device-tools.mjs',
   'adapters/shared/bridge/host-telemetry.mjs',
   'adapters/shared/bridge/mcp.mjs',

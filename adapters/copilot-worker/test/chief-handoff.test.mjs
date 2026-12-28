@@ -224,7 +224,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     }, { fromHub: true });
   };
 
-  // Normal interactive direct chat: gets sensory device tools + get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
+  // Normal interactive direct chat: gets sensory device tools + request_human_decision + get_host_telemetry, handoff_to_chief, read_chief_handoff_result, and read_session_reference
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
   assert.deepEqual(capturedTools[0].sort(), [
     'device_move_head',
@@ -236,6 +236,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'list_devices',
     'read_chief_handoff_result',
     'read_session_reference',
+    'request_human_decision',
     'werewolf_get_status',
     'werewolf_start_game',
     'werewolf_stop_game',
