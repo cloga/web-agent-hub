@@ -88,7 +88,10 @@ export function createAutoListenVad({
     active = false;
     pendingEval = false;
     clearTimers();
-    try { speechDetector?.reset?.(); } catch { /* ignore */ }
+    try {
+      if (typeof speechDetector?.release === 'function') speechDetector.release();
+      else speechDetector?.reset?.();
+    } catch { /* ignore */ }
   }
 
   function triggerEnd(reason) {
@@ -272,7 +275,10 @@ export function createAutoListenVad({
   }
 
   function start() {
-    stop();
+    active = false;
+    pendingEval = false;
+    clearTimers();
+    try { speechDetector?.reset?.(); } catch { /* ignore */ }
     active = true;
     ended = false;
     speechDetected = false;

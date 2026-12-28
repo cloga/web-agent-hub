@@ -230,7 +230,12 @@ export function createOnnxSpeechDenoiser({
       const sr = Math.max(8000, Math.floor(Number(sampleRate) || 16000));
       const res = denoiser.run({ samples, sampleRate: sr, enableExternalBuffer: true });
       const outSamples = res?.samples;
+      const outSr = Number(res?.sampleRate) || sr;
       if (!outSamples || !outSamples.length) {
+        return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr };
+      }
+      if (outSr !== sr) {
+        logger?.warn?.(`[audio-frontend] neural denoiser sampleRate mismatch (${outSr} != ${sr}), falling back to filtered PCM`);
         return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr };
       }
       return {
@@ -238,7 +243,7 @@ export function createOnnxSpeechDenoiser({
         pcm: float32ToPcm16(outSamples),
         backend,
         latencyMs: Date.now() - t0,
-        sampleRate: Number(res.sampleRate) || sr,
+        sampleRate: outSr,
       };
     } catch (err) {
       logger?.warn?.(`[audio-frontend] neural denoise error: ${err?.message || err}`);
@@ -274,11 +279,12 @@ export function createOnnxSileroVad({
   modelPath = '',
   threshold = DEFAULT_SILERO_VAD_THRESHOLD,
   minSpeechDuration = 0.25,
-  minSilenceDuration = 0.5,
+  minSilenceDuration = 0.1,
   windowSize = DEFAULT_SILERO_WINDOW_SIZE,
   maxSpeechDuration = 15,
   sampleRate = 16000,
   bufferSizeInSeconds = 30,
+  maxPoolSize = 4,
   numThreads = 1,
   provider = 'cpu',
   enabled = true,
@@ -292,6 +298,7 @@ export function createOnnxSileroVad({
   const safeWindowSize = Math.max(128, Math.floor(Number(windowSize) || DEFAULT_SILERO_WINDOW_SIZE));
   const safeSampleRate = Math.max(8000, Math.floor(Number(sampleRate) || 16000));
   const safeBufferSec = Math.max(5, Math.min(120, Number(bufferSizeInSeconds) || 30));
+  const safeMaxPool = Math.max(1, Math.min(16, Math.floor(Number(maxPoolSize) || 4)));
 
   const fallback = (reason) => ({
     available: false,
@@ -318,7 +325,7 @@ export function createOnnxSileroVad({
       model: resolvedModelPath,
       threshold: safeThreshold,
       minSpeechDuration: Math.max(0.05, Number(minSpeechDuration) || 0.25),
-      minSilenceDuration: Math.max(0.1, Number(minSilenceDuration) || 0.5),
+      minSilenceDuration: Math.max(0.05, Number(minSilenceDuration) || 0.1),
       windowSize: safeWindowSize,
       maxSpeechDuration: Math.max(2, Number(maxSpeechDuration) || 15),
     },
@@ -328,34 +335,50 @@ export function createOnnxSileroVad({
     provider: String(provider || 'cpu'),
   };
 
-  // Validate constructor eagerly so health/startup reports accurate availability.
-  let probeVad;
+  // Validate constructor eagerly and keep the native instance in a reusable pool.
+  const idlePool = [];
   try {
-    probeVad = new sherpa.Vad(vadConfig, safeBufferSec);
+    idlePool.push(new sherpa.Vad(vadConfig, safeBufferSec));
   } catch (err) {
     logger?.warn?.(`[audio-frontend] failed to initialize Silero Vad: ${err?.message || err}`);
     return fallback('init_failed');
   }
 
+  function resetVadInstance(vad) {
+    try { vad.reset?.(); } catch { /* ignore */ }
+    try {
+      while (typeof vad.isEmpty === 'function' && !vad.isEmpty()) {
+        vad.pop?.();
+      }
+    } catch { /* ignore */ }
+  }
+
   function createSession() {
-    let vad = probeVad;
-    probeVad = null;
-    if (!vad) {
-      vad = new sherpa.Vad(vadConfig, safeBufferSec);
-    }
+    let vad = idlePool.length > 0 ? idlePool.pop() : new sherpa.Vad(vadConfig, safeBufferSec);
+    resetVadInstance(vad);
+    let released = false;
     let remainder = new Float32Array(0);
 
     function reset() {
       remainder = new Float32Array(0);
-      try { vad.reset?.(); } catch { /* ignore */ }
-      try {
-        while (typeof vad.isEmpty === 'function' && !vad.isEmpty()) {
-          vad.pop?.();
-        }
-      } catch { /* ignore */ }
+      if (vad) resetVadInstance(vad);
+    }
+
+    function release() {
+      if (released) return;
+      released = true;
+      remainder = new Float32Array(0);
+      if (vad) {
+        resetVadInstance(vad);
+        if (idlePool.length < safeMaxPool) idlePool.push(vad);
+        vad = null;
+      }
     }
 
     function acceptPcm16(pcm16Buffer) {
+      if (released || !vad) {
+        return { isSpeech: false, detected: false, hasSegment: false, framesFed: 0, rms: 0 };
+      }
       const { samples, rms } = pcm16ToFloat32(pcm16Buffer);
       if (samples.length === 0) {
         return { isSpeech: false, detected: false, hasSegment: false, framesFed: 0, rms: 0 };
@@ -372,16 +395,14 @@ export function createOnnxSileroVad({
 
       let offset = 0;
       let framesFed = 0;
-      let detected = false;
+      let endDetected = false;
       let hasSegment = false;
 
       while (offset + safeWindowSize <= combined.length) {
         const frame = combined.subarray(offset, offset + safeWindowSize);
         vad.acceptWaveform(frame);
         framesFed += 1;
-        if (typeof vad.isDetected === 'function' && vad.isDetected()) {
-          detected = true;
-        }
+        endDetected = typeof vad.isDetected === 'function' ? Boolean(vad.isDetected()) : false;
         while (typeof vad.isEmpty === 'function' && !vad.isEmpty()) {
           if (typeof vad.front === 'function') vad.front();
           vad.pop?.();
@@ -394,9 +415,11 @@ export function createOnnxSileroVad({
         ? combined.slice(offset)
         : new Float32Array(0);
 
+      // Treat the window as active speech only if Silero still detects speech at the end of the window,
+      // avoiding double-counting silence when a completed segment drains on the trailing silence window.
       return {
-        isSpeech: detected || hasSegment,
-        detected,
+        isSpeech: endDetected,
+        detected: endDetected,
         hasSegment,
         framesFed,
         rms,
@@ -408,6 +431,7 @@ export function createOnnxSileroVad({
       windowSize: safeWindowSize,
       acceptPcm16,
       reset,
+      release,
     };
   }
 

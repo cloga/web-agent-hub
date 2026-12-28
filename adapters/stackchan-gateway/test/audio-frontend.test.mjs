@@ -214,6 +214,66 @@ test('createAutoListenVad with Silero speechDetector rejects high-RMS non-speech
   vad.stop();
 });
 
+test('createOnnxSileroVad pools native Vad instances across release() and avoids silence double-counting', () => {
+  const tmpVad = makeTempModelFile('silero_vad.onnx');
+  try {
+    let ctorCount = 0;
+    let speechFlag = false;
+    let queueLen = 0;
+    const mockLoader = () => ({
+      Vad: class {
+        constructor() { ctorCount += 1; }
+        acceptWaveform() {}
+        isDetected() { return speechFlag; }
+        isEmpty() { return queueLen <= 0; }
+        front() { return { samples: new Float32Array(512) }; }
+        pop() { queueLen -= 1; }
+        reset() { speechFlag = false; queueLen = 0; }
+      },
+    });
+
+    const silero = createOnnxSileroVad({ modelPath: tmpVad.file, windowSize: 512, loader: mockLoader });
+    assert.equal(ctorCount, 1);
+
+    const s1 = silero.createSession();
+    // Trailing silence window drains completed segment (queueLen=1) while isDetected() is false.
+    speechFlag = false;
+    queueLen = 1;
+    const res = s1.acceptPcm16(float32ToPcm16(new Float32Array(512)));
+    assert.equal(res.hasSegment, true);
+    assert.equal(res.isSpeech, false);
+
+    // Releasing s1 returns the native Vad to the pool; s2 reuses it without invoking constructor again.
+    s1.release();
+    s1.release(); // idempotent
+    const s2 = silero.createSession();
+    assert.equal(ctorCount, 1);
+    s2.release();
+  } finally {
+    tmpVad.cleanup();
+  }
+});
+
+test('createOnnxSpeechDenoiser falls back to input PCM on output sampleRate mismatch', () => {
+  const tmpModel = makeTempModelFile('dpdfnet48k.onnx');
+  try {
+    const mockLoader = () => ({
+      OfflineSpeechDenoiser: class {
+        run({ samples }) {
+          return { samples, sampleRate: 48000 };
+        }
+      },
+    });
+    const denoiser = createOnnxSpeechDenoiser({ modelPath: tmpModel.file, loader: mockLoader });
+    const pcm = makeSinePcm16(1000, 0.05, { amplitude: 8000 });
+    const res = denoiser.denoise(pcm, { sampleRate: 16000 });
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.pcm, pcm);
+  } finally {
+    tmpModel.cleanup();
+  }
+});
+
 test('prepareUplinkWav applies preprocessPcm16 before wrapping WAV and gateway exposes audioFrontend status', async () => {
   const frontend = createAudioFrontend({
     highpassHz: 80,
