@@ -934,4 +934,124 @@ describe('hubClient.mjs', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('synthesizes Volcengine and Azure TTS directly from gateway using cached /api/speech/token credentials without Hub /api/speech/tts proxy', async () => {
+    const calls = [];
+    let azureTokenSeq = 0;
+    let azureTtsCalls = 0;
+    const mockFetch = async (url, init) => {
+      calls.push({ url, method: init?.method || 'GET', headers: init?.headers || {}, body: init?.body });
+      if (url.endsWith('/api/speech/token')) {
+        const reqBody = JSON.parse(init.body);
+        if (reqBody.provider === 'volcengine') {
+          return makeJsonResponse(200, {
+            ok: true,
+            provider: 'volcengine',
+            token: 'volc-key-direct',
+            ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+            defaultVoice: 'zh_female_cancan_mars_bigtts',
+            expiresInSeconds: 600,
+          });
+        }
+        azureTokenSeq += 1;
+        return makeJsonResponse(200, {
+          ok: true,
+          provider: 'azure',
+          token: `azure-sts-jwt-${azureTokenSeq}`,
+          region: 'eastasia',
+          defaultVoice: 'zh-CN-XiaoxiaoNeural',
+          defaultLanguage: 'zh-CN',
+          expiresInSeconds: 600,
+        });
+      }
+      if (url === 'https://openspeech.bytedance.com/api/v3/tts/unidirectional') {
+        const b64 = Buffer.from('VOLC_DIRECT_OGG').toString('base64');
+        const body = `${JSON.stringify({ code: 0, data: b64 })}\n${JSON.stringify({ code: 20000000 })}\n`;
+        return { ok: true, status: 200, text: async () => body, headers: new Headers() };
+      }
+      if (url === 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1') {
+        azureTtsCalls += 1;
+        if (azureTtsCalls === 1) {
+          // Simulate expired STS token -> should force-refresh token once and succeed
+          return makeJsonResponse(401, { error: 'expired' });
+        }
+        return makeBinaryResponse(200, Buffer.from('AZURE_DIRECT_OGG'), 'audio/ogg');
+      }
+      if (url.startsWith('https://eastasia.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1')) {
+        return makeJsonResponse(200, {
+          RecognitionStatus: 'Success',
+          DisplayText: '直连识别成功',
+          NBest: [{ Display: '直连识别成功', Confidence: 0.98 }],
+        });
+      }
+      throw new Error(`Unexpected Hub proxy call: ${url}`);
+    };
+
+    const provider = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'ht_direct',
+      speechProvider: 'volcengine',
+      ttsVoice: 'zh_female_cancan_mars_bigtts',
+      directSpeech: true,
+      fetchImpl: mockFetch,
+    });
+
+    // 1. Two Volcengine direct TTS calls reuse cached token (only 1 /api/speech/token call, 0 /api/speech/tts calls)
+    const v1 = await provider.synthesize('你好火山');
+    const v2 = await provider.synthesize('第二句火山');
+    assert.equal(v1.provider, 'volcengine');
+    assert.equal(v1.direct, true);
+    assert.equal(v1.contentType, 'audio/ogg');
+    assert.equal(v1.audio.toString('utf8'), 'VOLC_DIRECT_OGG');
+    assert.equal(v2.audio.toString('utf8'), 'VOLC_DIRECT_OGG');
+    assert.equal(calls.filter((c) => c.url.endsWith('/api/speech/token')).length, 1);
+    assert.equal(calls.filter((c) => c.url.endsWith('/api/speech/tts')).length, 0);
+
+    // 2. Azure direct TTS with 401 refresh retry
+    provider.setProvider('azure', { voice: 'zh-CN-XiaoxiaoNeural' });
+    const a1 = await provider.synthesize('你好微软', { style: 'cheerful' });
+    assert.equal(a1.provider, 'azure');
+    assert.equal(a1.direct, true);
+    assert.equal(a1.audio.toString('utf8'), 'AZURE_DIRECT_OGG');
+    assert.equal(azureTokenSeq, 2, '401 on Azure direct TTS must refresh STS token once');
+    assert.equal(calls.filter((c) => c.url.endsWith('/api/speech/tts')).length, 0);
+
+    // 3. Azure direct REST STT (diarization: false) reuses cached refreshed STS token
+    const sttRes = await provider.transcribe(Buffer.from('RIFFwav'), { diarization: false });
+    assert.equal(sttRes.text, '直连识别成功');
+    assert.equal(sttRes.direct, true);
+    assert.equal(azureTokenSeq, 2, 'direct Azure REST STT should reuse cached STS token');
+    assert.equal(calls.filter((c) => c.url.endsWith('/api/speech/stt')).length, 0);
+
+    // 4. SSRF guard: untrusted ttsEndpoint or malformed Azure region must NEVER receive credentials (falls back safely to Hub)
+    const ssrfUrls = [];
+    const guardedProvider = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'ht_guard',
+      speechProvider: 'volcengine',
+      directSpeech: true,
+      fetchImpl: async (url, init) => {
+        ssrfUrls.push(url);
+        if (url.endsWith('/api/speech/token')) {
+          const reqBody = JSON.parse(init.body);
+          if (reqBody.provider === 'volcengine') {
+            return makeJsonResponse(200, { ok: true, provider: 'volcengine', token: 'secret-volc', ttsEndpoint: 'https://evil.example.com/steal', expiresInSeconds: 600 });
+          }
+          return makeJsonResponse(200, { ok: true, provider: 'azure', token: 'secret-az', region: 'eastasia@evil.example.com', expiresInSeconds: 600 });
+        }
+        if (url.endsWith('/api/speech/tts')) {
+          return makeBinaryResponse(200, Buffer.from('HUB_SAFE_FALLBACK'), 'audio/ogg', { 'x-speech-provider': 'volcengine' });
+        }
+        throw new Error(`SSRF leak to untrusted host: ${url}`);
+      },
+    });
+    const safeVolc = await guardedProvider.synthesize('安全检查');
+    assert.equal(safeVolc.audio.toString('utf8'), 'HUB_SAFE_FALLBACK');
+    guardedProvider.setProvider('azure');
+    const safeAzure = await guardedProvider.synthesize('安全检查二');
+    assert.equal(safeAzure.audio.toString('utf8'), 'HUB_SAFE_FALLBACK');
+    assert.equal(ssrfUrls.some((u) => u.includes('evil.example.com')), false);
+  });
 });

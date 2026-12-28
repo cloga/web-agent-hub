@@ -1,0 +1,328 @@
+import crypto from 'node:crypto';
+
+export const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
+export const DEFAULT_AZURE_VOICE = 'zh-CN-XiaoxiaoNeural';
+export const DEFAULT_VOLCENGINE_VOICE = 'zh_female_cancan_mars_bigtts';
+
+const AZURE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-/i;
+const AZURE_REGION_RE = /^[a-z0-9-]{2,32}$/;
+const VOLCENGINE_VOICE_RE = /^(?:zh_|en_|BV|ICL_|S_)/i;
+const VOLCENGINE_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
+const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+export function parseTrustedVolcengineTtsUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
+  const host = String(parsed.hostname || '').toLowerCase();
+  const allowed = host === 'openspeech.bytedance.com'
+    || VOLCENGINE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+  return allowed ? parsed.toString() : '';
+}
+
+export function inferDirectTtsProvider({ provider = '', voice = '', defaultProvider = '' } = {}) {
+  const norm = String(provider || '').trim().toLowerCase();
+  if (norm === 'azure' || norm === 'volcengine') return norm;
+  const v = String(voice || '').trim();
+  if (v) {
+    if (AZURE_VOICE_RE.test(v)) return 'azure';
+    if (VOLCENGINE_VOICE_RE.test(v)) return 'volcengine';
+  }
+  const def = String(defaultProvider || '').trim().toLowerCase();
+  if (def === 'azure' || def === 'volcengine') return def;
+  return '';
+}
+
+function parseVolcengineSpeedRatio(rate) {
+  const raw = String(rate || '').trim();
+  if (!raw) return 1;
+  const pct = raw.match(/^([+-]?\d+(?:\.\d+)?)%$/);
+  if (pct) {
+    const ratio = 1 + Number(pct[1]) / 100;
+    return Number.isFinite(ratio) ? Math.max(0.5, Math.min(2, ratio)) : 1;
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.max(0.5, Math.min(2, num)) : 1;
+}
+
+function resolveAzureFormat(outputFormat) {
+  const norm = String(outputFormat || '').trim().toLowerCase();
+  if (!norm || norm === 'opus' || norm === 'ogg_opus' || norm === 'ogg-16khz-16bit-mono-opus') {
+    return { format: 'ogg-16khz-16bit-mono-opus', contentType: 'audio/ogg' };
+  }
+  if (norm === 'ogg-24khz-16bit-mono-opus') {
+    return { format: 'ogg-24khz-16bit-mono-opus', contentType: 'audio/ogg' };
+  }
+  if (norm === 'wav' || norm === 'riff-16khz-16bit-mono-pcm') {
+    return { format: 'riff-16khz-16bit-mono-pcm', contentType: 'audio/wav' };
+  }
+  return { format: 'audio-24khz-48kbitrate-mono-mp3', contentType: 'audio/mpeg' };
+}
+
+function resolveVolcengineFormat(outputFormat) {
+  const norm = String(outputFormat || '').trim().toLowerCase();
+  if (!norm || norm === 'opus' || norm === 'ogg_opus' || norm === 'ogg-16khz-16bit-mono-opus') {
+    return { encoding: 'ogg_opus', contentType: 'audio/ogg', sampleRate: 16000 };
+  }
+  if (norm === 'wav' || norm === 'pcm') {
+    return { encoding: 'wav', contentType: 'audio/wav', sampleRate: 16000 };
+  }
+  return { encoding: 'mp3', contentType: 'audio/mpeg', sampleRate: 24000 };
+}
+
+function makeDirectError(message, { provider = '', status = 0, code = '' } = {}) {
+  const err = new Error(message);
+  err.provider = provider;
+  if (status > 0) err.upstreamStatus = status;
+  if (code) err.code = code;
+  return err;
+}
+
+export function createDirectSpeechClient({
+  issueToken,
+  buildAzureSsml,
+  fetchWithTimeout,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 15_000,
+  nowImpl = Date.now,
+} = {}) {
+  const tokenCache = new Map();
+
+  async function getCredential(provider, { forceRefresh = false } = {}) {
+    const key = String(provider || '').trim().toLowerCase();
+    const now = nowImpl();
+    if (!forceRefresh) {
+      const cached = tokenCache.get(key);
+      if (cached && cached.expiresAt > now + TOKEN_REFRESH_MARGIN_MS) {
+        return cached;
+      }
+    }
+    const issued = await issueToken({ provider: key });
+    const ttlSec = Math.max(60, Number(issued?.expiresInSeconds) || (key === 'volcengine' ? 600 : 540));
+    const rawRegion = String(issued?.region || '').trim().toLowerCase();
+    const region = AZURE_REGION_RE.test(rawRegion) ? rawRegion : '';
+    const rawTtsEndpoint = String(issued?.ttsEndpoint || '').trim();
+    const ttsEndpoint = key === 'volcengine' ? parseTrustedVolcengineTtsUrl(rawTtsEndpoint) : '';
+    const entry = {
+      provider: key,
+      token: String(issued?.token || '').trim(),
+      region,
+      ttsEndpoint,
+      defaultVoice: String(issued?.defaultVoice || '').trim(),
+      defaultLanguage: String(issued?.defaultLanguage || '').trim(),
+      expiresAt: now + ttlSec * 1000,
+    };
+    if (!entry.token || (key === 'azure' && !entry.region) || (key === 'volcengine' && !entry.ttsEndpoint)) {
+      throw makeDirectError(`Direct ${key} speech token response missing or invalid credentials.`, {
+        provider: key,
+        code: 'DIRECT_TOKEN_INCOMPLETE',
+      });
+    }
+    tokenCache.set(key, entry);
+    return entry;
+  }
+
+  function invalidateCredential(provider) {
+    tokenCache.delete(String(provider || '').trim().toLowerCase());
+  }
+
+  async function synthesizeAzureDirect({ text, voice = '', lang = 'zh-CN', style = '', rate = '', outputFormat = 'opus' }) {
+    const { format, contentType } = resolveAzureFormat(outputFormat);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const cred = await getCredential('azure', { forceRefresh: attempt > 0 });
+      const resolvedVoice = voice && AZURE_VOICE_RE.test(voice)
+        ? voice
+        : (cred.defaultVoice || DEFAULT_AZURE_VOICE);
+      const ssml = buildAzureSsml(text, {
+        voice: resolvedVoice,
+        lang: lang || cred.defaultLanguage || 'zh-CN',
+        style,
+        rate,
+      });
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        `https://${cred.region}.tts.speech.microsoft.com/cognitiveservices/v1`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cred.token}`,
+            'Content-Type': 'application/ssml+xml',
+            'X-Microsoft-OutputFormat': format,
+            'User-Agent': 'web-agent-hub-stackchan-gateway',
+          },
+          body: ssml,
+        },
+        timeoutMs,
+      );
+      if (res.status === 401 && attempt === 0) {
+        invalidateCredential('azure');
+        continue;
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw makeDirectError(
+          `Azure direct TTS failed (${res.status}): ${String(detail || res.statusText || 'unknown').slice(0, 200)}`,
+          { provider: 'azure', status: res.status, code: 'SPEECH_UPSTREAM_ERROR' },
+        );
+      }
+      const audio = Buffer.from(await res.arrayBuffer());
+      if (audio.length === 0) {
+        throw makeDirectError('Azure direct TTS returned empty audio.', {
+          provider: 'azure',
+          status: res.status,
+          code: 'SPEECH_EMPTY_AUDIO',
+        });
+      }
+      return { audio, contentType, provider: 'azure', direct: true };
+    }
+    throw makeDirectError('Azure direct TTS failed after token refresh.', { provider: 'azure', status: 401 });
+  }
+
+  async function synthesizeVolcengineDirect({ text, voice = '', rate = '', outputFormat = 'opus' }) {
+    const { encoding, contentType, sampleRate } = resolveVolcengineFormat(outputFormat);
+    const speedRatio = parseVolcengineSpeedRatio(rate);
+    const speechRate = Math.max(-50, Math.min(100, Math.round((speedRatio - 1) * 100)));
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const cred = await getCredential('volcengine', { forceRefresh: attempt > 0 });
+      const resolvedVoice = voice && VOLCENGINE_VOICE_RE.test(voice)
+        ? voice
+        : (cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
+      const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
+      const endpoint = cred.ttsEndpoint || DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
+      const payload = {
+        user: { uid: 'web-agent-hub-gateway' },
+        req_params: {
+          text,
+          speaker: resolvedVoice,
+          audio_params: {
+            format: encoding,
+            sample_rate: sampleRate,
+            ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
+          },
+        },
+      };
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'X-Api-Key': cred.token,
+            'X-Api-Resource-Id': resourceId,
+            'X-Api-Request-Id': crypto.randomUUID(),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        },
+        timeoutMs,
+      );
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        invalidateCredential('volcengine');
+        continue;
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw makeDirectError(
+          `Volcengine direct TTS failed (${res.status}): ${String(detail || res.statusText || 'unknown').slice(0, 200)}`,
+          { provider: 'volcengine', status: res.status, code: 'SPEECH_UPSTREAM_ERROR' },
+        );
+      }
+      const rawText = await res.text();
+      const chunks = [];
+      for (const line of String(rawText || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+        if (!jsonText) continue;
+        let obj;
+        try { obj = JSON.parse(jsonText); } catch { continue; }
+        const rawCode = obj?.header?.code ?? obj?.code;
+        if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
+          const msg = String(obj?.header?.message || obj?.message || 'upstream error').slice(0, 200);
+          throw makeDirectError(`Volcengine direct TTS failed (${rawCode}): ${msg}`, {
+            provider: 'volcengine',
+            status: res.status,
+            code: String(rawCode),
+          });
+        }
+        if (typeof obj?.data === 'string' && obj.data.length > 0) {
+          chunks.push(Buffer.from(obj.data, 'base64'));
+        }
+      }
+      const audio = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+      if (audio.length === 0) {
+        throw makeDirectError('Volcengine direct TTS returned empty audio.', {
+          provider: 'volcengine',
+          status: res.status,
+          code: 'SPEECH_EMPTY_AUDIO',
+        });
+      }
+      return { audio, contentType, provider: 'volcengine', direct: true };
+    }
+    throw makeDirectError('Volcengine direct TTS failed after credential refresh.', { provider: 'volcengine', status: 401 });
+  }
+
+  async function transcribeAzureDirect({ audioBuffer, contentType = 'audio/wav; codecs=audio/pcm; samplerate=16000', language = 'zh-CN' }) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const cred = await getCredential('azure', { forceRefresh: attempt > 0 });
+      const lang = language || cred.defaultLanguage || 'zh-CN';
+      const endpoint = `https://${cred.region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${encodeURIComponent(lang)}&format=detailed`;
+      const res = await fetchWithTimeout(
+        fetchImpl,
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cred.token}`,
+            'Content-Type': contentType,
+            Accept: 'application/json',
+            'User-Agent': 'web-agent-hub-stackchan-gateway',
+          },
+          body: audioBuffer,
+        },
+        timeoutMs,
+      );
+      if (res.status === 401 && attempt === 0) {
+        invalidateCredential('azure');
+        continue;
+      }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw makeDirectError(
+          `Azure direct STT failed (${res.status}): ${String(detail || res.statusText || 'unknown').slice(0, 200)}`,
+          { provider: 'azure', status: res.status, code: 'SPEECH_UPSTREAM_ERROR' },
+        );
+      }
+      const data = await res.json();
+      const best = Array.isArray(data?.NBest) && data.NBest.length > 0 ? data.NBest[0] : null;
+      const text = String(data?.DisplayText ?? best?.Display ?? '').trim();
+      const confidence = typeof best?.Confidence === 'number' && Number.isFinite(best.Confidence) ? best.Confidence : null;
+      return {
+        text,
+        confidence,
+        segments: [],
+        speakerCount: 0,
+        formattedText: text,
+        provider: 'azure',
+        direct: true,
+        raw: data,
+      };
+    }
+    throw makeDirectError('Azure direct STT failed after token refresh.', { provider: 'azure', status: 401 });
+  }
+
+  return {
+    getCredential,
+    invalidateCredential,
+    synthesizeAzureDirect,
+    synthesizeVolcengineDirect,
+    transcribeAzureDirect,
+  };
+}

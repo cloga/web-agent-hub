@@ -756,6 +756,8 @@ test('Token: issues Azure STS token, surfaces rich upstream errors, and rejects 
     provider: 'azure',
     token: 'sts-jwt-sample',
     region: 'eastus',
+    defaultVoice: 'zh-CN-XiaoxiaoNeural',
+    defaultLanguage: 'zh-CN',
     expiresInSeconds: 600,
   });
 
@@ -826,6 +828,8 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
   assert.equal(hostRes.jsonBody.token, 'volc-rt-fixture-key');
   assert.equal(hostRes.jsonBody.model, 'seed-asr-realtime-2.5-261225');
   assert.equal(hostRes.jsonBody.endpoint, 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime');
+  assert.equal(hostRes.jsonBody.ttsEndpoint, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+  assert.equal(hostRes.jsonBody.defaultVoice, 'zh_female_cancan_mars_bigtts');
 
   const guestRes = await handlePostSpeechToken(
     makeReq({ memberId: 'guest', env, body: { provider: 'volcengine' } }),
