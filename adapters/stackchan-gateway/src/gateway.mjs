@@ -273,7 +273,8 @@ export function createStackChanGateway(options = {}) {
 
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
-  const hardwareCtrl = createHardwareController({ initialVolume: options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME, devices, visionUrl, visionToken: cleanDeviceToken });
+  const persistedVolume = typeof sessionRouter.getVolume === 'function' ? sessionRouter.getVolume() : null;
+  const hardwareCtrl = createHardwareController({ initialVolume: persistedVolume !== null ? persistedVolume : (options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME), devices, visionUrl, visionToken: cleanDeviceToken });
   const cameraStream = createCameraStreamHub({ visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount, onStateChange: (cs) => stage.updateCameraStatus?.(cs), stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
@@ -283,7 +284,14 @@ export function createStackChanGateway(options = {}) {
     defaultPitch: options.gazePitch ?? process.env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? process.env.STACKCHAN_GAZE_IDLE_PITCH, logger,
   });
   hardwareCtrl.setGazeController(speakerGaze);
-  const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
+  const { getVolume, moveHead, setLed } = hardwareCtrl;
+  const setVolume = (rawVolume) => {
+    const res = hardwareCtrl.setVolume(rawVolume);
+    if (res?.ok && typeof sessionRouter.setVolume === 'function') {
+      try { sessionRouter.setVolume(res.volume); } catch (err) { logger.warn?.(`[stackchan-gateway] failed to persist volume: ${err?.message || err}`); }
+    }
+    return res;
+  };
   const warmThinkingCues = (opts = {}) => {
     const firstDev = Array.from(devices.values()).find((d) => d?.conn?.readyState === 'open') || null;
     return thinkingCue.warmUp({ device: opts.device ?? firstDev, volume: opts.volume ?? getVolume() });
