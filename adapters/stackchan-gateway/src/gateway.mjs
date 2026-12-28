@@ -58,7 +58,7 @@ export function createStackChanGateway(options = {}) {
     maxKeyframesPerTurn = 4,
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
     lanUrl = '',
-    version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, audioCodec = null,
+    version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
     pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 6,
     updateStatus = null, getUpdateStatus = null, logger = console,
@@ -186,6 +186,7 @@ export function createStackChanGateway(options = {}) {
       lastDiagnostics: { ...lastDiagnostics },
       werewolf: werewolf.getState(),
       stage: stage.getState(),
+      cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
     };
   }
@@ -697,6 +698,7 @@ export function createStackChanGateway(options = {}) {
       firmwareVersion,
       firmwareUrl,
       firmwareForce,
+      getCachedFirmware,
     },
   });
 

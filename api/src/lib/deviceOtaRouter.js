@@ -170,6 +170,7 @@ function selectStackChanRelayTarget({
             relayDeviceId: preferred.deviceId,
             relayHostId: preferred.hostId,
             targetHostId,
+            cachedFirmware: preferred.cachedFirmware || null,
           };
         }
       }
@@ -189,6 +190,7 @@ function selectStackChanRelayTarget({
             relayDeviceId: direct.deviceId,
             relayHostId: direct.hostId,
             targetHostId,
+            cachedFirmware: direct.cachedFirmware || null,
           };
         }
       }
@@ -206,6 +208,7 @@ function selectStackChanRelayTarget({
           relayDeviceId: relay.deviceId,
           relayHostId: relay.hostId,
           targetHostId,
+          cachedFirmware: relay.cachedFirmware || null,
         };
       }
     }
@@ -248,11 +251,16 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
     || env?.HUB_STACKCHAN_DEVICE_TOKEN
     || '',
   ).trim();
-  const fwUrl = sanitizeLanUrl(env?.HUB_STACKCHAN_FIRMWARE_URL || '');
-  const fwVersion = String(env?.HUB_STACKCHAN_FIRMWARE_VERSION || '0.1.0').trim().slice(0, 40) || '0.1.0';
+  let fwUrl = sanitizeLanUrl(env?.HUB_STACKCHAN_FIRMWARE_URL || '');
+  let fwVersion = String(env?.HUB_STACKCHAN_FIRMWARE_VERSION || '0.1.0').trim().slice(0, 40) || '0.1.0';
   const fwForce = String(env?.HUB_STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase();
-  const force = fwForce === 'true' || fwForce === '1';
+  let force = fwForce === 'true' || fwForce === '1';
   const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
+  if (!fwUrl && isLan && lanOtaUrl && target.cachedFirmware?.version) {
+    fwVersion = String(target.cachedFirmware.version).trim().slice(0, 40) || fwVersion;
+    fwUrl = `${lanOtaUrl}app.bin`;
+    force = false;
+  }
 
   return {
     websocket: { url: target.wsUrl, token },

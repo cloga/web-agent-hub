@@ -143,6 +143,15 @@ function sanitizeStage(raw) {
   return { kind: cleanText(raw.kind, 40), connectedClients: Number.isFinite(clients) ? Math.max(0, Math.floor(clients)) : 0 };
 }
 
+function sanitizeCachedFirmware(raw) {
+  if (!isPlainObject(raw)) return null;
+  const version = cleanText(raw.version, 40);
+  const sha256 = cleanText(raw.sha256, 64).toLowerCase();
+  if (!/^\d+(?:\.\d+){1,4}$/.test(version) || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  const size = Number(raw.size);
+  return { version, sha256, ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}) };
+}
+
 function sanitizeUpdateStatus(raw) {
   if (typeof raw === 'string') return cleanText(raw, 80) || null;
   if (!isPlainObject(raw)) return null;
@@ -385,6 +394,7 @@ function projectDevice(record, now) {
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
+    cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
     lastSeenAt: record.lastSeenAt || '',
     online,
@@ -500,6 +510,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
+      cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),
       authorizedGrant: existingGrant,
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),

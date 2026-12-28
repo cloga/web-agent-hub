@@ -235,10 +235,27 @@ jobs:
           cat sdkconfig.defaults.local
 
       - name: Build & merge ESP32-S3 firmware binaries
+        env:
+          BUILD_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           cd /tmp/stackchan/firmware
+          FW_VERSION="$(python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          cm = Path("CMakeLists.txt")
+          text = cm.read_text(encoding="utf-8")
+          m = re.search(r'set\(\s*PROJECT_VER\s+"([0-9]+(?:\.[0-9]+){1,2})"\s*\)', text)
+          base = m.group(1) if m else "1.6.2"
+          run_num = os.environ.get("BUILD_RUN_NUMBER", "1").strip() or "1"
+          ver = f"{base}.{run_num}"
+          if m:
+              cm.write_text(text[:m.start()] + f'set(PROJECT_VER "{ver}")' + text[m.end():], encoding="utf-8")
+          print(ver)
+          PY
+          )"
+          echo "Building StackChan firmware version: ${FW_VERSION}"
           idf.py set-target esp32s3
           idf.py build
           idf.py merge-bin -o stackchan-merged.bin
@@ -252,6 +269,22 @@ jobs:
           fi
           cp /tmp/stackchan-upstream-sha.txt "$GITHUB_WORKSPACE/dist-firmware/upstream-sha.txt"
           (cd "$GITHUB_WORKSPACE/dist-firmware" && sha256sum *.bin > SHA256SUMS.txt)
+          FW_VERSION="$FW_VERSION" python3 - <<'PY'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          dist = Path(os.environ["GITHUB_WORKSPACE"]) / "dist-firmware"
+          app_bytes = (dist / "stackchan-app.bin").read_bytes()
+          manifest = {
+              "version": os.environ["FW_VERSION"],
+              "appFile": "stackchan-app.bin",
+              "sha256": hashlib.sha256(app_bytes).hexdigest(),
+              "size": len(app_bytes),
+              "upstreamSha": (dist / "upstream-sha.txt").read_text(encoding="utf-8").strip(),
+              "builtAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+          }
+          (dist / "firmware-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
           ls -lh "$GITHUB_WORKSPACE/dist-firmware"
 
       - name: Upload prebuilt firmware artifacts
