@@ -4683,15 +4683,11 @@
     // Strip StackChan voice-turn wrapper prefix so native chat bubbles show clean spoken text.
     const voiceMatch = text.match(/^\[StackChan 语音对话\][\s\S]*?用户语音(?:（说话人：([^）]+)）)?[：:]\s*([\s\S]*)$/);
     if (voiceMatch) {
-      const speaker = String(voiceMatch[1] || '').trim();
-      const spoken = String(voiceMatch[2] || '').trim();
-      const tag = document.createElement('span');
-      tag.className = 'user-voice-tag';
-      tag.textContent = speaker ? `语音 · ${speaker}` : '语音';
-      container.appendChild(tag);
+      const speaker = String(voiceMatch[1] || '').trim(), spoken = String(voiceMatch[2] || '').trim();
+      const tag = Object.assign(document.createElement('span'), { className: 'user-voice-tag', textContent: speaker ? `语音 · ${speaker}` : '语音' });
       const body = document.createElement('div');
       appendLinkableLines(body, (spoken || text).split('\n'), [], options);
-      container.appendChild(body);
+      container.append(tag, body);
       return;
     }
     // Fold structured relay context headers ([SWA 网页上下文] / [执行约束] ... [用户指令])

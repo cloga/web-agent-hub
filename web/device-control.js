@@ -263,13 +263,13 @@
   }
   const getHardwareCount = (d) => window.DeviceWorkspaceUi?.getHardwareCount?.(d) ?? 0;
   function getWerewolfRound(d) { const r = Number(d?.werewolf?.active ? (d.werewolf.round || 1) : d?.werewolfRound); return Number.isFinite(r) && r > 0 ? r : 0; }
+  const renderViews = () => { renderPopover(); renderSessionBar(); };
   function setFeedback(text, kind) {
     feedbackText = text || ''; feedbackKind = kind || '';
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
-    renderPopover();
-    renderSessionBar();
+    renderViews();
     if (feedbackText) {
-      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderPopover(); renderSessionBar(); }, 4000);
+      feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; renderViews(); }, 4000);
     }
   }
 
@@ -294,9 +294,7 @@
 
   async function sendCommand(device, action, payload, successLabel) {
     if (isBusy || !device?.deviceId) return;
-    isBusy = true;
-    renderPopover();
-    renderSessionBar();
+    isBusy = true; renderViews();
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
         method: 'POST',
@@ -341,18 +339,12 @@
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
     } catch {
       setFeedback('网络错误，未能发送指令', 'error');
-    } finally {
-      isBusy = false;
-      renderPopover();
-      renderSessionBar();
-    }
+    } finally { isBusy = false; renderViews(); }
   }
 
   async function deleteDeviceById(device) {
     if (isBusy || !device?.deviceId) return;
-    isBusy = true;
-    renderPopover();
-    renderSessionBar();
+    isBusy = true; renderViews();
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}`, { method: 'DELETE', credentials: 'same-origin' });
       const data = await res.json().catch(() => null);
@@ -364,17 +356,9 @@
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
         updateTriggerButton();
         setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
-      } else {
-        setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
-      }
-    } catch {
-      pendingDeleteDeviceId = '';
-      setFeedback('网络错误，未能删除外设', 'error');
-    } finally {
-      isBusy = false;
-      renderPopover();
-      renderSessionBar();
-    }
+      } else setFeedback(data?.error || `删除失败 (${res.status})`, 'error');
+    } catch { pendingDeleteDeviceId = ''; setFeedback('网络错误，未能删除外设', 'error'); }
+    finally { isBusy = false; renderViews(); }
   }
 
   function makeOption(value, label, disabled = false) {
@@ -434,11 +418,7 @@
     const computeRow = createEl('div', 'device-config-row');
     computeRow.append(
       createEl('span', 'device-config-label', '算力'),
-      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => {
-        updateDraft({ hostId: val, model: '', sessionId: '' });
-        renderPopover();
-        renderSessionBar();
-      }),
+      makeSelect('data-device-compute-select', '算力节点', computeOpts, binding.hostId, (val) => { updateDraft({ hostId: val, model: '', sessionId: '' }); renderViews(); }),
     );
     grid.appendChild(computeRow);
 
@@ -595,12 +575,7 @@
     }));
     const isConfirmingDel = pendingDeleteDeviceId === device.deviceId;
     const delBtn = makeActionBtn(isConfirmingDel ? '确认删除' : '删除', false, () => {
-      if (pendingDeleteDeviceId !== device.deviceId) {
-        pendingDeleteDeviceId = device.deviceId;
-        renderPopover();
-        renderSessionBar();
-        return;
-      }
+      if (pendingDeleteDeviceId !== device.deviceId) { pendingDeleteDeviceId = device.deviceId; renderViews(); return; }
       deleteDeviceById(device);
     });
     delBtn.classList.add('is-danger');
@@ -773,25 +748,16 @@
   }
 
   function open(opts = {}) {
-    isOpen = true;
-    focusSetupOnOpen = Boolean(opts?.focusSetup);
+    isOpen = true; focusSetupOnOpen = Boolean(opts?.focusSetup);
     activeFilterKind = typeof opts?.kind === 'string' ? opts.kind.trim().toLowerCase() : '';
     activeFilterDeviceId = typeof opts?.deviceId === 'string' ? opts.deviceId.trim() : '';
-    renderPopover();
-    renderSessionBar();
-    refresh();
+    renderViews(); refresh();
   }
 
   function close() {
-    if (!isOpen) {
-      sessionDrawerDeviceId = '';
-      pendingDeleteDeviceId = '';
-      renderSessionBar();
-      return;
-    }
+    if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
-    renderPopover();
-    renderSessionBar();
+    renderViews();
   }
 
   function init() {
