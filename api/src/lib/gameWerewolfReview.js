@@ -289,21 +289,34 @@ function parseWerewolfReviewResponse(rawText, game) {
   return { ok: false, reason: 'INVALID_REVIEW_JSON' };
 }
 
-async function tryGenerateAgentReview({ store, game, member, onlineAgents, timeoutMs, sendToGroupImpl, waitForGameTurnReply, withLock }) {
+async function tryGenerateAgentReview({ store, game, member, onlineAgents, timeoutMs, force = false, sendToGroupImpl, waitForGameTurnReply, withLock }) {
   const targetHost = Array.isArray(onlineAgents) && onlineAgents[0] ? onlineAgents[0] : null;
-  if (!targetHost) return null;
+  if (!targetHost) return { review: null, claimId: '' };
   const promptBundle = buildWerewolfReviewPrompt(game);
   const turnId = `gr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const claimId = crypto.randomUUID();
   const hostId = sanitizeId(targetHost.hostId);
-  const reserved = await withLock(game.gameId, async () => {
+  const reservation = await withLock(game.gameId, async () => {
     const latest = await store.getGame(game.gameId);
-    if (!latest || latest.phase !== 'finished') return false;
+    if (!latest || latest.phase !== 'finished') return { mode: 'abort' };
+    if (!force && latest.postGameReview) return { mode: 'cached', review: latest.postGameReview };
+    const existing = latest.pendingTurn;
+    if (existing && Date.parse(existing.expiresAt || '') > Date.now()) {
+      return { mode: 'coalesce', turnId: existing.turnId };
+    }
     latest.pendingTurn = { claimId, seatId: REVIEW_SEAT_ID, turnId, hostId, revision: latest.revision, expiresAt: new Date(Date.now() + timeoutMs + 5000).toISOString() };
     await store.saveGame(latest);
-    return true;
+    return { mode: 'claimed' };
   });
-  if (!reserved) return null;
+  if (reservation.mode === 'abort') return { review: null, claimId: '' };
+  if (reservation.mode === 'cached') return { review: reservation.review, claimId: '', cached: true };
+  if (reservation.mode === 'coalesce') {
+    const reply = reservation.turnId ? await waitForGameTurnReply(store, game.gameId, reservation.turnId, timeoutMs) : null;
+    const after = await store.getGame(game.gameId);
+    if (!force && after?.postGameReview) return { review: after.postGameReview, claimId: '', cached: true };
+    const parsed = reply?.status === 'ok' && reply.text ? parseWerewolfReviewResponse(reply.text, game) : null;
+    return { review: parsed?.ok ? parsed.review : null, claimId: '' };
+  }
   try {
     const dispatchRes = await sendToGroupImpl({
       group: hostGroup(targetHost.hostId),
@@ -314,11 +327,11 @@ async function tryGenerateAgentReview({ store, game, member, onlineAgents, timeo
         member: { memberId: member.memberId, displayName: member.displayName, role: member.role, workspaceKey: member.workspaceKey },
       }, { sessionId: `game_${game.gameId}_review`, turnId, hostId: targetHost.hostId }),
     }).catch(() => ({ sent: false }));
-    if (!dispatchRes?.sent) return null;
+    if (!dispatchRes?.sent) return { review: null, claimId };
     const reply = await waitForGameTurnReply(store, game.gameId, turnId, timeoutMs);
-    if (!reply || reply.status !== 'ok' || !reply.text) return null;
+    if (!reply || reply.status !== 'ok' || !reply.text) return { review: null, claimId };
     const parsed = parseWerewolfReviewResponse(reply.text, game);
-    return parsed.ok ? parsed.review : null;
+    return { review: parsed.ok ? parsed.review : null, claimId };
   } finally {
     await withLock(game.gameId, async () => {
       const latest = await store.getGame(game.gameId);
@@ -353,10 +366,15 @@ async function handleWerewolfReview({
     ? Math.max(MIN_REVIEW_TIMEOUT_MS, Math.min(MAX_REVIEW_TIMEOUT_MS, requestedTimeout))
     : DEFAULT_REVIEW_TIMEOUT_MS;
   let review = null;
+  let claimId = '';
+  let alreadyCached = false;
   if (!body.forceDeterministic && !body.forceRuleBot) {
     const onlineAgents = onlineGameAgents(await loadAccessibleAgentsForMember(store, member));
     if (onlineAgents.length) {
-      review = await tryGenerateAgentReview({ store, game, member, onlineAgents, timeoutMs, sendToGroupImpl, waitForGameTurnReply, withLock });
+      const gen = await tryGenerateAgentReview({ store, game, member, onlineAgents, timeoutMs, force, sendToGroupImpl, waitForGameTurnReply, withLock });
+      review = gen.review;
+      claimId = gen.claimId || '';
+      alreadyCached = Boolean(gen.cached);
     }
   }
   if (!review) review = buildDeterministicWerewolfReview(game);
@@ -364,9 +382,15 @@ async function handleWerewolfReview({
   return withLock(gameId, async () => {
     const latest = await store.getGame(gameId);
     if (!latest) return { status: 404, jsonBody: { error: 'Game not found' } };
-    if (latest.postGameReview && !force) return gameResponse(latest, member, viewMode, 200, { ok: true, cached: true, review: latest.postGameReview });
+    if (latest.postGameReview && (!force || alreadyCached)) {
+      return gameResponse(latest, member, viewMode, 200, { ok: true, cached: true, review: latest.postGameReview });
+    }
+    const activePending = latest.pendingTurn && Date.parse(latest.pendingTurn.expiresAt || '') > Date.now() ? latest.pendingTurn : null;
+    if (activePending && (!claimId || activePending.claimId !== claimId)) {
+      return gameResponse(latest, member, viewMode, 200, { ok: true, cached: false, review });
+    }
     latest.postGameReview = review;
-    if (latest.pendingTurn?.seatId === REVIEW_SEAT_ID) latest.pendingTurn = null;
+    if (claimId && latest.pendingTurn?.claimId === claimId) latest.pendingTurn = null;
     latest.revision = (Number(latest.revision) || 0) + 1;
     latest.updatedAt = new Date().toISOString();
     await saveGameWithNotify(store, latest);

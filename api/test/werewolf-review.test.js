@@ -320,3 +320,74 @@ test('POST /api/games/{gameId}/review supports scoped device gameCallerAuth (Sta
   assert.equal(res.jsonBody.review.source, 'deterministic');
   assert.ok(res.jsonBody.review.spokenSummary.length > 0);
 }));
+
+test('POST /api/games/{gameId}/review coalesces concurrent requests without clobbering pendingTurn', withTestEnv(async (store) => {
+  const finished = playFinishedGoodWinGame();
+  await store.saveGame(finished);
+
+  const hostToken = 'concurrent-review-host-token';
+  await store.saveAgentNode({
+    agentId: 'review-host-conc',
+    displayName: 'Review Host Conc',
+    adapterType: 'copilot-cli',
+    tokenHash: `sha256:${crypto.createHash('sha256').update(hostToken).digest('hex')}`,
+    ownerMemberId: 'owner',
+    allowedMemberIds: ['owner'],
+    defaultModel: 'gpt-5',
+  });
+  await store.upsertHost({
+    hostId: 'review-host-conc',
+    displayName: 'Review Host Conc',
+    adapterType: 'copilot-cli',
+    lastSeenAt: new Date().toISOString(),
+    online: true,
+    busy: false,
+    activeTurnsCount: 0,
+    capabilities: { sdk: true },
+    defaultModel: 'gpt-5',
+  });
+
+  const agentReviewJson = JSON.stringify({
+    headline: '并发合并复盘成功',
+    turningPoint: '第一晚女巫精准救人锁定好人优势。',
+    goodMvp: { seatNumber: 8, role: 'witch', reason: '关键解药保住核心神职' },
+    wolfMvp: { seatNumber: 1, role: 'wolf', reason: '悍跳制造信息干扰' },
+    roundHighlights: ['第1天：好人精准归票。'],
+    humanFeedback: '保持清晰逻辑链。',
+    spokenSummary: '复盘总结：好人凭借神职配合锁定胜局。',
+  });
+
+  let dispatchCount = 0;
+  const opts = {
+    sendToGroupImpl: async ({ message }) => {
+      dispatchCount += 1;
+      const { turnId } = message.payload;
+      setTimeout(() => {
+        void gamesApi.handleAgentReply({
+          params: { gameId: finished.gameId },
+          headers: new Headers({
+            'x-hub-host-id': 'review-host-conc',
+            'x-hub-host-token': hostToken,
+          }),
+          async json() {
+            return { turnId, seatId: reviewLib.REVIEW_SEAT_ID, status: 'ok', text: agentReviewJson };
+          },
+        });
+      }, 30);
+      return { sent: true };
+    },
+  };
+
+  const [r1, r2] = await Promise.all([
+    gamesApi.handleGameReview(makeMemberReq(finished.gameId, { timeoutMs: 2000 }), opts),
+    gamesApi.handleGameReview(makeMemberReq(finished.gameId, { timeoutMs: 2000 }), opts),
+  ]);
+
+  assert.equal(dispatchCount, 1);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(r1.jsonBody.review.source, 'agent');
+  assert.equal(r2.jsonBody.review.source, 'agent');
+  assert.equal(r1.jsonBody.review.headline, '并发合并复盘成功');
+  assert.equal(r2.jsonBody.review.headline, '并发合并复盘成功');
+}));
