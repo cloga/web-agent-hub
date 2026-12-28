@@ -12,6 +12,7 @@ const {
 } = require('../lib/hubMemory');
 const { readMemoryTurn, validBatch } = require('../lib/hubMemoryTurns');
 const { listDreamingProposals, reviewDreamingProposal } = require('../lib/hubMemoryProposals');
+const { previewSleepCycle, applySleepCycle } = require('../lib/hubMemorySleep');
 
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
 const failure = (status, code, error) => reply(status, { ok: false, code, error });
@@ -26,6 +27,68 @@ async function json(request) {
     if (!(error instanceof SyntaxError)) throw error;
     throw memoryError(400, 'INVALID_BODY', 'Invalid JSON body.');
   }
+}
+
+async function optionalJson(request) {
+  if (typeof request.text === 'function') {
+    const raw = await request.text();
+    if (!raw || !raw.trim()) return {};
+    try { return JSON.parse(raw); } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw memoryError(400, 'INVALID_BODY', 'Invalid JSON body.');
+    }
+  }
+  if (typeof request.json !== 'function') return {};
+  try {
+    const parsed = await request.json();
+    return parsed === undefined ? {} : parsed;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw memoryError(400, 'INVALID_BODY', 'Invalid JSON body.');
+  }
+}
+
+async function resolveSleepContext(request, store, member, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw memoryError(400, 'INVALID_MEMORY', 'Request body must be a JSON object.');
+  }
+  const query = new URL(request.url || 'http://localhost/').searchParams;
+  const rawProjectId = query.get('projectId')
+    ?? (Object.hasOwn(body, 'projectId') && body.projectId !== null && body.projectId !== '' ? body.projectId : null);
+  let project;
+  let repoScopes;
+  if (rawProjectId !== null) {
+    if (member.role !== ROLES.OWNER) throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Forbidden.');
+    project = await store.getProject(member.memberId, validateProjectId(rawProjectId));
+    if (!project || project.archived) throw memoryError(404, 'PROJECT_NOT_FOUND', 'Project not found.');
+    repoScopes = projectRepoScopes(project);
+  }
+  const rawScope = query.get('scope')
+    ?? (Object.hasOwn(body, 'scope') && body.scope !== null && body.scope !== '' ? body.scope : null);
+  let scope = null;
+  if (rawScope !== null) {
+    scope = normalizeScope(rawScope);
+    if (!scope) throw memoryError(400, 'INVALID_MEMORY', 'Invalid scope.');
+  }
+  let acceptsScope;
+  if (project) {
+    if (scope && !repoScopes.has(scope)) {
+      throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Choose an authorized project scope.');
+    }
+    acceptsScope = scope ? (value) => value === scope : (value) => repoScopes.has(value);
+  } else {
+    const nodes = new Map((await store.listAgentNodes()).map((node) => [node.agentId, node]));
+    const chief = (value) => chiefScope(value) && (!value.startsWith('host:') || hostAllowed(member, value.slice(5), nodes));
+    if (scope && !chief(scope)) {
+      throw memoryError(403, 'MEMORY_SCOPE_FORBIDDEN', 'Repository memory is managed from its project.');
+    }
+    acceptsScope = scope ? (value) => value === scope : chief;
+  }
+  const sleepOptions = {};
+  if (Object.hasOwn(body, 'similarityMergeThreshold')) sleepOptions.similarityMergeThreshold = body.similarityMergeThreshold;
+  if (Object.hasOwn(body, 'borderlineLow')) sleepOptions.borderlineLow = body.borderlineLow;
+  if (Object.hasOwn(body, 'dedupAcrossScopes')) sleepOptions.dedupAcrossScopes = body.dedupAcrossScopes;
+  return { acceptsScope, sleepOptions };
 }
 
 async function handleMemory(request, { legacy = false, projectPath = false } = {}) {
@@ -185,6 +248,52 @@ async function handleMemoryProposals(request) {
   }
 }
 
+async function handleMemorySleepPreview(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return failure(401, 'UNAUTHORIZED', 'Member authentication required.');
+  if (String(request.method || 'POST').toUpperCase() !== 'POST') {
+    return failure(405, 'INVALID_MEMORY', 'Method not allowed.');
+  }
+  const store = getStore();
+  try {
+    const body = await optionalJson(request);
+    const { acceptsScope, sleepOptions } = await resolveSleepContext(request, store, member, body);
+    const all = await store.listSuperMasterMemory(member.memberId);
+    const scoped = all.filter((item) => acceptsScope(memoryScope(item)));
+    const preview = previewSleepCycle(scoped, { ...sleepOptions, nowMs: Date.now() });
+    return reply(200, { ok: true, ...preview });
+  } catch (error) {
+    if ([400, 403, 404, 409].includes(error.status)) return failure(error.status, error.code, error.message);
+    console.warn('[hub-memory] Sleep preview unavailable due to a storage failure.');
+    return failure(503, 'MEMORY_UNAVAILABLE', 'Memory storage unavailable. Retry later.');
+  }
+}
+
+async function handleMemorySleepApply(request) {
+  const member = authenticateMemberRequest(request);
+  if (!member) return failure(401, 'UNAUTHORIZED', 'Member authentication required.');
+  if (String(request.method || 'POST').toUpperCase() !== 'POST') {
+    return failure(405, 'INVALID_MEMORY', 'Method not allowed.');
+  }
+  const store = getStore();
+  try {
+    const body = await json(request);
+    const { acceptsScope, sleepOptions } = await resolveSleepContext(request, store, member, body);
+    const result = await applySleepCycle(store, member.memberId, {
+      ...sleepOptions,
+      confirm: body.confirm,
+      archiveIds: body.archiveIds,
+      acceptsScope,
+      nowMs: Date.now(),
+    });
+    return reply(200, result);
+  } catch (error) {
+    if ([400, 403, 404, 409].includes(error.status)) return failure(error.status, error.code, error.message);
+    console.warn('[hub-memory] Sleep apply unavailable due to a storage failure.');
+    return failure(503, 'MEMORY_UNAVAILABLE', 'Memory storage unavailable. Retry later.');
+  }
+}
+
 const handleSuperMasterMemory = (request) => handleMemory(request, { legacy: true });
 const handleProjectMemories = (request) => handleMemory(request, { projectPath: true });
 app.http('hubMemory', {
@@ -196,6 +305,12 @@ app.http('hubMemoryProposals', {
 app.http('hubMemoryProposalReview', {
   methods: ['POST'], authLevel: 'anonymous', route: 'memory/proposals/{proposalId}/{action}', handler: handleMemoryProposals,
 });
+app.http('hubMemorySleepPreview', {
+  methods: ['POST'], authLevel: 'anonymous', route: 'memory/sleep/preview', handler: handleMemorySleepPreview,
+});
+app.http('hubMemorySleepApply', {
+  methods: ['POST'], authLevel: 'anonymous', route: 'memory/sleep/apply', handler: handleMemorySleepApply,
+});
 app.http('hubMemoryItem', {
   methods: ['GET', 'PATCH', 'DELETE'], authLevel: 'anonymous', route: 'memory/{memoryId}', handler: (request) => handleMemory(request),
 });
@@ -203,4 +318,12 @@ app.http('hubMemoryTurnBatch', {
   methods: ['POST'], authLevel: 'anonymous', route: 'sessions/{sessionId}/turns/{turnId}/memory', handler: handleReadMemoryTurn,
 });
 
-module.exports = { handleMemory, handleReadMemoryTurn, handleMemoryProposals, handleSuperMasterMemory, handleProjectMemories };
+module.exports = {
+  handleMemory,
+  handleReadMemoryTurn,
+  handleMemoryProposals,
+  handleMemorySleepPreview,
+  handleMemorySleepApply,
+  handleSuperMasterMemory,
+  handleProjectMemories,
+};

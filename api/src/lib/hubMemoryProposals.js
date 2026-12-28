@@ -3,9 +3,10 @@
 const { randomUUID } = require('node:crypto');
 const { ROLES } = require('./protocol');
 const {
-  MEMORY_ID, buildMemoryWrite, checkMemoryWriteLimits, hasSensitiveMemoryContent, memoryError, memoryScope,
+  MEMORY_ID, buildMemoryWrite, checkMemoryWriteLimits, containsCredential, memoryError, memoryScope,
   memoryStatus, memoryVersion, normalizeScope, projectRepoScopes, reviseMemory, validateInput,
 } = require('./hubMemory');
+const { buildCrystalMetadata } = require('./hubMemoryCrystal');
 const { evidenceKey, hash, validId, verifyDreamingEvidence } = require('./hubMemoryDreamingEvidence');
 
 const DAY_MS = 86400000;
@@ -14,20 +15,11 @@ const REVIEW_MS = 30 * DAY_MS;
 const MAX_CANDIDATES = 5;
 const MAX_RECEIPT_BYTES = 16000;
 const DRAFT_FIELDS = ['scope', 'category', 'memoryKind', 'title', 'content', 'tags', 'expiresAt'];
-const credential = /\b(?:gh[urs]_[a-z0-9]+|(?:AKIA|ASIA)[A-Z0-9]{16}|npm_[a-z0-9]+|xox[baprs]-[a-z0-9]+|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)\b|(?:api[_ -]?key|accountkey|client[_ -]?secret|password|access[_ -]?token)\s*[:=]\s*\S/i;
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const keysAllowed = (value, keys) => record(value) && Object.keys(value).every((key) => keys.includes(key));
 const conflict = (code, message) => memoryError(409, code, message);
 const stale = () => conflict('DREAMING_STALE', 'Memory changed after this proposal was prepared.');
 const unavailable = () => memoryError(403, 'DREAMING_EVIDENCE_UNAVAILABLE', 'The original evidence is no longer available.');
-
-function containsCredential(value) {
-  if (typeof value === 'string') {
-    const text = value.normalize('NFKC');
-    return hasSensitiveMemoryContent(text) || credential.test(text);
-  }
-  return value !== null && typeof value === 'object' && Object.values(value).some(containsCredential);
-}
 
 function requireOwner(member) {
   if (!member?.memberId || member.role !== ROLES.OWNER) {
@@ -152,9 +144,12 @@ async function queueDreamingProposals(store, member, run, content, nowMs, isCurr
       if (writes.length >= remaining) { result.saturated++; continue; }
       const input = draft && { ...draft, scope };
       if (input?.memoryKind === 'fact' && ['add', 'replace'].includes(plan.mode)) input.expiresAt = plan.writes[0].expiresAt;
+      const candidateObs = resolveCrystalObservations(run, key, draft);
+      const crystal = candidateObs ? buildCrystalMetadata(candidateObs, run.crystalConfig, nowMs) : undefined;
       writes.push({
         id, runId: run.runId, revision: randomUUID(), status: 'pending', op, mode: plan.mode, targetMemoryId,
         scope, evidenceRef, fingerprint, reason: reason.trim(), ...(input ? { draft: input } : {}),
+        ...(crystal ? { crystal } : {}),
         before: plan.before, after: plan.writes,
         createdAt: new Date(nowMs).toISOString(), reviewBy: new Date(nowMs + REVIEW_MS).toISOString(),
       });
@@ -165,13 +160,33 @@ async function queueDreamingProposals(store, member, run, content, nowMs, isCurr
   });
 }
 
+function resolveCrystalObservations(run, key, draft) {
+  const source = run?.crystalObservations;
+  if (!source) return null;
+  if (Array.isArray(source)) return source;
+  if (record(source)) {
+    if (draft?.title && Array.isArray(source[subject(draft.title)])) return source[subject(draft.title)];
+    if (Array.isArray(source[key])) return source[key];
+  }
+  return null;
+}
+
+function attachProposalCrystalSignals(proposal, observations, { config, nowMs = Date.now() } = {}) {
+  if (!record(proposal)) throw memoryError(400, 'INVALID_DREAMING_REVIEW', 'Proposal must be an object.');
+  return {
+    ...proposal,
+    crystal: buildCrystalMetadata(observations, config, nowMs),
+  };
+}
+
 function publicProposal(row) {
-  const { id, revision, status, op, mode, scope, evidenceRef, reason, createdAt, reviewBy, review, undo } = row;
+  const { id, revision, status, op, mode, scope, evidenceRef, reason, createdAt, reviewBy, review, undo, crystal } = row;
   const preview = (item) => item && Object.fromEntries([...DRAFT_FIELDS, 'active', 'supersededBy']
     .filter((key) => Object.hasOwn(item, key)).map((key) => [key, item[key]]));
   const before = row.mode === 'replace' ? row.before[1] : row.before[0];
   return { id, revision, status, op, mode, scope, evidenceRef, reason, createdAt, reviewBy,
-    before: preview(before), after: preview(row.after[0]), ...(review ? { review } : {}), ...(undo ? { undo } : {}) };
+    before: preview(before), after: preview(row.after[0]),
+    ...(crystal ? { crystal } : {}), ...(review ? { review } : {}), ...(undo ? { undo } : {}) };
 }
 
 async function listDreamingProposals(store, member, nowMs = Date.now()) {
@@ -235,4 +250,10 @@ async function reviewDreamingProposal(store, member, id, action, revision, at) {
   });
 }
 
-module.exports = { queueDreamingProposals, listDreamingProposals, reviewDreamingProposal };
+module.exports = {
+  queueDreamingProposals,
+  listDreamingProposals,
+  reviewDreamingProposal,
+  attachProposalCrystalSignals,
+  containsCredential,
+};
