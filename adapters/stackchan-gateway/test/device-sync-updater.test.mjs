@@ -1449,4 +1449,165 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
   }
 });
 
+test('hubDeviceSync runs slow capture_photo asynchronously without blocking heartbeats or get_diagnostics and flushes result on completion', async () => {
+  let resolvePhoto = null;
+  let photoCalls = 0;
+  let diagCalls = 0;
+  const hbBodies = [];
+  let beatNum = 0;
+
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-async',
+    deviceId: 'stackchan-async-1',
+    gateway: {
+      getStatus: () => ({ connectedDevices: [], volume: 70, asrTelemetry: { recent: [] } }),
+      capturePhoto: async () => {
+        photoCalls += 1;
+        return new Promise((resolve) => {
+          resolvePhoto = resolve;
+        });
+      },
+      getDiagnostics: () => {
+        diagCalls += 1;
+        return { ok: true, audioFrontend: { enabled: true }, recentLogs: [] };
+      },
+    },
+    fetchImpl: async (_url, init) => {
+      beatNum += 1;
+      hbBodies.push(JSON.parse(init.body));
+      if (beatNum === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            commands: [{ commandId: 'cmd_slow_photo', action: 'capture_photo', payload: { sessionId: 's_1', uploadToHub: true } }],
+          }),
+        };
+      }
+      if (beatNum === 2) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            commands: [{ commandId: 'cmd_fast_diag', action: 'get_diagnostics', payload: { logLimit: 5 } }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+    },
+    logger: { warn() {} },
+  });
+
+  // Beat 1 returns immediately without waiting for slow capture_photo
+  const b1 = await sync.beat();
+  assert.equal(b1.ok, true);
+  assert.equal(photoCalls, 1);
+  assert.equal(typeof resolvePhoto, 'function');
+
+  // While capture_photo is still pending, beat 2 and inline get_diagnostics execute immediately
+  const b2 = await sync.beat();
+  assert.equal(b2.ok, true);
+  assert.equal(diagCalls, 1);
+  await new Promise((r) => setTimeout(r, 25));
+  const diagAck = hbBodies.flatMap((b) => b.commandResults || []).find((r) => r.commandId === 'cmd_fast_diag');
+  assert.ok(diagAck, 'get_diagnostics result should be flushed while capture_photo is still running');
+  assert.equal(diagAck.ok, true);
+  assert.equal(hbBodies.flatMap((b) => b.commandResults || []).some((r) => r.commandId === 'cmd_slow_photo'), false);
+
+  // Completing the slow capture_photo immediately triggers a follow-up heartbeat flushing its result
+  const countBeforeResolve = hbBodies.length;
+  resolvePhoto({
+    ok: true,
+    frameCount: 1,
+    triggeredDeviceCapture: true,
+    sessionId: 's_1',
+    attachments: [{ attachmentId: 'att_slow', filename: 'snap.jpg', mime: 'image/jpeg', size: 42, url: '/api/attachments/u/att_slow' }],
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(hbBodies.length, countBeforeResolve + 1);
+  const photoAck = hbBodies.at(-1).commandResults?.find((r) => r.commandId === 'cmd_slow_photo');
+  assert.ok(photoAck);
+  assert.equal(photoAck.ok, true);
+  assert.equal(photoAck.frameCount, 1);
+  assert.equal(photoAck.attachments[0].attachmentId, 'att_slow');
+
+  sync.stop();
+});
+
+test('hubDeviceSync coalesces concurrent capture_photo commands and ignores duplicate in-flight commandId redelivery', async () => {
+  let resolvePhoto = null;
+  let photoCalls = 0;
+  const hbBodies = [];
+  let beatNum = 0;
+
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-coalesce',
+    deviceId: 'stackchan-async-2',
+    gateway: {
+      getStatus: () => ({ connectedDevices: [], volume: 70 }),
+      capturePhoto: async () => {
+        photoCalls += 1;
+        return new Promise((resolve) => {
+          resolvePhoto = resolve;
+        });
+      },
+    },
+    fetchImpl: async (_url, init) => {
+      beatNum += 1;
+      hbBodies.push(JSON.parse(init.body));
+      if (beatNum === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            commands: [
+              { commandId: 'cmd_p1', action: 'capture_photo', payload: { deviceId: 'esp32-a', sessionId: 's_1', uploadToHub: true } },
+            ],
+          }),
+        };
+      }
+      if (beatNum === 2) {
+        // Redelivers cmd_p1 (in-flight duplicate -> must ignore) AND delivers concurrent cmd_p2 with same target (must coalesce)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            commands: [
+              { commandId: 'cmd_p1', action: 'capture_photo', payload: { deviceId: 'esp32-a', sessionId: 's_1', uploadToHub: true } },
+              { commandId: 'cmd_p2', action: 'capture_photo', payload: { deviceId: 'esp32-a', sessionId: 's_1', uploadToHub: true } },
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+    },
+    logger: { warn() {} },
+  });
+
+  await sync.beat();
+  await sync.beat();
+  assert.equal(photoCalls, 1, 'concurrent identical capture_photo + redelivered commandId must invoke capturePhoto only once');
+
+  resolvePhoto({ ok: true, frameCount: 1, triggeredDeviceCapture: true, sessionId: 's_1' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const allResults = hbBodies.flatMap((b) => b.commandResults || []);
+  const p1Results = allResults.filter((r) => r.commandId === 'cmd_p1');
+  const p2Results = allResults.filter((r) => r.commandId === 'cmd_p2');
+  assert.equal(p1Results.length, 1, 'redelivered cmd_p1 must only report one result');
+  assert.equal(p2Results.length, 1, 'coalesced cmd_p2 must receive the shared result');
+  assert.equal(p1Results[0].ok, true);
+  assert.equal(p2Results[0].ok, true);
+  assert.equal(p2Results[0].frameCount, 1);
+
+  sync.stop();
+});
+
 

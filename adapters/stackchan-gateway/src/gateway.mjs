@@ -87,6 +87,7 @@ export function createStackChanGateway(options = {}) {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
     lastVadMethod: '', lastDenoiseMs: null, lastError: '',
+    lastAbortReason: '', lastAbortAt: null,
     lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
   const snapshotLastDiagnostics = () => ({
@@ -388,15 +389,25 @@ export function createStackChanGateway(options = {}) {
     const targets = selectTargetDevices(deviceId);
     if (targets.length > 0 && targets[0].mcpSupported) {
       const startedAt = Date.now();
-      triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
-      if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs });
+      targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
+      try {
+        triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
+        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs });
+      } finally {
+        targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
+      }
     }
     if (frames.length === 0) frames = visionBuffer.sampleFrames({ seconds, maxFrames });
     if (frames.length === 0 && targets.length > 0 && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
       const startedAt = Date.now();
       triggeredDeviceCapture = true;
-      targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-      frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000) });
+      targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
+      try {
+        targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
+        frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000) });
+      } finally {
+        targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
+      }
     }
     const result = {
       ok: true,
@@ -432,16 +443,23 @@ export function createStackChanGateway(options = {}) {
     return result;
   }
 
-  async function abortDeviceTurn(device, { setIdle = true } = {}) {
+  async function abortDeviceTurn(device, { setIdle = true, reason = 'unknown' } = {}) {
     stopDeviceVad(device);
     abortDeviceAsr(device);
     device.listening = false;
+    const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
     if (device.activeTurnAbort) {
       device.activeTurnAbort.abort(new Error('Device barge-in abort'));
       device.activeTurnAbort = null;
     }
     const targetSessionId = device.activeTurnSessionId || '';
     device.activeTurnSessionId = '';
+    const cleanReason = String(reason || 'unknown');
+    lastDiagnostics.lastAbortReason = cleanReason;
+    lastDiagnostics.lastAbortAt = new Date().toISOString();
+    const logMsg = `[stackchan-gateway] abortDeviceTurn reason=${cleanReason} session=${targetSessionId || '-'} hadActiveTurn=${Boolean(hadActiveTurn)}`;
+    if (hadActiveTurn) logger.warn?.(logMsg);
+    else logger.info?.(logMsg);
     if (targetSessionId && typeof hubClient?.stopTurn === 'function') {
       await hubClient.stopTurn(targetSessionId).catch((err) => {
         logger.warn?.(`[stackchan-gateway] stopTurn failed: ${err?.message || err}`);
@@ -517,7 +535,11 @@ export function createStackChanGateway(options = {}) {
         ...(bound.error ? { error: bound.error } : {}),
       });
     } else if (msg.type === 'listen' && msg.state === 'start') {
-      if (device.activeTurnAbort) void abortDeviceTurn(device, { setIdle: false });
+      if (device.activeTurnAbort && (device.capturingPhotoCount || 0) > 0) {
+        logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
+        return;
+      }
+      if (device.activeTurnAbort) void abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       releaseDialogFocus(device, 'restart');
       device.dialogFocus = audioFocus.acquire(AUDIO_CHANNELS.DIALOG, { owner: device.id });
       stopDeviceVad(device);
@@ -538,7 +560,7 @@ export function createStackChanGateway(options = {}) {
     } else if (msg.type === 'abort') {
       releaseDialogFocus(device, 'abort');
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
-      void abortDeviceTurn(device);
+      void abortDeviceTurn(device, { reason: 'device_abort' });
     }
   }
 
@@ -621,7 +643,7 @@ export function createStackChanGateway(options = {}) {
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
       listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
-      lastVadReason: '', vad: null, asrSession: null, dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '',
+      lastVadReason: '', vad: null, asrSession: null, dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);

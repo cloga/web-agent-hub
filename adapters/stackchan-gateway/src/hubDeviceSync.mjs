@@ -176,6 +176,16 @@ export function buildAsrHealthSnapshot(status, gateway) {
   };
 }
 
+const ASYNC_COMMANDS = new Set(['capture_photo', 'speak']);
+
+function capturePhotoCoalesceKey(payload) {
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const deviceId = String(p.deviceId || '').trim();
+  const sessionId = String(p.sessionId || '').trim();
+  const uploadToHub = Boolean(p.uploadToHub);
+  const hasPrompt = Boolean(p.prompt);
+  return `${deviceId}|${sessionId}|${uploadToHub ? '1' : '0'}|${hasPrompt ? '1' : '0'}`;
+}
 export function createHubDeviceSync({
   hubUrl = '',
   hostToken = '',
@@ -203,9 +213,88 @@ export function createHubDeviceSync({
 
   let timer = null;
   let inFlight = false;
+  let followupNeeded = false;
+  let flushScheduled = false;
   let stopped = false;
   let configRestored = false;
   let pendingCommandResults = [];
+  const inFlightCommandIds = new Set();
+  const inFlightCapturePhotos = new Map();
+
+  function enqueueCommandResult(commandId, action, result) {
+    if (!commandId) return;
+    pendingCommandResults.push({
+      commandId,
+      action,
+      ok: result?.ok !== false,
+      ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
+      ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
+      ...(typeof result?.frameCount === 'number' ? { frameCount: result.frameCount } : {}),
+      ...(typeof result?.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: result.triggeredDeviceCapture } : {}),
+      ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
+      ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
+      completedAt: new Date().toISOString(),
+    });
+    if (pendingCommandResults.length > 16) {
+      pendingCommandResults = pendingCommandResults.slice(-16);
+    }
+  }
+
+  function scheduleFollowupFlush() {
+    if (stopped || pendingCommandResults.length === 0) return;
+    if (flushScheduled) return;
+    flushScheduled = true;
+    queueMicrotask(() => {
+      flushScheduled = false;
+      if (stopped || pendingCommandResults.length === 0) return;
+      if (inFlight) {
+        followupNeeded = true;
+        return;
+      }
+      void beat({ isFollowup: true });
+    });
+  }
+
+  function launchAsyncCommand(cmd, commandId, action, { allowFollowup = true } = {}) {
+    if (commandId) {
+      inFlightCommandIds.add(commandId);
+    }
+    let runPromise;
+    if (action === 'capture_photo') {
+      const key = capturePhotoCoalesceKey(cmd?.payload);
+      runPromise = inFlightCapturePhotos.get(key);
+      if (!runPromise) {
+        const p = executeCommand(cmd).finally(() => {
+          if (inFlightCapturePhotos.get(key) === p) {
+            inFlightCapturePhotos.delete(key);
+          }
+        });
+        inFlightCapturePhotos.set(key, p);
+        runPromise = p;
+      }
+    } else {
+      runPromise = executeCommand(cmd);
+    }
+
+    void runPromise.then(
+      (result) => {
+        if (commandId) {
+          inFlightCommandIds.delete(commandId);
+        }
+        if (stopped || !commandId) return;
+        enqueueCommandResult(commandId, action, result);
+        if (allowFollowup) scheduleFollowupFlush();
+      },
+      (err) => {
+        if (commandId) {
+          inFlightCommandIds.delete(commandId);
+        }
+        if (stopped || !commandId) return;
+        enqueueCommandResult(commandId, action, { ok: false, error: err?.message || String(err) });
+        if (allowFollowup) scheduleFollowupFlush();
+      },
+    );
+  }
 
   async function applyRestoreConfig(cfg) {
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
@@ -471,29 +560,22 @@ export function createHubDeviceSync({
       let handoffTriggeredInBatch = false;
       for (const cmd of commands) {
         if (stopped) break;
-        const cmdAction = String(cmd?.type || cmd?.action || '').trim();
-        const allowHandoffReboot = cmdAction === 'set_relay_mode' && !handoffTriggeredInBatch;
-        if (allowHandoffReboot) handoffTriggeredInBatch = true;
-        const result = await executeCommand(relayRouting ? { ...cmd, __relayRouting: relayRouting, __allowHandoffReboot: allowHandoffReboot } : cmd);
         const commandId = String(cmd?.commandId || cmd?.id || '').trim();
         const action = String(cmd?.type || cmd?.action || '').trim();
+        if (commandId && inFlightCommandIds.has(commandId)) {
+          continue;
+        }
+        if (ASYNC_COMMANDS.has(action)) {
+          launchAsyncCommand(cmd, commandId, action, { allowFollowup: !isFollowup });
+          results.push({ id: commandId || null, type: action, result: { ok: true, async: true } });
+          continue;
+        }
+        const allowHandoffReboot = action === 'set_relay_mode' && !handoffTriggeredInBatch;
+        if (allowHandoffReboot) handoffTriggeredInBatch = true;
+        const result = await executeCommand(relayRouting ? { ...cmd, __relayRouting: relayRouting, __allowHandoffReboot: allowHandoffReboot } : cmd);
         results.push({ id: commandId || null, type: action, result });
         if (commandId) {
-          pendingCommandResults.push({
-            commandId,
-            action,
-            ok: result?.ok !== false,
-            ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
-            ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
-            ...(typeof result?.frameCount === 'number' ? { frameCount: result.frameCount } : {}),
-            ...(typeof result?.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: result.triggeredDeviceCapture } : {}),
-            ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
-            ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
-            completedAt: new Date().toISOString(),
-          });
-          if (pendingCommandResults.length > 16) {
-            pendingCommandResults = pendingCommandResults.slice(-16);
-          }
+          enqueueCommandResult(commandId, action, result);
           shouldAckFollowup = true;
         }
       }
@@ -504,7 +586,9 @@ export function createHubDeviceSync({
     } finally {
       clearTimeout(abortTimer);
       inFlight = false;
-      if (!isFollowup && shouldAckFollowup && !stopped && pendingCommandResults.length > 0) {
+      const shouldFlushFollowup = (!isFollowup && shouldAckFollowup) || followupNeeded;
+      followupNeeded = false;
+      if (shouldFlushFollowup && !stopped && pendingCommandResults.length > 0) {
         void beat({ isFollowup: true });
       }
     }
@@ -524,6 +608,10 @@ export function createHubDeviceSync({
 
   function stop() {
     stopped = true;
+    followupNeeded = false;
+    flushScheduled = false;
+    inFlightCommandIds.clear();
+    inFlightCapturePhotos.clear();
     if (timer) {
       clearInterval(timer);
       timer = null;
