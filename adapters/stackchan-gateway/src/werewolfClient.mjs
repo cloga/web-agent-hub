@@ -19,6 +19,7 @@ export function createWerewolfClient({
   hostToken = '',
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
+  stepTimeoutMs = 75_000,
 } = {}) {
   const base = String(hubUrl || '').trim().replace(/\/+$/, '');
 
@@ -42,7 +43,7 @@ export function createWerewolfClient({
     }
   }
 
-  function createScopedSignal(signal) {
+  function createScopedSignal(signal, reqTimeoutMs = timeoutMs) {
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort(signal.reason || new Error('Aborted'));
     if (signal) {
@@ -52,9 +53,10 @@ export function createWerewolfClient({
         signal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
+    const effectiveTimeout = Math.max(1000, Number(reqTimeoutMs) || timeoutMs);
     const timer = setTimeout(
-      () => controller.abort(new Error(`Werewolf API request timed out after ${timeoutMs}ms`)),
-      timeoutMs,
+      () => controller.abort(new Error(`Werewolf API request timed out after ${effectiveTimeout}ms`)),
+      effectiveTimeout,
     );
     return {
       signal: controller.signal,
@@ -65,9 +67,9 @@ export function createWerewolfClient({
     };
   }
 
-  async function requestJson(urlPath, { method = 'GET', body, signal } = {}) {
+  async function requestJson(urlPath, { method = 'GET', body, signal, timeoutMs: reqTimeoutMs } = {}) {
     assertConfigured();
-    const scoped = createScopedSignal(signal);
+    const scoped = createScopedSignal(signal, reqTimeoutMs);
     try {
       const headers = buildHeaders({
         Accept: 'application/json',
@@ -114,6 +116,7 @@ export function createWerewolfClient({
       method: 'POST',
       body: {},
       signal,
+      timeoutMs: stepTimeoutMs,
     });
     return {
       game: data?.game || data,

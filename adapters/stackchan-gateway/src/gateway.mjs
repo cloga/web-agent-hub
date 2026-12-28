@@ -219,12 +219,16 @@ export function createStackChanGateway(options = {}) {
   const { getVolume, setVolume, moveHead, setLed } = hardwareCtrl;
 
   function speakToDevice(device, text, opts = {}) {
-    return deliverSpeechToDevice(device, text, {
+    const run = () => deliverSpeechToDevice(device, text, {
       ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, logger,
     });
+    const prev = device._speakChain || Promise.resolve();
+    const next = prev.catch(() => {}).then(run);
+    device._speakChain = next.catch(() => {});
+    return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, deviceId = '', skipStageSubtitle = false } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', deviceId = '', skipStageSubtitle = false } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -240,7 +244,7 @@ export function createStackChanGateway(options = {}) {
         session: sessionRouter.getActiveSession(),
       });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState })));
     return {
       ok: true,
       deviceCount: targets.length,
@@ -311,30 +315,26 @@ export function createStackChanGateway(options = {}) {
 
   const werewolf = createWerewolfController({
     werewolfClient: stageAwareWerewolfClient,
-    speakItem: ({ text, voice, emotion, pan, audio, item }) => {
+    speakItem: ({ text, voice, emotion, pan, audio, postState = '', item }) => {
       if (text) {
         if (latestStageWerewolfGame) {
-          stage.updateWerewolf(latestStageWerewolfGame, {
-            speakingSeatNumber: item?.seatNumber || 0,
-            speakingAuthor: item?.author || '裁判',
-            subtitle: text,
-            emotion: emotion || 'neutral',
-          });
+          stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: item?.author || '裁判', subtitle: text, emotion: emotion || 'neutral' });
         } else {
-          stage.updateSubtitle({
-            author: item?.author || '裁判',
-            text,
-            emotion: emotion || 'neutral',
-            seatNumber: item?.seatNumber || 0,
-          });
+          stage.updateSubtitle({ author: item?.author || '裁判', text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
       }
-      return speak({ text, voice, emotion, pan, audio, skipStageSubtitle: true });
+      return speak({ text, voice, emotion, pan, audio, postState, skipStageSubtitle: true });
     },
     emoteMove,
+    onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
     pollIntervalMs: werewolfPollIntervalMs,
     logger,
   });
+
+  async function bindWerewolf(gameId, opts = {}) {
+    for (const dev of devices.values()) { if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; } }
+    return werewolf.bindGame(gameId, opts);
+  }
 
   function unbindWerewolf() {
     const res = werewolf.unbindGame();
@@ -791,7 +791,7 @@ export function createStackChanGateway(options = {}) {
 
   return {
     start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
-    speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf: werewolf.bindGame, unbindWerewolf,
+    speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
     address: () => httpServer.address(), handleHttpRequest, httpServer,

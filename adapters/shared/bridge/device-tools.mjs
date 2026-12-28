@@ -374,7 +374,9 @@ export function buildDeviceSensoryTools(bridge, {
           deviceBound: Boolean(bound.ok),
           deviceId: bound.deviceId || '',
           deviceOnline: Boolean(bound.deviceOnline),
-          ...(bound.ok ? {} : { bindWarning: bound.error || 'Failed to bind StackChan.' }),
+          ...(bound.ok
+            ? { hint: 'StackChan is now bound and narrating the Werewolf game automatically. Keep your confirmation brief and do NOT repeat the moderator narration.' }
+            : { bindWarning: bound.error || 'Failed to bind StackChan.' }),
         };
       },
     },

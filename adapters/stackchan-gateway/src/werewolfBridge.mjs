@@ -188,6 +188,7 @@ export function createWerewolfController({
   werewolfClient,
   speakItem,
   emoteMove = null,
+  onStateChange = null,
   pollIntervalMs = 2000,
   logger = console,
 } = {}) {
@@ -217,11 +218,17 @@ export function createWerewolfController({
     spokenCount: spokenKeys.size,
   });
 
-  async function emitCue(text, emotion = 'neutral', pan = 0) {
+  const notifyState = (state) => {
+    if (typeof onStateChange === 'function') {
+      try { onStateChange(state); } catch { /* ignore */ }
+    }
+  };
+
+  async function emitCue(text, emotion = 'neutral', pan = 0, postState = '') {
     if (!text) return;
     if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion, pan, item: null })).catch(() => {});
     if (typeof speakItem === 'function') {
-      await speakItem({ text, voice: MODERATOR_VOICE, emotion, pan, audio: null, contentType: '', item: null });
+      await speakItem({ text, voice: MODERATOR_VOICE, emotion, pan, audio: null, contentType: '', item: null, ...(postState ? { postState } : {}) });
     }
   }
 
@@ -244,6 +251,9 @@ export function createWerewolfController({
 
   async function drainPublicItems(game, { epoch, signal } = {}) {
     if (!game || epoch !== bindEpoch || signal?.aborted) return;
+    const postState = game.phase === 'finished'
+      ? 'idle'
+      : (hasActiveAllowedAction(game) ? 'listening' : 'thinking');
     for (const item of extractPublicNarrationItems(game)) {
       if (spokenKeys.has(item.key)) continue;
       if (epoch !== bindEpoch || signal?.aborted) break;
@@ -253,7 +263,7 @@ export function createWerewolfController({
       if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion: item.emotion, pan: item.pan, item })).catch(() => {});
       if (epoch !== bindEpoch || signal?.aborted) break;
       if (typeof speakItem === 'function') {
-        await speakItem({ text: item.text, voice: item.voice, emotion: item.emotion, pan: item.pan, audio: tts.audio, contentType: tts.contentType, item });
+        await speakItem({ text: item.text, voice: item.voice, emotion: item.emotion, pan: item.pan, audio: tts.audio, contentType: tts.contentType, item, postState });
       }
     }
   }
@@ -263,7 +273,7 @@ export function createWerewolfController({
     const turnKey = `${game.revision ?? ''}:${game.phase ?? ''}:${game.allowedActions.action ?? ''}`;
     if (promptedTurnKey === turnKey) return;
     promptedTurnKey = turnKey;
-    await emitCue(buildHumanTurnPrompt(game), 'thinking', 0);
+    await emitCue(buildHumanTurnPrompt(game), 'curious', 0, 'listening');
   }
 
   async function applyGameUpdate(game, epoch, signal) {
@@ -272,6 +282,12 @@ export function createWerewolfController({
     await drainPublicItems(game, { epoch, signal });
     if (epoch !== bindEpoch || signal?.aborted) return;
     await maybeAnnounceHumanTurn(game, epoch);
+    if (epoch !== bindEpoch || signal?.aborted) return;
+    if (game.phase === 'finished') {
+      notifyState('idle');
+    } else if (hasActiveAllowedAction(game)) {
+      notifyState('listening');
+    }
   }
 
   function unbindGame() {
@@ -280,6 +296,7 @@ export function createWerewolfController({
     if (timer) { clearInterval(timer); timer = null; }
     if (tickAbort) { tickAbort.abort(); tickAbort = null; }
     boundGameId = ''; latestGame = null; spokenKeys = new Set(); promptedTurnKey = ''; hubTtsDisabled = false; ticking = false;
+    if (previousGameId) notifyState('idle');
     return { ok: true, previousGameId };
   }
 
@@ -294,6 +311,7 @@ export function createWerewolfController({
       await applyGameUpdate(game, epoch, controller.signal);
       if (epoch !== bindEpoch || controller.signal.aborted) return;
       if (autoStepEnabled && !game?.paused && !game?.isHumanTurn && game?.phase !== 'finished') {
+        notifyState('thinking');
         const stepRes = await werewolfClient.stepGame(boundGameId, { signal: controller.signal });
         await applyGameUpdate(stepRes?.game, epoch, controller.signal);
       }
@@ -308,6 +326,12 @@ export function createWerewolfController({
   async function bindGame(gameId, { autoStep = true, seedExisting = true, preferHubTts = true } = {}) {
     const trimmed = typeof gameId === 'string' ? gameId.trim() : '';
     if (!isValidGameId(trimmed)) return { ok: false, error: `Invalid gameId: ${String(gameId ?? '')}` };
+    // Idempotent re-bind for the same active gameId: preserve spokenKeys so opening lines never repeat
+    if (boundGameId && boundGameId === trimmed) {
+      autoStepEnabled = Boolean(autoStep);
+      preferHubTtsEnabled = Boolean(preferHubTts);
+      return { ok: true, alreadyBound: true, state: getState() };
+    }
     unbindGame();
     const epoch = bindEpoch;
     const controller = new AbortController();
