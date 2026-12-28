@@ -165,14 +165,24 @@ describe('createStreamingAsrManager', () => {
 
     const volcOnly = createStreamingAsrManager({
       speechProvider: {
-        issueToken: async () => ({ token: 't', region: 'eastus' }),
+        issueToken: async () => ({ token: 'volc-tok', endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime' }),
         getAsrProvider: () => 'volcengine',
       },
       WebSocketImpl: FakeWebSocket,
       enabled: true,
     });
-    assert.equal(volcOnly.isAvailable(), false);
-    assert.equal(volcOnly.startSession({}), null);
+    assert.equal(volcOnly.isAvailable(), true);
+    assert.equal(volcOnly.resolveBackend(), 'volcengine');
+
+    const volcUnconfigured = createStreamingAsrManager({
+      speechProvider: {
+        getAsrProvider: () => 'volcengine',
+      },
+      WebSocketImpl: FakeWebSocket,
+      enabled: true,
+    });
+    assert.equal(volcUnconfigured.isAvailable(), false);
+    assert.equal(volcUnconfigured.startSession({}), null);
   });
 
   it('caches STS token across sessions, streams handshake + WAV + PCM + EOF, emits partials, and resolves on turn.end', async () => {
@@ -260,13 +270,13 @@ describe('createStreamingAsrManager', () => {
     ws1.receiveText(buildAzureWsTextMessage({ Path: 'turn.end' }, '{}'));
 
     const res1 = await finishPromise;
-    assert.deepEqual(res1, {
-      ok: true,
-      text: '今天天气怎么样？',
-      provider: 'azure-ws',
-      partialsCount: 2,
-      usedStreaming: true,
-    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.text, '今天天气怎么样？');
+    assert.equal(res1.provider, 'azure-ws');
+    assert.equal(res1.partialsCount, 2);
+    assert.equal(res1.usedStreaming, true);
+    assert.equal(res1.metrics.provider, 'azure-ws');
+    assert.equal(res1.metrics.textChars, '今天天气怎么样？'.length);
     assert.equal(ws1.closed, true);
 
     // Session 2 within cache window reuses tok-1 without calling issueToken again.

@@ -15,6 +15,8 @@ const MIN_MAX_SPEAKERS = 2;
 const MAX_MAX_SPEAKERS = 8;
 const DEFAULT_VOLCENGINE_TTS_ENDPOINT = 'https://openspeech.bytedance.com/api/v1/tts';
 const DEFAULT_VOLCENGINE_ASR_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
+const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
+const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
 const CJK_END_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/;
 const CJK_START_RE = /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
 
@@ -111,6 +113,16 @@ function resolveSpeechConfig(env = process.env) {
 
   const volcAppId = String(env.HUB_VOLCENGINE_SPEECH_APP_ID || '').trim();
   const volcToken = String(env.HUB_VOLCENGINE_SPEECH_TOKEN || '').trim();
+  const volcRealtimeApiKey = String(env.HUB_VOLCENGINE_ASR_API_KEY || '').trim();
+  const rawRealtimeEndpoint = String(env.HUB_VOLCENGINE_ASR_REALTIME_URL || '').trim();
+  let volcRealtimeEndpoint = DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT;
+  if (rawRealtimeEndpoint) {
+    try {
+      const u = new URL(rawRealtimeEndpoint);
+      if (u.protocol === 'wss:' && u.hostname && !u.username && !u.password) volcRealtimeEndpoint = u.toString();
+    } catch { /* keep default */ }
+  }
+  const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
   const ttsEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_ENDPOINT);
   const asrEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_ASR_URL, DEFAULT_VOLCENGINE_ASR_ENDPOINT);
   const volcengine = {
@@ -122,6 +134,10 @@ function resolveSpeechConfig(env = process.env) {
     ttsEndpoint,
     asrEndpoint,
     asrResourceId: String(env.HUB_VOLCENGINE_ASR_RESOURCE_ID || 'volc.bigasr.auc_turbo').trim() || 'volc.bigasr.auc_turbo',
+    realtimeApiKey: volcRealtimeApiKey,
+    realtimeEndpoint: volcRealtimeEndpoint,
+    realtimeModel: volcRealtimeModel,
+    realtimeConfigured: Boolean(volcRealtimeApiKey),
   };
 
   const requestedDefault = String(env.HUB_SPEECH_DEFAULT_PROVIDER || 'azure').trim().toLowerCase();
@@ -609,7 +625,22 @@ async function issueSpeechToken(
   { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {},
 ) {
   const config = resolveSpeechConfig(env);
-  const { candidates, error } = resolveCandidateProviders(provider, config, ['azure']);
+  const requested = String(provider || 'azure').trim().toLowerCase() || 'azure';
+  if (requested === 'volcengine') {
+    if (!config.volcengine.realtimeConfigured) {
+      return fail(503, 'SPEECH_NOT_CONFIGURED', 'Volcengine Realtime ASR API key is not configured.');
+    }
+    return {
+      ok: true,
+      provider: 'volcengine',
+      token: config.volcengine.realtimeApiKey,
+      region: '',
+      endpoint: config.volcengine.realtimeEndpoint,
+      model: config.volcengine.realtimeModel,
+      expiresInSeconds: 600,
+    };
+  }
+  const { candidates, error } = resolveCandidateProviders(requested, config, ['azure']);
   if (error) return error;
 
   try {

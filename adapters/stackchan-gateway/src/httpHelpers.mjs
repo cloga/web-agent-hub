@@ -589,6 +589,7 @@ export function createGatewayHttpHandler({
   moveHead,
   setLed,
   speakerProfiles = null,
+  asrTelemetry = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -652,6 +653,12 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
+        if (method === 'GET' && pathname === '/control/telemetry/asr') {
+          const limit = Number(reqUrl.searchParams.get('limit') || 50);
+          return sendJson(res, 200, asrTelemetry
+            ? { ok: true, summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(limit) }
+            : { ok: true, summary: null, recent: [] });
+        }
         if (method === 'GET' && pathname === '/control/voiceprints') {
           const info = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : {};
           return sendJson(res, 200, speakerProfiles

@@ -16,7 +16,7 @@ const CUSTOM_SECRET_FIELDS = Object.freeze(['apiKey']);
 
 const CAPABILITY_KEY_TEMPLATES = Object.freeze({
   azure_speech: Object.freeze({ keyId: 'azure_speech', label: 'Azure Speech (TTS / STT)', fields: Object.freeze(['key', 'region', 'defaultVoice', 'defaultLanguage']), secretFields: Object.freeze(['key']) }),
-  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['appId', 'token', 'cluster', 'defaultVoice', 'asrResourceId']), secretFields: Object.freeze(['token']) }),
+  volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['appId', 'token', 'cluster', 'defaultVoice', 'asrResourceId', 'realtimeApiKey', 'realtimeModel', 'realtimeEndpoint']), secretFields: Object.freeze(['token', 'realtimeApiKey']) }),
   deepseek: Object.freeze({ keyId: 'deepseek', label: 'DeepSeek API', fields: Object.freeze(['apiKey', 'baseUrl']), secretFields: Object.freeze(['apiKey']) }),
 });
 
@@ -302,6 +302,9 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
     if (vc.cluster) overlay.HUB_VOLCENGINE_SPEECH_CLUSTER = vc.cluster;
     if (vc.defaultVoice) overlay.HUB_VOLCENGINE_TTS_VOICE = vc.defaultVoice;
     if (vc.asrResourceId) overlay.HUB_VOLCENGINE_ASR_RESOURCE_ID = vc.asrResourceId;
+    if (vc.realtimeApiKey) overlay.HUB_VOLCENGINE_ASR_API_KEY = vc.realtimeApiKey;
+    if (vc.realtimeModel) overlay.HUB_VOLCENGINE_ASR_REALTIME_MODEL = vc.realtimeModel;
+    if (vc.realtimeEndpoint) overlay.HUB_VOLCENGINE_ASR_REALTIME_URL = vc.realtimeEndpoint;
   }
   return overlay;
 }
