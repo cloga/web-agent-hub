@@ -2357,10 +2357,16 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             const r = ctrl.getBoundingClientRect();
             return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
           });
+          const labelsOk = [...el.querySelectorAll('.device-config-row')].every((row) => {
+            const lbl = row.querySelector('.device-config-label');
+            const ctrl = row.querySelector('.device-select, .device-volume-slider');
+            if (!lbl || !ctrl) return true;
+            return lbl.scrollWidth <= lbl.clientWidth + 1 && lbl.getBoundingClientRect().right <= ctrl.getBoundingClientRect().left + 0.5;
+          });
           return document.documentElement.scrollWidth <= window.innerWidth
             && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
             && el.scrollWidth <= el.clientWidth + 1
-            && controlsOk;
+            && controlsOk && labelsOk;
         });
         assert.equal(layoutOk, true, `Device Control popover must fit without overflow at ${width}px`);
 
