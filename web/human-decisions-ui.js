@@ -371,47 +371,63 @@
     if (status === 'pending') {
       const actions = document.createElement('div');
       actions.className = 'hd-actions';
-      const isSubmitting = state.submittingIds.has(decisionId);
-      const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
 
-      for (const opt of options) {
-        if (!opt || !opt.id) continue;
-        const optBtn = document.createElement('button');
-        optBtn.type = 'button';
-        let btnClass = 'hd-btn';
-        if (opt.style === 'primary') btnClass += ' hd-btn-primary';
-        else if (opt.style === 'danger') btnClass += ' hd-btn-danger';
-        optBtn.className = btnClass;
-        optBtn.textContent = opt.label || String(opt.id);
-        optBtn.disabled = isSubmitting;
-        optBtn.setAttribute('data-option-id', String(opt.id));
-        optBtn.addEventListener('click', () => {
+      if (decision.readOnlyActions === true) {
+        if (decision.sourceSessionId) {
+          const goBtn = document.createElement('button');
+          goBtn.type = 'button';
+          goBtn.className = 'hd-btn hd-btn-primary';
+          goBtn.textContent = '前往会话处理';
+          goBtn.setAttribute('data-action', 'jump-session');
+          goBtn.addEventListener('click', () => {
+            jumpToSourceSession(decision.sourceSessionId);
+          });
+          actions.appendChild(goBtn);
+        }
+        if (actions.childNodes.length > 0) card.appendChild(actions);
+      } else {
+        const isSubmitting = state.submittingIds.has(decisionId);
+        const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
+
+        for (const opt of options) {
+          if (!opt || !opt.id) continue;
+          const optBtn = document.createElement('button');
+          optBtn.type = 'button';
+          let btnClass = 'hd-btn';
+          if (opt.style === 'primary') btnClass += ' hd-btn-primary';
+          else if (opt.style === 'danger') btnClass += ' hd-btn-danger';
+          optBtn.className = btnClass;
+          optBtn.textContent = opt.label || String(opt.id);
+          optBtn.disabled = isSubmitting;
+          optBtn.setAttribute('data-option-id', String(opt.id));
+          optBtn.addEventListener('click', () => {
+            resolveDecision(decisionId, {
+              optionId: opt.id,
+              note: '',
+              action: 'resolve',
+              label: opt.label || String(opt.id),
+            });
+          });
+          actions.appendChild(optBtn);
+        }
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'hd-btn hd-btn-ghost';
+        dismissBtn.textContent = '忽略';
+        dismissBtn.disabled = isSubmitting;
+        dismissBtn.setAttribute('data-action', 'dismiss');
+        dismissBtn.addEventListener('click', () => {
           resolveDecision(decisionId, {
-            optionId: opt.id,
+            optionId: null,
             note: '',
-            action: 'resolve',
-            label: opt.label || String(opt.id),
+            action: 'dismiss',
+            label: '忽略',
           });
         });
-        actions.appendChild(optBtn);
+        actions.appendChild(dismissBtn);
+        card.appendChild(actions);
       }
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.type = 'button';
-      dismissBtn.className = 'hd-btn hd-btn-ghost';
-      dismissBtn.textContent = '忽略';
-      dismissBtn.disabled = isSubmitting;
-      dismissBtn.setAttribute('data-action', 'dismiss');
-      dismissBtn.addEventListener('click', () => {
-        resolveDecision(decisionId, {
-          optionId: null,
-          note: '',
-          action: 'dismiss',
-          label: '忽略',
-        });
-      });
-      actions.appendChild(dismissBtn);
-      card.appendChild(actions);
     }
 
     return card;

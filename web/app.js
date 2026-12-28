@@ -1479,7 +1479,7 @@
     for (const [id, key] of [
       ['sidebar-language-btn', 'switchLanguage'], ['sidebar-close-btn', 'closeSidebar'],
       ['menu-btn', 'toggleSidebar'], ['logout-btn', 'logout'],
-      ['tool-telemetry-open', 'toolTelemetry'], ['today-digest-open', 'todayDigest'], ['pwa-install-btn', 'installApp'],
+      ['tool-telemetry-open', 'toolTelemetry'], ['pwa-install-btn', 'installApp'],
     ]) {
       const control = document.getElementById(id);
       control.title = nav(key);

@@ -263,6 +263,106 @@ test('Eviction removes oldest resolved/dismissed item when MAX_DECISIONS is exce
   assert.equal(items.some((d) => d.decisionId === extra.decision.decisionId), true);
 });
 
+test('Aggregator collects WorkOrder pending decisions & Session pendingApproval and deduplicates standalone items', async () => {
+  const { collectDerivedPendingDecisions, mergeStandaloneAndDerivedDecisions } = require('../src/lib/humanDecisionAggregator');
+  const now = Date.parse('2026-12-28T14:00:00.000Z');
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+        { sessionId: 's_chat', memberId: 'owner', hostId: 'host-a', kind: 'direct', title: 'StackChan Debug', pendingApproval: true, updatedAt: new Date(now - 5000).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders(roomId) {
+      if (roomId !== 's_chief') return [];
+      return [
+        {
+          workOrderId: 'wo_l3',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'L3 Merge PR #42',
+          status: 'waiting',
+          prNumber: 42,
+          prUrl: 'https://github.com/cloga/web-agent-hub/pull/42',
+          headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+          humanDecisions: [{ id: 'hd_1', status: 'pending', type: 'l3_merge', reason: 'Owner approval required for protected path' }],
+          updatedAt: new Date(now - 1000).toISOString(),
+        },
+        {
+          workOrderId: 'wo_blocked',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'Blocked order',
+          status: 'blocked',
+          blockedReason: 'Need OAuth login',
+          updatedAt: new Date(now - 2000).toISOString(),
+        },
+        {
+          workOrderId: 'wo_done',
+          roomId: 's_chief',
+          hostId: 'host-a',
+          title: 'Completed order',
+          status: 'completed',
+          updatedAt: new Date(now - 3000).toISOString(),
+        },
+      ];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+  assert.equal(derived.length, 3);
+  assert.ok(derived.some((d) => d.sourceKind === 'session' && d.sourceSessionId === 's_chat' && d.readOnlyActions === true));
+  assert.ok(derived.some((d) => d.sourceKind === 'work_order' && d.workOrderId === 'wo_l3' && d.category === 'l3_merge' && d.prNumber === 42));
+  assert.ok(derived.some((d) => d.sourceKind === 'work_order' && d.workOrderId === 'wo_blocked'));
+
+  // Standalone item with same sourceSessionId + prNumber deduplicates the derived wo_l3 item
+  const standalone = [{
+    decisionId: 'dec_explicit',
+    status: 'pending',
+    title: 'Explicit L3 PR #42',
+    sourceSessionId: 's_chief',
+    prNumber: 42,
+    createdAt: new Date(now).toISOString(),
+  }];
+  const merged = mergeStandaloneAndDerivedDecisions(standalone, derived, { statusFilter: 'all' });
+  assert.equal(merged.pendingCount, 3);
+  assert.equal(merged.items.filter((d) => d.prNumber === 42).length, 1);
+  assert.equal(merged.items.find((d) => d.prNumber === 42).decisionId, 'dec_explicit');
+
+  // status=resolved preserves true pendingCount across standalone + derived items
+  const resolvedOnly = mergeStandaloneAndDerivedDecisions(
+    [...standalone, { decisionId: 'dec_done', status: 'resolved', title: 'Done', createdAt: new Date(now).toISOString() }],
+    derived,
+    { statusFilter: 'resolved' },
+  );
+  assert.equal(resolvedOnly.items.length, 1);
+  assert.equal(resolvedOnly.items[0].decisionId, 'dec_done');
+  assert.equal(resolvedOnly.pendingCount, 3);
+
+  // Non-owner hiddenWorkspaces + retired/cancelled work orders are strictly excluded
+  const familyMember = { memberId: 'alice', role: 'family', allowedHosts: ['host-a'] };
+  const aclStore = {
+    async listSessionsForMember() {
+      return [{ sessionId: 's_room', memberId: 'alice', hostId: 'host-a', kind: 'room', participants: ['host-a'], title: 'Room', updatedAt: new Date(now).toISOString() }];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['alice'], hiddenWorkspaces: { alice: ['ws_secret'] } }]; },
+    async listWorkOrders() {
+      return [
+        { workOrderId: 'wo_secret', roomId: 's_room', hostId: 'host-a', workspaceId: 'ws_secret', title: 'Secret PR', status: 'blocked', updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_arch', roomId: 's_room', hostId: 'host-a', title: 'Archived', status: 'blocked', archivedAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_canc', roomId: 's_room', hostId: 'host-a', title: 'Cancelled', status: 'blocked', cancelledAt: new Date(now).toISOString(), humanDecisions: [{ id: 'd1', status: 'pending' }], updatedAt: new Date(now).toISOString() },
+        { workOrderId: 'wo_sup', roomId: 's_room', hostId: 'host-a', title: 'Superseded', status: 'blocked', supersededAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() },
+      ];
+    },
+  };
+  const leaked = await collectDerivedPendingDecisions(aclStore, familyMember, { now });
+  assert.deepEqual(leaked, []);
+});
+
 test('HTTP routes support host-session create, member ACLs, resolve write-back, dismiss, and double-resolve', async (t) => {
   const env = {
     HUB_SESSION_SECRET: 'test-only-decisions-session-secret',

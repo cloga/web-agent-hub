@@ -10,6 +10,10 @@ const {
   listHumanDecisions,
   resolveHumanDecision,
 } = require('../lib/humanDecisions');
+const {
+  collectDerivedPendingDecisions,
+  mergeStandaloneAndDerivedDecisions,
+} = require('../lib/humanDecisionAggregator');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
@@ -106,11 +110,15 @@ async function handleListHumanDecisions(request) {
   }
 
   const store = getStore();
-  const { items, pendingCount } = await listHumanDecisions(store, {
-    memberId: member.memberId,
-    includeAll: member.role === ROLES.OWNER,
-    status: rawStatus,
-  });
+  const [standalone, derived] = await Promise.all([
+    listHumanDecisions(store, {
+      memberId: member.memberId,
+      includeAll: member.role === ROLES.OWNER,
+      status: 'all',
+    }),
+    collectDerivedPendingDecisions(store, member),
+  ]);
+  const { items, pendingCount } = mergeStandaloneAndDerivedDecisions(standalone.items, derived, { statusFilter: rawStatus });
 
   return {
     status: 200,
