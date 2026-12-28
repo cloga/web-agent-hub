@@ -1407,6 +1407,110 @@ test('DSH: missing scoped filtering fails closed before sending a restricted pro
     executionMode: 'readonly',
     signal: new AbortController().signal,
   }), /Update DSH/);
+
+  // Legacy DSH 0.1.x with schemas() (even alongside getAll()) but missing presentAs() must still fail closed
+  for (const tools of [
+    { schemas: () => [], restrict: () => () => {}, guard: () => () => {} },
+    { schemas: () => [], getAll: () => [], restrict: () => () => {}, guard: () => () => {} },
+  ]) {
+    ctx.agents = { get: () => ({ session: { id: 'legacy-dsh' }, ctx: { tools }, followup() { assert.fail('Must not send'); } }) };
+    await assert.rejects(runner.runTurn({
+      sessionId: 'legacy-dsh',
+      executionMode: 'readonly',
+      signal: new AbortController().signal,
+    }), /Restricted modes require DSH scoped tools\.restrict\/guard\/presentAs support/);
+  }
+  await runner.dispose();
+});
+
+test('DSH 0.3.0+: readonly and no_tools modes work with getAll/restrict/guard without presentAs and still fail closed on unsafe local tools', async () => {
+  const ctx = createFakeCordisContext();
+  const inherited = ['view', 'glob', 'web_fetch', 'bash', 'edit', 'write_file'];
+  const local = new Map();
+  let allow;
+  let guard;
+  const scopedTools = {
+    register(spec) { local.set(spec.name, spec); return () => local.delete(spec.name); },
+    get(name) { return local.get(name); },
+    getAll() {
+      return [...inherited.filter((name) => !allow || allow.includes(name)), ...local.keys()].map((name) => ({ name }));
+    },
+    restrict(filter) {
+      allow = filter.allow;
+      return () => { allow = undefined; };
+    },
+    guard(fn) {
+      guard = fn;
+      return () => { guard = undefined; };
+    },
+  };
+  const agent = {
+    session: { id: toDshSessionId('dsh-030-readonly') },
+    ctx: { tools: scopedTools },
+    followup() {
+      const visible = scopedTools.getAll(agent).map((spec) => spec.name);
+      assert.ok(visible.includes('view'));
+      assert.ok(visible.includes('glob'));
+      assert.ok(visible.includes('web_fetch'));
+      assert.ok(!visible.includes('bash'));
+      assert.ok(!visible.includes('edit'));
+      assert.ok(!visible.includes('write_file'));
+      assert.match(guard({ name: 'bash' }), /Read-only/);
+      assert.equal(guard({ name: 'view' }), undefined);
+      ctx.emit('agent/assistant-stream', {
+        agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'DSH 0.3.0 readonly OK.' } },
+      });
+    },
+    async whenIdle() {},
+  };
+  ctx.agents = { get: () => agent };
+  const runner = createCordisRunner(ctx);
+  const deltas = [];
+  await runner.runTurn({
+    sessionId: 'dsh-030-readonly',
+    executionMode: 'readonly',
+    prompt: 'Check readonly on DSH 0.3.0',
+    signal: new AbortController().signal,
+    onDelta: (d) => deltas.push(d),
+    onTool() {},
+  });
+  assert.deepEqual(deltas, ['DSH 0.3.0 readonly OK.']);
+  assert.equal(allow, undefined, 'restrict must be disposed after turn');
+  assert.equal(guard, undefined, 'guard must be disposed after turn');
+
+  // no_tools mode hides all tools and denies even read-only tools like view
+  agent.followup = () => {
+    assert.deepEqual(scopedTools.getAll(agent), []);
+    assert.match(guard({ name: 'view' }), /Read-only/);
+    ctx.emit('agent/assistant-stream', {
+      agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'DSH 0.3.0 no_tools OK.' } },
+    });
+  };
+  const noToolsDeltas = [];
+  await runner.runTurn({
+    sessionId: 'dsh-030-readonly',
+    executionMode: 'no_tools',
+    prompt: 'Check no_tools on DSH 0.3.0',
+    signal: new AbortController().signal,
+    onDelta: (d) => noToolsDeltas.push(d),
+    onTool() {},
+  });
+  assert.deepEqual(noToolsDeltas, ['DSH 0.3.0 no_tools OK.']);
+  assert.equal(allow, undefined, 'restrict must be disposed after no_tools turn');
+  assert.equal(guard, undefined, 'guard must be disposed after no_tools turn');
+
+  // Scope-local unsafe tool visible via getAll() must fail closed and clean up disposers
+  local.set('run_code', { name: 'run_code' });
+  await assert.rejects(runner.runTurn({
+    sessionId: 'dsh-030-readonly',
+    executionMode: 'readonly',
+    prompt: 'Should reject unsafe local tool',
+    signal: new AbortController().signal,
+    onDelta() {},
+    onTool() {},
+  }), /scope-local unsafe tools/);
+  assert.equal(allow, undefined, 'restrict must be disposed on error');
+  assert.equal(guard, undefined, 'guard must be disposed on error');
   await runner.dispose();
 });
 
