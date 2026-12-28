@@ -313,10 +313,15 @@ describe('stagePage CSP and static guarantees', () => {
   });
 
   it('allows direct private LAN /stage/ws without token when controlToken is unset, and requires token when public/proxied or controlToken is set', () => {
-    const lanReq = { headers: { host: '192.168.31.150:18790' }, socket: { remoteAddress: '::ffff:192.168.31.50' } };
+    const lanReq = { headers: { host: '192.168.31.150:18790', origin: 'http://192.168.31.150:18790' }, socket: { remoteAddress: '::ffff:192.168.31.50' } };
     const wsUrl = new URL('http://192.168.31.150:18790/stage/ws');
     assert.equal(checkStageRequestAuth(lanReq, wsUrl, { deviceToken: 'dev-secret' }), true);
     assert.equal(checkStageRequestAuth(lanReq, wsUrl, { controlToken: 'ctrl-secret', deviceToken: 'dev-secret' }), false);
+
+    // Cross-origin browser WebSocket upgrade (CSWSH) must be rejected even on LAN/loopback without token
+    const crossOriginReq = { headers: { host: '192.168.31.150:18790', origin: 'https://evil.example.test' }, socket: { remoteAddress: '::ffff:192.168.31.50' } };
+    assert.equal(checkStageRequestAuth(crossOriginReq, wsUrl, { deviceToken: 'dev-secret' }), false);
+    assert.equal(checkStageRequestAuth(crossOriginReq, wsUrl, {}), false);
 
     const proxiedReq = { headers: { host: 'stage.example.test', 'x-forwarded-for': '203.0.113.5' }, socket: { remoteAddress: '10.0.0.5' } };
     const pubUrl = new URL('https://stage.example.test/stage/ws');

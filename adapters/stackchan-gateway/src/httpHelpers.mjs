@@ -124,6 +124,19 @@ export function parseAllowedMacSet(allowedDeviceMacs) {
   );
 }
 
+function isSameOriginBrowserRequest(req) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (!origin) return true;
+  const host = String(req?.headers?.host || '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const parsed = new URL(origin);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
 export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '' } = {}) {
   if (controlToken) {
     const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
@@ -131,7 +144,7 @@ export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken
     if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
     return false;
   }
-  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl })) return true;
+  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl }) && isSameOriginBrowserRequest(req)) return true;
   if (deviceToken) {
     const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
     return safeTokenEqual(candidate, deviceToken);

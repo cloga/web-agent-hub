@@ -235,6 +235,7 @@ export function createStackChanGateway(options = {}) {
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0) return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
     if (!skipStageSubtitle && cleanText) {
+      clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
     const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, signal })));
@@ -508,12 +509,8 @@ export function createStackChanGateway(options = {}) {
       if (effectivePipelineMode === 'echo') {
         const echoText = `听到你说：${transcript}`;
         if (!device.pipelineModeOverride) {
-          stage.updateSubtitle({
-            author: 'StackChan (Echo)',
-            text: echoText,
-            emotion: 'happy',
-            session: sessionRouter.getActiveSession(),
-          });
+          clearStaleWerewolfUi();
+          stage.updateSubtitle({ author: 'StackChan (Echo)', text: echoText, emotion: 'happy', session: sessionRouter.getActiveSession() });
         }
         await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
         return;
@@ -706,9 +703,12 @@ export function createStackChanGateway(options = {}) {
   const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
+  const stageShow = (opts) => { clearStaleWerewolfUi(); return stage.show(opts); };
+  const stageControl = (opts) => { if (opts?.action === 'clear') clearStaleWerewolfUi(); return stage.control(opts); };
+  const stageFacade = { ...stage, show: stageShow, control: stageControl };
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles,
     onVisionUpload: (jpeg) => visionBuffer.push(jpeg, { deviceId: 'mcp-camera' }),
     checkStageAuth, checkControlAuth,
@@ -790,7 +790,7 @@ export function createStackChanGateway(options = {}) {
     start, stop, getStatus, getSpeechProvider, setSpeechProvider, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf,
     stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
-    stageShow: stage.show, stageControl: stage.control, getStageState: stage.getState,
+    stageShow, stageControl, getStageState: stage.getState,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }
