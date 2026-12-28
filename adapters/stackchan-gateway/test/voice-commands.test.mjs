@@ -326,10 +326,10 @@ test('createHardwareController drives listening/thinking pulse/speaking/idle LED
   assert.equal(sent[0].emotion, 'happy');
   assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 155, blue: 56 });
 
-  // Standby / idle: LED off + sleepy
+  // Standby / idle: LED off + neutral (never 'sleepy', which latches firmware is_sleeping_)
   sent.length = 0;
   ctrl.setFeedbackState(dev, 'idle');
-  assert.equal(sent[0].emotion, 'sleepy');
+  assert.equal(sent[0].emotion, 'neutral');
   assert.deepEqual(sent[1].payload.params.arguments, { red: 0, green: 0, blue: 0 });
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(sent.length, 2, 'idle cancels thinking pulse timer with no further LED calls');
@@ -342,4 +342,62 @@ test('createHardwareController drives listening/thinking pulse/speaking/idle LED
   assert.deepEqual(emotions, ['happy', 'curious']);
   const postLed = sent.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color').map((m) => m.payload.params.arguments);
   assert.deepEqual(postLed[postLed.length - 1], { red: 0, green: 110, blue: 168 });
+});
+
+test('speakToDevice delays first sentence_start after tts.start, applies subtitlePrefix, and paces preAudio subtitles', async () => {
+  const { speakToDevice } = await import('../src/deviceSpeaker.mjs');
+  const events = [];
+  const dev = {
+    id: 'sc-sub',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 25,
+    usesStackChanFrames: false,
+    conn: {
+      readyState: 'open',
+      sendJson: (m) => events.push({ t: Date.now(), msg: m }),
+      sendBinary() {},
+    },
+  };
+  const audioCodec = {
+    encodeAudioToOpus: async () => Array.from({ length: 12 }, (_, i) => Buffer.from([0xf8, i])),
+  };
+
+  // Pre-audio multi-sentence speech: waits ttsStartSubtitleDelayMs, prefixes chunks, paces across 300ms audio, and ends with neutral (never sleepy)
+  await speakToDevice(dev, '第一句发言。第二句补充说明。第三句总结。', {
+    audio: Buffer.from('ID3\x03fake-mp3'),
+    audioCodec,
+    downlinkPacing: true,
+    downlinkPrebufferFrames: 4,
+    ttsStartSubtitleDelayMs: 40,
+    subtitlePrefix: '[3号] ',
+  });
+
+  const startEvt = events.find((e) => e.msg.type === 'tts' && e.msg.state === 'start');
+  const sentenceStarts = events.filter((e) => e.msg.type === 'tts' && e.msg.state === 'sentence_start');
+  assert.ok(startEvt && sentenceStarts.length >= 2, `expected paced sentence_start updates, got ${sentenceStarts.length}`);
+  assert.ok(sentenceStarts[0].t - startEvt.t >= 30, `expected delay after tts.start, got ${sentenceStarts[0].t - startEvt.t}ms`);
+  assert.equal(sentenceStarts[0].msg.text, '[3号] 第一句发言。');
+  assert.ok(sentenceStarts.every((e) => e.msg.text.startsWith('[3号] ')));
+  assert.ok(!events.some((e) => e.msg.type === 'llm' && e.msg.emotion === 'sleepy'), 'must never emit sleepy emotion');
+  const lastEmotion = events.filter((e) => e.msg.type === 'llm').pop();
+  assert.equal(lastEmotion?.msg?.emotion, 'neutral');
+
+  // Abort clears pending subtitle timers cleanly
+  events.length = 0;
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 70);
+  await speakToDevice(dev, '第一句。第二句。第三句。', {
+    audio: Buffer.from('ID3\x03fake-mp3'),
+    audioCodec,
+    downlinkPacing: true,
+    downlinkPrebufferFrames: 4,
+    ttsStartSubtitleDelayMs: 20,
+    subtitlePrefix: '[复盘] ',
+    signal: ac.signal,
+  });
+  const countAtAbort = events.length;
+  await new Promise((r) => setTimeout(r, 260));
+  assert.equal(events.length, countAtAbort, 'aborted speakToDevice must not emit leaked subtitle timers');
 });

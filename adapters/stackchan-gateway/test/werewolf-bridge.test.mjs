@@ -126,6 +126,14 @@ describe('werewolfClient', () => {
           }
           return makeBinaryResponse(200, Buffer.from([1, 2, 3, 4]), 'audio/mpeg');
         }
+        if (url.endsWith('/api/games/ww_1/review')) {
+          return makeJsonResponse(200, {
+            review: {
+              headline: '好人阵营逆转获胜',
+              spokenSummary: '复盘总结：预言家首夜查杀锁定胜局。',
+            },
+          });
+        }
         return makeJsonResponse(404, { error: 'Not found' });
       },
     });
@@ -156,6 +164,13 @@ describe('werewolfClient', () => {
 
     const ttsFallback = await client.synthesizeGameTts('ww_1', { text: 'trigger-503' });
     assert.equal(ttsFallback, null);
+
+    const review = await client.requestGameReview('ww_1', { force: true });
+    assert.equal(review.spokenSummary, '复盘总结：预言家首夜查杀锁定胜局。');
+    const reviewCall = calls.find((c) => c.url.endsWith('/api/games/ww_1/review'));
+    assert.equal(reviewCall.method, 'POST');
+    assert.equal(reviewCall.headers.Authorization, 'Bearer tok_1');
+    assert.deepEqual(JSON.parse(reviewCall.body), { force: true });
 
     await assert.rejects(() => client.getGame('../bad'), /Invalid gameId/);
   });
@@ -486,5 +501,66 @@ describe('createWerewolfController', () => {
 
     controller.unbindGame();
     assert.equal(states[states.length - 1], 'idle');
+  });
+
+  it('narrates post-game review once when phase reaches finished and ignores review endpoint failures', async () => {
+    const spoken = [];
+    let reviewCalls = 0;
+    const finishedGame = makeSampleGame({
+      gameId: 'game_fin_1',
+      phase: 'finished',
+      revision: 10,
+      channels: {
+        public: [{ id: 'mod_end', kind: 'moderator', text: '好人阵营获胜，游戏结束！' }],
+      },
+      speeches: [],
+    });
+
+    const controller = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return finishedGame; },
+        async stepGame() { throw new Error('should not step finished game'); },
+        async submitHumanAction() { return { game: finishedGame }; },
+        async requestGameReview(gid) {
+          reviewCalls += 1;
+          assert.equal(gid, 'game_fin_1');
+          return { headline: '精彩逆转', spokenSummary: '本局亮点是三号预言家精准查杀。' };
+        },
+      },
+      speakItem: async (entry) => { spoken.push(entry); },
+      pollIntervalMs: 60_000,
+    });
+
+    await controller.bindGame('game_fin_1', { seedExisting: false, autoStep: true, preferHubTts: false });
+    await new Promise((r) => setTimeout(r, 30));
+    await controller.tick();
+
+    assert.equal(reviewCalls, 1, 'review should only be fetched once per gameId');
+    assert.equal(spoken.length, 2);
+    assert.equal(spoken[0].text, '好人阵营获胜，游戏结束！');
+    assert.equal(spoken[1].text, '本局亮点是三号预言家精准查杀。');
+    assert.equal(spoken[1].voice, MODERATOR_VOICE);
+    assert.equal(spoken[1].emotion, 'happy');
+    assert.equal(spoken[1].postState, 'idle');
+    assert.equal(spoken[1].subtitlePrefix, '[复盘] ');
+    controller.unbindGame();
+
+    // Graceful degradation when review endpoint fails
+    const fallbackSpoken = [];
+    const errController = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return finishedGame; },
+        async stepGame() { return { game: finishedGame }; },
+        async submitHumanAction() { return { game: finishedGame }; },
+        async requestGameReview() { throw new Error('503 unavailable'); },
+      },
+      speakItem: async (entry) => { fallbackSpoken.push(entry); },
+      pollIntervalMs: 60_000,
+      logger: { warn() {} },
+    });
+    await errController.bindGame('game_fin_1', { seedExisting: false, autoStep: false, preferHubTts: false });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fallbackSpoken.length, 1);
+    errController.unbindGame();
   });
 });

@@ -17,6 +17,7 @@
   };
   const drafts = new Map();
   const expandedLogs = new Map();
+  const reviewState = new Map();
 
   const D = window.HubDom;
   const node = (tag, className = '', text = '') => D.node(tag, text, className);
@@ -316,6 +317,7 @@
       const result = card(game.winner === 'wolf' ? '狼人阵营获胜' : '好人阵营获胜', game.winReason || '');
       result.appendChild(node('p', 'game-card-sub', '以下展示服务端已揭晓的身份与全部频道记录。'));
       shell.appendChild(result);
+      renderPostGameReview(shell, game, ctx);
     }
     renderPlayback(shell, game, ctx);
     window.WerewolfStage?.render(shell, game, ctx.gr, () => {
@@ -396,6 +398,133 @@
       }
       shell.appendChild(rounds);
     }
+  }
+
+  function formatReviewTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  async function requestPostGameReview(game, ctx, force) {
+    const id = game.gameId;
+    if (!id || reviewState.get(id)?.loading) return;
+    reviewState.set(id, { loading: true, error: '' });
+    ctx.render();
+    try {
+      const res = await fetch(`/api/games/${encodeURIComponent(id)}/review`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(force ? { force: true } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `复盘生成失败 (${res.status})`);
+      const review = data.postGameReview || data.review || data.game?.postGameReview || null;
+      if (!review) throw new Error('服务端未返回复盘内容，请稍后重试。');
+      game.postGameReview = review;
+      if (ctx.gr.activeGame?.gameId === id) ctx.gr.activeGame.postGameReview = review;
+      reviewState.set(id, { loading: false, error: '' });
+    } catch (err) {
+      reviewState.set(id, {
+        loading: false,
+        error: (err && err.message) || '复盘生成失败，请稍后重试。',
+      });
+    } finally {
+      ctx.render();
+    }
+  }
+
+  function renderMvpPill(label, mvp, variant, seats) {
+    if (!mvp) return null;
+    const box = node('div', `ww-review-mvp ${variant}`);
+    const head = node('div', 'ww-review-mvp-head');
+    head.appendChild(node('span', 'game-pill', label));
+    if (typeof mvp === 'string') {
+      box.append(head, node('p', 'ww-review-text', mvp));
+      return box;
+    }
+    const matched = mvp.seatId ? (seats || []).find((s) => s.seatId === mvp.seatId) : null;
+    const seatNumber = mvp.seatNumber || matched?.seatNumber || '';
+    const roleKey = mvp.role || matched?.role || '';
+    const roleLabel = ROLES[roleKey] || roleKey;
+    const seatMeta = [seatNumber ? `#${seatNumber}` : '', roleLabel].filter(Boolean).join(' ');
+    if (seatMeta) head.appendChild(node('strong', '', seatMeta));
+    box.appendChild(head);
+    if (mvp.reason) box.appendChild(node('p', 'ww-review-text', mvp.reason));
+    return box;
+  }
+
+  function renderPostGameReview(shell, game, ctx) {
+    const review = game.postGameReview && typeof game.postGameReview === 'object' ? game.postGameReview : null;
+    const state = reviewState.get(game.gameId) || { loading: false, error: '' };
+    const panel = node('section', 'game-card ww-card ww-review-card');
+    const head = node('div', 'ww-review-head');
+    const titleWrap = node('div', 'ww-review-title-wrap');
+    titleWrap.appendChild(node('h3', 'game-card-title', 'AI 终局复盘'));
+    if (review) {
+      const isAi = ['ai', 'agent', 'llm'].includes(String(review.source || '').toLowerCase());
+      const stamp = formatReviewTime(review.generatedAt || review.createdAt);
+      const badgeText = `${isAi ? 'AI Agent 复盘' : '自动战报复盘'}${stamp ? ` · ${stamp}` : ''}`;
+      titleWrap.appendChild(node('span', 'game-pill', badgeText));
+    }
+    const actionLabel = state.loading ? '复盘生成中…' : (review ? '重新复盘' : '生成 AI 复盘');
+    const actionBtn = button(actionLabel, () => requestPostGameReview(game, ctx, Boolean(review)),
+      state.loading, review ? 'btn-ghost-sm' : 'btn-primary');
+    head.append(titleWrap, actionBtn);
+    panel.appendChild(head);
+    if (state.error) {
+      const errEl = node('p', 'ww-review-error', state.error);
+      errEl.setAttribute('role', 'alert');
+      panel.appendChild(errEl);
+    }
+    if (!review) {
+      panel.appendChild(node('p', 'game-card-sub',
+        '点击「生成 AI 复盘」，基于全场发言与裁判记录总结关键转折、阵营 MVP 与个人复盘建议。'));
+      shell.appendChild(panel);
+      return;
+    }
+    if (review.headline) panel.appendChild(node('p', 'ww-review-headline', review.headline));
+    if (review.turningPoint) {
+      const block = node('div', 'ww-review-block');
+      block.append(node('span', 'ww-review-label', '关键转折'),
+        node('p', 'ww-review-text', review.turningPoint));
+      panel.appendChild(block);
+    }
+    const goodPill = renderMvpPill('好人 MVP', review.goodMvp, 'is-good', game.seats);
+    const wolfPill = renderMvpPill('狼人 MVP', review.wolfMvp, 'is-wolf', game.seats);
+    if (goodPill || wolfPill) {
+      const mvps = node('div', 'ww-review-mvps');
+      if (goodPill) mvps.appendChild(goodPill);
+      if (wolfPill) mvps.appendChild(wolfPill);
+      panel.appendChild(mvps);
+    }
+    const highlights = Array.isArray(review.roundHighlights) ? review.roundHighlights.filter(Boolean) : [];
+    if (highlights.length) {
+      const block = node('div', 'ww-review-block');
+      block.appendChild(node('span', 'ww-review-label', '关键回合'));
+      const list = node('ul', 'ww-review-list');
+      for (const item of highlights) {
+        const text = typeof item === 'string'
+          ? item
+          : `${item.round ? `第 ${item.round} 天：` : ''}${item.summary || item.text || ''}`;
+        if (text.trim()) list.appendChild(node('li', '', text));
+      }
+      if (list.childNodes.length) {
+        block.appendChild(list);
+        panel.appendChild(block);
+      }
+    }
+    const feedback = typeof review.humanFeedback === 'string' ? review.humanFeedback.trim() : '';
+    if (feedback) {
+      const tips = node('div', 'ww-review-tips');
+      tips.append(node('span', 'ww-review-label', '给你的复盘建议'),
+        node('p', 'ww-review-text', feedback));
+      panel.appendChild(tips);
+    }
+    shell.appendChild(panel);
   }
 
   function renderLog(shell, title, entries, game, channel, privateLog, ctx) {
