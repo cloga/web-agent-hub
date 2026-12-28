@@ -1115,4 +1115,94 @@ describe('createWerewolfController', () => {
 
     controller.unbindGame();
   });
+
+  it('interruptNarration() aborts handleVoiceInput cue/gap immediately and clears pendingTick without speaking next item', async () => {
+    // 1. handleVoiceInput emitCue & waitInterItemGap must abort immediately on interruptNarration()/setFocusPaused(true)
+    const voteGame = makeSampleGame({
+      gameId: 'ww_cue_abort',
+      phase: 'day_vote',
+      revision: 4,
+      isHumanTurn: false,
+      allowedActions: { action: 'vote', validTargets: [{ seatNumber: 2 }] },
+      channels: { public: [{ id: 'mod_after', kind: 'moderator', text: '后续播报。' }] },
+    });
+    const cueStarted = Promise.withResolvers();
+    let cueAborted = false;
+    const spokenCue = [];
+    const cCue = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return voteGame; },
+        async stepGame() { return { game: voteGame, stepped: false }; },
+        async submitHumanAction() { return { game: { ...voteGame, isHumanTurn: false } }; },
+      },
+      speakItem: async (entry) => {
+        spokenCue.push(entry.text);
+        cueStarted.resolve();
+        await new Promise((resolve) => {
+          if (entry.signal?.aborted) { cueAborted = true; return resolve(); }
+          entry.signal?.addEventListener('abort', () => { cueAborted = true; resolve(); }, { once: true });
+        });
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 5000,
+    });
+    await cCue.bindGame('ww_cue_abort', { seedExisting: true, autoStep: false, preferHubTts: false });
+    voteGame.isHumanTurn = true;
+    const startVoice = Date.now();
+    const voicePromise = cCue.handleVoiceInput('投2号');
+    await cueStarted.promise;
+    cCue.interruptNarration();
+    await voicePromise;
+    assert.equal(cueAborted, true, 'interruptNarration must abort handleVoiceInput emitCue');
+    assert.ok(Date.now() - startVoice < 500, 'handleVoiceInput must return immediately without sleeping 5000ms gap');
+    cCue.unbindGame();
+
+    // 2. interruptNarration() clears pendingTick so aborted item #1 does not immediately speak item #2
+    const twoItemGame = makeSampleGame({
+      gameId: 'ww_pending_clear',
+      phase: 'day_discuss',
+      revision: 5,
+      isHumanTurn: false,
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunxiNeural' },
+        { id: 'sp_2', seatId: 'seat_2', seatNumber: 2, voice: 'zh-CN-YunjianNeural' },
+      ],
+      channels: {
+        public: [
+          { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '第一句。' },
+          { id: 'sp_2', kind: 'speech', seatId: 'seat_2', text: '第二句。' },
+        ],
+      },
+    });
+    const firstSpeak = Promise.withResolvers();
+    const spokenTwo = [];
+    const cTwo = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return twoItemGame; },
+        async stepGame() { return { game: twoItemGame, stepped: false }; },
+        async submitHumanAction() { return { game: twoItemGame }; },
+      },
+      speakItem: async (entry) => {
+        spokenTwo.push(entry.text);
+        if (entry.text === '第一句。') {
+          firstSpeak.resolve();
+          await new Promise((resolve) => {
+            if (entry.signal?.aborted) return resolve();
+            entry.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        }
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    await cTwo.bindGame('ww_pending_clear', { seedExisting: false, autoStep: false, preferHubTts: false });
+    await firstSpeak.promise;
+    // Arm pendingTick while tick() is active (simulating dialog release during active tick)
+    cTwo.setFocusPaused(false);
+    // Hardware interruptNarration must abort item #1 AND clear pendingTick so item #2 does not start immediately
+    cTwo.interruptNarration();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(spokenTwo, ['第一句。']);
+    cTwo.unbindGame();
+  });
 });

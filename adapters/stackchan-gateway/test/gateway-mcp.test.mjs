@@ -1149,7 +1149,7 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
           ...currentGame,
           phase: 'day_discuss',
           revision: 2,
-          isHumanTurn: true,
+          isHumanTurn: false,
           channels: { public: [{ id: 'mod_day1', kind: 'moderator', text: '天亮了，继续游戏。' }] },
         };
         return { ok: true, stepped: true, game: currentGame };
@@ -1167,7 +1167,7 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
   dev.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
   await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
 
-  const bound = await gateway.bindWerewolf('ww_barge_1', { autoStep: true, seedExisting: true, preferHubTts: false });
+  const bound = await gateway.bindWerewolf('ww_barge_1', { autoStep: false, seedExisting: true, preferHubTts: false });
   assert.equal(bound.ok, true);
 
   // Trigger an in-flight AI stepGame
@@ -1194,5 +1194,34 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
   await stepPromise;
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('天亮了'));
   assert.equal(stepCalls, 1);
+
+  // Regression: abort during active dialog + 15ms gap before next listen:start must NOT drop queued Werewolf narration
+  currentGame = {
+    ...currentGame,
+    revision: 3,
+    isHumanTurn: false,
+    channels: {
+      public: [
+        ...currentGame.channels.public,
+        { id: 'mod_queued_after_abort', kind: 'moderator', text: '排队播报不能丢。' },
+      ],
+    },
+  };
+  dev.textMessages.length = 0;
+  // Enter dialog #2 (focusPaused=true), then receive abort followed 15ms later by listen:start
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  await new Promise((r) => setTimeout(r, 15));
+  const spokenCountBeforeAbort = gateway.getWerewolfState().spokenCount;
+  dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 15));
+  // Queued narration must NOT have been consumed or emitted in the 15ms abort->listen:start gap
+  assert.equal(gateway.getWerewolfState().spokenCount, spokenCountBeforeAbort);
+  assert.equal(dev.textMessages.some((m) => m.type === 'tts' && m.state === 'start'), false);
+
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  dev.sendJson({ type: 'listen', state: 'stop', text: '再问一句' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('我在呢'));
+  // After dialog #2 finishes, the queued Werewolf narration plays completely intact
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('排队播报不能丢'));
 });
 
