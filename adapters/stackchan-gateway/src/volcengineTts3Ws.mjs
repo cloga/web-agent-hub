@@ -1,72 +1,31 @@
 import crypto from 'node:crypto';
+import {
+  DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_MODEL,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
+  isTrustedVolcengineHost,
+  isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
+  parseTrustedVolcengineTts3WsBase,
+  parseTrustedVolcengineTts3HttpBase,
+} from './volcengineEndpoints.mjs';
 
-export const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
-export const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
-export const DEFAULT_VOLCENGINE_TTS3_MODEL = 'doubao-seed-tts-3.0';
-export const DEFAULT_VOLCENGINE_TTS3_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
+export {
+  DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_MODEL,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
+  isTrustedVolcengineHost,
+  isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
+  parseTrustedVolcengineTts3WsBase,
+  parseTrustedVolcengineTts3HttpBase,
+};
 
-const VOLCENGINE_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
 const DEFAULT_CONNECT_TIMEOUT_MS = 8_000;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 15_000;
 const DEFAULT_PREWARM_IDLE_TIMEOUT_MS = 25_000;
-
-export function isVolcengineTts3Voice(voice) {
-  return /_v3_uranus_/i.test(String(voice || '').trim());
-}
-
-export function resolveVolcengineTts3Voice(voice, fallback = DEFAULT_VOLCENGINE_TTS3_VOICE) {
-  const clean = String(voice || '').trim();
-  if (isVolcengineTts3Voice(clean)) return clean;
-  const cleanFallback = String(fallback || '').trim();
-  return isVolcengineTts3Voice(cleanFallback) ? cleanFallback : DEFAULT_VOLCENGINE_TTS3_VOICE;
-}
-
-function isTrustedVolcengineHost(hostname) {
-  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
-  if (!host) return false;
-  return host === 'openspeech.bytedance.com'
-    || VOLCENGINE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
-}
-
-export function parseTrustedVolcengineTts3WsBase(rawUrl, { allowLoopbackWs = false } = {}) {
-  const clean = String(rawUrl || '').trim();
-  if (!clean) return DEFAULT_VOLCENGINE_TTS3_WS_BASE;
-  let parsed;
-  try {
-    parsed = new URL(clean);
-  } catch {
-    return '';
-  }
-  if (parsed.username || parsed.password || !parsed.hostname) return '';
-  const host = parsed.hostname.toLowerCase();
-  if (parsed.protocol === 'wss:' && isTrustedVolcengineHost(host)) {
-    return parsed.toString().replace(/\/+$/, '');
-  }
-  if (allowLoopbackWs && parsed.protocol === 'ws:' && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) {
-    return parsed.toString().replace(/\/+$/, '');
-  }
-  return '';
-}
-
-export function parseTrustedVolcengineTts3HttpBase(rawUrl, { allowLoopbackHttp = false } = {}) {
-  const clean = String(rawUrl || '').trim();
-  if (!clean) return DEFAULT_VOLCENGINE_TTS3_HTTP_BASE;
-  let parsed;
-  try {
-    parsed = new URL(clean);
-  } catch {
-    return '';
-  }
-  if (parsed.username || parsed.password || !parsed.hostname) return '';
-  const host = parsed.hostname.toLowerCase();
-  if (parsed.protocol === 'https:' && isTrustedVolcengineHost(host)) {
-    return parsed.toString().replace(/\/+$/, '');
-  }
-  if (allowLoopbackHttp && parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) {
-    return parsed.toString().replace(/\/+$/, '');
-  }
-  return '';
-}
 
 function makeWsError(message, { code = 'SPEECH_UPSTREAM_ERROR', status = null, closeCode = null } = {}) {
   const err = new Error(message);

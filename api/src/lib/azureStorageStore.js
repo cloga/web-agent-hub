@@ -64,7 +64,7 @@ class AzureStorageStore {
   async getHumanDecisions() { return (await this._getJsonRow(HUMAN_DECISIONS_ROW, 'Human decisions')) || { etag: undefined, value: { items: {} } }; }
   saveHumanDecisions(expectedEtag, value) { return this._saveJsonRow(HUMAN_DECISIONS_ROW, expectedEtag, value); }
   async getCapabilityVault() { return (await this._getJsonRow(CAPABILITY_VAULT_ROW, 'Capability vault')) || { etag: undefined, value: { keys: {} } }; }
-  saveCapabilityVault(expectedEtag, value) { return this._saveJsonRow(CAPABILITY_VAULT_ROW, expectedEtag, value); }
+  async saveCapabilityVault(expectedEtag, value) { return (await this._saveJsonRow(CAPABILITY_VAULT_ROW, expectedEtag, value)) ? (this._capabilityVaultVersion = (this._capabilityVaultVersion || 0) + 1, true) : false; }
 
   async getWatchBatchSet(sessionId) {
     await this._ensureInit();

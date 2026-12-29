@@ -2,10 +2,13 @@
 
 const crypto = require('node:crypto');
 const { checkMaskedSecrets, validateCapabilityKey } = require('./capabilityValidator');
+const { getCapabilityVaultCatalog } = require('./capabilityRegistry');
 
 const VAULT_SCRYPT_SALT = 'web-agent-hub-capability-vault-v1';
 const CAS_MAX_RETRIES = 4;
 const MAX_FIELD_LENGTH = 2048;
+const DEFAULT_VAULT_CACHE_TTL_MS = 30_000;
+const MAX_VAULT_CACHE_TTL_MS = 300_000;
 
 const KEY_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 const RESERVED_KEY_IDS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -40,6 +43,46 @@ const CAPABILITY_KEY_TEMPLATES = Object.freeze({
 });
 
 const derivedKeyCache = new Map();
+const vaultReadCache = new WeakMap();
+
+function resolveVaultCacheTtlMs(env = process.env, explicitTtlMs = undefined) {
+  const raw = explicitTtlMs !== undefined ? explicitTtlMs : env?.HUB_VAULT_CACHE_TTL_MS;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_VAULT_CACHE_TTL_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_VAULT_CACHE_TTL_MS, Math.trunc(n));
+}
+
+function invalidateVaultCache(store) {
+  if (store && typeof store === 'object') {
+    vaultReadCache.delete(store);
+  }
+}
+
+async function readVaultWithCache(store, { env = process.env, now = Date.now(), ttlMs, bypassCache = false } = {}) {
+  const effectiveTtl = bypassCache ? 0 : resolveVaultCacheTtlMs(env, ttlMs);
+  const storeVersion = store?._capabilityVaultVersion;
+  if (effectiveTtl > 0 && store && typeof store === 'object') {
+    const cached = vaultReadCache.get(store);
+    if (
+      cached
+      && cached.storeVersion === storeVersion
+      && (now - cached.fetchedAt) >= 0
+      && (now - cached.fetchedAt) < effectiveTtl
+    ) {
+      return cached.snapshot;
+    }
+  }
+  const snapshot = await store.getCapabilityVault();
+  if (effectiveTtl > 0 && store && typeof store === 'object') {
+    vaultReadCache.set(store, {
+      snapshot,
+      fetchedAt: now,
+      storeVersion: store._capabilityVaultVersion,
+    });
+  }
+  return snapshot;
+}
 
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -189,7 +232,7 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
     const decrypted = entry && vaultReady ? decryptFields(entry.encrypted, secretMaterial) : null;
     return projectMaskedItem(keyId, entry, decrypted);
   });
-  return { ok: true, vaultReady, keys };
+  return { ok: true, vaultReady, keys, catalog: getCapabilityVaultCatalog() };
 }
 
 async function upsertCapabilityKey(
@@ -243,6 +286,7 @@ async function upsertCapabilityKey(
 
     vault.keys[cleanKeyId] = entry;
     if (await store.saveCapabilityVault(current?.etag, { keys: { ...vault.keys } })) {
+      invalidateVaultCache(store);
       return { ok: true, key: projectMaskedItem(cleanKeyId, entry, merged) };
     }
   }
@@ -335,6 +379,7 @@ async function testCapabilityKey(
     const updatedEntry = { ...existing, verified: val.verified };
     vault.keys[cleanKeyId] = updatedEntry;
     if (await store.saveCapabilityVault(current?.etag, { keys: { ...vault.keys } })) {
+      invalidateVaultCache(store);
       return {
         ok: true,
         keyId: cleanKeyId,
@@ -359,13 +404,14 @@ async function deleteCapabilityKey(store, { keyId, env = process.env } = {}) {
     if (!vault.keys[cleanKeyId]) return { ok: true, deleted: false, keyId: cleanKeyId };
     delete vault.keys[cleanKeyId];
     if (await store.saveCapabilityVault(current?.etag, { keys: { ...vault.keys } })) {
+      invalidateVaultCache(store);
       return { ok: true, deleted: true, keyId: cleanKeyId };
     }
   }
   return fail(409, 'CONFLICT', 'Concurrent vault update conflict. Please retry.');
 }
 
-async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
+async function resolveSpeechEnvWithVault(store, baseEnv = process.env, { now = Date.now(), ttlMs, bypassCache = false } = {}) {
   const overlay = { ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : {}) };
   for (const key of SPEECH_ENV_KEYS) delete overlay[key];
   delete overlay.__speechVaultError;
@@ -394,7 +440,7 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
 
   let current;
   try {
-    current = await store.getCapabilityVault();
+    current = await readVaultWithCache(store, { env: baseEnv, now, ttlMs, bypassCache });
   } catch (err) {
     overlay.__speechVaultError = {
       status: 503,
@@ -429,12 +475,12 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
   return overlay;
 }
 
-async function resolveCapabilityKeyFields(store, keyId, env = process.env) {
+async function resolveCapabilityKeyFields(store, keyId, env = process.env, { now = Date.now(), ttlMs, bypassCache = false } = {}) {
   const cleanKeyId = sanitizeKeyId(keyId);
   if (!cleanKeyId || !store || typeof store.getCapabilityVault !== 'function') return null;
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return null;
-  const current = await store.getCapabilityVault();
+  const current = await readVaultWithCache(store, { env, now, ttlMs, bypassCache });
   const entry = normalizeVault(current?.value).keys[cleanKeyId];
   if (!entry?.encrypted) return null;
   return decryptFields(entry.encrypted, secretMaterial);
@@ -442,12 +488,14 @@ async function resolveCapabilityKeyFields(store, keyId, env = process.env) {
 
 module.exports = {
   CAPABILITY_KEY_TEMPLATES,
+  DEFAULT_VAULT_CACHE_TTL_MS,
   SPEECH_ENV_KEYS,
   getVaultSecretMaterial,
   encryptFields,
   decryptFields,
   maskSecret,
   sanitizeKeyId,
+  invalidateVaultCache,
   listCapabilityKeys,
   upsertCapabilityKey,
   testCapabilityKey,

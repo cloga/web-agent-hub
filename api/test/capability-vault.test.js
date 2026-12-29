@@ -1338,3 +1338,99 @@ test('volcengine_billing vault validation rejects invalid credentials and persis
   assert.equal(rejected.status, 422);
   assert.equal(rejected.checks?.billingApi?.ok, false);
 });
+
+test('Slice 1: Vault 30s TTL read cache avoids redundant store hits, invalidates immediately on writes/expiry, and listCapabilityKeys exposes SSOT catalog', async () => {
+  const { DEFAULT_VAULT_CACHE_TTL_MS, invalidateVaultCache, resolveCapabilityKeyFields } = require('../src/lib/capabilityVault');
+  const { SPEECH_VOICE_CATALOG, VOLCENGINE_REALTIME_MODELS } = require('../src/lib/capabilityRegistry');
+  assert.equal(DEFAULT_VAULT_CACHE_TTL_MS, 30_000);
+
+  const env = makeEnv();
+  const store = new MemoryStore();
+  let getCalls = 0;
+  const origGet = store.getCapabilityVault.bind(store);
+  store.getCapabilityVault = async (...args) => {
+    getCalls += 1;
+    return origGet(...args);
+  };
+
+  // Seed azure_speech via upsert
+  await upsertCapabilityKey(store, {
+    keyId: 'azure_speech',
+    fields: { key: 'cached-azure-key-1111', region: 'eastus' },
+    updatedBy: 'owner',
+    env,
+    fetchImpl: makeAzureStsOkFetch(),
+  });
+  getCalls = 0;
+
+  const t0 = 1_700_000_000_000;
+  const first = await resolveSpeechEnvWithVault(store, env, { now: t0 });
+  assert.equal(first.HUB_AZURE_SPEECH_KEY, 'cached-azure-key-1111');
+  assert.equal(getCalls, 1);
+
+  // Within 30s TTL -> zero additional store reads across both resolveSpeechEnvWithVault and resolveCapabilityKeyFields
+  const second = await resolveSpeechEnvWithVault(store, env, { now: t0 + 15_000 });
+  assert.equal(second.HUB_AZURE_SPEECH_KEY, 'cached-azure-key-1111');
+  const fields = await resolveCapabilityKeyFields(store, 'azure_speech', env, { now: t0 + 29_999 });
+  assert.equal(fields.key, 'cached-azure-key-1111');
+  assert.equal(getCalls, 1);
+
+  // After 30s TTL -> refreshes from store
+  const expired = await resolveSpeechEnvWithVault(store, env, { now: t0 + 30_000 });
+  assert.equal(expired.HUB_AZURE_SPEECH_KEY, 'cached-azure-key-1111');
+  assert.equal(getCalls, 2);
+
+  // Write invalidates cache immediately even at the same timestamp
+  await upsertCapabilityKey(store, {
+    keyId: 'azure_speech',
+    fields: { key: 'updated-azure-key-2222', region: 'westus2' },
+    updatedBy: 'owner',
+    env,
+    fetchImpl: makeAzureStsOkFetch(),
+  });
+  getCalls = 0;
+  const afterWrite = await resolveSpeechEnvWithVault(store, env, { now: t0 + 30_001 });
+  assert.equal(afterWrite.HUB_AZURE_SPEECH_KEY, 'updated-azure-key-2222');
+  assert.equal(afterWrite.HUB_AZURE_SPEECH_REGION, 'westus2');
+  assert.equal(getCalls, 1);
+
+  // Direct store.saveCapabilityVault mutation also invalidates via _capabilityVaultVersion
+  const snap = await origGet();
+  await store.saveCapabilityVault(snap.etag, { keys: {} });
+  const afterDirectMutate = await resolveSpeechEnvWithVault(store, env, { now: t0 + 30_002 });
+  assert.equal(afterDirectMutate.HUB_AZURE_SPEECH_KEY, undefined);
+  assert.equal(getCalls, 2);
+
+  // Explicit invalidateVaultCache works cleanly
+  invalidateVaultCache(store);
+  await resolveSpeechEnvWithVault(store, env, { now: t0 + 30_003 });
+  assert.equal(getCalls, 3);
+
+  // Errors are never cached
+  const flakyStore = {
+    calls: 0,
+    async getCapabilityVault() {
+      this.calls += 1;
+      if (this.calls === 1) throw new Error('transient table timeout');
+      return { etag: '1', value: { keys: {} } };
+    },
+  };
+  const errOverlay = await resolveSpeechEnvWithVault(flakyStore, env, { now: t0 });
+  assert.equal(errOverlay.__speechVaultError?.code, 'VAULT_READ_FAILED');
+  const recovered = await resolveSpeechEnvWithVault(flakyStore, env, { now: t0 + 100 });
+  assert.equal(recovered.__speechVaultError, undefined);
+  assert.equal(flakyStore.calls, 2);
+
+  // listCapabilityKeys exposes canonical SSOT catalog for Vault UI dropdowns
+  const listed = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
+  assert.equal(listed.status, 200);
+  assert.deepEqual(
+    listed.jsonBody.catalog.speech.volcengine.voices.map((v) => v.id),
+    SPEECH_VOICE_CATALOG.volcengine.map((v) => v.id),
+  );
+  assert.deepEqual(
+    listed.jsonBody.catalog.speech.volcengine.realtimeModels.map((m) => m.id),
+    VOLCENGINE_REALTIME_MODELS.map((m) => m.id),
+  );
+  assert.ok(listed.jsonBody.catalog.capabilities['speech.tts']);
+});

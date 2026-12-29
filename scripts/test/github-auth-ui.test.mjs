@@ -2941,12 +2941,15 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         let testedVolcBody = null;
         let savedVolcPutBody = null;
         let failVolcSave = true;
+        const requireForCatalog = createRequire(import.meta.url);
+        const { getCapabilityVaultCatalog } = requireForCatalog('../../api/src/lib/capabilityRegistry.js');
         await page.route('**/api/capabilities/keys', (route) => route.fulfill({
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
             ok: true,
             vaultReady: true,
+            catalog: getCapabilityVaultCatalog(),
             keys: [
               {
                 keyId: 'azure_speech',

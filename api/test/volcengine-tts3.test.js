@@ -57,6 +57,11 @@ test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEnd
 
   const vaultSecret = 'test-vault-secret-0123456789abcdef';
   const store = new MemoryStore();
+  await store.saveDeviceRegistry(undefined, {
+    devices: {
+      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
+    },
+  });
   await store.saveCapabilityVault(undefined, {
     keys: {
       volcengine_speech: {

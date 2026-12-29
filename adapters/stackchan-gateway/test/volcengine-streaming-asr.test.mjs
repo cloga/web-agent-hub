@@ -553,3 +553,41 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
   }), {});
   assert.equal(denoiseCalls, 1, 'enrolled voiceprint profiles must run upfront denoise + speaker identification');
 });
+
+test('SSRF guardrail: volcengineStreamingAsr rejects untrusted wss hosts, IP literals, credentials, and loopback ws unless opted in', async () => {
+  const { parseTrustedVolcengineRealtimeUrl } = await import('../src/volcengineStreamingAsr.mjs');
+  assert.equal(
+    parseTrustedVolcengineRealtimeUrl('wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime'),
+    'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
+  );
+  assert.equal(
+    parseTrustedVolcengineRealtimeUrl('wss://asr.cn-shanghai.volces.com/api/v3/speech-to-text/realtime'),
+    'wss://asr.cn-shanghai.volces.com/api/v3/speech-to-text/realtime',
+  );
+  assert.equal(parseTrustedVolcengineRealtimeUrl('wss://attacker.example/realtime'), '');
+  assert.equal(parseTrustedVolcengineRealtimeUrl('wss://169.254.169.254/latest'), '');
+  assert.equal(parseTrustedVolcengineRealtimeUrl('wss://user:pass@openspeech.bytedance.com/api/v3/speech-to-text/realtime'), '');
+  assert.equal(parseTrustedVolcengineRealtimeUrl('ws://127.0.0.1:8787/realtime'), '');
+  assert.equal(
+    parseTrustedVolcengineRealtimeUrl('ws://127.0.0.1:8787/realtime', { allowLoopbackWs: true }),
+    'ws://127.0.0.1:8787/realtime',
+  );
+
+  // Untrusted dynamic auth endpoint fails closed without opening a WebSocket
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+  const session = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'volc-key', model: 'seed-asr-realtime-2.0' },
+    resolveAuth: async () => ({
+      apiKey: 'volc-key',
+      endpoint: 'wss://evil.attacker.example/exfil',
+    }),
+    WebSocketImpl: FakeWebSocket,
+    logger: { warn() {} },
+  });
+  await flushMicrotasks();
+  const result = await session.finish();
+  assert.equal(instances.length, 0, 'WebSocket must never be constructed for untrusted endpoint');
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'UNTRUSTED_ENDPOINT');
+});

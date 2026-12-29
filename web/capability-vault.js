@@ -14,22 +14,22 @@
   };
   const VALIDATED_KEYS = new Set(['azure_speech', 'volcengine_speech', 'volcengine_billing']);
   const CHECK_LABELS = { sts: 'Azure STS 鉴权', realtimeAsr: '实时 ASR', tts: '语音合成 TTS', billingApi: '费用中心 OpenAPI' };
-  const VOLCENGINE_VOICES = [
-    { value: '', label: '默认（团子 3.0 · 双向流式 · 甜美自然 · 女）' },
-    { value: 'multi_female_tuanzi_v3_uranus_bigtts', label: '团子 3.0（双向流式 · 甜美自然 · 女）' },
-    { value: 'multi_female_wenrouxiaoya_v3_uranus_bigtts', label: '温柔小雅 3.0（双向流式 · 温柔亲切 · 女）' },
-    { value: 'multi_female_wenroushunv_v3_uranus_bigtts', label: '温柔淑女 3.0（双向流式 · 知性大方 · 女）' },
-    { value: 'multi_male_taocheng_v3_uranus_bigtts', label: '小天 3.0（双向流式 · 清朗自然 · 男）' },
-    { value: 'multi_male_yangguangqingnian_v3_uranus_bigtts', label: '阳光青年 3.0（双向流式 · 阳光活力 · 男）' },
-    { value: 'multi_female_chunribu_v3_uranus_bigtts', label: '春日部姐姐 3.0（双向流式 · 活泼陪聊 · 女）' },
-    { value: 'multi_male_kailangdidi_v3_uranus_bigtts', label: '开朗弟弟 3.0（双向流式 · 开朗少年 · 男）' },
-    { value: 'multi_male_jamie_v3_uranus_bigtts', label: 'Jamie 3.0（双向流式 · 美式英语 · 男）' },
-  ];
-  const VOLCENGINE_REALTIME_MODELS = [
-    { value: '', label: '默认（seed-asr-realtime-2.0 · ¥1/小时）' },
-    { value: 'seed-asr-realtime-2.0', label: 'seed-asr-realtime-2.0（标准转写 · ¥1/小时）' },
-    { value: 'seed-asr-realtime-2.5-261225', label: 'seed-asr-realtime-2.5-261225（支持智能整理）' },
-  ];
+  let liveCatalog = null;
+
+  function buildCatalogSelectOptions(keyId, fieldName) {
+    if (keyId !== 'volcengine_speech') return null;
+    const volc = liveCatalog?.speech?.volcengine;
+    const isVoice = fieldName === 'defaultVoice';
+    const items = Array.isArray(isVoice ? volc?.voices : volc?.realtimeModels) ? (isVoice ? volc.voices : volc.realtimeModels) : [];
+    const defId = isVoice ? volc?.defaultVoice : volc?.defaultRealtimeModel;
+    const defEntry = items.find((item) => item && item.id === defId);
+    const fallbackLabel = isVoice ? '默认（使用 Hub 推荐 3.0 音色）' : '默认（使用 Hub 推荐流式 ASR 模型）';
+    return [
+      { value: '', label: defEntry ? `默认（${defEntry.label}）` : fallbackLabel },
+      ...items.filter((x) => x && typeof x.id === 'string' && x.id.trim()).map((x) => ({ value: x.id.trim(), label: String(x.label || x.id).trim() })),
+    ];
+  }
+
   const BUILT_IN = {
     azure_speech: {
       label: 'Azure Speech (TTS / STT)',
@@ -42,10 +42,7 @@
       advancedFields: ['realtimeEndpoint'],
       ignoredFields: ['asrResourceId'],
       secret: ['apiKey'],
-      selectOptions: {
-        defaultVoice: VOLCENGINE_VOICES,
-        realtimeModel: VOLCENGINE_REALTIME_MODELS,
-      },
+      selectFields: ['defaultVoice', 'realtimeModel'],
     },
     volcengine_billing: { label: '火山引擎费用 (Billing OpenAPI)', fields: ['accessKeyId', 'secretAccessKey', 'dailyBudget'], secret: ['secretAccessKey'] },
     deepseek: { label: 'DeepSeek API', fields: ['apiKey', 'baseUrl'], secret: ['apiKey'] },
@@ -97,13 +94,13 @@
     }
     if (names.length === 0) { names.push('apiKey'); secretSet.add('apiKey'); }
     const advancedSet = new Set(Array.isArray(tpl?.advancedFields) ? tpl.advancedFields : []);
-    const selectMap = tpl?.selectOptions || {};
+    const selectFields = new Set(Array.isArray(tpl?.selectFields) ? tpl.selectFields : []);
     return names.map((name) => ({
       name,
       label: FIELD_LABELS[name] || name,
       secret: secretSet.has(name),
       advanced: advancedSet.has(name),
-      options: Array.isArray(selectMap[name]) ? selectMap[name] : null,
+      options: selectFields.has(name) ? buildCatalogSelectOptions(item.keyId, name) : null,
       placeholder: PLACEHOLDERS[name] || '',
     }));
   }
@@ -761,6 +758,7 @@
         }
         const data = await res.json().catch(() => null);
         if (!data || !Array.isArray(data.keys)) { setVisible(false); return null; }
+        if (data.catalog && typeof data.catalog === 'object') liveCatalog = data.catalog;
         setVisible(true);
         render(data.keys);
         return data.keys;

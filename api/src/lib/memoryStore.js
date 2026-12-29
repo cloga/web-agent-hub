@@ -46,7 +46,7 @@ class MemoryStore {
   async getHumanDecisions() { return structuredClone(this.#jsonSlots.get('humanDecisions')) || { etag: undefined, value: { items: {} } }; }
   async saveHumanDecisions(expectedEtag, value) { return this.#saveJsonSlot('humanDecisions', expectedEtag, value); }
   async getCapabilityVault() { return structuredClone(this.#jsonSlots.get('capabilityVault')) || { etag: undefined, value: { keys: {} } }; }
-  async saveCapabilityVault(expectedEtag, value) { return this.#saveJsonSlot('capabilityVault', expectedEtag, value); }
+  async saveCapabilityVault(expectedEtag, value) { return this.#saveJsonSlot('capabilityVault', expectedEtag, value) ? (this._capabilityVaultVersion = (this._capabilityVaultVersion || 0) + 1, true) : false; }
 
   async getWatchBatchSet(sessionId) {
     return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });

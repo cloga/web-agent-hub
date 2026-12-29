@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { resolveSpeechEnvWithVault } = require('../lib/capabilityVault');
+const { isStackChanKind } = require('../lib/deviceRelayProjection');
 const {
   MAX_STT_AUDIO_BYTES,
   getSpeechCapabilities,
@@ -207,6 +208,48 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
   });
 }
 
+async function isAuthorizedVolcengineTokenHost(store, hostAuth, env = process.env) {
+  const hostId = String(hostAuth?.hostId || '').trim();
+  if (!hostId) return false;
+
+  const allowList = String(env?.HUB_SPEECH_TOKEN_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (allowList.includes(hostId)) return true;
+
+  let agentNode = hostAuth.agentNode || null;
+  if (!agentNode && store && typeof store.getAgentNode === 'function') {
+    agentNode = await store.getAgentNode(hostId).catch(() => null);
+  }
+  if (agentNode && typeof agentNode === 'object') {
+    const adapterType = String(agentNode.adapterType || '').trim().toLowerCase();
+    if (
+      adapterType === 'stackchan-gateway'
+      || agentNode.capabilities?.speechGateway === true
+      || agentNode.capabilities?.speechToken === true
+    ) {
+      return true;
+    }
+  }
+
+  if (store && typeof store.getDeviceRegistry === 'function') {
+    const registry = await store.getDeviceRegistry().catch(() => null);
+    const devices = registry?.value?.devices;
+    if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
+      const ownsSpeechDevice = Object.values(devices).some(
+        (record) => record
+          && typeof record === 'object'
+          && record.hostId === hostId
+          && isStackChanKind(record.kind),
+      );
+      if (ownsSpeechDevice) return true;
+    }
+  }
+
+  return false;
+}
+
 async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const activeStore = store || getStore(env);
   const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
@@ -217,8 +260,22 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
   if (parsed.error) return parsed.error;
 
   const requestedProvider = String(parsed.body.provider || 'azure').trim().toLowerCase() || 'azure';
-  if (requestedProvider === 'volcengine' && !caller.hostAuth && caller.member?.role !== 'owner') {
-    return respond(403, { ok: false, code: 'FORBIDDEN', error: 'Volcengine Realtime ASR credential requires host or owner authentication.' });
+  if (requestedProvider === 'volcengine') {
+    if (!caller.hostAuth) {
+      return respond(403, {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: 'Volcengine direct speech credentials are restricted to authorized speech gateway hosts.',
+      });
+    }
+    const allowedHost = await isAuthorizedVolcengineTokenHost(activeStore, caller.hostAuth, env);
+    if (!allowedHost) {
+      return respond(403, {
+        ok: false,
+        code: 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED',
+        error: 'Host is not authorized to receive direct Volcengine speech credentials.',
+      });
+    }
   }
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);

@@ -809,15 +809,27 @@ test('Token: issues Azure STS token, surfaces rich upstream errors, and rejects 
   assert.equal(called, false);
 });
 
-test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members, and blocks when realtimeAsr capability is unavailable', async () => {
+test('Token: issues Volcengine Realtime ASR credential only to authorized speech gateway hosts, blocks browsers and non-speech hosts, and blocks when realtimeAsr is unavailable', async () => {
   const env = makeEnv({
     HUB_MEMBERS_JSON: JSON.stringify([
       { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
       { memberId: 'guest', role: 'member', allowedHosts: ['host-alpha'] },
     ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'host-alpha': 'host-fixture-pass',
+      'host-coding-only': 'coding-host-pass',
+      'host-allowlisted': 'allowlisted-host-pass',
+    }),
+    HUB_SPEECH_TOKEN_ALLOWED_HOSTS: 'host-allowlisted',
   });
   const store = await makeConfiguredVaultStore(env, {
     volcengine: { apiKey: 'volc-rt-fixture-key', realtimeModel: 'seed-asr-realtime-2.5-261225' },
+  });
+  // Register host-alpha as owning a StackChan speech device
+  await store.saveDeviceRegistry(undefined, {
+    devices: {
+      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
+    },
   });
 
   const hostRes = await handlePostSpeechToken(
@@ -834,11 +846,35 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
   assert.equal(hostRes.jsonBody.tts3WsEndpoint, 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech');
   assert.equal(hostRes.jsonBody.defaultVoice, 'multi_female_tuanzi_v3_uranus_bigtts');
 
+  // Explicitly allowlisted host also succeeds
+  const allowlistedRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'allowlisted-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(allowlistedRes.status, 200);
+
+  // Ordinary coding host without speech gateway capability or device record -> 403
+  const codingHostRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(codingHostRes.status, 403);
+  assert.equal(codingHostRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Browser/member sessions (BOTH guest AND owner!) must NEVER receive permanent Volcengine master apiKey
+  const ownerRes = await handlePostSpeechToken(
+    makeReq({ memberId: 'owner', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(ownerRes.status, 403);
+  assert.equal(ownerRes.jsonBody.code, 'FORBIDDEN');
+
   const guestRes = await handlePostSpeechToken(
     makeReq({ memberId: 'guest', env, body: { provider: 'volcengine' } }),
     { store, env },
   );
   assert.equal(guestRes.status, 403);
+  assert.equal(guestRes.jsonBody.code, 'FORBIDDEN');
 
   const noRtStore = await makeConfiguredVaultStore(env, {
     volcengine: { apiKey: 'volc-tts-only-key' },
@@ -850,6 +886,11 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
         realtimeAsr: { ok: false, code: 'HTTP_403', status: 403, message: '豆包实时 ASR 鉴权失败（HTTP 403）' },
         tts: { ok: true, code: 'OK', status: 200, message: 'ok' },
       },
+    },
+  });
+  await noRtStore.saveDeviceRegistry(undefined, {
+    devices: {
+      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
     },
   });
   const unavailRes = await handlePostSpeechToken(
