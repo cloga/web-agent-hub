@@ -432,11 +432,12 @@ export function createHubClient({
     return { sessionId, raw };
   }
 
-  async function rolloverSession(sessionId, { reason = 'voice_new_phase' } = {}) {
+  async function rolloverSession(sessionId, { reason = 'voice_new_phase', signal } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/rollover`, {
       method: 'POST',
       body: { reason: String(reason || '').trim().slice(0, 120) },
+      ...(signal ? { signal } : {}),
     });
     const nextId = String(raw?.sessionId || raw?.session?.sessionId || '').trim();
     if (!nextId) throw new Error('Hub /rollover did not return a sessionId.');

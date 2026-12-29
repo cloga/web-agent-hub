@@ -293,6 +293,7 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
 
 test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a session previously reported active', async (t) => {
   const heartbeats = [];
+  const persistedBodies = [];
   let releaseTurn;
   const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
   const bridge = new WebAgentHubBridge({
@@ -307,12 +308,18 @@ test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a sess
         heartbeats.push(JSON.parse(init.body));
         return { ok: true, status: 200, json: async () => ({}) };
       }
+      if (String(url).includes('/messages')) {
+        persistedBodies.push(JSON.parse(init.body));
+      }
       return { ok: true, status: 201, json: async () => ({ message: { messageId: 'm1' } }) };
     },
     runner: {
       async runTurn() {
         await turnGate;
-        return { text: 'ok' };
+        return {
+          text: 'ok',
+          copilotUsage: { currentTokens: 170_000, tokenLimit: 200_000, inputTokens: 12_000, outputTokens: 250 },
+        };
       },
     },
     logger: { log() {}, info() {}, warn() {}, error() {} },
@@ -338,4 +345,11 @@ test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a sess
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(heartbeats.length, 2, 'must immediately clear activeSessionIds after turn finishes');
   assert.deepEqual(heartbeats[1].activeSessionIds, []);
+  assert.equal(persistedBodies.length, 1);
+  assert.deepEqual(persistedBodies[0].sessionUsage, {
+    currentTokens: 170_000,
+    tokenLimit: 200_000,
+    inputTokens: 12_000,
+    outputTokens: 250,
+  });
 });

@@ -613,7 +613,13 @@
         sync();
       }
     };
-    const acceptRecommendation = (sessionId, rec) => {
+    const acceptRecommendation = (sessionId, rec, existing = null, incoming = null) => {
+      if (existing && incoming) {
+        if (Number.isFinite(Number(incoming.journalBytes))) existing.journalBytes = Number(incoming.journalBytes);
+        if (Number.isFinite(Number(incoming.messageCount))) existing.messageCount = Number(incoming.messageCount);
+        if (incoming.phaseProfile !== undefined) existing.phaseProfile = incoming.phaseProfile;
+        if (incoming.compactionState !== undefined) existing.compactionState = incoming.compactionState;
+      }
       const sid = cleanId(sessionId);
       if (!sid) return;
       if (rec && typeof rec === 'object' && rec.recommended === true) recommendations.set(sid, rec);

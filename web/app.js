@@ -11567,10 +11567,6 @@
         if (typeof data.session.relayOnly === 'boolean') existing.relayOnly = data.session.relayOnly;
         if (data.session.adapterLabel) existing.adapterLabel = data.session.adapterLabel;
         if (data.session.dshSessionId && !existing.dshSessionId) existing.dshSessionId = data.session.dshSessionId;
-        if (Number.isFinite(Number(data.session.journalBytes))) existing.journalBytes = Number(data.session.journalBytes);
-        if (Number.isFinite(Number(data.session.messageCount))) existing.messageCount = Number(data.session.messageCount);
-        if (data.session.phaseProfile !== undefined) existing.phaseProfile = data.session.phaseProfile;
-        if (data.session.compactionState !== undefined) existing.compactionState = data.session.compactionState;
         existing.activeBatch = data.session.activeBatch || null;
         existing.chainPhase = data.session.chainPhase || '';
         if (data.session.turnRoots) existing.turnRoots = data.session.turnRoots;
@@ -11581,7 +11577,7 @@
           renderRoomBatchBanner(existing);
         }
       }
-      if (typeof journalBanner !== 'undefined') journalBanner?.acceptRecommendation?.(sessionId, data.rolloverRecommendation || null);
+      if (typeof journalBanner !== 'undefined') journalBanner?.acceptRecommendation?.(sessionId, data.rolloverRecommendation || null, existing, data.session);
       els.chatTitle.textContent = data.session.title || '新对话';
       branding.renderActiveRole(data.session);
       if (data.session.hostId && data.session.hostId !== state.selectedHostId) {

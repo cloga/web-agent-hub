@@ -597,6 +597,19 @@ export async function dispatchTurnWithPhaseFollow({
   }
 }
 
+function sleepAbortable(ms, signal) {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
 export async function maybeAutoRolloverAfterTurn({
   sessionId,
   rolloverRecommendation,
@@ -609,6 +622,9 @@ export async function maybeAutoRolloverAfterTurn({
   if (!rolloverRecommendation?.recommended || !sessionId || typeof hubClient?.rolloverSession !== 'function') {
     return { rolled: false };
   }
+  if (signal?.aborted) {
+    return { rolled: false, reason: 'aborted' };
+  }
   const active = typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null;
   const isManagedSession = Boolean(
     active
@@ -619,9 +635,19 @@ export async function maybeAutoRolloverAfterTurn({
     return { rolled: false, reason: 'not_auto_session' };
   }
   const reason = `auto_${String(rolloverRecommendation.reason || 'direct_phase').slice(0, 40)}`;
+  const checkStillOwner = () => {
+    if (signal?.aborted) return 'aborted';
+    const latest = typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null;
+    if (!latest || latest.sessionId !== sessionId) return 'session_changed';
+    return '';
+  };
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const staleBefore = checkStillOwner();
+    if (staleBefore) return { rolled: false, reason: staleBefore };
     try {
-      const res = await hubClient.rolloverSession(sessionId, { reason });
+      const res = await hubClient.rolloverSession(sessionId, { reason, ...(signal ? { signal } : {}) });
+      const staleAfter = checkStillOwner();
+      if (staleAfter) return { rolled: false, reason: staleAfter };
       if (res?.sessionId) {
         sessionRouter.bindSession(res.sessionId, { alias: 'stackchan', reason: 'auto_direct_phase' });
         logger?.info?.(`[stackchan-gateway] auto directPhase rollover succeeded: ${sessionId} -> ${res.sessionId} (${reason})`);
@@ -629,18 +655,17 @@ export async function maybeAutoRolloverAfterTurn({
       }
       return { rolled: false };
     } catch (err) {
+      const staleErr = checkStillOwner();
+      if (staleErr) return { rolled: false, reason: staleErr };
       if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
         const nextId = String(err.data.nextSessionId).trim();
         sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'auto_direct_phase' });
         return { rolled: true, sessionId: nextId, reason: 'phase_follow' };
       }
-      if (err?.code === 'DIRECT_SESSION_BUSY' && attempt === 0 && !signal?.aborted) {
-        const delay = Math.max(0, Number(busyRetryDelayMs) || 0);
-        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-        const latest = typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null;
-        if (signal?.aborted || !latest || latest.sessionId !== sessionId) {
-          return { rolled: false, reason: 'session_changed' };
-        }
+      if (err?.code === 'DIRECT_SESSION_BUSY' && attempt === 0) {
+        await sleepAbortable(Math.max(0, Number(busyRetryDelayMs) || 0), signal);
+        const staleRetry = checkStillOwner();
+        if (staleRetry) return { rolled: false, reason: staleRetry };
         continue;
       }
       logger?.warn?.(`[stackchan-gateway] auto directPhase rollover skipped: ${err?.message || err}`);

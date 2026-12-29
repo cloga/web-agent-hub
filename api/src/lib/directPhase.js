@@ -65,13 +65,25 @@ async function isSessionBoundToStackChan(store, sessionId) {
     if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return false;
     for (const rec of Object.values(devices)) {
       if (!rec || typeof rec !== 'object' || !isStackChanKind(rec.kind)) continue;
+      const hasServerBinding = Boolean(
+        rec.authorizedGrant
+        || rec.desiredConfig?.activeSession
+        || rec.desiredConfig?.computeBinding,
+      );
+      if (hasServerBinding) {
+        if (
+          rec.authorizedGrant?.allowedSessionId === safeSid
+          || rec.authorizedGrant?.createdSessionId === safeSid
+          || rec.desiredConfig?.activeSession?.sessionId === safeSid
+          || rec.desiredConfig?.computeBinding?.sessionId === safeSid
+        ) {
+          return true;
+        }
+        continue;
+      }
       if (
         rec.activeSession?.sessionId === safeSid
         || rec.computeBinding?.sessionId === safeSid
-        || rec.desiredConfig?.activeSession?.sessionId === safeSid
-        || rec.desiredConfig?.computeBinding?.sessionId === safeSid
-        || rec.authorizedGrant?.allowedSessionId === safeSid
-        || rec.authorizedGrant?.createdSessionId === safeSid
       ) {
         return true;
       }
@@ -476,6 +488,22 @@ async function handleDirectSessionRollover(request) {
   }
 }
 
+async function persistDirectPhaseSessionTelemetry(store, { sessionId, session, body, entry }) {
+  const reportedJournalBytes = normalizeJournalBytes(body?.journalBytes);
+  const compactionPhaseProfile = session?.phaseProfile
+    || (String(session?.compactionState?.thrashPhase || '').trim().toLowerCase() === 'suspended'
+      && await isSessionBoundToStackChan(store, sessionId) ? 'stackchan' : '');
+  const nextCompactionState = require('./compactionDecide').buildSessionCompactionStatePatch(
+    session, body, entry, compactionPhaseProfile ? { phaseProfile: compactionPhaseProfile } : {},
+  );
+  const hasJournalUpdate = reportedJournalBytes !== null && reportedJournalBytes !== session?.journalBytes;
+  if (!hasJournalUpdate && !nextCompactionState) return;
+  await store.updateSession(sessionId, {
+    ...(hasJournalUpdate ? { journalBytes: reportedJournalBytes } : {}),
+    ...(nextCompactionState ? { compactionState: nextCompactionState } : {}),
+  }).catch(() => {});
+}
+
 module.exports = {
   DIRECT_PHASE_PROFILES,
   JOURNAL_WARNING_BYTES,
@@ -486,6 +514,7 @@ module.exports = {
   normalizeDirectPhaseProfile,
   resolveDirectPhaseProfile,
   isSessionBoundToStackChan,
+  persistDirectPhaseSessionTelemetry,
   directPhaseCreateFields,
   normalizeJournalBytes,
   isDirectChatPhaseSession,
