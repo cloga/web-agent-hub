@@ -3061,6 +3061,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           });
         });
 
+        let azureDeviceUri = 'https://login.microsoft.com/device';
         await page.route('**/api/capabilities/azure-speech/device-code', (route) => route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -3068,7 +3069,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             ok: true,
             flowId: 'azsp_0123456789abcdef01234567',
             userCode: 'AZSP-9012',
-            verificationUri: 'https://microsoft.com/devicelogin',
+            verificationUri: azureDeviceUri,
             expiresIn: 900,
             interval: 3,
           }),
@@ -3100,8 +3101,18 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await azureCard.locator('[data-cv-azure-import]').waitFor({ state: 'visible' });
         await azureCard.locator('[data-cv-azure-import]').click();
         await azureCard.locator('.cv-device-code').getByText('AZSP-9012', { exact: true }).waitFor();
-        await azureCard.getByRole('link', { name: '前往 Azure 登录 ↗', exact: true }).waitFor();
+        const azureLoginLink = azureCard.getByRole('link', { name: '前往 Azure 登录 ↗', exact: true });
+        await azureLoginLink.waitFor();
+        assert.equal(await azureLoginLink.getAttribute('href'), 'https://login.microsoft.com/device');
         await azureCard.getByRole('button', { name: '取消', exact: true }).click();
+
+        // Untrusted path/query on login.microsoft.com must not render a login link
+        azureDeviceUri = 'https://login.microsoft.com/device?code=SECRET';
+        await azureCard.locator('[data-cv-azure-import]').click();
+        await azureCard.locator('.cv-device-code').getByText('AZSP-9012', { exact: true }).waitFor();
+        assert.equal(await azureCard.getByRole('link', { name: '前往 Azure 登录 ↗', exact: true }).count(), 0);
+        await azureCard.getByRole('button', { name: '取消', exact: true }).click();
+        azureDeviceUri = 'https://login.microsoft.com/device';
 
         const volcCard = panel.locator('.cv-card[data-key-id="volcengine_speech"]');
         await volcCard.getByText('已验证入库', { exact: true }).waitFor();

@@ -39,15 +39,17 @@ function unsealFlowToken(token, env = process.env) {
   }
 }
 
-function isTrustedVerificationUri(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return false;
+function normalizeTrustedVerificationUri(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
   try {
     const u = new URL(raw.trim());
-    if (u.protocol !== 'https:') return false;
-    const host = u.hostname.toLowerCase();
-    return host === 'microsoft.com' || host === 'www.microsoft.com' || host === 'login.microsoftonline.com';
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return '';
+    const trusted = (['microsoft.com', 'www.microsoft.com', 'aka.ms'].includes(u.hostname) && u.pathname === '/devicelogin')
+      || (u.hostname === 'login.microsoft.com' && u.pathname === '/device')
+      || (u.hostname === 'login.microsoftonline.com' && u.pathname === '/common/oauth2/deviceauth');
+    return trusted ? u.href : '';
   } catch {
-    return false;
+    return '';
   }
 }
 
@@ -103,8 +105,10 @@ async function startAzureSpeechDeviceCode({ memberId, env = process.env, fetchIm
       error: `无法向 Microsoft Entra ID 发起设备码登录（HTTP ${res.status}）${detail ? `：${detail}` : ''}`.slice(0, 280),
     };
   }
-  const verificationUri = String(res.data.verification_uri || res.data.verification_url || 'https://microsoft.com/devicelogin').trim();
-  if (!isTrustedVerificationUri(verificationUri)) {
+  const verificationUri = normalizeTrustedVerificationUri(
+    String(res.data.verification_uri || res.data.verification_url || 'https://login.microsoft.com/device').trim(),
+  );
+  if (!verificationUri) {
     return { ok: false, status: 502, code: 'UNTRUSTED_VERIFICATION_URI', error: 'Entra ID 返回了不受信任的登录链接。' };
   }
   const expiresIn = Math.max(60, Math.min(Math.floor(MAX_FLOW_TTL_MS / 1000), Number(res.data.expires_in) || 900));
