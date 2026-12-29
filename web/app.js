@@ -11,6 +11,7 @@
   const WORKSPACE_FOLD_STORAGE_KEY = 'hub_ws_fold_v1';
   const MACHINE_FOLD_STORAGE_KEY = 'hub_machine_fold_v1';
   const MACHINE_ORDER_STORAGE_KEY = 'hub_machine_order_v1';
+  const SIDEBAR_SECTION_ORDER_STORAGE_KEY = 'hub_sidebar_section_order_v1';
   const AGENT_ORDER_STORAGE_KEY = 'hub_agent_order_v1';
   const WORKSPACE_SESSION_PREVIEW_LIMIT = 6;
   const {
@@ -405,6 +406,7 @@
     sidebarReorderMode: false,
     canReorderSidebar: false,
     pendingSessionRender: false,
+    sidebarSectionOrder: loadStringOrder(SIDEBAR_SECTION_ORDER_STORAGE_KEY),
     machineOrder: loadStringOrder(MACHINE_ORDER_STORAGE_KEY),
     agentOrder: loadStringOrder(AGENT_ORDER_STORAGE_KEY),
     expandedOfflineHosts: new Set(),
@@ -2851,6 +2853,7 @@
     if (!state.canReorderSidebar) return;
     state.sidebarReorderMode = !state.sidebarReorderMode;
     updateSidebarReorderButton();
+    renderSessions();
   }
 
   function hasFoldableSidebarSections() {
@@ -2998,6 +3001,7 @@
     }
     closeSidebarActionMenu();
     const favoriteFocus = document.activeElement?.dataset.favoriteControl;
+    const sectionOrderFocus = document.activeElement?.dataset.sectionOrderFocus;
     els.sessionList.textContent = '';
     const hosts = state.hosts.length > 0
       ? state.hosts
@@ -3046,7 +3050,7 @@
     const activeLoc = (isMachineViewActive && !hasActiveFavorite) ? findActiveSessionLocation() : null;
     const expandedWorkspaceKeys = [];
 
-    // Pinned single Super Master entry at the very top of the sidebar
+    // Single Super Master entry with no child rows.
     const primarySmSession = getCurrentSuperMasterSession();
     const smHighestStatus = primarySmSession
       ? resolveUnifiedSessionStatus({
@@ -4378,14 +4382,19 @@
         if (queue) serverQueue.accept(queue, session.sessionId);
       },
     });
-    for (const section of orderSidebarSections({
+    const topSections = {
       'super-master': smSec,
       projects: projectSection,
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
-    })) {
+    };
+    const canReorderSections = !embedMode && Boolean(state.member);
+    for (const [key, section] of Object.entries(topSections)) {
+      if (canReorderSections && section) section.dataset.sidebarSection = key;
+    }
+    for (const section of orderSidebarSections(topSections, canReorderSections ? state.sidebarSectionOrder : undefined)) {
       els.sessionList.appendChild(section);
     }
 
@@ -4432,9 +4441,25 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
+    state.canReorderSidebar = (canReorderSections && Object.values(topSections).filter(Boolean).length > 1)
+      || orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
+    if (state.sidebarReorderMode && canReorderSections && Object.values(topSections).filter(Boolean).length > 1) {
+      sidebarReorder.bindSidebarSectionReorder(topSections,
+        (key) => key === 'super-master' ? branding.displayRole('chief') : nav(key === 'game-room' ? 'games' : key),
+        (order) => {
+          state.sidebarSectionOrder = order;
+          try {
+            localStorage.setItem(SIDEBAR_SECTION_ORDER_STORAGE_KEY, JSON.stringify(order));
+          } catch (error) {
+            console.warn('[sidebar] Could not save section order', error);
+          }
+        });
+      if (sectionOrderFocus) {
+        els.sessionList.querySelector(`[data-section-order-focus="${CSS.escape(sectionOrderFocus)}"]`)?.focus();
+      }
+    }
     hubFavorites.restoreFocus(favoriteFocus);
   }
 

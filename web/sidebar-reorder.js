@@ -16,8 +16,12 @@
     return [...ordered, ...tail];
   }
 
-  function orderSidebarSections(sections) {
-    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
+  function normalizeSidebarSectionOrder(savedOrder = []) {
+    return [...new Set([...savedOrder, ...SIDEBAR_SECTION_ORDER])].filter((key) => SIDEBAR_SECTION_ORDER.includes(key));
+  }
+
+  function orderSidebarSections(sections, savedOrder) {
+    return normalizeSidebarSectionOrder(savedOrder).map((key) => sections[key]).filter(Boolean);
   }
 
   function createSidebarReorder(deps) {
@@ -148,7 +152,7 @@
       document.removeEventListener('keydown', onKeyDown, true);
     }
 
-    function openSidebarActionMenu(hostContainerEl, triggerEl, items) {
+    function openSidebarActionMenu(hostContainerEl, triggerEl, items, { focusFirst = false } = {}) {
       const wasSame = activeSidebarMenu && activeSidebarMenu.triggerEl === triggerEl;
       closeSidebarActionMenu();
       if (wasSame || !hostContainerEl || !Array.isArray(items) || items.length === 0) return;
@@ -211,6 +215,7 @@
       document.addEventListener('click', onDocClick, true);
       document.addEventListener('keydown', onKeyDown, true);
       activeSidebarMenu = { menuEl, triggerEl, onDocClick, onKeyDown };
+      if (focusFirst) menuEl.querySelector('button:not(:disabled)')?.focus();
     }
 
     function createSidebarMoreButton({ label, hasUpdate = false, onOpen }) {
@@ -475,9 +480,40 @@
       return button;
     }
 
+    function bindSidebarSectionReorder(sections, labelFor, saveOrder) {
+      const keys = normalizeSidebarSectionOrder(state.sidebarSectionOrder).filter((key) => sections[key]);
+      function commit(key, target, position) {
+        const current = normalizeSidebarSectionOrder(state.sidebarSectionOrder);
+        saveOrder(computeReorderedList(current, [], key, target, position));
+        renderSessions();
+      }
+      for (const [index, key] of keys.entries()) {
+        const header = sections[key].querySelector('.sidebar-section-header, .sm-pinned-top');
+        const label = labelFor(key);
+        const grip = createDragHandleIcon(nav('drag'));
+        const more = createSidebarMoreButton({
+          label: nav('moreActions', label),
+          onOpen: (button) => {
+            const move = (offset, position) => {
+              button.focus({ preventScroll: true });
+              commit(key, keys[index + offset], position);
+            };
+            openSidebarActionMenu(header, button, [
+              { label: nav('up'), disabled: index === 0, onSelect: () => move(-1, 'before') },
+              { label: nav('down'), disabled: index === keys.length - 1, onSelect: () => move(1, 'after') },
+            ], { focusFirst: true });
+          },
+        });
+        more.dataset.sectionOrderFocus = key;
+        header.append(grip, more);
+        bindSidebarReorder({ itemEl: header, dragEl: grip, handleEl: grip, kind: 'section', key, scope: 'top-level', onCommit: commit });
+      }
+    }
+
     return {
       SIDEBAR_SECTION_ORDER,
       computeReorderedList,
+      bindSidebarSectionReorder,
       clearSidebarDragIndicators,
       resolveSidebarDropTarget,
       applySidebarDropIndicator,
