@@ -47,8 +47,9 @@
       selectSession,
       createNewSession,
       toggleSidebar,
-      beginFavoriteLoading,
-      endFavoriteLoading,
+      onBeginFavoriteLoading,
+      setSessionLoading,
+      renderMessages,
       createSidebarSection,
       createSidebarSessionMeta,
       createSidebarLeadingIcon,
@@ -67,7 +68,7 @@
         favorites = {
           member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0,
           error: '', pending: false, collapsed: loadFavoritesCollapsed(), expanded: false,
-          selectedKey: '', itemRevisions: new Map(), openIntent: null, openedBinding: null,
+          selectedKey: '', itemRevisions: new Map(), openIntent: null, openedBinding: null, loadingRollback: null,
         };
       }
       return favorites;
@@ -114,14 +115,47 @@
       return [401, 403].includes(error.status) || error.code === 'FAVORITES_MEMBER_CHANGED';
     }
 
+    function beginFavoriteLoading(view, item) {
+      if (!view.loadingRollback) {
+        view.loadingRollback = {
+          sessionId: state.activeSessionId,
+          messages: Array.isArray(state.messages) ? state.messages.slice() : [],
+          title: els?.chatTitle ? els.chatTitle.textContent : '',
+        };
+      }
+      onBeginFavoriteLoading?.();
+      state.messages = [];
+      if (els?.chatTitle) els.chatTitle.textContent = item?.title || nav('untitled');
+      setSessionLoading?.(true, { timeoutMs: 10000 });
+      renderMessages?.();
+    }
+
+    function endFavoriteLoading(view) {
+      const snap = view.loadingRollback;
+      view.loadingRollback = null;
+      if (snap && state.activeSessionId === snap.sessionId) {
+        state.messages = snap.messages;
+        if (els?.chatTitle) els.chatTitle.textContent = snap.title;
+      }
+      setSessionLoading?.(false);
+      renderMessages?.();
+    }
+
     function invalidateFavoriteAccess(view, message, { key, sessionId } = {}) {
       if (currentFavorites() !== view) return;
       view.applied = ++view.request;
       if (key && !sessionId) {
-        if (view.openIntent?.key === key) view.openIntent = null;
+        if (view.openIntent?.key === key) {
+          view.openIntent = null;
+          endFavoriteLoading(view);
+        }
         if (view.openedBinding?.key === key) view.openedBinding = null;
       } else {
         view.invalidatedThrough = view.applied;
+        if (view.openIntent) {
+          view.openIntent = null;
+          endFavoriteLoading(view);
+        }
         view.openedBinding = null;
       }
       if ((key || sessionId) && view.snapshot) {
@@ -260,7 +294,7 @@
       const intent = view.openIntent = { key: item.key };
       view.error = '';
       toggleSidebar(false);
-      beginFavoriteLoading?.(item);
+      beginFavoriteLoading(view, item);
       try {
         const { session } = await api('/api/sessions', {
           method: 'POST', timeoutMs: 10000,
@@ -270,7 +304,7 @@
           || !view.snapshot?.items.some((entry) => entry.key === item.key)) {
           if (currentFavorites() === view && view.openIntent === intent) {
             view.openIntent = null;
-            endFavoriteLoading?.();
+            endFavoriteLoading(view);
           }
           return;
         }
@@ -284,7 +318,7 @@
         const stillCurrent = view.openIntent === intent;
         if (stillCurrent) {
           view.openIntent = null;
-          endFavoriteLoading?.();
+          endFavoriteLoading(view);
         }
         const message = 'favoriteOpenError';
         if (isFavoriteAccessDenied(error)) {
@@ -527,6 +561,7 @@
       const view = currentFavorites();
       view.selectedKey = favoriteSource;
       view.openIntent = null;
+      view.loadingRollback = null;
     }
 
     function onOffline() {
