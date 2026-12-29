@@ -180,14 +180,13 @@ export function createSpeakerProfileStore({
   let activeMinScore = normalizeMinScore(minScore) ?? DEFAULT_VOICEPRINT_MIN_SCORE;
   const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
-  const hasExplicitGate = gatePolicy !== undefined && gatePolicy !== null && gatePolicy !== '';
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
   let profiles = [];
 
   if (safeStorePath && existsSync(safeStorePath)) {
     try {
       const parsed = JSON.parse(readFileSync(safeStorePath, 'utf8'));
-      if (!hasExplicitGate && VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
+      if (VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
         activeGatePolicy = parsed.gatePolicy;
       }
       const persistedMinScore = normalizeMinScore(parsed?.minScore);
@@ -203,6 +202,7 @@ export function createSpeakerProfileStore({
           samples: Math.max(1, Math.floor(Number(p.samples) || 1)),
           updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
         }));
+      logger?.info?.(`[speaker-profile] restored ${profiles.length} profile(s), gatePolicy=${activeGatePolicy}, minScore=${activeMinScore} from ${safeStorePath}`);
     } catch (err) {
       logger?.warn?.(`[speaker-profile] failed to load ${safeStorePath}: ${err.message}`);
       profiles = [];

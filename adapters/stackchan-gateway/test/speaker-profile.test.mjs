@@ -10,6 +10,7 @@ import {
   extractSpectralVoiceprint,
   createSpeakerProfileStore,
 } from '../src/speakerProfile.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SAMPLE_RATE = 16000;
@@ -293,3 +294,33 @@ test('createSpeakerProfileStore supports externalExtractor and enforces 20-profi
   assert.equal(store.listProfiles().length, 20);
   assert.equal(calls, 21);
 });
+
+test('loadConfigFromEnv defaults voiceprintStorePath to ~/.web-agent-hub/stackchan-voiceprints.json and supports opt-out (#1212)', () => {
+  const defCfg = loadConfigFromEnv({});
+  assert.ok(defCfg.voiceprintStorePath.endsWith('stackchan-voiceprints.json'), `expected default store path, got ${defCfg.voiceprintStorePath}`);
+  assert.equal(loadConfigFromEnv({ STACKCHAN_VOICEPRINT_PATH: '/tmp/custom-vp.json' }).voiceprintStorePath, '/tmp/custom-vp.json');
+  for (const off of ['0', 'false', 'off', 'none', 'no', ' OFF ']) {
+    assert.equal(loadConfigFromEnv({ STACKCHAN_VOICEPRINT_PATH: off }).voiceprintStorePath, '');
+  }
+});
+
+test('createSpeakerProfileStore preserves persisted gatePolicy and minScore across restart even when env default gatePolicy is provided (#1212)', async (t) => {
+  const tmpDir = join(__dirname, `.tmp-speaker-profile-persist-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  t.after(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+  const storePath = join(tmpDir, 'stackchan-voiceprints.json');
+  const s1 = createSpeakerProfileStore({ storePath, gatePolicy: 'tag', minScore: 0.65 });
+  await s1.enroll('Owner', makeVoiceA());
+  s1.setGatePolicy('enrolled_only');
+  s1.setMinScore(0.76);
+
+  // Restart with an explicit env default ('tag' / 0.65) — persisted user choice must win
+  const s2 = createSpeakerProfileStore({ storePath, gatePolicy: 'tag', minScore: 0.65 });
+  assert.equal(s2.getGatePolicy(), 'enrolled_only');
+  assert.equal(s2.getInfo().minScore, 0.76);
+  assert.equal(s2.listProfiles().length, 1);
+  assert.equal(s2.listProfiles()[0].name, 'Owner');
+});
+

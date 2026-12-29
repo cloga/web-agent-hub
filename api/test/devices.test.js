@@ -2310,6 +2310,34 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     });
     assert.equal(badRes.status, 400, `expected 400 for ${JSON.stringify(badPayload)}`);
   }
+
+  // Persisted voiceprintGatePolicy & voiceprintMinScore survive cold-start restoreConfig and new-relay inheritance (#1212)
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'manage_voiceprints', payload: { action: 'set_policy', gatePolicy: 'enrolled_only' } }),
+  })).status, 202);
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'manage_voiceprints', payload: { action: 'set_min_score', minScore: 0.74 } }),
+  })).status, 202);
+
+  const hbRestorePrimary = await handlePostDeviceHeartbeat({
+    headers: cloudHeaders,
+    json: async () => ({ deviceId: 'stackchan', role: 'device', needsConfigRestore: true }),
+  });
+  assert.equal(hbRestorePrimary.status, 200);
+  assert.equal(hbRestorePrimary.jsonBody.restoreConfig.voiceprintGatePolicy, 'enrolled_only');
+  assert.equal(hbRestorePrimary.jsonBody.restoreConfig.voiceprintMinScore, 0.74);
+
+  const hbRestoreRelay = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790', needsConfigRestore: true }),
+  });
+  assert.equal(hbRestoreRelay.status, 200);
+  assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintGatePolicy, 'enrolled_only');
+  assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintMinScore, 0.74);
 });
 
 
