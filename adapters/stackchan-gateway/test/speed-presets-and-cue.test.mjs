@@ -168,6 +168,7 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
     '看下这个 PR 和 issue 报错',
     '搜一下最新新闻',
     '小智，你把自己音量大一点声，音量怎么这么小？',
+    '小智，帮我把声音调轻点儿吧',
     '把灯光调成蓝色吧',
     '抬头看着我',
     '帮我切换成火山语音',
@@ -188,6 +189,11 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
     '你声音挺温柔的',
     '我家宝宝平时作业老写不完，你给他鼓励鼓励',
     '大声朗读这首诗',
+    '你最近怎么样？',
+    '最近怎么了',
+    '我最近情况不太好',
+    '今年春节怎么样',
+    '讲个小火车的故事',
   ]) {
     assert.equal(hasToolIntent(casual), false, `unexpected tool intent: ${casual}`);
   }
