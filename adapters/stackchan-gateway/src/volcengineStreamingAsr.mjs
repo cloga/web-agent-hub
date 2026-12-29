@@ -6,6 +6,7 @@ import {
   DEFAULT_VOLCENGINE_REALTIME_MODEL,
   VOLCENGINE_REALTIME_MODELS,
   resolveVolcengineRealtimeModel,
+  supportsVolcengineNoiseSuppression,
   parseTrustedVolcengineRealtimeUrl,
 } from './volcengineEndpoints.mjs';
 
@@ -14,10 +15,37 @@ export {
   DEFAULT_VOLCENGINE_REALTIME_MODEL,
   VOLCENGINE_REALTIME_MODELS,
   resolveVolcengineRealtimeModel,
+  supportsVolcengineNoiseSuppression,
   parseTrustedVolcengineRealtimeUrl,
 };
 const ALLOWED_DELAYS = new Set(['low', 'medium', 'high']);
 const ALLOWED_MODES = new Set(['transcribe', 'smart']);
+const NOISE_OFF_VALUES = new Set(['0', 'false', 'off', 'no']);
+const NOISE_ON_VALUES = new Set(['1', 'true', 'on', 'yes']);
+const NOISE_OMIT_VALUES = new Set(['omit', 'none']);
+
+export function isVolcengineNoiseSuppressionError(error) {
+  if (typeof error === 'string') return /noise_suppression/i.test(error);
+  if (!error || typeof error !== 'object') return false;
+  return /noise_suppression/i.test(String(error.param || ''))
+    || /noise_suppression/i.test(String(error.message || ''));
+}
+
+export function resolveEffectiveNoiseSuppression(config = {}) {
+  if (config.noiseSuppressionExplicit === true) {
+    return config.noiseSuppression === 0 || config.noiseSuppression === 1
+      ? config.noiseSuppression
+      : null;
+  }
+  if (config.noiseSuppression === 0) return 0;
+  if (config.noiseSuppression === 1) {
+    return supportsVolcengineNoiseSuppression(config.model) ? 1 : null;
+  }
+  if (config.noiseSuppression === null && config.noiseSuppressionExplicit === undefined) {
+    return null;
+  }
+  return supportsVolcengineNoiseSuppression(config.model) ? 1 : null;
+}
 
 function parseWsEndpoint(raw, fallback = DEFAULT_VOLCENGINE_REALTIME_URL, { allowLoopbackWs = false } = {}) {
   return parseTrustedVolcengineRealtimeUrl(raw, { fallback, allowLoopbackWs });
@@ -43,11 +71,18 @@ export function normalizeVolcengineRealtimeConfig(opts = {}) {
   const rawMode = String(opts.mode || 'transcribe').trim().toLowerCase();
   const mode = ALLOWED_MODES.has(rawMode) ? rawMode : 'transcribe';
   const scenario = String(opts.scenario || 'voice_assistant').trim() || 'voice_assistant';
-  let noiseSuppression = null;
-  if (opts.noiseSuppression === 0 || opts.noiseSuppression === '0' || opts.noiseSuppression === false) {
+  let noiseSuppression = supportsVolcengineNoiseSuppression(model) ? 1 : null;
+  let noiseSuppressionExplicit = false;
+  const rawNs = opts.noiseSuppression;
+  if (rawNs === 0 || rawNs === false || (typeof rawNs === 'string' && NOISE_OFF_VALUES.has(rawNs.trim().toLowerCase()))) {
     noiseSuppression = 0;
-  } else if (opts.noiseSuppression === 1 || opts.noiseSuppression === '1' || opts.noiseSuppression === true) {
+    noiseSuppressionExplicit = true;
+  } else if (rawNs === 1 || rawNs === true || (typeof rawNs === 'string' && NOISE_ON_VALUES.has(rawNs.trim().toLowerCase()))) {
     noiseSuppression = 1;
+    noiseSuppressionExplicit = true;
+  } else if (typeof rawNs === 'string' && NOISE_OMIT_VALUES.has(rawNs.trim().toLowerCase())) {
+    noiseSuppression = null;
+    noiseSuppressionExplicit = true;
   }
   const keywords = parseKeywords(opts.keywords);
   return {
@@ -59,6 +94,7 @@ export function normalizeVolcengineRealtimeConfig(opts = {}) {
     mode,
     scenario,
     noiseSuppression,
+    noiseSuppressionExplicit,
     keywords,
     enableItn: opts.enableItn !== false,
     enablePunc: opts.enablePunc !== false,
@@ -76,6 +112,7 @@ export function buildVolcengineSessionCreateEvent({
   config = normalizeVolcengineRealtimeConfig(),
 } = {}) {
   const supportsMode = /2\.5/i.test(config.model);
+  const effectiveNoiseSuppression = resolveEffectiveNoiseSuppression(config);
   const transcription = {
     model: config.model,
     delay: config.delay,
@@ -84,7 +121,7 @@ export function buildVolcengineSessionCreateEvent({
   const requestExt = {
     ...(supportsMode ? { mode: config.mode } : {}),
     recognition_scenario: config.scenario,
-    ...(config.noiseSuppression === 0 || config.noiseSuppression === 1 ? { noise_suppression: config.noiseSuppression } : {}),
+    ...(effectiveNoiseSuppression === 0 || effectiveNoiseSuppression === 1 ? { noise_suppression: effectiveNoiseSuppression } : {}),
     enable_itn: config.enableItn,
     enable_punc: config.enablePunc,
     enable_ddc: config.enableDdc,
@@ -143,6 +180,8 @@ export function startVolcengineRealtimeSession({
   config,
   resolveAuth = null,
   onAuthFailure = null,
+  isNoiseSuppressionDisabled = null,
+  onNoiseSuppressionUnsupported = null,
   audioCodec = null,
   preprocessPcm16 = null,
   createChunkPreprocessState = null,
@@ -184,8 +223,11 @@ export function startVolcengineRealtimeSession({
   let finishCalledAt = null;
   let finalReceivedAt = null;
   let resolvedModel = cfg.model;
+  let effectiveNoiseSuppression = resolveEffectiveNoiseSuppression(cfg);
+  let noiseSuppressionRetried = false;
   let finishWaiter = null;
   let decodeChain = Promise.resolve();
+  const supersededSockets = new WeakSet();
   const pendingRawChunks = [];
   const outboundEvents = [];
   const completedParts = [];
@@ -285,6 +327,178 @@ export function startVolcengineRealtimeSession({
       });
   };
 
+  const openSocket = ({ apiKey, endpoint, omitNoiseSuppression = false }) => {
+    if (aborted || closed) return;
+    let currentWs;
+    try {
+      currentWs = new WebSocketImpl(endpoint, { headers: { 'X-Api-Key': apiKey } });
+    } catch (err) {
+      logger?.warn?.(`[stackchan-gateway] volcengine ASR connect failed: ${err?.message || err}`);
+      failSession(err?.message || 'connect_failed', { code: err?.code });
+      return;
+    }
+    ws = currentWs;
+    bindWsEvents(currentWs, {
+      open: () => {
+        if (ws !== currentWs) return;
+        if (aborted || closed) { closeWsSafely(); return; }
+        try {
+          const skipNs = omitNoiseSuppression || Boolean(isNoiseSuppressionDisabled?.(resolvedModel));
+          const sessionConfig = skipNs
+            ? { ...cfg, model: resolvedModel, noiseSuppression: null, noiseSuppressionExplicit: true }
+            : { ...cfg, model: resolvedModel };
+          effectiveNoiseSuppression = resolveEffectiveNoiseSuppression(sessionConfig);
+          const createEvt = buildVolcengineSessionCreateEvent({
+            eventId: omitNoiseSuppression ? `create_${sessionReqId}_ns_fallback` : `create_${sessionReqId}`,
+            sampleRate,
+            config: sessionConfig,
+          });
+          currentWs.send(JSON.stringify(createEvt));
+        } catch (err) {
+          failSession(err?.message || 'ws_handshake_failed');
+        }
+      },
+      message: (evt) => {
+        if (ws !== currentWs || aborted) return;
+        let msg;
+        try { msg = JSON.parse(decodeWsText(evt)); } catch { return; }
+        if (!msg || typeof msg !== 'object') return;
+        const type = String(msg.type || '');
+        const dur = Number(msg.usage?.audio_duration_ms);
+        if (Number.isFinite(dur) && dur >= 0) serverAudioDurationMs = Math.round(dur);
+
+        if (type === 'session.created') {
+          connectMs = Math.max(0, nowImpl() - startedAt);
+          sessionReady = true;
+          drainOutbound();
+        } else if (type === 'conversation.item.input_audio_transcription.partial') {
+          const partial = String(msg.partial_transcript ?? msg.transcript ?? '').trim();
+          if (partial) {
+            if (firstPartialAt === null) firstPartialAt = nowImpl();
+            if (isPartialFlicker(lastPartial, partial)) partialFlickerCount += 1;
+            lastPartial = partial;
+            partialsCount += 1;
+            const liveText = completedParts.length > 0 ? `${completedParts.join('')}${partial}` : partial;
+            try { onPartial?.(liveText); } catch { /* ignore */ }
+          }
+        } else if (type === 'conversation.item.input_audio_transcription.completed') {
+          const finalText = String(msg.transcript ?? '').trim();
+          if (finalText) {
+            completedParts.push(finalText);
+            lastPartial = '';
+            finalReceivedAt = nowImpl();
+            if (!closeSent) {
+              const liveText = completedParts.join('').trim();
+              if (liveText) {
+                try { onPartial?.(liveText); } catch { /* ignore */ }
+              }
+            }
+          }
+        } else if (type === 'conversation.transcript_edit.completed') {
+          const edited = String(msg.text ?? '').trim();
+          if (edited) {
+            smartEditedParts.push(edited);
+            finalReceivedAt = nowImpl();
+          }
+        } else if (type === 'session.closed') {
+          sessionClosed = true;
+          if (finalReceivedAt === null) finalReceivedAt = nowImpl();
+          resolveWaiter();
+        } else if (type === 'session.failed') {
+          const code = String(msg.error?.code || msg.error?.type || 'session_failed').trim();
+          const detail = String(msg.error?.message || code).trim();
+          if (
+            !sessionReady
+            && !noiseSuppressionRetried
+            && effectiveNoiseSuppression !== null
+            && isVolcengineNoiseSuppressionError(msg.error)
+          ) {
+            noiseSuppressionRetried = true;
+            effectiveNoiseSuppression = null;
+            errorCode = '';
+            errorMessage = '';
+            errorStatus = null;
+            errorUpstreamStatus = null;
+            errorHint = '';
+            logger?.warn?.(
+              `[stackchan-gateway] volcengine ASR rejected noise_suppression (${code}) for ${resolvedModel}; retrying without noise_suppression: ${detail}`,
+            );
+            try { onNoiseSuppressionUnsupported?.({ model: resolvedModel, code, message: detail }); } catch { /* ignore */ }
+            supersededSockets.add(currentWs);
+            ws = null;
+            try { currentWs.close?.(); } catch { /* ignore */ }
+            openSocket({ apiKey, endpoint, omitNoiseSuppression: true });
+            return;
+          }
+          const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
+            ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
+          logger?.warn?.(`[stackchan-gateway] volcengine ASR session.failed (${code}): ${detail}`);
+          if (upStatus === 401 || upStatus === 403 || code === '45000030') {
+            onAuthFailure?.({ code, upstreamStatus: upStatus, message: detail });
+          }
+          failSession(detail, { code, upstreamStatus: upStatus });
+        } else if (type === 'error') {
+          const code = String(msg.error?.code || msg.error?.type || 'volcengine_error').trim();
+          const detail = String(msg.error?.message || code).trim();
+          const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
+            ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
+          recordErrorMeta(detail, { code, upstreamStatus: upStatus });
+          if (upStatus === 401 || upStatus === 403 || code === '45000030') {
+            onAuthFailure?.({ code, upstreamStatus: upStatus, message: detail });
+          }
+          logger?.warn?.(`[stackchan-gateway] volcengine ASR error (${code}): ${detail}`);
+        }
+      },
+      error: (err) => {
+        if (supersededSockets.has(currentWs) || ws !== currentWs) return;
+        const rawErr = err?.error && typeof err.error === 'object' ? err.error : err;
+        const rawMsg = String(rawErr?.message || err?.message || '').trim();
+        const errCode = String(rawErr?.code || err?.code || '').trim();
+        const upStatus = toPositiveInt(rawErr?.statusCode ?? rawErr?.status ?? err?.statusCode ?? err?.status)
+          ?? extractHttpStatusFromText(rawMsg);
+        const detail = rawMsg || (errCode ? `ws_error (${errCode})` : 'ws_error');
+        logger?.warn?.(`[stackchan-gateway] volcengine ASR WS error: ${detail}`);
+        if (upStatus === 401 || upStatus === 403) {
+          onAuthFailure?.({ code: errCode, upstreamStatus: upStatus, message: detail });
+        }
+        failSession(errorMessage || detail, { code: errorCode || errCode, upstreamStatus: errorUpstreamStatus ?? upStatus });
+      },
+      close: (evtOrCode, maybeReason) => {
+        if (supersededSockets.has(currentWs) || ws !== currentWs) return;
+        closed = true;
+        sessionReady = false;
+        const closeCode = typeof evtOrCode === 'number'
+          ? evtOrCode
+          : toPositiveInt(evtOrCode?.code);
+        const rawReason = typeof evtOrCode === 'number'
+          ? (Buffer.isBuffer(maybeReason) ? maybeReason.toString('utf8') : String(maybeReason || ''))
+          : String(evtOrCode?.reason || '');
+        const closeReason = rawReason.trim();
+        const hasRichClose = Boolean(closeReason || (closeCode && closeCode !== 1000 && closeCode !== 1005));
+        if (!sessionClosed && !aborted && (!failedReason || (failedReason === 'ws_error' && hasRichClose))) {
+          let detail = (errorMessage && errorMessage !== 'ws_error') ? errorMessage : '';
+          if (!detail) {
+            if (closeCode && closeCode !== 1000 && closeCode !== 1005) {
+              detail = closeReason ? `ws_closed (${closeCode}: ${closeReason})` : `ws_closed (${closeCode})`;
+            } else if (closeReason) {
+              detail = `ws_closed (${closeReason})`;
+            } else {
+              detail = 'ws_closed';
+            }
+          }
+          const inferredStatus = extractHttpStatusFromText(closeReason);
+          const code = errorCode || (closeCode && closeCode !== 1000 && closeCode !== 1005 ? `ws_${closeCode}` : '');
+          recordErrorMeta(detail, { code, upstreamStatus: inferredStatus });
+          failedReason = errorMessage || detail;
+          if (closeCode === 1008 || closeCode === 4401 || closeCode === 4403 || inferredStatus === 401 || inferredStatus === 403) {
+            onAuthFailure?.({ code, upstreamStatus: inferredStatus || closeCode, message: failedReason });
+          }
+        }
+        resolveWaiter();
+      },
+    });
+  };
+
   const connect = async () => {
     try {
       const auth = typeof resolveAuth === 'function' ? await resolveAuth() : null;
@@ -303,135 +517,7 @@ export function startVolcengineRealtimeSession({
         failSession('untrusted_volcengine_endpoint', { code: 'UNTRUSTED_ENDPOINT' });
         return;
       }
-      ws = new WebSocketImpl(endpoint, { headers: { 'X-Api-Key': apiKey } });
-      bindWsEvents(ws, {
-        open: () => {
-          if (aborted || closed) { closeWsSafely(); return; }
-          try {
-            const createEvt = buildVolcengineSessionCreateEvent({
-              eventId: `create_${sessionReqId}`,
-              sampleRate,
-              config: { ...cfg, model: resolvedModel },
-            });
-            ws.send(JSON.stringify(createEvt));
-          } catch (err) {
-            failSession(err?.message || 'ws_handshake_failed');
-          }
-        },
-        message: (evt) => {
-          if (aborted) return;
-          let msg;
-          try { msg = JSON.parse(decodeWsText(evt)); } catch { return; }
-          if (!msg || typeof msg !== 'object') return;
-          const type = String(msg.type || '');
-          const dur = Number(msg.usage?.audio_duration_ms);
-          if (Number.isFinite(dur) && dur >= 0) serverAudioDurationMs = Math.round(dur);
-
-          if (type === 'session.created') {
-            connectMs = Math.max(0, nowImpl() - startedAt);
-            sessionReady = true;
-            drainOutbound();
-          } else if (type === 'conversation.item.input_audio_transcription.partial') {
-            const partial = String(msg.partial_transcript ?? msg.transcript ?? '').trim();
-            if (partial) {
-              if (firstPartialAt === null) firstPartialAt = nowImpl();
-              if (isPartialFlicker(lastPartial, partial)) partialFlickerCount += 1;
-              lastPartial = partial;
-              partialsCount += 1;
-              const liveText = completedParts.length > 0 ? `${completedParts.join('')}${partial}` : partial;
-              try { onPartial?.(liveText); } catch { /* ignore */ }
-            }
-          } else if (type === 'conversation.item.input_audio_transcription.completed') {
-            const finalText = String(msg.transcript ?? '').trim();
-            if (finalText) {
-              completedParts.push(finalText);
-              lastPartial = '';
-              finalReceivedAt = nowImpl();
-              if (!closeSent) {
-                const liveText = completedParts.join('').trim();
-                if (liveText) {
-                  try { onPartial?.(liveText); } catch { /* ignore */ }
-                }
-              }
-            }
-          } else if (type === 'conversation.transcript_edit.completed') {
-            const edited = String(msg.text ?? '').trim();
-            if (edited) {
-              smartEditedParts.push(edited);
-              finalReceivedAt = nowImpl();
-            }
-          } else if (type === 'session.closed') {
-            sessionClosed = true;
-            if (finalReceivedAt === null) finalReceivedAt = nowImpl();
-            resolveWaiter();
-          } else if (type === 'session.failed') {
-            const code = String(msg.error?.code || msg.error?.type || 'session_failed').trim();
-            const detail = String(msg.error?.message || code).trim();
-            const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
-              ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
-            logger?.warn?.(`[stackchan-gateway] volcengine ASR session.failed (${code}): ${detail}`);
-            if (upStatus === 401 || upStatus === 403 || code === '45000030') {
-              onAuthFailure?.({ code, upstreamStatus: upStatus, message: detail });
-            }
-            failSession(detail, { code, upstreamStatus: upStatus });
-          } else if (type === 'error') {
-            const code = String(msg.error?.code || msg.error?.type || 'volcengine_error').trim();
-            const detail = String(msg.error?.message || code).trim();
-            const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
-              ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
-            recordErrorMeta(detail, { code, upstreamStatus: upStatus });
-            if (upStatus === 401 || upStatus === 403 || code === '45000030') {
-              onAuthFailure?.({ code, upstreamStatus: upStatus, message: detail });
-            }
-            logger?.warn?.(`[stackchan-gateway] volcengine ASR error (${code}): ${detail}`);
-          }
-        },
-        error: (err) => {
-          const rawErr = err?.error && typeof err.error === 'object' ? err.error : err;
-          const rawMsg = String(rawErr?.message || err?.message || '').trim();
-          const errCode = String(rawErr?.code || err?.code || '').trim();
-          const upStatus = toPositiveInt(rawErr?.statusCode ?? rawErr?.status ?? err?.statusCode ?? err?.status)
-            ?? extractHttpStatusFromText(rawMsg);
-          const detail = rawMsg || (errCode ? `ws_error (${errCode})` : 'ws_error');
-          logger?.warn?.(`[stackchan-gateway] volcengine ASR WS error: ${detail}`);
-          if (upStatus === 401 || upStatus === 403) {
-            onAuthFailure?.({ code: errCode, upstreamStatus: upStatus, message: detail });
-          }
-          failSession(errorMessage || detail, { code: errorCode || errCode, upstreamStatus: errorUpstreamStatus ?? upStatus });
-        },
-        close: (evtOrCode, maybeReason) => {
-          closed = true;
-          sessionReady = false;
-          const closeCode = typeof evtOrCode === 'number'
-            ? evtOrCode
-            : toPositiveInt(evtOrCode?.code);
-          const rawReason = typeof evtOrCode === 'number'
-            ? (Buffer.isBuffer(maybeReason) ? maybeReason.toString('utf8') : String(maybeReason || ''))
-            : String(evtOrCode?.reason || '');
-          const closeReason = rawReason.trim();
-          const hasRichClose = Boolean(closeReason || (closeCode && closeCode !== 1000 && closeCode !== 1005));
-          if (!sessionClosed && !aborted && (!failedReason || (failedReason === 'ws_error' && hasRichClose))) {
-            let detail = (errorMessage && errorMessage !== 'ws_error') ? errorMessage : '';
-            if (!detail) {
-              if (closeCode && closeCode !== 1000 && closeCode !== 1005) {
-                detail = closeReason ? `ws_closed (${closeCode}: ${closeReason})` : `ws_closed (${closeCode})`;
-              } else if (closeReason) {
-                detail = `ws_closed (${closeReason})`;
-              } else {
-                detail = 'ws_closed';
-              }
-            }
-            const inferredStatus = extractHttpStatusFromText(closeReason);
-            const code = errorCode || (closeCode && closeCode !== 1000 && closeCode !== 1005 ? `ws_${closeCode}` : '');
-            recordErrorMeta(detail, { code, upstreamStatus: inferredStatus });
-            failedReason = errorMessage || detail;
-            if (closeCode === 1008 || closeCode === 4401 || closeCode === 4403 || inferredStatus === 401 || inferredStatus === 403) {
-              onAuthFailure?.({ code, upstreamStatus: inferredStatus || closeCode, message: failedReason });
-            }
-          }
-          resolveWaiter();
-        },
-      });
+      openSocket({ apiKey, endpoint });
     } catch (err) {
       logger?.warn?.(`[stackchan-gateway] volcengine ASR connect failed: ${err?.message || err}`);
       const st = toPositiveInt(err?.status);
@@ -478,6 +564,7 @@ export function startVolcengineRealtimeSession({
       model: resolvedModel,
       delayProfile: cfg.delay,
       mode: /2\.5/i.test(resolvedModel) ? cfg.mode : 'transcribe',
+      ...(effectiveNoiseSuppression === 0 || effectiveNoiseSuppression === 1 ? { noiseSuppression: effectiveNoiseSuppression } : {}),
       usedStreaming: true,
       fallbackUsed: false,
       ok,

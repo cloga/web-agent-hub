@@ -17,6 +17,12 @@ export function resolveVolcengineRealtimeModel(model, fallback = DEFAULT_VOLCENG
     : DEFAULT_VOLCENGINE_REALTIME_MODEL;
 }
 
+const VOLCENGINE_NOISE_SUPPRESSION_MODEL_RE = /^seed-asr-realtime-(?:2\.[5-9]|[3-9]\.\d+)/i;
+
+export function supportsVolcengineNoiseSuppression(model) {
+  return VOLCENGINE_NOISE_SUPPRESSION_MODEL_RE.test(String(model || '').trim());
+}
+
 export const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 export const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 export const DEFAULT_VOLCENGINE_TTS3_MODEL = 'doubao-seed-tts-3.0';

@@ -29,7 +29,7 @@ const DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a
 const VOLCENGINE_REALTIME_MODELS = Object.freeze([
   Object.freeze({
     id: 'seed-asr-realtime-2.5-261225',
-    label: 'seed-asr-realtime-2.5-261225（支持智能整理）',
+    label: 'seed-asr-realtime-2.5-261225（支持主说话人降噪 / 智能整理）',
     supportsSmartMode: true,
   }),
 ]);

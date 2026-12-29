@@ -128,6 +128,7 @@ export function createStreamingAsrManager({
       nowImpl,
     });
   let localCapsCache = null, capsInFlight = false;
+  const noiseSuppressionUnsupportedModels = new Set();
 
   const hasHubToken = () => (
     (typeof speechProvider?.issueToken === 'function' || typeof speechProvider?.tokenManager?.getToken === 'function')
@@ -136,6 +137,9 @@ export function createStreamingAsrManager({
 
   const invalidateToken = (provider = '') => {
     tokenManager.invalidate(provider);
+    if (!provider || String(provider).trim().toLowerCase() === 'volcengine') {
+      noiseSuppressionUnsupportedModels.clear();
+    }
   };
 
   const getCachedCapabilities = () => {
@@ -259,6 +263,11 @@ export function createStreamingAsrManager({
         config: volcCfg,
         resolveAuth: getVolcengineAuth,
         onAuthFailure: () => { invalidateToken('volcengine'); },
+        isNoiseSuppressionDisabled: (model) => noiseSuppressionUnsupportedModels.has(String(model || '').trim().toLowerCase()),
+        onNoiseSuppressionUnsupported: ({ model }) => {
+          const key = String(model || '').trim().toLowerCase();
+          if (key && noiseSuppressionUnsupportedModels.size < 32) noiseSuppressionUnsupportedModels.add(key);
+        },
         audioCodec,
         preprocessPcm16,
         createChunkPreprocessState,
