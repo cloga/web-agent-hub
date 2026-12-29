@@ -326,6 +326,14 @@ export function createHubDeviceSync({
       const r = gateway.setSpeedPreset(cfg.speedPreset);
       if (r?.ok) applied = true;
     }
+    if (cfg.voiceprintGatePolicy && typeof gateway.manageVoiceprints === 'function') {
+      const r = gateway.manageVoiceprints({ action: 'set_policy', gatePolicy: cfg.voiceprintGatePolicy });
+      if (r?.ok) applied = true;
+    }
+    if (cfg.voiceprintMinScore !== undefined && cfg.voiceprintMinScore !== null && typeof gateway.manageVoiceprints === 'function') {
+      const r = gateway.manageVoiceprints({ action: 'set_min_score', minScore: cfg.voiceprintMinScore });
+      if (r?.ok) applied = true;
+    }
     return applied;
   }
 

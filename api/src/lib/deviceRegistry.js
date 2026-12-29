@@ -227,12 +227,16 @@ function sanitizeDesiredConfig(raw) {
   const speechProvider = sanitizeSpeechProvider(raw.speechProvider), asrProvider = sanitizeSpeechProvider(raw.asrProvider), ttsProvider = sanitizeSpeechProvider(raw.ttsProvider);
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice), speechSpeed = sanitizeSpeechSpeed(raw.speechSpeed), speechPitch = sanitizeSpeechPitch(raw.speechPitch), volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode), preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
-  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && speechSpeed === null && speechPitch === null && volume === null && !relayMode && !preferredRelayHostId) return null;
+  const vpPolicy = ['off', 'tag', 'enrolled_only'].includes(String(raw.voiceprintGatePolicy || '').trim().toLowerCase()) ? String(raw.voiceprintGatePolicy).trim().toLowerCase() : '';
+  const vpScoreNum = Number(raw.voiceprintMinScore);
+  const voiceprintMinScore = raw.voiceprintMinScore !== undefined && raw.voiceprintMinScore !== null && raw.voiceprintMinScore !== '' && Number.isFinite(vpScoreNum) && vpScoreNum >= 0.35 && vpScoreNum <= 0.98 ? Math.round(vpScoreNum * 1000) / 1000 : null;
+  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && speechSpeed === null && speechPitch === null && volume === null && !relayMode && !preferredRelayHostId && !vpPolicy && voiceprintMinScore === null) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}), ...(activeSession ? { activeSession } : {}),
     ...(speechProvider ? { speechProvider } : {}), ...(asrProvider ? { asrProvider } : {}), ...(ttsProvider ? { ttsProvider } : {}),
     ...(speechVoice ? { speechVoice } : {}), ...(speechSpeed !== null ? { speechSpeed } : {}), ...(speechPitch !== null ? { speechPitch } : {}), ...(volume !== null ? { volume } : {}),
     ...(relayMode ? { relayMode } : {}), ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
+    ...(vpPolicy ? { voiceprintGatePolicy: vpPolicy } : {}), ...(voiceprintMinScore !== null ? { voiceprintMinScore } : {}),
   };
 }
 
@@ -260,6 +264,11 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     });
   }
   if (action === 'set_volume') return sanitizeDesiredConfig({ ...cur, volume: payload?.volume });
+  if (action === 'manage_voiceprints') {
+    const vpAct = String(payload?.action || '').trim().toLowerCase();
+    if (vpAct === 'set_policy' && payload?.gatePolicy) return sanitizeDesiredConfig({ ...cur, voiceprintGatePolicy: payload.gatePolicy });
+    if (vpAct === 'set_min_score' && payload?.minScore !== undefined) return sanitizeDesiredConfig({ ...cur, voiceprintMinScore: payload.minScore });
+  }
   if (action === 'set_relay_mode') {
     const mode = payload?.mode === 'cloud' ? 'cloud' : 'lan';
     const nextPreferred = mode === 'cloud'
@@ -458,6 +467,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
           speechProvider: canonicalRestore.speechProvider, asrProvider: canonicalRestore.asrProvider, ttsProvider: canonicalRestore.ttsProvider,
           speechVoice: canonicalRestore.speechVoice, speechSpeed: canonicalRestore.speechSpeed, speechPitch: canonicalRestore.speechPitch,
           volume: canonicalRestore.volume, relayMode: canonicalRestore.relayMode, preferredRelayHostId: canonicalRestore.preferredRelayHostId,
+          voiceprintGatePolicy: canonicalRestore.voiceprintGatePolicy, voiceprintMinScore: canonicalRestore.voiceprintMinScore,
         });
         if (nonPrivileged) {
           inheritedDesired = nonPrivileged;

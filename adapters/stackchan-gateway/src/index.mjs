@@ -84,10 +84,15 @@ function isPrivateLanUrl(rawUrl) {
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
+  const defaultVoiceprintFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-voiceprints.json');
   const rawE2eFile = env.STACKCHAN_E2E_TELEMETRY_FILE;
   const e2eTelemetryFile = rawE2eFile === undefined
     ? defaultE2eTelemetryFile
     : (['0', 'false', 'off', 'none', 'no'].includes(String(rawE2eFile).trim().toLowerCase()) ? '' : String(rawE2eFile).trim());
+  const rawVoiceprintFile = env.STACKCHAN_VOICEPRINT_PATH;
+  const voiceprintStorePath = rawVoiceprintFile === undefined
+    ? defaultVoiceprintFile
+    : (['0', 'false', 'off', 'none', 'no'].includes(String(rawVoiceprintFile).trim().toLowerCase()) ? '' : String(rawVoiceprintFile).trim());
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
@@ -130,6 +135,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     defaultSessionId: env.STACKCHAN_DEFAULT_SESSION_ID || '',
     sessionAliases: parseJsonEnv(env.STACKCHAN_SESSION_ALIASES, {}),
     sessionStateFile: env.STACKCHAN_SESSION_STATE_FILE || defaultStateFile,
+    voiceprintStorePath,
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
@@ -248,6 +254,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     defaultSessionId: config.defaultSessionId,
     sessionAliases: config.sessionAliases,
     sessionStateFile: config.sessionStateFile,
+    voiceprintStorePath: config.voiceprintStorePath,
     stageMediaDir: config.stageMediaDir,
     pipelineMode: config.pipelineMode,
     voicePromptHint: config.voicePromptHint,
