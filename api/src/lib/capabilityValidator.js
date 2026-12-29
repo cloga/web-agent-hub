@@ -21,12 +21,15 @@ const {
   DEFAULT_VOLCENGINE_TTS3_VOICE: DEFAULT_VOLCENGINE_TTS_VOICE,
   isVolcengineTts3Voice,
   resolveVolcengineTts3Voice,
+  parseVisionBaseUrl,
+  verifyVisionHostnameDns,
 } = require('./capabilityRegistry');
 
 const REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const LANG_RE = /^[a-z]{2,3}-[A-Z]{2}(?:-[a-zA-Z0-9]+)?$/;
 const MODEL_RE = /^[a-zA-Z0-9._-]{2,80}$/;
+const VISION_MODEL_RE = /^[a-zA-Z0-9._:/-]{2,120}$/;
 
 function checkMaskedSecrets(incomingFields, secretFields) {
   if (!incomingFields || typeof incomingFields !== 'object') return null;
@@ -475,6 +478,85 @@ async function validateVolcengineBilling(
   }
 }
 
+async function validateVisionModel(
+  fields,
+  {
+    allowLoopbackHttp = false,
+    lookupImpl,
+    now = Date.now(),
+  } = {},
+) {
+  const apiKey = String(fields?.apiKey || '').trim();
+  if (!apiKey || /[\x00-\x1f\x7f]/.test(apiKey)) {
+    const message = '请填写有效的视觉理解模型 API Key（apiKey）。';
+    return {
+      ok: false,
+      status: 422,
+      code: 'INVALID_VISION_CONFIG',
+      error: message,
+      checks: { apiKey: { ok: false, code: 'INVALID_API_KEY', message } },
+    };
+  }
+
+  const rawBaseUrl = String(fields?.baseUrl || '').trim();
+  const baseUrl = parseVisionBaseUrl(rawBaseUrl, { allowLoopbackHttp: allowLoopbackHttp === true });
+  if (!baseUrl) {
+    const message = '视觉模型接口地址（baseUrl）必须是公开的 https://（443 端口）域名（禁止 IP、内网、localhost、嵌入式凭据、查询参数及片段）。';
+    return {
+      ok: false,
+      status: 422,
+      code: 'INVALID_VISION_BASE_URL',
+      error: message,
+      checks: { baseUrl: { ok: false, code: 'UNTRUSTED_BASE_URL', message } },
+    };
+  }
+
+  const dnsCheck = await verifyVisionHostnameDns(new URL(baseUrl).hostname, {
+    ...(typeof lookupImpl === 'function' ? { lookupImpl } : {}),
+    allowLoopbackHttp: allowLoopbackHttp === true,
+  });
+  if (!dnsCheck.ok) {
+    const message = '视觉模型接口域名 DNS 解析失败或指向内网/保留 IP，已拒绝保存（SSRF 保护）。';
+    return {
+      ok: false,
+      status: 422,
+      code: 'INVALID_VISION_BASE_URL',
+      error: message,
+      checks: { baseUrl: { ok: false, code: 'UNTRUSTED_BASE_URL_DNS', message } },
+    };
+  }
+
+  const model = String(fields?.model || '').trim();
+  if (!model || !VISION_MODEL_RE.test(model)) {
+    const message = '请填写有效的视觉模型名称（model，2–120 个字符，仅限字母、数字及 ._:/-）。';
+    return {
+      ok: false,
+      status: 422,
+      code: 'INVALID_VISION_MODEL',
+      error: message,
+      checks: { model: { ok: false, code: 'INVALID_MODEL', message } },
+    };
+  }
+
+  return {
+    ok: true,
+    verified: {
+      ok: true,
+      checkedAt: new Date(now).toISOString(),
+      capabilities: { visionAnalyze: true },
+      checks: {
+        config: {
+          ok: true,
+          code: 'OK',
+          baseUrl,
+          model,
+          message: `视觉模型配置安全校验通过（${model}）`,
+        },
+      },
+    },
+  };
+}
+
 async function validateCapabilityKey(keyId, fields, options = {}) {
   if (keyId === 'azure_speech') {
     return validateAzureSpeech(fields, options);
@@ -484,6 +566,9 @@ async function validateCapabilityKey(keyId, fields, options = {}) {
   }
   if (keyId === 'volcengine_billing') {
     return validateVolcengineBilling(fields, options);
+  }
+  if (keyId === 'vision_model') {
+    return validateVisionModel(fields, options);
   }
   return { ok: true, verified: null };
 }
@@ -495,6 +580,7 @@ module.exports = {
   DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
   DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
   DEFAULT_VOLCENGINE_TTS_VOICE,
+  VISION_MODEL_RE,
   isAllowedVolcengineHostname,
   parseVolcengineRealtimeUrl,
   parseVolcengineHttpsUrl,
@@ -504,5 +590,6 @@ module.exports = {
   probeVolcengineV3Tts,
   validateAzureSpeech,
   validateVolcengineSpeech,
+  validateVisionModel,
   validateCapabilityKey,
 };

@@ -7,6 +7,8 @@ import test from 'node:test';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { HOMEWORK_SOCRATIC_PROMPT_HINT } from '../src/homeworkBridge.mjs';
+import { createGatewayHomeworkIntegration } from '../src/homeworkWiring.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
 import { createHttpControlClient, createStackChanMcpServer, MCP_TOOLS } from '../src/mcpServer.mjs';
 import { parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
@@ -251,7 +253,7 @@ test('gateway end-to-end: homework voice lifecycle, Socratic Q&A prompt hint, /s
 });
 
 test('buildGatewayBundle registers all Homework Companion runtime modules', () => {
-  for (const rel of ['src/onnxPosture.mjs', 'src/homeworkBridge.mjs', 'src/homeworkWiring.mjs', 'src/stageHomeworkFragment.mjs']) {
+  for (const rel of ['src/onnxPosture.mjs', 'src/homeworkBridge.mjs', 'src/homeworkWiring.mjs', 'src/stageHomeworkFragment.mjs', 'src/hubPubSub.mjs']) {
     assert.ok(GATEWAY_BUNDLE_FILES.includes(rel), `Missing ${rel} in GATEWAY_BUNDLE_FILES`);
   }
   const bundle = buildGatewayBundle();
@@ -398,4 +400,330 @@ test('Homework Mode on MCP device emits zero set_head_angles, preserves LEDs, re
   await gateway.stopHomework({ speakGoodbye: false });
   assert.equal(sentTurns.length, 1);
   assert.equal('reasoningEffort' in sentTurns[0], false, 'postParentSummary must NOT hardcode reasoningEffort:none when binding leaves it unset');
+});
+
+test('hubClient.analyzeVision posts base64 JSON to /api/capabilities/vision/analyze and handles 200, 503, 429, non-JSON, and validation', async () => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+  const calls = [];
+  let nextResp = {
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        ok: true,
+        text: '{"status":"focused","reason":"writing neatly"}',
+        parsedJson: { status: 'focused', reason: 'writing neatly' },
+        provider: 'volcengine',
+        model: 'doubao-vision-pro',
+        latencyMs: 312,
+      });
+    },
+  };
+
+  const client = createHubClient({
+    hubUrl: 'https://hub.example.test/',
+    authHeader: 'Bearer tok_vis',
+    cookie: 'wah=vis',
+    hostToken: 'ht_vis',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, headers: init.headers, body: JSON.parse(init.body), signal: init.signal });
+      return nextResp;
+    },
+  });
+
+  // 1. Happy path
+  const okRes = await client.analyzeVision({
+    imageBuffer: fakeJpeg,
+    mimeType: 'image/jpeg',
+    prompt: '判断写作业状态',
+    responseFormat: 'json',
+    featureTag: 'homework_posture',
+    maxTokens: 160,
+    timeoutMs: 12_000,
+  });
+  assert.deepEqual(okRes, {
+    ok: true,
+    text: '{"status":"focused","reason":"writing neatly"}',
+    parsedJson: { status: 'focused', reason: 'writing neatly' },
+    provider: 'volcengine',
+    model: 'doubao-vision-pro',
+    latencyMs: 312,
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://hub.example.test/api/capabilities/vision/analyze');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].headers['Content-Type'], 'application/json');
+  assert.equal(calls[0].headers.Accept, 'application/json');
+  assert.equal(calls[0].headers.Authorization, 'Bearer tok_vis');
+  assert.equal(calls[0].headers.Cookie, 'wah=vis');
+  assert.equal(calls[0].headers['X-Hub-Host-Token'], 'ht_vis');
+  assert.deepEqual(calls[0].body, {
+    imageBase64: fakeJpeg.toString('base64'),
+    mimeType: 'image/jpeg',
+    prompt: '判断写作业状态',
+    responseFormat: 'json',
+    featureTag: 'homework_posture',
+    maxTokens: 160,
+  });
+  assert.ok(calls[0].signal instanceof AbortSignal);
+
+  // 2. 503 VISION_NOT_CONFIGURED (never throws)
+  nextResp = {
+    ok: false,
+    status: 503,
+    async text() {
+      return JSON.stringify({ ok: false, code: 'VISION_NOT_CONFIGURED', error: 'Vision model is not configured.' });
+    },
+  };
+  const unconfiguredRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.deepEqual(unconfiguredRes, {
+    ok: false,
+    status: 503,
+    code: 'VISION_NOT_CONFIGURED',
+    error: 'Vision model is not configured.',
+  });
+
+  // 3. 429 CAPABILITY_BUDGET_EXCEEDED (never throws)
+  nextResp = {
+    ok: false,
+    status: 429,
+    async text() {
+      return JSON.stringify({ ok: false, code: 'CAPABILITY_BUDGET_EXCEEDED', error: 'Monthly vision budget exceeded' });
+    },
+  };
+  const budgetRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.deepEqual(budgetRes, {
+    ok: false,
+    status: 429,
+    code: 'CAPABILITY_BUDGET_EXCEEDED',
+    error: 'Monthly vision budget exceeded',
+  });
+
+  // 4. Non-JSON 502 error falls back to bounded sanitized text snippet without throwing
+  nextResp = {
+    ok: false,
+    status: 502,
+    async text() { return `Bad Gateway\n${'x'.repeat(400)}`; },
+  };
+  const htmlErrRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.equal(htmlErrRes.ok, false);
+  assert.equal(htmlErrRes.status, 502);
+  assert.equal(htmlErrRes.code, '');
+  assert.ok(htmlErrRes.error.startsWith('Bad Gateway '));
+  assert.ok(htmlErrRes.error.length <= 200);
+
+  // 5. Validation errors (unconfigured, empty buffer, empty prompt) fail cleanly without fetch
+  const fetchCountBefore = calls.length;
+  const noHub = createHubClient({ hubUrl: '', fetchImpl: () => { throw new Error('should not fetch'); } });
+  assert.equal((await noHub.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' })).ok, false);
+  assert.equal((await client.analyzeVision({ imageBuffer: Buffer.alloc(0), prompt: 'check' })).ok, false);
+  assert.equal((await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: '   ' })).ok, false);
+  assert.equal(calls.length, fetchCountBefore);
+
+  // 6. Accepts Uint8Array (e.g. from Web/binary adapters) seamlessly
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return JSON.stringify({ ok: true, text: 'ok-u8', parsedJson: { status: 'focused' }, provider: 'vision_model', model: 'm', latencyMs: 42 }); },
+  };
+  const u8Res = await client.analyzeVision({ imageBuffer: new Uint8Array(fakeJpeg), prompt: 'u8 check' });
+  assert.equal(u8Res.ok, true);
+  assert.equal(u8Res.text, 'ok-u8');
+
+  // 7. Non-JSON 200 HTML page (e.g. SSO login interstitial) MUST fail with VISION_INVALID_RESPONSE
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return '<html><body>Sign in</body></html>'; },
+  };
+  const html200Res = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.equal(html200Res.ok, false);
+  assert.equal(html200Res.status, 200);
+  assert.equal(html200Res.code, 'VISION_INVALID_RESPONSE');
+
+  // 8. JSON 200 with ok: false MUST fail cleanly instead of reporting ok: true
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return JSON.stringify({ ok: false, code: 'UPSTREAM_GATEWAY_ERR', error: 'proxy rejected' }); },
+  };
+  const okFalse200Res = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.equal(okFalse200Res.ok, false);
+  assert.equal(okFalse200Res.code, 'UPSTREAM_GATEWAY_ERR');
+
+  // 9. Stalled HTTP 200 body timeout returns VISION_TIMEOUT (never silent empty ok: true)
+  nextResp = {
+    ok: true,
+    status: 200,
+    text() { return new Promise(() => {}); },
+  };
+  const stallTimeoutRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 100 });
+  assert.equal(stallTimeoutRes.ok, false);
+  assert.equal(stallTimeoutRes.code, 'VISION_TIMEOUT');
+
+  // 10. External AbortSignal aborting during body read returns VISION_ABORTED (not VISION_TIMEOUT)
+  const extCtrl = new AbortController();
+  nextResp = {
+    ok: true,
+    status: 200,
+    text() {
+      setTimeout(() => extCtrl.abort(new Error('caller cancelled')), 20);
+      return new Promise(() => {});
+    },
+  };
+  const extAbortRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 5000, signal: extCtrl.signal });
+  assert.equal(extAbortRes.ok, false);
+  assert.equal(extAbortRes.code, 'VISION_ABORTED');
+});
+
+test('homeworkWiring uses stateless hubClient.analyzeVision with zero uploadAttachment/sendTurn calls when vision is configured', async (t) => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const visionCalls = [];
+  let uploadCalls = 0;
+  let sendTurnCalls = 0;
+  let resolveSessionCalls = 0;
+  let nextVisionRes = {
+    ok: true,
+    text: '{"status":"distracted","reason":"在玩手机"}',
+    parsedJson: { status: 'distracted', reason: '在玩手机' },
+    provider: 'volcengine',
+    model: 'doubao-vision',
+    latencyMs: 210,
+  };
+
+  const integration = createGatewayHomeworkIntegration({
+    options: {
+      onnxPosture: false,
+      captureHomeworkFrame: async () => fakeJpeg,
+      postHomeworkSummary: async () => ({ ok: true }),
+      homework: { calibrationDelayMs: 0, calibrationFrames: 1, localCheckIntervalMs: 60_000, vlmCheckIntervalMs: 0, tickIntervalMs: 60_000 },
+    },
+    postureDetector: { available: false, backend: 'vlm_only', reason: 'disabled', analyzeFrame: null },
+    speak: async () => {},
+    hubClient: {
+      async analyzeVision(opts) {
+        visionCalls.push(opts);
+        return nextVisionRes;
+      },
+      async uploadAttachment() { uploadCalls += 1; return { attachmentId: 'att_should_not_run' }; },
+      async sendTurn() { sendTurnCalls += 1; return { turnId: 't_should_not_run' }; },
+      async waitForTurnReply() { return { status: 'completed', content: '{"status":"focused"}' }; },
+    },
+    resolveTargetSession: async () => { resolveSessionCalls += 1; return { ok: true, sessionId: 's_hw' }; },
+    logger: { info() {}, log() {}, warn() {}, error() {} },
+  });
+  t.after(() => integration.destroy());
+
+  await integration.startHomework({ focusMinutes: 20, breakMinutes: 5 });
+  assert.equal(integration.getState().detectionMode, 'vlm_only');
+
+  const sample1 = await integration.controller.runMonitorSample();
+  assert.equal(sample1.status, 'distracted');
+  assert.equal(visionCalls.length, 1);
+  assert.equal(visionCalls[0].featureTag, 'homework_posture');
+  assert.equal(visionCalls[0].responseFormat, 'json');
+  assert.equal(visionCalls[0].mimeType, 'image/jpeg');
+  assert.equal(visionCalls[0].maxTokens, 160);
+  assert.equal(visionCalls[0].timeoutMs, 12_000);
+  assert.equal(uploadCalls, 0);
+  assert.equal(sendTurnCalls, 0);
+  assert.equal(resolveSessionCalls, 0);
+
+  // Also handles ok response where parsedJson is null by falling back to text
+  nextVisionRes = { ok: true, text: '{"status":"slouching","reason":"低头太近"}', parsedJson: null, provider: 'azure', model: 'gpt-4o-mini', latencyMs: 180 };
+  const sample2 = await integration.controller.runMonitorSample();
+  assert.equal(sample2.status, 'slouching');
+  assert.equal(uploadCalls, 0);
+  assert.equal(sendTurnCalls, 0);
+
+  // hasVlm is true even when hubClient ONLY exposes analyzeVision (no uploadAttachment/sendTurn)
+  const visionOnly = createGatewayHomeworkIntegration({
+    options: {
+      onnxPosture: false,
+      captureHomeworkFrame: async () => fakeJpeg,
+      postHomeworkSummary: async () => ({ ok: true }),
+      homework: { calibrationDelayMs: 0, calibrationFrames: 1, vlmCheckIntervalMs: 0, tickIntervalMs: 60_000 },
+    },
+    speak: async () => {},
+    hubClient: { async analyzeVision() { return { ok: true, parsedJson: { status: 'focused', reason: 'ok' }, text: '' }; } },
+    logger: { info() {}, log() {}, warn() {}, error() {} },
+  });
+  t.after(() => visionOnly.destroy());
+  await visionOnly.startHomework();
+  assert.equal(visionOnly.getState().detectionMode, 'vlm_only');
+});
+
+test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy chat turn, and blocks fallback on 429 CAPABILITY_BUDGET_EXCEEDED', async (t) => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const warnings = [];
+  let uploadCalls = 0;
+  let sendTurnCalls = 0;
+  let nextVisionRes = { ok: false, status: 503, code: 'VISION_NOT_CONFIGURED', error: 'Vision model not configured' };
+
+  const integration = createGatewayHomeworkIntegration({
+    options: {
+      onnxPosture: false,
+      captureHomeworkFrame: async () => fakeJpeg,
+      postHomeworkSummary: async () => ({ ok: true }),
+      homework: { calibrationDelayMs: 0, calibrationFrames: 1, localCheckIntervalMs: 60_000, vlmCheckIntervalMs: 0, tickIntervalMs: 60_000 },
+    },
+    speak: async () => {},
+    hubClient: {
+      async analyzeVision() { return nextVisionRes; },
+      async uploadAttachment() { uploadCalls += 1; return { attachmentId: `att_legacy_${uploadCalls}` }; },
+      async sendTurn() { sendTurnCalls += 1; return { turnId: `t_legacy_${sendTurnCalls}` }; },
+      async waitForTurnReply() { return { status: 'completed', content: '{"status":"slouching","reason":"legacy vlm"}' }; },
+    },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's_legacy' }),
+    logger: { info() {}, log() {}, warn(m) { warnings.push(String(m)); }, error() {} },
+  });
+  t.after(() => integration.destroy());
+
+  await integration.startHomework();
+
+  // 1. 503 VISION_NOT_CONFIGURED falls back cleanly to legacy uploadAttachment + sendTurn
+  const res503 = await integration.controller.runMonitorSample();
+  assert.equal(res503.status, 'slouching');
+  assert.equal(uploadCalls, 1);
+  assert.equal(sendTurnCalls, 1);
+
+  // 2. 429 CAPABILITY_BUDGET_EXCEEDED returns unknown WITHOUT falling back to legacy chat turns
+  nextVisionRes = { ok: false, status: 429, code: 'CAPABILITY_BUDGET_EXCEEDED', error: 'Monthly vision budget exceeded' };
+  const res429 = await integration.controller.runMonitorSample();
+  assert.equal(res429.status, 'unknown');
+  assert.equal(uploadCalls, 1, '429 budget block must NOT bypass governance by falling back to uploadAttachment');
+  assert.equal(sendTurnCalls, 1, '429 budget block must NOT bypass governance by falling back to sendTurn');
+  assert.ok(warnings.some((w) => w.includes('CAPABILITY_BUDGET_EXCEEDED')));
+
+  // 2b. Transient/Vault 503 errors (VAULT_READ_FAILED, VAULT_DECRYPT_FAILED, generic 503) MUST NOT pollute chat history via legacy fallback
+  for (const nonFallback503 of [
+    { ok: false, status: 503, code: 'VAULT_READ_FAILED', error: 'storage glitch' },
+    { ok: false, status: 503, code: 'VAULT_DECRYPT_FAILED', error: 'vault key mismatch' },
+    { ok: false, status: 503, code: '', error: 'Service Unavailable' },
+  ]) {
+    nextVisionRes = nonFallback503;
+    const resTransient = await integration.controller.runMonitorSample();
+    assert.equal(resTransient.status, 'unknown');
+    assert.equal(uploadCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to uploadAttachment`);
+    assert.equal(sendTurnCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to sendTurn`);
+  }
+
+  // 3. 503 VISION_NOT_CONFIGURED without legacy uploadAttachment/sendTurn returns unknown cleanly without crashing
+  const noLegacy = createGatewayHomeworkIntegration({
+    options: {
+      onnxPosture: false,
+      captureHomeworkFrame: async () => fakeJpeg,
+      postHomeworkSummary: async () => ({ ok: true }),
+      homework: { calibrationDelayMs: 0, calibrationFrames: 1, vlmCheckIntervalMs: 0, tickIntervalMs: 60_000 },
+    },
+    speak: async () => {},
+    hubClient: {
+      async analyzeVision() { return { ok: false, status: 503, code: 'VISION_NOT_CONFIGURED', error: 'not configured' }; },
+    },
+    logger: { info() {}, log() {}, warn() {}, error() {} },
+  });
+  t.after(() => noLegacy.destroy());
+  await noLegacy.startHomework();
+  const resNoLegacy = await noLegacy.controller.runMonitorSample();
+  assert.equal(resNoLegacy.status, 'unknown');
 });

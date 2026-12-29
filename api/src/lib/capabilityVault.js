@@ -40,6 +40,7 @@ const CAPABILITY_KEY_TEMPLATES = Object.freeze({
   volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['apiKey', 'defaultVoice', 'realtimeModel', 'realtimeEndpoint']), secretFields: Object.freeze(['apiKey']) }),
   volcengine_billing: Object.freeze({ keyId: 'volcengine_billing', label: '火山引擎费用 (Billing OpenAPI)', fields: Object.freeze(['accessKeyId', 'secretAccessKey', 'dailyBudget']), secretFields: Object.freeze(['secretAccessKey']) }),
   deepseek: Object.freeze({ keyId: 'deepseek', label: 'DeepSeek API', fields: Object.freeze(['apiKey', 'baseUrl']), secretFields: Object.freeze(['apiKey']) }),
+  vision_model: Object.freeze({ keyId: 'vision_model', label: '视觉理解模型 (Vision VLM)', fields: Object.freeze(['apiKey', 'baseUrl', 'model']), secretFields: Object.freeze(['apiKey']) }),
 });
 
 const derivedKeyCache = new Map();
@@ -247,7 +248,7 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
 
 async function upsertCapabilityKey(
   store,
-  { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now(), fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false } = {},
+  { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now(), fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false } = {},
 ) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
@@ -272,7 +273,7 @@ async function upsertCapabilityKey(
 
     const sig = JSON.stringify(merged);
     if (sig !== lastValidatedSig) {
-      lastValidation = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+      lastValidation = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
       lastValidatedSig = sig;
     }
     if (!lastValidation.ok) {
@@ -305,7 +306,7 @@ async function upsertCapabilityKey(
 
 async function testCapabilityKey(
   store,
-  { keyId, fields, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now = Date.now() } = {},
+  { keyId, fields, env = process.env, fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false, now = Date.now() } = {},
 ) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
@@ -325,7 +326,7 @@ async function testCapabilityKey(
     const existingFields = existing?.encrypted ? (decryptFields(existing.encrypted, secretMaterial) || {}) : {};
     const merged = mergeKeyFields(cleanKeyId, spec, existingFields, fields);
 
-    const val = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+    const val = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
     if (!val.ok) {
       return {
         ok: false,
@@ -351,7 +352,7 @@ async function testCapabilityKey(
   if (!savedFields) return fail(500, 'VAULT_DECRYPT_FAILED', '无法解密已保存的密钥配置。');
   const normalizedFields = mergeKeyFields(cleanKeyId, spec, savedFields, {});
 
-  const val = await validateCapabilityKey(cleanKeyId, normalizedFields, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, now });
+  const val = await validateCapabilityKey(cleanKeyId, normalizedFields, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
   if (!val.ok) {
     return {
       ok: false,
@@ -485,6 +486,94 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env, { now = D
   return overlay;
 }
 
+async function resolveVisionConfigWithVault(store, baseEnv = process.env, { now = Date.now(), ttlMs, bypassCache = false } = {}) {
+  if (!store || typeof store.getCapabilityVault !== 'function') {
+    return {
+      ok: false,
+      configured: false,
+      config: null,
+      error: {
+        status: 503,
+        code: 'VAULT_READ_FAILED',
+        error: '读取云能力密钥库失败：存储实例不可用。',
+        hint: '请检查云端存储连接状态后重试。',
+      },
+    };
+  }
+
+  const secretMaterial = getVaultSecretMaterial(baseEnv);
+  if (!secretMaterial) {
+    return {
+      ok: false,
+      configured: false,
+      config: null,
+      error: {
+        status: 503,
+        code: 'VAULT_SECRET_MISSING',
+        error: '云能力密钥库加密密钥（HUB_VAULT_KEY / HUB_SESSION_SECRET）未配置，无法读取视觉模型密钥。',
+        hint: '请在云端应用配置中检查 HUB_VAULT_KEY 或 HUB_SESSION_SECRET。',
+      },
+    };
+  }
+
+  let current;
+  try {
+    current = await readVaultWithCache(store, { env: baseEnv, now, ttlMs, bypassCache });
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      config: null,
+      error: {
+        status: 503,
+        code: 'VAULT_READ_FAILED',
+        error: `读取云能力密钥库失败：${err?.message || 'unknown error'}`,
+        hint: '请检查云端存储连接状态后重试。',
+      },
+    };
+  }
+
+  const entry = normalizeVault(current?.value).keys.vision_model || null;
+  if (!entry?.encrypted) {
+    return { ok: true, configured: false, config: null, error: null };
+  }
+
+  const decrypted = decryptFields(entry.encrypted, secretMaterial);
+  if (!decrypted) {
+    return {
+      ok: false,
+      configured: false,
+      config: null,
+      error: {
+        status: 503,
+        code: 'VAULT_DECRYPT_FAILED',
+        error: '无法解密视觉模型密钥配置。',
+        hint: '请检查云端 HUB_VAULT_KEY / HUB_SESSION_SECRET，或前往「设置 → 云能力密钥」重新保存 vision_model。',
+      },
+    };
+  }
+
+  const apiKey = String(decrypted.apiKey || '').trim();
+  const baseUrl = String(decrypted.baseUrl || '').trim();
+  const model = String(decrypted.model || '').trim();
+  if (!apiKey || !baseUrl || !model) {
+    return { ok: true, configured: false, config: null, error: null };
+  }
+
+  return {
+    ok: true,
+    configured: true,
+    config: {
+      provider: 'vision_model',
+      apiKey,
+      baseUrl,
+      model,
+      verified: isPlainObject(entry.verified) ? entry.verified : null,
+    },
+    error: null,
+  };
+}
+
 async function resolveCapabilityKeyFields(store, keyId, env = process.env, { now = Date.now(), ttlMs, bypassCache = false } = {}) {
   const cleanKeyId = sanitizeKeyId(keyId);
   if (!cleanKeyId || !store || typeof store.getCapabilityVault !== 'function') return null;
@@ -512,4 +601,5 @@ module.exports = {
   deleteCapabilityKey,
   resolveCapabilityKeyFields,
   resolveSpeechEnvWithVault,
+  resolveVisionConfigWithVault,
 };

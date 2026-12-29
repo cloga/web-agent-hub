@@ -66,8 +66,61 @@ export function createGatewayHomeworkIntegration({
     if (typeof options.verifyHomeworkWithVlm === 'function') {
       return options.verifyHomeworkWithVlm(jpegBuffer, { strictness, localHint });
     }
-    if (!jpegBuffer || typeof hubClient?.uploadAttachment !== 'function' || typeof hubClient?.sendTurn !== 'function') {
+    if (!jpegBuffer) {
       return { status: 'unknown', reason: 'vlm_unavailable' };
+    }
+
+    const hintLine = localHint ? `\n本地初筛提示：${localHint}（严格度：${strictness}）` : '';
+    const prompt = `${VLM_POSTURE_PROMPT}${hintLine}`;
+    let visionUnconfigured = false;
+
+    if (typeof hubClient?.analyzeVision === 'function') {
+      let visionRes;
+      try {
+        visionRes = await hubClient.analyzeVision({
+          imageBuffer: jpegBuffer,
+          mimeType: 'image/jpeg',
+          prompt,
+          responseFormat: 'json',
+          featureTag: 'homework_posture',
+          maxTokens: 160,
+          timeoutMs: 12_000,
+        });
+      } catch (err) {
+        logger?.warn?.(`[stackchan-gateway] homework vision analyze error: ${err?.message || err}`);
+        return { status: 'unknown', reason: 'vision_http_error' };
+      }
+
+      if (visionRes?.ok) {
+        if (visionRes.parsedJson && typeof visionRes.parsedJson === 'object' && !Array.isArray(visionRes.parsedJson)) {
+          const parsedVerdict = parseVlmPostureVerdict(JSON.stringify(visionRes.parsedJson));
+          if (parsedVerdict.status !== 'unknown' || !visionRes.text) {
+            return parsedVerdict;
+          }
+        }
+        return parseVlmPostureVerdict(visionRes.text || '');
+      }
+
+      const status = Number(visionRes?.status || 0);
+      const code = String(visionRes?.code || '').trim();
+      const isGovernanceBlock = code === 'CAPABILITY_RATE_LIMITED' || code === 'CAPABILITY_BUDGET_EXCEEDED';
+      const canFallbackToLegacy = !isGovernanceBlock && (
+        code === 'VISION_NOT_CONFIGURED'
+        || status === 404
+        || status === 405
+        || status === 501
+      );
+
+      if (!canFallbackToLegacy) {
+        const reason = code || `vision_http_${status || 'error'}`;
+        logger?.warn?.(`[stackchan-gateway] homework vision analyze failed (${status || 'network'}): ${reason}${visionRes?.error ? ` - ${visionRes.error}` : ''}`);
+        return { status: 'unknown', reason };
+      }
+      visionUnconfigured = true;
+    }
+
+    if (typeof hubClient?.uploadAttachment !== 'function' || typeof hubClient?.sendTurn !== 'function') {
+      return { status: 'unknown', reason: visionUnconfigured ? 'vision_not_configured' : 'vlm_unavailable' };
     }
     const resolved = await resolveTargetSession();
     if (!resolved?.ok || !resolved.sessionId) return { status: 'unknown', reason: 'no_session' };
@@ -77,9 +130,8 @@ export function createGatewayHomeworkIntegration({
       filename: `homework-check-${Date.now()}.jpg`,
       mime: 'image/jpeg',
     });
-    const hintLine = localHint ? `\n本地初筛提示：${localHint}（严格度：${strictness}）` : '';
     const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
-      prompt: `${VLM_POSTURE_PROMPT}${hintLine}`,
+      prompt,
       attachments: [attachment],
       executionMode: 'no_tools',
       ...(cb?.model ? { model: cb.model } : {}),
@@ -110,6 +162,7 @@ export function createGatewayHomeworkIntegration({
   }
 
   const hasVlm = typeof options.verifyHomeworkWithVlm === 'function'
+    || typeof hubClient?.analyzeVision === 'function'
     || (typeof hubClient?.uploadAttachment === 'function' && typeof hubClient?.sendTurn === 'function');
 
   const controller = createHomeworkController({
