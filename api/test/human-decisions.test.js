@@ -1560,19 +1560,41 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
   const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
   const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' };
 
-  // 1. L3 reject/defer option emits explicit DO-NOT-MERGE closed-loop directive
-  const l3RejectPrompt = formatDecisionWriteBackContent({
-    decisionId: 'dec_l3_rej',
-    category: 'l3_merge',
-    title: 'L3 Merge PR #1161',
-    prNumber: 1161,
-    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1161',
-    headSha: 'cb24af425f274afa845fb9d8687396d65b6484fa',
-    status: 'resolved',
-    chosenOption: { id: 'defer', label: '暂缓合并', style: 'secondary' },
-  });
-  assert.match(l3RejectPrompt, /cb24af425f274afa845fb9d8687396d65b6484fa/);
-  assert.match(l3RejectPrompt, /请勿执行合并/);
+  // 1. L3 reject/defer/ambiguous options are strictly fail-closed and emit DO-NOT-MERGE directive
+  const { isL3ApprovalOption } = require('../src/lib/humanDecisionWake');
+  const { recordHumanDecisionWake } = require('../src/lib/humanDecisions');
+  for (const nonApproval of [
+    { id: 'defer', label: '暂缓合并', style: 'secondary' },
+    { id: 'do_not_merge', label: 'Do not merge', style: 'secondary' },
+    { id: 'request_changes', label: 'Request changes', style: 'secondary' },
+    { id: 'l3_reject', label: 'Reject merge', style: 'secondary' },
+    { id: 'wait', label: '先等等再看', style: 'secondary' },
+    { id: 'opt_2', label: '先不合，修改后再看', style: 'secondary' },
+    { id: 'close_pr', label: '关闭 PR', style: 'secondary' },
+    { id: 'opt_neutral', label: '仅记录意见', style: 'secondary' },
+    { id: 'approve', label: '同意合并', style: 'danger' },
+  ]) {
+    assert.equal(isL3ApprovalOption(nonApproval), false, `Expected fail-closed false for ${JSON.stringify(nonApproval)}`);
+    const prompt = formatDecisionWriteBackContent({
+      decisionId: 'dec_l3_rej',
+      category: 'l3_merge',
+      title: 'L3 Merge PR #1161',
+      prNumber: 1161,
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/1161',
+      headSha: 'cb24af425f274afa845fb9d8687396d65b6484fa',
+      status: 'resolved',
+      chosenOption: nonApproval,
+    });
+    assert.match(prompt, /cb24af425f274afa845fb9d8687396d65b6484fa/);
+    assert.match(prompt, /请勿执行合并/);
+  }
+  for (const approval of [
+    { id: 'approve', label: '确认批准', style: 'primary' },
+    { id: 'approve_merge', label: '同意合并', style: 'primary' },
+    { id: 'lgtm', label: 'LGTM', style: 'secondary' },
+  ]) {
+    assert.equal(isL3ApprovalOption(approval), true, `Expected true for ${JSON.stringify(approval)}`);
+  }
 
   // 2. Transient wake failure persists write_back_only + wakeError, then retry_wake succeeds cleanly without duplicate passive messages
   const created = await handleCreateHumanDecision({
@@ -1672,7 +1694,62 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
   assert.equal(retriedFrames.length, 1);
   assert.equal(retriedFrames[0].message.payload.approvalId, 'apr_retry_1');
 
-  // 4. Aggregator suppresses duplicate read-only sess_att_* cards when standalone approvalId/questionId exists
+  // 4. Monotonic recordHumanDecisionWake: stale failure cannot downgrade terminal dispatched state
+  const downgradeAttempt = await recordHumanDecisionWake(store, {
+    decisionId: decId,
+    wakeStatus: 'write_back_only',
+    wakeError: 'stale concurrent error',
+    wakeAttempts: 2,
+  });
+  assert.equal(downgradeAttempt.ok, true);
+  assert.equal(downgradeAttempt.preservedTerminal, true);
+  assert.equal(downgradeAttempt.item.wakeStatus, 'dispatched');
+  assert.ok(downgradeAttempt.item.wakeTurnId);
+  assert.equal(downgradeAttempt.item.wakeError, '');
+
+  // 5. Cross-member retry_wake dedup: owner retrying a decision whose turn already landed under alice promotes without duplicate turn
+  const crossDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      title: 'Cross-member L3 PR #1205',
+      summary: 'Already landed under alice',
+      category: 'l3_merge',
+      prNumber: 1205,
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    }),
+  });
+  const crossId = crossDec.jsonBody.decision.decisionId;
+  // Simulate pre-PR resolved item (no wakeStatus persisted) whose queue receipt already landed under alice
+  const crossResolve = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: crossId }, json: async () => ({ optionId: 'approve' }) },
+    { enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'simulated transient' } }) },
+  );
+  assert.equal(crossResolve.jsonBody.decision.wakeStatus, 'write_back_only');
+  const sessCl = await store.getSession('sess_cl');
+  await store.updateSession('sess_cl', {
+    queueReceipts: [
+      ...(sessCl.queueReceipts || []),
+      { memberId: 'alice', clientItemId: `decision_${crossId}`, itemId: 'q_prior_alice' },
+    ],
+    queueActiveTurns: {
+      ...(sessCl.queueActiveTurns || {}),
+      t_q_prior_alice: { hostId: 'host-a', memberId: 'alice', startedAt: new Date().toISOString() },
+    },
+  });
+  const ownerRetryCross = await handleResolveHumanDecision({
+    headers: ownerHeaders,
+    params: { decisionId: crossId },
+    json: async () => ({ action: 'retry_wake' }),
+  });
+  assert.equal(ownerRetryCross.status, 200);
+  assert.equal(ownerRetryCross.jsonBody.alreadyWoken, true);
+  assert.equal(ownerRetryCross.jsonBody.retried, false);
+  assert.equal(ownerRetryCross.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(ownerRetryCross.jsonBody.wakeTurnId, 't_q_prior_alice');
+  assert.equal((await store.getSession('sess_cl')).queuedTurns?.length || 0, 0);
+
+  // 6. Aggregator suppresses duplicate read-only sess_att_* cards when standalone approvalId/questionId exists
   const mergedDedup = mergeStandaloneAndDerivedDecisions(
     [
       { decisionId: 'dec_ap', status: 'pending', approvalId: 'apr_1', sourceSessionId: 's_1', title: '审批：powershell' },

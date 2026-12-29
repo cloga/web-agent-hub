@@ -637,24 +637,28 @@
       let feedbackType = 'success';
       let feedbackMsg = action === 'dismiss' ? '已忽略该事项' : `已提交决策：${decisionLabel}`;
       if (action !== 'dismiss') {
-        if (data.sessionWakeStatus === 'dispatched' || data.turnDispatched) {
+        if (effectiveWakeStatus === 'host_synced') {
+          feedbackMsg = '该事项已在原会话处理';
+        } else if (effectiveWakeStatus === 'dispatched' || data.turnDispatched) {
           feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒原会话 Agent`;
-        } else if (data.sessionWakeStatus === 'queued' || data.turnQueued) {
+        } else if (effectiveWakeStatus === 'queued' || data.turnQueued) {
           feedbackMsg = `已提交决策：${decisionLabel}，已排入原会话队列等待 Agent 处理`;
-        } else if (data.sessionWakeStatus === 'question_dispatched' || data.questionDispatched) {
+        } else if (effectiveWakeStatus === 'question_dispatched' || data.questionDispatched) {
           feedbackMsg = `已将回答发送给助手：${decisionLabel}`;
-        } else if (data.sessionWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
+        } else if (effectiveWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
           feedbackMsg = `已提交决策：${decisionLabel}，已通知 Agent 继续执行`;
-        } else if (data.sessionWakeStatus === 'dispatch_failed') {
+        } else if (effectiveWakeStatus === 'dispatch_failed') {
           feedbackType = 'error';
           feedbackMsg = `已提交决策：${decisionLabel}，但未能送达宿主机${effectiveWakeError ? `：${effectiveWakeError}` : '，请点击重试或前往原会话'}`;
-        } else if (data.sessionWakeStatus === 'forbidden') {
+        } else if (effectiveWakeStatus === 'forbidden') {
           feedbackType = 'error';
           feedbackMsg = `已提交决策：${decisionLabel}，但当前账号无权唤醒原会话${effectiveWakeError ? `：${effectiveWakeError}` : ''}`;
-        } else if (data.sessionWakeStatus === 'write_back_only') {
+        } else if (effectiveWakeStatus === 'write_back_only') {
           feedbackType = 'warning';
           feedbackMsg = `已提交决策：${decisionLabel}（已写入原会话，未自动唤醒）`;
-        } else if (data.sessionWakeStatus === 'skipped' && hasWakeTarget) {
+        } else if (data.alreadyResolved) {
+          feedbackMsg = '该事项已处理';
+        } else if (effectiveWakeStatus === 'skipped' && hasWakeTarget) {
           feedbackType = 'warning';
           feedbackMsg = `已提交决策：${decisionLabel}（未自动唤醒原会话${effectiveWakeError ? `：${effectiveWakeError}` : ''}）`;
         }

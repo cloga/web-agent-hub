@@ -289,6 +289,8 @@ async function handleResolveHumanDecision(
         wakeAttempts: nextAttempts,
       });
       if (persisted.ok && persisted.item) existing = persisted.item;
+      const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : wakeStatus;
+      const finalError = persisted.preservedTerminal ? '' : wakeError;
       return {
         status: 200,
         headers: NO_STORE_HEADERS,
@@ -296,36 +298,54 @@ async function handleResolveHumanDecision(
           ok: true,
           decision: existing,
           alreadyResolved: true,
-          alreadyWoken: false,
-          retried: true,
+          alreadyWoken: Boolean(persisted.preservedTerminal),
+          retried: !persisted.preservedTerminal,
           writeBackOk: false,
-          approvalDispatched: dispatch.dispatched,
+          approvalDispatched: finalStatus === 'approval_dispatched',
           questionDispatched: false,
           turnDispatched: false,
           turnQueued: false,
-          sessionWakeStatus: wakeStatus,
-          ...(wakeError ? { wakeError } : {}),
+          sessionWakeStatus: finalStatus,
+          ...(finalError ? { wakeError: finalError } : {}),
         },
       };
     }
 
-    const priorClientItemId = existing.wakeClientItemId || buildDecisionClientItemId(existing.decisionId);
+    const retryClientItemId = buildDecisionClientItemId(existing.decisionId, nextAttempts);
+    const candidateMemberIds = [...new Set([member.memberId, existing.resolvedBy, existing.memberId].filter(Boolean))];
+    const candidateClientIds = [...new Set([
+      existing.wakeClientItemId,
+      buildDecisionClientItemId(existing.decisionId),
+      retryClientItemId,
+    ].filter(Boolean))];
     const latestSource = typeof store.getSession === 'function'
       ? await store.getSession(existing.sourceSessionId).catch(() => null)
       : null;
-    const priorLanded = await detectAcrossSourceAndSuccessor(
-      store,
-      existing.sourceSessionId,
-      latestSource,
-      member.memberId,
-      priorClientItemId,
-    );
-    if (priorLanded && (priorLanded.status === 'queued' || priorLanded.status === 'dispatched')) {
+    let priorLanded = null;
+    let matchedClientId = existing.wakeClientItemId || buildDecisionClientItemId(existing.decisionId);
+    for (const candMemberId of candidateMemberIds) {
+      for (const candClientId of candidateClientIds) {
+        const hit = await detectAcrossSourceAndSuccessor(
+          store,
+          existing.sourceSessionId,
+          latestSource,
+          candMemberId,
+          candClientId,
+        );
+        if (hit && (hit.status === 'queued' || hit.status === 'dispatched')) {
+          priorLanded = hit;
+          matchedClientId = candClientId;
+          break;
+        }
+      }
+      if (priorLanded) break;
+    }
+    if (priorLanded) {
       const persisted = await recordHumanDecisionWake(store, {
         decisionId: existing.decisionId,
         wakeStatus: priorLanded.status,
         wakeTurnId: priorLanded.turnId || '',
-        wakeClientItemId: priorClientItemId,
+        wakeClientItemId: matchedClientId,
         wakeAttempts: Math.max(1, Number(existing.wakeAttempts) || 1),
       });
       if (persisted.ok && persisted.item) existing = persisted.item;
@@ -349,7 +369,6 @@ async function handleResolveHumanDecision(
       };
     }
 
-    const retryClientItemId = buildDecisionClientItemId(existing.decisionId, nextAttempts);
     const wake = await wakeOrWriteBackDecisionSource({
       store,
       request,
@@ -372,6 +391,9 @@ async function handleResolveHumanDecision(
       wakeAttempts: nextAttempts,
     });
     if (persisted.ok && persisted.item) existing = persisted.item;
+    const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : wake.sessionWakeStatus;
+    const finalTurnId = persisted.preservedTerminal ? (existing.wakeTurnId || '') : (wake.wakeTurnId || '');
+    const finalError = persisted.preservedTerminal ? '' : (wake.wakeError || '');
     return {
       status: 200,
       headers: NO_STORE_HEADERS,
@@ -379,16 +401,16 @@ async function handleResolveHumanDecision(
         ok: true,
         decision: existing,
         alreadyResolved: true,
-        alreadyWoken: false,
-        retried: true,
-        writeBackOk: wake.writeBackOk,
-        approvalDispatched: false,
-        questionDispatched: false,
-        turnDispatched: wake.turnDispatched,
-        turnQueued: wake.turnQueued,
-        sessionWakeStatus: wake.sessionWakeStatus,
-        ...(wake.wakeTurnId ? { wakeTurnId: wake.wakeTurnId } : {}),
-        ...(wake.wakeError ? { wakeError: wake.wakeError } : {}),
+        alreadyWoken: Boolean(persisted.preservedTerminal),
+        retried: !persisted.preservedTerminal,
+        writeBackOk: persisted.preservedTerminal ? true : wake.writeBackOk,
+        approvalDispatched: finalStatus === 'approval_dispatched',
+        questionDispatched: finalStatus === 'question_dispatched',
+        turnDispatched: finalStatus === 'dispatched',
+        turnQueued: finalStatus === 'queued',
+        sessionWakeStatus: finalStatus,
+        ...(finalTurnId ? { wakeTurnId: finalTurnId } : {}),
+        ...(finalError ? { wakeError: finalError } : {}),
       },
     };
   }

@@ -818,4 +818,59 @@ test('HumanDecisionsUi surfaces work_order_l3 mergeDispatch status, persisted ex
   const afterRetryCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_retry_me')[0];
   assert.ok(afterRetryCard.findAll((n) => n.classList.contains('hd-chip-exec') && n.textContent === '已唤醒 Agent').length === 1);
   assert.equal(afterRetryCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake').length, 0);
+
+  // 4. Stale pending card already resolved in chat (host_synced + alreadyResolved: true + sessionWakeStatus: skipped) shows green success, NOT false amber warning
+  const hStale = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            pendingCount: 1,
+            decisions: [{
+              decisionId: 'dec_stale_sync',
+              title: 'Stale approval',
+              summary: 'Already handled in chat',
+              sourceSessionId: 's_chat',
+              approvalId: 'apr_stale',
+              status: 'pending',
+              options: [{ id: 'allowed-once', label: '允许本次', style: 'primary' }],
+            }],
+          };
+        },
+      };
+    }
+    if (url === '/api/decisions/dec_stale_sync/resolve') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            alreadyResolved: true,
+            sessionWakeStatus: 'skipped',
+            decision: {
+              decisionId: 'dec_stale_sync',
+              sourceSessionId: 's_chat',
+              approvalId: 'apr_stale',
+              status: 'resolved',
+              chosenOption: { id: 'allowed-once', label: '允许本次' },
+              wakeStatus: 'host_synced',
+            },
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+  hStale.api.open();
+  await new Promise((r) => setImmediate(r));
+  const staleBackdrop = hStale.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  staleBackdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_stale_sync')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'allowed-once')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hStale.api.getState().feedback?.type, 'success');
+  assert.equal(hStale.api.getState().feedback?.text, '该事项已在原会话处理');
 });

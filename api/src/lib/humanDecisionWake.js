@@ -21,17 +21,25 @@ const READONLY_INTERNAL_ROLES = new Set([
 ]);
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const REJECT_OPTION_ID_RE = /^(?:reject|deny|cancel|defer|rework|hold|abort|no|skip|decline|block)(?:$|[_.:-])/i;
-const REJECT_OPTION_LABEL_RE = /(?:拒绝|退回|暂缓|取消|不合并|驳回)/;
+const REJECT_OPTION_EN_RE = /\b(?:reject|rejected|deny|denied|cancel|cancelled|canceled|defer|deferred|rework|change|changes|hold|abort|aborted|no|not|dont|don't|skip|decline|declined|block|blocked|wait|later|pause|stop|close|closed|revert|back)\b/i;
+const REJECT_OPTION_ZH_RE = /(?:拒绝|退回|暂缓|取消|不合并|不合|驳回|等等|稍后|先不|修改|重做|关闭|暂停|停止|不要|放弃|打回)/;
+const APPROVE_OPTION_EN_RE = /\b(?:approve|approved|merge|confirm|confirmed|accept|accepted|allow|allowed|ok|okay|yes|lgtm|ship|go|proceed)\b/i;
+const APPROVE_OPTION_ZH_RE = /(?:批准|同意|确认|允许|通过|合并|放行)/;
 
 function isL3ApprovalOption(chosenOption) {
   if (!chosenOption || typeof chosenOption !== 'object') return false;
   if (chosenOption.style === 'danger') return false;
-  const id = String(chosenOption.id || '').trim();
-  const label = String(chosenOption.label || '').trim();
-  if (id && REJECT_OPTION_ID_RE.test(id)) return false;
-  if (label && REJECT_OPTION_LABEL_RE.test(label)) return false;
-  return true;
+  const rawId = String(chosenOption.id || '').trim();
+  const rawLabel = String(chosenOption.label || '').trim();
+  const normalizedId = rawId.replace(/[_.:-]+/g, ' ');
+  const normalizedLabel = rawLabel.replace(/[_.:-]+/g, ' ');
+  if (REJECT_OPTION_EN_RE.test(normalizedId) || REJECT_OPTION_EN_RE.test(normalizedLabel)) return false;
+  if (REJECT_OPTION_ZH_RE.test(rawId) || REJECT_OPTION_ZH_RE.test(rawLabel)) return false;
+  return (
+    APPROVE_OPTION_EN_RE.test(normalizedId)
+    || APPROVE_OPTION_EN_RE.test(normalizedLabel)
+    || APPROVE_OPTION_ZH_RE.test(rawLabel)
+  );
 }
 
 function formatDecisionWriteBackContent(item, { passive = false } = {}) {

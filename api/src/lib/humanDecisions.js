@@ -518,6 +518,9 @@ async function recordHumanDecisionWake(
     const items = isPlainObject(current?.value?.items) ? { ...current.value.items } : {};
     const existing = items[safeDecisionId];
     if (!existing) return { ok: false, status: 404, error: 'Decision not found.' };
+    if (TERMINAL_WAKE_OK_STATUSES.has(existing.wakeStatus) && !TERMINAL_WAKE_OK_STATUSES.has(cleanStatus)) {
+      return { ok: true, preservedTerminal: true, item: structuredClone(existing) };
+    }
 
     const nextAttempts = Number.isSafeInteger(Number(wakeAttempts)) && Number(wakeAttempts) > 0
       ? Number(wakeAttempts)
