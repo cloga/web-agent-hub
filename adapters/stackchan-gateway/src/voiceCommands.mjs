@@ -273,6 +273,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   speakToDevice,
   buildEmotionMessage,
   setIdle,
+  logger,
 } = {}) {
   const toIdle = () => {
     if (typeof setIdle === 'function') setIdle();
@@ -296,6 +297,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         timezone,
         now,
         sleepDelayMs,
+        logger,
       });
     case 'media': {
       if (cmd.action === 'pause') {

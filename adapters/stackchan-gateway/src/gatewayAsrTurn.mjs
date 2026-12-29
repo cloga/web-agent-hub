@@ -641,6 +641,7 @@ export function createGatewayAsrTurnHandler({
 
       if (layer1Cmd.matched) {
         resetIfOwner();
+        if (layer1Cmd.type === 'power' && layer1Cmd.action === 'sleep') abortDeviceAsr(device);
         if (layer1Cmd.type === 'voiceprint' && layer1Cmd.action === 'enroll' && (!uplinkWav || uplinkWav.length === 0) && typeof ensureUplinkWav === 'function') {
           const built = await ensureUplinkWav().catch(() => null);
           if (built?.wav?.length) uplinkWav = built.wav;
@@ -648,7 +649,7 @@ export function createGatewayAsrTurnHandler({
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
-          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
+          setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
         if (execRes) return;
       }

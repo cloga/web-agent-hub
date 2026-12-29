@@ -56,6 +56,12 @@ Switch the robot's target Hub session at any time without restarting the service
 4. **Device JSON Frame**:
    `{"type":"session","action":"bind","session_id":"s_abc123","alias":"work"}`
 
+## Voice Standby
+
+Say `你休息`, `去休息吧`, `先休息`, `休眠`, or `退下` as a standalone command. `晚安` and `息屏` also turn off the screen. Longer conversation and the homework break command `休息一下` do not put the robot into standby.
+
+The gateway finishes the farewell, turns off the status LED, resets the head, and closes the audio connection without requesting another listen cycle. Say the device's wake word to start a new conversation and restore the screen brightness if it was turned off.
+
 ## Configuration (Environment Variables)
 
 | Variable | Default | Description |

@@ -82,6 +82,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       stopPulse(device);
       return false;
     }
+    if (device.sleepTransition?.closing && state !== 'standby') return false;
     stopPulse(device);
     if (state === 'thinking') {
       if (emitEmotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
@@ -240,8 +241,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     if (signal?.aborted || device?.conn?.readyState !== 'open') {
       return { ok: false, aborted: Boolean(signal?.aborted), screenOff: Boolean(screenOff), restoreBrightness: null };
     }
-    stopPulse(device);
-    sendMcpToolCall(device, 'self.robot.set_led_color', { red: 0, green: 0, blue: 0 });
+    setFeedbackState(device, 'standby', { skipGaze: true });
     sendMcpToolCall(device, 'self.robot.set_head_angles', { yaw: 0, pitch: 0, speed: 150 });
     const wantsScreenOff = Boolean(screenOff);
     let restoreBrightness = null;
@@ -333,6 +333,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       if (targets.length === 0) return { ok: false, error: 'No connected StackChan devices.' };
       let syncedDevices = 0;
       for (const dev of targets) {
+        if (fromGaze && dev.sleepTransition?.closing) continue;
         let moved = false;
         if (sendMcpToolCall(dev, 'self.robot.set_head_angles', { yaw: safeYaw, pitch: safePitch, speed: safeSpeed })) {
           syncedDevices += 1;
@@ -728,10 +729,13 @@ export async function speakToDevice(
           if (hasPreAudio && spokenSentences > 0) {
             device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
           }
-          device.conn.sendJson(buildTtsState('stop'));
-          const nextState = postState || (device.listening ? 'listening' : 'idle');
-          if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-          else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
+          // Closing the audio channel ends the farewell in idle; tts:stop would restart the firmware mic.
+          if (!device.sleepTransition) {
+            device.conn.sendJson(buildTtsState('stop'));
+            const nextState = postState || (device.listening ? 'listening' : 'idle');
+            if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
+            else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
+          }
         }
       } else {
         clearSubtitleTimers();

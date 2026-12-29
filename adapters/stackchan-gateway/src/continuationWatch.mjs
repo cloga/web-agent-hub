@@ -248,7 +248,7 @@ export function createUplinkListenController({
     priorAudioMs = 0,
     rawPrefixChunks = null,
   } = {}) {
-    if (!device || device.mode !== 'auto' || device.conn?.readyState !== 'open') return false;
+    if (!device || device.sleepTransition || device.mode !== 'auto' || device.conn?.readyState !== 'open') return false;
     const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
     if (!plan.canProceed) return false;
 
@@ -311,7 +311,7 @@ export function createUplinkListenController({
   }
 
   function resumeAutoListening(device) {
-    if (device.mode !== 'auto' || device.conn.readyState !== 'open' || device.listening) return;
+    if (device.sleepTransition || device.mode !== 'auto' || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
     device.audioBytes = 0;

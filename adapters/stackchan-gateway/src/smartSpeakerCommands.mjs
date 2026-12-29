@@ -6,7 +6,7 @@ const MAX_DURATION_SECONDS = 86_400;
 const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 
 export const SMART_SPEAKER_CATALOG_ENTRIES = Object.freeze([
-  Object.freeze({ id: 'power', title: '休眠 / 息屏 / 重启 / 关机', examples: Object.freeze(['退下', '休眠', '晚安', '息屏', '重启机器人', '彻底关机']) }),
+  Object.freeze({ id: 'power', title: '休眠 / 息屏 / 重启 / 关机', examples: Object.freeze(['你休息', '退下', '休眠', '晚安', '息屏', '重启机器人', '彻底关机']) }),
   Object.freeze({ id: 'reminder', title: '倒计时与提醒', examples: Object.freeze(['5分钟后提醒我关火', '定个10分钟倒计时', '有哪些提醒', '取消提醒']) }),
   Object.freeze({ id: 'screen', title: '屏幕亮度与主题', examples: Object.freeze(['亮一点', '暗一点', '亮度调到30', '深色模式', '浅色模式']) }),
   Object.freeze({ id: 'local_time', title: '报时与日期', examples: Object.freeze(['现在几点了', '今天几号星期几']) }),
@@ -146,7 +146,7 @@ function cleanReminderMessage(raw) {
 
 const SHORT_CMD_RULES = [
   [/^(?:晚安|息屏|熄屏|关屏|关屏休息|关屏休眠|息屏休眠|熄屏休眠|睡觉吧|去睡觉|晚安啦)[呀啊吧啦]*$/u, { command: 'power', type: 'power', action: 'sleep', screenOff: true }],
-  [/^(?:退下|休眠|去休眠|去休息|待机|进入待机|没事了|先这样|拜拜|再见|先休息吧|你休息吧|休息吧)(?:吧|啦|呀|啊)?$/u, { command: 'power', type: 'power', action: 'sleep', screenOff: false }],
+  [/^(?:退下|(?:去)?休眠|(?:你(?:先|去)?|先|去)?休息|待机|进入待机|没事了|先这样|拜拜|再见)(?:吧|啦|呀|啊)?$/u, { command: 'power', type: 'power', action: 'sleep', screenOff: false }],
   [/^(?:请|帮我)?(?:重启|重新启动)(?:一下)?(?:小智|机器人|设备|自己|系统)[呀啊吧啦]*$|^reboot$/iu, { command: 'power', type: 'power', action: 'reboot' }],
   [/^(?:请|帮我)?(?:彻底关机|关机吧|关闭电源|断电关机|把(?:机器人|小智|设备)?关机|给(?:机器人|小智|设备)?关机|立即关机|power\s*off|shut\s*down)$/iu, { command: 'power', type: 'power', action: 'power_off_request' }],
   [/^(?:请|帮我)?(?:把)?(?:(?:屏幕)?(?:调到|设为|调成)?最亮|(?:屏幕)?亮度(?:调到|设为|调成|调至)?(?:最高|最大|最亮))[呀啊吧啦]*$/u, { command: 'screen', type: 'screen', action: 'brightness', brightness: 100 }],
@@ -262,7 +262,7 @@ async function safeHw(fn, fallback = { ok: false }) {
 }
 
 export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
-  const { device, signal, hardwareCtrl, speakToDevice, resumeAutoListening, timezone = '', now, sleepDelayMs = 150 } = ctx || {};
+  const { device, signal, hardwareCtrl, speakToDevice, resumeAutoListening, timezone = '', now, sleepDelayMs = 150, logger = console } = ctx || {};
   const say = (text, emotion = 'neutral') => speakToDevice(device, text, { emotion, signal });
   const getNow = () => (typeof now === 'function' ? now() : (now instanceof Date ? now : new Date()));
   const isOpen = () => !signal?.aborted && device?.conn?.readyState === 'open';
@@ -275,16 +275,28 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
     case 'power': {
       if (cmd.action === 'sleep') {
         const screenOff = Boolean(cmd.screenOff);
-        armPowerTransition(30_000);
-        // Never emit 'sleepy' emotion: stock firmware SetEmotion("sleepy") latches is_sleeping_=true permanently.
-        await say(screenOff ? '晚安，我先息屏休息啦，有事随时叫我。' : '好哒，我先休息啦，有事叫我。', screenOff ? 'neutral' : 'happy');
-        if (isOpen()) {
-          armPowerTransition(5000);
-          const sleepRes = await safeHw(() => hardwareCtrl?.sleepDevice?.(device, { screenOff, ...sigOpt }), null);
-          if (isOpen() && sleepRes?.aborted !== true) {
-            await waitAbortable(sleepDelayMs, signal);
-            if (isOpen()) device.conn.close?.(1000, screenOff ? 'night_sleep' : 'sleep');
+        if (!isOpen()) return true;
+        const transition = { closing: false };
+        device.sleepTransition = transition;
+        try {
+          // 'sleepy' latches the firmware sleep animation, not wakeable standby.
+          try {
+            await say(screenOff ? '晚安，我先息屏休息啦，有事随时叫我。' : '好哒，我先休息啦，有事叫我。', screenOff ? 'neutral' : 'happy');
+          } catch (err) {
+            logger.warn?.(`[stackchan-gateway] Sleep farewell failed: ${err?.message || err}`);
           }
+          if (isOpen()) {
+            transition.closing = true;
+            try {
+              await hardwareCtrl.sleepDevice(device, { screenOff, ...sigOpt });
+            } catch (err) {
+              logger.warn?.(`[stackchan-gateway] Sleep hardware reset failed: ${err?.message || err}`);
+            }
+            await waitAbortable(sleepDelayMs, signal);
+            if (isOpen()) device.conn.close(1000, screenOff ? 'night_sleep' : 'sleep');
+          }
+        } finally {
+          if (device.sleepTransition === transition) device.sleepTransition = null;
         }
         return { handled: true, closedDevice: true };
       }

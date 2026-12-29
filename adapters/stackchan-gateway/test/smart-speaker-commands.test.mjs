@@ -123,6 +123,17 @@ test('formatLocalTimeReply formats deterministic time, date, both, and falls bac
   assert.equal(formatLocalTimeReply('time', { now: morning, timeZone: 'Invalid/Timezone_XYZ' }), '现在是上午 9 点 30 分。');
 });
 
+test('standby matches whole utterances with optional particles, not conversation or homework breaks', () => {
+  for (const text of ['你休息', '你休息吧', '去休息', '去休息吧', '先休息', '先休息吧', '你先休息呀', '休眠', '退下', '小智，你休息。', '小智你去休息吧']) {
+    assert.deepEqual(parseSmartSpeakerCommand(stripWakeWordPrefix(text)), {
+      matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: false,
+    }, text);
+  }
+  for (const text of ['休息一下', '小智，休息一下', '你休息吗', '我先去休息', '你休息吧，我还有个问题', '我们聊一聊为什么工作累了需要休息']) {
+    assert.equal(parseSmartSpeakerCommand(stripWakeWordPrefix(text)).matched, false, text);
+  }
+});
+
 test('parseSmartSpeakerCommand parses all 6 groups, preserves 休息一下 compatibility, and guards long sentences', () => {
   // Power: sleep (night screen-off vs light standby)
   assert.deepEqual(parseSmartSpeakerCommand('晚安'), { matched: true, command: 'power', type: 'power', action: 'sleep', screenOff: true });
@@ -530,30 +541,30 @@ test('executeSmartSpeakerCommand guards abort, missing MCP support, mcpTools Set
   });
   assert.equal(partialSpoken[0], '已取消 1 个提醒，另有 1 个取消失败。');
 
-  // powerTransitionUntil arms 30s pre-TTS window, refreshes to 5s post-TTS on normal finish, and never re-arms if aborted mid-TTS
-  let duringSayDeadline = 0;
-  let afterSayDeadline = 0;
-  const devWin = { id: 'sc-win', mcpSupported: true, mode: 'auto', powerTransitionUntil: 0, conn: { readyState: 'open', close() {} } };
-  const tStart = Date.now();
+  const standbySteps = [];
+  const devWin = { id: 'sc-win', mcpSupported: true, mode: 'auto', conn: {
+    readyState: 'open',
+    close() { standbySteps.push(['close', devWin.sleepTransition?.closing]); },
+  } };
   await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, {
     device: devWin,
     sleepDelayMs: 0,
-    speakToDevice: async () => { duringSayDeadline = devWin.powerTransitionUntil; },
-    hardwareCtrl: { sleepDevice: async () => { afterSayDeadline = devWin.powerTransitionUntil; return { ok: true }; } },
+    speakToDevice: async () => { standbySteps.push(['farewell', devWin.sleepTransition?.closing]); },
+    hardwareCtrl: { sleepDevice: async () => { standbySteps.push(['standby', devWin.sleepTransition?.closing]); } },
   });
-  assert.ok(duringSayDeadline - tStart >= 25_000, `pre-TTS window must cover long TTS (>=25s), got ${duringSayDeadline - tStart}ms`);
-  assert.ok(afterSayDeadline >= Date.now() + 3000 && afterSayDeadline <= Date.now() + 6000, `post-TTS window must refresh to ~5s, got ${afterSayDeadline - Date.now()}ms`);
+  assert.deepEqual(standbySteps, [['farewell', false], ['standby', true], ['close', true]]);
+  assert.equal(devWin.sleepTransition, null);
 
   const acBarge = new AbortController();
-  const devAbSleep = { id: 'sc-ab-sleep', mcpSupported: true, mode: 'auto', powerTransitionUntil: 0, conn: { readyState: 'open', close() { throw new Error('must not close on abort'); } } };
+  const devAbSleep = { id: 'sc-ab-sleep', mcpSupported: true, mode: 'auto', conn: { readyState: 'open', close() { throw new Error('must not close on abort'); } } };
   let sleepCalledAfterAbort = false;
   await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, {
     device: devAbSleep,
     signal: acBarge.signal,
     sleepDelayMs: 0,
-    speakToDevice: async () => { devAbSleep.powerTransitionUntil = 0; acBarge.abort(new Error('barge-in')); },
+    speakToDevice: async () => { acBarge.abort(new Error('disconnect')); },
     hardwareCtrl: { sleepDevice: async () => { sleepCalledAfterAbort = true; return { ok: true }; } },
   });
   assert.equal(sleepCalledAfterAbort, false, 'aborted farewell TTS must skip sleepDevice');
-  assert.equal(devAbSleep.powerTransitionUntil, 0, 'aborted farewell TTS must NOT re-arm powerTransitionUntil');
+  assert.equal(devAbSleep.sleepTransition, null, 'aborted sleep must clear the standby transition');
 });
