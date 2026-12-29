@@ -1547,23 +1547,110 @@ test('HubQueueCollapse.toggle updates optimistically, suppresses stale polls, re
   await pSlow;
   assert.equal(state.queueCollapsed, false, 'stale in-flight resolve cannot re-collapse after append');
 
-  // 5. Rapid double-toggle: stale first failure must not affect second toggle
+  // 5. Rapid double-toggle: serialized single-flight PATCHes through real createServerQueue + idempotent server short-circuit
+  let serverVersion = 10;
+  let serverCollapsed = false;
+  const inFlightPatches = [];
+  let maxConcurrentPatches = 0;
+  let activePatches = 0;
+  const patchOrder = [];
+  const state2 = {
+    activeSessionId: 's_race',
+    queuedTurns: [turn('q1', 's_race'), turn('q2', 's_race')],
+    queueCollapsed: false,
+  };
+  let context2;
+  const realQueue = QueueManager.createServerQueue({
+    api: (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      patchOrder.push(body.queueCollapsed);
+      activePatches += 1;
+      maxConcurrentPatches = Math.max(maxConcurrentPatches, activePatches);
+      return new Promise((resolve) => {
+        inFlightPatches.push(() => {
+          activePatches -= 1;
+          // Mirror backend idempotent short-circuit (api/src/lib/sessionQueue.js)
+          if (serverCollapsed !== body.queueCollapsed) {
+            serverCollapsed = body.queueCollapsed;
+            serverVersion += 1;
+          }
+          resolve(snapshot('s_race', serverVersion, [turn('q1', 's_race'), turn('q2', 's_race')], {
+            queueCollapsed: serverCollapsed,
+          }));
+        });
+      });
+    },
+    onSnapshot: (snap) => context2.applyQueueSnapshot(snap),
+    uuid: () => 'race-win',
+  });
+  context2 = actualFunctions(['applyQueueSnapshot'], {
+    state: state2,
+    queueEdit: null,
+    HubQueueCollapse,
+    renderQueueBanner: () => {},
+  });
+  realQueue.accept(snapshot('s_race', serverVersion, [turn('q1', 's_race'), turn('q2', 's_race')], { queueCollapsed: false }));
+
+  const raceOpts = {
+    state: state2,
+    sessionId: 's_race',
+    queueRequest: (sid, method, itemId, body) => realQueue.request(sid, method, itemId, body),
+    renderQueueBanner: () => {},
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  };
+  const d1 = HubQueueCollapse.toggle(raceOpts); // false -> true
+  assert.equal(state2.queueCollapsed, true);
+  assert.equal(inFlightPatches.length, 1);
+  const d2 = HubQueueCollapse.toggle(raceOpts); // true -> false while PATCH #1 is in flight
+  assert.equal(d2, d1, 'second toggle joins single-flight sync instead of sending concurrent PATCH');
+  assert.equal(state2.queueCollapsed, false);
+  assert.equal(inFlightPatches.length, 1, 'no concurrent second PATCH emitted');
+  // Resolve PATCH #1 (server commits true @ v11) -> UI stays false, worker immediately sends PATCH #2 (false)
+  inFlightPatches.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state2.queueCollapsed, false, 'PATCH #1 completion does not flicker UI back to true');
+  assert.equal(inFlightPatches.length, 1, 'serialized PATCH #2 emitted after PATCH #1 settled');
+  inFlightPatches.shift()();
+  await d1;
+  assert.equal(maxConcurrentPatches, 1);
+  assert.deepEqual(patchOrder, [true, false]);
+  assert.equal(serverCollapsed, false);
+  assert.equal(state2.queueCollapsed, false);
+
+  // 6. Rapid triple-toggle (false -> true -> false -> true): PATCH #1 already achieves desired true; no redundant PATCH #2
+  patchOrder.length = 0;
+  const t1 = HubQueueCollapse.toggle(raceOpts); // false -> true
+  HubQueueCollapse.toggle(raceOpts); // true -> false
+  HubQueueCollapse.toggle(raceOpts); // false -> true
+  assert.equal(state2.queueCollapsed, true);
+  assert.equal(inFlightPatches.length, 1);
+  inFlightPatches.shift()();
+  await t1;
+  assert.deepEqual(patchOrder, [true]);
+  assert.equal(serverCollapsed, true);
+  assert.equal(state2.queueCollapsed, true);
+
+  // 7. First PATCH fails with 403 while user already clicked second toggle -> stale failure skipped, second desired synced
   let rejectFirst;
   let callNum = 0;
-  responder = () => {
+  responder = (_sid, _method, _itemId, body) => {
     callNum += 1;
     if (callNum === 1) return new Promise((_res, rej) => { rejectFirst = rej; });
-    return Promise.resolve(snapshot('s1', 6, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: false }));
+    return Promise.resolve(snapshot('s1', 6, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: body.queueCollapsed }));
   };
   const firstToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // false -> true
   assert.equal(state.queueCollapsed, true);
   const secondToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // true -> false
+  assert.equal(secondToggle, firstToggle);
   assert.equal(state.queueCollapsed, false);
   const e403 = new Error('stale');
   e403.status = 403;
   rejectFirst(e403);
-  await Promise.all([firstToggle, secondToggle]);
+  await firstToggle;
   assert.equal(state.queueCollapsed, false);
+  assert.equal(callNum, 2);
   assert.ok(renders > 0);
 });
 

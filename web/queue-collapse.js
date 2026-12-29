@@ -21,7 +21,7 @@
     return { collapsed: pending.desired, superseded: false };
   }
 
-  async function toggle({
+  function toggle({
     state,
     sessionId,
     queueRequest,
@@ -31,10 +31,11 @@
     retryDelayMs = 400,
     setTimeoutImpl = setTimeout,
   }) {
-    if (!state || !sessionId) return;
+    if (!state || !sessionId) return Promise.resolve();
     const prevCollapsed = Boolean(state.queueCollapsed);
     const nextCollapsed = !prevCollapsed;
     state.pendingQueueCollapse ||= new Map();
+    state.queueCollapseInFlight ||= new Map();
     const prevPending = state.pendingQueueCollapse.get(sessionId);
     const seq = (state.queueCollapseSeq || 0) + 1;
     state.queueCollapseSeq = seq;
@@ -52,50 +53,100 @@
       state.queueCollapsed = nextCollapsed;
       renderQueueBanner();
     }
-    const isCurrent = () => state.pendingQueueCollapse?.get(sessionId)?.seq === seq;
+    const existing = state.queueCollapseInFlight.get(sessionId);
+    if (existing) return existing;
+
     const isRetryable = (err) => (typeof isTransientNetworkError === 'function' && isTransientNetworkError(err))
       || Number(err?.status || err?.statusCode || 0) >= 500;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        const res = await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: nextCollapsed });
-        if (!isCurrent()) return;
-        state.pendingQueueCollapse.delete(sessionId);
-        if (state.activeSessionId === sessionId) {
-          if (res?.relayOnly && res?.accepted) {
-            state.queueCollapsed = nextCollapsed;
-            renderQueueBanner();
-          } else if (res && typeof res.queueCollapsed === 'boolean' && state.queueCollapsed !== Boolean(res.queueCollapsed)) {
-            state.queueCollapsed = Boolean(res.queueCollapsed);
-            renderQueueBanner();
+
+    const syncPromise = (async () => {
+      while (true) {
+        const current = state.pendingQueueCollapse.get(sessionId);
+        if (!current) return;
+        const { seq: sentSeq, desired: sentDesired } = current;
+        let synced = false;
+        let lastRes = null;
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            lastRes = await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: sentDesired });
+            synced = true;
+            break;
+          } catch (err) {
+            lastError = err;
+            const latest = state.pendingQueueCollapse.get(sessionId);
+            if (!latest) return;
+            if (latest.seq !== sentSeq) break;
+            if (attempt === 0 && isRetryable(err)) {
+              await new Promise((resolve) => setTimeoutImpl(resolve, retryDelayMs));
+              const afterWait = state.pendingQueueCollapse.get(sessionId);
+              if (!afterWait) return;
+              if (afterWait.seq !== sentSeq) break;
+              continue;
+            }
+            break;
           }
         }
-        return;
-      } catch (err) {
-        if (!isCurrent()) return;
-        if (attempt === 0 && isRetryable(err)) {
-          await new Promise((resolve) => setTimeoutImpl(resolve, retryDelayMs));
-          if (!isCurrent()) return;
+
+        const latest = state.pendingQueueCollapse.get(sessionId);
+        if (!latest) return;
+        if (latest.seq !== sentSeq) {
+          if (synced && latest.desired === sentDesired) {
+            state.pendingQueueCollapse.delete(sessionId);
+            if (state.activeSessionId === sessionId) {
+              if (lastRes?.relayOnly && lastRes?.accepted) {
+                state.queueCollapsed = sentDesired;
+                renderQueueBanner();
+              } else if (lastRes && typeof lastRes.queueCollapsed === 'boolean' && state.queueCollapsed !== Boolean(lastRes.queueCollapsed)) {
+                state.queueCollapsed = Boolean(lastRes.queueCollapsed);
+                renderQueueBanner();
+              }
+            }
+            return;
+          }
+          if (synced) latest.originCollapsed = sentDesired;
           continue;
         }
+
         state.pendingQueueCollapse.delete(sessionId);
-        if (isRetryable(err)) {
+        if (synced) {
+          if (state.activeSessionId === sessionId) {
+            if (lastRes?.relayOnly && lastRes?.accepted) {
+              state.queueCollapsed = sentDesired;
+              renderQueueBanner();
+            } else if (lastRes && typeof lastRes.queueCollapsed === 'boolean' && state.queueCollapsed !== Boolean(lastRes.queueCollapsed)) {
+              state.queueCollapsed = Boolean(lastRes.queueCollapsed);
+              renderQueueBanner();
+            }
+          }
+          return;
+        }
+        if (isRetryable(lastError)) {
           if (state.activeSessionId === sessionId && typeof showMsgActionToast === 'function') {
-            showMsgActionToast(nextCollapsed
+            showMsgActionToast(sentDesired
               ? '已本地收起队列，暂未同步到云端'
               : '已本地展开队列，暂未同步到云端', 2600);
           }
           return;
         }
         if (state.activeSessionId === sessionId) {
-          state.queueCollapsed = originCollapsed;
+          state.queueCollapsed = latest.originCollapsed;
           renderQueueBanner();
           if (typeof showMsgActionToast === 'function') {
-            showMsgActionToast(`无法更新队列折叠状态：${err?.message || '请稍后重试'}`, 2600);
+            showMsgActionToast(`无法更新队列折叠状态：${lastError?.message || '请稍后重试'}`, 2600);
           }
         }
         return;
       }
-    }
+    })();
+
+    const tracked = syncPromise.finally(() => {
+      if (state.queueCollapseInFlight.get(sessionId) === tracked) {
+        state.queueCollapseInFlight.delete(sessionId);
+      }
+    });
+    state.queueCollapseInFlight.set(sessionId, tracked);
+    return tracked;
   }
 
   return {
