@@ -1254,3 +1254,55 @@ test('Azure Speech Device Code Flow: owner-only, single-resource auto-import wit
   assert.equal(okImport.jsonBody.status, 'imported');
   assert.equal(okImport.jsonBody.resource.location, 'westus2');
 });
+
+test('Azure Speech device-code flow trusts https://login.microsoft.com/device and rejects untrusted/tampered URIs (Issue #1152)', async () => {
+  resetAzureSpeechFlowsForTest();
+  const env = makeEnv();
+  const makeDeviceCodeFetch = (verificationUri) => async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      device_code: 'dc_uri_test',
+      user_code: 'EFGH-5678',
+      verification_uri: verificationUri,
+      expires_in: 900,
+      interval: 5,
+    }),
+  });
+
+  for (const goodUri of [
+    'https://login.microsoft.com/device',
+    'https://microsoft.com/devicelogin',
+    'https://www.microsoft.com/devicelogin',
+    'https://aka.ms/devicelogin',
+    'https://login.microsoftonline.com/common/oauth2/deviceauth',
+  ]) {
+    const res = await handleAzureSpeechDeviceCode(
+      makeReq({ memberId: 'owner', env }),
+      { env, fetchImpl: makeDeviceCodeFetch(goodUri) },
+    );
+    assert.equal(res.status, 200, `expected 200 for trusted URI: ${goodUri}`);
+    assert.equal(res.jsonBody.ok, true);
+    assert.equal(res.jsonBody.verificationUri, goodUri);
+  }
+
+  for (const badUri of [
+    'https://login.microsoft.com/evil',
+    'https://login.microsoft.com/device?code=SECRET',
+    'https://login.microsoft.com/device#frag',
+    'http://login.microsoft.com/device',
+    'https://login.microsoft.com:8443/device',
+    'https://user:pass@login.microsoft.com/device',
+    'https://login.microsoft.com.evil.test/device',
+    'https://microsoft.com/evil',
+    'https://login.microsoftonline.com/evil',
+  ]) {
+    const res = await handleAzureSpeechDeviceCode(
+      makeReq({ memberId: 'owner', env }),
+      { env, fetchImpl: makeDeviceCodeFetch(badUri) },
+    );
+    assert.equal(res.status, 502, `expected 502 for untrusted URI: ${badUri}`);
+    assert.equal(res.jsonBody.ok, false);
+    assert.equal(res.jsonBody.code, 'UNTRUSTED_VERIFICATION_URI');
+  }
+});

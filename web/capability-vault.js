@@ -302,11 +302,15 @@
     activeAzureFlow = null;
   }
 
-  function isSafeAzureLoginUrl(url) {
+  function safeAzureLoginUrl(url) {
     try {
       const u = new URL(String(url || '').trim());
-      return u.protocol === 'https:' && (u.hostname === 'microsoft.com' || u.hostname === 'www.microsoft.com' || u.hostname === 'login.microsoftonline.com');
-    } catch { return false; }
+      if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash) return '';
+      const trusted = (['microsoft.com', 'www.microsoft.com', 'aka.ms'].includes(u.hostname) && u.pathname === '/devicelogin')
+        || (u.hostname === 'login.microsoft.com' && u.pathname === '/device')
+        || (u.hostname === 'login.microsoftonline.com' && u.pathname === '/common/oauth2/deviceauth');
+      return trusted ? u.href : '';
+    } catch { return ''; }
   }
 
   function renderAzureDeviceFlowBox(box, feedbackEl) {
@@ -363,9 +367,10 @@
       renderFeedback(feedbackEl, { text: ok ? '已复制设备码，请在 Azure 页面粘贴完成登录' : '复制失败', kind: ok ? 'ok' : 'error' });
     });
     codeRow.append(copyBtn);
-    if (isSafeAzureLoginUrl(activeAzureFlow.verificationUri)) {
+    const loginHref = safeAzureLoginUrl(activeAzureFlow.verificationUri);
+    if (loginHref) {
       const link = el('a', 'cv-btn cv-btn-primary cv-link-btn', '前往 Azure 登录 ↗');
-      link.href = activeAzureFlow.verificationUri;
+      link.href = loginHref;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
       codeRow.append(link);
