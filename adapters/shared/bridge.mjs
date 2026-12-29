@@ -1495,8 +1495,31 @@ export class WebAgentHubBridge {
     }
 
     const questionId = `q_${crypto.randomBytes(6).toString('hex')}`;
+    const firstQ = items[0] || {};
+    const rawHeader = typeof firstQ.header === 'string' && firstQ.header.trim() ? `${firstQ.header.trim()}：` : '';
+    const rawPrompt = typeof firstQ.question === 'string' ? firstQ.question.trim() : '';
+    const decisionTitle = (rawHeader ? `${rawHeader}${rawPrompt}` : (rawPrompt || '助手需要你确认')).slice(0, 120);
+    const decisionSummary = (rawPrompt || decisionTitle).slice(0, 500);
+    const rawChoices = Array.isArray(firstQ.options) ? firstQ.options : [];
+    const decisionOptions = rawChoices.length > 0
+      ? rawChoices.slice(0, 3).map((opt, idx) => ({
+        id: `opt_${idx}`,
+        label: String(opt?.label || `选项 ${idx + 1}`).trim().slice(0, 60) || `选项 ${idx + 1}`,
+        style: idx === 0 ? 'primary' : 'secondary',
+      }))
+      : [{ id: 'custom', label: '确认继续', style: 'primary' }];
+
     return new Promise((resolve, reject) => {
       let settled = false;
+      let settledFromInbox = false;
+      let settledSyncAction = null;
+      const pendingEntry = { sessionId, turnId, resolve: null, reject: null, timer: null, decisionId: '' };
+      const syncDecisionState = (id, syncAction) => {
+        if (!id || !syncAction || typeof this._hubApiRequest !== 'function') return;
+        Promise.resolve(
+          this._hubApiRequest('POST', `/api/decisions/${encodeURIComponent(id)}/resolve`, { sessionId, ...syncAction }),
+        ).catch(() => {});
+      };
       const cleanup = () => {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onAbort);
@@ -1504,31 +1527,48 @@ export class WebAgentHubBridge {
         if (active?.sessionId === sessionId) this._touchTurnActivity(turnId);
         this._checkDrainComplete();
       };
-      const finishResolve = (val) => {
+      const finishResolve = (val, { fromInbox = false } = {}) => {
         if (settled) return;
         settled = true;
+        settledFromInbox = Boolean(fromInbox);
+        const firstAns = Array.isArray(val?.answers) ? val.answers[0] : null;
+        const chosenText = (firstAns?.custom || firstAns?.selected?.[0] || '').trim();
+        const matchedOpt = decisionOptions.find((o) => o.label === chosenText);
+        settledSyncAction = matchedOpt
+          ? { action: 'resolve', optionId: matchedOpt.id, note: '已在原会话回答' }
+          : { action: 'resolve', optionId: '', note: chosenText ? chosenText.slice(0, 480) : '已在原会话回答' };
         active?.activityState?.rearviewChain?.markWaypoint('question', '✓');
         cleanup();
+        if (!settledFromInbox && pendingEntry.decisionId) {
+          syncDecisionState(pendingEntry.decisionId, settledSyncAction);
+        }
         resolve(val);
       };
-      const finishReject = (err) => {
+      const finishReject = (err, { fromInbox = false, expired = false } = {}) => {
         if (settled) return;
         settled = true;
+        settledFromInbox = Boolean(fromInbox);
+        settledSyncAction = expired
+          ? { action: 'mark_expired', note: '实时等待超时，保留在待拍板供后续续跑' }
+          : { action: 'dismiss', note: '提问已取消或中断' };
         observeRearviewQuestionError(active?.activityState?.rearviewChain, err, signal?.aborted === true);
         cleanup();
+        if (!settledFromInbox && pendingEntry.decisionId) {
+          syncDecisionState(pendingEntry.decisionId, settledSyncAction);
+        }
         reject(err);
       };
       const onAbort = () => finishReject(new Error('User question was aborted.'));
-      const timer = setTimeout(() => finishReject(new Error('User question timed out waiting for Web reply.')), timeoutMs);
+      const timer = setTimeout(
+        () => finishReject(new Error('User question timed out waiting for Web reply.'), { expired: true }),
+        timeoutMs,
+      );
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-      this.pendingQuestions.set(questionId, {
-        sessionId,
-        turnId,
-        resolve: finishResolve,
-        reject: finishReject,
-        timer,
-      });
+      pendingEntry.resolve = finishResolve;
+      pendingEntry.reject = finishReject;
+      pendingEntry.timer = timer;
+      this.pendingQuestions.set(questionId, pendingEntry);
 
       try {
         this.publishToSession(sessionId, 'turn.question_request', turnId, {
@@ -1538,6 +1578,28 @@ export class WebAgentHubBridge {
         });
       } catch (error) {
         finishReject(error);
+        return;
+      }
+
+      if (typeof this._hubApiRequest === 'function') {
+        Promise.resolve(this._hubApiRequest('POST', '/api/decisions', {
+          sessionId,
+          sourceTurnId: turnId,
+          title: decisionTitle,
+          summary: decisionSummary,
+          category: 'design_choice',
+          questionId,
+          questionPayload: { questions: items },
+          hostId: this.hostId,
+          options: decisionOptions,
+        })).then((res) => {
+          const id = res?.data?.decision?.decisionId || res?.data?.decision?.id || '';
+          if (!id) return;
+          pendingEntry.decisionId = id;
+          if (settled && !settledFromInbox && settledSyncAction) {
+            syncDecisionState(id, settledSyncAction);
+          }
+        }).catch(() => {});
       }
     });
   }
@@ -1929,10 +1991,11 @@ export class WebAgentHubBridge {
 
     if (env.type === 'turn.question_answer') {
       const questionId = env.payload && env.payload.questionId;
+      const fromInbox = Boolean(env.payload && env.payload.fromInbox);
       const pending = questionId ? this.pendingQuestions.get(questionId) : null;
       if (pending && pending.sessionId === env.sessionId && pending.turnId === env.turnId) {
         if (env.payload && env.payload.cancelled) {
-          pending.reject(new Error('User cancelled question prompt.'));
+          pending.reject(new Error('User cancelled question prompt.'), { fromInbox });
         } else {
           const rawAnswers = Array.isArray(env.payload && env.payload.answers) ? env.payload.answers : [];
           const normalized = rawAnswers
@@ -1942,7 +2005,7 @@ export class WebAgentHubBridge {
               selected: Array.isArray(item.selected) ? item.selected.map(String) : [],
               ...(item.custom ? { custom: String(item.custom) } : {}),
             }));
-          pending.resolve({ answers: normalized });
+          pending.resolve({ answers: normalized }, { fromInbox });
         }
       }
       return;

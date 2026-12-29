@@ -1368,3 +1368,163 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.equal(rolloverRes.jsonBody.wakeTurnId, 't_q_roll_1');
   assert.equal((await store.listMessages('s_sm_old')).length, 0);
 });
+
+test('question-bound decisions: persist questionPayload, dispatch live turn.question_answer, and auto-wake expired questions via humanDecisionWake', async (t) => {
+  const hostA = 'host-q-a';
+  const tokenA = 'token-q-host-a';
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-decisions-question-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ [hostA]: tokenA }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.createSession({
+    sessionId: 'sess_q_1',
+    hostId: hostA,
+    memberId: 'owner',
+    title: 'StackChan Deploy',
+    workspaceId: 'ws-1',
+    workspacePath: '/repo',
+  });
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const hostAHeaders = { 'x-hub-host-id': hostA, 'x-hub-host-token': tokenA };
+
+  // 1) Member cannot spoof questionId / questionPayload
+  const spoofed = await handleCreateHumanDecision({
+    headers: ownerHeaders,
+    async json() {
+      return {
+        sessionId: 'sess_q_1',
+        title: 'Spoofed Q',
+        summary: 'Attempt spoof',
+        questionId: 'q_spoof',
+        questionPayload: { questions: [{ id: 'ask_user', question: 'Spoof?' }] },
+        options: [{ id: 'opt_0', label: 'A', style: 'primary' }],
+      };
+    },
+  });
+  assert.equal(spoofed.status, 201);
+  assert.equal(spoofed.jsonBody.decision.questionId, undefined);
+  assert.equal(spoofed.jsonBody.decision.questionPayload, undefined);
+
+  // 2) Host registers question-bound decision
+  const createdLive = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    async json() {
+      return {
+        sessionId: 'sess_q_1',
+        sourceTurnId: 't_q_live',
+        title: 'Choose tunnel tool',
+        summary: 'Choose tunnel tool',
+        category: 'design_choice',
+        questionId: 'q_live_1',
+        questionPayload: {
+          questions: [{ id: 'ask_user', question: 'Choose tunnel tool', options: [{ label: 'Cloudflare' }, { label: 'Tailscale' }], allowCustom: true }],
+        },
+        options: [
+          { id: 'opt_0', label: 'Cloudflare', style: 'primary' },
+          { id: 'opt_1', label: 'Tailscale', style: 'secondary' },
+        ],
+      };
+    },
+  });
+  assert.equal(createdLive.status, 201);
+  assert.equal(createdLive.jsonBody.decision.questionId, 'q_live_1');
+  assert.equal(createdLive.jsonBody.decision.questionPayload.questions[0].options.length, 2);
+
+  // 3) Resolving live question dispatches turn.question_answer with fromInbox: true (and does NOT enqueue duplicate turn)
+  const sentFrames = [];
+  const enqueuedTurns = [];
+  const resolvedLive = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: createdLive.jsonBody.decision.decisionId },
+      async json() { return { optionId: 'opt_1', action: 'resolve' }; },
+    },
+    {
+      sendToGroupImpl: async (frame) => { sentFrames.push(frame); return { sent: true }; },
+      enqueueSessionTurnImpl: async (_req, payload) => {
+        enqueuedTurns.push(payload);
+        return { status: 200, jsonBody: { ok: true, turnId: 't_wake_1' } };
+      },
+    },
+  );
+  assert.equal(resolvedLive.status, 200);
+  assert.equal(resolvedLive.jsonBody.questionDispatched, true);
+  assert.equal(resolvedLive.jsonBody.turnDispatched, false);
+  assert.equal(resolvedLive.jsonBody.sessionWakeStatus, 'question_dispatched');
+  assert.equal(sentFrames.length, 1);
+  assert.equal(sentFrames[0].message.type, 'turn.question_answer');
+  assert.equal(sentFrames[0].message.payload.questionId, 'q_live_1');
+  assert.equal(sentFrames[0].message.payload.fromInbox, true);
+  assert.deepEqual(sentFrames[0].message.payload.answers, [{ id: 'ask_user', selected: ['Tailscale'] }]);
+  assert.equal(enqueuedTurns.length, 0);
+
+  // 4) Expired question: host marks mark_expired (stays pending), then member resolves -> wakes source session via enqueueSessionTurn
+  const createdExpired = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    async json() {
+      return {
+        sessionId: 'sess_q_1',
+        sourceTurnId: 't_q_exp',
+        title: 'Delete cloud relay?',
+        summary: 'Delete cloud relay?',
+        category: 'design_choice',
+        questionId: 'q_exp_1',
+        questionPayload: {
+          questions: [{ id: 'ask_user', question: 'Delete cloud relay?', options: [{ label: 'Option 1' }, { label: 'Option 2' }] }],
+        },
+        options: [
+          { id: 'opt_0', label: 'Option 1', style: 'primary' },
+          { id: 'opt_1', label: 'Option 2', style: 'secondary' },
+        ],
+      };
+    },
+  });
+  assert.equal(createdExpired.status, 201);
+  const expId = createdExpired.jsonBody.decision.decisionId;
+
+  const marked = await handleResolveHumanDecision({
+    headers: hostAHeaders,
+    params: { decisionId: expId },
+    async json() { return { sessionId: 'sess_q_1', action: 'mark_expired' }; },
+  });
+  assert.equal(marked.status, 200);
+  assert.equal(marked.jsonBody.decision.status, 'pending');
+  assert.equal(marked.jsonBody.decision.questionTimedOut, true);
+
+  sentFrames.length = 0;
+  const resolvedExpired = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: expId },
+      async json() { return { optionId: 'opt_0', action: 'resolve' }; },
+    },
+    {
+      sendToGroupImpl: async (frame) => { sentFrames.push(frame); return { sent: true }; },
+      enqueueSessionTurnImpl: async (_req, payload) => {
+        enqueuedTurns.push(payload);
+        return { status: 200, jsonBody: { ok: true, turnId: 't_wake_exp' } };
+      },
+    },
+  );
+  assert.equal(resolvedExpired.status, 200);
+  assert.equal(resolvedExpired.jsonBody.questionDispatched, false);
+  assert.equal(resolvedExpired.jsonBody.turnDispatched, true);
+  assert.equal(resolvedExpired.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(sentFrames.length, 0);
+  assert.equal(enqueuedTurns.length, 1);
+  assert.match(enqueuedTurns[0].prompt, /Delete cloud relay\? → Option 1/);
+});

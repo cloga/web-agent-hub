@@ -108,6 +108,59 @@ test('direct Copilot question routes a scoped answer and cleans up on cancellati
   assert.ok(f.events.some(({ type, turnId }) => type === 'turn.error' && turnId === 'cancel'));
 });
 
+test('bridge requestWebQuestions registers Decision Inbox entry, sync-closes on web reply, and marks expired on timeout', async (t) => {
+  const f = fixture(t, 'copilot-cli', async () => ({ text: 'ok' }));
+  const apiCalls = [];
+  f.bridge._hubApiRequest = async (method, urlPath, body) => {
+    apiCalls.push({ method, urlPath, body });
+    if (urlPath === '/api/decisions') {
+      return { ok: true, data: { decision: { decisionId: `dec_q_${apiCalls.length}` } } };
+    }
+    return { ok: true, data: {} };
+  };
+
+  // 1) Normal reply in session sync-closes the created decision
+  const p1 = f.bridge.requestWebQuestions({
+    sessionId: 'sess_1',
+    turnId: 'turn_1',
+    questions: [{ id: 'ask_user', question: 'Pick one', options: [{ label: 'Alpha' }, { label: 'Beta' }], allowCustom: true }],
+    timeoutMs: 5000,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(apiCalls[0].urlPath, '/api/decisions');
+  assert.equal(apiCalls[0].body.questionId.startsWith('q_'), true);
+  assert.equal(apiCalls[0].body.options[0].label, 'Alpha');
+  await f.bridge.handleEnvelope({
+    type: 'turn.question_answer',
+    sessionId: 'sess_1',
+    turnId: 'turn_1',
+    payload: { questionId: apiCalls[0].body.questionId, answers: [{ id: 'ask_user', selected: ['Alpha'] }] },
+  });
+  const res1 = await p1;
+  assert.equal(res1.answers[0].selected[0], 'Alpha');
+  await new Promise((r) => setTimeout(r, 10));
+  const closeCall = apiCalls.find((c) => c.urlPath.includes('/dec_q_1/resolve'));
+  assert.ok(closeCall);
+  assert.equal(closeCall.body.action, 'resolve');
+  assert.equal(closeCall.body.optionId, 'opt_0');
+
+  // 2) Timeout marks decision mark_expired instead of dismissing it
+  apiCalls.length = 0;
+  await assert.rejects(
+    () => f.bridge.requestWebQuestions({
+      sessionId: 'sess_1',
+      turnId: 'turn_2',
+      questions: [{ id: 'ask_user', question: 'Timeout test', options: [{ label: 'Yes' }] }],
+      timeoutMs: 30,
+    }),
+    /timed out/,
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const expCall = apiCalls.find((c) => c.urlPath.includes('/resolve'));
+  assert.ok(expCall);
+  assert.equal(expCall.body.action, 'mark_expired');
+});
+
 for (const adapterType of ['copilot-cli', 'dsh']) {
   test(`${adapterType} skips workspace deliverable walks on 1:1 direct chat while preserving explicit links, attachments, and non-direct-chat scans`, async (t) => {
     const f = fixture(t, adapterType, async (ctx) => {
