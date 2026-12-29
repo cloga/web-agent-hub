@@ -873,4 +873,62 @@ test('HumanDecisionsUi surfaces work_order_l3 mergeDispatch status, persisted ex
   await new Promise((r) => setImmediate(r));
   assert.equal(hStale.api.getState().feedback?.type, 'success');
   assert.equal(hStale.api.getState().feedback?.text, '该事项已在原会话处理');
+
+  // 5. Legacy alreadyResolved decision with NO wakeStatus MUST NOT stamp synthetic 'skipped' or render false retry button
+  const hLegacy = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            pendingCount: 1,
+            decisions: [{
+              decisionId: 'dec_legacy_done',
+              title: 'Legacy decision',
+              summary: 'Resolved before wakeStatus existed',
+              sourceSessionId: 's_legacy',
+              status: 'pending',
+              options: [{ id: 'approve', label: '确认批准', style: 'primary' }],
+            }],
+          };
+        },
+      };
+    }
+    if (url === '/api/decisions/dec_legacy_done/resolve') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            alreadyResolved: true,
+            sessionWakeStatus: 'skipped',
+            decision: {
+              decisionId: 'dec_legacy_done',
+              sourceSessionId: 's_legacy',
+              status: 'resolved',
+              chosenOption: { id: 'approve', label: '确认批准' },
+            },
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+  hLegacy.api.open();
+  await new Promise((r) => setImmediate(r));
+  const legacyBackdrop = hLegacy.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  legacyBackdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_legacy_done')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hLegacy.api.getState().feedback?.type, 'success');
+  assert.equal(hLegacy.api.getState().feedback?.text, '该事项已处理');
+  const legacyItem = hLegacy.api.getState().decisions.find((d) => d.decisionId === 'dec_legacy_done');
+  assert.equal(legacyItem.wakeStatus, undefined, 'must not inject synthetic skipped onto legacy alreadyResolved card');
+  legacyBackdrop.findAll((n) => n.getAttribute('role') === 'tab')[1].click();
+  const legacyCard = legacyBackdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_legacy_done')[0];
+  assert.equal(legacyCard.findAll((n) => n.classList.contains('hd-chip-exec')).length, 0);
+  assert.equal(legacyCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake').length, 0);
 });

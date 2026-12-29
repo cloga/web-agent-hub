@@ -502,6 +502,7 @@ async function handleResolveHumanDecision(
     enqueueSessionTurnImpl,
   });
 
+  let preservedTerminal = false;
   if (!alreadyResolved && requestedAction !== 'mark_expired') {
     const persistedWakeStatus = viaHost
       ? (item.status === 'dismissed' ? 'dismissed' : 'host_synced')
@@ -515,7 +516,12 @@ async function handleResolveHumanDecision(
       wakeAttempts: 1,
     });
     if (persisted.ok && persisted.item) item = persisted.item;
+    preservedTerminal = Boolean(persisted.preservedTerminal);
   }
+
+  const finalStatus = preservedTerminal ? item.wakeStatus : wake.sessionWakeStatus;
+  const finalTurnId = preservedTerminal ? (item.wakeTurnId || '') : (wake.wakeTurnId || '');
+  const finalError = preservedTerminal ? '' : (wake.wakeError || '');
 
   return {
     status: 200,
@@ -523,15 +529,15 @@ async function handleResolveHumanDecision(
     jsonBody: {
       ok: true,
       decision: item,
-      writeBackOk: wake.writeBackOk,
+      writeBackOk: preservedTerminal ? (finalStatus !== 'host_synced' && finalStatus !== 'approval_dispatched') : wake.writeBackOk,
       alreadyResolved,
-      approvalDispatched,
-      questionDispatched,
-      turnDispatched: wake.turnDispatched,
-      turnQueued: wake.turnQueued,
-      sessionWakeStatus: wake.sessionWakeStatus,
-      ...(wake.wakeTurnId ? { wakeTurnId: wake.wakeTurnId } : {}),
-      ...(wake.wakeError ? { wakeError: wake.wakeError } : {}),
+      approvalDispatched: preservedTerminal ? finalStatus === 'approval_dispatched' : approvalDispatched,
+      questionDispatched: preservedTerminal ? finalStatus === 'question_dispatched' : questionDispatched,
+      turnDispatched: preservedTerminal ? finalStatus === 'dispatched' : wake.turnDispatched,
+      turnQueued: preservedTerminal ? finalStatus === 'queued' : wake.turnQueued,
+      sessionWakeStatus: finalStatus,
+      ...(finalTurnId ? { wakeTurnId: finalTurnId } : {}),
+      ...(finalError ? { wakeError: finalError } : {}),
     },
   };
 }

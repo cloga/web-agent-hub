@@ -1573,6 +1573,20 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
     { id: 'close_pr', label: '关闭 PR', style: 'secondary' },
     { id: 'opt_neutral', label: '仅记录意见', style: 'secondary' },
     { id: 'approve', label: '同意合并', style: 'danger' },
+    { id: 'opt_2', label: '不同意', style: 'secondary' },
+    { id: 'opt_2', label: '不批准', style: 'secondary' },
+    { id: 'opt_2', label: '不同意合并', style: 'secondary' },
+    { id: 'opt_2', label: '不通过', style: 'secondary' },
+    { id: 'opt_2', label: '不允许', style: 'secondary' },
+    { id: 'opt_2', label: '未通过', style: 'secondary' },
+    { id: 'opt_2', label: '暂不批准', style: 'secondary' },
+    { id: 'opt_2', label: '请勿合并', style: 'secondary' },
+    { id: 'opt_2', label: '禁止合并', style: 'secondary' },
+    { id: 'opt_2', label: '先补测试再合并', style: 'secondary' },
+    { id: 'disapprove_merge', label: 'Disapprove', style: 'secondary' },
+    { id: 'opt_2', label: 'Don\u2019t merge', style: 'secondary' },
+    { id: 'rejectMerge', label: 'Merge needs fixes', style: 'secondary' },
+    { id: 'postpone_merge', label: 'Postpone', style: 'secondary' },
   ]) {
     assert.equal(isL3ApprovalOption(nonApproval), false, `Expected fail-closed false for ${JSON.stringify(nonApproval)}`);
     const prompt = formatDecisionWriteBackContent({
@@ -1748,6 +1762,37 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
   assert.equal(ownerRetryCross.jsonBody.sessionWakeStatus, 'dispatched');
   assert.equal(ownerRetryCross.jsonBody.wakeTurnId, 't_q_prior_alice');
   assert.equal((await store.getSession('sess_cl')).queuedTurns?.length || 0, 0);
+
+  // 5b. Initial resolve reconciles top-level response fields when concurrent wake already persisted terminal dispatched
+  const raceDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      title: 'Initial resolve terminal race',
+      summary: 'Concurrent retry already persisted dispatched',
+    }),
+  });
+  const raceId = raceDec.jsonBody.decision.decisionId;
+  const raceRes = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: raceId }, json: async () => ({ optionId: 'approve' }) },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await recordHumanDecisionWake(store, {
+          decisionId: raceId,
+          wakeStatus: 'dispatched',
+          wakeTurnId: 't_race_winner',
+          wakeAttempts: 1,
+        });
+        return { status: 503, jsonBody: { error: 'stale slower attempt' } };
+      },
+    },
+  );
+  assert.equal(raceRes.status, 200);
+  assert.equal(raceRes.jsonBody.decision.wakeStatus, 'dispatched');
+  assert.equal(raceRes.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(raceRes.jsonBody.turnDispatched, true);
+  assert.equal(raceRes.jsonBody.wakeTurnId, 't_race_winner');
+  assert.equal(raceRes.jsonBody.wakeError, undefined);
 
   // 6. Aggregator suppresses duplicate read-only sess_att_* cards when standalone approvalId/questionId exists
   const mergedDedup = mergeStandaloneAndDerivedDecisions(

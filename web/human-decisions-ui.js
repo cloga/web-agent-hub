@@ -606,16 +606,22 @@
 
       const updated = data.decision && typeof data.decision === 'object' ? data.decision : null;
       const existingBefore = state.decisions.find((item) => item && getDecisionId(item) === id) || null;
-      const effectiveWakeStatus = (updated && updated.wakeStatus) || data.sessionWakeStatus || '';
-      const effectiveWakeError = (updated && updated.wakeError) || data.wakeError || '';
+      const hasUpdatedWakeStatus = Boolean(updated && typeof updated.wakeStatus === 'string' && updated.wakeStatus);
+      const hasUpdatedWakeError = Boolean(updated && Object.prototype.hasOwnProperty.call(updated, 'wakeError'));
+      const effectiveWakeStatus = hasUpdatedWakeStatus
+        ? updated.wakeStatus
+        : (!data.alreadyResolved ? (data.sessionWakeStatus || '') : '');
+      const effectiveWakeError = hasUpdatedWakeError
+        ? String(updated.wakeError || '')
+        : (!data.alreadyResolved ? String(data.wakeError || '') : '');
       state.decisions = state.decisions.map((item) => {
         if (!item || getDecisionId(item) !== id) return item;
         if (updated) {
           return {
             ...item,
             ...updated,
-            ...(effectiveWakeStatus && !updated.wakeStatus ? { wakeStatus: effectiveWakeStatus } : {}),
-            ...(effectiveWakeError && !updated.wakeError ? { wakeError: effectiveWakeError } : {}),
+            ...(!hasUpdatedWakeStatus && effectiveWakeStatus ? { wakeStatus: effectiveWakeStatus } : {}),
+            ...(!hasUpdatedWakeError && effectiveWakeError ? { wakeError: effectiveWakeError } : {}),
           };
         }
         return {

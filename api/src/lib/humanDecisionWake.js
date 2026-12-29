@@ -21,18 +21,26 @@ const READONLY_INTERNAL_ROLES = new Set([
 ]);
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const REJECT_OPTION_EN_RE = /\b(?:reject|rejected|deny|denied|cancel|cancelled|canceled|defer|deferred|rework|change|changes|hold|abort|aborted|no|not|dont|don't|skip|decline|declined|block|blocked|wait|later|pause|stop|close|closed|revert|back)\b/i;
-const REJECT_OPTION_ZH_RE = /(?:拒绝|退回|暂缓|取消|不合并|不合|驳回|等等|稍后|先不|修改|重做|关闭|暂停|停止|不要|放弃|打回)/;
+const REJECT_OPTION_EN_RE = /\b(?:reject|rejected|disapprove|disapproved|refuse|refused|veto|vetoed|withhold|deny|denied|cancel|cancelled|canceled|defer|deferred|postpone|postponed|delay|delayed|rework|revise|revised|fix|fixes|change|changes|hold|abort|aborted|no|not|never|cannot|cant|can't|dont|don't|wont|won't|shouldnt|shouldn't|without|skip|decline|declined|block|blocked|wait|later|pause|stop|close|closed|revert|back|pending|review)\b/i;
+const REJECT_OPTION_ZH_RE = /(?:[不未勿别禁否]|拒绝|退回|暂缓|取消|驳回|等等|稍后|修改|重做|关闭|暂停|停止|放弃|打回|推迟|延迟|延后|再合并|后再|复核|重审)/;
 const APPROVE_OPTION_EN_RE = /\b(?:approve|approved|merge|confirm|confirmed|accept|accepted|allow|allowed|ok|okay|yes|lgtm|ship|go|proceed)\b/i;
 const APPROVE_OPTION_ZH_RE = /(?:批准|同意|确认|允许|通过|合并|放行)/;
+
+function normalizeOptionTokens(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[\u2018\u2019\u2032`]/g, "'")
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_.:/\\-]+/g, ' ');
+}
 
 function isL3ApprovalOption(chosenOption) {
   if (!chosenOption || typeof chosenOption !== 'object') return false;
   if (chosenOption.style === 'danger') return false;
   const rawId = String(chosenOption.id || '').trim();
   const rawLabel = String(chosenOption.label || '').trim();
-  const normalizedId = rawId.replace(/[_.:-]+/g, ' ');
-  const normalizedLabel = rawLabel.replace(/[_.:-]+/g, ' ');
+  const normalizedId = normalizeOptionTokens(rawId);
+  const normalizedLabel = normalizeOptionTokens(rawLabel);
   if (REJECT_OPTION_EN_RE.test(normalizedId) || REJECT_OPTION_EN_RE.test(normalizedLabel)) return false;
   if (REJECT_OPTION_ZH_RE.test(rawId) || REJECT_OPTION_ZH_RE.test(rawLabel)) return false;
   return (
