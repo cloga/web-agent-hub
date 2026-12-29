@@ -372,6 +372,7 @@ export function createHubSpeechProvider({
       const voiceRes = setVoice(voice);
       if (!voiceRes.ok) return voiceRes;
     }
+    const prevAsr = activeAsrProvider;
     if (hasNext) {
       activeProvider = normNext;
       if (!hasAsr) activeAsrProvider = normNext;
@@ -384,7 +385,7 @@ export function createHubSpeechProvider({
     }
     if (hasSpeed) activeSpeed = nextSpeed;
     if (hasPitch) activePitch = nextPitch;
-    if (hasNext || hasAsr) asrCircuit.reset();
+    if (hasNext || (hasAsr && (normAsr !== prevAsr || (!hasSpeed && !hasPitch && voice === undefined)))) asrCircuit.reset();
     return {
       ok: true,
       provider: activeProvider,

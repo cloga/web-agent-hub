@@ -1192,6 +1192,9 @@ describe('hubClient.mjs', () => {
     assert.equal(setRes.speed, 1.25);
     assert.equal(setRes.pitch, 3);
     assert.equal(provider.getAsrCircuitState().providers.volcengine.tripped, true, 'speed/pitch tweak must not reset ASR circuit breaker');
+    // Defense-in-depth: echoing an unchanged asrProvider alongside speed/pitch/voice also preserves tripped ASR circuit breaker
+    assert.equal(provider.setProvider('', { asrProvider: 'volcengine', ttsProvider: 'volcengine', speed: 1.25, pitch: 3 }).ok, true);
+    assert.equal(provider.getAsrCircuitState().providers.volcengine.tripped, true, 'unchanged echoed asrProvider on speed/pitch update must not reset ASR circuit breaker');
 
     // 1. Volcengine 3.0 HTTP direct + HTTP stream + WS bidirectional all receive speed=1.25 & pitch=3
     await provider.synthesize('测试语速音调');

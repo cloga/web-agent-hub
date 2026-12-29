@@ -2712,8 +2712,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', voice: 'zh-CN-YunxiNeural' } },
-          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', speed: 1.25 } },
-          { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', pitch: 3 } },
+          { action: 'set_speech_provider', payload: { speed: 1.25 } },
+          { action: 'set_speech_provider', payload: { pitch: 3 } },
           { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',

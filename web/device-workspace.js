@@ -618,13 +618,13 @@
       label: '语速', attr: 'data-device-speed-slider', ariaLabel: 'TTS 语速', title: 'TTS 播报语速倍率（0.5x 慢速 ~ 2.0x 快速，1.0x 为默认）',
       min: 0.5, max: 2.0, step: 0.05, value: curSpeed, formatValue: formatSpeedText,
       parseValue: (raw) => Math.round(Math.max(0.5, Math.min(2.0, Number(raw) || 1.0)) * 100) / 100,
-      isBusy, onChange: (nextSpeed, txt) => onSelectSpeech?.({ asrProvider: activeAsr, ttsProvider: activeTts, speed: nextSpeed }, `已下发语速调整 (${txt})`),
+      isBusy, onChange: (nextSpeed, txt) => onSelectSpeech?.({ speed: nextSpeed }, `已下发语速调整 (${txt})`),
     }));
     frag.appendChild(buildRangeSliderRow({
       label: '音调', attr: 'data-device-pitch-slider', ariaLabel: 'TTS 音调', title: 'TTS 音高偏移（-12 低沉 ~ +12 清脆，单位半音 st，0 为原声）',
       min: -12, max: 12, step: 1, value: curPitch, formatValue: formatPitchText,
       parseValue: (raw) => { const n = Number(raw); return Number.isFinite(n) ? Math.max(-12, Math.min(12, Math.round(n))) : 0; },
-      isBusy, onChange: (nextPitch, txt) => onSelectSpeech?.({ asrProvider: activeAsr, ttsProvider: activeTts, pitch: nextPitch }, `已下发音调调整 (${txt})`),
+      isBusy, onChange: (nextPitch, txt) => onSelectSpeech?.({ pitch: nextPitch }, `已下发音调调整 (${txt})`),
     }));
 
     if (capLoaded && ((activeTts === 'volcengine' && !volcTtsReady) || (activeTts === 'azure' && !azureTtsReady))) {
