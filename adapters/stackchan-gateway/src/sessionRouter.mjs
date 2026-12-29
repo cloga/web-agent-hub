@@ -247,6 +247,7 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     return {
       sessionId: activeSessionId,
       alias: findAliasForSession(activeSessionId),
+      ...(computeBinding.hostId && computeBinding.sessionId ? { computeBindingSessionId: computeBinding.sessionId } : {}),
       updatedAt,
       aliases: { ...aliasMap },
     };
@@ -297,6 +298,10 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
 
     const previousSessionId = activeSessionId;
     activeSessionId = resolvedId;
+    const syncsComputeBinding = ['auto_direct_phase', 'voice_rollover', 'phase_follow', 'voice_new_session', 'compute_auto'].includes(reason);
+    if (syncsComputeBinding && computeBinding.hostId && (!computeBinding.sessionId || computeBinding.sessionId === previousSessionId)) {
+      computeBinding = { ...computeBinding, sessionId: resolvedId };
+    }
     updatedAt = new Date().toISOString();
     persist();
 

@@ -658,10 +658,7 @@ async function handleAppendMessage(request, {
       : await require('../lib/sessionQueue').bindDirectAssistantSteers(store, session, entry, steeredTurnIds), { insertOnly: entry.status === 'interrupted' && Boolean(entry.messageId) });
   }
   if (!orphanRecovery) await observeCopilotTurn(store, hostAuth.hostId, message);
-  const reportedJournalBytes = normalizeJournalBytes(body.journalBytes);
-  if (reportedJournalBytes !== null && reportedJournalBytes !== session.journalBytes) {
-    await store.updateSession(sessionId, { journalBytes: reportedJournalBytes }).catch(() => {});
-  }
+  await require('../lib/directPhase').persistDirectPhaseSessionTelemetry(store, { sessionId, session, body, entry });
   void require('../lib/turnTelemetryLedger').recordCloudTurnTelemetry(store, { body, entry, message, session, hostId: hostAuth.hostId, durationMs, failurePhase });
   await flushRunaway(message);
   if (session.sessionRole === VERIFIER_ROLE && session.verificationRunId && body.turnId) {

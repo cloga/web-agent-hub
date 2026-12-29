@@ -735,6 +735,7 @@ export const relayMethods = {
         // Snapshot rows contain only bounded display metadata, never tool inputs or outputs.
         ...(directToolOnly ? { toolEvents: activeState.trace.snapshot().tools } : {}),
         turnTelemetry,
+        ...(sessionUsage ? { sessionUsage } : {}),
         ...(confirmedReadMessageIds.length > 0 ? { readMessageIds: confirmedReadMessageIds } : {}),
         ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
         ...(participantId ? { participantId } : {}),

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession } = require('./auth');
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
 const { migrateMemberDeviceRolloverGrants } = require('./deviceRegistry');
+const { isStackChanKind } = require('./deviceRelayProjection');
 const { isProjectCoordinator } = require('./projects');
 const { EVENT_TYPES, ROUTED_FOLLOWUP_ROLE, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
@@ -13,10 +14,85 @@ const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { sendToGroup } = require('./webPubSub');
 const { decideTurnCompaction, extractSessionCompactionContext } = require('./compactionDecide');
 
-const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
-const TTFT_WARNING_MS = 45 * 1000;
-const TTFT_WARNING_WINDOW = 5;
-const TTFT_WARNING_MIN_SLOW = 2;
+const DIRECT_PHASE_PROFILES = Object.freeze({
+  direct: Object.freeze({
+    profile: 'direct',
+    journalWarningBytes: 250 * 1024 * 1024,
+    ttftWarningMs: 45 * 1000,
+    ttftWarningWindow: 5,
+    ttftWarningMinSlow: 2,
+    compactionThresholdRatio: 0.8,
+    messageWarningCount: 400,
+  }),
+  stackchan: Object.freeze({
+    profile: 'stackchan',
+    journalWarningBytes: 50 * 1024 * 1024,
+    ttftWarningMs: 15 * 1000,
+    ttftWarningWindow: 5,
+    ttftWarningMinSlow: 2,
+    compactionThresholdRatio: 0.6,
+    messageWarningCount: 80,
+  }),
+});
+
+const JOURNAL_WARNING_BYTES = DIRECT_PHASE_PROFILES.direct.journalWarningBytes;
+const TTFT_WARNING_MS = DIRECT_PHASE_PROFILES.direct.ttftWarningMs;
+const TTFT_WARNING_WINDOW = DIRECT_PHASE_PROFILES.direct.ttftWarningWindow;
+const TTFT_WARNING_MIN_SLOW = DIRECT_PHASE_PROFILES.direct.ttftWarningMinSlow;
+const MESSAGE_WARNING_COUNT = DIRECT_PHASE_PROFILES.direct.messageWarningCount;
+
+function normalizeDirectPhaseProfile(value) {
+  const clean = String(value || '').trim().toLowerCase();
+  if (clean === 'stackchan' || clean === 'voice') return 'stackchan';
+  if (clean === 'direct' || clean === 'default') return 'direct';
+  return '';
+}
+
+function resolveDirectPhaseProfile(session, options = {}) {
+  const explicit = normalizeDirectPhaseProfile(options?.profile || options?.phaseProfile);
+  if (explicit) return DIRECT_PHASE_PROFILES[explicit];
+  const fromSession = normalizeDirectPhaseProfile(session?.phaseProfile);
+  if (fromSession) return DIRECT_PHASE_PROFILES[fromSession];
+  return DIRECT_PHASE_PROFILES.direct;
+}
+
+async function isSessionBoundToStackChan(store, sessionId) {
+  const safeSid = sanitizeId(sessionId);
+  if (!safeSid || !store || typeof store.getDeviceRegistry !== 'function') return false;
+  try {
+    const current = await store.getDeviceRegistry();
+    const devices = current?.value?.devices;
+    if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return false;
+    for (const rec of Object.values(devices)) {
+      if (!rec || typeof rec !== 'object' || !isStackChanKind(rec.kind)) continue;
+      const hasServerBinding = Boolean(
+        rec.authorizedGrant
+        || rec.desiredConfig?.activeSession
+        || rec.desiredConfig?.computeBinding,
+      );
+      if (hasServerBinding) {
+        if (
+          rec.authorizedGrant?.allowedSessionId === safeSid
+          || rec.authorizedGrant?.createdSessionId === safeSid
+          || rec.desiredConfig?.activeSession?.sessionId === safeSid
+          || rec.desiredConfig?.computeBinding?.sessionId === safeSid
+        ) {
+          return true;
+        }
+        continue;
+      }
+      if (
+        rec.activeSession?.sessionId === safeSid
+        || rec.computeBinding?.sessionId === safeSid
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function finiteNonNeg(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
@@ -73,39 +149,60 @@ function extractMessageTtftMs(msg) {
 
 function evaluateDirectPhaseRolloverRecommendation(session, messages = [], options = {}) {
   if (!isDirectChatPhaseSession(session) || isArchivedDirectPhase(session)) return null;
+  const profile = resolveDirectPhaseProfile(session, options);
   const bytes = finiteNonNeg(session.journalBytes);
-  const overJournal = bytes !== null && bytes >= JOURNAL_WARNING_BYTES;
+  const overJournal = bytes !== null && bytes >= profile.journalWarningBytes;
+  const activeSid = sanitizeId(session.sessionId);
   let checkedCount = 0;
   let slowCount = 0;
   let maxSlowTtftMs = 0;
+  let currentPhaseListCount = 0;
   if (Array.isArray(messages)) {
-    for (let i = messages.length - 1; i >= 0 && checkedCount < TTFT_WARNING_WINDOW; i -= 1) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
       const m = messages[i];
-      if (!m || m.role !== 'assistant' || m.status === 'failed') continue;
+      if (!m || typeof m !== 'object') continue;
+      if (activeSid && m._phaseSessionId && sanitizeId(m._phaseSessionId) !== activeSid) continue;
+      currentPhaseListCount += 1;
+      if (checkedCount >= profile.ttftWarningWindow || m.role !== 'assistant' || m.status === 'failed') continue;
       const ttftMs = extractMessageTtftMs(m);
       if (ttftMs === null) continue;
       checkedCount += 1;
-      if (ttftMs >= TTFT_WARNING_MS) {
+      if (ttftMs >= profile.ttftWarningMs) {
         if (ttftMs > maxSlowTtftMs) maxSlowTtftMs = ttftMs;
         slowCount += 1;
       }
     }
   }
-  const overTtft = slowCount >= TTFT_WARNING_MIN_SLOW;
-  const compactionContext = extractSessionCompactionContext(session, messages, options);
+  const overTtft = slowCount >= profile.ttftWarningMinSlow;
+  const messageCount = Math.max(finiteNonNeg(session.messageCount) ?? 0, currentPhaseListCount);
+  const overMessages = messageCount >= profile.messageWarningCount;
+  const compactionContext = extractSessionCompactionContext(session, messages, {
+    ...(options && typeof options === 'object' ? options : {}),
+    defaultThresholdRatio: profile.compactionThresholdRatio,
+  });
   const compaction = compactionContext ? decideTurnCompaction(compactionContext) : null;
   const overCompaction = Boolean(compaction?.shouldCompact);
-  if (!overJournal && !overTtft && !overCompaction) {
+  const thresholds = {
+    journalWarningBytes: profile.journalWarningBytes,
+    ttftWarningMs: profile.ttftWarningMs,
+    compactionThresholdRatio: profile.compactionThresholdRatio,
+    messageWarningCount: profile.messageWarningCount,
+  };
+  if (!overJournal && !overTtft && !overCompaction && !overMessages) {
     if (compaction && options?.includeDiagnostics === true) {
       return {
         recommended: false,
+        profile: profile.profile,
         reason: compaction.reason,
         overJournal: false,
         overTtft: false,
         overCompaction: false,
+        overMessages: false,
+        messageCount,
         ttftSlowCount: slowCount,
         ttftWindow: checkedCount,
         maxTtftSec: 0,
+        thresholds,
         compaction,
       };
     }
@@ -113,28 +210,38 @@ function evaluateDirectPhaseRolloverRecommendation(session, messages = [], optio
   }
   const reason = overJournal && overTtft
     ? 'journal_and_ttft'
-    : (overJournal ? 'journal_size' : (overTtft ? 'slow_ttft' : 'compaction_pressure'));
+    : (overJournal
+      ? 'journal_size'
+      : (overTtft
+        ? 'slow_ttft'
+        : (overCompaction ? 'compaction_pressure' : 'message_count')));
   return {
     recommended: true,
+    profile: profile.profile,
     reason,
     overJournal,
     overTtft,
-    ...(compaction ? { overCompaction, compaction } : {}),
+    overMessages,
+    ...(compaction ? { overCompaction, compaction } : { overCompaction: false }),
+    messageCount,
     ttftSlowCount: slowCount,
     ttftWindow: checkedCount,
     maxTtftSec: overTtft ? Math.round(maxSlowTtftMs / 1000) : 0,
+    thresholds,
   };
 }
 
-function directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel } = {}) {
+function directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel, phaseProfile } = {}) {
   if (isRoom || superMaster || sessionRole === 'project_coordinator') return {};
   const cleanModel = String(preferredModel || '').trim().slice(0, 100);
+  const cleanProfile = normalizeDirectPhaseProfile(phaseProfile);
   return {
     ...(previousSessionId ? { previousSessionId: sanitizeId(previousSessionId) } : {}),
     ...(Number.isFinite(Number(phaseNumber)) && Number(phaseNumber) >= 2 ? { phaseNumber: Math.floor(Number(phaseNumber)) } : {}),
     ...(phaseRootSessionId ? { phaseRootSessionId: sanitizeId(phaseRootSessionId) } : {}),
     ...(titleCustom ? { titleCustom: true } : {}),
     ...(cleanModel ? { preferredModel: cleanModel } : {}),
+    ...(cleanProfile ? { phaseProfile: cleanProfile } : {}),
   };
 }
 
@@ -206,7 +313,7 @@ async function migrateDirectSessionFavorite(store, memberId, previous, nextId) {
   }
 }
 
-async function rolloverDirectSession(store, session, member, { host = null, reason = '' } = {}) {
+async function rolloverDirectSession(store, session, member, { host = null, reason = '', phaseProfile = '' } = {}) {
   const previousId = session.sessionId;
   let next = session.rolloverTargetId ? await store.getSession(session.rolloverTargetId) : null;
   if (!session.rolloverTargetId) {
@@ -238,6 +345,7 @@ async function rolloverDirectSession(store, session, member, { host = null, reas
   const nextId = session.rolloverTargetId;
   const nextPhaseNumber = Math.max(2, (Number(session.phaseNumber) || 1) + 1);
   const phaseRootSessionId = session.phaseRootSessionId || previousId;
+  const effectivePhaseProfile = normalizeDirectPhaseProfile(phaseProfile || session.phaseProfile);
   if (!next) {
     next = await store.createSession({
       sessionId: nextId,
@@ -255,6 +363,7 @@ async function rolloverDirectSession(store, session, member, { host = null, reas
       ...(session.preferredModel ? { preferredModel: session.preferredModel } : {}),
       ...(session.azureContext ? { azureContext: session.azureContext } : {}),
       ...(session.relayOnly ? { relayOnly: true } : {}),
+      ...(effectivePhaseProfile ? { phaseProfile: effectivePhaseProfile } : {}),
       dshSessionId: '',
       journalBytes: 0,
       previousSessionId: previousId,
@@ -354,10 +463,14 @@ async function handleDirectSessionRollover(request) {
 
   let body = {};
   try { body = await request.json(); } catch { body = {}; }
+  const rolloverPhaseProfile = (deviceAuth && isStackChanKind(deviceAuth.deviceKind))
+    ? 'stackchan'
+    : (normalizeDirectPhaseProfile(session.phaseProfile) || ((await isSessionBoundToStackChan(store, sessionId)) ? 'stackchan' : ''));
   try {
     const result = await rolloverDirectSession(store, session, member, {
       host: hostMap.get(session.hostId) || null,
       reason: body && typeof body.reason === 'string' ? body.reason : '',
+      phaseProfile: rolloverPhaseProfile,
     });
     if (result?.sessionId) {
       await migrateMemberDeviceRolloverGrants(store, {
@@ -375,11 +488,33 @@ async function handleDirectSessionRollover(request) {
   }
 }
 
+async function persistDirectPhaseSessionTelemetry(store, { sessionId, session, body, entry }) {
+  const reportedJournalBytes = normalizeJournalBytes(body?.journalBytes);
+  const compactionPhaseProfile = session?.phaseProfile
+    || (String(session?.compactionState?.thrashPhase || '').trim().toLowerCase() === 'suspended'
+      && await isSessionBoundToStackChan(store, sessionId) ? 'stackchan' : '');
+  const nextCompactionState = require('./compactionDecide').buildSessionCompactionStatePatch(
+    session, body, entry, compactionPhaseProfile ? { phaseProfile: compactionPhaseProfile } : {},
+  );
+  const hasJournalUpdate = reportedJournalBytes !== null && reportedJournalBytes !== session?.journalBytes;
+  if (!hasJournalUpdate && !nextCompactionState) return;
+  await store.updateSession(sessionId, {
+    ...(hasJournalUpdate ? { journalBytes: reportedJournalBytes } : {}),
+    ...(nextCompactionState ? { compactionState: nextCompactionState } : {}),
+  }).catch(() => {});
+}
+
 module.exports = {
+  DIRECT_PHASE_PROFILES,
   JOURNAL_WARNING_BYTES,
   TTFT_WARNING_MS,
   TTFT_WARNING_WINDOW,
   TTFT_WARNING_MIN_SLOW,
+  MESSAGE_WARNING_COUNT,
+  normalizeDirectPhaseProfile,
+  resolveDirectPhaseProfile,
+  isSessionBoundToStackChan,
+  persistDirectPhaseSessionTelemetry,
   directPhaseCreateFields,
   normalizeJournalBytes,
   isDirectChatPhaseSession,

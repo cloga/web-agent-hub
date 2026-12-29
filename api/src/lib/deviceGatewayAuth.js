@@ -158,7 +158,7 @@ async function authorizeDeviceGatewaySessionCreate(store, hostAuth, targetHostId
     if (!member) continue;
     if (!canMemberAccessAgentNode(member, hostAuth.hostId, deviceNode)) continue;
     if (!canMemberAccessAgentNode(member, cleanTargetHostId, targetNode)) continue;
-    return { member, deviceId: record.deviceId, grant };
+    return { member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant };
   }
   return null;
 }
@@ -184,7 +184,7 @@ async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { n
     if (!canMemberAccessSession(member, session, sessionNode, effectiveNodeMap)) continue;
     const dispatchPerm = canMemberDispatchHost(member, session.hostId, session, effectiveNodeMap);
     if (!dispatchPerm || !dispatchPerm.allowed) continue;
-    return { member, deviceId: record.deviceId, grant };
+    return { member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant };
   }
   return null;
 }
@@ -207,6 +207,8 @@ async function resolveDeviceGatewaySessionCreate(store, request, body, { nodeMap
   }
   return {
     member: deviceAuth.member,
+    deviceKind: deviceAuth.deviceKind || 'stackchan',
+    phaseProfile: require('./deviceRelayProjection').isStackChanKind(deviceAuth.deviceKind) ? 'stackchan' : '',
     recordCreated: (sessionId) => recordDeviceCreatedSession(store, {
       hostId: hostAuth.hostId,
       deviceId: deviceAuth.deviceId,

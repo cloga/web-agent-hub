@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.mjs';
 import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
-import { createTurnRuntimeMetrics, extractDshUsage } from '../../shared/bridge/telemetry.mjs';
+import { createTurnRuntimeMetrics, extractDshUsage, normalizeTokenUsage } from '../../shared/bridge/telemetry.mjs';
 import { withAbortSignal } from '../../shared/abortable.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
@@ -22,7 +22,7 @@ import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.140';
+export const RUNTIME_VERSION = '0.2.141';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -376,7 +376,7 @@ export function collectWorkspaceTree(ctx, {
   }).catch(() => []);
 }
 
-export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
+export async function collectAvailableModels(ctx, { maxModels = 50, contextLimits = null } = {}) {
   if (!ctx || typeof ctx !== 'object') return [];
   const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
   const llm = getService('llm');
@@ -384,10 +384,23 @@ export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
   const out = [];
   const seen = new Set();
 
-  const add = (provider, model) => {
+  const recordContextLimit = (provider, model, item) => {
+    if (!(contextLimits instanceof Map) || !item || typeof item !== 'object') return;
+    const raw = item.contextWindow ?? item.contextLimit ?? item.maxContextTokens ?? item.maxInputTokens ?? item.contextLength ?? item.tokenLimit;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return;
+    const limit = Math.round(num);
+    const p = String(provider || '').trim();
+    const m = String(model || '').trim();
+    if (p && m) contextLimits.set(`${p}/${m}`, limit);
+    if (m && !contextLimits.has(m)) contextLimits.set(m, limit);
+  };
+
+  const add = (provider, model, item = null) => {
     const p = String(provider || '').trim();
     const m = String(model || '').trim();
     if (!m) return;
+    recordContextLimit(p, m, item);
     const key = p ? `${p}/${m}` : m;
     if (seen.has(key) || out.length >= maxModels) return;
     seen.add(key);
@@ -398,7 +411,7 @@ export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
     const def = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
       ? defaultModelSvc.currentSelection()
       : null;
-    if (def && def.model) add(def.provider, def.model);
+    if (def && def.model) add(def.provider, def.model, def);
   } catch {}
 
   if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
@@ -410,7 +423,7 @@ export async function collectAvailableModels(ctx, { maxModels = 50 } = {}) {
         const models = await Promise.resolve(llm.listModels(pid)).catch(() => []);
         for (const item of models || []) {
           const mid = typeof item === 'string' ? item : (item && (item.id || item.model || item.name));
-          if (mid) add(pid, mid);
+          if (mid) add(pid, mid, item);
           if (out.length >= maxModels) break;
         }
         if (out.length >= maxModels) break;
@@ -459,7 +472,7 @@ function parseModelSelection(requestedModel, fallbackSelection, requestedReasoni
   });
 }
 
-export function createCordisRunner(ctx) {
+export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const activeByQueueKey = new Map(); // queueKey -> { agent, signal, isSuperMasterAsk }
@@ -1029,7 +1042,14 @@ export function createCordisRunner(ctx) {
             } else if (frame.chunk.type === 'reasoning-delta') {
               rt.recordFirstOutput();
               if (Date.now() - lastReasoningHintAt > 2500) { lastReasoningHintAt = Date.now(); onTool('正在深度思考…'); }
+            } else if (frame.chunk.type === 'usage') {
+              const streamUsage = normalizeTokenUsage(frame.chunk.usage || frame.chunk);
+              if (streamUsage) rt.recordUsage(streamUsage);
             }
+          }
+          if (frame?.type === 'end' && frame.usage) {
+            const endUsage = normalizeTokenUsage(frame.usage);
+            if (endUsage) rt.recordUsage(endUsage);
           }
         });
 
@@ -1223,11 +1243,19 @@ export function createCordisRunner(ctx) {
               configuredModel = `${curSel.provider}/${curSel.model}`;
             }
           } catch {}
+          const effectiveModelName = configuredModel || (model ? String(model) : '');
+          if (modelContextLimits instanceof Map && effectiveModelName) {
+            const knownLimit = modelContextLimits.get(effectiveModelName)
+              || (effectiveModelName.includes('/') ? modelContextLimits.get(effectiveModelName.split('/').slice(1).join('/')) : undefined);
+            if (knownLimit && !rt.snapshot().tokenUsage?.contextLimit && rt.snapshot().tokenUsage?.inputTokens !== undefined) {
+              rt.recordUsage({ contextLimit: knownLimit });
+            }
+          }
           return {
             externalSessionId: effectiveSessionId,
             ...(textBoundary && !partialText.slice(textBoundary).trim() ? { text: partialText } : {}),
             ...(configuredModel ? { configuredModel } : {}),
-            ...((configuredModel || model) ? { effectiveModel: configuredModel || String(model) } : {}),
+            ...(effectiveModelName ? { effectiveModel: effectiveModelName } : {}),
             telemetry: rt.snapshot(),
           };
         } catch (error) {
@@ -1305,7 +1333,8 @@ export function startRuntime(ctx, opts = {}) {
     env,
     specificKey: 'DSH_HUB_RELAY_ONLY',
   });
-  const runner = createCordisRunner(ctx);
+  const modelContextLimits = new Map();
+  const runner = createCordisRunner(ctx, { modelContextLimits });
   // Cordis has no verified per-turn child-env seam; shared prompts scope Azure/GitHub commands without mutating process.env.
   const bridge = new WebAgentHubBridge({
     hubUrl,
@@ -1325,7 +1354,7 @@ export function startRuntime(ctx, opts = {}) {
     workspacesBaseRoot,
     managedReposRoot,
     getModels: async () => {
-      const models = await collectAvailableModels(ctx);
+      const models = await collectAvailableModels(ctx, { contextLimits: modelContextLimits });
       return { models, modelsSource: models.length > 0 ? 'live' : 'fallback' };
     },
     getWorkspaceTree: () => collectWorkspaceTree(ctx, { managedReposRoot }),

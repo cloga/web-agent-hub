@@ -1,6 +1,7 @@
 'use strict';
 
 const DEFAULT_THRESHOLD_RATIO = 0.8;
+const STACKCHAN_THRESHOLD_RATIO = 0.6;
 const MAX_REARM_GROWTH_TOKENS = 50_000;
 const REARM_CEILING_RATIO = 0.95;
 
@@ -224,13 +225,42 @@ function extractMessageModel(msg) {
   return '';
 }
 
+function resolveUsageAcrossSources(sources = [], fallbackContextWindow = null) {
+  let currentTokens = null;
+  let inputTokens = null;
+  let contextWindow = null;
+  let contextPct = null;
+  for (const src of sources) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    if (currentTokens === null) currentTokens = finiteNonNeg(src.currentTokens ?? src.current_tokens);
+    if (inputTokens === null) inputTokens = finiteNonNeg(src.inputTokens ?? src.input_tokens ?? src.promptTokens ?? src.prompt_tokens);
+    if (contextWindow === null) contextWindow = finitePos(src.contextLimit ?? src.tokenLimit ?? src.context_limit ?? src.maxContextTokens ?? src.promptTokenLimit);
+    if (contextPct === null) {
+      const pct = finiteNonNeg(src.contextPct);
+      if (pct !== null && pct <= 100) contextPct = pct;
+    }
+  }
+  const effectiveWindow = contextWindow ?? finitePos(fallbackContextWindow);
+  let storedUsageTokens = currentTokens;
+  if (storedUsageTokens === null) {
+    if (contextPct !== null && effectiveWindow !== null) {
+      const fromPct = Math.round((contextPct / 100) * effectiveWindow);
+      storedUsageTokens = inputTokens !== null ? Math.max(Math.round(inputTokens), fromPct) : fromPct;
+    } else {
+      storedUsageTokens = inputTokens;
+    }
+  }
+  if (storedUsageTokens === null && contextWindow === null) return null;
+  return { storedUsageTokens, contextWindow };
+}
+
 function extractMessageTokenUsage(msg) {
-  const usage = msg?.turnTelemetry?.tokenUsage || msg?.sessionUsage || msg?.copilotUsage || null;
-  if (!usage || typeof usage !== 'object') return null;
-  const tokens = finiteNonNeg(usage.currentTokens ?? usage.inputTokens);
-  const limit = finitePos(usage.contextLimit ?? usage.tokenLimit);
-  if (tokens === null && limit === null) return null;
-  return { storedUsageTokens: tokens, contextWindow: limit };
+  if (!msg || typeof msg !== 'object') return null;
+  return resolveUsageAcrossSources([
+    msg.sessionUsage,
+    msg.copilotUsage,
+    msg.turnTelemetry?.tokenUsage,
+  ]);
 }
 
 function extractSessionCompactionContext(session, messages = [], options = {}) {
@@ -276,7 +306,9 @@ function extractSessionCompactionContext(session, messages = [], options = {}) {
     contextWindow: merged.contextWindow !== undefined
       ? merged.contextWindow
       : lastUsage?.contextWindow,
-    thresholdRatio: merged.thresholdRatio,
+    thresholdRatio: merged.thresholdRatio !== undefined
+      ? merged.thresholdRatio
+      : options?.defaultThresholdRatio,
     prevModel: merged.prevModel || lastAssistantModel || '',
     nextModel: merged.nextModel || session?.preferredModel || lastAssistantModel || '',
     thrashPhase: merged.thrashPhase,
@@ -284,8 +316,77 @@ function extractSessionCompactionContext(session, messages = [], options = {}) {
   };
 }
 
+function buildSessionCompactionStatePatch(session, body = {}, entry = null, options = {}) {
+  if (!entry || entry.role !== 'assistant') return null;
+  if (['failed', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)) return null;
+
+  const prev = session?.compactionState && typeof session.compactionState === 'object'
+    ? session.compactionState
+    : {};
+  const observedModel = String(
+    entry.effectiveModel
+    || body?.effectiveModel
+    || body?.turnTelemetry?.effectiveModel
+    || body?.turnTelemetry?.modelObserved
+    || '',
+  ).trim().slice(0, 120);
+  const prevModel = String(prev.prevModel || '').trim();
+  const switchedFamily = Boolean(prevModel && observedModel && isCrossModelFamily(prevModel, observedModel));
+  const inheritedWindow = !switchedFamily ? finitePos(prev.contextWindow) : null;
+
+  const resolvedUsage = resolveUsageAcrossSources([
+    body?.sessionUsage,
+    body?.copilotUsage,
+    body?.turnTelemetry?.tokenUsage,
+  ], inheritedWindow);
+  if (!resolvedUsage) return null;
+
+  const storedUsageTokens = resolvedUsage.storedUsageTokens;
+  const reportedContextWindow = resolvedUsage.contextWindow;
+  const nextContextWindow = reportedContextWindow ?? inheritedWindow;
+  const nextStored = storedUsageTokens !== null
+    ? Math.round(storedUsageTokens)
+    : (!switchedFamily ? finiteNonNeg(prev.storedUsageTokens) : null);
+
+  const rawProfile = String(options?.phaseProfile || session?.phaseProfile || '').trim().toLowerCase();
+  const explicitDefault = Number(options?.defaultThresholdRatio);
+  const fallbackRatio = Number.isFinite(explicitDefault) && explicitDefault > 0 && explicitDefault <= 1
+    ? explicitDefault
+    : (rawProfile === 'stackchan' || rawProfile === 'voice' ? STACKCHAN_THRESHOLD_RATIO : DEFAULT_THRESHOLD_RATIO);
+  const effectiveRatio = (Number.isFinite(Number(prev.thresholdRatio)) && Number(prev.thresholdRatio) > 0 && Number(prev.thresholdRatio) <= 1)
+    ? Number(prev.thresholdRatio)
+    : fallbackRatio;
+
+  const patch = {
+    ...(finitePos(prev.wireRatio) !== null && !switchedFamily ? { wireRatio: finitePos(prev.wireRatio) } : {}),
+    ...(Number.isFinite(Number(prev.thresholdRatio)) && Number(prev.thresholdRatio) > 0 && Number(prev.thresholdRatio) <= 1
+      ? { thresholdRatio: Number(prev.thresholdRatio) } : {}),
+    ...(nextStored !== null ? { storedUsageTokens: Math.round(nextStored) } : {}),
+    ...(nextContextWindow !== null ? { contextWindow: Math.round(nextContextWindow) } : {}),
+    ...(observedModel ? { prevModel: observedModel } : (prevModel ? { prevModel } : {})),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (String(prev.thrashPhase || '').trim().toLowerCase() === 'suspended') {
+    const droppedBelow = nextStored !== null && nextContextWindow !== null
+      && nextStored < Math.floor(nextContextWindow * effectiveRatio);
+    const staleCrossWindow = switchedFamily && nextContextWindow !== null
+      && finiteNonNeg(prev.thrashSuspendedAtTokens) !== null
+      && finiteNonNeg(prev.thrashSuspendedAtTokens) > nextContextWindow;
+    if (!droppedBelow && !staleCrossWindow) {
+      patch.thrashPhase = 'suspended';
+      if (finiteNonNeg(prev.thrashSuspendedAtTokens) !== null) {
+        patch.thrashSuspendedAtTokens = Math.round(finiteNonNeg(prev.thrashSuspendedAtTokens));
+      }
+    }
+  }
+
+  return patch;
+}
+
 module.exports = {
   DEFAULT_THRESHOLD_RATIO,
+  STACKCHAN_THRESHOLD_RATIO,
   MAX_REARM_GROWTH_TOKENS,
   REARM_CEILING_RATIO,
   modelTokenizerFamily,
@@ -294,4 +395,5 @@ module.exports = {
   thrashReArmThresholdTokens,
   decideTurnCompaction,
   extractSessionCompactionContext,
+  buildSessionCompactionStatePatch,
 };

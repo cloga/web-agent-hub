@@ -252,12 +252,12 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
 
   async function handleCreateSession(request) {
     const store = getStore();
-    let member = authenticateMemberRequest(request), body = {}, recordDeviceSession = null;
+    let member = authenticateMemberRequest(request), body = {}, recordDeviceSession = null, devicePhaseProfile = '';
     try { body = await request.json(); } catch { body = {}; }
     if (!member) {
       const gw = await resolveDeviceGatewaySessionCreate(store, request, body);
       if (gw.error) return gw.error;
-      ({ member, recordCreated: recordDeviceSession } = gw);
+      ({ member, recordCreated: recordDeviceSession, phaseProfile: devicePhaseProfile = '' } = gw);
     }
     if (Object.hasOwn(body || {}, 'favoriteKey')) return openFavoriteSession(store, member, body);
     const isRoom = body.kind === 'room';
@@ -521,18 +521,18 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       initialChatPreferences, body, isRoom: false, isSuperMaster, dshSessionId, hasInitialPrefs, rawSourceSessionId, defaultTitle: defaultDirectTitle,
     });
     if (reused) {
+      if (devicePhaseProfile && reused.phaseProfile !== devicePhaseProfile) { await store.updateSession(reused.sessionId, { phaseProfile: devicePhaseProfile }).catch(() => {}); reused.phaseProfile = devicePhaseProfile; }
       if (recordDeviceSession) await recordDeviceSession(reused.sessionId);
       return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: reused, reused: true } };
     }
 
     const session = await store.createSession({
       ...(dshSessionId && !isSuperMaster ? nativeSessionBinding(hostId, dshSessionId) : {}),
-      memberId: member.memberId,
-      hostId,
-      title: resolvedTitle,
+      memberId: member.memberId, hostId, title: resolvedTitle,
       agentType: resolveSessionAgentType(resolvedAdapterType),
       ...(resolvedAdapterLabel ? { adapterLabel: resolvedAdapterLabel } : {}),
       ...(effectiveRelayOnly ? { relayOnly: true } : {}),
+      ...(devicePhaseProfile && !isSuperMaster ? { phaseProfile: devicePhaseProfile } : {}),
       ...(initialChatPreferences ? { chatPreferences: initialChatPreferences } : {}),
       ...(isSuperMaster ? {
         isSuperMaster: true,

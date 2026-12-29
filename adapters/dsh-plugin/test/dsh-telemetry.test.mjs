@@ -242,3 +242,58 @@ test('DSH runner & bridge lock ttftMs on first tool call or reasoning delta inst
   assert.equal(typeof res.telemetry.ttftMs, 'number');
   assert.ok(res.telemetry.ttftMs < 90, `expected ttftMs locked before 120ms tool wait, got ${res.telemetry.ttftMs}ms`);
 });
+
+test('DSH runner captures stream usage chunks and enriches missing contextLimit from llm model metadata', async () => {
+  const { collectAvailableModels } = await import('../src/runtime.mjs');
+  const listeners = new Map();
+  const emit = (eventName, ...args) => {
+    for (const fn of listeners.get(eventName) || []) fn(...args);
+  };
+  const session = { id: 'dsh-usage-stream-sess' };
+  let turnDone = Promise.resolve();
+  const agent = {
+    session,
+    model: { current: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) },
+    followup() {
+      turnDone = (async () => {
+        emit('session/event', session, { type: 'turn/start', data: { turn: 1 } });
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'hi' } } });
+        emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'usage', usage: { prompt_tokens: 78000, completion_tokens: 120 } } } });
+        emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+      })();
+    },
+    whenIdle() { return turnDone; },
+  };
+  const ctx = {
+    llm: {
+      listProviders: () => ['deepseek-official'],
+      listModels: async () => [{ id: 'deepseek-flash', contextWindow: 128000 }],
+    },
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+      return () => listeners.get(name)?.delete(fn);
+    },
+    agents: { get: () => agent, open: async () => agent },
+  };
+  const modelContextLimits = new Map();
+  await collectAvailableModels(ctx, { contextLimits: modelContextLimits });
+  assert.equal(modelContextLimits.get('deepseek-official/deepseek-flash'), 128000);
+
+  const runner = createCordisRunner(ctx, { modelContextLimits });
+  const res = await runner.runTurn({
+    sessionId: 'hub-usage-stream-1',
+    turnId: 'turn-usage-stream-1',
+    externalSessionId: session.id,
+    prompt: 'hello',
+    onDelta: () => {},
+    onTool: () => {},
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(res.telemetry.tokenUsage, {
+    inputTokens: 78000,
+    outputTokens: 120,
+    contextLimit: 128000,
+    contextPct: 60.9,
+  });
+});

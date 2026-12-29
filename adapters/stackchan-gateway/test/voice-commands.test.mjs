@@ -290,7 +290,7 @@ test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions usin
   assert.equal(router.getActiveSession().sessionId, 's_auto_2');
   assert.deepEqual(rolloverCalls, [{ sid: 's_auto_1', opts: { reason: 'auto_slow_ttft' } }]);
 
-  // Manually pinned project session (alias !== 'stackchan') is NOT auto-rolled
+  // Manually pinned project session (alias !== 'stackchan' and not computeBinding.sessionId) is NOT auto-rolled
   router.bindSession('s_project_pinned', { reason: 'manual' });
   const r2 = await maybeAutoRolloverAfterTurn({
     sessionId: 's_project_pinned',
@@ -301,6 +301,99 @@ test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions usin
   assert.equal(r2.rolled, false);
   assert.equal(r2.reason, 'not_auto_session');
   assert.equal(rolloverCalls.length, 1);
+
+  // Compute-bound session via bindCompute (aliases: {} like persisted stackchan-session.json) IS auto-rolled,
+  // syncs computeBinding.sessionId, and retries once on transient DIRECT_SESSION_BUSY
+  const cbRouter = createSessionRouter();
+  cbRouter.bindCompute({ hostId: 'home-dell-7400-dsh', sessionId: 's_cb_1', model: 'deepseek-official/deepseek-flash' });
+  assert.equal(cbRouter.getActiveSession().alias, '');
+  assert.equal(cbRouter.getActiveSession().computeBindingSessionId, 's_cb_1');
+  let busyAttempts = 0;
+  const retryHub = {
+    async rolloverSession(sid, opts) {
+      busyAttempts += 1;
+      if (busyAttempts === 1) {
+        const err = new Error('busy');
+        err.code = 'DIRECT_SESSION_BUSY';
+        throw err;
+      }
+      rolloverCalls.push({ sid, opts });
+      return { sessionId: 's_cb_2' };
+    },
+  };
+  const r3 = await maybeAutoRolloverAfterTurn({
+    sessionId: 's_cb_1',
+    rolloverRecommendation: { recommended: true, reason: 'message_count' },
+    sessionRouter: cbRouter,
+    hubClient: retryHub,
+    busyRetryDelayMs: 5,
+  });
+  assert.equal(r3.rolled, true);
+  assert.equal(r3.sessionId, 's_cb_2');
+  assert.equal(busyAttempts, 2);
+  assert.equal(cbRouter.getActiveSession().sessionId, 's_cb_2');
+  assert.equal(cbRouter.getActiveSession().alias, 'stackchan');
+  assert.equal(cbRouter.getActiveSession().computeBindingSessionId, 's_cb_2');
+
+  // Finding 3 regression: if active session changes while rolloverSession is in flight,
+  // late completion MUST NOT overwrite/hijack the user's newly selected session.
+  const switchRouter = createSessionRouter();
+  switchRouter.bindCompute({ hostId: 'home-dell-7400-dsh', sessionId: 's_orig_1' });
+  let resolveInFlight;
+  const slowRolloverHub = {
+    rolloverSession: () => new Promise((resolve) => { resolveInFlight = () => resolve({ sessionId: 's_orig_2' }); }),
+  };
+  const pendingRollover = maybeAutoRolloverAfterTurn({
+    sessionId: 's_orig_1',
+    rolloverRecommendation: { recommended: true, reason: 'message_count' },
+    sessionRouter: switchRouter,
+    hubClient: slowRolloverHub,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  switchRouter.bindSession('s_user_switched', { reason: 'manual' });
+  resolveInFlight();
+  const r4 = await pendingRollover;
+  assert.equal(r4.rolled, false);
+  assert.equal(r4.reason, 'session_changed');
+  assert.equal(switchRouter.getActiveSession().sessionId, 's_user_switched');
+
+  // Pre-aborted or mid-retry-aborted signal cancels cleanly without mutating sessionRouter or waiting full retry delay
+  const abortedCtrl = new AbortController();
+  abortedCtrl.abort(new Error('barge-in'));
+  let abortHubCalls = 0;
+  const r5 = await maybeAutoRolloverAfterTurn({
+    sessionId: 's_cb_2',
+    rolloverRecommendation: { recommended: true, reason: 'message_count' },
+    sessionRouter: cbRouter,
+    hubClient: { rolloverSession: async () => { abortHubCalls += 1; return { sessionId: 's_never' }; } },
+    signal: abortedCtrl.signal,
+  });
+  assert.equal(r5.rolled, false);
+  assert.equal(r5.reason, 'aborted');
+  assert.equal(abortHubCalls, 0);
+
+  const midAbortCtrl = new AbortController();
+  const startedAt = Date.now();
+  const midRetryPromise = maybeAutoRolloverAfterTurn({
+    sessionId: 's_cb_2',
+    rolloverRecommendation: { recommended: true, reason: 'message_count' },
+    sessionRouter: cbRouter,
+    hubClient: {
+      rolloverSession: async () => {
+        const err = new Error('busy');
+        err.code = 'DIRECT_SESSION_BUSY';
+        throw err;
+      },
+    },
+    signal: midAbortCtrl.signal,
+    busyRetryDelayMs: 5000,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  midAbortCtrl.abort(new Error('user spoke'));
+  const r6 = await midRetryPromise;
+  assert.equal(r6.rolled, false);
+  assert.equal(r6.reason, 'aborted');
+  assert.ok(Date.now() - startedAt < 1000, 'mid-retry abort must wake immediately instead of sleeping 5000ms');
 });
 
 test('createHardwareController sends MCP initialize vision capability, head angles, LED, and take_photo', async () => {

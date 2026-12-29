@@ -11577,6 +11577,7 @@
           renderRoomBatchBanner(existing);
         }
       }
+      if (typeof journalBanner !== 'undefined') journalBanner?.acceptRecommendation?.(sessionId, data.rolloverRecommendation || null, existing, data.session);
       els.chatTitle.textContent = data.session.title || '新对话';
       branding.renderActiveRole(data.session);
       if (data.session.hostId && data.session.hostId !== state.selectedHostId) {
