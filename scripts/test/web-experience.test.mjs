@@ -149,6 +149,107 @@ test('ordinary sidebar session reads ignore stale responses, hydrate favorites, 
   await assert.rejects(beforeSwitch, /账号已切换/);
 });
 
+test('openFavorite switches immediately without POST /api/sessions for known sessions and shows optimistic loading for unbound native favorites', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
+  const prevMsgs = [{ messageId: 'm1', role: 'user', content: 'keep me' }];
+  const state = {
+    member: { memberId: 'owner' },
+    activeSessionId: 'prev',
+    messages: prevMsgs.slice(),
+    sessions: [{ sessionId: 's_known', hostId: 'h1', title: 'stackChan' }],
+  };
+  const els = { chatTitle: { textContent: 'Previous Chat' } };
+  const apiCalls = [];
+  const selected = [];
+  const timeline = [];
+  const pendingPosts = [];
+  let loadingActive = false;
+  const win = {};
+  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state,
+    els,
+    embedMode: false,
+    nav: (k) => k,
+    renderSessions: () => {},
+    refreshSessionsStatus: async () => {},
+    toggleSidebar: (open) => { if (open === false) timeline.push('closeSidebar'); },
+    setSessionLoading: (val) => { loadingActive = val; timeline.push(`loading:${val}`); },
+    renderMessages: () => { timeline.push(`render:${state.messages.length}`); },
+    selectSession: async (sessionId, opts) => {
+      timeline.push(`select:${sessionId}`);
+      ctrl.onSelectSession(opts?.favoriteSource || '');
+      state.activeSessionId = sessionId;
+      els.chatTitle.textContent = sessionId;
+      selected.push({ sessionId, opts });
+    },
+    api: (route, opts) => {
+      apiCalls.push({ route, opts });
+      return new Promise((resolve, reject) => { pendingPosts.push({ resolve, reject }); });
+    },
+  });
+
+  const knownItem = { key: '["s_known"]', sessionId: 's_known', hostId: 'h1', title: 'stackChan', online: true };
+  const nativeItem = { key: '["h2","dsh_9"]', sessionId: '', dshSessionId: 'dsh_9', hostId: 'h2', title: 'Twins agent', online: true };
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision: 1, items: [knownItem, nativeItem] };
+
+  // 1) Known local session: closes sidebar and selects immediately with zero POST /api/sessions round-trips
+  await ctrl.openFavorite(knownItem);
+  assert.equal(apiCalls.length, 0);
+  assert.deepEqual(timeline, ['closeSidebar', 'select:s_known']);
+  assert.equal(selected[0].sessionId, 's_known');
+  assert.equal(selected[0].opts.expandTree, false);
+  assert.equal(selected[0].opts.favoriteSource, '["s_known"]');
+
+  // 2) Unbound native favorite: closes sidebar and enters optimistic loading BEFORE POST /api/sessions resolves
+  state.activeSessionId = 'prev';
+  state.messages = prevMsgs.slice();
+  els.chatTitle.textContent = 'Previous Chat';
+  timeline.length = 0;
+  const openPromise = ctrl.openFavorite(nativeItem);
+  assert.equal(loadingActive, true);
+  assert.equal(els.chatTitle.textContent, 'Twins agent');
+  assert.equal(state.messages.length, 0);
+  assert.deepEqual(timeline, ['closeSidebar', 'loading:true', 'render:0']);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].route, '/api/sessions');
+  pendingPosts.shift().resolve({ session: { sessionId: 'native_9', hostId: 'h2', dshSessionId: 'dsh_9', title: 'Twins agent' } });
+  await openPromise;
+  assert.equal(state.activeSessionId, 'native_9');
+
+  // 3) Failed unbound open restores prior messages and chat title and clears loading
+  state.sessions = state.sessions.filter((s) => s.sessionId !== 'native_9');
+  state.activeSessionId = 'prev';
+  state.messages = prevMsgs.slice();
+  els.chatTitle.textContent = 'Previous Chat';
+  timeline.length = 0;
+  const failPromise = ctrl.openFavorite(nativeItem);
+  assert.equal(loadingActive, true);
+  assert.equal(state.messages.length, 0);
+  pendingPosts.shift().reject(Object.assign(new Error('network'), { status: 500 }));
+  await failPromise;
+  assert.equal(loadingActive, false);
+  assert.equal(els.chatTitle.textContent, 'Previous Chat');
+  assert.equal(state.messages.length, 1);
+  assert.equal(state.messages[0].messageId, 'm1');
+  assert.equal(ctrl.currentFavorites().error, 'favoriteOpenError');
+
+  // 4) Overlapping double-click where first request 404s clears openIntent AND ends loading with prior state restored
+  const first404 = ctrl.openFavorite(nativeItem);
+  const secondOverlap = ctrl.openFavorite(nativeItem);
+  assert.equal(loadingActive, true);
+  pendingPosts.shift().reject(Object.assign(new Error('not found'), { status: 404 }));
+  await first404;
+  assert.equal(loadingActive, false);
+  assert.equal(els.chatTitle.textContent, 'Previous Chat');
+  assert.equal(state.messages.length, 1);
+  pendingPosts.shift().resolve({ session: { sessionId: 'native_9', hostId: 'h2', dshSessionId: 'dsh_9', title: 'Twins agent' } });
+  await secondOverlap;
+  assert.equal(loadingActive, false);
+  assert.equal(state.activeSessionId, 'prev');
+});
+
 test('startNewSessionFromFavorite launches a fresh session in the same host and workspace and favorites it by default', async () => {
   const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
   const state = { member: { memberId: 'owner' }, selectedHostId: '', activeSessionId: '' };

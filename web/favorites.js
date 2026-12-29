@@ -47,6 +47,9 @@
       selectSession,
       createNewSession,
       toggleSidebar,
+      onBeginFavoriteLoading,
+      setSessionLoading,
+      renderMessages,
       createSidebarSection,
       createSidebarSessionMeta,
       createSidebarLeadingIcon,
@@ -65,7 +68,7 @@
         favorites = {
           member: state.member, snapshot: null, request: 0, applied: 0, listApplied: 0, invalidatedThrough: 0,
           error: '', pending: false, collapsed: loadFavoritesCollapsed(), expanded: false,
-          selectedKey: '', itemRevisions: new Map(), openIntent: null, openedBinding: null,
+          selectedKey: '', itemRevisions: new Map(), openIntent: null, openedBinding: null, loadingRollback: null,
         };
       }
       return favorites;
@@ -112,14 +115,47 @@
       return [401, 403].includes(error.status) || error.code === 'FAVORITES_MEMBER_CHANGED';
     }
 
+    function beginFavoriteLoading(view, item) {
+      if (!view.loadingRollback) {
+        view.loadingRollback = {
+          sessionId: state.activeSessionId,
+          messages: Array.isArray(state.messages) ? state.messages.slice() : [],
+          title: els?.chatTitle ? els.chatTitle.textContent : '',
+        };
+      }
+      onBeginFavoriteLoading?.();
+      state.messages = [];
+      if (els?.chatTitle) els.chatTitle.textContent = item?.title || nav('untitled');
+      setSessionLoading?.(true, { timeoutMs: 10000 });
+      renderMessages?.();
+    }
+
+    function endFavoriteLoading(view) {
+      const snap = view.loadingRollback;
+      view.loadingRollback = null;
+      if (snap && state.activeSessionId === snap.sessionId) {
+        state.messages = snap.messages;
+        if (els?.chatTitle) els.chatTitle.textContent = snap.title;
+      }
+      setSessionLoading?.(false);
+      renderMessages?.();
+    }
+
     function invalidateFavoriteAccess(view, message, { key, sessionId } = {}) {
       if (currentFavorites() !== view) return;
       view.applied = ++view.request;
       if (key && !sessionId) {
-        if (view.openIntent?.key === key) view.openIntent = null;
+        if (view.openIntent?.key === key) {
+          view.openIntent = null;
+          endFavoriteLoading(view);
+        }
         if (view.openedBinding?.key === key) view.openedBinding = null;
       } else {
         view.invalidatedThrough = view.applied;
+        if (view.openIntent) {
+          view.openIntent = null;
+          endFavoriteLoading(view);
+        }
         view.openedBinding = null;
       }
       if ((key || sessionId) && view.snapshot) {
@@ -240,27 +276,50 @@
     async function openFavorite(item) {
       const view = currentFavorites();
       if (!view.snapshot || navigator.onLine === false || (!item.sessionId && !item.online)) return;
+      const liveSession = findLiveFavoriteSession(item);
+      if (liveSession?.sessionId) {
+        view.error = '';
+        toggleSidebar(false);
+        try {
+          await selectSession(liveSession.sessionId, { expandTree: false, favoriteSource: item.key });
+        } catch (error) {
+          if (currentFavorites() !== view) return;
+          view.error = 'favoriteOpenError';
+          renderSessions();
+        }
+        return;
+      }
+
       const sequence = ++view.request;
       const intent = view.openIntent = { key: item.key };
+      view.error = '';
+      toggleSidebar(false);
+      beginFavoriteLoading(view, item);
       try {
         const { session } = await api('/api/sessions', {
           method: 'POST', timeoutMs: 10000,
           body: JSON.stringify({ favoriteKey: item.key, favoriteMemberId: view.member.memberId }),
         });
         if (currentFavorites() !== view || view.openIntent !== intent || sequence <= view.invalidatedThrough || navigator.onLine === false
-          || !view.snapshot?.items.some((entry) => entry.key === item.key)) return;
+          || !view.snapshot?.items.some((entry) => entry.key === item.key)) {
+          if (currentFavorites() === view && view.openIntent === intent) {
+            view.openIntent = null;
+            endFavoriteLoading(view);
+          }
+          return;
+        }
         const index = state.sessions.findIndex((entry) => entry.sessionId === session.sessionId);
         if (index >= 0) state.sessions[index] = session;
         else state.sessions.unshift(session);
         if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
-        const selection = selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
-        if (currentFavorites() === view && (view.openIntent === intent
-          || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) {
-          toggleSidebar(false);
-        }
-        await selection;
+        await selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
       } catch (error) {
         if (currentFavorites() !== view) return;
+        const stillCurrent = view.openIntent === intent;
+        if (stillCurrent) {
+          view.openIntent = null;
+          endFavoriteLoading(view);
+        }
         const message = 'favoriteOpenError';
         if (isFavoriteAccessDenied(error)) {
           invalidateFavoriteAccess(view, message);
@@ -348,6 +407,7 @@
           workspaceTitle: ungrouped ? '' : (item.workspaceTitle || ''),
           ...(modelPreference ? { modelPreference } : {}),
         });
+        toggleSidebar(false);
         if (currentFavorites() !== view) return;
         if (session?.sessionId) {
           const key = JSON.stringify([session.sessionId]);
@@ -360,7 +420,6 @@
             if (state.activeSessionId === session.sessionId) view.selectedKey = key;
           }
         }
-        toggleSidebar(false);
       } catch {
         if (currentFavorites() !== view) return;
         view.error = 'favoriteNewChatError';
@@ -502,6 +561,7 @@
       const view = currentFavorites();
       view.selectedKey = favoriteSource;
       view.openIntent = null;
+      view.loadingRollback = null;
     }
 
     function onOffline() {
@@ -523,6 +583,7 @@
       fetchSidebarSessions,
       decorateMachineSessionItem,
       renderSection,
+      openFavorite,
       startNewSessionFromFavorite,
       isFavorited,
       isFavoriteSelected,

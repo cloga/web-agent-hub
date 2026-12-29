@@ -2977,7 +2977,7 @@
     createSidebarAddButton,
   } = sidebarReorder;
 
-  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, onBeginFavoriteLoading: () => { exitGameRoomView(); window.DeviceControlUi?.close?.(); }, setSessionLoading: (...a) => setSessionLoading(...a), renderMessages: (...a) => renderMessages(...a), createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
   const currentFavorites = () => hubFavorites.currentFavorites();
   const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
 
