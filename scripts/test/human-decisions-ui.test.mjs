@@ -697,3 +697,125 @@ test('HumanDecisionsUi clears state.loading when a silent refresh supersedes an 
   assert.ok(emptyNode, 'empty state placeholder should render');
   assert.equal(emptyNode.textContent, '当前没有待你拍板的事项');
 });
+
+test('HumanDecisionsUi surfaces work_order_l3 mergeDispatch status, persisted execution chips, and retry_wake recovery button', async () => {
+  const requests = [];
+  const fullSha = 'abcdef1234567890abcdef1234567890abcdef12';
+  let decisions = [
+    {
+      decisionId: 'wo_l3_disp',
+      title: 'L3 Merge PR #1200',
+      summary: 'Protected workflow',
+      category: 'l3_merge',
+      sourceSessionId: 's_chief',
+      headSha: fullSha,
+      status: 'pending',
+      options: [{ id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' }],
+      actionTarget: {
+        kind: 'work_order_l3',
+        workOrderId: 'wo_1200',
+        roomId: 's_chief',
+        headSha: fullSha,
+        expectedUpdatedAt: '2026-12-29T10:00:00.000Z',
+        expectedDecisionVersion: 1,
+      },
+    },
+    {
+      decisionId: 'dec_retry_me',
+      title: 'L3 Merge PR #1161',
+      summary: 'Workflow auto-release',
+      category: 'l3_merge',
+      sourceSessionId: 's_user',
+      status: 'resolved',
+      chosenOption: { id: 'approve', label: '同意合并' },
+      wakeStatus: 'write_back_only',
+      wakeError: 'Temporary queue outage',
+    },
+    {
+      decisionId: 'dec_ok_done',
+      title: 'Design choice',
+      summary: 'Done',
+      category: 'design_choice',
+      sourceSessionId: 's_user',
+      status: 'resolved',
+      chosenOption: { id: 'opt_1', label: '方案 A' },
+      wakeStatus: 'dispatched',
+    },
+  ];
+  let nextWoResponse = { ok: true, mergeDispatch: { dispatched: false, reason: 'no_capable_merge_host', hostId: '' } };
+
+  const h = createHarness(async (url, init = {}) => {
+    const req = { url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null };
+    requests.push(req);
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: decisions.filter((d) => d.status === 'pending').length, decisions }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_1200/decision') {
+      return { ok: true, status: 200, async json() { return nextWoResponse; } };
+    }
+    if (url === '/api/decisions/dec_retry_me/resolve') {
+      decisions = decisions.map((d) => (d.decisionId === 'dec_retry_me'
+        ? { ...d, wakeStatus: 'dispatched', wakeError: '', wakeTurnId: 't_retry_1' }
+        : d));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            retried: true,
+            turnDispatched: true,
+            sessionWakeStatus: 'dispatched',
+            wakeTurnId: 't_retry_1',
+            decision: decisions.find((d) => d.decisionId === 'dec_retry_me'),
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. work_order_l3 mergeDispatch.dispatched === false -> error feedback with reason (never false green success)
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_l3_disp')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.type, 'error');
+  assert.match(h.api.getState().feedback?.text || '', /no_capable_merge_host/);
+
+  // 2. work_order_l3 mergeDispatch.dispatched === true -> success feedback naming target host
+  nextWoResponse = { ok: true, mergeDispatch: { dispatched: true, hostId: 'home-copilot', requestId: 'mr_1' } };
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_l3_disp')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.type, 'success');
+  assert.match(h.api.getState().feedback?.text || '', /home-copilot/);
+
+  // 3. Resolved tab renders persisted execution chips, wakeError, and retry-wake button that clears failure on retry
+  const tabs = backdrop.findAll((n) => n.getAttribute('role') === 'tab');
+  tabs[1].click();
+  const okCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_ok_done')[0];
+  assert.ok(okCard.findAll((n) => n.classList.contains('hd-chip-exec') && n.textContent === '已唤醒 Agent').length === 1);
+  assert.equal(okCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake').length, 0);
+
+  const retryCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_retry_me')[0];
+  assert.ok(retryCard.findAll((n) => n.classList.contains('hd-chip-exec') && n.textContent === '未唤醒 Agent').length === 1);
+  assert.ok(retryCard.findAll((n) => n.classList.contains('hd-card-wake-error') && n.textContent === 'Temporary queue outage').length === 1);
+  const retryBtn = retryCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake')[0];
+  assert.ok(retryBtn);
+  assert.equal(retryBtn.textContent, '重新唤醒 Agent');
+
+  retryBtn.click();
+  await new Promise((r) => setImmediate(r));
+  const retryReq = requests.find((r) => r.url === '/api/decisions/dec_retry_me/resolve');
+  assert.deepEqual(retryReq.body, { action: 'retry_wake' });
+  assert.equal(h.api.getState().feedback?.type, 'success');
+  assert.equal(h.api.getState().feedback?.text, '已重新唤醒原会话 Agent');
+
+  const afterRetryCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_retry_me')[0];
+  assert.ok(afterRetryCard.findAll((n) => n.classList.contains('hd-chip-exec') && n.textContent === '已唤醒 Agent').length === 1);
+  assert.equal(afterRetryCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake').length, 0);
+});

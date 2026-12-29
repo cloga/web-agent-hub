@@ -20,18 +20,62 @@ const READONLY_INTERNAL_ROLES = new Set([
   ROUTED_FOLLOWUP_ROLE,
 ]);
 
-function formatDecisionWriteBackContent(item) {
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const REJECT_OPTION_ID_RE = /^(?:reject|deny|cancel|defer|rework|hold|abort|no|skip|decline|block)(?:$|[_.:-])/i;
+const REJECT_OPTION_LABEL_RE = /(?:拒绝|退回|暂缓|取消|不合并|驳回)/;
+
+function isL3ApprovalOption(chosenOption) {
+  if (!chosenOption || typeof chosenOption !== 'object') return false;
+  if (chosenOption.style === 'danger') return false;
+  const id = String(chosenOption.id || '').trim();
+  const label = String(chosenOption.label || '').trim();
+  if (id && REJECT_OPTION_ID_RE.test(id)) return false;
+  if (label && REJECT_OPTION_LABEL_RE.test(label)) return false;
+  return true;
+}
+
+function formatDecisionWriteBackContent(item, { passive = false } = {}) {
   const chosenLabel = item.status === 'dismissed'
     ? '已忽略'
     : (item.chosenOption?.label || item.chosenOption?.id || '');
   const notePart = item.note ? `（备注：${item.note}）` : '';
-  const shaPart = item.headSha ? ` [SHA: ${item.headSha.slice(0, 12)}]` : '';
-  return `[待你拍板已处理] ${item.title} → ${chosenLabel}${notePart}${shaPart}`;
+  const isActiveWake = !passive && item.status === 'resolved';
+  const shaPart = item.headSha
+    ? ` [SHA: ${isActiveWake ? item.headSha : item.headSha.slice(0, 12)}]`
+    : '';
+  let prPart = '';
+  if (isActiveWake && item.category === 'l3_merge' && (item.prNumber || item.prUrl)) {
+    if (item.prNumber && item.prUrl) prPart = ` [PR #${item.prNumber}: ${item.prUrl}]`;
+    else if (item.prNumber) prPart = ` [PR #${item.prNumber}]`;
+    else prPart = ` [PR: ${item.prUrl}]`;
+  }
+  const header = `[待你拍板已处理] ${item.title} → ${chosenLabel}${notePart}${prPart}${shaPart}`;
+  if (!isActiveWake) return header;
+
+  const decId = String(item.decisionId || item.id || '').trim();
+  if (item.category === 'l3_merge') {
+    if (isL3ApprovalOption(item.chosenOption)) {
+      if (FULL_SHA_RE.test(item.headSha || '')) {
+        return `${header}\n[自动闭环指令] 用户已在「待你拍板」批准本次 L3 合并（decisionId=${decId}，绑定精确 HEAD SHA=${item.headSha}）。请立即核对目标 PR 当前 HEAD SHA 是否与 ${item.headSha} 完全一致且必选 CI 全绿：若一致请直接执行合并（使用 --match-head-commit ${item.headSha}）、验证主分支 CI/部署并清理临时 worktree/分支，最后汇报闭环结果；若 SHA 已变化或 CI 未通过，严禁合并并说明原因。`;
+      }
+      return `${header}\n[自动闭环指令] 用户已在「待你拍板」批准本次 L3 合并（decisionId=${decId}${item.headSha ? `，SHA=${item.headSha}` : ''}）。请先核对 PR 最新 HEAD SHA、必选 CI 与独立审查结论，确认无误后执行合并、验证部署并清理临时 worktree/分支，最后汇报闭环结果。`;
+    }
+    return `${header}\n[自动闭环指令] 用户在「待你拍板」未批准本次 L3 合并（decisionId=${decId}，选择=${chosenLabel}）。请勿执行合并，按用户决策处理并汇报状态。`;
+  }
+
+  const optId = String(item.chosenOption?.id || '').trim();
+  return `${header}\n[自动闭环指令] 用户已在「待你拍板」完成拍板（decisionId=${decId}${optId ? `，optionId=${optId}` : ''}），请立即按上述决策继续执行并汇报结果。`;
 }
 
-function buildDecisionClientItemId(decisionId) {
-  const safe = String(decisionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `decision_${safe || 'unknown'}`.slice(0, 64);
+function buildDecisionClientItemId(decisionId, attempt = 1) {
+  const safe = String(decisionId || '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'unknown';
+  const n = Number.isSafeInteger(Number(attempt)) ? Number(attempt) : 1;
+  if (n > 1) {
+    const suffix = `_r${n}`;
+    const maxSafe = Math.max(1, 64 - 'decision_'.length - suffix.length);
+    return `decision_${safe.slice(0, maxSafe)}${suffix}`;
+  }
+  return `decision_${safe}`.slice(0, 64);
 }
 
 async function isReadonlyWatchTarget(store, session) {
@@ -142,7 +186,10 @@ async function wakeOrWriteBackDecisionSource({
   viaHost = false,
   alreadyResolved = false,
   approvalDispatched = false,
+  approvalAuthorized = true,
   questionDispatched = false,
+  clientItemId: explicitClientItemId = '',
+  skipPassiveFallback = false,
   enqueueSessionTurnImpl = null,
 }) {
   if (viaHost || alreadyResolved) {
@@ -151,17 +198,25 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
+      wakeClientItemId: '',
       sessionWakeStatus: 'skipped',
     };
   }
 
   if (!item.sourceSessionId) {
+    const noSessionStatus = item.approvalId
+      ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
+      : (questionDispatched ? 'question_dispatched' : 'skipped');
     return {
       writeBackOk: false,
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
-      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : (questionDispatched ? 'question_dispatched' : 'skipped'),
+      wakeClientItemId: '',
+      sessionWakeStatus: noSessionStatus,
+      ...(noSessionStatus === 'dispatch_failed'
+        ? { wakeError: '实时审批指令未能送达宿主机，请确认宿主机在线后重试。' }
+        : (noSessionStatus === 'forbidden' ? { wakeError: '当前账号无权向目标宿主机派发审批指令。' } : {})),
     };
   }
 
@@ -169,38 +224,51 @@ async function wakeOrWriteBackDecisionSource({
     ? await store.getSession(item.sourceSessionId).catch(() => null)
     : null;
   if (!session || session.archivedAt) {
+    const archivedStatus = item.approvalId
+      ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
+      : (questionDispatched ? 'question_dispatched' : 'skipped');
     return {
       writeBackOk: false,
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
-      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : (questionDispatched ? 'question_dispatched' : 'skipped'),
+      wakeClientItemId: '',
+      sessionWakeStatus: archivedStatus,
+      ...(archivedStatus === 'skipped' ? { wakeError: '原会话已归档或不存在，无法自动唤醒。' } : {}),
     };
   }
 
-  const content = formatDecisionWriteBackContent(item);
+  const passiveContent = formatDecisionWriteBackContent(item, { passive: true });
+  const wakeContent = formatDecisionWriteBackContent(item, { passive: false });
 
   // Runtime approval and live question hooks already wake the blocked turn via realtime frames;
   // dismissed items intentionally record an audit line without waking the Agent.
   const isLiveQuestionHandled = Boolean(item.questionId && !item.questionTimedOut && questionDispatched);
   if (item.approvalId || isLiveQuestionHandled || item.status === 'dismissed') {
-    const writeBackOk = await appendPassiveWriteBack(store, session, member, item.sourceSessionId, content);
+    const writeBackOk = skipPassiveFallback
+      ? false
+      : await appendPassiveWriteBack(store, session, member, item.sourceSessionId, passiveContent);
     const sessionWakeStatus = item.approvalId
-      ? (approvalDispatched ? 'approval_dispatched' : (writeBackOk ? 'write_back_only' : 'skipped'))
+      ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
       : (isLiveQuestionHandled ? 'question_dispatched' : (writeBackOk ? 'dismissed' : 'skipped'));
+    const wakeError = sessionWakeStatus === 'dispatch_failed'
+      ? '实时审批指令未能送达宿主机，请确认宿主机在线后重试或前往原会话确认。'
+      : (sessionWakeStatus === 'forbidden' ? '当前账号无权向目标宿主机派发审批指令。' : '');
     return {
       writeBackOk,
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
+      wakeClientItemId: '',
       sessionWakeStatus,
+      ...(wakeError ? { wakeError } : {}),
     };
   }
 
   const wakeFn = typeof enqueueSessionTurnImpl === 'function'
     ? enqueueSessionTurnImpl
     : require('../functions/sessionQueue').enqueueSessionTurn;
-  const clientItemId = buildDecisionClientItemId(item.decisionId);
+  const clientItemId = explicitClientItemId || buildDecisionClientItemId(item.decisionId);
 
   let wakeRes = null;
   let caughtErr = null;
@@ -212,7 +280,7 @@ async function wakeOrWriteBackDecisionSource({
         params: { sessionId: item.sourceSessionId },
       },
       {
-        prompt: content,
+        prompt: wakeContent,
         clientItemId,
       },
     );
@@ -229,6 +297,7 @@ async function wakeOrWriteBackDecisionSource({
         turnDispatched: dispatched,
         turnQueued: !dispatched,
         wakeTurnId: String(body.turnId || ''),
+        wakeClientItemId: clientItemId,
         sessionWakeStatus: dispatched ? 'dispatched' : 'queued',
       };
     }
@@ -240,6 +309,7 @@ async function wakeOrWriteBackDecisionSource({
         turnDispatched: false,
         turnQueued: true,
         wakeTurnId: detected.turnId,
+        wakeClientItemId: clientItemId,
         sessionWakeStatus: 'queued',
       };
     }
@@ -249,6 +319,7 @@ async function wakeOrWriteBackDecisionSource({
         turnDispatched: true,
         turnQueued: false,
         wakeTurnId: detected.turnId,
+        wakeClientItemId: clientItemId,
         sessionWakeStatus: 'dispatched',
       };
     }
@@ -258,6 +329,7 @@ async function wakeOrWriteBackDecisionSource({
         turnDispatched: false,
         turnQueued: false,
         wakeTurnId: '',
+        wakeClientItemId: clientItemId,
         sessionWakeStatus: 'write_back_only',
         ...(detected.error ? { wakeError: detected.error } : {}),
       };
@@ -268,18 +340,22 @@ async function wakeOrWriteBackDecisionSource({
         turnDispatched: true,
         turnQueued: false,
         wakeTurnId: String(body.turnId),
+        wakeClientItemId: clientItemId,
         sessionWakeStatus: 'dispatched',
       };
     }
     const latestSourceOnOk = typeof store.getSession === 'function'
       ? await store.getSession(item.sourceSessionId).catch(() => null)
       : null;
-    const writeBackOk = await appendPassiveWriteBack(store, latestSourceOnOk, member, item.sourceSessionId, content);
+    const writeBackOk = skipPassiveFallback
+      ? true
+      : await appendPassiveWriteBack(store, latestSourceOnOk, member, item.sourceSessionId, passiveContent);
     return {
       writeBackOk,
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
+      wakeClientItemId: clientItemId,
       sessionWakeStatus: writeBackOk ? 'write_back_only' : 'skipped',
     };
   }
@@ -301,6 +377,7 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: true,
       wakeTurnId: partial.turnId,
+      wakeClientItemId: clientItemId,
       sessionWakeStatus: 'queued',
     };
   }
@@ -310,6 +387,7 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: true,
       turnQueued: false,
       wakeTurnId: partial.turnId,
+      wakeClientItemId: clientItemId,
       sessionWakeStatus: 'dispatched',
     };
   }
@@ -319,6 +397,7 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
+      wakeClientItemId: clientItemId,
       sessionWakeStatus: 'write_back_only',
       ...(partial.error ? { wakeError: partial.error } : {}),
     };
@@ -336,17 +415,21 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
+      wakeClientItemId: clientItemId,
       sessionWakeStatus: status === 403 ? 'forbidden' : 'skipped',
       wakeError,
     };
   }
 
-  const writeBackOk = await appendPassiveWriteBack(store, latestSource, member, item.sourceSessionId, content);
+  const writeBackOk = skipPassiveFallback
+    ? true
+    : await appendPassiveWriteBack(store, latestSource, member, item.sourceSessionId, passiveContent);
   return {
     writeBackOk,
     turnDispatched: false,
     turnQueued: false,
     wakeTurnId: '',
+    wakeClientItemId: clientItemId,
     sessionWakeStatus: writeBackOk ? 'write_back_only' : 'skipped',
     wakeError,
   };
@@ -354,6 +437,8 @@ async function wakeOrWriteBackDecisionSource({
 
 module.exports = {
   buildDecisionClientItemId,
+  detectAcrossSourceAndSuccessor,
   formatDecisionWriteBackContent,
+  isL3ApprovalOption,
   wakeOrWriteBackDecisionSource,
 };

@@ -304,15 +304,23 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
 function mergeStandaloneAndDerivedDecisions(standaloneItems, derivedItems, { statusFilter = 'all' } = {}) {
   const allStandalone = Array.isArray(standaloneItems) ? standaloneItems : [];
   const seenKeys = new Set();
+  const pendingApprovalSessionIds = new Set();
+  const pendingQuestionSessionIds = new Set();
   for (const item of allStandalone) {
     if (!item || item.status !== 'pending') continue;
     if (item.sourceSessionId && item.prNumber) seenKeys.add(`pr:${item.sourceSessionId}:${item.prNumber}`);
     if (item.sourceSessionId && item.title) seenKeys.add(`title:${item.sourceSessionId}:${item.title}`);
+    if (item.sourceSessionId && item.approvalId) pendingApprovalSessionIds.add(item.sourceSessionId);
+    if (item.sourceSessionId && item.questionId) pendingQuestionSessionIds.add(item.sourceSessionId);
   }
 
   const dedupedDerived = [];
   for (const d of (Array.isArray(derivedItems) ? derivedItems : [])) {
     if (!d) continue;
+    if (d.sourceKind === 'session' && d.sourceSessionId) {
+      if (d.category === 'host_action' && pendingApprovalSessionIds.has(d.sourceSessionId)) continue;
+      if (d.category !== 'host_action' && pendingQuestionSessionIds.has(d.sourceSessionId)) continue;
+    }
     const prKey = d.sourceSessionId && d.prNumber ? `pr:${d.sourceSessionId}:${d.prNumber}` : '';
     const titleKey = d.sourceSessionId && d.title ? `title:${d.sourceSessionId}:${d.title}` : '';
     if ((prKey && seenKeys.has(prKey)) || (titleKey && seenKeys.has(titleKey))) continue;

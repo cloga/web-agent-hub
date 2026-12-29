@@ -8,6 +8,26 @@ const MAX_REGISTRY_JSON_CHARS = 28_000;
 const CAS_MAX_RETRIES = 4;
 const ALLOWED_CATEGORIES = Object.freeze(['l3_merge', 'design_choice', 'host_action', 'other']);
 const ALLOWED_STATUSES = Object.freeze(['pending', 'resolved', 'dismissed']);
+const ALLOWED_WAKE_STATUSES = Object.freeze([
+  'dispatched',
+  'queued',
+  'approval_dispatched',
+  'question_dispatched',
+  'host_synced',
+  'write_back_only',
+  'dispatch_failed',
+  'forbidden',
+  'skipped',
+  'dismissed',
+]);
+const TERMINAL_WAKE_OK_STATUSES = new Set([
+  'dispatched',
+  'queued',
+  'approval_dispatched',
+  'question_dispatched',
+  'host_synced',
+  'dismissed',
+]);
 const ALLOWED_OPTION_STYLES = Object.freeze(['primary', 'secondary', 'danger']);
 const DEFAULT_OPTIONS = Object.freeze([
   Object.freeze({ id: 'approve', label: '确认批准', style: 'primary' }),
@@ -110,7 +130,7 @@ function validateOptions(raw) {
   return { ok: true, value: out };
 }
 
-function evictResolvedIfNeeded(items, incomingDecision = null) {
+function evictResolvedIfNeeded(items, incomingDecision = null, protectedKey = '') {
   const needsEviction = () => {
     const count = Object.keys(items).length + (incomingDecision ? 1 : 0);
     if (count > MAX_DECISIONS) return true;
@@ -121,7 +141,7 @@ function evictResolvedIfNeeded(items, incomingDecision = null) {
     let oldestKey = '';
     let oldestStamp = '';
     for (const [key, item] of Object.entries(items)) {
-      if (!item || item.status === 'pending') continue;
+      if (!item || item.status === 'pending' || (protectedKey && key === protectedKey)) continue;
       const stamp = `${String(item.resolvedAt || item.createdAt || '')}|${key}`;
       if (!oldestKey || stamp < oldestStamp) {
         oldestKey = key;
@@ -450,14 +470,92 @@ async function resolveHumanDecision(store, input = {}) {
   return { ok: false, status: 409, error: 'Concurrent decision update conflict. Please retry.' };
 }
 
+async function getHumanDecisionForMember(store, { decisionId, member } = {}) {
+  const safeDecisionId = sanitizeId(decisionId || '');
+  if (!safeDecisionId) return { ok: false, status: 400, error: 'Invalid decisionId.' };
+  if (!member || !sanitizeId(member.memberId || '')) {
+    return { ok: false, status: 401, error: 'Unauthorized' };
+  }
+  const current = await store.getHumanDecisions();
+  const items = isPlainObject(current?.value?.items) ? current.value.items : {};
+  const existing = items[safeDecisionId];
+  if (!existing) return { ok: false, status: 404, error: 'Decision not found.' };
+  if (member.role !== ROLES.OWNER && existing.memberId !== member.memberId) {
+    return { ok: false, status: 403, error: 'Forbidden' };
+  }
+  return { ok: true, item: structuredClone(existing) };
+}
+
+async function recordHumanDecisionWake(
+  store,
+  {
+    decisionId,
+    wakeStatus = '',
+    wakeTurnId = '',
+    wakeError = '',
+    wakeClientItemId = '',
+    wakeAttempts = null,
+    now = Date.now(),
+  } = {},
+) {
+  const safeDecisionId = sanitizeId(decisionId || '');
+  if (!safeDecisionId) return { ok: false, status: 400, error: 'Invalid decisionId.' };
+  const cleanStatus = String(wakeStatus || '').trim().toLowerCase();
+  if (!ALLOWED_WAKE_STATUSES.includes(cleanStatus)) {
+    return { ok: false, status: 400, error: `Invalid wakeStatus: ${cleanStatus}.` };
+  }
+  const cleanTurnId = cleanSingleLine(wakeTurnId).slice(0, 80);
+  const cleanError = TERMINAL_WAKE_OK_STATUSES.has(cleanStatus)
+    ? ''
+    : cleanSingleLine(wakeError).slice(0, 180);
+  const cleanClientItemId = cleanSingleLine(wakeClientItemId).slice(0, 64);
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt += 1) {
+    const current = await store.getHumanDecisions();
+    const etag = current?.etag;
+    const items = isPlainObject(current?.value?.items) ? { ...current.value.items } : {};
+    const existing = items[safeDecisionId];
+    if (!existing) return { ok: false, status: 404, error: 'Decision not found.' };
+
+    const nextAttempts = Number.isSafeInteger(Number(wakeAttempts)) && Number(wakeAttempts) > 0
+      ? Number(wakeAttempts)
+      : Math.max(1, Number(existing.wakeAttempts) || 0);
+    const next = {
+      ...existing,
+      wakeStatus: cleanStatus,
+      wakeTurnId: cleanTurnId || (cleanStatus === 'dispatched' || cleanStatus === 'queued' ? (existing.wakeTurnId || '') : ''),
+      wakeError: cleanError,
+      wakeClientItemId: cleanClientItemId || existing.wakeClientItemId || '',
+      wakeAttempts: nextAttempts,
+      wakeUpdatedAt: nowIso,
+    };
+
+    items[safeDecisionId] = next;
+    if (!evictResolvedIfNeeded(items, null, safeDecisionId)) {
+      return { ok: false, status: 409, error: 'Decision inbox exceeded size budget.' };
+    }
+    const saved = await store.saveHumanDecisions(etag, { items });
+    if (saved) {
+      return { ok: true, item: structuredClone(next) };
+    }
+  }
+
+  return { ok: false, status: 409, error: 'Concurrent decision wake update conflict.' };
+}
+
 module.exports = {
   MAX_DECISIONS,
   CAS_MAX_RETRIES,
   ALLOWED_CATEGORIES,
   ALLOWED_STATUSES,
+  ALLOWED_WAKE_STATUSES,
   ALLOWED_OPTION_STYLES,
   DEFAULT_OPTIONS,
   createHumanDecision,
   listHumanDecisions,
   resolveHumanDecision,
+  getHumanDecisionForMember,
+  recordHumanDecisionWake,
 };
