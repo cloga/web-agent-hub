@@ -67,6 +67,8 @@ export function createGatewayAsrTurnHandler({
   voicePromptHint,
   deepModel = '',
   inactivityProbeTimeoutMs = 1500,
+  sleepDelayMs = 150,
+  timezone = '',
   downlinkPacing,
   downlinkPrebufferFrames,
   supportsStackChanFrames,
@@ -574,7 +576,15 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      const layer1Cmd = parseLayer1VoiceCommand(transcript, { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl, homeworkActive: Boolean(homework?.isActive?.()) });
+      const pendingPowerOffActive = Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now());
+      const layer1Cmd = parseLayer1VoiceCommand(transcript, {
+        sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
+        homeworkActive: Boolean(homework?.isActive?.()),
+        pendingPowerOffActive,
+      });
+      if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
+        device.pendingPowerOff = null;
+      }
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
         resetIfOwner();
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
@@ -595,12 +605,12 @@ export function createGatewayAsrTurnHandler({
           const built = await ensureUplinkWav().catch(() => null);
           if (built?.wav?.length) uplinkWav = built.wav;
         }
-        await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
+        const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
         });
-        return;
+        if (execRes) return;
       }
 
       const resolved = await resolveTargetSession();
@@ -698,6 +708,8 @@ export function createGatewayAsrTurnHandler({
         };
       }
       if (!completed) return;
+      const cachedReply = String(reply?.content || '').trim();
+      if (cachedReply) device.lastAssistantReply = cachedReply;
       recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
       lastDiagnostics.lastTurnError = null;
       syncDiagnosticsLastError(lastDiagnostics);

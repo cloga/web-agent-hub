@@ -3,6 +3,7 @@ import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult } from './deviceMcpClient.mjs';
 
 const LED_STATES = Object.freeze({
   idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
@@ -41,7 +42,7 @@ export function resolveFirmwareEmotion(emotion, device = null) {
   return clean || 'neutral';
 }
 
-export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null, isGazeSuppressed: initialGazeSuppressed = null } = {}) {
+export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null, isGazeSuppressed: initialGazeSuppressed = null, logger = console } = {}) {
   const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
   const parsed = hasExplicit ? Number(initialVolume) : NaN;
   let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
@@ -49,6 +50,10 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
   let isGazeSuppressed = typeof initialGazeSuppressed === 'function' ? initialGazeSuppressed : null;
   let seq = 1;
   const nextId = () => seq++;
+  const mcpClient = createDeviceMcpClient({ nextId, logger });
+  const lastKnownBrightness = new Map();
+  const wakeRestoreBrightness = new Map();
+  const deviceKey = (device) => String(device?.id || '');
   const pulseTimers = new Map();
   const canApplyGaze = (device, skipGaze) => !skipGaze && Boolean(device?.mcpSupported) && !(isGazeSuppressed && isGazeSuppressed());
 
@@ -122,6 +127,151 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     if (!devices) return [];
     const list = Array.from(devices.values()).filter((d) => d?.conn?.readyState === 'open');
     return deviceId ? list.filter((d) => d.id === deviceId) : list;
+  };
+
+  const parseNum = (v) => (v !== '' && v !== null && v !== undefined && typeof v !== 'boolean' ? Number(v) : NaN);
+  const checkMcpOpen = (device) => {
+    if (!device || device?.conn?.readyState !== 'open') return { ok: false, unsupported: false, error: 'Device is not connected.' };
+    if (!device.mcpSupported) return { ok: false, unsupported: true, error: 'Device does not support MCP.' };
+    return null;
+  };
+
+  const getDeviceStatus = async (device, opts = {}) => {
+    try {
+      const status = parseMcpJsonResult(await mcpClient.callTool(device, 'self.get_device_status', {}, opts));
+      if (!status || typeof status !== 'object' || Array.isArray(status)) return { ok: false, error: 'Invalid device status response.' };
+      const br = Number(status?.screen?.brightness);
+      if (Number.isFinite(br) && br > 0) lastKnownBrightness.set(deviceKey(device), Math.max(1, Math.min(100, Math.round(br))));
+      return { ok: true, status };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  const setScreenBrightness = (device, rawBrightness, { remember = true } = {}) => {
+    const num = parseNum(rawBrightness);
+    if (!Number.isFinite(num)) return { ok: false, error: 'brightness must be a number between 0 and 100.' };
+    const connErr = checkMcpOpen(device);
+    if (connErr) return { ok: false, error: connErr.error };
+    const brightness = Math.max(0, Math.min(100, Math.round(num)));
+    sendMcpToolCall(device, 'self.screen.set_brightness', { brightness });
+    const key = deviceKey(device);
+    if (remember && brightness > 0) {
+      lastKnownBrightness.set(key, brightness);
+      wakeRestoreBrightness.delete(key);
+    }
+    return { ok: true, brightness };
+  };
+
+  const getRememberedBrightness = (device, fallback = 80) => lastKnownBrightness.get(deviceKey(device)) || fallback;
+
+  const rememberScreenOffForWake = (device, priorBrightness = null) => {
+    const key = deviceKey(device);
+    const parsedPrior = parseNum(priorBrightness);
+    const base = Number.isFinite(parsedPrior) && parsedPrior > 0 ? parsedPrior : (lastKnownBrightness.get(key) || 80);
+    const target = Math.max(10, Math.min(100, Math.round(base)));
+    wakeRestoreBrightness.set(key, target);
+    return target;
+  };
+
+  const restoreScreenOnWake = (device) => {
+    const key = deviceKey(device);
+    if (!device?.mcpSupported || device?.conn?.readyState !== 'open' || !wakeRestoreBrightness.has(key)) return { restored: false };
+    const saved = wakeRestoreBrightness.get(key);
+    wakeRestoreBrightness.delete(key);
+    const res = setScreenBrightness(device, saved, { remember: true });
+    return res.ok ? { restored: true, brightness: res.brightness } : { restored: false };
+  };
+
+  const setScreenTheme = (device, theme) => {
+    const clean = String(theme || '').trim().toLowerCase();
+    if (clean !== 'dark' && clean !== 'light') return { ok: false, error: 'theme must be "light" or "dark".' };
+    const connErr = checkMcpOpen(device);
+    if (connErr) return { ok: false, error: connErr.error };
+    sendMcpToolCall(device, 'self.screen.set_theme', { theme: clean });
+    return { ok: true, theme: clean };
+  };
+
+  const createReminder = async (device, { durationSeconds, message = "Time's up!", repeat = false } = {}, opts = {}) => {
+    const numDur = parseNum(durationSeconds);
+    if (!Number.isFinite(numDur)) return { ok: false, error: 'durationSeconds must be a number between 1 and 86400.' };
+    const clampedSeconds = Math.max(1, Math.min(86400, Math.round(numDur)));
+    const cleanMessage = String(message ?? "Time's up!").trim() || "Time's up!";
+    const repeatBool = Boolean(repeat);
+    try {
+      const raw = await mcpClient.callTool(device, 'self.robot.create_reminder', { duration_seconds: clampedSeconds, message: cleanMessage, repeat: repeatBool }, opts);
+      const parsedVal = parseMcpJsonResult(raw);
+      let id = null;
+      if (typeof parsedVal === 'number' && Number.isFinite(parsedVal)) id = parsedVal;
+      else if (parsedVal && typeof parsedVal === 'object' && parsedVal.id !== undefined && Number.isFinite(Number(parsedVal.id))) id = Number(parsedVal.id);
+      else {
+        const txt = extractMcpToolText(raw).trim();
+        if (txt !== '' && Number.isFinite(Number(txt))) id = Number(txt);
+      }
+      return { ok: true, id, durationSeconds: clampedSeconds, message: cleanMessage, repeat: repeatBool };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  const getReminders = async (device, opts = {}) => {
+    try {
+      const parsedVal = parseMcpJsonResult(await mcpClient.callTool(device, 'self.robot.get_reminders', {}, opts));
+      const reminders = Array.isArray(parsedVal) ? parsedVal : (Array.isArray(parsedVal?.reminders) ? parsedVal.reminders : null);
+      return reminders ? { ok: true, reminders } : { ok: false, error: 'Invalid reminders response.' };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  const stopReminder = async (device, id, opts = {}) => {
+    const numId = parseNum(id);
+    if (!Number.isFinite(numId)) return { ok: false, error: 'id must be a valid reminder number.' };
+    try {
+      const raw = await mcpClient.callTool(device, 'self.robot.stop_reminder', { id: numId }, opts);
+      if (parseMcpJsonResult(raw) === false) return { ok: false, error: `Reminder ${numId} was not stopped.` };
+      return { ok: true, id: numId };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
+  const sleepDevice = async (device, { screenOff = false, statusTimeoutMs = 1200 } = {}) => {
+    stopPulse(device);
+    sendMcpToolCall(device, 'self.robot.set_led_color', { red: 0, green: 0, blue: 0 });
+    sendMcpToolCall(device, 'self.robot.set_head_angles', { yaw: 0, pitch: 0, speed: 150 });
+    const wantsScreenOff = Boolean(screenOff);
+    let restoreBrightness = null;
+    if (wantsScreenOff && device?.mcpSupported && device?.conn?.readyState === 'open') {
+      let priorBrightness = null;
+      try {
+        const statusRes = await getDeviceStatus(device, { timeoutMs: statusTimeoutMs });
+        if (statusRes?.ok) priorBrightness = statusRes.status?.screen?.brightness ?? null;
+      } catch { /* best-effort snapshot */ }
+      restoreBrightness = rememberScreenOffForWake(device, priorBrightness);
+      setScreenBrightness(device, 0, { remember: false });
+    }
+    return { ok: true, screenOff: wantsScreenOff, restoreBrightness };
+  };
+
+  const powerOffDevice = async (device, { delayMs = 1000, timeoutMs = 3000 } = {}) => {
+    const connErr = checkMcpOpen(device);
+    if (connErr) return connErr;
+    if (device.mcpTools instanceof Set && !device.mcpTools.has('self.system.power_off')) {
+      return { ok: false, unsupported: true, error: 'Firmware does not expose self.system.power_off' };
+    }
+    stopPulse(device);
+    sendMcpToolCall(device, 'self.robot.set_led_color', { red: 0, green: 0, blue: 0 });
+    sendMcpToolCall(device, 'self.robot.set_head_angles', { yaw: 0, pitch: 0, speed: 150 });
+    const parsedDelay = parseNum(delayMs);
+    const safeDelayMs = Math.max(0, Math.min(10000, Math.round(Number.isFinite(parsedDelay) ? parsedDelay : 1000)));
+    try {
+      await mcpClient.callTool(device, 'self.system.power_off', { delay_ms: safeDelayMs }, { timeoutMs });
+      return { ok: true };
+    } catch (err) {
+      const msg = err?.message || String(err);
+      return { ok: false, unsupported: /Unknown tool/i.test(msg), error: msg };
+    }
   };
 
   return {
@@ -216,6 +366,39 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     rebootDevice(device) {
       return sendMcpToolCall(device, 'self.reboot', {});
     },
+    handleMcpResponse(device, payload) {
+      return mcpClient.handleMessage(device, payload);
+    },
+    clearDeviceMcp(device, reason) {
+      return mcpClient.clearDevice(device, reason);
+    },
+    callDeviceMcp(device, name, args = {}, opts = {}) {
+      return mcpClient.callTool(device, name, args, opts);
+    },
+    async discoverMcpTools(device, opts = {}) {
+      try {
+        return await mcpClient.listTools(device, opts);
+      } catch (err) {
+        if (err?.code !== 'DEVICE_DISCONNECTED' && err?.code !== 'ABORTED') {
+          logger?.debug?.(`[stackchan-gateway] MCP tools/list failed for ${device?.id || 'device'}: ${err?.message || err}`);
+        }
+        return [];
+      }
+    },
+    deviceHasMcpTool(device, toolName) {
+      return Boolean(device?.mcpTools instanceof Set && device.mcpTools.has(toolName));
+    },
+    getDeviceStatus,
+    setScreenBrightness,
+    getRememberedBrightness,
+    rememberScreenOffForWake,
+    restoreScreenOnWake,
+    setScreenTheme,
+    createReminder,
+    getReminders,
+    stopReminder,
+    sleepDevice,
+    powerOffDevice,
   };
 }
 

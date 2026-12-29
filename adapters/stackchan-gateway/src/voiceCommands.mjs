@@ -1,4 +1,10 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
+import {
+  SMART_SPEAKER_CATALOG_ENTRIES,
+  stripWakeWordPrefix,
+  parseSmartSpeakerCommand,
+  executeSmartSpeakerCommand,
+} from './smartSpeakerCommands.mjs';
 
 const LAYER1_MAX_CHARS = 16;
 
@@ -38,6 +44,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
+    ...SMART_SPEAKER_CATALOG_ENTRIES,
   ]),
   layer2: Object.freeze([
     Object.freeze({ id: 'agent_natural', title: '自然语言交给 Agent', examples: Object.freeze(['换个更聪明的模型', '看看我桌上是什么', '查天气 / 日程 / 副屏']) }),
@@ -89,10 +96,16 @@ export function parseLayer1VoiceCommand(transcript, {
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
   homeworkActive = false,
+  pendingPowerOffActive = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
-  const cleaned = transcript.trim().replace(/[。！？!?.，,；;\s]+$/u, '');
+  const cleaned = stripWakeWordPrefix(transcript);
   if (!cleaned) return { matched: false };
+
+  if (pendingPowerOffActive) {
+    const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive: true });
+    if (confirmCmd.matched) return confirmCmd;
+  }
 
   // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
   if (cleaned.length <= LAYER1_MAX_CHARS) {
@@ -212,6 +225,9 @@ export function parseLayer1VoiceCommand(transcript, {
     return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'enroll', name: enrollMatch[1].trim() };
   }
 
+  const smartCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive: false });
+  if (smartCmd.matched) return smartCmd;
+
   if (typeof parseSpeechVoiceCommand === 'function') {
     const speechCmd = parseSpeechVoiceCommand(cleaned);
     if (speechCmd?.matched) {
@@ -241,6 +257,11 @@ export async function executeLayer1VoiceCommand(cmd, {
   hubClient,
   speakerGaze,
   speakerProfiles,
+  hardwareCtrl,
+  resumeAutoListening,
+  timezone,
+  now,
+  sleepDelayMs,
   lastUplinkWav,
   getSpeechProvider,
   getSpeechVoice,
@@ -258,6 +279,24 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'power':
+    case 'screen':
+    case 'local_time':
+    case 'device_battery':
+    case 'reminder':
+    case 'repeat_last':
+      return executeSmartSpeakerCommand(cmd, {
+        device,
+        signal,
+        hardwareCtrl,
+        speakToDevice,
+        resumeAutoListening,
+        buildEmotionMessage,
+        setIdle,
+        timezone,
+        now,
+        sleepDelayMs,
+      });
     case 'media': {
       if (cmd.action === 'pause') {
         const res = audioFocus?.pauseContent?.();
@@ -451,7 +490,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '我支持这些本地快口令：模式说「快速模式、均衡模式、深入思考模式」；声纹说「记住我的声音，我是你的名字」或「开启声纹过滤」；控制说「大声点、小声点、换个音色、看我、回正、暂停、继续、新开对话」；想玩游戏直接说「玩狼人杀」。';
+        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、重启机器人、彻底关机」；生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；模式与声纹说「快速模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、暂停、新开对话、玩狼人杀」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }
