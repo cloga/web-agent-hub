@@ -615,6 +615,9 @@
       if (telemetry.sttErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `STT 错 ${telemetry.sttErrors}`));
       if (telemetry.ttsErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `TTS 错 ${telemetry.ttsErrors}`));
     }
+    const asrCircuit = device?.asrCircuit || diag?.asrCircuit || null;
+    const asrBadge = window.DeviceVoiceprintUi?.renderAsrHealthBadge?.(asrCircuit);
+    if (asrBadge) pills.appendChild(asrBadge);
     topBar.appendChild(pills);
     if (typeof ctx.onRefresh === 'function') {
       const refreshBtn = createEl('button', 'dt-mini-btn', '刷新遥测');
@@ -624,6 +627,8 @@
     }
     body.appendChild(topBar);
     if (lastDiag?.lastError) body.appendChild(createEl('div', 'dt-status is-error', `最近网关告警：${lastDiag.lastError}`));
+    const waterfall = window.DeviceVoiceprintUi?.renderE2eWaterfall?.(lt || e2e, asrCircuit);
+    if (waterfall) body.appendChild(waterfall);
 
     // Section A: Latest turn breakdown
     const appendSec = (title, metaText, content) => {

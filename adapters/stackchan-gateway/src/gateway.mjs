@@ -15,7 +15,7 @@ import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
 import { createE2eTelemetryStore, recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
-import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE } from './speakerProfile.mjs';
+import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE, buildVoiceprintSnapshot, manageVoiceprints as runManageVoiceprints } from './speakerProfile.mjs';
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
@@ -104,11 +104,14 @@ export function createStackChanGateway(options = {}) {
     lastVadMethod: '', lastVadSilenceMs: null, lastDenoiseMs: null, lastError: '',
     lastAbortReason: '', lastAbortAt: null,
     lastContinuationAt: null,
-    lastNoiseDroppedText: '', lastNoiseDroppedAt: null,
+    lastNoiseDroppedText: '', lastNoiseDroppedAt: null, lastSpeaker: null,
     lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
+  const recentFiltered = [];
+  const recordFiltered = (entry) => { recentFiltered.unshift(entry); if (recentFiltered.length > 15) recentFiltered.length = 15; };
   const snapshotLastDiagnostics = () => ({
     ...lastDiagnostics,
+    lastSpeaker: lastDiagnostics.lastSpeaker ? { ...lastDiagnostics.lastSpeaker } : null,
     lastSttError: lastDiagnostics.lastSttError ? { ...lastDiagnostics.lastSttError } : null,
     lastTtsError: lastDiagnostics.lastTtsError ? { ...lastDiagnostics.lastTtsError } : null,
     lastTurnError: lastDiagnostics.lastTurnError ? { ...lastDiagnostics.lastTurnError } : null,
@@ -228,6 +231,8 @@ export function createStackChanGateway(options = {}) {
     logger,
   });
 
+  const getAsrCircuit = () => (typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : (typeof speechProvider?.getAsrCircuitStatus === 'function' ? speechProvider.getAsrCircuitStatus() : null));
+  const manageVoiceprints = (payload = {}) => runManageVoiceprints(speakerProfiles, payload);
   function getStatus() {
     return {
       ok: true,
@@ -246,7 +251,8 @@ export function createStackChanGateway(options = {}) {
       speedPreset: getSpeedPreset(),
       visionStats: visionBuffer.stats(),
       speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), speechSpeed: getSpeechSpeed(), speechPitch: getSpeechPitch(),
-      asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null,
+      asrCircuit: getAsrCircuit(),
+      voiceprints: buildVoiceprintSnapshot(speakerProfiles), recentFiltered: recentFiltered.map((e) => ({ ...e })),
       volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
@@ -565,7 +571,7 @@ export function createStackChanGateway(options = {}) {
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, speakerProfiles, speakerGaze, hardwareCtrl,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
-    resolveTargetSession, speakToDevice, lastDiagnostics, telemetry, logger,
+    resolveTargetSession, speakToDevice, recordFiltered, lastDiagnostics, telemetry, logger,
   });
 
   function handleDeviceText(device, rawText) {
@@ -780,7 +786,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null, lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: getAsrCircuit(), voiceprints: buildVoiceprintSnapshot(speakerProfiles), recentFiltered: recentFiltered.map((e) => ({ ...e })), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,

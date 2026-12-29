@@ -12,7 +12,17 @@ const MIN_VOICED_FRAMES = 4;
 const MAX_ANALYZED_FRAMES = 160;
 const MAX_PROFILES = 20;
 const MAX_NAME_LENGTH = 32;
-const VALID_GATE_POLICIES = new Set(['tag', 'enrolled_only']);
+export const MIN_VOICEPRINT_SCORE = 0.35;
+export const MAX_VOICEPRINT_SCORE = 0.98;
+const VALID_GATE_POLICIES = new Set(['off', 'tag', 'enrolled_only']);
+
+function normalizeMinScore(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const clamped = Math.max(MIN_VOICEPRINT_SCORE, Math.min(MAX_VOICEPRINT_SCORE, n));
+  return Math.round(clamped * 100) / 100;
+}
 
 const filterbankCache = new Map();
 const hannCache = new Map();
@@ -167,7 +177,7 @@ export function createSpeakerProfileStore({
   minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, backend = '', logger = console,
 } = {}) {
   const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
-  const safeMinScore = Number.isFinite(Number(minScore)) ? Number(minScore) : DEFAULT_VOICEPRINT_MIN_SCORE;
+  let activeMinScore = normalizeMinScore(minScore) ?? DEFAULT_VOICEPRINT_MIN_SCORE;
   const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   const hasExplicitGate = gatePolicy !== undefined && gatePolicy !== null && gatePolicy !== '';
@@ -179,6 +189,10 @@ export function createSpeakerProfileStore({
       const parsed = JSON.parse(readFileSync(safeStorePath, 'utf8'));
       if (!hasExplicitGate && VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
         activeGatePolicy = parsed.gatePolicy;
+      }
+      const persistedMinScore = normalizeMinScore(parsed?.minScore);
+      if (persistedMinScore !== null) {
+        activeMinScore = persistedMinScore;
       }
       const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
       profiles = list
@@ -200,7 +214,7 @@ export function createSpeakerProfileStore({
     const dir = dirname(safeStorePath);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmpPath = `${safeStorePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy: activeGatePolicy, profiles }, null, 2), 'utf8');
+    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy: activeGatePolicy, minScore: activeMinScore, profiles }, null, 2), 'utf8');
     renameSync(tmpPath, safeStorePath);
   }
 
@@ -211,14 +225,23 @@ export function createSpeakerProfileStore({
   );
 
   return {
-    getInfo: () => ({ backend: activeBackend, minScore: safeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length }),
+    getInfo: () => ({ backend: activeBackend, minScore: activeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length }),
     listProfiles: () => profiles.map(sanitizeProfile),
     getGatePolicy: () => activeGatePolicy,
     setGatePolicy(policy) {
-      if (!VALID_GATE_POLICIES.has(policy)) throw new Error(`Invalid gatePolicy "${policy}". Expected "tag" or "enrolled_only".`);
+      if (!VALID_GATE_POLICIES.has(policy)) throw new Error(`Invalid gatePolicy "${policy}". Expected "off", "tag", or "enrolled_only".`);
       activeGatePolicy = policy;
       persist();
       return activeGatePolicy;
+    },
+    setMinScore(value) {
+      const normalized = normalizeMinScore(value);
+      if (normalized === null) {
+        return { ok: false, error: `minScore must be a finite number between ${MIN_VOICEPRINT_SCORE} and ${MAX_VOICEPRINT_SCORE}.` };
+      }
+      activeMinScore = normalized;
+      persist();
+      return { ok: true, minScore: activeMinScore };
     },
 
     async enroll(name, pcm16Buffer, { sampleRate = 16000 } = {}) {
@@ -269,6 +292,12 @@ export function createSpeakerProfileStore({
     },
 
     async identify(pcm16Buffer, { sampleRate = 16000 } = {}) {
+      if (activeGatePolicy === 'off') {
+        return {
+          enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms: 0,
+          shouldDrop: false, reason: 'gate_off', gatePolicy: 'off', minScore: activeMinScore, profileCount: profiles.length,
+        };
+      }
       if (profiles.length === 0) {
         return { enrolledCount: 0, matched: false, speakerName: '', score: 0, rms: 0, shouldDrop: false, reason: 'no_profiles' };
       }
@@ -278,6 +307,7 @@ export function createSpeakerProfileStore({
         return {
           enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms,
           shouldDrop: activeGatePolicy === 'enrolled_only', reason: rms < safeMinRms ? 'low_rms' : 'below_threshold',
+          gatePolicy: activeGatePolicy, minScore: activeMinScore,
         };
       }
       let bestProfile = profiles[0];
@@ -287,12 +317,65 @@ export function createSpeakerProfileStore({
         if (sim > bestScore) { bestScore = sim; bestProfile = profile; }
       }
       const score = Number.isFinite(bestScore) ? bestScore : 0;
-      const matched = score >= safeMinScore && rms >= safeMinRms;
+      const matched = score >= activeMinScore && rms >= safeMinRms;
       return {
         enrolledCount: profiles.length, matched, speakerName: matched ? bestProfile.name : '',
         score: Number(score.toFixed(3)), rms, shouldDrop: !matched && activeGatePolicy === 'enrolled_only',
         reason: matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold'),
+        gatePolicy: activeGatePolicy, minScore: activeMinScore,
       };
     },
   };
+}
+
+export function buildVoiceprintSnapshot(speakerProfiles) {
+  if (!speakerProfiles) return null;
+  const info = typeof speakerProfiles.getInfo === 'function' ? speakerProfiles.getInfo() : {};
+  const rawList = typeof speakerProfiles.listProfiles === 'function' ? speakerProfiles.listProfiles() : [];
+  const profiles = (Array.isArray(rawList) ? rawList : []).map((p) => ({
+    id: String(p?.id || ''),
+    name: String(p?.name || ''),
+    sampleCount: Math.max(1, Math.floor(Number(p?.sampleCount ?? p?.samples) || 1)),
+    updatedAt: typeof p?.updatedAt === 'string' ? p.updatedAt : '',
+  }));
+  return {
+    backend: String(info.backend || 'spectral'),
+    minScore: Number.isFinite(Number(info.minScore)) ? Number(info.minScore) : DEFAULT_VOICEPRINT_MIN_SCORE,
+    gatePolicy: String(info.gatePolicy || (typeof speakerProfiles.getGatePolicy === 'function' ? speakerProfiles.getGatePolicy() : 'tag')),
+    profileCount: profiles.length,
+    profiles,
+  };
+}
+
+export function manageVoiceprints(speakerProfiles, payload = {}) {
+  if (!speakerProfiles) return { ok: false, error: 'Speaker profiles unsupported.' };
+  const action = String(payload?.action || 'list').trim().toLowerCase();
+  try {
+    switch (action) {
+      case 'list':
+        return { ok: true, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      case 'set_policy': {
+        const gatePolicy = speakerProfiles.setGatePolicy(payload?.gatePolicy);
+        return { ok: true, gatePolicy, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
+      case 'set_min_score': {
+        const res = typeof speakerProfiles.setMinScore === 'function'
+          ? speakerProfiles.setMinScore(payload?.minScore)
+          : { ok: false, error: 'setMinScore unsupported.' };
+        return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
+      case 'delete': {
+        const res = speakerProfiles.deleteProfile(payload?.name || payload?.id || '');
+        return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
+      case 'clear': {
+        const res = speakerProfiles.clearProfiles();
+        return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
+      default:
+        return { ok: false, error: `Unknown voiceprint action: ${action}`, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+    }
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+  }
 }

@@ -2136,6 +2136,174 @@ test('set_speech_provider speed & pitch validate, fan out, persist in desiredCon
   assert.equal(hbZeroRestore.jsonBody.restoreConfig.speechPitch, 0);
 });
 
+test('manage_voiceprints command validation and heartbeat diagnostics projection (voiceprints, lastSpeaker, asrCircuit, recentFiltered)', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-voiceprint-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'stackchan-cloud': 'cloud-tok',
+      'dell-7400': 'dell-tok',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const cloudHeaders = { 'x-hub-host-id': 'stackchan-cloud', 'x-hub-host-token': 'cloud-tok' };
+  const dellHeaders = { 'x-hub-host-id': 'dell-7400', 'x-hub-host-token': 'dell-tok' };
+
+  const manyProfiles = Array.from({ length: 25 }, (_, i) => ({
+    id: `vp_${i + 1}`,
+    name: `Speaker ${i + 1}\r\n`,
+    sampleCount: i + 1,
+    updatedAt: '2026-12-29T08:00:00.000Z',
+  }));
+  const manyFiltered = Array.from({ length: 20 }, (_, i) => ({
+    at: '2026-12-29T08:05:00.000Z',
+    kind: 'voiceprint_drop',
+    speakerName: `Guest ${i + 1}`,
+    score: 0.41234,
+    minScore: 0.68,
+    reason: `below_threshold_${i + 1}\x07`,
+    transcriptPreview: `hello world ${i + 1}`,
+  }));
+
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: cloudHeaders,
+    json: async () => ({
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      role: 'device',
+    }),
+  })).status, 200);
+
+  const hbRelay = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      connectedHardware: [{ id: 'hw-1', mode: 'wake', listening: true, lastSeenAt: new Date().toISOString() }],
+      diagnostics: {
+        voiceprints: {
+          backend: 'onnx-ecapa',
+          minScore: 0.68,
+          gatePolicy: 'enrolled_only',
+          profileCount: 25,
+          profiles: manyProfiles,
+        },
+        lastDiagnostics: {
+          lastSttAt: '2026-12-29T08:05:00.000Z',
+          lastSpeaker: {
+            name: 'Alice',
+            score: 0.84216,
+            minScore: 0.68,
+            matched: true,
+            shouldDrop: false,
+            gatePolicy: 'enrolled_only',
+            at: '2026-12-29T08:05:00.000Z',
+          },
+        },
+        asrCircuit: {
+          state: 'open',
+          consecutiveFailures: 3,
+          cooldownUntil: '2026-12-29T08:06:00.000Z',
+          activeProvider: 'azure',
+          fallbackActive: true,
+          lastFailureCode: 'timeout',
+          token: 'must-strip',
+          nested: { ignored: true },
+        },
+        recentFiltered: manyFiltered,
+      },
+    }),
+  });
+  assert.equal(hbRelay.status, 200);
+
+  const listed = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed.status, 200);
+  const diag = listed.jsonBody.devices[0].diagnostics;
+  assert.equal(diag.voiceprints.backend, 'onnx-ecapa');
+  assert.equal(diag.voiceprints.minScore, 0.68);
+  assert.equal(diag.voiceprints.gatePolicy, 'enrolled_only');
+  assert.equal(diag.voiceprints.profileCount, 25);
+  assert.equal(diag.voiceprints.profiles.length, 20);
+  assert.equal(diag.voiceprints.profiles[0].name, 'Speaker 1');
+  assert.deepEqual(diag.lastDiagnostics.lastSpeaker, {
+    name: 'Alice',
+    score: 0.8422,
+    minScore: 0.68,
+    matched: true,
+    shouldDrop: false,
+    gatePolicy: 'enrolled_only',
+    at: '2026-12-29T08:05:00.000Z',
+  });
+  assert.deepEqual(diag.asrCircuit, {
+    state: 'open',
+    consecutiveFailures: 3,
+    cooldownUntil: '2026-12-29T08:06:00.000Z',
+    activeProvider: 'azure',
+    fallbackActive: true,
+    lastFailureCode: 'timeout',
+  });
+  assert.equal(diag.recentFiltered.length, 15);
+  assert.equal(diag.recentFiltered[0].score, 0.4123);
+  assert.equal(/[\x00-\x1f\x7f]/.test(diag.recentFiltered[0].reason), false);
+
+  // Valid manage_voiceprints commands
+  for (const [payload, check] of [
+    [{ action: 'list' }, (p) => assert.deepEqual(p, { action: 'list' })],
+    [{ action: 'set_policy', gatePolicy: 'off' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'off' })],
+    [{ action: 'set_policy', gatePolicy: 'TAG' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'tag' })],
+    [{ action: 'set_policy', gatePolicy: 'enrolled_only' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'enrolled_only' })],
+    [{ action: 'set_min_score', minScore: 0.726 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.73 })],
+    [{ action: 'set_min_score', minScore: 0.35 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.35 })],
+    [{ action: 'set_min_score', minScore: 0.98 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.98 })],
+    [{ action: 'delete', name: '  Alice  ' }, (p) => assert.deepEqual(p, { action: 'delete', name: 'Alice' })],
+    [{ action: 'delete', id: 'vp_1' }, (p) => assert.deepEqual(p, { action: 'delete', id: 'vp_1' })],
+    [{ action: 'clear' }, (p) => assert.deepEqual(p, { action: 'clear' })],
+  ]) {
+    const res = await handlePostDeviceCommand({
+      headers: ownerHeaders,
+      params: { deviceId: 'stackchan' },
+      json: async () => ({ action: 'manage_voiceprints', payload }),
+    });
+    assert.equal(res.status, 202, `expected 202 for ${JSON.stringify(payload)}`);
+    check(res.jsonBody.command.payload);
+  }
+
+  // Invalid manage_voiceprints commands -> 400
+  for (const badPayload of [
+    {},
+    { action: 'enroll' },
+    { action: 'set_policy' },
+    { action: 'set_policy', gatePolicy: 'strict' },
+    { action: 'set_min_score' },
+    { action: 'set_min_score', minScore: 0.34 },
+    { action: 'set_min_score', minScore: 0.99 },
+    { action: 'set_min_score', minScore: '' },
+    { action: 'set_min_score', minScore: true },
+    { action: 'delete' },
+    { action: 'delete', name: '   ' },
+    { action: 'delete', name: 'a'.repeat(65) },
+    { action: 'delete', id: 'b'.repeat(65) },
+  ]) {
+    const badRes = await handlePostDeviceCommand({
+      headers: ownerHeaders,
+      params: { deviceId: 'stackchan' },
+      json: async () => ({ action: 'manage_voiceprints', payload: badPayload }),
+    });
+    assert.equal(badRes.status, 400, `expected 400 for ${JSON.stringify(badPayload)}`);
+  }
+});
+
 
 
 

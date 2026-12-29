@@ -408,6 +408,8 @@
     if (!isCamera && device.cachedFirmware?.version) {
       info.appendChild(el('span', 'device-pill is-version', `FW v${String(device.cachedFirmware.version).replace(/^v/i, '')}`));
     }
+    const speakerPill = !isCamera ? window.DeviceVoiceprintUi?.renderSpeakerPill?.(device?.diagnostics?.lastDiagnostics?.lastSpeaker || device?.lastDiagnostics?.lastSpeaker) : null;
+    if (speakerPill) info.appendChild(speakerPill);
     const acts = el('div', 'device-session-bar-actions');
     const mkBtn = (label, primary, onClick) => {
       const btn = el('button', `device-action-btn${primary ? ' is-primary' : ''}`, label);
@@ -504,13 +506,7 @@
     };
   }
 
-  function buildSpeechConfigRows(device, {
-    speechCapabilities = null,
-    isBusy = false,
-    activeAsr = 'auto',
-    activeTts = 'auto',
-    onSelectSpeech = null,
-  } = {}) {
+  function buildSpeechConfigRows(device, { speechCapabilities = null, isBusy = false, activeAsr = 'auto', activeTts = 'auto', onSelectSpeech = null, onPreviewVoice = null } = {}) {
     const frag = document.createDocumentFragment();
     const azureCap = speechCapabilities?.providers?.azure || null;
     const volcCap = speechCapabilities?.providers?.volcengine || null;
@@ -604,14 +600,17 @@
       voiceOpts.push(['', defaultVoiceLabel, false]);
     }
     voiceOpts.push(...voiceChoices);
-    frag.appendChild(makeRow(
-      '音色',
-      'data-device-voice-select',
-      'TTS 音色',
-      voiceOpts,
-      activeVoice,
+    const voiceRow = makeRow(
+      '音色', 'data-device-voice-select', 'TTS 音色', voiceOpts, activeVoice,
       (val) => onSelectSpeech?.({ asrProvider: activeAsr, ttsProvider: inferVoiceProvider(val), voice: val }, '已下发音色切换指令'),
-    ));
+    );
+    if (typeof onPreviewVoice === 'function') {
+      const previewBtn = el('button', 'device-action-btn device-config-btn', '试听一句');
+      previewBtn.type = 'button'; previewBtn.disabled = Boolean(isBusy); previewBtn.dataset.deviceVoicePreview = '1';
+      previewBtn.addEventListener('click', () => onPreviewVoice());
+      voiceRow.appendChild(previewBtn);
+    }
+    frag.appendChild(voiceRow);
     const curSpeed = (typeof device?.speechSpeed === 'number' && Number.isFinite(device.speechSpeed)) ? Math.round(Math.max(0.5, Math.min(2.0, device.speechSpeed)) * 100) / 100 : 1.0;
     const curPitch = (typeof device?.speechPitch === 'number' && Number.isFinite(device.speechPitch)) ? Math.max(-12, Math.min(12, Math.round(device.speechPitch))) : 0;
     frag.appendChild(buildRangeSliderRow({

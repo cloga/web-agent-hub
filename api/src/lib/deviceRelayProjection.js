@@ -11,6 +11,8 @@ const {
 } = require('./deviceE2eTelemetry');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
+const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
@@ -190,6 +192,106 @@ function sanitizeDiagnosticError(raw) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function sanitizeScore(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(Math.max(-1, Math.min(1, num)) * 10000) / 10000;
+}
+
+function sanitizeVoiceprintPolicy(raw) {
+  const val = cleanText(raw, 32).toLowerCase();
+  return ALLOWED_VOICEPRINT_POLICIES.includes(val) ? val : '';
+}
+
+function sanitizeVoiceprints(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  const backend = cleanText(raw.backend, 64);
+  const minScore = sanitizeScore(raw.minScore);
+  const gatePolicy = sanitizeVoiceprintPolicy(raw.gatePolicy);
+  const profiles = (Array.isArray(raw.profiles) ? raw.profiles.slice(0, 20) : [])
+    .filter((p) => isPlainObjectLocal(p))
+    .map((p) => ({
+      id: cleanText(p.id, 64),
+      name: cleanText(p.name, 64),
+      sampleCount: sanitizeBoundedNonNegInt(p.sampleCount ?? p.samples, 10000) ?? 0,
+      updatedAt: sanitizeIsoLocal(p.updatedAt),
+    }))
+    .filter((p) => p.id || p.name);
+  const rawCount = sanitizeBoundedNonNegInt(raw.profileCount, 10000);
+  const profileCount = rawCount !== null ? rawCount : profiles.length;
+  if (!backend && minScore === null && !gatePolicy && profiles.length === 0 && rawCount === null) return null;
+  return { backend, minScore, gatePolicy, profileCount, profiles };
+}
+
+function sanitizeLastSpeaker(raw) {
+  if (!isPlainObjectLocal(raw)) return null;
+  const name = cleanText(raw.name, 64);
+  const score = sanitizeScore(raw.score);
+  const minScore = sanitizeScore(raw.minScore);
+  const gatePolicy = sanitizeVoiceprintPolicy(raw.gatePolicy);
+  const at = sanitizeIsoLocal(raw.at);
+  const hasBool = typeof raw.matched === 'boolean' || typeof raw.shouldDrop === 'boolean';
+  if (!name && score === null && minScore === null && !gatePolicy && !at && !hasBool) return null;
+  return {
+    name,
+    score,
+    minScore,
+    matched: Boolean(raw.matched),
+    shouldDrop: Boolean(raw.shouldDrop),
+    gatePolicy,
+    at,
+  };
+}
+
+function sanitizeAsrCircuit(raw) {
+  if (!isPlainObjectLocal(raw) || Object.keys(raw).length === 0) return null;
+  let cooldownUntil = null;
+  if (typeof raw.cooldownUntil === 'number' && Number.isFinite(raw.cooldownUntil) && raw.cooldownUntil >= 0) {
+    cooldownUntil = Math.floor(raw.cooldownUntil);
+  } else if (typeof raw.cooldownUntil === 'string') {
+    const iso = sanitizeIsoLocal(raw.cooldownUntil);
+    if (iso) cooldownUntil = iso;
+  }
+  const out = {
+    state: cleanText(raw.state, 32),
+    consecutiveFailures: sanitizeBoundedNonNegInt(raw.consecutiveFailures, 100_000) ?? 0,
+    cooldownUntil,
+    activeProvider: cleanText(raw.activeProvider, 40),
+    fallbackActive: Boolean(raw.fallbackActive),
+  };
+  let extraCount = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (extraCount >= 12) break;
+    if (k in out || FORBIDDEN_MAP_KEYS.has(k) || BLOCKED_DIAG_KEYS.has(k.toLowerCase())) continue;
+    const safeKey = cleanText(k, 40);
+    if (!safeKey || FORBIDDEN_MAP_KEYS.has(safeKey)) continue;
+    if (typeof v === 'string') { out[safeKey] = cleanText(v, 120); extraCount += 1; }
+    else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) { out[safeKey] = v; extraCount += 1; }
+  }
+  return out;
+}
+
+function sanitizeRecentFiltered(raw) {
+  if (!Array.isArray(raw)) return null;
+  const items = [];
+  for (const entry of raw) {
+    if (items.length >= 15) break;
+    if (!isPlainObjectLocal(entry)) continue;
+    const item = {
+      at: sanitizeIsoLocal(entry.at),
+      kind: cleanText(entry.kind, 40),
+      speakerName: cleanText(entry.speakerName, 64),
+      score: sanitizeScore(entry.score),
+      minScore: sanitizeScore(entry.minScore),
+      reason: cleanText(entry.reason, 120),
+      transcriptPreview: cleanText(entry.transcriptPreview, 160),
+    };
+    if (item.at || item.kind || item.speakerName || item.reason || item.transcriptPreview) items.push(item);
+  }
+  return items.length > 0 ? items : null;
+}
+
 function sanitizeDeviceDiagnostics(raw) {
   if (!isPlainObjectLocal(raw)) return null;
   let audioFrontend = null;
@@ -209,6 +311,7 @@ function sanitizeDeviceDiagnostics(raw) {
     const lastSttError = sanitizeDiagnosticError(ld.lastSttError);
     const lastTtsError = sanitizeDiagnosticError(ld.lastTtsError);
     const lastTurnError = sanitizeDiagnosticError(ld.lastTurnError);
+    const lastSpeaker = sanitizeLastSpeaker(ld.lastSpeaker);
     lastDiagnostics = {
       lastSttAt: sanitizeIsoLocal(ld.lastSttAt),
       lastVadReason: cleanText(ld.lastVadReason, 40),
@@ -218,6 +321,7 @@ function sanitizeDeviceDiagnostics(raw) {
       ...(lastSttError !== null ? { lastSttError } : {}),
       ...(lastTtsError !== null ? { lastTtsError } : {}),
       ...(lastTurnError !== null ? { lastTurnError } : {}),
+      ...(lastSpeaker !== null ? { lastSpeaker } : {}),
     };
   }
   let asrTelemetry = null;
@@ -253,13 +357,28 @@ function sanitizeDeviceDiagnostics(raw) {
     };
   }
   const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry);
-  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry) return null;
+  const voiceprints = sanitizeVoiceprints(raw.voiceprints);
+  const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit);
+  const recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered) return null;
   return {
     ...(audioFrontend ? { audioFrontend } : {}),
     ...(lastDiagnostics ? { lastDiagnostics } : {}),
     ...(asrTelemetry ? { asrTelemetry } : {}),
     ...(e2eTelemetry ? { e2eTelemetry } : {}),
+    ...(voiceprints ? { voiceprints } : {}),
+    ...(asrCircuit ? { asrCircuit } : {}),
+    ...(recentFiltered ? { recentFiltered } : {}),
   };
+}
+
+function sanitizeHeartbeatDiagnostics(body) {
+  if (!isPlainObjectLocal(body)) return null;
+  const base = isPlainObjectLocal(body.diagnostics) ? { ...body.diagnostics } : {};
+  for (const key of ['audioFrontend', 'voiceprints', 'asrCircuit', 'recentFiltered']) {
+    if (base[key] === undefined && body[key] !== undefined) base[key] = body[key];
+  }
+  return sanitizeDeviceDiagnostics(base);
 }
 
 function isLoopbackOrUnspecifiedHostname(hostname) {
@@ -553,7 +672,7 @@ function selectRelayCommandTargets({
   const safeDeviceId = existing.deviceId;
   if (!Array.isArray(siblingRelays) || siblingRelays.length === 0) return [safeDeviceId];
 
-  if (CONFIG_FANOUT_ACTIONS.has(action)) {
+  if (CONFIG_FANOUT_ACTIONS.has(action) || (action === 'manage_voiceprints' && payload?.action !== 'list')) {
     return [safeDeviceId, ...siblingRelays.map((r) => r.deviceId)];
   }
   if (action === 'trigger_update') {
@@ -561,8 +680,8 @@ function selectRelayCommandTargets({
     if (reqRelay && siblingRelays.some((r) => r.deviceId === reqRelay)) return [reqRelay];
     return [safeDeviceId, ...siblingRelays.filter(isOnline).map((r) => r.deviceId)];
   }
-  if (LIVE_HARDWARE_ACTIONS.has(action)) {
-    const reqRelay = action === 'get_diagnostics' ? sanitizeDeviceId(payload?.relayId || '') : '';
+  if (LIVE_HARDWARE_ACTIONS.has(action) || action === 'manage_voiceprints') {
+    const reqRelay = (action === 'get_diagnostics' || action === 'manage_voiceprints') ? sanitizeDeviceId(payload?.relayId || '') : '';
     if (reqRelay && (reqRelay === existing.deviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates
@@ -595,6 +714,7 @@ module.exports = {
   sanitizeDeviceTelemetry,
   sanitizeDiagnosticError,
   sanitizeDeviceDiagnostics,
+  sanitizeHeartbeatDiagnostics,
   sanitizeE2eTelemetry,
   sanitizeE2eRecentRecord,
   isLoopbackOrUnspecifiedHostname,
