@@ -6,6 +6,53 @@
   const key = (game, entry) => `${game.gameType === 'sandbox_rpg' ? 'sandbox' : 'ww'}:${game.gameId}:${entry.id}`;
   const CACHE_LIMIT = 3;
 
+  const isPolicyError = (error) => window.GameAudioControls?.isPolicyError
+    ? window.GameAudioControls.isPolicyError(error)
+    : (error?.name === 'NotAllowedError' || error?.error === 'not-allowed');
+
+  function cancelBrowserTts() {
+    if (window.GameAudioControls?.cancelBrowserTts) {
+      window.GameAudioControls.cancelBrowserTts();
+      return;
+    }
+    try { window.speechSynthesis?.cancel?.(); } catch {}
+  }
+
+  function speakBrowserTts(options) {
+    if (window.GameAudioControls?.speakBrowserTts) {
+      return window.GameAudioControls.speakBrowserTts(options);
+    }
+    // Isolated VM fallback when game-audio-controls.js is not preloaded (e.g. werewolf-moderator.test.mjs).
+    if (!window.speechSynthesis || typeof window.speechSynthesis.speak !== 'function'
+      || typeof SpeechSynthesisUtterance === 'undefined') {
+      options.onError?.('unsupported');
+      return false;
+    }
+    try {
+      const utterance = new SpeechSynthesisUtterance(String(options.text || ''));
+      utterance.lang = options.lang || 'zh-CN';
+      utterance.rate = options.rate ?? 1.08;
+      if (options.preferVoicePattern && typeof options.preferVoicePattern.test === 'function'
+        && typeof window.speechSynthesis.getVoices === 'function') {
+        const voices = window.speechSynthesis.getVoices() || [];
+        const voice = voices.find((v) => options.preferVoicePattern.test(v?.name || ''))
+          || (/^zh/i.test(String(utterance.lang)) ? voices.find((v) => /^zh[-_]CN/i.test(v?.lang || '')) : null);
+        if (voice) utterance.voice = voice;
+      }
+      if (typeof options.onStart === 'function') utterance.onstart = options.onStart;
+      if (typeof options.onEnd === 'function') utterance.onend = options.onEnd;
+      utterance.onerror = (error) => isPolicyError(error)
+        ? options.onBlocked?.(error)
+        : options.onError?.(error?.error || error?.name || 'synthesis-failed', error);
+      window.speechSynthesis.speak(utterance);
+      return true;
+    } catch (error) {
+      if (isPolicyError(error)) options.onBlocked?.(error);
+      else options.onError?.(error?.name || error?.error || 'synthesis-failed', error);
+      return false;
+    }
+  }
+
   function release(gr, entryKey) {
     const url = gr.ttsAudioCache.get(entryKey);
     if (url) URL.revokeObjectURL(url);
@@ -222,7 +269,7 @@
         gr.ttsAudioEl.load();
       }
     } catch {}
-    try { window.speechSynthesis?.cancel(); } catch {}
+    cancelBrowserTts();
     if (clearCache || (gr.activeGame?.gameType !== 'sandbox_rpg' && gr.ttsAudioCache.size)) {
       for (const url of gr.ttsAudioCache.values()) URL.revokeObjectURL(url);
       gr.ttsAudioCache.clear();
@@ -259,7 +306,6 @@
         if (valid()) gr.ttsNeedsGesture = true;
         done(false);
       };
-      const isPolicyError = (error) => error?.name === 'NotAllowedError' || error?.error === 'not-allowed';
       const failed = (code) => {
         if (!valid() || settled) return;
         console.warn('[Werewolf audio] Browser speech unavailable or failed.', code);
@@ -270,28 +316,16 @@
       };
       const synthesize = () => {
         if (!valid() || settled) return;
-        try {
-          if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-            failed('unsupported');
-            return;
-          }
-          const utterance = new SpeechSynthesisUtterance(entry.text);
-          utterance.lang = 'zh-CN';
-          utterance.rate = rate(gr);
-          if (entry.kind === 'moderator') {
-            const voices = window.speechSynthesis.getVoices();
-            const voice = voices.find((v) => /Xiaochen/i.test(v.name))
-              || voices.find((v) => /^zh[-_]CN/i.test(v.lang));
-            if (voice) utterance.voice = voice;
-          }
-          utterance.onend = () => done(true);
-          utterance.onstart = started;
-          utterance.onerror = (error) => isPolicyError(error) ? blocked() : failed(error?.error || 'synthesis-failed');
-          window.speechSynthesis.speak(utterance);
-        } catch (error) {
-          if (isPolicyError(error)) blocked();
-          else failed(error?.name || 'synthesis-failed');
-        }
+        speakBrowserTts({
+          text: entry.text,
+          lang: 'zh-CN',
+          rate: rate(gr),
+          preferVoicePattern: entry.kind === 'moderator' ? /Xiaochen/i : null,
+          onStart: started,
+          onEnd: () => done(true),
+          onBlocked: blocked,
+          onError: (code) => failed(code),
+        });
       };
       if (url) {
         const audio = hooks.audio();

@@ -395,6 +395,8 @@ test('buildAzureTtsSsml escapes XML and allowlists neural voice names', () => {
 
 test('handleGameTts reads strictly from Capability Vault, rejects env-only with 503, and streams audio/mpeg when Vault has azure_speech', async () => {
   const { encryptFields } = require('../src/lib/capabilityVault');
+  const { resetTtsCircuitForTest } = require('../src/lib/speechBroker');
+  resetTtsCircuitForTest();
   const prevSecret = process.env.HUB_SESSION_SECRET;
   const prevOwner = process.env.HUB_OWNER_GITHUB_LOGIN;
   const secret = 'test-game-tts-session-secret-123456';
@@ -581,10 +583,12 @@ test('handleGameTts reads strictly from Capability Vault, rejects env-only with 
     );
     assert.equal(fallbackRes.status, 200);
     assert.equal(fallbackRes.headers['X-Speech-Provider'], 'azure');
+    assert.equal(fallbackRes.headers['X-Speech-Fallback'], '1');
     assert.equal(triedUrls.length, 2);
     assert.match(triedUrls[0], /volces\.com/);
     assert.match(triedUrls[1], /tts\.speech\.microsoft\.com/);
   } finally {
+    resetTtsCircuitForTest();
     resetStoreForTest(null);
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
     else process.env.HUB_SESSION_SECRET = prevSecret;

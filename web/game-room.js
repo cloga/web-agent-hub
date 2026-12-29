@@ -210,11 +210,13 @@
           gr.ttsAudioEl.load();
         } catch {}
       }
-      try {
-        if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
-          window.speechSynthesis.cancel();
-        }
-      } catch {}
+      if (window.GameAudioControls?.cancelBrowserTts) {
+        window.GameAudioControls.cancelBrowserTts();
+      } else {
+        try {
+          window.speechSynthesis?.cancel?.();
+        } catch {}
+      }
       if (clearCache && gr.ttsAudioCache) {
         for (const blobUrl of gr.ttsAudioCache.values()) {
           try { URL.revokeObjectURL(blobUrl); } catch {}
@@ -353,20 +355,25 @@
 
     function speakFallbackBrowserTts(text) {
       return new Promise((resolve) => {
-        try {
-          if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-            resolve();
-            return;
-          }
-          const utter = new SpeechSynthesisUtterance(String(text || ''));
-          utter.lang = 'zh-CN';
-          utter.rate = 1.08;
-          utter.onend = () => resolve();
-          utter.onerror = () => resolve();
-          window.speechSynthesis.speak(utter);
-        } catch {
+        if (!window.GameAudioControls?.speakBrowserTts) {
           resolve();
+          return;
         }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const queued = window.GameAudioControls.speakBrowserTts({
+          text,
+          lang: 'zh-CN',
+          rate: 1.08,
+          onEnd: finish,
+          onBlocked: finish,
+          onError: finish,
+        });
+        if (!queued) finish();
       });
     }
 

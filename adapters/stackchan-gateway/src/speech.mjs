@@ -1,5 +1,6 @@
 import { parseHubErrorResponse, wrapPcm16AsWav, escapeSsml, buildAzureSsml } from './speechErrors.mjs';
 import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
+import { createSpeechTokenManager } from './speechTokenManager.mjs';
 import {
   ASR_CIRCUIT_PROVIDERS,
   normalizeAsrCircuitProvider,
@@ -242,7 +243,12 @@ export function createHubSpeechProvider({
     cooldownMs: asrCircuitCooldownMs,
     nowImpl,
   });
+  const tokenManager = createSpeechTokenManager({
+    issueToken: (opts) => issueToken(opts),
+    nowImpl,
+  });
   const directClient = createDirectSpeechClient({
+    tokenManager,
     issueToken: (opts) => issueToken(opts),
     buildAzureSsml,
     fetchWithTimeout,
@@ -706,6 +712,7 @@ export function createHubSpeechProvider({
 
   return {
     configured,
+    tokenManager,
     getProvider,
     getAsrProvider,
     getTtsProvider,

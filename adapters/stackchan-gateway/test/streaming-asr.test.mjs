@@ -9,6 +9,8 @@ import {
   createStreamingAsrManager,
 } from '../src/streamingAsr.mjs';
 import { createHubSpeechProvider } from '../src/speech.mjs';
+import { createSpeechTokenManager } from '../src/speechTokenManager.mjs';
+import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
 function createFakeWebSocketClass() {
   const instances = [];
@@ -17,8 +19,9 @@ function createFakeWebSocketClass() {
     static OPEN = 1;
     static CLOSED = 3;
 
-    constructor(url) {
+    constructor(url, opts = {}) {
       this.url = url;
+      this.opts = opts;
       this.readyState = 0;
       this.sent = [];
       this.closed = false;
@@ -563,5 +566,225 @@ describe('createStreamingAsrManager', () => {
     assert.equal(capsCalls, 3);
     await flushMicrotasks();
     assert.equal(mgr.resolveBackend(), 'volcengine');
+  });
+
+  it('shares ONE /api/speech/token call across directSpeech and streamingAsr for volcengine and azure (concurrent coalescing & sequential cache)', async () => {
+    assert.ok(GATEWAY_BUNDLE_FILES.includes('src/speechTokenManager.mjs'));
+    const { FakeWebSocket, instances } = createFakeWebSocketClass();
+    const tokenCounts = { volcengine: 0, azure: 0 };
+    const deferred = {};
+    const volcGate = new Promise((r) => { deferred.volcengine = r; });
+    const azureGate = new Promise((r) => { deferred.azure = r; });
+    const okJson = (body) => ({ ok: true, status: 200, json: async () => body });
+
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-shared-tok',
+      speechProvider: 'volcengine',
+      directSpeech: true,
+      fetchImpl: async (url, init) => {
+        const sUrl = String(url);
+        if (sUrl.endsWith('/api/speech/token')) {
+          const { provider } = JSON.parse(init.body);
+          tokenCounts[provider] += 1;
+          if (provider === 'volcengine') {
+            await volcGate;
+            return okJson({
+              provider: 'volcengine', token: `volc-shared-${tokenCounts.volcengine}`,
+              endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
+              tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+              tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+              defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts', model: 'seed-asr-realtime-2.0', expiresInSeconds: 600,
+            });
+          }
+          await azureGate;
+          return okJson({
+            provider: 'azure', token: `az-shared-${tokenCounts.azure}`, region: 'eastasia',
+            defaultVoice: 'zh-CN-XiaoxiaoNeural', defaultLanguage: 'zh-CN', expiresInSeconds: 600,
+          });
+        }
+        if (sUrl.includes('voice.cn-beijing.volces.com')) {
+          assert.equal(init.headers['X-Api-Key'], 'volc-shared-1');
+          return { ok: true, status: 200, text: async () => `{"event":"audio","audio":"${Buffer.from('VOLC_OGG').toString('base64')}"}\n` };
+        }
+        if (sUrl.includes('.tts.speech.microsoft.com')) {
+          assert.equal(init.headers.Authorization, 'Bearer az-shared-1');
+          const buf = Buffer.from('AZURE_OGG');
+          return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+        }
+        if (sUrl.includes('.stt.speech.microsoft.com')) {
+          assert.equal(init.headers.Authorization, 'Bearer az-shared-1');
+          return okJson({ DisplayText: '微软直连', NBest: [{ Display: '微软直连', Confidence: 0.95 }] });
+        }
+        throw new Error(`Unexpected fetch url: ${sUrl}`);
+      },
+    });
+
+    assert.equal(typeof hubSpeech.tokenManager?.getToken, 'function');
+    const asrMgr = createStreamingAsrManager({ speechProvider: hubSpeech, WebSocketImpl: FakeWebSocket, logger: { warn() {} } });
+
+    // 1. Concurrent Volcengine directSpeech TTS + streamingAsr WS coalesce into 1 /api/speech/token call
+    const volcTtsP = hubSpeech.synthesize('并发火山');
+    const volcAsr1 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCounts.volcengine, 1, 'concurrent volcengine TTS + ASR must share ONE in-flight token fetch');
+    deferred.volcengine();
+    assert.equal((await volcTtsP).direct, true);
+    await flushMicrotasks();
+    assert.equal(instances[0].opts.headers['X-Api-Key'], 'volc-shared-1');
+    volcAsr1.abort();
+
+    // Sequential follow-ups reuse cached volcengine credential with 0 extra token fetches
+    await hubSpeech.synthesize('顺序火山');
+    const volcAsr2 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCounts.volcengine, 1);
+    assert.equal(instances[1].opts.headers['X-Api-Key'], 'volc-shared-1');
+    volcAsr2.abort();
+
+    // 2. Concurrent Azure directSpeech TTS + streamingAsr WS coalesce into 1 /api/speech/token call
+    hubSpeech.setProvider('azure', { voice: 'zh-CN-XiaoxiaoNeural' });
+    const azTtsP = hubSpeech.synthesize('并发微软');
+    const azAsr1 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCounts.azure, 1, 'concurrent azure TTS + ASR must share ONE in-flight token fetch');
+    deferred.azure();
+    assert.equal((await azTtsP).direct, true);
+    await flushMicrotasks();
+    assert.match(instances[2].url, /Authorization=Bearer%20az-shared-1/);
+    azAsr1.abort();
+
+    // Sequential Azure direct STT + ASR reuse cached token with 0 extra token fetches
+    assert.equal((await hubSpeech.transcribe(Buffer.from('RIFFwav'), { diarization: false })).direct, true);
+    const azAsr2 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenCounts.azure, 1);
+    assert.match(instances[3].url, /Authorization=Bearer%20az-shared-1/);
+    azAsr2.abort();
+  });
+
+  it('propagates cross-consumer auth invalidation and blocks superseded in-flight fetches from repopulating cache', async () => {
+    const { FakeWebSocket, instances } = createFakeWebSocketClass();
+    const tokenSeq = { volcengine: 0, azure: 0 };
+    const seenTtsKeys = [];
+    let azureTtsFailCount = 0;
+
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-inval-tok',
+      speechProvider: 'volcengine',
+      directSpeech: true,
+      fetchImpl: async (url, init) => {
+        const sUrl = String(url);
+        if (sUrl.endsWith('/api/speech/token')) {
+          const { provider } = JSON.parse(init.body);
+          tokenSeq[provider] += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => (provider === 'volcengine'
+              ? {
+                provider: 'volcengine', token: `volc-tok-${tokenSeq.volcengine}`,
+                tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+                tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+                defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts', expiresInSeconds: 600,
+              }
+              : {
+                provider: 'azure', token: `az-tok-${tokenSeq.azure}`, region: 'eastasia',
+                defaultVoice: 'zh-CN-XiaoxiaoNeural', expiresInSeconds: 600,
+              }),
+          };
+        }
+        if (sUrl.includes('voice.cn-beijing.volces.com')) {
+          seenTtsKeys.push(init.headers['X-Api-Key']);
+          return { ok: true, status: 200, text: async () => `{"event":"audio","audio":"${Buffer.from('V_OGG').toString('base64')}"}\n` };
+        }
+        if (sUrl.includes('.tts.speech.microsoft.com')) {
+          if (azureTtsFailCount > 0) {
+            azureTtsFailCount -= 1;
+            return { ok: false, status: 401, statusText: 'Unauthorized', text: async () => 'expired' };
+          }
+          const buf = Buffer.from('A_OGG');
+          return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+        }
+        throw new Error(`Unexpected url: ${sUrl}`);
+      },
+    });
+    const asrMgr = createStreamingAsrManager({ speechProvider: hubSpeech, WebSocketImpl: FakeWebSocket, logger: { warn() {} } });
+
+    // A. streamingAsr WS 401 invalidates shared cache -> directSpeech fetches fresh volc-tok-2
+    await hubSpeech.synthesize('首句');
+    assert.deepEqual(seenTtsKeys, ['volc-tok-1']);
+    const vs = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[0].emit('error', { message: 'Unexpected server response: 401' });
+    await vs.finish({ timeoutMs: 100 });
+    assert.equal(hubSpeech.tokenManager.peek('volcengine'), null);
+
+    await hubSpeech.synthesize('刷新后');
+    assert.deepEqual(seenTtsKeys, ['volc-tok-1', 'volc-tok-2']);
+    assert.equal(tokenSeq.volcengine, 2);
+
+    // B. directSpeech 401 invalidates & refreshes shared Azure token -> streamingAsr uses refreshed az-tok-2; double-401 leaves cache cleared so streamingAsr fetches az-tok-4
+    hubSpeech.setProvider('azure', { voice: 'zh-CN-XiaoxiaoNeural' });
+    const as1 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.match(instances[1].url, /Authorization=Bearer%20az-tok-1/);
+    as1.abort();
+
+    azureTtsFailCount = 1;
+    await hubSpeech.synthesize('触发刷新');
+    assert.equal(tokenSeq.azure, 2);
+    assert.equal(hubSpeech.tokenManager.peek('azure')?.token, 'az-tok-2');
+
+    const as2 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.match(instances[2].url, /Authorization=Bearer%20az-tok-2/);
+    assert.equal(tokenSeq.azure, 2);
+    as2.abort();
+
+    azureTtsFailCount = 2;
+    await assert.rejects(() => hubSpeech.synthesize('双401清空'), /401/);
+    assert.equal(hubSpeech.tokenManager.peek('azure'), null);
+    const as3 = asrMgr.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    assert.equal(tokenSeq.azure, 4);
+    assert.match(instances[3].url, /Authorization=Bearer%20az-tok-4/);
+    as3.abort();
+
+    // C. Superseded in-flight fetch never repopulates cache after invalidate() or forceRefresh
+    const resolvers = [];
+    const tm = createSpeechTokenManager({
+      issueToken: ({ provider }) => new Promise((resolve) => { resolvers.push({ provider, resolve }); }),
+    });
+
+    const p1 = tm.getToken('volcengine');
+    tm.invalidate('volcengine-ws');
+    const p2 = tm.getToken('volcengine');
+    assert.equal(resolvers.length, 2);
+    resolvers[1].resolve({ provider: 'volcengine', token: 'fresh-v2', expiresInSeconds: 600 });
+    assert.equal((await p2).token, 'fresh-v2');
+    resolvers[0].resolve({ provider: 'volcengine', token: 'stale-v1', expiresInSeconds: 600 });
+    await p1;
+    assert.equal(tm.peek('volcengine')?.token, 'fresh-v2');
+
+    // forceRefresh: true starts a new request rather than awaiting an existing in-flight promise
+    tm.invalidate('azure');
+    const azP1 = tm.getToken('azure');
+    const azP2 = tm.getToken('azure', { forceRefresh: true });
+    assert.equal(resolvers.length, 4);
+    resolvers[3].resolve({ provider: 'azure', token: 'az-fresh', region: 'eastasia', expiresInSeconds: 600 });
+    assert.equal((await azP2).token, 'az-fresh');
+    resolvers[2].resolve({ provider: 'azure', token: 'az-stale', region: 'eastasia', expiresInSeconds: 600 });
+    await azP1;
+    assert.equal(tm.peek('azure')?.token, 'az-fresh');
+
+    // Empty invalidate() clears all providers and blocks active in-flight repopulation
+    const allP = tm.getToken('volcengine', { forceRefresh: true });
+    tm.invalidate();
+    resolvers[4].resolve({ provider: 'volcengine', token: 'ghost-v3', expiresInSeconds: 600 });
+    await allP;
+    assert.equal(tm.peek('volcengine'), null);
+    assert.equal(tm.peek('azure'), null);
   });
 });
