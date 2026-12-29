@@ -629,6 +629,8 @@
     if (lastDiag?.lastError) body.appendChild(createEl('div', 'dt-status is-error', `最近网关告警：${lastDiag.lastError}`));
     const waterfall = window.DeviceVoiceprintUi?.renderE2eWaterfall?.(lt || e2e, asrCircuit);
     if (waterfall) body.appendChild(waterfall);
+    const hwSection = window.DeviceVoiceprintUi?.renderHardwareHealthSection?.(diag?.hardwareHealth);
+    if (hwSection) body.appendChild(hwSection);
 
     // Section A: Latest turn breakdown
     const appendSec = (title, metaText, content) => {

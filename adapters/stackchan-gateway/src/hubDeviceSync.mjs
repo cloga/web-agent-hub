@@ -545,6 +545,7 @@ export function createHubDeviceSync({
           asrTelemetry: status?.asrTelemetry || null,
           e2eTelemetry: status?.e2eTelemetry || null,
           ...(status?.voiceprints ? { voiceprints: status.voiceprints } : {}),
+          ...(status?.hardwareHealth ? { hardwareHealth: status.hardwareHealth } : {}),
           ...(lastSpeaker ? { lastSpeaker } : {}),
           ...(status?.asrCircuit ? { asrCircuit: status.asrCircuit } : {}),
           ...(Array.isArray(status?.recentFiltered) ? { recentFiltered: status.recentFiltered.slice(0, 15) } : {}),

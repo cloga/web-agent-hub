@@ -574,8 +574,104 @@
     return section;
   }
 
+  const RESET_REASON_ZH = Object.freeze({
+    poweron: '上电',
+    ext: '外部复位',
+    sw: '软重启',
+    panic: '异常崩溃',
+    int_wdt: '中断看门狗',
+    task_wdt: '任务看门狗',
+    wdt: '看门狗',
+    deepsleep: '深睡唤醒',
+    brownout: '欠压',
+    sdio: 'SDIO',
+    usb: 'USB',
+    jtag: 'JTAG',
+    efuse: 'eFuse',
+    pwr_glitch: '电源毛刺',
+    cpu_lockup: 'CPU 锁死',
+    unknown: '未知',
+  });
+
+  function formatUptimeS(sec) {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '—';
+    const s = Math.round(sec);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+  }
+
+  function renderHardwareHealthSection(hw) {
+    if (!hw || typeof hw !== 'object') return null;
+    const diag = hw.diagnosis && typeof hw.diagnosis === 'object' ? hw.diagnosis : null;
+    const diagStatus = String(diag?.status || 'unknown').trim().toLowerCase();
+    const diagLabel = String(diag?.label || (diagStatus === 'ok' ? '硬件与网络健康' : '待采集')).trim();
+    const diagSummary = String(diag?.summary || '').trim();
+    const badgeMod = diagStatus === 'critical' ? ' is-tripped' : (diagStatus === 'warn' ? ' is-degraded' : (diagStatus === 'ok' ? ' is-healthy' : ''));
+
+    const section = el('div', 'dt-section');
+    section.dataset.hardwareHealthSection = '1';
+    if (diag?.code) section.dataset.hardwareHealthCode = String(diag.code);
+
+    const head = el('div', 'dt-section-head');
+    head.append(
+      el('span', 'dt-section-title', '硬件与连接健康（Wi-Fi · 电量 · 复位）'),
+      el('span', `dt-chip dvp-asr-badge${badgeMod}`, diagLabel),
+    );
+    section.appendChild(head);
+
+    if (diagSummary) {
+      const updated = hw.updatedAt ? ` · ${formatTimeHms(hw.updatedAt)}` : '';
+      section.appendChild(el('div', `dt-status${diagStatus === 'critical' ? ' is-error' : ''}`, `${diagSummary}${updated}`));
+    }
+
+    const grid = el('div', 'dt-stat-grid');
+    const makeTile = (label, value, sub) => {
+      const tile = el('div', 'dt-stat-tile');
+      tile.append(el('span', 'dt-stat-label', label), el('span', 'dt-stat-value', value));
+      if (sub) tile.appendChild(el('span', 'dt-stat-sub', sub));
+      return tile;
+    };
+
+    const rssiVal = typeof hw.wifiRssi === 'number' && Number.isFinite(hw.wifiRssi)
+      ? `${Math.round(hw.wifiRssi)} dBm`
+      : (hw.wifiSignal ? String(hw.wifiSignal) : '—');
+    const wifiSubParts = [];
+    if (typeof hw.wifiChannel === 'number' && Number.isFinite(hw.wifiChannel)) wifiSubParts.push(`CH${Math.round(hw.wifiChannel)}`);
+    if (typeof hw.lanPingRttMs === 'number' && Number.isFinite(hw.lanPingRttMs)) wifiSubParts.push(`Ping ${Math.round(hw.lanPingRttMs)}ms`);
+    if (typeof hw.lanPingLossPct === 'number' && Number.isFinite(hw.lanPingLossPct)) wifiSubParts.push(`丢包 ${Math.round(hw.lanPingLossPct)}%`);
+
+    const batVal = typeof hw.batteryLevel === 'number' && Number.isFinite(hw.batteryLevel) ? `${Math.round(hw.batteryLevel)}%` : '—';
+    const batSub = hw.batteryCharging === true
+      ? '充电中'
+      : (hw.batteryDischarging === true ? '电池放电' : (hw.batteryCharging === false ? '未充电' : '待采样'));
+
+    const rrKey = String(hw.resetReason || '').trim().toLowerCase();
+    const rrZh = RESET_REASON_ZH[rrKey] || '';
+    const rrVal = rrKey ? (rrZh ? `${rrKey} (${rrZh})` : rrKey) : '—';
+    const rrSubParts = [];
+    if (typeof hw.uptimeS === 'number' && Number.isFinite(hw.uptimeS)) rrSubParts.push(`运行 ${formatUptimeS(hw.uptimeS)}`);
+    if (typeof hw.minFreeHeap === 'number' && Number.isFinite(hw.minFreeHeap)) rrSubParts.push(`最小堆 ${Math.round(hw.minFreeHeap / 1024)}KB`);
+
+    const c = hw.counts24h && typeof hw.counts24h === 'object' ? hw.counts24h : {};
+    const otaChecks = Number(c.otaChecks) || 0;
+    const pingTimeouts = Number(c.pingTimeouts) || 0;
+    const abnormalDisconnects = Number(c.abnormalDisconnects) || 0;
+
+    grid.append(
+      makeTile('Wi-Fi 信号', rssiVal, wifiSubParts.join(' · ') || '待采样'),
+      makeTile('供电 / 电量', batVal, batSub),
+      makeTile('上次复位', rrVal, rrSubParts.join(' · ') || '需新固件 OTA'),
+      makeTile('24h 断链重连', `OTA ${otaChecks} · 断链 ${pingTimeouts + abnormalDisconnects}`, `半开超时 ${pingTimeouts} · 异常断开 ${abnormalDisconnects}`),
+    );
+    section.appendChild(grid);
+    return section;
+  }
+
   window.DeviceVoiceprintUi = {
     renderVoiceprintSection,
+    renderHardwareHealthSection,
     renderE2eWaterfall,
     renderSpeakerPill,
     renderAsrHealthBadge,

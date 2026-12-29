@@ -19,6 +19,7 @@ import { createSpeakerProfileStore, DEFAULT_VOICEPRINT_MIN_SCORE, buildVoiceprin
 import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
+import { createDeviceHealthStore, createDeviceHealthSampler, extractOtaSystemInfo } from './deviceHealth.mjs';
 import { createUplinkListenController } from './continuationWatch.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
@@ -130,6 +131,8 @@ export function createStackChanGateway(options = {}) {
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
   const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({ logFile: options.e2eTelemetryFile ?? process.env.STACKCHAN_E2E_TELEMETRY_FILE ?? '', logger });
+  const deviceHealth = options.deviceHealth || createDeviceHealthStore({ logFile: options.deviceHealthFile ?? '', logger });
+  const getHardwareHealthSnapshot = () => deviceHealth.getSnapshot({ relayUpdateState: (typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus)?.state || '' });
   const streamingAsr = options.streamingAsrManager || createStreamingAsrManager({
     speechProvider,
     audioCodec,
@@ -140,7 +143,7 @@ export function createStackChanGateway(options = {}) {
     enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'),
     logger,
   });
-  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
+  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), onProbeResult: (r) => deviceHealth.recordLanPing(r), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
   const {
@@ -248,7 +251,7 @@ export function createStackChanGateway(options = {}) {
       volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
       voiceCommands: getVoiceCommandCatalog(),
-      lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(),
+      lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       werewolf: werewolf.getState(), homework: homework.getState(), stage: stage.getState(), cameraStream: cameraStream.getState(),
       cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
       relayRouting: relayHandoff.getState(),
@@ -283,6 +286,7 @@ export function createStackChanGateway(options = {}) {
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const persistedVolume = typeof sessionRouter.getVolume === 'function' ? sessionRouter.getVolume() : null;
   const hardwareCtrl = createHardwareController({ initialVolume: persistedVolume !== null ? persistedVolume : (options.initialVolume ?? process.env.STACKCHAN_SPEAKER_VOLUME), devices, visionUrl, visionToken: cleanDeviceToken });
+  const healthSampler = createDeviceHealthSampler({ deviceHealth, getDeviceStatus: hardwareCtrl.getDeviceStatus, devices, initialDelayMs: options.healthProbeInitialDelayMs, intervalMs: options.healthProbeIntervalMs, logger });
   const cameraStream = createCameraStreamHub({ visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount, onStateChange: (cs) => stage.updateCameraStatus?.(cs), stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
@@ -603,7 +607,7 @@ export function createStackChanGateway(options = {}) {
         },
       }));
       if (device.mcpSupported) {
-        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device);
+        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
       }
       hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
@@ -694,7 +698,7 @@ export function createStackChanGateway(options = {}) {
     capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
     onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
-    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
+    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry: (parsed, meta) => { const info = extractOtaSystemInfo(parsed, meta); if (info) deviceHealth.recordOtaCheck(info); }, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
@@ -747,8 +751,9 @@ export function createStackChanGateway(options = {}) {
     clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
-    conn.on('close', () => {
+    conn.on('close', (ev = {}) => {
       telemetry.disconnects += 1;
+      healthSampler.clearDevice(device); deviceHealth.recordDisconnect({ deviceId: id, code: ev?.code ?? null, reason: ev?.reason || '', isSleep: Boolean(device.sleepTransition) });
       stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected');
       speakerGaze.clearDevice(id); releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
@@ -761,7 +766,7 @@ export function createStackChanGateway(options = {}) {
     httpServer.once('error', reject);
     httpServer.listen(port, host, () => {
       httpServer.off('error', reject);
-      lanPresence.start();
+      lanPresence.start(); healthSampler.start();
       if (typeof speechProvider?.getCapabilities === 'function') {
         void speechProvider.getCapabilities().catch(() => {});
       }
@@ -770,7 +775,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop(); lanPresence.stop(); cameraStream.close(); homework.destroy();
+    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); cameraStream.close(); homework.destroy();
     for (const dev of Array.from(devices.values())) {
       stopDeviceVad(dev); resetContinuationState(dev); abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
@@ -783,7 +788,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   return {
-    start, stop, getStatus, getActivityState: () => computeGatewayActivity({ devices, otaDownloads: getActiveOtaDownloads(), homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive() }), getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: getAsrCircuit(), voiceprints: buildVoiceprintSnapshot(speakerProfiles), recentFiltered: recentFiltered.map((e) => ({ ...e })), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, recentLogs: logRing.getRecent(logLimit) }), manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
+    start, stop, getStatus, getActivityState: () => computeGatewayActivity({ devices, otaDownloads: getActiveOtaDownloads(), homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive() }), getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({ ok: true, audioFrontend: audioFrontend.getStatus(), asrCircuit: getAsrCircuit(), voiceprints: buildVoiceprintSnapshot(speakerProfiles), recentFiltered: recentFiltered.map((e) => ({ ...e })), lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null }, asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) }, e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) }, hardwareHealth: getHardwareHealthSnapshot(), recentLogs: logRing.getRecent(logLimit) }), manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, getVolume, setVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode, setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     stageShow, stageControl, getStageState: stage.getState, address: () => httpServer.address(), handleHttpRequest, httpServer,

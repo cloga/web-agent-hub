@@ -84,11 +84,16 @@ function isPrivateLanUrl(rawUrl) {
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
+  const defaultDeviceHealthFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-device-health.jsonl');
   const defaultVoiceprintFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-voiceprints.json');
   const rawE2eFile = env.STACKCHAN_E2E_TELEMETRY_FILE;
   const e2eTelemetryFile = rawE2eFile === undefined
     ? defaultE2eTelemetryFile
     : (['0', 'false', 'off', 'none', 'no'].includes(String(rawE2eFile).trim().toLowerCase()) ? '' : String(rawE2eFile).trim());
+  const rawDeviceHealthFile = env.STACKCHAN_DEVICE_HEALTH_FILE;
+  const deviceHealthFile = rawDeviceHealthFile === undefined
+    ? defaultDeviceHealthFile
+    : (['0', 'false', 'off', 'none', 'no'].includes(String(rawDeviceHealthFile).trim().toLowerCase()) ? '' : String(rawDeviceHealthFile).trim());
   const rawVoiceprintFile = env.STACKCHAN_VOICEPRINT_PATH;
   const voiceprintStorePath = rawVoiceprintFile === undefined
     ? defaultVoiceprintFile
@@ -199,6 +204,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     },
     asrTelemetryFile: env.STACKCHAN_ASR_TELEMETRY_FILE || '',
     e2eTelemetryFile,
+    deviceHealthFile,
     onnxPosture: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_ONNX_POSTURE ?? 'true').trim().toLowerCase()),
     postureModelPath: env.STACKCHAN_POSTURE_MODEL || '',
     azureSpeechKey,
@@ -285,6 +291,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     volcengineAsr: config.volcengineAsr,
     asrTelemetryFile: config.asrTelemetryFile,
     e2eTelemetryFile: config.e2eTelemetryFile,
+    deviceHealthFile: config.deviceHealthFile,
     onnxPosture: config.onnxPosture,
     ...(config.postureModelPath ? { postureModelPath: config.postureModelPath } : {}),
     hubUrl: config.hubUrl,

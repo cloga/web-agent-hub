@@ -18,28 +18,36 @@ export function extractPrivateIpv4(remoteAddress) {
   return isRfc1918 ? octets.join('.') : '';
 }
 
-/**
- * Lightweight single-packet ICMP ping restricted strictly to RFC 1918 private IPv4 addresses.
- */
-export function pingPrivateIp(ip, { timeoutMs = 1500, platform = process.platform, execFileImpl = nodeExecFile } = {}) {
+export function pingPrivateIpDetailed(ip, { timeoutMs = 1500, platform = process.platform, execFileImpl = nodeExecFile } = {}) {
   const safeIp = extractPrivateIpv4(ip);
-  if (!safeIp) return Promise.resolve(false);
+  if (!safeIp) return Promise.resolve({ ok: false, rttMs: null });
   const safeTimeout = Math.max(500, Math.min(5000, Math.floor(Number(timeoutMs) || 1500)));
   const args = platform === 'win32'
     ? ['-n', '1', '-w', String(safeTimeout), safeIp]
     : (platform === 'darwin'
       ? ['-c', '1', '-W', String(safeTimeout), safeIp]
       : ['-c', '1', '-W', String(Math.max(1, Math.ceil(safeTimeout / 1000))), safeIp]);
+  const startedAt = Date.now();
   return new Promise((resolve) => {
     try {
-      const child = execFileImpl('ping', args, { timeout: safeTimeout + 500, windowsHide: true }, (err) => {
-        resolve(!err);
+      const child = execFileImpl('ping', args, { timeout: safeTimeout + 500, windowsHide: true }, (err, stdout = '') => {
+        if (err) return resolve({ ok: false, rttMs: null });
+        const match = String(stdout || '').match(/(?:time|时间)[=<]\s*([\d.]+)\s*ms/i);
+        const parsed = match ? Math.round(Number(match[1])) : Math.max(1, Date.now() - startedAt);
+        resolve({ ok: true, rttMs: Number.isFinite(parsed) ? parsed : null });
       });
       child?.unref?.();
     } catch {
-      resolve(false);
+      resolve({ ok: false, rttMs: null });
     }
   });
+}
+
+/**
+ * Lightweight single-packet ICMP ping restricted strictly to RFC 1918 private IPv4 addresses.
+ */
+export function pingPrivateIp(ip, opts = {}) {
+  return pingPrivateIpDetailed(ip, opts).then((res) => res.ok);
 }
 
 /**
@@ -49,8 +57,9 @@ export function pingPrivateIp(ip, { timeoutMs = 1500, platform = process.platfor
 export function createLanPresenceProbe({
   getConnectedCount = () => 0,
   probeIntervalMs = 30_000,
-  pingImpl = pingPrivateIp,
+  pingImpl = null,
   onChange = null,
+  onProbeResult = null,
   enabled = true,
   logger = console,
 } = {}) {
@@ -92,7 +101,12 @@ export function createLanPresenceProbe({
     const targetIp = lastHardwareIp;
     let changed = false;
     try {
-      const ok = Boolean(await pingImpl(targetIp));
+      const raw = typeof pingImpl === 'function' ? await pingImpl(targetIp) : await pingPrivateIpDetailed(targetIp);
+      const ok = typeof raw === 'object' && raw !== null ? Boolean(raw.ok) : Boolean(raw);
+      const rttMs = typeof raw === 'object' && raw !== null && Number.isFinite(Number(raw.rttMs)) ? Math.round(Number(raw.rttMs)) : null;
+      if (typeof onProbeResult === 'function') {
+        try { onProbeResult({ ok, rttMs, ip: targetIp }); } catch { /* ignore */ }
+      }
       const prev = hardwareReachable;
       if (Number(getConnectedCount()) > 0) {
         hardwareReachable = true;

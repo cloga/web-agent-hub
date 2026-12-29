@@ -2328,6 +2328,23 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                   lastTurnError: null,
                   lastError: 'Azure 语音合成密钥已失效',
                 },
+                hardwareHealth: {
+                  updatedAt: '2026-12-28T11:02:00.000Z',
+                  wifiRssi: -81,
+                  wifiSignal: 'weak',
+                  wifiChannel: 6,
+                  batteryLevel: 76,
+                  batteryCharging: false,
+                  batteryDischarging: true,
+                  resetReason: 'poweron',
+                  resetReasonCode: 1,
+                  uptimeS: 3840,
+                  minFreeHeap: 126976,
+                  lanPingRttMs: 18,
+                  lanPingLossPct: 30,
+                  counts24h: { otaChecks: 4, pingTimeouts: 3, abnormalDisconnects: 2, relayShutdowns: 0, normalDisconnects: 0 },
+                  diagnosis: { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: 'Wi-Fi -81 dBm · LAN Ping 丢包 30% · 24h 半开超时 3 次' },
+                },
               },
             }],
           }),
@@ -2692,6 +2709,12 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await telPanel.waitFor({ state: 'visible' });
         await telPanel.locator('summary').click();
         await telPanel.getByText('滤噪 3', { exact: true }).waitFor();
+        const hwCard = telPanel.locator('[data-hardware-health-section="1"]');
+        await hwCard.waitFor({ state: 'visible' });
+        await hwCard.getByText('Wi-Fi 弱信号', { exact: true }).waitFor();
+        await hwCard.getByText('-81 dBm', { exact: true }).waitFor();
+        await hwCard.getByText('76%', { exact: true }).waitFor();
+        await hwCard.getByText('poweron (上电)', { exact: true }).waitFor();
         await telPanel.getByText('全链路统计（P50 / P90）', { exact: true }).waitFor();
         await telPanel.getByText('ASR 引擎对比', { exact: true }).waitFor();
         await telPanel.getByText('预设模式实测对比（快速 / 均衡 / 深入思考）', { exact: true }).waitFor();

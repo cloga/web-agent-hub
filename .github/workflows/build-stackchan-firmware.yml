@@ -54,6 +54,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_device_health:
+        description: "Expose Wi-Fi RSSI/channel, battery, uptime, heap, and esp_reset_reason in OTA and self.get_device_status"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -1482,6 +1487,140 @@ jobs:
               mcp = mcp[:idx].rstrip() + "\n" + tool_reg
               mcp_path.write_text(mcp, encoding="utf-8")
               print("Patched hal_mcp.cpp with self.system.power_off MCP tool.")
+          PY
+          fi
+
+      - name: Apply optional device health telemetry patch
+        env:
+          ENABLE_DEVICE_HEALTH: ${{ github.event.inputs.enable_device_health }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_DEVICE_HEALTH:-true}" = "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          fw = Path("/tmp/stackchan/firmware")
+          MARKER = "STACKCHAN_DEVICE_HEALTH_PATCHED"
+
+          def replace_once(src: str, needle: str, repl: str, label: str) -> str:
+              if needle not in src:
+                  raise SystemExit(f"Expected anchor not found ({label}): {needle}")
+              return src.replace(needle, repl, 1)
+
+          def ensure_includes(src: str, anchor: str, includes: list[str], label: str) -> str:
+              missing = [inc for inc in includes if inc not in src]
+              if not missing:
+                  return src
+              return replace_once(src, anchor, anchor + "\n" + "\n".join(missing), label)
+
+          # 1. xiaozhi-esp32/main/boards/common/board.cc
+          board_path = fw / "xiaozhi-esp32/main/boards/common/board.cc"
+          board = board_path.read_text(encoding="utf-8")
+          if MARKER not in board:
+              if "Board::GetSystemInfoJson()" not in board:
+                  raise SystemExit("Unexpected board.cc: missing Board::GetSystemInfoJson().")
+              board = ensure_includes(
+                  board,
+                  "#include <esp_chip_info.h>",
+                  ["#include <esp_system.h>", "#include <esp_timer.h>"],
+                  "board.cc includes",
+              )
+              board_anchor = '    json += R"("board":)" + GetBoardJson();'
+              board_inject = '''    /* STACKCHAN_DEVICE_HEALTH_PATCHED */
+              {
+                  auto reset_reason = esp_reset_reason();
+                  const char* reset_name = "unknown";
+                  switch (reset_reason) {
+                      case ESP_RST_POWERON: reset_name = "poweron"; break;
+                      case ESP_RST_EXT: reset_name = "ext"; break;
+                      case ESP_RST_SW: reset_name = "sw"; break;
+                      case ESP_RST_PANIC: reset_name = "panic"; break;
+                      case ESP_RST_INT_WDT: reset_name = "int_wdt"; break;
+                      case ESP_RST_TASK_WDT: reset_name = "task_wdt"; break;
+                      case ESP_RST_WDT: reset_name = "wdt"; break;
+                      case ESP_RST_DEEPSLEEP: reset_name = "deepsleep"; break;
+                      case ESP_RST_BROWNOUT: reset_name = "brownout"; break;
+                      case ESP_RST_SDIO: reset_name = "sdio"; break;
+                      default: break;
+                  }
+                  int64_t uptime_s = esp_timer_get_time() / 1000000;
+                  json += R"("system":{"reset_reason":")" + std::string(reset_name) +
+                          R"(","reset_reason_code":)" + std::to_string(static_cast<int>(reset_reason)) +
+                          R"(,"uptime_s":)" + std::to_string(uptime_s) +
+                          R"(,"free_heap":)" + std::to_string(SystemInfo::GetFreeHeapSize()) +
+                          R"(,"min_free_heap":)" + std::to_string(SystemInfo::GetMinimumFreeHeapSize()) +
+                          R"(},)";
+                  int bat_level = 0;
+                  bool bat_charging = false;
+                  bool bat_discharging = false;
+                  if (GetBatteryLevel(bat_level, bat_charging, bat_discharging)) {
+                      json += R"("battery":{"level":)" + std::to_string(bat_level) +
+                              R"(,"charging":)" + std::string(bat_charging ? "true" : "false") +
+                              R"(,"discharging":)" + std::string(bat_discharging ? "true" : "false") +
+                              R"(},)";
+                  }
+              }
+
+          ''' + board_anchor
+              board = replace_once(board, board_anchor, board_inject, "board.cc GetSystemInfoJson anchor")
+              board_path.write_text(board, encoding="utf-8")
+              print("Patched board.cc with esp_reset_reason, uptime_s, heap, and battery.")
+
+          # 2. xiaozhi-esp32/main/boards/common/wifi_board.cc
+          wifi_path = fw / "xiaozhi-esp32/main/boards/common/wifi_board.cc"
+          wifi = wifi_path.read_text(encoding="utf-8")
+          if MARKER not in wifi:
+              if "WifiBoard::GetDeviceStatusJson()" not in wifi:
+                  raise SystemExit("Unexpected wifi_board.cc: missing WifiBoard::GetDeviceStatusJson().")
+              wifi = ensure_includes(
+                  wifi,
+                  "#include <esp_log.h>",
+                  ["#include <esp_system.h>", "#include <esp_timer.h>"],
+                  "wifi_board.cc includes",
+              )
+              wifi = replace_once(
+                  wifi,
+                  '        cJSON_AddBoolToObject(battery, "charging", charging);',
+                  '        cJSON_AddBoolToObject(battery, "charging", charging);\n        cJSON_AddBoolToObject(battery, "discharging", discharging);',
+                  "wifi_board.cc battery charging anchor",
+              )
+              wifi = replace_once(
+                  wifi,
+                  '    cJSON_AddStringToObject(network, "signal", signal);',
+                  '    cJSON_AddStringToObject(network, "signal", signal);\n    cJSON_AddNumberToObject(network, "rssi", rssi);\n    cJSON_AddNumberToObject(network, "channel", wifi.GetChannel());',
+                  "wifi_board.cc network signal anchor",
+              )
+              print_anchor = '    auto str = cJSON_PrintUnformatted(root);'
+              sys_block = '''    /* STACKCHAN_DEVICE_HEALTH_PATCHED */
+              {
+                  auto reset_reason = esp_reset_reason();
+                  const char* reset_name = "unknown";
+                  switch (reset_reason) {
+                      case ESP_RST_POWERON: reset_name = "poweron"; break;
+                      case ESP_RST_EXT: reset_name = "ext"; break;
+                      case ESP_RST_SW: reset_name = "sw"; break;
+                      case ESP_RST_PANIC: reset_name = "panic"; break;
+                      case ESP_RST_INT_WDT: reset_name = "int_wdt"; break;
+                      case ESP_RST_TASK_WDT: reset_name = "task_wdt"; break;
+                      case ESP_RST_WDT: reset_name = "wdt"; break;
+                      case ESP_RST_DEEPSLEEP: reset_name = "deepsleep"; break;
+                      case ESP_RST_BROWNOUT: reset_name = "brownout"; break;
+                      case ESP_RST_SDIO: reset_name = "sdio"; break;
+                      default: break;
+                  }
+                  auto sys = cJSON_CreateObject();
+                  cJSON_AddStringToObject(sys, "reset_reason", reset_name);
+                  cJSON_AddNumberToObject(sys, "reset_reason_code", static_cast<int>(reset_reason));
+                  cJSON_AddNumberToObject(sys, "uptime_s", static_cast<double>(esp_timer_get_time() / 1000000));
+                  cJSON_AddNumberToObject(sys, "free_heap", static_cast<double>(SystemInfo::GetFreeHeapSize()));
+                  cJSON_AddNumberToObject(sys, "min_free_heap", static_cast<double>(SystemInfo::GetMinimumFreeHeapSize()));
+                  cJSON_AddItemToObject(root, "system", sys);
+              }
+
+          ''' + print_anchor
+              wifi = replace_once(wifi, print_anchor, sys_block, "wifi_board.cc cJSON_PrintUnformatted anchor")
+              wifi_path.write_text(wifi, encoding="utf-8")
+              print("Patched wifi_board.cc with numeric rssi, channel, discharging, and system health.")
           PY
           fi
 

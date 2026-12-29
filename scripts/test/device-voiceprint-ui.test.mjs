@@ -194,3 +194,47 @@ test('device-voiceprint-ui hides merge action when only one profile exists', () 
   assert.equal(section.find((n) => n.dataset.vpMergeBtn === '爸爸'), null);
   assert.ok(section.find((n) => n.dataset.vpDeleteName === '爸爸'));
 });
+
+test('device-voiceprint-ui renders hardwareHealth section distinguishing brownout vs weak Wi-Fi with zero innerHTML', () => {
+  const ui = loadVoiceprintUi();
+  assert.equal(typeof ui.renderHardwareHealthSection, 'function');
+
+  const brownoutEl = ui.renderHardwareHealthSection({
+    wifiRssi: -54,
+    wifiChannel: 6,
+    batteryLevel: 14,
+    batteryCharging: false,
+    batteryDischarging: true,
+    resetReason: 'brownout',
+    resetReasonCode: 9,
+    uptimeS: 95,
+    lanPingRttMs: 9,
+    lanPingLossPct: 0,
+    counts24h: { otaChecks: 4, pingTimeouts: 0, abnormalDisconnects: 1 },
+    diagnosis: { status: 'critical', code: 'power_brownout', label: '欠压重启', summary: 'ESP32 报告 brownout 欠压重启' },
+  });
+  assert.ok(brownoutEl);
+  const allTexts = brownoutEl.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(allTexts, /欠压重启/);
+  assert.match(allTexts, /-54 dBm/);
+  assert.match(allTexts, /14%/);
+  assert.match(allTexts, /brownout/);
+
+  const wifiEl = ui.renderHardwareHealthSection({
+    wifiRssi: -83,
+    wifiChannel: 11,
+    batteryLevel: 90,
+    batteryCharging: true,
+    resetReason: 'poweron',
+    uptimeS: 3660,
+    lanPingRttMs: 48,
+    lanPingLossPct: 30,
+    counts24h: { otaChecks: 2, pingTimeouts: 3, abnormalDisconnects: 4 },
+    diagnosis: { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: 'Wi-Fi 信号偏弱 (-83 dBm) 且半开超时 3 次' },
+  });
+  const wifiTexts = wifiEl.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(wifiTexts, /Wi-Fi 弱信号/);
+  assert.match(wifiTexts, /-83 dBm/);
+  assert.match(wifiTexts, /丢包 30%/);
+  assert.match(wifiTexts, /半开超时 3/);
+});
