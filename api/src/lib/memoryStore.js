@@ -230,6 +230,7 @@ class MemoryStore {
       ...fleetHeartbeatEvidence(host, existing),
       ...mergeStoredHostTelemetry(existing, host, nowMs),
       activeSessionIds: host.activeSessionIds ?? null, activeTurnIds: host.activeTurnIds ?? null,
+      turnInventoryComplete: typeof host.turnInventoryComplete === 'boolean' ? host.turnInventoryComplete : null,
       turnInventory: nextTurnInventory(host, existing, nowMs),
       turnActivity: host.turnActivity ?? null,
       ...(askRuntimeFenceAt ? { askRuntimeFenceAt } : {}),

@@ -51,6 +51,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/bridge/peer-and-master.mjs',
   'adapters/shared/bridge/relay.mjs',
   'adapters/shared/bridge/relayHistory.mjs',
+  'adapters/shared/bridge/session-locks.mjs',
   'adapters/shared/bridge/session-prune.mjs',
   'adapters/shared/bridge/super-master.mjs',
   'adapters/shared/bridge/telemetry.mjs',

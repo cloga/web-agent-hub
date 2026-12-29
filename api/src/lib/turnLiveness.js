@@ -12,7 +12,7 @@ const MAX_INVENTORY_TURNS = 64;
 function nextTurnInventory(host, previous, now) {
   const ids = host.activeTurnIds;
   if (!Number.isFinite(Date.parse(host.startedAt)) || !Array.isArray(ids) || ids.length > MAX_INVENTORY_TURNS
-    || host.draining || (host.busy === true && !ids.length)) return null;
+    || host.draining || host.turnInventoryComplete === false || (host.busy === true && !ids.length)) return null;
   const prior = previous.startedAt === host.startedAt && Array.isArray(previous.turnInventory)
     ? previous.turnInventory : [];
   const last = prior.at(-1);
@@ -30,7 +30,7 @@ function isWorkOrderTurnOrphaned(host, node, now) {
   if (!Array.isArray(inventory) || inventory.length !== ORPHAN_RUNNING_SAMPLES) return false;
   const newest = inventory.at(-1).at;
   return Boolean(node?.turnId && !node.backgroundWait && !node.completedAt && !node.resultPreview
-    && node.status === 'running' && isHostOnline(host, now) && !host.draining
+    && node.status === 'running' && isHostOnline(host, now) && !host.draining && host.turnInventoryComplete !== false
     && newest === Date.parse(host.lastSeenAt)
     && now >= newest && newest - latestActivity >= ORPHAN_RUNNING_MIN_AGE_MS
     && inventory.every(({ at, ids }) => at > latestActivity && !ids.includes(node.turnId)));
@@ -61,12 +61,45 @@ function isStalledTurnActivity(sample, now) {
 
 function reportedTurnState(host, turnId, now) {
   if (!turnId || !isHostOnline(host, now) || !Array.isArray(host.activeTurnIds)) return 'unknown';
-  if (!host.activeTurnIds.includes(turnId)) return host.draining ? 'unknown' : 'absent';
+  if (!host.activeTurnIds.includes(turnId)) return (host.draining || host.turnInventoryComplete === false) ? 'unknown' : 'absent';
   const sample = host.turnActivity?.find((row) => row.turnId === turnId);
   return isStalledTurnActivity(sample, now) ? 'stalled' : 'active';
 }
 
+function normalizeDrainingSessions(drainingSessionIds, sanitizeId) {
+  const list = drainingSessionIds instanceof Set
+    ? [...drainingSessionIds]
+    : (Array.isArray(drainingSessionIds) ? drainingSessionIds : []);
+  return new Set(list.map((id) => sanitizeId(id)).filter(Boolean));
+}
+
+function evaluateDrainRecoveryState({
+  sessionId,
+  idle = false,
+  activeSessionSet = null,
+  activeTurnSet = null,
+  turnActivity = null,
+  drainingSessions = new Set(),
+  hostIsDraining = false,
+  incompleteActivity = false,
+  turnInventoryComplete = undefined,
+  interactive = false,
+  stalledTurns = new Set(),
+} = {}) {
+  const inventoryIncomplete = Boolean(incompleteActivity || turnInventoryComplete === false);
+  const sessionDraining = drainingSessions.has(sessionId);
+  const sessionListedActive = sessionDraining || (activeSessionSet !== null && activeSessionSet.has(sessionId));
+  const unknownActivity = interactive && incompleteActivity;
+  const sessionIdle = !unknownActivity && !sessionDraining && (activeSessionSet !== null ? !sessionListedActive : Boolean(idle));
+  const canConfirmIdle = sessionIdle && !hostIsDraining && !inventoryIncomplete;
+  const canConfirmAbsence = !sessionDraining && !hostIsDraining && !inventoryIncomplete
+    && (sessionIdle || (turnActivity !== null && activeTurnSet));
+  const turnUnavailable = (id) => !incompleteActivity && (stalledTurns.has(id)
+    || (canConfirmAbsence && !activeTurnSet?.has(id)));
+  return { sessionDraining, sessionListedActive, sessionIdle, canConfirmIdle, inventoryIncomplete, turnUnavailable };
+}
+
 module.exports = {
   normalizeTurnActivity, isStalledTurnActivity, reportedTurnState, nextTurnInventory, isWorkOrderTurnOrphaned,
-  hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+  hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON, normalizeDrainingSessions, evaluateDrainRecoveryState,
 };

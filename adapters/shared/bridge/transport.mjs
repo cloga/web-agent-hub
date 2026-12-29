@@ -203,7 +203,7 @@ export const transportMethods = {
       const mcpServers = keepalive ? [] : Array.from(this._mcpServerCache.values());
 
       const activeTurnsCount = this._occupiedTurnSlots;
-      const drainingSessionIds = Array.from(this.externalDrainingSessions);
+      const drainingSessionIds = [...new Set([...this.externalDrainingSessions, ...(this._listExternallyLockedSessions?.() || [])].filter(Boolean))].slice(0, 200);
       const busy = activeTurnsCount > 0 || drainingSessionIds.length > 0;
       const diag = this.getActiveTurnDiagnostics();
       const occupiedTurns = [...this.activeSessionTurns.values()];

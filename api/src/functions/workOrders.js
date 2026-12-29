@@ -952,7 +952,7 @@ async function reconcileOrphanedWorkOrderAppend(store, order, append, host, nowM
       return markAppendDispatchQueued(store, order, append);
     }
     // An unacknowledged registration may still be delivering. Let the heartbeat retire it before retrying.
-    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || !Array.isArray(heartbeat.activeTurnIds)) return order;
+    if (active || !isHostOnline(heartbeat, nowMs) || heartbeat.draining || heartbeat.turnInventoryComplete === false || !Array.isArray(heartbeat.activeTurnIds)) return order;
     return dispatch(order, append, order.appends.indexOf(append));
   }
   if (!appendOrphanReason(append, host, nowMs)) return order;

@@ -214,7 +214,7 @@ async function observeRunningMerge(store, order, nowMs, readIssueLink) {
     } else {
       const lastActivity = Date.parse(record.backgroundWait?.lastHeartbeatAt || record.startedAt || order.createdAt);
       if (!(nowMs - lastActivity >= STALE_EXECUTION_MS) || Date.parse(record.backgroundWait?.deadlineAt) > nowMs
-        || (fresh ? (!Array.isArray(host.activeTurnIds) || seen < lastActivity) : !(nowMs - seen >= STALE_EXECUTION_MS))) settled = false;
+        || (fresh ? (!Array.isArray(host.activeTurnIds) || host.draining || host.turnInventoryComplete === false || seen < lastActivity) : !(nowMs - seen >= STALE_EXECUTION_MS))) settled = false;
     }
   }
   const bindings = sources.map((source) => prBinding(source, repo)).filter((binding) => binding !== undefined);
