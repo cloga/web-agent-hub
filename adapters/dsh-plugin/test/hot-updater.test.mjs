@@ -759,4 +759,160 @@ test('DshHotUpdater force-stops a hung draining runtime after drainTimeoutMs ela
   }
 });
 
+test('createHubToolRegistry + createCordisRunner: cross-hot-update WeakMap disposer handoff & toolsSvc.getAll(agent) dedupe (#1248)', async () => {
+  const { createHubToolRegistry, getSharedHubToolsForService, hasRegisteredToolInService } = await import('../src/hubToolRegistry.mjs');
+  const { createCordisRunner, toDshSessionId } = await import('../src/runtime.mjs');
+
+  // Simulate DSH 0.3+/0.4+ scoped toolsSvc: NO toolsSvc.get(), ONLY getAll(agent) and register() throwing on duplicate
+  const makeDsh04ToolsSvc = () => {
+    const active = new Map();
+    const events = [];
+    const svc = {
+      register(def) {
+        if (active.has(def.name)) {
+          throw new Error(`tool "${def.name}" is already registered in this scope`);
+        }
+        active.set(def.name, def);
+        events.push(`register:${def.name}`);
+        let disposed = false;
+        return () => {
+          if (disposed) return;
+          disposed = true;
+          if (active.get(def.name) === def) active.delete(def.name);
+          events.push(`dispose:${def.name}`);
+        };
+      },
+      getAll(agent) {
+        if (!agent) throw new Error('agent required');
+        return [...active.values()].map((d) => ({ name: d.name }));
+      },
+      _active: active,
+      _events: events,
+    };
+    return svc;
+  };
+
+  // 1. Cross-runtime hot-update: Runner A registers tool on live toolsSvc -> Runner B reuses same live toolsSvc ->
+  //    Runner B disposes Runner A's stale entry via shared WeakMap and registers Runner B's fresh tool cleanly;
+  //    delayed Runner A disposeAll() MUST NOT unregister Runner B's live tool!
+  const toolsSvc = makeDsh04ToolsSvc();
+  const fakeAgent = { id: 'hub-live-1', ctx: { get: (k) => (k === 'tools' ? toolsSvc : undefined) } };
+  const activeA = new Map();
+  const activeB = new Map();
+  const regA = createHubToolRegistry({
+    activeByDshSession: activeA,
+    isReadonlyDiagnosticTool: () => false,
+    isRestrictedToolMode: () => false,
+    isDshReadonlyTool: () => true,
+    formatHubToolError: (e) => String(e),
+  });
+  const regB = createHubToolRegistry({
+    activeByDshSession: activeB,
+    isReadonlyDiagnosticTool: () => false,
+    isRestrictedToolMode: () => false,
+    isDshReadonlyTool: () => true,
+    formatHubToolError: (e) => String(e),
+  });
+
+  const makeSpec = (ver) => ({ name: 'handoff_to_chief', execute: async () => `from-${ver}` });
+  regA.register(toolsSvc, 'sess-1', [makeSpec('A')], false, fakeAgent);
+  assert.equal(await toolsSvc._active.get('handoff_to_chief').execute({}), 'from-A');
+  assert.equal(getSharedHubToolsForService(toolsSvc).has('handoff_to_chief'), true);
+
+  // Hot-swap to Runner B on the SAME live toolsSvc
+  regB.register(toolsSvc, 'sess-1', [makeSpec('B')], false, fakeAgent);
+  assert.equal(await toolsSvc._active.get('handoff_to_chief').execute({}), 'from-B');
+  assert.deepEqual(toolsSvc._events, ['register:handoff_to_chief', 'dispose:handoff_to_chief', 'register:handoff_to_chief']);
+
+  // Draining Runner A later calls disposeAll() -> MUST NOT touch Runner B's live tool!
+  regA.disposeAll();
+  assert.equal(toolsSvc._active.has('handoff_to_chief'), true, 'draining old runner must not dispose new runner live tool');
+  assert.equal(await toolsSvc._active.get('handoff_to_chief').execute({}), 'from-B');
+
+  // Runner B disposes cleanly on shutdown
+  regB.disposeAll();
+  assert.equal(toolsSvc._active.has('handoff_to_chief'), false);
+  assert.equal(getSharedHubToolsForService(toolsSvc).size, 0);
+
+  // 2. Legacy pre-0.2.140 transition (tool already in toolsSvc without WeakMap entry) on DSH 0.3+/0.4+ (getAll(agent) only):
+  //    hasRegisteredToolInService detects via toolsSvc.getAll(agent) and skips duplicate register without throwing!
+  const legacySvc = makeDsh04ToolsSvc();
+  legacySvc.register({ name: 'handoff_to_chief', execute: async () => 'legacy' });
+  assert.equal(hasRegisteredToolInService(legacySvc, 'handoff_to_chief', fakeAgent), true);
+  assert.equal(hasRegisteredToolInService(legacySvc, 'unknown_tool', fakeAgent), false);
+  assert.doesNotThrow(() => {
+    regB.register(legacySvc, 'sess-legacy', [makeSpec('B2'), { name: 'read_chief_handoff_result', execute: async () => 'r' }], false, fakeAgent);
+  });
+  assert.equal(legacySvc._active.has('read_chief_handoff_result'), true);
+  regB.disposeAll();
+
+  // 3. End-to-end two createCordisRunner instances reusing the SAME live Cordis agent across hot-update
+  const liveToolsSvc = makeDsh04ToolsSvc();
+  const dshSid = toDshSessionId('s_stackchan_live');
+  const listeners = new Map();
+  const emitEvent = (ev, payload) => {
+    for (const fn of [...(listeners.get(ev) || [])]) fn(payload);
+  };
+  let pendingIdle = Promise.resolve();
+  const liveAgent = {
+    id: dshSid,
+    session: { id: dshSid },
+    ctx: { get: (k) => (k === 'tools' ? liveToolsSvc : undefined), tools: liveToolsSvc },
+    send() {
+      pendingIdle = (async () => {
+        const out = await liveToolsSvc._active.get('handoff_to_chief').execute({});
+        emitEvent('agent/assistant-stream', { agent: liveAgent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: out } } });
+      })();
+    },
+    async whenIdle() { await pendingIdle; },
+  };
+  const sharedCtx = {
+    agents: { get: (id) => (id === dshSid ? liveAgent : undefined) },
+    sessions: { get: () => null },
+    on: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+      return () => { listeners.get(ev)?.delete(fn); };
+    },
+    get: () => undefined,
+  };
+  const runner1 = createCordisRunner(sharedCtx);
+  const runner2 = createCordisRunner(sharedCtx);
+  try {
+    let out1 = '';
+    await runner1.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't1', prompt: 'hi', workspaceDir: os.tmpdir(),
+      signal: new AbortController().signal,
+      onDelta: (d) => { out1 += d; },
+      hubTools: [makeSpec('runner1')],
+    });
+    assert.equal(out1, 'from-runner1');
+
+    // Hot-updated runner2 runs next turn on the SAME liveAgent without throwing "already registered in this scope"
+    let out2 = '';
+    await runner2.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't2', prompt: 'hi again', workspaceDir: os.tmpdir(),
+      signal: new AbortController().signal,
+      onDelta: (d) => { out2 += d; },
+      hubTools: [makeSpec('runner2')],
+    });
+    assert.equal(out2, 'from-runner2');
+
+    // Old draining runner1 disposes after runner2 took over -> runner2 continues working!
+    await runner1.dispose();
+    let out3 = '';
+    await runner2.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't3', prompt: 'after old dispose', workspaceDir: os.tmpdir(),
+      signal: new AbortController().signal,
+      onDelta: (d) => { out3 += d; },
+      hubTools: [makeSpec('runner2')],
+    });
+    assert.equal(out3, 'from-runner2');
+  } finally {
+    await runner1.dispose().catch(() => {});
+    await runner2.dispose().catch(() => {});
+  }
+});
+
+
 
