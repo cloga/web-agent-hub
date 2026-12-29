@@ -4,6 +4,7 @@ const APPROVAL_PREVIEW_CHARS = 360;
 import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
+import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
 
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 60;
 const MAX_WAIT_TIMEOUT_SECONDS = 90;
@@ -87,7 +88,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Do NOT use this for routine read-only diagnostics — follow the 3-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use handoff_to_chief only for multi-host writes/dispatch (scope="action", always prompts for inline approval) or cross-fleet Chief-only synthesis (scope="readonly", waits for Chief reply by default). Call at most once per turn.',
+    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief only for multi-host orchestration, PR work-order delivery, or cross-fleet Chief-only synthesis. Call at most once per turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -330,6 +331,8 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, signal, onTool }));
     tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, signal, onTool }));
     tools.push(buildAskHostReadonlyTool(bridge, { sessionId, signal, onTool }));
+    tools.push(buildRunHostActionTool(bridge, { sessionId, turnId, executionMode, signal, onTool }));
+    tools.push(buildReadHostActionResultTool(bridge, { sessionId, signal, onTool }));
     tools.push(...buildDeviceSensoryTools(bridge, { sessionId, turnId, workspaceDir, signal, onTool }));
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }

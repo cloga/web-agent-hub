@@ -195,6 +195,7 @@ async function createHumanDecision(store, input = {}) {
     sourceTurnId = '',
     sourceSessionTitle = '',
     approvalId = '',
+    hostActionRunId = '',
     questionId = '',
     questionPayload = null,
     hostId = '',
@@ -241,6 +242,9 @@ async function createHumanDecision(store, input = {}) {
   const safeSourceSessionId = sanitizeId(sourceSessionId || '');
   const safeSourceTurnId = sanitizeId(sourceTurnId || '');
   const safeApprovalId = typeof approvalId === 'string' ? sanitizeId(approvalId.slice(0, 80)) : '';
+  const safeHostActionRunId = typeof hostActionRunId === 'string' && hostActionRunId.startsWith('hac_')
+    ? sanitizeId(hostActionRunId.slice(0, 80))
+    : '';
   const safeQuestionId = typeof questionId === 'string' ? sanitizeId(questionId.slice(0, 80)) : '';
   const safeQuestionPayload = safeQuestionId ? sanitizeQuestionPayload(questionPayload) : null;
   const safeHostId = typeof hostId === 'string' ? sanitizeId(hostId.slice(0, 80)) : '';
@@ -289,6 +293,7 @@ async function createHumanDecision(store, input = {}) {
       sourceTurnId: safeSourceTurnId,
       sourceSessionTitle: cleanSessionTitle,
       ...(safeApprovalId ? { approvalId: safeApprovalId } : {}),
+      ...(safeHostActionRunId ? { hostActionRunId: safeHostActionRunId } : {}),
       ...(safeQuestionId ? { questionId: safeQuestionId } : {}),
       ...(safeQuestionPayload ? { questionPayload: safeQuestionPayload } : {}),
       ...(safeHostId ? { hostId: safeHostId } : {}),

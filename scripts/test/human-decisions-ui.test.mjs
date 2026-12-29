@@ -932,3 +932,41 @@ test('HumanDecisionsUi surfaces work_order_l3 mergeDispatch status, persisted ex
   assert.equal(legacyCard.findAll((n) => n.classList.contains('hd-chip-exec')).length, 0);
   assert.equal(legacyCard.findAll((n) => n.getAttribute('data-action') === 'retry-wake').length, 0);
 });
+
+test('HumanDecisionsUi.applyApprovalDecision clears matching active/inactive approval state and refreshes inbox (#1234)', async () => {
+  let refreshes = 0;
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      refreshes += 1;
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: 0, decisions: [] }; } };
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  });
+  await new Promise((r) => setImmediate(r));
+  const before = refreshes;
+
+  const appState = {
+    pendingApproval: { approvalId: 'apr_hac_1', turnId: 't_1' },
+    pendingQuestion: null,
+    sessionAttention: new Map([['s_1', { kind: 'approval', label: '待确认审批' }], ['s_bg', { kind: 'approval', label: '待确认审批' }]]),
+  };
+
+  // Mismatched approvalId does not clear active banner
+  let clearedCount = 0;
+  assert.equal(h.api.applyApprovalDecision(appState, { payload: { approvalId: 'apr_other' } }, 's_1', { active: true, onCleared: () => { clearedCount += 1; } }), false);
+  assert.ok(appState.pendingApproval);
+  assert.equal(clearedCount, 0);
+
+  // Matching approvalId clears active banner + attention and calls onCleared
+  assert.equal(h.api.applyApprovalDecision(appState, { payload: { approvalId: 'apr_hac_1' } }, 's_1', { active: true, onCleared: () => { clearedCount += 1; } }), true);
+  assert.equal(appState.pendingApproval, null);
+  assert.equal(appState.sessionAttention.has('s_1'), false);
+  assert.equal(clearedCount, 1);
+
+  // Background session attention clears when approval decision arrives
+  assert.equal(h.api.applyApprovalDecision(appState, { payload: { approvalId: 'apr_hac_2' } }, 's_bg', { active: false }), true);
+  assert.equal(appState.sessionAttention.has('s_bg'), false);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(refreshes > before, 'inbox should refresh on approval decision');
+});
+

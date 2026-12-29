@@ -50,6 +50,7 @@ const EVENT_TYPES = Object.freeze({
   MCP_RECONNECT: 'mcp.reconnect',
   MCP_TOGGLE: 'mcp.toggle',
   HOST_HEARTBEAT: 'host.heartbeat',
+  HOST_ACTION_RUN: 'host.action_run',
   HOST_PROTOCOL_PROBE: 'host.protocol_probe',
   HOST_PRUNE_SESSIONS: 'host.prune_sessions',
   HOST_SESSIONS: 'host.sessions',

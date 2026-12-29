@@ -10381,11 +10381,10 @@
         }), p.turnId || env.turnId);
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.approval_request') {
-        if (targetSid) {
-          state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' });
-          if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: env.payload?.title || '有待确认的审批操作' });
-          sidebarDirty = true;
-        }
+        if (targetSid) { state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' }); if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: env.payload?.title || '有待确认的审批操作' }); sidebarDirty = true; }
+        window.HumanDecisionsUi?.refresh?.({ silent: true });
+      } else if (env.type === 'turn.approval_decision') {
+        if (window.HumanDecisionsUi?.applyApprovalDecision?.(state, env, targetSid, { active: false })) sidebarDirty = true;
       } else if (env.type === 'turn.question_request') {
         if (targetSid) {
           state.sessionAttention.set(targetSid, { kind: 'question', label: '待回答问题' });
@@ -10781,9 +10780,9 @@
       };
       if (targetSid) state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' });
       if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: state.pendingApproval.title });
-      renderApproval();
-      renderSessions();
-      scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
+      renderApproval(); renderSessions(); scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId }); window.HumanDecisionsUi?.refresh?.({ silent: true });
+    } else if (env.type === 'turn.approval_decision') {
+      window.HumanDecisionsUi?.applyApprovalDecision?.(state, env, targetSid, { active: true, onCleared: () => { renderApproval(); renderSessions(); scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId }); } });
     } else if (env.type === 'turn.question_request') {
       state.pendingQuestion = {
         questionId: env.payload && env.payload.questionId,

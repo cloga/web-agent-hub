@@ -117,6 +117,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'handoff_to_chief',
   'read_chief_handoff_result',
   'ask_host_readonly',
+  'read_host_action_result',
   'manage_task_followup',
   'manage_watch_batch',
   'triage_reassign',

@@ -31,6 +31,7 @@ import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mj
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
 import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-master.mjs';
+import { hostActionMethods } from './bridge/host-action-runner.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildOrdinaryDirectChatTools } from './bridge/chief-handoff.mjs';
 import { buildGetHostTelemetryTool } from './bridge/host-telemetry.mjs';
@@ -173,7 +174,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.138',
+    version = '0.2.139',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -2158,6 +2159,12 @@ export class WebAgentHubBridge {
       return;
     }
 
+    if (env.type === 'host.action_run') {
+      if (!fromHub || !serverFrame || env.hostId !== this.hostId) return;
+      await this._handleHostActionRun(env);
+      return;
+    }
+
     if (['super_master.ask', 'super_master.ask_bound', 'super_master.ask_bounded'].includes(env.type)) {
       if ((env.type === 'super_master.ask_bound') !== Boolean(env.payload?.attempt)) return;
       if (env.type === 'super_master.ask_bounded' && env.payload?.boundedAsk !== true) return;
@@ -3253,6 +3260,7 @@ export class WebAgentHubBridge {
 for (const methods of [
   transportMethods,
   superMasterMethods,
+  hostActionMethods,
   workspaceMethods,
   relayMethods,
   workflowBridgeMethods,

@@ -28,6 +28,7 @@ const {
   detectAcrossSourceAndSuccessor,
   wakeOrWriteBackDecisionSource,
 } = require('../lib/humanDecisionWake');
+const { resolveHostActionApproval } = require('./hostAction');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const TERMINAL_WOKEN_STATUSES = new Set([
@@ -37,6 +38,26 @@ const TERMINAL_WOKEN_STATUSES = new Set([
   'question_dispatched',
   'host_synced',
 ]);
+
+async function dispatchHostActionDecision(store, member, item, { sendToUserImpl = null, sendToGroupImpl = null } = {}) {
+  const decision = item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
+    ? 'allowed-once'
+    : 'rejected';
+  const res = await resolveHostActionApproval({
+    store,
+    runId: item.hostActionRunId,
+    approvalId: item.approvalId || '',
+    member,
+    decision,
+    fromInbox: true,
+    ...(typeof sendToUserImpl === 'function' ? { sendToUser: sendToUserImpl } : {}),
+    ...(typeof sendToGroupImpl === 'function' ? { sendToGroup: sendToGroupImpl } : {}),
+  });
+  if (decision !== 'allowed-once') {
+    return { authorized: res.status !== 403, dispatched: Boolean(res.ok) };
+  }
+  return { authorized: res.authorized !== false && res.status !== 403, dispatched: Boolean(res.ok && res.dispatched) };
+}
 
 async function dispatchHostApprovalDecision(store, member, item, sendToGroupImpl) {
   const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
@@ -193,7 +214,7 @@ async function handleListHumanDecisions(request) {
 
 async function handleResolveHumanDecision(
   request,
-  { sendToGroupImpl = sendToGroup, enqueueSessionTurnImpl = null } = {},
+  { sendToGroupImpl = sendToGroup, sendToUserImpl = null, enqueueSessionTurnImpl = null } = {},
 ) {
   const store = getStore();
   const directMember = authenticateMemberRequest(request, process.env);
@@ -276,6 +297,40 @@ async function handleResolveHumanDecision(
     }
 
     const nextAttempts = Math.max(1, Number(existing.wakeAttempts) || 1) + 1;
+    if (existing.hostActionRunId) {
+      const dispatch = await dispatchHostActionDecision(store, member, existing, { sendToUserImpl, sendToGroupImpl });
+      const wakeStatus = dispatch.dispatched ? 'approval_dispatched' : (dispatch.authorized ? 'dispatch_failed' : 'forbidden');
+      const wakeError = wakeStatus === 'dispatch_failed'
+        ? '跨机执行指令未能送达目标宿主机，请确认目标宿主机在线后重试。'
+        : (wakeStatus === 'forbidden' ? '当前账号无权向目标宿主机派发跨机执行指令。' : '');
+      const persisted = await recordHumanDecisionWake(store, {
+        decisionId: existing.decisionId,
+        wakeStatus,
+        wakeError,
+        wakeAttempts: nextAttempts,
+      });
+      if (persisted.ok && persisted.item) existing = persisted.item;
+      const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : wakeStatus;
+      const finalError = persisted.preservedTerminal ? '' : wakeError;
+      return {
+        status: 200,
+        headers: NO_STORE_HEADERS,
+        jsonBody: {
+          ok: true,
+          decision: existing,
+          alreadyResolved: true,
+          alreadyWoken: Boolean(persisted.preservedTerminal),
+          retried: !persisted.preservedTerminal,
+          writeBackOk: false,
+          approvalDispatched: finalStatus === 'approval_dispatched',
+          questionDispatched: false,
+          turnDispatched: false,
+          turnQueued: false,
+          sessionWakeStatus: finalStatus,
+          ...(finalError ? { wakeError: finalError } : {}),
+        },
+      };
+    }
     if (existing.approvalId && existing.hostId) {
       const dispatch = await dispatchHostApprovalDecision(store, member, existing, sendToGroupImpl);
       const wakeStatus = dispatch.dispatched ? 'approval_dispatched' : (dispatch.authorized ? 'dispatch_failed' : 'forbidden');
@@ -433,7 +488,11 @@ async function handleResolveHumanDecision(
   let approvalDispatched = false;
   let approvalAuthorized = true;
 
-  if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
+  if (!viaHost && !alreadyResolved && item.hostActionRunId) {
+    const dispatch = await dispatchHostActionDecision(store, member, item, { sendToUserImpl, sendToGroupImpl });
+    approvalAuthorized = dispatch.authorized;
+    approvalDispatched = dispatch.dispatched;
+  } else if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
     const dispatch = await dispatchHostApprovalDecision(store, member, item, sendToGroupImpl);
     approvalAuthorized = dispatch.authorized;
     approvalDispatched = dispatch.dispatched;

@@ -136,6 +136,14 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
       return { isL3: false, category: 'host_action', reason: '' };
     }
 
+    if (normalizedTool === 'run_host_action' || /\brun_host_action\b/i.test(summaryText)) {
+      return {
+        isL3: true,
+        category: 'host_action',
+        reason: 'Cross-host action execution requires human approval',
+      };
+    }
+
     if (normalizedTool === 'handoff_to_chief' || /\bhandoff_to_chief\b/i.test(summaryText)) {
       const scope = readScope(permissionRequest);
       if (scope === 'readonly') {
