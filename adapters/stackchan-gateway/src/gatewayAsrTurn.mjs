@@ -422,6 +422,9 @@ export function createGatewayAsrTurnHandler({
     device.activeTurnAbort = abortController;
     device.activeTurnSessionId = '';
     device.activeTurnId = '';
+    if (!explicitStop && device.mode === 'auto' && (vadReason === 'silence' || vadReason === 'inactivity')) {
+      device.suppressAutoListenUntil = Math.max(Number(device.suppressAutoListenUntil) || 0, Date.now() + 1200);
+    }
     hardwareCtrl.setFeedbackState(device, 'thinking');
 
     const turnStartedAt = Date.now();

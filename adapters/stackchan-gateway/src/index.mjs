@@ -165,6 +165,11 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       ...(env.STACKCHAN_VAD_INCOMPLETE_SILENCE_MS ? { incompleteSilenceMs: Number(env.STACKCHAN_VAD_INCOMPLETE_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_LONG_INCOMPLETE_SILENCE_MS ? { longIncompleteSilenceMs: Number(env.STACKCHAN_VAD_LONG_INCOMPLETE_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_RMS_THRESHOLD ? { speechRmsThreshold: Number(env.STACKCHAN_VAD_RMS_THRESHOLD) } : {}),
+      ...(env.STACKCHAN_CONTINUATION_RMS_THRESHOLD ? { continuationRmsThreshold: Number(env.STACKCHAN_CONTINUATION_RMS_THRESHOLD) } : {}),
+      ...(env.STACKCHAN_CONTINUATION_MIN_SPEECH_FRAMES ? { continuationMinSpeechFrames: Number(env.STACKCHAN_CONTINUATION_MIN_SPEECH_FRAMES) } : {}),
+      ...(env.STACKCHAN_CONTINUATION_IGNORE_FRAMES !== undefined && String(env.STACKCHAN_CONTINUATION_IGNORE_FRAMES).trim() !== ''
+        ? { continuationIgnoreFrames: Number(env.STACKCHAN_CONTINUATION_IGNORE_FRAMES) }
+        : {}),
       ...(env.STACKCHAN_VAD_MAX_UTTERANCE_MS ? { maxUtteranceMs: Number(env.STACKCHAN_VAD_MAX_UTTERANCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_NO_SPEECH_MS ? { noSpeechTimeoutMs: Number(env.STACKCHAN_VAD_NO_SPEECH_MS) } : {}),
       ...(env.STACKCHAN_VAD_INACTIVITY_MS ? { inactivityTimeoutMs: Number(env.STACKCHAN_VAD_INACTIVITY_MS) } : {}),

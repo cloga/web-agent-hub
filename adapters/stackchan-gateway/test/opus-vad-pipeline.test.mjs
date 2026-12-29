@@ -1569,3 +1569,145 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   assert.equal(ttsCalls.length, 1);
   assert.equal(gateway.getStatus().connectedDevices.length, 1);
 });
+
+test('thinking-phase anti-interruption: Continuation Watch dual Silero+RMS gate, breath grace, sustained speech floor, and post-VAD auto listen:start guard (#1244)', async (t) => {
+  const { DEFAULT_AUTO_LISTEN_SUPPRESS_MS } = await import('../src/thinkingCue.mjs');
+  const { loadConfigFromEnv } = await import('../src/index.mjs');
+  assert.equal(DEFAULT_AUTO_LISTEN_SUPPRESS_MS, 4000);
+  const envCfg = loadConfigFromEnv({
+    STACKCHAN_CONTINUATION_RMS_THRESHOLD: '310',
+    STACKCHAN_CONTINUATION_MIN_SPEECH_FRAMES: '8',
+    STACKCHAN_CONTINUATION_IGNORE_FRAMES: '4',
+  });
+  assert.equal(envCfg.vad.continuationRmsThreshold, 310);
+  assert.equal(envCfg.vad.continuationMinSpeechFrames, 8);
+  assert.equal(envCfg.vad.continuationIgnoreFrames, 4);
+
+  // 1. Dual Silero + RMS gate + 3-frame breath grace + 7-frame sustained floor in production defaults (no test overrides)
+  const quietTvPcm = makePcm16Tone(120, 960);   // RMS ~85 < 270 (distant TV speech)
+  const closeVoicePcm = makePcm16Tone(2000, 960); // RMS ~1414 >= 270 (close speaker)
+  const mockAudioFrontend = {
+    preprocessChunkPcm16: (pcm) => pcm,
+    createVadSession: () => ({
+      backend: 'silero-onnx',
+      acceptPcm16: () => ({ isSpeech: true, anySpeech: true, trailingSilenceMs: 0 }),
+      reset() {},
+      release() {},
+    }),
+  };
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[0] === 0xaa) ? closeVoicePcm : quietTvPcm;
+    },
+    async encodeAudioToOpus() { return [Buffer.from([0xf8, 0x01, 0x02])]; },
+  };
+  const uplink = createUplinkListenController({
+    audioCodec,
+    audioFrontend: mockAudioFrontend,
+    streamingAsr: { isAvailable: () => false },
+    vad: null, // production defaults: contRms=270, window=3, minSpeech=7, ignore=3
+    continuationCaptureEnabled: true,
+    supportsStackChanFrames: () => false,
+    getHardwareCtrl: () => ({ setFeedbackState() {} }),
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's_1' }) },
+    lastDiagnostics: {},
+    logger: { info() {}, warn() {} },
+  });
+
+  const dev = {
+    id: 'm5-anti-interrupt',
+    mode: 'auto',
+    listening: false,
+    conn: { readyState: 'open' },
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    audioChunks: [],
+    audioBytes: 0,
+    continuationCount: 0,
+  };
+  const continuedEvents = [];
+  uplink.startContinuationWatch(dev, { onContinued: (carried) => continuedEvents.push(carried) });
+
+  // Case A: Distant TV voices (Silero=true, RMS ~85 < 270) for 15 frames MUST NEVER trigger continuation!
+  for (let i = 0; i < 15; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0x11));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(continuedEvents.length, 0, 'distant TV speech below RMS floor must not trigger continuation even when Silero returns true');
+
+  // Case B: Restart watch -> 3 trailing-breath frames (ignored) + 6 short loud cough frames (only 2 windows = 6 < 7) MUST NOT trigger!
+  uplink.startContinuationWatch(dev, { onContinued: (carried) => continuedEvents.push(carried) });
+  for (let i = 0; i < 9; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(continuedEvents.length, 0, '3 breath frames + 6 cough frames (< 7 minSpeechFrames) must not trigger continuation');
+
+  // Case C: 3 more sustained close-voice frames (total 9 evaluated >= 7 -> 540ms continuous speech) DOES trigger cleanly and carries all 9 speech frames!
+  for (let i = 0; i < 3; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(continuedEvents.length, 1, 'sustained close-range speech (>= 540ms) must trigger continuation');
+  assert.equal(continuedEvents[0].length, 9, 'preRollFrames must preserve all 9 carried speech frames without clipping');
+
+  // 2. Post-VAD auto listen:start bounce-back within 1200ms MUST NOT abort live turn; explicit abort STILL aborts immediately
+  const quietPcm = Buffer.alloc(960 * 2);
+  let stopTurnCalls = 0;
+  let releaseTurn = Promise.withResolvers();
+  let turnStarted = Promise.withResolvers();
+  const gw = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    defaultSessionId: 's_postvad',
+    pipelineMode: 'agent',
+    speechProvider: {
+      provider: 'hub',
+      configured: true,
+      async transcribe() { return { text: '今天天气怎么样', confidence: 0.96 }; },
+      async synthesize() { return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' }; },
+    },
+    hubClient: {
+      async sendTurn() { turnStarted.resolve(); return { turnId: 't_postvad_1' }; },
+      async waitForTurnReply(_sid, _tid, { signal } = {}) {
+        await new Promise((resolve, reject) => {
+          releaseTurn.promise.then(resolve);
+          signal?.addEventListener?.('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return { status: 'completed', content: '今天晴天二十度。' };
+      },
+      async stopTurn() { stopTurnCalls += 1; },
+    },
+    audioCodec: {
+      async decodeOpusToPcm16(chunks) { return chunks.some((c) => c[1] === 0x55) ? closeVoicePcm : quietPcm; },
+      async encodeAudioToOpus() { return [Buffer.from([0xf8, 0x05, 0x06])]; },
+    },
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 3000 },
+  });
+  const addr = await gw.start();
+  t.after(() => gw.stop());
+
+  const ws = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-postvad' });
+  t.after(() => ws.close());
+  ws.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await ws.waitForJson((m) => m.type === 'hello');
+  ws.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await ws.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  ws.sendBinary(Buffer.alloc(32, 0x55));
+  ws.sendBinary(Buffer.alloc(32, 0x55));
+  await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4; i += 1) ws.sendBinary(Buffer.alloc(32, 0x00));
+  await turnStarted.promise;
+
+  // Immediate firmware auto listen:start bounce-back right after server-side VAD cut -> ignored, turn stays alive!
+  ws.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(stopTurnCalls, 0, 'post-VAD auto listen:start bounce-back must NOT abort live turn');
+
+  // Explicit abort still cancels immediately
+  ws.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(stopTurnCalls, 1, 'explicit abort must still cancel turn immediately');
+});
+

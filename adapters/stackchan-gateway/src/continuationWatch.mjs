@@ -186,17 +186,35 @@ export function createUplinkListenController({
     const baseRms = Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD;
     const configuredWindow = Number(vad?.windowFrames);
     const configuredMinSpeech = Number(vad?.minSpeechFrames);
-    const watch = { active: true, device: watchDevice, vad: null };
+    const explicitContRms = Number(vad?.continuationRmsThreshold);
+    const explicitContMinSpeech = Number(vad?.continuationMinSpeechFrames);
+    const explicitContIgnore = Number(vad?.continuationIgnoreFrames);
+    const contRmsThreshold = Number.isFinite(explicitContRms) && explicitContRms > 0
+      ? Math.round(explicitContRms)
+      : Math.max(Math.round(baseRms * 1.5), 270);
+    const contWindowFrames = Number.isFinite(configuredWindow) && configuredWindow >= 1
+      ? Math.min(3, Math.floor(configuredWindow))
+      : 3;
+    const contMinSpeechFrames = Number.isFinite(explicitContMinSpeech) && explicitContMinSpeech >= 1
+      ? Math.floor(explicitContMinSpeech)
+      : (Number.isFinite(configuredMinSpeech) && configuredMinSpeech >= 1
+        ? Math.max(3, Math.min(4, Math.floor(configuredMinSpeech) + 1))
+        : 7);
+    const contIgnoreFrames = Number.isFinite(explicitContIgnore) && explicitContIgnore >= 0
+      ? Math.floor(explicitContIgnore)
+      : (Number.isFinite(configuredMinSpeech) && configuredMinSpeech >= 1 ? 0 : 3);
+    const watch = { active: true, device: watchDevice, vad: null, ignoreFramesRemaining: contIgnoreFrames };
     watch.vad = createAutoListenVad({
       ...(vad && typeof vad === 'object' ? vad : {}),
       device: watchDevice,
       audioCodec,
       speechDetector: audioFrontend.createVadSession(),
       preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: watchHpState }),
-      speechRmsThreshold: Math.max(Math.round(baseRms * 1.25), 220),
-      windowFrames: Number.isFinite(configuredWindow) && configuredWindow >= 1 ? Math.min(3, Math.floor(configuredWindow)) : 3,
-      minSpeechFrames: Number.isFinite(configuredMinSpeech) && configuredMinSpeech >= 1 ? Math.max(3, Math.min(4, Math.floor(configuredMinSpeech) + 1)) : 4,
-      preRollFrames: 6,
+      speechRmsThreshold: contRmsThreshold,
+      enforceMinRmsWithNeuralVad: true,
+      windowFrames: contWindowFrames,
+      minSpeechFrames: contMinSpeechFrames,
+      preRollFrames: Math.max(10, contMinSpeechFrames + 4),
       keepListeningOnNoSpeech: true,
       noSpeechTimeoutMs: 4000,
       inactivityTimeoutMs: 12_000,
@@ -282,6 +300,8 @@ export function createUplinkListenController({
     device.listening = true;
     device.activeTurnAbort = null;
     device.activeTurnSessionId = '';
+    device.activeTurnId = '';
+    device.suppressAutoListenUntil = 0;
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
@@ -340,6 +360,10 @@ export function createUplinkListenController({
     }
     const watch = device.continuationWatch;
     if (watch?.active && watch.device.audioBytes + payload.length <= maxAudioBytesPerUtterance) {
+      if (watch.ignoreFramesRemaining > 0) {
+        watch.ignoreFramesRemaining -= 1;
+        return;
+      }
       const copy = Buffer.from(payload);
       watch.device.audioChunks.push(copy);
       watch.device.audioBytes += copy.length;
