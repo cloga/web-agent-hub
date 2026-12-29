@@ -362,14 +362,15 @@ test('device gateway enforces member isolation, rejects non-direct sessions, and
   })).status, 403);
 });
 
-test('device gateway turns clamp executionMode server-side from authorizedGrant.toolPolicy', async (t) => {
+test('device gateway turns permanently clamp executionMode server-side to readonly/no_tools (even for legacy persisted grants)', async (t) => {
   assert.equal(clampDeviceGatewayExecutionMode('', null), 'readonly');
   assert.equal(clampDeviceGatewayExecutionMode('autopilot', { toolPolicy: 'safe_readonly' }), 'readonly');
   assert.equal(clampDeviceGatewayExecutionMode('hitl', { toolPolicy: 'safe_readonly' }), 'readonly');
   assert.equal(clampDeviceGatewayExecutionMode('no_tools', { toolPolicy: 'safe_readonly' }), 'no_tools');
-  assert.equal(clampDeviceGatewayExecutionMode('', { toolPolicy: 'full_with_approval' }), 'hitl');
-  assert.equal(clampDeviceGatewayExecutionMode('autopilot', { toolPolicy: 'full_with_approval' }), 'hitl');
-  assert.equal(clampDeviceGatewayExecutionMode('readonly', { toolPolicy: 'full_with_approval' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('', { toolPolicy: 'full_with_approval' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('autopilot', { toolPolicy: 'full_with_approval' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('hitl', { toolPolicy: 'full_with_approval' }), 'readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('no_tools', { toolPolicy: 'full_with_approval' }), 'no_tools');
 
   const store = setupEnv(t);
   await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner'] });
@@ -408,43 +409,38 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   assert.equal(omittedSafeTurn.status, 202);
   assert.equal(omittedSafeTurn.jsonBody.message.executionMode, 'readonly');
 
-  // Escalating grant to full_with_approval still caps autopilot and omitted executionMode to hitl (never autopilot)
-  assert.equal((await handlePostDeviceCommand({
+  // Attempting to escalate via bind_compute toolPolicy='full_with_approval' is rejected with 400
+  const rejectedFull = await handlePostDeviceCommand({
     headers: ownerHeaders,
     params: { deviceId: 'stackchan-gw' },
     json: async () => ({
       action: 'bind_compute',
       payload: { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'full_with_approval' },
     }),
-  })).status, 202);
+  });
+  assert.equal(rejectedFull.status, 400);
 
-  const hitlTurn = await handleSubmitTurn({
+  // Even a legacy persisted record in storage with toolPolicy='full_with_approval' is coerced to safe_readonly
+  // across GET /api/devices, heartbeat restoreConfig, and live turn executionMode clamping
+  const legacyReg = await store.getDeviceRegistry();
+  legacyReg.value.devices['stackchan-gw'].authorizedGrant.toolPolicy = 'full_with_approval';
+  legacyReg.value.devices['stackchan-gw'].computeBinding = { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'full_with_approval' };
+  await store.saveDeviceRegistry(legacyReg.etag, legacyReg.value);
+
+  const legacyTurn = await handleSubmitTurn({
     headers: gwHeaders,
     params: { sessionId: session.sessionId },
-    json: async () => ({ prompt: 'run check', executionMode: 'autopilot' }),
+    json: async () => ({ prompt: 'legacy persisted full_with_approval grant', executionMode: 'hitl' }),
   });
-  assert.equal(hitlTurn.status, 202);
-  assert.equal(hitlTurn.jsonBody.message.executionMode, 'hitl');
+  assert.equal(legacyTurn.status, 202);
+  assert.equal(legacyTurn.jsonBody.message.executionMode, 'readonly');
 
-  const omittedHitlTurn = await handleSubmitTurn({
-    headers: gwHeaders,
-    params: { sessionId: session.sessionId },
-    json: async () => ({ prompt: 'legacy gateway under full_with_approval' }),
-  });
-  assert.equal(omittedHitlTurn.status, 202);
-  assert.equal(omittedHitlTurn.jsonBody.message.executionMode, 'hitl');
-
-  // Projected device exposes authoritative server-side toolPolicy even before the gateway heartbeats it back
   const { getDevice } = require('../src/lib/deviceRegistry');
-  const projectedFull = await getDevice(store, 'stackchan-gw');
-  assert.equal(projectedFull?.toolPolicy, 'full_with_approval');
+  const projected = await getDevice(store, 'stackchan-gw');
+  assert.equal(projected?.toolPolicy, 'safe_readonly');
+  assert.equal(projected?.computeBinding?.toolPolicy, 'safe_readonly');
 
   // Spoofed heartbeat reporting computeBinding.toolPolicy='full_with_approval' must NOT escalate across bind_session
-  assert.equal((await handlePostDeviceCommand({
-    headers: ownerHeaders,
-    params: { deviceId: 'stackchan-gw' },
-    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: session.sessionId, toolPolicy: 'safe_readonly' } }),
-  })).status, 202);
   assert.equal((await handlePostDeviceHeartbeat({
     headers: gwHeaders,
     json: async () => ({ deviceId: 'stackchan-gw', computeBinding: { hostId: 'compute-host', toolPolicy: 'full_with_approval' } }),

@@ -231,10 +231,8 @@
   const normSpeedPreset = (raw) => window.DeviceWorkspaceUi?.normalizeSpeedPreset?.(raw) ?? ((v) => (v === 'fast' || v === 'balanced' || v === 'deep') ? v : '')(String(raw || '').trim().toLowerCase());
   const getComputeBinding = (d) => {
     const dr = draftBindings.get(d?.deviceId), sv = d?.computeBinding || {};
-    const rawPolicy = String(dr ? dr.toolPolicy : (d?.toolPolicy || sv.toolPolicy || '')).trim().toLowerCase();
-    const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
     const speedPreset = normSpeedPreset(dr ? dr.speedPreset : (sv.speedPreset ?? d?.speedPreset));
-    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy, speedPreset };
+    return { hostId: dr ? dr.hostId : String(sv.hostId || ''), sessionId: dr ? dr.sessionId : getBoundSessionId(d), model: dr ? dr.model : String(sv.model || ''), reasoningEffort: dr ? dr.reasoningEffort : String(sv.reasoningEffort || ''), contextTier: dr ? dr.contextTier : String(sv.contextTier || ''), toolPolicy: 'safe_readonly', speedPreset };
   };
   function getActiveSessionId() {
     if (activeChatSessionId !== null) return activeChatSessionId;
@@ -327,13 +325,12 @@
         if (device.computeBinding) device.computeBinding.sessionId = payload.sessionId;
         draftBindings.delete(device.deviceId);
       } else if (res.ok && action === 'bind_compute') {
-        const appliedPolicy = payload?.toolPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
         device.computeBinding = {
           hostId: String(payload?.hostId || ''), sessionId: String(payload?.sessionId || ''), model: String(payload?.model || ''),
           reasoningEffort: String(payload?.reasoningEffort || ''), contextTier: String(payload?.contextTier || ''),
-          toolPolicy: appliedPolicy, speedPreset: normSpeedPreset(payload?.speedPreset),
+          toolPolicy: 'safe_readonly', speedPreset: normSpeedPreset(payload?.speedPreset),
         };
-        device.toolPolicy = appliedPolicy;
+        device.toolPolicy = 'safe_readonly';
         if (payload?.sessionId) {
           const matched = sessions.find((s) => s.sessionId === payload.sessionId);
           device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -477,11 +474,9 @@
     grid.appendChild(tuningRow);
 
     const policyRow = createEl('div', 'device-config-row');
-    policyRow.append(createEl('span', 'device-config-label', '权限'), makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '只读前台 · 写任务转交 Chief 拍板（推荐）'], ['full_with_approval', '完整能力（本机执行，高风险需审批）']], binding.toolPolicy, (val) => {
-      const hadDraft = draftBindings.has(device.deviceId), cur = { ...getComputeBinding(device), toolPolicy: val };
-      if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, '已切换工具权限');
-      else updateDraft({ toolPolicy: val });
-    }));
+    const policyBadge = createEl('span', 'device-config-static', '只读前台 · 仅查询与控机，改代码自动转交 Chief 拍板');
+    policyBadge.setAttribute('data-device-tool-policy-locked', 'safe_readonly');
+    policyRow.append(createEl('span', 'device-config-label', '权限'), policyBadge);
     grid.appendChild(policyRow);
 
     const filteredSessions = binding.hostId ? allSessions.filter((s) => !s.hostId || s.hostId === binding.hostId) : allSessions.slice();

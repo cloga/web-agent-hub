@@ -63,7 +63,7 @@ function createCommandPayloadSanitizer({
       if (out.toolPolicy !== undefined) {
         const policy = String(out.toolPolicy).toLowerCase();
         if (!ALLOWED_TOOL_POLICIES.includes(policy)) {
-          return { ok: false, error: 'toolPolicy must be one of: safe_readonly, full_with_approval.' };
+          return { ok: false, error: 'toolPolicy is locked to safe_readonly.' };
         }
         out.toolPolicy = policy;
       }

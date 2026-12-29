@@ -40,16 +40,10 @@ async function listOwnedDeviceRecords(store, hostId) {
   );
 }
 
-async function validateAndBuildDeviceGrant(store, member, action, payload, { nodeMap = null, existingToolPolicy = '' } = {}) {
+async function validateAndBuildDeviceGrant(store, member, action, payload, { nodeMap = null } = {}) {
   if (!member || !member.memberId) {
     return { ok: false, status: 401, error: 'Unauthorized' };
   }
-  const normalizeGrantPolicy = (raw, fallback = 'safe_readonly') => {
-    const val = String(raw || '').trim().toLowerCase();
-    if (val === 'full_with_approval') return 'full_with_approval';
-    if (val === 'safe_readonly') return 'safe_readonly';
-    return String(fallback || '').trim().toLowerCase() === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
-  };
 
   if (action === 'bind_session') {
     const sessionId = sanitizeId(payload?.sessionId);
@@ -77,7 +71,7 @@ async function validateAndBuildDeviceGrant(store, member, action, payload, { nod
         allowedHostId: '',
         allowedSessionId: session.sessionId,
         createdSessionId: '',
-        toolPolicy: normalizeGrantPolicy(payload?.toolPolicy, existingToolPolicy),
+        toolPolicy: 'safe_readonly',
         updatedAt: new Date().toISOString(),
       },
     };
@@ -124,7 +118,7 @@ async function validateAndBuildDeviceGrant(store, member, action, payload, { nod
         allowedHostId: targetHostId,
         allowedSessionId: targetSessionId,
         createdSessionId: '',
-        toolPolicy: normalizeGrantPolicy(payload?.toolPolicy, 'safe_readonly'),
+        toolPolicy: 'safe_readonly',
         updatedAt: new Date().toISOString(),
       },
     };
@@ -133,12 +127,10 @@ async function validateAndBuildDeviceGrant(store, member, action, payload, { nod
   return { ok: false, status: 400, error: 'Unsupported device grant action.' };
 }
 
-function clampDeviceGatewayExecutionMode(requestedMode, grant) {
+function clampDeviceGatewayExecutionMode(requestedMode) {
+  // StackChan is permanently locked to read-only voice front desk (never hitl/autopilot,
+  // even for legacy persisted grants). Write/engineering requests delegate via Chief handoff.
   const req = String(requestedMode || '').trim().toLowerCase();
-  const policy = String(grant?.toolPolicy || '').trim().toLowerCase();
-  if (policy === 'full_with_approval') {
-    return ['hitl', 'readonly', 'no_tools'].includes(req) ? req : 'hitl';
-  }
   return req === 'no_tools' ? 'no_tools' : 'readonly';
 }
 

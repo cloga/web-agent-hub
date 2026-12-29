@@ -249,23 +249,24 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   const fullCapPrompt = buildVoiceTurnPrompt('帮我加个功能', { readonlyFrontDesk: false });
   assert.doesNotMatch(fullCapPrompt, /只读语音前台/);
 
-  const fastHitl = resolveTurnExecutionOptions({
+  // Legacy full_with_approval binding is permanently locked to readonly (never hitl);
+  // build/create/engineering requests escape fast mode to readonly so handoff_to_chief is available
+  const legacyFullLogs = resolveTurnExecutionOptions({
     computeBinding: { speedPreset: 'fast', toolPolicy: 'full_with_approval' },
     transcript: '帮我查一下宿主机日志',
   });
-  assert.equal(fastHitl.executionMode, 'hitl');
-  assert.equal(fastHitl.toolEscaped, true);
+  assert.equal(legacyFullLogs.executionMode, 'readonly');
+  assert.equal(legacyFullLogs.toolEscaped, true);
 
-  // Fast mode under explicit full_with_approval must NOT strip tools to no_tools even for open-ended phrasing
-  const fastFullOpenEnded = resolveTurnExecutionOptions({
+  const legacyFullBuild = resolveTurnExecutionOptions({
     computeBinding: { speedPreset: 'fast', toolPolicy: 'full_with_approval' },
     transcript: '帮我给孩子做个小游戏',
   });
-  assert.equal(fastFullOpenEnded.executionMode, 'hitl');
-  assert.equal(fastFullOpenEnded.reasoningEffort, 'none');
-  assert.equal(fastFullOpenEnded.effectivePreset, 'fast');
-  assert.equal(fastFullOpenEnded.toolEscaped, false);
-  assert.equal(fastFullOpenEnded.promptHint, SPEED_PRESETS.fast.promptHint);
+  assert.equal(legacyFullBuild.executionMode, 'readonly');
+  assert.equal(legacyFullBuild.reasoningEffort, 'none');
+  assert.equal(legacyFullBuild.effectivePreset, 'fast');
+  assert.equal(legacyFullBuild.toolEscaped, true);
+  assert.equal(legacyFullBuild.promptHint, SPEED_PRESETS.fast.promptHint);
 
   // Fast mode under safe_readonly still escapes to readonly for natural device control & real-time queries
   const fastSafeVolume = resolveTurnExecutionOptions({
