@@ -30,11 +30,14 @@ export const SPEED_PRESETS = Object.freeze({
 const CAMERA_VISION_INTENT_RE =
   /拍照|拍张|照张|看看.*(?:桌|前面|后面|画面|镜头|房间|家里|娃|作业|什么)|看下.*(?:桌|画面|镜头|什么)|摄像头|拍一下/u;
 
+const DEVICE_CONTROL_INTENT_RE =
+  /音量|静音|(?:大声|小声)(?:点|一点|些|嘛|吧)|响一点|轻一点|(?:声音|说话)(?:太小|太大|有点小|有点大|再大|再小|调大|调小|调高|调低|放大|放小|大一点|小一点|轻一点|响一点)|(?:调大|调小|调高|调低|放大|放小|提高|降低|拉高|拉低|开大|开小).*(?:音量|声音)|音色|换(?:个|一个)?(?:男声|女声|声音)|(?:换|切)(?:成|到)?.*(?:语音|火山|azure|豆包)|抬头|低头|转头|扭头|回正|看着我|面向我|灯光|氛围灯|亮灯|关灯|呼吸灯|\bled\b|陪写作业|写作业模式|陪读模式|设备(?:状态|信息|诊断)|电量|固件/iu;
+
 const GAMES_STAGE_INTENT_RE =
   /狼人杀|副屏|投屏|放张图|展示.*图片|打开网页/u;
 
 const LIVE_TOOLS_INTENT_RE =
-  /天气|气温|下雨|日程|日历|会议|提醒|闹钟|查一下|帮我查|查一查|搜一下|搜索|查查|宿主机|节点|在线状态|诊断|日志|代码|文件|仓库|\bgit\b|\bgithub\b|\bpull\s*request\b|\bpr\b|\bissue\b|邮件|发消息|运行|执行|重启|升级|检查.*(?:状态|报错|失败|电脑)/iu;
+  /天气|气温|下雨|日程|日历|会议|提醒|闹钟|联网|上网|网页|网址|链接|新闻|热搜|热点|时事|局势|股价|股市|美股|a股|港股|行情|盘面|大盘|涨跌|汇率|金价|币价|比特币|基金|最新|实时|比分|赛程|航班|火车|高铁|快递|路况|(?:最近|近期|今年|本月|本周).*(?:数据|消息|新闻|进展|动态|情况|新书|发布|上市|版本|变化|怎么了|怎么样)|查(?:一下|一查|查|找|询|看)|搜(?:一下|一搜|搜|索)|帮我(?:看下|看一下|查|搜|找|调)|宿主机|节点|在线状态|诊断|日志|代码|文件|仓库|\bgit\b|\bgithub\b|\bpull\s*request\b|\bpr\b|\bissue\b|邮件|发消息|运行|执行|重启|升级|检查.*(?:状态|报错|失败|电脑)/iu;
 
 const DEEP_THINK_PREFIX_RE =
   /^(?:请|帮我)?(?:认真|仔细|好好|深入|深度)(?:想一想|想想|思考|分析|研究)/u;
@@ -54,6 +57,7 @@ export function hasToolIntent(transcript) {
   if (!clean) return false;
   return (
     CAMERA_VISION_INTENT_RE.test(clean)
+    || DEVICE_CONTROL_INTENT_RE.test(clean)
     || GAMES_STAGE_INTENT_RE.test(clean)
     || LIVE_TOOLS_INTENT_RE.test(clean)
   );
@@ -84,7 +88,11 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
     effectivePreset = 'deep';
   } else if (presetId === 'fast') {
     toolEscaped = hasToolIntent(transcript);
-    executionMode = toolEscaped ? basePolicy : 'no_tools';
+    // Honor explicit full_with_approval permissions rather than stripping tools to no_tools;
+    // keep no_tools + Tool-Intent Escape Valve for safe_readonly casual chit-chat.
+    executionMode = basePolicy === 'hitl'
+      ? basePolicy
+      : (toolEscaped ? basePolicy : 'no_tools');
     reasoningEffort = boundEffort || 'none';
     effectivePreset = 'fast';
   } else if (presetId === 'balanced') {

@@ -35,7 +35,14 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('切到总管', deps).target, 'chief');
   assert.equal(parseLayer1VoiceCommand('暂停视频', deps).command, 'stage_control');
   assert.deepEqual(parseLayer1VoiceCommand('大声点', deps), { matched: true, command: 'set_volume', delta: 15 });
+  assert.deepEqual(parseLayer1VoiceCommand('大声一点吧', deps), { matched: true, command: 'set_volume', delta: 15 });
+  assert.deepEqual(parseLayer1VoiceCommand('音量调高', deps), { matched: true, command: 'set_volume', delta: 15 });
+  assert.deepEqual(parseLayer1VoiceCommand('把音量调高一点', deps), { matched: true, command: 'set_volume', delta: 15 });
+  assert.deepEqual(parseLayer1VoiceCommand('声音调高点', deps), { matched: true, command: 'set_volume', delta: 15 });
   assert.deepEqual(parseLayer1VoiceCommand('音量调小', deps), { matched: true, command: 'set_volume', delta: -15 });
+  assert.deepEqual(parseLayer1VoiceCommand('音量调低', deps), { matched: true, command: 'set_volume', delta: -15 });
+  assert.deepEqual(parseLayer1VoiceCommand('把声音调低一点', deps), { matched: true, command: 'set_volume', delta: -15 });
+  assert.deepEqual(parseLayer1VoiceCommand('声音调轻点', deps), { matched: true, command: 'set_volume', delta: -15 });
   assert.deepEqual(parseLayer1VoiceCommand('音量调到50', deps), { matched: true, command: 'set_volume', volume: 50 });
   assert.deepEqual(parseLayer1VoiceCommand('声音调到八十', deps), { matched: true, command: 'set_volume', volume: 80 });
   assert.deepEqual(parseLayer1VoiceCommand('静音', deps), { matched: true, command: 'set_volume', volume: 0 });
@@ -52,6 +59,8 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('声音放大器是什么', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('声音降低怎么办', deps).matched, false);
   assert.equal(parseLayer1VoiceCommand('音量加减键在哪', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('声音调高会不会破音', deps).matched, false);
+  assert.equal(parseLayer1VoiceCommand('小智，你把自己音量大一点声，音量怎么这么小？', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
   assert.equal(catalog.layer1.length, 13);

@@ -167,6 +167,14 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
     '检查一下宿主机在线状态',
     '看下这个 PR 和 issue 报错',
     '搜一下最新新闻',
+    '小智，你把自己音量大一点声，音量怎么这么小？',
+    '把灯光调成蓝色吧',
+    '抬头看着我',
+    '帮我切换成火山语音',
+    '那美股怎么样啊？明天A股会受影响吗',
+    '你能看一下最近的数据吗？',
+    '介绍一下天蚕土豆最新的一本新书',
+    '你为什么不能联网？',
   ]) {
     assert.equal(hasToolIntent(toolUtterance), true, `expected tool intent: ${toolUtterance}`);
   }
@@ -177,6 +185,9 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
     '晚上好呀',
     '为什么天空是蓝色的',
     'digital transformation 是什么意思',
+    '你声音挺温柔的',
+    '我家宝宝平时作业老写不完，你给他鼓励鼓励',
+    '大声朗读这首诗',
   ]) {
     assert.equal(hasToolIntent(casual), false, `unexpected tool intent: ${casual}`);
   }
@@ -215,6 +226,25 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   });
   assert.equal(fastHitl.executionMode, 'hitl');
   assert.equal(fastHitl.toolEscaped, true);
+
+  // Fast mode under explicit full_with_approval must NOT strip tools to no_tools even for open-ended phrasing
+  const fastFullOpenEnded = resolveTurnExecutionOptions({
+    computeBinding: { speedPreset: 'fast', toolPolicy: 'full_with_approval' },
+    transcript: '帮我给孩子做个小游戏',
+  });
+  assert.equal(fastFullOpenEnded.executionMode, 'hitl');
+  assert.equal(fastFullOpenEnded.reasoningEffort, 'none');
+  assert.equal(fastFullOpenEnded.effectivePreset, 'fast');
+  assert.equal(fastFullOpenEnded.toolEscaped, false);
+  assert.equal(fastFullOpenEnded.promptHint, SPEED_PRESETS.fast.promptHint);
+
+  // Fast mode under safe_readonly still escapes to readonly for natural device control & real-time queries
+  const fastSafeVolume = resolveTurnExecutionOptions({
+    computeBinding: { speedPreset: 'fast', toolPolicy: 'safe_readonly' },
+    transcript: '小智，你把自己音量大一点声，音量怎么这么小？',
+  });
+  assert.equal(fastSafeVolume.executionMode, 'readonly');
+  assert.equal(fastSafeVolume.toolEscaped, true);
 
   // Balanced mode -> readonly + none + empty promptHint
   const balanced = resolveTurnExecutionOptions({
