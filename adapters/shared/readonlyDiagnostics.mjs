@@ -63,16 +63,25 @@ const ALLOWED_ETC_ENV_BASENAMES = new Set(['stackchan-gateway.env', 'cloudflared
 
 export function redactDiagnosticText(raw, maxLen = MAX_OUTPUT_CHARS) {
   let text = String(raw || '');
+  text = text.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+  text = text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3');
   text = text.replace(/([?&](?:token|api[_-]?key|key|secret|sig|signature|access_token|password)=)[^&\s"'`]+/gi, '$1[REDACTED]');
   text = text.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
-  text = text.replace(/(--(?:token|api[-_]?key|secret|password|auth[-_]?token|host[-_]?token|ota[-_]?token|control[-_]?token|device[-_]?token)\s*[=\s]\s*)([^\s"'`]+)/gi, '$1[REDACTED]');
+  text = text.replace(
+    /(--(?:token|api[-_]?key|secret|password|auth[-_]?token|host[-_]?token|ota[-_]?token|control[-_]?token|device[-_]?token)(?:\s*=\s*|\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`]+)/gi,
+    '$1[REDACTED]',
+  );
   text = text.replace(/(\b(?:X-Hub-Host-Token|X-Api-Key|Authorization)\s*:\s*)([^\r\n]+)/gi, '$1[REDACTED]');
+  text = text.replace(
+    /("[^"\r\n]*(?:token|secret|key|pass(?:word)?|credential|auth(?:orization)?|cookie|signature|conn(?:ection)?_?str(?:ing)?)"\s*:\s*)"(?:\\.|[^"\\\r\n])*"/gi,
+    '$1"[REDACTED]"',
+  );
   text = text.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]');
   text = text.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]');
   text = text.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED]');
   text = text.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_JWT]');
   text = text.replace(
-    /(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASS(?:WORD)?|CREDENTIAL|AUTH|COOKIE|SIGNATURE|CONN(?:ECTION)?_?STR(?:ING)?)[A-Z0-9_]*\s*=\s*)([^\s"'`,;]+)/gi,
+    /(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASS(?:WORD)?|CREDENTIAL|AUTH|COOKIE|SIGNATURE|CONN(?:ECTION)?_?STR(?:ING)?)[A-Z0-9_]*\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`,;]+)/gi,
     '$1[REDACTED]',
   );
   if (maxLen > 0 && text.length > maxLen) {
@@ -104,17 +113,29 @@ export function buildSanitizedChildEnv(sourceEnv = process.env, { platform = pro
 
 function defaultExecFile(file, args, opts) {
   return new Promise((resolve) => {
-    nodeExecFile(file, args, { ...opts, shell: false, windowsHide: true }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
-        errorCode: err && typeof err.code === 'string' ? err.code : '',
-        timedOut: Boolean(err && err.killed),
-        stdout: String(stdout || ''),
-        stderr: String(stderr || ''),
-        errorMessage: err ? String(err.message || err) : '',
+    try {
+      nodeExecFile(file, args, { ...opts, shell: false, windowsHide: true }, (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+          errorCode: err && typeof err.code === 'string' ? err.code : '',
+          timedOut: Boolean(err && err.killed),
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          errorMessage: err ? String(err.message || err) : '',
+        });
       });
-    });
+    } catch (err) {
+      resolve({
+        ok: false,
+        code: 1,
+        errorCode: err && typeof err.code === 'string' ? err.code : '',
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        errorMessage: err ? String(err.message || err) : 'execFile threw synchronously',
+      });
+    }
   });
 }
 
@@ -129,6 +150,23 @@ function safeRealpath(targetPath, fsImpl) {
   } catch {
     return '';
   }
+}
+
+function resolveContainmentPath(resolved, fsImpl) {
+  const real = safeRealpath(resolved, fsImpl);
+  if (real) return { exists: true, realPath: real, checkPath: real };
+  let cur = path.dirname(resolved);
+  let ancestorReal = '';
+  while (cur && cur !== path.dirname(cur)) {
+    ancestorReal = safeRealpath(cur, fsImpl);
+    if (ancestorReal) break;
+    cur = path.dirname(cur);
+  }
+  return {
+    exists: false,
+    realPath: '',
+    checkPath: ancestorReal ? path.join(ancestorReal, path.relative(cur, resolved)) : resolved,
+  };
 }
 
 function isInsideRoot(targetReal, rootReal, platform) {
@@ -171,23 +209,36 @@ function resolveBinaryPath(binaryName, { env, homeDir, platform, fsImpl }) {
     const localBin = path.join(homeDir, '.local', 'bin');
     if (!dirs.includes(localBin)) dirs.unshift(localBin);
   }
-  const exts = platform === 'win32'
-    ? String(env.PATHEXT || '.EXE;.CMD;.BAT').split(';').map((e) => e.trim().toLowerCase()).filter(Boolean)
-    : [''];
+  const checkCandidate = (candidate) => {
+    try {
+      const st = fsImpl.statSync(candidate);
+      if (!st.isFile()) return false;
+      return platform === 'win32' || (st.mode & 0o111) !== 0;
+    } catch { return false; }
+  };
+  if (platform === 'win32') {
+    for (const dir of dirs) {
+      if (!path.isAbsolute(dir)) continue;
+      for (const ext of ['.exe', '.com']) {
+        const candidate = path.join(dir, `${binaryName}${ext}`);
+        if (checkCandidate(candidate)) return { path: candidate, needsShellWrapper: false };
+      }
+    }
+    for (const dir of dirs) {
+      if (!path.isAbsolute(dir)) continue;
+      for (const ext of ['.cmd', '.bat']) {
+        const candidate = path.join(dir, `${binaryName}${ext}`);
+        if (checkCandidate(candidate)) return { path: candidate, needsShellWrapper: true };
+      }
+    }
+    return null;
+  }
   for (const dir of dirs) {
     if (!path.isAbsolute(dir)) continue;
-    for (const ext of exts) {
-      const candidate = path.join(dir, ext ? `${binaryName}${ext}` : binaryName);
-      try {
-        const st = fsImpl.statSync(candidate);
-        if (st.isFile()) {
-          if (platform === 'win32') return candidate;
-          if ((st.mode & 0o111) !== 0) return candidate;
-        }
-      } catch { /* continue */ }
-    }
+    const candidate = path.join(dir, binaryName);
+    if (checkCandidate(candidate)) return { path: candidate, needsShellWrapper: false };
   }
-  return '';
+  return null;
 }
 
 function parseSystemdShow(stdout) {
@@ -321,7 +372,18 @@ export async function runReadonlyHostDiagnostic(input = {}, {
     if (!resolved) {
       return { ok: true, action, binary, found: false, path: '', version: '' };
     }
-    const res = await runCmd(resolved, [...spec.args], spec.timeoutMs || DEFAULT_CMD_TIMEOUT_MS);
+    if (resolved.needsShellWrapper) {
+      return {
+        ok: true,
+        action,
+        binary,
+        found: true,
+        path: resolved.path,
+        version: '',
+        note: 'Resolved Windows batch wrapper; skipped execution under zero-shell policy.',
+      };
+    }
+    const res = await runCmd(resolved.path, [...spec.args], spec.timeoutMs || DEFAULT_CMD_TIMEOUT_MS);
     const combined = `${res.stdout}\n${res.stderr}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const version = redactDiagnosticText(combined.slice(0, spec.maxLines || 2).join('\n'), 1000);
     return {
@@ -329,7 +391,7 @@ export async function runReadonlyHostDiagnostic(input = {}, {
       action,
       binary,
       found: true,
-      path: resolved,
+      path: resolved.path,
       version,
       exitCode: res.code,
       ...(res.timedOut ? { timedOut: true } : {}),
@@ -440,28 +502,28 @@ export async function runReadonlyHostDiagnostic(input = {}, {
     if (!ENV_BASENAME_RE.test(base)) {
       return { ok: false, code: 'PATH_NOT_ALLOWLISTED', error: 'env_keys only inspects allowlisted *.env files.' };
     }
-    const targetReal = safeRealpath(resolved, fsImpl);
-    if (!targetReal) return { ok: true, action, target: resolved, exists: false, keys: [] };
-    const realBase = path.basename(targetReal);
-    if (!ENV_BASENAME_RE.test(realBase)) {
-      return { ok: false, code: 'PATH_NOT_ALLOWLISTED', error: 'env_keys only inspects allowlisted *.env files.' };
-    }
-
     const allowedRoots = [path.join(homeDir, '.web-agent-hub'), ...(workspaceDir ? [workspaceDir] : [])]
       .map((r) => safeRealpath(r, fsImpl) || path.resolve(r));
     const etcReal = safeRealpath('/etc', fsImpl) || '/etc';
-    const etcAllowed = platform !== 'win32'
-      && ALLOWED_ETC_ENV_BASENAMES.has(realBase)
-      && isInsideRoot(targetReal, etcReal, platform)
-      && path.dirname(targetReal) === etcReal;
-    const allowed = etcAllowed || allowedRoots.some((root) => isInsideRoot(targetReal, root, platform));
-    if (!allowed) {
+    const checkEnvAllowed = (candidatePath) => {
+      const candidateBase = path.basename(candidatePath);
+      if (!ENV_BASENAME_RE.test(candidateBase)) return false;
+      const etcAllowed = platform !== 'win32'
+        && ALLOWED_ETC_ENV_BASENAMES.has(candidateBase)
+        && isInsideRoot(candidatePath, etcReal, platform)
+        && path.dirname(candidatePath) === etcReal;
+      return etcAllowed || allowedRoots.some((root) => isInsideRoot(candidatePath, root, platform));
+    };
+    const contained = resolveContainmentPath(resolved, fsImpl);
+    if (!checkEnvAllowed(contained.checkPath)) {
       return {
         ok: false,
         code: 'PATH_NOT_ALLOWLISTED',
         error: 'env_keys is restricted to ~/.web-agent-hub/*.env, /etc/stackchan-gateway.env, /etc/cloudflared.env, and workspace *.env files.',
       };
     }
+    if (!contained.exists) return { ok: true, action, target: resolved, exists: false, keys: [] };
+    const targetReal = contained.realPath;
     const st = fsImpl.statSync(targetReal);
     if (!st.isFile()) return { ok: false, code: 'NOT_A_FILE', error: 'target must be a regular file.' };
     if (st.size > MAX_ENV_FILE_BYTES) {
@@ -509,25 +571,14 @@ export async function runReadonlyHostDiagnostic(input = {}, {
       ...(workspaceDir ? [workspaceDir] : []),
     ];
     const allowedRoots = candidateRoots.map((r) => safeRealpath(r, fsImpl) || path.resolve(r));
-    const targetReal = safeRealpath(resolved, fsImpl);
-    if (!targetReal) {
-      let cur = path.dirname(resolved);
-      let ancestorReal = '';
-      while (cur && cur !== path.dirname(cur)) {
-        ancestorReal = safeRealpath(cur, fsImpl);
-        if (ancestorReal) break;
-        cur = path.dirname(cur);
-      }
-      const checkPath = ancestorReal ? path.join(ancestorReal, path.relative(cur, resolved)) : resolved;
-      const lexicalAllowed = allowedRoots.some((root) => isInsideRoot(checkPath, root, platform));
-      if (!lexicalAllowed) {
-        return { ok: false, code: 'PATH_NOT_ALLOWLISTED', error: 'list_path is restricted to allowlisted diagnostic directories or workspace.' };
-      }
-      return { ok: true, action, target: resolved, exists: false, entries: [] };
-    }
-    if (!allowedRoots.some((root) => isInsideRoot(targetReal, root, platform))) {
+    const contained = resolveContainmentPath(resolved, fsImpl);
+    if (!allowedRoots.some((root) => isInsideRoot(contained.checkPath, root, platform))) {
       return { ok: false, code: 'PATH_NOT_ALLOWLISTED', error: 'list_path is restricted to allowlisted diagnostic directories or workspace.' };
     }
+    if (!contained.exists) {
+      return { ok: true, action, target: resolved, exists: false, entries: [] };
+    }
+    const targetReal = contained.realPath;
     const dirStat = fsImpl.lstatSync(targetReal);
     if (!dirStat.isDirectory()) {
       return {

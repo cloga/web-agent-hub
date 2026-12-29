@@ -1834,13 +1834,14 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     };
   }
 
+  const safePurpose = String(validated.purpose || '').trim().toLowerCase() === 'direct_readonly_ask' ? '' : validated.purpose;
   const resolvedAskEffort = resolveDerivedRoleReasoningEffort('ask_agents', {
     requestedEffort: validated.reasoningEffort || '',
     question: validated.question,
-    purpose: validated.purpose,
+    purpose: safePurpose,
   });
   const deadlineAt = new Date(deadline).toISOString();
-  const prompt = buildSuperMasterAskPrompt(validated);
+  const prompt = buildSuperMasterAskPrompt({ ...validated, purpose: safePurpose });
   const dispatches = new Map(toDispatch.map((target) => {
     const payload = {
       runId,
@@ -1848,7 +1849,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       sourceMessageId: auth.sourceMessageId,
       question: validated.question,
       prompt,
-      purpose: validated.purpose,
+      purpose: safePurpose,
       requiredMcp: validated.requiredMcp,
       timeoutMs: validated.timeoutMs,
       deadlineAt,
@@ -1887,7 +1888,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     sourceMessageId: auth.sourceMessageId,
     memberId: member.memberId,
     question: validated.question,
-    purpose: validated.purpose,
+    purpose: safePurpose,
     requiredMcp: validated.requiredMcp,
     ...(validated.projectRepo ? { projectRepo: validated.projectRepo } : {}),
     ...(validated.workspaceId ? { workspaceId: validated.workspaceId } : {}),

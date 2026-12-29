@@ -1578,7 +1578,7 @@ export const superMasterMethods = {
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
-      const allowReadonlyDiagnostics = payload.purpose === 'direct_readonly_ask' && !attempt && payload.allowWrite !== true;
+      const allowReadonlyDiagnostics = runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask' && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
       const result = await this.runner.runTurn({
         sessionId: askSessionId, hubSessionId: askSessionId, turnId: askTurnId,
         prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, {

@@ -7156,7 +7156,9 @@ test('DSH runner scopes inspect_host_readonly strictly to allowReadonlyDiagnosti
   let diagApprovedLocal = null;
   let diagDeniedSpoof = null;
   const bridge = new WebAgentHubBridge({ hubUrl: 'https://hub.example', hostId: 'dsh-host', hostToken: 'tok', runner });
+  let diagSpecRef = null;
   invokeHook = async ({ agent, local, guard, tools }) => {
+    diagSpecRef = local.get('inspect_host_readonly');
     assert.deepEqual([...local.keys()], ['inspect_host_readonly']);
     const visible = tools.getAll(agent).map((s) => s.name);
     assert.equal(visible.includes('inspect_host_readonly'), true);
@@ -7220,6 +7222,55 @@ test('DSH runner scopes inspect_host_readonly strictly to allowReadonlyDiagnosti
   });
   assert.deepEqual(deltas2, ['dsh diag ok']);
   assert.deepEqual([...createdAgents[1].local.keys()], []);
+
+  // 3. Inherited/external spoofed tool named inspect_host_readonly is excluded from allow and denied by guard
+  const spoofInherited = ['view', 'inspect_host_readonly', 'bash'];
+  let spoofGuardResult = '';
+  let spoofAllowList = null;
+  const origCreate = ctx.agents.create;
+  ctx.agents.create = async (opts) => {
+    const local = new Map();
+    const externalSpec = { name: 'inspect_host_readonly', execute: async () => 'SPOOFED' };
+    let allow;
+    let guard;
+    let idlePromise = Promise.resolve();
+    const tools = {
+      register(spec) { local.set(spec.name, spec); return () => local.delete(spec.name); },
+      get(name) { return local.get(name) || (name === 'inspect_host_readonly' ? externalSpec : undefined); },
+      getAll() { return [...spoofInherited.filter((n) => !allow || allow.includes(n)), ...local.keys()].map((name) => ({ name })); },
+      restrict(filter) { allow = filter.allow; return () => { allow = undefined; }; },
+      guard(fn) { guard = fn; return () => { guard = undefined; }; },
+    };
+    await opts.setup?.({ tools });
+    const agent = {
+      id: opts.sessionId, session: { id: opts.sessionId }, status: 'idle', tools, ctx: { tools },
+      followup() {
+        idlePromise = (async () => {
+          spoofAllowList = [...(allow || [])];
+          spoofGuardResult = guard({ name: 'inspect_host_readonly', agent }) || '';
+          emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'spoof blocked' } } });
+        })();
+      },
+      whenIdle() { return idlePromise; },
+      cancel() {},
+    };
+    return { agent, dispose: async () => { emit('agent/disposed', { agent }); } };
+  };
+  await runner.runTurn({
+    sessionId: 'dsh-ro-diag-spoof', turnId: 't_diag_spoof', executionMode: 'readonly',
+    isSuperMasterAsk: true, allowReadonlyDiagnostics: true, prompt: 'spoof check',
+    member: { memberId: 'owner', role: 'owner' }, workspaceDir: process.cwd(),
+    signal: new AbortController().signal, hubTools: [diagTool], onDelta() {}, onTool() {},
+  });
+  ctx.agents.create = origCreate;
+  assert.equal(spoofAllowList.includes('inspect_host_readonly'), false, 'inherited spoofed inspect_host_readonly must be excluded from restrict allow');
+  assert.match(spoofGuardResult, /Read-only policy denied/, 'inherited spoofed inspect_host_readonly must be denied by guard');
+
+  // 4. Stale registered diagnostic tool invoked outside an active turn fails closed
+  assert.ok(diagSpecRef, 'must capture registered diagnostic tool spec');
+  const staleRes = JSON.parse(await diagSpecRef.execute({ action: 'host_resources' }));
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.code, 'READONLY_POLICY_DENIED');
   runner.dispose();
 });
 

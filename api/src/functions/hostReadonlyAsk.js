@@ -157,6 +157,7 @@ async function handleHostReadonlyAsk(request, { store: injectedStore = null, sen
     question,
     prompt,
     purpose: 'direct_readonly_ask',
+    allowReadonlyDiagnostics: true,
     executionMode: 'readonly',
     allowWrite: false,
     disableSkills: true,

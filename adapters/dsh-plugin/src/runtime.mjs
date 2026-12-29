@@ -554,6 +554,9 @@ export function createCordisRunner(ctx) {
             if (spec.turnBound && !active?.ownsTool?.(spec)) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
             }
+            if (isReadonlyDiagnosticTool(toolName) && (!active || active.allowReadonlyDiagnostics !== true || active.executionMode === 'no_tools')) {
+              return JSON.stringify({ ok: false, code: 'READONLY_POLICY_DENIED', error: 'Read-only policy denied this tool. Continue using read-only tools.' });
+            }
             if (active && isRestrictedToolMode(active)
               && (active.executionMode === 'no_tools'
                 || (!isDshReadonlyTool(toolName) && !(active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName))))) {
@@ -1017,14 +1020,18 @@ export function createCordisRunner(ctx) {
             throw new Error('Restricted modes require DSH scoped tools.restrict/guard/presentAs support (or DSH 0.3.0+ restrict/guard/getAll). Update DSH before retrying.');
           }
           const listScopedTools = hasSchemas ? () => scopedTools.schemas(agent) : () => scopedTools.getAll(agent);
+          const isAllowedScopedTool = (name) => executionMode !== 'no_tools'
+            && (isSuperMasterAsk
+              ? (isBuiltinReadTool(name) || (allowDiagAsk && isReadonlyDiagnosticTool(name) && ownHubNames.has(name)))
+              : isDshReadonlyTool(name));
           try {
             if (hasPresentAs) toolDisposers.push(scopedTools.presentAs('native'));
             const allow = listScopedTools().map((spec) => spec.name)
-              .filter((name) => allowedTool(name) && !ownHubNames.has(name));
+              .filter((name) => isAllowedScopedTool(name) && !ownHubNames.has(name));
             toolDisposers.push(scopedTools.restrict({ allow }));
-            toolDisposers.push(scopedTools.guard((exec) => allowedTool(exec.name)
+            toolDisposers.push(scopedTools.guard((exec) => isAllowedScopedTool(exec.name)
               ? denyWrap(exec) : 'Read-only policy denied this call. Continue with view/grep/glob/web_fetch.'));
-            if (listScopedTools().some((spec) => !allowedTool(spec.name))) {
+            if (listScopedTools().some((spec) => !isAllowedScopedTool(spec.name))) {
               throw new Error('DSH exposes scope-local unsafe tools that cannot be hidden. Start a fresh restricted session without those tools.');
             }
           } catch (err) {

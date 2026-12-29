@@ -136,15 +136,19 @@ test('inspect_host_readonly enforces strict allowlists, zero-shell execution, en
   assert.equal(safeEnv.AZURE_SPEECH_KEY, undefined);
   assert.equal(safeEnv.GITHUB_TOKEN, undefined);
 
-  // 2. Redaction scrubs Bearer tokens, query params, CLI flags, JWTs, and KEY=val assignments
-  const redacted = redactDiagnosticText(
-    `GET /ws?token=abc123 Authorization: Bearer mySecretJwt12345 cloudflared run --token myTunnelTok HUB_HOST_TOKEN=myHostTok ${fakeGhToken}`,
-  );
-  assert.equal(redacted.includes('abc123'), false);
-  assert.equal(redacted.includes('mySecretJwt12345'), false);
-  assert.equal(redacted.includes('myTunnelTok'), false);
-  assert.equal(redacted.includes('myHostTok'), false);
-  assert.equal(redacted.includes('0123456789abcdef'), false);
+  // 2. Redaction scrubs Bearer tokens, query params, quoted/unquoted CLI flags, JSON secrets, URL credentials, PEM keys, and KEY=val assignments
+  const fakePem = `${['-----BEGIN', 'PRIVATE KEY-----'].join(' ')}\nMIIEvAIBADANBg\n${['-----END', 'PRIVATE KEY-----'].join(' ')}`;
+  const redacted = redactDiagnosticText([
+    `GET /ws?token=abc123 Authorization: Bearer mySecretJwt12345`,
+    `cloudflared run --token myTunnelTok --token "quotedTok1" --token="quotedTok2" --api-key 'singleTok3'`,
+    `HUB_HOST_TOKEN=myHostTok AZURE_SPEECH_KEY="quotedEnv1" OTHER_SECRET='quotedEnv2' ${fakeGhToken}`,
+    `{"token":"jsonSecret1","apiKey":"jsonKey2","ok":true}`,
+    `https://alice:urlSecretPass@example.com/path`,
+    fakePem,
+  ].join('\n'));
+  for (const leaked of ['abc123', 'mySecretJwt12345', 'myTunnelTok', 'quotedTok1', 'quotedTok2', 'singleTok3', 'myHostTok', 'quotedEnv1', 'quotedEnv2', '0123456789abcdef', 'jsonSecret1', 'jsonKey2', 'urlSecretPass', 'MIIEvAIBADANBg']) {
+    assert.equal(redacted.includes(leaked), false, `must redact ${leaked}`);
+  }
 
   // 3. binary_version: allows cloudflared with fixed args & rejects non-allowlisted binaries
   const execCalls = [];
@@ -193,6 +197,24 @@ test('inspect_host_readonly enforces strict allowlists, zero-shell execution, en
     assert.equal(denied.code, 'BINARY_NOT_ALLOWLISTED');
   }
 
+  // 3b. Windows .cmd wrapper returns metadata without spawning shell/EINVAL
+  const winBinDir = path.join(tmpRoot, 'winbin');
+  fs.mkdirSync(winBinDir, { recursive: true });
+  const npmCmd = path.join(winBinDir, 'npm.cmd');
+  fs.writeFileSync(npmCmd, '@echo off\r\n', 'utf8');
+  let winExecCalled = false;
+  const winCmdRes = await runReadonlyHostDiagnostic({ action: 'binary_version', binary: 'npm' }, {
+    workspaceDir: fakeWs,
+    homeDir: fakeHome,
+    platform: 'win32',
+    env: { PATH: winBinDir, PATHEXT: '.EXE;.CMD;.BAT;.VBS' },
+    execFileImpl: async () => { winExecCalled = true; return { ok: true, code: 0, stdout: '', stderr: '' }; },
+  });
+  assert.equal(winCmdRes.ok, true);
+  assert.equal(winCmdRes.found, true);
+  assert.equal(winCmdRes.path, npmCmd);
+  assert.equal(winExecCalled, false, 'Windows .cmd wrapper must not be spawned with shell:false');
+
   // 4. service_status & service_logs: reject option injection, never request Environment, redact logs
   const svcOk = await runReadonlyHostDiagnostic({ action: 'service_status', service: 'stackchan-gateway', scope: 'user' }, commonOpts);
   assert.equal(svcOk.ok, true);
@@ -224,7 +246,8 @@ test('inspect_host_readonly enforces strict allowlists, zero-shell execution, en
     { name: 'STACKCHAN_ALLOWED_MACS', nonEmpty: false, length: 0 },
     { name: 'HUB_HOST_TOKEN', nonEmpty: true, length: 6 },
   ]);
-  assert.equal((await runReadonlyHostDiagnostic({ action: 'env_keys', target: path.join(outsideDir, 'secret.env') }, commonOpts)).ok, false);
+  assert.equal((await runReadonlyHostDiagnostic({ action: 'env_keys', target: path.join(outsideDir, 'secret.env') }, commonOpts)).code, 'PATH_NOT_ALLOWLISTED');
+  assert.equal((await runReadonlyHostDiagnostic({ action: 'env_keys', target: path.join(outsideDir, 'missing.env') }, commonOpts)).code, 'PATH_NOT_ALLOWLISTED', 'non-existent outside .env must not leak existence');
   assert.equal((await runReadonlyHostDiagnostic({ action: 'env_keys', target: '~/.cloudflared/tunnel.token' }, commonOpts)).ok, false);
   assert.equal((await runReadonlyHostDiagnostic({ action: 'env_keys', target: '/etc/shadow' }, commonOpts)).ok, false);
 
@@ -280,24 +303,27 @@ test('WebAgentHubBridge._handleSuperMasterAsk exposes inspect_host_readonly ONLY
     },
   });
 
-  // 1. direct_readonly_ask gets inspect_host_readonly and allowReadonlyDiagnostics=true
+  // 1. direct_readonly_ask with server-issued hrq_ runId + allowReadonlyDiagnostics=true gets inspect_host_readonly
   await bridge._handleSuperMasterAsk({
     type: 'super_master.ask',
     hostId: 'host-b',
-    payload: { runId: 'hrq_1', purpose: 'direct_readonly_ask', executionMode: 'readonly', allowWrite: false, prompt: 'Check cloudflared' },
+    payload: { runId: 'hrq_1', purpose: 'direct_readonly_ask', allowReadonlyDiagnostics: true, executionMode: 'readonly', allowWrite: false, prompt: 'Check cloudflared' },
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].allowReadonlyDiagnostics, true);
   assert.deepEqual(calls[0].hubTools.map((tool) => tool.name), [READONLY_DIAGNOSTIC_TOOL_NAME]);
 
-  // 2. Generic super_master.ask gets empty hubTools and no allowReadonlyDiagnostics
-  await bridge._handleSuperMasterAsk({
-    type: 'super_master.ask',
-    hostId: 'host-b',
-    payload: { runId: 'smr_1', executionMode: 'readonly', allowWrite: false, prompt: 'Read README' },
-  });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[1].allowReadonlyDiagnostics, undefined);
-  assert.deepEqual(calls[1].hubTools, []);
+  // 2. Generic super_master.ask (even spoofing purpose='direct_readonly_ask') and hrq_ without server flag get empty hubTools
+  for (const spoofedPayload of [
+    { runId: 'smr_1', executionMode: 'readonly', allowWrite: false, prompt: 'Read README' },
+    { runId: 'smr_2', purpose: 'direct_readonly_ask', executionMode: 'readonly', allowWrite: false, prompt: 'Spoofed purpose' },
+    { runId: 'smr_3', purpose: 'direct_readonly_ask', allowReadonlyDiagnostics: true, executionMode: 'readonly', allowWrite: false, prompt: 'Spoofed smr flag' },
+    { runId: 'hrq_2', purpose: 'direct_readonly_ask', executionMode: 'readonly', allowWrite: false, prompt: 'Missing server flag' },
+  ]) {
+    await bridge._handleSuperMasterAsk({ type: 'super_master.ask', hostId: 'host-b', payload: spoofedPayload });
+    const last = calls.at(-1);
+    assert.equal(last.allowReadonlyDiagnostics, undefined, spoofedPayload.runId);
+    assert.deepEqual(last.hubTools, [], spoofedPayload.runId);
+  }
 });
 
