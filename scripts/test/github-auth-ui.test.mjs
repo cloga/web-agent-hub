@@ -3163,6 +3163,39 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const deepseekCard = panel.locator('.cv-card[data-key-id="deepseek"]');
         await deepseekCard.getByText('未配置', { exact: true }).waitFor();
         assert.equal(await deepseekCard.locator('input[data-cv-allow-worker]').count(), 0);
+
+        // Every Vault form and secret input must carry unique card-scoped names & autofill guards (Issue #1156)
+        const inputIsolation = await panel.evaluate((el) => {
+          const forms = [...el.querySelectorAll('form.cv-form')];
+          const controls = [...el.querySelectorAll('form.cv-form input, form.cv-form select')];
+          const names = controls.map((c) => c.getAttribute('name') || '');
+          const pwds = [...el.querySelectorAll('form.cv-form input[type="password"]')];
+          return {
+            allFormsAutocompleteOff: forms.length === 3 && forms.every((f) => f.getAttribute('autocomplete') === 'off'),
+            allNamed: names.length > 0 && names.every(Boolean),
+            allNamesUnique: new Set(names).size === names.length,
+            azureKeyName: el.querySelector('.cv-card[data-key-id="azure_speech"] input[data-field-name="key"]')?.getAttribute('name') || '',
+            volcKeyName: el.querySelector('.cv-card[data-key-id="volcengine_speech"] input[data-field-name="apiKey"]')?.getAttribute('name') || '',
+            deepseekKeyName: el.querySelector('.cv-card[data-key-id="deepseek"] input[data-field-name="apiKey"]')?.getAttribute('name') || '',
+            pwdGuardsOk: pwds.length === 3 && pwds.every((p) => (
+              p.getAttribute('autocomplete') === 'new-password'
+              && p.getAttribute('data-1p-ignore') === 'true'
+              && p.getAttribute('data-lpignore') === 'true'
+              && p.getAttribute('data-bwignore') === 'true'
+              && p.spellcheck === false
+            )),
+          };
+        });
+        assert.deepEqual(inputIsolation, {
+          allFormsAutocompleteOff: true,
+          allNamed: true,
+          allNamesUnique: true,
+          azureKeyName: 'cv-azure_speech--key',
+          volcKeyName: 'cv-volcengine_speech--apiKey',
+          deepseekKeyName: 'cv-deepseek--apiKey',
+          pwdGuardsOk: true,
+        });
+
         await deepseekCard.locator('input[data-field-name="apiKey"]').fill('sk-deepseek-test-1234');
         await deepseekCard.getByRole('button', { name: '保存', exact: true }).click();
         await deepseekCard.getByText('已加密保存并即时生效', { exact: true }).waitFor();
