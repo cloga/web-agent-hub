@@ -438,6 +438,7 @@ export async function runCloudSmokeTest({
   const secrets = [deviceToken, controlToken, otaToken].filter(Boolean);
 
   const healthUrl = `${cleanUrl}/health`;
+  const healthHeaders = controlToken ? { Authorization: `Bearer ${controlToken}` } : {};
   const wsProto = baseUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   const basePath = baseUrl.pathname.replace(/\/+$/, '');
   const wsUrl = `${wsProto}//${baseUrl.host}${basePath}/ws?deviceId=${encodeURIComponent(deviceId)}&pipelineMode=${encodeURIComponent(normalizedMode)}`;
@@ -454,7 +455,7 @@ export async function runCloudSmokeTest({
   let ws = null;
   try {
     // 1. Initial /health check
-    const initialHealthRes = await fetchJson(healthUrl, { timeoutMs });
+    const initialHealthRes = await fetchJson(healthUrl, { headers: healthHeaders, timeoutMs });
     if (initialHealthRes.status !== 200 || !initialHealthRes.json || initialHealthRes.json.ok !== true) {
       throw new Error(`GET /health failed: HTTP ${initialHealthRes.status}`);
     }
@@ -512,7 +513,7 @@ export async function runCloudSmokeTest({
     const helloReply = await ws.waitForJson((m) => m.type === 'hello', timeoutMs, 'hello reply');
 
     // Verify per-device isolation while connected
-    const connectedHealthRes = await fetchJson(healthUrl, { timeoutMs });
+    const connectedHealthRes = await fetchJson(healthUrl, { headers: healthHeaders, timeoutMs });
     if (connectedHealthRes.status !== 200 || !connectedHealthRes.json?.ok) {
       throw new Error(`GET /health while connected failed: HTTP ${connectedHealthRes.status}`);
     }
@@ -564,7 +565,7 @@ export async function runCloudSmokeTest({
     }
 
     // Check /health diagnostics before disconnecting so device metrics are visible
-    const postTurnHealthRes = await fetchJson(healthUrl, { timeoutMs });
+    const postTurnHealthRes = await fetchJson(healthUrl, { headers: healthHeaders, timeoutMs });
     if (postTurnHealthRes.status !== 200 || !postTurnHealthRes.json?.ok) {
       throw new Error(`GET /health after turn failed: HTTP ${postTurnHealthRes.status}`);
     }
@@ -613,7 +614,7 @@ export async function runCloudSmokeTest({
     let finalHealth = null;
     const deadline = Date.now() + Math.min(timeoutMs, 5000);
     while (Date.now() < deadline) {
-      const res = await fetchJson(healthUrl, { timeoutMs: Math.min(timeoutMs, 3000) });
+      const res = await fetchJson(healthUrl, { headers: healthHeaders, timeoutMs: Math.min(timeoutMs, 3000) });
       if (res.status === 200 && res.json?.ok) {
         finalHealth = res.json;
         if (!(finalHealth.connectedDevices || []).some((d) => d.deviceId === deviceId)) {

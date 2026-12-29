@@ -25,7 +25,7 @@ import { createThinkingCueController } from './thinkingCue.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
-import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController } from './httpHelpers.mjs';
+import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController, resolveDeviceVisionUrl } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
 export { PIPELINE_MODES };
@@ -606,9 +606,7 @@ export function createStackChanGateway(options = {}) {
         },
       }));
       if (device.mcpSupported) {
-        const h = !visionUrl ? String(device.conn?.req?.headers?.host || '').trim() : '';
-        const fb = h && !/^(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(h) ? `${String(device.conn?.req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http'}://${h}/vision/explain` : '';
-        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device);
+        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device);
       }
       hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
