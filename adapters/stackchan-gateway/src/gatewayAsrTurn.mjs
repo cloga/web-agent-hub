@@ -515,7 +515,7 @@ export function createGatewayAsrTurnHandler({
       if (livenessProbePromise) {
         const alive = await livenessProbePromise;
         if (!alive || abortController.signal.aborted || continuationTriggered || device.conn.readyState !== 'open') {
-          if (!abortController.signal.aborted && !continuationTriggered) {
+          if (!continuationTriggered && (device.conn.readyState !== 'open' || (!alive && !abortController.signal.aborted))) {
             logger?.warn?.(`[stackchan-gateway] Aborting inactivity turn: device ${device.id} failed liveness probe (half-open disconnect)`);
           }
           resetIfOwner();

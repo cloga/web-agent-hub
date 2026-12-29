@@ -54,7 +54,8 @@ export function createStreamingSpeaker({
   let ttsFirstMs = null;
 
   const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
-  const internalAbort = new AbortController();
+  const internalAbort = new AbortController(), settleAbort = new AbortController();
+  internalAbort.signal.addEventListener('abort', () => { if (!settleAbort.signal.aborted) settleAbort.abort(internalAbort.signal.reason); }, { once: true });
   const onExternalAbort = () => {
     if (!internalAbort.signal.aborted) internalAbort.abort(signal?.reason || new Error('Aborted'));
     notifyWorker();
@@ -116,8 +117,8 @@ export function createStreamingSpeaker({
           if (isStaleEpoch()) return false;
           bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
           if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_start', bidiSubtitle));
-          await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, effectiveSignal);
-          return !(bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
+          await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
+          return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
         },
         onFirstPacket: ({ firstPacketMs }) => {
           if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
@@ -337,7 +338,7 @@ export function createStreamingSpeaker({
             if (prepared.error) {
               recordTtsFailure(prepared.error);
             } else if (prepared.audio?.length > 0) {
-              await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, effectiveSignal);
+              await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
               if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
               if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
@@ -491,6 +492,7 @@ export function createStreamingSpeaker({
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
+    if (!settleAbort.signal.aborted) settleAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));
     bidi?.interrupt?.();
     if (activeStreamAbort && !activeStreamAbort.signal.aborted) {
       activeStreamAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));

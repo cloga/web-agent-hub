@@ -1040,6 +1040,46 @@ test('first-syllable guard: buildLeadInSilencePcm16, waitForTtsStartSettle, tts:
   assert.ok(bStart >= 0 && bStart < bEmo && bEmo < bBin);
   assert.ok(bufEvents[bBin].at - bufEvents[bStart].at >= 55, 'buffered streamingSpeaker path must enforce settle gap');
 
+  // 4b. Buffered path wakes promptly on notifyTool during ttsStartAudioDelayMs settle sleep (zero blind audio)
+  const bufSuppressEvents = [];
+  const devBufSup = {
+    id: 'dev-buf-sup',
+    audioFormat: 'opus',
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: {
+      readyState: 'open',
+      sendJson(msg) { bufSuppressEvents.push({ kind: 'json', at: Date.now(), msg }); },
+      sendBinary(buf) { bufSuppressEvents.push({ kind: 'bin', at: Date.now(), len: buf.length }); },
+    },
+  };
+  const bufSupSpeaker = createStreamingSpeaker({
+    device: devBufSup,
+    speechProvider: {
+      configured: true,
+      async synthesize() { return { audio: Buffer.from('BUF'), contentType: 'audio/ogg' }; },
+    },
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([0x78, 0x09])] },
+    downlinkPacing: true,
+    ttsStartAudioDelayMs: 400,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  bufSupSpeaker.pushDelta({ delta: '工具执行前缓冲路径正在等待起音缓冲间隙。' });
+  const waitBufStart = Date.now() + 1000;
+  while (!bufSuppressEvents.some((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'start') && Date.now() < waitBufStart) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const tSup0 = Date.now();
+  bufSupSpeaker.notifyTool({ phase: 'start', name: 'powershell', activeCount: 1, totalCount: 1 });
+  let fallbackRan = false;
+  await bufSupSpeaker.finish('工具完成后最终结论。', {
+    fallbackSpeak: async () => { fallbackRan = true; return { spokenSentences: 1, sentPackets: 1 }; },
+  });
+  const supElapsed = Date.now() - tSup0;
+  assert.equal(fallbackRan, true);
+  assert.equal(bufSuppressEvents.filter((e) => e.kind === 'bin').length, 0, 'suppressed buffered turn must emit 0 audio packets');
+  assert.ok(supElapsed < 200, `buffered settle wait must wake promptly on notifyTool (<200ms vs 400ms delay), got ${supElapsed}ms`);
+
   // 5. speakToDevice also sends tts:start BEFORE llm:emotion and setFeedbackState
   const dev2Events = [];
   const dev2 = {

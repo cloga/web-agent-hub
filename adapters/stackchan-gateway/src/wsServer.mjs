@@ -349,11 +349,11 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode === OP.TEXT || opcode === OP.BINARY) {
-        markAlive();
         if (fragOpcode !== null) {
           conn.close(1002, 'Unexpected new data frame during fragmentation');
           return;
         }
+        markAlive();
         if (fin) {
           conn.emit(opcode === OP.TEXT ? 'text' : 'binary', opcode === OP.TEXT ? payload.toString('utf8') : payload);
         } else {
@@ -365,7 +365,6 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode === OP.CONT) {
-        markAlive();
         if (fragOpcode === null) {
           conn.close(1002, 'Unexpected continuation frame');
           return;
@@ -375,6 +374,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
           conn.close(1009, 'Message too big');
           return;
         }
+        markAlive();
         fragChunks.push(payload);
         if (fin) {
           const assembled = Buffer.concat(fragChunks, fragBytes);
