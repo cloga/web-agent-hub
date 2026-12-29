@@ -13,6 +13,9 @@ import {
   isPublicOrProxiedRequest,
   isRequestHttps,
   resolveDeviceVisionUrl,
+  safeTokenEqual,
+  signOtaDownloadParams,
+  verifyOtaDownloadSignature,
 } from './httpSecurity.mjs';
 
 export const MAX_HTTP_BODY_BYTES = 1024 * 1024;
@@ -26,14 +29,10 @@ export {
   isPublicOrProxiedRequest,
   isRequestHttps,
   resolveDeviceVisionUrl,
+  safeTokenEqual,
+  signOtaDownloadParams,
+  verifyOtaDownloadSignature,
 };
-
-export function safeTokenEqual(provided, expected) {
-  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
 
 export function extractBearerToken(authHeader) {
   const match = typeof authHeader === 'string' ? authHeader.match(/^\s*Bearer\s+(.+?)\s*$/i) : null;
@@ -241,18 +240,28 @@ function formatClientAddr(req) {
   return sanitizeLogField(req?.socket?.remoteAddress || 'unknown', 64) || 'unknown';
 }
 
-function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = new Set(), logger = console, endpoint = '/xiaozhi/ota/' } = {}) {
+function checkOtaRequestAuth(req, res, reqUrl, {
+  otaToken = '',
+  allowedMacSet = new Set(),
+  logger = console,
+  endpoint = '/xiaozhi/ota/',
+  allowDirectPrivateLanWithoutToken = true,
+} = {}) {
   const client = formatClientAddr(req);
+  const isDirectLan = isDirectPrivateLanRequest(req, { allowProtoOnlyHeader: true });
   if (otaToken) {
     const candidate = extractBearerToken(req.headers.authorization)
       || String(req.headers['x-ota-token'] || '').trim()
       || String(reqUrl.searchParams.get('token') || '').trim();
-    if (!safeTokenEqual(candidate, otaToken)) {
+    const tokenOk = safeTokenEqual(candidate, otaToken);
+    // ESP32 firmware Ota::CheckVersion() and Hub lan_ota_url do not send STACKCHAN_OTA_TOKEN.
+    // Allow tokenless direct private-LAN checks while still rejecting wrong tokens and all proxied/public requests.
+    if (!tokenOk && !(allowDirectPrivateLanWithoutToken && isDirectLan && !candidate)) {
       logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 401 (unauthorized) from=${client}`);
       sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
       return false;
     }
-  } else if (!isDirectPrivateLanRequest(req, { allowProtoOnlyHeader: true })) {
+  } else if (!isDirectLan) {
     logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 403 (non-private or proxied client) from=${client}`);
     sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
     return false;
@@ -280,27 +289,6 @@ function notifyOtaTransferState() {
   }
 }
 
-const OTA_DOWNLOAD_SIG_TTL_MS = 15 * 60 * 1000;
-
-export function signOtaDownloadParams(otaToken, { nowMs = Date.now(), ttlMs = OTA_DOWNLOAD_SIG_TTL_MS } = {}) {
-  if (typeof otaToken !== 'string' || !otaToken) return '';
-  const exp = Math.floor((nowMs + ttlMs) / 1000);
-  const sig = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
-  return `exp=${exp}&sig=${sig}`;
-}
-
-export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now() } = {}) {
-  if (!reqUrl || typeof otaToken !== 'string' || !otaToken) return false;
-  const rawExp = String(reqUrl.searchParams.get('exp') || '').trim();
-  const sig = String(reqUrl.searchParams.get('sig') || '').trim().toLowerCase();
-  if (!/^\d{10,12}$/.test(rawExp) || !/^[0-9a-f]{32}$/.test(sig)) return false;
-  const exp = Number(rawExp);
-  const nowSec = Math.floor(nowMs / 1000);
-  if (!Number.isSafeInteger(exp) || exp < nowSec || exp > nowSec + 24 * 60 * 60) return false;
-  const expected = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
-  return safeTokenEqual(sig, expected);
-}
-
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
   if (!isDirectPrivateLanRequest(req)) return false;
   const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
@@ -325,7 +313,13 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
       logger?.warn?.(`[stackchan-ota] /xiaozhi/ota/app.bin rejected 403 (non-private or proxied client) from=${client}`);
       return sendJson(res, 403, { ok: false, error: 'OTA download requires private LAN or signed URL' });
     }
-    if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken: otaConfig.otaToken, allowedMacSet: new Set(), logger, endpoint: '/xiaozhi/ota/app.bin' })) return;
+    if (!checkOtaRequestAuth(req, res, reqUrl, {
+      otaToken: otaConfig.otaToken,
+      allowedMacSet: new Set(),
+      logger,
+      endpoint: '/xiaozhi/ota/app.bin',
+      allowDirectPrivateLanWithoutToken: false,
+    })) return;
   }
   const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
   if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
