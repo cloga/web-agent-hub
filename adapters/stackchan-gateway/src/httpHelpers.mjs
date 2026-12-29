@@ -4,35 +4,17 @@ import fs from 'node:fs';
 import { buildOtaFirmwarePayload } from './audioCodec.mjs';
 import { handleControlVoiceprints } from './speakerProfile.mjs';
 import {
-  LOOPBACK_ADDRS,
-  isPrivateOrLoopbackAddress,
-  isPrivateOrLoopbackHostname,
-  parseHostHeader,
-  hasReverseProxyHeaders,
-  isDirectLoopbackRequest,
-  isDirectPrivateLanRequest,
-  isPublicOrProxiedRequest,
-  isRequestHttps,
-  resolveDeviceVisionUrl,
-  safeTokenEqual,
-  signOtaDownloadParams,
-  verifyOtaDownloadSignature,
+  LOOPBACK_ADDRS, isPrivateOrLoopbackAddress, isPrivateOrLoopbackHostname, parseHostHeader,
+  hasReverseProxyHeaders, isDirectLoopbackRequest, isDirectPrivateLanRequest, isPublicOrProxiedRequest,
+  isRequestHttps, resolveClientRemoteAddress, resolveDeviceVisionUrl, safeTokenEqual,
+  signOtaDownloadParams, verifyOtaDownloadSignature,
 } from './httpSecurity.mjs';
 
 export const MAX_HTTP_BODY_BYTES = 1024 * 1024;
 export {
-  LOOPBACK_ADDRS,
-  isPrivateOrLoopbackAddress,
-  isPrivateOrLoopbackHostname,
-  hasReverseProxyHeaders,
-  isDirectLoopbackRequest,
-  isDirectPrivateLanRequest,
-  isPublicOrProxiedRequest,
-  isRequestHttps,
-  resolveDeviceVisionUrl,
-  safeTokenEqual,
-  signOtaDownloadParams,
-  verifyOtaDownloadSignature,
+  LOOPBACK_ADDRS, isPrivateOrLoopbackAddress, isPrivateOrLoopbackHostname, hasReverseProxyHeaders,
+  isDirectLoopbackRequest, isDirectPrivateLanRequest, isPublicOrProxiedRequest, isRequestHttps,
+  resolveClientRemoteAddress, resolveDeviceVisionUrl, safeTokenEqual, signOtaDownloadParams, verifyOtaDownloadSignature,
 };
 
 export function extractBearerToken(authHeader) {
@@ -238,7 +220,7 @@ function sanitizeLogField(value, maxLen = 64) {
 }
 
 function formatClientAddr(req) {
-  return sanitizeLogField(req?.socket?.remoteAddress || 'unknown', 64) || 'unknown';
+  return sanitizeLogField(resolveClientRemoteAddress(req) || 'unknown', 64) || 'unknown';
 }
 
 function checkOtaRequestAuth(req, res, reqUrl, {
@@ -301,7 +283,7 @@ function isPrivateLanHostUrl(rawUrl) {
 
 function isDirectDualEntryLanOta(req, otaConfig = {}) {
   if (!isDirectPrivateLanRequest(req) || !isPrivateLanHostUrl(otaConfig?.lanUrl)) return false;
-  const remote = String(req?.socket?.remoteAddress || '').trim().toLowerCase().replace(/^::ffff:/, '');
+  const remote = resolveClientRemoteAddress(req).toLowerCase().replace(/^::ffff:/, '');
   if (!remote || remote === '::1' || remote.startsWith('127.')) return false;
   const reqHost = parseHostHeader(req?.headers?.host);
   const h = String(reqHost?.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');

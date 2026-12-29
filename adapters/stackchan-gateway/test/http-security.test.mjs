@@ -444,3 +444,45 @@ test('gateway dynamically advertises per-connection /vision/explain URL for LAN 
     token: 'dev-tok-dual',
   });
 });
+
+test('resolveClientRemoteAddress enforces loopback + STACKCHAN_PROXY_SECRET + valid IP literal (#1242)', async () => {
+  const { resolveClientRemoteAddress, PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } = await import('../src/httpSecurity.mjs');
+  const secret = '0123456789abcdef0123456789abcdef';
+  const prevSecret = process.env.STACKCHAN_PROXY_SECRET;
+  process.env.STACKCHAN_PROXY_SECRET = secret;
+  try {
+    // 1. Valid loopback socket + matching secret -> trusts real peer IP (e.g. direct LAN robot 192.168.31.81)
+    const trustedLan = {
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '192.168.31.150:18790', [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: '::ffff:192.168.31.81' },
+    };
+    assert.equal(resolveClientRemoteAddress(trustedLan), '::ffff:192.168.31.81');
+    assert.equal(isDirectPrivateLanRequest(trustedLan), true);
+
+    // 2. Valid loopback socket + matching secret forwarding public IP -> rejects private-LAN classification!
+    const trustedPublic = {
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '192.168.31.150:18790', [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: '203.0.113.42' },
+    };
+    assert.equal(resolveClientRemoteAddress(trustedPublic), '203.0.113.42');
+    assert.equal(isDirectPrivateLanRequest(trustedPublic), false);
+
+    // 3. Wrong secret or non-loopback socket or malformed IP -> falls back strictly to raw socket.remoteAddress
+    assert.equal(resolveClientRemoteAddress({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { [PROXY_AUTH_HEADER]: 'wrong-secret', [PROXY_CLIENT_IP_HEADER]: '192.168.31.81' },
+    }), '127.0.0.1');
+    assert.equal(resolveClientRemoteAddress({
+      socket: { remoteAddress: '203.0.113.9' },
+      headers: { [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: '192.168.31.81' },
+    }), '203.0.113.9');
+    assert.equal(resolveClientRemoteAddress({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: 'not-an-ip' },
+    }), '127.0.0.1');
+  } finally {
+    if (prevSecret === undefined) delete process.env.STACKCHAN_PROXY_SECRET;
+    else process.env.STACKCHAN_PROXY_SECRET = prevSecret;
+  }
+});
+
