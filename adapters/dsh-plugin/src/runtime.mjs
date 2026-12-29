@@ -19,9 +19,10 @@ import { evaluateDshHostActionApproval, isApprovalOrBoundaryQuestion, resolveDsh
 import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
+import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.139';
+export const RUNTIME_VERSION = '0.2.140';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -462,7 +463,13 @@ export function createCordisRunner(ctx) {
   const handles = new Map(); // dshSessionId -> AgentHandle
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const activeByQueueKey = new Map(); // queueKey -> { agent, signal, isSuperMasterAsk }
-  const registeredHubTools = new Map();
+  const hubToolRegistry = createHubToolRegistry({
+    activeByDshSession,
+    isReadonlyDiagnosticTool,
+    isRestrictedToolMode,
+    isDshReadonlyTool,
+    formatHubToolError,
+  });
   const appliedPermissions = new Map();
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
@@ -475,7 +482,7 @@ export function createCordisRunner(ctx) {
     if (handle && handle.agent === agent) {
       handles.delete(id);
     }
-    registeredHubTools.delete(id);
+    hubToolRegistry.disposeSession(id, { agent, disposeTracked: false });
     appliedPermissions.delete(id);
   });
 
@@ -499,69 +506,8 @@ export function createCordisRunner(ctx) {
     }
   }
 
-  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools, turnBound) {
-    if (!toolsSvc || typeof toolsSvc.register !== 'function' || !Array.isArray(hubTools)) {
-      return;
-    }
-    const registered = registeredHubTools.get(dshSessionId) || new Map();
-    registeredHubTools.set(dshSessionId, registered);
-    const wanted = new Set(hubTools.filter(Boolean).map((spec) => spec.name));
-    // Keep an old model step's captured definition bound to its own interactive turn.
-    for (const [name, { dispose, turnBound: wasTurnBound }] of registered) {
-      if (wanted.has(name) && !turnBound && !wasTurnBound) continue;
-      if (typeof dispose === 'function') dispose();
-      registered.delete(name);
-    }
-    for (const spec of hubTools) {
-      if (!spec || !spec.name) continue;
-      if (registered.has(spec.name)) continue;
-      if (typeof toolsSvc.get === 'function' && toolsSvc.get(spec.name)) continue;
-      const toolName = spec.name;
-      try {
-        const dispose = toolsSvc.register({
-          name: toolName,
-          description: spec.description || toolName,
-          parameters: spec.parameters || { type: 'object', properties: {} },
-          output: {
-            schema: { type: 'string' },
-            render: (_args, value) => [
-              { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? '') },
-            ],
-          },
-          environment: 'independent',
-          execute: async (args) => {
-            const active = activeByDshSession.get(dshSessionId);
-            if (spec.turnBound && !active?.ownsTool?.(spec)) {
-              return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
-            }
-            if (isReadonlyDiagnosticTool(toolName) && (!active || active.allowReadonlyDiagnostics !== true || active.executionMode === 'no_tools')) {
-              return JSON.stringify({ ok: false, code: 'READONLY_POLICY_DENIED', error: 'Read-only policy denied this tool. Continue using read-only tools.' });
-            }
-            if (active && isRestrictedToolMode(active)
-              && (active.executionMode === 'no_tools'
-                || (!isDshReadonlyTool(toolName) && !(active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName))))) {
-              return JSON.stringify({
-                ok: false,
-                code: 'READONLY_POLICY_DENIED',
-                error: 'Read-only policy denied this tool. Continue using read-only tools.',
-              });
-            }
-            const liveSpec = (!turnBound && active && Array.isArray(active.hubTools)
-              ? active.hubTools.find((t) => t && t.name === toolName)
-              : null) || spec;
-            try {
-              const res = await liveSpec.execute(args || {});
-              return typeof res === 'string' ? res : JSON.stringify(res);
-            } catch (err) {
-              return formatHubToolError(err);
-            }
-          },
-        });
-        registered.set(toolName, { dispose, turnBound, boundTool: spec.turnBound ? spec : null });
-      } catch (err) {
-        throw new Error(`Failed to register DSH Hub tool ${toolName}: ${err && err.message ? err.message : err}`, { cause: err });
-      }
-    }
+  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools, turnBound, agent = null, scopeCtx = null) {
+    hubToolRegistry.register(toolsSvc, dshSessionId, hubTools, turnBound, agent, scopeCtx);
   }
 
   async function applyDshPermissionPolicy(agent, dshSessionId, policy) {
@@ -664,8 +610,8 @@ export function createCordisRunner(ctx) {
       if (turnBound && typeof live.whenIdle === 'function') {
         await withAbortSignal(() => live.whenIdle(), interactiveSignal);
       }
-      const liveTools = (live.ctx && live.ctx.tools) || live.tools || null;
-      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound);
+      const liveTools = resolveAgentToolsService(live);
+      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound, live, live.ctx || null);
       const { effectiveReasoningEffort, effortFallback } = applyModelSelection(live);
       const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
       if (options.onSettingsApplied) {
@@ -683,7 +629,7 @@ export function createCordisRunner(ctx) {
       ...(effectiveSelection ? { agentOptions: effectiveSelection } : {}),
       ...(hasPresets || hasHubTools
         ? {
-          setup: async (agentCtx) => {
+          setup: async (agentCtx, agent) => {
             if (hasPresets) {
               const currentPresets = getService('agentPresets');
               if (currentPresets && typeof currentPresets.mount === 'function') {
@@ -692,7 +638,7 @@ export function createCordisRunner(ctx) {
             }
             if (hasHubTools && agentCtx) {
               const agentTools = (typeof agentCtx.get === 'function' ? agentCtx.get('tools') : undefined) || agentCtx.tools;
-              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools, turnBound);
+              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools, turnBound, agent || null, agentCtx);
             }
           },
         }
@@ -760,10 +706,7 @@ export function createCordisRunner(ctx) {
       activeByDshSession.clear();
       activeByQueueKey.clear();
       appliedPermissions.clear();
-      for (const tools of registeredHubTools.values()) {
-        for (const { dispose } of tools.values()) if (typeof dispose === 'function') dispose();
-      }
-      registeredHubTools.clear();
+      hubToolRegistry.disposeAll();
       await Promise.allSettled(
         [...pending.map((h) => (typeof h.dispose === 'function' ? h.dispose() : Promise.resolve())), ...askTurns],
       );
@@ -916,17 +859,10 @@ export function createCordisRunner(ctx) {
       } finally {
         if (isEphemeralTurn) {
           activeAsks.delete(pending);
-          for (const entry of (registeredHubTools.get(dshSessionId)?.values() || [])) if (typeof entry?.dispose === 'function') entry.dispose();
-          registeredHubTools.delete(dshSessionId);
+          hubToolRegistry.disposeSession(dshSessionId);
         }
         // A live agent can outlast this runner during a by-turn runtime upgrade.
-        const registry = registeredHubTools.get(dshSessionId);
-        for (const tool of boundTools) {
-          const entry = registry?.get(tool.name);
-          if (entry?.boundTool !== tool) continue;
-          registry.delete(tool.name);
-          if (typeof entry.dispose === 'function') entry.dispose();
-        }
+        hubToolRegistry.releaseBoundTools(dshSessionId, boundTools);
       }
 
       async function execute() {
@@ -987,7 +923,7 @@ export function createCordisRunner(ctx) {
           ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
           : null;
         const dshToolNames = new Map();
-        const ownHubNames = new Set((registeredHubTools.get(dshSessionId) || new Map()).keys());
+        const ownHubNames = hubToolRegistry.getOwnToolNames(dshSessionId);
         let ownNativeTurn;
         let nativeEnded = false;
         const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;

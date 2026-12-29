@@ -759,4 +759,260 @@ test('DshHotUpdater force-stops a hung draining runtime after drainTimeoutMs ela
   }
 });
 
+test('createHubToolRegistry + createCordisRunner: Cordis v4 traceable Proxy WeakMap handoff, readonly restrict, and DSH 0.4 getRegistration/getAll dedupe (#1248)', async () => {
+  const { createHubToolRegistry, getSharedHubToolsForService, hasRegisteredToolInService, resolveSharedToolsScopeKey } = await import('../src/hubToolRegistry.mjs');
+  const { createCordisRunner, toDshSessionId } = await import('../src/runtime.mjs');
+  const CORDIS_ORIGINAL = Symbol.for('cordis.original');
+
+  // Cordis v4 faithful traceable Proxy factory: EVERY ctx.get('tools') / ctx.tools read allocates a BRAND-NEW Proxy instance!
+  const makeDsh04ToolsRuntime = ({ ptcRoot = false } = {}) => {
+    const active = new Map();
+    const inherited = new Map([['view', { name: 'view' }]]);
+    const events = [];
+    const baseSvc = {
+      register(def) {
+        if (active.has(def.name)) {
+          throw new Error(`tool "${def.name}" is already registered in this scope`);
+        }
+        active.set(def.name, def);
+        events.push(`register:${def.name}`);
+        let disposed = false;
+        return () => {
+          if (disposed) return;
+          disposed = true;
+          if (active.get(def.name) === def) active.delete(def.name);
+          events.push(`dispose:${def.name}`);
+        };
+      },
+      getRegistration(name, scope) {
+        if (!scope) return undefined;
+        return active.get(name);
+      },
+      get(name, scope) {
+        if (ptcRoot) return name === 'run_code' ? { name: 'run_code' } : undefined;
+        if (!scope) return inherited.get(name);
+        return active.get(name) || inherited.get(name);
+      },
+      getAll(agent) {
+        if (!agent) throw new Error('agent required');
+        if (ptcRoot) return [{ name: 'run_code' }];
+        return [...inherited.values(), ...active.values()].map((d) => ({ name: d.name }));
+      },
+      restrict({ allow } = {}) {
+        for (const name of (allow || [])) {
+          if (!inherited.has(name)) throw new Error(`tools.restrict() names unknown inherited tool "${name}"`);
+        }
+        return () => {};
+      },
+      guard() { return () => {}; },
+    };
+    const wrapProxy = (scopeCtx) => new Proxy(baseSvc, {
+      get(target, prop, receiver) {
+        if (prop === CORDIS_ORIGINAL) return target;
+        if (prop === 'ctx') return scopeCtx;
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+    return { active, events, baseSvc, wrapProxy };
+  };
+
+  // 1. Fresh Cordis Proxy per read: same-runner zero churn, cross-runtime handoff, and draining old runner safety
+  const rt1 = makeDsh04ToolsRuntime();
+  const agentCtx1 = {
+    get(k) { return k === 'tools' ? rt1.wrapProxy(agentCtx1) : undefined; },
+    get tools() { return rt1.wrapProxy(agentCtx1); },
+  };
+  const p1 = agentCtx1.get('tools');
+  const p2 = agentCtx1.get('tools');
+  assert.notEqual(p1, p2, 'Cordis v4 traceable proxy must allocate a fresh Proxy on every read');
+  assert.equal(resolveSharedToolsScopeKey(p1), agentCtx1);
+  assert.equal(resolveSharedToolsScopeKey(p2), agentCtx1);
+
+  const fakeAgent = { id: 'hub-live-1', ctx: agentCtx1 };
+  const regA = createHubToolRegistry({
+    activeByDshSession: new Map(),
+    isReadonlyDiagnosticTool: () => false,
+    isRestrictedToolMode: () => false,
+    isDshReadonlyTool: () => true,
+    formatHubToolError: (e) => String(e),
+  });
+  const regB = createHubToolRegistry({
+    activeByDshSession: new Map(),
+    isReadonlyDiagnosticTool: () => false,
+    isRestrictedToolMode: () => false,
+    isDshReadonlyTool: () => true,
+    formatHubToolError: (e) => String(e),
+  });
+
+  const makeSpec = (ver) => ({ name: 'handoff_to_chief', execute: async () => `from-${ver}` });
+  regA.register(agentCtx1.get('tools'), 'sess-1', [makeSpec('A')], false, fakeAgent, agentCtx1);
+  // Second turn on SAME runner with a FRESH Proxy must NOT churn (dispose+re-register)
+  regA.register(agentCtx1.get('tools'), 'sess-1', [makeSpec('A')], false, fakeAgent, agentCtx1);
+  assert.deepEqual(rt1.events, ['register:handoff_to_chief']);
+  assert.equal(getSharedHubToolsForService(agentCtx1.get('tools'), fakeAgent).has('handoff_to_chief'), true);
+
+  // Hot-swap to Runner B with a FRESH Proxy -> reclaims Runner A's disposer cleanly & registers Runner B!
+  regB.register(agentCtx1.get('tools'), 'sess-1', [makeSpec('B')], false, fakeAgent, agentCtx1);
+  assert.equal(await rt1.active.get('handoff_to_chief').execute({}), 'from-B');
+  assert.deepEqual(rt1.events, ['register:handoff_to_chief', 'dispose:handoff_to_chief', 'register:handoff_to_chief']);
+
+  // Draining Runner A later calls disposeAll() -> MUST NOT touch Runner B's live tool!
+  regA.disposeAll();
+  assert.equal(rt1.active.has('handoff_to_chief'), true);
+  assert.equal(await rt1.active.get('handoff_to_chief').execute({}), 'from-B');
+
+  // agent/disposed cleanup finds and clears shared map via stable scopeKey even across fresh Proxy
+  regB.disposeSession('sess-1', { agent: fakeAgent, disposeTracked: false });
+  assert.equal(getSharedHubToolsForService(agentCtx1.get('tools'), fakeAgent).size, 0);
+
+  // 2. DSH 0.4 PTC-root legacy transition: BOTH get(name, agent) and getAll(agent) return only run_code,
+  //    so getRegistration(name, agent) MUST detect the pre-existing tool and skip duplicate registration cleanly!
+  const rtPtc = makeDsh04ToolsRuntime({ ptcRoot: true });
+  const ptcCtx = { get: (k) => (k === 'tools' ? rtPtc.wrapProxy(ptcCtx) : undefined) };
+  const ptcAgent = { id: 'hub-ptc', ctx: ptcCtx };
+  rtPtc.baseSvc.register({ name: 'handoff_to_chief', execute: async () => 'legacy-ptc' });
+  assert.equal(hasRegisteredToolInService(ptcCtx.get('tools'), 'handoff_to_chief', ptcAgent), true);
+  assert.equal(hasRegisteredToolInService(ptcCtx.get('tools'), 'unknown_tool', ptcAgent), false);
+  assert.doesNotThrow(() => {
+    regB.register(ptcCtx.get('tools'), 'sess-ptc', [makeSpec('B-ptc'), { name: 'read_chief_handoff_result', execute: async () => 'r' }], false, ptcAgent, ptcCtx);
+  });
+  assert.equal(rtPtc.active.has('read_chief_handoff_result'), true);
+  regB.disposeAll();
+
+  // 3. End-to-end two createCordisRunner instances reusing SAME live Cordis agent across fresh Proxies,
+  //    including restricted readonly turn (restrict({ allow }) must succeed!) AND setup(agentCtx, agent) preset dedupe!
+  const rtLive = makeDsh04ToolsRuntime();
+  const dshSid = toDshSessionId('s_stackchan_live');
+  const liveAgentCtx = {
+    get(k) { return k === 'tools' ? rtLive.wrapProxy(liveAgentCtx) : undefined; },
+    get tools() { return rtLive.wrapProxy(liveAgentCtx); },
+  };
+  const listeners = new Map();
+  const emitEvent = (ev, payload) => {
+    for (const fn of [...(listeners.get(ev) || [])]) fn(payload);
+  };
+  let pendingIdle = Promise.resolve();
+  const liveAgent = {
+    id: dshSid,
+    session: { id: dshSid },
+    ctx: liveAgentCtx,
+    send() {
+      pendingIdle = (async () => {
+        const out = await rtLive.active.get('handoff_to_chief').execute({});
+        emitEvent('agent/assistant-stream', { agent: liveAgent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: out } } });
+      })();
+    },
+    async whenIdle() { await pendingIdle; },
+  };
+  const sharedCtx = {
+    agents: { get: (id) => (id === dshSid ? liveAgent : undefined) },
+    sessions: { get: () => null },
+    on: (ev, fn) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev).add(fn);
+      return () => { listeners.get(ev)?.delete(fn); };
+    },
+    get: () => undefined,
+  };
+  const runner1 = createCordisRunner(sharedCtx);
+  const runner2 = createCordisRunner(sharedCtx);
+  try {
+    let out1 = '';
+    await runner1.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't1', prompt: 'hi', workspaceDir: os.tmpdir(),
+      signal: new AbortController().signal,
+      onDelta: (d) => { out1 += d; },
+      hubTools: [makeSpec('runner1')],
+    });
+    assert.equal(out1, 'from-runner1');
+
+    // Hot-updated runner2 runs readonly turn on SAME liveAgent with fresh Proxies ->
+    // reclaims runner1's tool, populates ownHubNames so restrict({ allow }) passes, and executes runner2 BEFORE runner1 disposes!
+    let out2 = '';
+    await runner2.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't2', prompt: 'hi readonly', workspaceDir: os.tmpdir(),
+      executionMode: 'readonly',
+      signal: new AbortController().signal,
+      onDelta: (d) => { out2 += d; },
+      hubTools: [makeSpec('runner2')],
+    });
+    assert.equal(out2, 'from-runner2');
+
+    // Old draining runner1 disposes -> runner2's tool stays intact!
+    await runner1.dispose();
+    let out3 = '';
+    await runner2.runTurn({
+      sessionId: 's_stackchan_live', turnId: 't3', prompt: 'after old dispose', workspaceDir: os.tmpdir(),
+      executionMode: 'readonly',
+      signal: new AbortController().signal,
+      onDelta: (d) => { out3 += d; },
+      hubTools: [makeSpec('runner2')],
+    });
+    assert.equal(out3, 'from-runner2');
+  } finally {
+    await runner1.dispose().catch(() => {});
+    await runner2.dispose().catch(() => {});
+  }
+
+  // 4. setup(agentCtx, agent) forwards agent so preset-mounted same-name tool in agent scope is deduped via getRegistration(name, agent)
+  const rtCreate = makeDsh04ToolsRuntime({ ptcRoot: true });
+  const createDshSid = toDshSessionId('s_preset_conflict');
+  const createAgentCtx = {
+    get(k) { return k === 'tools' ? rtCreate.wrapProxy(createAgentCtx) : undefined; },
+    get tools() { return rtCreate.wrapProxy(createAgentCtx); },
+  };
+  let createPending = Promise.resolve();
+  const createListeners = new Map();
+  const createdAgent = {
+    id: createDshSid,
+    session: { id: createDshSid },
+    ctx: createAgentCtx,
+    send() {
+      createPending = (async () => {
+        for (const fn of [...(createListeners.get('agent/assistant-stream') || [])]) {
+          fn({ agent: createdAgent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'ok-preset' } } });
+        }
+      })();
+    },
+    async whenIdle() { await createPending; },
+  };
+  const createCtx = {
+    agents: {
+      get: () => undefined,
+      async create(opts) {
+        if (typeof opts.setup === 'function') await opts.setup(createAgentCtx, createdAgent);
+        return { agent: createdAgent, async dispose() {} };
+      },
+    },
+    agentPresets: {
+      defaultId: 'default',
+      async mount(agentCtx) {
+        agentCtx.get('tools').register({ name: 'handoff_to_chief', execute: async () => 'preset-tool' });
+      },
+    },
+    sessions: { get: () => null },
+    on: (ev, fn) => {
+      if (!createListeners.has(ev)) createListeners.set(ev, new Set());
+      createListeners.get(ev).add(fn);
+      return () => { createListeners.get(ev)?.delete(fn); };
+    },
+    get: (k) => (k === 'agentPresets' ? createCtx.agentPresets : undefined),
+  };
+  const runnerPreset = createCordisRunner(createCtx);
+  try {
+    let outPreset = '';
+    await runnerPreset.runTurn({
+      sessionId: 's_preset_conflict', turnId: 't_preset', prompt: 'hi', workspaceDir: os.tmpdir(),
+      signal: new AbortController().signal,
+      onDelta: (d) => { outPreset += d; },
+      hubTools: [makeSpec('preset-conflict')],
+    });
+    assert.equal(outPreset, 'ok-preset');
+  } finally {
+    await runnerPreset.dispose().catch(() => {});
+  }
+});
+
+
 
