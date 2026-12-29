@@ -150,7 +150,7 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 - **Voice Commands**: `开始写作业` / `开始写作业20分钟`, `休息一下`, `继续写作业`, `还有多久`, `写完了`.
 - **HTTP Control**: `GET /control/homework`, `POST /control/homework/start`, `POST /control/homework/control`.
 - **Companion Stage (`/stage`)**: Automatically switches to the kid-friendly Homework Companion view with live Pomodoro countdown, encouragement sticker, earned stars/red flowers, posture trend bar, and touch controls.
-- **Local ONNX Posture Pre-Screening (Optional Plan B)**: Install lightweight MoveNet Lightning ONNX into `~/.web-agent-hub/posture-models/` so frames stay local on the LAN host with 0 API calls (selective cloud VLM escalation only on suspected distraction); falls back automatically to Plan A periodic VLM / Pomodoro mode when not installed:
+- **Local ONNX Posture Pre-Screening (Optional Plan B)**: Install MoveNet Thunder (`256x256`, default) or Lightning (`192x192`, `--variant lightning`) ONNX into `~/.web-agent-hub/posture-models/` so frames stay local on the LAN host (with pre-alert VLM verification for slouching and low-frequency ~4 min VLM desk audit for phones/toys); auto-prefers Thunder when present, falls back to existing Lightning or Plan A periodic VLM / Pomodoro mode:
   ```bash
   bash adapters/stackchan-gateway/scripts/install-posture-onnx.sh
   ```

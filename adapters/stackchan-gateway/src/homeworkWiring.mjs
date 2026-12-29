@@ -4,7 +4,8 @@ import { createHomeworkController, parseVlmPostureVerdict } from './homeworkBrid
 const VLM_POSTURE_PROMPT =
   '仅根据这张书桌画面判断孩子写作业状态，不要说多余的话，严格返回一行 JSON：'
   + '{"status":"focused|slouching|distracted|away","reason":"简短原因"}。'
-  + '正常低头写字算 focused；明显趴桌或贴近桌面算 slouching；玩手机/玩具/明显东张西望算 distracted；不在座位算 away。';
+  + '正常低头写字、看书或画画算 focused；明显趴桌、脸贴近桌面或严重歪头算 slouching；'
+  + '手拿或低头看手机/平板/玩具/课外书或明显东张西望算 distracted；不在座位算 away。';
 
 export function createGatewayHomeworkIntegration({
   options = {},
@@ -25,6 +26,7 @@ export function createGatewayHomeworkIntegration({
 } = {}) {
   const postureDetector = options.postureDetector || createOnnxPostureDetector({
     modelPath: options.postureModelPath ?? env.STACKCHAN_POSTURE_MODEL,
+    modelDir: options.postureModelDir ?? env.STACKCHAN_POSTURE_MODEL_DIR,
     enabled: options.onnxPosture ?? (env.STACKCHAN_ONNX_POSTURE !== 'false'),
     logger,
   });
@@ -165,6 +167,14 @@ export function createGatewayHomeworkIntegration({
     || typeof hubClient?.analyzeVision === 'function'
     || (typeof hubClient?.uploadAttachment === 'function' && typeof hubClient?.sendTurn === 'function');
 
+  const slouchPreAlertVlmVerify = options.slouchPreAlertVlmVerify
+    ?? (String(env.STACKCHAN_HOMEWORK_SLOUCH_VLM_VERIFY ?? '').trim().toLowerCase() !== 'false');
+  const rawAuditMs = options.vlmAuditIntervalMs ?? env.STACKCHAN_HOMEWORK_VLM_AUDIT_MS;
+  const parsedAuditMs = rawAuditMs !== undefined && rawAuditMs !== null && String(rawAuditMs).trim() !== ''
+    ? Number(rawAuditMs)
+    : undefined;
+  const vlmAuditIntervalMs = Number.isFinite(parsedAuditMs) ? Math.max(0, parsedAuditMs) : undefined;
+
   const controller = createHomeworkController({
     speakItem: ({ text, emotion = 'happy', signal = null }) => speak({ text, emotion, signal, skipFeedbackState: true }),
     setLed: (rgb) => hardwareCtrl?.setLed?.(rgb),
@@ -177,6 +187,8 @@ export function createGatewayHomeworkIntegration({
       stage?.updateHomework?.(snapshot);
     },
     getFocusSignal: () => audioFocus?.getActiveSignal?.(AUDIO_CHANNELS.CONTENT) || null,
+    slouchPreAlertVlmVerify,
+    ...(vlmAuditIntervalMs !== undefined ? { vlmAuditIntervalMs } : {}),
     ...(options.homework && typeof options.homework === 'object' ? options.homework : {}),
     logger,
   });

@@ -10,9 +10,14 @@ export const DEFAULT_POSTURE_MODEL_PATH = path.join(DEFAULT_POSTURE_MODEL_DIR, D
 export const DEFAULT_POSTURE_MODEL_URL =
   process.env.STACKCHAN_POSTURE_MODEL_URL?.trim()
   || 'https://huggingface.co/Xenova/movenet-singlepose-lightning/resolve/main/onnx/model.onnx';
+export const THUNDER_POSTURE_MODEL_FILE = 'movenet_singlepose_thunder_4.onnx';
+export const THUNDER_POSTURE_MODEL_PATH = path.join(DEFAULT_POSTURE_MODEL_DIR, THUNDER_POSTURE_MODEL_FILE);
+export const THUNDER_POSTURE_MODEL_URL =
+  process.env.STACKCHAN_POSTURE_MODEL_URL?.trim()
+  || 'https://huggingface.co/Xenova/movenet-singlepose-thunder/resolve/main/onnx/model.onnx';
 export const MOVENET_INPUT_SIZE = 192;
+export const MOVENET_THUNDER_INPUT_SIZE = 256;
 
-const EXPECTED_RGB_BYTES = MOVENET_INPUT_SIZE * MOVENET_INPUT_SIZE * 3;
 const HEAD_INDICES = [0, 1, 2, 3, 4];
 const SHOULDER_INDICES = [5, 6];
 const CORE_INDICES = [0, 1, 2, 3, 4, 5, 6];
@@ -219,7 +224,27 @@ export function analyzePoseKeypoints(keypoints, baseline = null, { strictness = 
   return result('focused', 'upright_or_writing');
 }
 
-export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, {
+export function inferModelInputSize(modelPath = '') {
+  const base = path.basename(String(modelPath || '').trim()).toLowerCase();
+  return base.includes('thunder') ? MOVENET_THUNDER_INPUT_SIZE : MOVENET_INPUT_SIZE;
+}
+
+export function resolvePostureModelPath(explicitPath = '', {
+  modelDir = DEFAULT_POSTURE_MODEL_DIR,
+  existsSyncImpl = existsSync,
+} = {}) {
+  const cleanExplicit = typeof explicitPath === 'string' ? explicitPath.trim() : '';
+  if (cleanExplicit) return cleanExplicit;
+  const dir = typeof modelDir === 'string' && modelDir.trim() ? modelDir.trim() : DEFAULT_POSTURE_MODEL_DIR;
+  const thunderPath = path.join(dir, THUNDER_POSTURE_MODEL_FILE);
+  if (existsSyncImpl(thunderPath)) return thunderPath;
+  const lightningPath = path.join(dir, DEFAULT_POSTURE_MODEL_FILE);
+  if (existsSyncImpl(lightningPath)) return lightningPath;
+  return thunderPath;
+}
+
+export function decodeJpegToRgbWithFfmpeg(jpegBuffer, {
+  inputSize = MOVENET_INPUT_SIZE,
   ffmpegPath = 'ffmpeg',
   timeoutMs = 4000,
   spawnImpl = spawn,
@@ -227,9 +252,13 @@ export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, {
   if (!jpegBuffer || (!Buffer.isBuffer(jpegBuffer) && !(jpegBuffer instanceof Uint8Array)) || jpegBuffer.length === 0) {
     return Promise.reject(new Error('Empty JPEG buffer'));
   }
+  const safeSize = Number.isInteger(Number(inputSize)) && Number(inputSize) >= 64 && Number(inputSize) <= 1024
+    ? Number(inputSize)
+    : MOVENET_INPUT_SIZE;
+  const expectedBytes = safeSize * safeSize * 3;
   const args = [
     '-hide_banner', '-loglevel', 'error', '-f', 'mjpeg', '-i', 'pipe:0',
-    '-vf', `scale=${MOVENET_INPUT_SIZE}:${MOVENET_INPUT_SIZE}:flags=bilinear`,
+    '-vf', `scale=${safeSize}:${safeSize}:flags=bilinear`,
     '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
   ];
 
@@ -258,9 +287,9 @@ export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, {
     child.on('error', (err) => finish(err));
     child.stdout.on('data', (chunk) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > EXPECTED_RGB_BYTES) {
+      if (stdoutBytes > expectedBytes) {
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        finish(new Error(`ffmpeg RGB24 output exceeded ${EXPECTED_RGB_BYTES} bytes`));
+        finish(new Error(`ffmpeg RGB24 output exceeded ${expectedBytes} bytes`));
         return;
       }
       stdoutChunks.push(chunk);
@@ -275,8 +304,8 @@ export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, {
         return;
       }
       const out = Buffer.concat(stdoutChunks);
-      if (out.length !== EXPECTED_RGB_BYTES) {
-        finish(new Error(`Unexpected RGB24 output size: expected ${EXPECTED_RGB_BYTES}, got ${out.length}`));
+      if (out.length !== expectedBytes) {
+        finish(new Error(`Unexpected RGB24 output size: expected ${expectedBytes}, got ${out.length}`));
         return;
       }
       finish(null, out);
@@ -285,6 +314,10 @@ export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, {
     child.stdin.on('error', () => { /* EPIPE if ffmpeg exits early; handled in close */ });
     child.stdin.end(Buffer.isBuffer(jpegBuffer) ? jpegBuffer : Buffer.from(jpegBuffer));
   });
+}
+
+export function decodeJpegToRgb192WithFfmpeg(jpegBuffer, opts = {}) {
+  return decodeJpegToRgbWithFfmpeg(jpegBuffer, { ...opts, inputSize: MOVENET_INPUT_SIZE });
 }
 
 function defaultLoadOnnxRuntime(extraSearchDir = DEFAULT_POSTURE_MODEL_DIR) {
@@ -297,7 +330,7 @@ function defaultLoadOnnxRuntime(extraSearchDir = DEFAULT_POSTURE_MODEL_DIR) {
   return null;
 }
 
-function resolveInputSpec(session) {
+function resolveInputSpec(session, fallbackSize = MOVENET_INPUT_SIZE) {
   const inputName = (Array.isArray(session?.inputNames) && session.inputNames[0]) || 'input';
   const rawMeta = session?.inputMetadata;
   const meta = Array.isArray(rawMeta)
@@ -307,35 +340,44 @@ function resolveInputSpec(session) {
   const tensorType = rawType.includes('float') ? 'float32' : (rawType.includes('uint8') ? 'uint8' : 'int32');
   const dims = Array.isArray(meta?.shape) ? meta.shape : (Array.isArray(meta?.dimensions) ? meta.dimensions : null);
   const isNchw = Boolean(dims && dims.length === 4 && Number(dims[1]) === 3 && Number(dims[3]) !== 3);
-  return { inputName, tensorType, isNchw };
+  let inputSize = fallbackSize;
+  if (dims && dims.length === 4) {
+    const dimH = Number(isNchw ? dims[2] : dims[1]);
+    const dimW = Number(isNchw ? dims[3] : dims[2]);
+    if (Number.isInteger(dimH) && dimH >= 64 && dimH <= 1024 && dimH === dimW) {
+      inputSize = dimH;
+    }
+  }
+  return { inputName, tensorType, isNchw, inputSize };
 }
 
-function buildInputTensor(ort, rgbBuf, { tensorType, isNchw }) {
+function buildInputTensor(ort, rgbBuf, { tensorType, isNchw, inputSize = MOVENET_INPUT_SIZE }) {
+  const expectedBytes = inputSize * inputSize * 3;
   const TypedArr = tensorType === 'float32' ? Float32Array : (tensorType === 'uint8' ? Uint8Array : Int32Array);
-  const data = new TypedArr(EXPECTED_RGB_BYTES);
+  const data = new TypedArr(expectedBytes);
   if (isNchw) {
-    const hw = MOVENET_INPUT_SIZE * MOVENET_INPUT_SIZE;
+    const hw = inputSize * inputSize;
     for (let p = 0; p < hw; p += 1) {
       data[p] = rgbBuf[p * 3];
       data[hw + p] = rgbBuf[p * 3 + 1];
       data[hw * 2 + p] = rgbBuf[p * 3 + 2];
     }
-    return new ort.Tensor(tensorType, data, [1, 3, MOVENET_INPUT_SIZE, MOVENET_INPUT_SIZE]);
+    return new ort.Tensor(tensorType, data, [1, 3, inputSize, inputSize]);
   }
-  for (let i = 0; i < EXPECTED_RGB_BYTES; i += 1) data[i] = rgbBuf[i];
-  return new ort.Tensor(tensorType, data, [1, MOVENET_INPUT_SIZE, MOVENET_INPUT_SIZE, 3]);
+  for (let i = 0; i < expectedBytes; i += 1) data[i] = rgbBuf[i];
+  return new ort.Tensor(tensorType, data, [1, inputSize, inputSize, 3]);
 }
 
 export function createOnnxPostureDetector({
-  modelPath = DEFAULT_POSTURE_MODEL_PATH, enabled = true, numThreads = 2,
+  modelPath = '', modelDir = DEFAULT_POSTURE_MODEL_DIR, enabled = true, numThreads = 2,
   loader = null, decodeJpeg = null, ffmpegPath = 'ffmpeg', skipFileCheck = false, logger = console,
 } = {}) {
-  const resolvedModelPath = typeof modelPath === 'string' && modelPath.trim()
-    ? modelPath.trim()
-    : DEFAULT_POSTURE_MODEL_PATH;
+  const resolvedModelPath = resolvePostureModelPath(modelPath, { modelDir });
+  let activeInputSize = inferModelInputSize(resolvedModelPath);
+  const variantOf = (size) => (size >= MOVENET_THUNDER_INPUT_SIZE ? 'thunder' : 'lightning');
   const fallback = (reason) => ({
     available: false, backend: 'vlm_only', modelPath: resolvedModelPath,
-    reason, analyzeFrame: null, close: async () => {},
+    modelVariant: 'none', inputSize: null, reason, analyzeFrame: null, close: async () => {},
   });
 
   if (!enabled) return fallback('disabled');
@@ -382,14 +424,16 @@ export function createOnnxPostureDetector({
   async function analyzeFrame(jpegBuffer, { baseline = null, strictness = 'balanced', timeoutMs = 4000 } = {}) {
     const t0 = Date.now();
     try {
-      const rgbBuf = typeof decodeJpeg === 'function'
-        ? await decodeJpeg(jpegBuffer, { ffmpegPath, timeoutMs })
-        : await decodeJpegToRgb192WithFfmpeg(jpegBuffer, { ffmpegPath, timeoutMs });
-      if (!rgbBuf || rgbBuf.length !== EXPECTED_RGB_BYTES) {
-        throw new Error(`Invalid decoded RGB24 buffer length: ${rgbBuf?.length ?? 0}`);
-      }
       const session = await getSession();
-      const spec = resolveInputSpec(session);
+      const spec = resolveInputSpec(session, activeInputSize);
+      activeInputSize = spec.inputSize;
+      const expectedBytes = spec.inputSize * spec.inputSize * 3;
+      const rgbBuf = typeof decodeJpeg === 'function'
+        ? await decodeJpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize })
+        : await decodeJpegToRgbWithFfmpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize });
+      if (!rgbBuf || rgbBuf.length !== expectedBytes) {
+        throw new Error(`Invalid decoded RGB24 buffer length: ${rgbBuf?.length ?? 0} (expected ${expectedBytes})`);
+      }
       const outputs = await session.run({ [spec.inputName]: buildInputTensor(ort, rgbBuf, spec) });
       const outName = (Array.isArray(session.outputNames) && session.outputNames[0])
         || Object.keys(outputs || {})[0];
@@ -402,6 +446,8 @@ export function createOnnxPostureDetector({
         ...analyzePoseKeypoints(keypoints, baseline, { strictness }),
         latencyMs: Date.now() - t0,
         backend: 'onnxruntime-movenet',
+        modelVariant: variantOf(spec.inputSize),
+        inputSize: spec.inputSize,
       };
     } catch (err) {
       logger?.warn?.(`[onnx-posture] frame analysis error: ${err?.message || err}`);
@@ -409,6 +455,8 @@ export function createOnnxPostureDetector({
         ok: false, status: 'unknown', needsVlmVerify: true, confidence: 0,
         metrics: null, reason: 'inference_error', latencyMs: Date.now() - t0,
         backend: 'onnxruntime-movenet',
+        modelVariant: variantOf(activeInputSize),
+        inputSize: activeInputSize,
       };
     }
   }
@@ -425,5 +473,14 @@ export function createOnnxPostureDetector({
     }
   }
 
-  return { available: true, backend: 'onnxruntime-movenet', modelPath: resolvedModelPath, reason: 'ok', analyzeFrame, close };
+  return {
+    available: true,
+    backend: 'onnxruntime-movenet',
+    modelPath: resolvedModelPath,
+    get modelVariant() { return variantOf(activeInputSize); },
+    get inputSize() { return activeInputSize; },
+    reason: 'ok',
+    analyzeFrame,
+    close,
+  };
 }

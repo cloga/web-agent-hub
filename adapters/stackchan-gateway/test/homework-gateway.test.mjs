@@ -727,3 +727,51 @@ test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy ch
   const resNoLegacy = await noLegacy.controller.runMonitorSample();
   assert.equal(resNoLegacy.status, 'unknown');
 });
+
+test('homeworkWiring wires STACKCHAN_HOMEWORK_SLOUCH_VLM_VERIFY and STACKCHAN_HOMEWORK_VLM_AUDIT_MS env controls (#1240)', async (t) => {
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  let visionCalls = 0;
+  let nowMs = 5_000_000;
+  const detector = {
+    available: true,
+    backend: 'onnxruntime-movenet',
+    modelVariant: 'thunder',
+    inputSize: 256,
+    reason: 'ok',
+    async analyzeFrame() { return { ok: true, status: 'focused', needsVlmVerify: false, reason: 'upright_or_writing' }; },
+    async close() {},
+  };
+
+  const integration = createGatewayHomeworkIntegration({
+    env: { STACKCHAN_HOMEWORK_SLOUCH_VLM_VERIFY: 'true', STACKCHAN_HOMEWORK_VLM_AUDIT_MS: '180000' },
+    options: {
+      postureDetector: detector,
+      captureHomeworkFrame: async () => fakeJpeg,
+      postHomeworkSummary: async () => ({ ok: true }),
+      homework: { calibrationDelayMs: 0, calibrationFrames: 0, localCheckIntervalMs: 60_000, vlmCheckIntervalMs: 50_000, tickIntervalMs: 60_000, now: () => nowMs },
+    },
+    speak: async () => {},
+    hubClient: {
+      async analyzeVision({ prompt }) {
+        visionCalls += 1;
+        assert.match(prompt, /手机\/平板\/玩具/);
+        return { ok: true, parsedJson: { status: 'focused', reason: '专心写字' } };
+      },
+    },
+    logger: { info() {}, log() {}, warn() {}, error() {} },
+  });
+  t.after(() => integration.destroy());
+
+  await integration.startHomework({ speakPrompt: false });
+  assert.equal(integration.getState().postureModelVariant, 'thunder');
+  assert.equal(integration.getState().postureInputSize, 256);
+
+  await integration.controller.runMonitorSample();
+  assert.equal(visionCalls, 0);
+  nowMs += 180_000;
+  const audited = await integration.controller.runMonitorSample();
+  assert.equal(visionCalls, 1);
+  assert.equal(audited.vlmAudit, true);
+  assert.equal(audited.status, 'focused');
+});
+
