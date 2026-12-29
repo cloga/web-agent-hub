@@ -776,3 +776,95 @@ test('gateway treats error-free Volcengine no_final_phrase as quiet silence (no 
     await gw.stop();
   }
 });
+
+test('gateway treats error-free Azure streaming no_final_phrase as quiet silence without REST fallback', async () => {
+  let restSttCalls = 0;
+  const fakeAsrManager = {
+    isAvailable: () => true,
+    resolveBackend: () => 'azure',
+    startSession() {
+      return {
+        backend: 'azure',
+        pushChunk() {},
+        async flush() {},
+        abort() {},
+        async finish() {
+          return {
+            ok: false,
+            text: '',
+            provider: 'azure-ws',
+            model: 'azure-ws-v1:zh-CN',
+            partialsCount: 1,
+            usedStreaming: true,
+            reason: 'no_final_phrase',
+            lastPartial: '咳',
+            metrics: {
+              provider: 'azure-ws',
+              model: 'azure-ws-v1:zh-CN',
+              usedStreaming: true,
+              fallbackUsed: false,
+              ok: false,
+              reason: 'no_final_phrase',
+              partialsCount: 1,
+              textChars: 0,
+            },
+          };
+        },
+      };
+    },
+  };
+  const speechProvider = {
+    configured: true,
+    provider: 'hub',
+    getAsrProvider: () => 'azure',
+    getTtsProvider: () => 'azure',
+    getLastAsrProvider: () => 'azure',
+    getLastTtsProvider: () => 'azure',
+    async transcribe() {
+      restSttCalls += 1;
+      return { text: '', provider: 'azure' };
+    },
+    async synthesize() {
+      return { audio: Buffer.from('FAKE_AUDIO'), contentType: 'audio/ogg' };
+    },
+  };
+  const gw = createStackChanGateway({
+    port: 0,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    speechProvider,
+    streamingAsrManager: fakeAsrManager,
+    audioCodec: {
+      async decodeOpusToPcm16(chunks) { return Buffer.concat(chunks); },
+      async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; },
+    },
+    logger: { info() {}, warn() {}, error() {}, log() {} },
+  });
+  const addr = await gw.start();
+  const dev = await connectWsClient({ port: addr.port, path: '/ws?deviceId=azure-nofinal-01' });
+  try {
+    dev.sendJson({ type: 'hello', version: 1, audio_params: { format: 'pcm', sample_rate: 16000, channels: 1 } });
+    await dev.waitForJson((m) => m.type === 'hello');
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    dev.sendBinary(Buffer.alloc(3200, 0x22));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+
+    const emptyStt = await dev.waitForJson((m) => m.type === 'stt');
+    assert.equal(emptyStt.text, '');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(restSttCalls, 0, 'Azure clean no_final_phrase must not trigger REST fallback');
+    assert.equal(dev.textMessages.some((m) => m.type === 'tts'), false);
+
+    const diag = gw.getDiagnostics();
+    assert.equal(diag.telemetry.sttErrors, 0);
+    assert.equal(diag.asrTelemetry.summary.failed, 0);
+    assert.equal(diag.asrTelemetry.summary.emptyCount, 1);
+    assert.equal(diag.recentFiltered.length, 1);
+    assert.equal(diag.recentFiltered[0].kind, 'noise_filter');
+    assert.equal(diag.recentFiltered[0].reason, 'no_final_phrase');
+    assert.equal(diag.recentFiltered[0].transcriptPreview, '咳');
+  } finally {
+    dev.close();
+    await gw.stop();
+  }
+});

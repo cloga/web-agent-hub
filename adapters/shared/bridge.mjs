@@ -2017,9 +2017,10 @@ export class WebAgentHubBridge {
       const isContinuationSuperseded = Boolean(fromHub && env.payload?.reason === 'continuation_merge');
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
-        if (isContinuationSuperseded && active.activityState) {
-          active.activityState.steeredOut = true;
-          active.activityState.supersededReason = 'continuation_merge';
+        const targetState = active.activityState || active;
+        if (isContinuationSuperseded && targetState && !targetState.workOrderId) {
+          targetState.steeredOut = true;
+          targetState.supersededReason = 'continuation_merge';
         }
         active.cancel();
         return;
@@ -2033,14 +2034,15 @@ export class WebAgentHubBridge {
           this._ackPendingTurn(env.turnId);
           const cancelSid = env.sessionId || deferred?.env?.sessionId || '';
           const cancelPid = deferred?.env?.payload?.participantId ? String(deferred.env.payload.participantId) : '';
+          const suppressDeferred = Boolean(isContinuationSuperseded && !deferred?.env?.payload?.workOrderId);
           if (cancelSid && !mutesFollowupEvents(deferred?.env?.payload)) {
             this.publishToSession(cancelSid, 'turn.error', env.turnId, {
-              message: isContinuationSuperseded ? '已合并续说内容' : '已取消排队中的任务',
-              ...(isContinuationSuperseded ? { steeredOut: true, supersededReason: 'continuation_merge' } : {}),
+              message: suppressDeferred ? '已合并续说内容' : '已取消排队中的任务',
+              ...(suppressDeferred ? { steeredOut: true, supersededReason: 'continuation_merge' } : {}),
               ...(cancelPid ? { participantId: cancelPid } : {}),
             });
           }
-          if (isContinuationSuperseded && cancelSid && deferred?.env?.payload?.reportFailureToHub && !this._isRelayOnlyTurn(deferred.env.payload, cancelSid)) {
+          if (suppressDeferred && cancelSid && deferred?.env?.payload?.reportFailureToHub && !this._isRelayOnlyTurn(deferred.env.payload, cancelSid)) {
             void this._persistMessageWithRetry(cancelSid, {
               turnId: env.turnId, role: 'system', status: 'superseded', steeredOut: true,
               ...(cancelPid ? { participantId: cancelPid.slice(0, 80) } : {}),
@@ -2059,12 +2061,13 @@ export class WebAgentHubBridge {
             const removedPid = removed && removed.payload && removed.payload.participantId
               ? String(removed.payload.participantId)
               : '';
+            const suppressQueued = Boolean(isContinuationSuperseded && !removed?.payload?.workOrderId);
             if (!mutesFollowupEvents(removed?.payload)) this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
-              message: isContinuationSuperseded ? '已合并续说内容' : '已取消排队中的任务',
-              ...(isContinuationSuperseded ? { steeredOut: true, supersededReason: 'continuation_merge' } : {}),
+              message: suppressQueued ? '已合并续说内容' : '已取消排队中的任务',
+              ...(suppressQueued ? { steeredOut: true, supersededReason: 'continuation_merge' } : {}),
               ...(removedPid ? { participantId: removedPid } : {}),
             });
-            if (isContinuationSuperseded && removed?.payload?.reportFailureToHub && !this._isRelayOnlyTurn(removed.payload, env.sessionId)) {
+            if (suppressQueued && removed?.payload?.reportFailureToHub && !this._isRelayOnlyTurn(removed.payload, env.sessionId)) {
               void this._persistMessageWithRetry(env.sessionId, {
                 turnId: env.turnId, role: 'system', status: 'superseded', steeredOut: true,
                 ...(removedPid ? { participantId: removedPid.slice(0, 80) } : {}),
@@ -2452,6 +2455,7 @@ export class WebAgentHubBridge {
       sessionId: env.sessionId,
       participantId,
       turnId: env.turnId,
+      workOrderId: env.payload?.workOrderId ? String(env.payload.workOrderId) : '',
       azureProfileId: env.payload?.azureContext?.profileId || '',
       githubProfileId: '',
       workspaceDir: '',
@@ -2496,8 +2500,29 @@ export class WebAgentHubBridge {
         }
       }
       this.logger.warn('[web-agent-hub] turn preparation failed:', error?.message || error);
-      await this._reportUnstartedTurn(env, abortController.signal.aborted
-        ? '已取消准备中的任务' : `任务准备失败：${error?.message || '未知错误'}`);
+      const steeredOutPrep = Boolean(activeState.steeredOut && abortController.signal.aborted && !env.payload?.workOrderId);
+      if (steeredOutPrep) {
+        const isRelay = this._isRelayOnlyTurn(env.payload || {}, env.sessionId);
+        const supersededReason = activeState.supersededReason || '';
+        if (!mutesFollowupEvents(env.payload)) {
+          this.publishToSession(env.sessionId, 'turn.error', env.turnId, {
+            message: supersededReason === 'continuation_merge' ? '已合并续说内容' : '已由新消息插队接管',
+            failurePhase: 'pre_start', zeroSideEffect: true, steeredOut: true,
+            ...(supersededReason ? { supersededReason } : {}),
+            ...(isRelay ? { relayOnly: true } : {}),
+            ...(participantId ? { participantId } : {}),
+          });
+        }
+        if (env.payload?.reportFailureToHub && !isRelay) {
+          await this._persistMessageWithRetry(env.sessionId, {
+            turnId: env.turnId, role: 'system', status: 'superseded', steeredOut: true,
+            ...(participantId ? { participantId: String(participantId).slice(0, 80) } : {}),
+          }, { maxAttempts: 2, baseDelayMs: 300 }).catch(() => {});
+        }
+      } else {
+        await this._reportUnstartedTurn(env, abortController.signal.aborted
+          ? '已取消准备中的任务' : `任务准备失败：${error?.message || '未知错误'}`);
+      }
     } finally {
       if (activeState.rearviewChain && !activeState.rearviewChain.closed) {
         activeState.rearviewChain.close('?');

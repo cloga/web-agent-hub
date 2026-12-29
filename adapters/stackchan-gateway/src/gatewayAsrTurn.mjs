@@ -252,42 +252,41 @@ export function createGatewayAsrTurnHandler({
         });
       };
 
+      const recordNoFinalFiltered = (res) => {
+        if (res?.reason === 'no_final_phrase') recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(res.lastPartial || '').slice(0, 60) });
+      };
       if (activeAsr === 'volcengine') {
         if (streamOk) {
           sttResult = streamRes;
         } else if (isEmptyStreamSilence(streamRes, streamErr)) {
           sttResult = { text: '', provider: 'volcengine-ws' };
-          if (streamRes?.reason === 'no_final_phrase') {
-            recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(streamRes.lastPartial || '').slice(0, 60) });
-          }
+          recordNoFinalFiltered(streamRes);
         } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok)) {
           if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
           const volcErr = toStreamError(streamErr, streamRes, 'volcengine');
           const restFallback = resolveAutoRestFallbackProvider();
           if (restFallback) {
             recordAsrFailureOnce('volcengine', volcErr);
-            lastAttemptedAsr = restFallback;
-            usedFallback = true;
+            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
-          } else {
-            throw volcErr;
-          }
+          } else { throw volcErr; }
         } else {
           // Volcengine only supports streaming WebSocket ASR; never mask with invalid REST /api/speech/stt.
           const restFallback = resolveAutoRestFallbackProvider();
           if (restFallback) {
-            lastAttemptedAsr = restFallback;
-            usedFallback = true;
+            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
           } else {
             const err = new Error('Volcengine streaming ASR session is unavailable');
-            err.code = 'STREAMING_ASR_UNAVAILABLE';
-            err.provider = 'volcengine';
+            err.code = 'STREAMING_ASR_UNAVAILABLE'; err.provider = 'volcengine';
             throw err;
           }
         }
       } else if (streamOk) {
         sttResult = streamRes;
+      } else if (asrSession && isEmptyStreamSilence(streamRes, streamErr)) {
+        sttResult = { text: '', provider: streamRes?.provider || `${activeAsr || 'azure'}-ws` };
+        recordNoFinalFiltered(streamRes);
       } else if (asrSession && (streamErr || (streamRes && !streamRes.ok)) && isNonRetriableAsrError(streamErr, streamRes)) {
         throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
       } else if (speechProvider?.configured) {
@@ -497,8 +496,8 @@ export function createGatewayAsrTurnHandler({
           device.activeTurnSessionId = ''; device.activeTurnId = '';
           abortController.abort(new Error('User continued speaking'));
           effectiveAsrSession?.abort?.();
-          if (sessionToStop && typeof hubClient?.stopTurn === 'function') {
-            void hubClient.stopTurn(sessionToStop, { reason: 'continuation_merge', ...(turnIdToStop ? { turnId: turnIdToStop } : {}) }).catch((err) => {
+          if (sessionToStop && turnIdToStop && typeof hubClient?.stopTurn === 'function') {
+            void hubClient.stopTurn(sessionToStop, { reason: 'continuation_merge', turnId: turnIdToStop }).catch((err) => {
               logger?.warn?.(`[stackchan-gateway] stopTurn on continuation failed: ${err?.message || err}`);
             });
           }

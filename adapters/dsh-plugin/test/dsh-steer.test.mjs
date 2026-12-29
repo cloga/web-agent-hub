@@ -299,5 +299,44 @@ test('WebAgentHubBridge treats trusted continuation_merge turn.cancel as steered
     const untrustedErr = events.find((e) => e.type === 'turn.error' && e.turnId === 't-untrusted-3');
     assert.equal(untrustedErr?.payload?.steeredOut, undefined, `${adapterType}: untrusted cancel must not set steeredOut`);
     assert.equal(reportedFailures.length, 1, `${adapterType}: untrusted cancel must preserve normal failure reporting`);
+
+    // 3. Turn paused in _preparingTurns (during async getWorkspaceTree) cancelled with trusted continuation_merge -> steeredOut=true, status=superseded, no _reportTurnFailure
+    let releasePrep;
+    const prepEntered = new Promise((resolve) => {
+      bridge.getWorkspaceTree = async () => {
+        resolve();
+        await new Promise((res) => { releasePrep = res; });
+        return [{ path: process.cwd() }];
+      };
+    });
+    const prepTurn = bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's-cont-prep',
+      turnId: 't-prep-4',
+      hostId: `${adapterType}-host-cont`,
+      payload: { prompt: '准备期半句', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'kid', role: 'family' } },
+    }, { fromHub: true });
+    await prepEntered;
+    assert.equal(bridge._preparingTurns.has('t-prep-4'), true, `${adapterType}: turn must be inside _preparingTurns`);
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.cancel',
+      sessionId: 's-cont-prep',
+      turnId: 't-prep-4',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    }, { fromHub: true });
+    if (releasePrep) releasePrep();
+    await prepTurn;
+
+    const prepErr = events.find((e) => e.type === 'turn.error' && e.turnId === 't-prep-4');
+    assert.ok(prepErr, `${adapterType}: preparing continuation_merge should emit turn.error`);
+    assert.equal(prepErr.payload.steeredOut, true, `${adapterType}: preparing continuation_merge must set steeredOut=true`);
+    assert.equal(reportedFailures.length, 1, `${adapterType}: preparing continuation_merge must not call _reportTurnFailure`);
+    assert.ok(
+      persisted.some((p) => p.body.turnId === 't-prep-4' && p.body.steeredOut === true && p.body.status === 'superseded'),
+      `${adapterType}: preparing continuation_merge must settle via status=superseded`,
+    );
   }
 });

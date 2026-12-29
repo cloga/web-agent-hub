@@ -36,7 +36,7 @@ export async function streamPrebufferedOpusPackets({
   const safePrebuffer = Math.max(1, Math.min(20, Math.floor(Number(prebufferFrames) || 5)));
   const safeRefill = refillFrames != null && Number.isFinite(Number(refillFrames))
     ? Math.max(1, Math.min(safePrebuffer, Math.floor(Number(refillFrames))))
-    : Math.max(2, Math.min(safePrebuffer, 4));
+    : Math.max(1, Math.min(safePrebuffer, 4));
   const parsedPrebufWait = Number(prebufferMaxWaitMs);
   const safePrebufWaitMs = Number.isFinite(parsedPrebufWait) && parsedPrebufWait >= 0
     ? Math.min(2000, Math.floor(parsedPrebufWait))

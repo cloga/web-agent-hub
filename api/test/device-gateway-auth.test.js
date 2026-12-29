@@ -606,8 +606,9 @@ test('continuation_merge stopTurn scopes cancellation to target turnId, sets can
   const msgs = await store.listMessages(session.sessionId, 50);
   assert.equal(msgs.some((m) => String(m.content || '').includes('DSH turn cancelled')), false, 'must not persist noisy cancel card');
 
-  // Verify deviceE2eTelemetry preserves ttsUnderruns and ttsMaxGapMs
-  const { sanitizeE2eTelemetry } = require('../src/lib/deviceE2eTelemetry');
+  // Verify deviceE2eTelemetry and deviceRelayProjection preserve ttsUnderruns and ttsMaxGapMs on recent[] and lastTurn
+  const { sanitizeE2eTelemetry, buildLastTurnFromE2eRecord } = require('../src/lib/deviceE2eTelemetry');
+  const { sanitizeDeviceTelemetry } = require('../src/lib/deviceRelayProjection');
   const sanitized = sanitizeE2eTelemetry({
     total: 1,
     ok: 1,
@@ -624,4 +625,10 @@ test('continuation_merge stopTurn scopes cancellation to target turnId, sets can
   });
   assert.equal(sanitized.recent[0].ttsUnderruns, 2);
   assert.equal(sanitized.recent[0].ttsMaxGapMs, 420);
+  const builtLastTurn = buildLastTurnFromE2eRecord(sanitized.recent[0]);
+  assert.equal(builtLastTurn.ttsUnderruns, 2);
+  assert.equal(builtLastTurn.ttsMaxGapMs, 420);
+  const projectedTel = sanitizeDeviceTelemetry({ lastTurn: builtLastTurn });
+  assert.equal(projectedTel.lastTurn.ttsUnderruns, 2);
+  assert.equal(projectedTel.lastTurn.ttsMaxGapMs, 420);
 });

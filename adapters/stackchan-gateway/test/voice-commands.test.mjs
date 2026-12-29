@@ -429,6 +429,63 @@ test('createHardwareController drives listening/thinking pulse/speaking/idle LED
   assert.deepEqual(postLed[postLed.length - 1], { red: 0, green: 110, blue: 168 });
 });
 
+test('dispatchTurnWithPhaseFollow guards aborted signals against late activeTurnId clobber and phase-follow retry', async () => {
+  const { dispatchTurnWithPhaseFollow } = await import('../src/voiceCommands.mjs');
+  const device = { activeTurnSessionId: '', activeTurnId: '' };
+  let resolveSlowSend;
+  const ctrl1 = new AbortController();
+  const p1 = dispatchTurnWithPhaseFollow({
+    sessionId: 's_1',
+    turnOpts: { prompt: 'turn 1' },
+    hubClient: {
+      sendTurn: () => new Promise((resolve) => { resolveSlowSend = () => resolve({ turnId: 't_stale_1' }); }),
+    },
+    sessionRouter: { bindSession() {} },
+    device,
+    signal: ctrl1.signal,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  // Turn 1 aborts and Turn 2 takes ownership before Turn 1's sendTurn resolves
+  ctrl1.abort(new Error('User continued speaking'));
+  device.activeTurnId = 't_fresh_2';
+  resolveSlowSend();
+  const res1 = await p1;
+  assert.equal(res1.turnId, 't_stale_1');
+  assert.equal(device.activeTurnId, 't_fresh_2', 'aborted Turn 1 must never clobber Turn 2 activeTurnId');
+
+  // Aborted signal must also prevent DIRECT_PHASE_ARCHIVED retry from mutating session binding or device state
+  let bindCalls = 0;
+  let sendCalls = 0;
+  const ctrl2 = new AbortController();
+  let rejectArchived;
+  const p2 = dispatchTurnWithPhaseFollow({
+    sessionId: 's_old',
+    turnOpts: { prompt: 'archived' },
+    hubClient: {
+      sendTurn: () => {
+        sendCalls += 1;
+        return new Promise((_res, rej) => {
+          rejectArchived = () => {
+            const err = new Error('archived');
+            err.code = 'DIRECT_PHASE_ARCHIVED';
+            err.data = { nextSessionId: 's_next' };
+            rej(err);
+          };
+        });
+      },
+    },
+    sessionRouter: { bindSession() { bindCalls += 1; } },
+    device,
+    signal: ctrl2.signal,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  ctrl2.abort(new Error('aborted'));
+  rejectArchived();
+  await assert.rejects(() => p2, /archived/);
+  assert.equal(bindCalls, 0, 'aborted dispatch must not rebind session on DIRECT_PHASE_ARCHIVED');
+  assert.equal(sendCalls, 1, 'aborted dispatch must not retry sendTurn on DIRECT_PHASE_ARCHIVED');
+});
+
 test('speakToDevice delays first sentence_start after tts.start, applies subtitlePrefix, and paces preAudio subtitles', async () => {
   const { speakToDevice } = await import('../src/deviceSpeaker.mjs');
   const events = [];

@@ -1026,6 +1026,11 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
     stoppedSessions.some((s) => s.sessionId === 's_cont_test' && s.opts?.reason === 'continuation_merge' && s.opts?.turnId === 't_cont_1'),
     `premature LLM turn must be cancelled via stopTurn with reason=continuation_merge and turnId=t_cont_1, got ${JSON.stringify(stoppedSessions)}`,
   );
+  assert.equal(
+    stoppedSessions.some((s) => !s.opts?.turnId),
+    false,
+    `continuation_merge must never send an unscoped session-wide stopTurn without turnId, got ${JSON.stringify(stoppedSessions)}`,
+  );
   assert.equal(gateway.getStatus().telemetry.continuations, 1);
   assert.ok(gateway.getStatus().lastDiagnostics.lastContinuationAt);
 

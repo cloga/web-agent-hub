@@ -388,6 +388,8 @@ function buildLastTurnFromE2eRecord(rec) {
     ...(rec.agentTotalMs !== null && rec.agentTotalMs !== undefined ? { agentTotalMs: rec.agentTotalMs } : {}),
     ...(rec.ttsFirstMs !== null && rec.ttsFirstMs !== undefined ? { ttsFirstMs: rec.ttsFirstMs } : {}),
     ...(rec.ttsTotalMs !== null && rec.ttsTotalMs !== undefined ? { ttsTotalMs: rec.ttsTotalMs } : {}),
+    ...(rec.ttsUnderruns !== null && rec.ttsUnderruns !== undefined ? { ttsUnderruns: rec.ttsUnderruns } : {}),
+    ...(rec.ttsMaxGapMs !== null && rec.ttsMaxGapMs !== undefined ? { ttsMaxGapMs: rec.ttsMaxGapMs } : {}),
     ...(rec.toolCalls !== null && rec.toolCalls !== undefined ? { toolCalls: rec.toolCalls } : {}),
     streamed: Boolean(rec.streamed),
     spokenSentences: rec.spokenSentences ?? 0,
