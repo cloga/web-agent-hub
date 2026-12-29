@@ -49,6 +49,11 @@ on:
         required: false
         default: true
         type: boolean
+      publish_release:
+        description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
+        required: false
+        default: false
+        type: boolean
       artifact_name:
         description: "Output artifact name"
         required: false
@@ -57,7 +62,7 @@ on:
 
 concurrency:
   group: stackchan-firmware-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -1282,3 +1287,198 @@ jobs:
           name: ${{ github.event.inputs.artifact_name || 'stackchan-firmware' }}
           path: dist-firmware/
           retention-days: 30
+
+  publish-release:
+    name: Publish rolling OTA release
+    needs: build-firmware
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
+      !inputs.ota_url
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ github.event.inputs.artifact_name || 'stackchan-firmware' }}
+          path: dist-firmware
+
+      - name: Verify firmware artifacts and check release monotonicity
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: stackchan-firmware-latest
+          OTA_URL: ${{ github.event.inputs.ota_url }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(printf '%s' "${OTA_URL:-}" | tr -d '[:space:]')" ]; then
+            echo "::error::Refusing to publish custom ota_url firmware build to ${RELEASE_TAG}"
+            exit 1
+          fi
+
+          for req in firmware-manifest.json stackchan-app.bin stackchan-merged.bin SHA256SUMS.txt; do
+            if [ ! -f "dist-firmware/${req}" ]; then
+              echo "::error::Missing required firmware artifact: dist-firmware/${req}"
+              exit 1
+            fi
+          done
+          (cd dist-firmware && sha256sum -c SHA256SUMS.txt)
+
+          API_URL="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}"
+          HTTP_CODE="$(curl -sS -o /tmp/current-release-meta.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API_URL")"
+
+          CURRENT_MANIFEST=""
+          if [ "$HTTP_CODE" = "200" ]; then
+            if python3 -c 'import json,sys; d=json.load(open("/tmp/current-release-meta.json")); sys.exit(0 if any(a.get("name")=="firmware-manifest.json" for a in d.get("assets",[])) else 1)'; then
+              mkdir -p /tmp/current-release
+              gh release download "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --pattern "firmware-manifest.json" \
+                --dir /tmp/current-release \
+                --clobber
+              CURRENT_MANIFEST="/tmp/current-release/firmware-manifest.json"
+            fi
+          elif [ "$HTTP_CODE" != "404" ]; then
+            echo "::error::Failed to query existing release ${RELEASE_TAG}: HTTP ${HTTP_CODE}"
+            cat /tmp/current-release-meta.json || true
+            exit 1
+          fi
+
+          RELEASE_HTTP_CODE="$HTTP_CODE" CURRENT_MANIFEST="$CURRENT_MANIFEST" python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,4}$")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+          MAX_FIRMWARE_BYTES = 8 * 1024 * 1024
+          ESP32_IMAGE_MAGIC = 0xE9
+
+          dist = Path("dist-firmware")
+          manifest = json.loads((dist / "firmware-manifest.json").read_text(encoding="utf-8"))
+          version = str(manifest.get("version") or "").strip()
+          app_file = str(manifest.get("appFile") or "").strip()
+          sha256 = str(manifest.get("sha256") or "").strip().lower()
+          size = manifest.get("size")
+          upstream_sha = str(manifest.get("upstreamSha") or "").strip().splitlines()[0] if str(manifest.get("upstreamSha") or "").strip() else ""
+
+          if not VERSION_RE.match(version):
+              raise SystemExit(f"Invalid firmware version in manifest: {version!r}")
+          if app_file != "stackchan-app.bin":
+              raise SystemExit(f"Unexpected appFile in manifest: {app_file!r}")
+          if not SHA256_RE.match(sha256):
+              raise SystemExit(f"Invalid sha256 in manifest: {sha256!r}")
+
+          app_bytes = (dist / "stackchan-app.bin").read_bytes()
+          if len(app_bytes) < 32 or len(app_bytes) > MAX_FIRMWARE_BYTES:
+              raise SystemExit(f"Invalid stackchan-app.bin size: {len(app_bytes)} bytes")
+          if app_bytes[0] != ESP32_IMAGE_MAGIC:
+              raise SystemExit(f"Invalid ESP32 image magic byte: 0x{app_bytes[0]:02x}")
+          actual_sha = hashlib.sha256(app_bytes).hexdigest()
+          if actual_sha != sha256:
+              raise SystemExit(f"Manifest sha256 mismatch: manifest={sha256}, actual={actual_sha}")
+          if size != len(app_bytes):
+              raise SystemExit(f"Manifest size mismatch: manifest={size}, actual={len(app_bytes)}")
+
+          sums_text = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
+          for expected_bin in ("stackchan-app.bin", "stackchan-merged.bin"):
+              if expected_bin not in sums_text:
+                  raise SystemExit(f"SHA256SUMS.txt missing required entry: {expected_bin}")
+          if (dist / "stackchan-merged.bin").stat().st_size < 32:
+              raise SystemExit("Invalid stackchan-merged.bin size")
+
+          def parse_ver(v: str):
+              return tuple(int(part) for part in v.split("."))
+
+          http_code = os.environ["RELEASE_HTTP_CODE"]
+          cur_manifest_path = os.environ.get("CURRENT_MANIFEST", "")
+          action = "create" if http_code == "404" else "update"
+
+          if action == "update" and cur_manifest_path:
+              try:
+                  cur = json.loads(Path(cur_manifest_path).read_text(encoding="utf-8"))
+                  cur_ver = str(cur.get("version") or "").strip()
+                  cur_sha = str(cur.get("sha256") or "").strip().lower()
+              except Exception as exc:
+                  print(f"::warning::Could not parse current release manifest ({exc}); proceeding with update.")
+                  cur_ver, cur_sha = "", ""
+              if VERSION_RE.match(cur_ver):
+                  if parse_ver(version) < parse_ver(cur_ver):
+                      raise SystemExit(
+                          f"Refusing to downgrade {os.environ['RELEASE_TAG']} from v{cur_ver} to v{version}"
+                      )
+                  if parse_ver(version) == parse_ver(cur_ver) and cur_sha == sha256:
+                      action = "skip"
+
+          notes = "\n".join([
+              f"Automated StackChan ESP32-S3 firmware release (`v{version}`).",
+              "",
+              f"- Built from commit `{os.environ['SOURCE_SHA']}` (run [{os.environ['RUN_ID']}]({os.environ['SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['RUN_ID']}))",
+              f"- `stackchan-app.bin` SHA-256: `{sha256}` ({len(app_bytes):,} bytes)",
+              f"- Upstream `m5stack/StackChan` SHA: `{upstream_sha}`" if upstream_sha else "- Upstream `m5stack/StackChan` SHA: unknown",
+              "",
+          ])
+          Path("/tmp/firmware-release-notes.md").write_text(notes, encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"action={action}\n")
+              out.write(f"version={version}\n")
+              out.write(f"sha256={sha256}\n")
+          print(f"Verified v{version} (sha256={sha256[:12]}, size={len(app_bytes)}): action={action}")
+          PY
+
+      - name: Publish rolling OTA release assets (binaries before manifest)
+        if: steps.verify.outputs.action != 'skip'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: stackchan-firmware-latest
+          ACTION: ${{ steps.verify.outputs.action }}
+          FW_VERSION: ${{ steps.verify.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TITLE="StackChan Firmware v${FW_VERSION} (Rolling OTA)"
+          if [ "$ACTION" = "create" ]; then
+            # Create the release with binaries first, then upload firmware-manifest.json last
+            # so polling gateways never observe a manifest before its binary is downloadable.
+            gh release create "$RELEASE_TAG" \
+              dist-firmware/stackchan-app.bin \
+              dist-firmware/stackchan-merged.bin \
+              dist-firmware/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$SOURCE_SHA" \
+              --title "$TITLE" \
+              --notes-file /tmp/firmware-release-notes.md
+            gh release upload "$RELEASE_TAG" \
+              dist-firmware/firmware-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            # Upload binaries and checksums before firmware-manifest.json so polling gateways
+            # never observe a newer manifest pointing at an older stackchan-app.bin.
+            gh release upload "$RELEASE_TAG" \
+              dist-firmware/stackchan-app.bin \
+              dist-firmware/stackchan-merged.bin \
+              dist-firmware/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release upload "$RELEASE_TAG" \
+              dist-firmware/firmware-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file /tmp/firmware-release-notes.md
+          fi
+
