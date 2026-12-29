@@ -235,23 +235,25 @@ function updateDeviceAvailability(existingRaw, {
     }
   }
 
-  // Robot state segment tracking (exclude relay-offline blind gaps from robot availability)
-  const robotState = resolveRobotState({ connectedCount, hardwareReachable });
-  const segs = st.robotSegments;
-  const lastSeg = segs.length > 0 ? segs[segs.length - 1] : null;
-  if (!lastSeg) {
-    segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
-  } else if (isOfflineGap) {
-    // Close prior segment at effectivePrevSeen; leave [effectivePrevSeen, safeNow] unobserved
-    if (effectivePrevSeen > lastSeg.endMs) lastSeg.endMs = effectivePrevSeen;
-    segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
-  } else if (lastSeg.state === robotState) {
-    lastSeg.endMs = Math.max(lastSeg.endMs, safeNow);
-  } else {
-    lastSeg.endMs = Math.max(lastSeg.endMs, safeNow);
-    segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
+  // Robot state segment tracking (exclude relay-offline blind gaps and stale retiring beats)
+  if (!isStaleRetiringBeat) {
+    const robotState = resolveRobotState({ connectedCount, hardwareReachable });
+    const segs = st.robotSegments;
+    const lastSeg = segs.length > 0 ? segs[segs.length - 1] : null;
+    if (!lastSeg) {
+      segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
+    } else if (isOfflineGap) {
+      // Close prior segment at effectivePrevSeen; leave [effectivePrevSeen, safeNow] unobserved
+      if (effectivePrevSeen > lastSeg.endMs) lastSeg.endMs = effectivePrevSeen;
+      segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
+    } else if (lastSeg.state === robotState) {
+      lastSeg.endMs = Math.max(lastSeg.endMs, safeNow);
+    } else {
+      lastSeg.endMs = Math.max(lastSeg.endMs, safeNow);
+      segs.push({ state: robotState, startMs: safeNow, endMs: safeNow });
+    }
+    if (segs.length > MAX_ROBOT_SEGMENTS) segs.splice(0, segs.length - MAX_ROBOT_SEGMENTS);
   }
-  if (segs.length > MAX_ROBOT_SEGMENTS) segs.splice(0, segs.length - MAX_ROBOT_SEGMENTS);
 
   st.lastSeenMs = Math.max(st.lastSeenMs || 0, safeNow);
   if (!isStaleRetiringBeat) {
@@ -436,9 +438,13 @@ function pickRelayAvailabilitySummary(record) {
   };
 }
 
+function isKnownRobotState(robot) {
+  return Boolean(robot?.currentState) && robot.currentState !== 'unknown';
+}
+
 function isRobotObserved(robot) {
   if (!robot || typeof robot !== 'object') return false;
-  return (Number(robot.observedWindowMs) || 0) > 0 || (Boolean(robot.currentState) && robot.currentState !== 'unknown');
+  return (Number(robot.observedWindowMs) || 0) > 0 || isKnownRobotState(robot);
 }
 
 function resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { hardwareHealth = null, online = true } = {}) {
@@ -460,9 +466,11 @@ function resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { ha
     for (const src of sources) {
       const candidate = src?.diagnostics?.availability?.robot;
       if (!isRobotObserved(candidate)) continue;
+      const candKnown = isKnownRobotState(candidate);
+      const bestKnown = isKnownRobotState(best);
       if (!best
-        || ((candidate.currentState !== 'unknown') && best.currentState === 'unknown')
-        || ((Number(candidate.observedWindowMs) || 0) > (Number(best.observedWindowMs) || 0))) {
+        || (candKnown && !bestKnown)
+        || (candKnown === bestKnown && (Number(candidate.observedWindowMs) || 0) > (Number(best.observedWindowMs) || 0))) {
         best = candidate;
       }
     }
@@ -489,19 +497,24 @@ function updateRecordAvailability({
   now = Date.now(),
 } = {}) {
   const incomingStartedAt = sanitizeIso(body?.startedAt) || sanitizeIso(mergedHardwareHealth?.relayStartedAt);
+  const incomingBundleSha = cleanText(body?.bundleSha, 64);
   const availabilityState = updateDeviceAvailability(existing?.availabilityState, {
     now,
     prevSeenMs: Date.parse(existing?.lastSeenAt || '') || null,
-    prevStartedAt: existing?.startedAt || existing?.availabilityState?.startedAt || '',
-    prevBundleSha: existing?.bundleSha || '',
+    prevStartedAt: existing?.availabilityState?.startedAt || existing?.startedAt || '',
+    prevBundleSha: existing?.availabilityState?.bundleSha || existing?.bundleSha || '',
     startedAt: incomingStartedAt,
-    bundleSha: cleanText(body?.bundleSha, 64),
+    bundleSha: incomingBundleSha,
     relayLifecycle: body?.relayLifecycle,
     updateStatus,
     connectedCount: Array.isArray(connectedHardware) ? connectedHardware.length : 0,
     hardwareReachable,
   });
-  return { nextStartedAt: availabilityState.startedAt || incomingStartedAt, availabilityState };
+  return {
+    nextStartedAt: availabilityState.startedAt || incomingStartedAt,
+    nextBundleSha: availabilityState.bundleSha || incomingBundleSha,
+    availabilityState,
+  };
 }
 
 module.exports = {

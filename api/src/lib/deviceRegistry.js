@@ -467,7 +467,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
     const nextHardwareReachable = typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null);
     const nextUpdateStatus = sanitizeUpdateStatus(body?.updateStatus);
-    const { nextStartedAt, availabilityState } = updateRecordAvailability({
+    const { nextStartedAt, nextBundleSha, availabilityState } = updateRecordAvailability({
       existing, body, connectedHardware, hardwareReachable: nextHardwareReachable, updateStatus: nextUpdateStatus, mergedHardwareHealth, now,
     });
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
@@ -480,7 +480,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       kind: candidateForRole.kind,
       ...(role ? { role } : {}),
       version: cleanText(body?.version, 40),
-      bundleSha: cleanText(body?.bundleSha, 64),
+      bundleSha: nextBundleSha,
       ...(nextStartedAt ? { startedAt: nextStartedAt } : {}),
       connectedHardware,
       lastHardwareSeenAt,

@@ -9,6 +9,7 @@ const {
   updateDeviceAvailability,
   projectDeviceAvailability,
   resolvePrimaryAttribution,
+  resolveLogicalAvailability,
 } = require('../src/lib/deviceAvailability');
 
 function beatOnline(st, fromMs, toMs, opts, stepMs = 30_000) {
@@ -283,7 +284,7 @@ test('Critic R1 regression: out-of-order retiring oldChild heartbeat during blue
     },
   });
 
-  // Retiring oldChild's in-flight heartbeat arrives 100ms later with stale startV1 + old crash_restart env
+  // Retiring oldChild's in-flight heartbeat arrives 100ms later with stale startV1, stale sha-v1, hardwareReachable=false, and old crash_restart env
   await recordDeviceHeartbeat(store, {
     hostId: 'home-dell-7400-copilot',
     now: t0 + 10_100,
@@ -294,22 +295,29 @@ test('Critic R1 regression: out-of-order retiring oldChild heartbeat during blue
       startedAt: startV1,
       bundleSha: 'sha-v1',
       relayLifecycle: { bootReason: 'crash_restart', lastExit: { at: new Date(t0 - 2000).toISOString(), code: 1, signal: '', uptimeMs: 10_000 } },
-      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
-      hardwareReachable: true,
+      connectedHardware: [],
+      hardwareReachable: false,
     },
   });
 
-  // Green child beats again 5s later
+  // Immediately after stale beat: bundleSha must remain sha-v2 and robot must NOT flip to phantom offline!
+  const midDev = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 10_500 });
+  assert.equal(midDev.bundleSha, 'sha-v2');
+  assert.equal(midDev.diagnostics.availability.robot.currentState, 'connected');
+  assert.equal(midDev.diagnostics.availability.robot.offlineCount24h, 0);
+
+  // Subsequent clean process_restarted on the SAME sha-v2 must classify as process_restarted (NOT hot_update via regressed sha-v1)
+  const startV3 = new Date(t0 + 12_000).toISOString();
   await recordDeviceHeartbeat(store, {
     hostId: 'home-dell-7400-copilot',
-    now: t0 + 15_000,
+    now: t0 + 12_000,
     body: {
       deviceId: 'stackchan-dell-7400',
       role: 'relay',
       lanUrl: 'http://192.168.31.150:18790',
-      startedAt: startV2,
+      startedAt: startV3,
       bundleSha: 'sha-v2',
-      relayLifecycle: { bootReason: 'hot_update', lastExit: null },
+      relayLifecycle: { bootReason: 'process_restarted', lastExit: { at: new Date(t0 + 11_500).toISOString(), code: 0, signal: '', uptimeMs: 1500 } },
       connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
       hardwareReachable: true,
     },
@@ -317,12 +325,28 @@ test('Critic R1 regression: out-of-order retiring oldChild heartbeat during blue
 
   const dev = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 15_500 });
   const relay = dev.diagnostics.availability.relay;
-  assert.equal(relay.startedAt, startV2);
+  assert.equal(relay.startedAt, startV3);
+  assert.equal(dev.bundleSha, 'sha-v2');
   assert.equal(relay.counts24h.hotUpdate, 1);
+  assert.equal(relay.counts24h.processRestarted, 1);
   assert.equal(relay.counts24h.programCrash, 0);
   assert.equal(relay.lastRecovery, null);
-  assert.equal(dev.diagnostics.availability.primaryAttribution.category, 'healthy');
+  assert.equal(dev.diagnostics.availability.robot.offlineCount24h, 0);
   assert.equal(recorded.filter((a) => a.signalKey?.includes('stackchan_relay_crash')).length, 0);
+});
+
+test('Critic R2 regression: resolveLogicalAvailability robot selection is transitive and independent of source iteration order', () => {
+  const baseRelay = { onlinePct24h: 100, counts24h: { networkOrSleep: 0, programCrash: 0, hotUpdate: 0, processRestarted: 0 }, lastRecovery: null };
+  const head = { diagnostics: { availability: { relay: baseRelay, robot: { currentState: 'unknown', observedWindowMs: 0, offlineCount24h: 0 } } } };
+  const srcKnownShort = { diagnostics: { availability: { relay: baseRelay, robot: { currentState: 'offline', observedWindowMs: 30_000, offlineCount24h: 2 } } } };
+  const srcUnknownLong = { diagnostics: { availability: { relay: baseRelay, robot: { currentState: 'unknown', observedWindowMs: 600_000, offlineCount24h: 0 } } } };
+
+  const orderA = resolveLogicalAvailability(head.diagnostics, head, [head, srcKnownShort, srcUnknownLong], { online: true });
+  const orderB = resolveLogicalAvailability(head.diagnostics, head, [head, srcUnknownLong, srcKnownShort], { online: true });
+  assert.deepEqual(orderA, orderB);
+  assert.equal(orderA.robot.currentState, 'offline');
+  assert.equal(orderA.robot.observedWindowMs, 30_000);
+  assert.equal(orderA.primaryAttribution.category, 'network');
 });
 
 test('Critic R1 regression: projectLogicalDevices reconciles availability.primaryAttribution and robot metrics against cross-relay hardwareHealth and anyOnline', async () => {
