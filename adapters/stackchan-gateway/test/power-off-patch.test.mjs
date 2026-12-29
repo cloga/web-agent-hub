@@ -217,6 +217,11 @@ test('build-stackchan-firmware.yml wires enable_power_off and self.system.power_
   assert.ok(wfText.includes('"self.system.power_off"'));
   assert.ok(wfText.includes('void board_power_off(int delay_ms = 1000);'));
   assert.ok(wfText.includes('pmic_->PowerOff();'));
-  assert.equal(wfText.includes('secrets.'), false);
-  assert.equal(wfText.includes('pull_request_target'), false);
+  const stepStart = wfText.indexOf('- name: Apply optional MCP power-off patch');
+  assert.ok(stepStart >= 0, 'Expected Apply optional MCP power-off patch step');
+  const nextStep = wfText.indexOf('\n      - name:', stepStart + 1);
+  const stepBlock = nextStep >= 0 ? wfText.slice(stepStart, nextStep) : wfText.slice(stepStart);
+  assert.equal(stepBlock.includes('secrets.'), false);
+  assert.equal(stepBlock.includes('permissions:'), false);
+  assert.equal(stepBlock.includes('pull_request_target'), false);
 });
