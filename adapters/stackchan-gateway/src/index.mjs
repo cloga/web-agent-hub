@@ -97,14 +97,23 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
   const speechProvider = explicitSpeechProvider || (hubUrl ? 'hub' : 'azure');
-  const port = Number(env.STACKCHAN_PORT || env.PORT || 18790);
+  const rawPort = env.STACKCHAN_PORT !== undefined && String(env.STACKCHAN_PORT).trim() !== ''
+    ? Number(env.STACKCHAN_PORT)
+    : Number(env.PORT || 18790);
+  const port = Number.isFinite(rawPort) && rawPort >= 0 ? rawPort : 18790;
   const host = env.STACKCHAN_HOST || '127.0.0.1';
+  const externalHost = String(env.STACKCHAN_EXTERNAL_HOST || host).trim() || host;
+  const rawExternalPort = env.STACKCHAN_EXTERNAL_PORT !== undefined && String(env.STACKCHAN_EXTERNAL_PORT).trim() !== ''
+    ? Number(env.STACKCHAN_EXTERNAL_PORT)
+    : port;
+  const externalPort = Number.isFinite(rawExternalPort) && rawExternalPort > 0 ? rawExternalPort : (port || 18790);
+  const rollingStandby = ['1', 'true', 'yes'].includes(String(env.STACKCHAN_ROLLING_STANDBY || '').trim().toLowerCase());
   const publicBaseUrl = env.STACKCHAN_PUBLIC_URL || '';
   const explicitLanUrl = String(env.STACKCHAN_LAN_URL || '').trim();
-  const autoLanUrl = (!publicBaseUrl && !isLoopbackHost(host))
-    ? (isWildcardBindHost(host)
-      ? detectLanUrl({ port, networkInterfaces })
-      : `http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`)
+  const autoLanUrl = (!publicBaseUrl && !isLoopbackHost(externalHost))
+    ? (isWildcardBindHost(externalHost)
+      ? detectLanUrl({ port: externalPort, networkInterfaces })
+      : `http://${externalHost.includes(':') && !externalHost.startsWith('[') ? `[${externalHost}]` : externalHost}:${externalPort}`)
     : '';
   const lanUrl = explicitLanUrl || autoLanUrl;
   const rawRole = String(env.STACKCHAN_GATEWAY_ROLE || '').trim().toLowerCase();
@@ -114,6 +123,9 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   return {
     host,
     port,
+    externalHost,
+    externalPort,
+    rollingStandby,
     deviceToken: env.STACKCHAN_DEVICE_TOKEN || '',
     controlToken: env.STACKCHAN_CONTROL_TOKEN || '',
     otaToken: env.STACKCHAN_OTA_TOKEN || '',
@@ -124,7 +136,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
     firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
     firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
-    controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${port}`,
+    controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${externalPort}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
     gatewayRole,
@@ -283,7 +295,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const addr = await gateway.start();
   const bindHost = typeof addr === 'object' && addr ? addr.address : config.host;
   const bindPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  const resolvedLanUrl = config.lanUrl || (config.publicBaseUrl ? '' : `http://${bindHost}:${bindPort}`);
+  const resolvedLanUrl = config.lanUrl || (config.publicBaseUrl ? '' : `http://${bindHost}:${config.externalPort || bindPort}`);
 
   const deviceSync = createHubDeviceSync({
     hubUrl: config.hubUrl,
@@ -299,26 +311,72 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     usageTracker: speechProvider?.usageTracker || null,
     intervalMs: config.hubSyncIntervalMs,
   });
-  if (deviceSync.configured) {
-    deviceSync.start();
-  }
-  firmwareCache.start();
-  if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
-    void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
+
+  let activated = false;
+  const activateServices = () => {
+    if (activated) return;
+    activated = true;
+    if (deviceSync.configured) deviceSync.start();
+    firmwareCache.start();
+    if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
+      void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
+    }
+  };
+
+  if (!config.rollingStandby) {
+    activateServices();
   }
 
-  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage; ota: /xiaozhi/ota/)`);
+  console.log(`[stackchan-gateway] listening on http://${bindHost}:${bindPort}${config.rollingStandby ? ' [standby]' : ''} (ws: /ws, /stackChan/ws, /stage/ws; stage: /stage; ota: /xiaozhi/ota/)`);
 
-  const shutdown = async () => {
-    console.log('[stackchan-gateway] shutting down...');
+  if (typeof process.send === 'function') {
+    try {
+      process.send({
+        type: 'gateway_ready',
+        host: bindHost,
+        port: bindPort,
+        pid: process.pid,
+        version,
+        sha256: config.bundleSha || '',
+        standby: Boolean(config.rollingStandby),
+      });
+    } catch { /* ignore */ }
+  }
+
+  let shuttingDown = false;
+  const shutdown = async (reason = 'signal') => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[stackchan-gateway] shutting down (${reason})...`);
     firmwareCache.stop();
     deviceSync.stop();
     await gateway.stop();
     process.exit(0);
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
-  return { mode: 'gateway', gateway, deviceSync };
+
+  if (typeof process.send === 'function') {
+    process.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'query_activity') {
+        try {
+          process.send({
+            type: 'activity_state',
+            requestId: msg.requestId || '',
+            ...(typeof gateway.getActivityState === 'function' ? gateway.getActivityState() : { busy: false, reasons: [] }),
+          });
+        } catch { /* ignore */ }
+      } else if (msg.type === 'activate') {
+        activateServices();
+        try { process.send({ type: 'gateway_activated', pid: process.pid, port: bindPort }); } catch { /* ignore */ }
+      } else if (msg.type === 'drain_and_shutdown') {
+        void shutdown('rolling_drain');
+      }
+    });
+  }
+
+  process.once('SIGINT', () => { void shutdown('SIGINT'); });
+  process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
+  return { mode: 'gateway', gateway, deviceSync, activateServices };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

@@ -466,3 +466,579 @@ test('repeated rapid crashes use exponential backoff, reset after crashWindowMs,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('computeGatewayActivity detects active turns, listening, photos, OTA, homework, werewolf, and idle (#1242)', async () => {
+  const { computeGatewayActivity } = await import('../src/supervisorProxy.mjs');
+  const idle = computeGatewayActivity({ devices: new Map(), otaDownloads: 0, homeworkActive: false, werewolfActive: false });
+  assert.equal(idle.busy, false);
+  assert.deepEqual(idle.reasons, []);
+
+  const busy = computeGatewayActivity({
+    devices: [{ activeTurnAbort: {}, listening: true, capturingPhotoCount: 1 }],
+    otaDownloads: 2,
+    homeworkActive: true,
+    werewolfActive: true,
+  });
+  assert.equal(busy.busy, true);
+  assert.deepEqual(busy.reasons, ['active_turn', 'listening', 'photo_capture', 'ota_download', 'homework', 'werewolf']);
+  assert.equal(busy.connectedDevices, 1);
+
+  const { loadConfigFromEnv } = await import('../src/index.mjs');
+  const cfg = loadConfigFromEnv({
+    STACKCHAN_HOST: '127.0.0.1',
+    STACKCHAN_PORT: '0',
+    STACKCHAN_EXTERNAL_HOST: '0.0.0.0',
+    STACKCHAN_EXTERNAL_PORT: '18790',
+  }, {
+    networkInterfaces: () => ({ eth0: [{ family: 'IPv4', internal: false, address: '192.168.31.150' }] }),
+  });
+  assert.equal(cfg.port, 0);
+  assert.equal(cfg.externalPort, 18790);
+  assert.equal(cfg.lanUrl, 'http://192.168.31.150:18790');
+  assert.equal(cfg.gatewayRole, 'relay');
+});
+
+test('createSupervisorEdgeProxy forwards HTTP + WebSocket upgrades, strips spoofed proxy headers, and propagates authenticated peer IP (#1242)', async () => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const { createSupervisorEdgeProxy } = await import('../src/supervisorProxy.mjs');
+  const { resolveClientRemoteAddress, PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } = await import('../src/httpSecurity.mjs');
+  const { createWebSocketServer, encodeWsFrame } = await import('../src/wsServer.mjs');
+
+  const secret = crypto.randomBytes(32).toString('hex');
+  const seenHeaders = [];
+  const backend = http.createServer((req, res) => {
+    seenHeaders.push({
+      url: req.url,
+      host: req.headers.host,
+      proxyAuth: req.headers[PROXY_AUTH_HEADER],
+      clientIp: req.headers[PROXY_CLIENT_IP_HEADER],
+      resolvedIp: resolveClientRemoteAddress(req, { proxySecret: secret }),
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, backend: 'v1', resolvedIp: resolveClientRemoteAddress(req, { proxySecret: secret }) }));
+  });
+  const wss = createWebSocketServer({ httpServer: backend, pathMatcher: (p) => p === '/ws', authenticate: () => ({ ok: true }) });
+  let wsResolvedIp = '';
+  wss.on('connection', (conn) => {
+    wsResolvedIp = resolveClientRemoteAddress(conn.req, { proxySecret: secret });
+    conn.on('text', (txt) => conn.sendText(`echo:${txt}`));
+  });
+  await new Promise((r) => backend.listen(0, '127.0.0.1', r));
+  const backendPort = backend.address().port;
+
+  const proxy = createSupervisorEdgeProxy({ host: '127.0.0.1', port: 0, proxySecret: secret, targetWaitTimeoutMs: 200, logger: { log() {}, warn() {} } });
+  try {
+    const addr = await proxy.start();
+    const beforeTarget = await fetch(`http://127.0.0.1:${addr.port}/healthz`);
+    assert.equal(beforeTarget.status, 503);
+
+    proxy.setTarget({ host: '127.0.0.1', port: backendPort });
+
+    // Attacker tries to spoof x-stackchan-client-ip and x-stackchan-proxy-auth -> proxy strips and injects real loopback IP + real secret
+    const res = await fetch(`http://127.0.0.1:${addr.port}/healthz`, {
+      headers: {
+        [PROXY_AUTH_HEADER]: 'forged-secret',
+        [PROXY_CLIENT_IP_HEADER]: '192.168.31.88',
+      },
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.backend, 'v1');
+    assert.equal(seenHeaders[0].proxyAuth, secret);
+    assert.notEqual(seenHeaders[0].clientIp, '192.168.31.88');
+    assert.match(seenHeaders[0].resolvedIp, /127\.0\.0\.1|::1/);
+
+    // WebSocket upgrade through edge proxy pipes frames cleanly and carries verified peer IP
+    const wsReply = await new Promise((resolve, reject) => {
+      const sock = net.connect(addr.port, '127.0.0.1');
+      let buf = Buffer.alloc(0);
+      let upgraded = false;
+      sock.on('connect', () => {
+        sock.write([
+          'GET /ws HTTP/1.1',
+          `Host: 127.0.0.1:${addr.port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}`,
+          'Sec-WebSocket-Version: 13',
+          `${PROXY_CLIENT_IP_HEADER}: 10.0.0.99`,
+          '', '',
+        ].join('\r\n'));
+      });
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!upgraded) {
+          const end = buf.indexOf('\r\n\r\n');
+          if (end === -1) return;
+          assert.match(buf.subarray(0, end).toString('utf8'), /^HTTP\/1\.1 101 /);
+          upgraded = true;
+          buf = buf.subarray(end + 4);
+          sock.write(encodeWsFrame(0x1, Buffer.from('ping-rolling', 'utf8'), { masked: true }));
+          return;
+        }
+        if (buf.length >= 2) {
+          const len = buf[1] & 0x7f;
+          if (buf.length >= 2 + len) {
+            const text = buf.subarray(2, 2 + len).toString('utf8');
+            sock.destroy();
+            resolve(text);
+          }
+        }
+      });
+      sock.on('error', reject);
+    });
+    assert.equal(wsReply, 'echo:ping-rolling');
+    assert.match(wsResolvedIp, /127\.0\.0\.1|::1/);
+  } finally {
+    await proxy.close();
+    wss.close();
+    await new Promise((r) => backend.close(r));
+  }
+});
+
+test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, warmup failure zero-impact rollback, and busy idle-drain deferral (#1242)', async () => {
+  const root = makeScratchRoot('sup-rolling');
+  const initialDir = makeInitialDir(root, '0.1.0');
+  const stateDir = path.join(root, 'state');
+
+  const makeMockChildScript = (tag, { failStartup = false, busyPolls = 0, busyForever = false } = {}) => `
+    import http from 'node:http';
+    const failStartup = ${JSON.stringify(failStartup)};
+    let busyRemaining = ${Number(busyPolls)};
+    const busyForever = ${JSON.stringify(busyForever)};
+    const standby = process.env.STACKCHAN_ROLLING_STANDBY === '1';
+    let activated = !standby;
+    if (failStartup) { process.exit(42); }
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tag: ${JSON.stringify(tag)}, activated, pid: process.pid, updateStatus: JSON.parse(process.env.STACKCHAN_UPDATE_STATUS || 'null') }));
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port, pid: process.pid, standby });
+    });
+    process.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'query_activity') {
+        const busy = busyForever || busyRemaining > 0;
+        if (busyRemaining > 0) busyRemaining -= 1;
+        process.send?.({ type: 'activity_state', requestId: msg.requestId || '', busy, reasons: busy ? ['active_turn'] : [] });
+      } else if (msg.type === 'activate') {
+        activated = true;
+        process.send?.({ type: 'gateway_activated', pid: process.pid });
+      } else if (msg.type === 'drain_and_shutdown') {
+        srv.close(() => process.exit(0));
+        srv.closeAllConnections?.();
+      }
+    });
+    process.once('SIGTERM', () => { srv.close(() => process.exit(0)); srv.closeAllConnections?.(); });
+  `;
+
+  fs.writeFileSync(path.join(initialDir, 'src', 'index.mjs'), makeMockChildScript('v1', { busyPolls: 2 }), 'utf8');
+
+  const packScript = (version, src) => {
+    const buf = Buffer.from(JSON.stringify({
+      version,
+      files: { 'package.json': JSON.stringify({ version }), 'src/index.mjs': src },
+    }), 'utf8');
+    return { version, buffer: buf, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
+  };
+
+  const bBad = packScript('0.2.0-bad', makeMockChildScript('v2-bad', { failStartup: true }));
+  const bGood = packScript('0.2.0', makeMockChildScript('v2-good', { busyForever: true }));
+  const bV3 = packScript('0.3.0', makeMockChildScript('v3'));
+
+  let curBundle = bBad;
+  const supervisor = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: initialDir,
+    stateDir,
+    currentVersion: '0.1.0',
+    currentSha: '0'.repeat(64),
+    pollIntervalMs: 0,
+    crashWindowMs: 200,
+    rollingProxy: true,
+    proxyHost: '127.0.0.1',
+    proxyPort: 0,
+    warmupTimeoutMs: 5000,
+    idleDrainTimeoutMs: 1200,
+    idleQuietWindowMs: 60,
+    idlePollIntervalMs: 40,
+    fetchImpl: makeFetchMock(
+      () => ({ version: curBundle.version, sha256: curBundle.sha256, bundleUrl: 'bundle.bin' }),
+      () => curBundle.buffer,
+    ),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    supervisor.start();
+    const ready = await supervisor.waitForReady(5000);
+    assert.equal(ready, true);
+    const proxyPort = supervisor.getProxyAddress().port;
+
+    const r1 = await (await fetch(`http://127.0.0.1:${proxyPort}/healthz`)).json();
+    assert.equal(r1.tag, 'v1');
+    assert.equal(r1.activated, true);
+    const v1Pid = r1.pid;
+
+    // 1. Failing new release crashes during standby pre-warm -> Blue (v1) stays untouched with SAME pid!
+    curBundle = bBad;
+    const badRes = await supervisor.checkForUpdate();
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.rolledBack, true);
+    assert.equal(supervisor.getState().failedSha, bBad.sha256);
+    const stillV1 = await (await fetch(`http://127.0.0.1:${proxyPort}/healthz`)).json();
+    assert.equal(stillV1.tag, 'v1');
+    assert.equal(stillV1.pid, v1Pid, 'Blue process must remain completely untouched when Green fails warmup');
+
+    // 2. Healthy release v2: pre-warms standby Green, waits for Blue's 2 busy polls to drain, activates Green & cuts over!
+    curBundle = bGood;
+    const upRes = await supervisor.checkForUpdate();
+    assert.equal(upRes.ok, true);
+    assert.equal(upRes.updated, true);
+    assert.equal(upRes.rolling, true);
+    assert.equal(supervisor.getState().activeSha, bGood.sha256);
+
+    const r2 = await (await fetch(`http://127.0.0.1:${proxyPort}/healthz`)).json();
+    assert.equal(r2.tag, 'v2-good');
+    assert.equal(r2.activated, true);
+    assert.notEqual(r2.pid, v1Pid);
+    assert.equal(r2.updateStatus?.state, 'updated', 'promoted Green child must receive healthy updated status even after prior warmup failure');
+    assert.equal(r2.updateStatus?.lastError, null);
+    assert.equal(r2.updateStatus?.failedSha, '');
+    assert.equal(supervisor.getState().failedSha, '');
+    const v2Pid = r2.pid;
+
+    // 3. v2 stays busyForever (e.g. Homework Mode active) -> upgrade to v3 cleanly DEFERS without killing v2!
+    curBundle = bV3;
+    const deferRes = await supervisor.checkForUpdate();
+    assert.equal(deferRes.ok, true);
+    assert.equal(deferRes.updated, false);
+    assert.equal(deferRes.deferred, true);
+    assert.equal(deferRes.reason, 'deferred_busy');
+    assert.deepEqual(deferRes.busyReasons, ['active_turn']);
+    assert.equal(supervisor.getState().activeSha, bGood.sha256);
+    const stillV2 = await (await fetch(`http://127.0.0.1:${proxyPort}/healthz`)).json();
+    assert.equal(stillV2.tag, 'v2-good');
+    assert.equal(stillV2.pid, v2Pid, 'Busy v2 must remain untouched when rolling upgrade defers');
+
+    // 4. Post-cutover crash within crashWindowMs automatically rolls back edge proxy to previous healthy release!
+    const bV4CrashAfterActivate = packScript('0.4.0-postcrash', `
+      import http from 'node:http';
+      const srv = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+      srv.listen(0, '127.0.0.1', () => {
+        process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port: srv.address().port, pid: process.pid, standby: true });
+      });
+      process.on('message', (msg) => {
+        if (msg?.type === 'activate') {
+          process.send?.({ type: 'gateway_activated', pid: process.pid });
+          setTimeout(() => process.exit(77), 30);
+        }
+      });
+    `);
+    // Make v2 idle first by upgrading via fresh idle-capable supervisor
+    await supervisor.stop();
+
+    const rootRb = makeScratchRoot('sup-rolling-rb');
+    const initRb = makeInitialDir(rootRb, '0.1.0');
+    fs.writeFileSync(path.join(initRb, 'src', 'index.mjs'), makeMockChildScript('v1-rb'), 'utf8');
+    const supRb = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: initRb,
+      stateDir: path.join(rootRb, 'state'),
+      currentVersion: '0.1.0',
+      currentSha: '1'.repeat(64),
+      pollIntervalMs: 0,
+      crashWindowMs: 2000,
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      warmupTimeoutMs: 5000,
+      idleDrainTimeoutMs: 1200,
+      idleQuietWindowMs: 20,
+      idlePollIntervalMs: 20,
+      fetchImpl: makeFetchMock(
+        () => ({ version: bV4CrashAfterActivate.version, sha256: bV4CrashAfterActivate.sha256, bundleUrl: 'bundle.bin' }),
+        () => bV4CrashAfterActivate.buffer,
+      ),
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supRb.start();
+      assert.equal(await supRb.waitForReady(5000), true);
+      const rbPort = supRb.getProxyAddress().port;
+      const cutRes = await supRb.checkForUpdate();
+      assert.equal(cutRes.ok, true);
+      assert.equal(cutRes.updated, true);
+
+      // Wait for post-cutover crash + automatic rollback respawn to become ready on edge proxy
+      await delay(250);
+      assert.equal(await supRb.waitForReady(5000), true);
+      assert.equal(supRb.getState().failedSha, bV4CrashAfterActivate.sha256);
+      assert.equal(supRb.getState().updateStatus.state, 'rolled_back');
+      const rolled = await (await fetch(`http://127.0.0.1:${rbPort}/healthz`)).json();
+      assert.equal(rolled.tag, 'v1-rb');
+      await supRb.stop();
+    } finally {
+      await supRb.stop().catch(() => {});
+      fs.rmSync(rootRb, { recursive: true, force: true });
+    }
+  } finally {
+    await supervisor.stop().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('rollingProxy edge-case hardening: pending socket reset/abort, legacy active.json fallback, activate timeout fail-closed, and mid-activate OTA deferral (#1242)', async () => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const { createSupervisorEdgeProxy } = await import('../src/supervisorProxy.mjs');
+
+  // 1. Queued WS upgrade reset & queued HTTP disconnect during target===null must neither crash nor leak upstream requests
+  let backendHits = 0;
+  const backend = http.createServer((_req, res) => { backendHits += 1; res.writeHead(200); res.end('ok'); });
+  await new Promise((r) => backend.listen(0, '127.0.0.1', r));
+  const proxy = createSupervisorEdgeProxy({ host: '127.0.0.1', port: 0, proxySecret: crypto.randomBytes(32).toString('hex'), targetWaitTimeoutMs: 1500, logger: { log() {}, warn() {} } });
+  try {
+    const addr = await proxy.start();
+    // Send WS upgrade while target is null, then hard-reset (RST) client socket
+    await new Promise((resolve) => {
+      const sock = net.connect(addr.port, '127.0.0.1');
+      sock.on('connect', () => {
+        sock.write(`GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${addr.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+        setTimeout(() => { sock.resetAndDestroy(); resolve(); }, 30);
+      });
+    });
+    // Send HTTP request while target is null, then abort before setTarget
+    const ac = new AbortController();
+    const abortedHttp = fetch(`http://127.0.0.1:${addr.port}/healthz`, { signal: ac.signal }).catch(() => null);
+    await delay(30);
+    ac.abort();
+    await abortedHttp;
+    await delay(30);
+
+    // Now setTarget: neither aborted request should reach backend and activeHttpRequests must stay 0
+    proxy.setTarget({ host: '127.0.0.1', port: backend.address().port });
+    await delay(40);
+    assert.equal(backendHits, 0, 'aborted queued HTTP request must not be forwarded to backend');
+    assert.equal(proxy.getStats().activeHttpRequests, 0);
+  } finally {
+    await proxy.close();
+    await new Promise((r) => backend.close(r));
+  }
+
+  // 2. Legacy pre-#1242 active.json (without gateway_ready) is skipped in favor of rolling-capable currentDir (zero 503 deadlock)
+  const root = makeScratchRoot('sup-legacy-compat');
+  try {
+    const stateDir = path.join(root, 'state');
+    const legacyDir = path.join(stateDir, 'releases', 'aaaaaaaaaaaa');
+    fs.mkdirSync(path.join(legacyDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'package.json'), JSON.stringify({ version: '0.1.0' }), 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'src', 'index.mjs'), '// legacy pre-rolling release\n', 'utf8');
+    fs.writeFileSync(path.join(stateDir, 'active.json'), JSON.stringify({
+      activeDir: legacyDir,
+      activeSha: 'a'.repeat(64),
+      activeVersion: '0.1.0',
+    }), 'utf8');
+
+    const modernCurrentDir = makeInitialDir(root, '0.1.0');
+    fs.writeFileSync(path.join(modernCurrentDir, 'src', 'index.mjs'), `
+      import http from 'node:http';
+      const srv = http.createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ modern: true })); });
+      srv.listen(0, '127.0.0.1', () => { process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port: srv.address().port }); });
+      process.on('message', (m) => { if (m?.type === 'drain_and_shutdown') { srv.close(() => process.exit(0)); srv.closeAllConnections?.(); } });
+    `, 'utf8');
+
+    const supCompat = createGatewaySupervisor({
+      manifestUrl: '',
+      currentDir: modernCurrentDir,
+      stateDir,
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supCompat.start();
+      assert.equal(await supCompat.waitForReady(5000), true);
+      assert.equal(supCompat.getState().activeDir, modernCurrentDir);
+      const res = await (await fetch(`http://127.0.0.1:${supCompat.getProxyAddress().port}/healthz`)).json();
+      assert.equal(res.modern, true);
+      await supCompat.stop();
+    } finally {
+      await supCompat.stop().catch(() => {});
+    }
+
+    // 3. Wedged Green that never replies gateway_activated fails CLOSED (never promoted, Blue untouched)
+    const rootAct = makeScratchRoot('sup-act-timeout');
+    const initAct = makeInitialDir(rootAct, '0.1.0');
+    fs.writeFileSync(path.join(initAct, 'src', 'index.mjs'), `
+      import http from 'node:http';
+      const srv = http.createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ver: 'blue', pid: process.pid })); });
+      srv.listen(0, '127.0.0.1', () => { process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port: srv.address().port }); });
+      process.on('message', (m) => {
+        if (m?.type === 'query_activity') process.send?.({ type: 'activity_state', requestId: m.requestId, busy: false, reasons: [] });
+        else if (m?.type === 'drain_and_shutdown') { srv.close(() => process.exit(0)); srv.closeAllConnections?.(); }
+      });
+    `, 'utf8');
+    const wedgedBuf = Buffer.from(JSON.stringify({
+      version: '0.2.0-wedged',
+      files: {
+        'package.json': JSON.stringify({ version: '0.2.0-wedged' }),
+        'src/index.mjs': `
+          import http from 'node:http';
+          const srv = http.createServer((_req, res) => { res.writeHead(200); res.end('ok'); });
+          srv.listen(0, '127.0.0.1', () => { process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port: srv.address().port }); });
+          // Intentionally ignores 'activate' IPC to simulate wedged standby
+          process.once('SIGTERM', () => { srv.close(() => process.exit(0)); srv.closeAllConnections?.(); });
+        `,
+      },
+    }), 'utf8');
+    const wedgedSha = crypto.createHash('sha256').update(wedgedBuf).digest('hex');
+
+    const supWedged = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: initAct,
+      stateDir: path.join(rootAct, 'state'),
+      currentSha: '2'.repeat(64),
+      pollIntervalMs: 0,
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      activateTimeoutMs: 150,
+      idleQuietWindowMs: 20,
+      idlePollIntervalMs: 20,
+      fetchImpl: makeFetchMock(
+        () => ({ version: '0.2.0-wedged', sha256: wedgedSha, bundleUrl: 'bundle.bin' }),
+        () => wedgedBuf,
+      ),
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supWedged.start();
+      assert.equal(await supWedged.waitForReady(5000), true);
+      const blueBefore = await (await fetch(`http://127.0.0.1:${supWedged.getProxyAddress().port}/healthz`)).json();
+      const res = await supWedged.checkForUpdate();
+      assert.equal(res.ok, false);
+      assert.equal(res.rolledBack, true);
+      assert.equal(supWedged.getState().failedSha, wedgedSha);
+      const blueAfter = await (await fetch(`http://127.0.0.1:${supWedged.getProxyAddress().port}/healthz`)).json();
+      assert.equal(blueAfter.pid, blueBefore.pid, 'Blue must stay live when Green activate times out');
+      await supWedged.stop();
+    } finally {
+      await supWedged.stop().catch(() => {});
+      fs.rmSync(rootAct, { recursive: true, force: true });
+    }
+
+    // 4. Mid-activate OTA download on Blue defers cutover cleanly and does not wedge future upgrades
+    const rootOta = makeScratchRoot('sup-mid-ota');
+    const initOta = makeInitialDir(rootOta, '0.1.0');
+    fs.writeFileSync(path.join(initOta, 'src', 'index.mjs'), '// mock ota\n// gateway_ready\n', 'utf8');
+    const otaNextBuf = Buffer.from(JSON.stringify({
+      version: '0.2.0-ota',
+      files: { 'package.json': JSON.stringify({ version: '0.2.0-ota' }), 'src/index.mjs': '// gateway_ready\n' },
+    }), 'utf8');
+    const otaNextSha = crypto.createHash('sha256').update(otaNextBuf).digest('hex');
+    const mockProcs = [];
+    let simulateMidActivateOta = true;
+    const mockSpawn = (_exec, _args, opts) => {
+      const idx = mockProcs.length;
+      const proc = new EventEmitter();
+      proc.exitCode = null;
+      proc.signalCode = null;
+      proc.send = (msg) => {
+        if (msg?.type === 'query_activity') {
+          queueMicrotask(() => proc.emit('message', { type: 'activity_state', requestId: msg.requestId, busy: false, reasons: [] }));
+        } else if (msg?.type === 'activate') {
+          if (simulateMidActivateOta) {
+            simulateMidActivateOta = false;
+            mockProcs[0].emit('message', { type: 'ota_transfer_state', activeDownloads: 1 });
+          }
+          queueMicrotask(() => proc.emit('message', { type: 'gateway_activated' }));
+        } else if (msg?.type === 'drain_and_shutdown') {
+          queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, null); });
+        }
+      };
+      proc.kill = (sig) => queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+      mockProcs.push(proc);
+      queueMicrotask(() => proc.emit('message', { type: 'gateway_ready', host: '127.0.0.1', port: 41000 + idx }));
+      return proc;
+    };
+    const supOta = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: initOta,
+      stateDir: path.join(rootOta, 'state'),
+      currentSha: '3'.repeat(64),
+      pollIntervalMs: 0,
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      idleQuietWindowMs: 0,
+      idlePollIntervalMs: 10,
+      healthProbeImpl: async () => ({ ok: true }),
+      fetchImpl: makeFetchMock(() => ({ version: '0.2.0-ota', sha256: otaNextSha, bundleUrl: 'bundle.bin' }), () => otaNextBuf),
+      spawnImpl: mockSpawn,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supOta.start();
+      assert.equal(await supOta.waitForReady(3000), true);
+      const firstAttempt = await supOta.checkForUpdate();
+      assert.equal(firstAttempt.ok, true);
+      assert.equal(firstAttempt.deferred, true);
+      assert.deepEqual(firstAttempt.busyReasons, ['ota_download']);
+
+      // Once OTA completes on Blue, next update cuts over cleanly
+      mockProcs[0].emit('message', { type: 'ota_transfer_state', activeDownloads: 0 });
+      const secondAttempt = await supOta.checkForUpdate();
+      assert.equal(secondAttempt.ok, true);
+      assert.equal(secondAttempt.updated, true);
+      assert.equal(supOta.getState().activeSha, otaNextSha);
+
+      // 5. Legacy bundle without gateway_ready is rejected by checkForUpdate() WITHOUT spawning it
+      const legacyBuf = Buffer.from(JSON.stringify({
+        version: '0.0.9-legacy',
+        files: { 'package.json': JSON.stringify({ version: '0.0.9-legacy' }), 'src/index.mjs': '// legacy without rolling IPC\n' },
+      }), 'utf8');
+      const legacySha = crypto.createHash('sha256').update(legacyBuf).digest('hex');
+      const spawnCountBefore = mockProcs.length;
+      const supLegacyDl = createGatewaySupervisor({
+        manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+        currentDir: initOta,
+        stateDir: path.join(rootOta, 'state-legacy-dl'),
+        currentSha: '4'.repeat(64),
+        pollIntervalMs: 0,
+        rollingProxy: true,
+        proxyHost: '127.0.0.1',
+        proxyPort: 0,
+        healthProbeImpl: async () => ({ ok: true }),
+        fetchImpl: makeFetchMock(() => ({ version: '0.0.9-legacy', sha256: legacySha, bundleUrl: 'bundle.bin' }), () => legacyBuf),
+        spawnImpl: mockSpawn,
+        logger: { log() {}, warn() {}, error() {} },
+      });
+      try {
+        supLegacyDl.start();
+        assert.equal(await supLegacyDl.waitForReady(3000), true);
+        const spawnsAfterBoot = mockProcs.length;
+        assert.equal(spawnsAfterBoot, spawnCountBefore + 1);
+        const legacyRes = await supLegacyDl.checkForUpdate();
+        assert.equal(legacyRes.ok, false);
+        assert.equal(legacyRes.rolledBack, true);
+        assert.equal(legacyRes.failedSha, legacySha);
+        assert.equal(mockProcs.length, spawnsAfterBoot, 'incompatible legacy bundle must NEVER be spawned under rollingProxy');
+        await supLegacyDl.stop();
+      } finally {
+        await supLegacyDl.stop().catch(() => {});
+      }
+
+      await supOta.stop();
+    } finally {
+      await supOta.stop().catch(() => {});
+      fs.rmSync(rootOta, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

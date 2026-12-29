@@ -1,6 +1,25 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 
 export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+export const PROXY_AUTH_HEADER = 'x-stackchan-proxy-auth';
+export const PROXY_CLIENT_IP_HEADER = 'x-stackchan-client-ip';
+
+export function resolveClientRemoteAddress(req, { proxySecret = process.env.STACKCHAN_PROXY_SECRET || '' } = {}) {
+  const rawAddr = String(req?.socket?.remoteAddress || '').trim();
+  const secret = String(proxySecret || '').trim();
+  if (!secret || secret.length < 16 || !LOOPBACK_ADDRS.has(rawAddr)) {
+    return rawAddr;
+  }
+  const providedAuth = String(req?.headers?.[PROXY_AUTH_HEADER] || '').trim();
+  if (!providedAuth || !safeTokenEqual(providedAuth, secret)) {
+    return rawAddr;
+  }
+  const forwardedIp = String(req?.headers?.[PROXY_CLIENT_IP_HEADER] || '').trim();
+  if (!forwardedIp) return '';
+  const bare = forwardedIp.toLowerCase().startsWith('::ffff:') ? forwardedIp.slice(7) : forwardedIp;
+  return net.isIP(bare) > 0 ? forwardedIp : '';
+}
 
 const CLIENT_PROXY_HEADERS = new Set([
   'x-forwarded-for',
@@ -83,13 +102,13 @@ export function hasOnlyPrivateOrLoopbackHostHeader(req) {
 }
 
 export function isDirectLoopbackRequest(req) {
-  return LOOPBACK_ADDRS.has(String(req?.socket?.remoteAddress || '').trim())
+  return LOOPBACK_ADDRS.has(resolveClientRemoteAddress(req))
     && !hasReverseProxyHeaders(req)
     && hasOnlyPrivateOrLoopbackHostHeader(req);
 }
 
 export function isDirectPrivateLanRequest(req, { allowProtoOnlyHeader = false } = {}) {
-  const remoteAddress = String(req?.socket?.remoteAddress || '').trim();
+  const remoteAddress = resolveClientRemoteAddress(req);
   if (!isPrivateOrLoopbackAddress(remoteAddress) || !hasOnlyPrivateOrLoopbackHostHeader(req)) {
     return false;
   }
