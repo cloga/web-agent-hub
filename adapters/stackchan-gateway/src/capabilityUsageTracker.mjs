@@ -90,12 +90,12 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
 
   function isKeyPinnedBySnapshot(targetKey) {
     for (const snap of activeSnapshots.values()) {
-      if (snap.has(targetKey)) return true;
+      if (snap.pinnedKeys.has(targetKey)) return true;
     }
     return false;
   }
 
-  function mergeBucketInto(target, source) {
+  function mergeBucketInto(targetKey, target, source) {
     target.calls += source.calls;
     target.errors += source.errors;
     target.fallbacks += source.fallbacks;
@@ -103,6 +103,10 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
     target.audioDurationMs += source.audioDurationMs;
     target.totalLatencyMs += source.totalLatencyMs;
     if (source.maxLatencyMs > target.maxLatencyMs) target.maxLatencyMs = source.maxLatencyMs;
+    for (const snap of activeSnapshots.values()) {
+      const prev = snap.postMaxByKey.get(targetKey) || 0;
+      if (source.maxLatencyMs > prev) snap.postMaxByKey.set(targetKey, source.maxLatencyMs);
+    }
   }
 
   function resolveTargetBucket(capability, provider, model, featureTag) {
@@ -126,15 +130,25 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
       return { key: overflowKey, bucket: created };
     }
 
-    // Reclaim a non-overflow slot from another capability by folding it into its own same-capability overflow
-    // so distinct capabilities (e.g. speech.tts chars vs speech.asr PCM bytes) NEVER share a bucket.
+    // 1. Prefer reclaiming an unpinned non-overflow bucket of the SAME capability into its new overflow bucket.
+    for (const [candidateKey, candidate] of buckets) {
+      if (candidate.model === OVERFLOW_TOKEN || candidate.capability !== capability) continue;
+      if (isKeyPinnedBySnapshot(candidateKey)) continue;
+      const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
+      mergeBucketInto(overflowKey, created, candidate);
+      buckets.delete(candidateKey);
+      buckets.set(overflowKey, created);
+      return { key: overflowKey, bucket: created };
+    }
+
+    // 2. Otherwise reclaim an unpinned non-overflow peer bucket into its own same-capability overflow.
     for (const [candidateKey, candidate] of buckets) {
       if (candidate.model === OVERFLOW_TOKEN || candidate.capability === capability) continue;
       if (isKeyPinnedBySnapshot(candidateKey)) continue;
       const peerOverflowKey = makeBucketKey(candidate.capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
       const peerOverflow = buckets.get(peerOverflowKey);
       if (peerOverflow) {
-        mergeBucketInto(peerOverflow, candidate);
+        mergeBucketInto(peerOverflowKey, peerOverflow, candidate);
         buckets.delete(candidateKey);
         const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
         buckets.set(overflowKey, created);
@@ -142,8 +156,8 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
       }
     }
 
-    // All existing buckets are pinned by in-flight snapshots or already per-capability overflows:
-    // allocate this capability's own overflow bucket rather than cross-contaminating units/pricing.
+    // 3. All slots pinned by in-flight snapshots: allocate this capability's own overflow bucket
+    // without cross-contaminating units/pricing; peekDelta() caps each heartbeat to bucketLimit.
     const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
     buckets.set(overflowKey, created);
     return { key: overflowKey, bucket: created };
@@ -188,6 +202,7 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
     const entries = [];
     for (const [key, b] of buckets) {
       if (!isNonZeroBucket(b)) continue;
+      if (items.length >= bucketLimit) break;
       const cloned = cloneBucket(b);
       items.push(cloned);
       entries.push({ key, counts: cloned });
@@ -199,7 +214,11 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
       const oldestId = activeSnapshots.keys().next().value;
       if (oldestId !== undefined) activeSnapshots.delete(oldestId);
     }
-    activeSnapshots.set(id, { entries, postMaxByKey: new Map() });
+    activeSnapshots.set(id, {
+      entries,
+      pinnedKeys: new Set(entries.map((entry) => entry.key)),
+      postMaxByKey: new Map(),
+    });
     return { id, items };
   }
 

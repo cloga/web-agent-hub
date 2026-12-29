@@ -648,6 +648,51 @@ describe('Direct-edge speech tracking (zero double counting with Hub proxy)', ()
     assert.equal(asrItems[0].audioDurationMs, 10_000);
   });
 
+  it('handles per-capability overflow safely under active in-flight snapshots and never exceeds maxBuckets per peekDelta', () => {
+    // 1. Same-capability reclaim when full without active snapshots (2 TTS + 1 ASR + 1 TTS with maxBuckets: 3)
+    const t1 = createCapabilityUsageTracker({ maxBuckets: 3 });
+    t1.record({ capability: 'speech.tts', provider: 'volcengine', model: 'tts-0', units: 10, latencyMs: 40 });
+    t1.record({ capability: 'speech.tts', provider: 'volcengine', model: 'tts-1', units: 20, latencyMs: 60 });
+    t1.record({ capability: 'speech.asr', provider: 'volcengine', model: 'asr-0', units: 32_000, audioDurationMs: 1000, latencyMs: 80 });
+    t1.record({ capability: 'speech.tts', provider: 'volcengine', model: 'tts-2', units: 30, latencyMs: 90 });
+
+    const s1 = t1.peekDelta();
+    assert.ok(s1);
+    assert.equal(s1.items.length, 3, 'same-capability reclaim keeps total buckets <= maxBuckets');
+    assert.equal(s1.items.filter((x) => x.capability === 'speech.tts').reduce((s, x) => s + x.units, 0), 60);
+    assert.equal(s1.items.filter((x) => x.capability === 'speech.asr').reduce((s, x) => s + x.units, 0), 32_000);
+    assert.equal(t1.ackDelta(s1), true);
+    assert.equal(t1.peekDelta(), null);
+
+    // 2. All buckets pinned by an active in-flight snapshot: new capability overflow does NOT throw,
+    // peekDelta caps at maxBuckets, and subsequent heartbeat delivers the remaining excess bucket losslessly
+    const t2 = createCapabilityUsageTracker({ maxBuckets: 3 });
+    for (let i = 0; i < 4; i += 1) {
+      t2.record({ capability: 'speech.tts', provider: 'volcengine', model: `tts-${i}`, units: 10, latencyMs: 50 });
+    }
+    const inflight = t2.peekDelta();
+    assert.equal(inflight.items.length, 3);
+
+    // Record speech.asr while all 3 TTS buckets are pinned in inflight snapshot
+    assert.equal(
+      t2.record({ capability: 'speech.asr', provider: 'volcengine', model: 'asr-live', units: 64_000, audioDurationMs: 2000, latencyMs: 110 }),
+      true,
+    );
+    // Secondary peek while still capped at maxBuckets (never emits >3 items)
+    const boundedPeek = t2.peekDelta();
+    assert.ok(boundedPeek.items.length <= 3);
+
+    assert.equal(t2.ackDelta(inflight), true);
+    const nextSnap = t2.peekDelta();
+    assert.ok(nextSnap);
+    assert.equal(nextSnap.items.length, 1);
+    assert.equal(nextSnap.items[0].capability, 'speech.asr');
+    assert.equal(nextSnap.items[0].units, 64_000);
+    assert.equal(nextSnap.items[0].audioDurationMs, 2000);
+    assert.equal(t2.ackDelta(nextSnap), true);
+    assert.equal(t2.peekDelta(), null);
+  });
+
   it('populates audioDurationMs on direct Azure REST STT from Azure Duration ticks or PCM byte-rate fallback', async () => {
     const usageTracker = createCapabilityUsageTracker();
     const provider = createHubSpeechProvider({
