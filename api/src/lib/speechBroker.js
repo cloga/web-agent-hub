@@ -1,7 +1,13 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { parseVolcengineRealtimeUrl } = require('./volcengineRealtimeProbe');
+const {
+  CAPABILITY_DOMAINS,
+  DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
+  DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
+  VOLCENGINE_REALTIME_MODELS,
+  parseVolcengineRealtimeUrl,
+} = require('./capabilityRegistry');
 const {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_SPEAKERS,
@@ -45,8 +51,6 @@ const DEFAULT_AZURE_TTS_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 const DEFAULT_VOLCENGINE_TTS_FORMAT = 'mp3';
 const DEFAULT_STT_CONTENT_TYPE = 'audio/wav; codecs=audio/pcm; samplerate=16000';
 const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
-const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
-const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
 const FAST_STT_FALLBACK_STATUSES = new Set([400, 404, 405, 415, 422, 501]);
 
 function resolveSpeechConfig(env = process.env) {
@@ -155,6 +159,7 @@ function getSpeechCapabilities(env = process.env) {
         configured: volcengine.configured,
         defaultVoice: volcengine.defaultVoice,
         realtimeModel: volcengine.realtimeModel,
+        realtimeModels: VOLCENGINE_REALTIME_MODELS,
         voices: SPEECH_VOICE_CATALOG.volcengine,
         operations: [
           ...(volcengine.capabilities.tts ? ['tts'] : []),
@@ -164,6 +169,7 @@ function getSpeechCapabilities(env = process.env) {
         verified: volcengine.verified || null,
       },
     },
+    registry: CAPABILITY_DOMAINS,
   };
 }
 

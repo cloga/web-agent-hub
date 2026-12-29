@@ -549,8 +549,9 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 11);
+  assert.equal(output.length, 12);
   assert.ok(output.some((line) => line.includes('scheduled patrol opt-in guard')));
+  assert.ok(output.some((line) => line.includes('capability architecture guardrails')));
   assert.ok(output.some((line) => line.includes('source file line ratchet')));
   assert.ok(output.some((line) => line.includes('doc path references')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
@@ -694,4 +695,47 @@ test('adapter version floor fails closed when the Git baseline is unavailable or
   runGit(single, 'add', '.');
   runGit(single, 'commit', '--quiet', '-m', 'only commit');
   assert.throws(() => verifyAdapterVersionFloor({ repoRoot: single, baseRef: '' }), /baseline/i);
+});
+
+test('capability architecture guardrails enforce SSOT voice parity, domain import boundary, and SSRF/token rules', async (t) => {
+  const { verifyCapabilityArchitectureGuardrails } = await import('../lib/capability-guardrails.mjs');
+
+  const okSummary = verifyCapabilityArchitectureGuardrails(ROOT);
+  assert.ok(okSummary.azureVoices >= 12);
+  assert.equal(okSummary.volcengineVoices, 8);
+  assert.ok(okSummary.checkedGenericFiles >= 6);
+
+  // Copy minimal capability files into an isolated fixture and verify each failure mode trips loudly
+  const cloneMinimal = () => {
+    const root = fixture(t);
+    for (const rel of [
+      'api/src/lib/capabilityRegistry.js',
+      'api/src/lib/gameVoices.js',
+      'api/src/functions/speech.js',
+      'adapters/stackchan-gateway/src/voiceCommands.mjs',
+      'adapters/stackchan-gateway/src/werewolfHelpers.mjs',
+      'adapters/stackchan-gateway/src/volcengineEndpoints.mjs',
+      'adapters/stackchan-gateway/src/volcengineStreamingAsr.mjs',
+      'adapters/stackchan-gateway/src/volcengineTts3Ws.mjs',
+      'web/capability-vault.js',
+    ]) {
+      write(root, rel, fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    }
+    return root;
+  };
+
+  // 1. Hardcoded duplicate Volcengine voice in web/capability-vault.js fails
+  const webDrift = cloneMinimal();
+  fs.appendFileSync(path.join(webDrift, 'web/capability-vault.js'), "\n// 'multi_female_tuanzi_v3_uranus_bigtts'\n");
+  assert.throws(() => verifyCapabilityArchitectureGuardrails(webDrift), /web\/capability-vault\.js must consume catalog/);
+
+  // 2. Generic capability module importing a domain module fails
+  const domainLeak = cloneMinimal();
+  write(domainLeak, 'api/src/lib/capabilityLeak.js', "const g = require('./gameVoices'); module.exports = g;\n");
+  assert.throws(() => verifyCapabilityArchitectureGuardrails(domainLeak), /must not import domain module/);
+
+  // 3. Removing parseTrustedVolcengineRealtimeUrl from volcengineStreamingAsr.mjs fails
+  const ssrfDrop = cloneMinimal();
+  write(ssrfDrop, 'adapters/stackchan-gateway/src/volcengineStreamingAsr.mjs', 'export const ok = true;\n');
+  assert.throws(() => verifyCapabilityArchitectureGuardrails(ssrfDrop), /parseTrustedVolcengineRealtimeUrl/);
 });

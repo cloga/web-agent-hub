@@ -16,13 +16,12 @@ const {
   probeVolcengineRealtimeWs,
 } = require('./volcengineRealtimeProbe');
 
-const DEFAULT_VOLCENGINE_TTS_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
-const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
-const isVolcengineTts3Voice = (voice) => /_v3_uranus_/i.test(String(voice || '').trim());
-const resolveVolcengineTts3Voice = (voice) => {
-  const clean = String(voice || '').trim();
-  return isVolcengineTts3Voice(clean) ? clean : DEFAULT_VOLCENGINE_TTS_VOICE;
-};
+const {
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_VOICE: DEFAULT_VOLCENGINE_TTS_VOICE,
+  isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
+} = require('./capabilityRegistry');
 
 const REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;

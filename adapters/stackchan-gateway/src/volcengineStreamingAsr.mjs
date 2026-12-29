@@ -1,29 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { prepareUplinkPcm16 } from './audioCodec.mjs';
 import { isPartialFlicker } from './asrTelemetry.mjs';
+import {
+  DEFAULT_VOLCENGINE_REALTIME_URL,
+  DEFAULT_VOLCENGINE_REALTIME_MODEL,
+  VOLCENGINE_REALTIME_MODELS,
+  parseTrustedVolcengineRealtimeUrl,
+} from './volcengineEndpoints.mjs';
 
-export const DEFAULT_VOLCENGINE_REALTIME_URL =
-  'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
-export const DEFAULT_VOLCENGINE_REALTIME_MODEL = 'seed-asr-realtime-2.0';
-export const VOLCENGINE_REALTIME_MODELS = Object.freeze([
-  'seed-asr-realtime-2.0',
-  'seed-asr-realtime-2.5-261225',
-]);
+export {
+  DEFAULT_VOLCENGINE_REALTIME_URL,
+  DEFAULT_VOLCENGINE_REALTIME_MODEL,
+  VOLCENGINE_REALTIME_MODELS,
+  parseTrustedVolcengineRealtimeUrl,
+};
 const ALLOWED_DELAYS = new Set(['low', 'medium', 'high']);
 const ALLOWED_MODES = new Set(['transcribe', 'smart']);
 
-function parseWsEndpoint(raw, fallback = DEFAULT_VOLCENGINE_REALTIME_URL) {
-  const val = String(raw || '').trim();
-  if (!val) return fallback;
-  try {
-    const u = new URL(val);
-    if (u.username || u.password) return fallback;
-    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1' || u.hostname === '[::1]';
-    if (u.protocol === 'wss:' || (u.protocol === 'ws:' && isLoopback)) {
-      return u.toString();
-    }
-  } catch { /* fall through */ }
-  return fallback;
+function parseWsEndpoint(raw, fallback = DEFAULT_VOLCENGINE_REALTIME_URL, { allowLoopbackWs = false } = {}) {
+  return parseTrustedVolcengineRealtimeUrl(raw, { fallback, allowLoopbackWs });
 }
 
 function parseKeywords(raw) {
@@ -38,7 +33,8 @@ function parseKeywords(raw) {
 
 export function normalizeVolcengineRealtimeConfig(opts = {}) {
   const apiKey = String(opts.apiKey || '').trim();
-  const endpoint = parseWsEndpoint(opts.endpoint, DEFAULT_VOLCENGINE_REALTIME_URL);
+  const allowLoopbackWs = opts.allowLoopbackWs === true;
+  const endpoint = parseWsEndpoint(opts.endpoint, DEFAULT_VOLCENGINE_REALTIME_URL, { allowLoopbackWs });
   const rawModel = String(opts.model || DEFAULT_VOLCENGINE_REALTIME_MODEL).trim();
   const model = rawModel || DEFAULT_VOLCENGINE_REALTIME_MODEL;
   const rawDelay = String(opts.delay || 'low').trim().toLowerCase();
@@ -56,6 +52,7 @@ export function normalizeVolcengineRealtimeConfig(opts = {}) {
   return {
     apiKey,
     endpoint,
+    allowLoopbackWs,
     model,
     delay,
     mode,
@@ -292,10 +289,17 @@ export function startVolcengineRealtimeSession({
       const auth = typeof resolveAuth === 'function' ? await resolveAuth() : null;
       if (aborted || closed) return;
       const apiKey = String(auth?.apiKey || auth?.token || cfg.apiKey || '').trim();
-      const endpoint = parseWsEndpoint(auth?.endpoint || cfg.endpoint, cfg.endpoint);
+      const rawEndpoint = auth?.endpoint !== undefined && auth?.endpoint !== null && String(auth.endpoint).trim()
+        ? auth.endpoint
+        : cfg.endpoint;
+      const endpoint = parseWsEndpoint(rawEndpoint, '', { allowLoopbackWs: cfg.allowLoopbackWs });
       resolvedModel = String(auth?.model || cfg.model || DEFAULT_VOLCENGINE_REALTIME_MODEL).trim();
       if (!apiKey) {
         failSession('missing_api_key');
+        return;
+      }
+      if (!endpoint) {
+        failSession('untrusted_volcengine_endpoint', { code: 'UNTRUSTED_ENDPOINT' });
         return;
       }
       ws = new WebSocketImpl(endpoint, { headers: { 'X-Api-Key': apiKey } });

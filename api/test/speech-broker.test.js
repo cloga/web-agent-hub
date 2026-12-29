@@ -809,38 +809,173 @@ test('Token: issues Azure STS token, surfaces rich upstream errors, and rejects 
   assert.equal(called, false);
 });
 
-test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members, and blocks when realtimeAsr capability is unavailable', async () => {
-  const env = makeEnv({
+test('Token: enforces Config-First Volcengine host ACL, blocks all browsers, rejects mutable deviceRegistry escalation, and surfaces permissive degradation signal when unconfigured', async () => {
+  const crypto = require('node:crypto');
+  const sha = (s) => `sha256:${crypto.createHash('sha256').update(s).digest('hex')}`;
+  const strictEnv = makeEnv({
     HUB_MEMBERS_JSON: JSON.stringify([
       { memberId: 'owner', role: 'owner', allowedHosts: ['*'] },
       { memberId: 'guest', role: 'member', allowedHosts: ['host-alpha'] },
     ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'host-alpha': 'host-fixture-pass',
+      'host-coding-only': 'coding-host-pass',
+      'host-allowlisted': 'allowlisted-host-pass',
+    }),
+    HUB_SPEECH_TOKEN_ALLOWED_HOSTS: 'host-allowlisted',
   });
-  const store = await makeConfiguredVaultStore(env, {
+  const store = await makeConfiguredVaultStore(strictEnv, {
     volcengine: { apiKey: 'volc-rt-fixture-key', realtimeModel: 'seed-asr-realtime-2.5-261225' },
   });
 
-  const hostRes = await handlePostSpeechToken(
-    makeReq({ hostToken: 'host-fixture-pass', env, body: { provider: 'volcengine' } }),
-    { store, env },
+  // 1. Capabilities exposes machine-readable speechTokenPolicy (enforced vs permissive_unconfigured)
+  const strictCaps = await handleGetSpeechCapabilities(
+    makeReq({ hostToken: 'allowlisted-host-pass', env: strictEnv }),
+    { store, env: strictEnv },
   );
-  assert.equal(hostRes.status, 200);
-  assert.equal(hostRes.jsonBody.provider, 'volcengine');
-  assert.equal(hostRes.jsonBody.token, 'volc-rt-fixture-key');
-  assert.equal(hostRes.jsonBody.model, 'seed-asr-realtime-2.5-261225');
-  assert.equal(hostRes.jsonBody.endpoint, 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime');
-  assert.equal(hostRes.jsonBody.ttsEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
-  assert.equal(hostRes.jsonBody.tts3HttpEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
-  assert.equal(hostRes.jsonBody.tts3WsEndpoint, 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech');
-  assert.equal(hostRes.jsonBody.defaultVoice, 'multi_female_tuanzi_v3_uranus_bigtts');
+  assert.equal(strictCaps.status, 200);
+  assert.deepEqual(strictCaps.jsonBody.speechTokenPolicy, { mode: 'enforced', allowedHostsCount: 1 });
+
+  // 2. Allowlisted host succeeds in strict mode with enforced policy header
+  const allowlistedRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'allowlisted-host-pass', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictEnv },
+  );
+  assert.equal(allowlistedRes.status, 200);
+  assert.equal(allowlistedRes.headers['X-Speech-Token-Policy'], 'enforced');
+  assert.equal(allowlistedRes.jsonBody.hostAclMode, 'enforced');
+  assert.equal(allowlistedRes.jsonBody.hostAuthorized, true);
+  assert.equal(allowlistedRes.jsonBody.provider, 'volcengine');
+  assert.equal(allowlistedRes.jsonBody.token, 'volc-rt-fixture-key');
+  assert.equal(allowlistedRes.jsonBody.model, 'seed-asr-realtime-2.5-261225');
+  assert.equal(allowlistedRes.jsonBody.endpoint, 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime');
+  assert.equal(allowlistedRes.jsonBody.ttsEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(allowlistedRes.jsonBody.tts3HttpEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(allowlistedRes.jsonBody.tts3WsEndpoint, 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(allowlistedRes.jsonBody.defaultVoice, 'multi_female_tuanzi_v3_uranus_bigtts');
+
+  // 3. Ordinary coding host is blocked in strict mode -> 403 SPEECH_TOKEN_HOST_NOT_AUTHORIZED
+  const codingHostRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictEnv },
+  );
+  assert.equal(codingHostRes.status, 403);
+  assert.equal(codingHostRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+  assert.equal(codingHostRes.headers['X-Speech-Token-Policy'], 'enforced');
+
+  // 4. Device registry heartbeats / grants / kind-flips NEVER escalate a host into Volcengine token authorization
+  const { recordDeviceHeartbeat, dispatchDeviceCommand } = require('../src/lib/deviceRegistry');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'host-coding-only',
+    body: { deviceId: 'cam-1', kind: 'camera' },
+  });
+  await dispatchDeviceCommand(store, {
+    deviceId: 'cam-1',
+    action: 'bind_session',
+    payload: { sessionId: 's_demo_1' },
+    requestedBy: 'owner',
+    authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'host-coding-only',
+    body: { deviceId: 'cam-1', kind: 'stackchan' },
+  });
+  const afterDeviceEscalationRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictEnv },
+  );
+  assert.equal(afterDeviceEscalationRes.status, 403);
+  assert.equal(afterDeviceEscalationRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // 5. Owner-managed agentNode with adapterType='stackchan-gateway' OR capabilities.speechGateway persists & authorizes
+  const savedCapNode = await store.saveAgentNode({
+    agentId: 'host-speech-cap',
+    displayName: 'Speech Cap Node',
+    adapterType: 'dsh',
+    capabilities: { speechGateway: true, speechToken: true },
+    tokenHash: sha('speech-cap-secret'),
+    allowedMembers: ['owner'],
+  });
+  assert.equal(savedCapNode.capabilities?.speechGateway, true);
+  assert.equal(savedCapNode.capabilities?.speechToken, true);
+  const capNodeRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'speech-cap-secret', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictEnv },
+  );
+  assert.equal(capNodeRes.status, 200);
+  assert.equal(capNodeRes.jsonBody.hostAuthorized, true);
+
+  await store.saveAgentNode({
+    agentId: 'host-sc-gw',
+    displayName: 'Dedicated StackChan Gateway',
+    adapterType: 'stackchan-gateway',
+    tokenHash: sha('sc-gw-secret'),
+    allowedMembers: ['owner'],
+  });
+  const gwNodeRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'sc-gw-secret', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictEnv },
+  );
+  assert.equal(gwNodeRes.status, 200);
+
+  // 6. Host-reported heartbeat capabilities must NEVER persist admin-only speechGateway/speechToken flags
+  const { sanitizeHostCapabilities } = require('../src/lib/cloudAgentSanitizers');
+  const hbCaps = sanitizeHostCapabilities({ speechGateway: true, speechToken: true, sdkAvailable: true });
+  assert.equal(hbCaps.speechGateway, undefined);
+  assert.equal(hbCaps.speechToken, undefined);
+  assert.equal(hbCaps.sdkAvailable, true);
+
+  // 7. Browser/member sessions (BOTH guest AND owner!) are ALWAYS blocked (even before strict host ACL is configured)
+  const permissiveEnv = makeEnv({
+    HUB_MEMBERS_JSON: strictEnv.HUB_MEMBERS_JSON,
+    HUB_HOST_TOKENS_JSON: strictEnv.HUB_HOST_TOKENS_JSON,
+  });
+  const ownerRes = await handlePostSpeechToken(
+    makeReq({ memberId: 'owner', env: permissiveEnv, body: { provider: 'volcengine' } }),
+    { store, env: permissiveEnv },
+  );
+  assert.equal(ownerRes.status, 403);
+  assert.equal(ownerRes.jsonBody.code, 'FORBIDDEN');
 
   const guestRes = await handlePostSpeechToken(
-    makeReq({ memberId: 'guest', env, body: { provider: 'volcengine' } }),
-    { store, env },
+    makeReq({ memberId: 'guest', env: permissiveEnv, body: { provider: 'volcengine' } }),
+    { store, env: permissiveEnv },
   );
   assert.equal(guestRes.status, 403);
+  assert.equal(guestRes.jsonBody.code, 'FORBIDDEN');
 
-  const noRtStore = await makeConfiguredVaultStore(env, {
+  // 8. Config-First backward compatibility: when neither HUB_SPEECH_TOKEN_ALLOWED_HOSTS nor HUB_SPEECH_TOKEN_STRICT_HOST_ACL is set,
+  // existing hosts keep working with an explicit machine-readable permissive_unconfigured degradation signal
+  const permCaps = await handleGetSpeechCapabilities(
+    makeReq({ hostToken: 'host-fixture-pass', env: permissiveEnv }),
+    { store, env: permissiveEnv },
+  );
+  assert.deepEqual(permCaps.jsonBody.speechTokenPolicy, { mode: 'permissive_unconfigured', allowedHostsCount: 0 });
+  const permHostRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'host-fixture-pass', env: permissiveEnv, body: { provider: 'volcengine' } }),
+    { store, env: permissiveEnv },
+  );
+  assert.equal(permHostRes.status, 200);
+  assert.equal(permHostRes.headers['X-Speech-Token-Policy'], 'permissive-unconfigured');
+  assert.equal(permHostRes.jsonBody.hostAclMode, 'permissive_unconfigured');
+  assert.equal(permHostRes.jsonBody.hostAuthorized, false);
+
+  // 9. Explicit HUB_SPEECH_TOKEN_STRICT_HOST_ACL=1 enforces fail-closed without requiring HUB_SPEECH_TOKEN_ALLOWED_HOSTS
+  const strictFlagEnv = { ...permissiveEnv, HUB_SPEECH_TOKEN_STRICT_HOST_ACL: '1' };
+  const strictFlagBlock = await handlePostSpeechToken(
+    makeReq({ hostToken: 'host-fixture-pass', env: strictFlagEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictFlagEnv },
+  );
+  assert.equal(strictFlagBlock.status, 403);
+  assert.equal(strictFlagBlock.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+  const strictFlagAllow = await handlePostSpeechToken(
+    makeReq({ hostToken: 'sc-gw-secret', env: strictFlagEnv, body: { provider: 'volcengine' } }),
+    { store, env: strictFlagEnv },
+  );
+  assert.equal(strictFlagAllow.status, 200);
+
+  // 10. Unavailable realtimeAsr capability still returns 503
+  const noRtStore = await makeConfiguredVaultStore(strictEnv, {
     volcengine: { apiKey: 'volc-tts-only-key' },
     volcVerified: {
       ok: true,
@@ -853,8 +988,8 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
     },
   });
   const unavailRes = await handlePostSpeechToken(
-    makeReq({ hostToken: 'host-fixture-pass', env, body: { provider: 'volcengine' } }),
-    { store: noRtStore, env },
+    makeReq({ hostToken: 'allowlisted-host-pass', env: strictEnv, body: { provider: 'volcengine' } }),
+    { store: noRtStore, env: strictEnv },
   );
   assert.equal(unavailRes.status, 503);
   assert.equal(unavailRes.jsonBody.code, 'SPEECH_CAPABILITY_UNAVAILABLE');

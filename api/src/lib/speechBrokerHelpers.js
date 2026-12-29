@@ -1,5 +1,18 @@
 'use strict';
 
+const crypto = require('node:crypto');
+const {
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  DEFAULT_VOLCENGINE_TTS3_MODEL,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
+  SPEECH_VOICE_CATALOG,
+  parseVolcengineHttpsUrl,
+  isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
+  inferTtsProviderFromVoice,
+} = require('./capabilityRegistry');
+
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_SPEAKERS = 4;
 const MIN_MAX_SPEAKERS = 2;
@@ -51,31 +64,6 @@ const VOLCENGINE_FORMAT_CONTENT_TYPE = Object.freeze({
   wav: 'audio/wav',
   pcm: 'audio/pcm',
   ogg_opus: 'audio/ogg',
-});
-
-const SPEECH_VOICE_CATALOG = Object.freeze({
-  azure: Object.freeze([
-    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoyiNeural', label: '晓伊（活泼亲切 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunxiNeural', label: '云希（阳光青年 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳解说 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-YunyangNeural', label: '云扬（专业新闻 · 男）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaochenMultilingualNeural', label: '晓辰（中英双语 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoyuMultilingualNeural', label: '晓宇（中英双语 · 女）', lang: 'zh-CN' },
-    { id: 'zh-CN-XiaoshuangNeural', label: '晓双（童声可爱 · 女）', lang: 'zh-CN' },
-    { id: 'en-US-AvaMultilingualNeural', label: 'Ava（Multilingual · Female）', lang: 'en-US' },
-    { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew（Multilingual · Male）', lang: 'en-US' },
-  ]),
-  volcengine: Object.freeze([
-    { id: 'multi_female_tuanzi_v3_uranus_bigtts', label: '团子 3.0（双向流式 · 甜美自然 · 女）', lang: 'zh-CN' },
-    { id: 'multi_female_wenrouxiaoya_v3_uranus_bigtts', label: '温柔小雅 3.0（双向流式 · 温柔亲切 · 女）', lang: 'zh-CN' },
-    { id: 'multi_female_wenroushunv_v3_uranus_bigtts', label: '温柔淑女 3.0（双向流式 · 知性大方 · 女）', lang: 'zh-CN' },
-    { id: 'multi_male_taocheng_v3_uranus_bigtts', label: '小天 3.0（双向流式 · 清朗自然 · 男）', lang: 'zh-CN' },
-    { id: 'multi_male_yangguangqingnian_v3_uranus_bigtts', label: '阳光青年 3.0（双向流式 · 阳光活力 · 男）', lang: 'zh-CN' },
-    { id: 'multi_female_chunribu_v3_uranus_bigtts', label: '春日部姐姐 3.0（双向流式 · 活泼陪聊 · 女）', lang: 'zh-CN' },
-    { id: 'multi_male_kailangdidi_v3_uranus_bigtts', label: '开朗弟弟 3.0（双向流式 · 开朗少年 · 男）', lang: 'zh-CN' },
-    { id: 'multi_male_jamie_v3_uranus_bigtts', label: 'Jamie 3.0（双向流式 · 美式英语 · 男）', lang: 'en-US' },
-  ]),
 });
 
 class SpeechBrokerError extends Error {
@@ -170,7 +158,6 @@ function errorToFailResult(err, fallback, defaultProvider = '') {
 }
 
 function parseHttpsUrl(raw, fallback) {
-  const { parseVolcengineHttpsUrl } = require('./volcengineRealtimeProbe');
   return parseVolcengineHttpsUrl(raw, fallback, { allowLoopbackHttp: false });
 }
 
@@ -262,22 +249,6 @@ function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', 
   return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis"${msttsAttr} xml:lang="${safeLang}"><voice name="${safeVoice}">${body}</voice></speak>`;
 }
 
-const crypto = require('node:crypto');
-const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
-const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
-const DEFAULT_VOLCENGINE_TTS3_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
-
-function isVolcengineTts3Voice(voice) {
-  return /_v3_uranus_/i.test(String(voice || '').trim());
-}
-
-function resolveVolcengineTts3Voice(voice, fallback = DEFAULT_VOLCENGINE_TTS3_VOICE) {
-  const clean = String(voice || '').trim();
-  if (isVolcengineTts3Voice(clean)) return clean;
-  const cleanFallback = String(fallback || '').trim();
-  return isVolcengineTts3Voice(cleanFallback) ? cleanFallback : DEFAULT_VOLCENGINE_TTS3_VOICE;
-}
-
 function wrapPcm16MonoWav(pcmBuf, sampleRate = 16000) {
   const data = Buffer.isBuffer(pcmBuf) ? pcmBuf : Buffer.from(pcmBuf || []);
   const sr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
@@ -344,7 +315,7 @@ async function synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encodi
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model_id: 'doubao-seed-tts-3.0',
+        model_id: DEFAULT_VOLCENGINE_TTS3_MODEL,
         text,
         language_code: 'zh',
         output_format: outputFormat,
@@ -398,18 +369,6 @@ function parseVolcengineSpeedRatio(rate) {
   }
   if (!/^\d(?:\.\d{1,2})?$/.test(raw)) return 1.0;
   return Math.min(3.0, Math.max(0.2, Number(raw)));
-}
-
-function inferTtsProviderFromVoice(voice) {
-  const clean = String(voice || '').trim();
-  if (!clean) return '';
-  if (SPEECH_VOICE_CATALOG.azure.some((v) => v.id === clean) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(clean)) {
-    return 'azure';
-  }
-  if (SPEECH_VOICE_CATALOG.volcengine.some((v) => v.id === clean) || /bigtts/i.test(clean) || /^(?:BV\d+|(?:zh|multi)_(?:female|male)_)/i.test(clean)) {
-    return 'volcengine';
-  }
-  return '';
 }
 
 function clampMaxSpeakers(value) {

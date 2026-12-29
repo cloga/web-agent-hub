@@ -24,6 +24,7 @@ const HOST_CAPABILITY_BOOLEAN_FLAGS = [
   'supportsNamedAgents',
   'supportsContextFileUrls',
 ];
+const ADMIN_ONLY_AGENT_NODE_CAPABILITY_FLAGS = ['speechGateway', 'speechToken'];
 
 const RELAY_ONLY_NO_CLOUD_STORAGE_ERROR = Object.freeze({
   status: 403,
@@ -339,7 +340,7 @@ function sanitizeExternalSessionId(raw) {
   return cleanSingleLineText(raw, 128);
 }
 
-function sanitizeHostCapabilities(raw) {
+function sanitizeHostCapabilities(raw, { allowAdminFlags = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const { unifiedPremergeContractVersion, adoPrLifecycleContractVersion } = raw;
   const workspaceMode = typeof raw.workspaceMode === 'string' && HOST_WORKSPACE_MODES.has(raw.workspaceMode.trim())
@@ -349,6 +350,11 @@ function sanitizeHostCapabilities(raw) {
   const next = {};
   for (const flag of HOST_CAPABILITY_BOOLEAN_FLAGS) {
     if (typeof raw[flag] === 'boolean') next[flag] = raw[flag];
+  }
+  if (allowAdminFlags) {
+    for (const flag of ADMIN_ONLY_AGENT_NODE_CAPABILITY_FLAGS) {
+      if (typeof raw[flag] === 'boolean') next[flag] = raw[flag];
+    }
   }
   if (Number.isSafeInteger(adoPrLifecycleContractVersion) && adoPrLifecycleContractVersion >= 1) {
     next.adoPrLifecycleContractVersion = adoPrLifecycleContractVersion;
@@ -394,8 +400,8 @@ function agentNodeCloudFields({ adapterType, adapterLabel, capabilities }, prev 
     ? sanitizeAdapterLabel(adapterLabel)
     : sanitizeAdapterLabel(prev && prev.adapterLabel);
   const cleanCapabilities = capabilities !== undefined
-    ? sanitizeHostCapabilities(capabilities)
-    : sanitizeHostCapabilities(prev && prev.capabilities);
+    ? sanitizeHostCapabilities(capabilities, { allowAdminFlags: true })
+    : sanitizeHostCapabilities(prev && prev.capabilities, { allowAdminFlags: true });
   return {
     adapterType: sanitizeAdapterType(adapterType, 'dsh'),
     ...(cleanAdapterLabel ? { adapterLabel: cleanAdapterLabel } : {}),
@@ -407,7 +413,7 @@ function agentNodeInputCloudFields(body) {
   if (!body || typeof body !== 'object') return {};
   return {
     ...(Object.hasOwn(body, 'adapterLabel') ? { adapterLabel: sanitizeAdapterLabel(body.adapterLabel) } : {}),
-    ...(Object.hasOwn(body, 'capabilities') ? { capabilities: sanitizeHostCapabilities(body.capabilities) } : {}),
+    ...(Object.hasOwn(body, 'capabilities') ? { capabilities: sanitizeHostCapabilities(body.capabilities, { allowAdminFlags: true }) } : {}),
   };
 }
 

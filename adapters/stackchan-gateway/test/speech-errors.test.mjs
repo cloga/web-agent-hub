@@ -138,6 +138,13 @@ test('parseHubErrorResponse parses structured Hub JSON and sanitizes non-JSON bo
 test('classifySpeechError maps all speech failure categories to <=48-char actionable Chinese messages', () => {
   const cases = [
     {
+      name: 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED',
+      err: { status: 403, code: 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED', provider: 'volcengine', message: 'Host is not authorized' },
+      opts: { stage: 'token', provider: 'volcengine' },
+      expectUser: /宿主机未授权直连火山语音/,
+      expectSummary: /^\[TOKEN:volcengine 403\/SPEECH_TOKEN_HOST_NOT_AUTHORIZED\]/,
+    },
+    {
       name: 'Hub host auth 401',
       err: { status: 401, code: 'UNAUTHORIZED', provider: 'azure', message: 'Hub Speech token failed (401): Unauthorized' },
       opts: { stage: 'stt', provider: 'azure' },

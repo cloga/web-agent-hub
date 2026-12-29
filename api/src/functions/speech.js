@@ -87,7 +87,15 @@ async function handleGetSpeechCapabilities(request, { store = null, env = proces
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
   if (vaultErr) return vaultErr;
-  return respond(200, getSpeechCapabilities(effectiveEnv));
+  const allowList = parseSpeechTokenAllowedHosts(env);
+  const strict = isStrictSpeechTokenHostAclEnabled(env);
+  return respond(200, {
+    ...getSpeechCapabilities(effectiveEnv),
+    speechTokenPolicy: {
+      mode: strict ? 'enforced' : 'permissive_unconfigured',
+      allowedHostsCount: allowList.length,
+    },
+  });
 }
 
 async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
@@ -207,6 +215,43 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
   });
 }
 
+function parseSpeechTokenAllowedHosts(env = process.env) {
+  return String(env?.HUB_SPEECH_TOKEN_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function isStrictSpeechTokenHostAclEnabled(env = process.env) {
+  if (parseSpeechTokenAllowedHosts(env).length > 0) return true;
+  const raw = String(env?.HUB_SPEECH_TOKEN_STRICT_HOST_ACL || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on';
+}
+
+async function isAuthorizedVolcengineTokenHost(store, hostAuth, env = process.env) {
+  const hostId = String(hostAuth?.hostId || '').trim();
+  if (!hostId) return false;
+
+  if (parseSpeechTokenAllowedHosts(env).includes(hostId)) return true;
+
+  let agentNode = hostAuth.agentNode || null;
+  if (!agentNode && store && typeof store.getAgentNode === 'function') {
+    agentNode = await store.getAgentNode(hostId).catch(() => null);
+  }
+  if (agentNode && typeof agentNode === 'object') {
+    const adapterType = String(agentNode.adapterType || '').trim().toLowerCase();
+    if (
+      adapterType === 'stackchan-gateway'
+      || agentNode.capabilities?.speechGateway === true
+      || agentNode.capabilities?.speechToken === true
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const activeStore = store || getStore(env);
   const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
@@ -217,8 +262,28 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
   if (parsed.error) return parsed.error;
 
   const requestedProvider = String(parsed.body.provider || 'azure').trim().toLowerCase() || 'azure';
-  if (requestedProvider === 'volcengine' && !caller.hostAuth && caller.member?.role !== 'owner') {
-    return respond(403, { ok: false, code: 'FORBIDDEN', error: 'Volcengine Realtime ASR credential requires host or owner authentication.' });
+  let volcHostAclMeta = null;
+  if (requestedProvider === 'volcengine') {
+    if (!caller.hostAuth) {
+      return respond(403, {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: 'Volcengine direct speech credentials are restricted to authorized speech gateway hosts.',
+      });
+    }
+    const strictHostAcl = isStrictSpeechTokenHostAclEnabled(env);
+    const allowedHost = await isAuthorizedVolcengineTokenHost(activeStore, caller.hostAuth, env);
+    if (strictHostAcl && !allowedHost) {
+      return respond(403, {
+        ok: false,
+        code: 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED',
+        error: 'Host is not authorized to receive direct Volcengine speech credentials.',
+      }, { 'X-Speech-Token-Policy': 'enforced' });
+    }
+    volcHostAclMeta = {
+      hostAclMode: strictHostAcl ? 'enforced' : 'permissive_unconfigured',
+      hostAuthorized: allowedHost,
+    };
   }
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
@@ -226,6 +291,9 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
   if (vaultErr) return vaultErr;
   const result = await issueSpeechToken({ provider: requestedProvider }, { env: effectiveEnv, fetchImpl, timeoutMs });
   if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
+  const policyHeaders = volcHostAclMeta
+    ? { 'X-Speech-Token-Policy': volcHostAclMeta.hostAclMode === 'enforced' ? 'enforced' : 'permissive-unconfigured' }
+    : {};
   return respond(200, {
     ok: true,
     provider: result.provider,
@@ -239,7 +307,8 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
     ...(result.defaultVoice ? { defaultVoice: result.defaultVoice } : {}),
     ...(result.defaultLanguage ? { defaultLanguage: result.defaultLanguage } : {}),
     ...(result.model ? { model: result.model } : {}),
-  });
+    ...(volcHostAclMeta ? volcHostAclMeta : {}),
+  }, policyHeaders);
 }
 
 app.http('speechCapabilitiesGet', {

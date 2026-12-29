@@ -708,6 +708,42 @@ describe('speech.mjs', () => {
     assert.equal(seenProviders[4].provider, 'azure');
   });
 
+  it('degrades Volcengine direct TTS cleanly to Hub /api/speech/tts when /api/speech/token returns 403 SPEECH_TOKEN_HOST_NOT_AUTHORIZED', async () => {
+    const calls = [];
+    const hubSpeech = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-tok',
+      directSpeech: true,
+      speechProvider: 'volcengine',
+      fetchImpl: async (url) => {
+        calls.push(String(url));
+        if (String(url).endsWith('/api/speech/token')) {
+          return makeJsonResponse(403, {
+            ok: false,
+            code: 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED',
+            error: 'Host is not authorized to receive direct Volcengine speech credentials.',
+          });
+        }
+        if (String(url).endsWith('/api/speech/tts')) {
+          return new Response(Buffer.from('ID3-HUB-FALLBACK-AUDIO'), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg', 'X-Speech-Provider': 'volcengine' },
+          });
+        }
+        throw new Error(`unexpected url: ${url}`);
+      },
+    });
+    const res = await hubSpeech.synthesize('你好世界', { provider: 'volcengine' });
+    assert.equal(res.provider, 'volcengine');
+    assert.equal(res.audio.toString('utf8'), 'ID3-HUB-FALLBACK-AUDIO');
+    assert.deepEqual(calls, [
+      'https://hub.example.test/api/speech/token',
+      'https://hub.example.test/api/speech/tts',
+    ]);
+    assert.equal(await hubSpeech.synthesizeStream('流式测试', { provider: 'volcengine' }), null);
+    assert.equal(await hubSpeech.openBidirectionalTtsStream({ provider: 'volcengine' }), null);
+  });
+
   it('parses explicit speech provider voice commands without false-triggering ordinary sentences', () => {
     for (const phrase of ['切换语音到火山引擎', '换成豆包语音', '用豆包语音', '改用火山', 'switch to volcengine', '语音设为豆包']) {
       assert.deepEqual(parseSpeechVoiceCommand(phrase), {

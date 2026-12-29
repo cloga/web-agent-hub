@@ -3,69 +3,20 @@
 const crypto = require('node:crypto');
 const http = require('node:http');
 const https = require('node:https');
-const net = require('node:net');
+const {
+  DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
+  DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
+  DEFAULT_VOLCENGINE_TTS3_HTTP_BASE: DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
+  isLoopbackHost,
+  isAllowedVolcengineHostname,
+  parseVolcengineRealtimeUrl,
+  parseVolcengineHttpsUrl,
+} = require('./capabilityRegistry');
 
 const DEFAULT_VALIDATION_TIMEOUT_MS = 10_000;
 const MAX_HTTP_ERROR_BODY_BYTES = 512;
 const MAX_WS_BUFFER_BYTES = 256 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
-const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
-const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
-const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
-
-const VOLCENGINE_ALLOWED_EXACT_HOSTS = new Set(['openspeech.bytedance.com']);
-const VOLCENGINE_ALLOWED_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
-const DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-
-function isLoopbackHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
-}
-
-function isAllowedVolcengineHostname(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!h || net.isIP(h) !== 0 || isLoopbackHost(h)) return false;
-  if (!DNS_HOSTNAME_RE.test(h)) return false;
-  if (VOLCENGINE_ALLOWED_EXACT_HOSTS.has(h)) return true;
-  return VOLCENGINE_ALLOWED_HOST_SUFFIXES.some((suffix) => h.endsWith(suffix) && h.length > suffix.length);
-}
-
-function parseVolcengineRealtimeUrl(
-  raw,
-  fallback = DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
-  { allowLoopbackWs = false } = {},
-) {
-  const value = String(raw || '').trim();
-  if (!value) return fallback;
-  try {
-    const u = new URL(value);
-    if (!u.hostname || u.username || u.password) return '';
-    if (u.protocol === 'wss:' && isAllowedVolcengineHostname(u.hostname)) return u.toString();
-    if (allowLoopbackWs === true && u.protocol === 'ws:' && isLoopbackHost(u.hostname)) return u.toString();
-    return '';
-  } catch {
-    return '';
-  }
-}
-
-function parseVolcengineHttpsUrl(
-  raw,
-  fallback = DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
-  { allowLoopbackHttp = false } = {},
-) {
-  const value = String(raw || '').trim();
-  if (!value) return fallback;
-  try {
-    const u = new URL(value);
-    if (!u.hostname || u.username || u.password) return '';
-    if (u.protocol === 'https:' && isAllowedVolcengineHostname(u.hostname)) return u.toString();
-    if (allowLoopbackHttp === true && u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.toString();
-    return '';
-  } catch {
-    return '';
-  }
-}
 
 function sanitizeSnippet(raw, secrets = [], maxLen = 200) {
   let text = String(raw || '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
