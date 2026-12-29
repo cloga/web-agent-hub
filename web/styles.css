@@ -3629,16 +3629,35 @@ body.is-resizing-sidebar {
   cursor: grabbing;
 }
 
+.session-list [data-drag-kind="section"] {
+  position: relative;
+}
+
+.sidebar-section-header[data-drag-kind="section"] {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.sidebar-section-header[data-drag-kind="section"] > .sidebar-more-btn {
+  grid-column: 3;
+}
+
+[data-drag-kind="section"] > .sidebar-more-btn {
+  opacity: 1;
+}
+
+[data-drag-kind="section"].is-dragging,
 .machine-group.is-dragging,
 .agent-group.is-dragging {
   opacity: 0.45;
 }
 
+[data-drag-kind="section"].drag-over-before,
 .machine-group.drag-over-before,
 .agent-group.drag-over-before {
   box-shadow: inset 0 2px 0 0 var(--accent);
 }
 
+[data-drag-kind="section"].drag-over-after,
 .machine-group.drag-over-after,
 .agent-group.drag-over-after {
   box-shadow: inset 0 -2px 0 0 var(--accent);

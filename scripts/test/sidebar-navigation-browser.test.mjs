@@ -7,6 +7,112 @@ import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
 
 for (const width of [360, 1280]) {
+  test(`real browser: reorder top-level sidebar sections at ${width}px`, async (t) => {
+    const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const mobile = width === 360;
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale: 'en', hasTouch: mobile, isMobile: mobile });
+    page.setDefaultTimeout(8000);
+    page.setDefaultNavigationTimeout(20_000);
+    if (!mobile) await page.clock.install();
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('response', (response) => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
+    page.on('requestfailed', (request) => {
+      if (request.failure()?.errorText !== 'net::ERR_ABORTED') errors.push(`${request.failure()?.errorText} ${request.url()}`);
+    });
+    await page.route('**/api/**', (route) => {
+      const { pathname } = new URL(route.request().url());
+      return route.fulfill({ json: ({
+        '/api/auth/me': { authenticated: true, member: { memberId: 'owner', role: 'owner' } },
+        '/api/projects': { projects: [] },
+        '/api/hosts': { hosts: [] },
+        '/api/sessions': { sessions: [], favorites: { memberId: 'owner', revision: 0, items: [] } },
+        '/api/pubsub/negotiate': { mode: 'polling' },
+      })[pathname] || {} });
+    });
+    const openSidebar = async () => {
+      await page.locator('#app-view').waitFor();
+      if (mobile) await page.locator('#menu-btn').click();
+    };
+    const sections = page.locator('#session-list > [data-sidebar-section]');
+    const order = () => sections.evaluateAll((nodes) => nodes.map((node) => node.dataset.sidebarSection));
+    const reorder = page.getByRole('button', { name: 'Reorder', exact: true });
+    const done = page.getByRole('button', { name: 'Finish reordering' });
+    const more = page.getByRole('button', { name: 'More actions for Devices' });
+    const up = page.getByRole('menuitem', { name: 'Move up' });
+    const down = page.getByRole('menuitem', { name: 'Move down' });
+    const devices = sections.filter({ has: page.locator('[data-sidebar-disclosure="devices"]') });
+    const grip = devices.locator('.sidebar-drag-handle');
+    await page.goto(site.url);
+    await openSidebar();
+    await reorder.click();
+    const original = await order();
+    assert.ok(original.length >= 2);
+    assert.equal(original.at(-1), 'devices');
+    const expanded = await devices.locator('[data-sidebar-disclosure="devices"]').getAttribute('aria-expanded');
+    for (let index = original.length - 1; index > 0; index -= 1) {
+      if (mobile) {
+        await more.tap();
+        await up.tap();
+      } else {
+        await more.press('Enter');
+        if (index === original.length - 1) {
+          const beforeRefresh = await more.elementHandle();
+          await page.clock.fastForward(15_001);
+          await page.waitForFunction((node) => !node.isConnected, beforeRefresh);
+          await beforeRefresh.dispose();
+        }
+        assert.equal(await up.evaluate((el) => el === document.activeElement), true);
+        await page.keyboard.press('Enter');
+        assert.equal(await more.evaluate((el) => el === document.activeElement), true);
+      }
+      assert.equal((await order())[index - 1], 'devices');
+    }
+    assert.equal(await devices.locator('[data-sidebar-disclosure="devices"]').getAttribute('aria-expanded'), expanded);
+    assert.equal(await grip.isVisible(), true);
+    assert.ok(await more.evaluate((el, floor) => el.getBoundingClientRect().height >= floor, mobile ? 30 : 22));
+    await more.click();
+    assert.equal(await up.isDisabled(), true);
+    assert.ok(await page.locator('#session-list').evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    if (mobile) await down.tap();
+    else await page.keyboard.press('Enter');
+    assert.equal((await order())[1], 'devices');
+    const chiefHeader = page.locator('.sm-pinned-top');
+    if (mobile) {
+      await grip.scrollIntoViewIfNeeded();
+      const source = await grip.boundingBox();
+      const target = await chiefHeader.boundingBox();
+      assert.ok(source && target);
+      const x = source.x + source.width / 2;
+      const fromY = source.y + source.height / 2;
+      const toY = target.y + target.height / 2;
+      const client = await page.context().newCDPSession(page);
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: fromY }] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: (fromY + toY) / 2 }] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: toY }] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await client.detach();
+    } else {
+      await grip.dragTo(chiefHeader);
+    }
+    assert.equal((await order())[0], 'devices');
+    if (process.env.PROJECT_SCREENSHOT_DIR) {
+      await mkdir(process.env.PROJECT_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.PROJECT_SCREENSHOT_DIR, `${width}-sidebar-reorder.png`) });
+    }
+    await done.click();
+    assert.equal(await more.isVisible(), false);
+    await page.reload();
+    await openSidebar();
+    await reorder.waitFor();
+    assert.deepEqual(await order(), ['devices', ...original.slice(0, -1)]);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: owner can mute Fleet Health findings and safely update at ${width}px`, async (t) => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());

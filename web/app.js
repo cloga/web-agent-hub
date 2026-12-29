@@ -2851,6 +2851,7 @@
     if (!state.canReorderSidebar) return;
     state.sidebarReorderMode = !state.sidebarReorderMode;
     updateSidebarReorderButton();
+    renderSessions();
   }
 
   function hasFoldableSidebarSections() {
@@ -2970,20 +2971,19 @@
   }
 
   const sidebarReorder = window.HubSidebarReorder.create({
-    state, els, embedMode, nav,
+    state, els, embedMode, nav, loadStringOrder,
     renderSessions: (...a) => renderSessions(...a),
     createSessionStatusIndicator: (...a) => createSessionStatusIndicator(...a),
     createActionSvg: (...a) => createActionSvg(...a),
     renderSidebarDisclosure: (...a) => renderSidebarDisclosure(...a),
-    getHubFavorites: () => hubFavorites,
+    getHubFavorites: () => hubFavorites, getChiefLabel: () => branding.displayRole('chief'),
   });
   const {
-    SIDEBAR_SECTION_ORDER, computeReorderedList, clearSidebarDragIndicators,
-    resolveSidebarDropTarget, applySidebarDropIndicator, finalizeSidebarDrag,
+    computeReorderedList, captureSidebarSectionFocus, mountSidebarSections,
     closeSidebarActionMenu, openSidebarActionMenu, createSidebarMoreButton,
     createSidebarSessionMeta, createSidebarSessionActions, createDragHandleIcon,
     bindSidebarReorder, createMachineSessionItem, createSidebarSection,
-    createSidebarAddButton, orderSidebarSections,
+    createSidebarAddButton,
   } = sidebarReorder;
 
   const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
@@ -2996,6 +2996,7 @@
       state.pendingSessionRender = true;
       return;
     }
+    const sectionOrderFocus = captureSidebarSectionFocus();
     closeSidebarActionMenu();
     const favoriteFocus = document.activeElement?.dataset.favoriteControl;
     els.sessionList.textContent = '';
@@ -3046,7 +3047,7 @@
     const activeLoc = (isMachineViewActive && !hasActiveFavorite) ? findActiveSessionLocation() : null;
     const expandedWorkspaceKeys = [];
 
-    // Pinned single Super Master entry at the very top of the sidebar
+    // Single Super Master entry with no child rows.
     const primarySmSession = getCurrentSuperMasterSession();
     const smHighestStatus = primarySmSession
       ? resolveUnifiedSessionStatus({
@@ -4378,16 +4379,14 @@
         if (queue) serverQueue.accept(queue, session.sessionId);
       },
     });
-    for (const section of orderSidebarSections({
+    const canReorderSections = mountSidebarSections({
       'super-master': smSec,
       projects: projectSection,
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
-    })) {
-      els.sessionList.appendChild(section);
-    }
+    }, sectionOrderFocus);
 
     if (unlinkedOfflineHosts.length > 0) {
       const offlineSection = document.createElement('div');
@@ -4432,7 +4431,7 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    state.canReorderSidebar = orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
+    state.canReorderSidebar = canReorderSections || orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
     hubFavorites.restoreFocus(favoriteFocus);

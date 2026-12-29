@@ -1,6 +1,7 @@
 (() => {
   'use strict';
 
+  const SECTION_ORDER_STORAGE_KEY = 'hub_sidebar_section_order_v1';
   const SIDEBAR_SECTION_ORDER = Object.freeze(['super-master', 'projects', 'favorites', 'rooms', 'game-room', 'machines', 'devices']);
 
   function computeReorderedList(currentVisibleIds, savedOrder, draggedId, targetId, position) {
@@ -16,8 +17,8 @@
     return [...ordered, ...tail];
   }
 
-  function orderSidebarSections(sections) {
-    return SIDEBAR_SECTION_ORDER.map((key) => sections[key]).filter(Boolean);
+  function normalizeSidebarSectionOrder(savedOrder = []) {
+    return [...new Set([...savedOrder, ...SIDEBAR_SECTION_ORDER])].filter((key) => SIDEBAR_SECTION_ORDER.includes(key));
   }
 
   function createSidebarReorder(deps) {
@@ -31,7 +32,10 @@
       createActionSvg,
       renderSidebarDisclosure,
       getHubFavorites,
+      loadStringOrder,
+      getChiefLabel,
     } = deps;
+    let sectionOrder;
 
     function clearSidebarDragIndicators() {
       if (!els.sessionList) return;
@@ -138,6 +142,15 @@
 
     let activeSidebarMenu = null;
 
+    function captureSidebarSectionFocus() {
+      const focused = document.activeElement;
+      const key = activeSidebarMenu?.triggerEl.dataset.sectionOrderFocus;
+      if (key && activeSidebarMenu.menuEl.contains(focused)) {
+        return { key, command: Array.from(activeSidebarMenu.menuEl.querySelectorAll('button')).indexOf(focused) };
+      }
+      return { key: focused?.dataset.sectionOrderFocus, command: -1 };
+    }
+
     function closeSidebarActionMenu() {
       if (!activeSidebarMenu) return;
       const { menuEl, triggerEl, onDocClick, onKeyDown } = activeSidebarMenu;
@@ -148,7 +161,7 @@
       document.removeEventListener('keydown', onKeyDown, true);
     }
 
-    function openSidebarActionMenu(hostContainerEl, triggerEl, items) {
+    function openSidebarActionMenu(hostContainerEl, triggerEl, items, { focusFirst = false } = {}) {
       const wasSame = activeSidebarMenu && activeSidebarMenu.triggerEl === triggerEl;
       closeSidebarActionMenu();
       if (wasSame || !hostContainerEl || !Array.isArray(items) || items.length === 0) return;
@@ -211,6 +224,7 @@
       document.addEventListener('click', onDocClick, true);
       document.addEventListener('keydown', onKeyDown, true);
       activeSidebarMenu = { menuEl, triggerEl, onDocClick, onKeyDown };
+      if (focusFirst) menuEl.querySelector('button:not(:disabled)')?.focus();
     }
 
     function createSidebarMoreButton({ label, hasUpdate = false, onOpen }) {
@@ -475,9 +489,67 @@
       return button;
     }
 
+    function bindSidebarSectionReorder(sections, keys, focus) {
+      let focusTrigger;
+      function commit(key, target, position) {
+        sectionOrder = computeReorderedList(normalizeSidebarSectionOrder(sectionOrder), [], key, target, position);
+        try {
+          localStorage.setItem(SECTION_ORDER_STORAGE_KEY, JSON.stringify(sectionOrder));
+        } catch (error) {
+          console.warn('[sidebar] Could not save section order', error);
+        }
+        renderSessions();
+      }
+      for (const [index, key] of keys.entries()) {
+        const header = sections[key].querySelector('.sidebar-section-header, .sm-pinned-top');
+        const label = key === 'super-master' ? getChiefLabel() : nav(key === 'game-room' ? 'games' : key);
+        const grip = createDragHandleIcon(nav('drag'));
+        const more = createSidebarMoreButton({
+          label: nav('moreActions', label),
+          onOpen: (button) => {
+            const move = (offset, position) => {
+              button.focus({ preventScroll: true });
+              commit(key, keys[index + offset], position);
+            };
+            openSidebarActionMenu(header, button, [
+              { label: nav('up'), disabled: index === 0, onSelect: () => move(-1, 'before') },
+              { label: nav('down'), disabled: index === keys.length - 1, onSelect: () => move(1, 'after') },
+            ], { focusFirst: true });
+          },
+        });
+        more.dataset.sectionOrderFocus = key;
+        header.append(grip, more);
+        bindSidebarReorder({ itemEl: header, dragEl: grip, handleEl: grip, kind: 'section', key, scope: 'top-level', onCommit: commit });
+        if (key === focus.key) focusTrigger = more;
+      }
+      if (focusTrigger) {
+        if (focus.command < 0) focusTrigger.focus();
+        else {
+          focusTrigger.click();
+          const command = activeSidebarMenu?.menuEl.querySelectorAll('button')[focus.command];
+          if (command && !command.disabled) command.focus();
+        }
+      }
+    }
+
+    function mountSidebarSections(sections, focus) {
+      const customizable = !embedMode && Boolean(state.member);
+      if (customizable) sectionOrder ??= loadStringOrder(SECTION_ORDER_STORAGE_KEY);
+      const keys = normalizeSidebarSectionOrder(customizable ? sectionOrder : undefined).filter((key) => sections[key]);
+      for (const key of keys) {
+        if (customizable) sections[key].dataset.sidebarSection = key;
+        els.sessionList.append(sections[key]);
+      }
+      const canReorderSections = customizable && keys.length > 1;
+      if (canReorderSections && state.sidebarReorderMode) bindSidebarSectionReorder(sections, keys, focus);
+      return canReorderSections;
+    }
+
     return {
       SIDEBAR_SECTION_ORDER,
       computeReorderedList,
+      mountSidebarSections,
+      captureSidebarSectionFocus,
       clearSidebarDragIndicators,
       resolveSidebarDropTarget,
       applySidebarDropIndicator,
@@ -492,7 +564,6 @@
       createMachineSessionItem,
       createSidebarSection,
       createSidebarAddButton,
-      orderSidebarSections,
     };
   }
 
