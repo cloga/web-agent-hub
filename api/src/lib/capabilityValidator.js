@@ -21,6 +21,7 @@ const {
   DEFAULT_VOLCENGINE_TTS3_VOICE: DEFAULT_VOLCENGINE_TTS_VOICE,
   isVolcengineTts3Voice,
   resolveVolcengineTts3Voice,
+  resolveVolcengineRealtimeModel,
   parseVisionBaseUrl,
   verifyVisionHostnameDns,
 } = require('./capabilityRegistry');
@@ -363,7 +364,7 @@ async function validateVolcengineSpeech(
   if (rawModel && !MODEL_RE.test(rawModel)) {
     return { ok: false, status: 400, code: 'INVALID_FIELDS', error: '实时 ASR 模型（realtimeModel）格式无效。' };
   }
-  const model = rawModel || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
+  const model = resolveVolcengineRealtimeModel(rawModel);
 
   const rawVoice = String(fields?.defaultVoice || '').trim();
   if (rawVoice && !VOICE_RE.test(rawVoice)) {

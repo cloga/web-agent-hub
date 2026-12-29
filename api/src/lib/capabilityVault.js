@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { checkMaskedSecrets, validateCapabilityKey } = require('./capabilityValidator');
-const { getCapabilityVaultCatalog } = require('./capabilityRegistry');
+const { getCapabilityVaultCatalog, resolveVolcengineRealtimeModel } = require('./capabilityRegistry');
 
 const VAULT_SCRYPT_SALT = 'web-agent-hub-capability-vault-v1';
 const CAS_MAX_RETRIES = 4;
@@ -189,11 +189,14 @@ function projectMaskedItem(keyId, entry, decryptedFields) {
   const source = hasVaultOverride ? 'vault' : 'none';
   const maskedFields = {};
   for (const field of spec.fields) {
-    const rawVal = effectiveFields && typeof effectiveFields[field] === 'string'
+    let rawVal = effectiveFields && typeof effectiveFields[field] === 'string'
       ? effectiveFields[field]
       : (keyId === 'volcengine_speech' && field === 'apiKey' && typeof effectiveFields?.realtimeApiKey === 'string'
         ? effectiveFields.realtimeApiKey
         : '');
+    if (keyId === 'volcengine_speech' && field === 'realtimeModel' && rawVal) {
+      rawVal = resolveVolcengineRealtimeModel(rawVal);
+    }
     maskedFields[field] = secretSet.has(field) ? maskSecret(rawVal) : rawVal;
   }
   return {
@@ -227,7 +230,11 @@ function mergeKeyFields(cleanKeyId, spec, existingFields, incomingFields) {
     } else {
       next = prev;
     }
-    merged[field] = cleanKeyId === 'azure_speech' && field === 'region' ? next.toLowerCase() : next;
+    let normalized = cleanKeyId === 'azure_speech' && field === 'region' ? next.toLowerCase() : next;
+    if (cleanKeyId === 'volcengine_speech' && field === 'realtimeModel' && normalized) {
+      normalized = resolveVolcengineRealtimeModel(normalized);
+    }
+    merged[field] = normalized;
   }
   return merged;
 }
@@ -475,7 +482,7 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env, { now = D
     const apiKey = vc.apiKey || vc.realtimeApiKey;
     if (apiKey) overlay.HUB_VOLCENGINE_ASR_API_KEY = apiKey;
     if (vc.defaultVoice) overlay.HUB_VOLCENGINE_TTS_VOICE = vc.defaultVoice;
-    if (vc.realtimeModel) overlay.HUB_VOLCENGINE_ASR_REALTIME_MODEL = vc.realtimeModel;
+    if (vc.realtimeModel) overlay.HUB_VOLCENGINE_ASR_REALTIME_MODEL = resolveVolcengineRealtimeModel(vc.realtimeModel);
     if (vc.realtimeEndpoint) overlay.HUB_VOLCENGINE_ASR_REALTIME_URL = vc.realtimeEndpoint;
   }
 

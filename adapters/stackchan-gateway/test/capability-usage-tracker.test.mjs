@@ -548,7 +548,7 @@ describe('Direct-edge speech tracking (zero double counting with Hub proxy)', ()
         issueToken: async () => ({
           token: 'volc-key',
           endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
-          model: 'seed-asr-realtime-2.0',
+          model: 'seed-asr-realtime-2.5-261225',
           expiresInSeconds: 300,
         }),
       },
@@ -581,7 +581,7 @@ describe('Direct-edge speech tracking (zero double counting with Hub proxy)', ()
     assert.equal(snap.items.length, 1);
     assert.equal(snap.items[0].capability, 'speech.asr');
     assert.equal(snap.items[0].provider, 'volcengine');
-    assert.equal(snap.items[0].model, 'seed-asr-realtime-2.0');
+    assert.equal(snap.items[0].model, 'seed-asr-realtime-2.5-261225');
     assert.equal(snap.items[0].featureTag, 'stackchan');
     assert.equal(snap.items[0].calls, 1);
     assert.equal(snap.items[0].errors, 0);

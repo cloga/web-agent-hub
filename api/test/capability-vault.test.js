@@ -1462,7 +1462,33 @@ test('Slice 1: Vault 30s TTL read cache avoids redundant store hits, invalidates
   );
   assert.deepEqual(
     listed.jsonBody.catalog.speech.volcengine.realtimeModels.map((m) => m.id),
+    ['seed-asr-realtime-2.5-261225'],
+  );
+  assert.equal(listed.jsonBody.catalog.speech.volcengine.defaultRealtimeModel, 'seed-asr-realtime-2.5-261225');
+  assert.deepEqual(
+    listed.jsonBody.catalog.speech.volcengine.realtimeModels.map((m) => m.id),
     VOLCENGINE_REALTIME_MODELS.map((m) => m.id),
   );
   assert.ok(listed.jsonBody.catalog.capabilities['speech.tts']);
+
+  // Legacy stored seed-asr-realtime-2.0 transparently upgrades to seed-asr-realtime-2.5-261225 across list, resolveSpeechEnvWithVault, and speechBroker (#1227)
+  const legacyStore = new MemoryStore();
+  const secret = env.HUB_VAULT_KEY || env.HUB_SESSION_SECRET;
+  await legacyStore.saveCapabilityVault(undefined, {
+    keys: {
+      volcengine_speech: {
+        keyId: 'volcengine_speech',
+        encrypted: encryptFields({ apiKey: 'volc-legacy-20-key', realtimeModel: 'seed-asr-realtime-2.0' }, secret),
+        updatedAt: '2026-12-28T10:00:00.000Z',
+        updatedBy: 'owner',
+      },
+    },
+  });
+  const legacyListed = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store: legacyStore, env });
+  const legacyVc = legacyListed.jsonBody.keys.find((k) => k.keyId === 'volcengine_speech');
+  assert.equal(legacyVc.fields.realtimeModel, 'seed-asr-realtime-2.5-261225');
+  const legacyEnv = await resolveSpeechEnvWithVault(legacyStore, env);
+  assert.equal(legacyEnv.HUB_VOLCENGINE_ASR_REALTIME_MODEL, 'seed-asr-realtime-2.5-261225');
+  const { resolveSpeechConfig } = require('../src/lib/speechBroker');
+  assert.equal(resolveSpeechConfig({ HUB_VOLCENGINE_ASR_API_KEY: 'k', HUB_VOLCENGINE_ASR_REALTIME_MODEL: 'seed-asr-realtime-2.0' }).volcengine.realtimeModel, 'seed-asr-realtime-2.5-261225');
 });
