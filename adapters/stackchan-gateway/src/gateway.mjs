@@ -182,30 +182,25 @@ export function createStackChanGateway(options = {}) {
   const getAsrProvider = () => (typeof speechProvider?.getAsrProvider === 'function' ? speechProvider.getAsrProvider() : getSpeechProvider());
   const getTtsProvider = () => (typeof speechProvider?.getTtsProvider === 'function' ? speechProvider.getTtsProvider() : getSpeechProvider());
   const getSpeechVoice = () => (typeof speechProvider?.getVoice === 'function' ? speechProvider.getVoice() : '');
+  const getSpeechSpeed = () => (typeof speechProvider?.getSpeed === 'function' ? speechProvider.getSpeed() : null);
+  const getSpeechPitch = () => (typeof speechProvider?.getPitch === 'function' ? speechProvider.getPitch() : null);
   const persistedSpeech = typeof sessionRouter.getSpeechConfig === 'function' ? sessionRouter.getSpeechConfig() : null;
   if (persistedSpeech && typeof speechProvider?.setProvider === 'function') {
     const restoreRes = speechProvider.setProvider(persistedSpeech.provider || '', {
       ...(persistedSpeech.asrProvider ? { asrProvider: persistedSpeech.asrProvider } : {}),
       ...(persistedSpeech.ttsProvider ? { ttsProvider: persistedSpeech.ttsProvider } : {}),
       ...(persistedSpeech.voice !== undefined ? { voice: persistedSpeech.voice } : {}),
+      ...(persistedSpeech.speed !== undefined ? { speed: persistedSpeech.speed } : {}),
+      ...(persistedSpeech.pitch !== undefined ? { pitch: persistedSpeech.pitch } : {}),
     });
-    if (restoreRes?.ok) {
-      logger.info?.(`[stackchan-gateway] restored persisted speech config: asr=${getAsrProvider() || '-'} tts=${getTtsProvider() || '-'} voice=${getSpeechVoice() || '(default)'}`);
-    }
+    if (restoreRes?.ok) logger.info?.(`[stackchan-gateway] restored persisted speech config: asr=${getAsrProvider() || '-'} tts=${getTtsProvider() || '-'} voice=${getSpeechVoice() || '(default)'} speed=${getSpeechSpeed() ?? 1} pitch=${getSpeechPitch() ?? 0}`);
   }
   const setSpeechProvider = (provider, opts = {}) => {
-    if (typeof speechProvider?.setProvider !== 'function') {
-      return { ok: false, error: 'Current speech provider does not support runtime switching.' };
-    }
+    if (typeof speechProvider?.setProvider !== 'function') return { ok: false, error: 'Current speech provider does not support runtime switching.' };
     const res = speechProvider.setProvider(provider, opts);
     if (res?.ok && typeof sessionRouter.setSpeechConfig === 'function') {
       try {
-        sessionRouter.setSpeechConfig({
-          provider: getSpeechProvider(),
-          asrProvider: getAsrProvider(),
-          ttsProvider: getTtsProvider(),
-          voice: getSpeechVoice(),
-        });
+        sessionRouter.setSpeechConfig({ provider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), voice: getSpeechVoice(), ...(getSpeechSpeed() !== null ? { speed: getSpeechSpeed() } : {}), ...(getSpeechPitch() !== null ? { pitch: getSpeechPitch() } : {}) });
       } catch (err) {
         logger.warn?.(`[stackchan-gateway] failed to persist speech config: ${err?.message || err}`);
       }
@@ -250,7 +245,7 @@ export function createStackChanGateway(options = {}) {
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       speedPreset: getSpeedPreset(),
       visionStats: visionBuffer.stats(),
-      speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(),
+      speechConfigured: Boolean(speechProvider?.configured), speechProvider: getSpeechProvider(), asrProvider: getAsrProvider(), ttsProvider: getTtsProvider(), speechVoice: getSpeechVoice(), speechSpeed: getSpeechSpeed(), speechPitch: getSpeechPitch(),
       asrCircuit: typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : null,
       volume: getVolume(),
       audioFrontend: audioFrontend.getStatus(),
@@ -333,7 +328,7 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', rate = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', rate = '', pitch = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -343,7 +338,7 @@ export function createStackChanGateway(options = {}) {
       clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, rate, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, rate, pitch, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
     return {
       ok: true,
       deviceCount: targets.length,

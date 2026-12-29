@@ -318,31 +318,25 @@
     return row;
   }
 
+  const formatSpeedText = (v) => `${Number(v).toFixed(2).replace(/0$/, '')}x`;
+  const formatPitchText = (v) => `${v > 0 ? `+${v}` : v}st`;
+
+  function buildRangeSliderRow({ label, attr, ariaLabel, title = '', min, max, step, value, formatValue, parseValue, isBusy = false, onChange = null }) {
+    const row = el('div', 'device-config-row');
+    if (title) row.title = title;
+    const val = el('span', 'device-volume-value', formatValue(value));
+    const slider = Object.assign(document.createElement('input'), { type: 'range', min: String(min), max: String(max), step: String(step), value: String(value), className: 'device-volume-slider', disabled: Boolean(isBusy) });
+    slider.setAttribute(attr, ''); slider.setAttribute('aria-label', ariaLabel);
+    slider.addEventListener('input', () => { val.textContent = formatValue(parseValue(slider.value)); });
+    slider.addEventListener('change', () => { const next = parseValue(slider.value); val.textContent = formatValue(next); onChange?.(next, formatValue(next)); });
+    row.append(el('span', 'device-config-label', label), slider, val);
+    return row;
+  }
+
   function buildVolumeRow(device, { isBusy = false, onChange = null } = {}) {
     const rawVol = device?.volume;
-    const curVol = (typeof rawVol === 'number' && Number.isFinite(rawVol))
-      ? Math.max(0, Math.min(100, Math.round(rawVol)))
-      : 70;
-    const row = el('div', 'device-config-row');
-    const val = el('span', 'device-volume-value', `${curVol}%`);
-    const slider = document.createElement('input');
-    slider.type = 'range';
-    slider.min = '0';
-    slider.max = '100';
-    slider.step = '5';
-    slider.value = String(curVol);
-    slider.className = 'device-volume-slider';
-    slider.setAttribute('data-device-volume-slider', '');
-    slider.setAttribute('aria-label', '扬声器音量');
-    slider.disabled = Boolean(isBusy);
-    slider.addEventListener('input', () => { val.textContent = `${slider.value}%`; });
-    slider.addEventListener('change', () => {
-      const nextVol = Math.max(0, Math.min(100, Math.round(Number(slider.value) || 0)));
-      device.volume = nextVol;
-      onChange?.(nextVol);
-    });
-    row.append(el('span', 'device-config-label', '音量'), slider, val);
-    return row;
+    const curVol = (typeof rawVol === 'number' && Number.isFinite(rawVol)) ? Math.max(0, Math.min(100, Math.round(rawVol))) : 70;
+    return buildRangeSliderRow({ label: '音量', attr: 'data-device-volume-slider', ariaLabel: '扬声器音量', min: 0, max: 100, step: 5, value: curVol, formatValue: (v) => `${v}%`, parseValue: (raw) => Math.max(0, Math.min(100, Math.round(Number(raw) || 0))), isBusy, onChange: (nextVol) => { device.volume = nextVol; onChange?.(nextVol); } });
   }
 
   const READY_HARDWARE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -618,6 +612,20 @@
       activeVoice,
       (val) => onSelectSpeech?.({ asrProvider: activeAsr, ttsProvider: inferVoiceProvider(val), voice: val }, '已下发音色切换指令'),
     ));
+    const curSpeed = (typeof device?.speechSpeed === 'number' && Number.isFinite(device.speechSpeed)) ? Math.round(Math.max(0.5, Math.min(2.0, device.speechSpeed)) * 100) / 100 : 1.0;
+    const curPitch = (typeof device?.speechPitch === 'number' && Number.isFinite(device.speechPitch)) ? Math.max(-12, Math.min(12, Math.round(device.speechPitch))) : 0;
+    frag.appendChild(buildRangeSliderRow({
+      label: '语速', attr: 'data-device-speed-slider', ariaLabel: 'TTS 语速', title: 'TTS 播报语速倍率（0.5x 慢速 ~ 2.0x 快速，1.0x 为默认）',
+      min: 0.5, max: 2.0, step: 0.05, value: curSpeed, formatValue: formatSpeedText,
+      parseValue: (raw) => Math.round(Math.max(0.5, Math.min(2.0, Number(raw) || 1.0)) * 100) / 100,
+      isBusy, onChange: (nextSpeed, txt) => onSelectSpeech?.({ speed: nextSpeed }, `已下发语速调整 (${txt})`),
+    }));
+    frag.appendChild(buildRangeSliderRow({
+      label: '音调', attr: 'data-device-pitch-slider', ariaLabel: 'TTS 音调', title: 'TTS 音高偏移（-12 低沉 ~ +12 清脆，单位半音 st，0 为原声）',
+      min: -12, max: 12, step: 1, value: curPitch, formatValue: formatPitchText,
+      parseValue: (raw) => { const n = Number(raw); return Number.isFinite(n) ? Math.max(-12, Math.min(12, Math.round(n))) : 0; },
+      isBusy, onChange: (nextPitch, txt) => onSelectSpeech?.({ pitch: nextPitch }, `已下发音调调整 (${txt})`),
+    }));
 
     if (capLoaded && ((activeTts === 'volcengine' && !volcTtsReady) || (activeTts === 'azure' && !azureTtsReady))) {
       const unavailLabel = activeTts === 'volcengine' ? '火山豆包语音未开通 TTS' : 'Azure 语音未配置 TTS';

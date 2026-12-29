@@ -1,4 +1,7 @@
-import { parseHubErrorResponse, wrapPcm16AsWav, escapeSsml, buildAzureSsml } from './speechErrors.mjs';
+import {
+  parseHubErrorResponse, wrapPcm16AsWav, escapeSsml, buildAzureSsml,
+  normalizeSpeechSpeed, normalizeSpeechPitch, speechSpeedToRateString,
+} from './speechErrors.mjs';
 import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
 import { createSpeechTokenManager } from './speechTokenManager.mjs';
 import {
@@ -36,12 +39,16 @@ export function createAzureSpeechProvider({
   sttLanguage = 'zh-CN',
   ttsVoice = 'zh-CN-XiaoxiaoNeural',
   ttsOutputFormat = 'ogg-16khz-16bit-mono-opus',
+  ttsSpeed = 1.0,
+  ttsPitch = 0,
   fetchImpl = globalThis.fetch,
   timeoutMs = 15_000,
 } = {}) {
   const cleanKey = String(key || '').trim();
   const cleanRegion = String(region || '').trim();
   const configured = Boolean(cleanKey && cleanRegion);
+  let activeSpeed = normalizeSpeechSpeed(ttsSpeed) ?? 1.0;
+  let activePitch = normalizeSpeechPitch(ttsPitch) ?? 0;
 
   async function transcribe(
     audioBuffer,
@@ -92,7 +99,7 @@ export function createAzureSpeechProvider({
 
   async function synthesize(
     text,
-    { voice = ttsVoice, lang = sttLanguage, style = '', rate = '', outputFormat = ttsOutputFormat } = {},
+    { voice = ttsVoice, lang = sttLanguage, style = '', rate = '', pitch = '', outputFormat = ttsOutputFormat } = {},
   ) {
     if (!configured) {
       throw new Error('Azure Speech TTS is not configured (missing key or region).');
@@ -103,7 +110,9 @@ export function createAzureSpeechProvider({
     }
 
     const url = `https://${cleanRegion}.tts.speech.microsoft.com/cognitiveservices/v1`;
-    const ssml = buildAzureSsml(input, { voice, lang, style, rate });
+    const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
+    const effectivePitch = (pitch !== undefined && pitch !== null && pitch !== '') ? pitch : (activePitch !== 0 ? activePitch : '');
+    const ssml = buildAzureSsml(input, { voice, lang, style, rate: effectiveRate, pitch: effectivePitch });
 
     const res = await fetchWithTimeout(
       fetchImpl,
@@ -141,6 +150,10 @@ export function createAzureSpeechProvider({
 
   return {
     configured,
+    getSpeed: () => activeSpeed,
+    getPitch: () => activePitch,
+    setSpeed(v) { const n = normalizeSpeechSpeed(v); if (n === null) return { ok: false, error: 'speed must be between 0.5 and 2.0.' }; activeSpeed = n; return { ok: true, speed: activeSpeed }; },
+    setPitch(v) { const n = normalizeSpeechPitch(v); if (n === null) return { ok: false, error: 'pitch must be between -12 and 12.' }; activePitch = n; return { ok: true, pitch: activePitch }; },
     transcribe,
     synthesize,
   };
@@ -208,6 +221,8 @@ export function createHubSpeechProvider({
   maxSpeakers = 4,
   ttsVoice = '',
   ttsOutputFormat = 'opus',
+  ttsSpeed = 1.0,
+  ttsPitch = 0,
   directSpeech = false,
   fetchImpl = globalThis.fetch,
   wsImpl = globalThis.WebSocket,
@@ -235,6 +250,8 @@ export function createHubSpeechProvider({
   let activeAsrProvider = activeProvider;
   let activeTtsProvider = activeProvider;
   let activeVoice = String(ttsVoice || '').trim();
+  let activeSpeed = normalizeSpeechSpeed(ttsSpeed) ?? 1.0;
+  let activePitch = normalizeSpeechPitch(ttsPitch) ?? 0;
   let lastAsrProvider = '';
   let lastTtsProvider = '';
   let capabilitiesCache = null;
@@ -302,62 +319,60 @@ export function createHubSpeechProvider({
     return caps;
   }
 
-  function getProvider() {
-    return activeProvider;
-  }
-
-  function getAsrProvider() {
-    return activeAsrProvider;
-  }
-
-  function getTtsProvider() {
-    return activeTtsProvider;
-  }
-
-  function getLastAsrProvider() {
-    return lastAsrProvider;
-  }
-
-  function getLastTtsProvider() {
-    return lastTtsProvider;
-  }
-
-  function getVoice() {
-    return activeVoice;
-  }
+  const getProvider = () => activeProvider;
+  const getAsrProvider = () => activeAsrProvider;
+  const getTtsProvider = () => activeTtsProvider;
+  const getLastAsrProvider = () => lastAsrProvider;
+  const getLastTtsProvider = () => lastTtsProvider;
+  const getVoice = () => activeVoice;
+  const getSpeed = () => activeSpeed;
+  const getPitch = () => activePitch;
 
   function setVoice(nextVoice) {
     const clean = String(nextVoice || '').trim();
-    if (clean && !/^[a-zA-Z0-9_.:-]{1,120}$/.test(clean)) {
-      return { ok: false, error: 'Invalid voice identifier.' };
-    }
+    if (clean && !/^[a-zA-Z0-9_.:-]{1,120}$/.test(clean)) return { ok: false, error: 'Invalid voice identifier.' };
     activeVoice = clean;
     return { ok: true, voice: activeVoice };
   }
 
-  function setProvider(next, { voice, asrProvider, ttsProvider } = {}) {
+  function setSpeed(nextSpeed) {
+    const n = normalizeSpeechSpeed(nextSpeed);
+    if (n === null) return { ok: false, error: 'speed must be a number between 0.5 and 2.0.' };
+    activeSpeed = n;
+    return { ok: true, speed: activeSpeed };
+  }
+
+  function setPitch(nextPitch) {
+    const n = normalizeSpeechPitch(nextPitch);
+    if (n === null) return { ok: false, error: 'pitch must be an integer between -12 and 12.' };
+    activePitch = n;
+    return { ok: true, pitch: activePitch };
+  }
+
+  function setProvider(next, { voice, asrProvider, ttsProvider, speed, pitch } = {}) {
     const hasNext = next !== undefined && next !== null && String(next).trim() !== '';
     const hasAsr = asrProvider !== undefined && asrProvider !== null && String(asrProvider).trim() !== '';
     const hasTts = ttsProvider !== undefined && ttsProvider !== null && String(ttsProvider).trim() !== '';
-    if (!hasNext && !hasAsr && !hasTts) {
+    const hasSpeed = speed !== undefined;
+    const hasPitch = pitch !== undefined;
+    if (!hasNext && !hasAsr && !hasTts && !hasSpeed && !hasPitch) {
       return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
     }
     const normNext = hasNext ? String(next).trim().toLowerCase() : '';
     const normAsr = hasAsr ? String(asrProvider).trim().toLowerCase() : '';
     const normTts = hasTts ? String(ttsProvider).trim().toLowerCase() : '';
-    if (hasNext && !HUB_SPEECH_PROVIDERS.includes(normNext)) {
-      return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
-    }
-    if (hasAsr && !HUB_SPEECH_PROVIDERS.includes(normAsr)) {
-      return { ok: false, error: `asrProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
-    }
-    if (hasTts && !HUB_SPEECH_PROVIDERS.includes(normTts)) {
-      return { ok: false, error: `ttsProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
-    }
+    if (hasNext && !HUB_SPEECH_PROVIDERS.includes(normNext)) return { ok: false, error: `provider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    if (hasAsr && !HUB_SPEECH_PROVIDERS.includes(normAsr)) return { ok: false, error: `asrProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    if (hasTts && !HUB_SPEECH_PROVIDERS.includes(normTts)) return { ok: false, error: `ttsProvider must be one of: ${HUB_SPEECH_PROVIDERS.join(', ')}.` };
+    const nextSpeed = hasSpeed ? normalizeSpeechSpeed(speed) : null;
+    if (hasSpeed && nextSpeed === null) return { ok: false, error: 'speed must be a number between 0.5 and 2.0.' };
+    const nextPitch = hasPitch ? normalizeSpeechPitch(pitch) : null;
+    if (hasPitch && nextPitch === null) return { ok: false, error: 'pitch must be an integer between -12 and 12.' };
     if (voice !== undefined) {
       const voiceRes = setVoice(voice);
       if (!voiceRes.ok) return voiceRes;
     }
+    const prevAsr = activeAsrProvider;
     if (hasNext) {
       activeProvider = normNext;
       if (!hasAsr) activeAsrProvider = normNext;
@@ -365,16 +380,20 @@ export function createHubSpeechProvider({
     }
     if (hasAsr) activeAsrProvider = normAsr;
     if (hasTts) activeTtsProvider = normTts;
-    if (!hasNext) {
+    if (!hasNext && (hasAsr || hasTts)) {
       activeProvider = activeAsrProvider === activeTtsProvider ? activeAsrProvider : activeTtsProvider;
     }
-    asrCircuit.reset();
+    if (hasSpeed) activeSpeed = nextSpeed;
+    if (hasPitch) activePitch = nextPitch;
+    if (hasNext || (hasAsr && (normAsr !== prevAsr || (!hasSpeed && !hasPitch && voice === undefined)))) asrCircuit.reset();
     return {
       ok: true,
       provider: activeProvider,
       asrProvider: activeAsrProvider,
       ttsProvider: activeTtsProvider,
       ...(voice !== undefined ? { voice: activeVoice } : {}),
+      ...(hasSpeed ? { speed: activeSpeed } : {}),
+      ...(hasPitch ? { pitch: activePitch } : {}),
     };
   }
 
@@ -501,6 +520,7 @@ export function createHubSpeechProvider({
       lang = sttLanguage,
       style = '',
       rate = '',
+      pitch = '',
       outputFormat = ttsOutputFormat,
       provider = activeTtsProvider,
     } = {},
@@ -512,6 +532,9 @@ export function createHubSpeechProvider({
     if (!input) {
       throw new Error('Text for synthesis must not be empty.');
     }
+    const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
+    const hasExplicitPitch = pitch !== undefined && pitch !== null && pitch !== '';
+    const effectivePitch = hasExplicitPitch ? pitch : (activePitch !== 0 ? activePitch : '');
 
     if (enableDirectSpeech) {
       const targetProvider = inferDirectTtsProvider({
@@ -522,8 +545,8 @@ export function createHubSpeechProvider({
       if (targetProvider === 'volcengine' || targetProvider === 'azure') {
         try {
           const directRes = targetProvider === 'volcengine'
-            ? await directClient.synthesizeVolcengineDirect({ text: input, voice, rate, outputFormat })
-            : await directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate, outputFormat });
+            ? await directClient.synthesizeVolcengineDirect({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, outputFormat })
+            : await directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate: effectiveRate, pitch: effectivePitch, outputFormat });
           lastTtsProvider = targetProvider;
           return directRes;
         } catch (err) {
@@ -546,7 +569,8 @@ export function createHubSpeechProvider({
           ...(voice ? { voice } : {}),
           ...(lang ? { lang } : {}),
           ...(style ? { style } : {}),
-          ...(rate ? { rate } : {}),
+          ...(effectiveRate ? { rate: effectiveRate } : {}),
+          ...(effectivePitch !== '' ? { pitch: effectivePitch } : {}),
           ...(outputFormat ? { outputFormat } : {}),
           provider,
         }),
@@ -576,14 +600,16 @@ export function createHubSpeechProvider({
     };
   }
 
-  async function synthesizeStream(text, { voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
+  async function synthesizeStream(text, { voice = activeVoice, rate = '', pitch = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
     if (!configured || !enableDirectSpeech) return null;
     const input = String(text || '').trim();
     if (!input) return null;
     const targetProvider = inferDirectTtsProvider({ provider, voice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
     if (targetProvider !== 'volcengine') return null;
+    const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
+    const effectivePitch = (pitch !== undefined && pitch !== null && pitch !== '') ? pitch : activePitch;
     try {
-      const streamRes = await directClient.synthesizeVolcengineDirectStream({ text: input, voice, rate, sampleRate, signal });
+      const streamRes = await directClient.synthesizeVolcengineDirectStream({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, sampleRate, signal });
       lastTtsProvider = 'volcengine';
       return streamRes;
     } catch (err) {
@@ -599,13 +625,15 @@ export function createHubSpeechProvider({
     return targetProvider === 'volcengine';
   }
 
-  async function openBidirectionalTtsStream({ voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
+  async function openBidirectionalTtsStream({ voice = activeVoice, rate = '', pitch = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
     if (!configured || !enableDirectSpeech) return null;
     const effectiveVoice = String(voice || activeVoice || '').trim();
     const targetProvider = inferDirectTtsProvider({ provider, voice: effectiveVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
     if (targetProvider !== 'volcengine') return null;
+    const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
+    const effectivePitch = (pitch !== undefined && pitch !== null && pitch !== '') ? pitch : activePitch;
     try {
-      const session = await directClient.openVolcengineTts3Bidirectional({ voice: effectiveVoice, rate, sampleRate, signal });
+      const session = await directClient.openVolcengineTts3Bidirectional({ voice: effectiveVoice, rate: effectiveRate, pitch: effectivePitch, sampleRate, signal });
       if (session) lastTtsProvider = 'volcengine';
       return session;
     } catch (err) {
@@ -711,26 +739,10 @@ export function createHubSpeechProvider({
   }
 
   return {
-    configured,
-    tokenManager,
-    getProvider,
-    getAsrProvider,
-    getTtsProvider,
-    getLastAsrProvider,
-    getLastTtsProvider,
-    setProvider,
-    getVoice,
-    setVoice,
-    transcribe,
-    synthesize,
-    synthesizeStream,
-    canOpenBidirectionalTtsStream,
-    openBidirectionalTtsStream,
-    issueToken,
-    getCapabilities,
-    getCachedCapabilities,
-    isCapabilitiesCacheFresh,
-    resolveAsrProvider,
+    configured, tokenManager, getProvider, getAsrProvider, getTtsProvider, getLastAsrProvider, getLastTtsProvider,
+    setProvider, getVoice, setVoice, getSpeed, setSpeed, getPitch, setPitch,
+    transcribe, synthesize, synthesizeStream, canOpenBidirectionalTtsStream, openBidirectionalTtsStream,
+    issueToken, getCapabilities, getCachedCapabilities, isCapabilitiesCacheFresh, resolveAsrProvider,
     recordAsrSuccess: (provider) => asrCircuit.recordSuccess(provider),
     recordAsrFailure: (provider, error) => asrCircuit.recordFailure(provider, error),
     resetAsrCircuit: (provider = '') => asrCircuit.reset(provider),
@@ -740,18 +752,8 @@ export function createHubSpeechProvider({
 
 export function createSpeechProvider({ provider = 'azure', mockTranscript = '', ...opts } = {}) {
   const mode = String(provider || 'azure').trim().toLowerCase();
-  if (mode === 'hub') {
-    return {
-      provider: 'hub',
-      ...createHubSpeechProvider(opts),
-    };
-  }
-  if (mode === 'azure') {
-    return {
-      provider: 'azure',
-      ...createAzureSpeechProvider(opts),
-    };
-  }
+  if (mode === 'hub') return { provider: 'hub', ...createHubSpeechProvider(opts) };
+  if (mode === 'azure') return { provider: 'azure', ...createAzureSpeechProvider(opts) };
   if (mode === 'mock') {
     return {
       provider: 'mock',
@@ -759,24 +761,12 @@ export function createSpeechProvider({ provider = 'azure', mockTranscript = '', 
       async transcribe(audioBuffer, callOpts = {}) {
         const buf = Buffer.isBuffer(audioBuffer) ? audioBuffer : Buffer.from(audioBuffer || []);
         const text = String(callOpts.mockText || mockTranscript || '[mock transcript]').trim();
-        return {
-          text,
-          confidence: 1,
-          segments: [],
-          speakerCount: 0,
-          formattedText: text,
-          raw: { RecognitionStatus: 'Success', mock: true, bytes: buf.length },
-        };
+        return { text, confidence: 1, segments: [], speakerCount: 0, formattedText: text, raw: { RecognitionStatus: 'Success', mock: true, bytes: buf.length } };
       },
       async synthesize(text) {
         const input = String(text || '').trim();
-        if (!input) {
-          throw new Error('Text for synthesis must not be empty.');
-        }
-        return {
-          audio: wrapPcm16AsWav(Buffer.alloc(320)),
-          contentType: 'audio/wav',
-        };
+        if (!input) throw new Error('Text for synthesis must not be empty.');
+        return { audio: wrapPcm16AsWav(Buffer.alloc(320)), contentType: 'audio/wav' };
       },
     };
   }

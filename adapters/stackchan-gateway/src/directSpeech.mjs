@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { parseVolcenginePitch } from './speechErrors.mjs';
 import {
   DEFAULT_VOLCENGINE_TTS3_WS_BASE,
   DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
@@ -138,7 +139,7 @@ export function createDirectSpeechClient({
     tokens.invalidate(provider);
   }
 
-  async function synthesizeAzureDirect({ text, voice = '', lang = 'zh-CN', style = '', rate = '', outputFormat = 'opus' }) {
+  async function synthesizeAzureDirect({ text, voice = '', lang = 'zh-CN', style = '', rate = '', pitch = '', outputFormat = 'opus' }) {
     const { format, contentType } = resolveAzureFormat(outputFormat);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const cred = await getCredential('azure', { forceRefresh: attempt > 0 });
@@ -150,6 +151,7 @@ export function createDirectSpeechClient({
         lang: lang || cred.defaultLanguage || 'zh-CN',
         style,
         rate,
+        pitch,
       });
       const res = await fetchWithTimeout(
         fetchImpl,
@@ -190,9 +192,10 @@ export function createDirectSpeechClient({
     throw makeDirectError('Azure direct TTS failed after token refresh.', { provider: 'azure', status: 401 });
   }
 
-  async function synthesizeVolcengineDirect({ text, voice = '', rate = '', outputFormat = 'opus' }) {
+  async function synthesizeVolcengineDirect({ text, voice = '', rate = '', pitch = 0, outputFormat = 'opus' }) {
     const { encoding, contentType, sampleRate } = resolveVolcengineFormat(outputFormat);
     const speedRatio = parseVolcengineSpeedRatio(rate);
+    const volcPitch = parseVolcenginePitch(pitch);
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const cred = await getCredential('volcengine', { forceRefresh: attempt > 0 });
@@ -207,7 +210,7 @@ export function createDirectSpeechClient({
         output_format: tts3Fmt === 'pcm'
           ? { format: 'pcm', sample_rate: tts3Sr }
           : { format: tts3Fmt, sample_rate: tts3Sr, bit_rate: 64000 },
-        voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: 0 },
+        voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: volcPitch },
         text_normalization: true,
         enable_inline_tag: false,
       };
@@ -276,9 +279,10 @@ export function createDirectSpeechClient({
    * Stream raw 16kHz PCM16 chunks incrementally from Volcengine 3.0 HTTP streaming TTS
    * as SSE/NDJSON lines arrive on res.body (zero whole-sentence buffering).
    */
-  async function synthesizeVolcengineDirectStream({ text, voice = '', rate = '', sampleRate = 16000, signal = null }) {
+  async function synthesizeVolcengineDirectStream({ text, voice = '', rate = '', pitch = 0, sampleRate = 16000, signal = null }) {
     const safeSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
     const speedRatio = parseVolcengineSpeedRatio(rate);
+    const volcPitch = parseVolcenginePitch(pitch);
     const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15_000;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -297,7 +301,7 @@ export function createDirectSpeechClient({
         text,
         language_code: 'zh',
         output_format: { format: 'pcm', sample_rate: safeSr },
-        voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: 0 },
+        voice_settings: { speed: Math.max(0.5, Math.min(2.0, speedRatio)), volume: 1.0, pitch: volcPitch },
         text_normalization: true,
         enable_inline_tag: false,
       };
@@ -613,6 +617,7 @@ export function createDirectSpeechClient({
   async function openVolcengineTts3Bidirectional({
     voice = '',
     rate = '',
+    pitch = 0,
     sampleRate = 16000,
     languageCode = 'zh',
     signal = null,
@@ -627,12 +632,14 @@ export function createDirectSpeechClient({
     }
     const resolvedVoice = resolveVolcengineTts3Voice(voice, cred.defaultVoice || DEFAULT_VOLCENGINE_VOICE);
     const speedRatio = parseVolcengineSpeedRatio(rate);
+    const volcPitch = parseVolcenginePitch(pitch);
     return openVolcengineTts3BidirectionalSession({
       apiKey: cred.token,
       voice: resolvedVoice,
       wsBaseUrl: cred.tts3WsEndpoint || DEFAULT_VOLCENGINE_TTS3_WS_BASE,
       sampleRate,
       speed: Math.max(0.5, Math.min(2.0, speedRatio)),
+      pitch: volcPitch,
       languageCode,
       signal,
       inactivityTimeoutMs: timeoutMs,

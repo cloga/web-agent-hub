@@ -2575,6 +2575,20 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已下发音色切换指令', { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ungranted TTS layout overflow`);
 
+        await popover.locator('[data-device-speed-slider]').evaluate((el) => {
+          el.value = '1.25';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await popover.getByText('已下发语速调整 (1.25x)', { exact: true }).waitFor();
+        await popover.locator('[data-device-pitch-slider]').evaluate((el) => {
+          el.value = '3';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await popover.getByText('已下发音调调整 (+3st)', { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px speed/pitch sliders overflow`);
+
         await popover.locator('[data-device-volume-slider]').evaluate((el) => {
           el.value = '45';
           el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2698,6 +2712,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.deepEqual(postedCommands, [
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', voice: 'zh-CN-YunxiNeural' } },
+          { action: 'set_speech_provider', payload: { speed: 1.25 } },
+          { action: 'set_speech_provider', payload: { pitch: 3 } },
           { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',

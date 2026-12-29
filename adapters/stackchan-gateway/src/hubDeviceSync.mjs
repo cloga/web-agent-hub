@@ -306,11 +306,13 @@ export function createHubDeviceSync({
       const r = gateway.bindSession(cfg.activeSession.sessionId, { alias: cfg.activeSession.alias || 'stackchan', reason: 'hub_restore' });
       if (r?.ok) applied = true;
     }
-    if ((cfg.speechProvider || cfg.asrProvider || cfg.ttsProvider || cfg.speechVoice !== undefined) && typeof gateway.setSpeechProvider === 'function') {
+    if ((cfg.speechProvider || cfg.asrProvider || cfg.ttsProvider || cfg.speechVoice !== undefined || cfg.speechSpeed !== undefined || cfg.speechPitch !== undefined) && typeof gateway.setSpeechProvider === 'function') {
       const opts = {
         ...(cfg.speechVoice !== undefined ? { voice: cfg.speechVoice } : {}),
         ...(cfg.asrProvider ? { asrProvider: cfg.asrProvider } : {}),
         ...(cfg.ttsProvider ? { ttsProvider: cfg.ttsProvider } : {}),
+        ...(cfg.speechSpeed !== undefined && cfg.speechSpeed !== null ? { speed: cfg.speechSpeed } : {}),
+        ...(cfg.speechPitch !== undefined && cfg.speechPitch !== null ? { pitch: cfg.speechPitch } : {}),
       };
       const r = gateway.setSpeechProvider(cfg.speechProvider || '', opts);
       if (r?.ok) applied = true;
@@ -367,6 +369,8 @@ export function createHubDeviceSync({
             ...(payload.voice !== undefined ? { voice: payload.voice } : {}),
             ...(payload.asrProvider ? { asrProvider: payload.asrProvider } : {}),
             ...(payload.ttsProvider ? { ttsProvider: payload.ttsProvider } : {}),
+            ...(payload.speed !== undefined ? { speed: payload.speed } : {}),
+            ...(payload.pitch !== undefined ? { pitch: payload.pitch } : {}),
           };
           return gateway.setSpeechProvider(payload.provider || '', opts);
         }
@@ -492,6 +496,8 @@ export function createHubDeviceSync({
         asrProvider: status?.asrProvider || '',
         ttsProvider: status?.ttsProvider || '',
         speechVoice: status?.speechVoice || '',
+        ...(typeof status?.speechSpeed === 'number' && Number.isFinite(status.speechSpeed) ? { speechSpeed: status.speechSpeed } : {}),
+        ...(typeof status?.speechPitch === 'number' && Number.isFinite(status.speechPitch) ? { speechPitch: status.speechPitch } : {}),
         volume: status?.volume ?? null,
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,

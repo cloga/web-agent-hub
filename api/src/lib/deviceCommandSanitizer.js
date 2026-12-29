@@ -79,8 +79,10 @@ function createCommandPayloadSanitizer({
       const hasLegacy = out.provider !== undefined && out.provider !== '';
       const hasAsr = out.asrProvider !== undefined && out.asrProvider !== '';
       const hasTts = out.ttsProvider !== undefined && out.ttsProvider !== '';
-      if (!hasLegacy && !hasAsr && !hasTts) {
-        return { ok: false, error: 'provider, asrProvider, or ttsProvider must be one of: auto, azure, volcengine.' };
+      const hasSpeed = out.speed !== undefined;
+      const hasPitch = out.pitch !== undefined;
+      if (!hasLegacy && !hasAsr && !hasTts && !hasSpeed && !hasPitch) {
+        return { ok: false, error: 'provider, asrProvider, or ttsProvider must be one of: auto, azure, volcengine (or provide speed/pitch).' };
       }
       if (hasLegacy) {
         const provider = typeof out.provider === 'string' ? out.provider.toLowerCase() : '';
@@ -109,6 +111,24 @@ function createCommandPayloadSanitizer({
           return { ok: false, error: 'Invalid voice.' };
         }
         out.voice = voice ? sanitizeSpeechVoice(voice) : '';
+      }
+      if (hasSpeed) {
+        const rawSpeed = out.speed;
+        const isNumLike = typeof rawSpeed === 'number' || (typeof rawSpeed === 'string' && rawSpeed.trim() !== '');
+        const spd = isNumLike ? Number(rawSpeed) : NaN;
+        if (!Number.isFinite(spd) || spd < 0.5 || spd > 2.0) {
+          return { ok: false, error: 'speed must be a number between 0.5 and 2.0.' };
+        }
+        out.speed = Math.round(spd * 100) / 100;
+      }
+      if (hasPitch) {
+        const rawPitch = out.pitch;
+        const isNumLike = typeof rawPitch === 'number' || (typeof rawPitch === 'string' && rawPitch.trim() !== '');
+        const pt = isNumLike ? Number(rawPitch) : NaN;
+        if (!Number.isFinite(pt) || pt < -12 || pt > 12) {
+          return { ok: false, error: 'pitch must be an integer between -12 and 12.' };
+        }
+        out.pitch = Math.round(pt);
       }
     }
     if (action === 'set_volume') {

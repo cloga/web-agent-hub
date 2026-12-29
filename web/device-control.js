@@ -316,6 +316,8 @@
         if (payload?.asrProvider || payload?.provider) device.asrProvider = payload.asrProvider || payload.provider;
         if (payload?.ttsProvider || payload?.provider) device.ttsProvider = payload.ttsProvider || payload.provider;
         if (payload?.voice !== undefined) device.speechVoice = String(payload.voice || '');
+        if (typeof payload?.speed === 'number' && Number.isFinite(payload.speed)) device.speechSpeed = payload.speed;
+        if (typeof payload?.pitch === 'number' && Number.isFinite(payload.pitch)) device.speechPitch = payload.pitch;
       } else if (res.ok && action === 'set_relay_mode' && payload?.mode) {
         device.relayMode = payload.mode === 'cloud' ? 'cloud' : 'lan';
         device.preferredRelayHostId = device.relayMode === 'cloud' ? '' : String(payload.relayHostId || '');

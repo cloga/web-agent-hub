@@ -391,7 +391,7 @@
   accent-color: var(--accent); cursor: pointer;
 }
 .device-volume-value {
-  flex: 0 0 38px; text-align: right; font-size: 12px;
+  flex: 0 0 42px; text-align: right; font-size: 12px; white-space: nowrap;
   font-variant-numeric: tabular-nums; color: var(--text-muted);
 }
 .device-config-btn { flex-shrink: 0; }
