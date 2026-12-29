@@ -48,7 +48,7 @@ function fixtureDeviceFetch(result = { access_token: fixtureToken, token_type: '
     assert.ok(init.signal instanceof AbortSignal);
     if (url === 'https://github.com/login/device/code') {
       assert.equal(init.body.get('client_id'), clientId);
-      assert.equal(init.body.get('scope'), 'repo');
+      assert.equal(init.body.get('scope'), 'repo workflow');
       return response(deviceCode);
     }
     if (url === 'https://github.com/login/oauth/access_token') {
