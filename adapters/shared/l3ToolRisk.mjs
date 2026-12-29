@@ -29,7 +29,7 @@ const SHELL_TOOLS = new Set([
   'run_in_terminal',
 ]);
 
-const PR_MERGE_RE = /\b(?:gh\s+)?pr\s+merge\b|\bmerge_pull_request\b/i;
+const PR_MERGE_RE = /\b(?:gh\s+)?pr\s+merge\b|(?:^|[\s"'`\\/:_-])merge_pull_request(?:$|[\s"'`\\/:_-])/i;
 
 const DESTRUCTIVE_OR_FORCE_RE = new RegExp([
   String.raw`\bgit\s+push\b[^\n;|&]*(?:\s--force(?:-with-lease)?\b|\s-[a-zA-Z]*f\b)`,
@@ -52,7 +52,10 @@ const INSPECTED_KEYS = new Set([
   'path',
   'filePath',
   'file_path',
+  'fileName',
   'targetPath',
+  'toolName',
+  'intention',
   'args',
   'toolArgs',
   'arguments',
@@ -124,7 +127,7 @@ function readCommandText(permissionRequest) {
 }
 
 function readPathText(permissionRequest) {
-  return readNamedStrings(permissionRequest, ['path', 'filePath', 'file_path', 'targetPath']);
+  return readNamedStrings(permissionRequest, ['path', 'filePath', 'file_path', 'fileName', 'targetPath']);
 }
 
 export function classifyL3ToolApproval({ toolName = '', summary = '', permissionRequest = null } = {}) {
@@ -134,6 +137,14 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
 
     if (READ_ONLY_TOOLS.has(normalizedTool)) {
       return { isL3: false, category: 'host_action', reason: '' };
+    }
+
+    if (normalizedTool === 'run_host_action' || /\brun_host_action\b/i.test(summaryText)) {
+      return {
+        isL3: true,
+        category: 'host_action',
+        reason: 'Cross-host action execution requires human approval',
+      };
     }
 
     if (normalizedTool === 'handoff_to_chief' || /\bhandoff_to_chief\b/i.test(summaryText)) {
@@ -164,6 +175,7 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
     }
 
     const parts = [];
+    if (normalizedTool) parts.push(normalizedTool);
     if (summaryText.trim()) parts.push(summaryText);
     collectStrings(permissionRequest, parts);
     const combined = parts.join('\n');

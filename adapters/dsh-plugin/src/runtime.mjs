@@ -15,12 +15,13 @@ import { createDshControlPlaneInfo } from './controlPlane.mjs';
 import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
+import { evaluateDshHostActionApproval, isApprovalOrBoundaryQuestion, resolveDshPermissionPolicy, UNATTENDED_AUTOPILOT_QUESTION_REJECTION } from './dshPolicy.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.138';
+export const RUNTIME_VERSION = '0.2.139';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -425,28 +426,7 @@ export function normalizeReasoningEffort(raw) {
   return VALID_REASONING_EFFORTS.has(value) ? value : '';
 }
 
-export function resolveDshPermissionPolicy({
-  executionMode = 'hitl',
-  localEditPolicy = '',
-  isSuperMasterAsk = false,
-  isExternalSession = false,
-} = {}) {
-  if (isExternalSession) return null;
-  const restricted = Boolean(isSuperMasterAsk) || isRestrictedToolMode({ executionMode, localEditPolicy });
-  if (restricted) {
-    return { sandboxMode: 'read-only', approvalPolicy: 'ask' };
-  }
-  // Autopilot never auto-grants wider sandbox permissions; Hub's approval waterfall enforces executionMode.
-  return { sandboxMode: 'workspace-write', approvalPolicy: 'ask' };
-}
-
-export function isApprovalOrBoundaryQuestion(question) {
-  const kind = String(question?.intent?.kind || '').trim().toLowerCase();
-  return kind === 'approval' || kind === 'human_boundary' || question?.intent?.l3 === true;
-}
-
-const UNATTENDED_AUTOPILOT_QUESTION_REJECTION =
-  'Unattended autopilot turn cannot wait for interactive user questions. Pick the safest reversible default, document any assumptions briefly, and continue; only stop with [WORK_ORDER_BLOCKED] if a real L3 approval, credential, or irreversible human boundary blocks progress.';
+export { resolveDshPermissionPolicy, isApprovalOrBoundaryQuestion };
 
 function parseModelSelection(requestedModel, fallbackSelection, requestedReasoningEffort = '') {
   const raw = String(requestedModel || '').trim();
@@ -843,7 +823,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -852,16 +832,22 @@ export function createCordisRunner(ctx) {
       if (isSuperMasterAsk && requiredMcp) {
         throw new Error('DSH does not expose per-agent MCP server isolation. Use a Copilot worker for a targeted MCP ask.');
       }
+      const isEphemeralTurn = Boolean(isSuperMasterAsk || isHostAction);
       if (isSuperMasterAsk) {
         executionMode = 'readonly';
         signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
-      } else askLifecycle = null;
+      } else {
+        if (isHostAction) {
+          signal = signal ? AbortSignal.any([signal, asksLifetime.signal]) : asksLifetime.signal;
+        }
+        askLifecycle = null;
+      }
       signal?.throwIfAborted();
       const normalizedReasoningEffort = normalizeReasoningEffort(reasoningEffort);
       const isolatedReport = watchBatchReport && executionMode === 'no_tools';
       const epochKey = Number(sessionEpoch) > 0 ? `${sessionId}#e${Math.floor(Number(sessionEpoch))}` : sessionId;
       const hubDshSessionId = toDshSessionId(isolatedReport ? `${epochKey}#watch:${turnId}` : epochKey);
-      const normalizedExternalId = !isSuperMasterAsk && !isolatedReport && externalSessionId ? String(externalSessionId).trim() : '';
+      const normalizedExternalId = !isEphemeralTurn && !isolatedReport && externalSessionId ? String(externalSessionId).trim() : '';
       const dshSessionId = normalizedExternalId || hubDshSessionId;
       // WebAgentHubBridge passes synthesized hub-<32hex> IDs via externalSessionId for Hub-owned turns;
       // only non-Hub Desktop IDs are imported external sessions whose native permissions stay untouched.
@@ -881,7 +867,7 @@ export function createCordisRunner(ctx) {
       const allowDiagAsk = isSuperMasterAsk && allowReadonlyDiagnostics === true;
       const allowedTool = (name) => executionMode !== 'no_tools'
         && (isSuperMasterAsk ? (isBuiltinReadTool(name) || (allowDiagAsk && isReadonlyDiagnosticTool(name))) : isDshReadonlyTool(name));
-      const effectiveHubTools = executionMode === 'no_tools' ? []
+      const effectiveHubTools = (executionMode === 'no_tools' || isHostAction) ? []
         : (isSuperMasterAsk
           ? (allowDiagAsk ? hubTools.filter((spec) => spec && isReadonlyDiagnosticTool(spec.name)) : [])
           : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools));
@@ -906,7 +892,7 @@ export function createCordisRunner(ctx) {
         return cleanup;
       };
       const open = async () => {
-        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isSuperMasterAsk,
+        const opened = await openAgent(dshSessionId, workspaceDir, model, effectiveHubTools, isEphemeralTurn,
           trackPrompt ? signal : undefined, {
             reasoningEffort: normalizedReasoningEffort,
             useHostDefaultModel,
@@ -914,9 +900,9 @@ export function createCordisRunner(ctx) {
             isExternalSession,
             onSettingsApplied: (settings) => { appliedSettings = settings; },
           });
-        if (!isSuperMasterAsk) return opened;
+        if (!isEphemeralTurn) return opened;
         askHandle = opened;
-        if (typeof askHandle.dispose !== 'function') throw new Error('DSH ask requires a disposable AgentHandle.');
+        if (typeof askHandle.dispose !== 'function') throw new Error('DSH ephemeral turn requires a disposable AgentHandle.');
         if (signal?.aborted) {
           await disposeAsk();
           signal.throwIfAborted();
@@ -924,11 +910,11 @@ export function createCordisRunner(ctx) {
         return askHandle.agent;
       };
       const pending = execute();
-      if (isSuperMasterAsk) activeAsks.add(pending);
+      if (isEphemeralTurn) activeAsks.add(pending);
       try {
         return await pending;
       } finally {
-        if (isSuperMasterAsk) {
+        if (isEphemeralTurn) {
           activeAsks.delete(pending);
           for (const entry of (registeredHubTools.get(dshSessionId)?.values() || [])) if (typeof entry?.dispose === 'function') entry.dispose();
           registeredHubTools.delete(dshSessionId);
@@ -944,9 +930,9 @@ export function createCordisRunner(ctx) {
       }
 
       async function execute() {
-        const hadLiveAgent = !isSuperMasterAsk && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
+        const hadLiveAgent = !isEphemeralTurn && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
         const openStartedAt = Date.now();
-        const agent = await withAbortSignal(open, isSuperMasterAsk ? signal : undefined).catch((error) => {
+        const agent = await withAbortSignal(open, isEphemeralTurn ? signal : undefined).catch((error) => {
           const err = error instanceof Error ? error : new Error(String(error));
           err.externalSessionId = dshSessionId;
           throw err;
@@ -1233,7 +1219,7 @@ export function createCordisRunner(ctx) {
           });
         };
         const activeTurn = {
-          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
+          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, isHostAction: Boolean(isHostAction), allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
           ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
@@ -1274,7 +1260,7 @@ export function createCordisRunner(ctx) {
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
-          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk, isEnded: () => nativeEnded });
+          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk: isEphemeralTurn, isEnded: () => nativeEnded });
 
           if (typeof agent.whenIdle === 'function') {
             if (askLifecycle) {
@@ -1284,7 +1270,7 @@ export function createCordisRunner(ctx) {
               // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
               await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
             } else {
-              await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+              await withAbortSignal(() => agent.whenIdle(), isEphemeralTurn ? signal : undefined);
             }
           }
           if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
@@ -1508,6 +1494,11 @@ export function startRuntime(ctx, opts = {}) {
       && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);
+    if (active.isHostAction === true) {
+      const outcome = evaluateDshHostActionApproval({ toolName, summary: formatApprovalReason(req), permissionRequest: { ...req, kind }, member: active.member });
+      active.recordApproval?.(outcome, 0);
+      return outcome;
+    }
     const approvalStartedAt = Date.now();
     const outcome = await bridge.requestWebApproval({
       sessionId: active.sessionId, participantId: active.participantId, turnId: active.turnId || '',
@@ -1524,6 +1515,9 @@ export function startRuntime(ctx, opts = {}) {
     const active = reqSessionId ? runner.getActiveTurn(reqSessionId) : null;
     if (!active) {
       return typeof next === 'function' ? next() : Promise.reject(new Error('No user-questions answerer available.'));
+    }
+    if (active.isHostAction === true) {
+      throw new Error(UNATTENDED_AUTOPILOT_QUESTION_REJECTION);
     }
     const rawQuestions = Array.isArray(req && req.questions) ? req.questions : [];
     const unattendedAutopilot = active.executionMode === 'autopilot'

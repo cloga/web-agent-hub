@@ -769,7 +769,27 @@
     if (isAppVisible()) refresh();
   }
 
-  root.HumanDecisionsUi = { refresh, open, close, reset, getState, findPendingQuestionForSession, onSync };
+  function applyApprovalDecision(appState, env, targetSid, { active = false, onCleared } = {}) {
+    refresh({ silent: true });
+    if (!appState || !env) return false;
+    if (!active) {
+      if (targetSid && appState.sessionAttention?.get(targetSid)?.kind === 'approval') {
+        appState.sessionAttention.delete(targetSid);
+        return true;
+      }
+      return false;
+    }
+    const decidedId = env.payload && env.payload.approvalId;
+    if (appState.pendingApproval && (!decidedId || appState.pendingApproval.approvalId === decidedId)) {
+      appState.pendingApproval = null;
+      if (targetSid && !appState.pendingQuestion) appState.sessionAttention?.delete(targetSid);
+      if (typeof onCleared === 'function') onCleared();
+      return true;
+    }
+    return false;
+  }
+
+  root.HumanDecisionsUi = { refresh, open, close, reset, getState, findPendingQuestionForSession, onSync, applyApprovalDecision };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 })(typeof window !== 'undefined' ? window : globalThis);

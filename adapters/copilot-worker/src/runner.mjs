@@ -1941,11 +1941,12 @@ export function createCopilotRunner({
 
   async function runViaSdk(ctx, retryDisconnected = true) {
     const isAsk = ctx.isSuperMasterAsk === true;
+    const isHostAction = ctx.isHostAction === true;
     const isolatedReport = ctx.watchBatchReport === true && ctx.executionMode === 'no_tools';
     const scoped = isAsk || ctx.disableMcp === true || Boolean(ctx.requiredMcp);
     const persistentScope = scoped && !isAsk;
     const askSignal = scoped ? ctx.signal : undefined;
-    if (!isAsk && !isolatedReport) await mcpController.disposeIdleSession(ctx.hubSessionId || ctx.sessionId).catch(() => {});
+    if (!isAsk && !isHostAction && !isolatedReport) await mcpController.disposeIdleSession(ctx.hubSessionId || ctx.sessionId).catch(() => {});
     let mod;
     try {
       mod = await withAbortSignal(
@@ -2060,7 +2061,7 @@ export function createCopilotRunner({
     ])];
     const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
     const allowReadonlyDiagnostics = isAsk && ctx.allowReadonlyDiagnostics === true;
-    const allowedHubToolSpecs = (!isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
+    const allowedHubToolSpecs = (!isNoTools && !isHostAction && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
       ? ctx.hubTools.filter(({ name }) => (isAsk
         ? (allowReadonlyDiagnostics && isReadonlyDiagnosticTool(name))
         : ((ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
@@ -2075,9 +2076,9 @@ export function createCopilotRunner({
       toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy, allowReadonlyDiagnostics }),
       !superMasterMain && ctx.interactiveWrap?.instructions,
     ].filter(Boolean).join('\n\n');
-    const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
+    const nativeContextEligible = !isAsk && !isHostAction && !isNoTools && ctx.nativeContextEligible === true;
     const nativeContextSessionId = nativeContextEligible ? ctx.nativeContextSessionId : '';
-    const existingSid = isAsk || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
+    const existingSid = isAsk || isHostAction || isolatedReport ? '' : nativeContextSessionId || ctx.externalSessionId || sessionMap.get(ctx.sessionId);
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
@@ -2085,7 +2086,7 @@ export function createCopilotRunner({
     const hasToolOutputGuard = Boolean(toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
     const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
-    const hasUserInputHandler = !isAsk && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
+    const hasUserInputHandler = !isAsk && !isHostAction && !isNoTools && !ctx.automatedTurn && typeof ctx.onQuestion === 'function';
     const poolKey = isAsk && ctx.member?.memberId ? JSON.stringify([
       copilotBin, mcpConfigDir, effectiveDisableBuiltinMcps, mcpScope.key, ctx.workspaceDir,
       ctx.member?.memberId, ctx.member?.workspaceKey, ctx.member?.role,
@@ -2103,7 +2104,7 @@ export function createCopilotRunner({
     const desiredNativeMode = nativeModeManaged
       ? (superMasterAutopilot || (execMode === 'autopilot' && !readonly && !isNoTools && !interactiveWrap) ? 'autopilot' : 'interactive')
       : '';
-    const warmSessionEligible = !isAsk && !isolatedReport && !scoped && !ctx.externalSessionId;
+    const warmSessionEligible = !isAsk && !isHostAction && !isolatedReport && !scoped && !ctx.externalSessionId;
     let settledViaTaskCompleteGrace = false;
     const sessionKey = warmSessionEligible ? createHash('sha256').update(JSON.stringify({
       poolKey: turnPoolKey,
@@ -2462,14 +2463,14 @@ export function createCopilotRunner({
             });
             return denyTool('Read-only policy denied this tool call. Continue with view/grep/glob/web_fetch or registered Hub orchestration tools; do not retry shell or file writes.');
           }
-          if (execMode === 'autopilot') {
+          if (execMode === 'autopilot' && !isHostAction) {
             return { kind: 'approve-once' };
           }
           const summary = extractToolDetail(toolName, req, toolName);
           awaitingApprovalCount += 1; if (session) activeSettleGuards.get(session)?.cancel();
           const approvalStartedAt = Date.now();
           try {
-            const outcome = ctx.onApproval ? await ctx.onApproval({ toolName, summary }) : 'rejected';
+            const outcome = ctx.onApproval ? await ctx.onApproval({ toolName, summary, permissionRequest: req }) : 'rejected';
             telemetry.rt.recordApproval(outcome, Date.now() - approvalStartedAt);
             if (outcome === 'allowed-once') return { kind: 'approve-once', approvedInteractively: true };
             if (outcome === 'cancelled') return { kind: 'cancelled', reason: 'Approval request cancelled.' };
@@ -2896,7 +2897,7 @@ export function createCopilotRunner({
           }
         }
       }
-      if (!isAsk && !isolatedReport && session && session.sessionId) {
+      if (!isAsk && !isHostAction && !isolatedReport && session && session.sessionId) {
         persistSessionId(ctx.sessionId, String(session.sessionId));
       }
 
@@ -3475,6 +3476,7 @@ export function createCopilotRunner({
         return { ...res, modelConfirmed: confirmed };
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
+      const requiresSdk = restricted || effectiveCtx.isHostAction === true;
       const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
       // Re-read the epoch binding: a replacement worker can start before its predecessor drains.
       const bindingKey = effectiveCtx.sessionId;
@@ -3502,7 +3504,7 @@ export function createCopilotRunner({
         writeNativeBinding(bindingKey, '!checkpoint');
         throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
       }
-      if (engine === 'sdk' || restricted) {
+      if (engine === 'sdk' || requiresSdk) {
         try {
           const { nativeContextCheckpointRequired, ...result } = await runViaSdk(effectiveCtx);
           if (nativeEligible && result.nativeContext) {
@@ -3545,8 +3547,12 @@ export function createCopilotRunner({
             throw failure;
           }
           if (needsNativeResume) throw err;
-          if (restricted) {
-            throw new Error('Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.');
+          if (restricted || effectiveCtx.isHostAction === true) {
+            throw new Error(
+              effectiveCtx.isHostAction === true
+                ? '1-hop host actions require @github/copilot-sdk to enforce L3 permission guards; ACP/CLI fallback is forbidden.'
+                : 'Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.',
+            );
           }
           if (isCopilotRuntimeBin(copilotBin)) {
             throw new Error(
