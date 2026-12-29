@@ -1,11 +1,5 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
-import {
-  extractSpokenSentences,
-  VOICE_TURN_PROMPT_PREFIX,
-  isRealToolExecutionEvent,
-  buildVoiceTurnPrompt,
-  splitCompletedStreamingSentences,
-} from './spokenFilter.mjs';
+import { extractSpokenSentences, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import {
   canUseDirectStreamingTts,
@@ -15,7 +9,7 @@ import {
 } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
-export { VOICE_TURN_PROMPT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
+export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
 const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;

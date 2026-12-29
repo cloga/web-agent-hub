@@ -70,13 +70,48 @@ export function hasDeepThinkIntent(transcript) {
   return DEEP_THINK_PREFIX_RE.test(clean) || DEEP_THINK_INLINE_RE.test(clean);
 }
 
-export function resolveTurnExecutionOptions({ computeBinding = null, transcript = '' } = {}) {
+export const DEEP_MODEL_UPGRADE_MAP = Object.freeze({
+  'deepseek-official/deepseek-flash': 'deepseek-official/deepseek-v4-pro',
+  'volcengine/deepseek-v4-1-flash-261214': 'volcengine/deepseek-v4-pro-ga-260813',
+  'volcengine/doubao-seed-2-2-turbo-261215': 'volcengine/doubao-seed-2-1-pro-260915',
+  'volcengine/doubao-seed-2-1-lite-260915': 'volcengine/doubao-seed-2-1-pro-260915',
+  'mai-code-2-flash': 'mai-code-2',
+  'mai-code-1.1-flash': 'mai-code-2',
+  'gemini-4-carbon': 'gemini-4-neon',
+  'github-copilot/gemini-4-carbon': 'github-copilot/gemini-4-neon',
+});
+
+const DEEP_MODEL_OPT_OUT_RE = /^(?:off|none|false|disable|disabled)$/i;
+
+export function resolveDeepModel(boundModel = '', explicitDeepModel = '') {
+  const cleanBound = typeof boundModel === 'string' ? boundModel.trim() : '';
+  const cleanExplicit = typeof explicitDeepModel === 'string' ? explicitDeepModel.trim() : '';
+  if (DEEP_MODEL_OPT_OUT_RE.test(cleanExplicit)) {
+    return { model: cleanBound, upgraded: false };
+  }
+  if (cleanExplicit) {
+    return { model: cleanExplicit, upgraded: cleanExplicit !== cleanBound };
+  }
+  if (!cleanBound) {
+    return { model: '', upgraded: false };
+  }
+  const mapped = DEEP_MODEL_UPGRADE_MAP[cleanBound.toLowerCase()] || '';
+  if (mapped) {
+    return { model: mapped, upgraded: mapped !== cleanBound };
+  }
+  return { model: cleanBound, upgraded: false };
+}
+
+export function resolveTurnExecutionOptions({ computeBinding = null, transcript = '', deepModel = '' } = {}) {
   const basePolicy = computeBinding?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly';
   const presetId = normalizeSpeedPreset(computeBinding?.speedPreset);
   const deepEscalated = hasDeepThinkIntent(transcript);
   const boundEffort = typeof computeBinding?.reasoningEffort === 'string'
     ? computeBinding.reasoningEffort.trim()
     : '';
+  const boundModel = typeof computeBinding?.model === 'string' ? computeBinding.model.trim() : '';
+  const explicitDeep = (typeof computeBinding?.deepModel === 'string' && computeBinding.deepModel.trim())
+    || (typeof deepModel === 'string' ? deepModel.trim() : '');
   let toolEscaped = false;
   let executionMode = basePolicy;
   let reasoningEffort = '';
@@ -112,6 +147,9 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
   const promptHint = effectivePreset && SPEED_PRESETS[effectivePreset]
     ? SPEED_PRESETS[effectivePreset].promptHint
     : '';
+  const modelRouting = effectivePreset === 'deep'
+    ? resolveDeepModel(boundModel, explicitDeep)
+    : { model: boundModel, upgraded: false };
 
   return {
     executionMode,
@@ -121,6 +159,8 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
     toolEscaped,
     deepEscalated,
     promptHint,
+    model: modelRouting.model,
+    modelUpgraded: modelRouting.upgraded,
   };
 }
 

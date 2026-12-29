@@ -195,6 +195,9 @@ export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 请保持正常思考深度，但回复请用自然口语、直接给结论（优先 1~3 句，避免长列表、表格和 Markdown 格式）；调用工具排查期间不要输出中间进度或英文过程说明，直接静默执行工具，最后只输出最终口语结论；如需展示长内容请简述要点并提示在网页端查看。'
   + '（本机内置免等待语音口令：模式「快速模式 / 均衡模式 / 深入思考模式」、声纹「记住我的声音，我是XXX / 开启声纹过滤 / 关闭声纹过滤 / 清空声纹」、控制「大声点 / 小声点 / 换个音色 / 看我 / 回正 / 暂停 / 继续 / 闭嘴 / 新开对话 / 玩狼人杀 / 你会哪些口令」，用户询问用法时可直接告知。）';
 
+export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
+  '[StackChan 语音对话] 自然口语简答，无 Markdown；工具调用静默执行仅说最终结论。';
+
 export function isRealToolExecutionEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
   if (Number(ev.totalCount) > 0 || Number(ev.activeCount) > 0) return true;
@@ -208,7 +211,7 @@ export function isRealToolExecutionEvent(ev) {
 
 export function buildVoiceTurnPrompt(
   transcript,
-  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '' } = {},
+  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '', compact = false } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
@@ -218,7 +221,8 @@ export function buildVoiceTurnPrompt(
   const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
   const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
   if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
-  const prefix = cleanPresetHint ? `${VOICE_TURN_PROMPT_PREFIX}\n${cleanPresetHint}` : VOICE_TURN_PROMPT_PREFIX;
+  const basePrefix = compact ? VOICE_TURN_PROMPT_COMPACT_PREFIX : VOICE_TURN_PROMPT_PREFIX;
+  const prefix = cleanPresetHint ? `${basePrefix}\n${cleanPresetHint}` : basePrefix;
   if (isMultiSpeaker) {
     const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
     return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;

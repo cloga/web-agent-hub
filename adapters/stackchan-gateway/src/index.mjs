@@ -128,6 +128,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     stageMediaDir: env.STACKCHAN_MEDIA_DIR || '',
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
+    deepModel: String(env.STACKCHAN_DEEP_MODEL || '').trim(),
     thinkingCue: ['1', 'true', 'on', 'yes'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase()),
     toolCue: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_TOOL_CUE ?? 'true').trim().toLowerCase()),
     directSpeech: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_DIRECT_SPEECH ?? 'true').trim().toLowerCase()),
@@ -218,6 +219,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,
     hostToken: config.hubHostToken,
+    persistentPubSub: true,
   });
 
   const firmwareCache = createFirmwareCache({
@@ -243,6 +245,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     stageMediaDir: config.stageMediaDir,
     pipelineMode: config.pipelineMode,
     voicePromptHint: config.voicePromptHint,
+    ...(config.deepModel ? { deepModel: config.deepModel } : {}),
     thinkingCue: config.thinkingCue,
     toolCue: config.toolCue,
     ...(config.thinkingCueDelayMs !== undefined ? { thinkingCueDelayMs: config.thinkingCueDelayMs } : {}),

@@ -69,7 +69,17 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     const rawPolicy = typeof raw.toolPolicy === 'string' ? raw.toolPolicy.trim().toLowerCase() : '';
     const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
     const speedPreset = normalizeSpeedPreset(raw.speedPreset);
-    return { hostId, sessionId, model, reasoningEffort, contextTier, toolPolicy, speedPreset };
+    const deepModel = typeof raw.deepModel === 'string' ? raw.deepModel.trim().slice(0, 120) : '';
+    return {
+      hostId,
+      sessionId,
+      model,
+      reasoningEffort,
+      contextTier,
+      toolPolicy,
+      speedPreset,
+      ...(deepModel ? { deepModel } : {}),
+    };
   }
 
   let speechConfig = null;
