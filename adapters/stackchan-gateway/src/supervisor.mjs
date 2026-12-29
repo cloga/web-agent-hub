@@ -199,6 +199,7 @@ export function createGatewaySupervisor({
     lastCheckedAt: null, lastUpdatedAt: null, lastError: null, failedSha: '',
     rollingProxy: useRollingProxy,
   };
+  let nextBootReason = 'cold_start'; let lastChildExit = null;
   const syncStatus = (patch = {}) => Object.assign(updateStatus, { currentVersion: activeVersion, currentSha: activeSha, failedSha, ...patch });
 
   function buildChildEnv({ sha = activeSha, version = activeVersion, standby = false } = {}) {
@@ -206,7 +207,8 @@ export function createGatewaySupervisor({
     const childUpdateStatus = standby
       ? { ...updateStatus, state: 'updated', currentVersion: version, currentSha: sha, lastUpdatedAt: new Date().toISOString(), lastError: null, failedSha: '', deferredReasons: [] }
       : { ...updateStatus, currentVersion: version, currentSha: sha };
-    const baseEnv = { ...env, STACKCHAN_SUPERVISED: '1', STACKCHAN_BUNDLE_SHA: sha, STACKCHAN_UPDATE_STATUS: JSON.stringify(childUpdateStatus) };
+    const relayLifecycle = standby ? { bootReason: 'hot_update', lastExit: null } : { bootReason: nextBootReason, lastExit: lastChildExit };
+    const baseEnv = { ...env, STACKCHAN_SUPERVISED: '1', STACKCHAN_BUNDLE_SHA: sha, STACKCHAN_UPDATE_STATUS: JSON.stringify(childUpdateStatus), STACKCHAN_RELAY_LIFECYCLE: JSON.stringify(relayLifecycle) };
     if (!useRollingProxy) return baseEnv;
     return {
       ...baseEnv, STACKCHAN_HOST: '127.0.0.1', STACKCHAN_PORT: '0',
@@ -255,8 +257,9 @@ export function createGatewaySupervisor({
       resolveOtaDrainWaiters();
       if (stopping || proc.__retired) return;
       const uptimeMs = Date.now() - spawnedAt;
+      lastChildExit = { at: new Date().toISOString(), code: Number.isInteger(code) ? code : null, signal: signal ? String(signal) : '', uptimeMs: Math.max(0, Math.round(uptimeMs)) };
       if (pendingUpgrade && code !== 0 && uptimeMs < crashWindowMs && previousDir) {
-        failedSha = activeSha;
+        failedSha = activeSha; nextBootReason = 'rollback_restart';
         activeDir = previousDir; activeSha = previousSha; activeVersion = previousVersion;
         previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false;
         consecutiveRapidCrashes = 0;
@@ -297,6 +300,7 @@ export function createGatewaySupervisor({
       } else {
         consecutiveRapidCrashes = 0;
       }
+      nextBootReason = (code !== 0 || Boolean(signal)) ? 'crash_restart' : 'process_restarted';
       if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
       restartTimer = setTimeout(() => { restartTimer = null; if (!stopping && !child) spawnChild(); }, delayMs);
       restartTimer.unref?.();
@@ -652,7 +656,7 @@ export function createGatewaySupervisor({
       if (stopping) return { ok: false, updated: false, reason: 'stopping' };
       previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
       activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion;
-      pendingUpgrade = true;
+      pendingUpgrade = true; nextBootReason = 'hot_update'; lastChildExit = null;
       syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null });
 
       await stopProcGracefully(child);

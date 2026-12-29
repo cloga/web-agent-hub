@@ -8,19 +8,11 @@ const {
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer } = require('./deviceCommandSanitizer');
-const {
-  CAPTURE_UPLOAD_GRANT_TTL_MS,
-  sanitizeCaptureUploadGrant,
-  mergeCommandResults,
-  findCommandResultInRecords,
-} = require('./deviceCommandResults');
-const {
-  sanitizeUpdateStatus,
-  sanitizeAsrHealth,
-  emitStackChanHeartbeatAnomalies,
-} = require('./deviceHeartbeatAnomalies');
+const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
+const { sanitizeUpdateStatus, sanitizeAsrHealth, emitStackChanHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
 const { mergeHardwareHealth } = require('./deviceHealthProjection');
+const { updateRecordAvailability, projectDeviceAvailability } = require('./deviceAvailability');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -347,9 +339,11 @@ function projectDevice(record, now) {
   const computeBinding = record.computeBinding
     ? { ...record.computeBinding, ...(grantPolicy ? { toolPolicy: grantPolicy } : {}) }
     : null;
-  const { diagnostics, telemetry, storedHistory } = applyDeviceE2eProjection(
+  const { diagnostics: baseDiag, telemetry, storedHistory } = applyDeviceE2eProjection(
     sanitizeDeviceDiagnostics(record.diagnostics), sanitizeDeviceTelemetry(record.telemetry), record.e2eHistory,
   );
+  const availability = projectDeviceAvailability(record.availabilityState, { now, online, hardwareHealth: baseDiag?.hardwareHealth || null });
+  const diagnostics = availability ? { ...(baseDiag || {}), availability } : baseDiag;
   const projected = {
     deviceId: record.deviceId,
     hostId: record.hostId || record.deviceId,
@@ -471,6 +465,11 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, rawSanitizedDiagnostics?.hardwareHealth);
     const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
+    const nextHardwareReachable = typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null);
+    const nextUpdateStatus = sanitizeUpdateStatus(body?.updateStatus);
+    const { nextStartedAt, nextBundleSha, availabilityState } = updateRecordAvailability({
+      existing, body, connectedHardware, hardwareReachable: nextHardwareReachable, updateStatus: nextUpdateStatus, mergedHardwareHealth, now,
+    });
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
     const cleanPublicUrl = sanitizePublicUrl(body?.publicUrl);
     const cleanEgressIp = cleanText(egressIp, 64) || cleanText(existing?.egressIp, 64);
@@ -481,10 +480,11 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       kind: candidateForRole.kind,
       ...(role ? { role } : {}),
       version: cleanText(body?.version, 40),
-      bundleSha: cleanText(body?.bundleSha, 64),
+      bundleSha: nextBundleSha,
+      ...(nextStartedAt ? { startedAt: nextStartedAt } : {}),
       connectedHardware,
       lastHardwareSeenAt,
-      hardwareReachable: typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null),
+      hardwareReachable: nextHardwareReachable,
       hardwareReachableCheckedAt: sanitizeIso(body?.hardwareReachableCheckedAt),
       activeSession: restoreConfig?.activeSession ?? sanitizeActiveSession(body?.activeSession),
       computeBinding: restoreConfig?.computeBinding ?? sanitizeComputeBinding(body?.computeBinding),
@@ -503,10 +503,11 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
       diagnostics: sanitizedDiagnostics,
+      availabilityState,
       ...(e2eHistory.length > 0 ? { e2eHistory } : {}),
       asrHealth: sanitizeAsrHealth(body?.asrHealth ?? body?.diagnostics?.asrHealth),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
-      updateStatus: sanitizeUpdateStatus(body?.updateStatus),
+      updateStatus: nextUpdateStatus,
       authorizedGrant: existingGrant,
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
       captureUploadGrant: sanitizeCaptureUploadGrant(existing?.captureUploadGrant, now),

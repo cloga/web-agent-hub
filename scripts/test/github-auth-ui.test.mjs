@@ -2345,6 +2345,37 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
                   counts24h: { otaChecks: 4, pingTimeouts: 3, abnormalDisconnects: 2, relayShutdowns: 0, normalDisconnects: 0 },
                   diagnosis: { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: 'Wi-Fi -81 dBm · LAN Ping 丢包 30% · 24h 半开超时 3 次' },
                 },
+                availability: {
+                  relay: {
+                    startedAt: '2026-12-28T00:00:00.000Z',
+                    onlinePct24h: 99.2,
+                    observedWindowMs: 24 * 3600_000,
+                    offlineCount24h: 1,
+                    offlineMs24h: 600_000,
+                    counts24h: { networkOrSleep: 1, programCrash: 0, hotUpdate: 1, processRestarted: 0 },
+                    lastRecovery: {
+                      recoveredAt: '2026-12-28T10:30:00.000Z',
+                      offlineDurationMs: 600_000,
+                      processRestarted: false,
+                      reason: 'network_or_sleep',
+                      category: 'network',
+                    },
+                  },
+                  robot: {
+                    currentState: 'connected',
+                    connectedPct24h: 54.0,
+                    reachablePct24h: 88.5,
+                    observedWindowMs: 23 * 3600_000,
+                    offlineCount24h: 2,
+                    offlineMs24h: 3600_000,
+                  },
+                  primaryAttribution: {
+                    category: 'network',
+                    code: 'wifi_weak',
+                    label: '网络问题',
+                    summary: 'Wi-Fi 信号偏弱 (-81 dBm) · 中继网络/休眠离线 1 次（进程未崩溃）',
+                  },
+                },
               },
             }],
           }),
@@ -2715,6 +2746,11 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await hwCard.getByText('-81 dBm', { exact: true }).waitFor();
         await hwCard.getByText('76%', { exact: true }).waitFor();
         await hwCard.getByText('poweron (上电)', { exact: true }).waitFor();
+        const availCard = telPanel.locator('[data-availability-section="1"]');
+        await availCard.waitFor({ state: 'visible' });
+        await availCard.getByText('99.2%', { exact: true }).waitFor();
+        await availCard.getByText('88.5%', { exact: true }).waitFor();
+        await availCard.getByText('最近中继恢复：网络/休眠（进程未崩溃）', { exact: true }).waitFor();
         await telPanel.getByText('全链路统计（P50 / P90）', { exact: true }).waitFor();
         await telPanel.getByText('ASR 引擎对比', { exact: true }).waitFor();
         await telPanel.getByText('预设模式实测对比（快速 / 均衡 / 深入思考）', { exact: true }).waitFor();

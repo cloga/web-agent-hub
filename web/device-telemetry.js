@@ -631,6 +631,8 @@
     if (waterfall) body.appendChild(waterfall);
     const hwSection = window.DeviceVoiceprintUi?.renderHardwareHealthSection?.(diag?.hardwareHealth);
     if (hwSection) body.appendChild(hwSection);
+    const availSection = window.DeviceVoiceprintUi?.renderAvailabilitySection?.(diag?.availability);
+    if (availSection) body.appendChild(availSection);
 
     // Section A: Latest turn breakdown
     const appendSec = (title, metaText, content) => {

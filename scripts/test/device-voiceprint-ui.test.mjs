@@ -238,3 +238,68 @@ test('device-voiceprint-ui renders hardwareHealth section distinguishing brownou
   assert.match(wifiTexts, /丢包 30%/);
   assert.match(wifiTexts, /半开超时 3/);
 });
+
+test('device-voiceprint-ui renders 24h availability section distinguishing relay network_or_sleep vs program_crash and robot reachability (#1254)', () => {
+  const ui = loadVoiceprintUi();
+  assert.equal(typeof ui.renderAvailabilitySection, 'function');
+
+  const netEl = ui.renderAvailabilitySection({
+    relay: {
+      onlinePct24h: 98.5,
+      observedWindowMs: 12 * 3600_000,
+      offlineCount24h: 1,
+      offlineMs24h: 10 * 60_000,
+      counts24h: { networkOrSleep: 1, programCrash: 0, hotUpdate: 2, processRestarted: 0 },
+      lastRecovery: {
+        recoveredAt: '2026-12-30T01:15:00.000Z',
+        offlineDurationMs: 10 * 60_000,
+        processRestarted: false,
+        reason: 'network_or_sleep',
+        category: 'network',
+      },
+    },
+    robot: {
+      connectedPct24h: 41.2,
+      reachablePct24h: 82.4,
+      observedWindowMs: 11 * 3600_000,
+      offlineCount24h: 3,
+      offlineMs24h: 2 * 3600_000,
+      currentState: 'standby_reachable',
+    },
+    primaryAttribution: {
+      category: 'network',
+      code: 'wifi_weak',
+      label: '网络问题',
+      summary: '中继进程 0 崩溃，断线集中在 Wi-Fi/网络波动',
+    },
+  });
+  assert.ok(netEl);
+  const netText = netEl.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(netText, /98\.5%/);
+  assert.match(netText, /82\.4%/);
+  assert.match(netText, /网络问题/);
+  assert.match(netText, /网络\/休眠/);
+  assert.match(netText, /进程未崩溃/);
+
+  const crashEl = ui.renderAvailabilitySection({
+    relay: {
+      onlinePct24h: 94.0,
+      observedWindowMs: 24 * 3600_000,
+      offlineCount24h: 2,
+      offlineMs24h: 90_000,
+      counts24h: { networkOrSleep: 0, programCrash: 2, hotUpdate: 0, processRestarted: 0 },
+      lastRecovery: {
+        recoveredAt: '2026-12-30T01:20:00.000Z',
+        offlineDurationMs: 45_000,
+        processRestarted: true,
+        reason: 'program_crash',
+        category: 'program',
+      },
+    },
+    robot: { connectedPct24h: 90, reachablePct24h: 99, observedWindowMs: 23 * 3600_000, offlineCount24h: 0, currentState: 'connected' },
+    primaryAttribution: { category: 'program', code: 'relay_crash', label: '程序问题', summary: '24h 中继发生 2 次异常崩溃重启' },
+  });
+  const crashText = crashEl.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(crashText, /程序问题/);
+  assert.match(crashText, /崩溃 2/);
+});

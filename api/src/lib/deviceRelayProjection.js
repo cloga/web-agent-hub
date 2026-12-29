@@ -2,6 +2,7 @@
 
 const { sanitizeLatencySeries, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
+const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -487,6 +488,7 @@ function toRelaySummary(record) {
     hardwareCount: Array.isArray(record.connectedHardware) ? record.connectedHardware.length : 0,
     version: record.version || '',
     lastSeenAt: record.lastSeenAt || '',
+    ...pickRelayAvailabilitySummary(record),
   };
 }
 
@@ -636,8 +638,9 @@ function projectLogicalDevices(rawDevices) {
       { hasExternalRecords },
     );
     const logicalHw = resolveLogicalHardwareHealth(baseDiagnostics, allSources);
-    const effectiveDiagnostics = (effectiveE2e || logicalHw)
-      ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}) }
+    const logicalAvail = resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { hardwareHealth: logicalHw, online: anyOnline });
+    const effectiveDiagnostics = (effectiveE2e || logicalHw || logicalAvail)
+      ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}), ...(logicalAvail ? { availability: logicalAvail } : {}) }
       : baseDiagnostics;
     const effectiveTelemetry = mergeEffectiveTelemetry(baseTelemetry, effectiveE2e);
 

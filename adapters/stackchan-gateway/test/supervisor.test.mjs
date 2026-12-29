@@ -612,7 +612,7 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     if (failStartup) { process.exit(42); }
     const srv = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tag: ${JSON.stringify(tag)}, activated, pid: process.pid, updateStatus: JSON.parse(process.env.STACKCHAN_UPDATE_STATUS || 'null') }));
+      res.end(JSON.stringify({ tag: ${JSON.stringify(tag)}, activated, pid: process.pid, updateStatus: JSON.parse(process.env.STACKCHAN_UPDATE_STATUS || 'null'), relayLifecycle: JSON.parse(process.env.STACKCHAN_RELAY_LIFECYCLE || 'null') }));
     });
     srv.listen(0, '127.0.0.1', () => {
       const port = srv.address().port;
@@ -706,6 +706,7 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     assert.equal(r2.activated, true);
     assert.notEqual(r2.pid, v1Pid);
     assert.equal(r2.updateStatus?.state, 'updated', 'promoted Green child must receive healthy updated status even after prior warmup failure');
+    assert.equal(r2.relayLifecycle?.bootReason, 'hot_update', 'promoted Green child must receive hot_update relayLifecycle');
     assert.equal(r2.updateStatus?.lastError, null);
     assert.equal(r2.updateStatus?.failedSha, '');
     assert.equal(supervisor.getState().failedSha, '');
@@ -780,6 +781,8 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
       assert.equal(supRb.getState().updateStatus.state, 'rolled_back');
       const rolled = await (await fetch(`http://127.0.0.1:${rbPort}/healthz`)).json();
       assert.equal(rolled.tag, 'v1-rb');
+      assert.equal(rolled.relayLifecycle?.bootReason, 'rollback_restart');
+      assert.equal(rolled.relayLifecycle?.lastExit?.code, 77);
       await supRb.stop();
     } finally {
       await supRb.stop().catch(() => {});
