@@ -294,12 +294,13 @@ export async function speakToDevice(
   const isAborted = () => Boolean(signal?.aborted) || Number(device?.audioEpoch || 0) !== myEpoch;
 
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
+  // Send tts:start FIRST so firmware enters Speaking + ResetDecoder() before LVGL lock contention.
+  device.conn.sendJson(buildTtsState('start'));
+  const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
+  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
   if (!skipFeedbackState) {
     hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
   }
-  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
-  device.conn.sendJson(buildTtsState('start'));
-  const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
 
   const speakStartAt = Date.now();
   let spokenSentences = 0;

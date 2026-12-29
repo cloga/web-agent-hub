@@ -262,6 +262,52 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     assert.equal(closeFrame.payload.readUInt16BE(0), 1009);
     res.socket.destroy();
   }
+
+  // 5. conn.probeAlive(): resolves true on PONG / incoming frame, false without closing on abort, closes 1001 on timeout
+  {
+    // 5a: PONG reply resolves true and marks conn.isAlive = true
+    const connPromiseA = new Promise((resolve) => wss.once('connection', resolve));
+    const resA = await connectRawWs(port, '/ws?token=secret-token');
+    const connA = await connPromiseA;
+    connA.isAlive = false;
+
+    const serverPingPromise = waitForServerFrame(resA.socket, resA.remainder);
+    const probeA = connA.probeAlive({ timeoutMs: 300 });
+    const { frame: pingFrame } = await serverPingPromise;
+    assert.equal(pingFrame.opcode, 0x9);
+    assert.match(pingFrame.payload.toString('utf8'), /^probe-/);
+    resA.socket.write(encodeWsFrame(0xa, pingFrame.payload, { masked: true }));
+
+    assert.equal(await probeA, true);
+    assert.equal(connA.isAlive, true);
+    assert.equal(connA.readyState, 'open');
+
+    // 5b: AbortSignal resolves false WITHOUT closing open socket
+    const ac = new AbortController();
+    const probeAbort = connA.probeAlive({ timeoutMs: 500, signal: ac.signal });
+    ac.abort(new Error('superseded'));
+    assert.equal(await probeAbort, false);
+    assert.equal(connA.readyState, 'open');
+
+    // 5c: Incoming data frame also proves socket liveness
+    const probeData = connA.probeAlive({ timeoutMs: 300 });
+    resA.socket.write(encodeWsFrame(0x1, '{"type":"ping"}', { masked: true }));
+    assert.equal(await probeData, true);
+    assert.equal(connA.readyState, 'open');
+    resA.socket.destroy();
+
+    // 5d: Half-open silent socket (no PONG / no data) times out -> false + closes 1001 Ping timeout
+    const connPromiseD = new Promise((resolve) => wss.once('connection', resolve));
+    const resD = await connectRawWs(port, '/ws?token=secret-token');
+    const connD = await connPromiseD;
+    const closePromiseD = new Promise((resolve) => connD.once('close', resolve));
+    const probeDead = await connD.probeAlive({ timeoutMs: 80 });
+    assert.equal(probeDead, false);
+    assert.equal(connD.readyState, 'closed');
+    const closeEvtD = await closePromiseD;
+    assert.deepEqual(closeEvtD, { code: 1001, reason: 'Ping timeout' });
+    resD.socket.destroy();
+  }
 });
 
 test('protocol: StackChan binary frame encode/decode and malformed rejection', () => {

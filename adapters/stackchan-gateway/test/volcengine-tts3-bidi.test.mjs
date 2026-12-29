@@ -717,3 +717,123 @@ test('voiceCommands and build-release include Volcengine 3.0 voices and volcengi
   const firstMale = pickNextVoice('volcengine', '', 'male');
   assert.equal(firstMale.voice, 'multi_male_taocheng_v3_uranus_bigtts');
 });
+
+test('streamingSpeaker + 3.0 bidi prepends 100ms lead-in silence on first PCM chunk only, emits tts:start first, and enforces settle gap before packet #1', async () => {
+  MockWebSocket.instances = [];
+  const events = [];
+  const pcmWrites = [];
+  const device = {
+    id: 'stackchan-bidi-first-syllable',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    mcpSupported: true,
+    audioEpoch: 0,
+    conn: {
+      readyState: 'open',
+      sendJson(msg) { events.push({ kind: 'json', at: Date.now(), msg }); },
+      sendBinary(buf) { events.push({ kind: 'bin', at: Date.now(), len: buf.length }); },
+    },
+  };
+  const hardwareCtrl = {
+    setFeedbackState(_d, state) { events.push({ kind: 'feedback', at: Date.now(), state }); },
+  };
+  const speechProvider = {
+    configured: true,
+    provider: 'hub',
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => 'multi_female_tuanzi_v3_uranus_bigtts',
+    async openBidirectionalTtsStream({ signal }) {
+      return openVolcengineTts3BidirectionalSession({
+        apiKey: 'k',
+        voice: 'multi_female_tuanzi_v3_uranus_bigtts',
+        signal,
+        wsImpl: MockWebSocket,
+      });
+    },
+    async synthesize() {
+      throw new Error('should not fall back to buffered synthesize');
+    },
+  };
+  const audioCodec = {
+    createPcmStreamEncoder() {
+      const out = [];
+      let ended = false;
+      let wake = null;
+      return {
+        async writePcm(buf) {
+          pcmWrites.push(Buffer.from(buf));
+          out.push(Buffer.from([0x78, 0x05]));
+          if (wake) { const r = wake; wake = null; r(); }
+        },
+        endInput() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+        abort() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+        async *[Symbol.asyncIterator]() {
+          while (true) {
+            if (out.length > 0) yield out.shift();
+            else if (ended) return;
+            else await new Promise((r) => { wake = r; });
+          }
+        },
+      };
+    },
+  };
+
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider,
+    audioCodec,
+    downlinkPacing: true,
+    ttsStartAudioDelayMs: 70,
+    leadInSilenceMs: 100,
+    hardwareCtrl,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  const ws = MockWebSocket.instances[0];
+  ws.emitOpen();
+  ws.emitJson({ event: 'ready' });
+  await new Promise((r) => setTimeout(r, 10));
+
+  speaker.pushDelta({ delta: '你好，双向流首字防吞字测试开始了。' });
+  const deadlineText = Date.now() + 2000;
+  while (ws.sent.filter((m) => m.event === 'text').length === 0 && Date.now() < deadlineText) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+
+  ws.emitJson({ event: 'audio', audio: Buffer.alloc(640, 0x2a).toString('base64') });
+  ws.emitJson({ event: 'audio', audio: Buffer.alloc(640, 0x3b).toString('base64') });
+
+  const finishPromise = speaker.finish('你好，双向流首字防吞字测试开始了。');
+  const deadlineClose = Date.now() + 2000;
+  while (!ws.sent.some((m) => m.event === 'close') && Date.now() < deadlineClose) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  ws.emitJson({ event: 'final', is_final: true, reason: 'TTS_STREAM_FINAL_REASON_CLOSED' });
+
+  const res = await finishPromise;
+  assert.equal(res.streamed, true);
+  assert.equal(res.sentPackets, 2);
+  assert.equal(pcmWrites.length, 2);
+  assert.equal(pcmWrites[0].length, 3200 + 640);
+  assert.equal(pcmWrites[0].subarray(0, 3200).every((b) => b === 0), true);
+  assert.equal(pcmWrites[0][3200], 0x2a);
+  assert.equal(pcmWrites[1].length, 640);
+  assert.equal(pcmWrites[1][0], 0x3b);
+
+  const ttsStartIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'start');
+  const emotionIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'llm' && e.msg.emotion === 'happy');
+  const feedbackIdx = events.findIndex((e) => e.kind === 'feedback' && e.state === 'speaking');
+  const sentStartIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'sentence_start');
+  const firstBinIdx = events.findIndex((e) => e.kind === 'bin');
+  assert.ok(ttsStartIdx >= 0 && ttsStartIdx < emotionIdx, 'bidi: tts:start must precede llm:emotion');
+  assert.ok(emotionIdx < feedbackIdx, 'bidi: llm:emotion must precede setFeedbackState');
+  assert.ok(feedbackIdx < sentStartIdx, 'bidi: setFeedbackState must precede sentence_start');
+  assert.ok(sentStartIdx < firstBinIdx, 'bidi: sentence_start must precede Opus packet #1');
+  const settleGapMs = events[firstBinIdx].at - events[ttsStartIdx].at;
+  assert.ok(settleGapMs >= 55, `bidi: expected settle gap >= 55ms before packet #1 (configured 70ms), got ${settleGapMs}ms`);
+});

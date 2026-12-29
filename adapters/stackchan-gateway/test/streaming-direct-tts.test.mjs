@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import {
+  DEFAULT_LEAD_IN_SILENCE_MS,
+  DEFAULT_TTS_START_AUDIO_DELAY_MS,
+  buildLeadInSilencePcm16,
+  waitForTtsStartSettle,
+} from '../src/audioCodec.mjs';
 import { createDirectSpeechClient } from '../src/directSpeech.mjs';
 import { createHubSpeechProvider } from '../src/speech.mjs';
 import {
@@ -842,4 +848,216 @@ test('createStreamingPcm16ToOpusEncoder surfaces Ogg extractor overflow errors i
 
 test('build-release.mjs includes src/streamingTtsPipe.mjs in GATEWAY_BUNDLE_FILES', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/streamingTtsPipe.mjs'));
+});
+
+test('first-syllable guard: buildLeadInSilencePcm16, waitForTtsStartSettle, tts:start frame ordering, settle gap, and S1-only lead-in silence', async () => {
+  // 1. PCM16 lead-in silence byte math
+  assert.equal(DEFAULT_TTS_START_AUDIO_DELAY_MS, 120);
+  assert.equal(DEFAULT_LEAD_IN_SILENCE_MS, 100);
+  const mono100 = buildLeadInSilencePcm16(16000, 1, 100);
+  assert.equal(mono100.length, 3200);
+  assert.equal(mono100.every((b) => b === 0), true);
+  assert.equal(buildLeadInSilencePcm16(24000, 2, 100).length, 9600);
+  assert.equal(buildLeadInSilencePcm16(16000, 1, 0).length, 0);
+
+  // 2. waitForTtsStartSettle deducts already-elapsed time and wakes immediately on abort
+  const slept = [];
+  const fakeSleep = (ms) => { slept.push(ms); return Promise.resolve(); };
+  await waitForTtsStartSettle(Date.now() - 200, 120, null, fakeSleep);
+  assert.deepEqual(slept, [], 'already-settled tts:start must not sleep');
+  const ac = new AbortController();
+  const tAbort0 = Date.now();
+  const sleepPromise = waitForTtsStartSettle(Date.now(), 500, ac.signal);
+  setTimeout(() => ac.abort(new Error('cancel')), 15);
+  await sleepPromise;
+  assert.ok(Date.now() - tAbort0 < 250, 'waitForTtsStartSettle must wake promptly on abort');
+
+  // 3. streamDirectTtsToDevice prepends 100ms zero PCM16 on chunk #1 only when pacing=true; streamingSpeaker only applies it on Sentence #1
+  const writtenChunksByCall = [];
+  let currentWrites = null;
+  const events = [];
+  const device = {
+    id: 'dev-first-syllable',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    mcpSupported: true,
+    audioEpoch: 0,
+    conn: {
+      readyState: 'open',
+      sendJson(msg) { events.push({ kind: 'json', at: Date.now(), msg }); },
+      sendBinary(buf) { events.push({ kind: 'bin', at: Date.now(), len: buf.length }); },
+    },
+  };
+  const hardwareCtrl = {
+    setFeedbackState(_dev, state) { events.push({ kind: 'feedback', at: Date.now(), state }); },
+  };
+  const speechProvider = {
+    configured: true,
+    provider: 'hub',
+    getTtsProvider: () => 'volcengine',
+    async synthesizeStream() {
+      return {
+        provider: 'volcengine',
+        stream: true,
+        sampleRate: 16000,
+        channels: 1,
+        chunks: (async function* () {
+          yield Buffer.alloc(640, 0x3a);
+          yield Buffer.alloc(640, 0x4b);
+        })(),
+      };
+    },
+    async synthesize() {
+      throw new Error('should not fall back to buffered synthesize');
+    },
+  };
+  const audioCodec = {
+    createPcmStreamEncoder() {
+      currentWrites = [];
+      writtenChunksByCall.push(currentWrites);
+      const writesRef = currentWrites;
+      const out = [];
+      let ended = false;
+      let wake = null;
+      return {
+        async writePcm(buf) {
+          writesRef.push(Buffer.from(buf));
+          out.push(Buffer.from([0x78, 0x01]));
+          if (wake) { const r = wake; wake = null; r(); }
+        },
+        endInput() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+        abort() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+        async *[Symbol.asyncIterator]() {
+          while (true) {
+            if (out.length > 0) yield out.shift();
+            else if (ended) return;
+            else await new Promise((r) => { wake = r; });
+          }
+        },
+      };
+    },
+  };
+
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider,
+    audioCodec,
+    downlinkPacing: true,
+    ttsStartAudioDelayMs: 70,
+    leadInSilenceMs: 100,
+    hardwareCtrl,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  speaker.pushDelta({ delta: '第一句开头的每个字都不能被吞掉。' });
+  const res = await speaker.finish('第一句开头的每个字都不能被吞掉。');
+  assert.equal(res.streamed, true);
+  assert.equal(writtenChunksByCall.length, 1);
+  // Sentence 1 chunk #1: 3200B zero lead-in + 640B payload (0x3a); chunk #2: 640B untouched (0x4b)
+  assert.equal(writtenChunksByCall[0][0].length, 3200 + 640);
+  assert.equal(writtenChunksByCall[0][0].subarray(0, 3200).every((b) => b === 0), true);
+  assert.equal(writtenChunksByCall[0][0][3200], 0x3a);
+  assert.equal(writtenChunksByCall[0][1].length, 640);
+  assert.equal(writtenChunksByCall[0][1][0], 0x4b);
+
+  // Direct streamDirectTtsToDevice with leadInSilenceMs=0 prepends zero bytes
+  const zeroWrites = [];
+  await streamDirectTtsToDevice({
+    device: makeOpenDevice({ protocolVersion: 1, usesStackChanFrames: false }),
+    text: '零前导测试',
+    speechProvider,
+    audioCodec: {
+      createPcmStreamEncoder() {
+        const out = [];
+        let ended = false;
+        let wake = null;
+        return {
+          async writePcm(buf) { zeroWrites.push(Buffer.from(buf)); out.push(Buffer.from([0x78, 0x02])); if (wake) { const r = wake; wake = null; r(); } },
+          endInput() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+          abort() { ended = true; if (wake) { const r = wake; wake = null; r(); } },
+          async *[Symbol.asyncIterator]() {
+            while (true) {
+              if (out.length > 0) yield out.shift();
+              else if (ended) return;
+              else await new Promise((r) => { wake = r; });
+            }
+          },
+        };
+      },
+    },
+    pacing: false,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  assert.equal(zeroWrites[0].length, 640);
+  assert.equal(zeroWrites[0][0], 0x3a);
+
+  // Frame ordering: tts:start MUST precede emotion, setFeedbackState, sentence_start, and first binary audio
+  const ttsStartIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'start');
+  const emotionIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'llm' && e.msg.emotion === 'happy');
+  const feedbackIdx = events.findIndex((e) => e.kind === 'feedback' && e.state === 'speaking');
+  const sentStartIdx = events.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'sentence_start');
+  const firstBinIdx = events.findIndex((e) => e.kind === 'bin');
+  assert.ok(ttsStartIdx >= 0 && ttsStartIdx < emotionIdx, 'tts:start must precede llm:emotion');
+  assert.ok(emotionIdx < feedbackIdx, 'llm:emotion must precede setFeedbackState');
+  assert.ok(feedbackIdx < sentStartIdx, 'setFeedbackState must precede sentence_start');
+  assert.ok(sentStartIdx < firstBinIdx, 'sentence_start must precede Opus packet #1');
+  const settleGapMs = events[firstBinIdx].at - events[ttsStartIdx].at;
+  assert.ok(settleGapMs >= 55, `expected settle gap >= 55ms before packet #1 (configured 70ms), got ${settleGapMs}ms`);
+
+  // 4. Buffered streamingSpeaker path also enforces tts:start ordering + settle gap before Packet #1
+  const bufEvents = [];
+  const devBuf = {
+    id: 'dev-buf-settle',
+    audioFormat: 'opus',
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: {
+      readyState: 'open',
+      sendJson(msg) { bufEvents.push({ kind: 'json', at: Date.now(), msg }); },
+      sendBinary(buf) { bufEvents.push({ kind: 'bin', at: Date.now(), len: buf.length }); },
+    },
+  };
+  const bufSpeaker = createStreamingSpeaker({
+    device: devBuf,
+    speechProvider: {
+      configured: true,
+      async synthesize() { return { audio: Buffer.from('BUF'), contentType: 'audio/ogg' }; },
+    },
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([0x78, 0x09])] },
+    downlinkPacing: true,
+    ttsStartAudioDelayMs: 70,
+    hardwareCtrl: { setFeedbackState(_d, state) { bufEvents.push({ kind: 'feedback', at: Date.now(), state }); } },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  bufSpeaker.pushDelta({ delta: '缓冲降级路径也需要保证首字不吞字。' });
+  await bufSpeaker.finish('缓冲降级路径也需要保证首字不吞字。');
+  const bStart = bufEvents.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'start');
+  const bEmo = bufEvents.findIndex((e) => e.kind === 'json' && e.msg.type === 'llm');
+  const bBin = bufEvents.findIndex((e) => e.kind === 'bin');
+  assert.ok(bStart >= 0 && bStart < bEmo && bEmo < bBin);
+  assert.ok(bufEvents[bBin].at - bufEvents[bStart].at >= 55, 'buffered streamingSpeaker path must enforce settle gap');
+
+  // 5. speakToDevice also sends tts:start BEFORE llm:emotion and setFeedbackState
+  const dev2Events = [];
+  const dev2 = {
+    id: 'dev-speak-order',
+    audioFormat: 'opus',
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    conn: { readyState: 'open', sendJson(msg) { dev2Events.push({ kind: 'json', msg }); }, sendBinary() {} },
+  };
+  await speakToDevice(dev2, '单句播报顺序测试。', {
+    speechProvider: { configured: false },
+    downlinkPacing: false,
+    ttsStartSubtitleDelayMs: 0,
+    hardwareCtrl: { setFeedbackState(_d, state) { dev2Events.push({ kind: 'feedback', state }); } },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  const d2Start = dev2Events.findIndex((e) => e.kind === 'json' && e.msg.type === 'tts' && e.msg.state === 'start');
+  const d2Emo = dev2Events.findIndex((e) => e.kind === 'json' && e.msg.type === 'llm');
+  const d2Fb = dev2Events.findIndex((e) => e.kind === 'feedback' && e.state === 'speaking');
+  assert.ok(d2Start >= 0 && d2Start < d2Emo && d2Emo < d2Fb, 'speakToDevice must emit tts:start -> llm:emotion -> setFeedbackState');
 });

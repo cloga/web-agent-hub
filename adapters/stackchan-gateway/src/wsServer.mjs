@@ -68,7 +68,7 @@ export function createWebSocketServer({
   pathMatcher = (pathname) => pathname === '/ws' || pathname === '/stackChan/ws',
   authenticate = null,
   maxPayloadBytes = 4 * 1024 * 1024,
-  pingIntervalMs = 15_000,
+  pingIntervalMs = 8_000,
 } = {}) {
   if (!httpServer || typeof httpServer.on !== 'function') {
     throw new TypeError('createWebSocketServer requires an httpServer');
@@ -191,6 +191,21 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   let fragChunks = [];
   let fragBytes = 0;
   let closed = false;
+  const livenessWaiters = new Set();
+
+  const notifyLivenessWaiters = (alive) => {
+    if (livenessWaiters.size === 0) return;
+    const list = Array.from(livenessWaiters);
+    livenessWaiters.clear();
+    for (const settle of list) {
+      try { settle(alive); } catch { /* ignore */ }
+    }
+  };
+
+  const markAlive = () => {
+    conn.isAlive = true;
+    notifyLivenessWaiters(true);
+  };
 
   const finalizeClose = (code, reason) => {
     if (closed) {
@@ -199,6 +214,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     closed = true;
     conn.readyState = 'closed';
     wss.clients.delete(conn);
+    notifyLivenessWaiters(false);
     conn.emit('close', { code, reason });
   };
 
@@ -214,6 +230,43 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   conn.sendJson = (obj) => conn.sendText(JSON.stringify(obj));
   conn.sendBinary = (buf) => safeWrite(encodeWsFrame(OP.BINARY, Buffer.isBuffer(buf) ? buf : Buffer.from(buf)));
   conn.ping = (payload = Buffer.alloc(0)) => safeWrite(encodeWsFrame(OP.PING, payload));
+
+  conn.probeAlive = ({ timeoutMs = 1500, signal = null } = {}) => {
+    if (closed || conn.readyState !== 'open' || socket.destroyed || !socket.writable || signal?.aborted) {
+      return Promise.resolve(false);
+    }
+    const safeTimeout = Math.max(50, Math.min(10_000, Math.floor(Number(timeoutMs) || 1500)));
+    const tag = Buffer.from(`probe-${crypto.randomBytes(4).toString('hex')}`, 'utf8');
+    if (!conn.ping(tag)) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        livenessWaiters.delete(onActivity);
+        signal?.removeEventListener?.('abort', onAbort);
+      };
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(ok);
+      };
+      const onActivity = (ok) => finish(ok);
+      const onAbort = () => finish(false);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (!closed) conn.close(1001, 'Ping timeout');
+        resolve(false);
+      }, safeTimeout);
+      timer.unref?.();
+      livenessWaiters.add(onActivity);
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+  };
 
   conn.close = (code = 1000, reason = '') => {
     if (closed) return;
@@ -276,12 +329,12 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode === OP.PING) {
-        conn.isAlive = true;
+        markAlive();
         safeWrite(encodeWsFrame(OP.PONG, payload));
         continue;
       }
       if (opcode === OP.PONG) {
-        conn.isAlive = true;
+        markAlive();
         continue;
       }
       if (opcode === OP.CLOSE) {
@@ -296,6 +349,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode === OP.TEXT || opcode === OP.BINARY) {
+        markAlive();
         if (fragOpcode !== null) {
           conn.close(1002, 'Unexpected new data frame during fragmentation');
           return;
@@ -311,6 +365,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode === OP.CONT) {
+        markAlive();
         if (fragOpcode === null) {
           conn.close(1002, 'Unexpected continuation frame');
           return;
