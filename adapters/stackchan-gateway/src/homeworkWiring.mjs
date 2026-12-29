@@ -106,7 +106,6 @@ export function createGatewayHomeworkIntegration({
       const isGovernanceBlock = code === 'CAPABILITY_RATE_LIMITED' || code === 'CAPABILITY_BUDGET_EXCEEDED';
       const canFallbackToLegacy = !isGovernanceBlock && (
         code === 'VISION_NOT_CONFIGURED'
-        || status === 503
         || status === 404
         || status === 405
         || status === 501

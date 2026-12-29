@@ -176,6 +176,7 @@ async function handlePostVisionAnalyze(
     store = null,
     env = process.env,
     fetchImpl = globalThis.fetch,
+    lookupImpl,
     timeoutMs,
     nowImpl,
     allowLoopbackHttp = false,
@@ -236,6 +237,7 @@ async function handlePostVisionAnalyze(
     {
       config: vaultResult.config,
       fetchImpl,
+      ...(typeof lookupImpl === 'function' ? { lookupImpl } : {}),
       timeoutMs,
       allowLoopbackHttp: allowLoopbackHttp === true,
       nowImpl: getNow,

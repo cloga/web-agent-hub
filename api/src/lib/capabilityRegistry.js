@@ -1,5 +1,6 @@
 'use strict';
 
+const dns = require('node:dns');
 const net = require('node:net');
 
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
@@ -12,7 +13,7 @@ const DEFAULT_AZURE_SPEECH_VOICE = 'zh-CN-XiaoxiaoNeural';
 
 const VOLCENGINE_ALLOWED_EXACT_HOSTS = Object.freeze(['openspeech.bytedance.com']);
 const VOLCENGINE_ALLOWED_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
-const FORBIDDEN_VISION_EXACT_HOSTS = Object.freeze(['localhost', 'home.arpa', 'localdomain']);
+const FORBIDDEN_VISION_EXACT_HOSTS = Object.freeze(['localhost', 'home.arpa', 'localdomain', 'metadata.goog', 'metadata.google.internal']);
 const FORBIDDEN_VISION_HOST_SUFFIXES = Object.freeze([
   '.localhost',
   '.local',
@@ -20,6 +21,7 @@ const FORBIDDEN_VISION_HOST_SUFFIXES = Object.freeze([
   '.lan',
   '.home.arpa',
   '.localdomain',
+  '.metadata.goog',
 ]);
 const DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
@@ -168,9 +170,103 @@ function isPublicVisionHostname(hostname) {
   return true;
 }
 
+function isPrivateOrReservedIpv4(ip) {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function expandIpv6Groups(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  let work = ip;
+  const lastColon = work.lastIndexOf(':');
+  if (lastColon !== -1 && work.slice(lastColon + 1).includes('.')) {
+    const v4 = work.slice(lastColon + 1).split('.').map((n) => Number(n));
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    work = `${work.slice(0, lastColon)}:${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
+  }
+  const halves = work.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if ((halves.length === 1 && missing !== 0) || (halves.length === 2 && missing < 0)) return null;
+  const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+  const groups = full.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : -1));
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+function isPrivateOrReservedIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const ver = net.isIP(ip);
+  if (ver === 4) return isPrivateOrReservedIpv4(ip);
+  if (ver !== 6) return true;
+  const g = expandIpv6Groups(ip);
+  if (!g) return true;
+  const isAllZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  // Unspecified (::), Loopback (::1), IPv4-compatible/mapped (::ffff:0:0/96)
+  if (isAllZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+  if (isAllZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+    const v4 = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
+    return isPrivateOrReservedIpv4(v4);
+  }
+  // NAT64 well-known prefix 64:ff9b::/96
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    const v4 = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
+    return isPrivateOrReservedIpv4(v4);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // Deprecated site-local
+  if ((g[0] & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // Documentation 2001:db8::/32
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // Discard 100::/64
+  return false;
+}
+
+async function verifyVisionHostnameDns(hostname, { lookupImpl = dns.promises.lookup, allowLoopbackHttp = false } = {}) {
+  const cleanHost = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!cleanHost) return { ok: false, reason: 'invalid_hostname' };
+  if (allowLoopbackHttp === true && isLoopbackHost(cleanHost)) {
+    return { ok: true, addresses: [{ address: cleanHost === '::1' ? '::1' : '127.0.0.1', family: cleanHost === '::1' ? 6 : 4 }] };
+  }
+  if (!isPublicVisionHostname(cleanHost)) return { ok: false, reason: 'untrusted_hostname' };
+  if (typeof lookupImpl !== 'function') return { ok: false, reason: 'dns_unavailable' };
+  let resolved;
+  try {
+    resolved = await lookupImpl(cleanHost, { all: true, verbatim: true });
+  } catch {
+    return { ok: false, reason: 'dns_lookup_failed' };
+  }
+  const list = Array.isArray(resolved)
+    ? resolved
+    : (resolved && typeof resolved === 'object' && resolved.address ? [resolved] : []);
+  if (list.length === 0) return { ok: false, reason: 'dns_empty' };
+  const valid = [];
+  for (const entry of list) {
+    const addr = String(entry?.address || '').trim();
+    if (!addr || isPrivateOrReservedIp(addr)) {
+      return { ok: false, reason: 'private_or_reserved_ip', address: addr };
+    }
+    valid.push({ address: addr, family: entry?.family === 6 || net.isIP(addr) === 6 ? 6 : 4 });
+  }
+  return { ok: true, addresses: valid };
+}
+
 function parseVisionBaseUrl(raw, { allowLoopbackHttp = false } = {}) {
   const value = String(raw || '').trim();
-  if (!value) return '';
+  if (!value || value.includes('?') || value.includes('#')) return '';
   try {
     const u = new URL(value);
     if (!u.hostname || u.username || u.password || u.search || u.hash) return '';
@@ -181,9 +277,14 @@ function parseVisionBaseUrl(raw, { allowLoopbackHttp = false } = {}) {
       const authority = pathStart === -1 ? afterScheme : afterScheme.slice(0, pathStart);
       if (authority.includes('@')) return '';
     }
-    const normalized = u.toString().replace(/\/+$/, '');
-    if (u.protocol === 'https:' && isPublicVisionHostname(u.hostname)) return normalized;
-    if (allowLoopbackHttp === true && u.protocol === 'http:' && isLoopbackHost(u.hostname)) return normalized;
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    const normalized = `${u.origin}${cleanPath}`;
+    if (u.protocol === 'https:' && (!u.port || u.port === '443') && isPublicVisionHostname(u.hostname)) {
+      return normalized;
+    }
+    if (allowLoopbackHttp === true && u.protocol === 'http:' && isLoopbackHost(u.hostname)) {
+      return normalized;
+    }
     return '';
   } catch {
     return '';
@@ -247,6 +348,8 @@ module.exports = {
   isLoopbackHost,
   isAllowedVolcengineHostname,
   isPublicVisionHostname,
+  isPrivateOrReservedIp,
+  verifyVisionHostnameDns,
   parseVolcengineRealtimeUrl,
   parseVolcengineHttpsUrl,
   parseVisionBaseUrl,

@@ -519,6 +519,61 @@ test('hubClient.analyzeVision posts base64 JSON to /api/capabilities/vision/anal
   assert.equal((await client.analyzeVision({ imageBuffer: Buffer.alloc(0), prompt: 'check' })).ok, false);
   assert.equal((await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: '   ' })).ok, false);
   assert.equal(calls.length, fetchCountBefore);
+
+  // 6. Accepts Uint8Array (e.g. from Web/binary adapters) seamlessly
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return JSON.stringify({ ok: true, text: 'ok-u8', parsedJson: { status: 'focused' }, provider: 'vision_model', model: 'm', latencyMs: 42 }); },
+  };
+  const u8Res = await client.analyzeVision({ imageBuffer: new Uint8Array(fakeJpeg), prompt: 'u8 check' });
+  assert.equal(u8Res.ok, true);
+  assert.equal(u8Res.text, 'ok-u8');
+
+  // 7. Non-JSON 200 HTML page (e.g. SSO login interstitial) MUST fail with VISION_INVALID_RESPONSE
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return '<html><body>Sign in</body></html>'; },
+  };
+  const html200Res = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.equal(html200Res.ok, false);
+  assert.equal(html200Res.status, 200);
+  assert.equal(html200Res.code, 'VISION_INVALID_RESPONSE');
+
+  // 8. JSON 200 with ok: false MUST fail cleanly instead of reporting ok: true
+  nextResp = {
+    ok: true,
+    status: 200,
+    async text() { return JSON.stringify({ ok: false, code: 'UPSTREAM_GATEWAY_ERR', error: 'proxy rejected' }); },
+  };
+  const okFalse200Res = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
+  assert.equal(okFalse200Res.ok, false);
+  assert.equal(okFalse200Res.code, 'UPSTREAM_GATEWAY_ERR');
+
+  // 9. Stalled HTTP 200 body timeout returns VISION_TIMEOUT (never silent empty ok: true)
+  nextResp = {
+    ok: true,
+    status: 200,
+    text() { return new Promise(() => {}); },
+  };
+  const stallTimeoutRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 100 });
+  assert.equal(stallTimeoutRes.ok, false);
+  assert.equal(stallTimeoutRes.code, 'VISION_TIMEOUT');
+
+  // 10. External AbortSignal aborting during body read returns VISION_ABORTED (not VISION_TIMEOUT)
+  const extCtrl = new AbortController();
+  nextResp = {
+    ok: true,
+    status: 200,
+    text() {
+      setTimeout(() => extCtrl.abort(new Error('caller cancelled')), 20);
+      return new Promise(() => {});
+    },
+  };
+  const extAbortRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 5000, signal: extCtrl.signal });
+  assert.equal(extAbortRes.ok, false);
+  assert.equal(extAbortRes.code, 'VISION_ABORTED');
 });
 
 test('homeworkWiring uses stateless hubClient.analyzeVision with zero uploadAttachment/sendTurn calls when vision is configured', async (t) => {
@@ -639,6 +694,19 @@ test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy ch
   assert.equal(uploadCalls, 1, '429 budget block must NOT bypass governance by falling back to uploadAttachment');
   assert.equal(sendTurnCalls, 1, '429 budget block must NOT bypass governance by falling back to sendTurn');
   assert.ok(warnings.some((w) => w.includes('CAPABILITY_BUDGET_EXCEEDED')));
+
+  // 2b. Transient/Vault 503 errors (VAULT_READ_FAILED, VAULT_DECRYPT_FAILED, generic 503) MUST NOT pollute chat history via legacy fallback
+  for (const nonFallback503 of [
+    { ok: false, status: 503, code: 'VAULT_READ_FAILED', error: 'storage glitch' },
+    { ok: false, status: 503, code: 'VAULT_DECRYPT_FAILED', error: 'vault key mismatch' },
+    { ok: false, status: 503, code: '', error: 'Service Unavailable' },
+  ]) {
+    nextVisionRes = nonFallback503;
+    const resTransient = await integration.controller.runMonitorSample();
+    assert.equal(resTransient.status, 'unknown');
+    assert.equal(uploadCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to uploadAttachment`);
+    assert.equal(sendTurnCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to sendTurn`);
+  }
 
   // 3. 503 VISION_NOT_CONFIGURED without legacy uploadAttachment/sendTurn returns unknown cleanly without crashing
   const noLegacy = createGatewayHomeworkIntegration({

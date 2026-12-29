@@ -297,9 +297,13 @@ export function createHubClient({
     if (!configured) {
       return { ok: false, status: 0, code: 'HUB_NOT_CONFIGURED', error: 'Hub client hubUrl is not configured.' };
     }
-    const buf = Buffer.isBuffer(imageBuffer) ? imageBuffer : null;
+    const buf = Buffer.isBuffer(imageBuffer)
+      ? imageBuffer
+      : (imageBuffer instanceof Uint8Array
+        ? Buffer.from(imageBuffer.buffer, imageBuffer.byteOffset, imageBuffer.byteLength)
+        : null);
     if (!buf || buf.length === 0) {
-      return { ok: false, status: 0, code: 'INVALID_IMAGE', error: 'imageBuffer must be a non-empty Buffer.' };
+      return { ok: false, status: 0, code: 'INVALID_IMAGE', error: 'imageBuffer must be a non-empty Buffer or Uint8Array.' };
     }
     const cleanPrompt = String(prompt || '').trim();
     if (!cleanPrompt) {
@@ -311,14 +315,32 @@ export function createHubClient({
 
     const effectiveTimeoutMs = Math.max(100, Number(visionTimeoutMs) || 15_000);
     const controller = new AbortController();
+    let timedOut = false;
     const onExternalAbort = () => controller.abort(signal.reason || new Error('Aborted'));
     if (signal) {
       signal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    const timer = setTimeout(
-      () => controller.abort(new Error(`Vision analyze timed out after ${effectiveTimeoutMs}ms`)),
-      effectiveTimeoutMs,
-    );
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(Object.assign(new Error(`Vision analyze timed out after ${effectiveTimeoutMs}ms`), { name: 'AbortError' }));
+    }, effectiveTimeoutMs);
+
+    const readBodyWithAbort = (res) => {
+      if (typeof res?.text !== 'function') return Promise.resolve('');
+      if (controller.signal.aborted) {
+        return Promise.reject(controller.signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(controller.signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve()
+          .then(() => res.text())
+          .then(
+            (text) => { controller.signal.removeEventListener('abort', onAbort); resolve(String(text || '')); },
+            (err) => { controller.signal.removeEventListener('abort', onAbort); reject(err); },
+          );
+      });
+    };
 
     try {
       const res = await fetchImpl(`${base}/api/capabilities/vision/analyze`, {
@@ -335,25 +357,36 @@ export function createHubClient({
         signal: controller.signal,
       });
 
-      const rawText = await res.text().catch(() => '');
+      const rawText = res.ok
+        ? await readBodyWithAbort(res)
+        : await readBodyWithAbort(res).catch(() => '');
       let data = null;
       if (rawText) {
         try {
           const parsed = JSON.parse(rawText);
-          if (parsed && typeof parsed === 'object') data = parsed;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
         } catch {
           data = null;
         }
       }
 
       if (res.ok) {
-        const latencyNum = Number(data?.latencyMs || 0);
+        if (!data || data.ok !== true) {
+          const snippet = rawText.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+          return {
+            ok: false,
+            status: res.status,
+            code: String(data?.code || 'VISION_INVALID_RESPONSE'),
+            error: String(data?.error || data?.message || snippet || 'Vision response was not valid JSON with ok: true.'),
+          };
+        }
+        const latencyNum = Number(data.latencyMs || 0);
         return {
           ok: true,
-          text: String(data?.text || ''),
-          parsedJson: data?.parsedJson ?? null,
-          provider: String(data?.provider || ''),
-          model: String(data?.model || ''),
+          text: String(data.text || ''),
+          parsedJson: data.parsedJson ?? null,
+          provider: String(data.provider || ''),
+          model: String(data.model || ''),
           latencyMs: Number.isFinite(latencyNum) ? latencyNum : 0,
         };
       }
@@ -366,12 +399,14 @@ export function createHubClient({
         error: String(data?.error || data?.message || snippet || `HTTP ${res.status}`),
       };
     } catch (err) {
-      const isAbort = err?.name === 'AbortError' || controller.signal.aborted;
       const errMsg = String(err?.message || err || 'Network error').replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 200);
+      const code = signal?.aborted
+        ? 'VISION_ABORTED'
+        : ((timedOut || err?.name === 'AbortError' || controller.signal.aborted) ? 'VISION_TIMEOUT' : 'VISION_NETWORK_ERROR');
       return {
         ok: false,
         status: 0,
-        code: isAbort ? 'VISION_TIMEOUT' : 'VISION_NETWORK_ERROR',
+        code,
         error: errMsg || 'Network error',
       };
     } finally {

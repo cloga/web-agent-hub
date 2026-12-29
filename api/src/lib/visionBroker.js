@@ -1,6 +1,7 @@
 'use strict';
 
-const { parseVisionBaseUrl } = require('./capabilityRegistry');
+const https = require('node:https');
+const { parseVisionBaseUrl, verifyVisionHostnameDns } = require('./capabilityRegistry');
 
 const MAX_VISION_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_VISION_PROMPT_CHARS = 2000;
@@ -150,6 +151,74 @@ function clampTimeoutMs(timeoutMs) {
   return Math.min(MAX_VISION_TIMEOUT_MS, Math.max(50, Math.trunc(n)));
 }
 
+function postPinnedHttpsJson(endpointUrl, { headers, body, pinnedAddress, signal, timeoutMs, httpsRequestImpl = https.request }) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(endpointUrl);
+    const payload = Buffer.from(body, 'utf8');
+    let settled = false;
+    let req = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const onAbort = () => {
+      if (req) req.destroy(makeAbortError(timeoutMs));
+      finish(makeAbortError(timeoutMs));
+    };
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    req = httpsRequestImpl(
+      {
+        protocol: 'https:',
+        hostname: u.hostname,
+        port: u.port ? Number(u.port) : 443,
+        path: `${u.pathname}${u.search}`,
+        method: 'POST',
+        servername: u.hostname,
+        headers: { ...headers, Host: u.host, 'Content-Length': String(payload.length) },
+        lookup: (_h, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          if (opts && typeof opts === 'object' && opts.all) {
+            callback(null, [{ address: pinnedAddress.address, family: pinnedAddress.family }]);
+          } else {
+            callback(null, pinnedAddress.address, pinnedAddress.family);
+          }
+        },
+      },
+      (res) => {
+        const status = Number(res.statusCode || 0);
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finish(Object.assign(new Error('Upstream redirect is forbidden.'), { code: 'REDIRECT_FORBIDDEN' }));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        const maxRespBytes = 1024 * 1024;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxRespBytes) {
+            res.destroy();
+            finish(new Error('Vision response exceeded size limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          finish(null, { res: { ok: status >= 200 && status < 300, status }, rawBody });
+        });
+        res.on('error', (err) => finish(err));
+      },
+    );
+    req.on('error', (err) => finish(err));
+    req.end(payload);
+  });
+}
+
 async function analyzeVision(
   {
     imageBuffer,
@@ -163,6 +232,8 @@ async function analyzeVision(
   {
     config = null,
     fetchImpl = globalThis.fetch,
+    httpsRequestImpl,
+    lookupImpl,
     timeoutMs = DEFAULT_VISION_TIMEOUT_MS,
     allowLoopbackHttp = false,
     nowImpl = Date.now,
@@ -233,7 +304,24 @@ async function analyzeVision(
     };
   }
 
-  if (typeof fetchImpl !== 'function') {
+  const parsedBase = new URL(baseUrl);
+  const dnsCheck = await verifyVisionHostnameDns(parsedBase.hostname, {
+    ...(typeof lookupImpl === 'function' ? { lookupImpl } : {}),
+    allowLoopbackHttp: allowLoopbackHttp === true,
+  });
+  if (!dnsCheck.ok || !dnsCheck.addresses?.length) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'VISION_NOT_CONFIGURED',
+      provider: 'vision_model',
+      error: '视觉模型接口域名 DNS 解析失败或指向内网/保留 IP，已拦截请求（SSRF 保护）。',
+      hint: VISION_VAULT_HINT,
+    };
+  }
+
+  const usePinnedHttps = fetchImpl === globalThis.fetch && parsedBase.protocol === 'https:';
+  if (!usePinnedHttps && typeof fetchImpl !== 'function') {
     return {
       ok: false,
       status: 502,
@@ -271,21 +359,36 @@ async function analyzeVision(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(makeAbortError(effectiveTimeoutMs)), effectiveTimeoutMs);
   const startedAt = getNow();
+  const reqHeaders = {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+    'User-Agent': `web-agent-hub-vision-broker/${String(featureTag || 'vision_api').replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 32) || 'vision_api'}`,
+  };
+  const serializedBody = JSON.stringify(requestBody);
   let res;
   let rawBody;
   try {
-    res = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'User-Agent': `web-agent-hub-vision-broker/${String(featureTag || 'vision_api').replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 32) || 'vision_api'}`,
-      },
-      body: JSON.stringify(requestBody),
-      redirect: 'error',
-      signal: controller.signal,
-    });
-    rawBody = await readTextWithAbort(res, controller.signal, effectiveTimeoutMs);
+    if (usePinnedHttps) {
+      const pinnedRes = await postPinnedHttpsJson(endpoint, {
+        headers: reqHeaders,
+        body: serializedBody,
+        pinnedAddress: dnsCheck.addresses[0],
+        signal: controller.signal,
+        timeoutMs: effectiveTimeoutMs,
+        ...(typeof httpsRequestImpl === 'function' ? { httpsRequestImpl } : {}),
+      });
+      res = pinnedRes.res;
+      rawBody = pinnedRes.rawBody;
+    } else {
+      res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: serializedBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      rawBody = await readTextWithAbort(res, controller.signal, effectiveTimeoutMs);
+    }
   } catch (err) {
     const latencyMs = Math.max(0, getNow() - startedAt);
     const isTimeout = err && (err.name === 'AbortError' || err.name === 'TimeoutError' || err.code === 'ABORT_ERR' || err.cause?.name === 'AbortError');

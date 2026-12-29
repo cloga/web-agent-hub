@@ -248,7 +248,7 @@ async function listCapabilityKeys(store, { env = process.env } = {}) {
 
 async function upsertCapabilityKey(
   store,
-  { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now(), fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false } = {},
+  { keyId, fields = {}, label, updatedBy = '', env = process.env, now = Date.now(), fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false } = {},
 ) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
@@ -273,7 +273,7 @@ async function upsertCapabilityKey(
 
     const sig = JSON.stringify(merged);
     if (sig !== lastValidatedSig) {
-      lastValidation = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
+      lastValidation = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
       lastValidatedSig = sig;
     }
     if (!lastValidation.ok) {
@@ -306,7 +306,7 @@ async function upsertCapabilityKey(
 
 async function testCapabilityKey(
   store,
-  { keyId, fields, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false, now = Date.now() } = {},
+  { keyId, fields, env = process.env, fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false, now = Date.now() } = {},
 ) {
   const secretMaterial = getVaultSecretMaterial(env);
   if (!secretMaterial) return vaultSecretMissingResult();
@@ -326,7 +326,7 @@ async function testCapabilityKey(
     const existingFields = existing?.encrypted ? (decryptFields(existing.encrypted, secretMaterial) || {}) : {};
     const merged = mergeKeyFields(cleanKeyId, spec, existingFields, fields);
 
-    const val = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
+    const val = await validateCapabilityKey(cleanKeyId, merged, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
     if (!val.ok) {
       return {
         ok: false,
@@ -352,7 +352,7 @@ async function testCapabilityKey(
   if (!savedFields) return fail(500, 'VAULT_DECRYPT_FAILED', '无法解密已保存的密钥配置。');
   const normalizedFields = mergeKeyFields(cleanKeyId, spec, savedFields, {});
 
-  const val = await validateCapabilityKey(cleanKeyId, normalizedFields, { fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
+  const val = await validateCapabilityKey(cleanKeyId, normalizedFields, { fetchImpl, wsProbeImpl, lookupImpl, timeoutMs, allowLoopbackWs, allowLoopbackHttp, now });
   if (!val.ok) {
     return {
       ok: false,

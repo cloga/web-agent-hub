@@ -22,6 +22,7 @@ const {
   isVolcengineTts3Voice,
   resolveVolcengineTts3Voice,
   parseVisionBaseUrl,
+  verifyVisionHostnameDns,
 } = require('./capabilityRegistry');
 
 const REGION_RE = /^[a-z0-9-]{2,32}$/;
@@ -481,6 +482,7 @@ async function validateVisionModel(
   fields,
   {
     allowLoopbackHttp = false,
+    lookupImpl,
     now = Date.now(),
   } = {},
 ) {
@@ -499,13 +501,28 @@ async function validateVisionModel(
   const rawBaseUrl = String(fields?.baseUrl || '').trim();
   const baseUrl = parseVisionBaseUrl(rawBaseUrl, { allowLoopbackHttp: allowLoopbackHttp === true });
   if (!baseUrl) {
-    const message = '视觉模型接口地址（baseUrl）必须是公开的 https:// 域名（禁止 IP、内网、localhost、嵌入式凭据及查询参数）。';
+    const message = '视觉模型接口地址（baseUrl）必须是公开的 https://（443 端口）域名（禁止 IP、内网、localhost、嵌入式凭据、查询参数及片段）。';
     return {
       ok: false,
       status: 422,
       code: 'INVALID_VISION_BASE_URL',
       error: message,
       checks: { baseUrl: { ok: false, code: 'UNTRUSTED_BASE_URL', message } },
+    };
+  }
+
+  const dnsCheck = await verifyVisionHostnameDns(new URL(baseUrl).hostname, {
+    ...(typeof lookupImpl === 'function' ? { lookupImpl } : {}),
+    allowLoopbackHttp: allowLoopbackHttp === true,
+  });
+  if (!dnsCheck.ok) {
+    const message = '视觉模型接口域名 DNS 解析失败或指向内网/保留 IP，已拒绝保存（SSRF 保护）。';
+    return {
+      ok: false,
+      status: 422,
+      code: 'INVALID_VISION_BASE_URL',
+      error: message,
+      checks: { baseUrl: { ok: false, code: 'UNTRUSTED_BASE_URL_DNS', message } },
     };
   }
 
