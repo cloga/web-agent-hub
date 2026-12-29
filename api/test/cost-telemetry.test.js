@@ -18,6 +18,13 @@ const {
   summarizeDailyCostTrends,
   loadAzureCostTelemetry,
 } = require('../src/lib/azureCostTelemetry');
+const {
+  signVolcengineRequest,
+  getVolcengineCostConfig,
+  parseCostAnalysisResponse,
+  loadVolcengineCostTelemetry,
+} = require('../src/lib/volcengineCostTelemetry');
+const { upsertCapabilityKey } = require('../src/lib/capabilityVault');
 const { handleCostTelemetry } = require('../src/functions/costTelemetry');
 
 const SUB_ID = '11111111-2222-3333-4444-555555555555';
@@ -195,4 +202,156 @@ test('handleCostTelemetry enforces owner auth, validates days, and returns uncon
   assert.equal(ok.jsonBody.ok, true);
   assert.equal(ok.jsonBody.configured, false);
   assert.equal(ok.jsonBody.setupGuide.rbacRole, 'Cost Management Reader');
+
+  const badProvider = await handleCostTelemetry(makeReq('?days=14&provider=gcp', 'owner', env), { store, env, nowMs: NOW_MS });
+  assert.equal(badProvider.status, 400);
+  assert.equal(badProvider.jsonBody.code, 'INVALID_PROVIDER');
+
+  const volcUnconf = await handleCostTelemetry(makeReq('?days=14&provider=volcengine', 'owner', env), { store, env, nowMs: NOW_MS });
+  assert.equal(volcUnconf.status, 200);
+  assert.equal(volcUnconf.jsonBody.ok, true);
+  assert.equal(volcUnconf.jsonBody.provider, 'volcengine');
+  assert.equal(volcUnconf.jsonBody.configured, false);
+  assert.equal(volcUnconf.jsonBody.vaultKeyId, 'volcengine_billing');
+});
+
+test('Volcengine HMAC-SHA256 signing, CostData parsing, vault-first config, and daily trend caching', async () => {
+  const signed = signVolcengineRequest({
+    accessKeyId: 'AKLT1234567890',
+    secretAccessKey: 'test-secret-key',
+    query: { Version: '2022-01-01', Action: 'ListCostAnalysisOpenApi' },
+    body: '{"TimeGranularity":1}',
+    nowMs: NOW_MS,
+  });
+  assert.equal(signed.url, 'https://billing.volcengineapi.com/?Action=ListCostAnalysisOpenApi&Version=2022-01-01');
+  assert.equal(signed.headers['X-Date'], '20261223T080000Z');
+  assert.match(signed.headers.Authorization, /^HMAC-SHA256 Credential=AKLT1234567890\/20261223\/cn-north-1\/billing\/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=[0-9a-f]{64}$/);
+
+  const parsed = parseCostAnalysisResponse({
+    ResponseMetadata: { RequestId: 'req-1' },
+    Result: {
+      Currency: '',
+      Total: 2,
+      CostData: [
+        {
+          ClassifyDimension: 3,
+          ClassifyItem: '总费用',
+          Costs: [
+            { TimeStr: '2026-12-22', Amount: '18.500000' },
+            { TimeStr: '2026-12-23', Amount: '3.200000' },
+          ],
+        },
+        {
+          ClassifyDimension: 3,
+          ClassifyItem: '豆包语音',
+          Costs: [
+            { TimeStr: '2026-12-22', Amount: '12.500000' },
+            { TimeStr: '2026-12-23', Amount: '3.200000' },
+          ],
+        },
+        {
+          ClassifyDimension: 3,
+          ClassifyItem: '火山方舟',
+          Costs: [
+            { TimeStr: '2026-12-22', Amount: '6.000000' },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(parsed.currency, 'CNY');
+  assert.equal(parsed.productRows.length, 3);
+  assert.equal(parsed.summaryRows.length, 2);
+
+  assert.throws(
+    () => parseCostAnalysisResponse({
+      ResponseMetadata: { Error: { Code: 'InvalidAuthorization', Message: 'bad sig' } },
+    }, 403),
+    (err) => err.code === 'AUTH_ERROR' && err.upstreamCode === 'InvalidAuthorization',
+  );
+
+  const cfgVault = getVolcengineCostConfig({
+    env: { VOLCENGINE_COST_ACCESS_KEY_ID: 'AK_ENV', VOLCENGINE_COST_SECRET_ACCESS_KEY: 'SK_ENV' },
+    vaultFields: { accessKeyId: 'AKLT_VAULT_1', secretAccessKey: 'SK_VAULT', dailyBudget: '25' },
+  });
+  assert.equal(cfgVault.authMode, 'vault');
+  assert.equal(cfgVault.dailyBudget, 25);
+  assert.equal(cfgVault.scopeLabel, 'ak/AKLT_V…');
+
+  const store = new MemoryStore();
+  const env = baseEnv();
+  let billingCalls = 0;
+  let failBilling = false;
+  const fakeFetch = async (url, init) => {
+    billingCalls += 1;
+    assert.match(String(url), /^https:\/\/billing\.volcengineapi\.com\/\?Action=ListCostAnalysisOpenApi&Version=2022-01-01$/);
+    assert.equal(init.method, 'POST');
+    if (failBilling) {
+      return {
+        ok: false,
+        status: 429,
+        async json() { return { ResponseMetadata: { Error: { Code: 'FrequentRequest', Message: 'slow down' } } }; },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ResponseMetadata: { RequestId: 'req-ok' },
+          Result: {
+            Currency: 'CNY',
+            Total: 2,
+            CostData: [
+              { ClassifyDimension: 3, ClassifyItem: '总费用', Costs: [{ TimeStr: '2026-12-22', Amount: '18.5' }, { TimeStr: '2026-12-23', Amount: '3.2' }] },
+              { ClassifyDimension: 3, ClassifyItem: '豆包语音', Costs: [{ TimeStr: '2026-12-22', Amount: '12.5' }, { TimeStr: '2026-12-23', Amount: '3.2' }] },
+              { ClassifyDimension: 3, ClassifyItem: '火山方舟', Costs: [{ TimeStr: '2026-12-22', Amount: '6.0' }] },
+            ],
+          },
+        };
+      },
+    };
+  };
+
+  const saved = await upsertCapabilityKey(store, {
+    keyId: 'volcengine_billing',
+    fields: { accessKeyId: 'AKLT_VAULT_1', secretAccessKey: 'SK_VAULT_SECRET', dailyBudget: '20' },
+    updatedBy: 'owner',
+    env,
+    now: NOW_MS,
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.key.verified?.capabilities?.billingApi, true);
+  assert.equal(billingCalls, 1);
+
+  const live = await handleCostTelemetry(makeReq('?days=14&provider=volcengine', 'owner', env), {
+    store, env, nowMs: NOW_MS, fetchImpl: fakeFetch,
+  });
+  assert.equal(live.status, 200);
+  assert.equal(live.jsonBody.provider, 'volcengine');
+  assert.equal(live.jsonBody.timezone, 'UTC+8');
+  assert.equal(live.jsonBody.currency, 'CNY');
+  assert.equal(live.jsonBody.authMode, 'vault');
+  assert.equal(live.jsonBody.daily.length, 14);
+  assert.equal(live.jsonBody.daily[13].date, '2026-12-23');
+  assert.equal(live.jsonBody.daily[13].partial, true);
+  assert.equal(live.jsonBody.totals.totalCost, 21.7);
+  assert.equal(live.jsonBody.topServices[0].service, '豆包语音');
+  assert.equal(live.jsonBody.topServices[0].cost, 15.7);
+  assert.equal(billingCalls, 2);
+
+  const cached = await loadVolcengineCostTelemetry({
+    store, env, days: 14, nowMs: NOW_MS + 10_000, fetchImpl: fakeFetch,
+  });
+  assert.equal(cached.cached, true);
+  assert.equal(billingCalls, 2);
+
+  failBilling = true;
+  const stale = await loadVolcengineCostTelemetry({
+    store, env, days: 14, forceRefresh: true, nowMs: NOW_MS + 120_000, fetchImpl: fakeFetch,
+  });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.refreshError, 'RATE_LIMITED');
+  assert.equal(stale.totals.totalCost, 21.7);
 });

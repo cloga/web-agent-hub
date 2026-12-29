@@ -4,20 +4,16 @@
   const FIELD_LABELS = {
     key: 'Key', region: 'Region', defaultVoice: '默认音色', defaultLanguage: '默认语言',
     realtimeModel: '流式 ASR 模型', realtimeEndpoint: '流式 ASR 地址（可选）',
+    accessKeyId: 'AccessKey ID (AK)', secretAccessKey: 'SecretAccessKey (SK)', dailyBudget: '日预算告警阈值（CNY，可选）',
     apiKey: 'API Key', baseUrl: 'Base URL', note: '备注',
   };
   const PLACEHOLDERS = {
     region: '如 eastasia', defaultVoice: '如 zh-CN-XiaoxiaoNeural', defaultLanguage: '如 zh-CN',
-    apiKey: '输入 API Key',
-    realtimeEndpoint: '留空使用官方默认 wss://openspeech.bytedance.com/...',
-    baseUrl: 'https://api.deepseek.com',
+    apiKey: '输入 API Key', accessKeyId: '如 AKLT...', secretAccessKey: '输入 SecretAccessKey', dailyBudget: '如 20',
+    realtimeEndpoint: '留空使用官方默认 wss://openspeech.bytedance.com/...', baseUrl: 'https://api.deepseek.com',
   };
-  const VALIDATED_KEYS = new Set(['azure_speech', 'volcengine_speech']);
-  const CHECK_LABELS = {
-    sts: 'Azure STS 鉴权',
-    realtimeAsr: '实时 ASR',
-    tts: '语音合成 TTS',
-  };
+  const VALIDATED_KEYS = new Set(['azure_speech', 'volcengine_speech', 'volcengine_billing']);
+  const CHECK_LABELS = { sts: 'Azure STS 鉴权', realtimeAsr: '实时 ASR', tts: '语音合成 TTS', billingApi: '费用中心 OpenAPI' };
   const VOLCENGINE_VOICES = [
     { value: '', label: '默认（团子 3.0 · 双向流式 · 甜美自然 · 女）' },
     { value: 'multi_female_tuanzi_v3_uranus_bigtts', label: '团子 3.0（双向流式 · 甜美自然 · 女）' },
@@ -51,6 +47,7 @@
         realtimeModel: VOLCENGINE_REALTIME_MODELS,
       },
     },
+    volcengine_billing: { label: '火山引擎费用 (Billing OpenAPI)', fields: ['accessKeyId', 'secretAccessKey', 'dailyBudget'], secret: ['secretAccessKey'] },
     deepseek: { label: 'DeepSeek API', fields: ['apiKey', 'baseUrl'], secret: ['apiKey'] },
   };
 
