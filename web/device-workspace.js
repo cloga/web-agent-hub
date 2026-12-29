@@ -636,7 +636,7 @@
     const fmtProvider = typeof formatEngineLabel === 'function' ? formatEngineLabel : (v) => String(v || '');
     const items = [];
     const stageDefs = [
-      ['lastSttError', 'STT 识别'],
+      ['lastSttError', 'ASR 识别'],
       ['lastTtsError', 'TTS 播报'],
       ['lastTurnError', 'Agent 对话'],
     ];
