@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics, sanitizeHeartbeatDiagnostics,
+  ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizePublicUrl, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics, sanitizeHeartbeatDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
@@ -32,7 +32,7 @@ const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'set_relay_mode', 'move_head', 'set_led', 'manage_voiceprints',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
-const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
+const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
@@ -270,15 +270,11 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     if (vpAct === 'set_min_score' && payload?.minScore !== undefined) return sanitizeDesiredConfig({ ...cur, voiceprintMinScore: payload.minScore });
   }
   if (action === 'set_relay_mode') {
-    const mode = payload?.mode === 'cloud' ? 'cloud' : 'lan';
-    const nextPreferred = mode === 'cloud'
-      ? ''
-      : (payload?.relayHostId !== undefined ? sanitizeSafeId(payload.relayHostId) : (cur.preferredRelayHostId || ''));
-    return sanitizeDesiredConfig({
-      ...cur,
-      relayMode: mode,
-      preferredRelayHostId: nextPreferred,
-    });
+    const mode = ALLOWED_RELAY_MODES.includes(payload?.mode) ? payload.mode : 'lan';
+    const nextPreferred = payload?.relayHostId !== undefined
+      ? sanitizeSafeId(payload.relayHostId)
+      : (cur.preferredRelayHostId || '');
+    return sanitizeDesiredConfig({ ...cur, relayMode: mode, preferredRelayHostId: nextPreferred });
   }
   return sanitizeDesiredConfig(cur);
 }
@@ -370,15 +366,10 @@ function projectDevice(record, now) {
     toolPolicy: grantPolicy || record.computeBinding?.toolPolicy || '',
     werewolf: record.werewolf || null,
     stage: record.stage || null,
-    lanUrl: sanitizeLanUrl(record.lanUrl),
-    relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan',
-    preferredRelayHostId: sanitizeSafeId(record.desiredConfig?.preferredRelayHostId),
-    speechProvider: sanitizeSpeechProvider(record.speechProvider),
-    asrProvider: sanitizeSpeechProvider(record.asrProvider),
-    ttsProvider: sanitizeSpeechProvider(record.ttsProvider),
-    speechVoice: sanitizeSpeechVoice(record.speechVoice),
-    speechSpeed: sanitizeSpeechSpeed(record.speechSpeed),
-    speechPitch: sanitizeSpeechPitch(record.speechPitch),
+    lanUrl: sanitizeLanUrl(record.lanUrl), publicUrl: sanitizePublicUrl(record.publicUrl),
+    relayMode: sanitizeRelayMode(record.desiredConfig?.relayMode) || 'lan', preferredRelayHostId: sanitizeSafeId(record.desiredConfig?.preferredRelayHostId),
+    speechProvider: sanitizeSpeechProvider(record.speechProvider), asrProvider: sanitizeSpeechProvider(record.asrProvider), ttsProvider: sanitizeSpeechProvider(record.ttsProvider),
+    speechVoice: sanitizeSpeechVoice(record.speechVoice), speechSpeed: sanitizeSpeechSpeed(record.speechSpeed), speechPitch: sanitizeSpeechPitch(record.speechPitch),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     telemetry,
@@ -391,6 +382,7 @@ function projectDevice(record, now) {
     offlineAgeMs,
   };
   if (storedHistory.length > 0) Object.defineProperty(projected, '_e2eHistory', { value: storedHistory, enumerable: false });
+  if (typeof record.egressIp === 'string' && record.egressIp) Object.defineProperty(projected, '_egressIp', { value: record.egressIp, enumerable: false });
   return projected;
 }
 
@@ -418,7 +410,7 @@ const sanitizeCommandPayload = createCommandPayloadSanitizer({
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
 });
 
-async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) {
+async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now = Date.now() }) {
   const safeHostId = sanitizeDeviceId(hostId);
   const candidateId = body?.deviceId !== undefined && body?.deviceId !== null && String(body.deviceId).trim() !== ''
     ? body.deviceId : hostId;
@@ -477,6 +469,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     }
     const sanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
+    const cleanPublicUrl = sanitizePublicUrl(body?.publicUrl);
+    const cleanEgressIp = cleanText(egressIp, 64) || cleanText(existing?.egressIp, 64);
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
@@ -494,6 +488,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       werewolf: sanitizeWerewolf(body?.werewolf),
       stage: sanitizeStage(body?.stage),
       lanUrl: candidateForRole.lanUrl,
+      ...(cleanPublicUrl ? { publicUrl: cleanPublicUrl } : {}),
+      ...(cleanEgressIp ? { egressIp: cleanEgressIp } : {}),
       speechProvider: restoreConfig?.speechProvider || sanitizeSpeechProvider(body?.speechProvider),
       asrProvider: restoreConfig?.asrProvider || sanitizeSpeechProvider(body?.asrProvider),
       ttsProvider: restoreConfig?.ttsProvider || sanitizeSpeechProvider(body?.ttsProvider),

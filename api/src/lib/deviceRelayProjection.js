@@ -15,7 +15,7 @@ const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
-const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
+const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
 const CONFIG_FANOUT_ACTIONS = new Set(['bind_compute', 'bind_session', 'set_speech_provider', 'set_volume', 'set_relay_mode']);
 const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics']);
 
@@ -469,12 +469,25 @@ function cleanRelayDisplayName(record) {
   return strippedId || hostId || rawName || 'LAN';
 }
 
+function sanitizePublicUrlLocal(raw) {
+  const clean = sanitizeLanUrlLocal(raw);
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    return u.protocol === 'https:' && !isLoopbackOrUnspecifiedHostname(u.hostname) && !isPrivateLanHostname(u.hostname) ? clean : '';
+  } catch { return ''; }
+}
+
 function toRelaySummary(record) {
+  const rawLanUrl = sanitizeLanUrlLocal(record.lanUrl);
+  const lanUrl = isPrivateLanUrl(rawLanUrl) ? rawLanUrl : '';
+  const publicUrl = sanitizePublicUrlLocal(record.publicUrl) || sanitizePublicUrlLocal(rawLanUrl);
   return {
     relayId: record.deviceId,
     hostId: record.hostId || record.deviceId,
     displayName: cleanRelayDisplayName(record),
-    lanUrl: sanitizeLanUrlLocal(record.lanUrl),
+    lanUrl,
+    publicUrl,
     online: Boolean(record.online),
     hardwareCount: Array.isArray(record.connectedHardware) ? record.connectedHardware.length : 0,
     version: record.version || '',
@@ -591,7 +604,7 @@ function projectLogicalDevices(rawDevices) {
     const liveRelay = primaryHasLiveHw
       ? null
       : (hwRelayRecord
-        || (activeRelayRecord?.online && (!primary.online || relayMode === 'lan') ? activeRelayRecord : null)
+        || (activeRelayRecord?.online && (!primary.online || relayMode === 'lan' || relayMode === 'auto') ? activeRelayRecord : null)
         || fallbackOnlineRelay);
     const stateHead = liveRelay || primary;
     const stateTail = liveRelay ? primary : activeRelayRecord;
@@ -643,6 +656,7 @@ function projectLogicalDevices(rawDevices) {
       hardwareReachable,
       hardwareReachableCheckedAt,
       lanUrl: activeRelay?.lanUrl || firstOnlineRelay?.lanUrl || primary.lanUrl || '',
+      publicUrl: activeRelay?.publicUrl || relays.find((r) => r.online && r.publicUrl)?.publicUrl || sanitizePublicUrlLocal(primary.publicUrl) || '',
       version: pickVal('version', '') || firstOnlineRelay?.version || '',
       bundleSha: pickVal('bundleSha', ''),
       computeBinding: pickObj('computeBinding'),
@@ -742,10 +756,12 @@ function selectRelayCommandTargets({
     const prefRelay = prefHost
       ? onlineRelays.find((r) => r.hostId === prefHost || r.deviceId === prefHost)
       : null;
-    if (existingIsRelay && prefRelay) {
-      return [prefRelay.deviceId];
+    if (prefRelay && (existingIsRelay || (relayMode === 'cloud' && Boolean(sanitizePublicUrlLocal(prefRelay.publicUrl))))) return [prefRelay.deviceId];
+    if (existingIsRelay && relayMode === 'cloud') {
+      const pubRelay = onlineRelays.find((r) => Boolean(sanitizePublicUrlLocal(r.publicUrl)));
+      if (pubRelay) return [pubRelay.deviceId];
     }
-    if ((!existingOnline || relayMode === 'lan') && onlineRelays.length > 0) {
+    if ((!existingOnline || relayMode === 'lan' || relayMode === 'auto') && onlineRelays.length > 0) {
       if (prefRelay) return [prefRelay.deviceId];
       if (existingOnline && existingIsRelay) return [safeDeviceId];
       return [onlineRelays[0].deviceId];
@@ -761,6 +777,7 @@ module.exports = {
   sanitizeSpeechSpeed,
   sanitizeSpeechPitch,
   sanitizeDeviceRole,
+  sanitizePublicUrl: sanitizePublicUrlLocal,
   sanitizeDeviceTelemetry,
   sanitizeDiagnosticError,
   sanitizeDeviceDiagnostics,

@@ -195,6 +195,7 @@ export function createHubDeviceSync({
   version = '0.1.0',
   bundleSha = '',
   lanUrl = '',
+  publicUrl = '',
   gateway,
   usageTracker = null,
   getCapabilityUsageDelta = null,
@@ -391,7 +392,8 @@ export function createHubDeviceSync({
             ? gateway.setVolume(payload.volume)
             : { ok: false, error: 'Gateway does not support setVolume.' };
         case 'set_relay_mode': {
-          const mode = payload.mode === 'cloud' ? 'cloud' : 'lan';
+          const rawMode = String(payload.mode || '').trim().toLowerCase();
+          const mode = rawMode === 'auto' || rawMode === 'cloud' ? rawMode : 'lan';
           if (typeof gateway.setRelayRouting === 'function' && cmd?.__relayRouting) {
             const handoff = gateway.setRelayRouting(cmd.__relayRouting, {
               triggerHandoffReboot: cmd.__allowHandoffReboot === true && cmd.__relayRouting.selected === false,
@@ -525,6 +527,7 @@ export function createHubDeviceSync({
         werewolf: status?.werewolf || null,
         stage: status?.stage || null,
         lanUrl: String(lanUrl || ''),
+        ...(String(publicUrl || '').trim() ? { publicUrl: String(publicUrl).trim() } : {}),
         speechProvider: status?.speechProvider || '',
         asrProvider: status?.asrProvider || '',
         ttsProvider: status?.ttsProvider || '',

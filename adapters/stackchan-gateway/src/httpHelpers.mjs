@@ -290,12 +290,35 @@ function notifyOtaTransferState() {
   }
 }
 
+function isPrivateLanHostUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  try {
+    const h = new URL(clean).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return Boolean(h && isPrivateOrLoopbackHostname(h) && !LOOPBACK_ADDRS.has(h) && h !== 'localhost' && !h.startsWith('127.'));
+  } catch { return false; }
+}
+
+function isDirectDualEntryLanOta(req, otaConfig = {}) {
+  if (!isDirectPrivateLanRequest(req) || !isPrivateLanHostUrl(otaConfig?.lanUrl)) return false;
+  const remote = String(req?.socket?.remoteAddress || '').trim().toLowerCase().replace(/^::ffff:/, '');
+  if (!remote || remote === '::1' || remote.startsWith('127.')) return false;
+  const reqHost = parseHostHeader(req?.headers?.host);
+  const h = String(reqHost?.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  try {
+    const lanHost = new URL(otaConfig.lanUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return Boolean(h && lanHost && h === lanHost);
+  } catch { return false; }
+}
+
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
   if (!isDirectPrivateLanRequest(req)) return false;
   const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
   if (pubBase) {
     try {
-      if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) return false;
+      if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) {
+        return isDirectDualEntryLanOta(req, otaConfig);
+      }
     } catch { return false; }
   }
   return true;
@@ -403,7 +426,8 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   const method = String(req.method || 'GET').toUpperCase();
   const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '' };
   const routing = typeof getRelayRouting === 'function' ? getRelayRouting() : null;
-  if (routing?.otaStandby === true) {
+  const directDualEntryLan = isDirectDualEntryLanOta(req, { lanUrl, publicBaseUrl });
+  if (routing?.otaStandby === true && (!publicBaseUrl || directDualEntryLan)) {
     if (typeof onStandbyOtaRedirect === 'function') onStandbyOtaRedirect();
     const client = formatClientAddr(req);
     const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
@@ -419,7 +443,7 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   }
   let wsUrl = '';
   let httpOrigin = '';
-  if (publicBaseUrl) {
+  if (publicBaseUrl && !directDualEntryLan) {
     try {
       const parsedPublic = new URL(publicBaseUrl);
       if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
@@ -448,7 +472,7 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
     const cached = getCachedFirmware();
     if (cached?.version && cached?.filePath && httpOrigin) {
       effFwVersion = cached.version;
-      let needsSig = !isDirectPrivateLanAppBinRequest(req, { publicBaseUrl });
+      let needsSig = !isDirectPrivateLanAppBinRequest(req, { lanUrl, publicBaseUrl });
       if (!needsSig) {
         try { needsSig = !isPrivateOrLoopbackHostname(new URL(httpOrigin).hostname); } catch { /* ignore */ }
       }
@@ -576,7 +600,7 @@ export function createRelayHandoffController({
       relayRouting = {
         selected: next.selected !== false,
         otaStandby: nextStandby,
-        relayMode: next.relayMode === 'cloud' ? 'cloud' : 'lan',
+        relayMode: ['auto', 'lan', 'cloud'].includes(next.relayMode) ? next.relayMode : 'lan',
         tier: String(next.tier || '').trim().slice(0, 40),
         selectedRelayDeviceId: String(next.selectedRelayDeviceId || '').trim().slice(0, 80),
         selectedRelayHostId: String(next.selectedRelayHostId || '').trim().slice(0, 80),

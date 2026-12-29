@@ -526,4 +526,218 @@ test('resolveRelayRoutingForDevice and handlePostDeviceHeartbeat compute authori
   assert.equal(resolveRelayRoutingForDevice({ devices: mixedCloud, device: mixedCloud[2], cloudWsUrl }).otaStandby, false);
 });
 
+test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only egressIp privacy, and dual-factor same-network auto-routing (#1237)', async (t) => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  const now = Date.parse('2026-12-29T15:30:00.000Z');
+  const env = {
+    HUB_STACKCHAN_OTA_TOKEN: 'ota-secret-1237',
+    HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-tok-1237',
+    HUB_STACKCHAN_CLOUD_DEVICE_TOKEN: 'pub-tok-1237',
+    HUB_STACKCHAN_CLOUD_WS_URL: 'wss://legacy-fallback.example.test/ws',
+  };
+
+  // Register two LAN relays: dell-7400 (LAN + public Tunnel URL, home egress IP) and home-pc (LAN only, same home egress IP)
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    egressIp: '203.0.113.10',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      publicUrl: 'https://sc.cloga.cc',
+      cachedFirmware: { version: '1.6.2.14', sha256: 'b'.repeat(64), size: 12345 },
+    },
+    now,
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-copilot',
+    egressIp: '203.0.113.10',
+    body: {
+      deviceId: 'stackchan-home-pc',
+      displayName: 'StackChan (home-pc LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.80:18790',
+    },
+    now: now - 1000,
+  });
+
+  // Privacy invariant: JSON serialization of listDevices MUST NEVER expose server-side egressIp
+  const rawList = await listDevices(store, { now });
+  const serialized = JSON.stringify(rawList);
+  assert.equal(serialized.includes('203.0.113.10'), false, 'egressIp must never serialize to API responses');
+  const dell = rawList.find((d) => d.deviceId === 'stackchan-dell-7400');
+  assert.equal(dell.publicUrl, 'https://sc.cloga.cc');
+
+  // Set orthogonal preference: host = home-dell-7400-copilot, transport = auto
+  const setAuto = await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan-dell-7400',
+    action: 'set_relay_mode',
+    payload: { mode: 'auto', relayHostId: 'home-dell-7400-copilot' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(setAuto.ok, true);
+
+  // 1. At home (same egress IP 203.0.113.10 AND same /24 subnet 192.168.31.81) -> auto_lan -> ws://192.168.31.150:18790/ws + lan_ota_url
+  const atHome = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '203.0.113.10' },
+    json: async () => ({ network: { ip: '192.168.31.81' } }),
+  }, { store, env, now });
+  assert.equal(atHome.status, 200);
+  assert.equal(atHome.jsonBody.websocket.url, 'ws://192.168.31.150:18790/ws');
+  assert.equal(atHome.jsonBody.websocket.token, 'lan-tok-1237');
+  assert.equal(atHome.jsonBody.lan_ota_url, 'http://192.168.31.150:18790/xiaozhi/ota/');
+  assert.equal(atHome.jsonBody.routing.tier, 'auto_lan');
+  assert.equal(atHome.jsonBody.routing.transport, 'lan');
+  assert.equal(atHome.jsonBody.routing.sameNetwork, true);
+
+  // 2. Away on mobile hotspot (different egress IP 198.51.100.77 & hotspot subnet 172.20.10.2) -> auto_public -> wss://sc.cloga.cc/ws
+  const awayHotspot = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '198.51.100.77' },
+    json: async () => ({ network: { ip: '172.20.10.2' } }),
+  }, { store, env, now });
+  assert.equal(awayHotspot.status, 200);
+  assert.equal(awayHotspot.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
+  assert.equal(awayHotspot.jsonBody.websocket.token, 'pub-tok-1237');
+  assert.equal(awayHotspot.jsonBody.lan_ota_url, '');
+  assert.equal(awayHotspot.jsonBody.routing.tier, 'auto_public');
+  assert.equal(awayHotspot.jsonBody.routing.transport, 'public');
+  assert.equal(awayHotspot.jsonBody.routing.sameNetwork, false);
+  assert.equal(awayHotspot.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
+
+  // 3. Same ISP CGNAT egress IP (203.0.113.10) BUT different /24 subnet via real firmware board.ip (10.0.5.12) -> dual-factor rejects LAN -> auto_public
+  const cgnatDifferentLan = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '203.0.113.10' },
+    json: async () => ({ board: { type: 'm5stack-stackchan', ip: '10.0.5.12' } }),
+  }, { store, env, now });
+  assert.equal(cgnatDifferentLan.status, 200);
+  assert.equal(cgnatDifferentLan.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
+  assert.equal(cgnatDifferentLan.jsonBody.routing.tier, 'auto_public');
+  assert.equal(cgnatDifferentLan.jsonBody.routing.sameNetwork, false);
+
+  // 4. In auto mode, selected host (dell-7400) keeps LAN OTA active (otaStandby=false), while non-selected host (home-pc) enters standby (otaStandby=true)
+  const refreshed = await listDevices(store, { now });
+  const rDellAuto = resolveRelayRoutingForDevice({ devices: refreshed, device: refreshed.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  const rHomeAuto = resolveRelayRoutingForDevice({ devices: refreshed, device: refreshed.find((d) => d.deviceId === 'stackchan-home-pc'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rDellAuto.selected, true);
+  assert.equal(rDellAuto.otaStandby, false);
+  assert.equal(rHomeAuto.selected, false);
+  assert.equal(rHomeAuto.otaStandby, true);
+
+  // 5. Pin LAN-only host (home-pc) in auto mode: at home -> home-pc LAN; away -> falls back to sibling public host; resolveRelayRoutingForDevice keeps home-pc active (otaStandby=false) and dell-7400 standby (otaStandby=true)
+  await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan-dell-7400',
+    action: 'set_relay_mode',
+    payload: { mode: 'auto', relayHostId: 'home-copilot' },
+    requestedBy: 'owner',
+    now,
+  });
+  const pinnedHomeList = await listDevices(store, { now });
+  const rHomePinned = resolveRelayRoutingForDevice({ devices: pinnedHomeList, device: pinnedHomeList.find((d) => d.deviceId === 'stackchan-home-pc'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  const rDellWhenHomePinned = resolveRelayRoutingForDevice({ devices: pinnedHomeList, device: pinnedHomeList.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rHomePinned.selected, true);
+  assert.equal(rHomePinned.otaStandby, false);
+  assert.equal(rDellWhenHomePinned.selected, false);
+  assert.equal(rDellWhenHomePinned.otaStandby, true);
+  // Single LAN-only relay with global HUB_STACKCHAN_CLOUD_WS_URL in auto mode also stays active (otaStandby=false)
+  const lanOnlyDevices = [pinnedHomeList.find((d) => d.deviceId === 'stackchan-home-pc')];
+  const rSingleLanAuto = resolveRelayRoutingForDevice({ devices: lanOnlyDevices, device: lanOnlyDevices[0], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rSingleLanAuto.selected, true);
+  assert.equal(rSingleLanAuto.otaStandby, false);
+
+  const homePcAtHome = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '203.0.113.10' },
+    json: async () => ({ board: { ip: '192.168.31.81' } }),
+  }, { store, env, now });
+  assert.equal(homePcAtHome.jsonBody.websocket.url, 'ws://192.168.31.80:18790/ws');
+  assert.equal(homePcAtHome.jsonBody.routing.tier, 'auto_lan');
+  const homePcAway = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '198.51.100.77' },
+    json: async () => ({ board: { ip: '172.20.10.2' } }),
+  }, { store, env, now });
+  assert.equal(homePcAway.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
+  assert.equal(homePcAway.jsonBody.routing.tier, 'auto_public');
+  assert.equal(homePcAway.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
+
+  // 5b. Auto online priority (preferredRelayHostId='') with pure-cloud canonical 'stackchan' AND online LAN relay prefers same-network LAN relay over lexicographically earlier 'stackchan'
+  const canonicalPlusLan = [
+    { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, publicUrl: 'https://aca.example.com', relayMode: 'auto', preferredRelayHostId: '', lastSeenAt: new Date(now).toISOString() },
+    { deviceId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.150:18790', publicUrl: 'https://sc.cloga.cc', _egressIp: '203.0.113.10', relayMode: 'auto', preferredRelayHostId: '', lastSeenAt: new Date(now).toISOString() },
+  ];
+  const autoAtHomeWithCloudPrimary = selectStackChanRelayTarget({
+    devices: canonicalPlusLan,
+    clientEgressIp: '203.0.113.10',
+    deviceLanIp: '192.168.31.81',
+  });
+  assert.equal(autoAtHomeWithCloudPrimary.ok, true);
+  assert.equal(autoAtHomeWithCloudPrimary.tier, 'auto_lan');
+  assert.equal(autoAtHomeWithCloudPrimary.wsUrl, 'ws://192.168.31.150:18790/ws');
+  assert.equal(autoAtHomeWithCloudPrimary.sameNetwork, true);
+
+  // 5c. toRelaySummary strips non-private/loopback lanUrl so pure-public relays never misreport LAN+public
+  const { toRelaySummary } = require('../src/lib/deviceRelayProjection');
+  const legacyPubSummary = toRelaySummary({ deviceId: 'stackchan-pub1', hostId: 'pub1', lanUrl: 'https://pub1.example.com', online: true });
+  assert.equal(legacyPubSummary.lanUrl, '');
+  assert.equal(legacyPubSummary.publicUrl, 'https://pub1.example.com');
+  const loopbackPubSummary = toRelaySummary({ deviceId: 'stackchan-pub2', hostId: 'pub2', lanUrl: 'http://127.0.0.1:18790', publicUrl: 'https://pub2.example.com', online: true });
+  assert.equal(loopbackPubSummary.lanUrl, '');
+  assert.equal(loopbackPubSummary.publicUrl, 'https://pub2.example.com');
+
+  // 5d. When a LAN-only relay is selected in auto mode alongside a pure-cloud primary, the cloud primary receives selected=false (so cloud->auto handoff triggers reboot) while keeping otaStandby=false
+  const cloudPrimaryPlusLanOnly = [
+    { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, publicUrl: 'https://aca.example.com', relayMode: 'auto', preferredRelayHostId: 'home-copilot', lastSeenAt: new Date(now).toISOString() },
+    { deviceId: 'stackchan-home-pc', hostId: 'home-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.80:18790', relayMode: 'auto', preferredRelayHostId: 'home-copilot', lastSeenAt: new Date(now).toISOString() },
+  ];
+  const rCloudInAuto = resolveRelayRoutingForDevice({ devices: cloudPrimaryPlusLanOnly, device: cloudPrimaryPlusLanOnly[0], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  const rLanInAuto = resolveRelayRoutingForDevice({ devices: cloudPrimaryPlusLanOnly, device: cloudPrimaryPlusLanOnly[1], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rCloudInAuto.selected, false);
+  assert.equal(rCloudInAuto.otaStandby, false);
+  assert.equal(rCloudInAuto.selectedRelayDeviceId, 'stackchan-home-pc');
+  assert.equal(rLanInAuto.selected, true);
+  assert.equal(rLanInAuto.otaStandby, false);
+
+  // 5e. In cloud mode with a pinned publicUrl relay alongside an online canonical cloud primary (no live hw), standby commands route to the pinned publicUrl relay
+  const { selectRelayCommandTargets } = require('../src/lib/deviceRelayProjection');
+  const cloudTargets = selectRelayCommandTargets({
+    existing: { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, connectedHardware: [], desiredConfig: { relayMode: 'cloud', preferredRelayHostId: 'home-dell-7400-copilot' } },
+    siblingRelays: [{ deviceId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.150:18790', publicUrl: 'https://sc.cloga.cc', connectedHardware: [] }],
+    action: 'get_diagnostics',
+    payload: {},
+    isOnline: (r) => Boolean(r.online),
+    sanitizeDeviceId: (v) => String(v || '').trim(),
+    sanitizeSafeId: (v) => String(v || '').trim(),
+  });
+  assert.deepEqual(cloudTargets, ['stackchan-dell-7400']);
+
+  // 6. Orthogonal cloud mode preserves pinned preferredRelayHostId and prefers that host's publicUrl over global cloudWsUrl
+  await enqueueDeviceCommand(store, {
+    deviceId: 'stackchan-dell-7400',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud', relayHostId: 'home-dell-7400-copilot' },
+    requestedBy: 'owner',
+    now,
+  });
+  const forcedPublic = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
+    headers: { 'x-azure-clientip': '203.0.113.10' },
+    json: async () => ({ network: { ip: '192.168.31.81' } }),
+  }, { store, env, now });
+  assert.equal(forcedPublic.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
+  assert.equal(forcedPublic.jsonBody.routing.tier, 'preferred_public');
+  assert.equal(forcedPublic.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
+  const afterCloudPin = await listDevices(store, { now });
+  assert.equal(afterCloudPin.find((d) => d.deviceId === 'stackchan-dell-7400').preferredRelayHostId, 'home-dell-7400-copilot');
+});
+
+
 

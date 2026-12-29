@@ -9,7 +9,10 @@ const {
   getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
 } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
-const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
+const {
+  safeTokenEqual, normalizeMac, parseAllowedMacSet, extractRequestEgressIp, sanitizeDeviceLanIpv4,
+  selectStackChanRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
+} = require('../lib/deviceOtaRouter');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 
 const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
@@ -57,7 +60,8 @@ async function handlePostDeviceHeartbeat(request) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Body must be a JSON object.' } };
   }
 
-  const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body });
+  const egressIp = extractRequestEgressIp(request);
+  const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body, egressIp });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
   }
@@ -341,6 +345,30 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     }
   }
 
+  let bodyLanIp = '';
+  if (typeof request?.json === 'function') {
+    try {
+      const otaBody = await request.json();
+      if (otaBody && typeof otaBody === 'object' && !Array.isArray(otaBody)) {
+        bodyLanIp = sanitizeDeviceLanIpv4(
+          otaBody.board?.ip
+          || otaBody.network?.ip
+          || otaBody.wifi?.ip
+          || otaBody.lan_ip
+          || otaBody.lanIp
+          || otaBody.ip
+          || '',
+        );
+      }
+    } catch { /* GET or non-JSON OTA request */ }
+  }
+  const clientEgressIp = extractRequestEgressIp(request);
+  const deviceLanIp = sanitizeDeviceLanIpv4(
+    readQueryParam(request, 'lanIp')
+    || readHeader(request, 'x-device-lan-ip')
+    || bodyLanIp,
+  );
+
   const activeStore = store || getStore();
   const devices = await listDevices(activeStore, { now });
   const target = selectStackChanRelayTarget({
@@ -349,6 +377,8 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     requestedDeviceId: readQueryParam(request, 'deviceId'),
     requestedRelayMode: readQueryParam(request, 'relayMode'),
     cloudWsUrl: env?.HUB_STACKCHAN_CLOUD_WS_URL || '',
+    clientEgressIp,
+    deviceLanIp,
   });
   if (!target.ok) {
     return { status: 503, headers: NO_STORE_HEADERS, jsonBody: { error: target.error } };

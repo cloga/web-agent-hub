@@ -11,6 +11,111 @@ const {
 } = require('./deviceRegistry');
 
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const IPV6_RE = /^[0-9a-f:]{2,45}$/i;
+
+function parseIpv4Octets(raw) {
+  const m = IPV4_RE.exec(String(raw || '').trim());
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  return octets.every((n) => n >= 0 && n <= 255) ? octets : null;
+}
+
+function normalizeIpLiteral(raw) {
+  let s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  // Strip bracketed IPv6 with optional port: [::1]:8080
+  const bracketMatch = s.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketMatch) s = bracketMatch[1];
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(s)) s = s.replace(/:\d+$/, '');
+  // Strip IPv6 zone index and IPv4-mapped IPv6 prefix
+  s = s.replace(/%.*$/, '');
+  if (s.startsWith('::ffff:')) {
+    const mapped = s.slice(7);
+    if (parseIpv4Octets(mapped)) s = mapped;
+  }
+  if (parseIpv4Octets(s)) return s;
+  if (s.includes(':') && IPV6_RE.test(s)) return s;
+  return '';
+}
+
+function isPublicIpAddress(raw) {
+  const ip = normalizeIpLiteral(raw);
+  if (!ip) return false;
+  const v4 = parseIpv4Octets(ip);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return false; // link-local
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a >= 224) return false; // multicast/reserved
+    return true;
+  }
+  if (ip === '::' || ip === '::1') return false;
+  if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return false;
+  return true;
+}
+
+function sanitizePublicUrl(raw) {
+  const clean = sanitizeLanUrl(raw);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') return '';
+    if (isLoopbackOrUnspecifiedHostname(parsed.hostname) || isPrivateLanHostname(parsed.hostname)) return '';
+    return clean;
+  } catch {
+    return '';
+  }
+}
+
+function readReqHeader(request, name) {
+  if (!request?.headers) return '';
+  if (typeof request.headers.get === 'function') return String(request.headers.get(name) || '').trim();
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(request.headers)) {
+    if (k.toLowerCase() === lower) return String(v || '').trim();
+  }
+  return '';
+}
+
+function extractRequestEgressIp(request) {
+  const candidates = [];
+  for (const headerName of ['x-azure-clientip', 'cf-connecting-ip', 'x-forwarded-for', 'x-real-ip']) {
+    const val = readReqHeader(request, headerName);
+    if (!val) continue;
+    for (const part of val.split(',')) {
+      const ip = normalizeIpLiteral(part);
+      if (ip) candidates.push(ip);
+    }
+  }
+  for (const ip of candidates) {
+    if (isPublicIpAddress(ip)) return ip;
+  }
+  return '';
+}
+
+function sanitizeDeviceLanIpv4(raw) {
+  const ip = normalizeIpLiteral(raw);
+  if (!ip) return '';
+  const v4 = parseIpv4Octets(ip);
+  if (!v4) return '';
+  return isPrivateLanHostname(ip) ? ip : '';
+}
+
+function isSameIpv4Subnet24(ipA, urlOrIpB) {
+  const octA = parseIpv4Octets(normalizeIpLiteral(ipA));
+  if (!octA) return null;
+  let hostB = String(urlOrIpB || '').trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(hostB)) {
+    try { hostB = new URL(hostB).hostname; } catch { return null; }
+  }
+  const octB = parseIpv4Octets(normalizeIpLiteral(hostB));
+  if (!octB) return null;
+  return octA[0] === octB[0] && octA[1] === octB[1] && octA[2] === octB[2];
+}
 
 function safeTokenEqual(a, b) {
   const s1 = String(a || '');
@@ -99,7 +204,37 @@ function rankOnlineLanRelays(list) {
 
 function normalizeRelayMode(raw) {
   const clean = String(raw || '').trim().toLowerCase();
-  return clean === 'cloud' || clean === 'lan' ? clean : '';
+  return clean === 'auto' || clean === 'cloud' || clean === 'lan' ? clean : '';
+}
+
+function resolveRelayPublicWsUrl(device) {
+  if (!device || typeof device !== 'object') return '';
+  const explicit = sanitizePublicUrl(device.publicUrl);
+  if (explicit) return toWebSocketUrl(explicit);
+  const lanAsPublic = sanitizePublicUrl(device.lanUrl);
+  return lanAsPublic ? toWebSocketUrl(lanAsPublic) : '';
+}
+
+function resolveRelayLanWsUrl(device) {
+  if (!device || typeof device !== 'object') return '';
+  return isPrivateLanUrl(device.lanUrl) ? toWebSocketUrl(device.lanUrl) : '';
+}
+
+function isRelayOnSameNetwork(relay, { clientEgressIp = '', deviceLanIp = '' } = {}) {
+  const relayEgress = normalizeIpLiteral(relay?._egressIp || relay?.egressIp || '');
+  const cleanClientIp = normalizeIpLiteral(clientEgressIp);
+  const cleanDeviceLanIp = sanitizeDeviceLanIpv4(deviceLanIp);
+  const subnetMatch = cleanDeviceLanIp && isPrivateLanUrl(relay?.lanUrl)
+    ? isSameIpv4Subnet24(cleanDeviceLanIp, relay.lanUrl)
+    : null;
+
+  if (cleanClientIp && relayEgress) {
+    if (cleanClientIp !== relayEgress) return false;
+    // Dual-factor: when device LAN IPv4 is provided and disagrees on /24 subnet (e.g. shared CGNAT), treat as cross-network.
+    return subnetMatch !== false;
+  }
+  if (subnetMatch !== null) return subnetMatch;
+  return false;
 }
 
 function selectStackChanRelayTarget({
@@ -108,10 +243,16 @@ function selectStackChanRelayTarget({
   requestedDeviceId = '',
   requestedRelayMode = '',
   cloudWsUrl = '',
+  clientEgressIp = '',
+  deviceLanIp = '',
 } = {}) {
   const stackchans = (Array.isArray(devices) ? devices : []).filter(isStackChanDevice);
   const onlineStackchans = sortByRecentSeen(stackchans.filter((d) => d?.online === true));
   const onlineLanRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => isPrivateLanUrl(d.lanUrl)));
+  const onlinePublicRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => Boolean(resolveRelayPublicWsUrl(d))));
+  const onlineExplicitPublicRelays = onlinePublicRelays.filter((d) => Boolean(sanitizePublicUrl(d.publicUrl)));
+  const onlineLegacyPublicRelays = onlinePublicRelays.filter((d) => !sanitizePublicUrl(d.publicUrl));
+  const onlineAnyRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => Boolean(resolveRelayLanWsUrl(d) || resolveRelayPublicWsUrl(d))));
 
   const cleanReqHost = sanitizeDeviceId(requestedHostId);
   const cleanReqDev = sanitizeDeviceId(requestedDeviceId);
@@ -144,46 +285,51 @@ function selectStackChanRelayTarget({
     || normalizeRelayMode(sortedStackchans[0]?.relayMode)
     || 'lan';
 
-  const pickCloud = (tier) => {
-    const cleanCloudWs = toWebSocketUrl(cloudWsUrl);
-    if (cleanCloudWs) {
-      return {
-        ok: true,
-        tier,
-        relayMode,
-        wsUrl: cleanCloudWs,
-        relayDeviceId: '',
-        relayHostId: '',
-        targetHostId,
-      };
+  const findByHost = (list, hostOrDevId) => (
+    hostOrDevId ? list.find((d) => d.hostId === hostOrDevId || d.deviceId === hostOrDevId) || null : null
+  );
+
+  const pickFromPublicPool = (pool, tier, preferredHost) => {
+    const pickEntry = (relay, matchedTier) => {
+      const wsUrl = resolveRelayPublicWsUrl(relay);
+      return wsUrl ? { ok: true, tier: matchedTier, relayMode, wsUrl, relayDeviceId: relay.deviceId, relayHostId: relay.hostId, targetHostId } : null;
+    };
+    const prefRelay = findByHost(pool, preferredHost);
+    if (prefRelay) {
+      const res = pickEntry(prefRelay, tier === 'cloud_selected' ? 'preferred_public' : tier);
+      if (res) return res;
     }
-    const publicRelay = onlineStackchans.find((d) => {
-      const clean = sanitizeLanUrl(d.lanUrl);
-      return clean && clean.startsWith('https://') && !isPrivateLanUrl(clean) && Boolean(toWebSocketUrl(clean));
-    });
-    if (publicRelay) {
-      const wsUrl = toWebSocketUrl(publicRelay.lanUrl);
-      if (wsUrl) {
-        return {
-          ok: true,
-          tier,
-          relayMode,
-          wsUrl,
-          relayDeviceId: publicRelay.deviceId,
-          relayHostId: publicRelay.hostId,
-          targetHostId,
-        };
+    if (targetHostId && targetHostId !== preferredHost) {
+      const boundPub = findByHost(pool, targetHostId);
+      if (boundPub) {
+        const res = pickEntry(boundPub, tier === 'cloud_selected' ? 'public_relay' : tier);
+        if (res) return res;
       }
     }
+    for (const relay of pool) {
+      const res = pickEntry(relay, tier === 'cloud_selected' ? 'public_relay' : tier);
+      if (res) return res;
+    }
     return null;
+  };
+
+  const pickPublic = (tier, { preferHostId = '' } = {}) => {
+    const preferredHost = preferHostId || (!cleanReqHost ? preferredRelayHostId : cleanReqHost);
+    const explicitHit = pickFromPublicPool(onlineExplicitPublicRelays, tier, preferredHost);
+    if (explicitHit) return explicitHit;
+    const cleanCloudWs = toWebSocketUrl(cloudWsUrl);
+    if (cleanCloudWs) {
+      return { ok: true, tier, relayMode, wsUrl: cleanCloudWs, relayDeviceId: '', relayHostId: '', targetHostId };
+    }
+    return pickFromPublicPool(onlineLegacyPublicRelays, tier, preferredHost);
   };
 
   const pickLan = () => {
     // Tier 0: Explicit preferred LAN relay host selected by the user
     if (preferredRelayHostId && !cleanReqHost) {
-      const preferred = onlineLanRelays.find((d) => d.hostId === preferredRelayHostId || d.deviceId === preferredRelayHostId);
+      const preferred = findByHost(onlineLanRelays, preferredRelayHostId);
       if (preferred) {
-        const wsUrl = toWebSocketUrl(preferred.lanUrl);
+        const wsUrl = resolveRelayLanWsUrl(preferred);
         if (wsUrl) {
           return {
             ok: true,
@@ -201,9 +347,9 @@ function selectStackChanRelayTarget({
 
     // Tier 1: Direct LAN relay on the bound compute host
     if (targetHostId) {
-      const direct = onlineLanRelays.find((d) => d.hostId === targetHostId || d.deviceId === targetHostId);
+      const direct = findByHost(onlineLanRelays, targetHostId);
       if (direct) {
-        const wsUrl = toWebSocketUrl(direct.lanUrl);
+        const wsUrl = resolveRelayLanWsUrl(direct);
         if (wsUrl) {
           return {
             ok: true,
@@ -221,7 +367,7 @@ function selectStackChanRelayTarget({
 
     // Tier 2: Any online sibling LAN host relay (e.g. home host relaying for a cloud/corporate compute host)
     for (const relay of onlineLanRelays) {
-      const wsUrl = toWebSocketUrl(relay.lanUrl);
+      const wsUrl = resolveRelayLanWsUrl(relay);
       if (wsUrl) {
         return {
           ok: true,
@@ -238,15 +384,81 @@ function selectStackChanRelayTarget({
     return null;
   };
 
-  if (relayMode === 'cloud') {
-    const cloudFirst = pickCloud('cloud_selected');
+  if (relayMode === 'auto') {
+    const hasIpCtx = Boolean(normalizeIpLiteral(clientEgressIp) || sanitizeDeviceLanIpv4(deviceLanIp));
+    const sameNetLan = hasIpCtx
+      ? onlineLanRelays.find((r) => isRelayOnSameNetwork(r, { clientEgressIp, deviceLanIp })) || null
+      : null;
+    const primaryCandidate = (
+      (cleanReqHost && findByHost(onlineAnyRelays, cleanReqHost))
+      || (!cleanReqHost && preferredRelayHostId && findByHost(onlineAnyRelays, preferredRelayHostId))
+      || (targetHostId && findByHost(onlineAnyRelays, targetHostId))
+      || sameNetLan
+      || onlineLanRelays[0]
+      || onlineAnyRelays[0]
+      || null
+    );
+    if (primaryCandidate) {
+      const sameNet = isRelayOnSameNetwork(primaryCandidate, { clientEgressIp, deviceLanIp });
+      const lanWs = resolveRelayLanWsUrl(primaryCandidate);
+      const pubWs = resolveRelayPublicWsUrl(primaryCandidate);
+      const hostMeta = { selectedHostDeviceId: primaryCandidate.deviceId, selectedHostId: primaryCandidate.hostId };
+      if (sameNet && lanWs) {
+        return {
+          ok: true,
+          tier: 'auto_lan',
+          relayMode,
+          sameNetwork: true,
+          wsUrl: lanWs,
+          relayDeviceId: primaryCandidate.deviceId,
+          relayHostId: primaryCandidate.hostId,
+          ...hostMeta,
+          targetHostId,
+          cachedFirmware: primaryCandidate.cachedFirmware || null,
+        };
+      }
+      if (pubWs) {
+        return {
+          ok: true,
+          tier: 'auto_public',
+          relayMode,
+          sameNetwork: sameNet,
+          wsUrl: pubWs,
+          relayDeviceId: primaryCandidate.deviceId,
+          relayHostId: primaryCandidate.hostId,
+          ...hostMeta,
+          targetHostId,
+        };
+      }
+      // Candidate has no publicUrl; if cross-network, prefer another online public relay or global Tunnel URL before falling back to LAN.
+      const altPublic = pickPublic('auto_public', { preferHostId: primaryCandidate.hostId });
+      if (altPublic) return { ...altPublic, ...hostMeta, sameNetwork: false };
+      if (lanWs) {
+        return {
+          ok: true,
+          tier: 'auto_lan',
+          relayMode,
+          sameNetwork: sameNet,
+          wsUrl: lanWs,
+          relayDeviceId: primaryCandidate.deviceId,
+          relayHostId: primaryCandidate.hostId,
+          ...hostMeta,
+          targetHostId,
+          cachedFirmware: primaryCandidate.cachedFirmware || null,
+        };
+      }
+    }
+    const fallbackCloud = pickPublic('cloud_fallback');
+    if (fallbackCloud) return { ...fallbackCloud, sameNetwork: false };
+  } else if (relayMode === 'cloud') {
+    const cloudFirst = pickPublic('cloud_selected');
     if (cloudFirst) return cloudFirst;
     const lanFallback = pickLan();
     if (lanFallback) return lanFallback;
   } else {
     const lanFirst = pickLan();
     if (lanFirst) return lanFirst;
-    const cloudFallback = pickCloud('cloud_fallback');
+    const cloudFallback = pickPublic('cloud_fallback');
     if (cloudFallback) return cloudFallback;
   }
 
@@ -267,8 +479,10 @@ function deriveLanOtaUrl(wsUrl) {
   }
 }
 
+const LAN_TIERS = new Set(['auto_lan', 'preferred_lan', 'bound_host_lan', 'sibling_lan']);
+
 function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
-  const isLan = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
+  const isLan = LAN_TIERS.has(target.tier);
   const token = String(
     (isLan ? env?.HUB_STACKCHAN_LAN_DEVICE_TOKEN : env?.HUB_STACKCHAN_CLOUD_DEVICE_TOKEN)
     || env?.HUB_STACKCHAN_DEVICE_TOKEN
@@ -297,6 +511,8 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
     routing: {
       tier: target.tier,
       relayMode: target.relayMode || 'lan',
+      transport: isLan ? 'lan' : 'public',
+      ...(typeof target.sameNetwork === 'boolean' ? { sameNetwork: target.sameNetwork } : {}),
       relayDeviceId: target.relayDeviceId,
       relayHostId: target.relayHostId,
       targetHostId: target.targetHostId,
@@ -309,28 +525,41 @@ function resolveRelayRoutingForDevice({ devices = [], device = null, cloudWsUrl 
   const target = selectStackChanRelayTarget({ devices, cloudWsUrl });
   if (!target?.ok) return null;
   const isLanRelay = isPrivateLanUrl(device.lanUrl);
-  const isLanTarget = target.tier === 'preferred_lan' || target.tier === 'bound_host_lan' || target.tier === 'sibling_lan';
+  const isLanTarget = LAN_TIERS.has(target.tier);
+  const effectiveDevId = target.relayMode === 'auto' ? (target.selectedHostDeviceId || target.relayDeviceId) : target.relayDeviceId;
+  const effectiveHostId = target.relayMode === 'auto' ? (target.selectedHostId || target.relayHostId) : target.relayHostId;
+  const matchesTarget = effectiveDevId
+    ? effectiveDevId === device.deviceId
+    : Boolean(effectiveHostId && effectiveHostId === device.hostId);
   let selected;
+  let otaStandby;
   if (isLanRelay) {
-    selected = isLanTarget && (
-      target.relayDeviceId
-        ? target.relayDeviceId === device.deviceId
-        : Boolean(target.relayHostId && target.relayHostId === device.hostId)
-    );
+    if (target.relayMode === 'auto') {
+      // In auto mode, the selected host keeps its LAN OTA active for same-LAN devices while cross-LAN devices skip directly to cloud OTA.
+      selected = matchesTarget;
+      otaStandby = !selected;
+    } else if (isLanTarget) {
+      selected = matchesTarget;
+      otaStandby = !selected;
+    } else {
+      // Forced cloud/public mode: LAN OTA enters standby (503) so LAN-cached devices fall back to cloud OTA and reconnect over Tunnel.
+      selected = false;
+      otaStandby = true;
+    }
   } else if (!isLanTarget) {
-    selected = target.relayDeviceId
-      ? target.relayDeviceId === device.deviceId
-      : true;
+    selected = (effectiveDevId || effectiveHostId) ? matchesTarget : true;
+    otaStandby = false;
   } else {
     selected = false;
+    otaStandby = false;
   }
   return {
     selected,
-    otaStandby: Boolean(isLanRelay && !selected),
+    otaStandby,
     relayMode: target.relayMode || 'lan',
     tier: target.tier || '',
-    selectedRelayDeviceId: target.relayDeviceId || '',
-    selectedRelayHostId: target.relayHostId || '',
+    selectedRelayDeviceId: effectiveDevId || '',
+    selectedRelayHostId: effectiveHostId || '',
   };
 }
 
@@ -338,6 +567,13 @@ module.exports = {
   safeTokenEqual,
   normalizeMac,
   parseAllowedMacSet,
+  normalizeIpLiteral,
+  isPublicIpAddress,
+  sanitizePublicUrl,
+  extractRequestEgressIp,
+  sanitizeDeviceLanIpv4,
+  isSameIpv4Subnet24,
+  isRelayOnSameNetwork,
   isPrivateLanHostname,
   isPrivateLanUrl,
   toWebSocketUrl,

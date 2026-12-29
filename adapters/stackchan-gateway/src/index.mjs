@@ -110,7 +110,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   const rawRole = String(env.STACKCHAN_GATEWAY_ROLE || '').trim().toLowerCase();
   const gatewayRole = rawRole === 'relay' || rawRole === 'device'
     ? rawRole
-    : (!publicBaseUrl && isPrivateLanUrl(lanUrl) ? 'relay' : 'device');
+    : (isPrivateLanUrl(lanUrl) ? 'relay' : 'device');
   return {
     host,
     port,
@@ -283,7 +283,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const addr = await gateway.start();
   const bindHost = typeof addr === 'object' && addr ? addr.address : config.host;
   const bindPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  const resolvedLanUrl = config.lanUrl || `http://${bindHost}:${bindPort}`;
+  const resolvedLanUrl = config.lanUrl || (config.publicBaseUrl ? '' : `http://${bindHost}:${bindPort}`);
 
   const deviceSync = createHubDeviceSync({
     hubUrl: config.hubUrl,
@@ -294,6 +294,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     version,
     bundleSha: config.bundleSha,
     lanUrl: resolvedLanUrl,
+    publicUrl: config.publicBaseUrl,
     gateway,
     usageTracker: speechProvider?.usageTracker || null,
     intervalMs: config.hubSyncIntervalMs,

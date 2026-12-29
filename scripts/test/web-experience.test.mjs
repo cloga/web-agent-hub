@@ -680,6 +680,56 @@ test('DeviceWorkspaceUi groups compute hosts by active LAN relay machine, hides 
   assert.equal(gCloud.sameMachine.length, 0);
   assert.equal(gCloud.otherOnline.length, 4);
   assert.equal(gCloud.offlineBound, null);
+
+  // Orthogonal Host x Transport Path controls (#1237)
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tag, className: '', textContent: '', value: '', selected: false, disabled: false, children: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      append(...items) { this.children.push(...items); },
+      appendChild(item) { this.children.push(item); return item; },
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      trigger(ev) { listeners.get(ev)?.(); },
+    };
+    return node;
+  };
+  const win2 = {};
+  vm.runInContext(dwSrc, vm.createContext({ window: win2, document: { createElement: (t) => makeNode(t) } }));
+  const events = [];
+  const dualDevice = {
+    relayMode: 'auto',
+    preferredRelayHostId: 'home-dell-7400-copilot',
+    activeRelay: { relayId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', displayName: 'dell-7400', online: true },
+    relays: [
+      { relayId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', displayName: 'dell-7400', lanUrl: 'http://192.168.31.150:18790', publicUrl: 'https://sc.cloga.cc', online: true, hardwareCount: 1 },
+      { relayId: 'stackchan-home-pc', hostId: 'home-copilot', displayName: 'home-pc', lanUrl: 'http://192.168.31.80:18790', publicUrl: '', online: true, hardwareCount: 0 },
+    ],
+  };
+  const splitRow = win2.DeviceWorkspaceUi.buildRelayModeRow(dualDevice, {
+    onChange: (mode, hostId) => events.push({ mode, hostId }),
+  });
+  assert.match(splitRow.className, /device-config-split/);
+  const hostSelect = splitRow.children[0].children[1];
+  const modeSelect = splitRow.children[1].children[1];
+  assert.equal(hostSelect.getAttribute('data-device-relay-host-select'), '');
+  assert.equal(modeSelect.getAttribute('data-device-relay-mode-select'), '');
+  assert.ok(hostSelect.children.some((o) => o.value === 'home-dell-7400-copilot' && o.textContent.includes('LAN+公网')));
+  assert.ok(hostSelect.children.some((o) => o.value === 'home-copilot' && o.textContent.includes('仅LAN')));
+  assert.deepEqual(modeSelect.children.map((o) => o.value), ['auto', 'lan', 'cloud']);
+
+  // Switching transport path to cloud preserves selected host
+  hostSelect.value = 'home-dell-7400-copilot';
+  modeSelect.value = 'cloud';
+  modeSelect.trigger('change');
+  assert.deepEqual(events.at(-1), { mode: 'cloud', hostId: 'home-dell-7400-copilot' });
+
+  // formatRelayPillText reflects auto / lan / cloud modes accurately
+  assert.equal(win2.DeviceWorkspaceUi.formatRelayPillText(dualDevice), '自动 · dell-7400');
+  assert.equal(win2.DeviceWorkspaceUi.formatRelayPillText({ ...dualDevice, relayMode: 'cloud', activeRelay: null }), '公网 · dell-7400');
+  assert.equal(win2.DeviceWorkspaceUi.resolveRelayMachineName(dualDevice, { mode: 'cloud', relayHostId: 'home-dell-7400-copilot' }), 'dell-7400');
 });
 
 test('host update deferrals stay compact and explain the delay in the tooltip', () => {
