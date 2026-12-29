@@ -269,16 +269,17 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
   const type = cmd?.command || cmd?.type;
 
   const sigOpt = signal ? { signal } : {};
-  const armPowerTransition = () => { if (device) device.powerTransitionUntil = Date.now() + 5000; };
+  const armPowerTransition = (ms = 5000) => { if (device) device.powerTransitionUntil = Date.now() + ms; };
 
   switch (type) {
     case 'power': {
       if (cmd.action === 'sleep') {
         const screenOff = Boolean(cmd.screenOff);
-        armPowerTransition();
+        armPowerTransition(30_000);
         // Never emit 'sleepy' emotion: stock firmware SetEmotion("sleepy") latches is_sleeping_=true permanently.
         await say(screenOff ? '晚安，我先息屏休息啦，有事随时叫我。' : '好哒，我先休息啦，有事叫我。', screenOff ? 'neutral' : 'happy');
         if (isOpen()) {
+          armPowerTransition(5000);
           const sleepRes = await safeHw(() => hardwareCtrl?.sleepDevice?.(device, { screenOff, ...sigOpt }), null);
           if (isOpen() && sleepRes?.aborted !== true) {
             await waitAbortable(sleepDelayMs, signal);
@@ -289,9 +290,12 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
       }
       if (cmd.action === 'reboot') {
         if (!device?.mcpSupported) { await say('当前设备暂不支持远程重启。'); return true; }
-        armPowerTransition();
+        armPowerTransition(30_000);
         await say('好的，马上重启，稍等十几秒再叫我。');
-        if (isOpen()) await safeHw(() => hardwareCtrl?.rebootDevice?.(device), null);
+        if (isOpen()) {
+          armPowerTransition(5000);
+          await safeHw(() => hardwareCtrl?.rebootDevice?.(device), null);
+        }
         return { handled: true, closedDevice: true };
       }
       if (cmd.action === 'power_off_request') {
@@ -311,9 +315,10 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
       }
       if (cmd.action === 'power_off_confirm') {
         if (device) device.pendingPowerOff = null;
-        armPowerTransition();
+        armPowerTransition(30_000);
         await say('好的，正在关机，再见。');
         if (isOpen()) {
+          armPowerTransition(5000);
           const res = await safeHw(() => hardwareCtrl?.powerOffDevice?.(device, { delayMs: 800, ...sigOpt }), null);
           if (res && !res.ok && isOpen()) {
             if (device) device.powerTransitionUntil = 0;

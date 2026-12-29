@@ -929,4 +929,20 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(dev2.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1)?.args, { red: 0, green: 0, blue: 0 }, 'confirmed power_off LED must stay off and not be overwritten by auto listen:start');
   assert.equal(hubTurns, 1, 'none of the Layer-1 smart speaker commands may hit Hub Agent');
+
+  // 8. Explicit abort barge-in during farewell TTS cancels night sleep cleanly (does NOT close WS or black out screen, clears powerTransitionUntil)
+  const devAbort = await connectMcpDevice({ port: addr.port, deviceIdHeader: 'aa:bb:cc:dd:ee:03', tools: baseTools, initialBrightness: 80, autoListenOnTtsStop: true });
+  t.after(() => devAbort.close());
+  devAbort.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devAbort.waitForJson((m) => m.type === 'hello');
+  devAbort.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devAbort.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devAbort.textMessages.length = 0;
+  devAbort.mcpCalls.length = 0;
+  devAbort.sendJson({ type: 'listen', state: 'stop', text: '晚安' });
+  await devAbort.waitForJson((m) => m.type === 'tts' && m.state === 'start');
+  devAbort.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(devAbort.isClosedByServer(), false, 'explicit abort during farewell must cancel sleep and keep WS open');
+  assert.equal(devAbort.getBrightness(), 80, 'explicit abort during farewell must NOT dim screen to 0');
 });

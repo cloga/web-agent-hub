@@ -529,4 +529,31 @@ test('executeSmartSpeakerCommand guards abort, missing MCP support, mcpTools Set
     speakToDevice: async (_d, t) => partialSpoken.push(t),
   });
   assert.equal(partialSpoken[0], '已取消 1 个提醒，另有 1 个取消失败。');
+
+  // powerTransitionUntil arms 30s pre-TTS window, refreshes to 5s post-TTS on normal finish, and never re-arms if aborted mid-TTS
+  let duringSayDeadline = 0;
+  let afterSayDeadline = 0;
+  const devWin = { id: 'sc-win', mcpSupported: true, mode: 'auto', powerTransitionUntil: 0, conn: { readyState: 'open', close() {} } };
+  const tStart = Date.now();
+  await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, {
+    device: devWin,
+    sleepDelayMs: 0,
+    speakToDevice: async () => { duringSayDeadline = devWin.powerTransitionUntil; },
+    hardwareCtrl: { sleepDevice: async () => { afterSayDeadline = devWin.powerTransitionUntil; return { ok: true }; } },
+  });
+  assert.ok(duringSayDeadline - tStart >= 25_000, `pre-TTS window must cover long TTS (>=25s), got ${duringSayDeadline - tStart}ms`);
+  assert.ok(afterSayDeadline >= Date.now() + 3000 && afterSayDeadline <= Date.now() + 6000, `post-TTS window must refresh to ~5s, got ${afterSayDeadline - Date.now()}ms`);
+
+  const acBarge = new AbortController();
+  const devAbSleep = { id: 'sc-ab-sleep', mcpSupported: true, mode: 'auto', powerTransitionUntil: 0, conn: { readyState: 'open', close() { throw new Error('must not close on abort'); } } };
+  let sleepCalledAfterAbort = false;
+  await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, {
+    device: devAbSleep,
+    signal: acBarge.signal,
+    sleepDelayMs: 0,
+    speakToDevice: async () => { devAbSleep.powerTransitionUntil = 0; acBarge.abort(new Error('barge-in')); },
+    hardwareCtrl: { sleepDevice: async () => { sleepCalledAfterAbort = true; return { ok: true }; } },
+  });
+  assert.equal(sleepCalledAfterAbort, false, 'aborted farewell TTS must skip sleepDevice');
+  assert.equal(devAbSleep.powerTransitionUntil, 0, 'aborted farewell TTS must NOT re-arm powerTransitionUntil');
 });

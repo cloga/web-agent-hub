@@ -525,6 +525,7 @@ export function createStackChanGateway(options = {}) {
     abortDeviceAsr(device);
     device.listening = false;
     device.suppressAutoListenUntil = 0;
+    device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     if (device.activeStreamSpeaker) void device.activeStreamSpeaker.abort?.().catch(() => {});
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
@@ -562,9 +563,7 @@ export function createStackChanGateway(options = {}) {
 
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
-    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}),
-    ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}),
-    ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
+    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}), ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}), ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, releaseDialogFocus, resumeAutoListening,
     startContinuationWatch, stopContinuationWatch, resetContinuationState, computePreSttMergePlan, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
@@ -630,10 +629,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       const isAutoListen = String(msg.mode || device.mode || '').trim().toLowerCase() === 'auto';
-      if (isAutoListen && Number(device.powerTransitionUntil || 0) > Date.now()) {
-        logger.info?.('[stackchan-gateway] ignoring auto listen:start during power transition');
-        return;
-      }
+      if (isAutoListen && Number(device.powerTransitionUntil || 0) > Date.now()) { logger.info?.('[stackchan-gateway] ignoring auto listen:start during power transition'); return; }
       if (device.activeTurnAbort && isAutoListen && Number(device.suppressAutoListenUntil || 0) > Date.now()) {
         logger.info?.('[stackchan-gateway] ignoring auto listen:start within post-cue suppression window');
         return;
