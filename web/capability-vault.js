@@ -578,6 +578,7 @@
     }
 
     const form = el('form', 'cv-form');
+    form.autocomplete = 'off';
     const fieldInputs = [];
     const primarySpecs = specs.filter((s) => !s.advanced);
     const advancedSpecs = specs.filter((s) => s.advanced);
@@ -585,9 +586,11 @@
     const buildFieldNode = (spec) => {
       const fieldWrap = el('label', 'cv-field');
       fieldWrap.append(el('span', 'cv-label', spec.label));
+      const uniqueName = `cv-${keyId.replace(/[^a-zA-Z0-9_-]/g, '_')}--${spec.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
       let input;
       if (spec.options) {
         input = el('select', 'cv-input cv-select');
+        input.name = uniqueName;
         input.dataset.fieldName = spec.name;
         const currentVal = getFieldVal(item, spec.name, false);
         const hasMatch = spec.options.some((opt) => opt.value === currentVal);
@@ -606,10 +609,15 @@
         input.value = currentVal;
       } else {
         input = el('input', 'cv-input');
+        input.name = uniqueName;
         input.dataset.fieldName = spec.name;
         if (spec.secret) {
           input.type = 'password';
           input.autocomplete = 'new-password';
+          input.spellcheck = false;
+          input.setAttribute('data-1p-ignore', 'true');
+          input.setAttribute('data-lpignore', 'true');
+          input.setAttribute('data-bwignore', 'true');
           const masked = hasVaultOverride ? getFieldVal(item, spec.name, true) : '';
           input.placeholder = masked
             ? `已保存：${masked}（留空保留原值）`
