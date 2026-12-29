@@ -798,7 +798,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   const addr = await gateway.start();
   t.after(() => gateway.stop());
 
-  const mac = 'dc:b4:d9:77:28:7c';
+  const mac = 'aa:bb:cc:dd:ee:01';
   const baseTools = ['self.get_device_status', 'self.screen.set_brightness', 'self.screen.set_theme', 'self.robot.create_reminder', 'self.robot.get_reminders', 'self.robot.stop_reminder'];
 
   // 1. Connect via real xiaozhi Device-Id header (older firmware without self.system.power_off)

@@ -59,7 +59,7 @@ function parseDurationQuantity(raw) {
     + (m[3] ? ZH_DIGITS[m[3]] : 0);
 }
 
-const DUR_NUM = '(?:\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百]+)';
+const DUR_NUM = '(?:[0-9]+(?:[.][0-9]+)?|[零〇一二两三四五六七八九十百]+)';
 const DUR_SEGMENTS = [
   { unit: 'hour', re: /^半(?:个)?(?:小时|钟头)/u, calc: () => 1800 },
   { unit: 'minute', re: /^半(?:个)?分钟?/u, calc: () => 30 },
