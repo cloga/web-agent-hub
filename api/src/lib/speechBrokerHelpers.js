@@ -75,13 +75,6 @@ const SPEECH_VOICE_CATALOG = Object.freeze({
     { id: 'multi_female_chunribu_v3_uranus_bigtts', label: '春日部姐姐 3.0（双向流式 · 活泼陪聊 · 女）', lang: 'zh-CN' },
     { id: 'multi_male_kailangdidi_v3_uranus_bigtts', label: '开朗弟弟 3.0（双向流式 · 开朗少年 · 男）', lang: 'zh-CN' },
     { id: 'multi_male_jamie_v3_uranus_bigtts', label: 'Jamie 3.0（双向流式 · 美式英语 · 男）', lang: 'en-US' },
-    { id: 'zh_female_cancan_mars_bigtts', label: '灿灿（1.0 · 温暖自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思（1.0 · 活泼爽朗 · 女）', lang: 'zh-CN' },
-    { id: 'zh_male_aojiaobazong_moon_bigtts', label: '傲娇霸总（1.0 · 磁性低沉 · 男）', lang: 'zh-CN' },
-    { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（1.0 · 清澈少年 · 男）', lang: 'zh-CN' },
-    { id: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（1.0 · 亲切自然 · 女）', lang: 'zh-CN' },
-    { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（1.0 · 沉稳温暖 · 男）', lang: 'zh-CN' },
-    { id: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0（自然双语 · 女）', lang: 'zh-CN' },
   ]),
 });
 
@@ -272,9 +265,17 @@ function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', 
 const crypto = require('node:crypto');
 const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
+const DEFAULT_VOLCENGINE_TTS3_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
 
 function isVolcengineTts3Voice(voice) {
   return /_v3_uranus_/i.test(String(voice || '').trim());
+}
+
+function resolveVolcengineTts3Voice(voice, fallback = DEFAULT_VOLCENGINE_TTS3_VOICE) {
+  const clean = String(voice || '').trim();
+  if (isVolcengineTts3Voice(clean)) return clean;
+  const cleanFallback = String(fallback || '').trim();
+  return isVolcengineTts3Voice(cleanFallback) ? cleanFallback : DEFAULT_VOLCENGINE_TTS3_VOICE;
 }
 
 function wrapPcm16MonoWav(pcmBuf, sampleRate = 16000) {
@@ -507,7 +508,9 @@ module.exports = {
   inferTtsProviderFromVoice,
   DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
   DEFAULT_VOLCENGINE_TTS3_WS_BASE,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
   isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
   wrapPcm16MonoWav,
   parseVolcengineTts3Jsonl,
   synthesizeWithVolcengine3Http,

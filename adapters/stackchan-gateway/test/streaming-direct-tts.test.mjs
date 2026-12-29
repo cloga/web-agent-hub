@@ -146,6 +146,7 @@ test('synthesizeVolcengineDirectStream yields PCM chunks incrementally before HT
   let capturedBody = null;
   let capturedHeaders = null;
 
+  let capturedUrl = '';
   const fetchImpl = async (url, opts) => {
     if (String(url).includes('/api/speech/token')) {
       tokenCalls += 1;
@@ -155,12 +156,13 @@ test('synthesizeVolcengineDirectStream yields PCM chunks incrementally before HT
         json: async () => ({
           provider: 'volcengine',
           token: `key-${tokenCalls}`,
-          defaultVoice: 'zh_female_cancan_mars_bigtts',
+          defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts',
           expiresInSeconds: 300,
         }),
       };
     }
     volcCalls += 1;
+    capturedUrl = String(url);
     capturedHeaders = opts.headers;
     capturedBody = JSON.parse(opts.body);
     if (volcCalls === 1) {
@@ -172,11 +174,11 @@ test('synthesizeVolcengineDirectStream yields PCM chunks incrementally before HT
     const body = new ReadableStream({
       async start(controller) {
         // Send first chunk split mid-JSON across two network reads
-        const line1 = `data: {"code":0,"data":"${pcm1}"}\n`;
+        const line1 = `data: {"event":"audio","audio":"${pcm1}"}\n`;
         controller.enqueue(enc.encode(line1.slice(0, 18)));
         controller.enqueue(enc.encode(line1.slice(18)));
         await secondChunkGate;
-        controller.enqueue(enc.encode(`{"code":0,"data":"${pcm2}"}\n{"code":20000000,"message":"ok"}\n`));
+        controller.enqueue(enc.encode(`{"event":"audio","audio":"${pcm2}"}\n{"event":"final","reason":"TTS_STREAM_FINAL_REASON_CLOSED"}\n`));
         controller.close();
       },
     });
@@ -190,14 +192,16 @@ test('synthesizeVolcengineDirectStream yields PCM chunks incrementally before HT
       return {
         provider: 'volcengine',
         token: `key-${tokenCalls}`,
-        ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
-        defaultVoice: 'zh_female_cancan_mars_bigtts',
+        tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+        tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+        defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts',
         expiresInSeconds: 300,
       };
     },
     fetchImpl,
   });
 
+  // Legacy 2.0 voice ID auto-maps cleanly to default 3.0 voice on 3.0 HTTP streaming
   const stream = await client.synthesizeVolcengineDirectStream({
     text: '你好小机器人',
     voice: 'zh_female_vv_uranus_bigtts',
@@ -207,11 +211,13 @@ test('synthesizeVolcengineDirectStream yields PCM chunks incrementally before HT
 
   assert.equal(tokenCalls, 2);
   assert.equal(volcCalls, 2);
+  assert.equal(capturedUrl, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming');
   assert.equal(capturedHeaders['X-Api-Key'], 'key-2');
-  assert.equal(capturedHeaders['X-Api-Resource-Id'], 'seed-tts-2.0');
-  assert.equal(capturedBody.req_params.audio_params.format, 'pcm');
-  assert.equal(capturedBody.req_params.audio_params.sample_rate, 16000);
-  assert.equal(capturedBody.req_params.audio_params.speech_rate, 20);
+  assert.equal(capturedHeaders['X-Api-Resource-Id'], undefined);
+  assert.equal(capturedBody.model_id, 'doubao-seed-tts-3.0');
+  assert.equal(capturedBody.output_format.format, 'pcm');
+  assert.equal(capturedBody.output_format.sample_rate, 16000);
+  assert.equal(capturedBody.voice_settings.speed, 1.2);
 
   const iter = stream.chunks[Symbol.asyncIterator]();
   const first = await iter.next();
@@ -241,7 +247,7 @@ test('synthesizeVolcengineDirectStream surfaces Volcengine JSON error code and c
       status: 200,
       body: new ReadableStream({
         start(controller) {
-          controller.enqueue(enc.encode('{"code":45000030,"message":"resource not granted"}\n'));
+          controller.enqueue(enc.encode('{"event":"error","error":{"code":"45000030","message":"resource not granted"}}\n'));
           controller.close();
         },
       }),
@@ -251,7 +257,8 @@ test('synthesizeVolcengineDirectStream surfaces Volcengine JSON error code and c
   const issueVolcToken = async () => ({
     provider: 'volcengine',
     token: 'k',
-    ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+    tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
     expiresInSeconds: 300,
   });
 
@@ -271,7 +278,7 @@ test('synthesizeVolcengineDirectStream surfaces Volcengine JSON error code and c
       status: 200,
       body: new ReadableStream({
         start(controller) {
-          controller.enqueue(enc.encode(`{"code":0,"data":"${pcm}"}\n`));
+          controller.enqueue(enc.encode(`{"event":"audio","audio":"${pcm}"}\n`));
         },
         cancel() {
           cancelled = true;
@@ -299,7 +306,8 @@ test('createHubSpeechProvider.synthesizeStream returns null for Azure provider a
         json: async () => ({
           provider: 'volcengine',
           token: 'vk',
-          ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+          tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+          tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
           expiresInSeconds: 300,
         }),
       };
@@ -307,7 +315,7 @@ test('createHubSpeechProvider.synthesizeStream returns null for Azure provider a
     return {
       ok: true,
       status: 200,
-      text: async () => `{"code":0,"data":"${Buffer.alloc(320, 0x05).toString('base64')}"}\n`,
+      text: async () => `{"event":"audio","audio":"${Buffer.alloc(320, 0x05).toString('base64')}"}\n`,
     };
   };
   const disabledProvider = createHubSpeechProvider({
@@ -653,7 +661,8 @@ test('synthesizeVolcengineDirectStream rejects with ETIMEDOUT on pre-chunk and m
   const issueVolcToken = async () => ({
     provider: 'volcengine',
     token: 'k',
-    ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+    tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
     expiresInSeconds: 300,
   });
 
@@ -677,7 +686,7 @@ test('synthesizeVolcengineDirectStream rejects with ETIMEDOUT on pre-chunk and m
     status: 200,
     body: new ReadableStream({
       start(controller) {
-        controller.enqueue(enc.encode(`{"code":0,"data":"${pcm1}"}\n`));
+        controller.enqueue(enc.encode(`{"event":"audio","audio":"${pcm1}"}\n`));
         // Never sends chunk 2 or closes
       },
     }),
@@ -701,7 +710,8 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
       return {
         provider: 'volcengine',
         token: 'k',
-        ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+        tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+        tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
         expiresInSeconds: 300,
       };
     },
@@ -727,7 +737,7 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
   const asyncIterAbortBody = {
     destroy() { iterDestroyed = true; },
     async *[Symbol.asyncIterator]() {
-      yield enc.encode(`{"code":0,"data":"${pcm}"}\n`);
+      yield enc.encode(`{"event":"audio","audio":"${pcm}"}\n`);
       reachedStallAbort = true;
       onStallEntered();
       await new Promise(() => {}); // permanently pending read
@@ -736,7 +746,8 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
   const issueVolcToken = async () => ({
     provider: 'volcengine',
     token: 'k',
-    ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+    tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
     expiresInSeconds: 300,
   });
   const clientIter = createDirectSpeechClient({
@@ -760,7 +771,7 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
   const asyncIterTimeoutBody = {
     destroy() { iterTimeoutDestroyed = true; },
     async *[Symbol.asyncIterator]() {
-      yield enc.encode(`{"code":0,"data":"${pcm}"}\n`);
+      yield enc.encode(`{"event":"audio","audio":"${pcm}"}\n`);
       reachedStallTimeout = true;
       await new Promise(() => {}); // permanently pending read
     },
@@ -785,7 +796,8 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
     issueToken: async () => ({
       provider: 'volcengine',
       token: 'k',
-      ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+      tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+      tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
       expiresInSeconds: 300,
     }),
     fetchImpl: async () => ({
@@ -793,7 +805,7 @@ test('synthesizeVolcengineDirectStream honors abort during getCredential, aborts
       status: 200,
       body: new ReadableStream({
         start(controller) {
-          controller.enqueue(enc.encode(`{"code":0,"data":"${pcm}"}\n{"code":0,"data":"${pcm}"}\n`));
+          controller.enqueue(enc.encode(`{"event":"audio","audio":"${pcm}"}\n{"event":"audio","audio":"${pcm}"}\n`));
         },
         cancel() { earlyCancelled = true; },
       }),

@@ -16,18 +16,26 @@ const { MemoryStore } = require('../src/lib/store');
 const { encryptFields } = require('../src/lib/capabilityVault');
 const {
   SPEECH_VOICE_CATALOG,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
   inferTtsProviderFromVoice,
   isVolcengineTts3Voice,
+  resolveVolcengineTts3Voice,
 } = require('../src/lib/speechBrokerHelpers');
 const { synthesizeSpeech, issueSpeechToken } = require('../src/lib/speechBroker');
 const { probeVolcengineV3Tts } = require('../src/lib/capabilityValidator');
 
-test('SPEECH_VOICE_CATALOG and helpers support Volcengine 3.0 voices', () => {
+test('SPEECH_VOICE_CATALOG and helpers expose Volcengine 3.0 voices only and normalize legacy voice IDs', () => {
+  assert.equal(DEFAULT_VOLCENGINE_TTS3_VOICE, 'multi_female_tuanzi_v3_uranus_bigtts');
   assert.equal(isVolcengineTts3Voice('multi_female_tuanzi_v3_uranus_bigtts'), true);
   assert.equal(isVolcengineTts3Voice('zh_female_cancan_mars_bigtts'), false);
+  assert.equal(resolveVolcengineTts3Voice('multi_male_taocheng_v3_uranus_bigtts'), 'multi_male_taocheng_v3_uranus_bigtts');
+  assert.equal(resolveVolcengineTts3Voice('zh_female_cancan_mars_bigtts'), DEFAULT_VOLCENGINE_TTS3_VOICE);
+  assert.equal(resolveVolcengineTts3Voice('zh_female_vv_uranus_bigtts'), DEFAULT_VOLCENGINE_TTS3_VOICE);
   assert.equal(inferTtsProviderFromVoice('multi_female_tuanzi_v3_uranus_bigtts'), 'volcengine');
   assert.equal(inferTtsProviderFromVoice('multi_male_taocheng_v3_uranus_bigtts'), 'volcengine');
-  assert.ok(SPEECH_VOICE_CATALOG.volcengine.some((v) => v.id === 'multi_female_tuanzi_v3_uranus_bigtts'));
+  assert.equal(inferTtsProviderFromVoice('zh_female_cancan_mars_bigtts'), 'volcengine');
+  assert.equal(SPEECH_VOICE_CATALOG.volcengine.length, 8);
+  assert.ok(SPEECH_VOICE_CATALOG.volcengine.every((v) => isVolcengineTts3Voice(v.id)));
 });
 
 test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEndpoint and tts3HttpEndpoint', async () => {

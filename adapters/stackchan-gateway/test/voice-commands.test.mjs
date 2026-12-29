@@ -120,7 +120,14 @@ test('pickNextVoice rotates voices by gender/next and executeLayer1VoiceCommand 
 
   const volcFemale = pickNextVoice('volcengine', '', 'female');
   assert.equal(volcFemale.provider, 'volcengine');
-  assert.match(volcFemale.voice, /female/);
+  assert.match(volcFemale.voice, /female.*_v3_uranus_/);
+  // Every Volcengine voice in the voice-command rotation pool must be a 3.0 voice
+  let cursor = '';
+  for (let i = 0; i < 8; i += 1) {
+    const picked = pickNextVoice('volcengine', cursor, 'next');
+    assert.match(picked.voice, /_v3_uranus_/i, `expected 3.0 voice in rotation pool, got ${picked.voice}`);
+    cursor = picked.voice;
+  }
 
   const sessionRouter = createSessionRouter({ defaultSessionId: 's_phase_1' });
   const spoken = [];

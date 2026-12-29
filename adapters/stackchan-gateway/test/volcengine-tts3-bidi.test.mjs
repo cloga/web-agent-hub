@@ -245,7 +245,7 @@ test('openVolcengineTts3BidirectionalSession surfaces auth errors, ETIMEDOUT, an
   assert.ok(wsAb.sent.some((m) => m.event === 'interrupt'));
 });
 
-test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints and keep 1.0/2.0 on openspeech', async () => {
+test('directSpeech & speechProvider route all Volcengine voices to 3.0 HTTP/WS endpoints and map legacy 1.0/2.0 voices to default 3.0', async () => {
   MockWebSocket.instances = [];
   const requests = [];
   const fetchImpl = async (url, opts) => {
@@ -257,7 +257,6 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
         json: async () => ({
           provider: 'volcengine',
           token: 'volc-key',
-          ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
           tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
           tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
           defaultVoice: 'zh_female_cancan_mars_bigtts',
@@ -265,17 +264,10 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
         }),
       };
     }
-    if (String(url).includes('voice.cn-beijing.volces.com')) {
-      return {
-        ok: true,
-        status: 200,
-        text: async () => `{"event":"ready"}\n{"event":"audio","audio":"${Buffer.alloc(320, 0x07).toString('base64')}"}\n{"event":"final","reason":"TTS_STREAM_FINAL_REASON_CLOSED"}\n`,
-      };
-    }
     return {
       ok: true,
       status: 200,
-      text: async () => `{"code":0,"data":"${Buffer.alloc(320, 0x08).toString('base64')}"}\n`,
+      text: async () => `{"event":"ready"}\n{"event":"audio","audio":"${Buffer.alloc(320, 0x07).toString('base64')}"}\n{"event":"final","reason":"TTS_STREAM_FINAL_REASON_CLOSED"}\n`,
     };
   };
 
@@ -307,7 +299,6 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
           json: async () => ({
             provider: 'volcengine',
             token: 'volc-key',
-            ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
             tts3WsEndpoint: 'wss://voice.cn-shanghai.volces.com/api/v3/text-to-speech',
             tts3HttpEndpoint: 'https://voice.cn-shanghai.volces.com/api/v3/text-to-speech',
             expiresInSeconds: 600,
@@ -335,15 +326,36 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
   for await (const _b of shHttp.chunks) { /* drain */ }
   assert.ok(customRequests.includes('https://voice.cn-shanghai.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming'));
 
-  // 2. Bidirectional 3.0 WS opens for 3.0 voice and returns null for 1.0/2.0 voice
+  // 2. Bidirectional 3.0 WS opens for 3.0 voices AND auto-maps persisted legacy 1.0/2.0 voices to default 3.0 voice
   MockWebSocket.instances = [];
   const bidi = await provider.openBidirectionalTtsStream({ voice: 'multi_female_tuanzi_v3_uranus_bigtts' });
   assert.ok(bidi && bidi.bidirectional === true);
+  assert.equal(
+    MockWebSocket.instances[0].url,
+    'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming-input',
+  );
   bidi.abort();
-  assert.equal(await provider.openBidirectionalTtsStream({ voice: 'zh_female_cancan_mars_bigtts' }), null);
-  assert.equal(await provider.openBidirectionalTtsStream({ voice: 'zh_female_vv_uranus_bigtts' }), null);
 
-  // 2. Single-shot synthesizeStream routes 3.0 voice to voice.cn-beijing.volces.com 3.0 HTTP streaming
+  const legacyBidi1 = await provider.openBidirectionalTtsStream({ voice: 'zh_female_cancan_mars_bigtts' });
+  assert.ok(legacyBidi1 && legacyBidi1.bidirectional === true);
+  assert.equal(
+    MockWebSocket.instances[1].url,
+    'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming-input',
+  );
+  legacyBidi1.abort();
+
+  const legacyBidi2 = await provider.openBidirectionalTtsStream({ voice: 'zh_female_vv_uranus_bigtts' });
+  assert.ok(legacyBidi2 && legacyBidi2.bidirectional === true);
+  assert.equal(
+    MockWebSocket.instances[2].url,
+    'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming-input',
+  );
+  legacyBidi2.abort();
+
+  // Azure voice must still return null for Volcengine bidirectional stream
+  assert.equal(await provider.openBidirectionalTtsStream({ voice: 'zh-CN-XiaoxiaoNeural', provider: 'auto' }), null);
+
+  // 3. Single-shot synthesizeStream routes both 3.0 and legacy 1.0 voices to voice.cn-beijing.volces.com 3.0 HTTP streaming
   const s3 = await provider.synthesizeStream('你好三点零', { voice: 'multi_female_tuanzi_v3_uranus_bigtts' });
   const c3 = [];
   for await (const b of s3.chunks) c3.push(b);
@@ -353,13 +365,12 @@ test('directSpeech & speechProvider route 3.0 voices to 3.0 HTTP/WS endpoints an
   assert.ok(req3 && req3.url.endsWith('/multi_female_tuanzi_v3_uranus_bigtts/streaming'));
   assert.equal(req3.body.model_id, 'doubao-seed-tts-3.0');
 
-  // 3. 1.0 voice still routes to openspeech.bytedance.com
   const s1 = await provider.synthesizeStream('你好一点零', { voice: 'zh_female_cancan_mars_bigtts' });
   const c1 = [];
   for await (const b of s1.chunks) c1.push(b);
   assert.equal(c1.length, 1);
-  assert.equal(c1[0][0], 0x08);
-  assert.ok(requests.some((r) => r.url === 'https://openspeech.bytedance.com/api/v3/tts/unidirectional'));
+  assert.equal(c1[0][0], 0x07);
+  assert.equal(requests.some((r) => r.url.includes('openspeech.bytedance.com/api/v3/tts/unidirectional')), false);
 
   // 4. auto + empty voice with Hub defaultProvider=azure must NOT claim canOpenBidirectionalTtsStream even if volcengine.defaultVoice is 3.0
   const autoAzureProvider = createHubSpeechProvider({

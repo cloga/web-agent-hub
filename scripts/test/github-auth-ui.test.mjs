@@ -2350,9 +2350,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               },
               volcengine: {
                 configured: true,
-                defaultVoice: 'zh_female_cancan_mars_bigtts',
+                defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts',
                 realtimeModel: 'seed-asr-realtime-2.0',
-                voices: [{ id: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）' }, { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）' }],
+                voices: [{ id: 'multi_female_tuanzi_v3_uranus_bigtts', label: '团子 3.0（双向流式 · 甜美自然 · 女）' }, { id: 'multi_male_taocheng_v3_uranus_bigtts', label: '小天 3.0（双向流式 · 清朗自然 · 男）' }],
                 operations: ['token'],
                 capabilities: { realtimeAsr: true, tts: false },
                 verified: { ok: true, checkedAt: '2026-12-28T10:00:00.000Z' },
@@ -2564,7 +2564,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           text: opt.textContent,
           disabled: opt.disabled,
         })));
-        const volcOpt = voiceCapMeta.find((o) => o.value === 'zh_female_cancan_mars_bigtts');
+        const volcOpt = voiceCapMeta.find((o) => o.value === 'multi_female_tuanzi_v3_uranus_bigtts');
         const azureOpt = voiceCapMeta.find((o) => o.value === 'zh-CN-YunxiNeural');
         assert.ok(volcOpt?.text.includes('（未开通 TTS）'), 'Ungranted Volcengine TTS voice must be clearly marked');
         assert.equal(volcOpt?.disabled, true, 'Ungranted Volcengine TTS voice must be disabled');
@@ -3143,16 +3143,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await volcCard.locator('.cv-feedback.is-error .cv-check-list').getByText('实时 ASR：✗ invalid api key [401]', { exact: false }).waitFor();
         await volcCard.locator('.cv-feedback.is-error').getByText('原有密钥未被覆盖', { exact: true }).waitFor();
 
-        // Valid save succeeds and persists fields
+        // Valid save succeeds and persists 3.0 voice fields (while previously saved legacy 1.0 value rendered as custom option)
+        const voiceSelectOpts = await volcCard.locator('select[data-field-name="defaultVoice"]').evaluate((el) => [...el.options].map((o) => ({ value: o.value, text: o.textContent })));
+        assert.ok(voiceSelectOpts.some((o) => o.value === 'multi_female_tuanzi_v3_uranus_bigtts'), 'Volcengine 3.0 voice options must be rendered');
+        assert.ok(voiceSelectOpts.some((o) => o.value === 'zh_female_cancan_mars_bigtts' && o.text.includes('当前自定义')), 'Legacy saved voice renders gracefully as custom option');
         await volcCard.locator('input[data-field-name="apiKey"]').fill('volc-single-key-999');
-        await volcCard.locator('select[data-field-name="defaultVoice"]').selectOption('zh_female_vv_uranus_bigtts');
+        await volcCard.locator('select[data-field-name="defaultVoice"]').selectOption('multi_male_taocheng_v3_uranus_bigtts');
         await volcCard.locator('select[data-field-name="realtimeModel"]').selectOption('seed-asr-realtime-2.5-261225');
         await volcCard.getByRole('button', { name: '校验并保存', exact: true }).click();
         await volcCard.getByText('已验证连通性并加密保存', { exact: true }).waitFor();
         assert.deepEqual(savedVolcPutBody, {
           fields: {
             apiKey: 'volc-single-key-999',
-            defaultVoice: 'zh_female_vv_uranus_bigtts',
+            defaultVoice: 'multi_male_taocheng_v3_uranus_bigtts',
             realtimeModel: 'seed-asr-realtime-2.5-261225',
           },
         });

@@ -953,8 +953,9 @@ describe('hubClient.mjs', () => {
             ok: true,
             provider: 'volcengine',
             token: 'volc-key-direct',
-            ttsEndpoint: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
-            defaultVoice: 'zh_female_cancan_mars_bigtts',
+            tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+            tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+            defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts',
             expiresInSeconds: 600,
           });
         }
@@ -969,9 +970,9 @@ describe('hubClient.mjs', () => {
           expiresInSeconds: 600,
         });
       }
-      if (url === 'https://openspeech.bytedance.com/api/v3/tts/unidirectional') {
+      if (url === 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming') {
         const b64 = Buffer.from('VOLC_DIRECT_OGG').toString('base64');
-        const body = `${JSON.stringify({ code: 0, data: b64 })}\n${JSON.stringify({ code: 20000000 })}\n`;
+        const body = `${JSON.stringify({ event: 'ready' })}\n${JSON.stringify({ event: 'audio', audio: b64 })}\n${JSON.stringify({ event: 'final' })}\n`;
         return { ok: true, status: 200, text: async () => body, headers: new Headers() };
       }
       if (url === 'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1') {

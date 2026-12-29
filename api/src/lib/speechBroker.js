@@ -31,7 +31,8 @@ const {
   inferTtsProviderFromVoice,
   DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
   DEFAULT_VOLCENGINE_TTS3_WS_BASE,
-  isVolcengineTts3Voice,
+  DEFAULT_VOLCENGINE_TTS3_VOICE,
+  resolveVolcengineTts3Voice,
   synthesizeWithVolcengine3Http,
   clampMaxSpeakers,
   parseNonNegativeMs,
@@ -44,7 +45,6 @@ const DEFAULT_AZURE_TTS_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 const DEFAULT_VOLCENGINE_TTS_FORMAT = 'mp3';
 const DEFAULT_STT_CONTENT_TYPE = 'audio/wav; codecs=audio/pcm; samplerate=16000';
 const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
-const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
 const FAST_STT_FALLBACK_STATUSES = new Set([400, 404, 405, 415, 422, 501]);
@@ -86,10 +86,12 @@ function resolveSpeechConfig(env = process.env) {
     { allowLoopbackWs: false },
   );
   const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
-  const ttsV3Endpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL, DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT);
-  const tts3HttpEndpoint = parseHttpsUrl(env.HUB_VOLCENGINE_TTS3_HTTP_URL, DEFAULT_VOLCENGINE_TTS3_HTTP_BASE).replace(/\/+$/, '');
+  const tts3HttpEndpoint = parseHttpsUrl(
+    env.HUB_VOLCENGINE_TTS3_HTTP_URL || env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL,
+    DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
+  ).replace(/\/+$/, '');
   const tts3WsEndpoint = parseVolcengineRealtimeUrl(env.HUB_VOLCENGINE_TTS3_WS_URL, DEFAULT_VOLCENGINE_TTS3_WS_BASE, { allowLoopbackWs: false }).replace(/\/+$/, '');
-  const volcConfigured = Boolean(volcApiKey && ttsV3Endpoint);
+  const volcConfigured = Boolean(volcApiKey && tts3HttpEndpoint);
   const volcRealtimeConfigured = Boolean(volcApiKey && volcRealtimeEndpoint);
   const volcVerified = vaultMeta?.volcengine?.verified && typeof vaultMeta.volcengine.verified === 'object'
     ? vaultMeta.volcengine.verified
@@ -100,8 +102,8 @@ function resolveSpeechConfig(env = process.env) {
   const volcengine = {
     configured: volcConfigured,
     apiKey: volcApiKey,
-    defaultVoice: String(env.HUB_VOLCENGINE_TTS_VOICE || 'zh_female_cancan_mars_bigtts').trim() || 'zh_female_cancan_mars_bigtts',
-    ttsV3Endpoint,
+    defaultVoice: resolveVolcengineTts3Voice(env.HUB_VOLCENGINE_TTS_VOICE, DEFAULT_VOLCENGINE_TTS3_VOICE),
+    ttsV3Endpoint: tts3HttpEndpoint,
     tts3HttpEndpoint,
     tts3WsEndpoint,
     realtimeApiKey: volcApiKey,
@@ -221,110 +223,13 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
   return { ok: true, provider: 'azure', audio, contentType: AZURE_FORMAT_CONTENT_TYPE[format] || 'audio/mpeg' };
 }
 
-async function synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs) {
-  const speedRatio = parseVolcengineSpeedRatio(rate);
-  const speechRate = Math.max(-50, Math.min(100, Math.round((speedRatio - 1) * 100)));
-  const resourceId = /_uranus_|_v2_/i.test(resolvedVoice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
-  const payload = {
-    user: { uid: 'web-agent-hub' },
-    req_params: {
-      text,
-      speaker: resolvedVoice,
-      audio_params: {
-        format: encoding,
-        sample_rate: (encoding === 'ogg_opus' || encoding === 'wav') ? 16000 : 24000,
-        ...(speechRate !== 0 ? { speech_rate: speechRate } : {}),
-      },
-    },
-  };
-  const { status: httpStatus, rawText } = await fetchWithTimeout(
-    fetchImpl,
-    config.volcengine.ttsV3Endpoint,
-    {
-      method: 'POST',
-      headers: {
-        'X-Api-Key': config.volcengine.realtimeApiKey,
-        'X-Api-Resource-Id': resourceId,
-        'X-Api-Request-Id': crypto.randomUUID(),
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    },
-    timeoutMs,
-    { provider: 'volcengine' },
-    async (res) => {
-      if (!res || !res.ok) {
-        const upstreamStatus = Number(res?.status || 0);
-        const { upstreamCode, detail } = await readUpstreamErrorDetail(res, [config.volcengine.realtimeApiKey]);
-        const codeSuffix = upstreamCode ? ` / ${upstreamCode}` : '';
-        throw new SpeechBrokerError(
-          `火山 v3 TTS 合成失败（HTTP ${upstreamStatus || 'unknown'}${codeSuffix}）${detail ? `：${detail}` : ''}`,
-          {
-            status: 502,
-            code: upstreamCode || 'SPEECH_UPSTREAM_ERROR',
-            provider: 'volcengine',
-            upstreamStatus,
-            hint: hintForUpstreamStatus(upstreamStatus, 'volcengine'),
-          },
-        );
-      }
-      return { status: Number(res.status || 200), rawText: await res.text() };
-    },
-  );
-  const chunks = [];
-  for (const line of String(rawText || '').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
-    if (!jsonText) continue;
-    let obj;
-    try { obj = JSON.parse(jsonText); } catch { continue; }
-    const rawCode = obj?.header?.code ?? obj?.code;
-    if (rawCode !== undefined && rawCode !== null && rawCode !== '' && Number(rawCode) !== 0 && Number(rawCode) !== 20000000) {
-      const codeStr = String(rawCode).trim();
-      const detail = sanitizeUpstreamText(obj?.header?.message || obj?.message || 'failed', [config.volcengine.realtimeApiKey], 300);
-      throw new SpeechBrokerError(
-        `火山 v3 TTS 返回错误（${codeStr}）：${detail}`,
-        {
-          status: 502,
-          code: codeStr,
-          provider: 'volcengine',
-          upstreamStatus: httpStatus,
-          hint: codeStr === '45000030'
-            ? '未开通火山大模型 TTS 资源权限，请在火山引擎控制台开通语音合成资源或在「设置 → 云能力密钥」中切换已开通的引擎。'
-            : VAULT_HINT,
-        },
-      );
-    }
-    if (obj && typeof obj.data === 'string' && obj.data) {
-      chunks.push(Buffer.from(obj.data, 'base64'));
-    }
-  }
-  const audio = Buffer.concat(chunks);
-  if (audio.length === 0) {
-    throw new SpeechBrokerError('火山 v3 TTS 返回了空音频数据。', {
-      status: 502,
-      code: 'SPEECH_EMPTY_AUDIO',
-      provider: 'volcengine',
-      upstreamStatus: httpStatus,
-      hint: VAULT_HINT,
-    });
-  }
-  return { ok: true, provider: 'volcengine', audio, contentType: VOLCENGINE_FORMAT_CONTENT_TYPE[encoding] || 'audio/mpeg' };
-}
-
 async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, config, fetchImpl, timeoutMs) {
   const resolvedEncoding = resolveProviderOutputFormat(outputFormat, 'volcengine');
   const encoding = resolvedEncoding && ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolvedEncoding)
     ? resolvedEncoding
     : DEFAULT_VOLCENGINE_TTS_FORMAT;
-  const resolvedVoice = voice && !/^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(voice)
-    ? voice
-    : config.volcengine.defaultVoice;
-  if (isVolcengineTts3Voice(resolvedVoice) && config.volcengine.tts3HttpEndpoint) {
-    return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
-  }
-  return synthesizeWithVolcengineV3({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
+  const resolvedVoice = resolveVolcengineTts3Voice(voice, config.volcengine.defaultVoice);
+  return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
 }
 
 async function synthesizeSpeech(

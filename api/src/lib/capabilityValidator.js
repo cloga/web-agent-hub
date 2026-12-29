@@ -16,9 +16,13 @@ const {
   probeVolcengineRealtimeWs,
 } = require('./volcengineRealtimeProbe');
 
-const DEFAULT_VOLCENGINE_TTS_VOICE = 'zh_female_cancan_mars_bigtts';
-const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
+const DEFAULT_VOLCENGINE_TTS_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
+const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT;
 const isVolcengineTts3Voice = (voice) => /_v3_uranus_/i.test(String(voice || '').trim());
+const resolveVolcengineTts3Voice = (voice) => {
+  const clean = String(voice || '').trim();
+  return isVolcengineTts3Voice(clean) ? clean : DEFAULT_VOLCENGINE_TTS_VOICE;
+};
 
 const REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -191,21 +195,20 @@ function formatVolcengineTtsError(code, detail, status) {
 async function probeVolcengineV3Tts({
   apiKey,
   voice = DEFAULT_VOLCENGINE_TTS_VOICE,
-  endpoint = DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
+  endpoint = DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_VALIDATION_TIMEOUT_MS,
   allowLoopbackHttp = false,
 } = {}) {
   const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_VALIDATION_TIMEOUT_MS;
-  const useTts3 = isVolcengineTts3Voice(voice);
-  const rawTargetUrl = useTts3
-    ? (endpoint && endpoint !== DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT
-      ? `${String(endpoint).replace(/\/+$/, '')}/${encodeURIComponent(voice)}/streaming`
-      : `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(voice)}/streaming`)
-    : endpoint;
+  const resolvedVoice = resolveVolcengineTts3Voice(voice);
+  const rawBase = String(endpoint || '').trim().replace(/\/+$/, '');
+  const rawTargetUrl = rawBase
+    ? (/\/streaming$/i.test(rawBase) ? rawBase : `${rawBase}/${encodeURIComponent(resolvedVoice)}/streaming`)
+    : `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(resolvedVoice)}/streaming`;
   const ttsUrl = parseVolcengineHttpsUrl(
     rawTargetUrl,
-    useTts3 ? `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(voice)}/streaming` : DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT,
+    `${DEFAULT_VOLCENGINE_TTS3_HTTP_BASE}/${encodeURIComponent(resolvedVoice)}/streaming`,
     { allowLoopbackHttp },
   );
   if (!ttsUrl) {
@@ -213,46 +216,28 @@ async function probeVolcengineV3Tts({
       ok: false,
       code: 'INVALID_ENDPOINT',
       status: 0,
-      voice,
-      message: '火山 v3 TTS 地址无效（仅允许火山引擎 https:// 域名）',
+      voice: resolvedVoice,
+      message: '火山 3.0 TTS 地址无效（仅允许火山引擎 https:// 域名）',
     };
   }
-  const resourceId = /_uranus_|_v2_/i.test(voice) ? 'seed-tts-2.0' : 'seed-tts-1.0';
-  const payload = useTts3
-    ? {
-        model_id: 'doubao-seed-tts-3.0',
-        text: '测试',
-        language_code: 'zh',
-        output_format: { format: 'mp3', sample_rate: 24000, bit_rate: 64000 },
-      }
-    : {
-        user: { uid: 'web-agent-hub-probe' },
-        req_params: {
-          text: '测试',
-          speaker: voice,
-          audio_params: { format: 'mp3', sample_rate: 24000 },
-        },
-      };
+  const payload = {
+    model_id: 'doubao-seed-tts-3.0',
+    text: '测试',
+    language_code: 'zh',
+    output_format: { format: 'mp3', sample_rate: 24000, bit_rate: 64000 },
+  };
 
   let ok;
   let status;
   let rawText;
   try {
-    const reqHeaders = useTts3
-      ? {
-          'X-Api-Key': apiKey,
-          'X-Request-Id': crypto.randomUUID(),
-          'Content-Type': 'application/json',
-        }
-      : {
-          'X-Api-Key': apiKey,
-          'X-Api-Resource-Id': resourceId,
-          'X-Api-Request-Id': crypto.randomUUID(),
-          'Content-Type': 'application/json',
-        };
     const fetched = await fetchTextWithAbort(fetchImpl, ttsUrl, {
       method: 'POST',
-      headers: reqHeaders,
+      headers: {
+        'X-Api-Key': apiKey,
+        'X-Request-Id': crypto.randomUUID(),
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify(payload),
     }, ms);
     ok = fetched.ok;
@@ -264,8 +249,8 @@ async function probeVolcengineV3Tts({
       ok: false,
       code,
       status: 0,
-      voice,
-      message: `火山 v3 TTS 网络失败（${code}）：${detail}`,
+      voice: resolvedVoice,
+      message: `火山 3.0 TTS 网络失败（${code}）：${detail}`,
     };
   }
 
@@ -276,7 +261,7 @@ async function probeVolcengineV3Tts({
       ok: false,
       code,
       status,
-      voice,
+      voice: resolvedVoice,
       message: formatVolcengineTtsError(upstreamCode, detail, status),
     };
   }
@@ -297,7 +282,7 @@ async function probeVolcengineV3Tts({
         ok: false,
         code: codeStr,
         status,
-        voice,
+        voice: resolvedVoice,
         message: formatVolcengineTtsError(codeStr, detail, status),
       };
     }
@@ -309,7 +294,7 @@ async function probeVolcengineV3Tts({
         ok: false,
         code: codeStr,
         status,
-        voice,
+        voice: resolvedVoice,
         message: formatVolcengineTtsError(codeStr, detail, status),
       };
     }
@@ -327,8 +312,8 @@ async function probeVolcengineV3Tts({
       ok: true,
       code: 'OK',
       status,
-      voice,
-      message: `火山 v3 TTS（${voice}）测试通过`,
+      voice: resolvedVoice,
+      message: `火山 3.0 TTS（${resolvedVoice}）测试通过`,
     };
   }
 
@@ -336,8 +321,8 @@ async function probeVolcengineV3Tts({
     ok: false,
     code: 'EMPTY_AUDIO',
     status,
-    voice,
-    message: '火山 v3 TTS 未返回有效音频数据',
+    voice: resolvedVoice,
+    message: '火山 3.0 TTS 未返回有效音频数据',
   };
 }
 

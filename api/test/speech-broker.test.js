@@ -270,7 +270,7 @@ test('TTS: Azure SSML escaping, style, prosody, and binary audio response', asyn
   assert.match(calls[0].init.body, /<prosody rate="\+10%">A &lt; B &amp; &quot;C&quot; &apos;D&apos; &gt; E<\/prosody>/);
 });
 
-test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
+test('TTS: Volcengine 3.0 HTTP streaming JSON request and base64 audio decode', async () => {
   const env = makeEnv();
   const store = await makeConfiguredVaultStore(env);
   const expectedAudio = Buffer.from('volc-audio-bytes');
@@ -282,7 +282,7 @@ test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
       ok: true,
       status: 200,
       async text() {
-        return `${JSON.stringify({ code: 0, data: expectedAudio.toString('base64') })}\n${JSON.stringify({ code: 20000000, message: 'OK' })}\n`;
+        return `${JSON.stringify({ event: 'ready' })}\n${JSON.stringify({ event: 'audio', audio: expectedAudio.toString('base64') })}\n${JSON.stringify({ event: 'final' })}\n`;
       },
     };
   };
@@ -301,11 +301,11 @@ test('TTS: Volcengine v3 JSON request and base64 audio decode', async () => {
   assert.equal(res.headers['X-Speech-Provider'], 'volcengine');
   assert.deepEqual(res.body, expectedAudio);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+  assert.equal(calls[0].url, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming');
   assert.equal(calls[0].init.headers['X-Api-Key'], 'volc-fixture-api-key');
-  assert.equal(calls[0].init.headers['X-Api-Resource-Id'], 'seed-tts-1.0');
   const sent = JSON.parse(calls[0].init.body);
-  assert.equal(sent.req_params.text, 'hello volcengine');
+  assert.equal(sent.model_id, 'doubao-seed-tts-3.0');
+  assert.equal(sent.text, 'hello volcengine');
 });
 
 test('TTS: NO cross-provider silent fallback — upstream error returns structured provider/upstreamStatus/hint immediately', async () => {
@@ -405,13 +405,13 @@ test('TTS: provider-agnostic opus outputFormat maps per provider and rejects inv
       env,
       fetchImpl: async (url, init) => {
         volcCalls.push({ url, init });
-        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: fakeOgg.toString('base64') })}\n`; } };
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ event: 'audio', audio: fakeOgg.toString('base64') })}\n`; } };
       },
     },
   );
   assert.equal(volcRes.status, 200);
   assert.equal(volcRes.headers['Content-Type'], 'audio/ogg');
-  assert.equal(JSON.parse(volcCalls[0].init.body).req_params.audio_params.format, 'ogg_opus');
+  assert.equal(JSON.parse(volcCalls[0].init.body).output_format.format, 'ogg_opus');
 
   const invalidRes = await handlePostSpeechTts(
     makeReq({ memberId: 'owner', env, body: { text: 'bad format', provider: 'auto', outputFormat: 'flac' } }),
@@ -640,16 +640,17 @@ test('TTS: outputFormat "wav" alias maps cleanly for both Azure (riff-16khz-16bi
       env,
       fetchImpl: async (_url, init) => {
         volcPayload = JSON.parse(init.body);
-        const chunk = Buffer.from('RIFFwav').toString('base64');
-        return { ok: true, status: 200, async text() { return `${JSON.stringify({ code: 0, data: chunk })}\n`; } };
+        const chunk = Buffer.alloc(320, 0x11).toString('base64');
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ event: 'audio', audio: chunk })}\n`; } };
       },
     },
   );
   assert.equal(vcRes.status, 200);
   assert.equal(vcRes.headers['Content-Type'], 'audio/wav');
   assert.match(vcRes.headers['X-Speech-Latency-Ms'], /^\d+$/);
-  assert.equal(volcPayload.req_params.audio_params.format, 'wav');
-  assert.equal(volcPayload.req_params.audio_params.sample_rate, 16000);
+  assert.equal(volcPayload.output_format.format, 'pcm');
+  assert.equal(volcPayload.output_format.sample_rate, 16000);
+  assert.equal(Buffer.from(vcRes.body).subarray(0, 4).toString('ascii'), 'RIFF');
 });
 
 test('STT: single-speaker audio keeps plain formattedText without speaker prefix and honors diarization=false', async () => {
@@ -828,8 +829,10 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
   assert.equal(hostRes.jsonBody.token, 'volc-rt-fixture-key');
   assert.equal(hostRes.jsonBody.model, 'seed-asr-realtime-2.5-261225');
   assert.equal(hostRes.jsonBody.endpoint, 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime');
-  assert.equal(hostRes.jsonBody.ttsEndpoint, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
-  assert.equal(hostRes.jsonBody.defaultVoice, 'zh_female_cancan_mars_bigtts');
+  assert.equal(hostRes.jsonBody.ttsEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(hostRes.jsonBody.tts3HttpEndpoint, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(hostRes.jsonBody.tts3WsEndpoint, 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech');
+  assert.equal(hostRes.jsonBody.defaultVoice, 'multi_female_tuanzi_v3_uranus_bigtts');
 
   const guestRes = await handlePostSpeechToken(
     makeReq({ memberId: 'guest', env, body: { provider: 'volcengine' } }),
@@ -859,7 +862,7 @@ test('Token: issues Volcengine Realtime ASR credential, blocks non-owner members
   assert.match(unavailRes.jsonBody.error, /HTTP 403/);
 });
 
-test('Volcengine single API Key mode powers v3 HTTP TTS (seed-tts-2.0 for uranus voices) without legacy App ID/Token', async () => {
+test('Volcengine single API Key mode powers 3.0 HTTP TTS and auto-maps legacy 1.0/2.0 voices to default 3.0 voice', async () => {
   const env = makeEnv();
   const store = await makeConfiguredVaultStore(env, {
     azure: null,
@@ -876,14 +879,14 @@ test('Volcengine single API Key mode powers v3 HTTP TTS (seed-tts-2.0 for uranus
       store,
       env,
       fetchImpl: async (url, init) => {
-        assert.equal(url, 'https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+        assert.equal(url, 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming');
         ttsHeaders = init.headers;
         ttsBody = JSON.parse(init.body);
         return {
           ok: true,
           status: 200,
           async text() {
-            return `${JSON.stringify({ code: 0, data: ttsChunk1 })}\n${JSON.stringify({ code: 0, data: ttsChunk2 })}\n${JSON.stringify({ code: 20000000, message: 'OK' })}\n`;
+            return `${JSON.stringify({ event: 'audio', audio: ttsChunk1 })}\n${JSON.stringify({ event: 'audio', audio: ttsChunk2 })}\n${JSON.stringify({ event: 'final' })}\n`;
           },
         };
       },
@@ -891,8 +894,9 @@ test('Volcengine single API Key mode powers v3 HTTP TTS (seed-tts-2.0 for uranus
   );
   assert.equal(ttsRes.status, 200);
   assert.equal(ttsHeaders['X-Api-Key'], 'volc-single-api-key');
-  assert.equal(ttsHeaders['X-Api-Resource-Id'], 'seed-tts-2.0');
-  assert.equal(ttsBody.req_params.speaker, 'zh_female_vv_uranus_bigtts');
+  assert.equal(ttsHeaders['X-Api-Resource-Id'], undefined);
+  assert.equal(ttsBody.model_id, 'doubao-seed-tts-3.0');
+  assert.equal(ttsBody.text, '你好火山');
   assert.equal(Buffer.from(ttsRes.body).toString('utf8'), 'mp3-part-1-part-2');
 });
 

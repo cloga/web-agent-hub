@@ -12,7 +12,7 @@ const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
 const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
-const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
+const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 
 const VOLCENGINE_ALLOWED_EXACT_HOSTS = new Set(['openspeech.bytedance.com']);
 const VOLCENGINE_ALLOWED_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);

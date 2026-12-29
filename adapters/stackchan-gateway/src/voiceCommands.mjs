@@ -16,12 +16,10 @@ const VOICE_PRESETS = Object.freeze({
     { id: 'multi_male_taocheng_v3_uranus_bigtts', label: '小天 3.0', gender: 'male' },
     { id: 'multi_female_wenrouxiaoya_v3_uranus_bigtts', label: '温柔小雅 3.0', gender: 'female' },
     { id: 'multi_male_yangguangqingnian_v3_uranus_bigtts', label: '阳光青年 3.0', gender: 'male' },
-    { id: 'zh_female_tianmeixiaoyuan_moon_bigtts', label: '甜美小源', gender: 'female' },
-    { id: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛', gender: 'male' },
-    { id: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思', gender: 'female' },
-    { id: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎', gender: 'male' },
-    { id: 'zh_female_wanwanxiaohe_moon_bigtts', label: '湾湾小何', gender: 'female' },
-    { id: 'zh_male_yuanboxiaoshu_moon_bigtts', label: '渊博小叔', gender: 'male' },
+    { id: 'multi_female_wenroushunv_v3_uranus_bigtts', label: '温柔淑女 3.0', gender: 'female' },
+    { id: 'multi_male_kailangdidi_v3_uranus_bigtts', label: '开朗弟弟 3.0', gender: 'male' },
+    { id: 'multi_female_chunribu_v3_uranus_bigtts', label: '春日部姐姐 3.0', gender: 'female' },
+    { id: 'multi_male_jamie_v3_uranus_bigtts', label: 'Jamie 3.0', gender: 'male' },
   ]),
 });
 
