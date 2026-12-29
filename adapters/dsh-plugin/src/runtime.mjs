@@ -506,8 +506,8 @@ export function createCordisRunner(ctx) {
     }
   }
 
-  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools, turnBound, agent = null) {
-    hubToolRegistry.register(toolsSvc, dshSessionId, hubTools, turnBound, agent);
+  function registerHubToolsOnRegistry(toolsSvc, dshSessionId, hubTools, turnBound, agent = null, scopeCtx = null) {
+    hubToolRegistry.register(toolsSvc, dshSessionId, hubTools, turnBound, agent, scopeCtx);
   }
 
   async function applyDshPermissionPolicy(agent, dshSessionId, policy) {
@@ -611,7 +611,7 @@ export function createCordisRunner(ctx) {
         await withAbortSignal(() => live.whenIdle(), interactiveSignal);
       }
       const liveTools = resolveAgentToolsService(live);
-      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound, live);
+      registerHubToolsOnRegistry(liveTools, dshSessionId, hubTools, turnBound, live, live.ctx || null);
       const { effectiveReasoningEffort, effortFallback } = applyModelSelection(live);
       const permissionResult = await applyDshPermissionPolicy(live, dshSessionId, permissionPolicy);
       if (options.onSettingsApplied) {
@@ -629,7 +629,7 @@ export function createCordisRunner(ctx) {
       ...(effectiveSelection ? { agentOptions: effectiveSelection } : {}),
       ...(hasPresets || hasHubTools
         ? {
-          setup: async (agentCtx) => {
+          setup: async (agentCtx, agent) => {
             if (hasPresets) {
               const currentPresets = getService('agentPresets');
               if (currentPresets && typeof currentPresets.mount === 'function') {
@@ -638,7 +638,7 @@ export function createCordisRunner(ctx) {
             }
             if (hasHubTools && agentCtx) {
               const agentTools = (typeof agentCtx.get === 'function' ? agentCtx.get('tools') : undefined) || agentCtx.tools;
-              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools, turnBound);
+              registerHubToolsOnRegistry(agentTools, dshSessionId, hubTools, turnBound, agent || null, agentCtx);
             }
           },
         }
