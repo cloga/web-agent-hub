@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const QueueManager = require('../../web/queue-manager');
+const HubQueueCollapse = require('../../web/queue-collapse');
 const source = fs.readFileSync(path.join(__dirname, '../../web/app.js'), 'utf8');
 const turn = (id, sessionId = 'a', extra = {}) => ({ id, sessionId, prompt: id, attachments: [], ...extra });
 const snapshot = (sessionId, queueVersion, queuedTurns = [], extra = {}) =>
@@ -1445,6 +1446,307 @@ test('real loadMessages skips cloud queuedTurns overwrite for Pure Relay session
 
   await context.loadMessages('s_relay_poll', { isPoll: true });
   assert.equal(accepted.length, 0, 'cloud empty queuedTurns must not clobber Pure Relay queue state');
+});
+
+test('HubQueueCollapse.toggle updates optimistically, suppresses stale polls, retries transient 503 silently, and never calls alert', async () => {
+  const toasts = [];
+  const alerts = [];
+  let renders = 0;
+  const calls = [];
+  const state = {
+    activeSessionId: 's1',
+    queuedTurns: [turn('q1', 's1'), turn('q2', 's1')],
+    queueCollapsed: false,
+  };
+  let responder = async () => snapshot('s1', 2, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true });
+  const renderQueueBanner = () => { renders += 1; };
+  const isTransientNetworkError = (err) => Number(err?.status || 0) >= 502 && Number(err?.status || 0) <= 504;
+  const showMsgActionToast = (msg) => toasts.push(msg);
+  const queueRequest = async (sessionId, method, itemId, body) => {
+    calls.push({ sessionId, method, itemId, body });
+    return responder(sessionId, method, itemId, body);
+  };
+  const toggleOpts = (sessionId = 's1') => ({
+    state,
+    sessionId,
+    queueRequest,
+    renderQueueBanner,
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  });
+  const context = actualFunctions(['applyQueueSnapshot'], {
+    state,
+    queueEdit: null,
+    HubQueueCollapse,
+    alert: (msg) => alerts.push(msg),
+    renderQueueBanner,
+  });
+
+  // 1. Optimistic collapse + stale poll suppression + transient 503 silent retry succeeds
+  let releaseFirst;
+  let attempts = 0;
+  responder = () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Promise((_resolve, reject) => {
+        releaseFirst = () => {
+          const err = new Error('Queue is busy updating');
+          err.status = 503;
+          reject(err);
+        };
+      });
+    }
+    return Promise.resolve(snapshot('s1', 3, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true }));
+  };
+  const p1 = HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, true, 'toggles immediately before network completes');
+  // Stale poll with same items & old queueCollapsed:false must not flicker UI back open
+  context.applyQueueSnapshot(snapshot('s1', 2, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: false }));
+  assert.equal(state.queueCollapsed, true, 'stale poll suppressed while PATCH in flight');
+  releaseFirst();
+  await p1;
+  assert.equal(attempts, 2);
+  assert.equal(state.queueCollapsed, true);
+  assert.deepEqual(toasts, [], 'silent transient retry emits no toast on success');
+  assert.deepEqual(alerts, []);
+
+  // 2. Persistent 503 keeps local state and shows non-blocking toast instead of alert
+  responder = async () => {
+    const err = new Error('Service unavailable');
+    err.status = 503;
+    throw err;
+  };
+  await HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, false, 'keeps local expanded state on transient 503');
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /已本地展开队列，暂未同步到云端/);
+  assert.deepEqual(alerts, []);
+
+  // 3. Deterministic 403 reverts optimistic toggle and shows non-blocking toast
+  toasts.length = 0;
+  responder = async () => {
+    const err = new Error('只读观战会话不能修改队列。');
+    err.status = 403;
+    throw err;
+  };
+  await HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, false, 'deterministic 403 reverts optimistic toggle');
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /无法更新队列折叠状态/);
+  assert.deepEqual(alerts, []);
+
+  // 4. New item appended mid-flight overrides pending collapse (auto-expand wins)
+  let resolveSlow;
+  responder = () => new Promise((resolve) => { resolveSlow = resolve; });
+  const pSlow = HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, true);
+  context.applyQueueSnapshot(snapshot('s1', 4, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: false }));
+  assert.equal(state.queueCollapsed, false, 'new item append overrides in-flight collapse');
+  resolveSlow(snapshot('s1', 5, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true }));
+  await pSlow;
+  assert.equal(state.queueCollapsed, false, 'stale in-flight resolve cannot re-collapse after append');
+
+  // 5. Rapid double-toggle: serialized single-flight PATCHes through real createServerQueue + idempotent server short-circuit
+  let serverVersion = 10;
+  let serverCollapsed = false;
+  const inFlightPatches = [];
+  let maxConcurrentPatches = 0;
+  let activePatches = 0;
+  const patchOrder = [];
+  const state2 = {
+    activeSessionId: 's_race',
+    queuedTurns: [turn('q1', 's_race'), turn('q2', 's_race')],
+    queueCollapsed: false,
+  };
+  let context2;
+  const realQueue = QueueManager.createServerQueue({
+    api: (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      patchOrder.push(body.queueCollapsed);
+      activePatches += 1;
+      maxConcurrentPatches = Math.max(maxConcurrentPatches, activePatches);
+      return new Promise((resolve) => {
+        inFlightPatches.push(() => {
+          activePatches -= 1;
+          // Mirror backend idempotent short-circuit (api/src/lib/sessionQueue.js)
+          if (serverCollapsed !== body.queueCollapsed) {
+            serverCollapsed = body.queueCollapsed;
+            serverVersion += 1;
+          }
+          resolve(snapshot('s_race', serverVersion, [turn('q1', 's_race'), turn('q2', 's_race')], {
+            queueCollapsed: serverCollapsed,
+          }));
+        });
+      });
+    },
+    onSnapshot: (snap) => context2.applyQueueSnapshot(snap),
+    uuid: () => 'race-win',
+  });
+  context2 = actualFunctions(['applyQueueSnapshot'], {
+    state: state2,
+    queueEdit: null,
+    HubQueueCollapse,
+    renderQueueBanner: () => {},
+  });
+  realQueue.accept(snapshot('s_race', serverVersion, [turn('q1', 's_race'), turn('q2', 's_race')], { queueCollapsed: false }));
+
+  const raceOpts = {
+    state: state2,
+    sessionId: 's_race',
+    queueRequest: (sid, method, itemId, body) => realQueue.request(sid, method, itemId, body),
+    renderQueueBanner: () => {},
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  };
+  const d1 = HubQueueCollapse.toggle(raceOpts); // false -> true
+  assert.equal(state2.queueCollapsed, true);
+  assert.equal(inFlightPatches.length, 1);
+  const d2 = HubQueueCollapse.toggle(raceOpts); // true -> false while PATCH #1 is in flight
+  assert.equal(d2, d1, 'second toggle joins single-flight sync instead of sending concurrent PATCH');
+  assert.equal(state2.queueCollapsed, false);
+  assert.equal(inFlightPatches.length, 1, 'no concurrent second PATCH emitted');
+  // Resolve PATCH #1 (server commits true @ v11) -> UI stays false, worker immediately sends PATCH #2 (false)
+  inFlightPatches.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(state2.queueCollapsed, false, 'PATCH #1 completion does not flicker UI back to true');
+  assert.equal(inFlightPatches.length, 1, 'serialized PATCH #2 emitted after PATCH #1 settled');
+  inFlightPatches.shift()();
+  await d1;
+  assert.equal(maxConcurrentPatches, 1);
+  assert.deepEqual(patchOrder, [true, false]);
+  assert.equal(serverCollapsed, false);
+  assert.equal(state2.queueCollapsed, false);
+
+  // 6. Rapid triple-toggle (false -> true -> false -> true): PATCH #1 already achieves desired true; no redundant PATCH #2
+  patchOrder.length = 0;
+  const t1 = HubQueueCollapse.toggle(raceOpts); // false -> true
+  HubQueueCollapse.toggle(raceOpts); // true -> false
+  HubQueueCollapse.toggle(raceOpts); // false -> true
+  assert.equal(state2.queueCollapsed, true);
+  assert.equal(inFlightPatches.length, 1);
+  inFlightPatches.shift()();
+  await t1;
+  assert.deepEqual(patchOrder, [true]);
+  assert.equal(serverCollapsed, true);
+  assert.equal(state2.queueCollapsed, true);
+
+  // 7. Supersession mid-flight (append auto-expands at v12 while PATCH #1 v11 is delayed) -> re-collapse starts new chain and MUST emit PATCH #2
+  serverVersion = 10;
+  serverCollapsed = false;
+  let serverTurns = [turn('q1', 's_sup'), turn('q2', 's_sup')];
+  const supPatches = [];
+  const supSent = [];
+  let failNextSup403 = false;
+  const state3 = {
+    activeSessionId: 's_sup',
+    queuedTurns: serverTurns.slice(),
+    queueCollapsed: false,
+  };
+  let context3;
+  const supQueue = QueueManager.createServerQueue({
+    api: (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      supSent.push(body.queueCollapsed);
+      return new Promise((resolve, reject) => {
+        if (failNextSup403) {
+          failNextSup403 = false;
+          const err = new Error('forbidden');
+          err.status = 403;
+          reject(err);
+          return;
+        }
+        // Snapshot the response version at commit time (server may advance before response arrives)
+        if (serverCollapsed !== body.queueCollapsed) {
+          serverCollapsed = body.queueCollapsed;
+          serverVersion += 1;
+        }
+        const committedSnap = snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: serverCollapsed });
+        supPatches.push(() => resolve(committedSnap));
+      });
+    },
+    onSnapshot: (snap) => context3.applyQueueSnapshot(snap),
+    uuid: () => 'sup-win',
+  });
+  context3 = actualFunctions(['applyQueueSnapshot'], {
+    state: state3,
+    queueEdit: null,
+    HubQueueCollapse,
+    renderQueueBanner: () => {},
+  });
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  const supOpts = {
+    state: state3,
+    sessionId: 's_sup',
+    queueRequest: (sid, method, itemId, body) => supQueue.request(sid, method, itemId, body),
+    renderQueueBanner: () => {},
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  };
+  const s1 = HubQueueCollapse.toggle(supOpts); // false -> true; commits v11 on server, response delayed
+  assert.equal(state3.queueCollapsed, true);
+  assert.equal(supPatches.length, 1);
+  // Newer server append arrives (v12, queueCollapsed: false) superseding pending collapse
+  serverTurns = [turn('q1', 's_sup'), turn('q2', 's_sup'), turn('q3', 's_sup')];
+  serverCollapsed = false;
+  serverVersion = 12;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  assert.equal(state3.queueCollapsed, false);
+  // User clicks collapse again while stale PATCH #1 (v11) is still in flight
+  const s2 = HubQueueCollapse.toggle(supOpts); // false -> true (new chainId)
+  assert.equal(s2, s1);
+  assert.equal(state3.queueCollapsed, true);
+  // Delayed PATCH #1 (v11) resolves -> MUST NOT satisfy new chain; worker emits PATCH #2 (true -> v13)
+  supPatches.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(supSent.length, 2, 'new chain after supersession must emit PATCH #2');
+  assert.equal(supPatches.length, 1);
+  supPatches.shift()();
+  await s1;
+  assert.deepEqual(supSent, [true, true]);
+  assert.equal(serverVersion, 13);
+  assert.equal(serverCollapsed, true);
+  assert.equal(state3.queueCollapsed, true);
+
+  // 8. Supersession + double-toggle + 403 on PATCH #2: stale PATCH #1 must not clobber post-supersession originCollapsed (false)
+  serverCollapsed = false;
+  serverVersion = 20;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  supSent.length = 0;
+  const r1 = HubQueueCollapse.toggle(supOpts); // false -> true (v21 delayed)
+  serverTurns = [...serverTurns, turn('q4', 's_sup')];
+  serverCollapsed = false;
+  serverVersion = 22;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  HubQueueCollapse.toggle(supOpts); // false -> true (chain 2, originCollapsed: false)
+  HubQueueCollapse.toggle(supOpts); // true -> false (chain 2, desired: false, originCollapsed: false)
+  failNextSup403 = true;
+  supPatches.shift()(); // delayed PATCH #1 resolves -> must NOT set chain 2 originCollapsed to true
+  await r1;
+  assert.equal(state3.queueCollapsed, false, '403 rollback restores post-supersession originCollapsed (false), not stale PATCH #1 true');
+
+  // 9. First PATCH fails with 403 while user already clicked second toggle -> stale failure skipped, second desired synced
+  let rejectFirst;
+  let callNum = 0;
+  responder = (_sid, _method, _itemId, body) => {
+    callNum += 1;
+    if (callNum === 1) return new Promise((_res, rej) => { rejectFirst = rej; });
+    return Promise.resolve(snapshot('s1', 6, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: body.queueCollapsed }));
+  };
+  const firstToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // false -> true
+  assert.equal(state.queueCollapsed, true);
+  const secondToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // true -> false
+  assert.equal(secondToggle, firstToggle);
+  assert.equal(state.queueCollapsed, false);
+  const e403 = new Error('stale');
+  e403.status = 403;
+  rejectFirst(e403);
+  await firstToggle;
+  assert.equal(state.queueCollapsed, false);
+  assert.equal(callNum, 2);
+  assert.ok(renders > 0);
 });
 
 

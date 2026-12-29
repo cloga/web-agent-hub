@@ -766,7 +766,7 @@ async function submitInteractiveSessionTurn(store, session, member, body) {
       },
     };
   } catch (error) {
-    return errorResponse(error);
+    return errorResponse(error, { method: 'POST' });
   }
 }
 
@@ -1374,6 +1374,7 @@ async function authorizeQueue(request) {
 }
 
 const { handleRelayOnlyQueueCommand } = require('../lib/relaySessionQueue');
+const { isQueueCollapseToggle, queueErrorResponse: errorResponse } = require('../lib/sessionQueueHttp');
 
 async function readBody(request, optional = false) {
   try {
@@ -1383,29 +1384,23 @@ async function readBody(request, optional = false) {
   } catch { if (optional && !request.body) return {}; throw new QueueError(400, 'Invalid JSON body.'); }
 }
 
-function errorResponse(error) {
-  if (!(error instanceof QueueError)) console.error('[session.queue] Operation failed.', error.message);
-  return {
-    status: error instanceof QueueError ? error.status : 503,
-    headers: { 'Cache-Control': 'no-store' },
-    jsonBody: { error: error instanceof QueueError ? error.message : 'Queue operation could not complete; refresh and retry with the same clientItemId.', ...(error instanceof QueueError && error.code ? { code: error.code } : {}) },
-  };
-}
-
 async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false } = {}) {
+  const method = operation || request.method;
+  let isCollapseToggle = false;
   try {
     const { store, member, sessionId: requestedSessionId, session: requestedSession, nodeMap } = await authorizeQueue(request);
     let sessionId = requestedSessionId;
     let session = requestedSession;
     const service = serviceFor(store);
-    const method = operation || request.method;
     if (method !== 'GET' && await isReadonlyWatchSession(store, session)) throw new QueueError(403, 'Imported Copilot Desktop sessions are readonly watch sessions; create a new web session.');
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     if (method !== 'GET' && require('../lib/directPhase').isArchivedDirectPhase(session)) return require('../lib/directPhase').archivedDirectPhaseResponse(session);
     if (await require('../lib/cloudAgentSanitizers').isRelayOnlyTarget(store, session)) {
+      const itemId = sanitizeId(request.params?.itemId);
       const body = method === 'GET' ? null : (suppliedBody || await readBody(request, method === 'DELETE' || method === 'STEER'));
+      isCollapseToggle = isQueueCollapseToggle(method, itemId, body);
       const resyncRequestId = typeof request.query?.get === 'function' ? String(request.query.get('resyncRequestId') || '').trim().slice(0, 128) : '';
-      return handleRelayOnlyQueueCommand({ store, session, sessionId, member, method, itemId: sanitizeId(request.params?.itemId), body, nodeMap, resyncRequestId });
+      return handleRelayOnlyQueueCommand({ store, session, sessionId, member, method, itemId, body, nodeMap, resyncRequestId });
     }
     let phase;
     const postBody = method === 'POST' ? suppliedBody || await readBody(request) : null;
@@ -1472,7 +1467,9 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       };
     }
     const body = postBody || suppliedBody || await readBody(request, method === 'DELETE');
-    await service.mutate(sessionId, member, method, itemId, body);
+    isCollapseToggle = isQueueCollapseToggle(method, itemId, body);
+    const mutatedSnapshot = await service.mutate(sessionId, member, method, itemId, body);
+    if (isCollapseToggle) return withAutomaticPhase({ status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: mutatedSnapshot }, phase);
     if (method === 'POST' && steerOnEnqueue) {
       const clientItemId = String(body.clientItemId);
       const current = await store.getSession(sessionId);
@@ -1493,7 +1490,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       jsonBody: queueSnapshot(await store.getSession(sessionId)),
     }, phase);
   } catch (error) {
-    return errorResponse(error);
+    return errorResponse(error, { method, isCollapseToggle });
   }
 }
 

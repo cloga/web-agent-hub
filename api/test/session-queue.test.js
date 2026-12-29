@@ -107,6 +107,8 @@ test('new appends expand the queue across windows but retries preserve a later c
 
   const folded = await setCollapsed();
   const broadcasts = f.events.length;
+  assert.deepEqual(await setCollapsed(), folded);
+  assert.equal(f.events.length, broadcasts, 'idempotent collapse should not re-write or re-broadcast');
   assert.deepEqual(await f.add('second'), folded);
   assert.equal(f.events.length, broadcasts);
 

@@ -500,6 +500,7 @@ function createQueueService({
             ...(keepImmediateInput ? {} : { queueDispatch: null }),
           };
         } else if (method === 'PATCH' && typeof body.queueCollapsed === 'boolean') {
+          if (Boolean(latest.queueCollapsed) === body.queueCollapsed) return { abort: true };
           patch = { queueCollapsed: body.queueCollapsed };
         } else {
           throw new QueueError(400, 'queueCollapsed must be a boolean.');
