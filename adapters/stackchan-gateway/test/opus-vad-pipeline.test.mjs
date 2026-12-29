@@ -30,7 +30,7 @@ function makePcm16Tone(amplitude, sampleCount = 960) {
   return buf;
 }
 
-function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-01' }) {
+function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-01', replyPing = false }) {
   return new Promise((resolve, reject) => {
     const qs = new URLSearchParams({ deviceId }).toString();
     const wsKey = crypto.randomBytes(16).toString('base64');
@@ -38,6 +38,7 @@ function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-0
     const emitter = new EventEmitter();
     const textMessages = [];
     const binaryMessages = [];
+    const pingPayloads = [];
     let upgraded = false;
     let recvBuf = Buffer.alloc(0);
 
@@ -66,6 +67,12 @@ function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-0
           const copy = Buffer.from(payload);
           binaryMessages.push(copy);
           emitter.emit('binary', copy);
+        } else if (opcode === 0x9) {
+          const copy = Buffer.from(payload);
+          pingPayloads.push(copy);
+          if (replyPing && !socket.destroyed && socket.writable) {
+            socket.write(encodeWsFrame(0xa, copy, { masked: true }));
+          }
         }
       }
     };
@@ -98,6 +105,7 @@ function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-0
         resolve({
           textMessages,
           binaryMessages,
+          pingPayloads,
           sendJson(obj) {
             socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
           },
@@ -1438,4 +1446,118 @@ test('continuation regression guards: initialSpeechDetected preserves raw prefix
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(volcSessions.length, sessionsBeforeWake + 1, 'deferred Volcengine session must wake for pre-window frames on listen:stop');
   assert.equal(gateway.getStatus().telemetry.sttErrors, 0);
+});
+
+test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cleanly and completes live PONG turns', async (t) => {
+  const speechPcm = makePcm16Tone(4000, 960);
+  const quietPcm = Buffer.alloc(960 * 2);
+  let failStt = false;
+  const hubTurns = [];
+  const ttsCalls = [];
+
+  const audioCodec = {
+    async decodeOpusToPcm16(chunks) {
+      return chunks.some((c) => c[1] === 0x66) ? speechPcm : quietPcm;
+    },
+    async encodeAudioToOpus() {
+      return [Buffer.from([0xf8, 0x21, 0x22])];
+    },
+  };
+  const speechProvider = {
+    provider: 'hub',
+    configured: true,
+    async transcribe() {
+      if (failStt) throw new Error('simulated transient stt error');
+      return { text: '先进芯片制造商', confidence: 0.96 };
+    },
+    async synthesize(text) {
+      ttsCalls.push(text);
+      return { audio: Buffer.from('ID3\x03fake-mp3'), contentType: 'audio/mpeg' };
+    },
+  };
+  const hubClient = {
+    async sendTurn(sessionId, payload) {
+      hubTurns.push({ sessionId, ...payload });
+      return { turnId: `turn_${hubTurns.length}` };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: '全球先进的芯片制造商主要有台积电。' };
+    },
+    async stopTurn() {},
+  };
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    defaultSessionId: 's_liveness',
+    pipelineMode: 'agent',
+    speechProvider,
+    hubClient,
+    audioCodec,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    inactivityProbeTimeoutMs: 120,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 2000, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 180 },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  // Case A: Dead half-open socket (replyPing: false) -> inactivity probe times out -> 0 Hub turns, 0 TTS, socket closed
+  const deadDev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-dead-1', replyPing: false });
+  t.after(() => deadDev.close());
+  deadDev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await deadDev.waitForJson((m) => m.type === 'hello');
+  deadDev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await deadDev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  deadDev.sendBinary(Buffer.alloc(32, 0x66));
+  deadDev.sendBinary(Buffer.alloc(32, 0x66));
+
+  const deadDeadline = Date.now() + 2000;
+  while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < deadDeadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(gateway.getStatus().connectedDevices.length, 0, 'dead half-open socket must be closed by liveness probe');
+  assert.ok(deadDev.pingPayloads.length >= 1, 'gateway must send WS PING probe on inactivity');
+  assert.equal(hubTurns.length, 0, 'dead socket must NOT dispatch Hub turn');
+  assert.equal(ttsCalls.length, 0, 'dead socket must NOT blind-synthesize TTS');
+  assert.equal(gateway.getStatus().telemetry.sttErrors, 0);
+
+  // Case B: Dead half-open socket when STT throws -> must still await probe and skip error TTS / sttErrors
+  failStt = true;
+  const deadSttErrDev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-dead-2', replyPing: false });
+  t.after(() => deadSttErrDev.close());
+  deadSttErrDev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await deadSttErrDev.waitForJson((m) => m.type === 'hello');
+  deadSttErrDev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await deadSttErrDev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
+  deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
+
+  const dead2Deadline = Date.now() + 2000;
+  while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < dead2Deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(gateway.getStatus().connectedDevices.length, 0);
+  assert.equal(ttsCalls.length, 0, 'must NOT blind-speak STT error message into dead socket');
+  assert.equal(gateway.getStatus().telemetry.sttErrors, 0, 'dead socket disconnect must not inflate sttErrors');
+  failStt = false;
+
+  // Case C: Live socket (replyPing: true) -> inactivity probe receives PONG -> Hub turn + TTS succeed normally
+  const liveDev = await connectWsClient({ port: addr.port, path: '/ws', token: 'dev-tok', deviceId: 'm5-live', replyPing: true });
+  t.after(() => liveDev.close());
+  liveDev.sendJson({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await liveDev.waitForJson((m) => m.type === 'hello');
+  liveDev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await liveDev.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  liveDev.sendBinary(Buffer.alloc(32, 0x66));
+  liveDev.sendBinary(Buffer.alloc(32, 0x66));
+
+  await liveDev.waitForJson((m) => m.type === 'stt' && m.text === '先进芯片制造商');
+  await liveDev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('台积电'));
+  await liveDev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.ok(liveDev.pingPayloads.length >= 1, 'live inactivity turn must still run probeAlive PING');
+  assert.equal(hubTurns.length, 1);
+  assert.equal(ttsCalls.length, 1);
+  assert.equal(gateway.getStatus().connectedDevices.length, 1);
 });

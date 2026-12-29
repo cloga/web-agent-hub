@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createDownlinkPacer } from './audioCodec.mjs';
+import { createDownlinkPacer, DEFAULT_LEAD_IN_SILENCE_MS, buildLeadInSilencePcm16 } from './audioCodec.mjs';
 
 const OGG_CAPTURE = Buffer.from('OggS', 'ascii');
 const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
@@ -311,6 +311,7 @@ export async function streamDirectTtsToDevice({
   signal = null,
   pacing = true,
   prebufferFrames = 5,
+  leadInSilenceMs = pacing ? DEFAULT_LEAD_IN_SILENCE_MS : 0,
   drain = false,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
@@ -381,13 +382,16 @@ export async function streamDirectTtsToDevice({
     let producerError = null;
     const pumpPromise = (async () => {
       try {
+        let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
         for await (const pcmChunk of streamRes.chunks) {
           if (isStaleOrAborted() || streamAbort.signal.aborted) {
             if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
             encoder.abort();
             return;
           }
-          await encoder.writePcm(pcmChunk);
+          const outChunk = leadInPending.length > 0 && pcmChunk?.length > 0 ? Buffer.concat([leadInPending, pcmChunk]) : pcmChunk;
+          if (leadInPending.length > 0 && pcmChunk?.length > 0) leadInPending = Buffer.alloc(0);
+          await encoder.writePcm(outChunk);
         }
         encoder.endInput();
       } catch (err) {
@@ -518,6 +522,7 @@ export function createBidirectionalTtsDownlinkSession({
   signal = null,
   pacing = true,
   prebufferFrames = 5,
+  leadInSilenceMs = pacing ? DEFAULT_LEAD_IN_SILENCE_MS : 0,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
   onFallbackNeeded = null,
@@ -656,12 +661,12 @@ export function createBidirectionalTtsDownlinkSession({
         let producerError = null;
         const feedPcm = (async () => {
           try {
+            let leadInPending = buildLeadInSilencePcm16(encOpts.inputSampleRate, encOpts.inputChannels, leadInSilenceMs);
             for await (const pcmChunk of session) {
-              if (aborted || isStaleOrAborted() || sessionAbort.signal.aborted) {
-                teardownNow(true);
-                return;
-              }
-              await encoder.writePcm(pcmChunk);
+              if (aborted || isStaleOrAborted() || sessionAbort.signal.aborted) { teardownNow(true); return; }
+              const outChunk = leadInPending.length > 0 && pcmChunk?.length > 0 ? Buffer.concat([leadInPending, pcmChunk]) : pcmChunk;
+              if (leadInPending.length > 0 && pcmChunk?.length > 0) leadInPending = Buffer.alloc(0);
+              await encoder.writePcm(outChunk);
             }
             encoder.endInput();
           } catch (err) {

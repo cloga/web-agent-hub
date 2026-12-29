@@ -293,6 +293,27 @@ export function isWavBuffer(buf) {
   );
 }
 
+export const DEFAULT_TTS_START_AUDIO_DELAY_MS = 120;
+export const DEFAULT_LEAD_IN_SILENCE_MS = 100;
+
+export function buildLeadInSilencePcm16(sampleRate = 16000, channels = 1, durationMs = DEFAULT_LEAD_IN_SILENCE_MS) {
+  const safeMs = Number.isFinite(Number(durationMs)) ? Math.max(0, Math.min(500, Math.floor(Number(durationMs)))) : 0;
+  if (safeMs <= 0) return Buffer.alloc(0);
+  const safeSr = Math.max(8000, Math.min(48000, Math.floor(Number(sampleRate) || 16000)));
+  const safeCh = Math.max(1, Math.min(2, Math.floor(Number(channels) || 1)));
+  const samples = Math.round((safeSr * safeMs) / 1000);
+  return Buffer.alloc(samples * safeCh * 2);
+}
+
+export async function waitForTtsStartSettle(ttsStartedAt, minDelayMs = DEFAULT_TTS_START_AUDIO_DELAY_MS, signal = null, sleepImpl = defaultSleep) {
+  const targetMs = Number.isFinite(Number(minDelayMs)) ? Math.max(0, Math.min(1000, Math.floor(Number(minDelayMs)))) : 0;
+  if (targetMs <= 0 || signal?.aborted) return 0;
+  const elapsed = Number.isFinite(ttsStartedAt) && ttsStartedAt > 0 ? Math.max(0, Date.now() - ttsStartedAt) : 0;
+  const remaining = Math.max(0, targetMs - elapsed);
+  if (remaining > 0) await abortableSleep(remaining, signal, sleepImpl);
+  return remaining;
+}
+
 function abortableSleep(ms, signal, sleepImpl = defaultSleep) {
   const waitMs = Math.max(0, Number(ms) || 0);
   if (waitMs <= 0 || signal?.aborted) return Promise.resolve();

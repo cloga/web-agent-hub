@@ -1,12 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { extractSpokenSentences, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences } from './spokenFilter.mjs';
-import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
-import {
-  canUseDirectStreamingTts,
-  streamDirectTtsToDevice,
-  canUseBidirectionalTts,
-  createBidirectionalTtsDownlinkSession,
-} from './streamingTtsPipe.mjs';
+import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
+import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 
 export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
@@ -25,6 +20,8 @@ export function createStreamingSpeaker({
   audioCodec = null,
   downlinkPacing = true,
   downlinkPrebufferFrames = 5,
+  ttsStartAudioDelayMs = downlinkPacing ? DEFAULT_TTS_START_AUDIO_DELAY_MS : 0,
+  leadInSilenceMs = undefined,
   hardwareCtrl = null,
   lastDiagnostics = null,
   preservePrimaryError = false,
@@ -57,7 +54,8 @@ export function createStreamingSpeaker({
   let ttsFirstMs = null;
 
   const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
-  const internalAbort = new AbortController();
+  const internalAbort = new AbortController(), settleAbort = new AbortController();
+  internalAbort.signal.addEventListener('abort', () => { if (!settleAbort.signal.aborted) settleAbort.abort(internalAbort.signal.reason); }, { once: true });
   const onExternalAbort = () => {
     if (!internalAbort.signal.aborted) internalAbort.abort(signal?.reason || new Error('Aborted'));
     notifyWorker();
@@ -93,6 +91,7 @@ export function createStreamingSpeaker({
     logger,
     pacing: downlinkPacing,
     prebufferFrames: downlinkPrebufferFrames,
+    ...(leadInSilenceMs !== undefined ? { leadInSilenceMs } : {}),
   };
   let enqueuedSentences = 0;
   let coalesceBuf = '';
@@ -118,7 +117,8 @@ export function createStreamingSpeaker({
           if (isStaleEpoch()) return false;
           bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
           if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_start', bidiSubtitle));
-          return true;
+          await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
+          return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
         },
         onFirstPacket: ({ firstPacketMs }) => {
           if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
@@ -195,10 +195,11 @@ export function createStreamingSpeaker({
     audioEpoch = nextEpoch;
     startedTts = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
-    const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
-    hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
-    device.conn.sendJson(buildEmotionMessage(spokenEmotion));
+    // Send tts:start FIRST so firmware schedules SetDeviceState(Speaking) + ResetDecoder() before LVGL lock work.
     device.conn.sendJson(buildTtsState('start'));
+    const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
+    device.conn.sendJson(buildEmotionMessage(spokenEmotion));
+    hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false });
   }
 
   function ensureTtsStopped() {
@@ -270,6 +271,7 @@ export function createStreamingSpeaker({
               try {
                 const streamOut = await streamDirectTtsToDevice({
                   ...downlinkOpts,
+                  ...(firstAudioAt !== null ? { leadInSilenceMs: 0 } : {}),
                   device,
                   text: item.sentence,
                   synthOpts,
@@ -285,7 +287,8 @@ export function createStreamingSpeaker({
                     if (isStaleEpoch()) return false;
                     device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
                     sentenceStarted = true;
-                    return true;
+                    await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, streamCtrl.signal);
+                    return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
                   },
                   onFirstPacket: ({ firstPacketMs }) => {
                     if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
@@ -335,6 +338,8 @@ export function createStreamingSpeaker({
             if (prepared.error) {
               recordTtsFailure(prepared.error);
             } else if (prepared.audio?.length > 0) {
+              await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
+              if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
               if (firstAudioAt === null) firstAudioAt = Date.now();
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
                 ...downlinkOpts,
@@ -487,6 +492,7 @@ export function createStreamingSpeaker({
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
+    if (!settleAbort.signal.aborted) settleAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));
     bidi?.interrupt?.();
     if (activeStreamAbort && !activeStreamAbort.signal.aborted) {
       activeStreamAbort.abort(new Error('Mid-turn streaming suppressed by tool execution'));

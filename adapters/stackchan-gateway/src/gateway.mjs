@@ -557,6 +557,7 @@ export function createStackChanGateway(options = {}) {
 
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
+    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}),
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, releaseDialogFocus, resumeAutoListening,
     startContinuationWatch, stopContinuationWatch, resetContinuationState, computePreSttMergePlan, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),

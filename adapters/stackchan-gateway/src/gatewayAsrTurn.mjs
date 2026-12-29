@@ -66,6 +66,7 @@ export function createGatewayAsrTurnHandler({
   maxKeyframesPerTurn,
   voicePromptHint,
   deepModel = '',
+  inactivityProbeTimeoutMs = 1500,
   downlinkPacing,
   downlinkPrebufferFrames,
   supportsStackChanFrames,
@@ -127,7 +128,7 @@ export function createGatewayAsrTurnHandler({
     }
   };
 
-  async function runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt }) {
+  async function runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt, livenessProbePromise = null }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
     let wavLen = 0;
@@ -289,6 +290,10 @@ export function createGatewayAsrTurnHandler({
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
+      if (livenessProbePromise) {
+        const alive = await livenessProbePromise;
+        if (!alive || abortController.signal.aborted || device.conn.readyState !== 'open') return { aborted: true };
+      }
       telemetry.sttErrors += 1;
       const errProvider = String(err?.provider || lastAttemptedAsr || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
       recordAsrFailureOnce(errProvider, err);
@@ -396,6 +401,9 @@ export function createGatewayAsrTurnHandler({
     const turnStartedAt = Date.now();
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
+    const livenessProbePromise = vadReason === 'inactivity' && typeof device?.conn?.probeAlive === 'function'
+      ? device.conn.probeAlive({ timeoutMs: inactivityProbeTimeoutMs, signal: abortController.signal }).catch(() => false)
+      : null;
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '';
     let resolvedTranscript = '';
@@ -496,13 +504,24 @@ export function createGatewayAsrTurnHandler({
         }
       }
       if (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession)) {
-        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, abortController, turnStartedAt });
+        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, abortController, turnStartedAt, livenessProbePromise });
         if (sttOut.aborted || sttOut.failed || continuationTriggered) return;
         ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary } = sttOut);
       } else {
         effectiveAsrSession?.abort?.();
       }
       if (abortController.signal.aborted || continuationTriggered) return;
+
+      if (livenessProbePromise) {
+        const alive = await livenessProbePromise;
+        if (!alive || abortController.signal.aborted || continuationTriggered || device.conn.readyState !== 'open') {
+          if (!continuationTriggered && (device.conn.readyState !== 'open' || (!alive && !abortController.signal.aborted))) {
+            logger?.warn?.(`[stackchan-gateway] Aborting inactivity turn: device ${device.id} failed liveness probe (half-open disconnect)`);
+          }
+          resetIfOwner();
+          return;
+        }
+      }
 
       const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
       if (isNoiseOrEmpty && savedPrefix) {
