@@ -142,6 +142,7 @@ async function wakeOrWriteBackDecisionSource({
   viaHost = false,
   alreadyResolved = false,
   approvalDispatched = false,
+  questionDispatched = false,
   enqueueSessionTurnImpl = null,
 }) {
   if (viaHost || alreadyResolved) {
@@ -160,7 +161,7 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
-      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : 'skipped',
+      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : (questionDispatched ? 'question_dispatched' : 'skipped'),
     };
   }
 
@@ -173,19 +174,20 @@ async function wakeOrWriteBackDecisionSource({
       turnDispatched: false,
       turnQueued: false,
       wakeTurnId: '',
-      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : 'skipped',
+      sessionWakeStatus: approvalDispatched ? 'approval_dispatched' : (questionDispatched ? 'question_dispatched' : 'skipped'),
     };
   }
 
   const content = formatDecisionWriteBackContent(item);
 
-  // Runtime approval hooks already wake the blocked turn via turn.approval_decision;
+  // Runtime approval and live question hooks already wake the blocked turn via realtime frames;
   // dismissed items intentionally record an audit line without waking the Agent.
-  if (item.approvalId || item.status === 'dismissed') {
+  const isLiveQuestionHandled = Boolean(item.questionId && !item.questionTimedOut && questionDispatched);
+  if (item.approvalId || isLiveQuestionHandled || item.status === 'dismissed') {
     const writeBackOk = await appendPassiveWriteBack(store, session, member, item.sourceSessionId, content);
     const sessionWakeStatus = item.approvalId
       ? (approvalDispatched ? 'approval_dispatched' : (writeBackOk ? 'write_back_only' : 'skipped'))
-      : (writeBackOk ? 'dismissed' : 'skipped');
+      : (isLiveQuestionHandled ? 'question_dispatched' : (writeBackOk ? 'dismissed' : 'skipped'));
     return {
       writeBackOk,
       turnDispatched: false,

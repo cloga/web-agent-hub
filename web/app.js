@@ -10797,6 +10797,7 @@
       renderQuestion();
       renderSessions();
       scheduleLiveStreamRender({ isRoom: activeIsRoom, turnId: env.turnId });
+      window.HumanDecisionsUi?.refresh?.({ silent: true });
     } else if (env.type === 'turn.done') {
       setSessionSyncing(false);
       if (activeIsRoom) {
@@ -11066,6 +11067,7 @@
     renderHosts();
     state.autoScrollPinned = true;
     renderApproval();
+    syncPendingQuestionFromInbox(sessionId);
     renderQuestion();
     renderStreamingControls();
     renderMessages({ forceScroll: true });
@@ -13227,6 +13229,19 @@
       updateQuestionSubmitState();
     }
   }
+
+  function syncPendingQuestionFromInbox(sessionId = state.activeSessionId) {
+    if (!sessionId || typeof window.HumanDecisionsUi?.findPendingQuestionForSession !== 'function') return;
+    const found = window.HumanDecisionsUi.findPendingQuestionForSession(sessionId);
+    if (found && state.pendingQuestion?.questionId !== found.questionId) {
+      state.pendingQuestion = { ...found, hostId: found.hostId || state.selectedHostId, drafts: {} };
+      renderQuestion();
+    } else if (!found && state.pendingQuestion?.questionId && window.HumanDecisionsUi.getState?.().decisions?.some((d) => d?.questionId === state.pendingQuestion.questionId && d.status !== 'pending')) {
+      state.pendingQuestion = null;
+      renderQuestion();
+    }
+  }
+  window.HumanDecisionsUi?.onSync?.(() => syncPendingQuestionFromInbox());
 
   if (els.questionSubmitBtn) {
     els.questionSubmitBtn.addEventListener('click', () => sendQuestionAnswer({ cancelled: false }));

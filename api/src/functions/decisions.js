@@ -88,6 +88,8 @@ async function handleCreateHumanDecision(request) {
     sourceTurnId: body.sourceTurnId || body.turnId || '',
     sourceSessionTitle: body.sourceSessionTitle || caller.session?.title || '',
     approvalId: caller.viaHost ? body.approvalId : '',
+    questionId: caller.viaHost ? body.questionId : '',
+    questionPayload: caller.viaHost ? body.questionPayload : null,
     hostId: caller.viaHost ? (caller.hostId || '') : '',
     title: body.title,
     summary: body.summary,
@@ -240,6 +242,56 @@ async function handleResolveHumanDecision(
     }
   }
 
+  let questionDispatched = false;
+  if (!viaHost && !alreadyResolved && item.questionId && item.hostId && !item.questionTimedOut) {
+    try {
+      const node = typeof store.getAgentNode === 'function' ? await store.getAgentNode(item.hostId) : null;
+      let canDispatchQuestion = canMemberAccessAgentNode(member, item.hostId, node);
+      if (canDispatchQuestion && item.sourceSessionId) {
+        const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
+        canDispatchQuestion = Boolean(
+          session
+          && !session.archivedAt
+          && session.hostId === item.hostId
+          && canMemberAccessSession(member, session, node),
+        );
+      }
+      if (canDispatchQuestion) {
+        const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
+        const firstQuestion = item.questionPayload?.questions?.[0] || null;
+        const qId = firstQuestion?.id || 'ask_user';
+        const isDismissed = item.status === 'dismissed';
+        const isCustom = item.chosenOption?.id === 'custom';
+        const chosenLabel = item.chosenOption?.label || item.chosenOption?.id || '';
+        const answers = isDismissed ? [] : [{
+          id: qId,
+          selected: !isCustom && chosenLabel ? [chosenLabel] : [],
+          ...(item.note ? { custom: item.note } : (isCustom && chosenLabel ? { custom: chosenLabel } : {})),
+        }];
+        const dispatch = await dispatchFn({
+          group: hostGroup(item.hostId),
+          message: buildEnvelope(
+            EVENT_TYPES.TURN_QUESTION_ANSWER,
+            {
+              questionId: item.questionId,
+              cancelled: isDismissed,
+              answers,
+              fromInbox: true,
+            },
+            {
+              sessionId: item.sourceSessionId || undefined,
+              hostId: item.hostId,
+              turnId: item.sourceTurnId || undefined,
+            },
+          ),
+        });
+        questionDispatched = Boolean(dispatch?.sent);
+      }
+    } catch {
+      questionDispatched = false;
+    }
+  }
+
   const wake = await wakeOrWriteBackDecisionSource({
     store,
     request,
@@ -248,6 +300,7 @@ async function handleResolveHumanDecision(
     viaHost,
     alreadyResolved,
     approvalDispatched,
+    questionDispatched,
     enqueueSessionTurnImpl,
   });
 
@@ -260,6 +313,7 @@ async function handleResolveHumanDecision(
       writeBackOk: wake.writeBackOk,
       alreadyResolved,
       approvalDispatched,
+      questionDispatched,
       turnDispatched: wake.turnDispatched,
       turnQueued: wake.turnQueued,
       sessionWakeStatus: wake.sessionWakeStatus,

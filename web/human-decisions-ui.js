@@ -267,6 +267,17 @@
     return drawerRefs;
   }
 
+  function findPendingQuestionForSession(sessionId) {
+    if (!sessionId) return null;
+    const d = state.decisions.find((item) => item && item.status === 'pending' && item.questionId && !item.questionTimedOut
+      && item.sourceSessionId === sessionId && Array.isArray(item.questionPayload?.questions) && item.questionPayload.questions.length > 0);
+    return d ? { questionId: d.questionId, turnId: d.sourceTurnId || '', hostId: d.hostId || '', questions: d.questionPayload.questions } : null;
+  }
+
+  const syncListeners = new Set();
+  const emitPendingQuestionSync = () => { for (const fn of syncListeners) { try { fn(); } catch {} } };
+  const onSync = (fn) => (typeof fn === 'function' ? (syncListeners.add(fn), () => syncListeners.delete(fn)) : () => {});
+
   function jumpToSourceSession(sessionId) {
     if (!sessionId) return;
     if (typeof root.dispatchEvent === 'function' && typeof root.CustomEvent === 'function') {
@@ -539,6 +550,7 @@
         : countPending(list);
       updateBadge();
       if (state.open) renderDrawer();
+      emitPendingQuestionSync();
       return data;
     } catch {
       return null;
@@ -654,6 +666,8 @@
           feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒原会话 Agent`;
         } else if (data.sessionWakeStatus === 'queued' || data.turnQueued) {
           feedbackMsg = `已提交决策：${decisionLabel}，已排入原会话队列等待 Agent 处理`;
+        } else if (data.sessionWakeStatus === 'question_dispatched' || data.questionDispatched) {
+          feedbackMsg = `已将回答发送给助手：${decisionLabel}`;
         } else if (data.sessionWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
           feedbackMsg = `已提交决策：${decisionLabel}，已通知 Agent 继续执行`;
         } else if (data.sessionWakeStatus === 'write_back_only') {
@@ -662,6 +676,7 @@
       }
       setFeedback('success', feedbackMsg);
       if (state.open) renderDrawer();
+      emitPendingQuestionSync();
       return data;
     } catch {
       setFeedback('error', '网络异常，提交决策失败');
@@ -760,6 +775,8 @@
     close,
     reset,
     getState,
+    findPendingQuestionForSession,
+    onSync,
   };
 
   if (document.readyState === 'loading') {

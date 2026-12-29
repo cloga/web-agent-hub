@@ -134,6 +134,40 @@ function evictResolvedIfNeeded(items, incomingDecision = null) {
   return true;
 }
 
+function sanitizeQuestionPayload(raw) {
+  if (!isPlainObject(raw) || !Array.isArray(raw.questions)) return null;
+  const out = [];
+  for (const q of raw.questions.slice(0, 5)) {
+    if (!isPlainObject(q)) continue;
+    const id = typeof q.id === 'string' ? sanitizeId(q.id.slice(0, 60)) : '';
+    const question = cleanMultiline(q.question || '').slice(0, 400);
+    if (!id || !question) continue;
+    const header = cleanSingleLine(q.header || '').slice(0, 80);
+    const detail = cleanMultiline(q.detail || '').slice(0, 300);
+    const options = Array.isArray(q.options)
+      ? q.options.slice(0, 8).map((opt) => {
+        if (!isPlainObject(opt)) return null;
+        const label = cleanSingleLine(opt.label || '').slice(0, 80);
+        if (!label) return null;
+        const description = cleanSingleLine(opt.description || '').slice(0, 140);
+        return description ? { label, description } : { label };
+      }).filter(Boolean)
+      : [];
+    out.push({
+      id,
+      ...(header ? { header } : {}),
+      question,
+      ...(detail ? { detail } : {}),
+      options,
+      multiSelect: Boolean(q.multiSelect),
+      allowCustom: q.allowCustom !== false,
+    });
+  }
+  if (out.length === 0) return null;
+  const payload = { questions: out };
+  return JSON.stringify(payload).length <= 4000 ? payload : { questions: out.slice(0, 1) };
+}
+
 async function createHumanDecision(store, input = {}) {
   const {
     memberId,
@@ -141,6 +175,8 @@ async function createHumanDecision(store, input = {}) {
     sourceTurnId = '',
     sourceSessionTitle = '',
     approvalId = '',
+    questionId = '',
+    questionPayload = null,
     hostId = '',
     title,
     summary,
@@ -185,6 +221,8 @@ async function createHumanDecision(store, input = {}) {
   const safeSourceSessionId = sanitizeId(sourceSessionId || '');
   const safeSourceTurnId = sanitizeId(sourceTurnId || '');
   const safeApprovalId = typeof approvalId === 'string' ? sanitizeId(approvalId.slice(0, 80)) : '';
+  const safeQuestionId = typeof questionId === 'string' ? sanitizeId(questionId.slice(0, 80)) : '';
+  const safeQuestionPayload = safeQuestionId ? sanitizeQuestionPayload(questionPayload) : null;
   const safeHostId = typeof hostId === 'string' ? sanitizeId(hostId.slice(0, 80)) : '';
   const cleanSessionTitle = cleanSingleLine(sourceSessionTitle).slice(0, 120);
   const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -203,9 +241,17 @@ async function createHumanDecision(store, input = {}) {
         }
         continue;
       }
+      if (safeQuestionId && existing.questionId) {
+        if (existing.questionId === safeQuestionId) {
+          return { ok: true, deduplicated: true, decision: structuredClone(existing) };
+        }
+        continue;
+      }
       if (
         !safeApprovalId &&
         !existing.approvalId &&
+        !safeQuestionId &&
+        !existing.questionId &&
         (existing.sourceSessionId || '') === safeSourceSessionId &&
         existing.title === cleanTitle &&
         (existing.headSha || '') === shaCheck.value
@@ -223,6 +269,8 @@ async function createHumanDecision(store, input = {}) {
       sourceTurnId: safeSourceTurnId,
       sourceSessionTitle: cleanSessionTitle,
       ...(safeApprovalId ? { approvalId: safeApprovalId } : {}),
+      ...(safeQuestionId ? { questionId: safeQuestionId } : {}),
+      ...(safeQuestionPayload ? { questionPayload: safeQuestionPayload } : {}),
       ...(safeHostId ? { hostId: safeHostId } : {}),
       title: cleanTitle,
       summary: cleanSummary,
@@ -303,8 +351,8 @@ async function resolveHumanDecision(store, input = {}) {
   }
 
   const cleanAction = String(action || 'resolve').trim().toLowerCase();
-  if (cleanAction !== 'resolve' && cleanAction !== 'dismiss') {
-    return { ok: false, status: 400, error: 'action must be resolve or dismiss.' };
+  if (cleanAction !== 'resolve' && cleanAction !== 'dismiss' && cleanAction !== 'mark_expired') {
+    return { ok: false, status: 400, error: 'action must be resolve, dismiss, or mark_expired.' };
   }
 
   if (note !== undefined && note !== null && typeof note !== 'string') {
@@ -333,7 +381,7 @@ async function resolveHumanDecision(store, input = {}) {
       const scopeHostId = sanitizeId(hostScope.hostId || '');
       const scopeSessionId = sanitizeId(hostScope.sessionId || '');
       if (
-        !existing.approvalId ||
+        (!existing.approvalId && !existing.questionId) ||
         !scopeHostId ||
         !scopeSessionId ||
         existing.hostId !== scopeHostId ||
@@ -342,16 +390,27 @@ async function resolveHumanDecision(store, input = {}) {
         return {
           ok: false,
           status: 403,
-          error: 'Host may only sync-close its own approval-bound session decisions.',
+          error: 'Host may only sync-close its own approval- or question-bound session decisions.',
         };
       }
+    } else if (cleanAction === 'mark_expired') {
+      return { ok: false, status: 403, error: 'Only the originating host may mark a question expired.' };
     }
     if (existing.status !== 'pending') {
       return { ok: true, alreadyResolved: true, item: structuredClone(existing) };
     }
 
     let next;
-    if (cleanAction === 'dismiss') {
+    if (cleanAction === 'mark_expired') {
+      if (!existing.questionId) {
+        return { ok: false, status: 400, error: 'mark_expired is only valid for question-bound decisions.' };
+      }
+      next = {
+        ...existing,
+        questionTimedOut: true,
+        questionTimedOutAt: nowIso,
+      };
+    } else if (cleanAction === 'dismiss') {
       next = {
         ...existing,
         status: 'dismissed',
@@ -365,13 +424,16 @@ async function resolveHumanDecision(store, input = {}) {
       const matched = Array.isArray(existing.options)
         ? existing.options.find((opt) => opt && opt.id === cleanOptionId)
         : null;
-      if (!matched) {
+      if (!matched && !(existing.questionId && !cleanOptionId && cleanNote)) {
         return { ok: false, status: 400, error: 'Invalid optionId for this decision.' };
       }
+      const chosenOption = matched
+        ? { ...matched }
+        : { id: 'custom', label: cleanNote.slice(0, 60), style: 'primary' };
       next = {
         ...existing,
         status: 'resolved',
-        chosenOption: { ...matched },
+        chosenOption,
         note: cleanNote,
         resolvedBy: member.memberId,
         resolvedAt: nowIso,
