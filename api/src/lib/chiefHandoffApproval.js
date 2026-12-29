@@ -269,6 +269,7 @@ async function createDeferredChiefHandoffApproval(store, {
     decisionId,
     status: 'pending_approval',
     handoffTurnId: '',
+    results: [],
     createdAt: nowIso,
     approvedAt: '',
     approvedBy: '',
@@ -409,7 +410,19 @@ async function resolveChiefHandoffApproval({
       note: '已在原会话处理',
       action: 'resolve',
     }).catch(() => null);
-    if (res?.ok && !res.alreadyResolved) {
+    const shouldReconcileWake = Boolean(
+      res?.ok
+      && (
+        !res.alreadyResolved
+        || (
+          normalizedDecision === 'allowed-once'
+          && res.item?.status === 'resolved'
+          && res.item?.chosenOption?.id === 'allowed-once'
+          && (wakeStatus === 'dispatched' || wakeStatus === 'queued')
+        )
+      ),
+    );
+    if (shouldReconcileWake) {
       await recordHumanDecisionWake(store, {
         decisionId: run.decisionId,
         wakeStatus,
@@ -422,7 +435,7 @@ async function resolveChiefHandoffApproval({
   if (normalizedDecision !== 'allowed-once') {
     const rejectNonce = `rej_${crypto.randomBytes(6).toString('hex')}`;
     const rejected = await store.mutateSuperMasterRun(cleanRunId, (latest) => {
-      if (!latest || (latest.status !== 'pending_approval' && latest.status !== 'dispatch_failed')) return null;
+      if (!latest || latest.status !== 'pending_approval') return null;
       return {
         ...latest,
         status: 'rejected',

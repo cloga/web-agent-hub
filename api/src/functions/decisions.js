@@ -72,6 +72,15 @@ async function dispatchChiefHandoffDecision(store, member, item, { sendToGroupIm
       wakeError: '',
     };
   }
+  if (res.ok && res.status === 'rejected') {
+    return {
+      authorized: true,
+      dispatched: false,
+      sessionWakeStatus: 'host_synced',
+      wakeTurnId: '',
+      wakeError: '',
+    };
+  }
   return {
     authorized,
     dispatched: false,
