@@ -10,6 +10,7 @@ const DEFAULT_RATE_LIMITS = Object.freeze({
   'speech.tts': 60,
   'speech.stt': 60,
   'speech.token': 30,
+  'vision.analyze': 30,
 });
 const BUDGET_WARNING_RATIO = 0.8;
 const BUDGET_SPEND_CACHE_TTL_MS = 10_000;

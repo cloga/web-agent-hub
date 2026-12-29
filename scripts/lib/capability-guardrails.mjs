@@ -86,7 +86,7 @@ export function verifyCapabilityArchitectureGuardrails(repoRoot) {
     if (!fs.existsSync(dir)) continue;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!ent.isFile() || !ent.name.endsWith('.js')) continue;
-      if (!/^(?:capability|speech|volcengineRealtimeProbe)/i.test(ent.name)) continue;
+      if (!/^(?:capability|speech|vision|volcengineRealtimeProbe)/i.test(ent.name)) continue;
       checkedGenericFiles += 1;
       const rel = path.relative(repoRoot, path.join(dir, ent.name)).replace(/\\/g, '/');
       const src = fs.readFileSync(path.join(dir, ent.name), 'utf8');
@@ -138,6 +138,26 @@ export function verifyCapabilityArchitectureGuardrails(repoRoot) {
   }
   if (!/recordCapabilityUsageSafe/.test(speechFnSrc)) {
     violations.push('api/src/functions/speech.js must record usage via recordCapabilityUsageSafe');
+  }
+
+  // 5. Vision capability registration & governance wiring guardrail
+  if (!registry.CAPABILITY_DOMAINS || !registry.CAPABILITY_DOMAINS['vision.analyze']) {
+    violations.push('api/src/lib/capabilityRegistry.js must register CAPABILITY_DOMAINS["vision.analyze"]');
+  }
+  const visionFnPath = path.join(repoRoot, 'api', 'src', 'functions', 'vision.js');
+  if (!fs.existsSync(visionFnPath)) {
+    violations.push('api/src/functions/vision.js is missing');
+  } else {
+    const visionFnSrc = fs.readFileSync(visionFnPath, 'utf8');
+    if (!/checkCapabilityRateLimit/.test(visionFnSrc)) {
+      violations.push('api/src/functions/vision.js must enforce checkCapabilityRateLimit');
+    }
+    if (!/evaluateCapabilityBudget/.test(visionFnSrc)) {
+      violations.push('api/src/functions/vision.js must enforce evaluateCapabilityBudget');
+    }
+    if (!/recordCapabilityUsageSafe/.test(visionFnSrc)) {
+      violations.push('api/src/functions/vision.js must record usage via recordCapabilityUsageSafe');
+    }
   }
 
   if (violations.length > 0) {

@@ -70,7 +70,7 @@ async function handleListCapabilityKeys(request, { store = null, env = process.e
   return respond(200, result);
 }
 
-async function handlePutCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now } = {}) {
+async function handlePutCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false, now } = {}) {
   const auth = requireOwnerMember(request, env);
   if (auth.error) return auth.error;
   const parsed = await parseJsonObjectBody(request);
@@ -89,6 +89,7 @@ async function handlePutCapabilityKey(request, { store = null, env = process.env
     ...(wsProbeImpl ? { wsProbeImpl } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(allowLoopbackWs === true ? { allowLoopbackWs: true } : {}),
+    ...(allowLoopbackHttp === true ? { allowLoopbackHttp: true } : {}),
     ...(now !== undefined ? { now } : {}),
   });
   if (!result.ok) {
@@ -102,7 +103,7 @@ async function handlePutCapabilityKey(request, { store = null, env = process.env
   return respond(200, result);
 }
 
-async function handleTestCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, now } = {}) {
+async function handleTestCapabilityKey(request, { store = null, env = process.env, fetchImpl, wsProbeImpl, timeoutMs, allowLoopbackWs = false, allowLoopbackHttp = false, now } = {}) {
   const auth = requireOwnerMember(request, env);
   if (auth.error) return auth.error;
   const parsed = await parseJsonObjectBody(request, { optional: true });
@@ -118,6 +119,7 @@ async function handleTestCapabilityKey(request, { store = null, env = process.en
     ...(wsProbeImpl ? { wsProbeImpl } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(allowLoopbackWs === true ? { allowLoopbackWs: true } : {}),
+    ...(allowLoopbackHttp === true ? { allowLoopbackHttp: true } : {}),
     ...(now !== undefined ? { now } : {}),
   });
   if (!result.ok) {

@@ -380,7 +380,7 @@ test('RBAC: GET/PUT/POST-test/DELETE require Owner role (401 unauthenticated, 40
   assert.equal(listRes.status, 200);
   assert.equal(listRes.headers['Cache-Control'], 'no-store');
   assert.equal(listRes.jsonBody.vaultReady, true);
-  assert.deepEqual(listRes.jsonBody.keys.map((k) => k.keyId), ['azure_speech', 'volcengine_speech', 'volcengine_billing', 'deepseek']);
+  assert.deepEqual(listRes.jsonBody.keys.map((k) => k.keyId), ['azure_speech', 'volcengine_speech', 'volcengine_billing', 'deepseek', 'vision_model']);
   assert.ok(listRes.jsonBody.keys.every((k) => k.builtIn === true && k.configured === false && k.source === 'none' && k.verified === null));
 });
 

@@ -32,6 +32,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/httpSecurity.mjs',
   'src/hubClient.mjs',
   'src/hubDeviceSync.mjs',
+  'src/hubPubSub.mjs',
   'src/index.mjs',
   'src/lanPresence.mjs',
   'src/logRing.mjs',

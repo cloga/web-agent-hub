@@ -12,6 +12,15 @@ const DEFAULT_AZURE_SPEECH_VOICE = 'zh-CN-XiaoxiaoNeural';
 
 const VOLCENGINE_ALLOWED_EXACT_HOSTS = Object.freeze(['openspeech.bytedance.com']);
 const VOLCENGINE_ALLOWED_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
+const FORBIDDEN_VISION_EXACT_HOSTS = Object.freeze(['localhost', 'home.arpa', 'localdomain']);
+const FORBIDDEN_VISION_HOST_SUFFIXES = Object.freeze([
+  '.localhost',
+  '.local',
+  '.internal',
+  '.lan',
+  '.home.arpa',
+  '.localdomain',
+]);
 const DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 const VOLCENGINE_REALTIME_MODELS = Object.freeze([
@@ -88,6 +97,14 @@ const CAPABILITY_DOMAINS = Object.freeze({
     providers: Object.freeze(['azure', 'volcengine']),
     volcengineAudience: 'authorized_speech_gateway_only',
   }),
+  'vision.analyze': Object.freeze({
+    id: 'vision.analyze',
+    modality: 'vision',
+    transport: 'http',
+    bounded: true,
+    route: 'POST /api/capabilities/vision/analyze',
+    providers: Object.freeze(['openai-compatible']),
+  }),
 });
 
 function isLoopbackHost(hostname) {
@@ -133,6 +150,40 @@ function parseVolcengineHttpsUrl(
     if (!u.hostname || u.username || u.password) return '';
     if (u.protocol === 'https:' && isAllowedVolcengineHostname(u.hostname)) return u.toString();
     if (allowLoopbackHttp === true && u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.toString();
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function isPublicVisionHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h || h.length > 253) return false;
+  if (net.isIP(h) !== 0 || isLoopbackHost(h)) return false;
+  if (!DNS_HOSTNAME_RE.test(h)) return false;
+  if (FORBIDDEN_VISION_EXACT_HOSTS.includes(h)) return false;
+  if (FORBIDDEN_VISION_HOST_SUFFIXES.some((suffix) => h.endsWith(suffix))) return false;
+  const tld = h.slice(h.lastIndexOf('.') + 1);
+  if (tld.length < 2 || /^\d+$/.test(tld)) return false;
+  return true;
+}
+
+function parseVisionBaseUrl(raw, { allowLoopbackHttp = false } = {}) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  try {
+    const u = new URL(value);
+    if (!u.hostname || u.username || u.password || u.search || u.hash) return '';
+    const schemeEnd = value.indexOf('://');
+    if (schemeEnd !== -1) {
+      const afterScheme = value.slice(schemeEnd + 3);
+      const pathStart = afterScheme.search(/[/?#\\]/);
+      const authority = pathStart === -1 ? afterScheme : afterScheme.slice(0, pathStart);
+      if (authority.includes('@')) return '';
+    }
+    const normalized = u.toString().replace(/\/+$/, '');
+    if (u.protocol === 'https:' && isPublicVisionHostname(u.hostname)) return normalized;
+    if (allowLoopbackHttp === true && u.protocol === 'http:' && isLoopbackHost(u.hostname)) return normalized;
     return '';
   } catch {
     return '';
@@ -195,8 +246,10 @@ module.exports = {
   SPEECH_VOICE_CATALOG,
   isLoopbackHost,
   isAllowedVolcengineHostname,
+  isPublicVisionHostname,
   parseVolcengineRealtimeUrl,
   parseVolcengineHttpsUrl,
+  parseVisionBaseUrl,
   isVolcengineTts3Voice,
   resolveVolcengineTts3Voice,
   inferTtsProviderFromVoice,

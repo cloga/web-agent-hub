@@ -9,11 +9,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 const CAPABILITY_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const PROVIDER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._:/-]{0,119}$/i;
 const FEATURE_TAG_RE = /^[a-z0-9][a-z0-9._:-]{0,47}$/i;
 const CONSUMER_PREFIXED_RE = /^(member|host|gateway):([a-zA-Z0-9][a-zA-Z0-9._-]{0,47})$/;
 const SECRET_PREFIX_RE = /^(?:sk-|ak-|eyJ|bearer[-_])/i;
-const SAFE_BUCKET_KEY_RE = /^(?:_overflow|[a-z0-9][a-z0-9._|:-]{3,220})$/i;
+const SAFE_BUCKET_KEY_RE = /^(?:_overflow|[a-z0-9][a-z0-9._|:/-]{3,280})$/i;
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_STANDALONE_CONSUMERS = new Set(['system', 'game_tts']);
 
@@ -23,6 +23,12 @@ const DISALLOWED_USAGE_FIELDS = Object.freeze(new Set([
   'transcript',
   'audio',
   'audioBase64',
+  'image',
+  'imageBase64',
+  'imageUrl',
+  'dataUrl',
+  'response',
+  'content',
   'apiKey',
   'token',
   'secret',
@@ -105,13 +111,15 @@ function sanitizeConsumer(raw, fallback = 'system') {
  * - Volcengine Realtime ASR: ¥1.0 / hour = audioDurationMs / 3_600_000 * 1.0
  * - Azure STT / ASR: ~¥7.2 / hour = audioDurationMs / 3_600_000 * 7.2
  * - TTS (Volcengine / Azure): ~¥0.00012 / char (¥1.2 / 10k chars)
+ * - Vision Analyze (OpenAI-compatible VLM): ~¥0.002 / call
  * - Token issuance: ¥0 (actual usage metered on speech calls / gateway deltas)
  */
-function estimateCapabilityCostCny({ capability = '', provider = '', units = 0, audioDurationMs = 0 } = {}) {
+function estimateCapabilityCostCny({ capability = '', provider = '', units = 0, audioDurationMs = 0, calls = 1 } = {}) {
   const cap = String(capability || '').trim().toLowerCase();
   const prov = String(provider || '').trim().toLowerCase();
   const safeUnits = Number.isFinite(Number(units)) && Number(units) > 0 ? Number(units) : 0;
   const safeDurationMs = Number.isFinite(Number(audioDurationMs)) && Number(audioDurationMs) > 0 ? Number(audioDurationMs) : 0;
+  const safeCalls = Number.isFinite(Number(calls)) && Number(calls) > 0 ? Math.trunc(Number(calls)) : 0;
 
   let cost = 0;
   if (cap === 'speech.tts' || cap.startsWith('speech.tts.')) {
@@ -123,6 +131,8 @@ function estimateCapabilityCostCny({ capability = '', provider = '', units = 0, 
       : (safeUnits > 0 ? safeUnits / 32 : 0);
     const ratePerHourCny = prov === 'volcengine' ? 1.0 : 7.2;
     cost = (effectiveMs / 3_600_000) * ratePerHourCny;
+  } else if (cap === 'vision.analyze' || cap.startsWith('vision.')) {
+    cost = safeCalls * 0.002;
   }
   return roundCostCny(cost);
 }
@@ -170,7 +180,7 @@ function sanitizeUsageEvent(raw, { now = Date.now(), defaultConsumer = 'system',
     : NaN;
   const estimatedCostCny = Number.isFinite(rawExplicitCost) && rawExplicitCost >= 0
     ? roundCostCny(Math.min(100_000, rawExplicitCost))
-    : estimateCapabilityCostCny({ capability, provider, units, audioDurationMs });
+    : estimateCapabilityCostCny({ capability, provider, units, audioDurationMs, calls });
 
   const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   return {
