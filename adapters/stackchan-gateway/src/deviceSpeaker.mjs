@@ -236,7 +236,10 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     }
   };
 
-  const sleepDevice = async (device, { screenOff = false, statusTimeoutMs = 1200 } = {}) => {
+  const sleepDevice = async (device, { screenOff = false, statusTimeoutMs = 1200, signal = null } = {}) => {
+    if (signal?.aborted || device?.conn?.readyState !== 'open') {
+      return { ok: false, aborted: Boolean(signal?.aborted), screenOff: Boolean(screenOff), restoreBrightness: null };
+    }
     stopPulse(device);
     sendMcpToolCall(device, 'self.robot.set_led_color', { red: 0, green: 0, blue: 0 });
     sendMcpToolCall(device, 'self.robot.set_head_angles', { yaw: 0, pitch: 0, speed: 150 });
@@ -245,16 +248,22 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     if (wantsScreenOff && device?.mcpSupported && device?.conn?.readyState === 'open') {
       let priorBrightness = null;
       try {
-        const statusRes = await getDeviceStatus(device, { timeoutMs: statusTimeoutMs });
+        const statusRes = await getDeviceStatus(device, { timeoutMs: statusTimeoutMs, ...(signal ? { signal } : {}) });
         if (statusRes?.ok) priorBrightness = statusRes.status?.screen?.brightness ?? null;
       } catch { /* best-effort snapshot */ }
-      restoreBrightness = rememberScreenOffForWake(device, priorBrightness);
-      setScreenBrightness(device, 0, { remember: false });
+      if (signal?.aborted || device?.conn?.readyState !== 'open') {
+        return { ok: false, aborted: Boolean(signal?.aborted), screenOff: wantsScreenOff, restoreBrightness: null };
+      }
+      const offRes = setScreenBrightness(device, 0, { remember: false });
+      if (offRes.ok) {
+        restoreBrightness = rememberScreenOffForWake(device, priorBrightness);
+      }
     }
     return { ok: true, screenOff: wantsScreenOff, restoreBrightness };
   };
 
-  const powerOffDevice = async (device, { delayMs = 1000, timeoutMs = 3000 } = {}) => {
+  const powerOffDevice = async (device, { delayMs = 1000, timeoutMs = 3000, signal = null } = {}) => {
+    if (signal?.aborted) return { ok: false, aborted: true, unsupported: false, error: 'Aborted' };
     const connErr = checkMcpOpen(device);
     if (connErr) return connErr;
     if (device.mcpTools instanceof Set && !device.mcpTools.has('self.system.power_off')) {
@@ -266,7 +275,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     const parsedDelay = parseNum(delayMs);
     const safeDelayMs = Math.max(0, Math.min(10000, Math.round(Number.isFinite(parsedDelay) ? parsedDelay : 1000)));
     try {
-      await mcpClient.callTool(device, 'self.system.power_off', { delay_ms: safeDelayMs }, { timeoutMs });
+      await mcpClient.callTool(device, 'self.system.power_off', { delay_ms: safeDelayMs }, { timeoutMs, ...(signal ? { signal } : {}) });
       return { ok: true };
     } catch (err) {
       const msg = err?.message || String(err);

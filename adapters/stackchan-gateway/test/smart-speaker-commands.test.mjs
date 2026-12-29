@@ -272,12 +272,13 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
   assert.deepEqual(s1.calls, [['sleep', { screenOff: false }]]);
   assert.deepEqual(s1.closed, [{ code: 1000, reason: 'sleep' }]);
 
-  // Night screen-off sleep
+  // Night screen-off sleep (must NOT emit 'sleepy' emotion, which latches stock firmware is_sleeping_)
   const s2 = makeCtx();
   const r2 = await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, s2.ctx);
   assert.deepEqual(r2, { handled: true, closedDevice: true });
   assert.equal(s2.spoken[0].text, '晚安，我先息屏休息啦，有事随时叫我。');
-  assert.equal(s2.spoken[0].emotion, 'sleepy');
+  assert.equal(s2.spoken[0].emotion, 'neutral');
+  assert.notEqual(s2.spoken[0].emotion, 'sleepy');
   assert.deepEqual(s2.calls, [['sleep', { screenOff: true }]]);
   assert.deepEqual(s2.closed, [{ code: 1000, reason: 'night_sleep' }]);
 
@@ -476,4 +477,56 @@ test('executeSmartSpeakerCommand guards abort, missing MCP support, mcpTools Set
   assert.match(spoken.at(-1), /暂不支持查询电量/);
   await executeSmartSpeakerCommand({ command: 'reminder', action: 'list' }, nonMcpCtx);
   assert.match(spoken.at(-1), /暂不支持本地提醒/);
+
+  // Abort mid-async MCP calls must prevent post-abort side effects (pendingPowerOff, setScreenBrightness, stopReminder loop)
+  const acPow = new AbortController();
+  const devAbPow = { id: 'sc-ab-pow', mcpSupported: true, mode: 'auto', conn: { readyState: 'open' } };
+  await executeSmartSpeakerCommand({ command: 'power', action: 'power_off_request' }, {
+    device: devAbPow,
+    signal: acPow.signal,
+    hardwareCtrl: {
+      discoverMcpTools: async (_d, opts) => { assert.equal(opts.signal, acPow.signal); acPow.abort(); return ['self.system.power_off']; },
+      deviceHasMcpTool: () => true,
+    },
+    speakToDevice: async (_d, t) => spoken.push(t),
+  });
+  assert.equal(devAbPow.pendingPowerOff, undefined, 'aborted power_off_request must not arm pendingPowerOff');
+
+  const acBr = new AbortController();
+  const abBrightCalls = [];
+  await executeSmartSpeakerCommand({ command: 'screen', action: 'brightness', delta: 20 }, {
+    device: { id: 'sc-ab-br', mcpSupported: true, conn: { readyState: 'open' } },
+    signal: acBr.signal,
+    hardwareCtrl: {
+      getDeviceStatus: async (_d, opts) => { assert.equal(opts.signal, acBr.signal); acBr.abort(); return { ok: true, status: { screen: { brightness: 50 } } }; },
+      setScreenBrightness: (_d, v) => { abBrightCalls.push(v); return { ok: true, brightness: v }; },
+    },
+    speakToDevice: async (_d, t) => spoken.push(t),
+  });
+  assert.deepEqual(abBrightCalls, [], 'aborted brightness query must not call setScreenBrightness');
+
+  const acRem = new AbortController();
+  const stoppedIds = [];
+  await executeSmartSpeakerCommand({ command: 'reminder', action: 'stop_all' }, {
+    device: { id: 'sc-ab-rem', mcpSupported: true, conn: { readyState: 'open' } },
+    signal: acRem.signal,
+    hardwareCtrl: {
+      getReminders: async () => ({ ok: true, reminders: [{ id: 1, message: 'a' }, { id: 2, message: 'b' }] }),
+      stopReminder: async (_d, id) => { stoppedIds.push(id); acRem.abort(); return { ok: true }; },
+    },
+    speakToDevice: async (_d, t) => spoken.push(t),
+  });
+  assert.deepEqual(stoppedIds, [1], 'aborted stop_all loop must stop issuing further stopReminder calls');
+
+  // Partial stop_all failure reports accurate stopped/failed counts
+  const partialSpoken = [];
+  await executeSmartSpeakerCommand({ command: 'reminder', action: 'stop_all' }, {
+    device: { id: 'sc-partial-rem', mcpSupported: true, conn: { readyState: 'open' } },
+    hardwareCtrl: {
+      getReminders: async () => ({ ok: true, reminders: [{ id: 1, message: 'a' }, { id: 2, message: 'b' }] }),
+      stopReminder: async (_d, id) => (id === 1 ? { ok: true } : { ok: false }),
+    },
+    speakToDevice: async (_d, t) => partialSpoken.push(t),
+  });
+  assert.equal(partialSpoken[0], '已取消 1 个提醒，另有 1 个取消失败。');
 });

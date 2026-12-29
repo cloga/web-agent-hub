@@ -423,4 +423,25 @@ test('createHardwareController: status, brightness memory + sleep/wake across re
   assert.equal(ctrl.rememberScreenOffForWake(silentSleepDev, 3), 10);
   const lowRestore = ctrl.restoreScreenOnWake(silentSleepDev);
   assert.deepEqual(lowRestore, { restored: true, brightness: 10 });
+
+  // sleepDevice({ screenOff: true, signal }) aborted mid-getDeviceStatus must NOT set brightness=0 or arm wakeRestoreBrightness
+  const { device: abortSleepDev, sent: abortSleepSent } = createMockDevice({ id: 'sc-abort-sleep' });
+  const sleepAc = new AbortController();
+  const sleepPending = ctrl.sleepDevice(abortSleepDev, { screenOff: true, statusTimeoutMs: 500, signal: sleepAc.signal });
+  setTimeout(() => sleepAc.abort(new Error('user barge-in')), 15);
+  const abortSleepRes = await sleepPending;
+  assert.equal(abortSleepRes.ok, false);
+  assert.equal(abortSleepRes.aborted, true);
+  assert.equal(abortSleepSent.some((m) => m.payload?.params?.name === 'self.screen.set_brightness'), false);
+  assert.deepEqual(ctrl.restoreScreenOnWake(abortSleepDev), { restored: false });
+
+  // sleepDevice({ screenOff: true }) if socket closes mid-getDeviceStatus must NOT arm wakeRestoreBrightness
+  const { device: closeSleepDev, sent: closeSleepSent } = createMockDevice({ id: 'sc-close-sleep' });
+  const closePending = ctrl.sleepDevice(closeSleepDev, { screenOff: true, statusTimeoutMs: 500 });
+  setTimeout(() => { closeSleepDev.conn.readyState = 'closed'; ctrl.clearDeviceMcp(closeSleepDev, 'closed'); }, 15);
+  const closeSleepRes = await closePending;
+  assert.equal(closeSleepRes.ok, false);
+  assert.equal(closeSleepSent.some((m) => m.payload?.params?.name === 'self.screen.set_brightness'), false);
+  closeSleepDev.conn.readyState = 'open';
+  assert.deepEqual(ctrl.restoreScreenOnWake(closeSleepDev), { restored: false });
 });

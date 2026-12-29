@@ -268,32 +268,42 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
   const isOpen = () => !signal?.aborted && device?.conn?.readyState === 'open';
   const type = cmd?.command || cmd?.type;
 
+  const sigOpt = signal ? { signal } : {};
+  const armPowerTransition = () => { if (device) device.powerTransitionUntil = Date.now() + 5000; };
+
   switch (type) {
     case 'power': {
       if (cmd.action === 'sleep') {
         const screenOff = Boolean(cmd.screenOff);
-        await say(screenOff ? '晚安，我先息屏休息啦，有事随时叫我。' : '好哒，我先休息啦，有事叫我。', screenOff ? 'sleepy' : 'happy');
+        armPowerTransition();
+        // Never emit 'sleepy' emotion: stock firmware SetEmotion("sleepy") latches is_sleeping_=true permanently.
+        await say(screenOff ? '晚安，我先息屏休息啦，有事随时叫我。' : '好哒，我先休息啦，有事叫我。', screenOff ? 'neutral' : 'happy');
         if (isOpen()) {
-          await safeHw(() => hardwareCtrl?.sleepDevice?.(device, { screenOff }), null);
-          await waitAbortable(sleepDelayMs, signal);
-          if (isOpen()) device.conn.close?.(1000, screenOff ? 'night_sleep' : 'sleep');
+          const sleepRes = await safeHw(() => hardwareCtrl?.sleepDevice?.(device, { screenOff, ...sigOpt }), null);
+          if (isOpen() && sleepRes?.aborted !== true) {
+            await waitAbortable(sleepDelayMs, signal);
+            if (isOpen()) device.conn.close?.(1000, screenOff ? 'night_sleep' : 'sleep');
+          }
         }
         return { handled: true, closedDevice: true };
       }
       if (cmd.action === 'reboot') {
         if (!device?.mcpSupported) { await say('当前设备暂不支持远程重启。'); return true; }
+        armPowerTransition();
         await say('好的，马上重启，稍等十几秒再叫我。');
         if (isOpen()) await safeHw(() => hardwareCtrl?.rebootDevice?.(device), null);
         return { handled: true, closedDevice: true };
       }
       if (cmd.action === 'power_off_request') {
         if (device?.mcpSupported && !(device.mcpTools instanceof Set) && typeof hardwareCtrl?.discoverMcpTools === 'function') {
-          await safeHw(() => hardwareCtrl.discoverMcpTools(device, { timeoutMs: 1500 }), null);
+          await safeHw(() => hardwareCtrl.discoverMcpTools(device, { timeoutMs: 1500, ...sigOpt }), null);
+          if (!isOpen()) return true;
         }
         if (!isPowerOffSupported(device, hardwareCtrl)) {
           await say('当前固件还不支持彻底关机，你可以先说晚安息屏休眠，或者升级到最新固件后再试。');
           return true;
         }
+        if (!isOpen()) return true;
         device.pendingPowerOff = { expiresAt: getNow().getTime() + POWER_OFF_CONFIRM_TTL_MS };
         await say('确定要彻底关机吗？关机后需要按电源键才能重新开机。');
         if (isOpen() && device.mode === 'auto' && typeof resumeAutoListening === 'function') resumeAutoListening(device);
@@ -301,10 +311,12 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
       }
       if (cmd.action === 'power_off_confirm') {
         if (device) device.pendingPowerOff = null;
+        armPowerTransition();
         await say('好的，正在关机，再见。');
         if (isOpen()) {
-          const res = await safeHw(() => hardwareCtrl?.powerOffDevice?.(device, { delayMs: 800 }), null);
-          if (res && !res.ok) {
+          const res = await safeHw(() => hardwareCtrl?.powerOffDevice?.(device, { delayMs: 800, ...sigOpt }), null);
+          if (res && !res.ok && isOpen()) {
+            if (device) device.powerTransitionUntil = 0;
             await say(res.unsupported ? '当前固件还不支持彻底关机，你可以说晚安息屏休眠。' : '关机指令发送失败，请稍后再试。', 'sad');
             return true;
           }
@@ -326,7 +338,8 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
         if (cmd.brightness !== undefined) {
           target = Math.max(0, Math.min(100, Math.round(Number(cmd.brightness))));
         } else {
-          const statusRes = await safeHw(() => hardwareCtrl?.getDeviceStatus?.(device, { timeoutMs: 1200 }), null);
+          const statusRes = await safeHw(() => hardwareCtrl?.getDeviceStatus?.(device, { timeoutMs: 1200, ...sigOpt }), null);
+          if (!isOpen()) return true;
           const rawB = statusRes?.ok ? (statusRes.status?.screen?.brightness ?? statusRes.status?.brightness) : null;
           const fallbackB = hardwareCtrl?.getRememberedBrightness?.(device, 80);
           const current = (rawB !== null && rawB !== undefined && Number.isFinite(Number(rawB)))
@@ -334,7 +347,9 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
             : (Number.isFinite(Number(fallbackB)) ? Number(fallbackB) : 80);
           target = Math.max(10, Math.min(100, Math.round(current + (Number(cmd.delta) || 0))));
         }
+        if (!isOpen()) return true;
         const res = await safeHw(() => hardwareCtrl?.setScreenBrightness?.(device, target), { ok: false, error: '执行失败' });
+        if (!isOpen()) return true;
         if (res && res.ok === false) { await say(`调节屏幕亮度失败：${res.error || '请稍后再试'}`, 'sad'); return true; }
         const applied = Number.isFinite(Number(res?.brightness)) ? Math.round(Number(res.brightness)) : target;
         await say(`屏幕亮度已调到 ${applied}%。`, 'happy');
@@ -343,6 +358,7 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
       if (cmd.action === 'theme') {
         if (!device?.mcpSupported) { await say('当前设备暂不支持切换屏幕主题。'); return true; }
         const res = await safeHw(() => hardwareCtrl?.setScreenTheme?.(device, cmd.theme), { ok: false, error: '执行失败' });
+        if (!isOpen()) return true;
         if (res && res.ok === false) { await say(`切换屏幕主题失败：${res.error || '请稍后再试'}`, 'sad'); return true; }
         await say(cmd.theme === 'dark' ? '已切换到深色模式。' : '已切换到浅色模式。', 'happy');
         return true;
@@ -356,7 +372,8 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
 
     case 'device_battery': {
       if (!device?.mcpSupported) { await say('当前设备暂不支持查询电量。'); return true; }
-      const res = await safeHw(() => hardwareCtrl?.getDeviceStatus?.(device), null);
+      const res = await safeHw(() => hardwareCtrl?.getDeviceStatus?.(device, sigOpt), null);
+      if (!isOpen()) return true;
       const bat = res?.ok ? res.status?.battery : null;
       const level = bat ? Number(bat.level) : NaN;
       if (!bat || !Number.isFinite(level)) { await say('暂时没查到电量信息，请稍后再试。'); return true; }
@@ -371,13 +388,15 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
     case 'reminder': {
       if (!device?.mcpSupported) { await say('当前设备暂不支持本地提醒。'); return true; }
       if (cmd.action === 'create') {
-        const res = await safeHw(() => hardwareCtrl?.createReminder?.(device, { durationSeconds: cmd.durationSeconds, message: cmd.message, repeat: false }), { ok: false, error: '执行失败' });
+        const res = await safeHw(() => hardwareCtrl?.createReminder?.(device, { durationSeconds: cmd.durationSeconds, message: cmd.message, repeat: false }, sigOpt), { ok: false, error: '执行失败' });
+        if (!isOpen()) return true;
         if (res && res.ok === false) { await say(`设置提醒失败：${res.error || '请稍后再试'}`, 'sad'); return true; }
         await say(`好的，已设好 ${formatDurationLabel(cmd.durationSeconds)} 后的提醒：${cmd.message}。`, 'happy');
         return true;
       }
       if (cmd.action === 'list' || cmd.action === 'stop_all') {
-        const res = await safeHw(() => hardwareCtrl?.getReminders?.(device));
+        const res = await safeHw(() => hardwareCtrl?.getReminders?.(device, sigOpt));
+        if (!isOpen()) return true;
         if (res && res.ok === false) { await say(`查询提醒失败：${res.error || '请稍后再试'}`, 'sad'); return true; }
         const list = Array.isArray(res?.reminders) ? res.reminders : (Array.isArray(res) ? res : []);
         if (list.length === 0) {
@@ -399,14 +418,19 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
         }
         let stopped = 0;
         for (const item of list) {
-          const r = await safeHw(() => hardwareCtrl?.stopReminder?.(device, item.id), { ok: false });
+          if (!isOpen()) return true;
+          const r = await safeHw(() => hardwareCtrl?.stopReminder?.(device, item.id, sigOpt), { ok: false });
           if (!r || r.ok !== false) stopped += 1;
         }
-        await say(stopped === 0 ? '取消提醒失败，请稍后再试。' : `好的，已取消全部 ${list.length} 个提醒。`, stopped === 0 ? 'sad' : 'happy');
+        if (!isOpen()) return true;
+        if (stopped === 0) await say('取消提醒失败，请稍后再试。', 'sad');
+        else if (stopped < list.length) await say(`已取消 ${stopped} 个提醒，另有 ${list.length - stopped} 个取消失败。`, 'neutral');
+        else await say(`好的，已取消全部 ${list.length} 个提醒。`, 'happy');
         return true;
       }
       if (cmd.action === 'stop') {
-        const res = await safeHw(() => hardwareCtrl?.stopReminder?.(device, cmd.id));
+        const res = await safeHw(() => hardwareCtrl?.stopReminder?.(device, cmd.id, sigOpt));
+        if (!isOpen()) return true;
         if (res && res.ok === false) { await say(`取消提醒失败：${res.error || '未找到该提醒'}`, 'sad'); return true; }
         await say('好的，已取消该提醒。', 'happy');
         return true;

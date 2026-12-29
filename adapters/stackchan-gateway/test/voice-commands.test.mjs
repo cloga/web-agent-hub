@@ -646,7 +646,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/deviceMcpClient.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/smartSpeakerCommands.mjs'));
 
-  function connectMcpDevice({ port, deviceIdHeader, tools = [], initialBrightness = 75, battery = { level: 68, charging: true } }) {
+  function connectMcpDevice({ port, deviceIdHeader, tools = [], initialBrightness = 75, battery = { level: 68, charging: true }, autoListenOnTtsStop = false }) {
     return new Promise((resolve, reject) => {
       const wsKey = crypto.randomBytes(16).toString('base64');
       const socket = net.connect(port, '127.0.0.1');
@@ -668,6 +668,10 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
       const handleInboundJson = (msg) => {
         textMessages.push(msg);
         emitter.emit('json', msg);
+        if (autoListenOnTtsStop && msg.type === 'tts' && msg.state === 'stop') {
+          // Real xiaozhi-esp32 auto-mode immediately re-enters listening after tts:stop
+          sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+        }
         if (msg.type === 'mcp' && msg.payload?.method) {
           const { id, method, params } = msg.payload;
           if (method === 'initialize') {
@@ -852,17 +856,40 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(dev1.mcpCalls.some((c) => c.name === 'self.system.power_off'), false);
 
-  // 5. Night screen-off sleep (晚安) -> LED off, head center, set_brightness(0), WS closed by server!
-  dev1.textMessages.length = 0;
-  dev1.sendJson({ type: 'listen', state: 'stop', text: '你好小智，晚安' });
-  await dev1.waitForClose();
-  assert.equal(dev1.isClosedByServer(), true);
-  assert.equal(dev1.getBrightness(), 0, 'night sleep must turn screen brightness to 0');
-  assert.ok(dev1.mcpCalls.some((c) => c.name === 'self.robot.set_led_color' && c.args.red === 0 && c.args.green === 0 && c.args.blue === 0));
-  assert.ok(dev1.mcpCalls.some((c) => c.name === 'self.robot.set_head_angles' && c.args.yaw === 0 && c.args.pitch === 0));
+  // 5. Night screen-off sleep (晚安) in real auto-mode (emits listen:start on tts:stop!) -> never emits 'sleepy', LED stays (0,0,0), brightness=0, WS closed cleanly!
+  const devAuto = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: baseTools, initialBrightness: 75, autoListenOnTtsStop: true });
+  t.after(() => devAuto.close());
+  devAuto.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devAuto.waitForJson((m) => m.type === 'hello');
+  devAuto.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devAuto.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devAuto.textMessages.length = 0;
+  devAuto.mcpCalls.length = 0;
+  devAuto.sendJson({ type: 'listen', state: 'stop', text: '你好小智，晚安' });
+  await devAuto.waitForClose();
+  assert.equal(devAuto.isClosedByServer(), true, 'auto-mode night sleep must close WS despite firmware listen:start after tts:stop');
+  assert.equal(devAuto.getBrightness(), 0, 'night sleep must turn screen brightness to 0');
+  assert.equal(devAuto.textMessages.some((m) => m.type === 'llm' && m.emotion === 'sleepy'), false, 'night sleep must NEVER emit sleepy emotion');
+  const lastLedNight = devAuto.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1);
+  assert.deepEqual(lastLedNight?.args, { red: 0, green: 0, blue: 0 }, 'LED must remain off (0,0,0) and not be overwritten blue by auto listen:start');
+  assert.ok(devAuto.mcpCalls.some((c) => c.name === 'self.robot.set_head_angles' && c.args.yaw === 0 && c.args.pitch === 0));
 
-  // 6. Reconnect with SAME Device-Id (now patched firmware exposing self.system.power_off) -> brightness auto-restored to 75!
-  const dev2 = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: [...baseTools, 'self.system.power_off'], initialBrightness: 0 });
+  // 5b. Light sleep (退下) in real auto-mode also closes WS cleanly without leaving LED blue
+  const devLight = await connectMcpDevice({ port: addr.port, deviceIdHeader: 'aa:bb:cc:dd:ee:02', tools: baseTools, initialBrightness: 60, autoListenOnTtsStop: true });
+  t.after(() => devLight.close());
+  devLight.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devLight.waitForJson((m) => m.type === 'hello');
+  devLight.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devLight.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devLight.mcpCalls.length = 0;
+  devLight.sendJson({ type: 'listen', state: 'stop', text: '退下' });
+  await devLight.waitForClose();
+  assert.equal(devLight.isClosedByServer(), true, 'auto-mode light sleep must close WS cleanly');
+  assert.equal(devLight.getBrightness(), 60, 'light sleep must not alter brightness');
+  assert.deepEqual(devLight.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1)?.args, { red: 0, green: 0, blue: 0 });
+
+  // 6. Reconnect with SAME Device-Id (now patched firmware exposing self.system.power_off + autoListenOnTtsStop) -> brightness auto-restored to 75!
+  const dev2 = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: [...baseTools, 'self.system.power_off'], initialBrightness: 0, autoListenOnTtsStop: true });
   t.after(() => dev2.close());
   dev2.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
   await dev2.waitForJson((m) => m.type === 'hello');
@@ -870,7 +897,9 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   while (dev2.getBrightness() !== 75 && Date.now() < restoreDeadline) await new Promise((r) => setTimeout(r, 15));
   assert.equal(dev2.getBrightness(), 75, 'reconnecting after night sleep must auto-restore saved brightness');
 
-  // 7. 2-step verbal confirmation for self.system.power_off (cancel then confirm)
+  // 7. 2-step verbal confirmation for self.system.power_off in auto-mode (cancel then confirm without auto listen:start clobbering LED)
+  dev2.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev2.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
   dev2.textMessages.length = 0;
   dev2.sendJson({ type: 'listen', state: 'stop', text: '彻底关机' });
   await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('确定要彻底关机吗'));
@@ -889,6 +918,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
 
   dev2.textMessages.length = 0;
+  dev2.mcpCalls.length = 0;
   dev2.sendJson({ type: 'listen', state: 'stop', text: '确定' });
   await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('正在关机'));
   const poDeadline = Date.now() + 1000;
@@ -896,5 +926,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
   const poCall = dev2.mcpCalls.find((c) => c.name === 'self.system.power_off');
   assert.ok(poCall, 'confirmed power_off must invoke self.system.power_off');
   assert.equal(poCall.args.delay_ms, 800);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(dev2.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1)?.args, { red: 0, green: 0, blue: 0 }, 'confirmed power_off LED must stay off and not be overwritten by auto listen:start');
   assert.equal(hubTurns, 1, 'none of the Layer-1 smart speaker commands may hit Hub Agent');
 });

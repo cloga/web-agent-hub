@@ -630,6 +630,10 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       const isAutoListen = String(msg.mode || device.mode || '').trim().toLowerCase() === 'auto';
+      if (isAutoListen && Number(device.powerTransitionUntil || 0) > Date.now()) {
+        logger.info?.('[stackchan-gateway] ignoring auto listen:start during power transition');
+        return;
+      }
       if (device.activeTurnAbort && isAutoListen && Number(device.suppressAutoListenUntil || 0) > Date.now()) {
         logger.info?.('[stackchan-gateway] ignoring auto listen:start within post-cue suppression window');
         return;
@@ -664,6 +668,7 @@ export function createStackChanGateway(options = {}) {
         if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
       }
     } else if (msg.type === 'abort') {
+      device.powerTransitionUntil = 0;
       releaseDialogFocus(device, 'abort');
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
       void abortDeviceTurn(device, { reason: 'device_abort' });
@@ -741,7 +746,7 @@ export function createStackChanGateway(options = {}) {
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
       continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
       dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
-      lastAssistantReply: '', pendingPowerOff: null, mcpTools: null,
+      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);

@@ -593,6 +593,7 @@ export function createGatewayAsrTurnHandler({
       }
 
       if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        device.pendingPowerOff = null;
         resetIfOwner();
         const wwRes = await werewolf.handleVoiceInput(transcript);
         if (wwRes?.unbound) clearWerewolfUi();
