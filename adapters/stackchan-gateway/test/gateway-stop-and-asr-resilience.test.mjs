@@ -207,6 +207,109 @@ test('gateway.stop() closes HTTP keep-alive connections, device WS, active ASR s
   }
 });
 
+for (const staleFrames of [false, true]) {
+  test(`night standby drains farewell and restores voice on a fresh socket${staleFrames ? ' despite stale input' : ''}`, async (t) => {
+    let asrStarts = 0;
+    const gw = createStackChanGateway({
+      port: 0,
+      lanPresenceProbe: false,
+      voiceprintStorePath: '',
+      onnxVoiceprint: false,
+      captureCameraOnListen: false,
+      autoGaze: false,
+      downlinkPacing: false,
+      sleepDelayMs: 0,
+      streamingAsrManager: {
+        isAvailable: () => true,
+        startSession() {
+          asrStarts += 1;
+          return {
+            backend: 'azure',
+            pushChunk() {},
+            abort() {},
+            async finish() { return { ok: true, text: '晚安', provider: 'azure' }; },
+          };
+        },
+      },
+      speechProvider: {
+        configured: true,
+        async synthesize() { return { audio: Buffer.from('fake audio'), contentType: 'audio/ogg' }; },
+      },
+      audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
+      logger: { info() {}, warn() {}, error() {}, log() {} },
+    });
+    const { port } = await gw.start();
+    t.after(() => gw.stop());
+    const hello = { type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus' } };
+    const tool = (name) => (msg) => msg.type === 'mcp' && msg.payload?.params?.name === name;
+    const led = (green, blue) => (msg) => tool('self.robot.set_led_color')(msg)
+      && msg.payload.params.arguments.red === 0 && msg.payload.params.arguments.green === green && msg.payload.params.arguments.blue === blue;
+    const tts = (state) => (msg) => msg.type === 'tts' && msg.state === state;
+    const dev = await connectWsClient({ port, path: '/ws?deviceId=sleep-test' });
+    t.after(() => dev.socket.destroy());
+    dev.sendJson(hello);
+    await dev.waitForJson((msg) => msg.type === 'hello');
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    await dev.waitForJson(led(110, 168));
+    dev.sendBinary(Buffer.from([0x18, 0x01]));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+
+    const statusRequest = await dev.waitForJson(tool('self.get_device_status'));
+    assert.equal(gw.getStatus().connectedDevices[0].listening, false);
+    assert.ok(gw.getStatus().connectedDevices[0].downlinkPackets > 0, 'farewell audio must be sent before hardware sleep');
+    if (staleFrames) {
+      const overlap = await connectWsClient({ port, path: '/ws?deviceId=sleep-test' });
+      t.after(() => overlap.socket.destroy());
+      await overlap.waitForClose();
+      dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+      dev.sendJson({ type: 'abort' });
+      dev.sendJson({ type: 'listen', state: 'start', mode: 'realtime' });
+      dev.sendBinary(Buffer.from([0x18, 0x01]));
+      dev.sendJson({ type: 'listen', state: 'stop', text: '现在几点' });
+    }
+    dev.sendJson({
+      type: 'mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: statusRequest.payload.id,
+        result: { content: [{ type: 'text', text: '{"screen":{"brightness":42}}' }] },
+      },
+    });
+    await dev.waitForClose();
+    assert.equal(asrStarts, 1, 'no input should start ASR while entering standby');
+    assert.deepEqual(gw.getStatus().connectedDevices, []);
+
+    const farewell = dev.textMessages.findIndex(tts('sentence_end'));
+    assert.ok(farewell >= 0);
+    const afterFarewell = dev.textMessages.slice(farewell + 1);
+    assert.equal(afterFarewell.some(tts('stop')), false, 'ordinary tts:stop would restart the firmware microphone');
+    assert.equal(afterFarewell.some(led(110, 168)), false);
+    const ledOff = afterFarewell.findIndex(led(0, 0));
+    const headReset = afterFarewell.findIndex(tool('self.robot.set_head_angles'));
+    const screenOff = afterFarewell.findIndex(tool('self.screen.set_brightness'));
+    assert.ok(ledOff >= 0 && headReset > ledOff && screenOff > headReset, 'turn off LED, reset head, and blank screen before WS close');
+    assert.deepEqual(afterFarewell[headReset].payload.params.arguments, { yaw: 0, pitch: 0, speed: 150 });
+    assert.equal(afterFarewell[screenOff].payload.params.arguments.brightness, 0);
+
+    const wake = await connectWsClient({ port, path: '/ws?deviceId=sleep-test' });
+    t.after(() => wake.socket.destroy());
+    wake.sendJson(hello);
+    const restored = await wake.waitForJson(tool('self.screen.set_brightness'));
+    assert.equal(restored.payload.params.arguments.brightness, 42);
+    await wake.waitForJson(led(0, 0));
+    assert.equal(gw.getStatus().connectedDevices[0].listening, false, 'reconnect starts off, not listening');
+    assert.equal(wake.textMessages.some(led(110, 168)), false);
+    // Stock firmware can wake without emitting listen:detect.
+    wake.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    await wake.waitForJson(led(110, 168));
+    assert.equal(asrStarts, 2);
+    wake.sendJson({ type: 'listen', state: 'stop', text: '现在几点' });
+    const reply = await wake.waitForJson(tts('sentence_start'));
+    assert.match(reply.text, /现在是/);
+    await wake.waitForJson(tts('stop'));
+  });
+}
+
 test('volcengine streaming error (invalid_value) is preserved in lastDiagnostics & asrTelemetry without REST /api/speech/stt fallback', async () => {
   let restSttCalls = 0;
   let nextFinishResult = {

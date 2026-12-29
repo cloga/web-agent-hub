@@ -87,7 +87,7 @@ export function createStackChanGateway(options = {}) {
   const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
   const audioFocus = createAudioFocusManager({
-    onPreempt: () => { for (const dev of devices.values()) if (dev.conn?.readyState === 'open') dev.conn.sendJson(buildTtsState('stop')); },
+    onPreempt: () => { for (const dev of devices.values()) if (!dev.sleepTransition && dev.conn?.readyState === 'open') dev.conn.sendJson(buildTtsState('stop')); },
     logger,
   });
   const releaseDialogFocus = (device, reason = 'done') => { device?.dialogFocus?.release(reason); if (device) device.dialogFocus = null; };
@@ -579,6 +579,10 @@ export function createStackChanGateway(options = {}) {
     lastHardwareSeenAt = device.lastSeenAt;
     const msg = parseXiaozhiJson(rawText);
     if (!msg) return;
+    if (device.sleepTransition && msg.type !== 'mcp') {
+      if (msg.type !== 'abort' || device.sleepTransition.closing) return;
+      device.sleepTransition = null;
+    }
 
     if (msg.type === 'hello') {
       const ap = msg.audioParams;
@@ -732,6 +736,7 @@ export function createStackChanGateway(options = {}) {
     const pipelineModeOverride = rawPipelineMode ? normalizePipelineMode(rawPipelineMode) : null;
     if (rawPipelineMode && !pipelineModeOverride) { conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`); return; }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
+    if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
@@ -741,7 +746,7 @@ export function createStackChanGateway(options = {}) {
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
       continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
       dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
-      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, mcpTools: null,
+      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
