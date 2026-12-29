@@ -74,7 +74,7 @@
     if (showStackChan) {
       urlInput = Object.assign(document.createElement('input'), {
         type: 'url', className: 'device-setup-input', value: loadSavedGatewayUrl(),
-        placeholder: '云端网关地址（如 https://stackchan-gateway.xxx.azurecontainerapps.io）',
+        placeholder: '公网网关地址（如 https://sc.example.com）',
       });
       urlInput.dataset.deviceGatewayUrl = '1';
       urlInput.addEventListener('change', () => saveGatewayUrl(urlInput.value));
@@ -296,7 +296,7 @@
     if (preferredHost && !seenHosts.has(preferredHost)) {
       options.push([`lan:${preferredHost}`, `LAN · ${preferredHost}（离线）`]);
     }
-    options.push(['cloud', '云端中继（备选，跨网兜底）']);
+    options.push(['cloud', '公网入口（Tunnel · 跨网兜底）']);
 
     for (const [val, label] of options) {
       const opt = document.createElement('option');

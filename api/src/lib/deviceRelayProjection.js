@@ -578,9 +578,17 @@ function projectLogicalDevices(rawDevices) {
     // Prefer live relay state over primary when a relay holds live hardware, when primary is offline,
     // or in LAN mode with an online active LAN relay (unless primary itself holds live hardware).
     const primaryHasLiveHw = Boolean(primary.online && Array.isArray(primary.connectedHardware) && primary.connectedHardware.length > 0);
+    const fallbackOnlineRelay = !primary.online
+      ? (relayRecords.find((r) => r.online && preferredRelayHostId && (r.hostId === preferredRelayHostId || r.deviceId === preferredRelayHostId))
+        || relayRecords.find((r) => r.online && primary.computeBinding?.hostId && (r.hostId === primary.computeBinding.hostId || r.deviceId === primary.computeBinding.hostId))
+        || relayRecords.find((r) => r.online)
+        || null)
+      : null;
     const liveRelay = primaryHasLiveHw
       ? null
-      : (hwRelayRecord || (activeRelayRecord?.online && (!primary.online || relayMode === 'lan') ? activeRelayRecord : null));
+      : (hwRelayRecord
+        || (activeRelayRecord?.online && (!primary.online || relayMode === 'lan') ? activeRelayRecord : null)
+        || fallbackOnlineRelay);
     const stateHead = liveRelay || primary;
     const stateTail = liveRelay ? primary : activeRelayRecord;
     const pickVal = (field, empty = '') => (stateHead?.[field] || stateTail?.[field] || empty);

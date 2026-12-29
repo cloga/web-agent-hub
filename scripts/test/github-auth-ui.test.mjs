@@ -2495,6 +2495,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
 
         const asrSelect = popover.locator('[data-device-asr-select]');
         await asrSelect.waitFor({ state: 'visible' });
+        const relayOptionTexts = await popover.locator('[data-device-relay-mode-select]').evaluate((el) => [...el.options].map((opt) => ({ value: opt.value, text: opt.textContent })));
+        assert.equal(relayOptionTexts.find((o) => o.value === 'cloud')?.text, '公网入口（Tunnel · 跨网兜底）');
         assert.equal(await popover.locator('[data-device-tts-select]').count(), 0);
         assert.equal(await asrSelect.inputValue(), 'azure');
         const asrOptMeta = await asrSelect.evaluate((el) => [...el.options].map((opt) => ({ value: opt.value, text: opt.textContent })));

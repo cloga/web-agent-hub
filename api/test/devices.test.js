@@ -1613,6 +1613,21 @@ test('projectLogicalDevices prefers active LAN relay diagnostics, telemetry, and
   assert.equal(relaysOffline.devices[0].activeRelay, null);
   assert.equal(relaysOffline.devices[0].diagnostics.audioFrontend.denoiseAvailable, false);
   assert.equal(relaysOffline.devices[0].telemetry.turns, 0);
+
+  // 6. Tunnel/cloud mode + retired/offline Cloud ACA primary + online LAN relay -> projects live relay diagnostics instead of stale offline ACA (#1223)
+  const tunnelOfflinePrimary = projectLogicalDevices([
+    { ...cloudPrimary, online: false, offlineAgeMs: 600_000, relayMode: 'cloud', preferredRelayHostId: 'dell-7400' },
+    dellRelay,
+    homePcRelay,
+  ]);
+  assert.equal(tunnelOfflinePrimary.devices[0].online, true);
+  assert.equal(tunnelOfflinePrimary.devices[0].relayMode, 'cloud');
+  assert.equal(tunnelOfflinePrimary.devices[0].activeRelay, null);
+  assert.equal(tunnelOfflinePrimary.devices[0].diagnostics.audioFrontend.denoiseAvailable, true);
+  assert.equal(tunnelOfflinePrimary.devices[0].diagnostics.audioFrontend.denoiseBackend, 'sherpa-onnx-gtcrn');
+  assert.equal(tunnelOfflinePrimary.devices[0].telemetry.turns, 12);
+  assert.equal(tunnelOfflinePrimary.devices[0].speechProvider, 'volcengine');
+  assert.equal(tunnelOfflinePrimary.devices[0].volume, 80);
 });
 
 test('AzureStorageStore._saveJsonRow chunks >28K device registries across Table properties and offloads >336K to Blob (Issue #1148)', async () => {
