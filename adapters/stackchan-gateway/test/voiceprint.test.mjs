@@ -1,0 +1,316 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, rmSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
+import { createAsrTelemetryStore } from '../src/asrTelemetry.mjs';
+import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+function makeStubExtractor(vecMap) {
+  return async (buf) => {
+    const tag = buf[buf.length - 1];
+    const emb = vecMap[tag] || [1, 0, 0, 0];
+    return { ok: true, embedding: emb, rms: 600, voicedFrames: 12 };
+  };
+}
+
+test('speakerProfile supports gatePolicy "off" and setMinScore validation/clamping/persistence', async (t) => {
+  const tmpDir = join(__dirname, `.tmp-vp-diag-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'voiceprints.json');
+  const extractor = makeStubExtractor({
+    1: [1, 0, 0, 0],
+    2: [0.6, 0.8, 0, 0], // cosine similarity with [1,0,0,0] is 0.60
+  });
+
+  const store = createSpeakerProfileStore({ storePath, externalExtractor: extractor, backend: 'stub' });
+  const enrolled = await store.enroll('Owner', Buffer.from([1]));
+  assert.equal(enrolled.ok, true);
+
+  // setMinScore rejects invalid inputs
+  assert.equal(store.setMinScore(NaN).ok, false);
+  assert.equal(store.setMinScore(Infinity).ok, false);
+  assert.equal(store.setMinScore('not-a-number').ok, false);
+  assert.equal(store.setMinScore(null).ok, false);
+  assert.equal(store.setMinScore(true).ok, false);
+
+  // Clamps to 0.35..0.98 and rounds to 2 decimals
+  assert.deepEqual(store.setMinScore(0.1), { ok: true, minScore: 0.35 });
+  assert.deepEqual(store.setMinScore(1.5), { ok: true, minScore: 0.98 });
+  assert.deepEqual(store.setMinScore(0.556), { ok: true, minScore: 0.56 });
+  assert.equal(store.getInfo().minScore, 0.56);
+
+  // Score 0.60 >= 0.56 -> matched
+  const matched = await store.identify(Buffer.from([2]));
+  assert.equal(matched.matched, true);
+  assert.equal(matched.speakerName, 'Owner');
+  assert.equal(matched.minScore, 0.56);
+  assert.equal(matched.gatePolicy, 'tag');
+
+  // Raise minScore above 0.60 -> unmatched
+  assert.deepEqual(store.setMinScore(0.75), { ok: true, minScore: 0.75 });
+  const unmatched = await store.identify(Buffer.from([2]));
+  assert.equal(unmatched.matched, false);
+  assert.equal(unmatched.minScore, 0.75);
+
+  // Switch gatePolicy to 'off' -> identify returns gate_off without dropping
+  assert.equal(store.setGatePolicy('off'), 'off');
+  assert.equal(store.getInfo().gatePolicy, 'off');
+  const offRes = await store.identify(Buffer.from([2]));
+  assert.equal(offRes.matched, false);
+  assert.equal(offRes.shouldDrop, false);
+  assert.equal(offRes.reason, 'gate_off');
+  assert.equal(offRes.gatePolicy, 'off');
+  assert.equal(offRes.minScore, 0.75);
+  assert.equal(offRes.profileCount, 1);
+
+  // Reload from disk restores both gatePolicy and minScore
+  const reloaded = createSpeakerProfileStore({ storePath, externalExtractor: extractor, backend: 'stub' });
+  assert.equal(reloaded.getInfo().gatePolicy, 'off');
+  assert.equal(reloaded.getInfo().minScore, 0.75);
+  assert.equal(reloaded.getInfo().profileCount, 1);
+});
+
+test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voiceprint_drop and noise_filter', async () => {
+  const recentFiltered = [];
+  const recordFiltered = (entry) => {
+    recentFiltered.unshift(entry);
+    if (recentFiltered.length > 15) recentFiltered.length = 15;
+  };
+  const lastDiagnostics = {
+    lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastVadMethod: '', lastDenoiseMs: null,
+    lastNoiseDroppedText: '', lastNoiseDroppedAt: null, lastSpeaker: null,
+    lastSttError: null, lastTtsError: null, lastTurnError: null, lastError: '',
+  };
+  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null };
+
+  let nextIdentify = null;
+  let nextTranscript = '';
+  const speakerProfiles = {
+    getInfo: () => ({ backend: 'stub', minScore: 0.78, gatePolicy: 'enrolled_only', profileCount: 1 }),
+    getGatePolicy: () => 'enrolled_only',
+    identify: async () => nextIdentify,
+  };
+  const speechProvider = {
+    configured: true,
+    transcribe: async () => ({ text: nextTranscript, provider: 'azure' }),
+    recordAsrSuccess: () => {},
+  };
+
+  const handleListenStop = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false,
+    maxKeyframesPerTurn: 1,
+    voicePromptHint: false,
+    downlinkPacing: false,
+    downlinkPrebufferFrames: 1,
+    supportsStackChanFrames: () => false,
+    stopDeviceVad: () => {},
+    abortDeviceAsr: () => {},
+    releaseDialogFocus: () => {},
+    resumeAutoListening: () => {},
+    schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'agent',
+    getSpeechProvider: () => 'azure',
+    getAsrProvider: () => 'azure',
+    getSpeechVoice: () => '',
+    setSpeechProvider: () => ({ ok: true }),
+    getSpeedPreset: () => '',
+    setSpeedPreset: () => ({ ok: true }),
+    getVolume: () => 60,
+    setVolume: () => ({ ok: true }),
+    speechProvider,
+    audioCodec: null,
+    audioFrontend: { processUtterancePcm16: (pcm) => ({ pcm, latencyMs: 1 }) },
+    asrTelemetry: createAsrTelemetryStore(),
+    speakerProfiles,
+    speakerGaze: {},
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 60 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => null, parseVoiceCommand: () => ({ matched: false }), listAliases: () => ({}) },
+    hubClient: {},
+    werewolf: { isActive: () => false },
+    unbindWerewolf: () => {},
+    clearWerewolfUi: () => {},
+    clearStaleWerewolfUi: () => {},
+    audioFocus: {},
+    visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: false, error: 'no_session' }),
+    speakToDevice: async () => ({ spokenSentences: 0, sentPackets: 0, ttsErrors: 0 }),
+    recordFiltered,
+    lastDiagnostics,
+    telemetry,
+    logger: { info() {}, warn() {} },
+  });
+
+  const makeDevice = () => ({
+    id: 'dev-1',
+    mode: 'manual',
+    listening: true,
+    audioFormat: 'pcm',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    audioChunks: [Buffer.alloc(3200, 1)],
+    audioBytes: 3200,
+    asrSession: null,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  });
+
+  // 1. Voiceprint drop records lastSpeaker + recentFiltered (voiceprint_drop)
+  nextTranscript = '今天天气怎么样';
+  nextIdentify = {
+    enrolledCount: 1, matched: false, speakerName: '', score: 0.4126,
+    minScore: 0.78, rms: 500, shouldDrop: true, reason: 'below_threshold', gatePolicy: 'enrolled_only',
+  };
+  await handleListenStop(makeDevice(), { type: 'listen', state: 'stop' });
+
+  assert.equal(lastDiagnostics.lastSpeaker.matched, false);
+  assert.equal(lastDiagnostics.lastSpeaker.shouldDrop, true);
+  assert.equal(lastDiagnostics.lastSpeaker.score, 0.413);
+  assert.equal(lastDiagnostics.lastSpeaker.minScore, 0.78);
+  assert.equal(lastDiagnostics.lastSpeaker.gatePolicy, 'enrolled_only');
+  assert.equal(recentFiltered.length, 1);
+  assert.equal(recentFiltered[0].kind, 'voiceprint_drop');
+  assert.equal(recentFiltered[0].reason, 'below_threshold');
+  assert.equal(recentFiltered[0].transcriptPreview, '今天天气怎么样');
+
+  // 2. Background noise filter records recentFiltered (noise_filter)
+  nextTranscript = 'a.';
+  nextIdentify = {
+    enrolledCount: 1, matched: true, speakerName: 'Owner', score: 0.912,
+    minScore: 0.78, rms: 500, shouldDrop: false, reason: 'matched', gatePolicy: 'enrolled_only',
+  };
+  await handleListenStop(makeDevice(), { type: 'listen', state: 'stop' });
+
+  assert.equal(lastDiagnostics.lastSpeaker.matched, true);
+  assert.equal(lastDiagnostics.lastSpeaker.name, 'Owner');
+  assert.equal(lastDiagnostics.lastSpeaker.score, 0.912);
+  assert.equal(recentFiltered.length, 2);
+  assert.equal(recentFiltered[0].kind, 'noise_filter');
+  assert.equal(recentFiltered[0].reason, 'background_noise');
+  assert.equal(recentFiltered[0].transcriptPreview, 'a.');
+
+  // 3. Ring buffer stays capped at 15 entries
+  for (let i = 0; i < 20; i += 1) {
+    nextTranscript = `陌生人说话第${i}次`;
+    nextIdentify = {
+      enrolledCount: 1, matched: false, speakerName: '', score: 0.3,
+      minScore: 0.78, rms: 500, shouldDrop: true, reason: 'below_threshold', gatePolicy: 'enrolled_only',
+    };
+    await handleListenStop(makeDevice(), { type: 'listen', state: 'stop' });
+  }
+  assert.equal(recentFiltered.length, 15);
+  assert.equal(recentFiltered[0].transcriptPreview, '陌生人说话第19次');
+});
+
+test('gateway manageVoiceprints, getDiagnostics, and hubDeviceSync manage_voiceprints + heartbeat diagnostics', async (t) => {
+  const tmpDir = join(__dirname, `.tmp-vp-sync-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'vp.json');
+  const seedStore = createSpeakerProfileStore({
+    storePath,
+    externalExtractor: makeStubExtractor({ 1: [1, 0, 0, 0], 2: [0, 1, 0, 0] }),
+    backend: 'stub',
+  });
+  await seedStore.enroll('Alice', Buffer.from([1]));
+  await seedStore.enroll('Bob', Buffer.from([2]));
+
+  const mockCircuit = { volcengine: { open: false, failures: 0 }, azure: { open: false, failures: 0 } };
+  const gw = createStackChanGateway({
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: storePath,
+    speechProvider: {
+      configured: true,
+      getProvider: () => 'auto',
+      getAsrProvider: () => 'auto',
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => '',
+      getAsrCircuitStatus: () => mockCircuit,
+    },
+  });
+
+  // getDiagnostics exposes voiceprints, recentFiltered, asrCircuit
+  const diag = gw.getDiagnostics({ logLimit: 5, asrLimit: 5 });
+  assert.equal(diag.ok, true);
+  assert.equal(diag.voiceprints.profileCount, 2);
+  assert.equal(diag.voiceprints.profiles[0].name, 'Alice');
+  assert.equal(diag.voiceprints.profiles[0].sampleCount, 1);
+  assert.deepEqual(diag.recentFiltered, []);
+  assert.deepEqual(diag.asrCircuit, mockCircuit);
+
+  // manageVoiceprints via hubDeviceSync executeCommand
+  const postedBodies = [];
+  let beatCount = 0;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-vp',
+    deviceId: 'stackchan-vp-test',
+    gateway: gw,
+    fetchImpl: async (_url, init) => {
+      beatCount += 1;
+      postedBodies.push(JSON.parse(init.body));
+      if (beatCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              commands: [
+                { commandId: 'cmd_vp_list', action: 'manage_voiceprints', payload: { action: 'list' } },
+                { commandId: 'cmd_vp_policy', action: 'manage_voiceprints', payload: { action: 'set_policy', gatePolicy: 'off' } },
+                { commandId: 'cmd_vp_score', action: 'manage_voiceprints', payload: { action: 'set_min_score', minScore: 0.65 } },
+                { commandId: 'cmd_vp_del', action: 'manage_voiceprints', payload: { action: 'delete', name: 'Alice' } },
+                { commandId: 'cmd_vp_clear', action: 'manage_voiceprints', payload: { action: 'clear' } },
+              ],
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, commands: [] }; } };
+    },
+  });
+
+  await sync.beat();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(postedBodies.length >= 2);
+  // First heartbeat includes voiceprints, asrCircuit, recentFiltered in diagnostics
+  assert.equal(postedBodies[0].diagnostics.voiceprints.profileCount, 2);
+  assert.deepEqual(postedBodies[0].diagnostics.asrCircuit, mockCircuit);
+  assert.deepEqual(postedBodies[0].diagnostics.recentFiltered, []);
+
+  // Followup heartbeat carries command results for all 5 manage_voiceprints actions
+  const cmdResults = postedBodies[1].commandResults;
+  assert.equal(cmdResults.length, 5);
+  assert.equal(cmdResults[0].commandId, 'cmd_vp_list');
+  assert.equal(cmdResults[0].ok, true);
+  assert.equal(cmdResults[0].voiceprints.profileCount, 2);
+
+  assert.equal(cmdResults[1].commandId, 'cmd_vp_policy');
+  assert.equal(cmdResults[1].ok, true);
+  assert.equal(cmdResults[1].voiceprints.gatePolicy, 'off');
+
+  assert.equal(cmdResults[2].commandId, 'cmd_vp_score');
+  assert.equal(cmdResults[2].ok, true);
+  assert.equal(cmdResults[2].voiceprints.minScore, 0.65);
+
+  assert.equal(cmdResults[3].commandId, 'cmd_vp_del');
+  assert.equal(cmdResults[3].ok, true);
+  assert.equal(cmdResults[3].voiceprints.profileCount, 1);
+  assert.equal(cmdResults[3].voiceprints.profiles[0].name, 'Bob');
+
+  assert.equal(cmdResults[4].commandId, 'cmd_vp_clear');
+  assert.equal(cmdResults[4].ok, true);
+  assert.equal(cmdResults[4].voiceprints.profileCount, 0);
+});

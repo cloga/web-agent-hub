@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics,
+  ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics, sanitizeHeartbeatDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
@@ -29,7 +29,7 @@ const CAS_MAX_RETRIES = 4;
 const ALLOWED_DEVICE_COMMANDS = Object.freeze([
   'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
   'capture_photo', 'get_diagnostics', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
-  'set_relay_mode', 'move_head', 'set_led',
+  'set_relay_mode', 'move_head', 'set_led', 'manage_voiceprints',
 ]);
 const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
@@ -465,9 +465,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
         }
       }
     }
-    const sanitizedDiagnostics = sanitizeDeviceDiagnostics(isPlainObject(body?.diagnostics)
-      ? (isPlainObject(body?.audioFrontend) && !body.diagnostics.audioFrontend ? { ...body.diagnostics, audioFrontend: body.audioFrontend } : body.diagnostics)
-      : (isPlainObject(body?.audioFrontend) ? { audioFrontend: body.audioFrontend } : null));
+    const sanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
     const record = {
       deviceId,

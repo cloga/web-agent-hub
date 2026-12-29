@@ -233,6 +233,7 @@ export function createHubDeviceSync({
       ...(typeof result?.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: result.triggeredDeviceCapture } : {}),
       ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
       ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
+      ...(result?.voiceprints && typeof result.voiceprints === 'object' ? { voiceprints: result.voiceprints } : {}),
       completedAt: new Date().toISOString(),
     });
     if (pendingCommandResults.length > 16) {
@@ -406,6 +407,10 @@ export function createHubDeviceSync({
           return typeof gateway.setPipelineMode === 'function'
             ? gateway.setPipelineMode(payload.mode)
             : { ok: false, error: 'Gateway does not support setPipelineMode.' };
+        case 'manage_voiceprints':
+          return typeof gateway.manageVoiceprints === 'function'
+            ? gateway.manageVoiceprints(payload)
+            : { ok: false, error: 'Gateway does not support manageVoiceprints.' };
         case 'trigger_update': {
           if (typeof process.send === 'function') {
             try {
@@ -434,6 +439,9 @@ export function createHubDeviceSync({
             ok: true,
             diagnostics: {
               audioFrontend: st?.audioFrontend || null,
+              asrCircuit: st?.asrCircuit || null,
+              voiceprints: st?.voiceprints || null,
+              recentFiltered: Array.isArray(st?.recentFiltered) ? st.recentFiltered.slice(0, 15) : [],
               lastDiagnostics: normalizeLastDiagnostics(st?.lastDiagnostics),
               telemetry: st?.telemetry || null,
               asrTelemetry: { summary: st?.asrTelemetry || null, recent: [] },
@@ -476,6 +484,8 @@ export function createHubDeviceSync({
       const audioFrontend = buildAudioFrontendSnapshot(status?.audioFrontend);
       const asrHealth = buildAsrHealthSnapshot(status, gateway);
       const updateStatus = buildUpdateStatusSnapshot(status?.updateStatus);
+      const lastDiagnostics = normalizeLastDiagnostics(status?.lastDiagnostics);
+      const lastSpeaker = lastDiagnostics?.lastSpeaker ?? status?.lastSpeaker ?? null;
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -505,9 +515,13 @@ export function createHubDeviceSync({
         asrHealth,
         diagnostics: {
           audioFrontend,
-          lastDiagnostics: normalizeLastDiagnostics(status?.lastDiagnostics),
+          lastDiagnostics,
           asrTelemetry: status?.asrTelemetry || null,
           e2eTelemetry: status?.e2eTelemetry || null,
+          ...(status?.voiceprints ? { voiceprints: status.voiceprints } : {}),
+          ...(lastSpeaker ? { lastSpeaker } : {}),
+          ...(status?.asrCircuit ? { asrCircuit: status.asrCircuit } : {}),
+          ...(Array.isArray(status?.recentFiltered) ? { recentFiltered: status.recentFiltered.slice(0, 15) } : {}),
         },
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus,

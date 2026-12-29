@@ -1,6 +1,8 @@
 'use strict';
 
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
+const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'clear']);
+const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 function createCommandPayloadSanitizer({
   isPlainObject,
@@ -182,6 +184,47 @@ function createCommandPayloadSanitizer({
           return { ok: false, error: `${ch} must be a number between 0 and 168.` };
         }
         out[ch] = Math.round(val);
+      }
+    }
+    if (action === 'manage_voiceprints') {
+      const vpAction = typeof out.action === 'string' ? out.action.trim().toLowerCase() : '';
+      if (!ALLOWED_VOICEPRINT_ACTIONS.includes(vpAction)) {
+        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, clear.' };
+      }
+      out.action = vpAction;
+      if (vpAction === 'set_policy') {
+        const policy = typeof out.gatePolicy === 'string' ? out.gatePolicy.trim().toLowerCase() : '';
+        if (!ALLOWED_VOICEPRINT_POLICIES.includes(policy)) {
+          return { ok: false, error: 'gatePolicy must be one of: off, tag, enrolled_only.' };
+        }
+        out.gatePolicy = policy;
+      } else if (vpAction === 'set_min_score') {
+        const rawScore = out.minScore;
+        const isNumLike = typeof rawScore === 'number' || (typeof rawScore === 'string' && rawScore.trim() !== '');
+        const score = isNumLike ? Number(rawScore) : NaN;
+        if (!Number.isFinite(score) || score < 0.35 || score > 0.98) {
+          return { ok: false, error: 'minScore must be a number between 0.35 and 0.98.' };
+        }
+        out.minScore = Math.round(score * 100) / 100;
+      } else if (vpAction === 'delete') {
+        const parseTarget = (raw, label) => {
+          if (raw === undefined || raw === null) return { ok: true, value: '' };
+          if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty string (<= 64 chars).` };
+          const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+          if (cleaned.length > 64) return { ok: false, error: `${label} must be at most 64 characters.` };
+          return { ok: true, value: cleaned };
+        };
+        const nameRes = parseTarget(rawPayload.name, 'name');
+        if (!nameRes.ok) return nameRes;
+        const idRes = parseTarget(rawPayload.id, 'id');
+        if (!idRes.ok) return idRes;
+        if (!nameRes.value && !idRes.value) {
+          return { ok: false, error: 'delete requires a non-empty name or id (<= 64 chars).' };
+        }
+        if (nameRes.value) out.name = nameRes.value;
+        else delete out.name;
+        if (idRes.value) out.id = idRes.value;
+        else delete out.id;
       }
     }
     return { ok: true, payload: out };

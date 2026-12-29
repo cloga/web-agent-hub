@@ -496,11 +496,9 @@
     grid.appendChild(sessionRow);
 
     const speechRows = window.DeviceWorkspaceUi?.buildSpeechConfigRows?.(device, {
-      speechCapabilities,
-      isBusy,
-      activeAsr: resolveAsrProvider(device),
-      activeTts: resolveTtsProvider(device),
+      speechCapabilities, isBusy, activeAsr: resolveAsrProvider(device), activeTts: resolveTtsProvider(device),
       onSelectSpeech: (payload, msg) => sendCommand(device, 'set_speech_provider', payload, msg),
+      onPreviewVoice: () => sendCommand(device, 'speak', { text: '你好，这是当前音色的试听测试。', emotion: 'happy' }, '已发送音色试听指令'),
     });
     if (speechRows) grid.appendChild(speechRows);
 
@@ -608,6 +606,8 @@
       if (asrPanel) card.appendChild(asrPanel);
       const telSection = window.DeviceTelemetryUi?.buildTelemetrySection?.(device, { onRefresh: () => refresh() });
       if (telSection) card.appendChild(telSection);
+      const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({ diagnostics: device.diagnostics || device, isBusy, onCommand: (a, p, m) => sendCommand(device, a, p, m), onRefresh: () => refresh() });
+      if (vpSec) card.appendChild(vpSec);
       const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
       card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
     }

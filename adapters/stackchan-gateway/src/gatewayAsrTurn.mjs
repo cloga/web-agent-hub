@@ -52,8 +52,11 @@ const MAX_TRACKED_PROMPT_SESSIONS = 64;
 function hasEnrolledSpeakerProfiles(speakerProfiles) {
   if (!speakerProfiles || typeof speakerProfiles.identify !== 'function') return false;
   if (typeof speakerProfiles.getInfo === 'function') {
-    return Number(speakerProfiles.getInfo()?.profileCount || 0) > 0;
+    const info = speakerProfiles.getInfo();
+    if (info?.gatePolicy === 'off') return false;
+    return Number(info?.profileCount || 0) > 0;
   }
+  if (typeof speakerProfiles.getGatePolicy === 'function' && speakerProfiles.getGatePolicy() === 'off') return false;
   if (typeof speakerProfiles.listProfiles === 'function') {
     const list = speakerProfiles.listProfiles();
     return Array.isArray(list) && list.length > 0;
@@ -114,6 +117,7 @@ export function createGatewayAsrTurnHandler({
   visionBuffer,
   resolveTargetSession,
   speakToDevice,
+  recordFiltered = null,
   lastDiagnostics,
   telemetry,
   logger,
@@ -191,10 +195,27 @@ export function createGatewayAsrTurnHandler({
 
       const sttStart = Date.now();
       let streamErr = null;
+      const shouldIdentifySpeaker = Boolean(
+        wav
+        && hasEnrolledSpeakerProfiles(speakerProfiles)
+        && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off'),
+      );
       const [streamRes, idRes] = await Promise.all([
         asrSession ? asrSession.finish().catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
-        wav ? speakerProfiles.identify(wav).catch(() => null) : Promise.resolve(null),
+        shouldIdentifySpeaker ? speakerProfiles.identify(wav).catch(() => null) : Promise.resolve(null),
       ]);
+      if (idRes && typeof idRes === 'object' && idRes.reason !== 'gate_off' && idRes.reason !== 'no_profiles') {
+        const vpInfo = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : null;
+        lastDiagnostics.lastSpeaker = {
+          name: idRes.speakerName || '',
+          score: Number.isFinite(idRes.score) ? Math.round(idRes.score * 1000) / 1000 : null,
+          minScore: Number.isFinite(idRes.minScore) ? idRes.minScore : (Number.isFinite(vpInfo?.minScore) ? vpInfo.minScore : null),
+          matched: Boolean(idRes.matched),
+          shouldDrop: Boolean(idRes.shouldDrop),
+          gatePolicy: idRes.gatePolicy || vpInfo?.gatePolicy || (typeof speakerProfiles?.getGatePolicy === 'function' ? speakerProfiles.getGatePolicy() : '') || '',
+          at: new Date().toISOString(),
+        };
+      }
       lastStreamRes = streamRes;
       if (!wav) {
         const streamPcmBytes = Number(streamRes?.metrics?.audioBytes ?? streamRes?.audioBytes) || 0;
@@ -546,6 +567,15 @@ export function createGatewayAsrTurnHandler({
         telemetry.noiseFiltered = (telemetry.noiseFiltered || 0) + 1;
         lastDiagnostics.lastNoiseDroppedText = transcript.slice(0, 40);
         lastDiagnostics.lastNoiseDroppedAt = new Date().toISOString();
+        recordFiltered?.({
+          at: lastDiagnostics.lastNoiseDroppedAt,
+          kind: 'noise_filter',
+          speakerName: '',
+          score: null,
+          minScore: null,
+          reason: 'background_noise',
+          transcriptPreview: String(transcript || '').slice(0, 60),
+        });
         logger?.info?.(`[stackchan-gateway] Filtered ASR noise transcript: "${transcript.slice(0, 40)}"`);
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
           resumeAutoListening(device);
@@ -586,6 +616,15 @@ export function createGatewayAsrTurnHandler({
         device.pendingPowerOff = null;
       }
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
+        recordFiltered?.({
+          at: new Date().toISOString(),
+          kind: 'voiceprint_drop',
+          speakerName: speakerMatch.speakerName || '',
+          score: Number.isFinite(speakerMatch.score) ? speakerMatch.score : null,
+          minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null,
+          reason: speakerMatch.reason || 'unmatched_speaker',
+          transcriptPreview: String(transcript || '').slice(0, 60),
+        });
         resetIfOwner();
         if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
