@@ -543,3 +543,92 @@ test('device gateway turns clamp executionMode server-side from authorizedGrant.
   });
   assert.equal(unauthStale.status, 403);
 });
+
+test('continuation_merge stopTurn scopes cancellation to target turnId, sets cancelReason, and settles legacy cancel errors silently as superseded', async (t) => {
+  const store = setupEnv(t);
+  await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'compute-host', displayName: 'Compute Host', allowedMembers: ['owner'] });
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const gwHeaders = { 'x-hub-host-token': 'gw-token-1' };
+  const computeHeaders = { 'x-hub-host-token': 'compute-token-1' };
+
+  const session = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    title: 'StackChan Continuation',
+    workspaceKey: 'owner',
+  });
+  await handlePostDeviceHeartbeat({ headers: gwHeaders, json: async () => ({ deviceId: 'stackchan-gw' }) });
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: session.sessionId } }),
+  })).status, 202);
+
+  // Seed two active turns: T1 (premature half-sentence) and T2 (newer merged turn)
+  await store.updateSession(session.sessionId, {
+    queueActiveTurns: {
+      t_premature_1: { hostId: 'compute-host', createdAt: new Date(Date.now() - 2000).toISOString() },
+      t_merged_2: { hostId: 'compute-host', createdAt: new Date().toISOString() },
+    },
+  });
+
+  // Scoped continuation_merge stop cancels ONLY t_premature_1, leaving t_merged_2 untouched
+  const stopRes = await handleStopSession({
+    headers: gwHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({ reason: 'continuation_merge', turnId: 't_premature_1' }),
+  });
+  assert.equal(stopRes.status, 200);
+  assert.deepEqual(stopRes.jsonBody.cancelled, [{ hostId: 'compute-host', turnId: 't_premature_1' }]);
+
+  const afterStop = await store.getSession(session.sessionId);
+  assert.equal(afterStop.queueActiveTurns.t_premature_1.cancelReason, 'continuation_merge');
+  assert.ok(afterStop.queueActiveTurns.t_premature_1.cancelRequestedAt);
+  assert.equal(afterStop.queueActiveTurns.t_merged_2.cancelRequestedAt, undefined, 'newer turn T2 must not be cancelled');
+  assert.equal(afterStop.queueActiveTurns.t_merged_2.cancelReason, undefined);
+
+  // Even if an un-updated host adapter still posts a failed system error for t_premature_1,
+  // handleAppendMessage settles it via settleSteeredOutTurn (zero ⚠️ DSH turn cancelled message persisted)
+  const { handleAppendMessage } = require('../src/functions/sessions');
+  const appendRes = await handleAppendMessage({
+    headers: computeHeaders,
+    params: { sessionId: session.sessionId },
+    json: async () => ({
+      turnId: 't_premature_1',
+      role: 'system',
+      status: 'failed',
+      content: '⚠️ DSH turn cancelled.',
+    }),
+  });
+  assert.equal(appendRes.status, 200);
+  assert.equal(appendRes.jsonBody.steeredOut, true);
+  const msgs = await store.listMessages(session.sessionId, 50);
+  assert.equal(msgs.some((m) => String(m.content || '').includes('DSH turn cancelled')), false, 'must not persist noisy cancel card');
+
+  // Verify deviceE2eTelemetry and deviceRelayProjection preserve ttsUnderruns and ttsMaxGapMs on recent[] and lastTurn
+  const { sanitizeE2eTelemetry, buildLastTurnFromE2eRecord } = require('../src/lib/deviceE2eTelemetry');
+  const { sanitizeDeviceTelemetry } = require('../src/lib/deviceRelayProjection');
+  const sanitized = sanitizeE2eTelemetry({
+    total: 1,
+    ok: 1,
+    failed: 0,
+    recent: [{
+      ts: new Date().toISOString(),
+      ok: true,
+      ttsProvider: 'volcengine',
+      ttsFirstMs: 310,
+      ttsTotalMs: 3200,
+      ttsUnderruns: 2,
+      ttsMaxGapMs: 420,
+    }],
+  });
+  assert.equal(sanitized.recent[0].ttsUnderruns, 2);
+  assert.equal(sanitized.recent[0].ttsMaxGapMs, 420);
+  const builtLastTurn = buildLastTurnFromE2eRecord(sanitized.recent[0]);
+  assert.equal(builtLastTurn.ttsUnderruns, 2);
+  assert.equal(builtLastTurn.ttsMaxGapMs, 420);
+  const projectedTel = sanitizeDeviceTelemetry({ lastTurn: builtLastTurn });
+  assert.equal(projectedTel.lastTurn.ttsUnderruns, 2);
+  assert.equal(projectedTel.lastTurn.ttsMaxGapMs, 420);
+});

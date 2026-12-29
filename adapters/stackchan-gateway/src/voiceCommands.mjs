@@ -569,6 +569,7 @@ export async function dispatchTurnWithPhaseFollow({
   signal,
 }) {
   const runOnce = async (sid) => {
+    if (signal?.aborted) return null;
     device.activeTurnSessionId = sid;
     const attachments = [];
     for (let i = 0; i < keyframes.length; i += 1) {
@@ -581,12 +582,13 @@ export async function dispatchTurnWithPhaseFollow({
     }
     if (signal?.aborted) return null;
     const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
+    if (!signal?.aborted) device.activeTurnId = turnId || '';
     return { sessionId: sid, turnId };
   };
   try {
     return await runOnce(sessionId);
   } catch (err) {
-    if (err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
+    if (!signal?.aborted && err?.code === 'DIRECT_PHASE_ARCHIVED' && err?.data?.nextSessionId) {
       const nextId = String(err.data.nextSessionId).trim();
       sessionRouter.bindSession(nextId, { alias: 'stackchan', reason: 'phase_follow' });
       return runOnce(nextId);

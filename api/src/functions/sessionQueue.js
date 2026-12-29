@@ -1115,7 +1115,7 @@ async function recoverHostQueues(store, hostId, {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
-              if (isSilentInternalWake(session, turnId)) {
+              if (isSilentInternalWake(session, turnId) || turn.cancelReason === 'continuation_merge') {
                 await settleSilentBackgroundTurn(store, session.sessionId, hostId, turnId);
                 continue;
               }

@@ -210,6 +210,8 @@ export function createAsrTelemetryStore({
   return { record, getSummary, getRecent, reset };
 }
 
+const SILENCE_ASR_REASONS = new Set(['empty', 'empty_transcript', 'no_final_phrase']);
+
 /**
  * Helper to record a completed gateway ASR turn (streaming, fallback, or HTTP-only)
  * and return compact fields suitable for `telemetry.lastTurn`.
@@ -232,10 +234,14 @@ export function recordGatewayAsrTurn(store, {
     sttResult?.provider || base?.provider || speechProvider?.getLastAsrProvider?.() || speechProvider?.getAsrProvider?.() || 'unknown',
   ).trim();
   const model = String(sttResult?.model || base?.model || provider).trim();
-  const ok = !error && Boolean(transcript);
+  const errorCode = base?.errorCode || streamRes?.metrics?.errorCode || streamRes?.errorCode || streamRes?.code || '';
+  const hasStreamFault = Boolean(errorCode || streamRes?.error || streamRes?.status != null || streamRes?.upstreamStatus != null);
+  const effectiveSilenceReason = String(base?.reason || streamRes?.reason || 'empty_transcript').trim();
+  const isCleanSilence = !error && !transcript && !usedFallback && !hasStreamFault && SILENCE_ASR_REASONS.has(effectiveSilenceReason);
+  const ok = !error && (Boolean(transcript) || isCleanSilence);
   const reason = error
     ? String(error?.message || error).slice(0, 120)
-    : (usedFallback && streamRes?.reason ? `fallback:${streamRes.reason}` : (base?.reason || (ok ? '' : 'empty_transcript')));
+    : (usedFallback && streamRes?.reason ? `fallback:${streamRes.reason}` : (base?.reason || streamRes?.reason || (ok ? '' : 'empty_transcript')));
   const rec = store.record({
     provider,
     model,

@@ -459,8 +459,8 @@ export function createStreamingSpeaker({
     for (const sentence of sentences) {
       if (!sentence) continue;
       if (countAllocatedSentences() >= maxSentences) break;
-      // Keep sentence #1 instant for minimum TTFA; coalesce short fragments from sentence #2 onward
-      if (enqueuedSentences === 0 && !coalesceBuf) {
+      const canUseLiveBidi = Boolean(bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0);
+      if ((enqueuedSentences === 0 || canUseLiveBidi) && !coalesceBuf) {
         added += pushToQueue(sentence);
         continue;
       }
@@ -612,15 +612,11 @@ export function createStreamingSpeaker({
         device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
       }
     }
+    const pacerStats = pacer.getStats?.() || {};
     return {
-      streamed: true,
-      spokenSentences,
-      sentPackets,
-      ttsErrors,
-      firstDeltaAt,
-      ttsFirstMs,
+      streamed: true, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs,
       ttsTotalMs: ttsStartAt !== null ? Math.max(0, Date.now() - ttsStartAt) : null,
-      firstAudioAt,
+      ttsUnderruns: pacerStats.underruns ?? 0, ttsMaxGapMs: pacerStats.maxGapMs ?? 0, firstAudioAt,
     };
   }
 
@@ -793,6 +789,8 @@ export async function runStreamingTurnReply({
       sentPackets: speakResult?.sentPackets ?? 0,
       ttsFirstMs: speakResult?.ttsFirstMs ?? null,
       ttsTotalMs: speakResult?.ttsTotalMs ?? null,
+      ttsUnderruns: speakResult?.ttsUnderruns ?? null,
+      ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null,
       firstAudioAt: speakResult?.firstAudioAt ?? null,
     },
   };

@@ -969,8 +969,8 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
       });
       return { status: 'completed', content: turnId === 't_cont_2' ? '收到，完整句子我听明白了。' : '好的，十个球我记住了。' };
     },
-    async stopTurn(sessionId) {
-      stoppedSessions.push(sessionId);
+    async stopTurn(sessionId, opts) {
+      stoppedSessions.push({ sessionId, opts });
     },
   };
 
@@ -1022,7 +1022,15 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
 
   assert.equal(sentTurns.length, 2, 'premature turn #1 should be superseded by merged turn #2');
   assert.ok(sentTurns[1].prompt.includes('不是，我的意思你你可能太长对话的频率太高了，我还没说完'), `merged prompt mismatch: ${sentTurns[1].prompt}`);
-  assert.ok(stoppedSessions.includes('s_cont_test'), 'premature LLM turn must be cancelled via stopTurn');
+  assert.ok(
+    stoppedSessions.some((s) => s.sessionId === 's_cont_test' && s.opts?.reason === 'continuation_merge' && s.opts?.turnId === 't_cont_1'),
+    `premature LLM turn must be cancelled via stopTurn with reason=continuation_merge and turnId=t_cont_1, got ${JSON.stringify(stoppedSessions)}`,
+  );
+  assert.equal(
+    stoppedSessions.some((s) => !s.opts?.turnId),
+    false,
+    `continuation_merge must never send an unscoped session-wide stopTurn without turnId, got ${JSON.stringify(stoppedSessions)}`,
+  );
   assert.equal(gateway.getStatus().telemetry.continuations, 1);
   assert.ok(gateway.getStatus().lastDiagnostics.lastContinuationAt);
 

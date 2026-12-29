@@ -22,6 +22,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/deviceMcpClient.mjs',
   'src/deviceSpeaker.mjs',
   'src/directSpeech.mjs',
+  'src/downlinkBuffer.mjs',
   'src/e2eTelemetry.mjs',
   'src/firmwareCache.mjs',
   'src/gateway.mjs',

@@ -80,6 +80,8 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   } catch {
     body = {};
   }
+  const cancelReason = body && body.reason === 'continuation_merge' ? 'continuation_merge' : '';
+  const scopedTurnId = cancelReason === 'continuation_merge' ? sanitizeId(body && body.turnId) : '';
 
   const { result: queueTurns } = await store.mutateSession(sessionId, (latest) => {
     const active = latest.queueActiveTurns || {};
@@ -88,16 +90,31 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     const cancelRequestedAt = new Date().toISOString();
     const isForeign = (entryHostId) => latest.kind !== 'room' && Boolean(latest.hostId) && entryHostId !== latest.hostId;
     const nextQueueActiveTurns = {};
+    const matchedTurns = {};
     for (const [id, turn] of Object.entries(active)) {
       if (isForeign(turn?.hostId)) continue;
-      nextQueueActiveTurns[id] = { ...turn, cancelRequestedAt: turn.cancelRequestedAt || cancelRequestedAt };
+      if (scopedTurnId && id !== scopedTurnId) {
+        nextQueueActiveTurns[id] = turn;
+        continue;
+      }
+      const nextTurn = {
+        ...turn,
+        cancelRequestedAt: turn.cancelRequestedAt || cancelRequestedAt,
+        ...(cancelReason ? { cancelReason: turn.cancelReason || cancelReason } : {}),
+      };
+      nextQueueActiveTurns[id] = nextTurn;
+      matchedTurns[id] = nextTurn;
     }
+    const cancelPreparing = Boolean(preparing && (!scopedTurnId || preparing.turnId === scopedTurnId));
     const nextQueueOutbox = (latest.queueOutbox || [])
       .filter((entry) => !isForeign(entry?.hostId))
-      .map((entry) => active[entry.turnId] ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry);
+      .map((entry) => matchedTurns[entry.turnId] ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry);
+    if (scopedTurnId && !Object.keys(matchedTurns).length && !cancelPreparing) {
+      return { abort: true, result: {} };
+    }
     return {
       patch: {
-        ...(preparing ? {
+        ...(cancelPreparing ? {
           queueDispatch: null,
           queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== preparing.itemId),
           queueError: 'Preparing command cancelled by Stop.',
@@ -105,11 +122,11 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
         queueActiveTurns: nextQueueActiveTurns,
         queueOutbox: nextQueueOutbox,
       },
-      result: active,
+      result: matchedTurns,
     };
   });
   let activeMap = {};
-  if (session.kind === 'room') {
+  if (session.kind === 'room' && !scopedTurnId) {
     const { result } = await store.mutateSession(sessionId, (latest) => {
       const c = latest.activeHopChain;
       const nowIso = new Date().toISOString();
@@ -165,14 +182,18 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   }
 
   const cancelled = [];
-  if (projectLead || (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE)) {
+  if (!scopedTurnId && (projectLead || (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE))) {
     activeMap = Object.fromEntries(Object.entries(session.superMasterActiveTurns || {}).map(([id, turn]) => [id, turn.hostId]));
     await store.updateSession(sessionId, { superMasterActiveTurns: {} });
   }
-  const extraTurns = !hostAuth && Array.isArray(body.turns) ? body.turns : [];
+  const extraTurns = !hostAuth && !scopedTurnId && Array.isArray(body.turns) ? body.turns : [];
   const pairs = new Map();
   for (const [turnId, turn] of Object.entries(queueTurns || {})) {
     pairs.set(`${turn.hostId}:${turnId}`, { hostId: turn.hostId, turnId });
+  }
+  if (scopedTurnId && pairs.size === 0 && session.kind !== 'room' && session.hostId) {
+    const directHostId = sanitizeId(session.hostId);
+    if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId });
   }
   for (const [tId, pid] of Object.entries(activeMap)) {
     const hId = session.kind === 'room'
@@ -193,7 +214,13 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     }
   }
 
-  if (typeof store.deletePendingTurnsForSession === 'function') {
+  if (scopedTurnId) {
+    if (typeof store.ackPendingTurn === 'function') {
+      for (const { hostId, turnId } of pairs.values()) {
+        if (hostId && turnId) await store.ackPendingTurn(hostId, turnId).catch(() => {});
+      }
+    }
+  } else if (typeof store.deletePendingTurnsForSession === 'function') {
     const stopHostIds = new Set();
     if (session.hostId) stopHostIds.add(sanitizeId(session.hostId));
     for (const { hostId } of pairs.values()) {
@@ -216,11 +243,12 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     }
   }
 
+  const cancelPayload = cancelReason ? { reason: cancelReason } : {};
   for (const { hostId, turnId } of pairs.values()) {
     if (!hostId || !turnId) continue;
     await sendToGroup({
       group: hostGroup(hostId),
-      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, {}, { sessionId, turnId, hostId }),
+      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, { sessionId, turnId, hostId }),
     }).catch(() => {});
     cancelled.push({ hostId, turnId });
   }

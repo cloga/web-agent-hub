@@ -779,3 +779,50 @@ test('noise_suppression self-healing retry on session.failed preserves buffered 
   assert.equal('noise_suppression' in non25Instances[0].sent[0].extension.request, false, 'default config must omit noise_suppression when runtime auth.model is non-2.5');
   sNon25.abort();
 });
+
+test('volcengineStreamingAsr clears lastPartial on empty completed and preserves lastPartial on clean no_final_phrase', async () => {
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+
+  // Case 1: partial followed by explicit empty completed -> reason 'empty' (no stale lastPartial)
+  const s1 = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'test-key', model: 'seed-asr-realtime-2.5-261225' },
+    WebSocketImpl: FakeWebSocket,
+  });
+  s1.pushChunk(Buffer.alloc(3200, 1));
+  await flushMicrotasks();
+  instances[0].open();
+  instances[0].receiveJson({ type: 'session.created', session: { id: 'sess_empty_comp' } });
+  instances[0].receiveJson({ type: 'conversation.item.input_audio_transcription.partial', partial_transcript: '咳' });
+  instances[0].receiveJson({ type: 'conversation.item.input_audio_transcription.completed', transcript: '' });
+  instances[0].receiveJson({ type: 'session.closed' });
+  const r1 = await s1.finish({ timeoutMs: 1000 });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.reason, 'empty');
+
+  // Case 2: partial followed by clean session.closed without completed -> reason 'no_final_phrase' with lastPartial preview and zero error metadata
+  const s2 = startVolcengineRealtimeSession({
+    device: { audioFormat: 'pcm', audioSampleRate: 16000 },
+    config: { apiKey: 'test-key', model: 'seed-asr-realtime-2.5-261225' },
+    WebSocketImpl: FakeWebSocket,
+  });
+  s2.pushChunk(Buffer.alloc(3200, 2));
+  await flushMicrotasks();
+  instances[1].open();
+  instances[1].receiveJson({ type: 'session.created', session: { id: 'sess_no_final' } });
+  instances[1].receiveJson({ type: 'conversation.item.input_audio_transcription.partial', partial_transcript: '呃嗯' });
+  instances[1].receiveJson({ type: 'session.closed' });
+  const r2 = await s2.finish({ timeoutMs: 1000 });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.reason, 'no_final_phrase');
+  assert.equal(r2.lastPartial, '呃嗯');
+  assert.equal(r2.error, undefined);
+
+  // Case 3: recordGatewayAsrTurn counts clean no_final_phrase as emptyCount (not failed)
+  const store = createAsrTelemetryStore({ maxEntries: 10 });
+  recordGatewayAsrTurn(store, { streamRes: r2, sttResult: { text: '', provider: 'volcengine-ws' }, transcript: '', sttMs: 180, wavLen: 3244 });
+  const sum = store.getSummary();
+  assert.equal(sum.failed, 0, 'error-free no_final_phrase must not inflate ASR failure count');
+  assert.equal(sum.emptyCount, 1, 'error-free no_final_phrase must be counted under emptyCount');
+  assert.equal(store.getRecent(1)[0].reason, 'no_final_phrase');
+});

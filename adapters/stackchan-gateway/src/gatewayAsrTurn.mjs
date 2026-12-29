@@ -35,7 +35,7 @@ function isEmptyStreamSilence(res, err) {
   if (res.ok && !String(res.text || '').trim()) return true;
   const r = String(res.reason || '').trim();
   return !res.ok && !res.error && !res.errorCode && !res.code && res.status == null && res.upstreamStatus == null
-    && (r === 'empty' || r === 'empty_transcript');
+    && (r === 'empty' || r === 'empty_transcript' || r === 'no_final_phrase');
 }
 
 function isNonRetriableAsrError(err, res) {
@@ -252,39 +252,41 @@ export function createGatewayAsrTurnHandler({
         });
       };
 
+      const recordNoFinalFiltered = (res) => {
+        if (res?.reason === 'no_final_phrase') recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(res.lastPartial || '').slice(0, 60) });
+      };
       if (activeAsr === 'volcengine') {
         if (streamOk) {
           sttResult = streamRes;
         } else if (isEmptyStreamSilence(streamRes, streamErr)) {
           sttResult = { text: '', provider: 'volcengine-ws' };
-        } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok && streamRes.reason !== 'empty' && streamRes.reason !== 'empty_transcript')) {
+          recordNoFinalFiltered(streamRes);
+        } else if (streamErr || streamRes?.error || (streamRes && !streamRes.ok)) {
           if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
           const volcErr = toStreamError(streamErr, streamRes, 'volcengine');
           const restFallback = resolveAutoRestFallbackProvider();
           if (restFallback) {
             recordAsrFailureOnce('volcengine', volcErr);
-            lastAttemptedAsr = restFallback;
-            usedFallback = true;
+            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
-          } else {
-            throw volcErr;
-          }
+          } else { throw volcErr; }
         } else {
           // Volcengine only supports streaming WebSocket ASR; never mask with invalid REST /api/speech/stt.
           const restFallback = resolveAutoRestFallbackProvider();
           if (restFallback) {
-            lastAttemptedAsr = restFallback;
-            usedFallback = true;
+            lastAttemptedAsr = restFallback; usedFallback = true;
             sttResult = await transcribeWithLazyWav(restFallback);
           } else {
             const err = new Error('Volcengine streaming ASR session is unavailable');
-            err.code = 'STREAMING_ASR_UNAVAILABLE';
-            err.provider = 'volcengine';
+            err.code = 'STREAMING_ASR_UNAVAILABLE'; err.provider = 'volcengine';
             throw err;
           }
         }
       } else if (streamOk) {
         sttResult = streamRes;
+      } else if (asrSession && isEmptyStreamSilence(streamRes, streamErr)) {
+        sttResult = { text: '', provider: streamRes?.provider || `${activeAsr || 'azure'}-ws` };
+        recordNoFinalFiltered(streamRes);
       } else if (asrSession && (streamErr || (streamRes && !streamRes.ok)) && isNonRetriableAsrError(streamErr, streamRes)) {
         throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
       } else if (speechProvider?.configured) {
@@ -419,6 +421,7 @@ export function createGatewayAsrTurnHandler({
     const abortController = new AbortController();
     device.activeTurnAbort = abortController;
     device.activeTurnSessionId = '';
+    device.activeTurnId = '';
     hardwareCtrl.setFeedbackState(device, 'thinking');
 
     const turnStartedAt = Date.now();
@@ -428,7 +431,7 @@ export function createGatewayAsrTurnHandler({
       ? device.conn.probeAlive({ timeoutMs: inactivityProbeTimeoutMs, signal: abortController.signal }).catch(() => false)
       : null;
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
-    let currentTurnSessionId = '', currentTurnHostId = '';
+    let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
     let resolvedTranscript = '';
     let continuationTriggered = false;
     let cueHandle = null;
@@ -485,15 +488,16 @@ export function createGatewayAsrTurnHandler({
             `[stackchan-gateway] User continued speaking pre-TTS (sttDone=${Boolean(resolvedTranscript)}, carriedFrames=${carriedChunks.length})`,
           );
           const sessionToStop = device.activeTurnSessionId || currentTurnSessionId || '';
+          const turnIdToStop = device.activeTurnId || currentTurnId || '';
           const activeCue = cueHandle;
           cueHandle = null;
           activeCue?.cancel?.();
           device.activeTurnAbort = null;
-          device.activeTurnSessionId = '';
+          device.activeTurnSessionId = ''; device.activeTurnId = '';
           abortController.abort(new Error('User continued speaking'));
           effectiveAsrSession?.abort?.();
-          if (sessionToStop && typeof hubClient?.stopTurn === 'function') {
-            void hubClient.stopTurn(sessionToStop).catch((err) => {
+          if (sessionToStop && turnIdToStop && typeof hubClient?.stopTurn === 'function') {
+            void hubClient.stopTurn(sessionToStop, { reason: 'continuation_merge', turnId: turnIdToStop }).catch((err) => {
               logger?.warn?.(`[stackchan-gateway] stopTurn on continuation failed: ${err?.message || err}`);
             });
           }
@@ -708,8 +712,15 @@ export function createGatewayAsrTurnHandler({
         device,
         signal: abortController.signal,
       });
-      if (!dispatched || abortController.signal.aborted || continuationTriggered) return;
+      if (!dispatched || abortController.signal.aborted || continuationTriggered) {
+        if (continuationTriggered && dispatched?.sessionId && dispatched?.turnId && typeof hubClient?.stopTurn === 'function') {
+          void hubClient.stopTurn(dispatched.sessionId, { reason: 'continuation_merge', turnId: dispatched.turnId }).catch(() => {});
+        }
+        return;
+      }
       currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
+      currentTurnId = dispatched.turnId || '';
+      device.activeTurnId = currentTurnId;
       const { reply, completed, metrics: turnMetrics } = await runStreamingTurnReply({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
@@ -770,7 +781,7 @@ export function createGatewayAsrTurnHandler({
           resetContinuationState?.(device);
           hardwareCtrl.stopPulse(device);
           device.activeTurnAbort = null;
-          device.activeTurnSessionId = '';
+          device.activeTurnSessionId = ''; device.activeTurnId = '';
           device.suppressAutoListenUntil = 0;
           if (!device.listening) {
             releaseDialogFocus(device, 'turn_end');

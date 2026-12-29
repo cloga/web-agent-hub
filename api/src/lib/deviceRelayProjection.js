@@ -108,6 +108,8 @@ function sanitizeDeviceTelemetry(raw) {
     const agentTotalMs = sanitizeBoundedNonNegInt(lt.agentTotalMs, 3_600_000);
     const ttsFirstMs = sanitizeBoundedNonNegInt(lt.ttsFirstMs, 3_600_000);
     const ttsTotalMs = sanitizeBoundedNonNegInt(lt.ttsTotalMs, 3_600_000);
+    const ttsUnderruns = sanitizeBoundedNonNegInt(lt.ttsUnderruns, 10_000);
+    const ttsMaxGapMs = sanitizeBoundedNonNegInt(lt.ttsMaxGapMs, 3_600_000);
     const toolCalls = sanitizeBoundedNonNegInt(lt.toolCalls, 1000);
     const spokenSentences = sanitizeBoundedNonNegInt(lt.spokenSentences, 1000);
     const updatedAt = sanitizeIsoLocal(lt.updatedAt);
@@ -144,6 +146,8 @@ function sanitizeDeviceTelemetry(raw) {
         ...(agentTotalMs !== null ? { agentTotalMs } : {}),
         ...(ttsFirstMs !== null ? { ttsFirstMs } : {}),
         ...(ttsTotalMs !== null ? { ttsTotalMs } : {}),
+        ...(ttsUnderruns !== null ? { ttsUnderruns } : {}),
+        ...(ttsMaxGapMs !== null ? { ttsMaxGapMs } : {}),
         ...(toolCalls !== null ? { toolCalls } : {}),
         ...(typeof lt.streamed === 'boolean' ? { streamed: lt.streamed } : {}),
         ...(spokenSentences !== null ? { spokenSentences } : {}),
