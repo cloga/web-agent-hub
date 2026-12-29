@@ -23,6 +23,9 @@ const {
   generateRuleBotAction,
   formatSeatDisplayName,
   syncSeatEffectiveModel,
+  MODERATOR_VOICE,
+  AZURE_MODERATOR_VOICE,
+  mapGameVoiceToProvider,
 } = require('../src/lib/gameEngine');
 
 test('gameEngine enforces hard secrecy boundaries for players and blind spectators', () => {
@@ -477,9 +480,10 @@ test('handleGameTts reads strictly from Capability Vault, rejects env-only with 
     );
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers['Content-Type'], 'audio/mpeg');
+    assert.equal(okRes.headers['X-Speech-Provider'], 'azure');
     assert.equal(capturedUrl, 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1');
     assert.equal(capturedKey, 'vault-game-speech-key');
-    assert.ok(capturedBody.includes(game.seats[0].voice));
+    assert.ok(capturedBody.includes(mapGameVoiceToProvider(game.seats[0].voice, 'azure')));
     assert.equal(Buffer.isBuffer(okRes.body), true);
 
     // Upstream 401 returns rich Chinese error with upstreamStatus & Vault hint
@@ -494,6 +498,92 @@ test('handleGameTts reads strictly from Capability Vault, rejects env-only with 
     assert.equal(errRes.jsonBody.upstreamStatus, 401);
     assert.match(errRes.jsonBody.error, /HTTP 401/);
     assert.match(errRes.jsonBody.hint, /云能力密钥/);
+
+    // Volcengine 3.0 only Vault -> ttsEnabled: true, calls Volcengine 3.0 HTTP streaming & maps legacy Azure voice
+    await mem.saveCapabilityVault((await mem.getCapabilityVault()).etag, {
+      keys: {
+        volcengine_speech: {
+          keyId: 'volcengine_speech',
+          encrypted: encryptFields({ apiKey: 'vault-volc-game-key' }, secret),
+          updatedAt: '2026-12-29T04:00:00.000Z',
+          updatedBy: 'owner',
+        },
+      },
+    });
+    const listVolc = await handleListGames({
+      url: 'http://localhost/api/games',
+      headers: new Headers({ cookie: `hub_session=${cookie}` }),
+    });
+    assert.equal(listVolc.status, 200);
+    assert.equal(listVolc.jsonBody.ttsEnabled, true);
+
+    let volcUrl = '';
+    let volcPayload = null;
+    const mp3B64 = Buffer.from([0x49, 0x44, 0x33, 0x03]).toString('base64');
+    const volcRes = await handleGameTts(
+      makeReq({ text: '我是好人，听我发言', voice: 'zh-CN-YunyangNeural' }),
+      {
+        env: { HUB_SESSION_SECRET: secret },
+        fetchImpl: async (url, init) => {
+          volcUrl = String(url);
+          volcPayload = JSON.parse(init.body);
+          return {
+            ok: true,
+            status: 200,
+            async text() { return `${JSON.stringify({ audio: mp3B64 })}\n`; },
+          };
+        },
+      },
+    );
+    assert.equal(volcRes.status, 200);
+    assert.equal(volcRes.headers['Content-Type'], 'audio/mpeg');
+    assert.equal(volcRes.headers['X-Speech-Provider'], 'volcengine');
+    assert.match(volcUrl, /\/api\/v3\/text-to-speech\/multi_male_taocheng_v3_uranus_bigtts\/streaming$/);
+    assert.equal(volcPayload.model_id, 'doubao-seed-tts-3.0');
+    assert.equal(volcPayload.output_format.format, 'mp3');
+    assert.equal(volcPayload.voice_settings.speed, 1.05);
+
+    // Dual-configured Vault: prefers Volcengine 3.0 first, falls back to Azure if Volcengine errors transiently
+    await mem.saveCapabilityVault((await mem.getCapabilityVault()).etag, {
+      keys: {
+        volcengine_speech: {
+          keyId: 'volcengine_speech',
+          encrypted: encryptFields({ apiKey: 'vault-volc-game-key' }, secret),
+          updatedAt: '2026-12-29T04:00:00.000Z',
+          updatedBy: 'owner',
+        },
+        azure_speech: {
+          keyId: 'azure_speech',
+          encrypted: encryptFields({ key: 'vault-azure-fallback-key', region: 'eastus' }, secret),
+          updatedAt: '2026-12-29T04:00:00.000Z',
+          updatedBy: 'owner',
+        },
+      },
+    });
+    const triedUrls = [];
+    const fallbackRes = await handleGameTts(
+      makeReq({ text: '降级测试', voice: MODERATOR_VOICE }),
+      {
+        env: { HUB_SESSION_SECRET: secret },
+        fetchImpl: async (url, init) => {
+          triedUrls.push(String(url));
+          if (String(url).includes('volces.com')) {
+            return { ok: false, status: 503, async text() { return 'Volcengine overloaded'; } };
+          }
+          assert.ok(String(init.body).includes(AZURE_MODERATOR_VOICE));
+          return {
+            ok: true,
+            status: 200,
+            async arrayBuffer() { return Uint8Array.from([0x49, 0x44, 0x33]).buffer; },
+          };
+        },
+      },
+    );
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.headers['X-Speech-Provider'], 'azure');
+    assert.equal(triedUrls.length, 2);
+    assert.match(triedUrls[0], /volces\.com/);
+    assert.match(triedUrls[1], /tts\.speech\.microsoft\.com/);
   } finally {
     resetStoreForTest(null);
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;

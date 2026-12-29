@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
-const { extractAgentModels, pickSeatVoice, ALLOWED_AZURE_VOICES, MODERATOR_VOICE } = require('./gameEngine');
+const { extractAgentModels, pickSeatVoice, ALLOWED_GAME_VOICES, MODERATOR_VOICE, AZURE_MODERATOR_VOICE } = require('./gameEngine');
 
 const SANDBOX_TEMPLATES = [
   {
@@ -81,7 +81,7 @@ function createSandboxGame(options = {}) {
     if (!host) throw new Error('Character host is unavailable or not accessible.');
     const models = extractAgentModels(host);
     if (raw.model && !models.includes(raw.model)) throw new Error('Character model is not available on its host.');
-    if (raw.voice && (!ALLOWED_AZURE_VOICES.includes(raw.voice) || raw.voice === MODERATOR_VOICE)) throw new Error('Invalid character voice.');
+    if (raw.voice && (!ALLOWED_GAME_VOICES.includes(raw.voice) || raw.voice === MODERATOR_VOICE || raw.voice === AZURE_MODERATOR_VOICE)) throw new Error('Invalid character voice.');
     const voice = raw.voice || pickSeatVoice('', index, voices);
     voices.add(voice);
     return {
@@ -142,7 +142,7 @@ function applyDirectorAction(game, input) {
         const changes = {};
         fields(raw, SEAT_LIMITS, changes);
         if (raw.voice !== undefined) {
-          if (!ALLOWED_AZURE_VOICES.includes(raw.voice) || raw.voice === MODERATOR_VOICE) return fail('Invalid character voice.');
+          if (!ALLOWED_GAME_VOICES.includes(raw.voice) || raw.voice === MODERATOR_VOICE || raw.voice === AZURE_MODERATOR_VOICE) return fail('Invalid character voice.');
           changes.voice = raw.voice;
         }
         edits.push({ target, changes });

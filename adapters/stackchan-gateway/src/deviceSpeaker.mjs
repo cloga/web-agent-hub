@@ -242,6 +242,7 @@ export async function speakToDevice(
     emotion = 'neutral',
     style = '',
     voice = '',
+    rate = '',
     volume = null,
     audio = null,
     pan = null,
@@ -381,7 +382,7 @@ export async function speakToDevice(
       }
     } else {
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
-      const synthOpts = voice ? { style, voice } : { style };
+      const synthOpts = { style, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}) };
       const prepareItem = async (sentence) => {
         if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();

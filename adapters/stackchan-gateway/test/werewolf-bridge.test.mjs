@@ -4,6 +4,10 @@ import { describe, it } from 'node:test';
 import { isValidGameId, createWerewolfClient } from '../src/werewolfClient.mjs';
 import {
   MODERATOR_VOICE,
+  AZURE_MODERATOR_VOICE,
+  mapWerewolfVoiceToProvider,
+  resolveWerewolfTtsProvider,
+  canUseDirectWerewolfSpeech,
   computeSeatPanAngle,
   formatWerewolfSubtitlePrefix,
   buildWerewolfHudPayload,
@@ -1204,5 +1208,161 @@ describe('createWerewolfController', () => {
     await new Promise((r) => setTimeout(r, 40));
     assert.deepEqual(spokenTwo, ['第一句。']);
     cTwo.unbindGame();
+  });
+
+  it('defaults to direct Volcengine 3.0 streaming when available, maps legacy/Azure voices bidirectionally, and prefetches Hub TTS 1-ahead safely', async () => {
+    // 1. Bidirectional voice mapping & direct speech provider resolution
+    assert.equal(mapWerewolfVoiceToProvider('zh-CN-YunyangNeural', 'volcengine'), 'multi_male_taocheng_v3_uranus_bigtts');
+    assert.equal(mapWerewolfVoiceToProvider('multi_male_taocheng_v3_uranus_bigtts', 'azure'), 'zh-CN-YunyangNeural');
+    assert.equal(mapWerewolfVoiceToProvider(MODERATOR_VOICE, 'azure'), AZURE_MODERATOR_VOICE);
+    assert.equal(mapWerewolfVoiceToProvider('invalid-voice', 'volcengine'), MODERATOR_VOICE);
+
+    const makeProv = ({ explicit = 'auto', volcOk = false, azureOk = false, hasStream = true } = {}) => ({
+      configured: true,
+      getTtsProvider: () => explicit,
+      ...(hasStream ? { synthesizeStream: async () => null } : {}),
+      getCachedCapabilities: () => ({
+        providers: {
+          volcengine: { configured: volcOk, capabilities: { tts: volcOk } },
+          azure: { configured: azureOk, capabilities: { tts: azureOk } },
+        },
+      }),
+    });
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ volcOk: true, azureOk: true }) }), 'volcengine');
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: true, azureOk: true }) }), true);
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: true }) }), 'azure');
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: true }) }), false);
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ volcOk: false, azureOk: true }) }), 'azure');
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: false, azureOk: true }) }), false);
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: true, hasStream: false }) }), false);
+
+    // 2. Direct Volcengine 3.0 streaming skips Hub TTS proxy, maps legacy Azure seat voices, and passes rate='+5%'
+    const directSpoken = [];
+    let hubTtsCalled = 0;
+    const directGame = makeSampleGame({
+      gameId: 'ww_direct_volc',
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'vote', validTargets: [{ seatId: 'seat_2', seatNumber: 2 }] },
+      speeches: [{ id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'zh-CN-YunyangNeural' }],
+      channels: {
+        public: [
+          { id: 'mod_1', kind: 'moderator', text: '天亮了。' },
+          { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我是预言家。' },
+        ],
+      },
+    });
+    const directCtrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return directGame; },
+        async stepGame() { return { game: directGame, stepped: false }; },
+        async submitHumanAction() { return { game: directGame }; },
+        async synthesizeGameTts() { hubTtsCalled += 1; return { audio: Buffer.from([1, 2, 3]) }; },
+      },
+      speakItem: async (entry) => { directSpoken.push(entry); },
+      getPreferredTtsProvider: () => 'volcengine',
+      canUseDirectSpeech: () => true,
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    const boundDirect = await directCtrl.bindGame('ww_direct_volc', { seedExisting: false, autoStep: false });
+    assert.equal(boundDirect.ok, true);
+    assert.equal(boundDirect.state.ttsMode, 'direct');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(hubTtsCalled, 0, 'direct Volcengine 3.0 streaming must bypass Hub /api/games/:id/tts');
+    assert.equal(directSpoken.length, 3);
+    assert.equal(directSpoken[0].voice, MODERATOR_VOICE);
+    assert.equal(directSpoken[0].audio, null);
+    assert.equal(directSpoken[0].rate, '+5%');
+    assert.equal(directSpoken[1].voice, 'multi_male_taocheng_v3_uranus_bigtts');
+    assert.equal(directSpoken[1].audio, null);
+    assert.equal(directSpoken[2].voice, MODERATOR_VOICE);
+    directCtrl.unbindGame();
+
+    // 3. Azure-only provider maps Volcengine 3.0 voices (including emitCue) to Azure partners
+    const azureSpoken = [];
+    const azureGame = makeSampleGame({
+      gameId: 'ww_azure_map',
+      isHumanTurn: true,
+      allowedActions: { active: true, action: 'speak', validTargets: [] },
+      speeches: [{ id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'multi_male_yangguangqingnian_v3_uranus_bigtts' }],
+      channels: {
+        public: [{ id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '我来表水。' }],
+      },
+    });
+    const azureCtrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return azureGame; },
+        async stepGame() { return { game: azureGame, stepped: false }; },
+        async submitHumanAction() { return { game: azureGame }; },
+      },
+      speakItem: async (entry) => { azureSpoken.push(entry); },
+      getPreferredTtsProvider: () => 'azure',
+      canUseDirectSpeech: () => false,
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    await azureCtrl.bindGame('ww_azure_map', { seedExisting: false, autoStep: false });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(azureCtrl.getState().ttsMode, 'hub');
+    assert.equal(azureSpoken.length, 2);
+    assert.equal(azureSpoken[0].voice, 'zh-CN-YunxiNeural');
+    assert.equal(azureSpoken[1].voice, AZURE_MODERATOR_VOICE);
+    azureCtrl.unbindGame();
+
+    // 4. Hub TTS path prefetches queue[i+1] while queue[i] is speaking and does not lose item 2 on barge-in
+    const events = [];
+    const firstSpeakStarted = Promise.withResolvers();
+    const releaseFirstSpeak = Promise.withResolvers();
+    const prefetchGame = makeSampleGame({
+      gameId: 'ww_prefetch_1',
+      isHumanTurn: false,
+      speeches: [
+        { id: 'sp_1', seatId: 'seat_1', seatNumber: 1, voice: 'multi_male_taocheng_v3_uranus_bigtts' },
+        { id: 'sp_2', seatId: 'seat_2', seatNumber: 2, voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+      ],
+      channels: {
+        public: [
+          { id: 'sp_1', kind: 'speech', seatId: 'seat_1', text: '一号先说。' },
+          { id: 'sp_2', kind: 'speech', seatId: 'seat_2', text: '二号接着说。' },
+        ],
+      },
+    });
+    const prefetchCtrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return prefetchGame; },
+        async stepGame() { return { game: prefetchGame, stepped: false }; },
+        async submitHumanAction() { return { game: prefetchGame }; },
+        async synthesizeGameTts(_gid, { text }) {
+          events.push(`tts:${text}`);
+          return { audio: Buffer.from([7, 8, 9]), contentType: 'audio/mpeg' };
+        },
+      },
+      speakItem: async (entry) => {
+        events.push(`speak_start:${entry.text}`);
+        if (entry.text === '一号先说。') {
+          firstSpeakStarted.resolve();
+          await releaseFirstSpeak.promise;
+        }
+        events.push(`speak_end:${entry.text}`);
+      },
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+    });
+    await prefetchCtrl.bindGame('ww_prefetch_1', { seedExisting: false, autoStep: false, preferHubTts: true });
+    await firstSpeakStarted.promise;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(events.includes('tts:二号接着说。'), 'item 2 Hub TTS must prefetch while item 1 is still speaking');
+    assert.equal(events.includes('speak_end:一号先说。'), false);
+    releaseFirstSpeak.resolve();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(events, [
+      'tts:一号先说。',
+      'tts:二号接着说。',
+      'speak_start:一号先说。',
+      'speak_end:一号先说。',
+      'speak_start:二号接着说。',
+      'speak_end:二号接着说。',
+    ]);
+    prefetchCtrl.unbindGame();
   });
 });

@@ -59,6 +59,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/volcengineTts3Ws.mjs',
   'src/werewolfBridge.mjs',
   'src/werewolfClient.mjs',
+  'src/werewolfHelpers.mjs',
   'src/wsServer.mjs',
 ]);
 

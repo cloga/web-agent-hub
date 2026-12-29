@@ -6,7 +6,7 @@ import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
-import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload } from './werewolfBridge.mjs';
+import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload, resolveWerewolfTtsProvider, canUseDirectWerewolfSpeech } from './werewolfBridge.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
 import { speakToDevice as deliverSpeechToDevice, createHardwareController, resolveFirmwareEmotion } from './deviceSpeaker.mjs';
@@ -333,7 +333,7 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
+  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', rate = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
@@ -343,7 +343,7 @@ export function createStackChanGateway(options = {}) {
       clearStaleWerewolfUi();
       stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
     }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
+    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, rate, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
     return {
       ok: true,
       deviceCount: targets.length,
@@ -404,7 +404,9 @@ export function createStackChanGateway(options = {}) {
 
   const werewolf = createWerewolfController({
     werewolfClient: stageAwareWerewolfClient,
-    speakItem: ({ text, voice, emotion, pan, audio, postState = '', subtitlePrefix = '', item, signal = null }) => {
+    getPreferredTtsProvider: () => resolveWerewolfTtsProvider({ speechProvider, getTtsProvider }),
+    canUseDirectSpeech: () => canUseDirectWerewolfSpeech({ speechProvider, getTtsProvider }),
+    speakItem: ({ text, voice, rate = '', emotion, pan, audio, postState = '', subtitlePrefix = '', item, signal = null }) => {
       const resolvedPrefix = subtitlePrefix || formatWerewolfSubtitlePrefix(item);
       const stageAuthor = item?.seatNumber && item?.model ? `${item.seatNumber}号 · ${item.model}` : (item?.author || '裁判');
       if (text) {
@@ -415,7 +417,7 @@ export function createStackChanGateway(options = {}) {
           stage.updateSubtitle({ author: stageAuthor, text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
       }
-      return speak({ text, voice, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true, signal });
+      return speak({ text, voice, rate, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true, signal });
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
@@ -429,6 +431,9 @@ export function createStackChanGateway(options = {}) {
     for (const dev of devices.values()) {
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; hardwareCtrl.stopPulse(dev); }
       releaseDialogFocus(dev, 'superseded');
+    }
+    if (opts?.preferHubTts === undefined && speechProvider?.configured && typeof speechProvider.getCapabilities === 'function' && !speechProvider.getCachedCapabilities?.({ allowStale: true })) {
+      await speechProvider.getCapabilities().catch(() => null);
     }
     const res = await werewolf.bindGame(gameId, opts);
     if (!res?.ok) { if (!werewolf.isActive()) clearWerewolfUi(); return res; }

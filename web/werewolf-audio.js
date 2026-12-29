@@ -1,7 +1,7 @@
 /* Only the projected public timeline may drive Werewolf narration. */
 (() => {
   'use strict';
-  const MODERATOR_VOICE = 'zh-CN-XiaochenNeural';
+  const MODERATOR_VOICE = 'multi_female_wenroushunv_v3_uranus_bigtts';
   const rate = (gr) => Number(gr.speedMs) >= 2800 ? 0.88 : Number(gr.speedMs) <= 900 ? 1.18 : 1;
   const key = (game, entry) => `${game.gameType === 'sandbox_rpg' ? 'sandbox' : 'ww'}:${game.gameId}:${entry.id}`;
   const CACHE_LIMIT = 3;
