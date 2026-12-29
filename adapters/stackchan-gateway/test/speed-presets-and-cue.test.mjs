@@ -10,9 +10,11 @@ import test from 'node:test';
 import {
   ALLOWED_SPEED_PRESETS,
   SPEED_PRESETS,
+  DEEP_MODEL_UPGRADE_MAP,
   normalizeSpeedPreset,
   hasToolIntent,
   hasDeepThinkIntent,
+  resolveDeepModel,
   resolveTurnExecutionOptions,
 } from '../src/speedPresets.mjs';
 import {
@@ -25,7 +27,7 @@ import {
 import { resolveFirmwareEmotion, createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
 import { createSessionRouter } from '../src/sessionRouter.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
-import { buildVoiceTurnPrompt, VOICE_TURN_PROMPT_PREFIX } from '../src/streamingSpeaker.mjs';
+import { buildVoiceTurnPrompt, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX } from '../src/streamingSpeaker.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { wrapPcm16AsWav } from '../src/speech.mjs';
@@ -958,4 +960,135 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(stopTurnCalls.length, 2, 'stale suppressAutoListenUntil must not leak into subsequent turns');
+});
+
+test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-start PubSub prewarm (Issue #1162)', async (t) => {
+  // 1. resolveDeepModel & resolveTurnExecutionOptions model routing
+  assert.equal(DEEP_MODEL_UPGRADE_MAP['deepseek-official/deepseek-flash'], 'deepseek-official/deepseek-v4-pro');
+  assert.deepEqual(resolveDeepModel('deepseek-official/deepseek-flash'), {
+    model: 'deepseek-official/deepseek-v4-pro',
+    upgraded: true,
+  });
+  assert.deepEqual(resolveDeepModel('volcengine/doubao-seed-2-2-turbo-261215'), {
+    model: 'volcengine/doubao-seed-2-1-pro-260915',
+    upgraded: true,
+  });
+  assert.deepEqual(resolveDeepModel('deepseek-official/deepseek-v4-pro'), {
+    model: 'deepseek-official/deepseek-v4-pro',
+    upgraded: false,
+  });
+  assert.deepEqual(resolveDeepModel('deepseek-official/deepseek-flash', 'custom/pro-model'), {
+    model: 'custom/pro-model',
+    upgraded: true,
+  });
+  assert.deepEqual(resolveDeepModel('deepseek-official/deepseek-flash', 'off'), {
+    model: 'deepseek-official/deepseek-flash',
+    upgraded: false,
+  });
+
+  const fastExec = resolveTurnExecutionOptions({
+    computeBinding: { model: 'deepseek-official/deepseek-flash', speedPreset: 'fast', toolPolicy: 'safe_readonly' },
+    transcript: '今天天气不错',
+  });
+  assert.equal(fastExec.model, 'deepseek-official/deepseek-flash');
+  assert.equal(fastExec.modelUpgraded, false);
+
+  const deepEscalatedExec = resolveTurnExecutionOptions({
+    computeBinding: { model: 'deepseek-official/deepseek-flash', speedPreset: 'fast', toolPolicy: 'safe_readonly' },
+    transcript: '认真想想为什么量子纠缠不能超光速通信',
+  });
+  assert.equal(deepEscalatedExec.effectivePreset, 'deep');
+  assert.equal(deepEscalatedExec.reasoningEffort, 'high');
+  assert.equal(deepEscalatedExec.model, 'deepseek-official/deepseek-v4-pro');
+  assert.equal(deepEscalatedExec.modelUpgraded, true);
+
+  const envCfg = loadConfigFromEnv({ STACKCHAN_DEEP_MODEL: 'deepseek-official/deepseek-v4-pro' });
+  assert.equal(envCfg.deepModel, 'deepseek-official/deepseek-v4-pro');
+
+  // 2. Compact prompt prefix is dramatically smaller while keeping [StackChan 语音对话] marker
+  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 150);
+  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_PREFIX, 'utf8') > 600);
+  const compactPrompt = buildVoiceTurnPrompt('讲个笑话', { compact: true, presetHint: SPEED_PRESETS.fast.promptHint });
+  assert.equal(compactPrompt, `${VOICE_TURN_PROMPT_COMPACT_PREFIX}\n${SPEED_PRESETS.fast.promptHint}\n\n用户语音：讲个笑话`);
+
+  // 3. Gateway multi-turn integration: Turn 1 uses full prefix, Turn 2 uses compact prefix, deep turn upgrades model, and prewarmPubSub fires before sendTurn
+  const callOrder = [];
+  const sentTurns = [];
+  let hubClosed = false;
+  const hubClient = {
+    async prewarmPubSub(sessionId) {
+      callOrder.push(`prewarm:${sessionId}`);
+      return true;
+    },
+    async sendTurn(sessionId, opts) {
+      callOrder.push(`sendTurn:${sessionId}`);
+      sentTurns.push({ sessionId, ...opts });
+      return { turnId: `t_${sentTurns.length}` };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: '收到啦。', message: {} };
+    },
+    async subscribeTurnDeltas() {
+      return { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} };
+    },
+    async stopTurn() {},
+    close() { hubClosed = true; },
+  };
+  const speechProvider = {
+    configured: true,
+    getProvider: () => 'azure',
+    getAsrProvider: () => 'azure',
+    getTtsProvider: () => 'azure',
+    getVoice: () => 'zh-CN-XiaoxiaoNeural',
+    async synthesize() {
+      return { audio: wrapPcm16AsWav(Buffer.alloc(320)), contentType: 'audio/wav' };
+    },
+  };
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    defaultSessionId: 's_opt_1',
+    speechProvider,
+    hubClient,
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([0xf8, 0x01])] },
+    streamingAsr: false,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    thinkingCue: false,
+    logger: { log() {}, info() {}, warn() {}, error() {}, debug() {} },
+  });
+  gateway.bindCompute({
+    hostId: 'home-dell-7400-dsh',
+    sessionId: 's_opt_1',
+    model: 'deepseek-official/deepseek-flash',
+    reasoningEffort: 'none',
+    toolPolicy: 'safe_readonly',
+    speedPreset: 'fast',
+  });
+  const addr = await gateway.start();
+  const dev = await connectMockDevice({ port: addr.port, deviceId: 'sc-opt-test' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 2, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+
+  // Turn 1: full prefix + flash model + prewarmPubSub called before sendTurn
+  dev.sendJson({ type: 'listen', state: 'stop', text: '第一句闲聊' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sentTurns.length, 1);
+  assert.ok(sentTurns[0].prompt.startsWith(VOICE_TURN_PROMPT_PREFIX), 'Turn 1 must use full voice prompt prefix');
+  assert.equal(sentTurns[0].model, 'deepseek-official/deepseek-flash');
+  assert.equal(callOrder[0], 'prewarm:s_opt_1');
+  assert.equal(callOrder[1], 'sendTurn:s_opt_1');
+
+  // Turn 2 (same session): compact prefix + deep escalation upgrades model to deepseek-v4-pro!
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'stop', text: '认真想想为什么天空是蓝色的' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sentTurns.length, 2);
+  assert.ok(sentTurns[1].prompt.startsWith(VOICE_TURN_PROMPT_COMPACT_PREFIX), 'Turn 2 must use compact voice prompt prefix');
+  assert.equal(sentTurns[1].model, 'deepseek-official/deepseek-v4-pro');
+  assert.equal(sentTurns[1].reasoningEffort, 'high');
+
+  await gateway.stop();
+  assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');
 });

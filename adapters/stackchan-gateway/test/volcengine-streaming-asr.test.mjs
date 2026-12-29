@@ -382,3 +382,162 @@ test('createStreamingAsrManager routes volcengine vs azure cleanly and records t
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR skips redundant full-utterance denoise while preserving lazy voiceprint enroll & REST fallback (Issue #1162)', async () => {
+  // 1. Default delay profile is now low (explicit medium/high still honored)
+  assert.equal(normalizeVolcengineRealtimeConfig({}).delay, 'low');
+  assert.equal(normalizeVolcengineRealtimeConfig({ delay: 'medium' }).delay, 'medium');
+  assert.equal(normalizeVolcengineRealtimeConfig({ delay: 'high' }).delay, 'high');
+
+  // 2. Active streaming ASR + 0 enrolled voiceprints skips processUtterancePcm16 upfront; enroll & REST fallback build WAV lazily
+  const { createGatewayAsrTurnHandler } = await import('../src/gatewayAsrTurn.mjs');
+  const { createSpeakerProfileStore } = await import('../src/speakerProfile.mjs');
+  const { createAsrTelemetryStore } = await import('../src/asrTelemetry.mjs');
+
+  let denoiseCalls = 0;
+  let restCalls = 0;
+  let hubTurns = [];
+  const spoken = [];
+  const enrolledCalls = [];
+
+  const audioFrontend = {
+    processUtterancePcm16(pcm) {
+      denoiseCalls += 1;
+      return { pcm, latencyMs: 123, backend: 'gtcrn' };
+    },
+  };
+  const speakerProfiles = createSpeakerProfileStore({
+    externalExtractor: async (wav) => {
+      enrolledCalls.push(wav.length);
+      return { ok: true, embedding: [1, 0, 0, 0], rms: 800, voicedFrames: 10 };
+    },
+  });
+  const lastDiagnostics = {
+    lastDenoiseMs: null,
+    lastVadMethod: 'silero-onnx',
+    lastSttBytes: 0,
+    lastSttText: '',
+    lastSttAt: '',
+    lastSttError: null,
+    lastError: '',
+  };
+  const telemetry = { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null };
+  const speechProvider = {
+    configured: true,
+    getAsrProvider: () => 'auto',
+    resolveAsrProvider: ({ restOnly } = {}) => (restOnly ? 'azure' : 'volcengine'),
+    async transcribe(wav, opts) {
+      restCalls += 1;
+      return { text: '回退识别结果', provider: opts?.provider || 'azure', bytes: wav.length };
+    },
+    recordAsrSuccess() {},
+    recordAsrFailure() {},
+  };
+  const hubClient = {
+    async sendTurn(sessionId, opts) {
+      hubTurns.push({ sessionId, ...opts });
+      return { turnId: `t_${hubTurns.length}` };
+    },
+    async waitForTurnReply() {
+      return { status: 'completed', content: '好的。', message: { effectiveModel: 'deepseek-official/deepseek-flash' } };
+    },
+  };
+  const handleListenStop = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false,
+    maxKeyframesPerTurn: 0,
+    voicePromptHint: true,
+    downlinkPacing: false,
+    downlinkPrebufferFrames: 1,
+    supportsStackChanFrames: () => false,
+    stopDeviceVad() {},
+    abortDeviceAsr() {},
+    releaseDialogFocus() {},
+    resumeAutoListening() {},
+    schedulePostTurn() {},
+    getDevicePipelineMode: () => 'agent',
+    getSpeechProvider: () => 'auto',
+    getAsrProvider: () => 'auto',
+    getSpeechVoice: () => '',
+    setSpeechProvider() {},
+    getSpeedPreset: () => 'fast',
+    setSpeedPreset() {},
+    getVolume: () => 80,
+    setVolume() {},
+    speechProvider,
+    audioCodec: null,
+    audioFrontend,
+    asrTelemetry: createAsrTelemetryStore(),
+    speakerProfiles,
+    speakerGaze: { clearDevice() {} },
+    hardwareCtrl: { setFeedbackState() {}, stopPulse() {}, getVolume: () => 80 },
+    stage: { updateSubtitle() {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's_fast' }), getComputeBinding: () => ({ hostId: 'h1', sessionId: 's_fast', speedPreset: 'fast' }) },
+    hubClient,
+    werewolf: { isActive: () => false },
+    unbindWerewolf() {},
+    clearWerewolfUi() {},
+    clearStaleWerewolfUi() {},
+    audioFocus: null,
+    visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's_fast' }),
+    speakToDevice: async (_dev, text) => { spoken.push(text); },
+    lastDiagnostics,
+    telemetry,
+    logger: { log() {}, info() {}, warn() {}, error() {} },
+  });
+
+  const makeDevice = (asrSession) => ({
+    id: 'dev-skip-denoise',
+    mode: 'manual',
+    audioFormat: 'pcm',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    audioChunks: [Buffer.alloc(3200, 1)],
+    audioBytes: 3200,
+    asrSession,
+    listening: true,
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  });
+
+  // Case A: Streaming ASR succeeds with 0 enrolled profiles -> denoise is completely skipped!
+  await handleListenStop(makeDevice({
+    backend: 'volcengine-ws',
+    finish: async () => ({ ok: true, provider: 'volcengine-ws', text: '今天天气怎么样', audioBytes: 3200 }),
+    abort() {},
+  }), {});
+  assert.equal(denoiseCalls, 0, 'streaming ASR with 0 voiceprints must skip redundant post-utterance GTCRN denoise');
+  assert.equal(lastDiagnostics.lastDenoiseMs, 0);
+  assert.equal(hubTurns.length, 1);
+
+  // Case B: Streaming ASR fails under auto -> lazily builds denoised WAV for Azure REST fallback
+  await handleListenStop(makeDevice({
+    backend: 'volcengine-ws',
+    finish: async () => ({ ok: false, provider: 'volcengine-ws', error: 'ws closed', reason: 'ws_error' }),
+    abort() {},
+  }), {});
+  assert.equal(denoiseCalls, 1, 'REST fallback must lazily build denoised WAV');
+  assert.equal(restCalls, 1);
+  assert.equal(lastDiagnostics.lastDenoiseMs, 123);
+
+  // Case C: Streaming ASR recognizes voiceprint enroll ("记住我的声音，我是主人") with 0 existing profiles -> lazily builds WAV for enrollment
+  denoiseCalls = 0;
+  await handleListenStop(makeDevice({
+    backend: 'volcengine-ws',
+    finish: async () => ({ ok: true, provider: 'volcengine-ws', text: '记住我的声音，我是主人', audioBytes: 3200 }),
+    abort() {},
+  }), {});
+  assert.equal(denoiseCalls, 1, 'voiceprint enroll must lazily build denoised WAV');
+  assert.equal(enrolledCalls.length, 1);
+  assert.equal(speakerProfiles.listProfiles().length, 1);
+  assert.ok(spoken.some((t) => t.includes('已记住主人')));
+
+  // Case D: Now that 1 voiceprint profile IS enrolled, upfront WAV denoise + identify runs normally
+  denoiseCalls = 0;
+  await handleListenStop(makeDevice({
+    backend: 'volcengine-ws',
+    finish: async () => ({ ok: true, provider: 'volcengine-ws', text: '再聊一句', audioBytes: 3200 }),
+    abort() {},
+  }), {});
+  assert.equal(denoiseCalls, 1, 'enrolled voiceprint profiles must run upfront denoise + speaker identification');
+});

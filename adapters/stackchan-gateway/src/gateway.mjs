@@ -61,7 +61,7 @@ export function createStackChanGateway(options = {}) {
     authHeader = '',
     cookie = '',
     hostToken = '',
-    hubClient = createHubClient({ hubUrl, authHeader, cookie, hostToken }),
+    hubClient = createHubClient({ hubUrl, authHeader, cookie, hostToken, persistentPubSub: true }),
     werewolfClient = null,
     werewolfPollIntervalMs = 2000,
     stageMediaDir = '',
@@ -73,6 +73,7 @@ export function createStackChanGateway(options = {}) {
     lanUrl = '',
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
+    deepModel = String(process.env.STACKCHAN_DEEP_MODEL || '').trim(),
     pipelineMode = 'agent', vad = null, downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
     updateStatus = null, getUpdateStatus = null, logger: baseLogger = console,
   } = options;
@@ -555,7 +556,7 @@ export function createStackChanGateway(options = {}) {
   const stageFacade = { ...stage, show: stageShow, control: stageControl };
 
   const handleListenStop = createGatewayAsrTurnHandler({
-    captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, downlinkPacing, downlinkPrebufferFrames,
+    captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, releaseDialogFocus, resumeAutoListening,
     startContinuationWatch, stopContinuationWatch, resetContinuationState, computePreSttMergePlan, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
@@ -769,7 +770,7 @@ export function createStackChanGateway(options = {}) {
       releaseDialogFocus(dev, 'shutdown');
       try { dev.conn?.close?.(1001, 'Gateway shutting down'); } catch { /* ignore */ }
     }
-    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); wss.close();
+    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.(); wss.close();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });

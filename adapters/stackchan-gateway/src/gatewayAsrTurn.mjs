@@ -46,10 +46,26 @@ function isNonRetriableAsrError(err, res) {
   return code === 'SPEECH_NOT_CONFIGURED' || code === 'SPEECH_CAPABILITY_UNAVAILABLE' || code.startsWith('VAULT_');
 }
 
+const FULL_VOICE_PROMPT_EVERY_N_TURNS = 20;
+const MAX_TRACKED_PROMPT_SESSIONS = 64;
+
+function hasEnrolledSpeakerProfiles(speakerProfiles) {
+  if (!speakerProfiles || typeof speakerProfiles.identify !== 'function') return false;
+  if (typeof speakerProfiles.getInfo === 'function') {
+    return Number(speakerProfiles.getInfo()?.profileCount || 0) > 0;
+  }
+  if (typeof speakerProfiles.listProfiles === 'function') {
+    const list = speakerProfiles.listProfiles();
+    return Array.isArray(list) && list.length > 0;
+  }
+  return true;
+}
+
 export function createGatewayAsrTurnHandler({
   captureCameraOnListen,
   maxKeyframesPerTurn,
   voicePromptHint,
+  deepModel = '',
   downlinkPacing,
   downlinkPrebufferFrames,
   supportsStackChanFrames,
@@ -99,6 +115,18 @@ export function createGatewayAsrTurnHandler({
   telemetry,
   logger,
 }) {
+  const sessionPromptTurns = new Map();
+  const recordSessionPromptTurn = (sessionId) => {
+    if (!sessionId) return;
+    const prev = sessionPromptTurns.get(sessionId) || 0;
+    if (sessionPromptTurns.has(sessionId)) sessionPromptTurns.delete(sessionId);
+    sessionPromptTurns.set(sessionId, prev + 1);
+    if (sessionPromptTurns.size > MAX_TRACKED_PROMPT_SESSIONS) {
+      const oldest = sessionPromptTurns.keys().next().value;
+      if (oldest !== undefined) sessionPromptTurns.delete(oldest);
+    }
+  };
+
   async function runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
@@ -111,26 +139,64 @@ export function createGatewayAsrTurnHandler({
       speechProvider?.recordAsrFailure?.(p, err);
     };
     try {
-      const preprocessPcm16 = (pcm, opts) => {
-        const res = audioFrontend.processUtterancePcm16(pcm, opts);
-        lastDiagnostics.lastDenoiseMs = res.latencyMs;
-        return res.pcm;
-      };
-      const { wav, contentType } = await prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger });
-      if (wav.length === 0) {
+      const rawChunkBytes = Array.isArray(rawChunks)
+        ? rawChunks.reduce((sum, chunk) => sum + (chunk?.length || 0), 0)
+        : 0;
+      if (rawChunkBytes === 0) {
         asrSession?.abort?.();
-        return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, speakerMatch: null, asrTurnSummary: null };
+        return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: Buffer.alloc(0), ensureUplinkWav: null, speakerMatch: null, asrTurnSummary: null };
       }
 
-      wavLen = wav.length;
-      lastDiagnostics.lastSttBytes = wavLen;
+      let preparedWavResult = null;
+      let wavPromise = null;
+      const ensureUplinkWav = () => {
+        if (!wavPromise) {
+          const preprocessPcm16 = (pcm, opts) => {
+            const res = audioFrontend.processUtterancePcm16(pcm, opts);
+            lastDiagnostics.lastDenoiseMs = res.latencyMs;
+            return res.pcm;
+          };
+          wavPromise = prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger })
+            .then((built) => {
+              preparedWavResult = built;
+              if (built?.wav?.length) {
+                wavLen = built.wav.length;
+                lastDiagnostics.lastSttBytes = wavLen;
+              }
+              return built;
+            });
+        }
+        return wavPromise;
+      };
+
+      const needUpfrontWav = !asrSession || hasEnrolledSpeakerProfiles(speakerProfiles);
+      let wav = null;
+      let contentType = 'audio/wav';
+      if (needUpfrontWav) {
+        const built = await ensureUplinkWav();
+        wav = built?.wav || Buffer.alloc(0);
+        contentType = built?.contentType || 'audio/wav';
+        if (wav.length === 0) {
+          asrSession?.abort?.();
+          return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
+        }
+      } else {
+        // Streaming ASR is active and no voiceprints are enrolled: skip redundant post-utterance
+        // synchronous GTCRN denoise and finish streaming ASR immediately (lazily build WAV only on REST fallback or enroll).
+        lastDiagnostics.lastDenoiseMs = 0;
+      }
+
       const sttStart = Date.now();
       let streamErr = null;
       const [streamRes, idRes] = await Promise.all([
         asrSession ? asrSession.finish().catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
-        speakerProfiles.identify(wav).catch(() => null),
+        wav ? speakerProfiles.identify(wav).catch(() => null) : Promise.resolve(null),
       ]);
       lastStreamRes = streamRes;
+      if (!wav) {
+        wavLen = Number(streamRes?.audioBytes) || rawChunkBytes;
+        lastDiagnostics.lastSttBytes = wavLen;
+      }
 
       const streamProvider = String(asrSession?.backend || streamRes?.provider || streamErr?.provider || '').trim().toLowerCase().replace(/-ws$/, '');
       const configuredAsr = String(getAsrProvider() || '').trim().toLowerCase();
@@ -149,6 +215,18 @@ export function createGatewayAsrTurnHandler({
         return '';
       };
 
+      const transcribeWithLazyWav = async (providerOverride = '') => {
+        const built = preparedWavResult || await ensureUplinkWav();
+        const targetWav = built?.wav || Buffer.alloc(0);
+        if (targetWav.length === 0) return { text: '' };
+        wav = targetWav;
+        contentType = built?.contentType || 'audio/wav';
+        return speechProvider.transcribe(targetWav, {
+          contentType,
+          ...(providerOverride ? { provider: providerOverride } : {}),
+        });
+      };
+
       if (activeAsr === 'volcengine') {
         if (streamOk) {
           sttResult = streamRes;
@@ -162,7 +240,7 @@ export function createGatewayAsrTurnHandler({
             recordAsrFailureOnce('volcengine', volcErr);
             lastAttemptedAsr = restFallback;
             usedFallback = true;
-            sttResult = await speechProvider.transcribe(wav, { contentType, provider: restFallback });
+            sttResult = await transcribeWithLazyWav(restFallback);
           } else {
             throw volcErr;
           }
@@ -172,7 +250,7 @@ export function createGatewayAsrTurnHandler({
           if (restFallback) {
             lastAttemptedAsr = restFallback;
             usedFallback = true;
-            sttResult = await speechProvider.transcribe(wav, { contentType, provider: restFallback });
+            sttResult = await transcribeWithLazyWav(restFallback);
           } else {
             const err = new Error('Volcengine streaming ASR session is unavailable');
             err.code = 'STREAMING_ASR_UNAVAILABLE';
@@ -186,7 +264,7 @@ export function createGatewayAsrTurnHandler({
         throw toStreamError(streamErr, streamRes, activeAsr || 'azure');
       } else if (speechProvider?.configured) {
         usedFallback = Boolean(asrSession && !streamOk);
-        sttResult = await speechProvider.transcribe(wav, { contentType });
+        sttResult = await transcribeWithLazyWav();
       } else if (streamErr || (streamRes && !streamRes.ok && !isEmptyStreamSilence(streamRes, streamErr))) {
         if (streamRes?.reason === 'aborted' && abortController.signal.aborted) return { aborted: true };
         throw toStreamError(streamErr, streamRes, activeAsr);
@@ -206,7 +284,7 @@ export function createGatewayAsrTurnHandler({
       lastDiagnostics.lastSttAt = new Date().toISOString();
       lastDiagnostics.lastSttError = null;
       syncDiagnosticsLastError(lastDiagnostics);
-      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, speakerMatch: idRes, asrTurnSummary };
+      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary };
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
@@ -317,7 +395,7 @@ export function createGatewayAsrTurnHandler({
     const turnStartedAt = Date.now();
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
-    let sttMs = 0, wavLen = 0, uplinkWav = null, speakerMatch = null, asrTurnSummary = null;
+    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '';
     let resolvedTranscript = '';
     let continuationTriggered = false;
@@ -419,7 +497,7 @@ export function createGatewayAsrTurnHandler({
       if (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession)) {
         const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, abortController, turnStartedAt });
         if (sttOut.aborted || sttOut.failed || continuationTriggered) return;
-        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, speakerMatch, asrTurnSummary } = sttOut);
+        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary } = sttOut);
       } else {
         effectiveAsrSession?.abort?.();
       }
@@ -493,6 +571,10 @@ export function createGatewayAsrTurnHandler({
 
       if (layer1Cmd.matched) {
         resetIfOwner();
+        if (layer1Cmd.type === 'voiceprint' && layer1Cmd.action === 'enroll' && (!uplinkWav || uplinkWav.length === 0) && typeof ensureUplinkWav === 'function') {
+          const built = await ensureUplinkWav().catch(() => null);
+          if (built?.wav?.length) uplinkWav = built.wav;
+        }
         await executeLayer1VoiceCommand(layer1Cmd, {
           device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
@@ -513,10 +595,13 @@ export function createGatewayAsrTurnHandler({
       stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-      const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript });
+      const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript, deepModel });
       const agentDispatchAt = Date.now();
       currentTurnSessionId = resolved.sessionId || '';
       currentTurnHostId = cb?.hostId || '';
+      if (resolved.sessionId && typeof hubClient?.prewarmPubSub === 'function') {
+        void hubClient.prewarmPubSub(resolved.sessionId).catch(() => {});
+      }
       cueHandle = thinkingCue?.startTurnCue?.({
         device,
         signal: abortController.signal,
@@ -527,6 +612,9 @@ export function createGatewayAsrTurnHandler({
       const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
       if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
       const combinedPresetHint = [turnExec.promptHint, hwPromptHint].filter(Boolean).join('\n');
+      const prevPromptTurns = sessionPromptTurns.get(resolved.sessionId) || 0;
+      const useCompactPrompt = prevPromptTurns > 0 && (prevPromptTurns % FULL_VOICE_PROMPT_EVERY_N_TURNS) !== 0;
+      const effectiveBindingForTelemetry = turnExec.model ? { ...(cb || {}), model: turnExec.model } : cb;
       const dispatched = await dispatchTurnWithPhaseFollow({
         sessionId: resolved.sessionId,
         keyframes,
@@ -537,9 +625,10 @@ export function createGatewayAsrTurnHandler({
             formattedText: sttResult?.formattedText || '',
             speakerName: speakerMatch?.speakerName || '',
             presetHint: combinedPresetHint,
+            compact: useCompactPrompt,
           }),
           executionMode: turnExec.executionMode,
-          ...(cb?.model ? { model: cb.model } : {}),
+          ...(turnExec.model ? { model: turnExec.model } : {}),
           ...(turnExec.reasoningEffort ? { reasoningEffort: turnExec.reasoningEffort } : {}),
           ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),
         },
@@ -573,7 +662,7 @@ export function createGatewayAsrTurnHandler({
       if (typeof recordGatewayE2eTurn === 'function') {
         telemetry.lastTurn = recordGatewayE2eTurn(e2eTelemetry, {
           turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
-          computeBinding: cb, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
+          computeBinding: effectiveBindingForTelemetry, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
           executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
           speechProvider, reply, completed, turnMetrics,
         }).lastTurn;
@@ -589,6 +678,7 @@ export function createGatewayAsrTurnHandler({
         };
       }
       if (!completed) return;
+      recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
       lastDiagnostics.lastTurnError = null;
       syncDiagnosticsLastError(lastDiagnostics);
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {

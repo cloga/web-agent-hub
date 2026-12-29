@@ -1231,4 +1231,171 @@ test('shared audioEpoch guard prevents stale streamingSpeaker and speakToDevice 
   );
 });
 
+test('hubClient persistentPubSub reuses single WebSocket across turns, rotates near expiry, handles member scope, and cleans up on close (Issue #1162)', async () => {
+  const wsInstances = [];
+  class MockWebSocket {
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      this.readyState = 1;
+      this.sent = [];
+      this.closed = false;
+      this._listeners = new Map();
+      wsInstances.push(this);
+      queueMicrotask(() => {
+        if (!this.closed) this.emit('open', {});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      for (const fn of this._listeners.get(type) || []) fn(payload);
+    }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.readyState = 3;
+      this.emit('close', {});
+    }
+  }
+
+  let nowMs = Date.parse('2026-12-29T02:00:00.000Z');
+  let negotiateCalls = 0;
+  const hostClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    persistentPubSub: true,
+    nowImpl: () => nowMs,
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async (url) => {
+      assert.equal(url, 'https://hub.example.test/api/pubsub/negotiate');
+      negotiateCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          mode: 'webpubsub',
+          protocol: 'json.webpubsub.azure.v1',
+          url: `wss://wps.example.test/hub?n=${negotiateCalls}`,
+          expiresAt: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+        }),
+      };
+    },
+  });
+
+  // 1. Prewarm + Turn 1 + Turn 2 on same session reuse 1 negotiate and 1 WS
+  const warmed = await hostClient.prewarmPubSub('s_1');
+  assert.equal(warmed, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(negotiateCalls, 1);
+  assert.equal(wsInstances.length, 1);
+  assert.deepEqual(wsInstances[0].sent, [{ type: 'joinGroup', group: 'session:s_1', ackId: 1 }]);
+
+  const deltas1 = [];
+  const sub1 = await hostClient.subscribeTurnDeltas('s_1', 't_1', { onDelta: (d) => deltas1.push(d.delta) });
+  assert.equal(sub1.isConnected(), true);
+  wsInstances[0].emit('message', {
+    data: JSON.stringify({
+      type: 'message',
+      data: { type: 'turn.delta', sessionId: 's_1', turnId: 't_1', payload: { delta: '第一轮。' } },
+    }),
+  });
+  assert.deepEqual(deltas1, ['第一轮。']);
+  sub1.close();
+  assert.equal(sub1.isConnected(), false);
+  assert.equal(wsInstances[0].closed, false, 'sub.close() must keep persistent WS warm for next turn');
+
+  const deltas2 = [];
+  const sub2 = await hostClient.subscribeTurnDeltas('s_1', 't_2', { onDelta: (d) => deltas2.push(d.delta) });
+  assert.equal(negotiateCalls, 1);
+  assert.equal(wsInstances.length, 1);
+  assert.equal(wsInstances[0].sent.length, 1, 'already joined session:s_1 must not re-send joinGroup');
+  wsInstances[0].emit('message', {
+    data: JSON.stringify({
+      type: 'message',
+      data: { type: 'turn.delta', sessionId: 's_1', turnId: 't_2', payload: { delta: '第二轮。' } },
+    }),
+  });
+  assert.deepEqual(deltas2, ['第二轮。']);
+  sub2.close();
+
+  // 2. Switching to s_2 under hostToken wildcard sends joinGroup on SAME open WS (0 extra negotiate)
+  const deltasS2 = [];
+  const subS2 = await hostClient.subscribeTurnDeltas('s_2', 't_3', { onDelta: (d) => deltasS2.push(d.delta) });
+  assert.equal(negotiateCalls, 1);
+  assert.equal(wsInstances.length, 1);
+  assert.deepEqual(wsInstances[0].sent[1], { type: 'joinGroup', group: 'session:s_2', ackId: 2 });
+  wsInstances[0].emit('message', {
+    data: JSON.stringify({
+      type: 'message',
+      data: { type: 'turn.delta', sessionId: 's_2', turnId: 't_3', payload: { delta: '新会话。' } },
+    }),
+  });
+  assert.deepEqual(deltasS2, ['新会话。']);
+
+  // 3. Fatal ack error (Forbidden) disconnects active subscriber and triggers wake
+  let disconnectWakes = 0;
+  subS2.onWake((reason) => { if (reason === 'disconnected') disconnectWakes += 1; });
+  wsInstances[0].emit('message', { data: JSON.stringify({ type: 'ack', ackId: 2, success: false, error: { name: 'Forbidden' } }) });
+  assert.equal(subS2.isConnected(), false);
+  assert.equal(wsInstances[0].closed, true);
+  assert.equal(disconnectWakes, 1);
+
+  // 4. Next turn reconnects cleanly; advancing clock past refresh margin rotates when idle
+  const subAfterDrop = await hostClient.subscribeTurnDeltas('s_2', 't_4', { onDelta: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(negotiateCalls, 2);
+  assert.equal(wsInstances.length, 2);
+  assert.equal(subAfterDrop.isConnected(), true);
+  subAfterDrop.close();
+
+  nowMs += 56 * 60 * 1000;
+  const subRefreshed = await hostClient.subscribeTurnDeltas('s_2', 't_5', { onDelta: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(negotiateCalls, 3, 'token nearing expiry must proactively refresh when idle');
+  assert.equal(wsInstances[1].closed, true);
+  assert.equal(wsInstances.length, 3);
+  subRefreshed.close();
+  hostClient.close();
+  assert.equal(wsInstances[2].closed, true, 'hubClient.close() must tear down persistent WS');
+
+  // 5. Member-auth client (no hostToken wildcard) uses one-shot WS when switching session with an active sub
+  const memberWsStart = wsInstances.length;
+  let memberNegotiates = 0;
+  const memberClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    cookie: 'wah_session=abc',
+    persistentPubSub: true,
+    nowImpl: () => nowMs,
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async () => {
+      memberNegotiates += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          mode: 'webpubsub',
+          url: `wss://wps.example.test/member?n=${memberNegotiates}`,
+          expiresAt: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+        }),
+      };
+    },
+  });
+  const mSub1 = await memberClient.subscribeTurnDeltas('s_m1', 't_m1', { onDelta: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  const mSub2 = await memberClient.subscribeTurnDeltas('s_m2', 't_m2', { onDelta: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(memberNegotiates, 2);
+  assert.equal(mSub1.isConnected(), true, 'opening a second session on member auth must not break active mSub1');
+  assert.equal(mSub2.isConnected(), true);
+  mSub2.close();
+  assert.equal(wsInstances[memberWsStart + 1].closed, true, 'one-shot fallback closes on sub.close()');
+  mSub1.close();
+  memberClient.close();
+  assert.equal(wsInstances[memberWsStart].closed, true);
+});
+
 
