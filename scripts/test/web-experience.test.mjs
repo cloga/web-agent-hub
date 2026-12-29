@@ -149,6 +149,79 @@ test('ordinary sidebar session reads ignore stale responses, hydrate favorites, 
   await assert.rejects(beforeSwitch, /账号已切换/);
 });
 
+test('openFavorite switches immediately without POST /api/sessions for known sessions and shows optimistic loading for unbound native favorites', async () => {
+  const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
+  const state = {
+    member: { memberId: 'owner' },
+    activeSessionId: 'prev',
+    sessions: [{ sessionId: 's_known', hostId: 'h1', title: 'stackChan' }],
+  };
+  const apiCalls = [];
+  const selected = [];
+  const timeline = [];
+  let loadingCount = 0;
+  let endLoadingCount = 0;
+  let pendingPost = null;
+  const win = {};
+  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
+  const ctrl = win.HubFavorites.createFavoritesController({
+    state,
+    els: {},
+    embedMode: false,
+    nav: (k) => k,
+    renderSessions: () => {},
+    refreshSessionsStatus: async () => {},
+    toggleSidebar: (open) => { if (open === false) timeline.push('closeSidebar'); },
+    beginFavoriteLoading: (item) => { loadingCount += 1; timeline.push(`loading:${item.title}`); },
+    endFavoriteLoading: () => { endLoadingCount += 1; timeline.push('endLoading'); },
+    selectSession: async (sessionId, opts) => {
+      timeline.push(`select:${sessionId}`);
+      ctrl.onSelectSession(opts?.favoriteSource || '');
+      state.activeSessionId = sessionId;
+      selected.push({ sessionId, opts });
+    },
+    api: (route, opts) => {
+      apiCalls.push({ route, opts });
+      return new Promise((resolve, reject) => { pendingPost = { resolve, reject }; });
+    },
+  });
+
+  const knownItem = { key: '["s_known"]', sessionId: 's_known', hostId: 'h1', title: 'stackChan', online: true };
+  const nativeItem = { key: '["h2","dsh_9"]', sessionId: '', dshSessionId: 'dsh_9', hostId: 'h2', title: 'Twins agent', online: true };
+  ctrl.currentFavorites().snapshot = { memberId: 'owner', revision: 1, items: [knownItem, nativeItem] };
+
+  // 1) Known local session: closes sidebar and selects immediately with zero POST /api/sessions round-trips
+  await ctrl.openFavorite(knownItem);
+  assert.equal(apiCalls.length, 0);
+  assert.deepEqual(timeline, ['closeSidebar', 'select:s_known']);
+  assert.equal(selected[0].sessionId, 's_known');
+  assert.equal(selected[0].opts.expandTree, false);
+  assert.equal(selected[0].opts.favoriteSource, '["s_known"]');
+
+  // 2) Unbound native favorite: closes sidebar and enters loading BEFORE POST /api/sessions resolves
+  timeline.length = 0;
+  const openPromise = ctrl.openFavorite(nativeItem);
+  assert.deepEqual(timeline, ['closeSidebar', 'loading:Twins agent']);
+  assert.equal(loadingCount, 1);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].route, '/api/sessions');
+  pendingPost.resolve({ session: { sessionId: 'native_9', hostId: 'h2', dshSessionId: 'dsh_9', title: 'Twins agent' } });
+  await openPromise;
+  assert.deepEqual(timeline, ['closeSidebar', 'loading:Twins agent', 'select:native_9']);
+  assert.equal(state.activeSessionId, 'native_9');
+
+  // 3) Failed unbound open clears optimistic loading and sets error
+  state.sessions = state.sessions.filter((s) => s.sessionId !== 'native_9');
+  timeline.length = 0;
+  const failPromise = ctrl.openFavorite(nativeItem);
+  assert.deepEqual(timeline, ['closeSidebar', 'loading:Twins agent']);
+  pendingPost.reject(Object.assign(new Error('network'), { status: 500 }));
+  await failPromise;
+  assert.equal(endLoadingCount, 1);
+  assert.equal(ctrl.currentFavorites().error, 'favoriteOpenError');
+});
+
 test('startNewSessionFromFavorite launches a fresh session in the same host and workspace and favorites it by default', async () => {
   const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
   const state = { member: { memberId: 'owner' }, selectedHostId: '', activeSessionId: '' };

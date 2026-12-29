@@ -47,6 +47,8 @@
       selectSession,
       createNewSession,
       toggleSidebar,
+      beginFavoriteLoading,
+      endFavoriteLoading,
       createSidebarSection,
       createSidebarSessionMeta,
       createSidebarLeadingIcon,
@@ -240,27 +242,50 @@
     async function openFavorite(item) {
       const view = currentFavorites();
       if (!view.snapshot || navigator.onLine === false || (!item.sessionId && !item.online)) return;
+      const liveSession = findLiveFavoriteSession(item);
+      if (liveSession?.sessionId) {
+        view.error = '';
+        toggleSidebar(false);
+        try {
+          await selectSession(liveSession.sessionId, { expandTree: false, favoriteSource: item.key });
+        } catch (error) {
+          if (currentFavorites() !== view) return;
+          view.error = 'favoriteOpenError';
+          renderSessions();
+        }
+        return;
+      }
+
       const sequence = ++view.request;
       const intent = view.openIntent = { key: item.key };
+      view.error = '';
+      toggleSidebar(false);
+      beginFavoriteLoading?.(item);
       try {
         const { session } = await api('/api/sessions', {
           method: 'POST', timeoutMs: 10000,
           body: JSON.stringify({ favoriteKey: item.key, favoriteMemberId: view.member.memberId }),
         });
         if (currentFavorites() !== view || view.openIntent !== intent || sequence <= view.invalidatedThrough || navigator.onLine === false
-          || !view.snapshot?.items.some((entry) => entry.key === item.key)) return;
+          || !view.snapshot?.items.some((entry) => entry.key === item.key)) {
+          if (currentFavorites() === view && view.openIntent === intent) {
+            view.openIntent = null;
+            endFavoriteLoading?.();
+          }
+          return;
+        }
         const index = state.sessions.findIndex((entry) => entry.sessionId === session.sessionId);
         if (index >= 0) state.sessions[index] = session;
         else state.sessions.unshift(session);
         if (index < 0 && !item.sessionId) view.openedBinding = { key: item.key, session, through: view.request };
-        const selection = selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
-        if (currentFavorites() === view && (view.openIntent === intent
-          || (!view.openIntent && state.activeSessionId === session.sessionId && !state.gameRoom?.active))) {
-          toggleSidebar(false);
-        }
-        await selection;
+        await selectSession(session.sessionId, { expandTree: false, favoriteSource: item.key });
       } catch (error) {
         if (currentFavorites() !== view) return;
+        const stillCurrent = view.openIntent === intent;
+        if (stillCurrent) {
+          view.openIntent = null;
+          endFavoriteLoading?.();
+        }
         const message = 'favoriteOpenError';
         if (isFavoriteAccessDenied(error)) {
           invalidateFavoriteAccess(view, message);
@@ -348,6 +373,7 @@
           workspaceTitle: ungrouped ? '' : (item.workspaceTitle || ''),
           ...(modelPreference ? { modelPreference } : {}),
         });
+        toggleSidebar(false);
         if (currentFavorites() !== view) return;
         if (session?.sessionId) {
           const key = JSON.stringify([session.sessionId]);
@@ -360,7 +386,6 @@
             if (state.activeSessionId === session.sessionId) view.selectedKey = key;
           }
         }
-        toggleSidebar(false);
       } catch {
         if (currentFavorites() !== view) return;
         view.error = 'favoriteNewChatError';
@@ -523,6 +548,7 @@
       fetchSidebarSessions,
       decorateMachineSessionItem,
       renderSection,
+      openFavorite,
       startNewSessionFromFavorite,
       isFavorited,
       isFavoriteSelected,
