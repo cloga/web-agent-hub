@@ -2276,6 +2276,8 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     [{ action: 'set_min_score', minScore: 0.98 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.98 })],
     [{ action: 'delete', name: '  Alice  ' }, (p) => assert.deepEqual(p, { action: 'delete', name: 'Alice' })],
     [{ action: 'delete', id: 'vp_1' }, (p) => assert.deepEqual(p, { action: 'delete', id: 'vp_1' })],
+    [{ action: 'rename', name: '  Alice  ', newName: '  Alice2  ' }, (p) => assert.deepEqual(p, { action: 'rename', name: 'Alice', newName: 'Alice2' })],
+    [{ action: 'rename', id: 'vp_1', to: 'Bob' }, (p) => assert.deepEqual(p, { action: 'rename', id: 'vp_1', newName: 'Bob' })],
     [{ action: 'clear' }, (p) => assert.deepEqual(p, { action: 'clear' })],
   ]) {
     const res = await handlePostDeviceCommand({
@@ -2302,6 +2304,15 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     { action: 'delete', name: '   ' },
     { action: 'delete', name: 'a'.repeat(65) },
     { action: 'delete', id: 'b'.repeat(65) },
+    { action: 'rename' },
+    { action: 'rename', name: 'Alice' },
+    { action: 'rename', newName: 'Bob' },
+    { action: 'rename', name: '   ', newName: 'Bob' },
+    { action: 'rename', name: 'Alice', newName: '   ' },
+    { action: 'rename', name: 'Alice', newName: 'a'.repeat(33) },
+    { action: 'rename', name: 'a'.repeat(65), newName: 'Bob' },
+    { action: 'rename', id: 'b'.repeat(65), newName: 'Bob' },
+    { action: 'rename', name: 'Alice', newName: 123 },
   ]) {
     const badRes = await handlePostDeviceCommand({
       headers: ownerHeaders,
@@ -2339,7 +2350,6 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintGatePolicy, 'enrolled_only');
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintMinScore, 0.74);
 });
-
 
 
 
