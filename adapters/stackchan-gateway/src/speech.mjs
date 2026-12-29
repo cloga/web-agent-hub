@@ -4,6 +4,7 @@ import {
 } from './speechErrors.mjs';
 import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
 import { createSpeechTokenManager } from './speechTokenManager.mjs';
+import { createCapabilityUsageTracker, trackDirectSpeechCall, wrapDirectTtsStream, wrapBidirectionalTtsSession } from './capabilityUsageTracker.mjs';
 import {
   ASR_CIRCUIT_PROVIDERS,
   normalizeAsrCircuitProvider,
@@ -230,6 +231,7 @@ export function createHubSpeechProvider({
   capabilitiesTtlMs = 30_000,
   asrCircuitFailureThreshold = 3,
   asrCircuitCooldownMs = 10 * 60_000,
+  usageTracker = createCapabilityUsageTracker(),
   nowImpl = Date.now,
   logger = console,
 } = {}) {
@@ -430,19 +432,17 @@ export function createHubSpeechProvider({
     }
 
     if (enableDirectSpeech && effectiveProvider === 'azure' && !useDiarization) {
+      const isDirectSttTokenMissing = (e) => e?.code === 'DIRECT_TOKEN_INCOMPLETE' || e?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || e?.status === 404 || e?.status === 405 || e?.status === 501;
       try {
-        const directRes = await directClient.transcribeAzureDirect({
+        const directRes = await trackDirectSpeechCall(usageTracker, { capability: 'speech.asr', provider: 'azure', model: `azure-stt-v1:${language}`, units: buf.length, isFallbackError: isDirectSttTokenMissing, nowImpl }, () => directClient.transcribeAzureDirect({
           audioBuffer: buf,
           contentType,
           language,
-        });
+        }));
         lastAsrProvider = 'azure';
         return directRes;
       } catch (err) {
-        const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE'
-          || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE'
-          || err?.status === 404 || err?.status === 405 || err?.status === 501;
-        if (!tokenMissing) throw err;
+        if (!isDirectSttTokenMissing(err)) throw err;
         logger?.debug?.(`[stackchan-gateway] direct Azure STT fallback to Hub: ${err?.message || err}`);
       }
     }
@@ -544,9 +544,11 @@ export function createHubSpeechProvider({
       });
       if (targetProvider === 'volcengine' || targetProvider === 'azure') {
         try {
-          const directRes = targetProvider === 'volcengine'
-            ? await directClient.synthesizeVolcengineDirect({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, outputFormat })
-            : await directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate: effectiveRate, pitch: effectivePitch, outputFormat });
+          const directRes = await trackDirectSpeechCall(usageTracker, { capability: 'speech.tts', provider: targetProvider, model: targetProvider === 'volcengine' ? 'doubao-seed-tts-3.0' : 'azure-tts-v1', units: input.length, isFallbackError: isDirectTokenUnavailableError, nowImpl }, () => (
+            targetProvider === 'volcengine'
+              ? directClient.synthesizeVolcengineDirect({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, outputFormat })
+              : directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate: effectiveRate, pitch: effectivePitch, outputFormat })
+          ));
           lastTtsProvider = targetProvider;
           return directRes;
         } catch (err) {
@@ -608,12 +610,14 @@ export function createHubSpeechProvider({
     if (targetProvider !== 'volcengine') return null;
     const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
     const effectivePitch = (pitch !== undefined && pitch !== null && pitch !== '') ? pitch : activePitch;
+    const startedAt = nowImpl();
     try {
       const streamRes = await directClient.synthesizeVolcengineDirectStream({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, sampleRate, signal });
       lastTtsProvider = 'volcengine';
-      return streamRes;
+      return wrapDirectTtsStream(usageTracker, streamRes, { provider: 'volcengine', model: 'doubao-seed-tts-3.0', units: input.length, startedAt, nowImpl });
     } catch (err) {
       if (isDirectTokenUnavailableError(err, ['SPEECH_NOT_CONFIGURED'])) return null;
+      usageTracker?.record?.({ capability: 'speech.tts', provider: 'volcengine', model: 'doubao-seed-tts-3.0', featureTag: 'stackchan', ok: false, units: input.length, latencyMs: Math.max(0, nowImpl() - startedAt) });
       throw err;
     }
   }
@@ -632,12 +636,14 @@ export function createHubSpeechProvider({
     if (targetProvider !== 'volcengine') return null;
     const effectiveRate = rate || speechSpeedToRateString(activeSpeed);
     const effectivePitch = (pitch !== undefined && pitch !== null && pitch !== '') ? pitch : activePitch;
+    const startedAt = nowImpl();
     try {
       const session = await directClient.openVolcengineTts3Bidirectional({ voice: effectiveVoice, rate: effectiveRate, pitch: effectivePitch, sampleRate, signal });
       if (session) lastTtsProvider = 'volcengine';
-      return session;
+      return wrapBidirectionalTtsSession(usageTracker, session, { provider: 'volcengine', model: 'doubao-seed-tts-3.0', startedAt, nowImpl });
     } catch (err) {
       if (isDirectTokenUnavailableError(err, ['WEBSOCKET_UNAVAILABLE'])) return null;
+      usageTracker?.record?.({ capability: 'speech.tts', provider: 'volcengine', model: 'doubao-seed-tts-3.0', featureTag: 'stackchan', ok: false, units: 0, latencyMs: Math.max(0, nowImpl() - startedAt) });
       throw err;
     }
   }
@@ -739,7 +745,7 @@ export function createHubSpeechProvider({
   }
 
   return {
-    configured, tokenManager, getProvider, getAsrProvider, getTtsProvider, getLastAsrProvider, getLastTtsProvider,
+    configured, tokenManager, usageTracker, getProvider, getAsrProvider, getTtsProvider, getLastAsrProvider, getLastTtsProvider,
     setProvider, getVoice, setVoice, getSpeed, setSpeed, getPitch, setPitch,
     transcribe, synthesize, synthesizeStream, canOpenBidirectionalTtsStream, openBidirectionalTtsStream,
     issueToken, getCapabilities, getCachedCapabilities, isCapabilitiesCacheFresh, resolveAsrProvider,

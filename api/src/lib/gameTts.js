@@ -1,6 +1,7 @@
 'use strict';
 
 const { resolveSpeechEnvWithVault } = require('./capabilityVault');
+const { recordCapabilityUsageSafe } = require('./capabilityUsage');
 const { resolveSpeechConfig, synthesizeSpeech } = require('./speechBroker');
 const { buildAzureSsml } = require('./speechBrokerHelpers');
 const {
@@ -82,6 +83,8 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
   }
 
   const safeRate = /^[+-]?\d{1,2}%$/.test(String(rate || '')) ? String(rate) : '+5%';
+  const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
+  const startedAt = getNow();
   const ttsResult = await synthesizeSpeech(
     {
       text,
@@ -96,8 +99,23 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
     },
     { env: effectiveEnv, fetchImpl, ...(nowImpl ? { nowImpl } : {}) },
   );
+  const finishedAt = getNow();
+  const latencyMs = Math.max(0, finishedAt - startedAt);
+  const textLen = typeof text === 'string' ? text.length : 0;
 
   if (ttsResult.ok) {
+    await recordCapabilityUsageSafe(store, {
+      capability: 'speech.tts',
+      provider: ttsResult.provider,
+      model: ttsResult.provider === 'volcengine' ? 'doubao-seed-tts-3.0' : 'azure-neural',
+      featureTag: 'game_tts',
+      consumer: 'game_tts',
+      calls: 1,
+      errors: 0,
+      fallbacks: ttsResult.fallbackUsed ? 1 : 0,
+      units: textLen,
+      latencyMs,
+    }, { now: finishedAt });
     return {
       status: 200,
       headers: {
@@ -111,6 +129,17 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
   }
 
   const failedProvider = ttsResult.provider || providers[0] || 'volcengine';
+  await recordCapabilityUsageSafe(store, {
+    capability: 'speech.tts',
+    provider: failedProvider,
+    featureTag: 'game_tts',
+    consumer: 'game_tts',
+    calls: 1,
+    errors: 1,
+    fallbacks: 0,
+    units: 0,
+    latencyMs,
+  }, { now: finishedAt });
   const label = failedProvider === 'volcengine' ? '火山豆包 3.0' : 'Azure Speech';
   return {
     status: ttsResult.status || 502,

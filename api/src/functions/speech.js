@@ -4,6 +4,12 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
 const { getStore } = require('../lib/store');
 const { resolveSpeechEnvWithVault } = require('../lib/capabilityVault');
+const { recordCapabilityUsageSafe } = require('../lib/capabilityUsage');
+const {
+  checkCapabilityRateLimit,
+  evaluateCapabilityBudget,
+  budgetStatusHeaderValue,
+} = require('../lib/capabilityGovernance');
 const {
   MAX_STT_AUDIO_BYTES,
   sanitizeFeatureTag,
@@ -22,14 +28,50 @@ const respond = (status, jsonBody, extraHeaders = {}) => ({
   jsonBody,
 });
 
-const respondBrokerError = (result, fallback) => respond(result.status || 502, {
+const respondBrokerError = (result, fallback, extraHeaders = {}) => respond(result.status || 502, {
   ok: false,
   code: result.code || 'SPEECH_ERROR',
   error: result.error || fallback,
   ...(result.provider ? { provider: result.provider } : {}),
   ...(result.upstreamStatus !== undefined && result.upstreamStatus !== null ? { upstreamStatus: result.upstreamStatus } : {}),
   ...(result.hint ? { hint: result.hint } : {}),
-});
+}, extraHeaders);
+
+function resolveSpeechConsumer(caller) {
+  if (caller?.hostAuth?.hostId) return `host:${caller.hostAuth.hostId}`;
+  if (caller?.member?.memberId) return `member:${caller.member.memberId}`;
+  return 'system';
+}
+
+function respondRateLimited(capability, rateCheck) {
+  return respond(429, {
+    ok: false,
+    code: 'CAPABILITY_RATE_LIMITED',
+    error: `Capability rate limit exceeded for ${capability}.`,
+    capability,
+    limit: rateCheck.limit,
+    retryAfterSeconds: rateCheck.retryAfterSeconds,
+  }, { 'Retry-After': String(rateCheck.retryAfterSeconds) });
+}
+
+function respondBudgetExceeded(budget) {
+  return respond(429, {
+    ok: false,
+    code: 'CAPABILITY_BUDGET_EXCEEDED',
+    error: 'Daily capability budget exceeded.',
+    budget,
+  }, { 'X-Capability-Budget-Status': budgetStatusHeaderValue(budget) });
+}
+
+function extractSttDurationMs(result) {
+  const segments = Array.isArray(result?.segments) ? result.segments : [];
+  let maxEndMs = 0;
+  for (const seg of segments) {
+    const endMs = Number(seg?.endMs);
+    if (Number.isFinite(endMs) && endMs > maxEndMs) maxEndMs = Math.round(endMs);
+  }
+  return maxEndMs;
+}
 
 function respondVaultErrorIfPresent(effectiveEnv) {
   const ve = effectiveEnv && effectiveEnv.__speechVaultError;
@@ -101,11 +143,21 @@ async function handleGetSpeechCapabilities(request, { store = null, env = proces
 
 async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs, nowImpl } = {}) {
   const activeStore = store || getStore(env);
-  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
+  const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
+  if (!caller) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
+  const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
+  const consumer = resolveSpeechConsumer(caller);
+  const rateCheck = checkCapabilityRateLimit({ consumer, capability: 'speech.tts', now: getNow(), env });
+  if (!rateCheck.allowed) return respondRateLimited('speech.tts', rateCheck);
+
   const parsed = await parseJsonObjectBody(request);
   if (parsed.error) return parsed.error;
+
+  const budget = await evaluateCapabilityBudget(activeStore, { env, now: getNow() });
+  const budgetHeaders = { 'X-Capability-Budget-Status': budgetStatusHeaderValue(budget) };
+  if (!budget.allowed) return respondBudgetExceeded(budget);
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
@@ -113,19 +165,48 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
   const { text, provider, voice, lang, style, rate, pitch, outputFormat } = parsed.body;
   const fallback = parsed.body.fallback === true;
   const featureTag = sanitizeFeatureTag(parsed.body.featureTag);
-  const startedAt = Date.now();
+  const startedAt = getNow();
   const result = await synthesizeSpeech(
     { text, provider, voice, lang, style, rate, pitch, outputFormat, fallback, ...(featureTag ? { featureTag } : {}) },
     { env: effectiveEnv, fetchImpl, timeoutMs, ...(nowImpl ? { nowImpl } : {}) },
   );
-  if (!result.ok) return respondBrokerError(result, 'Speech synthesis failed.');
+  const finishedAt = getNow();
+  const latencyMs = Math.max(0, finishedAt - startedAt);
+  const textLen = typeof text === 'string' ? text.length : 0;
+  if (!result.ok) {
+    await recordCapabilityUsageSafe(activeStore, {
+      capability: 'speech.tts',
+      provider: result.provider || String(provider || 'unknown'),
+      featureTag: featureTag || 'speech_api',
+      consumer,
+      calls: 1,
+      errors: 1,
+      fallbacks: 0,
+      units: 0,
+      latencyMs,
+    }, { now: finishedAt });
+    return respondBrokerError(result, 'Speech synthesis failed.', budgetHeaders);
+  }
+  await recordCapabilityUsageSafe(activeStore, {
+    capability: 'speech.tts',
+    provider: result.provider,
+    model: result.provider === 'volcengine' ? 'doubao-seed-tts-3.0' : 'azure-neural',
+    featureTag: featureTag || 'speech_api',
+    consumer,
+    calls: 1,
+    errors: 0,
+    fallbacks: result.fallbackUsed ? 1 : 0,
+    units: textLen,
+    latencyMs,
+  }, { now: finishedAt });
   return {
     status: 200,
     headers: {
       'Cache-Control': 'no-store',
+      ...budgetHeaders,
       'Content-Type': result.contentType,
       'X-Speech-Provider': result.provider,
-      'X-Speech-Latency-Ms': String(Math.max(0, Date.now() - startedAt)),
+      'X-Speech-Latency-Ms': String(latencyMs),
       ...(result.fallbackUsed ? { 'X-Speech-Fallback': '1' } : {}),
     },
     body: result.audio,
@@ -158,11 +239,17 @@ function getQueryParam(request, name) {
   }
 }
 
-async function handlePostSpeechStt(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+async function handlePostSpeechStt(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs, nowImpl } = {}) {
   const activeStore = store || getStore(env);
-  if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
+  const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
+  if (!caller) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
+  const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
+  const consumer = resolveSpeechConsumer(caller);
+  const rateCheck = checkCapabilityRateLimit({ consumer, capability: 'speech.stt', now: getNow(), env });
+  if (!rateCheck.allowed) return respondRateLimited('speech.stt', rateCheck);
+
   const parsed = await parseJsonObjectBody(request);
   if (parsed.error) return parsed.error;
   const { body } = parsed;
@@ -186,15 +273,20 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
     return respond(413, { ok: false, code: 'AUDIO_TOO_LARGE', error: `Audio payload exceeds maximum size of ${MAX_STT_AUDIO_BYTES} bytes.` });
   }
 
+  const budget = await evaluateCapabilityBudget(activeStore, { env, now: getNow() });
+  const budgetHeaders = { 'X-Capability-Budget-Status': budgetStatusHeaderValue(budget) };
+  if (!budget.allowed) return respondBudgetExceeded(budget);
+
   const rawDiarization = body.diarization !== undefined ? body.diarization : getQueryParam(request, 'diarization');
   const rawMaxSpeakers = body.maxSpeakers !== undefined ? body.maxSpeakers : getQueryParam(request, 'maxSpeakers');
   const diarization = parseOptionalBool(rawDiarization);
   const maxSpeakers = parseOptionalInt(rawMaxSpeakers);
+  const featureTag = sanitizeFeatureTag(body.featureTag) || 'speech_api';
 
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
   if (vaultErr) return vaultErr;
-  const startedAt = Date.now();
+  const startedAt = getNow();
   const result = await transcribeSpeech(
     {
       audioBuffer,
@@ -206,17 +298,45 @@ async function handlePostSpeechStt(request, { store = null, env = process.env, f
     },
     { env: effectiveEnv, fetchImpl, timeoutMs },
   );
-  if (!result.ok) return respondBrokerError(result, 'Speech transcription failed.');
+  const finishedAt = getNow();
+  const latencyMs = Math.max(0, finishedAt - startedAt);
+  if (!result.ok) {
+    await recordCapabilityUsageSafe(activeStore, {
+      capability: 'speech.stt',
+      provider: result.provider || String(body.provider || 'unknown'),
+      featureTag,
+      consumer,
+      calls: 1,
+      errors: 1,
+      fallbacks: 0,
+      units: 0,
+      latencyMs,
+    }, { now: finishedAt });
+    return respondBrokerError(result, 'Speech transcription failed.', budgetHeaders);
+  }
+  await recordCapabilityUsageSafe(activeStore, {
+    capability: 'speech.stt',
+    provider: result.provider,
+    model: 'azure-stt',
+    featureTag,
+    consumer,
+    calls: 1,
+    errors: 0,
+    fallbacks: 0,
+    units: audioBuffer.length,
+    audioDurationMs: extractSttDurationMs(result),
+    latencyMs,
+  }, { now: finishedAt });
   return respond(200, {
     ok: true,
     provider: result.provider,
     text: result.text,
     confidence: result.confidence,
-    latencyMs: Math.max(0, Date.now() - startedAt),
+    latencyMs,
     segments: result.segments,
     speakerCount: result.speakerCount,
     formattedText: result.formattedText,
-  });
+  }, budgetHeaders);
 }
 
 function parseSpeechTokenAllowedHosts(env = process.env) {
@@ -256,12 +376,17 @@ async function isAuthorizedVolcengineTokenHost(store, hostAuth, env = process.en
   return false;
 }
 
-async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+async function handlePostSpeechToken(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs, nowImpl } = {}) {
   const activeStore = store || getStore(env);
   const caller = await authenticateSpeechCaller(request, { store: activeStore, env });
   if (!caller) {
     return respond(401, { ok: false, error: 'Unauthorized' });
   }
+  const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
+  const consumer = resolveSpeechConsumer(caller);
+  const rateCheck = checkCapabilityRateLimit({ consumer, capability: 'speech.token', now: getNow(), env });
+  if (!rateCheck.allowed) return respondRateLimited('speech.token', rateCheck);
+
   const parsed = await parseJsonObjectBody(request, { optional: true });
   if (parsed.error) return parsed.error;
 
@@ -290,11 +415,44 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
     };
   }
 
+  const budget = await evaluateCapabilityBudget(activeStore, { env, now: getNow() });
+  const budgetHeaders = { 'X-Capability-Budget-Status': budgetStatusHeaderValue(budget) };
+  if (!budget.allowed) return respondBudgetExceeded(budget);
+
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
   if (vaultErr) return vaultErr;
+  const featureTag = sanitizeFeatureTag(parsed.body.featureTag) || 'speech_api';
+  const startedAt = getNow();
   const result = await issueSpeechToken({ provider: requestedProvider }, { env: effectiveEnv, fetchImpl, timeoutMs });
-  if (!result.ok) return respondBrokerError(result, 'Speech token issuance failed.');
+  const finishedAt = getNow();
+  const latencyMs = Math.max(0, finishedAt - startedAt);
+  if (!result.ok) {
+    await recordCapabilityUsageSafe(activeStore, {
+      capability: 'speech.token',
+      provider: result.provider || requestedProvider,
+      featureTag,
+      consumer,
+      calls: 1,
+      errors: 1,
+      fallbacks: 0,
+      units: 0,
+      latencyMs,
+    }, { now: finishedAt });
+    return respondBrokerError(result, 'Speech token issuance failed.', budgetHeaders);
+  }
+  await recordCapabilityUsageSafe(activeStore, {
+    capability: 'speech.token',
+    provider: result.provider || requestedProvider,
+    model: result.model || '',
+    featureTag,
+    consumer,
+    calls: 1,
+    errors: 0,
+    fallbacks: 0,
+    units: 1,
+    latencyMs,
+  }, { now: finishedAt });
   const policyHeaders = volcHostAclMeta
     ? { 'X-Speech-Token-Policy': volcHostAclMeta.hostAclMode === 'enforced' ? 'enforced' : 'permissive-unconfigured' }
     : {};
@@ -312,7 +470,7 @@ async function handlePostSpeechToken(request, { store = null, env = process.env,
     ...(result.defaultLanguage ? { defaultLanguage: result.defaultLanguage } : {}),
     ...(result.model ? { model: result.model } : {}),
     ...(volcHostAclMeta ? volcHostAclMeta : {}),
-  }, policyHeaders);
+  }, { ...budgetHeaders, ...policyHeaders });
 }
 
 app.http('speechCapabilitiesGet', {

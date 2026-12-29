@@ -1,7 +1,6 @@
 'use strict';
 
 const { sanitizeAgentLabels } = require('./agentOperations');
-
 const { closedHumanBoundaryPatch } = require('./humanBoundaryGate');
 const crypto = require('node:crypto');
 const { PROJECT_COORDINATOR_ROLE, sanitizeId } = require('./protocol');
@@ -65,6 +64,8 @@ class AzureStorageStore {
   saveHumanDecisions(expectedEtag, value) { return this._saveJsonRow(HUMAN_DECISIONS_ROW, expectedEtag, value); }
   async getCapabilityVault() { return (await this._getJsonRow(CAPABILITY_VAULT_ROW, 'Capability vault')) || { etag: undefined, value: { keys: {} } }; }
   async saveCapabilityVault(expectedEtag, value) { return (await this._saveJsonRow(CAPABILITY_VAULT_ROW, expectedEtag, value)) ? (this._capabilityVaultVersion = (this._capabilityVaultVersion || 0) + 1, true) : false; }
+  async getCapabilityUsage(dateKey) { return (await this._getJsonRow({ partitionKey: 'cap-usage', rowKey: dateKey }, 'Capability usage')) || { etag: undefined, value: { dateUtc: dateKey, buckets: {} } }; }
+  async saveCapabilityUsage(dateKey, expectedEtag, value) { return (await this._saveJsonRow({ partitionKey: 'cap-usage', rowKey: dateKey }, expectedEtag, value)) ? (this._capabilityUsageVersion = (this._capabilityUsageVersion || 0) + 1, true) : false; }
 
   async getWatchBatchSet(sessionId) {
     await this._ensureInit();

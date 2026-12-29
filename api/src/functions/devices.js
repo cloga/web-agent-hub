@@ -10,6 +10,9 @@ const {
 } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const { safeTokenEqual, normalizeMac, parseAllowedMacSet, selectStackChanRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse } = require('../lib/deviceOtaRouter');
+const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
+
+const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
@@ -57,6 +60,18 @@ async function handlePostDeviceHeartbeat(request) {
   const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  if (Array.isArray(body.capabilityUsageDelta) && body.capabilityUsageDelta.length > 0) {
+    const gatewayConsumer = `gateway:${hostAuth.hostId}`;
+    const capped = body.capabilityUsageDelta.slice(0, MAX_HEARTBEAT_USAGE_DELTA_ENTRIES).map((entry) => (
+      entry && typeof entry === 'object' && !Array.isArray(entry)
+        ? { ...entry, consumer: gatewayConsumer, estimatedCostCny: undefined }
+        : null
+    ));
+    await recordCapabilityUsageBatch(store, capped, {
+      defaultConsumer: gatewayConsumer,
+      trustEstimatedCost: false,
+    }).catch(() => {});
   }
   const relayRouting = resolveRelayRoutingForDevice({
     devices: result.allDevices || [result.device],
