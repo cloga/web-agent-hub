@@ -49,6 +49,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_power_off:
+        description: "Enable MCP tool self.system.power_off backed by AXP2101 PMIC power-off"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -1199,6 +1204,120 @@ jobs:
               mcp = mcp[:idx].rstrip() + "\n" + tool_reg
               mcp_path.write_text(mcp, encoding="utf-8")
               print("Patched hal_mcp.cpp with self.camera.set_stream MCP tool.")
+          PY
+          fi
+
+      - name: Apply optional MCP power-off patch
+        env:
+          ENABLE_POWER_OFF: ${{ github.event.inputs.enable_power_off }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_POWER_OFF:-true}" = "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          MARKER = "STACKCHAN_POWER_OFF_PATCHED"
+          fw = Path("/tmp/stackchan/firmware")
+
+          def replace_once(text, old, new, label):
+              if old not in text:
+                  raise SystemExit(f"Could not locate {label}")
+              return text.replace(old, new, 1)
+
+          # 1. hal_bridge.h
+          hb_path = fw / "main/hal/board/hal_bridge.h"
+          hb = hb_path.read_text(encoding="utf-8")
+          if MARKER not in hb:
+              if "namespace hal_bridge" not in hb:
+                  raise SystemExit("Unexpected hal_bridge.h: missing namespace hal_bridge.")
+              hb = replace_once(
+                  hb,
+                  "uint8_t board_get_speaker_volume();",
+                  "uint8_t board_get_speaker_volume();\n/* STACKCHAN_POWER_OFF_PATCHED */\nvoid board_power_off(int delay_ms = 1000);",
+                  "board_get_speaker_volume() in hal_bridge.h",
+              )
+              hb_path.write_text(hb, encoding="utf-8")
+              print("Patched hal_bridge.h with board_power_off declaration.")
+
+          # 2. stackchan.cc
+          board_path = fw / "main/hal/board/stackchan.cc"
+          board = board_path.read_text(encoding="utf-8")
+          if MARKER not in board:
+              if "class M5StackCoreS3Board" not in board:
+                  raise SystemExit("Unexpected stackchan.cc: missing class M5StackCoreS3Board.")
+              if "DECLARE_BOARD(M5StackCoreS3Board);" not in board:
+                  raise SystemExit("Unexpected stackchan.cc: missing DECLARE_BOARD(M5StackCoreS3Board).")
+              board = replace_once(
+                  board,
+                  "    i2c_master_bus_handle_t GetI2cBus()\n    {\n        return i2c_bus_;\n    }\n};",
+                  r'''    i2c_master_bus_handle_t GetI2cBus()
+              {
+                  return i2c_bus_;
+              }
+
+              void PowerOff()
+              {
+                  if (pmic_ != nullptr) {
+                      pmic_->PowerOff();
+                  }
+              }
+          };''',
+                  "GetI2cBus() closing in stackchan.cc",
+              )
+              impl = r'''
+          /* STACKCHAN_POWER_OFF_PATCHED */
+          void hal_bridge::board_power_off(int delay_ms)
+          {
+              int clamped_ms = delay_ms < 0 ? 0 : (delay_ms > 10000 ? 10000 : delay_ms);
+              auto& app      = Application::GetInstance();
+              app.Schedule([clamped_ms]() {
+                  ESP_LOGW(TAG, "Powering off via MCP request (delay=%d ms)", clamped_ms);
+                  if (clamped_ms > 0) {
+                      vTaskDelay(pdMS_TO_TICKS(clamped_ms));
+                  }
+                  auto& board = (M5StackCoreS3Board&)Board::GetInstance();
+                  board.PowerOff();
+              });
+          }
+          '''
+              board = board.rstrip() + "\n" + impl
+              board_path.write_text(board, encoding="utf-8")
+              print("Patched stackchan.cc with M5StackCoreS3Board::PowerOff() and hal_bridge::board_power_off().")
+
+          # 3. hal_mcp.cpp
+          mcp_path = fw / "main/hal/hal_mcp.cpp"
+          mcp = mcp_path.read_text(encoding="utf-8")
+          if MARKER not in mcp:
+              if "void Hal::xiaozhi_mcp_init()" not in mcp:
+                  raise SystemExit("Unexpected hal_mcp.cpp: missing Hal::xiaozhi_mcp_init().")
+              if '#include "board/hal_bridge.h"' not in mcp:
+                  mcp = replace_once(
+                      mcp,
+                      '#include "hal.h"',
+                      '#include "hal.h"\n#include "board/hal_bridge.h"',
+                      '#include "hal.h" in hal_mcp.cpp',
+                  )
+              idx = mcp.rfind("}")
+              if idx < 0:
+                  raise SystemExit("Could not locate closing brace of Hal::xiaozhi_mcp_init() in hal_mcp.cpp.")
+              tool_reg = r'''
+              /* STACKCHAN_POWER_OFF_PATCHED */
+              mclog::tagInfo(_tag, "add system.power_off tool");
+              mcp_server.AddTool(
+                  "self.system.power_off",
+                  "Power off the StackChan device via AXP2101 PMIC after a brief delay so the MCP response is delivered.",
+                  PropertyList({Property("delay_ms", kPropertyTypeInteger, 1000, 0, 10000)}),
+                  [](const PropertyList& properties) -> ReturnValue {
+                      int delay_ms = properties["delay_ms"].value<int>();
+                      mclog::tagWarn(_tag, "power_off requested via MCP (delay_ms={})", delay_ms);
+                      hal_bridge::board_power_off(delay_ms);
+                      return true;
+                  });
+          }
+          '''
+              mcp = mcp[:idx].rstrip() + "\n" + tool_reg
+              mcp_path.write_text(mcp, encoding="utf-8")
+              print("Patched hal_mcp.cpp with self.system.power_off MCP tool.")
           PY
           fi
 

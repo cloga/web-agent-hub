@@ -72,13 +72,25 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('小智，你把自己音量大一点声，音量怎么这么小？', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 13);
+  assert.equal(catalog.layer1.length, 19);
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
   assert.ok(catalog.layer1.some((c) => c.id === 'homework'));
   assert.ok(catalog.layer1.some((c) => c.id === 'speed_preset'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voice_help'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'power'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'reminder'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'screen'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'local_time'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'device_battery'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'repeat_last'));
   assert.ok(catalog.layer2.length >= 1);
+
+  // Wake-word prefix stripping integrates cleanly with existing Layer-1 commands
+  assert.equal(parseLayer1VoiceCommand('小智，你换一个音色', deps).command, 'switch_voice');
+  assert.equal(parseLayer1VoiceCommand('你好小智，晚安！', deps).action, 'sleep');
+  assert.equal(parseLayer1VoiceCommand('你好小智，晚安！', deps).screenOff, true);
+  assert.equal(parseLayer1VoiceCommand('小智，帮我把声音调大一点', deps).command, 'set_volume');
 });
 
 test('executeLayer1VoiceCommand routes media pause/resume/skip commands to audioFocus', async () => {
@@ -621,4 +633,316 @@ test('parseLayer1VoiceCommand and executeLayer1VoiceCommand handle voice_help co
   assert.match(spoken[0], /记住我的声音/);
   assert.match(spoken[0], /开启声纹过滤/);
   assert.match(spoken[1], /玩狼人杀/);
+});
+
+test('gateway end-to-end: night screen-off sleep restores brightness on Device-Id reconnect, 2-step power_off confirmation, reminders/battery/time/repeat, and bundle registration', async (t) => {
+  const crypto = await import('node:crypto');
+  const net = await import('node:net');
+  const { EventEmitter } = await import('node:events');
+  const { createStackChanGateway } = await import('../src/gateway.mjs');
+  const { encodeWsFrame } = await import('../src/wsServer.mjs');
+  const { GATEWAY_BUNDLE_FILES } = await import('../scripts/build-release.mjs');
+
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/deviceMcpClient.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/smartSpeakerCommands.mjs'));
+
+  function connectMcpDevice({ port, deviceIdHeader, tools = [], initialBrightness = 75, battery = { level: 68, charging: true }, autoListenOnTtsStop = false }) {
+    return new Promise((resolve, reject) => {
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      const socket = net.connect(port, '127.0.0.1');
+      const emitter = new EventEmitter();
+      const textMessages = [];
+      const mcpCalls = [];
+      const reminders = [];
+      let brightness = initialBrightness;
+      let upgraded = false;
+      let recvBuf = Buffer.alloc(0);
+      let closedByServer = false;
+
+      const sendJson = (obj) => {
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
+        }
+      };
+
+      const handleInboundJson = (msg) => {
+        textMessages.push(msg);
+        emitter.emit('json', msg);
+        if (autoListenOnTtsStop && msg.type === 'tts' && msg.state === 'stop') {
+          // Real xiaozhi-esp32 auto-mode immediately re-enters listening after tts:stop
+          sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+        }
+        if (msg.type === 'mcp' && msg.payload?.method) {
+          const { id, method, params } = msg.payload;
+          if (method === 'initialize') {
+            sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'StackChan', version: '1.6.2.12' }, capabilities: { tools: {} } } } });
+          } else if (method === 'tools/list') {
+            sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { tools: tools.map((name) => ({ name })) } } });
+          } else if (method === 'tools/call') {
+            const name = params?.name;
+            const args = params?.arguments || {};
+            mcpCalls.push({ name, args });
+            if (name === 'self.get_device_status') {
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ screen: { brightness, theme: 'light' }, battery }) }] } } });
+            } else if (name === 'self.screen.set_brightness') {
+              brightness = args.brightness;
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'true' }] } } });
+            } else if (name === 'self.screen.set_theme') {
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'true' }] } } });
+            } else if (name === 'self.robot.create_reminder') {
+              const r = { id: reminders.length + 1, duration_ms: args.duration_seconds * 1000, message: args.message, repeat: Boolean(args.repeat) };
+              reminders.push(r);
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String(r.id) }] } } });
+            } else if (name === 'self.robot.get_reminders') {
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(reminders) }] } } });
+            } else if (name === 'self.robot.stop_reminder') {
+              const idx = reminders.findIndex((r) => r.id === args.id);
+              if (idx >= 0) reminders.splice(idx, 1);
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'true' }] } } });
+            } else if (name === 'self.system.power_off') {
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'true' }] } } });
+            } else {
+              sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'true' }] } } });
+            }
+          }
+        }
+      };
+
+      const parseFrames = () => {
+        while (recvBuf.length >= 2) {
+          const opcode = recvBuf[0] & 0x0f;
+          let len = recvBuf[1] & 0x7f;
+          let offset = 2;
+          if (len === 126) { if (recvBuf.length < 4) return; len = recvBuf.readUInt16BE(2); offset = 4; }
+          else if (len === 127) { if (recvBuf.length < 10) return; len = Number(recvBuf.readBigUInt64BE(2)); offset = 10; }
+          if (recvBuf.length < offset + len) return;
+          const payload = recvBuf.subarray(offset, offset + len);
+          recvBuf = recvBuf.subarray(offset + len);
+          if (opcode === 0x1) handleInboundJson(JSON.parse(payload.toString('utf8')));
+          else if (opcode === 0x8) { closedByServer = true; emitter.emit('ws_close'); }
+          else if (opcode === 0x9) socket.write(encodeWsFrame(0xa, payload, { masked: true }));
+        }
+      };
+
+      socket.on('connect', () => {
+        socket.write([
+          'GET /ws HTTP/1.1',
+          `Host: 127.0.0.1:${port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${wsKey}`,
+          'Sec-WebSocket-Version: 13',
+          'Authorization: Bearer dev-tok',
+          `Device-Id: ${deviceIdHeader}`,
+          '', '',
+        ].join('\r\n'));
+      });
+      socket.on('data', (chunk) => {
+        recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+        if (!upgraded) {
+          const idx = recvBuf.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          recvBuf = recvBuf.subarray(idx + 4);
+          resolve({
+            textMessages, mcpCalls, reminders,
+            getBrightness: () => brightness,
+            isClosedByServer: () => closedByServer,
+            sendJson,
+            waitForJson(pred, timeoutMs = 3000) {
+              const hit = textMessages.find(pred);
+              if (hit) return Promise.resolve(hit);
+              return new Promise((res, rej) => {
+                const timer = setTimeout(() => { emitter.off('json', onMsg); rej(new Error('Timed out waiting for JSON')); }, timeoutMs);
+                const onMsg = (m) => { if (pred(m)) { clearTimeout(timer); emitter.off('json', onMsg); res(m); } };
+                emitter.on('json', onMsg);
+              });
+            },
+            waitForClose(timeoutMs = 3000) {
+              if (closedByServer) return Promise.resolve();
+              return new Promise((res, rej) => {
+                const timer = setTimeout(() => rej(new Error('Timed out waiting for close')), timeoutMs);
+                emitter.once('ws_close', () => { clearTimeout(timer); res(); });
+              });
+            },
+            close() { if (!socket.destroyed) socket.destroy(); },
+          });
+        }
+        parseFrames();
+      });
+      socket.on('error', reject);
+    });
+  }
+
+  let hubTurns = 0;
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-tok',
+    defaultSessionId: 's_smart',
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    sleepDelayMs: 10,
+    timezone: 'Asia/Shanghai',
+    speechProvider: {
+      configured: true,
+      async synthesize() { return { audio: Buffer.from('ID3\x03fake'), contentType: 'audio/mpeg' }; },
+    },
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([0xf8, 0x01])] },
+    hubClient: {
+      async sendTurn() { hubTurns += 1; return { turnId: `t_${hubTurns}` }; },
+      async waitForTurnReply() { return { status: 'completed', content: '太阳光中的蓝光更容易发生瑞利散射。' }; },
+      async stopTurn() {},
+    },
+  });
+  const addr = await gateway.start();
+  t.after(() => gateway.stop());
+
+  const mac = 'aa:bb:cc:dd:ee:01';
+  const baseTools = ['self.get_device_status', 'self.screen.set_brightness', 'self.screen.set_theme', 'self.robot.create_reminder', 'self.robot.get_reminders', 'self.robot.stop_reminder'];
+
+  // 1. Connect via real xiaozhi Device-Id header (older firmware without self.system.power_off)
+  const dev1 = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: baseTools, initialBrightness: 75 });
+  t.after(() => dev1.close());
+  dev1.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev1.waitForJson((m) => m.type === 'hello');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(gateway.getStatus().connectedDevices[0].deviceId, mac, 'gateway must identify xiaozhi devices via Device-Id header');
+
+  // 2. Agent turn -> caches lastAssistantReply -> 再说一遍 replays without calling Hub again!
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '天空为什么是蓝色的' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('瑞利散射'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(hubTurns, 1);
+
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '小智，再说一遍' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('瑞利散射'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(hubTurns, 1, 'repeat_last must replay cached reply without calling Hub');
+
+  // 3. Local time + battery + reminder create/list/stop_all (all 0 Hub turns!)
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '现在几点了' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && /现在是/.test(m.text));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '还剩多少电' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('68%') && m.text.includes('充电'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '5分钟后提醒我关火' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('5 分钟') && m.text.includes('关火'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(dev1.reminders.length, 1);
+
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '有哪些提醒' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('关火') && m.text.includes('5 分钟'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '取消提醒' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('已取消全部 1 个提醒'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(dev1.reminders.length, 0);
+
+  // 4. Older firmware without self.system.power_off -> polite guidance, zero power_off calls
+  dev1.textMessages.length = 0;
+  dev1.sendJson({ type: 'listen', state: 'stop', text: '彻底关机' });
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('当前固件还不支持彻底关机'));
+  await dev1.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(dev1.mcpCalls.some((c) => c.name === 'self.system.power_off'), false);
+
+  // 5. Night screen-off sleep (晚安) in real auto-mode (emits listen:start on tts:stop!) -> never emits 'sleepy', LED stays (0,0,0), brightness=0, WS closed cleanly!
+  const devAuto = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: baseTools, initialBrightness: 75, autoListenOnTtsStop: true });
+  t.after(() => devAuto.close());
+  devAuto.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devAuto.waitForJson((m) => m.type === 'hello');
+  devAuto.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devAuto.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devAuto.textMessages.length = 0;
+  devAuto.mcpCalls.length = 0;
+  devAuto.sendJson({ type: 'listen', state: 'stop', text: '你好小智，晚安' });
+  await devAuto.waitForClose();
+  assert.equal(devAuto.isClosedByServer(), true, 'auto-mode night sleep must close WS despite firmware listen:start after tts:stop');
+  assert.equal(devAuto.getBrightness(), 0, 'night sleep must turn screen brightness to 0');
+  assert.equal(devAuto.textMessages.some((m) => m.type === 'llm' && m.emotion === 'sleepy'), false, 'night sleep must NEVER emit sleepy emotion');
+  const lastLedNight = devAuto.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1);
+  assert.deepEqual(lastLedNight?.args, { red: 0, green: 0, blue: 0 }, 'LED must remain off (0,0,0) and not be overwritten blue by auto listen:start');
+  assert.ok(devAuto.mcpCalls.some((c) => c.name === 'self.robot.set_head_angles' && c.args.yaw === 0 && c.args.pitch === 0));
+
+  // 5b. Light sleep (退下) in real auto-mode also closes WS cleanly without leaving LED blue
+  const devLight = await connectMcpDevice({ port: addr.port, deviceIdHeader: 'aa:bb:cc:dd:ee:02', tools: baseTools, initialBrightness: 60, autoListenOnTtsStop: true });
+  t.after(() => devLight.close());
+  devLight.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devLight.waitForJson((m) => m.type === 'hello');
+  devLight.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devLight.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devLight.mcpCalls.length = 0;
+  devLight.sendJson({ type: 'listen', state: 'stop', text: '退下' });
+  await devLight.waitForClose();
+  assert.equal(devLight.isClosedByServer(), true, 'auto-mode light sleep must close WS cleanly');
+  assert.equal(devLight.getBrightness(), 60, 'light sleep must not alter brightness');
+  assert.deepEqual(devLight.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1)?.args, { red: 0, green: 0, blue: 0 });
+
+  // 6. Reconnect with SAME Device-Id (now patched firmware exposing self.system.power_off + autoListenOnTtsStop) -> brightness auto-restored to 75!
+  const dev2 = await connectMcpDevice({ port: addr.port, deviceIdHeader: mac, tools: [...baseTools, 'self.system.power_off'], initialBrightness: 0, autoListenOnTtsStop: true });
+  t.after(() => dev2.close());
+  dev2.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev2.waitForJson((m) => m.type === 'hello');
+  const restoreDeadline = Date.now() + 1000;
+  while (dev2.getBrightness() !== 75 && Date.now() < restoreDeadline) await new Promise((r) => setTimeout(r, 15));
+  assert.equal(dev2.getBrightness(), 75, 'reconnecting after night sleep must auto-restore saved brightness');
+
+  // 7. 2-step verbal confirmation for self.system.power_off in auto-mode (cancel then confirm without auto listen:start clobbering LED)
+  dev2.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await dev2.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  dev2.textMessages.length = 0;
+  dev2.sendJson({ type: 'listen', state: 'stop', text: '彻底关机' });
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('确定要彻底关机吗'));
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(dev2.mcpCalls.some((c) => c.name === 'self.system.power_off'), false);
+
+  dev2.textMessages.length = 0;
+  dev2.sendJson({ type: 'listen', state: 'stop', text: '算了' });
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('已取消关机'));
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(dev2.mcpCalls.some((c) => c.name === 'self.system.power_off'), false);
+
+  dev2.textMessages.length = 0;
+  dev2.sendJson({ type: 'listen', state: 'stop', text: '彻底关机' });
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('确定要彻底关机吗'));
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+
+  dev2.textMessages.length = 0;
+  dev2.mcpCalls.length = 0;
+  dev2.sendJson({ type: 'listen', state: 'stop', text: '确定' });
+  await dev2.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('正在关机'));
+  const poDeadline = Date.now() + 1000;
+  while (!dev2.mcpCalls.some((c) => c.name === 'self.system.power_off') && Date.now() < poDeadline) await new Promise((r) => setTimeout(r, 15));
+  const poCall = dev2.mcpCalls.find((c) => c.name === 'self.system.power_off');
+  assert.ok(poCall, 'confirmed power_off must invoke self.system.power_off');
+  assert.equal(poCall.args.delay_ms, 800);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(dev2.mcpCalls.filter((c) => c.name === 'self.robot.set_led_color').at(-1)?.args, { red: 0, green: 0, blue: 0 }, 'confirmed power_off LED must stay off and not be overwritten by auto listen:start');
+  assert.equal(hubTurns, 1, 'none of the Layer-1 smart speaker commands may hit Hub Agent');
+
+  // 8. Explicit abort barge-in during farewell TTS cancels night sleep cleanly (does NOT close WS or black out screen, clears powerTransitionUntil)
+  const devAbort = await connectMcpDevice({ port: addr.port, deviceIdHeader: 'aa:bb:cc:dd:ee:03', tools: baseTools, initialBrightness: 80, autoListenOnTtsStop: true });
+  t.after(() => devAbort.close());
+  devAbort.sendJson({ type: 'hello', version: 2, transport: 'websocket', features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await devAbort.waitForJson((m) => m.type === 'hello');
+  devAbort.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+  await devAbort.waitForJson((m) => m.type === 'llm' && m.emotion === 'curious');
+  devAbort.textMessages.length = 0;
+  devAbort.mcpCalls.length = 0;
+  devAbort.sendJson({ type: 'listen', state: 'stop', text: '晚安' });
+  await devAbort.waitForJson((m) => m.type === 'tts' && m.state === 'start');
+  devAbort.sendJson({ type: 'abort', reason: 'wake_word_detected' });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(devAbort.isClosedByServer(), false, 'explicit abort during farewell must cancel sleep and keep WS open');
+  assert.equal(devAbort.getBrightness(), 80, 'explicit abort during farewell must NOT dim screen to 0');
 });

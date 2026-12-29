@@ -525,6 +525,7 @@ export function createStackChanGateway(options = {}) {
     abortDeviceAsr(device);
     device.listening = false;
     device.suppressAutoListenUntil = 0;
+    device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     if (device.activeStreamSpeaker) void device.activeStreamSpeaker.abort?.().catch(() => {});
     const hadActiveTurn = Boolean(device.activeTurnAbort || device.activeTurnSessionId);
@@ -562,7 +563,7 @@ export function createStackChanGateway(options = {}) {
 
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
-    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}),
+    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}), ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}), ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, releaseDialogFocus, resumeAutoListening,
     startContinuationWatch, stopContinuationWatch, resetContinuationState, computePreSttMergePlan, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
@@ -607,7 +608,7 @@ export function createStackChanGateway(options = {}) {
       if (device.mcpSupported) {
         const h = !visionUrl ? String(device.conn?.req?.headers?.host || '').trim() : '';
         const fb = h && !/^(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(h) ? `${String(device.conn?.req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ? 'https' : 'http'}://${h}/vision/explain` : '';
-        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device); cameraStream.syncConnectedDevice(device);
+        hardwareCtrl.initMcp(device, fb); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device);
       }
       hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
@@ -628,6 +629,7 @@ export function createStackChanGateway(options = {}) {
         return;
       }
       const isAutoListen = String(msg.mode || device.mode || '').trim().toLowerCase() === 'auto';
+      if (isAutoListen && Number(device.powerTransitionUntil || 0) > Date.now()) { logger.info?.('[stackchan-gateway] ignoring auto listen:start during power transition'); return; }
       if (device.activeTurnAbort && isAutoListen && Number(device.suppressAutoListenUntil || 0) > Date.now()) {
         logger.info?.('[stackchan-gateway] ignoring auto listen:start within post-cue suppression window');
         return;
@@ -652,6 +654,7 @@ export function createStackChanGateway(options = {}) {
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
+      hardwareCtrl.handleMcpResponse?.(device, msg.payload);
       const result = msg.payload.result;
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         if (typeof result.serverInfo?.version === 'string') {
@@ -661,6 +664,7 @@ export function createStackChanGateway(options = {}) {
         if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
       }
     } else if (msg.type === 'abort') {
+      device.powerTransitionUntil = 0;
       releaseDialogFocus(device, 'abort');
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
       void abortDeviceTurn(device, { reason: 'device_abort' });
@@ -728,7 +732,7 @@ export function createStackChanGateway(options = {}) {
     const rawPipelineMode = extractRequestedPipelineMode(conn.url, conn.req);
     const pipelineModeOverride = rawPipelineMode ? normalizePipelineMode(rawPipelineMode) : null;
     if (rawPipelineMode && !pipelineModeOverride) { conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`); return; }
-    const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['x-device-id'] || '').trim() || conn.id;
+    const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
@@ -738,6 +742,7 @@ export function createStackChanGateway(options = {}) {
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
       continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
       dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
+      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
@@ -748,7 +753,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', () => {
       telemetry.disconnects += 1;
-      stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device);
+      stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected');
       speakerGaze.clearDevice(id); releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
