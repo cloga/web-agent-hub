@@ -155,13 +155,14 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     if (!hostAuth && !member) {
       return { status: 401, jsonBody: { error: 'Unauthorized' } };
     }
+    let deviceAuth = null;
     let deviceMember = null;
     if (hostAuth) {
       const allowedHost = session.kind === 'room'
         ? getRoomHostIds(session).includes(hostAuth.hostId)
         : session.hostId === hostAuth.hostId;
       if (!allowedHost) {
-        const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session);
+        deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session);
         if (!deviceAuth) {
           return { status: 403, jsonBody: { error: 'Forbidden' } };
         }
@@ -276,9 +277,22 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
       },
       messages,
     });
-    const rolloverRecommendation = !before && !after && !isRelayOnly
-      ? require('./directPhase').evaluateDirectPhaseRolloverRecommendation(responseSession, messages)
-      : null;
+    let rolloverRecommendation = null;
+    if (!before && !after && !isRelayOnly) {
+      const directPhase = require('./directPhase');
+      const { isStackChanKind } = require('./deviceRelayProjection');
+      if (directPhase.isDirectChatPhaseSession(responseSession) && !directPhase.isArchivedDirectPhase(responseSession)) {
+        const phaseProfile = (deviceAuth && isStackChanKind(deviceAuth.deviceKind))
+          ? 'stackchan'
+          : (directPhase.normalizeDirectPhaseProfile(responseSession.phaseProfile)
+            || ((await directPhase.isSessionBoundToStackChan(store, sessionId)) ? 'stackchan' : 'direct'));
+        rolloverRecommendation = directPhase.evaluateDirectPhaseRolloverRecommendation(
+          responseSession,
+          messages,
+          { profile: phaseProfile },
+        );
+      }
+    }
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },

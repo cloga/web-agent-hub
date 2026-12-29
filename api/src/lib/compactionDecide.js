@@ -276,12 +276,76 @@ function extractSessionCompactionContext(session, messages = [], options = {}) {
     contextWindow: merged.contextWindow !== undefined
       ? merged.contextWindow
       : lastUsage?.contextWindow,
-    thresholdRatio: merged.thresholdRatio,
+    thresholdRatio: merged.thresholdRatio !== undefined
+      ? merged.thresholdRatio
+      : options?.defaultThresholdRatio,
     prevModel: merged.prevModel || lastAssistantModel || '',
     nextModel: merged.nextModel || session?.preferredModel || lastAssistantModel || '',
     thrashPhase: merged.thrashPhase,
     thrashSuspendedAtTokens: merged.thrashSuspendedAtTokens,
   };
+}
+
+function buildSessionCompactionStatePatch(session, body = {}, entry = null) {
+  if (!entry || entry.role !== 'assistant') return null;
+  if (['failed', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)) return null;
+  const usage = body?.turnTelemetry?.tokenUsage
+    || body?.sessionUsage
+    || body?.copilotUsage
+    || null;
+  if (!usage || typeof usage !== 'object') return null;
+
+  const storedUsageTokens = finiteNonNeg(usage.currentTokens ?? usage.inputTokens);
+  const reportedContextWindow = finitePos(usage.contextLimit ?? usage.tokenLimit);
+  if (storedUsageTokens === null && reportedContextWindow === null) return null;
+
+  const prev = session?.compactionState && typeof session.compactionState === 'object'
+    ? session.compactionState
+    : {};
+  const observedModel = String(
+    entry.effectiveModel
+    || body?.effectiveModel
+    || body?.turnTelemetry?.effectiveModel
+    || body?.turnTelemetry?.modelObserved
+    || '',
+  ).trim().slice(0, 120);
+  const prevModel = String(prev.prevModel || '').trim();
+  const switchedFamily = Boolean(prevModel && observedModel && isCrossModelFamily(prevModel, observedModel));
+
+  const nextContextWindow = reportedContextWindow
+    ?? (!switchedFamily ? finitePos(prev.contextWindow) : null);
+  const nextStored = storedUsageTokens !== null
+    ? Math.round(storedUsageTokens)
+    : (!switchedFamily ? finiteNonNeg(prev.storedUsageTokens) : null);
+  const effectiveRatio = (Number.isFinite(Number(prev.thresholdRatio)) && Number(prev.thresholdRatio) > 0 && Number(prev.thresholdRatio) <= 1)
+    ? Number(prev.thresholdRatio)
+    : DEFAULT_THRESHOLD_RATIO;
+
+  const patch = {
+    ...(finitePos(prev.wireRatio) !== null && !switchedFamily ? { wireRatio: finitePos(prev.wireRatio) } : {}),
+    ...(Number.isFinite(Number(prev.thresholdRatio)) && Number(prev.thresholdRatio) > 0 && Number(prev.thresholdRatio) <= 1
+      ? { thresholdRatio: Number(prev.thresholdRatio) } : {}),
+    ...(nextStored !== null ? { storedUsageTokens: Math.round(nextStored) } : {}),
+    ...(nextContextWindow !== null ? { contextWindow: Math.round(nextContextWindow) } : {}),
+    ...(observedModel ? { prevModel: observedModel } : (prevModel ? { prevModel } : {})),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (String(prev.thrashPhase || '').trim().toLowerCase() === 'suspended') {
+    const droppedBelow = nextStored !== null && nextContextWindow !== null
+      && nextStored < Math.floor(nextContextWindow * effectiveRatio);
+    const staleCrossWindow = switchedFamily && nextContextWindow !== null
+      && finiteNonNeg(prev.thrashSuspendedAtTokens) !== null
+      && finiteNonNeg(prev.thrashSuspendedAtTokens) > nextContextWindow;
+    if (!droppedBelow && !staleCrossWindow) {
+      patch.thrashPhase = 'suspended';
+      if (finiteNonNeg(prev.thrashSuspendedAtTokens) !== null) {
+        patch.thrashSuspendedAtTokens = Math.round(finiteNonNeg(prev.thrashSuspendedAtTokens));
+      }
+    }
+  }
+
+  return patch;
 }
 
 module.exports = {
@@ -294,4 +358,5 @@ module.exports = {
   thrashReArmThresholdTokens,
   decideTurnCompaction,
   extractSessionCompactionContext,
+  buildSessionCompactionStatePatch,
 };

@@ -632,3 +632,94 @@ test('continuation_merge stopTurn scopes cancellation to target turnId, sets can
   assert.equal(projectedTel.lastTurn.ttsUnderruns, 2);
   assert.equal(projectedTel.lastTurn.ttsMaxGapMs, 420);
 });
+
+test('StackChan gateway sessions persist compactionState from host tokenUsage and emit stackchan-profile rolloverRecommendation for both gateway and Web UI', async (t) => {
+  const store = setupEnv(t);
+  await store.saveAgentNode({ agentId: 'stackchan-gw', displayName: 'StackChan GW', allowedMembers: ['owner'] });
+  await store.saveAgentNode({ agentId: 'compute-host', displayName: 'Compute Host', allowedMembers: ['owner'] });
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const gwHeaders = { 'x-hub-host-token': 'gw-token-1' };
+  const computeHeaders = { 'x-hub-host-token': 'compute-token-1' };
+
+  await handlePostDeviceHeartbeat({ headers: gwHeaders, json: async () => ({ deviceId: 'stackchan-gw', kind: 'stackchan' }) });
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_compute', payload: { hostId: 'compute-host', sessionId: '' } }),
+  })).status, 202);
+
+  // StackChan gateway creates a direct session -> automatically tagged with phaseProfile: 'stackchan'
+  const createRes = await handleCreateSession({
+    headers: gwHeaders,
+    json: async () => ({ hostId: 'compute-host', title: 'StackChan' }),
+  });
+  assert.equal(createRes.status, 201);
+  const sid = createRes.jsonBody.session.sessionId;
+  assert.equal(createRes.jsonBody.session.phaseProfile, 'stackchan');
+
+  // Host persists an assistant reply carrying 65% context usage -> persists session.compactionState
+  const { handleAppendMessage } = require('../src/functions/sessions');
+  const appendRes = await handleAppendMessage({
+    headers: computeHeaders,
+    params: { sessionId: sid },
+    json: async () => ({
+      turnId: 't_usage_1',
+      role: 'assistant',
+      status: 'completed',
+      content: '你好，我在呢。',
+      effectiveModel: 'deepseek-official/deepseek-flash',
+      turnTelemetry: {
+        ttftMs: 2800,
+        tokenUsage: { inputTokens: 83_200, outputTokens: 40, contextLimit: 128_000, contextPct: 65 },
+      },
+    }),
+  });
+  assert.equal(appendRes.status, 201);
+  const storedSession = await store.getSession(sid);
+  assert.equal(storedSession.compactionState?.storedUsageTokens, 83_200);
+  assert.equal(storedSession.compactionState?.contextWindow, 128_000);
+
+  // Both StackChan gateway AND Web UI member receive canonical stackchan compaction_pressure recommendation (65% >= 60%)
+  const gwMsgs = await handleListMessages({
+    headers: gwHeaders,
+    params: { sessionId: sid },
+    url: `http://localhost/api/sessions/${sid}/messages?limit=20`,
+  });
+  assert.equal(gwMsgs.status, 200);
+  assert.equal(gwMsgs.jsonBody.rolloverRecommendation?.recommended, true);
+  assert.equal(gwMsgs.jsonBody.rolloverRecommendation?.profile, 'stackchan');
+  assert.equal(gwMsgs.jsonBody.rolloverRecommendation?.reason, 'compaction_pressure');
+
+  const webMsgs = await handleListMessages({
+    headers: ownerHeaders,
+    params: { sessionId: sid },
+    url: `http://localhost/api/sessions/${sid}/messages?limit=60`,
+  });
+  assert.equal(webMsgs.status, 200);
+  assert.equal(webMsgs.jsonBody.rolloverRecommendation?.recommended, true);
+  assert.equal(webMsgs.jsonBody.rolloverRecommendation?.profile, 'stackchan');
+  assert.equal(webMsgs.jsonBody.rolloverRecommendation?.reason, 'compaction_pressure');
+
+  // Existing direct session bound via bind_session (no phaseProfile stamped) still resolves stackchan profile via deviceRegistry
+  const existingSession = await store.createSession({
+    memberId: 'owner',
+    hostId: 'compute-host',
+    title: 'Existing Voice Chat',
+    workspaceKey: 'owner',
+  });
+  await store.updateSession(existingSession.sessionId, { messageCount: 82 });
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: existingSession.sessionId } }),
+  })).status, 202);
+  const existingWebMsgs = await handleListMessages({
+    headers: ownerHeaders,
+    params: { sessionId: existingSession.sessionId },
+    url: `http://localhost/api/sessions/${existingSession.sessionId}/messages?limit=60`,
+  });
+  assert.equal(existingWebMsgs.status, 200);
+  assert.equal(existingWebMsgs.jsonBody.rolloverRecommendation?.recommended, true);
+  assert.equal(existingWebMsgs.jsonBody.rolloverRecommendation?.profile, 'stackchan');
+  assert.equal(existingWebMsgs.jsonBody.rolloverRecommendation?.reason, 'message_count');
+});

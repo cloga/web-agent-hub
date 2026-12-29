@@ -4,11 +4,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/memoryStore');
 const {
+  DIRECT_PHASE_PROFILES,
   JOURNAL_WARNING_BYTES,
+  isSessionBoundToStackChan,
   normalizeJournalBytes,
   evaluateDirectPhaseRolloverRecommendation,
   rolloverDirectSession,
 } = require('../src/lib/directPhase');
+const { buildSessionCompactionStatePatch } = require('../src/lib/compactionDecide');
 const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
 
 test('normalizeJournalBytes accepts non-negative integers and rejects invalid values', () => {
@@ -130,4 +133,105 @@ test('evaluateDirectPhaseRolloverRecommendation mirrors canonical journalBytes a
   assert.equal(byTtft?.reason, 'slow_ttft');
   assert.equal(byTtft?.ttftSlowCount, 2);
   assert.equal(byTtft?.maxTtftSec, 52);
+});
+
+test('scenario-specific direct phase profiles apply tighter thresholds for stackchan and message-count safety valve for direct', async () => {
+  assert.equal(DIRECT_PHASE_PROFILES.stackchan.journalWarningBytes, 50 * 1024 * 1024);
+  assert.equal(DIRECT_PHASE_PROFILES.stackchan.ttftWarningMs, 15_000);
+  assert.equal(DIRECT_PHASE_PROFILES.stackchan.compactionThresholdRatio, 0.6);
+  assert.equal(DIRECT_PHASE_PROFILES.stackchan.messageWarningCount, 80);
+
+  // Direct profile does NOT trigger at stackchan thresholds (60MB / 18s TTFT / 65% context / 90 messages)
+  const midSession = {
+    sessionId: 's_mid',
+    kind: 'direct',
+    journalBytes: 60 * 1024 * 1024,
+    messageCount: 90,
+    preferredModel: 'gpt-5.4',
+    compactionState: { storedUsageTokens: 130_000, contextWindow: 200_000, prevModel: 'gpt-5.4' },
+  };
+  const midMsgs = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 18_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 19_000 } },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(midSession, midMsgs), null);
+
+  // Same session under stackchan profile triggers across journal, ttft, compaction, and messageCount
+  const scAll = evaluateDirectPhaseRolloverRecommendation(midSession, midMsgs, { profile: 'stackchan' });
+  assert.equal(scAll?.recommended, true);
+  assert.equal(scAll?.profile, 'stackchan');
+  assert.equal(scAll?.overJournal, true);
+  assert.equal(scAll?.overTtft, true);
+  assert.equal(scAll?.overCompaction, true);
+  assert.equal(scAll?.overMessages, true);
+  assert.equal(scAll?.thresholds?.messageWarningCount, 80);
+
+  // Message-count safety valve triggers on DSH fast-model StackChan sessions even with only a 20-message page
+  const dshVoiceSession = { sessionId: 's_sc_dsh', kind: 'direct', phaseProfile: 'stackchan', messageCount: 80 };
+  const page20 = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', reasoningMeta: { ttftMs: 3200 } }));
+  const scByMsgs = evaluateDirectPhaseRolloverRecommendation(dshVoiceSession, page20);
+  assert.equal(scByMsgs?.recommended, true);
+  assert.equal(scByMsgs?.profile, 'stackchan');
+  assert.equal(scByMsgs?.reason, 'message_count');
+  assert.equal(scByMsgs?.overMessages, true);
+  assert.equal(scByMsgs?.messageCount, 80);
+
+  // Direct coding session also gets 400-message safety valve when journalBytes/compactionState are unavailable
+  const dshCodingSession = { sessionId: 's_direct_dsh', kind: 'direct', messageCount: 400 };
+  const directByMsgs = evaluateDirectPhaseRolloverRecommendation(dshCodingSession, page20);
+  assert.equal(directByMsgs?.recommended, true);
+  assert.equal(directByMsgs?.profile, 'direct');
+  assert.equal(directByMsgs?.reason, 'message_count');
+
+  // Persisted compactionState patch from host tokenUsage activates compaction_pressure on same-family turns
+  const patch = buildSessionCompactionStatePatch(
+    { sessionId: 's_tok', kind: 'direct', preferredModel: 'deepseek-official/deepseek-flash' },
+    { effectiveModel: 'deepseek-official/deepseek-flash', turnTelemetry: { tokenUsage: { inputTokens: 82_000, contextLimit: 128_000 } } },
+    { role: 'assistant', status: 'completed', effectiveModel: 'deepseek-official/deepseek-flash' },
+  );
+  assert.equal(patch?.storedUsageTokens, 82_000);
+  assert.equal(patch?.contextWindow, 128_000);
+  const scByCompaction = evaluateDirectPhaseRolloverRecommendation(
+    { sessionId: 's_tok', kind: 'direct', phaseProfile: 'stackchan', preferredModel: 'deepseek-official/deepseek-flash', compactionState: patch },
+    [],
+  );
+  assert.equal(scByCompaction?.recommended, true);
+  assert.equal(scByCompaction?.reason, 'compaction_pressure');
+  assert.equal(scByCompaction?.overCompaction, true);
+
+  // rolloverDirectSession preserves phaseProfile across phases and clears compactionState/messageCount
+  const store = new MemoryStore();
+  const member = { memberId: 'owner-1', role: 'owner', workspaceKey: 'owner-1' };
+  const p1 = await store.createSession({
+    sessionId: 's_sc_p1',
+    memberId: member.memberId,
+    kind: 'direct',
+    hostId: 'home-dell-7400-dsh',
+    agentType: 'dsh',
+    phaseProfile: 'stackchan',
+  });
+  await store.updateSession(p1.sessionId, { compactionState: patch, messageCount: 120 });
+  const rolled = await rolloverDirectSession(store, await store.getSession(p1.sessionId), member, { reason: 'auto_message_count' });
+  assert.equal(rolled.session.phaseProfile, 'stackchan');
+  assert.equal(rolled.session.compactionState, undefined);
+  assert.equal(rolled.session.journalBytes ?? 0, 0);
+
+  // isSessionBoundToStackChan recognizes StackChan-bound sessions and ignores camera-only devices
+  await store.saveDeviceRegistry(undefined, {
+    devices: {
+      'stackchan-dell-7400': {
+        deviceId: 'stackchan-dell-7400',
+        kind: 'stackchan',
+        computeBinding: { hostId: 'home-dell-7400-dsh', sessionId: 's_bound_sc' },
+      },
+      'cam-1': {
+        deviceId: 'cam-1',
+        kind: 'camera',
+        activeSession: { sessionId: 's_cam_only' },
+      },
+    },
+  });
+  assert.equal(await isSessionBoundToStackChan(store, 's_bound_sc'), true);
+  assert.equal(await isSessionBoundToStackChan(store, 's_cam_only'), false);
+  assert.equal(await isSessionBoundToStackChan(store, 's_unrelated'), false);
 });

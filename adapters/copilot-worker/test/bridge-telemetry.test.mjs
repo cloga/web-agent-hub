@@ -290,3 +290,52 @@ test('Pure Relay turn emits metadata-only beacon to /api/telemetry/turn without 
   assert.equal(beacons[0].compactionCount, 1);
   assert.equal(beacons[0].tokenUsage.contextPct, 4);
 });
+
+test('WebAgentHubBridge sends immediate keepalive heartbeat when clearing a session previously reported active', async (t) => {
+  const heartbeats = [];
+  let releaseTurn;
+  const turnGate = new Promise((resolve) => { releaseTurn = resolve; });
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example.test',
+    hostId: 'idle-clear-host',
+    hostToken: 'tok',
+    adapterType: 'copilot-cli',
+    version: '0.2.152',
+    workspacesMap: { owner: process.cwd() },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/api/hosts/heartbeat')) {
+        heartbeats.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return { ok: true, status: 201, json: async () => ({ message: { messageId: 'm1' } }) };
+    },
+    runner: {
+      async runTurn() {
+        await turnGate;
+        return { text: 'ok' };
+      },
+    },
+    logger: { log() {}, info() {}, warn() {}, error() {} },
+  });
+  t.after(() => bridge.stop());
+  bridge.publishToSession = () => {};
+
+  const turnPromise = bridge.handleEnvelope({
+    type: 'turn.start',
+    sessionId: 'sess-clear-1',
+    turnId: 'turn-clear-1',
+    hostId: 'idle-clear-host',
+    payload: { prompt: 'hello', member: { role: 'owner', workspaceKey: 'owner' } },
+  }, { fromHub: true, serverFrame: true });
+
+  await new Promise((r) => setTimeout(r, 25));
+  await bridge.sendHeartbeat({ keepalive: true });
+  assert.equal(heartbeats.length, 1);
+  assert.deepEqual(heartbeats[0].activeSessionIds, ['sess-clear-1']);
+
+  releaseTurn();
+  await turnPromise;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(heartbeats.length, 2, 'must immediately clear activeSessionIds after turn finishes');
+  assert.deepEqual(heartbeats[1].activeSessionIds, []);
+});

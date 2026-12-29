@@ -659,8 +659,13 @@ async function handleAppendMessage(request, {
   }
   if (!orphanRecovery) await observeCopilotTurn(store, hostAuth.hostId, message);
   const reportedJournalBytes = normalizeJournalBytes(body.journalBytes);
-  if (reportedJournalBytes !== null && reportedJournalBytes !== session.journalBytes) {
-    await store.updateSession(sessionId, { journalBytes: reportedJournalBytes }).catch(() => {});
+  const nextCompactionState = require('../lib/compactionDecide').buildSessionCompactionStatePatch(session, body, entry);
+  const hasJournalUpdate = reportedJournalBytes !== null && reportedJournalBytes !== session.journalBytes;
+  if (hasJournalUpdate || nextCompactionState) {
+    await store.updateSession(sessionId, {
+      ...(hasJournalUpdate ? { journalBytes: reportedJournalBytes } : {}),
+      ...(nextCompactionState ? { compactionState: nextCompactionState } : {}),
+    }).catch(() => {});
   }
   void require('../lib/turnTelemetryLedger').recordCloudTurnTelemetry(store, { body, entry, message, session, hostId: hostAuth.hostId, durationMs, failurePhase });
   await flushRunaway(message);

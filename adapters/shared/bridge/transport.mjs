@@ -354,6 +354,7 @@ export const transportMethods = {
         });
       }
 
+      this._pendingReportedActiveSessionIds = new Set(activeSessionIds);
       const res = await this._fetchWithTimeout(`${this.hubUrl}/api/hosts/heartbeat`, {
         method: 'POST',
         headers: this._authHeaders(),
@@ -370,6 +371,7 @@ export const transportMethods = {
         if (status === 408 || status === 429 || (typeof status === 'number' && status >= 500)) this._scheduleHeartbeatRetry();
       } else {
         this._clearHeartbeatRetry();
+        this._lastReportedActiveSessionIds = new Set(activeSessionIds);
         this._lastHeartbeatOkAt = Date.now();
         this._lastHeartbeatError = '';
         if (!this.draining && typeof res.json === 'function') {
@@ -387,10 +389,15 @@ export const transportMethods = {
       this.logger.warn('[web-agent-hub] heartbeat failed:', this._lastHeartbeatError);
       this._scheduleHeartbeatRetry();
     } finally {
+      this._pendingReportedActiveSessionIds = null;
       this._heartbeatInFlight = false;
       if (this._githubHeartbeatPending) {
         this._githubHeartbeatPending = false;
+        this._idleClearHeartbeatPending = false;
         if (!this.stopped) this.sendHeartbeat().catch(() => this.logger.warn('[web-agent-hub] GitHub heartbeat refresh failed.'));
+      } else if (this._idleClearHeartbeatPending) {
+        this._idleClearHeartbeatPending = false;
+        if (!this.stopped && !this.draining) this.sendHeartbeat({ keepalive: true }).catch(() => {});
       }
     }
   },

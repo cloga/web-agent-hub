@@ -769,7 +769,7 @@ export function createGatewayAsrTurnHandler({
       lastDiagnostics.lastTurnError = null;
       syncDiagnosticsLastError(lastDiagnostics);
       if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
-        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger });
+        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger, signal: abortController.signal });
       }
     } catch (err) {
       await stopActiveCue();

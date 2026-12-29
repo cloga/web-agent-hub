@@ -375,4 +375,49 @@ test('matchesRedactedNativeText deduplicates secret-redacted native prompts and 
   assert.equal(helpers.matchDirectAssistantMessage(existing, nativeReply, existing, []).index, 1);
 });
 
+test('getRolloverWarningReason honors stackchan scenario thresholds and canonical Hub rolloverRecommendation', () => {
+  const stackchanSession = { sessionId: 's_sc_ui', phaseProfile: 'stackchan', messageCount: 84, journalBytes: 1024 };
+  const byMessages = PhasePagination.getRolloverWarningReason(stackchanSession, { messages: [] });
+  assert.ok(byMessages);
+  assert.equal(byMessages.profile, 'stackchan');
+  assert.equal(byMessages.reason, 'message_count');
+  assert.equal(byMessages.overMessages, true);
+  assert.equal(byMessages.thresholds.messageWarningCount, 80);
+
+  // StackChan TTFT threshold is 15s (vs 45s for standard direct chat)
+  const slowVoiceMsgs = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 16_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 17_500 } },
+  ];
+  assert.equal(PhasePagination.shouldShowJournalWarning({ sessionId: 's_dir', journalBytes: 0 }, { messages: slowVoiceMsgs }), false);
+  const byVoiceTtft = PhasePagination.getRolloverWarningReason(
+    { sessionId: 's_sc_ttft', phaseProfile: 'stackchan', journalBytes: 0 },
+    { messages: slowVoiceMsgs },
+  );
+  assert.equal(byVoiceTtft?.overTtft, true);
+  assert.equal(byVoiceTtft?.reason, 'slow_ttft');
+
+  // Canonical Hub compaction_pressure recommendation surfaces cleanly in Web UI banner evaluation
+  const byServerCompaction = PhasePagination.getRolloverWarningReason(
+    { sessionId: 's_sc_cmp', journalBytes: 0, compactionState: { contextWindow: 128_000 } },
+    {
+      messages: [],
+      recommendation: {
+        recommended: true,
+        profile: 'stackchan',
+        reason: 'compaction_pressure',
+        overJournal: false,
+        overTtft: false,
+        overCompaction: true,
+        overMessages: false,
+        compaction: { shouldCompact: true, effectiveTokens: 83_200 },
+        thresholds: { journalWarningBytes: 50 * 1024 * 1024, ttftWarningMs: 15_000, compactionThresholdRatio: 0.6, messageWarningCount: 80 },
+      },
+    },
+  );
+  assert.equal(byServerCompaction?.overCompaction, true);
+  assert.equal(byServerCompaction?.reason, 'compaction_pressure');
+  assert.equal(byServerCompaction?.compactionPct, 65);
+});
+
 

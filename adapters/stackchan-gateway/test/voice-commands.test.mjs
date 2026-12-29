@@ -290,7 +290,7 @@ test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions usin
   assert.equal(router.getActiveSession().sessionId, 's_auto_2');
   assert.deepEqual(rolloverCalls, [{ sid: 's_auto_1', opts: { reason: 'auto_slow_ttft' } }]);
 
-  // Manually pinned project session (alias !== 'stackchan') is NOT auto-rolled
+  // Manually pinned project session (alias !== 'stackchan' and not computeBinding.sessionId) is NOT auto-rolled
   router.bindSession('s_project_pinned', { reason: 'manual' });
   const r2 = await maybeAutoRolloverAfterTurn({
     sessionId: 's_project_pinned',
@@ -301,6 +301,39 @@ test('maybeAutoRolloverAfterTurn auto-rolls only StackChan-managed sessions usin
   assert.equal(r2.rolled, false);
   assert.equal(r2.reason, 'not_auto_session');
   assert.equal(rolloverCalls.length, 1);
+
+  // Compute-bound session via bindCompute (aliases: {} like persisted stackchan-session.json) IS auto-rolled,
+  // syncs computeBinding.sessionId, and retries once on transient DIRECT_SESSION_BUSY
+  const cbRouter = createSessionRouter();
+  cbRouter.bindCompute({ hostId: 'home-dell-7400-dsh', sessionId: 's_cb_1', model: 'deepseek-official/deepseek-flash' });
+  assert.equal(cbRouter.getActiveSession().alias, '');
+  assert.equal(cbRouter.getActiveSession().computeBindingSessionId, 's_cb_1');
+  let busyAttempts = 0;
+  const retryHub = {
+    async rolloverSession(sid, opts) {
+      busyAttempts += 1;
+      if (busyAttempts === 1) {
+        const err = new Error('busy');
+        err.code = 'DIRECT_SESSION_BUSY';
+        throw err;
+      }
+      rolloverCalls.push({ sid, opts });
+      return { sessionId: 's_cb_2' };
+    },
+  };
+  const r3 = await maybeAutoRolloverAfterTurn({
+    sessionId: 's_cb_1',
+    rolloverRecommendation: { recommended: true, reason: 'message_count' },
+    sessionRouter: cbRouter,
+    hubClient: retryHub,
+    busyRetryDelayMs: 5,
+  });
+  assert.equal(r3.rolled, true);
+  assert.equal(r3.sessionId, 's_cb_2');
+  assert.equal(busyAttempts, 2);
+  assert.equal(cbRouter.getActiveSession().sessionId, 's_cb_2');
+  assert.equal(cbRouter.getActiveSession().alias, 'stackchan');
+  assert.equal(cbRouter.getActiveSession().computeBindingSessionId, 's_cb_2');
 });
 
 test('createHardwareController sends MCP initialize vision capability, head angles, LED, and take_photo', async () => {

@@ -174,7 +174,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.140',
+    version = '0.2.141',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -567,6 +567,19 @@ export class WebAgentHubBridge {
     } catch (err) {
       this.logger.warn('[web-agent-hub] active-session notification failed:', err?.message || err);
     }
+  }
+
+  _flushClearedActiveSessionHeartbeat(sessionId) {
+    if (!sessionId || this.stopped || this.draining) return;
+    const wasReported = this._lastReportedActiveSessionIds?.has(sessionId)
+      || this._pendingReportedActiveSessionIds?.has(sessionId);
+    if (!wasReported || this.isSessionBusy(sessionId)) return;
+    this._lastReportedActiveSessionIds?.delete(sessionId);
+    if (this._heartbeatInFlight) {
+      this._idleClearHeartbeatPending = true;
+      return;
+    }
+    this.sendHeartbeat({ keepalive: true }).catch(() => {});
   }
 
   hasActiveWork() {
@@ -2536,6 +2549,7 @@ export class WebAgentHubBridge {
       this._occupiedTurnSlots--;
       this._fillTurnSlots();
       this._notifyActiveSessions();
+      this._flushClearedActiveSessionHeartbeat(env.sessionId);
       this._maybeReleaseDrainingSession(env.sessionId);
       this._checkDrainComplete();
     }
