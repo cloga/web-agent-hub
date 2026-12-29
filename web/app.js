@@ -2114,16 +2114,7 @@
         (a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)),
       );
     }
-    const orderedMachineGroups = sortByCustomOrder(
-      machineGroups,
-      (g) => g.key,
-      state.machineOrder,
-      (a, b) => {
-        const aOnline = a.hosts.some((h) => h.online) ? 1 : 0;
-        const bOnline = b.hosts.some((h) => h.online) ? 1 : 0;
-        return bOnline - aOnline;
-      },
-    );
+    const orderedMachineGroups = sortMachineGroups(machineGroups, state.machineOrder);
     const out = [];
     for (const g of orderedMachineGroups) {
       for (const h of g.hosts) out.push(h);
@@ -2979,7 +2970,7 @@
     getHubFavorites: () => hubFavorites, getChiefLabel: () => branding.displayRole('chief'),
   });
   const {
-    computeReorderedList, captureSidebarSectionFocus, mountSidebarSections,
+    computeReorderedList, sortMachineGroups, captureSidebarSectionFocus, mountSidebarSections,
     closeSidebarActionMenu, openSidebarActionMenu, createSidebarMoreButton,
     createSidebarSessionMeta, createSidebarSessionActions, createDragHandleIcon,
     bindSidebarReorder, createMachineSessionItem, createSidebarSection,
@@ -3523,20 +3514,12 @@
         (a, b) => Number(Boolean(b.online)) - Number(Boolean(a.online)),
       );
     }
-    const orderedMachineGroups = sortByCustomOrder(
-      machineGroups,
-      (g) => g.key,
-      state.machineOrder,
-      (a, b) => {
-        const aOnline = a.hosts.some((h) => h.online) ? 1 : 0;
-        const bOnline = b.hosts.some((h) => h.online) ? 1 : 0;
-        return bOnline - aOnline;
-      },
-    );
+    const orderedMachineGroups = sortMachineGroups(machineGroups, state.machineOrder);
     const showMachineHeaders = groupedHosts.some((h) => Boolean(normalizeMachineKey(h.machine)))
       && (orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1));
     const foldableMachineKeys = [];
-    const visibleMachineKeys = orderedMachineGroups.map((g) => g.key);
+    const onlineMachineKeys = orderedMachineGroups.filter((g) => g.hosts.some((h) => h.online)).map((g) => g.key);
+    const offlineMachineKeys = orderedMachineGroups.filter((g) => !g.hosts.some((h) => h.online)).map((g) => g.key);
 
     const { section: machinesSec, header: machinesHead } = createSidebarSection({
       key: 'machines', className: 'machines-section', icon: createSidebarSectionIcon('server'),
@@ -3565,6 +3548,8 @@
       const container = showMachineHeaders ? document.createElement('div') : machinesList;
       if (showMachineHeaders) {
         const onlineInGroup = mGroup.hosts.filter((h) => h.online).length;
+        const partitionKeys = onlineInGroup > 0 ? onlineMachineKeys : offlineMachineKeys;
+        const canReorderGroup = partitionKeys.length > 1;
         const updatableHosts = mGroup.hosts.filter((h) => h && h.online && h.updateAvailable);
         container.className = `machine-group${isMachineCollapsed ? ' collapsed' : ''}`;
         const mh = document.createElement('div');
@@ -3575,7 +3560,7 @@
         mh.className = `machine-group-header${machineHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
         let machineDragHandle = null;
-        if (orderedMachineGroups.length > 1) {
+        if (canReorderGroup) {
           machineDragHandle = createDragHandleIcon(nav('dragMachine'));
           mh.appendChild(machineDragHandle);
         }
@@ -3628,8 +3613,8 @@
         });
         mh.appendChild(mToggle);
 
-        if (orderedMachineGroups.length > 1 || updatableHosts.length > 0) {
-          const machineIdx = visibleMachineKeys.indexOf(mGroup.key);
+        if (canReorderGroup || updatableHosts.length > 0) {
+          const machineIdx = partitionKeys.indexOf(mGroup.key);
           const moreBtn = createSidebarMoreButton({
             label: [nav('moreActions', mGroup.label), updSummary].filter(Boolean).join(' · '),
             hasUpdate: updatableHosts.length > 0,
@@ -3651,7 +3636,7 @@
                   },
                 });
               }
-              if (orderedMachineGroups.length > 1) {
+              if (canReorderGroup) {
                 if (menuItems.length > 0) menuItems.push({ divider: true });
                 menuItems.push({
                   label: nav('up'),
@@ -3659,10 +3644,10 @@
                   onSelect: () => {
                     if (machineIdx <= 0) return;
                     state.machineOrder = computeReorderedList(
-                      visibleMachineKeys,
+                      partitionKeys,
                       state.machineOrder,
                       mGroup.key,
-                      visibleMachineKeys[machineIdx - 1],
+                      partitionKeys[machineIdx - 1],
                       'before',
                     );
                     saveStringOrder(MACHINE_ORDER_STORAGE_KEY, state.machineOrder);
@@ -3671,14 +3656,14 @@
                 });
                 menuItems.push({
                   label: nav('down'),
-                  disabled: machineIdx < 0 || machineIdx >= visibleMachineKeys.length - 1,
+                  disabled: machineIdx < 0 || machineIdx >= partitionKeys.length - 1,
                   onSelect: () => {
-                    if (machineIdx < 0 || machineIdx >= visibleMachineKeys.length - 1) return;
+                    if (machineIdx < 0 || machineIdx >= partitionKeys.length - 1) return;
                     state.machineOrder = computeReorderedList(
-                      visibleMachineKeys,
+                      partitionKeys,
                       state.machineOrder,
                       mGroup.key,
-                      visibleMachineKeys[machineIdx + 1],
+                      partitionKeys[machineIdx + 1],
                       'after',
                     );
                     saveStringOrder(MACHINE_ORDER_STORAGE_KEY, state.machineOrder);
@@ -3692,16 +3677,16 @@
           mh.appendChild(moreBtn);
         }
 
-        if (orderedMachineGroups.length > 1) {
+        if (canReorderGroup) {
           bindSidebarReorder({
             itemEl: container,
             dragEl: mh,
             handleEl: machineDragHandle,
             kind: 'machine',
             key: mGroup.key,
-            scope: '__machines__',
+            scope: onlineInGroup > 0 ? '__machines__:online' : '__machines__:offline',
             onCommit: (draggedKey, targetKey, pos) => {
-              state.machineOrder = computeReorderedList(visibleMachineKeys, state.machineOrder, draggedKey, targetKey, pos);
+              state.machineOrder = computeReorderedList(partitionKeys, state.machineOrder, draggedKey, targetKey, pos);
               saveStringOrder(MACHINE_ORDER_STORAGE_KEY, state.machineOrder);
               renderSessions();
             },
@@ -4431,7 +4416,7 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    state.canReorderSidebar = canReorderSections || orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
+    state.canReorderSidebar = canReorderSections || onlineMachineKeys.length > 1 || offlineMachineKeys.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
     hubFavorites.restoreFocus(favoriteFocus);
