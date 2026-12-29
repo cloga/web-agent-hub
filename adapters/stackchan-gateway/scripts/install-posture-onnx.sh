@@ -1,12 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent installer for local ONNX posture pre-screening (onnxruntime-node + MoveNet Lightning ONNX)
+# Idempotent installer for local ONNX posture pre-screening (onnxruntime-node + MoveNet Thunder/Lightning ONNX)
 # Installs into ~/.web-agent-hub/posture-models so stackchan-gateway hot-updates keep using it automatically.
 
 MODEL_DIR="${STACKCHAN_POSTURE_MODEL_DIR:-$HOME/.web-agent-hub/posture-models}"
-MODEL_FILE="movenet_singlepose_lightning_4.onnx"
-MODEL_URL="${STACKCHAN_POSTURE_MODEL_URL:-https://huggingface.co/Xenova/movenet-singlepose-lightning/resolve/main/onnx/model.onnx}"
+VARIANT="${STACKCHAN_POSTURE_VARIANT:-thunder}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --variant) [ "$#" -ge 2 ] || { echo "[posture] Missing value for --variant" >&2; exit 2; }; VARIANT="$2"; shift 2 ;;
+    --variant=*) VARIANT="${1#*=}"; shift ;;
+    *) echo "[posture] Unknown option: $1 (supported: --variant thunder|lightning)" >&2; exit 2 ;;
+  esac
+done
+
+case "${VARIANT}" in
+  thunder)
+    MODEL_FILE="movenet_singlepose_thunder_4.onnx"
+    DEFAULT_URL="https://huggingface.co/Xenova/movenet-singlepose-thunder/resolve/main/onnx/model.onnx"
+    ;;
+  lightning)
+    MODEL_FILE="movenet_singlepose_lightning_4.onnx"
+    DEFAULT_URL="https://huggingface.co/Xenova/movenet-singlepose-lightning/resolve/main/onnx/model.onnx"
+    ;;
+  *)
+    echo "[posture] Unsupported variant '${VARIANT}'. Expected 'thunder' or 'lightning'." >&2
+    exit 2
+    ;;
+esac
+
+MODEL_URL="${STACKCHAN_POSTURE_MODEL_URL:-${DEFAULT_URL}}"
 MODEL_PATH="${MODEL_DIR}/${MODEL_FILE}"
 
 mkdir -p "${MODEL_DIR}"
@@ -29,7 +52,7 @@ else
 fi
 
 if [ ! -s "${MODEL_PATH}" ]; then
-  echo "[posture] Downloading MoveNet SinglePose Lightning ONNX model (${MODEL_FILE})..."
+  echo "[posture] Downloading MoveNet SinglePose (${VARIANT}) ONNX model (${MODEL_FILE})..."
   TMP_PATH="${MODEL_PATH}.tmp"
   trap 'rm -f "${TMP_PATH}"' EXIT
   curl -fL --retry 3 --connect-timeout 20 --max-time 300 -o "${TMP_PATH}" "${MODEL_URL}"
@@ -40,4 +63,4 @@ else
 fi
 
 ls -lh "${MODEL_PATH}"
-echo "[posture] Ready. Restart stackchan-gateway to enable local ONNX posture pre-screening."
+echo "[posture] Ready (${VARIANT}). Restart stackchan-gateway to activate local ONNX posture pre-screening."

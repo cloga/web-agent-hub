@@ -200,6 +200,7 @@ export function createHomeworkController({
   defaultFocusMinutes = 25, defaultBreakMinutes = 5, defaultStrictness = 'balanced',
   calibrationDelayMs = 3000, calibrationFrames = 2,
   localCheckIntervalMs = 8_000, vlmCheckIntervalMs = 50_000,
+  vlmAuditIntervalMs = 4 * 60_000, slouchPreAlertVlmVerify = true,
   debounceCountLocal = 3, debounceCountVlm = 2,
   reminderCooldownMs = 4 * 60_000, tickIntervalMs = 1000,
   now = () => Date.now(), logger = console,
@@ -210,6 +211,8 @@ export function createHomeworkController({
     defaultStrictness: normalizeStrictness(defaultStrictness, 'balanced'),
     calDelay: optNum(calibrationDelayMs, 0, 3000), calFrames: Math.floor(optNum(calibrationFrames, 0, 2)),
     localInterval: optNum(localCheckIntervalMs, 20, 8_000), vlmInterval: optNum(vlmCheckIntervalMs, 0, 50_000),
+    vlmAuditInterval: (vlmAuditIntervalMs === 0 || vlmAuditIntervalMs === false) ? 0 : optNum(vlmAuditIntervalMs, 0, 4 * 60_000),
+    slouchPreAlertVlmVerify: slouchPreAlertVlmVerify !== false,
     debounceLocal: Math.floor(optNum(debounceCountLocal, 1, 3)), debounceVlm: Math.floor(optNum(debounceCountVlm, 1, 2)),
     cooldown: optNum(reminderCooldownMs, 0, 4 * 60_000), tickInterval: optNum(tickIntervalMs, 10, 1000),
     resolveBaseline: typeof calibrateBaseline === 'function' ? calibrateBaseline : defaultCalibrateBaseline,
@@ -222,7 +225,9 @@ export function createHomeworkController({
     postureStatus: 'idle', bannerText: '', bannerTone: 'info',
     reminderCounts: { slouching: 0, distracted: 0, away: 0 },
     lastReminderAt: { slouching: -Infinity, distracted: -Infinity, away: -Infinity },
-    lastVlmCallAt: -Infinity, questions: [], questionKeys: new Set(),
+    lastVlmCallAt: -Infinity, lastVlmAuditAt: -Infinity,
+    pendingVlmConfirm: '', pendingVlmConfirmAt: -Infinity,
+    questions: [], questionKeys: new Set(),
     postureHistory: [], goodSamples: 0, totalSamples: 0,
     streakKind: '', streakCount: 0, amberWarnedForSlouch: false, focusPaused: false, lastSummary: '', samplingInFlight: false,
   });
@@ -248,6 +253,8 @@ export function createHomeworkController({
     reminderCounts: { ...st.reminderCounts }, questionsCount: st.questions.length,
     postureHistory: st.postureHistory.map((e) => ({ ...e })), focusPaused: st.focusPaused, lastSummary: st.lastSummary,
     postureBackend: String(postureDetector?.backend || 'vlm_only'),
+    postureModelVariant: String(postureDetector?.modelVariant || (postureDetector?.available ? 'lightning' : 'none')),
+    postureInputSize: typeof postureDetector?.inputSize === 'number' && Number.isFinite(postureDetector.inputSize) && postureDetector.inputSize > 0 ? postureDetector.inputSize : null,
     postureReason: String(postureDetector?.reason || (postureDetector?.available ? 'ready' : 'unavailable')),
   });
 
@@ -258,7 +265,7 @@ export function createHomeworkController({
   const clearPhaseTimer = () => { if (phaseTimer) { clearInterval(phaseTimer); phaseTimer = null; } };
   const clearMonitorTimer = () => { if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; } };
   const clearTimers = () => { clearPhaseTimer(); clearMonitorTimer(); };
-  const resetStreaks = () => { st.streakKind = ''; st.streakCount = 0; st.amberWarnedForSlouch = false; };
+  const resetStreaks = () => { st.streakKind = ''; st.streakCount = 0; st.amberWarnedForSlouch = false; st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity; };
   const teardownTimersAndAborts = () => { clearTimers(); abortCalibration(); abortActiveSpeech(); if (sessionAbort) { sessionAbort.abort(); sessionAbort = null; } };
 
   async function safeCaptureFrame(opts = {}) {
@@ -297,12 +304,14 @@ export function createHomeworkController({
   }
   function enterFocusPhase(durationMs = st.focusMinutes * 60_000, banner = '专心写作业 ✨') {
     const ts = now();
+    if (!Number.isFinite(st.lastVlmAuditAt)) st.lastVlmAuditAt = ts;
     Object.assign(st, { phase: 'focus', postureStatus: 'focused', phaseStartedAt: ts, phaseEndsAt: ts + Math.max(0, durationMs), focusSegmentStartedAt: ts, pausedRemainingMs: 0, pausedFromPhase: '', bannerText: banner, bannerTone: 'good' });
     resetStreaks(); safeSetLed(LED.focus); startPhaseTimer(); startMonitorTimer(); notifyState();
   }
   function enterBreakPhase({ durationMs = st.breakMinutes * 60_000, banner = '休息放松一下 🌿', tone = 'info', led = LED.break } = {}) {
     clearMonitorTimer(); resetStreaks();
     const ts = now();
+    st.lastVlmAuditAt = -Infinity;
     Object.assign(st, { phase: 'break', postureStatus: 'break', phaseStartedAt: ts, phaseEndsAt: ts + Math.max(0, durationMs), pausedRemainingMs: 0, pausedFromPhase: '', bannerText: banner, bannerTone: tone });
     safeSetLed(led); startPhaseTimer(); notifyState();
   }
@@ -467,10 +476,18 @@ export function createHomeworkController({
     return { action: cooldownOk ? 'suppressed_focus_paused' : 'suppressed_cooldown' };
   }
 
-  async function runVlmCheck(jpeg, localHint, epoch) {
-    st.lastVlmCallAt = now();
-    const raw = await verifyWithVlm(jpeg, { baselineNote: formatBaselineNote(st.baseline), strictness: st.strictness, localHint });
-    return (epoch === sessionEpoch && st.phase === 'focus') ? parseVlmPostureVerdict(raw) : null;
+  async function runVlmCheck(jpeg, localHint, epoch, { swallowError = false } = {}) {
+    const ts = now();
+    st.lastVlmCallAt = ts;
+    st.lastVlmAuditAt = ts;
+    try {
+      const raw = await verifyWithVlm(jpeg, { baselineNote: formatBaselineNote(st.baseline), strictness: st.strictness, localHint });
+      return (epoch === sessionEpoch && st.phase === 'focus') ? parseVlmPostureVerdict(raw) : null;
+    } catch (err) {
+      if (!swallowError) throw err;
+      if (epoch === sessionEpoch) logger?.warn?.('[homeworkBridge] VLM verification error (falling back to local ONNX):', err?.message || err);
+      return (epoch === sessionEpoch && st.phase === 'focus') ? { status: 'unknown', reason: 'vlm_error' } : null;
+    }
   }
 
   async function runMonitorSample() {
@@ -484,7 +501,8 @@ export function createHomeworkController({
     try {
       const jpeg = await safeCaptureFrame();
       if (epoch !== sessionEpoch || st.phase !== 'focus' || !jpeg) return { skipped: true, reason: !jpeg ? 'no_frame' : 'stale' };
-      let status = 'unknown', source = mode === 'local_onnx' ? 'onnx' : 'vlm', reason = '', vlmThrottled = false;
+      let status = 'unknown', source = mode === 'local_onnx' ? 'onnx' : 'vlm', reason = '';
+      let vlmThrottled = false, vlmAudit = false, vlmConfirmedSlouch = false;
 
       if (mode === 'local_onnx') {
         const localRes = await postureDetector.analyzeFrame(jpeg, { baseline: st.baseline, strictness: st.strictness });
@@ -492,9 +510,10 @@ export function createHomeworkController({
         if (localRes?.ok === false && localRes?.needsVlmVerify !== true) {
           return { skipped: false, status: 'unknown', source: 'onnx', reason: String(localRes.reason || '') };
         }
+        const canCallVlmNow = typeof verifyWithVlm === 'function' && (now() - st.lastVlmCallAt >= cfg.vlmInterval);
         if (localRes?.needsVlmVerify === true) {
           if (typeof verifyWithVlm === 'function') {
-            if (now() - st.lastVlmCallAt >= cfg.vlmInterval) {
+            if (canCallVlmNow) {
               const verdict = await runVlmCheck(jpeg, String(localRes.reason || localRes.status || 'distracted_suspect'), epoch);
               if (!verdict) return { skipped: true, reason: 'stale' };
               ({ status, reason } = verdict);
@@ -505,6 +524,61 @@ export function createHomeworkController({
           const raw = String(localRes?.status || '').trim().toLowerCase();
           status = VALID_STATUSES.has(raw) ? raw : 'unknown';
           reason = String(localRes?.reason || '');
+
+          const ts = now();
+          if (st.pendingVlmConfirm && (ts - st.pendingVlmConfirmAt > Math.max(cfg.vlmInterval * 3, 180_000))) {
+            st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity;
+          }
+          const shouldHoldForPendingVlm = Boolean(
+            st.pendingVlmConfirm
+            && typeof verifyWithVlm === 'function'
+            && (status === 'focused' || ((st.pendingVlmConfirm === 'distracted' || st.pendingVlmConfirm === 'away') && status === 'slouching')),
+          );
+          if (shouldHoldForPendingVlm) {
+            if (canCallVlmNow) {
+              const hint = `periodic_audit_confirm:${st.pendingVlmConfirm}（请复核孩子当前是否仍在玩手机/玩具/走神或姿态异常）`;
+              const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+              if (!verdict) return { skipped: true, reason: 'stale' };
+              vlmAudit = true;
+              if (verdict.status !== 'unknown') { status = verdict.status; reason = verdict.reason || reason; source = 'onnx+vlm'; }
+              if (verdict.status === 'focused' || verdict.status === 'unknown') { st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity; }
+            } else {
+              return { skipped: false, status, source: 'onnx', reason, action: 'debouncing', vlmThrottled: true };
+            }
+          } else {
+            const aboutToSpeakSlouch = status === 'slouching'
+              && cfg.slouchPreAlertVlmVerify
+              && typeof verifyWithVlm === 'function'
+              && st.amberWarnedForSlouch
+              && (st.streakKind === 'slouching' ? st.streakCount + 1 : 1) >= cfg.debounceLocal
+              && (ts - st.lastReminderAt.slouching >= cfg.cooldown)
+              && !st.focusPaused;
+            if (aboutToSpeakSlouch) {
+              if (canCallVlmNow) {
+                const hint = `slouching_pre_alert:${reason || 'slouching'}（本地骨架初筛疑似趴桌，请重点区分明显趴桌与正常低头写字/画画）`;
+                const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+                if (!verdict) return { skipped: true, reason: 'stale' };
+                if (verdict.status !== 'unknown') {
+                  status = verdict.status;
+                  reason = verdict.reason || reason;
+                  source = 'onnx+vlm';
+                  if (status === 'slouching') vlmConfirmedSlouch = true;
+                  else if (status === 'distracted' || status === 'away') st.amberWarnedForSlouch = false;
+                }
+              } else {
+                return { skipped: false, status: 'slouching', source: 'onnx', reason, action: 'debouncing', vlmThrottled: true };
+              }
+            }
+
+            if (status === 'focused' && typeof verifyWithVlm === 'function'
+              && cfg.vlmAuditInterval > 0 && (ts - st.lastVlmAuditAt >= cfg.vlmAuditInterval) && canCallVlmNow) {
+              const hint = 'periodic_focus_audit（本地骨架姿态正常，请重点检查桌面和手中是否在看手机/平板/玩具/课外书）';
+              const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+              if (!verdict) return { skipped: true, reason: 'stale' };
+              vlmAudit = true;
+              if (verdict.status !== 'unknown') { status = verdict.status; reason = verdict.reason || reason; source = 'onnx+vlm'; }
+            }
+          }
         }
       } else {
         const verdict = await runVlmCheck(jpeg, '', epoch);
@@ -512,13 +586,19 @@ export function createHomeworkController({
         ({ status, reason } = verdict);
       }
 
-      if (status === 'unknown') return { skipped: false, status, source, reason, vlmThrottled };
+      if (status === 'unknown') return { skipped: false, status, source, reason, vlmThrottled, ...(vlmAudit ? { vlmAudit } : {}) };
       st.postureHistory.push({ ts: now(), status, source });
       if (st.postureHistory.length > MAX_POSTURE_HISTORY) st.postureHistory.splice(0, st.postureHistory.length - MAX_POSTURE_HISTORY);
       st.totalSamples += 1;
       if (status === 'focused') st.goodSamples += 1;
-      const feedback = await applyPostureFeedback({ status, effectiveDebounce: source === 'onnx' ? cfg.debounceLocal : cfg.debounceVlm, epoch });
-      return { skipped: false, status, source, reason, ...feedback };
+      const effectiveDebounce = vlmConfirmedSlouch ? cfg.debounceLocal : (source === 'onnx' ? cfg.debounceLocal : cfg.debounceVlm);
+      const feedback = await applyPostureFeedback({ status, effectiveDebounce, epoch });
+      if (source === 'onnx+vlm' && (feedback.action === 'debouncing' || feedback.action === 'tier1_visual') && (status === 'distracted' || status === 'slouching' || status === 'away')) {
+        st.pendingVlmConfirm = status; st.pendingVlmConfirmAt = now();
+      } else {
+        st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity;
+      }
+      return { skipped: false, status, source, reason, ...(vlmAudit ? { vlmAudit } : {}), ...(vlmConfirmedSlouch ? { vlmConfirmedSlouch } : {}), ...feedback };
     } catch (err) {
       if (epoch === sessionEpoch) logger?.warn?.('[homeworkBridge] runMonitorSample failed:', err?.message || err);
       return { skipped: true, reason: 'error', error: err?.message || String(err) };

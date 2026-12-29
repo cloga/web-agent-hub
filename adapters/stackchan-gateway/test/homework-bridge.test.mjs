@@ -160,6 +160,8 @@ describe('createHomeworkController Plan B ONNX-first calibration, tiered feedbac
       calibrationFrames: 2,
       localCheckIntervalMs: 60_000,
       vlmCheckIntervalMs: 50_000,
+      slouchPreAlertVlmVerify: false,
+      vlmAuditIntervalMs: 0,
       debounceCountLocal: 3,
       debounceCountVlm: 2,
       reminderCooldownMs: 4 * 60_000,
@@ -736,3 +738,362 @@ describe('createHomeworkController AudioFocus, Socratic hint, questions, cancell
     }
   });
 });
+
+describe('createHomeworkController slouch pre-alert VLM verification & periodic VLM desk audit (#1240)', () => {
+  it('keeps Tier 1 slouching visual zero-VLM, verifies via VLM before Tier 2 speech, cancels false alarms, confirms real slouching, and degrades cleanly on VLM failure', async () => {
+    const clock = makeClock(1_000_000);
+    const speeches = [];
+    const leds = [];
+    const vlmCalls = [];
+    let nextLocal = { ok: true, status: 'slouching', needsVlmVerify: false, reason: 'head_drop_below_baseline' };
+    let vlmBehavior = async (ctx) => {
+      vlmCalls.push(ctx);
+      return '{"status":"focused","reason":"正常低头写字"}';
+    };
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      setLed: (rgb) => { leds.push(rgb); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-movenet',
+        modelVariant: 'thunder',
+        inputSize: 256,
+        reason: 'ok',
+        analyzeFrame: async () => nextLocal,
+      },
+      verifyWithVlm: async (_jpeg, ctx) => vlmBehavior(ctx),
+      calibrationDelayMs: 0,
+      calibrationFrames: 0,
+      localCheckIntervalMs: 60_000,
+      vlmCheckIntervalMs: 50_000,
+      vlmAuditIntervalMs: 4 * 60_000,
+      debounceCountLocal: 3,
+      debounceCountVlm: 2,
+      reminderCooldownMs: 4 * 60_000,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+      logger: { warn() {} },
+    });
+
+    try {
+      await ctrl.start({ speakPrompt: false });
+      assert.equal(ctrl.getState().postureModelVariant, 'thunder');
+      assert.equal(ctrl.getState().postureInputSize, 256);
+
+      // Frames 1-3: Tier 1 visual amber ONLY -> 0 VLM calls, 0 speech
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const tier1 = await ctrl.runMonitorSample();
+      assert.equal(tier1.action, 'tier1_visual');
+      assert.equal(vlmCalls.length, 0);
+      assert.equal(speeches.length, 0);
+
+      // Frames 4-5: debouncing toward Tier 2 -> still 0 VLM calls
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 0);
+
+      // Frame 6: VLM pre-alert check rejects false positive ("正常低头写字") -> restores focused, 0 speech!
+      const rejected = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 1);
+      assert.match(vlmCalls[0].localHint, /slouching_pre_alert/);
+      assert.equal(rejected.status, 'focused');
+      assert.equal(rejected.source, 'onnx+vlm');
+      assert.equal(rejected.action, 'focused');
+      assert.equal(speeches.length, 0);
+      assert.equal(ctrl.getState().reminderCounts.slouching, 0);
+      assert.deepEqual(leds.at(-1), { red: 0, green: 96, blue: 56 });
+
+      // Next slouch cycle inside VLM 50s throttle window defers speaking without resetting streak, then confirms after 50s
+      vlmBehavior = async (ctx) => {
+        vlmCalls.push(ctx);
+        return '{"status":"slouching","reason":"明显趴在桌上"}';
+      };
+      // Frames 1-3 -> Tier 1 amber again (since false alarm reset amberWarnedForSlouch)
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      assert.equal((await ctrl.runMonitorSample()).action, 'tier1_visual');
+      // Frames 4-5 -> debouncing
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      // Frame 6 inside 50s VLM cooldown -> throttled, does NOT speak unverified!
+      clock.advance(10_000);
+      const deferred = await ctrl.runMonitorSample();
+      assert.equal(deferred.vlmThrottled, true);
+      assert.equal(deferred.action, 'debouncing');
+      assert.equal(vlmCalls.length, 1);
+      assert.equal(speeches.length, 0);
+
+      // After 50s VLM cooldown -> immediately verifies on next frame and speaks Tier 2!
+      clock.advance(40_000);
+      const confirmed = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 2);
+      assert.equal(confirmed.source, 'onnx+vlm');
+      assert.equal(confirmed.vlmConfirmedSlouch, true);
+      assert.equal(confirmed.action, 'tier2_spoken');
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].text, '抬头挺胸哦。');
+      assert.equal(ctrl.getState().reminderCounts.slouching, 1);
+
+      // Inside 4-minute slouching reminder cooldown -> skips VLM pre-alert completely (no wasted tokens!)
+      clock.advance(60_000);
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const inCooldown = await ctrl.runMonitorSample();
+      assert.equal(inCooldown.action, 'suppressed_cooldown');
+      assert.equal(vlmCalls.length, 2, 'must not waste VLM calls while reminder cooldown suppresses speech');
+
+      // After 4-minute reminder cooldown: if VLM throws / is unavailable, gracefully falls back to ONNX Tier 2 speech
+      clock.advance(4 * 60_000);
+      vlmBehavior = async (ctx) => {
+        vlmCalls.push(ctx);
+        throw new Error('vision backend 503');
+      };
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const degraded = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 3);
+      assert.equal(degraded.action, 'tier2_spoken');
+      assert.equal(speeches.length, 2);
+      assert.equal(ctrl.getState().reminderCounts.slouching, 2);
+
+      // Slouch pre-alert reclassifies to 'distracted' (head-down playing phone): subsequent ONNX slouching holds pending confirmation and speaks distracted after +50s
+      clock.advance(4 * 60_000);
+      vlmBehavior = async (ctx) => {
+        vlmCalls.push(ctx);
+        return '{"status":"distracted","reason":"低头偷玩手机"}';
+      };
+      await ctrl.runMonitorSample();
+      await ctrl.runMonitorSample();
+      const reclass1 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 4);
+      assert.equal(reclass1.status, 'distracted');
+      assert.equal(reclass1.action, 'debouncing');
+
+      clock.advance(10_000);
+      const holdDuringSlouch = await ctrl.runMonitorSample();
+      assert.equal(holdDuringSlouch.vlmThrottled, true);
+      assert.equal(holdDuringSlouch.action, 'debouncing');
+      assert.equal(vlmCalls.length, 4);
+
+      clock.advance(40_000);
+      const reclass2 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 5);
+      assert.equal(reclass2.status, 'distracted');
+      assert.equal(reclass2.action, 'tier2_spoken');
+      assert.equal(speeches.at(-1).text, '专心写作业呀。');
+      assert.equal(ctrl.getState().reminderCounts.distracted, 1);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
+  it('runs low-frequency periodic VLM desk audit on focused frames, preserves 2-frame confirmation across intermediate ONNX focused ticks, and recovers cleanly on false alarm', async () => {
+    const clock = makeClock(2_000_000);
+    const speeches = [];
+    const vlmCalls = [];
+    let nextVlmReply = '{"status":"focused","reason":"认真写作业"}';
+
+    const ctrl = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: {
+        available: true,
+        backend: 'onnxruntime-movenet',
+        modelVariant: 'thunder',
+        inputSize: 256,
+        reason: 'ok',
+        analyzeFrame: async () => ({ ok: true, status: 'focused', needsVlmVerify: false, reason: 'upright_or_writing' }),
+      },
+      verifyWithVlm: async (_jpeg, ctx) => {
+        vlmCalls.push(ctx);
+        return nextVlmReply;
+      },
+      calibrationDelayMs: 0,
+      calibrationFrames: 0,
+      localCheckIntervalMs: 8_000,
+      vlmCheckIntervalMs: 50_000,
+      vlmAuditIntervalMs: 4 * 60_000,
+      debounceCountLocal: 3,
+      debounceCountVlm: 2,
+      reminderCooldownMs: 4 * 60_000,
+      tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+
+    try {
+      await ctrl.start({ speakPrompt: false });
+
+      // At t=0 and t=3m59s: ONNX focused stays 0-VLM
+      await ctrl.runMonitorSample();
+      clock.advance(4 * 60_000 - 1_000);
+      await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 0);
+
+      // At t=4m00s: periodic VLM desk audit fires -> sees focused
+      clock.advance(1_000);
+      const auditOk = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 1);
+      assert.match(vlmCalls[0].localHint, /periodic_focus_audit/);
+      assert.equal(auditOk.vlmAudit, true);
+      assert.equal(auditOk.source, 'onnx+vlm');
+      assert.equal(auditOk.status, 'focused');
+      assert.equal(speeches.length, 0);
+
+      // 4 minutes later: child is head-down playing with phone (ONNX still reports focused!)
+      clock.advance(4 * 60_000);
+      nextVlmReply = '{"status":"distracted","reason":"低头玩手机"}';
+      const auditHit1 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 2);
+      assert.equal(auditHit1.vlmAudit, true);
+      assert.equal(auditHit1.status, 'distracted');
+      assert.equal(auditHit1.action, 'debouncing');
+      assert.equal(speeches.length, 0);
+
+      // 8s & 16s later: intermediate ONNX focused ticks inside 50s VLM cooldown MUST NOT erase the pending VLM streak!
+      clock.advance(8_000);
+      const mid1 = await ctrl.runMonitorSample();
+      assert.equal(mid1.vlmThrottled, true);
+      assert.equal(mid1.action, 'debouncing');
+      clock.advance(8_000);
+      const mid2 = await ctrl.runMonitorSample();
+      assert.equal(mid2.vlmThrottled, true);
+      assert.equal(vlmCalls.length, 2);
+
+      // At +50s from auditHit1: follow-up VLM confirmation runs even though ONNX still reports focused -> speaks!
+      clock.advance(34_000);
+      const auditHit2 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 3);
+      assert.match(vlmCalls[2].localHint, /periodic_audit_confirm:distracted/);
+      assert.equal(auditHit2.status, 'distracted');
+      assert.equal(auditHit2.action, 'tier2_spoken');
+      assert.equal(speeches.length, 1);
+      assert.equal(speeches[0].text, '专心写作业呀。');
+      assert.equal(ctrl.getState().reminderCounts.distracted, 1);
+
+      // Pause/resume preserves elapsed audit window (3m elapsed before pause + 1m after resume = 4m triggers audit)
+      clock.advance(3 * 60_000);
+      ctrl.pause();
+      ctrl.resume();
+      clock.advance(60_000);
+      nextVlmReply = '{"status":"distracted","reason":"抬头看平板"}';
+      const pauseHit1 = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 4);
+      assert.equal(pauseHit1.action, 'debouncing');
+
+      // Child puts tablet away before +50s follow-up -> VLM confirms focused -> resets cleanly with zero speech!
+      clock.advance(50_000);
+      nextVlmReply = '{"status":"focused","reason":"继续写题"}';
+      const recovered = await ctrl.runMonitorSample();
+      assert.equal(vlmCalls.length, 5);
+      assert.equal(recovered.status, 'focused');
+      assert.equal(recovered.action, 'focused');
+      assert.equal(speeches.length, 1);
+
+      // Periodic VLM audit detecting 'slouching' preserves Tier-1 amber across intermediate ONNX focused ticks and escalates to Tier-2 speech
+      clock.advance(4 * 60_000);
+      nextVlmReply = '{"status":"slouching","reason":"趴在书桌上"}';
+      assert.equal((await ctrl.runMonitorSample()).action, 'debouncing'); // audit #1 (streak 1/2)
+      clock.advance(50_000);
+      const auditTier1 = await ctrl.runMonitorSample(); // audit #2 -> tier1_visual
+      assert.equal(auditTier1.action, 'tier1_visual');
+      assert.equal(ctrl.getState().bannerTone, 'warn');
+
+      // 8s later ONNX still says focused -> MUST stay held (amber NOT wiped!)
+      clock.advance(8_000);
+      const heldAmber = await ctrl.runMonitorSample();
+      assert.equal(heldAmber.vlmThrottled, true);
+      assert.equal(ctrl.getState().bannerTone, 'warn');
+
+      // +50s confirm #3 (debouncing 1/2) and +50s confirm #4 -> Tier-2 spoken slouching!
+      clock.advance(42_000);
+      assert.equal((await ctrl.runMonitorSample()).action, 'debouncing');
+      clock.advance(50_000);
+      const auditTier2 = await ctrl.runMonitorSample();
+      assert.equal(auditTier2.action, 'tier2_spoken');
+      assert.equal(speeches.at(-1).text, '抬头挺胸哦。');
+      assert.equal(ctrl.getState().reminderCounts.slouching, 1);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
+  it('preserves pending away confirmation across ONNX slouching ticks and enforces pre-alert VLM verification when debounceCountLocal=1 after intervening away', async () => {
+    const clock = makeClock(3_000_000);
+    const speeches = [];
+    let vlmCalls = 0;
+    let nextLocal = { ok: true, status: 'slouching', needsVlmVerify: false, reason: 'head_drop' };
+    let nextVlm = '{"status":"away","reason":"椅子上只有外套"}';
+
+    // Case A: slouch pre-alert reclassifies to 'away' while ONNX keeps seeing empty chair/coat as 'slouching'
+    const ctrlA = createHomeworkController({
+      speakItem: async (item) => { speeches.push(item); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: { available: true, backend: 'onnxruntime-movenet', modelVariant: 'thunder', inputSize: 256, reason: 'ok', analyzeFrame: async () => nextLocal },
+      verifyWithVlm: async () => { vlmCalls += 1; return nextVlm; },
+      calibrationDelayMs: 0, calibrationFrames: 0,
+      localCheckIntervalMs: 8_000, vlmCheckIntervalMs: 50_000, vlmAuditIntervalMs: 4 * 60_000,
+      debounceCountLocal: 3, debounceCountVlm: 2, reminderCooldownMs: 4 * 60_000, tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+    try {
+      await ctrlA.start({ speakPrompt: false });
+      await ctrlA.runMonitorSample(); await ctrlA.runMonitorSample();
+      assert.equal((await ctrlA.runMonitorSample()).action, 'tier1_visual');
+      await ctrlA.runMonitorSample(); await ctrlA.runMonitorSample();
+      const away1 = await ctrlA.runMonitorSample();
+      assert.equal(vlmCalls, 1);
+      assert.equal(away1.status, 'away');
+      assert.equal(away1.action, 'debouncing');
+
+      clock.advance(8_000);
+      const held = await ctrlA.runMonitorSample();
+      assert.equal(held.vlmThrottled, true);
+      assert.equal(vlmCalls, 1);
+
+      clock.advance(42_000);
+      const away2 = await ctrlA.runMonitorSample();
+      assert.equal(vlmCalls, 2);
+      assert.equal(away2.status, 'away');
+      assert.equal(away2.action, 'tier2_spoken');
+      assert.equal(speeches.at(-1).text, '回来继续写啦。');
+      assert.equal(ctrlA.getState().reminderCounts.away, 1);
+    } finally {
+      ctrlA.destroy();
+    }
+
+    // Case B: debounceCountLocal=1 with intervening 'away' MUST still invoke pre-alert VLM before speaking Tier-2 slouching
+    let vlmCallsB = 0;
+    const speechesB = [];
+    let localB = { ok: true, status: 'slouching', needsVlmVerify: false, reason: 'head_drop' };
+    const ctrlB = createHomeworkController({
+      speakItem: async (item) => { speechesB.push(item); },
+      captureFrame: async () => FAKE_JPEG,
+      postureDetector: { available: true, backend: 'onnxruntime-movenet', modelVariant: 'thunder', inputSize: 256, reason: 'ok', analyzeFrame: async () => localB },
+      verifyWithVlm: async () => { vlmCallsB += 1; return '{"status":"focused","reason":"正常写字"}'; },
+      calibrationDelayMs: 0, calibrationFrames: 0,
+      localCheckIntervalMs: 8_000, vlmCheckIntervalMs: 50_000, vlmAuditIntervalMs: 4 * 60_000,
+      debounceCountLocal: 1, debounceCountVlm: 2, reminderCooldownMs: 4 * 60_000, tickIntervalMs: 60_000,
+      now: clock.now,
+    });
+    try {
+      await ctrlB.start({ speakPrompt: false });
+      assert.equal((await ctrlB.runMonitorSample()).action, 'tier1_visual');
+      localB = { ok: true, status: 'away', needsVlmVerify: false, reason: 'no_person' };
+      assert.equal((await ctrlB.runMonitorSample()).action, 'tier2_spoken');
+      assert.equal(speechesB.length, 1);
+
+      localB = { ok: true, status: 'slouching', needsVlmVerify: false, reason: 'head_drop' };
+      const checked = await ctrlB.runMonitorSample();
+      assert.equal(vlmCallsB, 1, 'must invoke pre-alert VLM even after intervening away when debounceCountLocal=1');
+      assert.equal(checked.status, 'focused');
+      assert.equal(checked.action, 'focused');
+      assert.equal(speechesB.length, 1, 'false alarm slouching must NOT speak');
+    } finally {
+      ctrlB.destroy();
+    }
+  });
+});
+

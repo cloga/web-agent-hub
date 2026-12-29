@@ -10,12 +10,19 @@ import {
   DEFAULT_POSTURE_MODEL_FILE,
   DEFAULT_POSTURE_MODEL_PATH,
   DEFAULT_POSTURE_MODEL_URL,
+  THUNDER_POSTURE_MODEL_FILE,
+  THUNDER_POSTURE_MODEL_PATH,
+  THUNDER_POSTURE_MODEL_URL,
   MOVENET_INPUT_SIZE,
+  MOVENET_THUNDER_INPUT_SIZE,
   POSTURE_STRICTNESS_THRESHOLDS,
   normalizeStrictness,
+  inferModelInputSize,
+  resolvePostureModelPath,
   extractPoseMetrics,
   calibratePostureBaseline,
   analyzePoseKeypoints,
+  decodeJpegToRgbWithFfmpeg,
   decodeJpegToRgb192WithFfmpeg,
   createOnnxPostureDetector,
 } from '../src/onnxPosture.mjs';
@@ -521,7 +528,7 @@ test('createOnnxPostureDetector lazy-inits single-flight, handles NHWC/NCHW/dtyp
   }
 });
 
-test('install-posture-onnx.sh has clean LF endings, stays <= 80 lines, and mirrors voiceprint installer', () => {
+test('install-posture-onnx.sh has clean LF endings, stays <= 80 lines, supports Thunder default + Lightning fallback, and mirrors voiceprint installer', () => {
   const scriptPath = path.resolve(TEST_DIR, '..', 'scripts', 'install-posture-onnx.sh');
   const content = fs.readFileSync(scriptPath, 'utf8');
   if (process.platform !== 'win32') {
@@ -531,6 +538,118 @@ test('install-posture-onnx.sh has clean LF endings, stays <= 80 lines, and mirro
   assert.ok(lines <= 80, `Expected <= 80 lines, got ${lines}`);
   assert.ok(content.includes('STACKCHAN_POSTURE_MODEL_DIR'));
   assert.ok(content.includes('onnxruntime-node'));
+  assert.ok(content.includes('movenet_singlepose_thunder_4.onnx'));
   assert.ok(content.includes('movenet_singlepose_lightning_4.onnx'));
+  assert.ok(content.includes('movenet-singlepose-thunder/resolve/main/onnx/model.onnx'));
   assert.ok(content.includes('curl -fL --retry 3'));
+});
+
+test('MoveNet Thunder (256x256) auto-discovery, dynamic resolution metadata, and Lightning backward-compatibility (#1240)', async () => {
+  assert.equal(THUNDER_POSTURE_MODEL_FILE, 'movenet_singlepose_thunder_4.onnx');
+  assert.equal(THUNDER_POSTURE_MODEL_PATH, path.join(DEFAULT_POSTURE_MODEL_DIR, THUNDER_POSTURE_MODEL_FILE));
+  assert.ok(THUNDER_POSTURE_MODEL_URL.includes('movenet-singlepose-thunder'));
+  assert.equal(MOVENET_THUNDER_INPUT_SIZE, 256);
+  assert.equal(inferModelInputSize('/tmp/movenet_singlepose_thunder_4.onnx'), 256);
+  assert.equal(inferModelInputSize('/tmp/movenet_singlepose_lightning_4.onnx'), 192);
+
+  // Auto-discovery prefers Thunder when both exist, falls back to existing Lightning without degrading to vlm_only
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posture-models-1240-'));
+  try {
+    const thunderPath = path.join(tmpDir, THUNDER_POSTURE_MODEL_FILE);
+    const lightningPath = path.join(tmpDir, DEFAULT_POSTURE_MODEL_FILE);
+    assert.equal(resolvePostureModelPath('', { modelDir: tmpDir }), thunderPath);
+
+    fs.writeFileSync(lightningPath, 'mock-lightning');
+    assert.equal(resolvePostureModelPath('', { modelDir: tmpDir }), lightningPath);
+
+    fs.writeFileSync(thunderPath, 'mock-thunder');
+    assert.equal(resolvePostureModelPath('', { modelDir: tmpDir }), thunderPath);
+
+    // Explicit path overrides auto-discovery
+    assert.equal(resolvePostureModelPath(lightningPath, { modelDir: tmpDir }), lightningPath);
+
+    // decodeJpegToRgbWithFfmpeg scales to 256x256 and enforces 256*256*3 bytes
+    const rgb256Bytes = 256 * 256 * 3;
+    let capturedArgs = null;
+    const buf256 = Buffer.alloc(rgb256Bytes, 77);
+    const decoded = await decodeJpegToRgbWithFfmpeg(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), {
+      inputSize: 256,
+      spawnImpl: makeFakeSpawn(({ args, child }) => {
+        capturedArgs = args;
+        child.stdout.emit('data', buf256);
+        child.emit('close', 0);
+      }),
+    });
+    assert.equal(decoded.length, rgb256Bytes);
+    assert.ok(capturedArgs.includes('scale=256:256:flags=bilinear'));
+
+    // Detector with Thunder model builds [1, 256, 256, 3] tensor and reports modelVariant='thunder'
+    let lastTensor = null;
+    let seenDecodeSize = null;
+    const uprightFlat = toFlatFloat32(makeKeypoints());
+    const det = createOnnxPostureDetector({
+      modelDir: tmpDir,
+      loader: () => ({
+        Tensor: class { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } },
+        InferenceSession: {
+          async create() {
+            return {
+              inputNames: ['input'],
+              outputNames: ['output_0'],
+              inputMetadata: { input: { type: 'int32', dimensions: [1, 256, 256, 3] } },
+              async run(feeds) { lastTensor = feeds.input; return { output_0: { data: uprightFlat } }; },
+              async release() {},
+            };
+          },
+        },
+      }),
+      decodeJpeg: async (_jpg, opts) => { seenDecodeSize = opts.inputSize; return buf256; },
+      logger: { warn() {} },
+    });
+    assert.equal(det.available, true);
+    assert.equal(det.modelPath, thunderPath);
+    assert.equal(det.modelVariant, 'thunder');
+    assert.equal(det.inputSize, 256);
+
+    const res = await det.analyzeFrame(Buffer.from('jpg'));
+    assert.equal(res.ok, true);
+    assert.equal(res.modelVariant, 'thunder');
+    assert.equal(res.inputSize, 256);
+    assert.equal(seenDecodeSize, 256);
+    assert.deepEqual(lastTensor.dims, [1, 256, 256, 3]);
+    await det.close();
+
+    // Custom filename without 'thunder' still auto-detects 256x256 from ONNX inputMetadata shape
+    const customPath = path.join(tmpDir, 'custom_pose_model.onnx');
+    fs.writeFileSync(customPath, 'mock-custom-256');
+    const detCustom = createOnnxPostureDetector({
+      modelPath: customPath,
+      loader: () => ({
+        Tensor: class { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } },
+        InferenceSession: {
+          async create() {
+            return {
+              inputNames: ['input'],
+              outputNames: ['output_0'],
+              inputMetadata: [{ name: 'input', type: 'float32', shape: ['batch', 3, 256, 256] }],
+              async run(feeds) { lastTensor = feeds.input; return { output_0: { data: uprightFlat } }; },
+              async release() {},
+            };
+          },
+        },
+      }),
+      decodeJpeg: async (_jpg, opts) => { seenDecodeSize = opts.inputSize; return buf256; },
+      logger: { warn() {} },
+    });
+    assert.equal(detCustom.inputSize, 192);
+    const resCustom = await detCustom.analyzeFrame(Buffer.from('jpg'));
+    assert.equal(resCustom.ok, true);
+    assert.equal(seenDecodeSize, 256);
+    assert.equal(detCustom.inputSize, 256);
+    assert.equal(detCustom.modelVariant, 'thunder');
+    assert.deepEqual(lastTensor.dims, [1, 3, 256, 256]);
+    await detCustom.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
