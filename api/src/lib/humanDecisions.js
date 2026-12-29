@@ -6,7 +6,7 @@ const { ROLES, sanitizeId } = require('./protocol');
 const MAX_DECISIONS = 20;
 const MAX_REGISTRY_JSON_CHARS = 28_000;
 const CAS_MAX_RETRIES = 4;
-const ALLOWED_CATEGORIES = Object.freeze(['l3_merge', 'design_choice', 'host_action', 'other']);
+const ALLOWED_CATEGORIES = Object.freeze(['l3_merge', 'design_choice', 'host_action', 'chief_handoff', 'other']);
 const ALLOWED_STATUSES = Object.freeze(['pending', 'resolved', 'dismissed']);
 const ALLOWED_WAKE_STATUSES = Object.freeze([
   'dispatched',
@@ -196,6 +196,7 @@ async function createHumanDecision(store, input = {}) {
     sourceSessionTitle = '',
     approvalId = '',
     hostActionRunId = '',
+    chiefHandoffRunId = '',
     questionId = '',
     questionPayload = null,
     hostId = '',
@@ -244,6 +245,9 @@ async function createHumanDecision(store, input = {}) {
   const safeApprovalId = typeof approvalId === 'string' ? sanitizeId(approvalId.slice(0, 80)) : '';
   const safeHostActionRunId = typeof hostActionRunId === 'string' && hostActionRunId.startsWith('hac_')
     ? sanitizeId(hostActionRunId.slice(0, 80))
+    : '';
+  const safeChiefHandoffRunId = typeof chiefHandoffRunId === 'string' && chiefHandoffRunId.startsWith('chh_')
+    ? sanitizeId(chiefHandoffRunId.slice(0, 80))
     : '';
   const safeQuestionId = typeof questionId === 'string' ? sanitizeId(questionId.slice(0, 80)) : '';
   const safeQuestionPayload = safeQuestionId ? sanitizeQuestionPayload(questionPayload) : null;
@@ -294,6 +298,7 @@ async function createHumanDecision(store, input = {}) {
       sourceSessionTitle: cleanSessionTitle,
       ...(safeApprovalId ? { approvalId: safeApprovalId } : {}),
       ...(safeHostActionRunId ? { hostActionRunId: safeHostActionRunId } : {}),
+      ...(safeChiefHandoffRunId ? { chiefHandoffRunId: safeChiefHandoffRunId } : {}),
       ...(safeQuestionId ? { questionId: safeQuestionId } : {}),
       ...(safeQuestionPayload ? { questionPayload: safeQuestionPayload } : {}),
       ...(safeHostId ? { hostId: safeHostId } : {}),
@@ -403,6 +408,13 @@ async function resolveHumanDecision(store, input = {}) {
       return { ok: false, status: 403, error: 'Forbidden' };
     }
     if (hostScope) {
+      if (existing.chiefHandoffRunId || existing.hostActionRunId) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Only signed-in members may resolve Hub-authoritative approval decisions.',
+        };
+      }
       const scopeHostId = sanitizeId(hostScope.hostId || '');
       const scopeSessionId = sanitizeId(hostScope.sessionId || '');
       if (

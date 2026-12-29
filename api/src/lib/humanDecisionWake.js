@@ -203,6 +203,7 @@ async function wakeOrWriteBackDecisionSource({
   alreadyResolved = false,
   approvalDispatched = false,
   approvalAuthorized = true,
+  chiefHandoffWake = null,
   questionDispatched = false,
   clientItemId: explicitClientItemId = '',
   skipPassiveFallback = false,
@@ -216,6 +217,25 @@ async function wakeOrWriteBackDecisionSource({
       wakeTurnId: '',
       wakeClientItemId: '',
       sessionWakeStatus: 'skipped',
+    };
+  }
+
+  if (chiefHandoffWake) {
+    const session = item.sourceSessionId && typeof store.getSession === 'function'
+      ? await store.getSession(item.sourceSessionId).catch(() => null)
+      : null;
+    const passiveContent = formatDecisionWriteBackContent(item, { passive: true });
+    const writeBackOk = (!skipPassiveFallback && session && !session.archivedAt)
+      ? await appendPassiveWriteBack(store, session, member, item.sourceSessionId, passiveContent)
+      : false;
+    return {
+      writeBackOk,
+      turnDispatched: chiefHandoffWake.sessionWakeStatus === 'dispatched',
+      turnQueued: chiefHandoffWake.sessionWakeStatus === 'queued',
+      wakeTurnId: chiefHandoffWake.wakeTurnId || '',
+      wakeClientItemId: '',
+      sessionWakeStatus: chiefHandoffWake.sessionWakeStatus,
+      ...(chiefHandoffWake.wakeError ? { wakeError: chiefHandoffWake.wakeError } : {}),
     };
   }
 

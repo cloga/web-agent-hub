@@ -5,71 +5,17 @@ const { authenticateHostRequestAsync, findMemberById } = require('../lib/auth');
 const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
-const { submitInteractiveSessionTurn } = require('./sessionQueue');
+const {
+  MAX_SUMMARY_CHARS,
+  MAX_PROMPT_CHARS,
+  formatHandoffPrompt,
+  findPrimaryChiefSession,
+  dispatchChiefHandoffToChief,
+  createDeferredChiefHandoffApproval,
+} = require('../lib/chiefHandoffApproval');
 
-const MAX_SUMMARY_CHARS = 200;
-const MAX_PROMPT_CHARS = 8000;
-const MAX_STORED_HANDOFF_RECEIPTS = 30;
 const MAX_REPLY_CHARS = 16000;
 const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
-
-function resolveQueuedHandoffTurn(chiefSession, memberId, clientItemId) {
-  if (!chiefSession || !clientItemId) return { turnId: null, queueItemId: null };
-  const receipt = (chiefSession.queueReceipts || []).find(
-    (r) => r && r.memberId === memberId && r.clientItemId === clientItemId && r.itemId,
-  );
-  if (receipt) {
-    return { turnId: `t_${receipt.itemId}`, queueItemId: receipt.itemId };
-  }
-  const queuedItem = (chiefSession.queuedTurns || []).find(
-    (q) => q && q.clientItemId === clientItemId && q.id,
-  );
-  if (queuedItem) {
-    return { turnId: `t_${queuedItem.id}`, queueItemId: queuedItem.id };
-  }
-  return { turnId: null, queueItemId: null };
-}
-
-function appendHandoffReceipt(existing, entry) {
-  const list = Array.isArray(existing) ? existing.filter((r) => r && typeof r === 'object') : [];
-  let preservedScope = null;
-  const filtered = list.filter((r) => {
-    const matchesTurn = entry.handoffTurnId && r.handoffTurnId === entry.handoffTurnId;
-    const matchesClient = entry.clientItemId && r.clientItemId === entry.clientItemId;
-    if (matchesTurn || matchesClient) {
-      if (r.scope === 'action' || (!preservedScope && r.scope)) {
-        preservedScope = r.scope;
-      }
-      return false;
-    }
-    return true;
-  });
-  filtered.push(preservedScope ? { ...entry, scope: preservedScope } : entry);
-  return filtered.slice(-MAX_STORED_HANDOFF_RECEIPTS);
-}
-
-function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope }) {
-  const title = String(sourceSession.title || '未命名会话').trim().slice(0, 120);
-  const workspace = String(sourceSession.workspaceTitle || sourceSession.workspacePath || '').trim().slice(0, 160);
-  const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : 'action · 用户已确认执行';
-  const lines = [
-    `[受控会话转交 · ${scopeLabel}]`,
-    `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
-    ...(sourceTurnId ? [`- 来源轮次：${sourceTurnId}`] : []),
-    `- 摘要：${summary}`,
-    '',
-    '[转交内容 — 来自单机工作区会话的提议，请按 Chief 权限边界与实际状态核验后处理]',
-    prompt,
-  ];
-  return lines.join('\n');
-}
-
-function findPrimaryChiefSession(sessions, memberId) {
-  return (sessions || [])
-    .filter((s) => s && s.memberId === memberId && isInteractiveSuperMasterSession(s))
-    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))[0]
-    || null;
-}
 
 async function handleChiefHandoff(request) {
   const store = getStore();
@@ -118,7 +64,8 @@ async function handleChiefHandoff(request) {
     return { status: 403, jsonBody: { error: 'Handoff to Chief is only allowed from ordinary direct sessions.', code: 'HANDOFF_SOURCE_NOT_ALLOWED' } };
   }
 
-  if (scope === 'action' && body.userApproved !== true) {
+  const deferApproval = scope === 'action' && body.deferApproval === true && body.userApproved !== true;
+  if (scope === 'action' && body.userApproved !== true && !deferApproval) {
     return {
       status: 403,
       jsonBody: {
@@ -145,58 +92,31 @@ async function handleChiefHandoff(request) {
     };
   }
 
-  const formattedPrompt = formatHandoffPrompt({
+  if (deferApproval) {
+    return createDeferredChiefHandoffApproval(store, {
+      hostAuth,
+      sourceSession,
+      sourceSessionId,
+      sourceTurnId,
+      chiefSession,
+      member,
+      summary,
+      prompt,
+    });
+  }
+
+  const dispatched = await dispatchChiefHandoffToChief(store, {
     sourceSession,
+    sourceSessionId,
     sourceTurnId,
+    chiefSession,
+    member,
     summary,
     prompt,
     scope,
   });
-
-  // One handoff per (source turn, scope) — isolating scope prevents a readonly replay from colliding with an action receipt.
-  const clientItemId = `handoff_${sourceSessionId}_${sourceTurnId}_${scope}`.slice(0, 96);
-  const turnBody = {
-    prompt: formattedPrompt,
-    clientItemId,
-    ...(scope === 'readonly' ? { executionMode: 'readonly' } : {}),
-  };
-
-  const dispatched = await submitInteractiveSessionTurn(store, chiefSession, member, turnBody);
-  if (!dispatched || dispatched.status < 200 || dispatched.status >= 300) {
-    return dispatched || { status: 502, jsonBody: { error: 'Failed to dispatch handoff to Chief.', code: 'CHIEF_DISPATCH_FAILED' } };
-  }
-
-  const targetChiefSessionId = dispatched.jsonBody?.session?.sessionId || chiefSession.sessionId;
-  const queued = Boolean(dispatched.jsonBody?.queued);
-  let resolvedTurnId = sanitizeId(dispatched.jsonBody?.turnId) || null;
-  let queueItemId = null;
-  if (!resolvedTurnId) {
-    const latestChief = await store.getSession(targetChiefSessionId);
-    const resolved = resolveQueuedHandoffTurn(latestChief, member.memberId, clientItemId);
-    resolvedTurnId = sanitizeId(resolved.turnId) || null;
-    queueItemId = resolved.queueItemId || null;
-  }
-
-  if (resolvedTurnId || clientItemId) {
-    const receipt = {
-      handoffTurnId: resolvedTurnId,
-      queueItemId,
-      clientItemId,
-      chiefSessionId: targetChiefSessionId,
-      scope,
-      summary,
-      sourceTurnId,
-      createdAt: new Date().toISOString(),
-    };
-    if (typeof store.mutateSession === 'function') {
-      await store.mutateSession(sourceSessionId, (latest) => ({
-        patch: { chiefHandoffs: appendHandoffReceipt(latest.chiefHandoffs, receipt) },
-      }));
-    } else {
-      await store.updateSession(sourceSessionId, {
-        chiefHandoffs: appendHandoffReceipt(sourceSession.chiefHandoffs, receipt),
-      });
-    }
+  if (!dispatched.ok) {
+    return dispatched.response;
   }
 
   return {
@@ -204,9 +124,9 @@ async function handleChiefHandoff(request) {
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
       ok: true,
-      chiefSessionId: targetChiefSessionId,
-      turnId: resolvedTurnId,
-      queued,
+      chiefSessionId: dispatched.chiefSessionId,
+      turnId: dispatched.turnId,
+      queued: dispatched.queued,
       scope,
       summary,
     },

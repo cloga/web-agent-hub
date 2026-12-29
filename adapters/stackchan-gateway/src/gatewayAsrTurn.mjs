@@ -703,7 +703,7 @@ export function createGatewayAsrTurnHandler({
             formattedText: sttResult?.formattedText || '',
             speakerName: speakerMatch?.speakerName || '',
             presetHint: combinedPresetHint,
-            compact: useCompactPrompt,
+            compact: useCompactPrompt, readonlyFrontDesk: cb?.toolPolicy !== 'full_with_approval',
           }),
           executionMode: turnExec.executionMode,
           ...(turnExec.model ? { model: turnExec.model } : {}),

@@ -88,7 +88,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief only for multi-host orchestration, PR work-order delivery, or cross-fleet Chief-only synthesis. Call at most once per turn.',
+    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief for multi-host orchestration, PR work-order delivery, cross-fleet Chief-only synthesis, or delegating write/engineering work from a read-only front-desk session (in readonly mode, scope="action" automatically submits a zero-blocking approval card to the global Decision Inbox "待你拍板" and returns immediately). Call at most once per turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -111,6 +111,10 @@ export function buildHandoffToChiefTool(bridge, {
           enum: ['readonly', 'action'],
           description: 'Use "readonly" for read-only queries; use "action" (default) for any state-changing or cross-host execution request.',
         },
+        deferApproval: {
+          type: 'boolean',
+          description: 'For scope="action" only: submit a zero-blocking approval card to the global Decision Inbox ("待你拍板") and return immediately without holding the current turn open. Automatically true when executionMode is "readonly".',
+        },
         waitForReply: {
           type: 'boolean',
           description: 'For scope="readonly" only: wait synchronously (bounded) for Chief reply and return it inline. Defaults to true for readonly, ignored for action.',
@@ -123,7 +127,7 @@ export function buildHandoffToChiefTool(bridge, {
         },
       },
     },
-    async execute({ summary, prompt, scope = 'action', waitForReply, timeoutSeconds } = {}) {
+    async execute({ summary, prompt, scope = 'action', deferApproval = false, waitForReply, timeoutSeconds } = {}) {
       const cleanSummary = String(summary || '').trim().slice(0, MAX_SUMMARY_CHARS);
       const cleanPrompt = String(prompt || '').trim().slice(0, MAX_PROMPT_CHARS);
       const normalizedScope = String(scope || 'action').trim().toLowerCase() === 'readonly' ? 'readonly' : 'action';
@@ -133,19 +137,65 @@ export function buildHandoffToChiefTool(bridge, {
         return { ok: false, error: 'summary and prompt are required.' };
       }
 
-      if (normalizedScope === 'action' && executionMode === 'readonly') {
+      if (executionMode === 'no_tools') {
         return {
           ok: false,
           approved: false,
-          code: 'READONLY_SESSION_ACTION_BLOCKED',
-          message: '当前会话处于只读模式，不能发起 action 类型转交。请改为 scope="readonly" 咨询，或请用户先切换会话模式/使用消息操作栏「转交 Chief」。',
+          code: 'NO_TOOLS_BLOCKED',
+          message: '当前会话处于无工具模式，无法调用转交 Chief 工具。',
         };
       }
 
+      const useDeferredInbox = normalizedScope === 'action' && (executionMode === 'readonly' || deferApproval === true);
+
       if (typeof onTool === 'function') {
         onTool(normalizedScope === 'action'
-          ? `等待用户确认转交 Chief：${cleanSummary}`
+          ? (useDeferredInbox
+            ? `提交转交 Chief 审批到「待你拍板」：${cleanSummary}`
+            : `等待用户确认转交 Chief：${cleanSummary}`)
           : `向 Chief 发起只读查询：${cleanSummary}`);
+      }
+
+      if (useDeferredInbox) {
+        const res = await bridge._hubApiRequest('POST', '/api/super-master/handoff', {
+          sourceSessionId: sessionId,
+          sourceTurnId: turnId,
+          summary: cleanSummary,
+          prompt: cleanPrompt,
+          scope: 'action',
+          userApproved: false,
+          deferApproval: true,
+        }, { signal });
+        if (!res?.ok) {
+          return {
+            ok: false,
+            approved: false,
+            httpStatus: res?.httpStatus || 500,
+            code: res?.code || res?.data?.code || 'HANDOFF_FAILED',
+            error: res?.error || res?.data?.error || 'Failed to submit Chief handoff approval.',
+          };
+        }
+        const decisionId = res.data?.decisionId || '';
+        const runId = res.data?.runId || '';
+        const chiefSessionId = res.data?.chiefSessionId || '';
+        const status = String(res.data?.status || 'pending_approval');
+        return {
+          ok: true,
+          approved: status === 'dispatched' || status === 'queued',
+          pending: status === 'pending_approval',
+          pendingApproval: status === 'pending_approval',
+          status,
+          runId,
+          approvalId: res.data?.approvalId || '',
+          decisionId,
+          chiefSessionId,
+          turnId: res.data?.turnId || null,
+          scope: 'action',
+          summary: cleanSummary,
+          message: status === 'pending_approval'
+            ? `已提交转交 Chief 审批单到「待你拍板」（${cleanSummary}${decisionId ? ` · decisionId=${decisionId}` : ''}）；本轮无需阻塞等待，用户点一下批准后系统将自动派发给 Chief 执行。`
+            : `该转交 Chief 请求已处理（status=${status}）：${cleanSummary}`,
+        };
       }
 
       if (normalizedScope === 'action') {

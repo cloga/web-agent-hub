@@ -9,6 +9,9 @@ Module._load = function (name, ...args) {
   return name === '@azure/functions' ? { app: { http() {} } } : origLoad.call(this, name, ...args);
 };
 const { handleChiefHandoff, handleChiefHandoffReadback } = require('../src/functions/chiefHandoff');
+const { handleListHumanDecisions, handleResolveHumanDecision } = require('../src/functions/decisions');
+const { handlePubsubCommand } = require('../src/functions/pubsub');
+const { signSessionToken } = require('../src/lib/auth');
 require('../src/functions/sessions');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 Module._load = origLoad;
@@ -334,4 +337,158 @@ test('handleChiefHandoffReadback tracks running -> completed reply and queued tu
   assert.equal(completed.jsonBody.reply, 'host-a went offline due to sleep/DNS outage.');
   assert.equal(completed.jsonBody.replyTruncated, false);
   assert.equal(completed.jsonBody.messageId, 'm_ro_reply');
+});
+
+test('Option B deferred approval creates Decision Inbox card without dispatching, then dispatches to Chief on owner approval (and rejects/retries cleanly)', async (t) => {
+  const store = await setupFixture(t);
+  const ownerCookie = `hub_session=${signSessionToken('owner-1')}`;
+
+  // 1. Submit deferred action handoff (as from a readonly StackChan voice front-desk session)
+  const deferred = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_1',
+    summary: '给网页端加上会话改名功能',
+    prompt: '请让合适节点在 web/ 中实现会话改名并跑完验证提 PR。',
+    scope: 'action',
+    userApproved: false,
+    deferApproval: true,
+  }));
+  assert.equal(deferred.status, 202);
+  assert.equal(deferred.jsonBody.pendingApproval, true);
+  assert.equal(deferred.jsonBody.status, 'pending_approval');
+  assert.match(deferred.jsonBody.runId, /^chh_/);
+  assert.match(deferred.jsonBody.approvalId, /^apr_chh_/);
+  assert.ok(deferred.jsonBody.decisionId);
+
+  // Chief must NOT have received any turn yet before human approval
+  assert.equal((await store.listMessages('s_chief', 20)).length, 0);
+
+  // Same turn replay is idempotent (no duplicate Decision Inbox card)
+  const replay = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_1',
+    summary: '给网页端加上会话改名功能',
+    prompt: '重复触发',
+    scope: 'action',
+    userApproved: false,
+    deferApproval: true,
+  }));
+  assert.equal(replay.status, 202);
+  assert.equal(replay.jsonBody.deduplicated, true);
+  assert.equal(replay.jsonBody.runId, deferred.jsonBody.runId);
+  assert.equal(replay.jsonBody.decisionId, deferred.jsonBody.decisionId);
+
+  // Decision Inbox exposes the pending chief_handoff item to the signed-in owner
+  const listed = await handleListHumanDecisions({
+    headers: { cookie: ownerCookie },
+    url: 'http://localhost/api/decisions?status=pending',
+  });
+  assert.equal(listed.status, 200);
+  const dec = listed.jsonBody.decisions.find((d) => d.decisionId === deferred.jsonBody.decisionId);
+  assert.ok(dec);
+  assert.equal(dec.category, 'chief_handoff');
+  assert.equal(dec.chiefHandoffRunId, deferred.jsonBody.runId);
+
+  // Host token MUST NOT be able to self-approve or close its own deferred chief_handoff (fail-closed 403)
+  const hostApproveAttempt = await handleResolveHumanDecision({
+    headers: { authorization: `Bearer ${HOST_TOKEN}` },
+    params: { decisionId: deferred.jsonBody.decisionId },
+    json: async () => ({ sessionId: 's_ordinary', optionId: 'allowed-once' }),
+  });
+  assert.equal(hostApproveAttempt.status, 403);
+  assert.equal((await store.listMessages('s_chief', 20)).length, 0);
+
+  // Create a second deferred handoff for real owner approval across Chief phase rollover + archived source session
+  const deferred2 = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_2',
+    summary: '修复登录页移动端溢出',
+    prompt: '请安排节点修复 360px 溢出并验证。',
+    scope: 'action',
+    userApproved: false,
+    deferApproval: true,
+  }));
+  assert.equal(deferred2.status, 202);
+
+  // Simulate Chief rolling over to Phase 2 AND StackChan source session rolling over/archiving before owner clicks Approve
+  await store.updateSession('s_chief', { archivedAt: new Date().toISOString(), nextSessionId: 's_chief_p2' });
+  await store.createSession({
+    sessionId: 's_chief_p2',
+    hostId: 'host-b',
+    memberId: 'owner-1',
+    isSuperMaster: true,
+    previousSessionId: 's_chief',
+    title: 'Chief P2',
+  });
+  await store.updateSession('s_ordinary', { archivedAt: new Date().toISOString() });
+
+  const approved = await handleResolveHumanDecision({
+    headers: { cookie: ownerCookie },
+    params: { decisionId: deferred2.jsonBody.decisionId },
+    json: async () => ({ optionId: 'allowed-once' }),
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.ok(approved.jsonBody.wakeTurnId);
+  assert.equal(approved.jsonBody.turnDispatched, true);
+
+  // Chief Phase 2 received the turn with structured handoff prompt; archived source was NOT woken
+  const chiefP2Msgs = await store.listMessages('s_chief_p2', 20);
+  assert.equal(chiefP2Msgs.length, 1);
+  assert.match(chiefP2Msgs[0].content, /修复登录页移动端溢出/);
+
+  // Re-open s_ordinary for rejection & inline approval tests
+  await store.updateSession('s_ordinary', { archivedAt: '' });
+
+  // Rejection closes run & Decision Inbox cleanly without dispatching to Chief
+  const deferred3 = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_3',
+    summary: '不要执行这个任务',
+    prompt: '拒绝测试',
+    scope: 'action',
+    userApproved: false,
+    deferApproval: true,
+  }));
+  const rejected = await handleResolveHumanDecision({
+    headers: { cookie: ownerCookie },
+    params: { decisionId: deferred3.jsonBody.decisionId },
+    json: async () => ({ optionId: 'rejected' }),
+  });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.jsonBody.sessionWakeStatus, 'host_synced');
+  const rejectedRun = await store.getSuperMasterRun(deferred3.jsonBody.runId);
+  assert.equal(rejectedRun.status, 'rejected');
+  assert.equal((await store.listMessages('s_chief_p2', 20)).length, 1);
+
+  // Inline approval via pubsub.js apr_chh_... dispatches to Chief and sync-closes Decision Inbox
+  const deferred4 = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_4',
+    summary: '内联卡片批准转交',
+    prompt: '请 Chief 安排检查 CI。',
+    scope: 'action',
+    userApproved: false,
+    deferApproval: true,
+  }));
+  const inlineRes = await handlePubsubCommand({
+    headers: { cookie: ownerCookie },
+    json: async () => ({
+      type: 'turn.approval_decision',
+      hostId: 'host-a',
+      sessionId: 's_ordinary',
+      turnId: 't_voice_4',
+      payload: { approvalId: deferred4.jsonBody.approvalId, decision: 'allowed-once' },
+    }),
+  });
+  assert.equal(inlineRes.status, 202);
+  assert.equal(inlineRes.jsonBody.ok, true);
+  assert.ok(['dispatched', 'queued'].includes(inlineRes.jsonBody.status));
+  const afterInline = await handleListHumanDecisions({
+    headers: { cookie: ownerCookie },
+    url: 'http://localhost/api/decisions?status=resolved',
+  });
+  const syncedDec = afterInline.jsonBody.decisions.find((d) => d.decisionId === deferred4.jsonBody.decisionId);
+  assert.equal(syncedDec?.status, 'resolved');
+  assert.ok(['dispatched', 'queued'].includes(syncedDec?.wakeStatus));
 });
