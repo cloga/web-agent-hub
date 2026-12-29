@@ -1,9 +1,52 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
 import { PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } from './httpSecurity.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
+
+export function supportsRollingProxyRelease(dir) {
+  if (!dir || typeof dir !== 'string') return false;
+  try {
+    const entry = path.join(dir, 'src', 'index.mjs');
+    if (!fs.existsSync(entry) || !fs.statSync(entry).isFile()) return false;
+    return fs.readFileSync(entry, 'utf8').includes('gateway_ready');
+  } catch {
+    return false;
+  }
+}
+
+export function probeGatewayHealthz(port, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok, detail = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, detail });
+    };
+    const safeTimeout = Math.max(100, Number(timeoutMs) || 3000);
+    const req = http.request({
+      host: '127.0.0.1',
+      port: Number(port),
+      path: '/healthz',
+      method: 'GET',
+      headers: { host: `127.0.0.1:${port}`, connection: 'close' },
+    }, (res) => {
+      res.resume();
+      res.once('end', () => finish(res.statusCode === 200, `HTTP ${res.statusCode}`));
+    });
+    req.on('error', (err) => finish(false, err?.code || err?.message || 'probe_error'));
+    const timer = setTimeout(() => {
+      try { req.destroy(); } catch { /* ignore */ }
+      finish(false, `timeout after ${safeTimeout}ms`);
+    }, safeTimeout);
+    timer.unref?.();
+    req.end();
+  });
+}
 
 export function computeGatewayActivity({
   devices = null,
@@ -151,7 +194,11 @@ export function createSupervisorEdgeProxy({
   }
 
   const server = http.createServer(async (req, res) => {
+    const clientIp = String(req.socket?.remoteAddress || '').trim();
     const activeTarget = target || await waitForTarget();
+    if (req.destroyed || res.destroyed || res.writableEnded || !clientIp) {
+      return;
+    }
     if (!activeTarget || closing) {
       if (!res.headersSent) {
         res.writeHead(503, {
@@ -163,7 +210,6 @@ export function createSupervisorEdgeProxy({
       }
       return;
     }
-    const clientIp = String(req.socket?.remoteAddress || '').trim();
     const headers = buildSanitizedHttpHeaders(req.headers, { proxySecret, clientIp });
     activeHttpRequests += 1;
     let finished = false;
@@ -220,24 +266,30 @@ export function createSupervisorEdgeProxy({
   });
 
   server.on('upgrade', async (req, clientSocket, head) => {
+    const clientIp = String(req.socket?.remoteAddress || '').trim();
+    let upstream = null;
+    const onClientError = () => {
+      try { upstream?.destroy(); } catch { /* ignore */ }
+      try { if (!clientSocket.destroyed) clientSocket.destroy(); } catch { /* ignore */ }
+    };
+    clientSocket.on('error', onClientError);
+
     const activeTarget = target || await waitForTarget();
-    if (!activeTarget || closing || clientSocket.destroyed) {
+    if (clientSocket.destroyed || !clientIp) return;
+    if (!activeTarget || closing) {
       try {
-        if (!clientSocket.destroyed) {
-          clientSocket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-        }
+        clientSocket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       } catch { /* ignore */ }
       return;
     }
 
-    const clientIp = String(req.socket?.remoteAddress || '').trim();
     const rawHead = buildUpgradeRequestHead(req, { proxySecret, clientIp });
     if (!rawHead) {
       try { clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch { /* ignore */ }
       return;
     }
 
-    const upstream = net.connect({ host: activeTarget.host, port: activeTarget.port });
+    upstream = net.connect({ host: activeTarget.host, port: activeTarget.port });
     let connected = false;
     openTunnelSockets.add(clientSocket);
     openTunnelSockets.add(upstream);
@@ -265,10 +317,6 @@ export function createSupervisorEdgeProxy({
       } else {
         try { clientSocket.destroy(); } catch { /* ignore */ }
       }
-      cleanup();
-    });
-    clientSocket.on('error', () => {
-      try { upstream.destroy(); } catch { /* ignore */ }
       cleanup();
     });
     upstream.on('close', () => {

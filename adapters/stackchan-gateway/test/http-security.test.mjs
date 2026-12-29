@@ -467,7 +467,7 @@ test('resolveClientRemoteAddress enforces loopback + STACKCHAN_PROXY_SECRET + va
     assert.equal(resolveClientRemoteAddress(trustedPublic), '203.0.113.42');
     assert.equal(isDirectPrivateLanRequest(trustedPublic), false);
 
-    // 3. Wrong secret or non-loopback socket or malformed IP -> falls back strictly to raw socket.remoteAddress
+    // 3. Wrong secret or non-loopback socket falls back strictly to raw socket.remoteAddress
     assert.equal(resolveClientRemoteAddress({
       socket: { remoteAddress: '127.0.0.1' },
       headers: { [PROXY_AUTH_HEADER]: 'wrong-secret', [PROXY_CLIENT_IP_HEADER]: '192.168.31.81' },
@@ -476,10 +476,16 @@ test('resolveClientRemoteAddress enforces loopback + STACKCHAN_PROXY_SECRET + va
       socket: { remoteAddress: '203.0.113.9' },
       headers: { [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: '192.168.31.81' },
     }), '203.0.113.9');
-    assert.equal(resolveClientRemoteAddress({
-      socket: { remoteAddress: '127.0.0.1' },
-      headers: { [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: 'not-an-ip' },
-    }), '127.0.0.1');
+
+    // 4. Valid proxy secret with missing or malformed x-stackchan-client-ip MUST fail CLOSED (''), never fail open to loopback
+    for (const badReq of [
+      { socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:18790', [PROXY_AUTH_HEADER]: secret } },
+      { socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:18790', [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: 'not-an-ip' } },
+    ]) {
+      assert.equal(resolveClientRemoteAddress(badReq), '');
+      assert.equal(isDirectLoopbackRequest(badReq), false);
+      assert.equal(isDirectPrivateLanRequest(badReq), false);
+    }
   } finally {
     if (prevSecret === undefined) delete process.env.STACKCHAN_PROXY_SECRET;
     else process.env.STACKCHAN_PROXY_SECRET = prevSecret;

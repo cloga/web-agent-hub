@@ -16,9 +16,9 @@ export function resolveClientRemoteAddress(req, { proxySecret = process.env.STAC
     return rawAddr;
   }
   const forwardedIp = String(req?.headers?.[PROXY_CLIENT_IP_HEADER] || '').trim();
-  if (!forwardedIp) return rawAddr;
+  if (!forwardedIp) return '';
   const bare = forwardedIp.toLowerCase().startsWith('::ffff:') ? forwardedIp.slice(7) : forwardedIp;
-  return net.isIP(bare) > 0 ? forwardedIp : rawAddr;
+  return net.isIP(bare) > 0 ? forwardedIp : '';
 }
 
 const CLIENT_PROXY_HEADERS = new Set([
