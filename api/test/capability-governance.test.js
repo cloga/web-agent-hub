@@ -576,3 +576,75 @@ test('POST /api/devices/heartbeat ingests capabilityUsageDelta under gateway:<ho
     resetCapabilityGovernanceForTest();
   }
 });
+
+test('Critic Round 1 regressions: gameTts enforces dailyBudget + X-Capability-Budget-Status, and speech.asr byte-rate fallback estimates cost when audioDurationMs is 0', async () => {
+  resetCapabilityGovernanceForTest();
+  const { synthesizeGameVaultTts } = require('../src/lib/gameTts');
+  const { estimateCapabilityCostCny, recordCapabilityUsage } = require('../src/lib/capabilityUsage');
+  const { encryptFields } = require('../src/lib/capabilityVault');
+
+  // 1. speech.asr byte-rate fallback estimates cost cleanly even when audioDurationMs === 0
+  const asrEst = estimateCapabilityCostCny({ capability: 'speech.asr', provider: 'azure', units: 320_000, audioDurationMs: 0 });
+  assert.equal(asrEst, 0.02);
+  const volcAsrEst = estimateCapabilityCostCny({ capability: 'speech.asr', provider: 'volcengine', units: 320_000, audioDurationMs: 0 });
+  assert.equal(volcAsrEst, 0.002778);
+
+  // 2. synthesizeGameVaultTts attaches X-Capability-Budget-Status in soft mode and blocks with 429 when enforceHard is enabled
+  const secret = 'test-vault-secret-for-game-budget-012345';
+  const store = new MemoryStore();
+  await store.saveCapabilityVault(undefined, {
+    keys: {
+      volcengine_speech: {
+        keyId: 'volcengine_speech',
+        encrypted: encryptFields({ apiKey: 'volc-game-key' }, secret),
+        verified: { ok: true, capabilities: { tts: true, realtimeAsr: true } },
+      },
+    },
+  });
+  const now = Date.parse('2026-12-29T10:00:00.000Z');
+  await recordCapabilityUsage(store, {
+    capability: 'speech.tts',
+    provider: 'volcengine',
+    units: 100_000,
+    estimatedCostCny: 50,
+  }, { now });
+
+  let fetchCalls = 0;
+  const fakeFetch = async () => {
+    fetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return `${JSON.stringify({ event: 'audio', audio: Buffer.from('mp3').toString('base64') })}\n`;
+      },
+    };
+  };
+
+  // Soft-alert mode -> 200 + X-Capability-Budget-Status: exceeded
+  const softEnv = { HUB_VAULT_KEY: secret, HUB_CAPABILITY_DAILY_BUDGET_CNY: '1' };
+  const softRes = await synthesizeGameVaultTts({
+    store,
+    env: softEnv,
+    text: '天黑请闭眼',
+    fetchImpl: fakeFetch,
+    nowImpl: () => now,
+  });
+  assert.equal(softRes.status, 200);
+  assert.equal(softRes.headers['X-Capability-Budget-Status'], 'exceeded');
+  assert.equal(fetchCalls, 1);
+
+  // Hard-enforce mode -> 429 CAPABILITY_BUDGET_EXCEEDED without calling upstream fetch
+  const hardEnv = { ...softEnv, HUB_CAPABILITY_BUDGET_ENFORCE: '1' };
+  const hardRes = await synthesizeGameVaultTts({
+    store,
+    env: hardEnv,
+    text: '天亮了',
+    fetchImpl: fakeFetch,
+    nowImpl: () => now,
+  });
+  assert.equal(hardRes.status, 429);
+  assert.equal(hardRes.jsonBody.code, 'CAPABILITY_BUDGET_EXCEEDED');
+  assert.equal(hardRes.headers['X-Capability-Budget-Status'], 'exceeded');
+  assert.equal(fetchCalls, 1);
+});

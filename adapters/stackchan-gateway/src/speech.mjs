@@ -434,7 +434,15 @@ export function createHubSpeechProvider({
     if (enableDirectSpeech && effectiveProvider === 'azure' && !useDiarization) {
       const isDirectSttTokenMissing = (e) => e?.code === 'DIRECT_TOKEN_INCOMPLETE' || e?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || e?.status === 404 || e?.status === 405 || e?.status === 501;
       try {
-        const directRes = await trackDirectSpeechCall(usageTracker, { capability: 'speech.asr', provider: 'azure', model: `azure-stt-v1:${language}`, units: buf.length, isFallbackError: isDirectSttTokenMissing, nowImpl }, () => directClient.transcribeAzureDirect({
+        const directRes = await trackDirectSpeechCall(usageTracker, {
+          capability: 'speech.asr',
+          provider: 'azure',
+          model: `azure-stt-v1:${language}`,
+          units: buf.length,
+          audioDurationMs: (r) => (Number(r?.raw?.Duration) > 0 ? Math.round(Number(r.raw.Duration) / 10_000) : Math.round(Math.max(0, buf.length - 44) / 32)),
+          isFallbackError: isDirectSttTokenMissing,
+          nowImpl,
+        }, () => directClient.transcribeAzureDirect({
           audioBuffer: buf,
           contentType,
           language,

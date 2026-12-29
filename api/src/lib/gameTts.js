@@ -2,6 +2,7 @@
 
 const { resolveSpeechEnvWithVault } = require('./capabilityVault');
 const { recordCapabilityUsageSafe } = require('./capabilityUsage');
+const { evaluateCapabilityBudget, budgetStatusHeaderValue } = require('./capabilityGovernance');
 const { resolveSpeechConfig, synthesizeSpeech } = require('./speechBroker');
 const { buildAzureSsml } = require('./speechBrokerHelpers');
 const {
@@ -85,6 +86,25 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
   const safeRate = /^[+-]?\d{1,2}%$/.test(String(rate || '')) ? String(rate) : '+5%';
   const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
   const startedAt = getNow();
+  const budget = await evaluateCapabilityBudget(store, { env, now: startedAt });
+  const budgetHeaderValue = budgetStatusHeaderValue(budget);
+  const budgetHeaders = budgetHeaderValue ? { 'X-Capability-Budget-Status': budgetHeaderValue } : {};
+  if (!budget.allowed) {
+    return {
+      status: 429,
+      headers: { 'Cache-Control': 'no-store', ...budgetHeaders },
+      jsonBody: {
+        ok: false,
+        code: 'CAPABILITY_BUDGET_EXCEEDED',
+        error: `今日云能力费用预算（¥${budget.budgetCny}）已达上限（已估算 ¥${budget.spentCny}），已触发预算保护。`,
+        budget: {
+          status: budget.status,
+          spentCny: budget.spentCny,
+          budgetCny: budget.budgetCny,
+        },
+      },
+    };
+  }
   const ttsResult = await synthesizeSpeech(
     {
       text,
@@ -123,6 +143,7 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
         'Cache-Control': 'private, max-age=3600',
         'X-Speech-Provider': ttsResult.provider,
         ...(ttsResult.fallbackUsed ? { 'X-Speech-Fallback': '1' } : {}),
+        ...budgetHeaders,
       },
       body: ttsResult.audio,
     };
@@ -143,6 +164,7 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
   const label = failedProvider === 'volcengine' ? '火山豆包 3.0' : 'Azure Speech';
   return {
     status: ttsResult.status || 502,
+    ...(Object.keys(budgetHeaders).length > 0 ? { headers: { 'Cache-Control': 'no-store', ...budgetHeaders } } : {}),
     jsonBody: {
       error: ttsResult.error || `${label} 合成失败。`,
       code: ttsResult.code || 'SPEECH_UPSTREAM_ERROR',

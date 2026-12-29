@@ -117,10 +117,10 @@ function estimateCapabilityCostCny({ capability = '', provider = '', units = 0, 
   if (cap === 'speech.tts' || cap.startsWith('speech.tts.')) {
     cost = safeUnits * 0.00012;
   } else if (cap === 'speech.stt' || cap === 'speech.asr' || cap === 'speech.asr.realtime' || cap.startsWith('speech.asr.')) {
-    // 16kHz 16-bit mono PCM byte rate is 32 bytes/ms when REST STT audioDurationMs is omitted.
+    // 16kHz 16-bit mono PCM byte rate is 32 bytes/ms when audioDurationMs is omitted.
     const effectiveMs = safeDurationMs > 0
       ? safeDurationMs
-      : (cap === 'speech.stt' && safeUnits > 0 ? safeUnits / 32 : 0);
+      : (safeUnits > 0 ? safeUnits / 32 : 0);
     const ratePerHourCny = prov === 'volcengine' ? 1.0 : 7.2;
     cost = (effectiveMs / 3_600_000) * ratePerHourCny;
   }

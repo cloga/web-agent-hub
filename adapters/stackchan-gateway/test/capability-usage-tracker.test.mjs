@@ -629,4 +629,49 @@ describe('Direct-edge speech tracking (zero double counting with Hub proxy)', ()
     assert.equal(snap.items[0].units, 32000);
     assert.equal(snap.items[0].audioDurationMs, 1000);
   });
+
+  it('keeps _overflow buckets isolated per capability so speech.asr PCM bytes never merge into speech.tts', () => {
+    const tracker = createCapabilityUsageTracker({ maxBuckets: 3 });
+    for (let i = 0; i < 4; i += 1) {
+      tracker.record({ capability: 'speech.tts', provider: 'volcengine', model: `tts-m-${i}`, units: 10, latencyMs: 50 });
+    }
+    tracker.record({ capability: 'speech.asr', provider: 'volcengine', model: 'seed-asr-realtime-2.0', units: 320_000, audioDurationMs: 10_000, latencyMs: 120 });
+
+    const snap = tracker.peekDelta();
+    assert.ok(snap);
+    assert.ok(snap.items.length <= 3);
+    const ttsUnits = snap.items.filter((x) => x.capability === 'speech.tts').reduce((s, x) => s + x.units, 0);
+    const asrItems = snap.items.filter((x) => x.capability === 'speech.asr');
+    assert.equal(ttsUnits, 40, 'TTS units must remain 40 chars and never absorb ASR PCM bytes');
+    assert.equal(asrItems.length, 1);
+    assert.equal(asrItems[0].units, 320_000);
+    assert.equal(asrItems[0].audioDurationMs, 10_000);
+  });
+
+  it('populates audioDurationMs on direct Azure REST STT from Azure Duration ticks or PCM byte-rate fallback', async () => {
+    const usageTracker = createCapabilityUsageTracker();
+    const provider = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-tok',
+      directSpeech: true,
+      speechProvider: 'azure',
+      usageTracker,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/api/speech/token')) {
+          return new Response(JSON.stringify({ provider: 'azure', token: 'az-tok', region: 'eastus', expiresInSeconds: 600 }), { status: 200 });
+        }
+        if (String(url).includes('eastus.stt.speech.microsoft.com')) {
+          return new Response(JSON.stringify({ RecognitionStatus: 'Success', DisplayText: '你好', Duration: 100_000_000 }), { status: 200 });
+        }
+        throw new Error(`unexpected url: ${url}`);
+      },
+    });
+    const res = await provider.transcribe(Buffer.alloc(320_044, 0x01), { diarization: false });
+    assert.equal(res.text, '你好');
+    const snap = usageTracker.peekDelta();
+    assert.ok(snap);
+    assert.equal(snap.items[0].capability, 'speech.asr');
+    assert.equal(snap.items[0].provider, 'azure');
+    assert.equal(snap.items[0].audioDurationMs, 10_000);
+  });
 });

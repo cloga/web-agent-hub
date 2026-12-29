@@ -88,38 +88,65 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
   const activeSnapshots = new Map();
   let nextSnapshotId = 0;
 
+  function isKeyPinnedBySnapshot(targetKey) {
+    for (const snap of activeSnapshots.values()) {
+      if (snap.has(targetKey)) return true;
+    }
+    return false;
+  }
+
+  function mergeBucketInto(target, source) {
+    target.calls += source.calls;
+    target.errors += source.errors;
+    target.fallbacks += source.fallbacks;
+    target.units += source.units;
+    target.audioDurationMs += source.audioDurationMs;
+    target.totalLatencyMs += source.totalLatencyMs;
+    if (source.maxLatencyMs > target.maxLatencyMs) target.maxLatencyMs = source.maxLatencyMs;
+  }
+
   function resolveTargetBucket(capability, provider, model, featureTag) {
     const key = makeBucketKey(capability, provider, model, featureTag);
     const existing = buckets.get(key);
     if (existing) return { key, bucket: existing };
 
-    let existingOverflowKey = '';
-    for (const [k, b] of buckets) {
-      if (b.model === OVERFLOW_TOKEN) {
-        existingOverflowKey = k;
-        break;
-      }
-    }
-    const normalCapacity = existingOverflowKey ? bucketLimit : Math.max(0, bucketLimit - 1);
+    const overflowKey = makeBucketKey(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
+    const capOverflow = buckets.get(overflowKey);
+    const normalCapacity = capOverflow ? bucketLimit : Math.max(0, bucketLimit - 1);
     if (buckets.size < normalCapacity) {
       const created = makeEmptyBucket(capability, provider, model, featureTag);
       buckets.set(key, created);
       return { key, bucket: created };
     }
 
-    const overflowKey = makeBucketKey(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
-    const capOverflow = buckets.get(overflowKey);
     if (capOverflow) return { key: overflowKey, bucket: capOverflow };
     if (buckets.size < bucketLimit) {
       const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
       buckets.set(overflowKey, created);
       return { key: overflowKey, bucket: created };
     }
-    if (existingOverflowKey) {
-      return { key: existingOverflowKey, bucket: buckets.get(existingOverflowKey) };
+
+    // Reclaim a non-overflow slot from another capability by folding it into its own same-capability overflow
+    // so distinct capabilities (e.g. speech.tts chars vs speech.asr PCM bytes) NEVER share a bucket.
+    for (const [candidateKey, candidate] of buckets) {
+      if (candidate.model === OVERFLOW_TOKEN || candidate.capability === capability) continue;
+      if (isKeyPinnedBySnapshot(candidateKey)) continue;
+      const peerOverflowKey = makeBucketKey(candidate.capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
+      const peerOverflow = buckets.get(peerOverflowKey);
+      if (peerOverflow) {
+        mergeBucketInto(peerOverflow, candidate);
+        buckets.delete(candidateKey);
+        const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
+        buckets.set(overflowKey, created);
+        return { key: overflowKey, bucket: created };
+      }
     }
-    const firstKey = buckets.keys().next().value;
-    return { key: firstKey, bucket: buckets.get(firstKey) };
+
+    // All existing buckets are pinned by in-flight snapshots or already per-capability overflows:
+    // allocate this capability's own overflow bucket rather than cross-contaminating units/pricing.
+    const created = makeEmptyBucket(capability, 'unknown', OVERFLOW_TOKEN, OVERFLOW_TOKEN);
+    buckets.set(overflowKey, created);
+    return { key: overflowKey, bucket: created };
   }
 
   function record({
@@ -238,17 +265,21 @@ export function createCapabilityUsageTracker({ maxBuckets = 24, nowImpl = Date.n
 
 export async function trackDirectSpeechCall(
   usageTracker,
-  { capability = 'speech.tts', provider = 'unknown', model = '', featureTag = DEFAULT_FEATURE_TAG, units = 0, isFallbackError = null, nowImpl = Date.now } = {},
+  { capability = 'speech.tts', provider = 'unknown', model = '', featureTag = DEFAULT_FEATURE_TAG, units = 0, audioDurationMs = 0, isFallbackError = null, nowImpl = Date.now } = {},
   fn,
 ) {
   const startedAt = nowImpl();
+  const resolveDuration = (result) => {
+    if (typeof audioDurationMs === 'function') return toNonNegInt(audioDurationMs(result));
+    return toNonNegInt(audioDurationMs);
+  };
   try {
     const result = await fn();
-    usageTracker?.record?.({ capability, provider, model, featureTag, ok: true, units, latencyMs: Math.max(0, nowImpl() - startedAt) });
+    usageTracker?.record?.({ capability, provider, model, featureTag, ok: true, units, audioDurationMs: resolveDuration(result), latencyMs: Math.max(0, nowImpl() - startedAt) });
     return result;
   } catch (err) {
     if (typeof isFallbackError !== 'function' || !isFallbackError(err)) {
-      usageTracker?.record?.({ capability, provider, model, featureTag, ok: false, units, latencyMs: Math.max(0, nowImpl() - startedAt) });
+      usageTracker?.record?.({ capability, provider, model, featureTag, ok: false, units, audioDurationMs: resolveDuration(null), latencyMs: Math.max(0, nowImpl() - startedAt) });
     }
     throw err;
   }
