@@ -352,3 +352,38 @@ test('the three browser sub-shards form an exact disjoint union of --fast-stages
   assert.deepEqual(combined.sort(), fullBrowser, 'union of browser sub-shards must equal --fast-stages=browser');
   assert.deepEqual(webOnly, ['web-mobile-static', 'web-unit']);
 });
+
+test('build-stackchan-firmware workflow isolates release write permission and publishes binaries before manifest', () => {
+  const fwWorkflow = read('.github/workflows/build-stackchan-firmware.yml');
+  const [fwHeader, fwJobBody] = fwWorkflow.split(/^jobs:\n/m);
+  const fwJobs = new Map([...fwJobBody.matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w-]+:|(?![\s\S]))/gm)]
+    .map(([, name, config]) => [name, config]));
+
+  assert.deepEqual([...fwJobs.keys()], ['build-firmware', 'publish-release']);
+  assert.match(fwHeader, /^permissions:\n {2}contents: read$/m);
+  assert.match(fwHeader, /cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}/);
+
+  const buildJob = fwJobs.get('build-firmware');
+  assert.doesNotMatch(buildJob, /^ {4}permissions:/m, 'build-firmware container job must remain read-only');
+
+  const publishJob = fwJobs.get('publish-release');
+  assert.match(publishJob, /^ {4}needs: build-firmware$/m);
+  assert.match(publishJob, /^ {4}permissions:\n {6}contents: write$/m);
+  assert.match(publishJob, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(publishJob, /github\.event_name == 'push' \|\| \(github\.event_name == 'workflow_dispatch' && inputs\.publish_release == true\)/);
+  assert.match(publishJob, /!inputs\.ota_url/);
+  assert.match(publishJob, /ESP32_IMAGE_MAGIC = 0xE9/);
+  assert.match(publishJob, /Refusing to downgrade/);
+
+  const updateBranch = publishJob.split(/^\s+else$/m)[1] || '';
+  const binUploadIdx = updateBranch.indexOf('dist-firmware/stackchan-app.bin');
+  const manifestUploadIdx = updateBranch.indexOf('dist-firmware/firmware-manifest.json');
+  assert.ok(binUploadIdx >= 0 && manifestUploadIdx > binUploadIdx,
+    'update path must upload firmware binaries before firmware-manifest.json');
+
+  const createBranch = publishJob.split(/if \[ "\$ACTION" = "create" \]; then/)[1]?.split(/^\s+else$/m)[0] || '';
+  const createBinIdx = createBranch.indexOf('dist-firmware/stackchan-app.bin');
+  const createManifestIdx = createBranch.indexOf('dist-firmware/firmware-manifest.json');
+  assert.ok(createBinIdx >= 0 && createManifestIdx > createBinIdx,
+    'create path must upload firmware binaries before firmware-manifest.json');
+});
