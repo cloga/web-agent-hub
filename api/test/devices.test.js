@@ -1832,5 +1832,215 @@ test('AzureStorageStore._saveJsonRow chunks >28K device registries across Table 
   await assert.rejects(() => store.getDeviceRegistry(), /blob payload is missing/);
 });
 
+test('Hub persists bounded E2E telemetry across gateway restarts and merges across LAN/Cloud relays without leaking internal history (#1197)', async () => {
+  const store = new MemoryStore();
+  const baseMs = Date.parse('2026-12-29T08:00:00.000Z');
+  const makeRec = (offsetSec, overrides = {}) => ({
+    ts: new Date(baseMs + offsetSec * 1000).toISOString(),
+    ok: true,
+    vadMethod: 'silero',
+    asrProvider: 'volcengine',
+    model: 'deepseek-official/deepseek-flash',
+    speedPreset: 'fast',
+    executionMode: 'no_tools',
+    reasoningEffort: 'none',
+    ttsProvider: 'volcengine',
+    denoiseMs: 14,
+    sttMs: 320,
+    agentTtftMs: 380,
+    agentTotalMs: 920,
+    ttsFirstMs: 170,
+    ttfaMs: 950,
+    totalMs: 2150,
+    streamed: true,
+    spokenSentences: 2,
+    rawTranscript: 'SHOULD_BE_STRIPPED',
+    ...overrides,
+  });
+
+  // 1. LAN relay (dell-7400) records 2 turns via heartbeat
+  const rec1 = makeRec(10, { ttfaMs: 900, totalMs: 2000 });
+  const rec2 = makeRec(20, { ttfaMs: 1100, totalMs: 2400 });
+  const hbDell1 = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: baseMs + 25_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      telemetry: { turns: 2, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 1100, totalMs: 2400, ok: true, updatedAt: rec2.ts } },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' },
+        e2eTelemetry: { total: 2, ok: 2, failed: 0, streamedCount: 2, toolTurnCount: 0, recent: [rec2, rec1] },
+      },
+    },
+  });
+  assert.equal(hbDell1.ok, true);
+
+  // 2. dell-7400 restarts (hot-update) and heartbeats empty telemetry (turns: 0, total: 0, recent: [])
+  const hbDellRestart = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: baseMs + 35_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' },
+        e2eTelemetry: { total: 0, ok: 0, failed: 0, streamedCount: 0, toolTurnCount: 0, recent: [] },
+      },
+    },
+  });
+  assert.equal(hbDellRestart.ok, true);
+  // Persisted history survives restart and repopulates summary + lastTurn + turns; _e2eHistory is non-enumerable!
+  assert.equal(hbDellRestart.device.diagnostics.e2eTelemetry.total, 2);
+  assert.equal(hbDellRestart.device.diagnostics.e2eTelemetry.recent.length, 2);
+  assert.equal(hbDellRestart.device.diagnostics.e2eTelemetry.byPreset.fast.total, 2);
+  assert.equal(hbDellRestart.device.telemetry.turns, 2);
+  assert.equal(hbDellRestart.device.telemetry.lastTurn.ttfaMs, 1100);
+  assert.equal('rawTranscript' in hbDellRestart.device.diagnostics.e2eTelemetry.recent[0], false);
+  assert.equal(Object.keys(hbDellRestart.device).includes('_e2eHistory'), false);
+  assert.equal(JSON.stringify(hbDellRestart.device).includes('_e2eHistory'), false);
+
+  // 3. Cloud ACA (primary, relayMode='cloud') cold-starts with 0 turns -> projectLogicalDevices still shows dell-7400's 2 historical turns!
+  const hbCloudCold = await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-cloud',
+    now: baseMs + 40_000,
+    body: {
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      kind: 'stackchan',
+      role: 'device',
+      telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: null },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: false, denoiseBackend: 'highpass', vadAvailable: false, vadBackend: 'rms' },
+        e2eTelemetry: { total: 0, ok: 0, failed: 0, streamedCount: 0, toolTurnCount: 0, recent: [] },
+      },
+    },
+  });
+  assert.equal(hbCloudCold.ok, true);
+  const snapCloudCold = await store.getDeviceRegistry();
+  snapCloudCold.value.devices.stackchan.desiredConfig = { relayMode: 'cloud' };
+  await store.saveDeviceRegistry(snapCloudCold.etag, snapCloudCold.value);
+
+  const projCold = projectLogicalDevices(await listDevices(store, { now: baseMs + 42_000 }));
+  const scCold = projCold.devices[0];
+  assert.equal(scCold.relayMode, 'cloud');
+  assert.equal(scCold.diagnostics.e2eTelemetry.total, 2, 'cold cloud ACA should still surface persisted history from dell-7400');
+  assert.equal(scCold.telemetry.turns, 2);
+  assert.equal(scCold.telemetry.lastTurn.ttfaMs, 1100);
+  assert.equal(JSON.stringify(scCold).includes('_e2eHistory'), false);
+
+  // 4. Cloud ACA then completes 1 new turn -> merged cross-relay projection shows 3 total turns without duplicates
+  const rec3 = makeRec(50, { model: 'gemini-4-neon', speedPreset: 'deep', ttfaMs: 1800, totalMs: 4200, streamed: false });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-cloud',
+    now: baseMs + 55_000,
+    body: {
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      kind: 'stackchan',
+      role: 'device',
+      telemetry: { turns: 1, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 1800, totalMs: 4200, ok: true, updatedAt: rec3.ts } },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: false, denoiseBackend: 'highpass', vadAvailable: false, vadBackend: 'rms' },
+        e2eTelemetry: { total: 1, ok: 1, failed: 0, streamedCount: 0, toolTurnCount: 0, recent: [rec3] },
+      },
+    },
+  });
+  const projMerged = projectLogicalDevices(await listDevices(store, { now: baseMs + 56_000 }));
+  const scMerged = projMerged.devices[0];
+  assert.equal(scMerged.diagnostics.e2eTelemetry.total, 3);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.byModel['deepseek-official/deepseek-flash'].total, 2);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.byModel['gemini-4-neon'].total, 1);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.byPreset.fast.total, 2);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.byPreset.deep.total, 1);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.recent.length, 3);
+  assert.equal(scMerged.diagnostics.e2eTelemetry.recent[0].ttfaMs, 1800);
+  assert.equal(scMerged.telemetry.turns, 3);
+  assert.equal(scMerged.telemetry.lastTurn.ttfaMs, 1800);
+
+  // 5. History cap stays strictly bounded at 50 even after 70 distinct turns
+  for (let batch = 0; batch < 10; batch += 1) {
+    const batchRecs = Array.from({ length: 7 }, (_, j) => makeRec(100 + batch * 10 + j, { ttfaMs: 800 + batch * 10 + j }));
+    await recordDeviceHeartbeat(store, {
+      hostId: 'home-dell-7400-copilot',
+      now: baseMs + (200 + batch) * 1000,
+      body: {
+        deviceId: 'stackchan-dell-7400',
+        displayName: 'StackChan (dell-7400 LAN)',
+        kind: 'stackchan',
+        role: 'relay',
+        lanUrl: 'http://192.168.31.150:18790',
+        diagnostics: { e2eTelemetry: { total: batchRecs.length, ok: batchRecs.length, failed: 0, recent: batchRecs } },
+      },
+    });
+  }
+  const rawAfterCap = (await store.getDeviceRegistry()).value.devices['stackchan-dell-7400'];
+  assert.equal(rawAfterCap.e2eHistory.length, 50, 'persisted e2eHistory must stay strictly bounded at 50 records');
+
+  // 6. Active LAN relay with >=50 live turns MUST NOT drop newer turns from Cloud ACA; custom preset maps to byPreset.custom; __proto__ & control chars sanitized
+  const storeCross = new MemoryStore();
+  const lan50 = Array.from({ length: 50 }, (_, i) => makeRec(1000 + i, { speedPreset: 'custom', ttfaMs: 900 }));
+  await recordDeviceHeartbeat(storeCross, {
+    hostId: 'home-dell-7400-copilot',
+    now: baseMs + 2_000_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      telemetry: { turns: 56, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 900, totalMs: 2150, ok: true, updatedAt: lan50[49].ts } },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' },
+        e2eTelemetry: { total: 56, ok: 56, failed: 0, streamedCount: 56, toolTurnCount: 0, recent: lan50.slice(-8).reverse() },
+      },
+    },
+  });
+  const cloudNewer = makeRec(1200, {
+    model: 'gemini-4-neon',
+    speedPreset: '',
+    ttfaMs: 1999,
+    totalMs: 4100,
+    error: 'bad\r\n\x1b[31merr',
+  });
+  await recordDeviceHeartbeat(storeCross, {
+    hostId: 'stackchan-cloud',
+    now: baseMs + 2_000_000,
+    body: {
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      kind: 'stackchan',
+      role: 'device',
+      telemetry: { turns: 1, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 1999, totalMs: 4100, ok: true, updatedAt: cloudNewer.ts } },
+      diagnostics: {
+        e2eTelemetry: {
+          total: 1,
+          ok: 1,
+          failed: 0,
+          byModel: JSON.parse('{"__proto__":{"model":"evil","total":99},"constructor":{"model":"evil2","total":99}}'),
+          recent: [cloudNewer, makeRec(1190, { model: '__proto__', ttfaMs: 1200 }), { ts: 12345, ok: true, model: { nested: 'obj' }, ttfaMs: 500 }],
+        },
+      },
+    },
+  });
+  const projCross = projectLogicalDevices(await listDevices(storeCross, { now: baseMs + 2_001_000 }));
+  const scCross = projCross.devices[0];
+  assert.equal(scCross.diagnostics.e2eTelemetry.recent[0].ttfaMs, 1999, 'newer Cloud ACA turn must appear even when active LAN relay reports liveTotal >= 50');
+  assert.equal(scCross.telemetry.lastTurn.ttfaMs, 1999, 'lastTurn must advance to newer Cloud ACA turn');
+  assert.ok(scCross.diagnostics.e2eTelemetry.byPreset.custom, 'custom/empty presets must bucket under byPreset.custom');
+  assert.equal(scCross.diagnostics.e2eTelemetry.byPreset.default, undefined, 'must never emit byPreset.default');
+  assert.equal(Object.getPrototypeOf(scCross.diagnostics.e2eTelemetry.byModel), Object.prototype, '__proto__ key must not mutate prototype');
+  assert.equal(Object.prototype.hasOwnProperty.call(scCross.diagnostics.e2eTelemetry.byModel, 'constructor'), false);
+  assert.equal(/[\x00-\x1f\x7f]/.test(scCross.diagnostics.e2eTelemetry.recent[0].error || ''), false, 'control chars must be stripped');
+  assert.equal(scCross.diagnostics.e2eTelemetry.recent.some((r) => r.model === '[object Object]'), false, 'non-string model/ts must be rejected');
+});
+
 
 
