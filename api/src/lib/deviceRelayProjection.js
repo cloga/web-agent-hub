@@ -1,14 +1,7 @@
 'use strict';
 
-const {
-  sanitizeLatencySeries,
-  sanitizeE2eRecentRecord,
-  sanitizeE2eTelemetry,
-  buildE2eDedupKey,
-  mergeE2eHistory,
-  resolveEffectiveE2eTelemetry,
-  mergeEffectiveTelemetry,
-} = require('./deviceE2eTelemetry');
+const { sanitizeLatencySeries, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
+const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -386,7 +379,8 @@ function sanitizeDeviceDiagnostics(raw) {
   const voiceprints = sanitizeVoiceprints(raw.voiceprints);
   const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit);
   const recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
-  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered) return null;
+  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth);
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth) return null;
   return {
     ...(audioFrontend ? { audioFrontend } : {}),
     ...(lastDiagnostics ? { lastDiagnostics } : {}),
@@ -395,13 +389,14 @@ function sanitizeDeviceDiagnostics(raw) {
     ...(voiceprints ? { voiceprints } : {}),
     ...(asrCircuit ? { asrCircuit } : {}),
     ...(recentFiltered ? { recentFiltered } : {}),
+    ...(hardwareHealth ? { hardwareHealth } : {}),
   };
 }
 
 function sanitizeHeartbeatDiagnostics(body) {
   if (!isPlainObjectLocal(body)) return null;
   const base = isPlainObjectLocal(body.diagnostics) ? { ...body.diagnostics } : {};
-  for (const key of ['audioFrontend', 'voiceprints', 'asrCircuit', 'recentFiltered']) {
+  for (const key of ['audioFrontend', 'voiceprints', 'asrCircuit', 'recentFiltered', 'hardwareHealth']) {
     if (base[key] === undefined && body[key] !== undefined) base[key] = body[key];
   }
   return sanitizeDeviceDiagnostics(base);
@@ -640,8 +635,9 @@ function projectLogicalDevices(rawDevices) {
       mergedE2eHistory,
       { hasExternalRecords },
     );
-    const effectiveDiagnostics = effectiveE2e
-      ? { ...(baseDiagnostics || {}), e2eTelemetry: effectiveE2e }
+    const logicalHw = resolveLogicalHardwareHealth(baseDiagnostics, allSources);
+    const effectiveDiagnostics = (effectiveE2e || logicalHw)
+      ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}) }
       : baseDiagnostics;
     const effectiveTelemetry = mergeEffectiveTelemetry(baseTelemetry, effectiveE2e);
 

@@ -412,6 +412,11 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     finalizeClose(1006, '');
   });
 
+  socket.on('end', () => {
+    if (!socket.destroyed) socket.destroy();
+    finalizeClose(1006, '');
+  });
+
   socket.on('close', () => {
     finalizeClose(1006, '');
   });

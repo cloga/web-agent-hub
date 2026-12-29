@@ -1,0 +1,433 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import {
+  normalizeResetReason,
+  classifyHardwareHealthDiagnosis,
+  createDeviceHealthStore,
+} from '../src/deviceHealth.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { encodeWsFrame } from '../src/wsServer.mjs';
+import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+
+function connectWsClient({ port, path: reqPath = '/ws?deviceId=dc:b4:d9:77:28:7c' }) {
+  return new Promise((resolve, reject) => {
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const socket = net.connect(port, '127.0.0.1');
+    const emitter = new EventEmitter();
+    const textMessages = [];
+    let upgraded = false;
+    let recvBuf = Buffer.alloc(0);
+    let closed = false;
+
+    const parseFrames = () => {
+      while (recvBuf.length >= 2) {
+        const opcode = recvBuf[0] & 0x0f;
+        let len = recvBuf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (recvBuf.length < 4) return;
+          len = recvBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (recvBuf.length < 10) return;
+          len = Number(recvBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (recvBuf.length < offset + len) return;
+        const payload = recvBuf.subarray(offset, offset + len);
+        recvBuf = recvBuf.subarray(offset + len);
+        if (opcode === 0x1) {
+          const parsed = JSON.parse(payload.toString('utf8'));
+          textMessages.push(parsed);
+          emitter.emit('json', parsed);
+        } else if (opcode === 0x8) {
+          closed = true;
+        }
+      }
+    };
+
+    socket.on('connect', () => {
+      socket.write([
+        `GET ${reqPath} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+      ].join('\r\n') + '\r\n\r\n');
+    });
+    socket.on('data', (chunk) => {
+      recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+      if (!upgraded) {
+        const idx = recvBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        upgraded = true;
+        recvBuf = recvBuf.subarray(idx + 4);
+        resolve({
+          socket,
+          textMessages,
+          sendJson(obj) {
+            socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
+          },
+          waitForJson(pred, timeoutMs = 3000) {
+            const existing = textMessages.find(pred);
+            if (existing) return Promise.resolve(existing);
+            return new Promise((res, rej) => {
+              const t = setTimeout(() => { emitter.off('json', onMsg); rej(new Error('waitForJson timeout')); }, timeoutMs);
+              const onMsg = (m) => { if (pred(m)) { clearTimeout(t); emitter.off('json', onMsg); res(m); } };
+              emitter.on('json', onMsg);
+            });
+          },
+          close(code = 1000) {
+            if (!closed && !socket.destroyed) {
+              const p = Buffer.alloc(2);
+              p.writeUInt16BE(code, 0);
+              socket.write(encodeWsFrame(0x8, p, { masked: true }));
+              socket.end();
+            }
+            socket.destroy();
+          },
+        });
+        parseFrames();
+      } else {
+        parseFrames();
+      }
+    });
+    socket.on('error', reject);
+  });
+}
+
+test('build-release.mjs includes src/deviceHealth.mjs in GATEWAY_BUNDLE_FILES', () => {
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/deviceHealth.mjs'));
+});
+
+test('normalizeResetReason maps ESP-IDF names and numeric codes including brownout, pwr_glitch, and watchdogs', () => {
+  assert.equal(normalizeResetReason('brownout', null), 'brownout');
+  assert.equal(normalizeResetReason('ESP_RST_BROWNOUT', null), 'brownout');
+  assert.equal(normalizeResetReason('', 9), 'brownout');
+  assert.equal(normalizeResetReason('unknown', 14), 'pwr_glitch');
+  assert.equal(normalizeResetReason('', 4), 'panic');
+  assert.equal(normalizeResetReason('', 6), 'task_wdt');
+  assert.equal(normalizeResetReason('', 1), 'poweron');
+  assert.equal(normalizeResetReason('', 3), 'sw');
+});
+
+test('classifyHardwareHealthDiagnosis distinguishes power_brownout, firmware_crash, wifi_weak, battery_low, relay_unstable, and healthy', () => {
+  const brownout = classifyHardwareHealthDiagnosis({
+    wifiRssi: -52,
+    batteryLevel: 18,
+    batteryCharging: false,
+    resetReason: 'brownout',
+    otaChecks24h: 5,
+  });
+  assert.equal(brownout.code, 'power_brownout');
+  assert.equal(brownout.status, 'critical');
+
+  const crash = classifyHardwareHealthDiagnosis({
+    wifiRssi: -55,
+    batteryLevel: 90,
+    batteryCharging: true,
+    resetReason: 'task_wdt',
+  });
+  assert.equal(crash.code, 'firmware_crash');
+  assert.equal(crash.status, 'critical');
+
+  const weakWifi = classifyHardwareHealthDiagnosis({
+    wifiRssi: -82,
+    batteryLevel: 85,
+    batteryCharging: true,
+    resetReason: 'poweron',
+    pingTimeouts24h: 3,
+  });
+  assert.equal(weakWifi.code, 'wifi_weak');
+  assert.equal(weakWifi.status, 'warn');
+
+  const weakByLoss = classifyHardwareHealthDiagnosis({
+    wifiRssi: -64,
+    batteryLevel: 85,
+    batteryCharging: true,
+    resetReason: 'poweron',
+    pingLossPct: 40,
+    pingTimeouts24h: 2,
+  });
+  assert.equal(weakByLoss.code, 'wifi_weak');
+
+  const relayBad = classifyHardwareHealthDiagnosis({
+    wifiRssi: -50,
+    batteryLevel: 95,
+    batteryCharging: true,
+    resetReason: 'poweron',
+    relayUpdateState: 'rolled_back',
+  });
+  assert.equal(relayBad.code, 'relay_unstable');
+
+  const lowBat = classifyHardwareHealthDiagnosis({
+    wifiRssi: -55,
+    batteryLevel: 15,
+    batteryCharging: false,
+    resetReason: 'poweron',
+  });
+  assert.equal(lowBat.code, 'battery_low');
+
+  const healthy = classifyHardwareHealthDiagnosis({
+    wifiRssi: -52,
+    batteryLevel: 92,
+    batteryCharging: true,
+    resetReason: 'poweron',
+    pingLossPct: 0,
+    pingTimeouts24h: 0,
+    abnormalDisconnects24h: 0,
+  });
+  assert.equal(healthy.code, 'healthy');
+  assert.equal(healthy.status, 'ok');
+});
+
+test('createDeviceHealthStore persists OTA, MCP status, and WS disconnects across restarts and computes 24h counters', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-health-store-'));
+  const logFile = path.join(tmpDir, 'stackchan-device-health.jsonl');
+  try {
+    let clock = Date.parse('2026-12-30T00:00:00.000Z');
+    const store1 = createDeviceHealthStore({ logFile, nowImpl: () => clock });
+    store1.recordOtaCheck({
+      deviceId: 'dc:b4:d9:77:28:7c',
+      firmwareVersion: '1.6.2.15',
+      rssi: -79,
+      channel: 6,
+      ssid: 'HomeWiFi',
+      ip: '192.168.31.81',
+      battery: { level: 74, charging: false, discharging: true },
+      resetReason: 'brownout',
+      resetReasonCode: 9,
+      uptimeS: 4,
+      freeHeap: 148000,
+      minFreeHeap: 112000,
+    });
+    clock += 10_000;
+    store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1001, reason: 'Ping timeout' });
+    clock += 5_000;
+    store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1006, reason: '' });
+    clock += 5_000;
+    store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1000, reason: 'sleep', isSleep: true });
+
+    const snap1 = store1.getSnapshot();
+    assert.equal(snap1.wifiRssi, -79);
+    assert.equal(snap1.wifiChannel, 6);
+    assert.equal(snap1.batteryLevel, 74);
+    assert.equal(snap1.batteryCharging, false);
+    assert.equal(snap1.batteryDischarging, true);
+    assert.equal(snap1.resetReason, 'brownout');
+    assert.equal(snap1.resetReasonCode, 9);
+    assert.equal(snap1.counts24h.otaChecks, 1);
+    assert.equal(snap1.counts24h.pingTimeouts, 1);
+    assert.equal(snap1.counts24h.abnormalDisconnects, 1);
+    assert.equal(snap1.counts24h.normalDisconnects, 1);
+    assert.equal(snap1.diagnosis.code, 'power_brownout');
+
+    // Reload from disk in a fresh store (simulates supervisor hot-update restart)
+    const store2 = createDeviceHealthStore({ logFile, nowImpl: () => clock + 1000 });
+    const snap2 = store2.getSnapshot();
+    assert.equal(snap2.wifiRssi, -79);
+    assert.equal(snap2.resetReason, 'brownout');
+    assert.equal(snap2.batteryLevel, 74);
+    assert.equal(snap2.counts24h.otaChecks, 1);
+    assert.equal(snap2.counts24h.pingTimeouts, 1);
+    assert.equal(snap2.counts24h.abnormalDisconnects, 1);
+    assert.equal(snap2.diagnosis.code, 'power_brownout');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, and WS disconnect reasons into diagnostics.hardwareHealth', async () => {
+  const gw = createStackChanGateway({
+    port: 0,
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    healthProbeInitialDelayMs: 25,
+    healthProbeIntervalMs: 60_000,
+    logger: { info() {}, warn() {}, error() {}, log() {}, debug() {} },
+  });
+  const addr = await gw.start();
+  try {
+    // 1. POST /xiaozhi/ota/ with Board::GetSystemInfoJson() including RSSI, battery, esp_reset_reason
+    const otaBody = JSON.stringify({
+      version: 2,
+      minimum_free_heap_size: '120000',
+      application: { version: '1.6.2.15' },
+      system: { reset_reason: 'brownout', reset_reason_code: 9, uptime_s: 3, free_heap: 165000, min_free_heap: 120000 },
+      battery: { level: 19, charging: false, discharging: true },
+      board: { ssid: 'Office24G', rssi: -78, channel: 11, ip: '192.168.31.81', mac: 'dc:b4:d9:77:28:7c' },
+    });
+    const otaStatus = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: addr.port,
+        path: '/xiaozhi/ota/',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(otaBody),
+          'Device-Id': 'dc:b4:d9:77:28:7c',
+        },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end(otaBody);
+    });
+    assert.equal(otaStatus, 200);
+
+    const afterOta = gw.getDiagnostics().hardwareHealth;
+    assert.equal(afterOta.wifiRssi, -78);
+    assert.equal(afterOta.wifiChannel, 11);
+    assert.equal(afterOta.batteryLevel, 19);
+    assert.equal(afterOta.resetReason, 'brownout');
+    assert.equal(afterOta.counts24h.otaChecks, 1);
+    assert.equal(afterOta.diagnosis.code, 'power_brownout');
+
+    // 2. Connect WS with MCP support and answer self.get_device_status -> live snapshot updates RSSI/battery/uptime
+    const dev = await connectWsClient({ port: addr.port, path: '/ws?deviceId=dc:b4:d9:77:28:7c' });
+    dev.sendJson({
+      type: 'hello',
+      version: 1,
+      features: { mcp: true },
+      audio_params: { format: 'pcm', sample_rate: 16000, channels: 1 },
+    });
+    await dev.waitForJson((m) => m.type === 'hello');
+    const statusReq = await dev.waitForJson(
+      (m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.get_device_status',
+      3000,
+    );
+    dev.sendJson({
+      type: 'mcp',
+      payload: {
+        jsonrpc: '2.0',
+        id: statusReq.payload.id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              battery: { level: 82, charging: true, discharging: false },
+              network: { type: 'wifi', ssid: 'Office24G', signal: 'strong', rssi: -54, channel: 11 },
+              system: { reset_reason: 'poweron', reset_reason_code: 1, uptime_s: 120, free_heap: 170000, min_free_heap: 130000 },
+            }),
+          }],
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const afterMcp = gw.getDiagnostics().hardwareHealth;
+    assert.equal(afterMcp.wifiRssi, -54);
+    assert.equal(afterMcp.batteryLevel, 82);
+    assert.equal(afterMcp.batteryCharging, true);
+    assert.equal(afterMcp.resetReason, 'poweron');
+    assert.equal(afterMcp.uptimeS, 120);
+    assert.equal(afterMcp.diagnosis.code, 'healthy');
+
+    // 3. Abrupt TCP drop without close frame -> counted as abnormalDisconnects
+    dev.socket.destroy();
+    await new Promise((r) => setTimeout(r, 40));
+    const afterDrop = gw.getDiagnostics().hardwareHealth;
+    assert.equal(afterDrop.counts24h.abnormalDisconnects, 1);
+  } finally {
+    await gw.stop();
+  }
+});
+
+test('Critic R1 regression: offline powered-off LAN ping failures never poison lanPingLossPct=100% or trap reconnected healthy devices in wifi_weak', () => {
+  let clock = Date.parse('2026-12-30T00:00:00.000Z');
+  const store = createDeviceHealthStore({ nowImpl: () => clock });
+  store.recordOtaCheck({
+    deviceId: 'dc:b4:d9:77:28:7c',
+    rssi: -50,
+    channel: 6,
+    battery: { level: 92, charging: true, discharging: false },
+    resetReason: 'poweron',
+    resetReasonCode: 1,
+  });
+  assert.equal(store.getSnapshot().diagnosis.code, 'healthy');
+
+  // Device powers off cleanly -> 3 offline pings fail (100% unreachable != Wi-Fi packet loss)
+  clock += 30_000;
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: false, rttMs: null });
+  const whilePoweredOff = store.getSnapshot();
+  assert.equal(whilePoweredOff.lanPingLossPct, null);
+  assert.equal(whilePoweredOff.diagnosis.code, 'healthy');
+
+  // Device wakes with strong Wi-Fi and reconnects -> stays healthy with null loss
+  clock += 30_000;
+  store.resetLanPing();
+  store.recordDeviceStatus({ rssi: -51, battery: { level: 95, charging: true }, resetReason: 'poweron' });
+  const afterReconnect = store.getSnapshot();
+  assert.equal(afterReconnect.lanPingLossPct, null);
+  assert.equal(afterReconnect.diagnosis.code, 'healthy');
+
+  // Contrast: reachable device with partial packet loss (2 ok, 2 fail = 50% loss) IS flagged wifi_weak
+  store.recordLanPing({ ok: true, rttMs: 12 });
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: true, rttMs: 28 });
+  store.recordLanPing({ ok: false, rttMs: null });
+  const partialLoss = store.getSnapshot();
+  assert.equal(partialLoss.lanPingLossPct, 50);
+  assert.equal(partialLoss.diagnosis.code, 'wifi_weak');
+
+  // Reconnecting clears stale partial loss immediately
+  store.resetLanPing();
+  const cleared = store.getSnapshot();
+  assert.equal(cleared.lanPingLossPct, null);
+  assert.equal(cleared.diagnosis.code, 'healthy');
+});
+
+test('Critic R1 regression: 1,440 60s device_status polls over 24h do not thrash compaction or truncate earlier 24h ota_check/disconnect counters across restart', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-health-24h-'));
+  const logFile = path.join(tmpDir, 'stackchan-device-health.jsonl');
+  try {
+    let clock = Date.parse('2026-12-30T00:00:00.000Z');
+    const store1 = createDeviceHealthStore({ logFile, nowImpl: () => clock });
+    for (let i = 0; i < 20; i += 1) {
+      clock += 1000;
+      store1.recordOtaCheck({ deviceId: 'dc:b4:d9:77:28:7c', rssi: -60, resetReason: 'poweron' });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      clock += 1000;
+      store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1006, reason: '' });
+    }
+    // Simulate 1,400 60-second device_status polls (~23.3 hours, all within the 24h window)
+    for (let i = 0; i < 1400; i += 1) {
+      clock += 60_000;
+      store1.recordDeviceStatus({
+        deviceId: 'dc:b4:d9:77:28:7c',
+        rssi: -58,
+        battery: { level: 88, charging: true, discharging: false },
+        resetReason: 'poweron',
+        uptimeS: 60 * (i + 1),
+      });
+    }
+
+    const beforeRestart = store1.getSnapshot();
+    assert.equal(beforeRestart.counts24h.otaChecks, 20);
+    assert.equal(beforeRestart.counts24h.abnormalDisconnects, 100);
+    const persistedLines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean).length;
+    assert.ok(persistedLines < 350, `throttled 24h log should stay compact, got ${persistedLines} lines`);
+
+    // Reload from disk in fresh store (simulates gateway restart) -> zero counter loss
+    const store2 = createDeviceHealthStore({ logFile, nowImpl: () => clock + 1000 });
+    const afterRestart = store2.getSnapshot();
+    assert.equal(afterRestart.counts24h.otaChecks, 20);
+    assert.equal(afterRestart.counts24h.abnormalDisconnects, 100);
+    assert.equal(afterRestart.wifiRssi, -58);
+    assert.equal(afterRestart.batteryLevel, 88);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

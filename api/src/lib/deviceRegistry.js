@@ -20,6 +20,7 @@ const {
   emitStackChanHeartbeatAnomalies,
 } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
+const { mergeHardwareHealth } = require('./deviceHealthProjection');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -467,7 +468,9 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
         }
       }
     }
-    const sanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
+    const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
+    const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, rawSanitizedDiagnostics?.hardwareHealth);
+    const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
     const cleanPublicUrl = sanitizePublicUrl(body?.publicUrl);
     const cleanEgressIp = cleanText(egressIp, 64) || cleanText(existing?.egressIp, 64);

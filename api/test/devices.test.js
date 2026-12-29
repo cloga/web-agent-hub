@@ -2593,5 +2593,113 @@ test('relay-only StackChan deployment (no legacy cloud primary) keeps preferred 
   assert.deepEqual(lanDiag.targetDeviceIds, ['stackchan-dell-7400'], 'online non-relay cloud primary must delegate lan-mode commands to preferred LAN relay');
 });
 
+test('device heartbeat sanitizes, retains, and projects diagnostics.hardwareHealth (Wi-Fi RSSI, battery, resetReason, diagnosis)', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-hw-health-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ 'home-dell-7400-copilot': 'dell-tok' }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const dellHeaders = { 'x-hub-host-id': 'home-dell-7400-copilot', 'x-hub-host-token': 'dell-tok' };
+  const sampleAt = new Date().toISOString();
+
+  const hb1 = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: sampleAt,
+          wifiRssi: -83,
+          wifiSignal: 'weak',
+          wifiChannel: 6,
+          batteryLevel: 16,
+          batteryCharging: false,
+          batteryDischarging: true,
+          resetReason: 'brownout',
+          resetReasonCode: 9,
+          uptimeS: 42,
+          freeHeap: 152000,
+          minFreeHeap: 118000,
+          lanPingRttMs: 14,
+          lanPingLossPct: 20,
+          counts24h: { otaChecks: 4, pingTimeouts: 2, abnormalDisconnects: 3, relayShutdowns: 1, normalDisconnects: 0 },
+          diagnosis: { status: 'critical', code: 'power_brownout', label: '欠压重启', summary: '检测到 ESP32 欠压重启 (brownout)' },
+          recentEvents: [{ at: sampleAt, kind: 'ota_check', resetReason: 'brownout', rssi: -83, batteryLevel: 16 }],
+          secretToken: 'must-strip',
+        },
+      },
+    }),
+  });
+  assert.equal(hb1.status, 200);
+
+  const listed1 = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed1.status, 200);
+  const hw1 = listed1.jsonBody.devices[0].diagnostics?.hardwareHealth;
+  assert.ok(hw1, 'GET /api/devices must project diagnostics.hardwareHealth');
+  assert.equal(hw1.wifiRssi, -83);
+  assert.equal(hw1.batteryLevel, 16);
+  assert.equal(hw1.batteryCharging, false);
+  assert.equal(hw1.resetReason, 'brownout');
+  assert.equal(hw1.resetReasonCode, 9);
+  assert.equal(hw1.lanPingRttMs, 14);
+  assert.equal(hw1.lanPingLossPct, 20);
+  assert.equal(hw1.counts24h.pingTimeouts, 2);
+  assert.equal(hw1.diagnosis.code, 'power_brownout');
+  assert.equal('secretToken' in hw1, false);
+
+  const hb2 = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: { audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' } },
+    }),
+  });
+  assert.equal(hb2.status, 200);
+  const listed2 = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed2.jsonBody.devices[0].diagnostics?.hardwareHealth?.resetReason, 'brownout');
+  assert.equal(listed2.jsonBody.devices[0].diagnostics?.hardwareHealth?.wifiRssi, -83);
+
+  // Fresh observed heartbeat with cleared lanPingLossPct=null must NOT backfill stale lanPingLossPct=20
+  const hb3 = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: new Date(Date.now() + 5000).toISOString(),
+          wifiRssi: -52,
+          wifiSignal: 'strong',
+          batteryLevel: 95,
+          batteryCharging: true,
+          resetReason: 'poweron',
+          lanPingRttMs: 8,
+          lanPingLossPct: null,
+          counts24h: { otaChecks: 1, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 },
+          diagnosis: { status: 'ok', code: 'healthy', label: '硬件与网络健康', summary: 'Wi-Fi -52 dBm' },
+        },
+      },
+    }),
+  });
+  assert.equal(hb3.status, 200);
+  const listed3 = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed3.jsonBody.devices[0].diagnostics?.hardwareHealth?.lanPingLossPct, null);
+  assert.equal(listed3.jsonBody.devices[0].diagnostics?.hardwareHealth?.diagnosis?.code, 'healthy');
+});
+
 
 

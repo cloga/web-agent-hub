@@ -34,7 +34,7 @@ export function sendJson(res, statusCode, payload, extraHeaders = null) {
 
 function drainOtaRequestBody(req, { maxBytes = 64 * 1024, timeoutMs = 2000 } = {}) {
   if (!req || typeof req.resume !== 'function' || req.readableEnded || req.complete) {
-    return Promise.resolve({ bytes: 0, currentVersion: '' });
+    return Promise.resolve({ bytes: 0, currentVersion: '', parsed: null });
   }
   return new Promise((resolve) => {
     const chunks = [];
@@ -49,13 +49,14 @@ function drainOtaRequestBody(req, { maxBytes = 64 * 1024, timeoutMs = 2000 } = {
       req.removeListener('close', finish);
       req.removeListener('error', finish);
       let currentVersion = '';
+      let parsed = null;
       if (chunks.length > 0 && total <= maxBytes) {
         try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           currentVersion = sanitizeLogField(parsed?.application?.version || parsed?.version || '', 32);
         } catch { /* ignore non-JSON body */ }
       }
-      resolve({ bytes: total, currentVersion });
+      resolve({ bytes: total, currentVersion, parsed });
     };
     const onData = (chunk) => {
       total += chunk.length;
@@ -402,11 +403,12 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   getCachedFirmware = null,
   getRelayRouting = null,
   onStandbyOtaRedirect = null,
+  onOtaTelemetry = null,
   logger = console,
 } = {}) {
   if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken, allowedMacSet, logger, endpoint: '/xiaozhi/ota/' })) return;
   const method = String(req.method || 'GET').toUpperCase();
-  const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '' };
+  const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '', parsed: null };
   const routing = typeof getRelayRouting === 'function' ? getRelayRouting() : null;
   const directDualEntryLan = isDirectDualEntryLanOta(req, { lanUrl, publicBaseUrl });
   if (routing?.otaStandby === true && (!publicBaseUrl || directDualEntryLan)) {
@@ -422,6 +424,9 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
       relayMode: routing.relayMode || 'lan',
       selectedRelayHostId: routing.selectedRelayHostId || '',
     }, { 'Cache-Control': 'no-store', Connection: 'close' });
+  }
+  if (method === 'POST' && bodyMeta.parsed && typeof onOtaTelemetry === 'function') {
+    try { onOtaTelemetry(bodyMeta.parsed, { deviceId: sanitizeLogField(req.headers['device-id'] || '', 32), ip: formatClientAddr(req) }); } catch { /* ignore */ }
   }
   let wsUrl = '';
   let httpOrigin = '';

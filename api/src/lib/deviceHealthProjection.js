@@ -1,0 +1,219 @@
+'use strict';
+
+const ALLOWED_SIGNALS = new Set(['strong', 'medium', 'weak']);
+const ALLOWED_DIAG_STATUS = new Set(['ok', 'warn', 'critical', 'unknown']);
+const ALLOWED_DIAG_CODES = new Set([
+  'power_brownout', 'firmware_crash', 'wifi_weak', 'relay_unstable', 'battery_low', 'healthy', 'unknown',
+]);
+const ALLOWED_RESET_REASONS = new Set([
+  'unknown', 'poweron', 'ext', 'sw', 'panic', 'int_wdt', 'task_wdt', 'wdt',
+  'deepsleep', 'brownout', 'sdio', 'usb', 'jtag', 'efuse', 'pwr_glitch', 'cpu_lockup',
+]);
+const ALLOWED_EVENT_KINDS = new Set(['ota_check', 'device_status', 'disconnect']);
+const ALLOWED_BUCKETS = new Set(['sleep_normal', 'relay_shutdown', 'ping_timeout', 'tcp_abnormal']);
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function cleanText(raw, maxLen = 120) {
+  return typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
+}
+
+function sanitizeIso(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+}
+
+function sanitizeBoundedInt(raw, min, max) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const r = Math.round(n);
+  return r >= min && r <= max ? r : null;
+}
+
+function sanitizeHardwareHealth(raw) {
+  if (!isPlainObject(raw)) return null;
+  const wifiRssi = sanitizeBoundedInt(raw.wifiRssi, -120, 0);
+  const rawSig = cleanText(raw.wifiSignal, 16).toLowerCase();
+  const wifiSignal = ALLOWED_SIGNALS.has(rawSig) ? rawSig : '';
+  const wifiChannel = sanitizeBoundedInt(raw.wifiChannel, 1, 200);
+  const batteryLevel = sanitizeBoundedInt(raw.batteryLevel, 0, 100);
+  const batteryCharging = typeof raw.batteryCharging === 'boolean' ? raw.batteryCharging : null;
+  const batteryDischarging = typeof raw.batteryDischarging === 'boolean' ? raw.batteryDischarging : null;
+  const rawReset = cleanText(raw.resetReason, 32).toLowerCase();
+  const resetReason = ALLOWED_RESET_REASONS.has(rawReset) ? rawReset : '';
+  const resetReasonCode = sanitizeBoundedInt(raw.resetReasonCode, 0, 32);
+  const uptimeS = sanitizeBoundedInt(raw.uptimeS, 0, 365 * 86400);
+  const freeHeap = sanitizeBoundedInt(raw.freeHeap, 0, 64 * 1024 * 1024);
+  const minFreeHeap = sanitizeBoundedInt(raw.minFreeHeap, 0, 64 * 1024 * 1024);
+  const lanPingRttMs = sanitizeBoundedInt(raw.lanPingRttMs, 0, 10_000);
+  const lanPingLossPct = sanitizeBoundedInt(raw.lanPingLossPct, 0, 100);
+
+  const c = isPlainObject(raw.counts24h) ? raw.counts24h : {};
+  const counts24h = {
+    otaChecks: sanitizeBoundedInt(c.otaChecks, 0, 100_000) ?? 0,
+    pingTimeouts: sanitizeBoundedInt(c.pingTimeouts, 0, 100_000) ?? 0,
+    abnormalDisconnects: sanitizeBoundedInt(c.abnormalDisconnects, 0, 100_000) ?? 0,
+    relayShutdowns: sanitizeBoundedInt(c.relayShutdowns, 0, 100_000) ?? 0,
+    normalDisconnects: sanitizeBoundedInt(c.normalDisconnects, 0, 100_000) ?? 0,
+  };
+
+  let lastDisconnect = null;
+  if (isPlainObject(raw.lastDisconnect)) {
+    const ldAt = sanitizeIso(raw.lastDisconnect.at);
+    const ldBucket = cleanText(raw.lastDisconnect.bucket, 32).toLowerCase();
+    if (ldAt || ALLOWED_BUCKETS.has(ldBucket)) {
+      lastDisconnect = {
+        at: ldAt,
+        code: sanitizeBoundedInt(raw.lastDisconnect.code, 0, 4999),
+        reason: cleanText(raw.lastDisconnect.reason, 80),
+        bucket: ALLOWED_BUCKETS.has(ldBucket) ? ldBucket : 'tcp_abnormal',
+      };
+    }
+  }
+
+  let diagnosis = null;
+  if (isPlainObject(raw.diagnosis)) {
+    const st = cleanText(raw.diagnosis.status, 16).toLowerCase();
+    const code = cleanText(raw.diagnosis.code, 32).toLowerCase();
+    if (ALLOWED_DIAG_STATUS.has(st) && ALLOWED_DIAG_CODES.has(code)) {
+      diagnosis = {
+        status: st,
+        code,
+        label: cleanText(raw.diagnosis.label, 48),
+        summary: cleanText(raw.diagnosis.summary, 200),
+      };
+    }
+  }
+
+  const recentEvents = Array.isArray(raw.recentEvents)
+    ? raw.recentEvents.slice(0, 10).map((ev) => {
+      if (!isPlainObject(ev)) return null;
+      const kind = cleanText(ev.kind, 24).toLowerCase();
+      if (!ALLOWED_EVENT_KINDS.has(kind)) return null;
+      const rssi = sanitizeBoundedInt(ev.rssi, -120, 0);
+      const battery = sanitizeBoundedInt(ev.batteryLevel, 0, 100);
+      const rr = cleanText(ev.resetReason, 32).toLowerCase();
+      const bucket = cleanText(ev.bucket, 32).toLowerCase();
+      const code = sanitizeBoundedInt(ev.code, 0, 4999);
+      return {
+        at: sanitizeIso(ev.at),
+        kind,
+        ...(rssi !== null ? { rssi } : {}),
+        ...(battery !== null ? { batteryLevel: battery } : {}),
+        ...(ALLOWED_RESET_REASONS.has(rr) ? { resetReason: rr } : {}),
+        ...(ALLOWED_BUCKETS.has(bucket) ? { bucket } : {}),
+        ...(code !== null ? { code } : {}),
+      };
+    }).filter(Boolean)
+    : [];
+
+  const updatedAt = sanitizeIso(raw.updatedAt);
+  const relayStartedAt = sanitizeIso(raw.relayStartedAt);
+  const hasAny = Boolean(
+    updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || batteryLevel !== null
+    || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
+    || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0,
+  );
+  if (!hasAny) return null;
+
+  return {
+    updatedAt,
+    deviceId: cleanText(raw.deviceId, 48),
+    firmwareVersion: cleanText(raw.firmwareVersion, 40),
+    wifiRssi,
+    wifiSignal,
+    wifiChannel,
+    wifiSsid: cleanText(raw.wifiSsid, 48),
+    deviceIp: cleanText(raw.deviceIp, 48),
+    batteryLevel,
+    batteryCharging,
+    batteryDischarging,
+    resetReason,
+    resetReasonCode,
+    uptimeS,
+    freeHeap,
+    minFreeHeap,
+    lanPingRttMs,
+    lanPingLossPct,
+    relayStartedAt,
+    counts24h,
+    lastDisconnect,
+    diagnosis,
+    recentEvents,
+  };
+}
+
+function hasHardwareHealthObservation(hw) {
+  if (!hw) return false;
+  return Boolean(
+    hw.wifiRssi !== null || hw.wifiSignal || hw.batteryLevel !== null || hw.resetReason
+    || hw.lanPingRttMs !== null || hw.lastDisconnect
+    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0)),
+  );
+}
+
+function mergeHardwareHealth(existingRaw, incomingRaw) {
+  const existing = sanitizeHardwareHealth(existingRaw);
+  const incoming = sanitizeHardwareHealth(incomingRaw);
+  if (!incoming) return existing;
+  if (!existing) return incoming;
+  if (!hasHardwareHealthObservation(incoming) && hasHardwareHealthObservation(existing)) {
+    return {
+      ...existing,
+      relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
+    };
+  }
+  return {
+    ...existing,
+    ...incoming,
+    updatedAt: incoming.updatedAt || existing.updatedAt,
+    deviceId: incoming.deviceId || existing.deviceId,
+    firmwareVersion: incoming.firmwareVersion || existing.firmwareVersion,
+    wifiRssi: incoming.wifiRssi !== null ? incoming.wifiRssi : existing.wifiRssi,
+    wifiSignal: incoming.wifiSignal || existing.wifiSignal,
+    wifiChannel: incoming.wifiChannel !== null ? incoming.wifiChannel : existing.wifiChannel,
+    wifiSsid: incoming.wifiSsid || existing.wifiSsid,
+    deviceIp: incoming.deviceIp || existing.deviceIp,
+    batteryLevel: incoming.batteryLevel !== null ? incoming.batteryLevel : existing.batteryLevel,
+    batteryCharging: incoming.batteryCharging !== null ? incoming.batteryCharging : existing.batteryCharging,
+    batteryDischarging: incoming.batteryDischarging !== null ? incoming.batteryDischarging : existing.batteryDischarging,
+    resetReason: incoming.resetReason || existing.resetReason,
+    resetReasonCode: incoming.resetReasonCode !== null ? incoming.resetReasonCode : existing.resetReasonCode,
+    uptimeS: incoming.uptimeS !== null ? incoming.uptimeS : existing.uptimeS,
+    freeHeap: incoming.freeHeap !== null ? incoming.freeHeap : existing.freeHeap,
+    minFreeHeap: incoming.minFreeHeap !== null ? incoming.minFreeHeap : existing.minFreeHeap,
+    lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
+    lanPingLossPct: incoming.lanPingLossPct,
+    relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
+    lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
+    diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (existing.diagnosis || incoming.diagnosis),
+    recentEvents: incoming.recentEvents.length > 0 ? incoming.recentEvents : existing.recentEvents,
+  };
+}
+
+function resolveLogicalHardwareHealth(baseDiag, allSources) {
+  let best = sanitizeHardwareHealth(baseDiag?.hardwareHealth);
+  for (const src of (Array.isArray(allSources) ? allSources : [])) {
+    const candidate = sanitizeHardwareHealth(src?.diagnostics?.hardwareHealth);
+    if (!candidate) continue;
+    if (!best || (!hasHardwareHealthObservation(best) && hasHardwareHealthObservation(candidate))) {
+      best = candidate;
+    } else if (hasHardwareHealthObservation(candidate) && candidate.updatedAt > (best.updatedAt || '')) {
+      best = mergeHardwareHealth(best, candidate);
+    }
+  }
+  return best;
+}
+
+module.exports = {
+  sanitizeHardwareHealth,
+  hasHardwareHealthObservation,
+  mergeHardwareHealth,
+  resolveLogicalHardwareHealth,
+};

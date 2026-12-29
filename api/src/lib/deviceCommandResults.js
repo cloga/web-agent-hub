@@ -1,6 +1,7 @@
 'use strict';
 
 const { sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
+const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
 
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
@@ -93,6 +94,7 @@ function sanitizeDiagnosticsPayload(raw) {
           : [],
       },
     } : {}),
+    ...(sanitizeHardwareHealth(raw.hardwareHealth) ? { hardwareHealth: sanitizeHardwareHealth(raw.hardwareHealth) } : {}),
     recentLogs,
   };
   try {
