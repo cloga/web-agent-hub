@@ -33,7 +33,7 @@ export function buildAskHostReadonlyTool(bridge, {
 
   return {
     name: 'ask_host_readonly',
-    description: 'Directly ask another accessible online host a read-only question (1-hop peer-to-peer, strictly readonly & zero write permissions, bypassing Chief). Prefer device_get_diagnostics or get_host_telemetry for structured telemetry/logs first; use ask_host_readonly when semantic inspection on the target host is needed.',
+    description: 'Directly ask another accessible online host a read-only question (1-hop peer-to-peer, strictly readonly & zero write permissions, bypassing Chief). The target host can read files and run safe allowlisted zero-shell diagnostics (inspect_host_readonly: binary versions, systemd/service status & redacted logs, allowlisted .env key names without values, directory metadata, listening ports, redacted process list, host resources). Prefer device_get_diagnostics or get_host_telemetry for structured telemetry/logs first; use ask_host_readonly when deeper read-only host inspection is needed.',
     parameters: {
       type: 'object',
       additionalProperties: false,

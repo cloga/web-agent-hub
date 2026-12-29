@@ -83,6 +83,12 @@ export function isAdoMcpServer(name) {
 
 export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_project']);
 
+export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly']);
+
+export function isReadonlyDiagnosticTool(name) {
+  return READONLY_DIAGNOSTIC_TOOLS.has(String(name || '').trim().toLowerCase());
+}
+
 export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'get_global_directory',
   'get_project_directory',
@@ -165,12 +171,14 @@ export function isRestrictedToolMode({ executionMode, localEditPolicy } = {}) {
     || isSuperMasterRestrictedLocalEditPolicy(localEditPolicy);
 }
 
-export function toolPolicyPrompt({ executionMode, localEditPolicy } = {}) {
+export function toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics = false } = {}) {
   if (executionMode === 'no_tools') {
     return 'No-tools game isolation: no tools, skills, agents, shell commands, or file access are available. Answer directly.';
   }
   if (!isRestrictedToolMode({ executionMode, localEditPolicy })) return '';
-  const base = 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search or read-only MCP tools. '
+  const base = 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search'
+    + (allowReadonlyDiagnostics ? ', inspect_host_readonly (allowlisted zero-shell host diagnostics), ' : ' ')
+    + 'or read-only MCP tools. '
     + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '
     + 'A denied tool call is not a cancelled task: continue this turn using read-only tools.';
   return isSuperMasterRestrictedLocalEditPolicy(localEditPolicy)
@@ -184,6 +192,9 @@ export function isPermissionAllowedUnderLocalEditPolicy(req = {}, localEditPolic
   const serverName = String(req.serverName || '').trim().toLowerCase();
   if (req.readOnly === false || req.managedApprovalRequired === true || req.requestSandboxBypass === true) return false;
   if (UNSAFE_READONLY_TOOL_RE.test(kind) || READONLY_EXCLUDED_TOOLS.includes(kind)) return false;
+  if (READONLY_DIAGNOSTIC_TOOLS.has(name)) {
+    return (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.registeredHubTool === true;
+  }
   if (SUPER_MASTER_PROJECT_TOOLS.has(name)) {
     if (kind !== 'mcp' || !serverName) {
       return kind === 'custom-tool' && !req.serverName && req.registeredHubTool === true;

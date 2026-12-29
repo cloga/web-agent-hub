@@ -190,6 +190,8 @@ test('Layer 3: direct worker-to-worker readonly ask enforces auth, ACL, no-self-
   assert.equal(sent[0].group, 'host:host-b');
   assert.equal(sent[0].message.payload.executionMode, 'readonly');
   assert.equal(sent[0].message.payload.allowWrite, false);
+  assert.equal(sent[0].message.payload.purpose, 'direct_readonly_ask');
+  assert.match(sent[0].message.payload.prompt, /inspect_host_readonly/);
   assert.equal(sent[0].message.payload.hopCount, 1);
   assert.equal(sent[0].message.payload.timeoutMs, 50_000);
 

@@ -15,12 +15,12 @@ import { createDshControlPlaneInfo } from './controlPlane.mjs';
 import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
 import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
-import { isAdoMcpTool, isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
+import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.137';
+export const RUNTIME_VERSION = '0.2.138';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -555,7 +555,8 @@ export function createCordisRunner(ctx) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
             }
             if (active && isRestrictedToolMode(active)
-              && (active.executionMode === 'no_tools' || !isDshReadonlyTool(toolName))) {
+              && (active.executionMode === 'no_tools'
+                || (!isDshReadonlyTool(toolName) && !(active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName))))) {
               return JSON.stringify({
                 ok: false,
                 code: 'READONLY_POLICY_DENIED',
@@ -839,7 +840,7 @@ export function createCordisRunner(ctx) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -874,10 +875,13 @@ export function createCordisRunner(ctx) {
       });
       let appliedSettings = { effectiveReasoningEffort: '', permissionResult: null };
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
+      const allowDiagAsk = isSuperMasterAsk && allowReadonlyDiagnostics === true;
       const allowedTool = (name) => executionMode !== 'no_tools'
-        && (isSuperMasterAsk ? isBuiltinReadTool(name) : isDshReadonlyTool(name));
-      const effectiveHubTools = isSuperMasterAsk || executionMode === 'no_tools' ? []
-        : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools);
+        && (isSuperMasterAsk ? (isBuiltinReadTool(name) || (allowDiagAsk && isReadonlyDiagnosticTool(name))) : isDshReadonlyTool(name));
+      const effectiveHubTools = executionMode === 'no_tools' ? []
+        : (isSuperMasterAsk
+          ? (allowDiagAsk ? hubTools.filter((spec) => spec && isReadonlyDiagnosticTool(spec.name)) : [])
+          : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools));
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
       let askHandle;
@@ -921,7 +925,11 @@ export function createCordisRunner(ctx) {
       try {
         return await pending;
       } finally {
-        if (isSuperMasterAsk) activeAsks.delete(pending);
+        if (isSuperMasterAsk) {
+          activeAsks.delete(pending);
+          for (const entry of (registeredHubTools.get(dshSessionId)?.values() || [])) if (typeof entry?.dispose === 'function') entry.dispose();
+          registeredHubTools.delete(dshSessionId);
+        }
         // A live agent can outlast this runner during a by-turn runtime upgrade.
         const registry = registeredHubTools.get(dshSessionId);
         for (const tool of boundTools) {
@@ -1218,7 +1226,7 @@ export function createCordisRunner(ctx) {
           });
         };
         const activeTurn = {
-          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
+          sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
           ownsTool: (spec) => !signal.aborted && !nativeEnded && ownNativeTurn !== undefined
@@ -1233,7 +1241,7 @@ export function createCordisRunner(ctx) {
           activeByDshSession.set(effectiveSessionId, activeTurn);
           const teamPlan = resolveDshAgentTeamDirective({ ctx, agent, fleetMode, restricted, isSuperMasterAsk, isolatedReport });
           const effectivePrompt = (teamPlan.active ? stripTeamSlashPrefix(prompt) : '') || prompt;
-          const cleanSysPrompt = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', toolPolicyPrompt({ executionMode, localEditPolicy }), teamPlan.directive, interactiveWrap?.instructions].filter(Boolean).join('\n\n');
+          const cleanSysPrompt = [typeof systemPrompt === 'string' ? systemPrompt.trim() : '', toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonlyDiagnostics: allowDiagAsk }), teamPlan.directive, interactiveWrap?.instructions].filter(Boolean).join('\n\n');
           const withSystemPrompt = cleanSysPrompt ? `${cleanSysPrompt}\n\n[人类当前提问]\n${effectivePrompt}` : effectivePrompt;
           const finalPrompt = member && member.systemPromptHint
             ? `[家庭成员指引: ${member.systemPromptHint}]\n\n${withSystemPrompt}`
@@ -1488,7 +1496,8 @@ export function startRuntime(ctx, opts = {}) {
     }
     const toolName = req.toolName || '';
     // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
-    const registeredHubTool = SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner'
+    const registeredHubTool = ((SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner')
+      || (active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName)))
       && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);

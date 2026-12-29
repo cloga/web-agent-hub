@@ -51,6 +51,7 @@ import {
   isAdoMcpServer,
   isAdoMcpTool,
   isGitHubMcpTool,
+  isReadonlyDiagnosticTool,
   isSuperMasterRestrictedLocalEditPolicy,
   isToolAllowedUnderLocalEditPolicy,
   isTurnLifecycleToolName,
@@ -169,6 +170,11 @@ function isScopedMcpServerMatch(serverName, mcpScopeName = '') {
 
 function isLocalProjectToolRequest(req, lowerToolName) {
   return SUPER_MASTER_PROJECT_TOOLS.has(lowerToolName) && !req.serverName
+    && String(req.kind || '').trim().toLowerCase() !== 'mcp';
+}
+
+function isLocalDiagnosticToolRequest(req, lowerToolName) {
+  return isReadonlyDiagnosticTool(lowerToolName) && !req.serverName
     && String(req.kind || '').trim().toLowerCase() !== 'mcp';
 }
 
@@ -2053,15 +2059,20 @@ export function createCopilotRunner({
         : readonlySuperMaster && githubDisabledInSettings ? [BUILTIN_GITHUB_MCP] : []),
     ])];
     const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
-    const allowedHubToolSpecs = (!isAsk && !isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
-      ? ctx.hubTools.filter(({ name }) => (ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
-        && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))
+    const allowReadonlyDiagnostics = isAsk && ctx.allowReadonlyDiagnostics === true;
+    const allowedHubToolSpecs = (!isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
+      ? ctx.hubTools.filter(({ name }) => (isAsk
+        ? (allowReadonlyDiagnostics && isReadonlyDiagnosticTool(name))
+        : ((ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
+          && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))))
       : [];
     const registeredProjectTools = new Set(allowedHubToolSpecs.map(({ name }) => name)
       .filter((name) => SUPER_MASTER_PROJECT_TOOLS.has(name)));
+    const registeredDiagnosticTools = new Set(allowedHubToolSpecs.map(({ name }) => String(name || '').trim().toLowerCase())
+      .filter((name) => isReadonlyDiagnosticTool(name)));
     const systemPromptText = [
       typeof ctx.systemPrompt === 'string' ? ctx.systemPrompt.trim() : '',
-      toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy }),
+      toolPolicyPrompt({ executionMode: policyExecMode, localEditPolicy, allowReadonlyDiagnostics }),
       !superMasterMain && ctx.interactiveWrap?.instructions,
     ].filter(Boolean).join('\n\n');
     const nativeContextEligible = !isAsk && !isNoTools && ctx.nativeContextEligible === true;
@@ -2264,6 +2275,10 @@ export function createCopilotRunner({
       const canInvokeProjectTool = (req, name, kind) => registeredProjectTools.has(name)
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
+      const canInvokeDiagnosticTool = (req, name, kind) => allowReadonlyDiagnostics
+        && registeredDiagnosticTools.has(String(name || '').trim().toLowerCase())
+        && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
+        && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
       const wrapAtToolBoundary = (req = {}, failed = false) => {
         const { toolName, toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error, { toolName });
@@ -2347,6 +2362,12 @@ export function createCopilotRunner({
               reasonCode: 'chief_project_scope_denied' });
             return { permissionDecision: 'deny', permissionDecisionReason: 'This tool is limited to the current Owner Chief turn.' };
           }
+          if (isLocalDiagnosticToolRequest(req, lowerToolName)) {
+            if (canInvokeDiagnosticTool(req, rawToolName, req.kind ?? 'hook')) return;
+            logAndRecordDenial({ phase: 'pre_tool_use', kind: 'pre_tool_use', toolName: rawToolName,
+              reasonCode: 'readonly_diagnostic_scope_denied' });
+            return { permissionDecision: 'deny', permissionDecisionReason: 'This tool is limited to direct readonly host diagnostics.' };
+          }
           const adoPermission = readonlyAdoPermission({ ...req, kind: req.kind ?? 'hook' }, lowerToolName, isAsk, mcpScope?.name);
           if (adoPermission === false || isPreToolUseUnsafeReadonlyTool(lowerToolName)) {
             if (adoPermission === false || isAsk || superMasterAutopilot || (readonlySuperMaster && isGitHubMcpTool(lowerToolName))) {
@@ -2395,6 +2416,12 @@ export function createCopilotRunner({
             logAndRecordDenial({ phase: 'permission_request', kind: reqKind, toolName,
               reasonCode: 'chief_project_scope_denied' });
             return denyTool('This tool is limited to the current Owner Chief turn.');
+          }
+          if (isLocalDiagnosticToolRequest(req, lowerToolName)) {
+            if (canInvokeDiagnosticTool(req, reqToolName, reqKind)) return { kind: 'approve-once' };
+            logAndRecordDenial({ phase: 'permission_request', kind: reqKind, toolName,
+              reasonCode: 'readonly_diagnostic_scope_denied' });
+            return denyTool('This tool is limited to direct readonly host diagnostics.');
           }
           if (readonly) {
             if (reqKind === 'hook') {
