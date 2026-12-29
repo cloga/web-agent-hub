@@ -19,8 +19,10 @@ const {
   loadAzureCostTelemetry,
 } = require('../src/lib/azureCostTelemetry');
 const {
+  listCoveredMonths,
   signVolcengineRequest,
   getVolcengineCostConfig,
+  parseBillDetailResponse,
   parseCostAnalysisResponse,
   loadVolcengineCostTelemetry,
 } = require('../src/lib/volcengineCostTelemetry');
@@ -278,13 +280,30 @@ test('Volcengine HMAC-SHA256 signing, CostData parsing, vault-first config, and 
   assert.equal(cfgVault.dailyBudget, 25);
   assert.equal(cfgVault.scopeLabel, 'ak/AKLT_V…');
 
+  assert.deepEqual(listCoveredMonths('2026-11-24', '2026-12-23'), ['2026-11', '2026-12']);
+  assert.deepEqual(listCoveredMonths('2026-12-10', '2026-12-23'), ['2026-12']);
+
+  const billParsed = parseBillDetailResponse({
+    ResponseMetadata: { RequestId: 'req-bd' },
+    Result: {
+      Total: 2,
+      List: [
+        { ExpenseDate: '2026-12-22', ProductZh: '豆包语音', PayableAmount: '0.00', DiscountBillAmount: '12.50', OriginalBillAmount: '15.00', Currency: 'CNY' },
+        { ExpenseDate: '2026-12-23', ProductZh: '火山方舟', PayableAmount: '0.00', DiscountBillAmount: '3.20', OriginalBillAmount: '3.20', Currency: 'CNY' },
+      ],
+    },
+  });
+  assert.equal(billParsed.currency, 'CNY');
+  assert.equal(billParsed.entries.length, 2);
+  assert.equal(billParsed.entries[0].discount, 12.5);
+
   const store = new MemoryStore();
   const env = baseEnv();
   let billingCalls = 0;
   let failBilling = false;
+  let billDetailEmpty = false;
   const fakeFetch = async (url, init) => {
     billingCalls += 1;
-    assert.match(String(url), /^https:\/\/billing\.volcengineapi\.com\/\?Action=ListCostAnalysisOpenApi&Version=2022-01-01$/);
     assert.equal(init.method, 'POST');
     if (failBilling) {
       return {
@@ -293,6 +312,26 @@ test('Volcengine HMAC-SHA256 signing, CostData parsing, vault-first config, and 
         async json() { return { ResponseMetadata: { Error: { Code: 'FrequentRequest', Message: 'slow down' } } }; },
       };
     }
+    if (String(url).includes('Action=ListBillDetail')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ResponseMetadata: { RequestId: 'req-bd-ok' },
+            Result: billDetailEmpty ? { Total: 0, List: [] } : {
+              Total: 3,
+              List: [
+                { ExpenseDate: '2026-12-22', ProductZh: '豆包语音', PayableAmount: '0.00', DiscountBillAmount: '12.50', OriginalBillAmount: '15.00', Currency: 'CNY' },
+                { ExpenseDate: '2026-12-22', ProductZh: '火山方舟', PayableAmount: '0.00', DiscountBillAmount: '6.00', OriginalBillAmount: '6.00', Currency: 'CNY' },
+                { ExpenseDate: '2026-12-23', ProductZh: '豆包语音', PayableAmount: '0.00', DiscountBillAmount: '3.20', OriginalBillAmount: '3.20', Currency: 'CNY' },
+              ],
+            },
+          };
+        },
+      };
+    }
+    assert.match(String(url), /^https:\/\/billing\.volcengineapi\.com\/\?Action=ListCostAnalysisOpenApi&Version=2022-01-01$/);
     return {
       ok: true,
       status: 200,
@@ -332,6 +371,8 @@ test('Volcengine HMAC-SHA256 signing, CostData parsing, vault-first config, and 
   assert.equal(live.jsonBody.provider, 'volcengine');
   assert.equal(live.jsonBody.timezone, 'UTC+8');
   assert.equal(live.jsonBody.currency, 'CNY');
+  assert.equal(live.jsonBody.amountBasis, 'discount');
+  assert.equal(live.jsonBody.sourceApi, 'ListBillDetail');
   assert.equal(live.jsonBody.authMode, 'vault');
   assert.equal(live.jsonBody.daily.length, 14);
   assert.equal(live.jsonBody.daily[13].date, '2026-12-23');
@@ -341,11 +382,21 @@ test('Volcengine HMAC-SHA256 signing, CostData parsing, vault-first config, and 
   assert.equal(live.jsonBody.topServices[0].cost, 15.7);
   assert.equal(billingCalls, 2);
 
+  // Fallback to ListCostAnalysisOpenApi when ListBillDetail returns empty
+  billDetailEmpty = true;
+  const fallback = await loadVolcengineCostTelemetry({
+    store, env, days: 30, nowMs: NOW_MS, fetchImpl: fakeFetch,
+  });
+  assert.equal(fallback.sourceApi, 'ListCostAnalysisOpenApi');
+  assert.equal(fallback.totals.totalCost, 21.7);
+  billDetailEmpty = false;
+
+  const callsBeforeCache = billingCalls;
   const cached = await loadVolcengineCostTelemetry({
     store, env, days: 14, nowMs: NOW_MS + 10_000, fetchImpl: fakeFetch,
   });
   assert.equal(cached.cached, true);
-  assert.equal(billingCalls, 2);
+  assert.equal(billingCalls, callsBeforeCache);
 
   failBilling = true;
   const stale = await loadVolcengineCostTelemetry({

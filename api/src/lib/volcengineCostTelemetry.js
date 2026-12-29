@@ -15,10 +15,12 @@ const VOLCENGINE_BILLING_HOST = 'billing.volcengineapi.com';
 const VOLCENGINE_BILLING_REGION = 'cn-north-1';
 const VOLCENGINE_BILLING_SERVICE = 'billing';
 const VOLCENGINE_BILLING_ACTION = 'ListCostAnalysisOpenApi';
+const VOLCENGINE_BILL_DETAIL_ACTION = 'ListBillDetail';
 const VOLCENGINE_BILLING_VERSION = '2022-01-01';
-const CACHE_KEY = 'volcengine-cost-telemetry-v1';
+const CACHE_KEY = 'volcengine-cost-telemetry-v2';
 const REQUEST_TIMEOUT_MS = 12_000;
 const PAGE_LIMIT = 100;
+const BILL_DETAIL_LIMIT = 300;
 const MAX_PAGES = 5;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CST_OFFSET_HOURS = 8;
@@ -215,9 +217,154 @@ function parseCostAnalysisResponse(payload, httpStatus = 200) {
   };
 }
 
+function listCoveredMonths(startDate, endDate) {
+  const startMonth = String(startDate || '').slice(0, 7);
+  const endMonth = String(endDate || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(startMonth) || !/^\d{4}-\d{2}$/.test(endMonth)) return [];
+  const months = [];
+  let [y, m] = startMonth.split('-').map(Number);
+  const [ey, em] = endMonth.split('-').map(Number);
+  while (y < ey || (y === ey && m <= em)) {
+    months.push(`${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) { m = 1; y += 1; }
+    if (months.length >= 3) break;
+  }
+  return months;
+}
+
+function parseBillDetailResponse(payload, httpStatus = 200) {
+  const metaErr = payload?.ResponseMetadata?.Error;
+  if (metaErr && typeof metaErr === 'object') {
+    const upstreamCode = trimStr(metaErr.Code) || 'UPSTREAM_ERROR';
+    const upstreamMsg = trimStr(metaErr.Message) || `Volcengine billing error (${upstreamCode})`;
+    const err = new Error(upstreamMsg);
+    err.code = mapVolcengineErrorCode(upstreamCode, httpStatus);
+    err.upstreamCode = upstreamCode;
+    err.httpStatus = httpStatus;
+    throw err;
+  }
+
+  const result = payload?.Result && typeof payload.Result === 'object' ? payload.Result : payload;
+  const list = Array.isArray(result?.List) ? result.List : [];
+  let currency = 'CNY';
+  const entries = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const date = parseVolcDate(item.ExpenseDate || item.ExpenseTime || item.TradeTime);
+    if (!date) continue;
+    const service = trimStr(item.ProductZh || item.Product || item.BusinessMode).slice(0, 80) || '其他产品';
+    const rawCur = trimStr(item.Currency).slice(0, 8).toUpperCase();
+    if (rawCur) currency = rawCur;
+    entries.push({
+      date,
+      service,
+      payable: roundMoney(Math.max(0, Number(item.PayableAmount) || 0)),
+      discount: roundMoney(Math.max(0, Number(item.DiscountBillAmount) || 0)),
+      original: roundMoney(Math.max(0, Number(item.OriginalBillAmount) || 0)),
+    });
+  }
+  const total = Number.isFinite(Number(result?.Total)) ? Number(result.Total) : list.length;
+  return { entries, currency, total };
+}
+
+function selectAmountBasis(entries) {
+  if (entries.some((e) => e.payable > 0)) return 'payable';
+  if (entries.some((e) => e.discount > 0)) return 'discount';
+  if (entries.some((e) => e.original > 0)) return 'original';
+  return 'payable';
+}
+
+async function callBillDetailPage(config, {
+  billPeriod,
+  limit = BILL_DETAIL_LIMIT,
+  offset = 0,
+  nowMs = Date.now(),
+  fetchImpl = globalThis.fetch,
+  signal,
+} = {}) {
+  if (typeof fetchImpl !== 'function') throw new Error('fetch_unavailable');
+  const bodyObj = {
+    BillPeriod: billPeriod,
+    GroupTerm: 2,
+    GroupPeriod: 1,
+    Limit: limit,
+    Offset: offset,
+    NeedRecordNum: 1,
+    IgnoreZero: 0,
+  };
+  const { url, headers, payload } = signVolcengineRequest({
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    method: 'POST',
+    host: VOLCENGINE_BILLING_HOST,
+    path: '/',
+    query: { Action: VOLCENGINE_BILL_DETAIL_ACTION, Version: VOLCENGINE_BILLING_VERSION },
+    body: JSON.stringify(bodyObj),
+    service: VOLCENGINE_BILLING_SERVICE,
+    region: VOLCENGINE_BILLING_REGION,
+    nowMs,
+  });
+
+  const res = await fetchImpl(url, { method: 'POST', headers, body: payload, signal });
+  let json = null;
+  try { json = await res.json(); } catch { json = null; }
+  if (!res.ok) {
+    if (json?.ResponseMetadata?.Error) parseBillDetailResponse(json, res.status);
+    const err = new Error(`volcengine_bill_detail_http_${res.status}`);
+    err.code = mapVolcengineErrorCode('', res.status);
+    err.httpStatus = res.status;
+    throw err;
+  }
+  return parseBillDetailResponse(json, res.status);
+}
+
+async function queryVolcengineBillDetail(config, {
+  days = DEFAULT_DAYS,
+  nowMs = Date.now(),
+  fetchImpl = globalThis.fetch,
+  signal,
+  limit = BILL_DETAIL_LIMIT,
+  maxPages = MAX_PAGES,
+} = {}) {
+  const endDate = formatCstDate(nowMs);
+  const startDate = formatCstDate(nowMs - (Math.max(1, days) - 1) * DAY_MS);
+  const months = listCoveredMonths(startDate, endDate);
+  const allEntries = [];
+  let currency = 'CNY';
+
+  for (const billPeriod of months) {
+    for (let page = 0; page < maxPages; page += 1) {
+      const offset = page * limit;
+      const parsed = await callBillDetailPage(config, {
+        billPeriod,
+        limit,
+        offset,
+        nowMs,
+        fetchImpl,
+        signal,
+      });
+      if (parsed.currency) currency = parsed.currency;
+      for (const entry of parsed.entries) {
+        if (entry.date >= startDate && entry.date <= endDate) allEntries.push(entry);
+      }
+      if (parsed.entries.length < limit || (parsed.total >= 0 && offset + limit >= parsed.total)) break;
+    }
+  }
+
+  const amountBasis = selectAmountBasis(allEntries);
+  const rows = allEntries.map((e) => ({
+    date: e.date,
+    service: e.service,
+    cost: e[amountBasis],
+  }));
+  return { rows, currency, amountBasis, sourceApi: VOLCENGINE_BILL_DETAIL_ACTION };
+}
+
 async function callCostAnalysisPage(config, {
   beginDate,
   endDate,
+  costType = 2,
   limit = PAGE_LIMIT,
   offset = 0,
   nowMs = Date.now(),
@@ -230,7 +377,7 @@ async function callCostAnalysisPage(config, {
     EndTimeStr: endDate,
     TimeGranularity: 1,
     ClassifyDimension: 3,
-    CostType: 2,
+    CostType: costType,
     Limit: limit,
     Offset: offset,
   };
@@ -271,16 +418,16 @@ async function callCostAnalysisPage(config, {
   return parseCostAnalysisResponse(json, res.status);
 }
 
-async function queryVolcengineDailyCosts(config, {
-  days = DEFAULT_DAYS,
+async function queryCostAnalysisByType(config, {
+  startDate,
+  endDate,
+  costType = 2,
   nowMs = Date.now(),
   fetchImpl = globalThis.fetch,
   signal,
   limit = PAGE_LIMIT,
   maxPages = MAX_PAGES,
 } = {}) {
-  const endDate = formatCstDate(nowMs);
-  const startDate = formatCstDate(nowMs - (Math.max(1, days) - 1) * DAY_MS);
   const allProductRows = [];
   let summaryRows = [];
   let currency = 'CNY';
@@ -290,6 +437,7 @@ async function queryVolcengineDailyCosts(config, {
     const parsed = await callCostAnalysisPage(config, {
       beginDate: startDate,
       endDate,
+      costType,
       limit,
       offset,
       nowMs,
@@ -305,7 +453,58 @@ async function queryVolcengineDailyCosts(config, {
   return {
     rows: allProductRows.length > 0 ? allProductRows : summaryRows,
     currency,
+    amountBasis: costType === 1 ? 'discount' : (costType === 0 ? 'original' : 'payable'),
+    sourceApi: VOLCENGINE_BILLING_ACTION,
   };
+}
+
+async function queryVolcengineDailyCosts(config, {
+  days = DEFAULT_DAYS,
+  nowMs = Date.now(),
+  fetchImpl = globalThis.fetch,
+  signal,
+  limit = BILL_DETAIL_LIMIT,
+  maxPages = MAX_PAGES,
+} = {}) {
+  try {
+    const detail = await queryVolcengineBillDetail(config, {
+      days,
+      nowMs,
+      fetchImpl,
+      signal,
+      limit,
+      maxPages,
+    });
+    if (detail.rows.some((r) => r.cost > 0)) return detail;
+  } catch (err) {
+    if (err?.code === 'AUTH_ERROR' || err?.code === 'RATE_LIMITED') throw err;
+  }
+
+  const endDate = formatCstDate(nowMs);
+  const startDate = formatCstDate(nowMs - (Math.max(1, days) - 1) * DAY_MS);
+  const payable = await queryCostAnalysisByType(config, {
+    startDate,
+    endDate,
+    costType: 2,
+    nowMs,
+    fetchImpl,
+    signal,
+    limit: Math.min(limit, PAGE_LIMIT),
+    maxPages,
+  });
+  if (payable.rows.some((r) => r.cost > 0) || days <= 1) return payable;
+
+  const discount = await queryCostAnalysisByType(config, {
+    startDate,
+    endDate,
+    costType: 1,
+    nowMs,
+    fetchImpl,
+    signal,
+    limit: Math.min(limit, PAGE_LIMIT),
+    maxPages,
+  });
+  return discount.rows.some((r) => r.cost > 0) ? discount : payable;
 }
 
 function buildUnconfiguredReport(days) {
@@ -318,7 +517,7 @@ function buildUnconfiguredReport(days) {
     vaultKeyId: 'volcengine_billing',
     setupGuide: {
       vaultLabel: '火山引擎费用 (Billing OpenAPI)',
-      iamPolicy: 'BillingReadOnlyAccess',
+      iamPolicy: 'BillingCenterReadOnlyAccess',
       requiredEnvVars: [
         'VOLCENGINE_COST_ACCESS_KEY_ID',
         'VOLCENGINE_COST_SECRET_ACCESS_KEY',
@@ -404,7 +603,7 @@ async function loadVolcengineCostTelemetry({
 
   const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   try {
-    const { rows, currency } = await queryVolcengineDailyCosts(config, {
+    const { rows, currency, amountBasis, sourceApi } = await queryVolcengineDailyCosts(config, {
       days: safeDays,
       nowMs,
       fetchImpl,
@@ -413,6 +612,8 @@ async function loadVolcengineCostTelemetry({
     const report = {
       provider: 'volcengine',
       timezone: 'UTC+8',
+      amountBasis: amountBasis || 'payable',
+      sourceApi: sourceApi || VOLCENGINE_BILL_DETAIL_ACTION,
       ...summarizeDailyCostTrends(rows, {
         days: safeDays,
         nowMs,
@@ -444,14 +645,18 @@ async function loadVolcengineCostTelemetry({
 module.exports = {
   CACHE_KEY,
   VOLCENGINE_BILLING_ACTION,
+  VOLCENGINE_BILL_DETAIL_ACTION,
   VOLCENGINE_BILLING_HOST,
   VOLCENGINE_BILLING_REGION,
   VOLCENGINE_BILLING_SERVICE,
   VOLCENGINE_BILLING_VERSION,
   formatCstDate,
+  listCoveredMonths,
   signVolcengineRequest,
   getVolcengineCostConfig,
+  parseBillDetailResponse,
   parseCostAnalysisResponse,
+  queryVolcengineBillDetail,
   queryVolcengineDailyCosts,
   loadVolcengineCostTelemetry,
 };
