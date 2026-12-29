@@ -21,6 +21,7 @@ const {
   collectDerivedPendingDecisions,
   mergeStandaloneAndDerivedDecisions,
 } = require('../lib/humanDecisionAggregator');
+const { wakeOrWriteBackDecisionSource } = require('../lib/humanDecisionWake');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
@@ -136,7 +137,10 @@ async function handleListHumanDecisions(request) {
   };
 }
 
-async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGroup } = {}) {
+async function handleResolveHumanDecision(
+  request,
+  { sendToGroupImpl = sendToGroup, enqueueSessionTurnImpl = null } = {},
+) {
   const store = getStore();
   const directMember = authenticateMemberRequest(request, process.env);
   let member = directMember;
@@ -194,7 +198,6 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
 
   const item = result.item;
   const alreadyResolved = Boolean(result.alreadyResolved);
-  let writeBackOk = false;
   let approvalDispatched = false;
 
   if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
@@ -237,36 +240,32 @@ async function handleResolveHumanDecision(request, { sendToGroupImpl = sendToGro
     }
   }
 
-  if (!viaHost && item.sourceSessionId && !alreadyResolved) {
-    try {
-      const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
-      const canWriteSession = Boolean(
-        session && !session.archivedAt && (member.role === ROLES.OWNER || session.memberId === member.memberId),
-      );
-      if (canWriteSession && typeof store.appendMessage === 'function') {
-        const chosenLabel = item.status === 'dismissed'
-          ? '已忽略'
-          : (item.chosenOption?.label || item.chosenOption?.id || '');
-        const notePart = item.note ? `（备注：${item.note}）` : '';
-        const shaPart = item.headSha ? ` [SHA: ${item.headSha.slice(0, 12)}]` : '';
-        const content = `[待你拍板已处理] ${item.title} → ${chosenLabel}${notePart}${shaPart}`;
-        await store.appendMessage(item.sourceSessionId, {
-          role: 'user',
-          content,
-          senderId: member.memberId,
-          senderName: member.displayName || member.memberId,
-        });
-        writeBackOk = true;
-      }
-    } catch {
-      writeBackOk = false;
-    }
-  }
+  const wake = await wakeOrWriteBackDecisionSource({
+    store,
+    request,
+    member,
+    item,
+    viaHost,
+    alreadyResolved,
+    approvalDispatched,
+    enqueueSessionTurnImpl,
+  });
 
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, decision: item, writeBackOk, alreadyResolved, approvalDispatched },
+    jsonBody: {
+      ok: true,
+      decision: item,
+      writeBackOk: wake.writeBackOk,
+      alreadyResolved,
+      approvalDispatched,
+      turnDispatched: wake.turnDispatched,
+      turnQueued: wake.turnQueued,
+      sessionWakeStatus: wake.sessionWakeStatus,
+      ...(wake.wakeTurnId ? { wakeTurnId: wake.wakeTurnId } : {}),
+      ...(wake.wakeError ? { wakeError: wake.wakeError } : {}),
+    },
   };
 }
 

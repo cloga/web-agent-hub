@@ -19,8 +19,12 @@
   let pollTimer = null;
   let feedbackTimer = null;
   let initialized = false;
+  let refreshSeq = 0;
 
   function isAppVisible() {
+    if (document.body && document.body.classList && document.body.classList.contains('embed-mode')) {
+      return false;
+    }
     const appView = document.getElementById('app-view');
     return Boolean(appView && !appView.classList.contains('hidden'));
   }
@@ -506,7 +510,8 @@
   }
 
   async function refresh({ silent = false } = {}) {
-    if (typeof root.fetch !== 'function') return null;
+    if (typeof root.fetch !== 'function' || !isAppVisible()) return null;
+    const seq = ++refreshSeq;
     if (!silent) {
       state.loading = true;
       if (state.open) renderDrawer();
@@ -521,6 +526,9 @@
         return null;
       }
       const data = await res.json();
+      if (seq !== refreshSeq || !isAppVisible()) {
+        return null;
+      }
       if (!data || data.ok === false) {
         return null;
       }
@@ -535,10 +543,10 @@
     } catch {
       return null;
     } finally {
-      if (!silent) {
+      if (!silent && seq === refreshSeq) {
         state.loading = false;
       }
-      if (state.open) renderDrawer();
+      if (state.open && seq === refreshSeq) renderDrawer();
     }
   }
 
@@ -639,10 +647,20 @@
       });
       state.pendingCount = countPending(state.decisions);
       updateBadge();
-      setFeedback(
-        'success',
-        action === 'dismiss' ? '已忽略该事项' : `已提交决策：${label || optionId || '已确认'}`
-      );
+      const decisionLabel = label || optionId || '已确认';
+      let feedbackMsg = action === 'dismiss' ? '已忽略该事项' : `已提交决策：${decisionLabel}`;
+      if (action !== 'dismiss') {
+        if (data.sessionWakeStatus === 'dispatched' || data.turnDispatched) {
+          feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒原会话 Agent`;
+        } else if (data.sessionWakeStatus === 'queued' || data.turnQueued) {
+          feedbackMsg = `已提交决策：${decisionLabel}，已排入原会话队列等待 Agent 处理`;
+        } else if (data.sessionWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
+          feedbackMsg = `已提交决策：${decisionLabel}，已通知 Agent 继续执行`;
+        } else if (data.sessionWakeStatus === 'write_back_only') {
+          feedbackMsg = `已提交决策：${decisionLabel}（已写入原会话，未自动唤醒）`;
+        }
+      }
+      setFeedback('success', feedbackMsg);
       if (state.open) renderDrawer();
       return data;
     } catch {
@@ -667,6 +685,21 @@
     if (drawerRefs && drawerRefs.backdrop) {
       drawerRefs.backdrop.classList.add('hidden');
     }
+  }
+
+  function reset() {
+    refreshSeq += 1;
+    if (feedbackTimer) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    state.decisions = [];
+    state.pendingCount = 0;
+    state.loading = false;
+    state.feedback = null;
+    state.submittingIds.clear();
+    close();
+    updateBadge();
   }
 
   function getState() {
@@ -725,6 +758,7 @@
     refresh,
     open,
     close,
+    reset,
     getState,
   };
 
