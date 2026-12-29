@@ -532,7 +532,7 @@ export function createHomeworkController({
           const shouldHoldForPendingVlm = Boolean(
             st.pendingVlmConfirm
             && typeof verifyWithVlm === 'function'
-            && (status === 'focused' || (st.pendingVlmConfirm === 'distracted' && status === 'slouching')),
+            && (status === 'focused' || ((st.pendingVlmConfirm === 'distracted' || st.pendingVlmConfirm === 'away') && status === 'slouching')),
           );
           if (shouldHoldForPendingVlm) {
             if (canCallVlmNow) {
@@ -550,8 +550,7 @@ export function createHomeworkController({
               && cfg.slouchPreAlertVlmVerify
               && typeof verifyWithVlm === 'function'
               && st.amberWarnedForSlouch
-              && st.streakKind === 'slouching'
-              && (st.streakCount + 1) >= cfg.debounceLocal
+              && (st.streakKind === 'slouching' ? st.streakCount + 1 : 1) >= cfg.debounceLocal
               && (ts - st.lastReminderAt.slouching >= cfg.cooldown)
               && !st.focusPaused;
             if (aboutToSpeakSlouch) {
@@ -594,7 +593,7 @@ export function createHomeworkController({
       if (status === 'focused') st.goodSamples += 1;
       const effectiveDebounce = vlmConfirmedSlouch ? cfg.debounceLocal : (source === 'onnx' ? cfg.debounceLocal : cfg.debounceVlm);
       const feedback = await applyPostureFeedback({ status, effectiveDebounce, epoch });
-      if (source === 'onnx+vlm' && feedback.action === 'debouncing' && (status === 'distracted' || status === 'slouching' || status === 'away')) {
+      if (source === 'onnx+vlm' && (feedback.action === 'debouncing' || feedback.action === 'tier1_visual') && (status === 'distracted' || status === 'slouching' || status === 'away')) {
         st.pendingVlmConfirm = status; st.pendingVlmConfirmAt = now();
       } else {
         st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity;
