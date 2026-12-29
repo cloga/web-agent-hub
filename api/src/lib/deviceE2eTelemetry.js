@@ -3,21 +3,28 @@
 const MAX_STORED_E2E_HISTORY = 50;
 const RECENT_SUMMARY_LIMIT = 8;
 const ALLOWED_PRESETS = new Set(['fast', 'balanced', 'deep']);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isPlainObjectLocal(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function cleanText(value, maxLen = 120) {
-  const s = String(value || '').trim();
-  return s ? s.slice(0, maxLen) : '';
+  return typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
 }
 
 function sanitizeIsoLocal(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return '';
-  const ms = Date.parse(raw);
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const ms = Date.parse(value);
   return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+}
+
+function sanitizeSafeMapKey(raw, maxLen = 80) {
+  const safeKey = cleanText(raw, maxLen);
+  if (!safeKey || FORBIDDEN_KEYS.has(safeKey)) return '';
+  return safeKey;
 }
 
 function sanitizeBoundedNonNegInt(value, max = 1_000_000) {
@@ -29,7 +36,7 @@ function sanitizeBoundedNonNegInt(value, max = 1_000_000) {
 
 function resolvePresetKey(raw) {
   const clean = cleanText(raw, 32).toLowerCase();
-  return ALLOWED_PRESETS.has(clean) ? clean : 'default';
+  return ALLOWED_PRESETS.has(clean) ? clean : 'custom';
 }
 
 function computePercentile(sorted, p) {
@@ -113,7 +120,7 @@ function sanitizeE2eTelemetry(raw) {
   if (isPlainObjectLocal(raw.byModel)) {
     for (const [k, v] of Object.entries(raw.byModel).slice(0, 8)) {
       if (!isPlainObjectLocal(v)) continue;
-      const safeKey = cleanText(k, 80);
+      const safeKey = sanitizeSafeMapKey(k, 80);
       if (!safeKey) continue;
       byModel[safeKey] = {
         model: cleanText(v.model, 80) || safeKey,
@@ -131,7 +138,7 @@ function sanitizeE2eTelemetry(raw) {
   if (isPlainObjectLocal(raw.byTtsProvider)) {
     for (const [k, v] of Object.entries(raw.byTtsProvider).slice(0, 8)) {
       if (!isPlainObjectLocal(v)) continue;
-      const safeKey = cleanText(k, 80);
+      const safeKey = sanitizeSafeMapKey(k, 80);
       if (!safeKey) continue;
       byTtsProvider[safeKey] = {
         provider: cleanText(v.provider, 40) || safeKey,
@@ -148,7 +155,7 @@ function sanitizeE2eTelemetry(raw) {
   if (isPlainObjectLocal(raw.byPreset)) {
     for (const [k, v] of Object.entries(raw.byPreset).slice(0, 6)) {
       if (!isPlainObjectLocal(v)) continue;
-      const safeKey = cleanText(k, 32);
+      const safeKey = sanitizeSafeMapKey(k, 32);
       if (!safeKey) continue;
       byPreset[safeKey] = {
         preset: cleanText(v.preset, 32) || safeKey,
@@ -246,7 +253,7 @@ function summarizeE2eHistory(history) {
     if (item.ttfaMs !== null && item.ttfaMs !== undefined) ttfaList.push(item.ttfaMs);
     if (item.totalMs !== null && item.totalMs !== undefined) totalList.push(item.totalMs);
 
-    const mKey = item.model || 'default';
+    const mKey = sanitizeSafeMapKey(item.model, 80) || 'default';
     let mg = modelGroups.get(mKey);
     if (!mg) {
       mg = { model: mKey, total: 0, ok: 0, failed: 0, agentTtftMs: [], agentTotalMs: [], ttfaMs: [], totalMs: [] };
@@ -260,7 +267,7 @@ function summarizeE2eHistory(history) {
     if (item.ttfaMs !== null && item.ttfaMs !== undefined) mg.ttfaMs.push(item.ttfaMs);
     if (item.totalMs !== null && item.totalMs !== undefined) mg.totalMs.push(item.totalMs);
 
-    const tKey = item.ttsProvider || 'unknown';
+    const tKey = sanitizeSafeMapKey(item.ttsProvider, 40) || 'unknown';
     let tg = ttsGroups.get(tKey);
     if (!tg) {
       tg = { provider: tKey, total: 0, ok: 0, failed: 0, streamedCount: 0, ttsFirstMs: [], ttsTotalMs: [] };
@@ -385,12 +392,24 @@ function buildLastTurnFromE2eRecord(rec) {
   };
 }
 
-function resolveEffectiveE2eTelemetry(liveE2e, history) {
+function resolveEffectiveE2eTelemetry(liveE2e, history, { hasExternalRecords = false } = {}) {
   const safeHistory = Array.isArray(history) ? history : [];
   if (safeHistory.length === 0) return liveE2e || null;
   const liveTotal = liveE2e?.total || 0;
-  if (!liveE2e || liveTotal === 0 || safeHistory.length > liveTotal) {
+  if (!liveE2e || liveTotal === 0 || safeHistory.length > liveTotal || hasExternalRecords) {
     return summarizeE2eHistory(safeHistory);
+  }
+  const liveRecent = Array.isArray(liveE2e.recent) ? liveE2e.recent : [];
+  if (liveRecent.length > 0) {
+    const liveRecentKeys = new Set(liveRecent.map(buildE2eDedupKey));
+    const minLiveRecentMs = Math.min(...liveRecent.map((r) => Date.parse(r?.ts || '') || Infinity));
+    if (Number.isFinite(minLiveRecentMs)) {
+      const hasUnseenRecent = safeHistory.some((r) => {
+        const ms = Date.parse(r?.ts || '') || 0;
+        return ms >= minLiveRecentMs && !liveRecentKeys.has(buildE2eDedupKey(r));
+      });
+      if (hasUnseenRecent) return summarizeE2eHistory(safeHistory);
+    }
   }
   return liveE2e;
 }
@@ -432,6 +451,7 @@ module.exports = {
   sanitizeLatencySeries,
   sanitizeE2eRecentRecord,
   sanitizeE2eTelemetry,
+  buildE2eDedupKey,
   mergeE2eHistory,
   summarizeE2eHistory,
   buildLastTurnFromE2eRecord,

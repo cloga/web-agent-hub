@@ -4,10 +4,13 @@ const {
   sanitizeLatencySeries,
   sanitizeE2eRecentRecord,
   sanitizeE2eTelemetry,
+  buildE2eDedupKey,
   mergeE2eHistory,
   resolveEffectiveE2eTelemetry,
   mergeEffectiveTelemetry,
 } = require('./deviceE2eTelemetry');
+
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
 const ALLOWED_RELAY_MODES = Object.freeze(['lan', 'cloud']);
@@ -211,7 +214,7 @@ function sanitizeDeviceDiagnostics(raw) {
       for (const [k, v] of Object.entries(at.byProvider).slice(0, 8)) {
         if (!isPlainObjectLocal(v)) continue;
         const safeKey = cleanText(k, 80);
-        if (!safeKey) continue;
+        if (!safeKey || FORBIDDEN_MAP_KEYS.has(safeKey)) continue;
         byProvider[safeKey] = {
           provider: cleanText(v.provider, 40),
           model: cleanText(v.model, 80),
@@ -439,6 +442,9 @@ function projectLogicalDevices(rawDevices) {
 
     const baseDiagnostics = pickObj('diagnostics');
     const baseTelemetry = pickObj('telemetry');
+    const baseE2eSource = stateHead?.diagnostics?.e2eTelemetry ? stateHead : stateTail;
+    const baseOwnHistory = mergeE2eHistory(baseE2eSource?._e2eHistory, baseE2eSource?.diagnostics?.e2eTelemetry?.recent);
+    const baseOwnKeys = new Set(baseOwnHistory.map(buildE2eDedupKey));
     let mergedE2eHistory = [];
     for (const src of allSources) {
       if (Array.isArray(src?._e2eHistory) && src._e2eHistory.length > 0) {
@@ -448,7 +454,12 @@ function projectLogicalDevices(rawDevices) {
         mergedE2eHistory = mergeE2eHistory(mergedE2eHistory, src.diagnostics.e2eTelemetry.recent);
       }
     }
-    const effectiveE2e = resolveEffectiveE2eTelemetry(baseDiagnostics?.e2eTelemetry || null, mergedE2eHistory);
+    const hasExternalRecords = mergedE2eHistory.some((r) => !baseOwnKeys.has(buildE2eDedupKey(r)));
+    const effectiveE2e = resolveEffectiveE2eTelemetry(
+      baseDiagnostics?.e2eTelemetry || null,
+      mergedE2eHistory,
+      { hasExternalRecords },
+    );
     const effectiveDiagnostics = effectiveE2e
       ? { ...(baseDiagnostics || {}), e2eTelemetry: effectiveE2e }
       : baseDiagnostics;

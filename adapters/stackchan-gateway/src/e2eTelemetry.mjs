@@ -97,20 +97,27 @@ export function createE2eTelemetryStore({
   let dirReady = false;
   let logWarned = false;
   let persistedLines = 0;
+  let needsLeadingNewline = false;
 
   function compactLogFile() {
     if (!resolvedLogFile) return;
+    let tmpPath = '';
     try {
       if (!dirReady) {
         fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
         dirReady = true;
       }
       const payload = entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
-      const tmpPath = `${resolvedLogFile}.tmp.${process.pid}.${Date.now()}`;
+      tmpPath = `${resolvedLogFile}.tmp.${process.pid}.${Date.now()}`;
       fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmpPath, resolvedLogFile);
+      tmpPath = '';
       persistedLines = entries.length;
+      needsLeadingNewline = false;
     } catch (err) {
+      if (tmpPath) {
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+      }
       if (!logWarned) {
         logWarned = true;
         logger?.warn?.(`[e2e-telemetry] failed to compact JSONL log (${resolvedLogFile}): ${err?.message || err}`);
@@ -167,6 +174,8 @@ export function createE2eTelemetryStore({
       }
       if (truncatedHead || nonEmptyLines >= compactThreshold) {
         compactLogFile();
+      } else if (rawText.length > 0 && !rawText.endsWith('\n')) {
+        needsLeadingNewline = true;
       }
     } catch (err) {
       logger?.warn?.(`[e2e-telemetry] failed to reload JSONL log (${resolvedLogFile}): ${err?.message || err}`);
@@ -180,7 +189,9 @@ export function createE2eTelemetryStore({
         fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
         dirReady = true;
       }
-      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+      const prefix = needsLeadingNewline ? '\n' : '';
+      fs.appendFileSync(resolvedLogFile, `${prefix}${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+      needsLeadingNewline = false;
       persistedLines += 1;
       if (persistedLines >= compactThreshold) {
         compactLogFile();

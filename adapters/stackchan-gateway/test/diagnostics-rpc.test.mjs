@@ -195,7 +195,21 @@ test('e2eTelemetry persists JSONL, reloads across restarts skipping malformed li
     assert.equal(sum2.recent[0].model, 'gemini-4-neon');
     assert.ok(warnings.some((w) => w.includes('skipped 2 malformed')));
 
-    // 2. Compaction triggers cleanly once file grows past compactThreshold (cap=10 -> threshold=60)
+    // 2. Unterminated partial JSONL line at EOF (mid-write crash) must NOT glue/corrupt the first post-restart turn
+    const crashPath = path.join(tmpDir, 'crash.jsonl');
+    fs.writeFileSync(
+      crashPath,
+      `${JSON.stringify({ ts: '2026-12-29T01:10:00.000Z', ok: true, model: 'turn-1', ttsProvider: 'volcengine', sttMs: 200, ttfaMs: 700, totalMs: 1500 })}\n{"ts":"2026-12-29T01:11`,
+      'utf8',
+    );
+    const crashStore1 = createE2eTelemetryStore({ maxEntries: 10, logFile: crashPath, logger });
+    assert.equal(crashStore1.getSummary().total, 1);
+    crashStore1.record({ ts: '2026-12-29T01:12:00.000Z', ok: true, model: 'turn-2', ttsProvider: 'volcengine', sttMs: 210, ttfaMs: 720, totalMs: 1600 });
+    const crashStore2 = createE2eTelemetryStore({ maxEntries: 10, logFile: crashPath, logger });
+    assert.equal(crashStore2.getSummary().total, 2, 'post-crash turn-2 must survive next reload without gluing onto partial line');
+    assert.deepEqual(crashStore2.getSummary().recent.map((r) => r.model), ['turn-2', 'turn-1']);
+
+    // 3. Compaction triggers cleanly once file grows past compactThreshold (cap=10 -> threshold=60) and leaves 0 orphan .tmp files
     for (let i = 0; i < 65; i += 1) {
       store2.record({
         ts: new Date(Date.parse('2026-12-29T02:00:00.000Z') + i * 1000).toISOString(),
@@ -209,10 +223,11 @@ test('e2eTelemetry persists JSONL, reloads across restarts skipping malformed li
     }
     const compactedLines = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/);
     assert.ok(compactedLines.length <= 20, `expected compacted JSONL <= 20 lines, got ${compactedLines.length}`);
+    assert.equal(fs.readdirSync(tmpDir).some((f) => f.includes('.tmp.')), false, 'no orphan .tmp files after compaction');
     const store3 = createE2eTelemetryStore({ maxEntries: 10, logFile: logPath, logger });
     assert.equal(store3.getSummary().total, 10, 'reloaded store keeps latest cap=10 turns');
 
-    // 3. loadConfigFromEnv defaults e2eTelemetryFile and supports opt-out ('off'/'false') & custom path
+    // 4. loadConfigFromEnv defaults e2eTelemetryFile and supports opt-out ('off'/'false') & custom path
     const defCfg = loadConfigFromEnv({});
     assert.ok(defCfg.e2eTelemetryFile.endsWith(path.join('.web-agent-hub', 'stackchan-e2e-telemetry.jsonl')));
     assert.equal(loadConfigFromEnv({ STACKCHAN_E2E_TELEMETRY_FILE: 'off' }).e2eTelemetryFile, '');

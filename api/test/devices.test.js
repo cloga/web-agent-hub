@@ -1983,6 +1983,63 @@ test('Hub persists bounded E2E telemetry across gateway restarts and merges acro
   }
   const rawAfterCap = (await store.getDeviceRegistry()).value.devices['stackchan-dell-7400'];
   assert.equal(rawAfterCap.e2eHistory.length, 50, 'persisted e2eHistory must stay strictly bounded at 50 records');
+
+  // 6. Active LAN relay with >=50 live turns MUST NOT drop newer turns from Cloud ACA; custom preset maps to byPreset.custom; __proto__ & control chars sanitized
+  const storeCross = new MemoryStore();
+  const lan50 = Array.from({ length: 50 }, (_, i) => makeRec(1000 + i, { speedPreset: 'custom', ttfaMs: 900 }));
+  await recordDeviceHeartbeat(storeCross, {
+    hostId: 'home-dell-7400-copilot',
+    now: baseMs + 2_000_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      telemetry: { turns: 56, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 900, totalMs: 2150, ok: true, updatedAt: lan50[49].ts } },
+      diagnostics: {
+        audioFrontend: { highpassHz: 80, denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' },
+        e2eTelemetry: { total: 56, ok: 56, failed: 0, streamedCount: 56, toolTurnCount: 0, recent: lan50.slice(-8).reverse() },
+      },
+    },
+  });
+  const cloudNewer = makeRec(1200, {
+    model: 'gemini-4-neon',
+    speedPreset: '',
+    ttfaMs: 1999,
+    totalMs: 4100,
+    error: 'bad\r\n\x1b[31merr',
+  });
+  await recordDeviceHeartbeat(storeCross, {
+    hostId: 'stackchan-cloud',
+    now: baseMs + 2_000_000,
+    body: {
+      deviceId: 'stackchan',
+      displayName: 'StackChan',
+      kind: 'stackchan',
+      role: 'device',
+      telemetry: { turns: 1, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, lastTurn: { sttMs: 320, ttfaMs: 1999, totalMs: 4100, ok: true, updatedAt: cloudNewer.ts } },
+      diagnostics: {
+        e2eTelemetry: {
+          total: 1,
+          ok: 1,
+          failed: 0,
+          byModel: JSON.parse('{"__proto__":{"model":"evil","total":99},"constructor":{"model":"evil2","total":99}}'),
+          recent: [cloudNewer, makeRec(1190, { model: '__proto__', ttfaMs: 1200 }), { ts: 12345, ok: true, model: { nested: 'obj' }, ttfaMs: 500 }],
+        },
+      },
+    },
+  });
+  const projCross = projectLogicalDevices(await listDevices(storeCross, { now: baseMs + 2_001_000 }));
+  const scCross = projCross.devices[0];
+  assert.equal(scCross.diagnostics.e2eTelemetry.recent[0].ttfaMs, 1999, 'newer Cloud ACA turn must appear even when active LAN relay reports liveTotal >= 50');
+  assert.equal(scCross.telemetry.lastTurn.ttfaMs, 1999, 'lastTurn must advance to newer Cloud ACA turn');
+  assert.ok(scCross.diagnostics.e2eTelemetry.byPreset.custom, 'custom/empty presets must bucket under byPreset.custom');
+  assert.equal(scCross.diagnostics.e2eTelemetry.byPreset.default, undefined, 'must never emit byPreset.default');
+  assert.equal(Object.getPrototypeOf(scCross.diagnostics.e2eTelemetry.byModel), Object.prototype, '__proto__ key must not mutate prototype');
+  assert.equal(Object.prototype.hasOwnProperty.call(scCross.diagnostics.e2eTelemetry.byModel, 'constructor'), false);
+  assert.equal(/[\x00-\x1f\x7f]/.test(scCross.diagnostics.e2eTelemetry.recent[0].error || ''), false, 'control chars must be stripped');
+  assert.equal(scCross.diagnostics.e2eTelemetry.recent.some((r) => r.model === '[object Object]'), false, 'non-string model/ts must be rejected');
 });
 
 
