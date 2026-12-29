@@ -110,12 +110,12 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
   const effectiveEnv = await resolveSpeechEnvWithVault(activeStore, env);
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
   if (vaultErr) return vaultErr;
-  const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
+  const { text, provider, voice, lang, style, rate, pitch, outputFormat } = parsed.body;
   const fallback = parsed.body.fallback === true;
   const featureTag = sanitizeFeatureTag(parsed.body.featureTag);
   const startedAt = Date.now();
   const result = await synthesizeSpeech(
-    { text, provider, voice, lang, style, rate, outputFormat, fallback, ...(featureTag ? { featureTag } : {}) },
+    { text, provider, voice, lang, style, rate, pitch, outputFormat, fallback, ...(featureTag ? { featureTag } : {}) },
     { env: effectiveEnv, fetchImpl, timeoutMs, ...(nowImpl ? { nowImpl } : {}) },
   );
   if (!result.ok) return respondBrokerError(result, 'Speech synthesis failed.');

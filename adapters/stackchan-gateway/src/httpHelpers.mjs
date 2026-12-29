@@ -744,7 +744,7 @@ export function createGatewayHttpHandler({
             '/control/speak': () => speak(body),
             '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),
             '/control/led': () => (typeof setLed === 'function' ? setLed(body) : { ok: false, error: 'Unsupported' }),
-            '/control/speech': () => setSpeechProvider(body.provider),
+            '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
             '/control/voiceprints': () => {

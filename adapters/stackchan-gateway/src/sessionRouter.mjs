@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ALLOWED_SPEED_PRESETS, SPEED_PRESETS, normalizeSpeedPreset } from './speedPresets.mjs';
+import { normalizeSpeechSpeed, normalizeSpeechPitch } from './speechErrors.mjs';
 
 export const SESSION_ID_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const RESERVED_ALIAS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -100,8 +101,15 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     const ttsProvider = cleanProv(raw.ttsProvider);
     const hasVoice = typeof raw.voice === 'string';
     const voice = hasVoice ? raw.voice.trim().slice(0, 120) : '';
-    if (!provider && !asrProvider && !ttsProvider && !hasVoice) return null;
-    return { provider, asrProvider, ttsProvider, ...(hasVoice ? { voice } : {}) };
+    const speed = normalizeSpeechSpeed(raw.speed);
+    const pitch = normalizeSpeechPitch(raw.pitch);
+    if (!provider && !asrProvider && !ttsProvider && !hasVoice && speed === null && pitch === null) return null;
+    return {
+      provider, asrProvider, ttsProvider,
+      ...(hasVoice ? { voice } : {}),
+      ...(speed !== null ? { speed } : {}),
+      ...(pitch !== null ? { pitch } : {}),
+    };
   }
 
   const persisted = loadStateFile(stateFile);

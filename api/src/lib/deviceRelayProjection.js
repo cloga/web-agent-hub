@@ -48,6 +48,20 @@ function sanitizeRelayModeLocal(raw) {
   return ALLOWED_RELAY_MODES.includes(val) ? val : '';
 }
 
+function sanitizeSpeechSpeed(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(Math.max(0.5, Math.min(2.0, num)) * 100) / 100;
+}
+
+function sanitizeSpeechPitch(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(-12, Math.min(12, Math.round(num)));
+}
+
 function sanitizeDeviceRole(raw) {
   const val = cleanText(raw, 20).toLowerCase();
   return ALLOWED_DEVICE_ROLES.includes(val) ? val : '';
@@ -430,9 +444,9 @@ function projectLogicalDevices(rawDevices) {
     const stateTail = liveRelay ? primary : activeRelayRecord;
     const pickVal = (field, empty = '') => (stateHead?.[field] || stateTail?.[field] || empty);
     const pickObj = (field) => (stateHead?.[field] || stateTail?.[field] || null);
-    const pickVol = () => (stateHead?.volume !== null && stateHead?.volume !== undefined
-      ? stateHead.volume
-      : (stateTail?.volume ?? null));
+    const pickNum = (field) => (stateHead?.[field] !== null && stateHead?.[field] !== undefined
+      ? stateHead[field]
+      : (stateTail?.[field] ?? null));
 
     const onlineMembers = [primary, ...relayRecords].filter((r) => r?.online);
     const hardwareReachable = mergedHardware.length > 0 ? true
@@ -484,7 +498,9 @@ function projectLogicalDevices(rawDevices) {
       asrProvider: pickVal('asrProvider', ''),
       ttsProvider: pickVal('ttsProvider', ''),
       speechVoice: pickVal('speechVoice', ''),
-      volume: pickVol(),
+      speechSpeed: pickNum('speechSpeed'),
+      speechPitch: pickNum('speechPitch'),
+      volume: pickNum('volume'),
       stage: pickObj('stage'),
       werewolf: pickObj('werewolf'),
       voiceCommands: pickObj('voiceCommands'),
@@ -573,6 +589,8 @@ module.exports = {
   ALLOWED_DEVICE_ROLES,
   CONFIG_FANOUT_ACTIONS,
   LIVE_HARDWARE_ACTIONS,
+  sanitizeSpeechSpeed,
+  sanitizeSpeechPitch,
   sanitizeDeviceRole,
   sanitizeDeviceTelemetry,
   sanitizeDiagnosticError,

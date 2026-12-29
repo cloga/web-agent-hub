@@ -1422,3 +1422,61 @@ test('TTS circuit breaker: 2 transient failures trip 30s cooldown, skips primary
     resetTtsCircuitForTest();
   }
 });
+
+test('TTS: forwards speed/rate and pitch across Volcengine 3.0 JSON and Azure SSML prosody, and rejects invalid pitch (#1201)', async () => {
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
+
+  // 1. Azure SSML helper combines rate + numeric semitone pitch into single <prosody>, omits 0 pitch, rejects invalid pitch
+  const ssmlBoth = buildAzureSsml('你好', { rate: '+25%', pitch: 3 });
+  assert.match(ssmlBoth, /<prosody rate="\+25%" pitch="\+3st">你好<\/prosody>/);
+  const ssmlNeg = buildAzureSsml('测试', { pitch: -4 });
+  assert.match(ssmlNeg, /<prosody pitch="-4st">测试<\/prosody>/);
+  const ssmlZero = buildAzureSsml('原声', { pitch: 0 });
+  assert.equal(ssmlZero.includes('<prosody'), false);
+  assert.throws(() => buildAzureSsml('bad', { pitch: 20 }), /pitch/i);
+  assert.throws(() => buildAzureSsml('bad', { pitch: '+15st' }), /pitch/i);
+
+  // 2. POST /api/speech/tts -> Volcengine 3.0 forwards speed + pitch in voice_settings
+  let volcPayload = null;
+  const volcRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '语速音调测试', provider: 'volcengine', rate: '+25%', pitch: -4 } }),
+    {
+      store,
+      env,
+      fetchImpl: async (_url, init) => {
+        volcPayload = JSON.parse(init.body);
+        const b64 = Buffer.from('MP3_AUDIO').toString('base64');
+        return { ok: true, status: 200, async text() { return `${JSON.stringify({ event: 'audio', audio: b64 })}\n`; } };
+      },
+    },
+  );
+  assert.equal(volcRes.status, 200);
+  assert.deepEqual(volcPayload.voice_settings, { speed: 1.25, volume: 1.0, pitch: -4 });
+
+  // 3. POST /api/speech/tts -> Azure Speech forwards combined <prosody rate="..." pitch="...">
+  let azureSsml = '';
+  const azRes = await handlePostSpeechTts(
+    makeReq({ memberId: 'owner', env, body: { text: '你好小智', provider: 'azure', rate: '-15%', pitch: 5 } }),
+    {
+      store,
+      env,
+      fetchImpl: async (_url, init) => {
+        azureSsml = String(init.body || '');
+        return { ok: true, status: 200, async arrayBuffer() { return Uint8Array.from([1, 2, 3]).buffer; } };
+      },
+    },
+  );
+  assert.equal(azRes.status, 200);
+  assert.match(azureSsml, /<prosody rate="-15%" pitch="\+5st">你好小智<\/prosody>/);
+
+  // 4. Rejects out-of-range or malformed pitch with HTTP 400
+  for (const badPitch of [13, -13, '+20st', '<evil>', true]) {
+    const badRes = await handlePostSpeechTts(
+      makeReq({ memberId: 'owner', env, body: { text: 'hi', provider: 'volcengine', pitch: badPitch } }),
+      { store, env },
+    );
+    assert.equal(badRes.status, 400);
+    assert.equal(badRes.jsonBody.code, 'INVALID_PARAMETER');
+  }
+});

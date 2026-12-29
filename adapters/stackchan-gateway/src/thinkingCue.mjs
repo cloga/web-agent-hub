@@ -88,8 +88,16 @@ export function createThinkingCueController({
     ).trim();
   }
 
+  function getSpeedKey() {
+    return typeof speechProvider?.getSpeed === 'function' ? String(speechProvider.getSpeed() ?? 1) : '1';
+  }
+
+  function getPitchKey() {
+    return typeof speechProvider?.getPitch === 'function' ? String(speechProvider.getPitch() ?? 0) : '0';
+  }
+
   function makeCacheKey(phrase) {
-    return `${getTtsProviderKey()}:${getVoiceKey()}:${phrase}`;
+    return `${getTtsProviderKey()}:${getVoiceKey()}:${getSpeedKey()}:${getPitchKey()}:${phrase}`;
   }
 
   function setCacheEntry(key, packets) {

@@ -27,6 +27,11 @@ const VOICE_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const LANG_RE = /^[a-z]{2,3}-[A-Z]{2}(?:-[a-zA-Z0-9]+)?$/;
 const STYLE_RE = /^[a-zA-Z0-9-]{1,40}$/;
 const RATE_RE = /^(?:[+-]?\d{1,3}(?:\.\d+)?%|\d(?:\.\d{1,2})?|x-slow|slow|medium|fast|x-fast|default)$/;
+const PITCH_NAMED_RE = /^(?:x-low|low|medium|high|x-high|default)$/i;
+const PITCH_NUM_RE = /^[+-]?\d{1,2}(?:\.\d+)?$/;
+const PITCH_ST_RE = /^([+-]?\d{1,2}(?:\.\d+)?)st$/i;
+const PITCH_PCT_RE = /^([+-]?\d{1,3}(?:\.\d+)?)%$/;
+const PITCH_HZ_RE = /^([+-]?\d{1,4}(?:\.\d+)?)Hz$/i;
 const CONTENT_TYPE_RE = /^[a-zA-Z0-9.+\/-]+(?:\s*;\s*[a-zA-Z0-9._-]+\s*=\s*[a-zA-Z0-9._\/+-]+)*$/;
 
 const ALLOWED_OUTPUT_FORMATS = Object.freeze({
@@ -232,7 +237,94 @@ function escapeXml(text) {
   return String(text || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[ch]));
 }
 
-function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {}) {
+function isValidSpeechPitch(raw) {
+  if (raw === undefined || raw === null || raw === '') return true;
+  if (typeof raw === 'boolean') return false;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= -12 && raw <= 12;
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s) return true;
+  if (PITCH_NAMED_RE.test(s)) return true;
+  if (PITCH_NUM_RE.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) && n >= -12 && n <= 12;
+  }
+  const st = s.match(PITCH_ST_RE);
+  if (st) {
+    const n = Number(st[1]);
+    return Number.isFinite(n) && n >= -12 && n <= 12;
+  }
+  const pct = s.match(PITCH_PCT_RE);
+  if (pct) {
+    const n = Number(pct[1]);
+    return Number.isFinite(n) && n >= -50 && n <= 100;
+  }
+  const hz = s.match(PITCH_HZ_RE);
+  if (hz) {
+    const n = Number(hz[1]);
+    return Number.isFinite(n) && Math.abs(n) <= 2000;
+  }
+  return false;
+}
+
+function formatAzureSsmlPitch(pitch) {
+  if (pitch === undefined || pitch === null || pitch === '' || typeof pitch === 'boolean') return '';
+  if (typeof pitch === 'number') {
+    if (!Number.isFinite(pitch)) return '';
+    const clamped = Math.max(-12, Math.min(12, Math.round(pitch)));
+    return clamped === 0 ? '' : `${clamped > 0 ? '+' : ''}${clamped}st`;
+  }
+  const s = String(pitch).trim();
+  if (!s) return '';
+  if (PITCH_NAMED_RE.test(s)) {
+    const lower = s.toLowerCase();
+    return lower === 'default' || lower === 'medium' ? '' : lower;
+  }
+  if (PITCH_NUM_RE.test(s)) {
+    const clamped = Math.max(-12, Math.min(12, Math.round(Number(s))));
+    return clamped === 0 ? '' : `${clamped > 0 ? '+' : ''}${clamped}st`;
+  }
+  const st = s.match(PITCH_ST_RE);
+  if (st) {
+    const clamped = Math.max(-12, Math.min(12, Number(st[1])));
+    if (!Number.isFinite(clamped) || clamped === 0) return '';
+    return `${clamped > 0 ? '+' : ''}${Number(clamped.toFixed(2))}st`;
+  }
+  const pct = s.match(PITCH_PCT_RE);
+  if (pct) {
+    const n = Number(pct[1]);
+    if (!Number.isFinite(n) || n === 0) return '';
+    return `${n > 0 && !s.startsWith('+') ? '+' : ''}${s}`;
+  }
+  const hz = s.match(PITCH_HZ_RE);
+  if (hz) return `${hz[1]}Hz`;
+  return '';
+}
+
+function parseVolcenginePitch(pitch) {
+  if (pitch === undefined || pitch === null || pitch === '' || typeof pitch === 'boolean') return 0;
+  if (typeof pitch === 'number') {
+    return Number.isFinite(pitch) ? Math.max(-12, Math.min(12, Math.round(pitch))) : 0;
+  }
+  const s = String(pitch).trim();
+  if (!s) return 0;
+  if (PITCH_NAMED_RE.test(s)) {
+    return ({ 'x-low': -6, low: -3, medium: 0, default: 0, high: 3, 'x-high': 6 })[s.toLowerCase()] ?? 0;
+  }
+  if (PITCH_NUM_RE.test(s)) {
+    return Math.max(-12, Math.min(12, Math.round(Number(s))));
+  }
+  const st = s.match(PITCH_ST_RE);
+  if (st) return Math.max(-12, Math.min(12, Math.round(Number(st[1]))));
+  const pct = s.match(PITCH_PCT_RE);
+  if (pct) {
+    const ratio = 1 + Number(pct[1]) / 100;
+    return ratio > 0 ? Math.max(-12, Math.min(12, Math.round(12 * Math.log2(ratio)))) : -12;
+  }
+  return 0;
+}
+
+function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '', pitch = '' } = {}) {
   const safeVoice = String(voice || 'zh-CN-XiaoxiaoNeural').trim();
   const safeLang = String(lang || 'zh-CN').trim();
   const safeStyle = String(style || '').trim();
@@ -241,9 +333,14 @@ function buildAzureSsml(text, { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', 
   if (!LANG_RE.test(safeLang)) throw new Error('Invalid Azure Speech language tag.');
   if (safeStyle && !STYLE_RE.test(safeStyle)) throw new Error('Invalid Azure Speech style.');
   if (safeRate && !RATE_RE.test(safeRate)) throw new Error('Invalid Azure Speech rate.');
+  if (!isValidSpeechPitch(pitch)) throw new Error('Invalid Azure Speech pitch.');
 
   let body = escapeXml(text);
-  if (safeRate) body = `<prosody rate="${safeRate}">${body}</prosody>`;
+  const azurePitch = formatAzureSsmlPitch(pitch);
+  const prosodyAttrs = [];
+  if (safeRate) prosodyAttrs.push(`rate="${safeRate}"`);
+  if (azurePitch) prosodyAttrs.push(`pitch="${azurePitch}"`);
+  if (prosodyAttrs.length > 0) body = `<prosody ${prosodyAttrs.join(' ')}>${body}</prosody>`;
   if (safeStyle) body = `<mstts:express-as style="${safeStyle}">${body}</mstts:express-as>`;
   const msttsAttr = safeStyle ? ' xmlns:mstts="https://www.w3.org/2001/mstts"' : '';
   return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis"${msttsAttr} xml:lang="${safeLang}"><voice name="${safeVoice}">${body}</voice></speak>`;
@@ -296,8 +393,9 @@ function parseVolcengineTts3Jsonl(rawText, { secrets = [], httpStatus = 200 } = 
   return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
 }
 
-async function synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs) {
+async function synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, pitch = 0, encoding }, config, fetchImpl, timeoutMs) {
   const speed = Math.max(0.5, Math.min(2.0, parseVolcengineSpeedRatio(rate)));
+  const volcPitch = parseVolcenginePitch(pitch);
   const fmt = encoding === 'wav' ? 'pcm' : encoding;
   const sampleRate = fmt === 'ogg_opus' ? 48000 : (fmt === 'pcm' ? 16000 : 24000);
   const outputFormat = fmt === 'pcm'
@@ -319,7 +417,7 @@ async function synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encodi
         text,
         language_code: 'zh',
         output_format: outputFormat,
-        voice_settings: { speed, volume: 1.0, pitch: 0 },
+        voice_settings: { speed, volume: 1.0, pitch: volcPitch },
         text_normalization: true,
         enable_inline_tag: false,
       }),
@@ -462,6 +560,9 @@ module.exports = {
   fetchWithTimeout,
   resolveProviderOutputFormat,
   escapeXml,
+  isValidSpeechPitch,
+  formatAzureSsmlPitch,
+  parseVolcenginePitch,
   buildAzureSsml,
   parseVolcengineSpeedRatio,
   inferTtsProviderFromVoice,

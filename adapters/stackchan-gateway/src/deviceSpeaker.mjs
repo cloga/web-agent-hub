@@ -435,6 +435,7 @@ export async function speakToDevice(
     style = '',
     voice = '',
     rate = '',
+    pitch = '',
     volume = null,
     audio = null,
     pan = null,
@@ -574,7 +575,7 @@ export async function speakToDevice(
       }
     } else {
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
-      const synthOpts = { style, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}) };
+      const synthOpts = { style, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}), ...(pitch !== '' && pitch !== undefined && pitch !== null ? { pitch } : {}) };
       const prepareItem = async (sentence) => {
         if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();

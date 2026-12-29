@@ -1096,4 +1096,195 @@ describe('hubClient.mjs', () => {
     assert.equal(safeAzure.audio.toString('utf8'), 'HUB_SAFE_FALLBACK');
     assert.equal(ssrfUrls.some((u) => u.includes('evil.example.com')), false);
   });
+
+  it('applies speed & pitch across Volcengine 3.0 HTTP/stream/WS, Azure SSML, Hub fallback, session persistence, and thinkingCue cache (#1201)', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { createStackChanGateway } = await import('../src/gateway.mjs');
+    const { createThinkingCueController } = await import('../src/thinkingCue.mjs');
+    const { createHubDeviceSync } = await import('../src/hubDeviceSync.mjs');
+
+    const volcPayloads = [];
+    const azureSsmls = [];
+    const hubPayloads = [];
+    const wsInits = [];
+
+    class FakeWs {
+      constructor() {
+        this.readyState = 1;
+        this._listeners = new Map();
+        queueMicrotask(() => {
+          for (const fn of this._listeners.get('open') || []) fn();
+        });
+      }
+      addEventListener(ev, fn) {
+        if (!this._listeners.has(ev)) this._listeners.set(ev, []);
+        this._listeners.get(ev).push(fn);
+      }
+      send(raw) {
+        const msg = JSON.parse(raw);
+        if (msg.event === 'init') {
+          wsInits.push(msg);
+          queueMicrotask(() => {
+            for (const fn of this._listeners.get('message') || []) fn({ data: JSON.stringify({ event: 'ready' }) });
+          });
+        }
+      }
+      close() { this.readyState = 3; }
+    }
+
+    const fetchDirect = async (url, init) => {
+      if (url.endsWith('/api/speech/token')) {
+        const reqBody = JSON.parse(init.body);
+        if (reqBody.provider === 'volcengine') {
+          return makeJsonResponse(200, {
+            ok: true, provider: 'volcengine', token: 'volc-key-sp',
+            tts3HttpEndpoint: 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+            tts3WsEndpoint: 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech',
+            defaultVoice: 'multi_female_tuanzi_v3_uranus_bigtts', expiresInSeconds: 600,
+          });
+        }
+        return makeJsonResponse(200, {
+          ok: true, provider: 'azure', token: 'az-sts-sp', region: 'eastasia',
+          defaultVoice: 'zh-CN-XiaoxiaoNeural', defaultLanguage: 'zh-CN', expiresInSeconds: 600,
+        });
+      }
+      if (url.startsWith('https://voice.cn-beijing.volces.com/')) {
+        volcPayloads.push(JSON.parse(init.body));
+        const b64 = Buffer.from('VOLC_SP_AUDIO').toString('base64');
+        const body = `${JSON.stringify({ event: 'audio', audio: b64 })}\n`;
+        return { ok: true, status: 200, text: async () => body, headers: new Headers() };
+      }
+      if (url.startsWith('https://eastasia.tts.speech.microsoft.com/')) {
+        azureSsmls.push(String(init.body || ''));
+        return makeBinaryResponse(200, Buffer.from('AZ_SP_AUDIO'), 'audio/ogg');
+      }
+      if (url.endsWith('/api/speech/tts')) {
+        hubPayloads.push(JSON.parse(init.body));
+        return makeBinaryResponse(200, Buffer.from('HUB_SP_AUDIO'), 'audio/ogg', { 'x-speech-provider': 'volcengine' });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    const provider = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'ht_sp',
+      speechProvider: 'volcengine',
+      directSpeech: true,
+      fetchImpl: fetchDirect,
+      wsImpl: FakeWs,
+    });
+
+    // Rejects invalid speed/pitch atomically without mutating state
+    assert.equal(provider.setProvider('', { speed: 3.0 }).ok, false);
+    assert.equal(provider.setProvider('', { pitch: 15 }).ok, false);
+    assert.equal(provider.getSpeed(), 1);
+    assert.equal(provider.getPitch(), 0);
+
+    // Updating speed & pitch alone succeeds without resetting ASR circuit breaker
+    provider.recordAsrFailure('volcengine', new Error('boom'));
+    provider.recordAsrFailure('volcengine', new Error('boom'));
+    provider.recordAsrFailure('volcengine', new Error('boom'));
+    assert.equal(provider.getAsrCircuitState().providers.volcengine.tripped, true);
+    const setRes = provider.setProvider('', { speed: 1.25, pitch: 3 });
+    assert.equal(setRes.ok, true);
+    assert.equal(setRes.speed, 1.25);
+    assert.equal(setRes.pitch, 3);
+    assert.equal(provider.getAsrCircuitState().providers.volcengine.tripped, true, 'speed/pitch tweak must not reset ASR circuit breaker');
+
+    // 1. Volcengine 3.0 HTTP direct + HTTP stream + WS bidirectional all receive speed=1.25 & pitch=3
+    await provider.synthesize('测试语速音调');
+    assert.deepEqual(volcPayloads[0].voice_settings, { speed: 1.25, volume: 1.0, pitch: 3 });
+    const streamRes = await provider.synthesizeStream('流式语速音调');
+    for await (const _chunk of streamRes.chunks) { /* drain */ }
+    assert.deepEqual(volcPayloads[1].voice_settings, { speed: 1.25, volume: 1.0, pitch: 3 });
+    const bidi = await provider.openBidirectionalTtsStream();
+    await bidi.readyPromise;
+    assert.deepEqual(wsInits[0].voice_settings, { speed: 1.25, volume: 1.0, pitch: 3 });
+    bidi.abort();
+
+    // 2. Azure direct SSML receives combined <prosody rate="+25%" pitch="+3st">
+    provider.setProvider('', { ttsProvider: 'azure', voice: 'zh-CN-XiaoxiaoNeural' });
+    await provider.synthesize('微软语速音调');
+    assert.match(azureSsmls[0], /<prosody rate="\+25%" pitch="\+3st">微软语速音调<\/prosody>/);
+
+    // 3. Hub /api/speech/tts fallback forwards rate & pitch
+    const hubFallback = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'ht_sp',
+      speechProvider: 'volcengine',
+      directSpeech: false,
+      fetchImpl: fetchDirect,
+    });
+    hubFallback.setProvider('', { speed: 0.85, pitch: -2 });
+    await hubFallback.synthesize('中转回退');
+    assert.equal(hubPayloads[0].rate, '-15%');
+    assert.equal(hubPayloads[0].pitch, -2);
+
+    // 4. Thinking cue cache key separates different speed/pitch combinations
+    let cueSynthCount = 0;
+    let curSpd = 1.0;
+    let curPt = 0;
+    const fakeCueSpeech = {
+      configured: true,
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => 'v1',
+      getSpeed: () => curSpd,
+      getPitch: () => curPt,
+      async synthesize() { cueSynthCount += 1; return { audio: Buffer.from('RIFF0000WAVE') }; },
+    };
+    const fakeCodec = { async encodeAudioToOpus() { return [Buffer.from([1, 2])]; } };
+    const cue = createThinkingCueController({ speechProvider: fakeCueSpeech, audioCodec: fakeCodec, enabled: true, delayMs: 500 });
+    await cue.warmUp();
+    const afterFirst = cueSynthCount;
+    await cue.warmUp();
+    assert.equal(cueSynthCount, afterFirst, 'same speed/pitch hits thinkingCue cache');
+    curSpd = 1.3;
+    curPt = 4;
+    await cue.warmUp();
+    assert.ok(cueSynthCount > afterFirst, 'changing speed/pitch invalidates thinkingCue cache key');
+
+    // 5. Gateway persists speed & pitch via sessionStateFile and syncs via hubDeviceSync
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-speed-pitch-'));
+    const stateFile = path.join(tmpDir, 'session-state.json');
+    try {
+      const makeProv = () => createSpeechProvider({ provider: 'hub', hubUrl: 'https://hub.example.test', hostToken: 'ht_sp' });
+      const gw1 = createStackChanGateway({
+        host: '127.0.0.1', port: 0, sessionStateFile: stateFile, speechProvider: makeProv(),
+        lanPresenceProbe: false, onnxVoiceprint: false, logger: { info() {}, warn() {}, error() {} },
+      });
+      assert.equal(gw1.setSpeechProvider('', { asrProvider: 'volcengine', ttsProvider: 'volcengine', speed: 1.4, pitch: -5 }).ok, true);
+      assert.equal(gw1.getStatus().speechSpeed, 1.4);
+      assert.equal(gw1.getStatus().speechPitch, -5);
+
+      const gw2 = createStackChanGateway({
+        host: '127.0.0.1', port: 0, sessionStateFile: stateFile, speechProvider: makeProv(),
+        lanPresenceProbe: false, onnxVoiceprint: false, logger: { info() {}, warn() {}, error() {} },
+      });
+      assert.equal(gw2.getStatus().speechSpeed, 1.4);
+      assert.equal(gw2.getStatus().speechPitch, -5);
+
+      const hbBodies = [];
+      const sync = createHubDeviceSync({
+        hubUrl: 'https://hub.example.test', hostToken: 'ht_sp', deviceId: 'stackchan-test', gateway: gw2,
+        fetchImpl: async (_url, init) => {
+          hbBodies.push(JSON.parse(init.body));
+          const cmds = hbBodies.length === 1
+            ? [{ id: 'cmd_sp', action: 'set_speech_provider', payload: { speed: 1.15, pitch: 0 } }]
+            : [];
+          return makeJsonResponse(200, { ok: true, commands: cmds });
+        },
+        logger: { info() {}, warn() {}, error() {} },
+      });
+      await sync.beat();
+      assert.equal(hbBodies[0].speechSpeed, 1.4);
+      assert.equal(hbBodies[0].speechPitch, -5);
+      assert.equal(gw2.getStatus().speechSpeed, 1.15);
+      assert.equal(gw2.getStatus().speechPitch, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
+

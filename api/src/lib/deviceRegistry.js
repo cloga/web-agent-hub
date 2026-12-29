@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const {
-  ALLOWED_DEVICE_ROLES, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics,
+  ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
@@ -225,13 +225,13 @@ function sanitizeDesiredConfig(raw) {
   if (!isPlainObject(raw)) return null;
   const computeBinding = sanitizeComputeBinding(raw.computeBinding), activeSession = sanitizeActiveSession(raw.activeSession);
   const speechProvider = sanitizeSpeechProvider(raw.speechProvider), asrProvider = sanitizeSpeechProvider(raw.asrProvider), ttsProvider = sanitizeSpeechProvider(raw.ttsProvider);
-  const speechVoice = sanitizeSpeechVoice(raw.speechVoice), volume = sanitizeVolume(raw.volume);
+  const speechVoice = sanitizeSpeechVoice(raw.speechVoice), speechSpeed = sanitizeSpeechSpeed(raw.speechSpeed), speechPitch = sanitizeSpeechPitch(raw.speechPitch), volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode), preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
-  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && volume === null && !relayMode && !preferredRelayHostId) return null;
+  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && speechSpeed === null && speechPitch === null && volume === null && !relayMode && !preferredRelayHostId) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}), ...(activeSession ? { activeSession } : {}),
     ...(speechProvider ? { speechProvider } : {}), ...(asrProvider ? { asrProvider } : {}), ...(ttsProvider ? { ttsProvider } : {}),
-    ...(speechVoice ? { speechVoice } : {}), ...(volume !== null ? { volume } : {}),
+    ...(speechVoice ? { speechVoice } : {}), ...(speechSpeed !== null ? { speechSpeed } : {}), ...(speechPitch !== null ? { speechPitch } : {}), ...(volume !== null ? { volume } : {}),
     ...(relayMode ? { relayMode } : {}), ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
   };
 }
@@ -252,7 +252,12 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     const nextAsr = sanitizeSpeechProvider(payload?.asrProvider) || sanitizeSpeechProvider(payload?.provider) || cur.asrProvider || '';
     const nextTts = sanitizeSpeechProvider(payload?.ttsProvider) || sanitizeSpeechProvider(payload?.provider) || cur.ttsProvider || '';
     const nextLegacy = sanitizeSpeechProvider(payload?.provider) || (nextAsr && nextAsr === nextTts ? nextAsr : (cur.speechProvider || nextTts || nextAsr || ''));
-    return sanitizeDesiredConfig({ ...cur, speechProvider: nextLegacy, asrProvider: nextAsr, ttsProvider: nextTts, ...(payload?.voice !== undefined ? { speechVoice: payload.voice || '' } : {}) });
+    return sanitizeDesiredConfig({
+      ...cur, speechProvider: nextLegacy, asrProvider: nextAsr, ttsProvider: nextTts,
+      ...(payload?.voice !== undefined ? { speechVoice: payload.voice || '' } : {}),
+      ...(payload?.speed !== undefined ? { speechSpeed: payload.speed } : {}),
+      ...(payload?.pitch !== undefined ? { speechPitch: payload.pitch } : {}),
+    });
   }
   if (action === 'set_volume') return sanitizeDesiredConfig({ ...cur, volume: payload?.volume });
   if (action === 'set_relay_mode') {
@@ -313,16 +318,10 @@ function resolveRestoreConfig(existing) {
     }
     if (sid) fallback.activeSession = { sessionId: sid, alias: existing.activeSession?.alias || '' };
   }
-  const sp = sanitizeSpeechProvider(existing.speechProvider);
-  const ap = sanitizeSpeechProvider(existing.asrProvider);
-  const tp = sanitizeSpeechProvider(existing.ttsProvider);
-  const sv = sanitizeSpeechVoice(existing.speechVoice);
-  const vol = sanitizeVolume(existing.volume);
-  if (sp) fallback.speechProvider = sp;
-  if (ap) fallback.asrProvider = ap;
-  if (tp) fallback.ttsProvider = tp;
-  if (sv) fallback.speechVoice = sv;
-  if (vol !== null) fallback.volume = vol;
+  const sp = sanitizeSpeechProvider(existing.speechProvider), ap = sanitizeSpeechProvider(existing.asrProvider), tp = sanitizeSpeechProvider(existing.ttsProvider);
+  const sv = sanitizeSpeechVoice(existing.speechVoice), ss = sanitizeSpeechSpeed(existing.speechSpeed), spt = sanitizeSpeechPitch(existing.speechPitch), vol = sanitizeVolume(existing.volume);
+  if (sp) fallback.speechProvider = sp; if (ap) fallback.asrProvider = ap; if (tp) fallback.ttsProvider = tp; if (sv) fallback.speechVoice = sv;
+  if (ss !== null) fallback.speechSpeed = ss; if (spt !== null) fallback.speechPitch = spt; if (vol !== null) fallback.volume = vol;
   return sanitizeDesiredConfig(fallback);
 }
 
@@ -369,6 +368,8 @@ function projectDevice(record, now) {
     asrProvider: sanitizeSpeechProvider(record.asrProvider),
     ttsProvider: sanitizeSpeechProvider(record.ttsProvider),
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
+    speechSpeed: sanitizeSpeechSpeed(record.speechSpeed),
+    speechPitch: sanitizeSpeechPitch(record.speechPitch),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
     telemetry,
@@ -454,13 +455,9 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       const canonicalRestore = canonical ? resolveRestoreConfig(canonical) : null;
       if (canonicalRestore) {
         const nonPrivileged = sanitizeDesiredConfig({
-          speechProvider: canonicalRestore.speechProvider,
-          asrProvider: canonicalRestore.asrProvider,
-          ttsProvider: canonicalRestore.ttsProvider,
-          speechVoice: canonicalRestore.speechVoice,
-          volume: canonicalRestore.volume,
-          relayMode: canonicalRestore.relayMode,
-          preferredRelayHostId: canonicalRestore.preferredRelayHostId,
+          speechProvider: canonicalRestore.speechProvider, asrProvider: canonicalRestore.asrProvider, ttsProvider: canonicalRestore.ttsProvider,
+          speechVoice: canonicalRestore.speechVoice, speechSpeed: canonicalRestore.speechSpeed, speechPitch: canonicalRestore.speechPitch,
+          volume: canonicalRestore.volume, relayMode: canonicalRestore.relayMode, preferredRelayHostId: canonicalRestore.preferredRelayHostId,
         });
         if (nonPrivileged) {
           inheritedDesired = nonPrivileged;
@@ -493,6 +490,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       asrProvider: restoreConfig?.asrProvider || sanitizeSpeechProvider(body?.asrProvider),
       ttsProvider: restoreConfig?.ttsProvider || sanitizeSpeechProvider(body?.ttsProvider),
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
+      speechSpeed: restoreConfig?.speechSpeed !== undefined ? restoreConfig.speechSpeed : sanitizeSpeechSpeed(body?.speechSpeed),
+      speechPitch: restoreConfig?.speechPitch !== undefined ? restoreConfig.speechPitch : sanitizeSpeechPitch(body?.speechPitch),
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),

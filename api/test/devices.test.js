@@ -2042,5 +2042,100 @@ test('Hub persists bounded E2E telemetry across gateway restarts and merges acro
   assert.equal(scCross.diagnostics.e2eTelemetry.recent.some((r) => r.model === '[object Object]'), false, 'non-string model/ts must be rejected');
 });
 
+test('set_speech_provider speed & pitch validate, fan out, persist in desiredConfig/restoreConfig, and preserve 0st across relays (#1201)', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-speed-pitch-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'stackchan-cloud': 'cloud-tok',
+      'dell-7400': 'dell-tok',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const cloudHeaders = { 'x-hub-host-id': 'stackchan-cloud', 'x-hub-host-token': 'cloud-tok' };
+  const dellHeaders = { 'x-hub-host-id': 'dell-7400', 'x-hub-host-token': 'dell-tok' };
+
+  // Register primary cloud device and LAN relay
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: cloudHeaders,
+    json: async () => ({ deviceId: 'stackchan', displayName: 'StackChan', role: 'device', speechSpeed: 1.0, speechPitch: 4 }),
+  })).status, 200);
+  assert.equal((await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell-7400', displayName: 'StackChan (dell-7400 LAN)', role: 'relay', lanUrl: 'http://192.168.31.150:18790', speechSpeed: 1.25, speechPitch: 0 }),
+  })).status, 200);
+
+  // Active LAN relay reporting speechPitch=0 must NOT fall back to primary's stale speechPitch=4
+  const listInitial = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listInitial.status, 200);
+  assert.equal(listInitial.jsonBody.devices[0].speechSpeed, 1.25);
+  assert.equal(listInitial.jsonBody.devices[0].speechPitch, 0);
+
+  // Reject invalid speed and pitch values with HTTP 400
+  for (const badPayload of [
+    { speed: 0.4 },
+    { speed: 2.1 },
+    { speed: '' },
+    { speed: true },
+    { pitch: -13 },
+    { pitch: 13 },
+    { pitch: '' },
+    { pitch: false },
+  ]) {
+    const badRes = await handlePostDeviceCommand({
+      headers: ownerHeaders,
+      params: { deviceId: 'stackchan' },
+      json: async () => ({ action: 'set_speech_provider', payload: badPayload }),
+    });
+    assert.equal(badRes.status, 400);
+  }
+
+  // Standalone speed & pitch update (without provider) succeeds, rounds cleanly, and fans out to both primary and LAN relay
+  const okCmd = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'set_speech_provider', payload: { speed: 1.356, pitch: -3.2 } }),
+  });
+  assert.equal(okCmd.status, 202);
+  assert.equal(okCmd.jsonBody.command.payload.speed, 1.36);
+  assert.equal(okCmd.jsonBody.command.payload.pitch, -3);
+
+  // Cold-start heartbeat on primary restores persisted speechSpeed & speechPitch
+  const hbPrimaryRestore = await handlePostDeviceHeartbeat({
+    headers: cloudHeaders,
+    json: async () => ({ deviceId: 'stackchan', role: 'device', needsConfigRestore: true }),
+  });
+  assert.equal(hbPrimaryRestore.status, 200);
+  assert.equal(hbPrimaryRestore.jsonBody.restoreConfig.speechSpeed, 1.36);
+  assert.equal(hbPrimaryRestore.jsonBody.restoreConfig.speechPitch, -3);
+  assert.equal(hbPrimaryRestore.jsonBody.device.speechSpeed, 1.36);
+  assert.equal(hbPrimaryRestore.jsonBody.device.speechPitch, -3);
+  assert.equal(hbPrimaryRestore.jsonBody.commands.some((c) => c.action === 'set_speech_provider' && c.payload.speed === 1.36 && c.payload.pitch === -3), true);
+
+  // Resetting pitch back to 0 persists explicitly in desiredConfig and restoreConfig
+  assert.equal((await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan' },
+    json: async () => ({ action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'volcengine', speed: 1.0, pitch: 0 } }),
+  })).status, 202);
+  const hbZeroRestore = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790', needsConfigRestore: true }),
+  });
+  assert.equal(hbZeroRestore.status, 200);
+  assert.equal(hbZeroRestore.jsonBody.restoreConfig.speechSpeed, 1);
+  assert.equal(hbZeroRestore.jsonBody.restoreConfig.speechPitch, 0);
+});
+
+
 
 

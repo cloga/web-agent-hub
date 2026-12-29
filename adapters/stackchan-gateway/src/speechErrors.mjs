@@ -347,16 +347,103 @@ export function escapeSsml(text) {
     .replace(/'/g, '&apos;');
 }
 
+const PITCH_NAMED_RE = /^(?:x-low|low|medium|high|x-high|default)$/i;
+const PITCH_NUM_RE = /^[+-]?\d{1,2}(?:\.\d+)?$/;
+const PITCH_ST_RE = /^([+-]?\d{1,2}(?:\.\d+)?)st$/i;
+const PITCH_PCT_RE = /^([+-]?\d{1,3}(?:\.\d+)?)%$/;
+const PITCH_HZ_RE = /^([+-]?\d{1,4}(?:\.\d+)?)Hz$/i;
+
+export function normalizeSpeechSpeed(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0.5 || n > 2.0) return null;
+  return Math.round(n * 100) / 100;
+}
+
+export function normalizeSpeechPitch(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < -12 || n > 12) return null;
+  return Math.round(n);
+}
+
+export function speechSpeedToRateString(speed) {
+  const safe = normalizeSpeechSpeed(speed);
+  if (safe === null || safe === 1) return '';
+  const pct = Math.round((safe - 1) * 100);
+  if (pct === 0) return '';
+  return `${pct > 0 ? '+' : ''}${pct}%`;
+}
+
+export function formatAzureSsmlPitch(pitch) {
+  if (pitch === undefined || pitch === null || pitch === '' || typeof pitch === 'boolean') return '';
+  if (typeof pitch === 'number') {
+    if (!Number.isFinite(pitch)) return '';
+    const clamped = Math.max(-12, Math.min(12, Math.round(pitch)));
+    return clamped === 0 ? '' : `${clamped > 0 ? '+' : ''}${clamped}st`;
+  }
+  const s = String(pitch).trim();
+  if (!s) return '';
+  if (PITCH_NAMED_RE.test(s)) {
+    const lower = s.toLowerCase();
+    return lower === 'default' || lower === 'medium' ? '' : lower;
+  }
+  if (PITCH_NUM_RE.test(s)) {
+    const clamped = Math.max(-12, Math.min(12, Math.round(Number(s))));
+    return clamped === 0 ? '' : `${clamped > 0 ? '+' : ''}${clamped}st`;
+  }
+  const st = s.match(PITCH_ST_RE);
+  if (st) {
+    const clamped = Math.max(-12, Math.min(12, Number(st[1])));
+    if (!Number.isFinite(clamped) || clamped === 0) return '';
+    return `${clamped > 0 ? '+' : ''}${Number(clamped.toFixed(2))}st`;
+  }
+  const pct = s.match(PITCH_PCT_RE);
+  if (pct) {
+    const n = Number(pct[1]);
+    if (!Number.isFinite(n) || n === 0) return '';
+    return `${n > 0 && !s.startsWith('+') ? '+' : ''}${s}`;
+  }
+  const hz = s.match(PITCH_HZ_RE);
+  if (hz) return `${hz[1]}Hz`;
+  return '';
+}
+
+export function parseVolcenginePitch(pitch) {
+  if (pitch === undefined || pitch === null || pitch === '' || typeof pitch === 'boolean') return 0;
+  if (typeof pitch === 'number') {
+    return Number.isFinite(pitch) ? Math.max(-12, Math.min(12, Math.round(pitch))) : 0;
+  }
+  const s = String(pitch).trim();
+  if (!s) return 0;
+  if (PITCH_NAMED_RE.test(s)) {
+    return ({ 'x-low': -6, low: -3, medium: 0, default: 0, high: 3, 'x-high': 6 })[s.toLowerCase()] ?? 0;
+  }
+  if (PITCH_NUM_RE.test(s)) return Math.max(-12, Math.min(12, Math.round(Number(s))));
+  const st = s.match(PITCH_ST_RE);
+  if (st) return Math.max(-12, Math.min(12, Math.round(Number(st[1]))));
+  const pct = s.match(PITCH_PCT_RE);
+  if (pct) {
+    const ratio = 1 + Number(pct[1]) / 100;
+    return ratio > 0 ? Math.max(-12, Math.min(12, Math.round(12 * Math.log2(ratio)))) : -12;
+  }
+  return 0;
+}
+
 export function buildAzureSsml(
   text,
-  { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '' } = {},
+  { voice = 'zh-CN-XiaoxiaoNeural', lang = 'zh-CN', style = '', rate = '', pitch = '' } = {},
 ) {
   let inner = escapeSsml(text);
   const cleanRate = String(rate || '').trim();
+  const cleanPitch = formatAzureSsmlPitch(pitch);
   const cleanStyle = String(style || '').trim();
 
-  if (cleanRate) {
-    inner = `<prosody rate="${escapeSsml(cleanRate)}">${inner}</prosody>`;
+  const prosodyAttrs = [];
+  if (cleanRate) prosodyAttrs.push(`rate="${escapeSsml(cleanRate)}"`);
+  if (cleanPitch) prosodyAttrs.push(`pitch="${escapeSsml(cleanPitch)}"`);
+  if (prosodyAttrs.length > 0) {
+    inner = `<prosody ${prosodyAttrs.join(' ')}>${inner}</prosody>`;
   }
   if (cleanStyle) {
     inner = `<mstts:express-as style="${escapeSsml(cleanStyle)}">${inner}</mstts:express-as>`;

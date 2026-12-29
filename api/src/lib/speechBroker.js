@@ -29,6 +29,7 @@ const {
   fetchWithTimeout,
   resolveProviderOutputFormat,
   escapeXml,
+  isValidSpeechPitch,
   buildAzureSsml,
   inferTtsProviderFromVoice,
   DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
@@ -235,7 +236,7 @@ function getSpeechCapabilities(env = process.env) {
   };
 }
 
-async function synthesizeWithAzure({ text, voice, lang, style, rate, outputFormat }, config, fetchImpl, timeoutMs) {
+async function synthesizeWithAzure({ text, voice, lang, style, rate, pitch, outputFormat }, config, fetchImpl, timeoutMs) {
   const resolvedFormat = resolveProviderOutputFormat(outputFormat, 'azure');
   const format = resolvedFormat && ALLOWED_OUTPUT_FORMATS.azure.includes(resolvedFormat) ? resolvedFormat : DEFAULT_AZURE_TTS_FORMAT;
   const resolvedVoice = voice && /^[a-z]{2,3}-[A-Z]{2}-/i.test(voice) ? voice : config.azure.defaultVoice;
@@ -244,6 +245,7 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
     lang: lang || config.azure.defaultLanguage,
     style,
     rate,
+    pitch,
   });
   const audio = await fetchWithTimeout(
     fetchImpl,
@@ -274,13 +276,13 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
   return { ok: true, provider: 'azure', audio, contentType: AZURE_FORMAT_CONTENT_TYPE[format] || 'audio/mpeg' };
 }
 
-async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, config, fetchImpl, timeoutMs) {
+async function synthesizeWithVolcengine({ text, voice, rate, pitch, outputFormat }, config, fetchImpl, timeoutMs) {
   const resolvedEncoding = resolveProviderOutputFormat(outputFormat, 'volcengine');
   const encoding = resolvedEncoding && ALLOWED_OUTPUT_FORMATS.volcengine.includes(resolvedEncoding)
     ? resolvedEncoding
     : DEFAULT_VOLCENGINE_TTS_FORMAT;
   const resolvedVoice = resolveVolcengineTts3Voice(voice, config.volcengine.defaultVoice);
-  return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
+  return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, pitch, encoding }, config, fetchImpl, timeoutMs);
 }
 
 async function synthesizeSpeech(params = {}, options = {}) {
@@ -291,6 +293,7 @@ async function synthesizeSpeech(params = {}, options = {}) {
     lang = '',
     style = '',
     rate = '',
+    pitch = '',
     outputFormat = '',
   } = params || {};
   const {
@@ -309,7 +312,6 @@ async function synthesizeSpeech(params = {}, options = {}) {
     ? params.resolveOutputFormatForProvider
     : (typeof options?.resolveOutputFormatForProvider === 'function' ? options.resolveOutputFormatForProvider : null);
   const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
-
   const trimmedText = typeof text === 'string' ? text.trim() : '';
   if (!trimmedText) return fail(400, 'INVALID_TEXT', 'Field text must be a non-empty string.');
   if (trimmedText.length > MAX_TTS_TEXT_CHARS) {
@@ -325,6 +327,7 @@ async function synthesizeSpeech(params = {}, options = {}) {
   if (safeLang && !LANG_RE.test(safeLang)) return fail(400, 'INVALID_PARAMETER', 'Invalid lang parameter.');
   if (safeStyle && !STYLE_RE.test(safeStyle)) return fail(400, 'INVALID_PARAMETER', 'Invalid style parameter.');
   if (safeRate && !RATE_RE.test(safeRate)) return fail(400, 'INVALID_PARAMETER', 'Invalid rate parameter.');
+  if (!isValidSpeechPitch(pitch)) return fail(400, 'INVALID_PARAMETER', 'Invalid pitch parameter.');
 
   const reqProvider = String(provider || 'auto').trim().toLowerCase() || 'auto';
   if (reqProvider !== 'auto' && reqProvider !== 'azure' && reqProvider !== 'volcengine') {
@@ -406,8 +409,8 @@ async function synthesizeSpeech(params = {}, options = {}) {
     lastProvider = step.provider;
     try {
       const res = step.provider === 'azure'
-        ? await synthesizeWithAzure({ text: trimmedText, voice: step.voice, lang: safeLang, style: safeStyle, rate: safeRate, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs)
-        : await synthesizeWithVolcengine({ text: trimmedText, voice: step.voice, rate: safeRate, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs);
+        ? await synthesizeWithAzure({ text: trimmedText, voice: step.voice, lang: safeLang, style: safeStyle, rate: safeRate, pitch, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs)
+        : await synthesizeWithVolcengine({ text: trimmedText, voice: step.voice, rate: safeRate, pitch, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs);
       if (enableFallback) recordTtsSuccess(step.provider);
       return {
         ...res,
