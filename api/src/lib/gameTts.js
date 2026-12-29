@@ -1,23 +1,28 @@
 'use strict';
 
 const { resolveSpeechEnvWithVault } = require('./capabilityVault');
-const { escapeXml, resolveSpeechConfig, synthesizeSpeech } = require('./speechBroker');
+const { resolveSpeechConfig, synthesizeSpeech } = require('./speechBroker');
+const { buildAzureSsml } = require('./speechBrokerHelpers');
 const {
   AZURE_MODERATOR_VOICE,
   MODERATOR_VOICE,
   mapGameVoiceToProvider,
 } = require('./gameEngine');
 
-function buildAzureTtsSsml({ text, voice = AZURE_MODERATOR_VOICE, rate = '+5%' }) {
+const GAME_TTS_PROVIDER_ORDER = Object.freeze(['volcengine', 'azure']);
+
+function buildAzureTtsSsml({ text, voice = AZURE_MODERATOR_VOICE, rate = '+5%' } = {}) {
   const safeVoice = mapGameVoiceToProvider(voice, 'azure');
   const safeRate = /^[+-]?\d{1,2}%$/.test(String(rate || '')) ? String(rate) : '+5%';
-  const escaped = escapeXml(String(text || '').trim().slice(0, 300));
-  return `<speak version="1.0" xml:lang="zh-CN"><voice name="${safeVoice}"><prosody rate="${safeRate}">${escaped}</prosody></voice></speak>`;
+  return buildAzureSsml(String(text || '').trim().slice(0, 300), {
+    voice: safeVoice,
+    lang: 'zh-CN',
+    rate: safeRate,
+  });
 }
 
 function resolveGameTtsProviders(speechConfig) {
-  const order = ['volcengine', 'azure'];
-  return order.filter((name) => Boolean(
+  return GAME_TTS_PROVIDER_ORDER.filter((name) => Boolean(
     speechConfig?.[name]?.configured && speechConfig[name].capabilities?.tts !== false,
   ));
 }
@@ -33,7 +38,7 @@ async function isGameTtsConfigured(store, env = process.env) {
   }
 }
 
-async function synthesizeGameVaultTts({ store, env = process.env, text, voice = MODERATOR_VOICE, rate, fetchImpl = global.fetch }) {
+async function synthesizeGameVaultTts({ store, env = process.env, text, voice = MODERATOR_VOICE, rate, fetchImpl = global.fetch, nowImpl }) {
   const effectiveEnv = await resolveSpeechEnvWithVault(store, env);
   if (effectiveEnv.__speechVaultError) {
     const ve = effectiveEnv.__speechVaultError;
@@ -77,43 +82,42 @@ async function synthesizeGameVaultTts({ store, env = process.env, text, voice = 
   }
 
   const safeRate = /^[+-]?\d{1,2}%$/.test(String(rate || '')) ? String(rate) : '+5%';
-  let lastFailure = null;
-  for (const provider of providers) {
-    const safeVoice = mapGameVoiceToProvider(voice, provider);
-    const ttsResult = await synthesizeSpeech(
-      {
-        text,
-        provider,
-        voice: safeVoice,
-        lang: 'zh-CN',
-        rate: safeRate,
-        ...(provider === 'volcengine' ? { outputFormat: 'mp3' } : {}),
+  const ttsResult = await synthesizeSpeech(
+    {
+      text,
+      provider: 'auto',
+      lang: 'zh-CN',
+      rate: safeRate,
+      fallback: true,
+      fallbackOrder: GAME_TTS_PROVIDER_ORDER,
+      featureTag: 'game_tts',
+      resolveVoiceForProvider: (provider) => mapGameVoiceToProvider(voice, provider),
+      resolveOutputFormatForProvider: (provider) => (provider === 'volcengine' ? 'mp3' : ''),
+    },
+    { env: effectiveEnv, fetchImpl, ...(nowImpl ? { nowImpl } : {}) },
+  );
+
+  if (ttsResult.ok) {
+    return {
+      status: 200,
+      headers: {
+        'Content-Type': ttsResult.contentType || 'audio/mpeg',
+        'Cache-Control': 'private, max-age=3600',
+        'X-Speech-Provider': ttsResult.provider,
+        ...(ttsResult.fallbackUsed ? { 'X-Speech-Fallback': '1' } : {}),
       },
-      { env: effectiveEnv, fetchImpl },
-    );
-    if (ttsResult.ok) {
-      return {
-        status: 200,
-        headers: {
-          'Content-Type': ttsResult.contentType || 'audio/mpeg',
-          'Cache-Control': 'private, max-age=3600',
-          'X-Speech-Provider': provider,
-        },
-        body: ttsResult.audio,
-      };
-    }
-    lastFailure = { provider, ttsResult };
+      body: ttsResult.audio,
+    };
   }
 
-  const failedProvider = lastFailure?.provider || providers[0] || 'volcengine';
-  const ttsResult = lastFailure?.ttsResult || {};
+  const failedProvider = ttsResult.provider || providers[0] || 'volcengine';
   const label = failedProvider === 'volcengine' ? '火山豆包 3.0' : 'Azure Speech';
   return {
     status: ttsResult.status || 502,
     jsonBody: {
       error: ttsResult.error || `${label} 合成失败。`,
       code: ttsResult.code || 'SPEECH_UPSTREAM_ERROR',
-      provider: ttsResult.provider || failedProvider,
+      provider: failedProvider,
       ...(ttsResult.upstreamStatus !== undefined ? { upstreamStatus: ttsResult.upstreamStatus } : {}),
       hint: ttsResult.hint || '请前往「设置 → 云能力密钥」检查并重新验真语音服务密钥。',
     },

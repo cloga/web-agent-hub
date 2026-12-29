@@ -25,10 +25,14 @@ const { encryptFields } = require('../src/lib/capabilityVault');
 const {
   MAX_TTS_TEXT_CHARS,
   MAX_STT_AUDIO_BYTES,
+  TTS_CIRCUIT_FAILURE_THRESHOLD,
+  TTS_CIRCUIT_COOLDOWN_MS,
   escapeXml,
   buildAzureSsml,
+  resetTtsCircuitForTest,
   normalizeSpeakerSegments,
   getSpeechCapabilities,
+  synthesizeSpeech,
 } = require('../src/lib/speechBroker');
 const {
   handleGetSpeechCapabilities,
@@ -1080,4 +1084,341 @@ test('SpeechBroker SSRF allowlist & body-timeout parity: rejects untrusted Volce
   assert.equal(stalledRes.status, 502);
   assert.equal(stalledRes.jsonBody.code, 'SPEECH_UPSTREAM_TIMEOUT');
   assert.equal(stalledRes.jsonBody.provider, 'volcengine');
+});
+
+test('TTS fallback: true supports Volcengine->Azure failover, X-Speech-Fallback header, per-provider resolvers, and sanitized featureTag', async () => {
+  resetTtsCircuitForTest();
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
+  const azureAudio = Buffer.from('azure-fallback-mp3');
+  const volcAudio = Buffer.from('volc-primary-mp3');
+
+  try {
+    // 1. HTTP POST /api/speech/tts with fallback: true fails over Volcengine -> Azure and sets X-Speech-Fallback: 1
+    const httpUrls = [];
+    const fallbackHttpRes = await handlePostSpeechTts(
+      makeReq({
+        memberId: 'owner',
+        env,
+        body: { text: '降级测试', provider: 'volcengine', fallback: true, featureTag: 'game_tts' },
+      }),
+      {
+        store,
+        env,
+        fetchImpl: async (url) => {
+          httpUrls.push(String(url));
+          if (String(url).includes('volces.com')) {
+            return { ok: false, status: 503, async text() { return 'overloaded'; } };
+          }
+          return { ok: true, status: 200, async arrayBuffer() { return azureAudio; } };
+        },
+      },
+    );
+    assert.equal(fallbackHttpRes.status, 200);
+    assert.equal(fallbackHttpRes.headers['X-Speech-Provider'], 'azure');
+    assert.equal(fallbackHttpRes.headers['X-Speech-Fallback'], '1');
+    assert.deepEqual(fallbackHttpRes.body, azureAudio);
+    assert.equal(httpUrls.length, 2);
+    assert.match(httpUrls[0], /volces\.com/);
+    assert.match(httpUrls[1], /tts\.speech\.microsoft\.com/);
+
+    // 2. HTTP POST /api/speech/tts with fallback: true omits X-Speech-Fallback when primary succeeds
+    resetTtsCircuitForTest();
+    const okHttpRes = await handlePostSpeechTts(
+      makeReq({
+        memberId: 'owner',
+        env,
+        body: { text: '主路径正常', provider: 'volcengine', fallback: true },
+      }),
+      {
+        store,
+        env,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          async text() { return `${JSON.stringify({ event: 'audio', audio: volcAudio.toString('base64') })}\n`; },
+        }),
+      },
+    );
+    assert.equal(okHttpRes.status, 200);
+    assert.equal(okHttpRes.headers['X-Speech-Provider'], 'volcengine');
+    assert.equal(okHttpRes.headers['X-Speech-Fallback'], undefined);
+
+    // 3. Direct synthesizeSpeech honors fallbackOrder, resolveVoiceForProvider, resolveOutputFormatForProvider, and featureTag
+    resetTtsCircuitForTest();
+    const directCalls = [];
+    const directRes = await synthesizeSpeech(
+      {
+        text: '各位玩家请闭眼',
+        provider: 'auto',
+        lang: 'zh-CN',
+        fallback: true,
+        fallbackOrder: ['volcengine', 'azure'],
+        featureTag: 'game_tts',
+        resolveVoiceForProvider: (p) => (p === 'volcengine' ? 'multi_male_taocheng_v3_uranus_bigtts' : 'zh-CN-YunyangNeural'),
+        resolveOutputFormatForProvider: (p) => (p === 'volcengine' ? 'mp3' : ''),
+      },
+      {
+        env: { HUB_VOLCENGINE_API_KEY: 'vk', HUB_AZURE_SPEECH_KEY: 'ak', HUB_AZURE_SPEECH_REGION: 'eastus' },
+        fetchImpl: async (url, init) => {
+          directCalls.push({ url: String(url), body: init.body });
+          if (String(url).includes('volces.com')) {
+            return { ok: false, status: 502, async text() { return 'bad gateway'; } };
+          }
+          return { ok: true, status: 200, async arrayBuffer() { return azureAudio; } };
+        },
+      },
+    );
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.provider, 'azure');
+    assert.equal(directRes.fallbackUsed, true);
+    assert.equal(directRes.featureTag, 'game_tts');
+    assert.equal(directCalls.length, 2);
+    assert.match(directCalls[0].url, /\/multi_male_taocheng_v3_uranus_bigtts\/streaming$/);
+    assert.equal(JSON.parse(directCalls[0].body).output_format.format, 'mp3');
+    assert.match(directCalls[1].body, /name="zh-CN-YunyangNeural"/);
+
+    // 4. Unsafe featureTag is sanitized away
+    const badTagRes = await synthesizeSpeech(
+      { text: '测试标签清理', provider: 'azure', featureTag: 'bad tag <script>' },
+      {
+        env: { HUB_AZURE_SPEECH_KEY: 'ak', HUB_AZURE_SPEECH_REGION: 'eastus' },
+        fetchImpl: async () => ({ ok: true, status: 200, async arrayBuffer() { return azureAudio; } }),
+      },
+    );
+    assert.equal(badTagRes.ok, true);
+    assert.equal(badTagRes.fallbackUsed, false);
+    assert.equal(badTagRes.featureTag, undefined);
+  } finally {
+    resetTtsCircuitForTest();
+  }
+});
+
+test('TTS circuit breaker: 2 transient failures trip 30s cooldown, skips primary to fallback, recovers on expiry/success, ignores 4xx, and keeps fallback:false strict', async () => {
+  assert.equal(TTS_CIRCUIT_FAILURE_THRESHOLD, 2);
+  assert.equal(TTS_CIRCUIT_COOLDOWN_MS, 30_000);
+  resetTtsCircuitForTest();
+
+  const env = makeEnv();
+  const store = await makeConfiguredVaultStore(env);
+  const dualEnv = { HUB_VOLCENGINE_API_KEY: 'vk', HUB_AZURE_SPEECH_KEY: 'ak', HUB_AZURE_SPEECH_REGION: 'eastus' };
+  const azureAudio = Buffer.from('azure-audio');
+  const volcAudio = Buffer.from('volc-audio');
+  const volcOkRes = () => ({
+    ok: true,
+    status: 200,
+    async text() { return `${JSON.stringify({ event: 'audio', audio: volcAudio.toString('base64') })}\n`; },
+  });
+  const azureOkRes = () => ({ ok: true, status: 200, async arrayBuffer() { return azureAudio; } });
+
+  let now = 1_000_000;
+  const nowImpl = () => now;
+
+  try {
+    // 1. 4xx upstream errors must NOT trip the transient circuit breaker
+    for (let i = 0; i < 3; i += 1) {
+      const tried = [];
+      const res = await synthesizeSpeech(
+        { text: '4xx check', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+        {
+          env: dualEnv,
+          nowImpl,
+          fetchImpl: async (url) => {
+            tried.push(String(url));
+            if (String(url).includes('volces.com')) return { ok: false, status: 400, async text() { return 'bad input'; } };
+            return azureOkRes();
+          },
+        },
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.provider, 'azure');
+      assert.equal(tried.length, 2, '4xx must not trip cooldown; Volcengine must still be tried on every call');
+    }
+
+    // 2. Two consecutive 5xx failures trip Volcengine cooldown for 30_000ms
+    const call1Urls = [];
+    const r1 = await synthesizeSpeech(
+      { text: 'fail 1', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => {
+          call1Urls.push(String(url));
+          if (String(url).includes('volces.com')) return { ok: false, status: 503, async text() { return 'down 1'; } };
+          return azureOkRes();
+        },
+      },
+    );
+    assert.equal(r1.ok, true);
+    assert.equal(r1.provider, 'azure');
+    assert.equal(r1.fallbackUsed, true);
+    assert.equal(call1Urls.length, 2);
+
+    now += 1_000; // 1_001_000
+    const call2Urls = [];
+    const r2 = await synthesizeSpeech(
+      { text: 'fail 2', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => {
+          call2Urls.push(String(url));
+          if (String(url).includes('volces.com')) return { ok: false, status: 503, async text() { return 'down 2'; } };
+          return azureOkRes();
+        },
+      },
+    );
+    assert.equal(r2.ok, true);
+    assert.equal(r2.provider, 'azure');
+    assert.equal(r2.fallbackUsed, true);
+    assert.equal(call2Urls.length, 2, '2nd failure should still try primary before tripping');
+
+    // 3. 3rd call inside 30s cooldown skips tripped primary directly to healthy fallback (and sets X-Speech-Fallback via HTTP)
+    now += 4_000; // 1_005_000 (< 1_031_000)
+    const call3Urls = [];
+    const r3 = await handlePostSpeechTts(
+      makeReq({ memberId: 'owner', env, body: { text: 'skip primary', provider: 'volcengine', fallback: true } }),
+      {
+        store,
+        env,
+        nowImpl,
+        fetchImpl: async (url) => {
+          call3Urls.push(String(url));
+          if (String(url).includes('volces.com')) throw new Error('tripped primary must not be called while fallback is healthy');
+          return azureOkRes();
+        },
+      },
+    );
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers['X-Speech-Provider'], 'azure');
+    assert.equal(r3.headers['X-Speech-Fallback'], '1');
+    assert.equal(call3Urls.length, 1);
+    assert.match(call3Urls[0], /tts\.speech\.microsoft\.com/);
+
+    // 4. Default strict fallback: false is completely unchanged even while primary is in cooldown
+    const strictUrls = [];
+    const strictRes = await handlePostSpeechTts(
+      makeReq({ memberId: 'owner', env, body: { text: 'strict default', provider: 'volcengine' } }),
+      {
+        store,
+        env,
+        nowImpl,
+        fetchImpl: async (url) => {
+          strictUrls.push(String(url));
+          return { ok: false, status: 503, async text() { return 'still down'; } };
+        },
+      },
+    );
+    assert.equal(strictRes.status, 502);
+    assert.equal(strictRes.jsonBody.provider, 'volcengine');
+    assert.equal(strictUrls.length, 1, 'fallback: false must never silently fail over');
+
+    // 5. If healthy fallback also fails during cooldown, tripped provider is tried last and recovers
+    now += 5_000; // 1_010_000
+    const recoveryUrls = [];
+    const recRes = await synthesizeSpeech(
+      { text: 'all healthy failed', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => {
+          recoveryUrls.push(String(url));
+          if (String(url).includes('tts.speech.microsoft.com')) return { ok: false, status: 503, async text() { return 'azure down'; } };
+          return volcOkRes();
+        },
+      },
+    );
+    assert.equal(recRes.ok, true);
+    assert.equal(recRes.provider, 'volcengine');
+    assert.equal(recRes.fallbackUsed, true);
+    assert.equal(recoveryUrls.length, 2);
+    assert.match(recoveryUrls[0], /tts\.speech\.microsoft\.com/);
+    assert.match(recoveryUrls[1], /volces\.com/);
+
+    // 6. Re-trip Volcengine, advance past 30s cooldown, verify primary is retried & success resets breaker
+    resetTtsCircuitForTest();
+    now = 2_000_000;
+    for (let i = 0; i < 2; i += 1) {
+      now += 1_000; // 2_001_000, 2_002_000 -> openUntil = 2_032_000
+      await synthesizeSpeech(
+        { text: `re-trip ${i}`, provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+        {
+          env: dualEnv,
+          nowImpl,
+          fetchImpl: async (url) => (String(url).includes('volces.com')
+            ? { ok: false, status: 500, async text() { return 'err'; } }
+            : azureOkRes()),
+        },
+      );
+    }
+
+    now = 2_032_000; // cooldown expired
+    const afterExpiryUrls = [];
+    const recovered = await synthesizeSpeech(
+      { text: 'after cooldown', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => {
+          afterExpiryUrls.push(String(url));
+          return volcOkRes();
+        },
+      },
+    );
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.provider, 'volcengine');
+    assert.equal(recovered.fallbackUsed, false);
+    assert.equal(afterExpiryUrls.length, 1);
+    assert.match(afterExpiryUrls[0], /volces\.com/);
+
+    // Verify success reset breaker: 1 subsequent failure does NOT trip cooldown
+    now += 1_000;
+    await synthesizeSpeech(
+      { text: 'one failure after reset', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => (String(url).includes('volces.com')
+          ? { ok: false, status: 503, async text() { return 'blip'; } }
+          : azureOkRes()),
+      },
+    );
+    now += 1_000;
+    const postResetUrls = [];
+    const postReset = await synthesizeSpeech(
+      { text: 'must still try primary', provider: 'auto', fallback: true, fallbackOrder: ['volcengine', 'azure'] },
+      {
+        env: dualEnv,
+        nowImpl,
+        fetchImpl: async (url) => {
+          postResetUrls.push(String(url));
+          return volcOkRes();
+        },
+      },
+    );
+    assert.equal(postReset.ok, true);
+    assert.equal(postReset.provider, 'volcengine');
+    assert.equal(postReset.fallbackUsed, false);
+    assert.equal(postResetUrls.length, 1);
+
+    // 7. Single configured provider never fails prematurely even after 2 transient failures
+    resetTtsCircuitForTest();
+    const singleEnv = { HUB_VOLCENGINE_API_KEY: 'vk' };
+    for (let i = 0; i < 2; i += 1) {
+      const failRes = await synthesizeSpeech(
+        { text: `single fail ${i}`, provider: 'auto', fallback: true },
+        { env: singleEnv, nowImpl, fetchImpl: async () => ({ ok: false, status: 503, async text() { return 'down'; } }) },
+      );
+      assert.equal(failRes.ok, false);
+    }
+    const singleRecovered = await synthesizeSpeech(
+      { text: 'single recover', provider: 'auto', fallback: true },
+      { env: singleEnv, nowImpl, fetchImpl: async () => volcOkRes() },
+    );
+    assert.equal(singleRecovered.ok, true);
+    assert.equal(singleRecovered.provider, 'volcengine');
+    assert.equal(singleRecovered.fallbackUsed, false);
+  } finally {
+    resetTtsCircuitForTest();
+  }
 });

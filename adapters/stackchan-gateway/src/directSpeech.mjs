@@ -11,6 +11,7 @@ import {
   parseVolcengineTts3StreamLine,
   openVolcengineTts3BidirectionalSession,
 } from './volcengineTts3Ws.mjs';
+import { createSpeechTokenManager, normalizeSpeechTokenProvider } from './speechTokenManager.mjs';
 
 export { isVolcengineTts3Voice, resolveVolcengineTts3Voice };
 export const DEFAULT_VOLCENGINE_TTS_V3_ENDPOINT = DEFAULT_VOLCENGINE_TTS3_HTTP_BASE;
@@ -20,7 +21,6 @@ export const DEFAULT_VOLCENGINE_VOICE = DEFAULT_VOLCENGINE_TTS3_VOICE;
 const AZURE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-/i;
 const AZURE_REGION_RE = /^[a-z0-9-]{2,32}$/;
 const VOLCENGINE_VOICE_RE = /^(?:zh_|en_|multi_|BV|ICL_|S_)/i;
-const TOKEN_REFRESH_MARGIN_MS = 60_000;
 
 export function parseTrustedVolcengineTtsUrl(rawUrl) {
   return parseTrustedVolcengineTts3HttpBase(rawUrl);
@@ -85,6 +85,7 @@ function makeDirectError(message, { provider = '', status = 0, code = '' } = {})
 }
 
 export function createDirectSpeechClient({
+  tokenManager = null,
   issueToken,
   buildAzureSsml,
   fetchWithTimeout,
@@ -93,19 +94,11 @@ export function createDirectSpeechClient({
   timeoutMs = 15_000,
   nowImpl = Date.now,
 } = {}) {
-  const tokenCache = new Map();
+  const tokens = tokenManager || createSpeechTokenManager({ issueToken, nowImpl });
 
   async function getCredential(provider, { forceRefresh = false } = {}) {
-    const key = String(provider || '').trim().toLowerCase();
-    const now = nowImpl();
-    if (!forceRefresh) {
-      const cached = tokenCache.get(key);
-      if (cached && cached.expiresAt > now + TOKEN_REFRESH_MARGIN_MS) {
-        return cached;
-      }
-    }
-    const issued = await issueToken({ provider: key });
-    const ttlSec = Math.max(60, Number(issued?.expiresInSeconds) || (key === 'volcengine' ? 600 : 540));
+    const key = normalizeSpeechTokenProvider(provider);
+    const issued = await tokens.getToken(key, { forceRefresh });
     const rawRegion = String(issued?.region || '').trim().toLowerCase();
     const region = AZURE_REGION_RE.test(rawRegion) ? rawRegion : '';
     const rawTtsEndpoint = String(issued?.ttsEndpoint || '').trim();
@@ -129,20 +122,20 @@ export function createDirectSpeechClient({
         ? resolveVolcengineTts3Voice(issued?.defaultVoice, DEFAULT_VOLCENGINE_VOICE)
         : String(issued?.defaultVoice || '').trim(),
       defaultLanguage: String(issued?.defaultLanguage || '').trim(),
-      expiresAt: now + ttlSec * 1000,
+      expiresAt: issued?.expiresAt || 0,
     };
     if (!entry.token || (key === 'azure' && !entry.region) || (key === 'volcengine' && (!entry.tts3HttpEndpoint || !entry.tts3WsEndpoint))) {
+      tokens.invalidate(key);
       throw makeDirectError(`Direct ${key} speech token response missing or invalid credentials.`, {
         provider: key,
         code: 'DIRECT_TOKEN_INCOMPLETE',
       });
     }
-    tokenCache.set(key, entry);
     return entry;
   }
 
   function invalidateCredential(provider) {
-    tokenCache.delete(String(provider || '').trim().toLowerCase());
+    tokens.invalidate(provider);
   }
 
   async function synthesizeAzureDirect({ text, voice = '', lang = 'zh-CN', style = '', rate = '', outputFormat = 'opus' }) {
@@ -173,9 +166,9 @@ export function createDirectSpeechClient({
         },
         timeoutMs,
       );
-      if (res.status === 401 && attempt === 0) {
+      if (res.status === 401) {
         invalidateCredential('azure');
-        continue;
+        if (attempt === 0) continue;
       }
       if (!res.ok) {
         const detail = await res.text().catch(() => '');
@@ -233,9 +226,9 @@ export function createDirectSpeechClient({
         },
         timeoutMs,
       );
-      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+      if (res.status === 401 || res.status === 403) {
         invalidateCredential('volcengine');
-        continue;
+        if (attempt === 0) continue;
       }
       if (!res.ok) {
         const detail = await res.text().catch(() => '');
@@ -358,12 +351,14 @@ export function createDirectSpeechClient({
         throw err;
       }
 
-      if ((res.status === 401 || res.status === 403) && attempt === 0) {
-        disarm();
-        try { await res.body?.cancel?.(); } catch { /* ignore */ }
-        try { res.body?.destroy?.(); } catch { /* ignore */ }
+      if (res.status === 401 || res.status === 403) {
         invalidateCredential('volcengine');
-        continue;
+        if (attempt === 0) {
+          disarm();
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          try { res.body?.destroy?.(); } catch { /* ignore */ }
+          continue;
+        }
       }
       if (!res.ok) {
         const detail = await res.text().catch(() => '');
@@ -586,9 +581,9 @@ export function createDirectSpeechClient({
         },
         timeoutMs,
       );
-      if (res.status === 401 && attempt === 0) {
+      if (res.status === 401) {
         invalidateCredential('azure');
-        continue;
+        if (attempt === 0) continue;
       }
       if (!res.ok) {
         const detail = await res.text().catch(() => '');

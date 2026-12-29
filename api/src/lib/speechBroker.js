@@ -1,6 +1,5 @@
 'use strict';
 
-const crypto = require('node:crypto');
 const {
   CAPABILITY_DOMAINS,
   DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
@@ -20,11 +19,9 @@ const {
   CONTENT_TYPE_RE,
   ALLOWED_OUTPUT_FORMATS,
   AZURE_FORMAT_CONTENT_TYPE,
-  VOLCENGINE_FORMAT_CONTENT_TYPE,
   SPEECH_VOICE_CATALOG,
   SpeechBrokerError,
   fail,
-  sanitizeUpstreamText,
   readUpstreamErrorDetail,
   hintForUpstreamStatus,
   errorToFailResult,
@@ -33,7 +30,6 @@ const {
   resolveProviderOutputFormat,
   escapeXml,
   buildAzureSsml,
-  parseVolcengineSpeedRatio,
   inferTtsProviderFromVoice,
   DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,
   DEFAULT_VOLCENGINE_TTS3_WS_BASE,
@@ -52,6 +48,72 @@ const DEFAULT_VOLCENGINE_TTS_FORMAT = 'mp3';
 const DEFAULT_STT_CONTENT_TYPE = 'audio/wav; codecs=audio/pcm; samplerate=16000';
 const DEFAULT_AZURE_FAST_STT_API_VERSION = '2024-11-15';
 const FAST_STT_FALLBACK_STATUSES = new Set([400, 404, 405, 415, 422, 501]);
+const TTS_CIRCUIT_FAILURE_THRESHOLD = 2;
+const TTS_CIRCUIT_COOLDOWN_MS = 30_000;
+const FEATURE_TAG_RE = /^[a-z0-9_.:-]{1,48}$/i;
+const VALID_TTS_PROVIDERS = Object.freeze(['azure', 'volcengine']);
+const ttsCircuitState = new Map();
+
+const sanitizeFeatureTag = (value) => {
+  const trimmed = String(value || '').trim();
+  return trimmed && FEATURE_TAG_RE.test(trimmed) ? trimmed : '';
+};
+const resetTtsCircuitForTest = () => ttsCircuitState.clear();
+const recordTtsSuccess = (provider) => ttsCircuitState.delete(provider);
+const isProviderTtsUsable = (config, name) => Boolean(config[name]?.configured && config[name].capabilities.tts !== false);
+const isTtsCircuitOpen = (provider, nowMs) => {
+  const entry = ttsCircuitState.get(provider);
+  return Boolean(entry && entry.openUntilMs > 0 && nowMs < entry.openUntilMs);
+};
+
+function isTransientTtsFailure(err) {
+  if (!err) return false;
+  if (!(err instanceof SpeechBrokerError)) return true;
+  if (err.status >= 400 && err.status < 500) return false;
+  const up = err.upstreamStatus;
+  if (typeof up === 'number' && up >= 400 && up < 500) return false;
+  if (err.code === 'SPEECH_UPSTREAM_TIMEOUT' || err.code === 'SPEECH_NETWORK_ERROR') return true;
+  return up === null || up === undefined || (typeof up === 'number' && (up >= 500 || up === 0));
+}
+
+function recordTtsFailure(provider, err, nowMs) {
+  if (!isTransientTtsFailure(err)) return;
+  const prev = ttsCircuitState.get(provider);
+  const consecutiveFailures = (prev ? prev.consecutiveFailures : 0) + 1;
+  const openUntilMs = consecutiveFailures >= TTS_CIRCUIT_FAILURE_THRESHOLD ? nowMs + TTS_CIRCUIT_COOLDOWN_MS : 0;
+  ttsCircuitState.set(provider, { consecutiveFailures, openUntilMs });
+}
+
+function normalizeTtsOrder(fallbackOrder, defaultOrder) {
+  const raw = Array.isArray(fallbackOrder) && fallbackOrder.length > 0 ? fallbackOrder : defaultOrder;
+  const out = [];
+  for (const item of raw) {
+    const name = String(item || '').trim().toLowerCase();
+    if (VALID_TTS_PROVIDERS.includes(name) && !out.includes(name)) out.push(name);
+  }
+  return out.length > 0 ? out : [...defaultOrder];
+}
+
+function failProviderUnavailable(config, provider) {
+  const label = provider === 'azure' ? 'Azure Speech' : '火山豆包';
+  if (!config[provider].configured) {
+    return fail(503, 'SPEECH_NOT_CONFIGURED', `${label} 语音服务尚未配置，请前往「设置 → 云能力密钥」添加并验真密钥。`, { provider, hint: VAULT_HINT });
+  }
+  const reason = config[provider].verified?.checks?.tts?.message || config[provider].verified?.checks?.sts?.message || '当前密钥未开通 TTS 能力';
+  return fail(503, 'SPEECH_CAPABILITY_UNAVAILABLE', `${label} TTS 不可用：${reason}`, {
+    provider,
+    hint: '请前往「设置 → 云能力密钥」检查权限或重新测试密钥，或切换其他已开通 TTS 的语音引擎。',
+  });
+}
+
+async function throwAzureHttpError(action, res, key) {
+  const upstreamStatus = Number(res?.status || 0);
+  const { detail } = await readUpstreamErrorDetail(res, [key]);
+  throw new SpeechBrokerError(
+    `${action}（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
+    { status: 502, code: 'SPEECH_UPSTREAM_ERROR', provider: 'azure', upstreamStatus, hint: hintForUpstreamStatus(upstreamStatus, 'azure') },
+  );
+}
 
 function resolveSpeechConfig(env = process.env) {
   const vaultMeta = env && typeof env === 'object' && env.__speechVaultMeta && typeof env.__speechVaultMeta === 'object'
@@ -199,28 +261,11 @@ async function synthesizeWithAzure({ text, voice, lang, style, rate, outputForma
     timeoutMs,
     { provider: 'azure' },
     async (res) => {
-      if (!res || !res.ok) {
-        const upstreamStatus = Number(res?.status || 0);
-        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
-        throw new SpeechBrokerError(
-          `Azure TTS 合成失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
-          {
-            status: 502,
-            code: 'SPEECH_UPSTREAM_ERROR',
-            provider: 'azure',
-            upstreamStatus,
-            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
-          },
-        );
-      }
+      if (!res || !res.ok) await throwAzureHttpError('Azure TTS 合成失败', res, config.azure.key);
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length === 0) {
         throw new SpeechBrokerError('Azure TTS 返回了空音频数据。', {
-          status: 502,
-          code: 'SPEECH_EMPTY_AUDIO',
-          provider: 'azure',
-          upstreamStatus: Number(res.status || 200),
-          hint: VAULT_HINT,
+          status: 502, code: 'SPEECH_EMPTY_AUDIO', provider: 'azure', upstreamStatus: Number(res.status || 200), hint: VAULT_HINT,
         });
       }
       return buf;
@@ -238,10 +283,33 @@ async function synthesizeWithVolcengine({ text, voice, rate, outputFormat }, con
   return synthesizeWithVolcengine3Http({ text, resolvedVoice, rate, encoding }, config, fetchImpl, timeoutMs);
 }
 
-async function synthesizeSpeech(
-  { text, provider = 'auto', voice = '', lang = '', style = '', rate = '', outputFormat = '' } = {},
-  { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {},
-) {
+async function synthesizeSpeech(params = {}, options = {}) {
+  const {
+    text,
+    provider = 'auto',
+    voice = '',
+    lang = '',
+    style = '',
+    rate = '',
+    outputFormat = '',
+  } = params || {};
+  const {
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    nowImpl = Date.now,
+  } = options || {};
+  const enableFallback = params?.fallback !== undefined ? params.fallback === true : options?.fallback === true;
+  const rawFallbackOrder = params?.fallbackOrder !== undefined ? params.fallbackOrder : options?.fallbackOrder;
+  const cleanFeatureTag = sanitizeFeatureTag(params?.featureTag !== undefined ? params.featureTag : options?.featureTag);
+  const resolveVoice = typeof params?.resolveVoiceForProvider === 'function'
+    ? params.resolveVoiceForProvider
+    : (typeof options?.resolveVoiceForProvider === 'function' ? options.resolveVoiceForProvider : null);
+  const resolveOutputFormat = typeof params?.resolveOutputFormatForProvider === 'function'
+    ? params.resolveOutputFormatForProvider
+    : (typeof options?.resolveOutputFormatForProvider === 'function' ? options.resolveOutputFormatForProvider : null);
+  const getNow = typeof nowImpl === 'function' ? nowImpl : Date.now;
+
   const trimmedText = typeof text === 'string' ? text.trim() : '';
   if (!trimmedText) return fail(400, 'INVALID_TEXT', 'Field text must be a non-empty string.');
   if (trimmedText.length > MAX_TTS_TEXT_CHARS) {
@@ -264,66 +332,95 @@ async function synthesizeSpeech(
   }
 
   const config = resolveSpeechConfig(env);
-  let chosen = '';
-  if (reqProvider === 'azure' || reqProvider === 'volcengine') {
-    chosen = reqProvider;
-  } else {
-    const inferred = inferTtsProviderFromVoice(safeVoice);
-    if (inferred) {
-      chosen = inferred;
+  let candidates = [];
+  let primarySkippedByCircuit = false;
+
+  if (!enableFallback) {
+    let chosen = '';
+    if (reqProvider === 'azure' || reqProvider === 'volcengine') {
+      chosen = reqProvider;
     } else {
-      chosen = config.providerOrder.find((n) => config[n].configured && config[n].capabilities.tts)
+      const inferred = resolveVoice ? '' : inferTtsProviderFromVoice(safeVoice);
+      chosen = inferred
+        || config.providerOrder.find((n) => isProviderTtsUsable(config, n))
         || config.providerOrder.find((n) => config[n].configured)
         || '';
     }
+    if (!chosen) {
+      return fail(503, 'SPEECH_NOT_CONFIGURED', '尚未配置可用的语音合成（TTS）服务，请先在「设置 → 云能力密钥」中添加并验真密钥。', { hint: VAULT_HINT });
+    }
+    if (!isProviderTtsUsable(config, chosen)) return failProviderUnavailable(config, chosen);
+    candidates = [chosen];
+  } else {
+    const baseOrder = normalizeTtsOrder(rawFallbackOrder, config.providerOrder);
+    let preferredOrder = [...baseOrder];
+    if (reqProvider === 'azure' || reqProvider === 'volcengine') {
+      preferredOrder = [reqProvider, ...baseOrder.filter((n) => n !== reqProvider)];
+    } else if (!resolveVoice && !Array.isArray(rawFallbackOrder)) {
+      const inferred = inferTtsProviderFromVoice(safeVoice);
+      if (inferred) preferredOrder = [inferred, ...baseOrder.filter((n) => n !== inferred)];
+    }
+    const usable = preferredOrder.filter((n) => isProviderTtsUsable(config, n));
+    if (usable.length === 0) {
+      const configured = preferredOrder.filter((n) => config[n].configured);
+      if (configured.length > 0) return failProviderUnavailable(config, configured[0]);
+      return fail(503, 'SPEECH_NOT_CONFIGURED', '尚未配置可用的语音合成（TTS）服务，请先在「设置 → 云能力密钥」中添加并验真密钥。', {
+        ...(reqProvider !== 'auto' ? { provider: reqProvider } : {}),
+        hint: VAULT_HINT,
+      });
+    }
+    const nowMs = getNow();
+    const healthy = usable.filter((n) => !isTtsCircuitOpen(n, nowMs));
+    const tripped = usable.filter((n) => isTtsCircuitOpen(n, nowMs));
+    candidates = usable.length > 1 ? [...healthy, ...tripped] : usable;
+    primarySkippedByCircuit = candidates[0] !== usable[0];
   }
 
-  if (!chosen) {
-    return fail(
-      503,
-      'SPEECH_NOT_CONFIGURED',
-      '尚未配置可用的语音合成（TTS）服务，请先在「设置 → 云能力密钥」中添加并验真密钥。',
-      { hint: VAULT_HINT },
-    );
+  const plan = [];
+  for (const cand of candidates) {
+    const candVoice = resolveVoice ? String(resolveVoice(cand) || '').trim() : safeVoice;
+    if (candVoice && !VOICE_RE.test(candVoice)) {
+      return fail(400, 'INVALID_PARAMETER', 'Invalid voice parameter.', { provider: cand });
+    }
+    let candFormat = resolveOutputFormat ? String(resolveOutputFormat(cand) || '').trim() : safeFormat;
+    if (candFormat) {
+      const valid = ALLOWED_OUTPUT_FORMATS[cand].includes(resolveProviderOutputFormat(candFormat, cand));
+      if (!valid) {
+        if (!enableFallback || resolveOutputFormat) {
+          return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.', { provider: cand });
+        }
+        candFormat = '';
+      }
+    }
+    plan.push({ provider: cand, voice: candVoice, outputFormat: candFormat });
+  }
+  if (enableFallback && !resolveOutputFormat && safeFormat && plan.every((step) => !step.outputFormat)) {
+    return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.', { provider: candidates[0] });
   }
 
-  const providerLabel = chosen === 'azure' ? 'Azure Speech' : '火山豆包';
-  if (!config[chosen].configured) {
-    return fail(
-      503,
-      'SPEECH_NOT_CONFIGURED',
-      `${providerLabel} 语音服务尚未配置，请前往「设置 → 云能力密钥」添加并验真密钥。`,
-      { provider: chosen, hint: VAULT_HINT },
-    );
+  let triedCount = 0;
+  let lastError = null;
+  let lastProvider = candidates[0];
+  for (const step of plan) {
+    triedCount += 1;
+    lastProvider = step.provider;
+    try {
+      const res = step.provider === 'azure'
+        ? await synthesizeWithAzure({ text: trimmedText, voice: step.voice, lang: safeLang, style: safeStyle, rate: safeRate, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs)
+        : await synthesizeWithVolcengine({ text: trimmedText, voice: step.voice, rate: safeRate, outputFormat: step.outputFormat }, config, fetchImpl, timeoutMs);
+      if (enableFallback) recordTtsSuccess(step.provider);
+      return {
+        ...res,
+        fallbackUsed: Boolean(triedCount > 1 || primarySkippedByCircuit),
+        ...(cleanFeatureTag ? { featureTag: cleanFeatureTag } : {}),
+      };
+    } catch (err) {
+      lastError = err;
+      if (enableFallback) recordTtsFailure(step.provider, err, getNow());
+    }
   }
-
-  if (config[chosen].capabilities.tts === false) {
-    const reason = config[chosen].verified?.checks?.tts?.message
-      || config[chosen].verified?.checks?.sts?.message
-      || '当前密钥未开通 TTS 能力';
-    return fail(
-      503,
-      'SPEECH_CAPABILITY_UNAVAILABLE',
-      `${providerLabel} TTS 不可用：${reason}`,
-      {
-        provider: chosen,
-        hint: '请前往「设置 → 云能力密钥」检查权限或重新测试密钥，或切换其他已开通 TTS 的语音引擎。',
-      },
-    );
-  }
-
-  if (safeFormat) {
-    const valid = ALLOWED_OUTPUT_FORMATS[chosen].includes(resolveProviderOutputFormat(safeFormat, chosen));
-    if (!valid) return fail(400, 'INVALID_OUTPUT_FORMAT', 'Unsupported outputFormat.', { provider: chosen });
-  }
-
-  try {
-    return chosen === 'azure'
-      ? await synthesizeWithAzure({ text: trimmedText, voice: safeVoice, lang: safeLang, style: safeStyle, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs)
-      : await synthesizeWithVolcengine({ text: trimmedText, voice: safeVoice, rate: safeRate, outputFormat: safeFormat }, config, fetchImpl, timeoutMs);
-  } catch (err) {
-    return errorToFailResult(err, `${providerLabel} 语音合成失败。`, chosen);
-  }
+  const providerLabel = lastProvider === 'azure' ? 'Azure Speech' : '火山豆包';
+  return errorToFailResult(lastError, `${providerLabel} 语音合成失败。`, lastProvider);
 }
 
 async function transcribeWithAzureFast(
@@ -358,28 +455,11 @@ async function transcribeWithAzureFast(
     timeoutMs,
     { provider: 'azure' },
     async (res) => {
-      if (!res || !res.ok) {
-        const upstreamStatus = Number(res?.status || 0);
-        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
-        throw new SpeechBrokerError(
-          `Azure Fast STT 识别失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
-          {
-            status: 502,
-            code: 'SPEECH_UPSTREAM_ERROR',
-            provider: 'azure',
-            upstreamStatus,
-            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
-          },
-        );
-      }
+      if (!res || !res.ok) await throwAzureHttpError('Azure Fast STT 识别失败', res, config.azure.key);
       const parsed = await res.json();
       if (!parsed || (!Array.isArray(parsed.combinedPhrases) && !Array.isArray(parsed.phrases))) {
         throw new SpeechBrokerError('Azure Fast STT 返回了异常的响应格式。', {
-          status: 502,
-          code: 'AZURE_FAST_STT_UNSUPPORTED',
-          provider: 'azure',
-          upstreamStatus: Number(res.status || 200),
-          hint: VAULT_HINT,
+          status: 502, code: 'AZURE_FAST_STT_UNSUPPORTED', provider: 'azure', upstreamStatus: Number(res.status || 200), hint: VAULT_HINT,
         });
       }
       return parsed;
@@ -438,20 +518,7 @@ async function transcribeWithAzureV1({ audioBuffer, contentType, language }, con
     timeoutMs,
     { provider: 'azure' },
     async (res) => {
-      if (!res || !res.ok) {
-        const upstreamStatus = Number(res?.status || 0);
-        const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
-        throw new SpeechBrokerError(
-          `Azure STT v1 识别失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
-          {
-            status: 502,
-            code: 'SPEECH_UPSTREAM_ERROR',
-            provider: 'azure',
-            upstreamStatus,
-            hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
-          },
-        );
-      }
+      if (!res || !res.ok) await throwAzureHttpError('Azure STT v1 识别失败', res, config.azure.key);
       return res.json();
     },
   );
@@ -653,28 +720,11 @@ async function issueSpeechToken(
       timeoutMs,
       { provider: 'azure' },
       async (res) => {
-        if (!res || !res.ok) {
-          const upstreamStatus = Number(res?.status || 0);
-          const { detail } = await readUpstreamErrorDetail(res, [config.azure.key]);
-          throw new SpeechBrokerError(
-            `Azure Speech Token 请求失败（HTTP ${upstreamStatus || 'unknown'}）${detail ? `：${detail}` : ''}`,
-            {
-              status: 502,
-              code: 'SPEECH_UPSTREAM_ERROR',
-              provider: 'azure',
-              upstreamStatus,
-              hint: hintForUpstreamStatus(upstreamStatus, 'azure'),
-            },
-          );
-        }
+        if (!res || !res.ok) await throwAzureHttpError('Azure Speech Token 请求失败', res, config.azure.key);
         const text = String(await res.text()).trim();
         if (!text) {
           throw new SpeechBrokerError('Azure Speech 返回了空 Token。', {
-            status: 502,
-            code: 'SPEECH_UPSTREAM_ERROR',
-            provider: 'azure',
-            upstreamStatus: Number(res.status || 200),
-            hint: VAULT_HINT,
+            status: 502, code: 'SPEECH_UPSTREAM_ERROR', provider: 'azure', upstreamStatus: Number(res.status || 200), hint: VAULT_HINT,
           });
         }
         return text;
@@ -698,8 +748,12 @@ module.exports = {
   MAX_TTS_TEXT_CHARS,
   MAX_STT_AUDIO_BYTES,
   ALLOWED_OUTPUT_FORMATS,
+  TTS_CIRCUIT_FAILURE_THRESHOLD,
+  TTS_CIRCUIT_COOLDOWN_MS,
   escapeXml,
   buildAzureSsml,
+  sanitizeFeatureTag,
+  resetTtsCircuitForTest,
   normalizeSpeakerSegments,
   resolveSpeechConfig,
   getSpeechCapabilities,

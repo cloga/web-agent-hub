@@ -6,6 +6,7 @@ const { getStore } = require('../lib/store');
 const { resolveSpeechEnvWithVault } = require('../lib/capabilityVault');
 const {
   MAX_STT_AUDIO_BYTES,
+  sanitizeFeatureTag,
   getSpeechCapabilities,
   synthesizeSpeech,
   transcribeSpeech,
@@ -98,7 +99,7 @@ async function handleGetSpeechCapabilities(request, { store = null, env = proces
   });
 }
 
-async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs } = {}) {
+async function handlePostSpeechTts(request, { store = null, env = process.env, fetchImpl = globalThis.fetch, timeoutMs, nowImpl } = {}) {
   const activeStore = store || getStore(env);
   if (!(await authenticateSpeechCaller(request, { store: activeStore, env }))) {
     return respond(401, { ok: false, error: 'Unauthorized' });
@@ -110,10 +111,12 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
   const vaultErr = respondVaultErrorIfPresent(effectiveEnv);
   if (vaultErr) return vaultErr;
   const { text, provider, voice, lang, style, rate, outputFormat } = parsed.body;
+  const fallback = parsed.body.fallback === true;
+  const featureTag = sanitizeFeatureTag(parsed.body.featureTag);
   const startedAt = Date.now();
   const result = await synthesizeSpeech(
-    { text, provider, voice, lang, style, rate, outputFormat },
-    { env: effectiveEnv, fetchImpl, timeoutMs },
+    { text, provider, voice, lang, style, rate, outputFormat, fallback, ...(featureTag ? { featureTag } : {}) },
+    { env: effectiveEnv, fetchImpl, timeoutMs, ...(nowImpl ? { nowImpl } : {}) },
   );
   if (!result.ok) return respondBrokerError(result, 'Speech synthesis failed.');
   return {
@@ -123,6 +126,7 @@ async function handlePostSpeechTts(request, { store = null, env = process.env, f
       'Content-Type': result.contentType,
       'X-Speech-Provider': result.provider,
       'X-Speech-Latency-Ms': String(Math.max(0, Date.now() - startedAt)),
+      ...(result.fallbackUsed ? { 'X-Speech-Fallback': '1' } : {}),
     },
     body: result.audio,
   };

@@ -8,7 +8,7 @@ function fixture({ ttsFetch, audioPlay } = {}) {
     play() { return audioPlay ? audioPlay() : Promise.resolve(); } };
   const window = {};
   let urls = 0;
-  vm.runInNewContext(fs.readFileSync(new URL('./werewolf-audio.js', import.meta.url), 'utf8'), {
+  const sandbox = vm.createContext({
     window, AbortController, console,
     URL: { createObjectURL: () => `blob:${++urls}`, revokeObjectURL: (url) => revoked.push(url) },
     fetch: async (path, options) => {
@@ -17,6 +17,8 @@ function fixture({ ttsFetch, audioPlay } = {}) {
       return { ok: true, blob: async () => ({}) };
     },
   });
+  vm.runInContext(fs.readFileSync(new URL('./game-audio-controls.js', import.meta.url), 'utf8'), sandbox);
+  vm.runInContext(fs.readFileSync(new URL('./werewolf-audio.js', import.meta.url), 'utf8'), sandbox);
   const game = { gameId: 'ww', gameType: 'werewolf', revision: 1, phase: 'day_speech',
     aliveCount: 9, seats: [{ seatId: 's1', alive: true }], channels: { public: [] }, speeches: [] };
   const gr = { active: true, view: 'match', activeGame: game, autoPlay: true,
@@ -193,7 +195,7 @@ test('aborted pending Blob cannot create an ObjectURL or revive a stopped genera
   let resolveBlob;
   const window = {};
   let created = 0, played = 0, signal;
-  vm.runInNewContext(fs.readFileSync(new URL('./werewolf-audio.js', import.meta.url), 'utf8'), {
+  const sandbox = vm.createContext({
     window, AbortController, console,
     URL: { createObjectURL() { created++; }, revokeObjectURL() {} },
     fetch: async (_, options) => {
@@ -201,6 +203,8 @@ test('aborted pending Blob cannot create an ObjectURL or revive a stopped genera
       return { ok: true, blob: () => new Promise((resolve) => { resolveBlob = resolve; }) };
     },
   });
+  vm.runInContext(fs.readFileSync(new URL('./game-audio-controls.js', import.meta.url), 'utf8'), sandbox);
+  vm.runInContext(fs.readFileSync(new URL('./werewolf-audio.js', import.meta.url), 'utf8'), sandbox);
 
   const f = fixture();
   window.WerewolfAudio.enqueue(f.gr, { ...f.game, channels: { public: f.entries(1) } },

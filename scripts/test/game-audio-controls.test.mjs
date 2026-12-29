@@ -122,3 +122,240 @@ test('Undercover emergency stop invalidates synthesis in flight and settles acti
     await playing;
   }
 });
+
+function loadControls(sandbox = {}) {
+  const window = sandbox.window || {};
+  const ctx = vm.createContext({ ...sandbox, window });
+  vm.runInContext(controls(), ctx);
+  return { api: window.GameAudioControls, window, ctx };
+}
+
+test('speakBrowserTts happy path queues utterance with defaults and fires onStart and onEnd', () => {
+  const spoken = [];
+  class MockUtterance { constructor(text) { this.text = text; } }
+  const { api } = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak(u) { spoken.push(u); },
+        getVoices: () => [],
+      },
+    },
+  });
+  const events = [];
+  const queued = api.speakBrowserTts({
+    text: '天黑请闭眼',
+    onStart: () => events.push('start'),
+    onEnd: () => events.push('end'),
+    onBlocked: () => events.push('blocked'),
+    onError: (code) => events.push(`error:${code}`),
+  });
+  assert.equal(queued, true);
+  assert.equal(spoken.length, 1);
+  assert.equal(spoken[0].text, '天黑请闭眼');
+  assert.equal(spoken[0].lang, 'zh-CN');
+  assert.equal(spoken[0].rate, 1.08);
+  assert.equal(spoken[0].voice, undefined);
+  spoken[0].onstart();
+  spoken[0].onend();
+  assert.deepEqual(events, ['start', 'end']);
+});
+
+test('speakBrowserTts selects preferred voice pattern and falls back to zh-CN only for zh languages', () => {
+  const spoken = [];
+  let voices = [
+    { name: 'Samantha', lang: 'en-US' },
+    { name: 'Tingting', lang: 'zh-CN' },
+    { name: 'Microsoft Xiaochen Online', lang: 'zh-CN' },
+  ];
+  class MockUtterance { constructor(text) { this.text = text; } }
+  const { api } = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak(u) { spoken.push(u); },
+        getVoices: () => voices,
+      },
+    },
+  });
+
+  api.speakBrowserTts({ text: 'match', rate: 1.18, preferVoicePattern: /Xiaochen/i });
+  assert.equal(spoken[0].voice?.name, 'Microsoft Xiaochen Online');
+  assert.equal(spoken[0].rate, 1.18);
+
+  voices = [
+    { name: 'Samantha', lang: 'en-US' },
+    { name: 'Tingting', lang: 'zh_CN' },
+  ];
+  api.speakBrowserTts({ text: 'fallback zh', lang: 'zh-CN', preferVoicePattern: /Xiaochen/i });
+  assert.equal(spoken[1].voice?.name, 'Tingting');
+
+  api.speakBrowserTts({ text: 'no zh fallback for en', lang: 'en-US', preferVoicePattern: /Xiaochen/i });
+  assert.equal(spoken[2].voice, undefined);
+});
+
+test('speakBrowserTts routes NotAllowedError and not-allowed errors to onBlocked', () => {
+  const spoken = [];
+  class MockUtterance { constructor(text) { this.text = text; } }
+  const { api } = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak(u) { spoken.push(u); },
+      },
+    },
+  });
+  let blocked = 0;
+  let errors = 0;
+  api.speakBrowserTts({
+    text: 'policy event',
+    onBlocked: () => blocked++,
+    onError: () => errors++,
+  });
+  spoken[0].onerror({ error: 'not-allowed' });
+  spoken[0].onerror(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }));
+  assert.equal(blocked, 2);
+  assert.equal(errors, 0);
+
+  const throwing = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak() { throw Object.assign(new Error('autoplay blocked'), { name: 'NotAllowedError' }); },
+      },
+    },
+  });
+  let syncBlocked = 0;
+  let syncErrors = 0;
+  const queued = throwing.api.speakBrowserTts({
+    text: 'sync throw',
+    onBlocked: () => syncBlocked++,
+    onError: () => syncErrors++,
+  });
+  assert.equal(queued, false);
+  assert.equal(syncBlocked, 1);
+  assert.equal(syncErrors, 0);
+});
+
+test('speakBrowserTts routes non-policy synthesis failures and missing speechSynthesis to onError', () => {
+  const spoken = [];
+  class MockUtterance { constructor(text) { this.text = text; } }
+  const { api } = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak(u) { spoken.push(u); },
+      },
+    },
+  });
+  const codes = [];
+  api.speakBrowserTts({
+    text: 'fail',
+    onError: (code) => codes.push(code),
+  });
+  spoken[0].onerror({ error: 'audio-busy' });
+  spoken[0].onerror({});
+  assert.deepEqual(codes, ['audio-busy', 'synthesis-failed']);
+
+  const unsupported = loadControls({ window: {} });
+  const unsupportedCodes = [];
+  const queued = unsupported.api.speakBrowserTts({
+    text: 'no synth',
+    onError: (code) => unsupportedCodes.push(code),
+  });
+  assert.equal(queued, false);
+  assert.deepEqual(unsupportedCodes, ['unsupported']);
+
+  const throwing = loadControls({
+    SpeechSynthesisUtterance: MockUtterance,
+    window: {
+      speechSynthesis: {
+        speak() { throw new TypeError('broken synth'); },
+      },
+    },
+  });
+  const throwCodes = [];
+  assert.equal(throwing.api.speakBrowserTts({
+    text: 'throw',
+    onError: (code) => throwCodes.push(code),
+  }), false);
+  assert.deepEqual(throwCodes, ['TypeError']);
+});
+
+test('cancelBrowserTts cancels safely when available and ignores missing or throwing synthesis', () => {
+  let canceled = 0;
+  const ok = loadControls({
+    window: { speechSynthesis: { cancel() { canceled++; } } },
+  });
+  ok.api.cancelBrowserTts();
+  assert.equal(canceled, 1);
+
+  const missing = loadControls({ window: {} });
+  assert.doesNotThrow(() => missing.api.cancelBrowserTts());
+
+  const throwing = loadControls({
+    window: { speechSynthesis: { cancel() { throw new Error('cancel failed'); } } },
+  });
+  assert.doesNotThrow(() => throwing.api.cancelBrowserTts());
+});
+
+test('game-room and werewolf-audio delegate browser TTS and cancel through GameAudioControls', async () => {
+  const stopStart = app.indexOf('    function stopGameTts(');
+  const stopEnd = app.indexOf('\n    function ensureGameAudioEl()', stopStart);
+  const speakStart = app.indexOf('    function speakFallbackBrowserTts(text)');
+  const speakEnd = app.indexOf('\n    async function playSingleGameTtsItem(item)', speakStart);
+  const calls = [];
+  let cancels = 0;
+  const gr = { activeGame: { gameType: 'undercover' }, ttsAudioCache: new Map() };
+  const roomCtx = vm.createContext({
+    state: { gameRoom: gr },
+    window: {
+      GameAudioControls: {
+        speakBrowserTts(opts) { calls.push(opts); opts.onEnd?.(); return true; },
+        cancelBrowserTts() { cancels++; },
+      },
+    },
+  });
+  vm.runInContext(`${app.slice(stopStart, stopEnd)}\n${app.slice(speakStart, speakEnd)}
+    this.stop = stopGameTts; this.speak = speakFallbackBrowserTts;`, roomCtx);
+  await roomCtx.speak('卧底发言');
+  roomCtx.stop();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '卧底发言');
+  assert.equal(calls[0].lang, 'zh-CN');
+  assert.equal(calls[0].rate, 1.08);
+  assert.equal(cancels, 1);
+
+  const wwCalls = [];
+  let wwCancels = 0;
+  const wwWindow = {
+    GameAudioControls: {
+      speakBrowserTts(opts) { wwCalls.push(opts); queueMicrotask(() => { opts.onStart?.(); opts.onEnd?.(); }); return true; },
+      cancelBrowserTts() { wwCancels++; },
+      isPolicyError: (e) => e?.name === 'NotAllowedError' || e?.error === 'not-allowed',
+    },
+  };
+  const wwCtx = vm.createContext({
+    window: wwWindow,
+    console,
+    URL: { createObjectURL: () => 'blob:1', revokeObjectURL() {} },
+  });
+  vm.runInContext(fs.readFileSync(new URL('../../web/werewolf-audio.js', import.meta.url), 'utf8'), wwCtx);
+  const wwGr = {
+    active: true, voiceEnabled: true, experienceMode: 'voice', speedMs: 1800,
+    ttsEnabledServer: false, ttsQueue: [], ttsSpokenKeys: new Set(), ttsAudioCache: new Map(),
+    activeGame: {
+      gameId: 'ww-1', gameType: 'werewolf',
+      channels: { public: [{ id: 'e1', kind: 'moderator', text: '天亮请睁眼' }] },
+      speeches: [],
+    },
+  };
+  wwWindow.WerewolfAudio.replay(wwGr, 'ww-1', wwGr.activeGame.channels.public[0], {
+    audio: () => ({}), render() {}, schedule() {},
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(wwCancels, 1);
+  assert.equal(wwCalls.length, 1);
+  assert.equal(wwCalls[0].text, '天亮请睁眼');
+  assert.equal(wwCalls[0].preferVoicePattern?.test('Microsoft Xiaochen'), true);
+});

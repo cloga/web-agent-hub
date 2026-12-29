@@ -45,6 +45,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/speakerProfile.mjs',
   'src/speech.mjs',
   'src/speechErrors.mjs',
+  'src/speechTokenManager.mjs',
   'src/speedPresets.mjs',
   'src/spokenFilter.mjs',
   'src/stageHomeworkFragment.mjs',
