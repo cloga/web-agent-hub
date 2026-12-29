@@ -27,6 +27,17 @@
     if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
     return String(Math.round(n));
   };
+  const compactBytes = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) {
+      const mb = n / (1024 * 1024);
+      return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1).replace(/\.0$/, '')} MB`;
+    }
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${Math.round(n)} B`;
+  };
   const money = (value, currency = 'USD') => {
     const n = Number(value);
     if (!Number.isFinite(n)) return '—';
@@ -570,6 +581,10 @@
         : (Number.isFinite(ctx.avgUtilization ?? tok.avgContextUtilization)
           ? percent(ctx.avgUtilization ?? tok.avgContextUtilization) : '—');
       const compactions = count(tok.compactionCount ?? ctx.compactionCount ?? ctx.compactions);
+      const journal = totals.journal || data.journal || {};
+      const journalText = Number.isFinite(journal.p95Bytes) || Number.isFinite(journal.maxBytes)
+        ? `${compactBytes(journal.p95Bytes)} / ${compactBytes(journal.maxBytes)}`
+        : '—';
 
       const perfSection = addMetricGrid('耗时与 Token 概览', [
         ['平均 TTFT', duration(lat.avgTtftMs)],
@@ -580,6 +595,7 @@
         ['缓存命中率', cacheRate],
         ['平均上下文占用', ctxUtil],
         ['上下文压缩次数', String(compactions)],
+        ['日志大小 (P95 / 最大)', journalText],
       ]);
 
       const frictionSection = make('section');

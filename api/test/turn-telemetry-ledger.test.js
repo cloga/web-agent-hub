@@ -464,3 +464,34 @@ test('buildTurnRecordFromMessage and buildTelemetrySummary preserve granular tim
     'dsh|gpt-5|timed_out|timeout',
   ]);
 });
+
+test('turn telemetry ledger records, aggregates, and exports session journalBytes without extra overhead', () => {
+  const mb = 1024 * 1024;
+  const small = buildTurnRecordFromMessage({
+    body: { turnId: 't_j1', journalBytes: 12 * mb, turnTelemetry: { ttftMs: 400 } },
+    session: { sessionId: 's_j1', hostId: 'h1', agentType: 'copilot-cli' },
+    now: NOW_MS,
+  });
+  const fromSession = buildTurnRecordFromMessage({
+    body: { turnId: 't_j2', turnTelemetry: { ttftMs: 1200 } },
+    session: { sessionId: 's_j2', hostId: 'h1', agentType: 'copilot-cli', journalBytes: 270 * mb },
+    now: NOW_MS,
+  });
+  const missing = sanitizeTurnTelemetryRecord({ turnId: 't_j3', journalBytes: -5 }, NOW_MS);
+
+  assert.equal(small.journalBytes, 12 * mb);
+  assert.equal(fromSession.journalBytes, 270 * mb);
+  assert.equal(missing.journalBytes, null);
+
+  const summary = buildTelemetrySummary([small, fromSession, missing], [], { windowHours: 24, now: NOW_MS });
+  assert.equal(summary.turns.journal.samples, 2);
+  assert.equal(summary.turns.journal.avgBytes, 141 * mb);
+  assert.equal(summary.turns.journal.p95Bytes, 270 * mb);
+  assert.equal(summary.turns.journal.maxBytes, 270 * mb);
+  assert.equal(summary.turns.journal.over250MbTurns, 1);
+
+  const otel = formatTelemetryExport([fromSession], [], 'otel');
+  const attrs = otel.resourceSpans[0].scopeSpans[0].spans[0].attributes;
+  const jbAttr = attrs.find((a) => a.key === 'hub.session.journal_bytes');
+  assert.deepEqual(jbAttr, { key: 'hub.session.journal_bytes', value: { intValue: String(270 * mb) } });
+});

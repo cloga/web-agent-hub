@@ -96,6 +96,7 @@ function formatTelemetryExport(turns = [], events = [], format = 'jsonl') {
       otelAttr('hub.trace.id', t.traceId),
       otelAttr('hub.latency.ttft_ms', t.latencyBreakdown?.ttftMs),
       otelAttr('hub.latency.total_ms', t.latencyBreakdown?.totalMs),
+      otelAttr('hub.session.journal_bytes', t.journalBytes),
       otelAttr('hub.tool.calls', t.toolSummary?.calls),
       otelAttr('hub.tool.failures', t.toolSummary?.failures),
     ].filter(Boolean);
