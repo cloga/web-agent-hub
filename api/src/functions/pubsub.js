@@ -15,6 +15,7 @@ const { getRoomHostIds, resolveParticipantHostId } = require('../lib/groupChat')
 const { isRelayOnlySnapshot } = require('../lib/cloudAgentSanitizers');
 const { validateLimitsOverride } = require('../lib/workflowProjections');
 const { resolveHostActionApproval } = require('./hostAction');
+const { resolveChiefHandoffApproval } = require('../lib/chiefHandoffApproval');
 
 const COMMAND_TYPES = new Set([
   'mcp.list', 'mcp.reconnect', 'turn.cancel', 'turn.approval_decision', 'turn.question_answer', 'file.fetch', 'workflow.resume',
@@ -142,6 +143,20 @@ async function handlePubsubCommand(request) {
   if (target.error) return target.error;
   const payload = commandPayload(body.type, body.payload || {}, target);
   if (!payload) return response(400, { error: 'invalid_command' });
+  if (body.type === 'turn.approval_decision' && payload.approvalId.startsWith('apr_chh_')) {
+    const resolved = await resolveChiefHandoffApproval({
+      store: getStore(),
+      approvalId: payload.approvalId,
+      expectedSessionId: body.sessionId,
+      member,
+      decision: payload.decision,
+      fromInbox: false,
+    });
+    if (!resolved.ok) {
+      return response(resolved.status || 409, { error: resolved.error || 'chief_handoff_approval_failed', code: resolved.code || 'CHIEF_HANDOFF_APPROVAL_FAILED' });
+    }
+    return response(202, { ok: true, runId: resolved.runId, status: resolved.status, ...(resolved.turnId ? { turnId: resolved.turnId } : {}) });
+  }
   if (body.type === 'turn.approval_decision' && payload.approvalId.startsWith('apr_hac_')) {
     const resolved = await resolveHostActionApproval({
       store: getStore(),

@@ -198,6 +198,12 @@ export const VOICE_TURN_PROMPT_PREFIX =
 export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
   '[StackChan 语音对话] 自然口语简答，无 Markdown；工具调用静默执行仅说最终结论。';
 
+export const VOICE_FRONT_DESK_HINT =
+  '你当前作为只读语音前台运行：查询、诊断、设备控制和闲聊请直接快速完成；遇到改代码、修 Bug、提 PR、部署或跨机执行等写操作需求时，绝不自己动手，直接调用 handoff_to_chief(scope="action") 零阻塞提交到「待你拍板」，然后用 1~2 句自然口语告知用户已提交「待你拍板」，点一下批准即可由 Chief 安排执行。';
+
+export const VOICE_FRONT_DESK_COMPACT_HINT =
+  '只读语音前台：查询直答，改代码/修Bug/运维任务直接调 handoff_to_chief(scope="action") 零阻塞提交「待你拍板」，告知用户点一下批准即由 Chief 安排。';
+
 export function isRealToolExecutionEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
   if (Number(ev.totalCount) > 0 || Number(ev.activeCount) > 0) return true;
@@ -211,7 +217,7 @@ export function isRealToolExecutionEvent(ev) {
 
 export function buildVoiceTurnPrompt(
   transcript,
-  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '', compact = false } = {},
+  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '', compact = false, readonlyFrontDesk = false } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
@@ -222,7 +228,8 @@ export function buildVoiceTurnPrompt(
   const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
   if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
   const basePrefix = compact ? VOICE_TURN_PROMPT_COMPACT_PREFIX : VOICE_TURN_PROMPT_PREFIX;
-  const prefix = cleanPresetHint ? `${basePrefix}\n${cleanPresetHint}` : basePrefix;
+  const frontDeskHint = readonlyFrontDesk ? (compact ? VOICE_FRONT_DESK_COMPACT_HINT : VOICE_FRONT_DESK_HINT) : '';
+  const prefix = [basePrefix, frontDeskHint, cleanPresetHint].filter(Boolean).join('\n');
   if (isMultiSpeaker) {
     const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
     return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;

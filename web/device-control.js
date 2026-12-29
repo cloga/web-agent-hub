@@ -477,7 +477,7 @@
     grid.appendChild(tuningRow);
 
     const policyRow = createEl('div', 'device-config-row');
-    policyRow.append(createEl('span', 'device-config-label', '权限'), makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '安全只读（默认，防语音误触）'], ['full_with_approval', '完整能力（高风险需审批）']], binding.toolPolicy, (val) => {
+    policyRow.append(createEl('span', 'device-config-label', '权限'), makeSelect('data-device-tool-policy-select', '工具权限', [['safe_readonly', '只读前台 · 写任务转交 Chief 拍板（推荐）'], ['full_with_approval', '完整能力（本机执行，高风险需审批）']], binding.toolPolicy, (val) => {
       const hadDraft = draftBindings.has(device.deviceId), cur = { ...getComputeBinding(device), toolPolicy: val };
       if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, '已切换工具权限');
       else updateDraft({ toolPolicy: val });

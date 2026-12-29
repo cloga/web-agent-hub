@@ -39,6 +39,9 @@ const GAMES_STAGE_INTENT_RE =
 const LIVE_TOOLS_INTENT_RE =
   /天气|气温|下雨|日程|日历|会议|提醒|闹钟|联网|上网|网页|网址|链接|新闻|热搜|热点|时事|局势|股价|股市|美股|a股|港股|行情|盘面|大盘|涨跌|汇率|金价|币价|比特币|基金|最新|实时|比分|赛程|航班|车次|火车票|高铁票|机票|快递|路况|(?:最近|近期|今年|本月|本周).*(?:数据|消息|新闻|进展|动态|新书|发布|上市|版本)|查(?:一下|一查|查|找|询|看)|搜(?:一下|一搜|搜|索)|帮我(?:看下|看一下|查|搜|找|调)|宿主机|节点|在线状态|诊断|日志|代码|文件|仓库|\bgit\b|\bgithub\b|\bpull\s*request\b|\bpr\b|\bissue\b|邮件|发消息|运行|执行|重启|升级|检查.*(?:状态|报错|失败|电脑)/iu;
 
+const CHIEF_HANDOFF_INTENT_RE =
+  /\bchief\b|总管|大总管|转交|派单|派给|提(?:个|一个)?需求|安排(?:一下|人|别|执行|处理|开发|修|改)|(?:帮我|给我|去|把).*(?:改(?:一?下|成|为|个|名|掉)|修(?:一?下|复|好|个)?|加(?:个|一个|上|入)|新增|添加|开发|实现|重构|优化|部署|发布|发版|合并|提交|同步)|(?:修|解决|排查).*\bbug\b|\bbug\b.*(?:修|改|查)|改(?:一?下)?(?:代码|配置|文案|界面|页面|按钮|提示词|名字|名称)|待你拍板/iu;
+
 const DEEP_THINK_PREFIX_RE =
   /^(?:请|帮我)?(?:认真|仔细|好好|深入|深度)(?:想一想|想想|思考|分析|研究)/u;
 
@@ -60,6 +63,7 @@ export function hasToolIntent(transcript) {
     || DEVICE_CONTROL_INTENT_RE.test(clean)
     || GAMES_STAGE_INTENT_RE.test(clean)
     || LIVE_TOOLS_INTENT_RE.test(clean)
+    || CHIEF_HANDOFF_INTENT_RE.test(clean)
   );
 }
 

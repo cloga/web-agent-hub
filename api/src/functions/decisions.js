@@ -29,6 +29,7 @@ const {
   wakeOrWriteBackDecisionSource,
 } = require('../lib/humanDecisionWake');
 const { resolveHostActionApproval } = require('./hostAction');
+const { resolveChiefHandoffApproval } = require('../lib/chiefHandoffApproval');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const TERMINAL_WOKEN_STATUSES = new Set([
@@ -38,6 +39,58 @@ const TERMINAL_WOKEN_STATUSES = new Set([
   'question_dispatched',
   'host_synced',
 ]);
+
+async function dispatchChiefHandoffDecision(store, member, item, { sendToGroupImpl = null } = {}) {
+  const isApprove = item.status === 'resolved' && item.chosenOption?.id === 'allowed-once';
+  const decision = isApprove ? 'allowed-once' : 'rejected';
+  const res = await resolveChiefHandoffApproval({
+    store,
+    runId: item.chiefHandoffRunId,
+    approvalId: item.approvalId || '',
+    member,
+    decision,
+    fromInbox: true,
+    ...(typeof sendToGroupImpl === 'function' ? { sendToGroup: sendToGroupImpl } : {}),
+  });
+  if (!isApprove) {
+    const authorized = res.authorized !== false && res.status !== 403;
+    return {
+      authorized,
+      dispatched: Boolean(res.ok),
+      sessionWakeStatus: !authorized ? 'forbidden' : (item.status === 'dismissed' ? 'dismissed' : 'host_synced'),
+      wakeTurnId: '',
+      wakeError: !authorized ? '当前账号无权操作该转交 Chief 审批单。' : '',
+    };
+  }
+  const authorized = res.authorized !== false && res.status !== 403;
+  if (res.ok && res.dispatched) {
+    return {
+      authorized: true,
+      dispatched: true,
+      sessionWakeStatus: res.queued ? 'queued' : 'dispatched',
+      wakeTurnId: res.turnId || '',
+      wakeError: '',
+    };
+  }
+  if (res.ok && res.status === 'rejected') {
+    return {
+      authorized: true,
+      dispatched: false,
+      sessionWakeStatus: 'host_synced',
+      wakeTurnId: '',
+      wakeError: '',
+    };
+  }
+  return {
+    authorized,
+    dispatched: false,
+    sessionWakeStatus: authorized ? 'dispatch_failed' : 'forbidden',
+    wakeTurnId: '',
+    wakeError: authorized
+      ? (res.error || '转交 Chief 派发失败，请确认 Chief 会话与宿主机在线后重试。')
+      : '当前账号无权向 Chief 派发该任务。',
+  };
+}
 
 async function dispatchHostActionDecision(store, member, item, { sendToUserImpl = null, sendToGroupImpl = null } = {}) {
   const decision = item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
@@ -297,6 +350,39 @@ async function handleResolveHumanDecision(
     }
 
     const nextAttempts = Math.max(1, Number(existing.wakeAttempts) || 1) + 1;
+    if (existing.chiefHandoffRunId) {
+      const dispatch = await dispatchChiefHandoffDecision(store, member, existing, { sendToGroupImpl });
+      const persisted = await recordHumanDecisionWake(store, {
+        decisionId: existing.decisionId,
+        wakeStatus: dispatch.sessionWakeStatus,
+        wakeTurnId: dispatch.wakeTurnId || '',
+        wakeError: dispatch.wakeError || '',
+        wakeAttempts: nextAttempts,
+      });
+      if (persisted.ok && persisted.item) existing = persisted.item;
+      const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : dispatch.sessionWakeStatus;
+      const finalTurnId = persisted.preservedTerminal ? (existing.wakeTurnId || '') : (dispatch.wakeTurnId || '');
+      const finalError = persisted.preservedTerminal ? '' : (dispatch.wakeError || '');
+      return {
+        status: 200,
+        headers: NO_STORE_HEADERS,
+        jsonBody: {
+          ok: true,
+          decision: existing,
+          alreadyResolved: true,
+          alreadyWoken: Boolean(persisted.preservedTerminal),
+          retried: !persisted.preservedTerminal,
+          writeBackOk: false,
+          approvalDispatched: false,
+          questionDispatched: false,
+          turnDispatched: finalStatus === 'dispatched',
+          turnQueued: finalStatus === 'queued',
+          sessionWakeStatus: finalStatus,
+          ...(finalTurnId ? { wakeTurnId: finalTurnId } : {}),
+          ...(finalError ? { wakeError: finalError } : {}),
+        },
+      };
+    }
     if (existing.hostActionRunId) {
       const dispatch = await dispatchHostActionDecision(store, member, existing, { sendToUserImpl, sendToGroupImpl });
       const wakeStatus = dispatch.dispatched ? 'approval_dispatched' : (dispatch.authorized ? 'dispatch_failed' : 'forbidden');
@@ -487,8 +573,13 @@ async function handleResolveHumanDecision(
   const alreadyResolved = Boolean(result.alreadyResolved);
   let approvalDispatched = false;
   let approvalAuthorized = true;
+  let chiefHandoffWake = null;
 
-  if (!viaHost && !alreadyResolved && item.hostActionRunId) {
+  if (!viaHost && !alreadyResolved && item.chiefHandoffRunId) {
+    chiefHandoffWake = await dispatchChiefHandoffDecision(store, member, item, { sendToGroupImpl });
+    approvalAuthorized = chiefHandoffWake.authorized;
+    approvalDispatched = chiefHandoffWake.dispatched;
+  } else if (!viaHost && !alreadyResolved && item.hostActionRunId) {
     const dispatch = await dispatchHostActionDecision(store, member, item, { sendToUserImpl, sendToGroupImpl });
     approvalAuthorized = dispatch.authorized;
     approvalDispatched = dispatch.dispatched;
@@ -557,6 +648,7 @@ async function handleResolveHumanDecision(
     alreadyResolved,
     approvalDispatched,
     approvalAuthorized,
+    chiefHandoffWake,
     questionDispatched,
     enqueueSessionTurnImpl,
   });

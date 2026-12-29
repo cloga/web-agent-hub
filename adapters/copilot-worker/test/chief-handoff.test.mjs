@@ -120,7 +120,7 @@ test('handoff_to_chief returns timedOut=true on slow readonly turn and read_chie
   assert.equal(abortedRes.code, undefined);
 });
 
-test('handoff_to_chief forces explicit user approval for action scope even in autopilot mode and blocks action in readonly sessions', async () => {
+test('handoff_to_chief submits zero-blocking Decision Inbox approval in readonly mode (and when deferApproval=true) while forcing synchronous approval in autopilot mode', async () => {
   const apiCalls = [];
   const approvalArgs = [];
   const bridge = {
@@ -130,29 +130,66 @@ test('handoff_to_chief forces explicit user approval for action scope even in au
     },
     async _hubApiRequest(method, url, body) {
       apiCalls.push({ method, url, body });
+      if (body?.deferApproval === true) {
+        return {
+          ok: true,
+          httpStatus: 202,
+          data: {
+            pending: true,
+            pendingApproval: true,
+            status: 'pending_approval',
+            runId: 'chh_readonly_1',
+            approvalId: 'apr_chh_readonly_1',
+            decisionId: 'dec_readonly_1',
+            chiefSessionId: 's_chief',
+          },
+        };
+      }
       return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_c2', queued: true } };
     },
   };
 
+  // Readonly session submits zero-blocking approval to Decision Inbox without calling requestWebApproval
   const readonlyTool = buildHandoffToChiefTool(bridge, { sessionId: 's_1', turnId: 't_1', executionMode: 'readonly' });
-  const blocked = await readonlyTool.execute({ summary: 'Sync', prompt: 'Write files', scope: 'action' });
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.code, 'READONLY_SESSION_ACTION_BLOCKED');
+  const deferred = await readonlyTool.execute({ summary: 'Sync', prompt: 'Write files', scope: 'action' });
+  assert.equal(deferred.ok, true);
+  assert.equal(deferred.approved, false);
+  assert.equal(deferred.pendingApproval, true);
+  assert.equal(deferred.status, 'pending_approval');
+  assert.equal(deferred.decisionId, 'dec_readonly_1');
   assert.equal(approvalArgs.length, 0);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].body.userApproved, false);
+  assert.equal(apiCalls[0].body.deferApproval, true);
 
+  // no_tools mode remains strictly fail-closed
+  const noTools = buildHandoffToChiefTool(bridge, { sessionId: 's_1', turnId: 't_nt', executionMode: 'no_tools' });
+  const blockedNoTools = await noTools.execute({ summary: 'Sync', prompt: 'Write files', scope: 'action' });
+  assert.equal(blockedNoTools.ok, false);
+  assert.equal(blockedNoTools.code, 'NO_TOOLS_BLOCKED');
+
+  // Explicit deferApproval: true also works non-blockingly in hitl/autopilot mode
+  const hitlTool = buildHandoffToChiefTool(bridge, { sessionId: 's_1', turnId: 't_hitl', executionMode: 'hitl' });
+  const hitlDeferred = await hitlTool.execute({ summary: 'Async handoff', prompt: 'Delegate to Chief', scope: 'action', deferApproval: true });
+  assert.equal(hitlDeferred.ok, true);
+  assert.equal(hitlDeferred.pendingApproval, true);
+  assert.equal(approvalArgs.length, 0);
+  assert.equal(apiCalls.length, 2);
+
+  // Default autopilot/hitl action handoff still forces explicit synchronous approval
   const autopilotTool = buildHandoffToChiefTool(bridge, { sessionId: 's_1', turnId: 't_2', executionMode: 'autopilot' });
   const rejected = await autopilotTool.execute({ summary: 'reject-me', prompt: 'Do risky op', scope: 'action' });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.approved, false);
   assert.equal(approvalArgs[0].forcePrompt, true);
-  assert.equal(apiCalls.length, 0);
+  assert.equal(apiCalls.length, 2);
 
   const approved = await autopilotTool.execute({ summary: 'Sync PR #62', prompt: 'Sync practices', scope: 'action' });
   assert.equal(approved.ok, true);
   assert.equal(approved.queued, true);
   assert.equal(approvalArgs[1].forcePrompt, true);
-  assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].body.userApproved, true);
+  assert.equal(apiCalls.length, 3);
+  assert.equal(apiCalls[2].body.userApproved, true);
 });
 
 test('read_session_reference is allowlisted under readonly policy and delegates to bridge.readSessionReference', async () => {

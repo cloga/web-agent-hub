@@ -178,6 +178,10 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
     '你能看一下最近的数据吗？',
     '介绍一下天蚕土豆最新的一本新书',
     '你为什么不能联网？',
+    '让 Chief 安排人把这个需求做了',
+    '帮我给页面加个改名功能',
+    '帮我修一下这个 bug',
+    '提个需求优化一下按钮文案',
   ]) {
     assert.equal(hasToolIntent(toolUtterance), true, `expected tool intent: ${toolUtterance}`);
   }
@@ -227,6 +231,23 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   assert.equal(fastCamera.executionMode, 'readonly');
   assert.equal(fastCamera.toolEscaped, true);
   assert.equal(fastCamera.effectivePreset, 'fast');
+
+  // Chief handoff / engineering requests escape fast+safe_readonly to readonly (exposing handoff_to_chief)
+  const fastChiefHandoff = resolveTurnExecutionOptions({
+    computeBinding: { speedPreset: 'fast', toolPolicy: 'safe_readonly' },
+    transcript: '让 Chief 安排人给页面加上改名功能',
+  });
+  assert.equal(fastChiefHandoff.executionMode, 'readonly');
+  assert.equal(fastChiefHandoff.toolEscaped, true);
+
+  // buildVoiceTurnPrompt injects read-only front-desk delegation hint only when readonlyFrontDesk=true
+  const frontDeskPrompt = buildVoiceTurnPrompt('帮我加个功能', { readonlyFrontDesk: true });
+  assert.match(frontDeskPrompt, /handoff_to_chief\(scope="action"\)/);
+  assert.match(frontDeskPrompt, /待你拍板/);
+  const frontDeskCompact = buildVoiceTurnPrompt('帮我加个功能', { compact: true, readonlyFrontDesk: true });
+  assert.match(frontDeskCompact, /只读语音前台/);
+  const fullCapPrompt = buildVoiceTurnPrompt('帮我加个功能', { readonlyFrontDesk: false });
+  assert.doesNotMatch(fullCapPrompt, /只读语音前台/);
 
   const fastHitl = resolveTurnExecutionOptions({
     computeBinding: { speedPreset: 'fast', toolPolicy: 'full_with_approval' },

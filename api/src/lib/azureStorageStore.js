@@ -1700,7 +1700,7 @@ class AzureStorageStore {
       const replacement = serializeSuperMasterRunEntity(record);
       try {
         await this.sessionsTable.updateEntity(replacement, 'Replace', { etag: entity.etag });
-        if (record.results.some((r) => r.pendingReply?.promote || r.pendingAnswerDelivery)) {
+        if (Array.isArray(record.results) && record.results.some((r) => r.pendingReply?.promote || r.pendingAnswerDelivery)) {
           const committed = await this.sessionsTable.getEntity('smr', id);
           return materializeAskReplies(JSON.parse(committed.payloadJson), committed.timestamp);
         }
