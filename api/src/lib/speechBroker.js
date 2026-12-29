@@ -6,6 +6,7 @@ const {
   DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
   VOLCENGINE_REALTIME_MODELS,
   parseVolcengineRealtimeUrl,
+  resolveVolcengineRealtimeModel,
 } = require('./capabilityRegistry');
 const {
   DEFAULT_TIMEOUT_MS,
@@ -152,7 +153,7 @@ function resolveSpeechConfig(env = process.env) {
     DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
     { allowLoopbackWs: false },
   );
-  const volcRealtimeModel = String(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL).trim() || DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
+  const volcRealtimeModel = resolveVolcengineRealtimeModel(env.HUB_VOLCENGINE_ASR_REALTIME_MODEL);
   const tts3HttpEndpoint = parseHttpsUrl(
     env.HUB_VOLCENGINE_TTS3_HTTP_URL || env.HUB_VOLCENGINE_TTS_V3_URL || env.HUB_VOLCENGINE_TTS_URL,
     DEFAULT_VOLCENGINE_TTS3_HTTP_BASE,

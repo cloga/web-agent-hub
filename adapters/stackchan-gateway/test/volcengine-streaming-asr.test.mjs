@@ -63,23 +63,27 @@ async function flushMicrotasks() {
   await new Promise((r) => setImmediate(r));
 }
 
-test('buildVolcengineSessionCreateEvent omits mode for 2.0 and includes mode for 2.5-261225', () => {
-  const cfg20 = normalizeVolcengineRealtimeConfig({
+test('buildVolcengineSessionCreateEvent defaults to 2.5-261225, auto-upgrades deprecated 2.0, and includes mode for 2.5', () => {
+  const cfgLegacy = normalizeVolcengineRealtimeConfig({
     model: 'seed-asr-realtime-2.0',
     delay: 'low',
     mode: 'smart',
     keywords: 'StackChan, 小鸡蛋, 梦梦',
   });
-  const evt20 = buildVolcengineSessionCreateEvent({ sampleRate: 16000, config: cfg20 });
-  assert.equal(evt20.type, 'session.create');
-  assert.equal(evt20.session.audio.input.transcription.model, 'seed-asr-realtime-2.0');
-  assert.equal(evt20.session.audio.input.transcription.delay, 'low');
-  assert.deepEqual(evt20.session.audio.input.transcription.keywords, ['StackChan', '小鸡蛋', '梦梦']);
-  assert.equal(evt20.session.audio.input.turn_detection, null);
-  assert.equal('mode' in evt20.extension.request, false);
-  assert.equal('noise_suppression' in evt20.extension.request, false, 'noise_suppression must be omitted by default');
-  assert.equal(cfg20.noiseSuppression, null);
-  assert.equal(evt20.extension.request.recognition_scenario, 'voice_assistant');
+  assert.equal(cfgLegacy.model, 'seed-asr-realtime-2.5-261225');
+  const evtLegacy = buildVolcengineSessionCreateEvent({ sampleRate: 16000, config: cfgLegacy });
+  assert.equal(evtLegacy.type, 'session.create');
+  assert.equal(evtLegacy.session.audio.input.transcription.model, 'seed-asr-realtime-2.5-261225');
+  assert.equal(evtLegacy.session.audio.input.transcription.delay, 'low');
+  assert.deepEqual(evtLegacy.session.audio.input.transcription.keywords, ['StackChan', '小鸡蛋', '梦梦']);
+  assert.equal(evtLegacy.session.audio.input.turn_detection, null);
+  assert.equal(evtLegacy.extension.request.mode, 'smart');
+  assert.equal('noise_suppression' in evtLegacy.extension.request, false, 'noise_suppression must be omitted by default');
+  assert.equal(cfgLegacy.noiseSuppression, null);
+  assert.equal(evtLegacy.extension.request.recognition_scenario, 'voice_assistant');
+
+  const cfgDefault = normalizeVolcengineRealtimeConfig({});
+  assert.equal(cfgDefault.model, 'seed-asr-realtime-2.5-261225');
 
   const cfgNoiseOff = normalizeVolcengineRealtimeConfig({ noiseSuppression: false });
   assert.equal(cfgNoiseOff.noiseSuppression, 0);
@@ -219,7 +223,7 @@ test('Volcengine Realtime 2.0 full streaming lifecycle collects connect/ttft/e2f
   assert.equal(res.ok, true);
   assert.equal(res.text, '你好小鸡蛋！');
   assert.equal(res.provider, 'volcengine-ws');
-  assert.equal(res.model, 'seed-asr-realtime-2.0');
+  assert.equal(res.model, 'seed-asr-realtime-2.5-261225');
   assert.deepEqual(partials, ['你好小智', '你好小鸡', '你好小鸡蛋']);
   assert.equal(res.metrics.connectMs, 120);
   assert.equal(res.metrics.ttftMs, 150);

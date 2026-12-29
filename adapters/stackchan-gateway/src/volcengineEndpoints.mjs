@@ -2,11 +2,20 @@ import net from 'node:net';
 
 export const DEFAULT_VOLCENGINE_REALTIME_URL =
   'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
-export const DEFAULT_VOLCENGINE_REALTIME_MODEL = 'seed-asr-realtime-2.0';
+export const DEFAULT_VOLCENGINE_REALTIME_MODEL = 'seed-asr-realtime-2.5-261225';
+const DEPRECATED_VOLCENGINE_REALTIME_MODELS = new Set(['seed-asr-realtime-2.0']);
 export const VOLCENGINE_REALTIME_MODELS = Object.freeze([
-  'seed-asr-realtime-2.0',
   'seed-asr-realtime-2.5-261225',
 ]);
+
+export function resolveVolcengineRealtimeModel(model, fallback = DEFAULT_VOLCENGINE_REALTIME_MODEL) {
+  const clean = String(model || '').trim();
+  if (clean && !DEPRECATED_VOLCENGINE_REALTIME_MODELS.has(clean.toLowerCase())) return clean;
+  const cleanFallback = String(fallback || '').trim();
+  return (cleanFallback && !DEPRECATED_VOLCENGINE_REALTIME_MODELS.has(cleanFallback.toLowerCase()))
+    ? cleanFallback
+    : DEFAULT_VOLCENGINE_REALTIME_MODEL;
+}
 
 export const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 export const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';

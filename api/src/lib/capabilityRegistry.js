@@ -4,7 +4,8 @@ const dns = require('node:dns');
 const net = require('node:net');
 
 const DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT = 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime';
-const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.0';
+const DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL = 'seed-asr-realtime-2.5-261225';
+const DEPRECATED_VOLCENGINE_REALTIME_MODELS = new Set(['seed-asr-realtime-2.0']);
 const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 const DEFAULT_VOLCENGINE_TTS3_MODEL = 'doubao-seed-tts-3.0';
@@ -26,11 +27,6 @@ const FORBIDDEN_VISION_HOST_SUFFIXES = Object.freeze([
 const DNS_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 const VOLCENGINE_REALTIME_MODELS = Object.freeze([
-  Object.freeze({
-    id: 'seed-asr-realtime-2.0',
-    label: 'seed-asr-realtime-2.0（标准转写 · ¥1/小时）',
-    supportsSmartMode: false,
-  }),
   Object.freeze({
     id: 'seed-asr-realtime-2.5-261225',
     label: 'seed-asr-realtime-2.5-261225（支持智能整理）',
@@ -291,6 +287,15 @@ function parseVisionBaseUrl(raw, { allowLoopbackHttp = false } = {}) {
   }
 }
 
+function resolveVolcengineRealtimeModel(model, fallback = DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL) {
+  const clean = String(model || '').trim();
+  if (clean && !DEPRECATED_VOLCENGINE_REALTIME_MODELS.has(clean.toLowerCase())) return clean;
+  const cleanFallback = String(fallback || '').trim();
+  return (cleanFallback && !DEPRECATED_VOLCENGINE_REALTIME_MODELS.has(cleanFallback.toLowerCase()))
+    ? cleanFallback
+    : DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL;
+}
+
 function isVolcengineTts3Voice(voice) {
   return /_v3_uranus_/i.test(String(voice || '').trim());
 }
@@ -355,6 +360,7 @@ module.exports = {
   parseVisionBaseUrl,
   isVolcengineTts3Voice,
   resolveVolcengineTts3Voice,
+  resolveVolcengineRealtimeModel,
   inferTtsProviderFromVoice,
   getCapabilityVaultCatalog,
 };

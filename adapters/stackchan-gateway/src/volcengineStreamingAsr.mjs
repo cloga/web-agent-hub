@@ -5,6 +5,7 @@ import {
   DEFAULT_VOLCENGINE_REALTIME_URL,
   DEFAULT_VOLCENGINE_REALTIME_MODEL,
   VOLCENGINE_REALTIME_MODELS,
+  resolveVolcengineRealtimeModel,
   parseTrustedVolcengineRealtimeUrl,
 } from './volcengineEndpoints.mjs';
 
@@ -12,6 +13,7 @@ export {
   DEFAULT_VOLCENGINE_REALTIME_URL,
   DEFAULT_VOLCENGINE_REALTIME_MODEL,
   VOLCENGINE_REALTIME_MODELS,
+  resolveVolcengineRealtimeModel,
   parseTrustedVolcengineRealtimeUrl,
 };
 const ALLOWED_DELAYS = new Set(['low', 'medium', 'high']);
@@ -35,8 +37,7 @@ export function normalizeVolcengineRealtimeConfig(opts = {}) {
   const apiKey = String(opts.apiKey || '').trim();
   const allowLoopbackWs = opts.allowLoopbackWs === true;
   const endpoint = parseWsEndpoint(opts.endpoint, DEFAULT_VOLCENGINE_REALTIME_URL, { allowLoopbackWs });
-  const rawModel = String(opts.model || DEFAULT_VOLCENGINE_REALTIME_MODEL).trim();
-  const model = rawModel || DEFAULT_VOLCENGINE_REALTIME_MODEL;
+  const model = resolveVolcengineRealtimeModel(opts.model);
   const rawDelay = String(opts.delay || 'low').trim().toLowerCase();
   const delay = ALLOWED_DELAYS.has(rawDelay) ? rawDelay : 'low';
   const rawMode = String(opts.mode || 'transcribe').trim().toLowerCase();
@@ -135,7 +136,7 @@ function extractHttpStatusFromText(text) {
 }
 
 /**
- * Start a Volcengine Doubao Realtime ASR (`seed-asr-realtime-2.0` / `2.5-261225`) streaming session.
+ * Start a Volcengine Doubao Realtime ASR (`seed-asr-realtime-2.5-261225`) streaming session.
  */
 export function startVolcengineRealtimeSession({
   device,
@@ -293,7 +294,7 @@ export function startVolcengineRealtimeSession({
         ? auth.endpoint
         : cfg.endpoint;
       const endpoint = parseWsEndpoint(rawEndpoint, '', { allowLoopbackWs: cfg.allowLoopbackWs });
-      resolvedModel = String(auth?.model || cfg.model || DEFAULT_VOLCENGINE_REALTIME_MODEL).trim();
+      resolvedModel = resolveVolcengineRealtimeModel(auth?.model || cfg.model);
       if (!apiKey) {
         failSession('missing_api_key');
         return;

@@ -11,6 +11,7 @@ const {
   isAllowedVolcengineHostname,
   parseVolcengineRealtimeUrl,
   parseVolcengineHttpsUrl,
+  resolveVolcengineRealtimeModel,
 } = require('./capabilityRegistry');
 
 const DEFAULT_VALIDATION_TIMEOUT_MS = 10_000;
@@ -106,10 +107,11 @@ function encodeWsClientFrame(opcode, payloadBuf) {
 function probeVolcengineRealtimeWs({
   apiKey,
   endpoint = DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
-  model = DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
+  model: rawModel = DEFAULT_VOLCENGINE_REALTIME_ASR_MODEL,
   timeoutMs = DEFAULT_VALIDATION_TIMEOUT_MS,
   allowLoopbackWs = false,
 } = {}) {
+  const model = resolveVolcengineRealtimeModel(rawModel);
   const cleanEndpoint = parseVolcengineRealtimeUrl(
     endpoint,
     DEFAULT_VOLCENGINE_REALTIME_ASR_ENDPOINT,
