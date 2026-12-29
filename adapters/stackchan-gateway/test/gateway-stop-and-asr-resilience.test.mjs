@@ -25,7 +25,7 @@ function makeJsonResponse(status, body, headers = {}) {
   };
 }
 
-function connectWsClient({ port, path = '/ws?deviceId=stackchan-test-01' }) {
+function connectWsClient({ port, path = '/ws?deviceId=stackchan-test-01', headers = {} }) {
   return new Promise((resolve, reject) => {
     const wsKey = crypto.randomBytes(16).toString('base64');
     const socket = net.connect(port, '127.0.0.1');
@@ -64,6 +64,7 @@ function connectWsClient({ port, path = '/ws?deviceId=stackchan-test-01' }) {
     };
 
     socket.on('connect', () => {
+      const extraHeaders = Object.entries(headers || {}).map(([k, v]) => `${k}: ${v}`);
       socket.write([
         `GET ${path} HTTP/1.1`,
         `Host: 127.0.0.1:${port}`,
@@ -71,6 +72,7 @@ function connectWsClient({ port, path = '/ws?deviceId=stackchan-test-01' }) {
         'Connection: Upgrade',
         `Sec-WebSocket-Key: ${wsKey}`,
         'Sec-WebSocket-Version: 13',
+        ...extraHeaders,
       ].join('\r\n') + '\r\n\r\n');
     });
 
@@ -607,6 +609,168 @@ test('gateway auto mode falls back to REST azure when configured, trips volcengi
     // Manual setSpeechProvider resets circuit breaker
     gw.setSpeechProvider('auto');
     assert.equal(gw.getStatus().asrCircuit.providers.volcengine.tripped, false);
+  } finally {
+    dev.close();
+    await gw.stop();
+  }
+});
+
+test('gateway treats error-free Volcengine no_final_phrase as quiet silence (no sttErrors, no circuit trip, no spoken error) while real timeouts still fail', async () => {
+  let mode = 'no_final';
+  let circuitFailures = 0;
+  let circuitSuccesses = 0;
+  const fakeAsrManager = {
+    isAvailable: () => true,
+    resolveBackend: () => 'volcengine',
+    startSession() {
+      return {
+        backend: 'volcengine',
+        pushChunk() {},
+        async flush() {},
+        abort() {},
+        async finish() {
+          if (mode === 'no_final') {
+            return {
+              ok: false,
+              text: '',
+              provider: 'volcengine-ws',
+              model: 'seed-asr-realtime-2.5-261225',
+              partialsCount: 2,
+              usedStreaming: true,
+              reason: 'no_final_phrase',
+              lastPartial: '嗯',
+              metrics: {
+                provider: 'volcengine-ws',
+                model: 'seed-asr-realtime-2.5-261225',
+                usedStreaming: true,
+                fallbackUsed: false,
+                ok: false,
+                reason: 'no_final_phrase',
+                partialsCount: 2,
+                textChars: 0,
+              },
+            };
+          }
+          return {
+            ok: false,
+            text: '',
+            provider: 'volcengine',
+            model: 'seed-asr-realtime-2.5-261225',
+            partialsCount: 1,
+            usedStreaming: true,
+            reason: 'timeout',
+            error: 'timeout',
+            metrics: {
+              provider: 'volcengine-ws',
+              model: 'seed-asr-realtime-2.5-261225',
+              usedStreaming: true,
+              fallbackUsed: false,
+              ok: false,
+              reason: 'timeout',
+              partialsCount: 1,
+              textChars: 0,
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const speechProvider = {
+    configured: true,
+    provider: 'hub',
+    getAsrProvider: () => 'volcengine',
+    getTtsProvider: () => 'volcengine',
+    getLastAsrProvider: () => 'volcengine',
+    getLastTtsProvider: () => 'volcengine',
+    recordAsrFailure: () => { circuitFailures += 1; },
+    recordAsrSuccess: () => { circuitSuccesses += 1; },
+    async synthesize() {
+      return { audio: Buffer.from('FAKE_AUDIO'), contentType: 'audio/ogg' };
+    },
+  };
+
+  const gw = createStackChanGateway({
+    port: 0,
+    deviceToken: 'test-dev-tok',
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    speechProvider,
+    streamingAsrManager: fakeAsrManager,
+    audioCodec: {
+      async decodeOpusToPcm16(chunks) { return Buffer.concat(chunks); },
+      async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; },
+    },
+    logger: { info() {}, warn() {}, error() {}, log() {} },
+  });
+
+  const addr = await gw.start();
+  const dev = await connectWsClient({
+    port: addr.port,
+    path: '/ws?deviceId=volc-nofinal-01',
+    headers: { Authorization: 'Bearer test-dev-tok' },
+  });
+  try {
+    dev.sendJson({ type: 'hello', version: 1, audio_params: { format: 'pcm', sample_rate: 16000, channels: 1 } });
+    await dev.waitForJson((m) => m.type === 'hello');
+
+    // Verify connectedDevices exposes transportRoute ('lan' for direct loopback/LAN WS, 'tunnel' for proxied WS)
+    assert.equal(gw.getStatus().connectedDevices[0].transportRoute, 'lan');
+    const devTunnel = await connectWsClient({
+      port: addr.port,
+      path: '/ws?deviceId=volc-tunnel-01',
+      headers: {
+        Authorization: 'Bearer test-dev-tok',
+        'x-forwarded-for': '203.0.113.10',
+        'cf-connecting-ip': '203.0.113.10',
+      },
+    });
+    try {
+      devTunnel.sendJson({ type: 'hello', version: 1, audio_params: { format: 'pcm', sample_rate: 16000, channels: 1 } });
+      await devTunnel.waitForJson((m) => m.type === 'hello');
+      const tunnelEntry = gw.getStatus().connectedDevices.find((d) => d.deviceId === 'volc-tunnel-01');
+      assert.equal(tunnelEntry?.transportRoute, 'tunnel');
+    } finally {
+      devTunnel.close();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    // 1. Error-free no_final_phrase -> quiet silence drop, zero sttErrors, zero circuit failures, zero TTS error speech
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    dev.sendBinary(Buffer.alloc(3200, 0x22));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+
+    const emptyStt = await dev.waitForJson((m) => m.type === 'stt');
+    assert.equal(emptyStt.text, '');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(dev.textMessages.some((m) => m.type === 'tts'), false, 'no_final_phrase must not trigger spoken error TTS');
+
+    const diag1 = gw.getDiagnostics();
+    assert.equal(diag1.telemetry.sttErrors, 0);
+    assert.equal(circuitFailures, 0);
+    assert.ok(circuitSuccesses >= 1);
+    assert.equal(diag1.lastDiagnostics.lastSttError, null);
+    assert.equal(diag1.lastDiagnostics.lastError, '');
+    assert.equal(diag1.asrTelemetry.summary.failed, 0);
+    assert.equal(diag1.asrTelemetry.summary.emptyCount, 1);
+    assert.equal(diag1.recentFiltered.length, 1);
+    assert.equal(diag1.recentFiltered[0].kind, 'noise_filter');
+    assert.equal(diag1.recentFiltered[0].reason, 'no_final_phrase');
+    assert.equal(diag1.recentFiltered[0].transcriptPreview, '嗯');
+
+    // 2. Real timeout error MUST still fail, increment sttErrors + circuitFailures, and speak error
+    mode = 'timeout';
+    dev.textMessages.length = 0;
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    dev.sendBinary(Buffer.alloc(3200, 0x33));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+
+    const spokenErr = await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start');
+    await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+    assert.match(spokenErr.text, /超时/);
+    const diag2 = gw.getDiagnostics();
+    assert.equal(diag2.telemetry.sttErrors, 1);
+    assert.equal(circuitFailures, 1);
   } finally {
     dev.close();
     await gw.stop();

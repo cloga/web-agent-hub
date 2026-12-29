@@ -746,11 +746,14 @@ export async function speakToDevice(
     }
     signal?.removeEventListener?.('abort', onSignalAbort);
   }
+  const pacerStats = pacer.getStats?.() || {};
   return {
     spokenSentences,
     sentPackets,
     ttsFirstMs,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
+    ttsUnderruns: pacerStats.underruns ?? 0,
+    ttsMaxGapMs: pacerStats.maxGapMs ?? 0,
     firstAudioAt,
     ttsErrors,
   };

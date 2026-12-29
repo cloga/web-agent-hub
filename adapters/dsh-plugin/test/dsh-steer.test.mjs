@@ -181,3 +181,123 @@ test('WebAgentHubBridge fallback steer marks turn.error with steeredOut=true, se
   const steerDone = events.find((e) => e.type === 'turn.done' && e.turnId === 't-steer');
   assert.ok(steerDone, 'steered turn should complete cleanly');
 });
+
+test('WebAgentHubBridge treats trusted continuation_merge turn.cancel as steeredOut/superseded on both DSH and Copilot (running + queued) and ignores untrusted reason', async () => {
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const events = [];
+    const reportedFailures = [];
+    const persisted = [];
+
+    const runner = {
+      async runTurn({ turnId, signal }) {
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => reject(new Error(adapterType === 'dsh' ? 'DSH turn cancelled.' : 'Copilot turn cancelled.')),
+            { once: true },
+          );
+        });
+        return { text: `unreachable:${turnId}` };
+      },
+    };
+
+    const bridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example.test',
+      hostId: `${adapterType}-host-cont`,
+      hostToken: 'tok',
+      displayName: `${adapterType} Host`,
+      adapterType,
+      runner,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    bridge.publishToSession = (sessionId, type, turnId, payload) => {
+      events.push({ sessionId, type, turnId, payload });
+      return true;
+    };
+    bridge._reportTurnFailure = async (...args) => { reportedFailures.push(args); };
+    bridge._persistMessageWithRetry = async (sid, body) => { persisted.push({ sid, body }); return { ok: true }; };
+
+    // 1. Running turn cancelled with trusted continuation_merge -> steeredOut=true, status=superseded, no _reportTurnFailure
+    const runningTurn = bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's-cont-1',
+      turnId: 't-run-1',
+      hostId: `${adapterType}-host-cont`,
+      payload: { prompt: '半句话', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'owner', role: 'owner' } },
+    }, { fromHub: true });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Also enqueue a queued turn on the same session and cancel it with continuation_merge
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's-cont-1',
+      turnId: 't-queued-2',
+      hostId: `${adapterType}-host-cont`,
+      payload: { prompt: '排队半句', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'owner', role: 'owner' } },
+    }, { fromHub: true });
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.cancel',
+      sessionId: 's-cont-1',
+      turnId: 't-queued-2',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    }, { fromHub: true });
+
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.cancel',
+      sessionId: 's-cont-1',
+      turnId: 't-run-1',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    }, { fromHub: true });
+
+    await runningTurn;
+    await new Promise((r) => setTimeout(r, 20));
+
+    const runErr = events.find((e) => e.type === 'turn.error' && e.turnId === 't-run-1');
+    assert.ok(runErr, `${adapterType}: running continuation_merge should emit turn.error`);
+    assert.equal(runErr.payload.steeredOut, true, `${adapterType}: running continuation_merge must set steeredOut=true`);
+    assert.equal(reportedFailures.length, 0, `${adapterType}: continuation_merge must not call _reportTurnFailure`);
+    assert.ok(
+      persisted.some((p) => p.body.turnId === 't-run-1' && p.body.steeredOut === true && p.body.status === 'superseded'),
+      `${adapterType}: running continuation_merge must settle via status=superseded`,
+    );
+
+    const qErr = events.find((e) => e.type === 'turn.error' && e.turnId === 't-queued-2');
+    assert.ok(qErr, `${adapterType}: queued continuation_merge should emit turn.error`);
+    assert.equal(qErr.payload.steeredOut, true, `${adapterType}: queued continuation_merge must set steeredOut=true`);
+    assert.ok(
+      persisted.some((p) => p.body.turnId === 't-queued-2' && p.body.steeredOut === true && p.body.status === 'superseded'),
+      `${adapterType}: queued continuation_merge must settle via status=superseded`,
+    );
+
+    // 2. Untrusted (fromHub: false) continuation_merge must NOT suppress failure reporting
+    const untrustedTurn = bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.start',
+      sessionId: 's-cont-2',
+      turnId: 't-untrusted-3',
+      hostId: `${adapterType}-host-cont`,
+      payload: { prompt: '普通打断', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'owner', role: 'owner' } },
+    }, { fromHub: true });
+    await new Promise((r) => setTimeout(r, 20));
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.cancel',
+      sessionId: 's-cont-2',
+      turnId: 't-untrusted-3',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    }, { fromHub: false });
+    await untrustedTurn;
+
+    const untrustedErr = events.find((e) => e.type === 'turn.error' && e.turnId === 't-untrusted-3');
+    assert.equal(untrustedErr?.payload?.steeredOut, undefined, `${adapterType}: untrusted cancel must not set steeredOut`);
+    assert.equal(reportedFailures.length, 1, `${adapterType}: untrusted cancel must preserve normal failure reporting`);
+  }
+});

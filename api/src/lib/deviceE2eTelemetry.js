@@ -97,6 +97,8 @@ function sanitizeE2eRecentRecord(raw) {
     ttsVoice: cleanText(raw.ttsVoice, 80),
     ttsFirstMs: sanitizeBoundedNonNegInt(raw.ttsFirstMs, 3_600_000),
     ttsTotalMs: sanitizeBoundedNonNegInt(raw.ttsTotalMs, 3_600_000),
+    ...(sanitizeBoundedNonNegInt(raw.ttsUnderruns, 10_000) !== null ? { ttsUnderruns: sanitizeBoundedNonNegInt(raw.ttsUnderruns, 10_000) } : {}),
+    ...(sanitizeBoundedNonNegInt(raw.ttsMaxGapMs, 3_600_000) !== null ? { ttsMaxGapMs: sanitizeBoundedNonNegInt(raw.ttsMaxGapMs, 3_600_000) } : {}),
     streamed: Boolean(raw.streamed),
     spokenSentences: sanitizeBoundedNonNegInt(raw.spokenSentences, 1000) ?? 0,
     ttfaMs: sanitizeBoundedNonNegInt(raw.ttfaMs, 3_600_000),

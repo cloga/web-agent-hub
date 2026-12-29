@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createDownlinkPacer, DEFAULT_LEAD_IN_SILENCE_MS, buildLeadInSilencePcm16 } from './audioCodec.mjs';
+import { createDevicePacketSender, streamPrebufferedOpusPackets } from './downlinkBuffer.mjs';
 
 const OGG_CAPTURE = Buffer.from('OggS', 'ascii');
 const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
@@ -311,6 +312,8 @@ export async function streamDirectTtsToDevice({
   signal = null,
   pacing = true,
   prebufferFrames = 5,
+  prebufferMaxWaitMs = undefined,
+  refillMaxWaitMs = undefined,
   leadInSilenceMs = pacing ? DEFAULT_LEAD_IN_SILENCE_MS : 0,
   drain = false,
   onBeforeFirstPacket = null,
@@ -402,52 +405,40 @@ export async function streamDirectTtsToDevice({
       }
     })();
 
-    const activePacer = pacer || createDownlinkPacer({
-      frameDurationMs,
-      prebufferFrames,
-      pacing,
-    });
-    const useStackChanEnvelope = device?.usesStackChanFrames === true
-      || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
-    const sendPacket = (pkt) => {
-      if (useStackChanEnvelope && typeof encodeFrame === 'function') {
-        device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
-      } else {
-        device.conn.sendBinary(pkt);
-      }
-    };
+    const activePacer = pacer || createDownlinkPacer({ frameDurationMs, prebufferFrames, pacing });
+    const sendPacket = createDevicePacketSender(device, { encodeFrame, opusMsgType });
 
     try {
-      for await (const opusPkt of encoder) {
-        if (isStaleOrAborted()) {
+      await streamPrebufferedOpusPackets({
+        encoder, pacer: activePacer, prebufferFrames, pacing, signal: streamAbort.signal,
+        ...(prebufferMaxWaitMs !== undefined ? { prebufferMaxWaitMs } : {}),
+        ...(refillMaxWaitMs !== undefined ? { refillMaxWaitMs } : {}),
+        isStaleOrAborted: () => {
+          if (!isStaleOrAborted()) return false;
           if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
           encoder.abort();
-          break;
-        }
-        if (!beforeHookRan) {
+          return true;
+        },
+        onBeforeFirstPacket: async () => {
           beforeHookRan = true;
-          if (typeof onBeforeFirstPacket === 'function') {
-            const proceed = await onBeforeFirstPacket();
-            if (proceed === false || isStaleOrAborted()) {
-              if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Cancelled in onBeforeFirstPacket'));
-              encoder.abort();
-              break;
-            }
+          if (typeof onBeforeFirstPacket !== 'function') return true;
+          const proceed = await onBeforeFirstPacket();
+          if (proceed === false || isStaleOrAborted()) {
+            if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Cancelled in onBeforeFirstPacket'));
+            encoder.abort();
+            return false;
           }
-        }
-        await activePacer.paceNext(streamAbort.signal);
-        if (isStaleOrAborted()) {
-          if (!streamAbort.signal.aborted) streamAbort.abort(new Error('Stale audioEpoch'));
-          encoder.abort();
-          break;
-        }
-        if (sentPackets === 0) {
-          firstPacketMs = Math.max(0, Date.now() - startedAt);
-          onFirstPacket?.({ firstPacketMs, provider: streamRes.provider || 'volcengine' });
-        }
-        sendPacket(opusPkt);
-        sentPackets += 1;
-      }
+          return true;
+        },
+        onPacketSent: ({ sentPackets: count }) => {
+          sentPackets = count;
+          if (count === 1) {
+            firstPacketMs = Math.max(0, Date.now() - startedAt);
+            onFirstPacket?.({ firstPacketMs, provider: streamRes.provider || 'volcengine' });
+          }
+        },
+        sendPacket,
+      });
     } catch (encErr) {
       if (!streamAbort.signal.aborted) streamAbort.abort(encErr);
       encoder.abort();
@@ -522,6 +513,8 @@ export function createBidirectionalTtsDownlinkSession({
   signal = null,
   pacing = true,
   prebufferFrames = 5,
+  prebufferMaxWaitMs = undefined,
+  refillMaxWaitMs = undefined,
   leadInSilenceMs = pacing ? DEFAULT_LEAD_IN_SILENCE_MS : 0,
   onBeforeFirstPacket = null,
   onFirstPacket = null,
@@ -613,20 +606,8 @@ export function createBidirectionalTtsDownlinkSession({
       return null;
     });
 
-  const activePacer = pacer || createDownlinkPacer({
-    frameDurationMs,
-    prebufferFrames,
-    pacing,
-  });
-  const useStackChanEnvelope = device?.usesStackChanFrames === true
-    || (device?.usesStackChanFrames !== false && device?.protocolVersion !== 1);
-  const sendPacket = (pkt) => {
-    if (useStackChanEnvelope && typeof encodeFrame === 'function') {
-      device.conn.sendBinary(encodeFrame(opusMsgType, pkt));
-    } else {
-      device.conn.sendBinary(pkt);
-    }
-  };
+  const activePacer = pacer || createDownlinkPacer({ frameDurationMs, prebufferFrames, pacing });
+  const sendPacket = createDevicePacketSender(device, { encodeFrame, opusMsgType });
 
   const startPumpIfNeeded = () => {
     if (pumpPromise) return pumpPromise;
@@ -678,33 +659,27 @@ export function createBidirectionalTtsDownlinkSession({
         })();
 
         try {
-          for await (const opusPkt of encoder) {
-            if (aborted || isStaleOrAborted()) {
-              teardownNow(true);
-              break;
-            }
-            if (!beforeHookRan) {
+          await streamPrebufferedOpusPackets({
+            encoder, pacer: activePacer, prebufferFrames, pacing, signal: sessionAbort.signal,
+            ...(prebufferMaxWaitMs !== undefined ? { prebufferMaxWaitMs } : {}),
+            ...(refillMaxWaitMs !== undefined ? { refillMaxWaitMs } : {}),
+            isStaleOrAborted: () => { if (!aborted && !isStaleOrAborted()) return false; teardownNow(true); return true; },
+            onBeforeFirstPacket: async () => {
               beforeHookRan = true;
-              if (typeof onBeforeFirstPacket === 'function') {
-                const proceed = await onBeforeFirstPacket();
-                if (proceed === false || aborted || isStaleOrAborted()) {
-                  teardownNow(true);
-                  break;
-                }
+              if (typeof onBeforeFirstPacket !== 'function') return true;
+              const proceed = await onBeforeFirstPacket();
+              if (proceed === false || aborted || isStaleOrAborted()) { teardownNow(true); return false; }
+              return true;
+            },
+            onPacketSent: ({ sentPackets: count }) => {
+              sentPackets = count;
+              if (count === 1) {
+                firstPacketMs = firstTextAt !== null ? Math.max(0, Date.now() - firstTextAt) : 0;
+                onFirstPacket?.({ firstPacketMs, provider: session.provider || 'volcengine' });
               }
-            }
-            await activePacer.paceNext(sessionAbort.signal);
-            if (aborted || isStaleOrAborted()) {
-              teardownNow(true);
-              break;
-            }
-            if (sentPackets === 0) {
-              firstPacketMs = firstTextAt !== null ? Math.max(0, Date.now() - firstTextAt) : 0;
-              onFirstPacket?.({ firstPacketMs, provider: session.provider || 'volcengine' });
-            }
-            sendPacket(opusPkt);
-            sentPackets += 1;
-          }
+            },
+            sendPacket,
+          });
         } catch (encErr) {
           const wasAborted = aborted;
           teardownNow(true);

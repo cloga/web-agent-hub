@@ -567,6 +567,7 @@ export function createStreamingAsrManager({
         partialsCount,
         usedStreaming: true,
         reason,
+        ...(!hasError && reason === 'no_final_phrase' && lastPartial ? { lastPartial } : {}),
         ...(hasError ? {
           error: errorDetail,
           ...(errorCode ? { code: errorCode, errorCode } : {}),

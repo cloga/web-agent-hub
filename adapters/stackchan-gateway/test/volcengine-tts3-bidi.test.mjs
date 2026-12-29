@@ -944,3 +944,55 @@ test('streamingSpeaker + 3.0 bidi wakes settle sleep promptly on notifyTool and 
   const wireH = devHandoff.jsonFrames.filter((m) => m.type === 'tts').map((m) => `${m.state}${m.text ? `:${m.text.slice(0, 3)}` : ''}`);
   assert.deepEqual(wireH, ['start', 'sentence_start:第一句', 'sentence_end:第一句', 'sentence_start:第二句', 'sentence_end:第二句', 'stop']);
 });
+
+test('streamingSpeaker + 3.0 bidi pushes short sentence #2+ immediately without 24-char coalesce holdback and surfaces ttsUnderruns/ttsMaxGapMs', async () => {
+  MockWebSocket.instances = [];
+  const device = makeOpenDevice({ protocolVersion: 1, usesStackChanFrames: false });
+  const speechProvider = {
+    configured: true,
+    provider: 'hub',
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => 'multi_female_tuanzi_v3_uranus_bigtts',
+    async openBidirectionalTtsStream({ signal }) {
+      return openVolcengineTts3BidirectionalSession({
+        apiKey: 'k',
+        voice: 'multi_female_tuanzi_v3_uranus_bigtts',
+        signal,
+        wsImpl: MockWebSocket,
+      });
+    },
+    async synthesize() { throw new Error('unexpected fallback'); },
+  };
+  const speaker = createStreamingSpeaker({
+    device,
+    speechProvider,
+    audioCodec: { createPcmStreamEncoder: () => makeMockEncoder(), encodeAudioToOpus: async () => [Buffer.from([0x78, 0x01])] },
+    downlinkPacing: false,
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  const ws = MockWebSocket.instances[0];
+  ws.emitOpen();
+  ws.emitJson({ event: 'ready' });
+  await new Promise((r) => setTimeout(r, 10));
+
+  speaker.pushDelta({ delta: '第一句话说完。' });
+  speaker.pushDelta({ delta: '短句二。' }); // Only 4 chars (< 24-char STREAMING_COALESCE_MIN_CHARS)
+
+  const deadline = Date.now() + 1000;
+  while (ws.sent.filter((m) => m.event === 'text').length < 2 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const sentTexts = ws.sent.filter((m) => m.event === 'text').map((m) => m.content);
+  assert.deepEqual(sentTexts, ['第一句话说完。', '短句二。'], 'bidi 3.0 WS must push short sentence #2 immediately without 24-char holdback');
+
+  ws.emitJson({ event: 'audio', audio: Buffer.alloc(640, 0x11).toString('base64') });
+  const finishP = speaker.finish('第一句话说完。短句二。');
+  const dlClose = Date.now() + 1000;
+  while (!ws.sent.some((m) => m.event === 'close') && Date.now() < dlClose) await new Promise((r) => setTimeout(r, 5));
+  ws.emitJson({ event: 'final', is_final: true, reason: 'TTS_STREAM_FINAL_REASON_CLOSED' });
+  const res = await finishP;
+  assert.equal(res.ttsUnderruns, 0);
+  assert.equal(typeof res.ttsMaxGapMs, 'number');
+});

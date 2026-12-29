@@ -25,7 +25,7 @@ import { createThinkingCueController } from './thinkingCue.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
-import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController, resolveDeviceVisionUrl } from './httpHelpers.mjs';
+import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
 export { PIPELINE_MODES };
@@ -242,7 +242,7 @@ export function createStackChanGateway(options = {}) {
         listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
         firmwareVersion: d.firmwareVersion || '', supportedEmotions: d.supportedEmotions ? Array.from(d.supportedEmotions) : [],
         audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
-        uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
+        transportRoute: d.transportRoute || 'lan', uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
       })),
       lastHardwareSeenAt: lastHardwareSeenAt || '',
       ...lanPresence.getState(),
@@ -535,7 +535,7 @@ export function createStackChanGateway(options = {}) {
       device.activeTurnAbort = null;
     }
     const targetSessionId = device.activeTurnSessionId || '';
-    device.activeTurnSessionId = '';
+    device.activeTurnSessionId = ''; device.activeTurnId = '';
     const cleanReason = String(reason || 'unknown');
     lastDiagnostics.lastAbortReason = cleanReason;
     lastDiagnostics.lastAbortAt = new Date().toISOString();
@@ -738,14 +738,14 @@ export function createStackChanGateway(options = {}) {
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const device = {
-      id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null,
+      id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       firmwareVersion: '', supportedEmotions: null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
       listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
       continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
-      dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', capturingPhotoCount: 0,
+      dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', activeTurnId: '', capturingPhotoCount: 0,
       lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };

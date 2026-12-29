@@ -27,4 +27,13 @@ async function settleSteeredOutTurn(store, { sessionId, hostId, turnId, steeredT
   };
 }
 
-module.exports = { settleSteeredOutTurn };
+function isContinuationSupersededFailure(session, body) {
+  return Boolean(
+    body && body.role === 'system'
+    && (body.status === 'failed' || body.status === 'cancelled')
+    && body.turnId
+    && session?.queueActiveTurns?.[body.turnId]?.cancelReason === 'continuation_merge'
+  );
+}
+
+module.exports = { settleSteeredOutTurn, isContinuationSupersededFailure };

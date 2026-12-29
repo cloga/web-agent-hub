@@ -389,9 +389,9 @@ export function startVolcengineRealtimeSession({
           }
         } else if (type === 'conversation.item.input_audio_transcription.completed') {
           const finalText = String(msg.transcript ?? '').trim();
+          lastPartial = '';
           if (finalText) {
             completedParts.push(finalText);
-            lastPartial = '';
             finalReceivedAt = nowImpl();
             if (!closeSent) {
               const liveText = completedParts.join('').trim();
@@ -399,6 +399,8 @@ export function startVolcengineRealtimeSession({
                 try { onPartial?.(liveText); } catch { /* ignore */ }
               }
             }
+          } else if (finalReceivedAt === null) {
+            finalReceivedAt = nowImpl();
           }
         } else if (type === 'conversation.transcript_edit.completed') {
           const edited = String(msg.text ?? '').trim();
@@ -660,6 +662,7 @@ export function startVolcengineRealtimeSession({
       partialsCount,
       usedStreaming: true,
       reason,
+      ...(!hasError && reason === 'no_final_phrase' && lastPartial ? { lastPartial } : {}),
       ...(hasError ? {
         error: errorDetail,
         ...(errorCode ? { errorCode, code: errorCode } : {}),

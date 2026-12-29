@@ -581,6 +581,7 @@ export async function dispatchTurnWithPhaseFollow({
     }
     if (signal?.aborted) return null;
     const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
+    device.activeTurnId = turnId || '';
     return { sessionId: sid, turnId };
   };
   try {

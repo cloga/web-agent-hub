@@ -6,6 +6,7 @@ import {
   DEFAULT_LEAD_IN_SILENCE_MS,
   DEFAULT_TTS_START_AUDIO_DELAY_MS,
   buildLeadInSilencePcm16,
+  createDownlinkPacer,
   waitForTtsStartSettle,
 } from '../src/audioCodec.mjs';
 import { createDirectSpeechClient } from '../src/directSpeech.mjs';
@@ -846,8 +847,9 @@ test('createStreamingPcm16ToOpusEncoder surfaces Ogg extractor overflow errors i
   assert.equal(killed, true);
 });
 
-test('build-release.mjs includes src/streamingTtsPipe.mjs in GATEWAY_BUNDLE_FILES', () => {
+test('build-release.mjs includes src/streamingTtsPipe.mjs and src/downlinkBuffer.mjs in GATEWAY_BUNDLE_FILES', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/streamingTtsPipe.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/downlinkBuffer.mjs'));
 });
 
 test('first-syllable guard: buildLeadInSilencePcm16, waitForTtsStartSettle, tts:start frame ordering, settle gap, and S1-only lead-in silence', async () => {
@@ -1100,4 +1102,186 @@ test('first-syllable guard: buildLeadInSilencePcm16, waitForTtsStartSettle, tts:
   const d2Emo = dev2Events.findIndex((e) => e.kind === 'json' && e.msg.type === 'llm');
   const d2Fb = dev2Events.findIndex((e) => e.kind === 'feedback' && e.state === 'speaking');
   assert.ok(d2Start >= 0 && d2Start < d2Emo && d2Emo < d2Fb, 'speakToDevice must emit tts:start -> llm:emotion -> setFeedbackState');
+});
+
+test('streamDirectTtsToDevice accumulates true initial prebuffer burst, refills after underrun, flushes short EOF immediately, and tracks pacer stats', async () => {
+  // Case A: Initial prebuffer accumulates 4 frames before sending Packet #1 so the first 4 packets burst back-to-back
+  const sendTimes = [];
+  const devBurst = {
+    id: 'dev-prebuf-burst',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 40,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    mcpSupported: true,
+    audioEpoch: 0,
+    conn: {
+      readyState: 'open',
+      sendJson() {},
+      sendBinary(buf) { sendTimes.push({ at: Date.now(), tag: buf[1] }); },
+    },
+  };
+  const pacerA = createDownlinkPacer({ frameDurationMs: 40, prebufferFrames: 4, pacing: true });
+  const resA = await streamDirectTtsToDevice({
+    device: devBurst,
+    text: '预缓冲测试句子。',
+    pacer: pacerA,
+    pacing: true,
+    prebufferFrames: 4,
+    prebufferMaxWaitMs: 300,
+    leadInSilenceMs: 0,
+    speechProvider: {
+      configured: true,
+      async synthesizeStream() {
+        return {
+          provider: 'volcengine',
+          stream: true,
+          sampleRate: 16000,
+          chunks: (async function* () {
+            for (let i = 1; i <= 5; i += 1) {
+              yield Buffer.from([0x78, i]);
+              if (i < 5) await new Promise((r) => setTimeout(r, 30));
+            }
+          })(),
+        };
+      },
+    },
+    audioCodec: { createPcmStreamEncoder: () => makePassThroughEncoder() },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  assert.equal(resA.handled, true);
+  assert.equal(resA.sentPackets, 5);
+  assert.equal(sendTimes.length, 5);
+  // First 4 packets must burst back-to-back (<25ms span) instead of dribbling 1-by-1 across 90ms of upstream delays!
+  const burstSpanMs = sendTimes[3].at - sendTimes[0].at;
+  assert.ok(burstSpanMs < 25, `initial 4-frame prebuffer must burst together (<25ms), got ${burstSpanMs}ms`);
+
+  // Case B: Short 2-frame sentence flushes immediately on EOF without waiting for prebufferMaxWaitMs (500ms)
+  const devShort = makeOpenDevice();
+  const tShort0 = Date.now();
+  const resShort = await streamDirectTtsToDevice({
+    device: devShort,
+    text: '好的。',
+    pacing: true,
+    prebufferFrames: 5,
+    prebufferMaxWaitMs: 500,
+    leadInSilenceMs: 0,
+    speechProvider: {
+      configured: true,
+      async synthesizeStream() {
+        return {
+          provider: 'volcengine',
+          stream: true,
+          sampleRate: 16000,
+          chunks: (async function* () {
+            yield Buffer.from([0x78, 0x01]);
+            yield Buffer.from([0x78, 0x02]);
+          })(),
+        };
+      },
+    },
+    audioCodec: { createPcmStreamEncoder: () => makePassThroughEncoder() },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  const shortElapsed = Date.now() - tShort0;
+  assert.equal(resShort.sentPackets, 2);
+  assert.ok(shortElapsed < 200, `short EOF sentence must flush without waiting prebufferMaxWaitMs=500ms, got ${shortElapsed}ms`);
+
+  // Case C: Mid-stream upstream stall triggers underrun -> pacer records underrun & maxGapMs, and refills >=3 frames in a burst
+  const stallTimes = [];
+  const devStall = {
+    id: 'dev-prebuf-stall',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 30,
+    protocolVersion: 1,
+    usesStackChanFrames: false,
+    mcpSupported: true,
+    audioEpoch: 0,
+    conn: {
+      readyState: 'open',
+      sendJson() {},
+      sendBinary(buf) { stallTimes.push({ at: Date.now(), tag: buf[1] }); },
+    },
+  };
+  const pacerC = createDownlinkPacer({ frameDurationMs: 30, prebufferFrames: 4, pacing: true });
+  const resC = await streamDirectTtsToDevice({
+    device: devStall,
+    text: '卡顿补库测试。',
+    pacer: pacerC,
+    pacing: true,
+    prebufferFrames: 4,
+    prebufferMaxWaitMs: 250,
+    refillMaxWaitMs: 250,
+    leadInSilenceMs: 0,
+    speechProvider: {
+      configured: true,
+      async synthesizeStream() {
+        return {
+          provider: 'volcengine',
+          stream: true,
+          sampleRate: 16000,
+          chunks: (async function* () {
+            // Initial 4-frame burst (120ms audio)
+            for (let i = 1; i <= 4; i += 1) yield Buffer.from([0x78, i]);
+            // Upstream stall of 220ms (> 120ms device playback buffer -> real underrun!)
+            await new Promise((r) => setTimeout(r, 220));
+            // Then 4 more frames arrive 25ms apart -> refill must hold & burst them together
+            for (let i = 5; i <= 8; i += 1) {
+              yield Buffer.from([0x78, i]);
+              if (i < 8) await new Promise((r) => setTimeout(r, 25));
+            }
+          })(),
+        };
+      },
+    },
+    audioCodec: { createPcmStreamEncoder: () => makePassThroughEncoder() },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  assert.equal(resC.sentPackets, 8);
+  const refillSpanMs = stallTimes[6].at - stallTimes[4].at;
+  assert.ok(refillSpanMs < 25, `post-underrun refill must burst frames 5..7 together (<25ms), got ${refillSpanMs}ms`);
+  const statsC = pacerC.getStats();
+  assert.ok(statsC.underruns >= 1, `expected pacer.getStats().underruns >= 1, got ${statsC.underruns}`);
+  assert.ok(statsC.maxGapMs >= 180, `expected pacer.getStats().maxGapMs >= 180, got ${statsC.maxGapMs}`);
+
+  // Case D: Abort during prebuffer wait wakes promptly (<100ms) and sends 0 packets
+  const abortCtrl = new AbortController();
+  const devAbort = makeOpenDevice();
+  const tAbort0 = Date.now();
+  setTimeout(() => abortCtrl.abort(new Error('barge-in')), 40);
+  const resAbort = await streamDirectTtsToDevice({
+    device: devAbort,
+    text: '打断取消测试。',
+    pacing: true,
+    prebufferFrames: 5,
+    prebufferMaxWaitMs: 600,
+    leadInSilenceMs: 0,
+    signal: abortCtrl.signal,
+    speechProvider: {
+      configured: true,
+      async synthesizeStream(_text, { signal }) {
+        return {
+          provider: 'volcengine',
+          stream: true,
+          sampleRate: 16000,
+          chunks: (async function* () {
+            yield Buffer.from([0x78, 0x01]);
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 1000);
+              signal?.addEventListener?.('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+          })(),
+        };
+      },
+    },
+    audioCodec: { createPcmStreamEncoder: () => makePassThroughEncoder() },
+    logger: { info() {}, warn() {}, debug() {} },
+  });
+  const abortElapsed = Date.now() - tAbort0;
+  assert.equal(resAbort.sentPackets, 0);
+  assert.ok(abortElapsed < 150, `abort during prebuffer must wake immediately (<150ms), got ${abortElapsed}ms`);
 });

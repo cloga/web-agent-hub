@@ -192,11 +192,16 @@ export function createHubClient({
     return { turnId, raw };
   }
 
-  async function stopTurn(sessionId) {
+  async function stopTurn(sessionId, { reason = '', turnId = '' } = {}) {
     const safeId = assertSafeSessionId(sessionId);
+    const body = {};
+    const cleanReason = String(reason || '').trim().slice(0, 64);
+    const cleanTurnId = String(turnId || '').trim().slice(0, 128);
+    if (cleanReason) body.reason = cleanReason;
+    if (cleanTurnId) body.turnId = cleanTurnId;
     return requestJson(`/api/sessions/${encodeURIComponent(safeId)}/stop`, {
       method: 'POST',
-      body: {},
+      body,
     });
   }
 

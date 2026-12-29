@@ -434,11 +434,25 @@ export function createDownlinkPacer({
   let windowStart = null;
   let windowSent = 0;
   let totalSent = 0;
+  let underruns = 0;
+  let maxGapMs = 0;
+  let lastEmitAt = null;
+
+  const isUnderrun = (now = nowImpl()) => Boolean(
+    pacing && windowStart !== null && windowSent > 0 && now >= windowStart + windowSent * safeFrameMs,
+  );
 
   return {
     get totalSent() { return totalSent; },
+    isUnderrun,
+    getStats() {
+      return { totalSent, underruns, maxGapMs };
+    },
     async paceNext(signal = null) {
       if (!pacing) {
+        const emitAt = nowImpl();
+        if (lastEmitAt !== null) maxGapMs = Math.max(maxGapMs, Math.max(0, emitAt - lastEmitAt));
+        lastEmitAt = emitAt;
         totalSent += 1;
         windowSent += 1;
         return;
@@ -449,6 +463,7 @@ export function createDownlinkPacer({
       } else if (windowSent > 0 && now >= windowStart + windowSent * safeFrameMs) {
         // Device playback buffer has completely drained during an upstream stall:
         // re-anchor windowStart/windowSent so up to burstCount frames burst to refill it.
+        underruns += 1;
         windowStart = now;
         windowSent = 0;
       }
@@ -459,6 +474,9 @@ export function createDownlinkPacer({
           await abortableSleep(delayMs, signal, sleepImpl);
         }
       }
+      const emitAt = nowImpl();
+      if (lastEmitAt !== null) maxGapMs = Math.max(maxGapMs, Math.max(0, emitAt - lastEmitAt));
+      lastEmitAt = emitAt;
       totalSent += 1;
       windowSent += 1;
     },
