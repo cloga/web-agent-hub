@@ -105,7 +105,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const readWeb = (name) => fs.readFileSync(new URL(`../web/${name}`, import.meta.url), 'utf8');
   const domHelpersJs = readWeb('dom-helpers.js');
   const fixtureScripts = [
-    'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
+    'queue-collapse.js', 'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
     'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
     'cloud-agent-ui.js', 'host-switcher.js', 'sidebar-collapse.js',
     'attachments-preview.js', 'markdown-render.js', 'admin-console.js',

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const QueueManager = require('../../web/queue-manager');
+const HubQueueCollapse = require('../../web/queue-collapse');
 const source = fs.readFileSync(path.join(__dirname, '../../web/app.js'), 'utf8');
 const turn = (id, sessionId = 'a', extra = {}) => ({ id, sessionId, prompt: id, attachments: [], ...extra });
 const snapshot = (sessionId, queueVersion, queuedTurns = [], extra = {}) =>
@@ -1445,6 +1446,125 @@ test('real loadMessages skips cloud queuedTurns overwrite for Pure Relay session
 
   await context.loadMessages('s_relay_poll', { isPoll: true });
   assert.equal(accepted.length, 0, 'cloud empty queuedTurns must not clobber Pure Relay queue state');
+});
+
+test('HubQueueCollapse.toggle updates optimistically, suppresses stale polls, retries transient 503 silently, and never calls alert', async () => {
+  const toasts = [];
+  const alerts = [];
+  let renders = 0;
+  const calls = [];
+  const state = {
+    activeSessionId: 's1',
+    queuedTurns: [turn('q1', 's1'), turn('q2', 's1')],
+    queueCollapsed: false,
+  };
+  let responder = async () => snapshot('s1', 2, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true });
+  const renderQueueBanner = () => { renders += 1; };
+  const isTransientNetworkError = (err) => Number(err?.status || 0) >= 502 && Number(err?.status || 0) <= 504;
+  const showMsgActionToast = (msg) => toasts.push(msg);
+  const queueRequest = async (sessionId, method, itemId, body) => {
+    calls.push({ sessionId, method, itemId, body });
+    return responder(sessionId, method, itemId, body);
+  };
+  const toggleOpts = (sessionId = 's1') => ({
+    state,
+    sessionId,
+    queueRequest,
+    renderQueueBanner,
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  });
+  const context = actualFunctions(['applyQueueSnapshot'], {
+    state,
+    queueEdit: null,
+    HubQueueCollapse,
+    alert: (msg) => alerts.push(msg),
+    renderQueueBanner,
+  });
+
+  // 1. Optimistic collapse + stale poll suppression + transient 503 silent retry succeeds
+  let releaseFirst;
+  let attempts = 0;
+  responder = () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Promise((_resolve, reject) => {
+        releaseFirst = () => {
+          const err = new Error('Queue is busy updating');
+          err.status = 503;
+          reject(err);
+        };
+      });
+    }
+    return Promise.resolve(snapshot('s1', 3, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true }));
+  };
+  const p1 = HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, true, 'toggles immediately before network completes');
+  // Stale poll with same items & old queueCollapsed:false must not flicker UI back open
+  context.applyQueueSnapshot(snapshot('s1', 2, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: false }));
+  assert.equal(state.queueCollapsed, true, 'stale poll suppressed while PATCH in flight');
+  releaseFirst();
+  await p1;
+  assert.equal(attempts, 2);
+  assert.equal(state.queueCollapsed, true);
+  assert.deepEqual(toasts, [], 'silent transient retry emits no toast on success');
+  assert.deepEqual(alerts, []);
+
+  // 2. Persistent 503 keeps local state and shows non-blocking toast instead of alert
+  responder = async () => {
+    const err = new Error('Service unavailable');
+    err.status = 503;
+    throw err;
+  };
+  await HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, false, 'keeps local expanded state on transient 503');
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /已本地展开队列，暂未同步到云端/);
+  assert.deepEqual(alerts, []);
+
+  // 3. Deterministic 403 reverts optimistic toggle and shows non-blocking toast
+  toasts.length = 0;
+  responder = async () => {
+    const err = new Error('只读观战会话不能修改队列。');
+    err.status = 403;
+    throw err;
+  };
+  await HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, false, 'deterministic 403 reverts optimistic toggle');
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0], /无法更新队列折叠状态/);
+  assert.deepEqual(alerts, []);
+
+  // 4. New item appended mid-flight overrides pending collapse (auto-expand wins)
+  let resolveSlow;
+  responder = () => new Promise((resolve) => { resolveSlow = resolve; });
+  const pSlow = HubQueueCollapse.toggle(toggleOpts('s1'));
+  assert.equal(state.queueCollapsed, true);
+  context.applyQueueSnapshot(snapshot('s1', 4, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: false }));
+  assert.equal(state.queueCollapsed, false, 'new item append overrides in-flight collapse');
+  resolveSlow(snapshot('s1', 5, [turn('q1', 's1'), turn('q2', 's1')], { queueCollapsed: true }));
+  await pSlow;
+  assert.equal(state.queueCollapsed, false, 'stale in-flight resolve cannot re-collapse after append');
+
+  // 5. Rapid double-toggle: stale first failure must not affect second toggle
+  let rejectFirst;
+  let callNum = 0;
+  responder = () => {
+    callNum += 1;
+    if (callNum === 1) return new Promise((_res, rej) => { rejectFirst = rej; });
+    return Promise.resolve(snapshot('s1', 6, [turn('q1', 's1'), turn('q2', 's1'), turn('q3', 's1')], { queueCollapsed: false }));
+  };
+  const firstToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // false -> true
+  assert.equal(state.queueCollapsed, true);
+  const secondToggle = HubQueueCollapse.toggle(toggleOpts('s1')); // true -> false
+  assert.equal(state.queueCollapsed, false);
+  const e403 = new Error('stale');
+  e403.status = 403;
+  rejectFirst(e403);
+  await Promise.all([firstToggle, secondToggle]);
+  assert.equal(state.queueCollapsed, false);
+  assert.ok(renders > 0);
 });
 
 

@@ -37,6 +37,7 @@ export async function verifyQueueUi(evaluate, viewport) {
     let collapsed = false;
     let failAppend = false;
     let failSave = false;
+    let failCollapseCount = 0;
     let timelineMessages = [];
     const appended = new Map();
     const make = (id, sessionId = 'queue-session') => ({
@@ -85,6 +86,10 @@ export async function verifyQueueUi(evaluate, viewport) {
         if (body.prompt !== undefined && failSave) {
           failSave = false;
           return { ok: false, status: 503, json: async () => ({ error: 'offline save' }) };
+        }
+        if (body.queueCollapsed !== undefined && failCollapseCount > 0) {
+          failCollapseCount -= 1;
+          return { ok: false, status: 503, json: async () => ({ error: 'Queue is busy updating; collapse state was not synced yet.', code: 'QUEUE_BUSY' }) };
         }
         if (body.editLock) {
           check(body.lockToken, 'lock token required');
@@ -424,6 +429,17 @@ export async function verifyQueueUi(evaluate, viewport) {
       check(server.length === 0 && state.queuedTurns.length === 1
         && requests.length === beforeClear + 1 && requests.at(-1).method === 'DELETE'
         && requests.at(-1).url === queuePath, 'clear is atomic and session scoped');
+
+      reset('copilot-cli');
+      const alertsBeforeCollapse503 = alerts.length;
+      failCollapseCount = 2;
+      await click('收起队列');
+      check(q('.queue-list').hidden, 'optimistic collapse applies immediately before 503 retry finishes');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      check(q('.queue-list').hidden && alerts.length === alertsBeforeCollapse503,
+        'persistent 503 on collapse keeps local collapsed UI and never triggers window.alert');
+      const toastText = q('.msg-action-toast')?.textContent || '';
+      check(toastText.includes('已本地收起队列，暂未同步到云端'), 'persistent 503 on collapse shows non-blocking toast: ' + toastText);
 
       reset('copilot-cli');
       failAppend = true;

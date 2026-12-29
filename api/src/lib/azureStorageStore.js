@@ -1182,7 +1182,7 @@ class AzureStorageStore {
     return paged ? out : out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async mutateSession(sessionId, mutator, { maxRetries = 8, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
+  async mutateSession(sessionId, mutator, { maxRetries = 8, retryBaseDelayMs = 15, preserveUpdatedAt = false, githubStatusLease, hubMemory = false } = {}) {
     await this._ensureInit();
     const id = sanitizeId(sessionId);
     for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -1229,6 +1229,10 @@ class AzureStorageStore {
         return { session: updated, result: outcome.result !== undefined ? outcome.result : null };
       } catch (err) {
         if (err && (err.statusCode === 412 || /PreconditionFailed|UpdateConditionNotSatisfied/i.test(String(err.message || '')))) {
+          if (attempt + 1 < maxRetries && retryBaseDelayMs > 0) {
+            const delayMs = Math.min(120, retryBaseDelayMs * (attempt + 1)) + Math.floor(Math.random() * retryBaseDelayMs);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
           continue;
         }
         throw err;

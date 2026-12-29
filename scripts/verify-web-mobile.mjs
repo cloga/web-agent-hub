@@ -157,6 +157,7 @@ for (const [name, src] of [
   ['web/branding.js', brandingJs],
   ['web/qr.js', qrJs],
   ['web/queue-manager.js', queueJs],
+  ['web/queue-collapse.js', fs.readFileSync(path.join(root, 'web', 'queue-collapse.js'), 'utf8')],
   ['web/azure-auth.js', azureJs],
   ['web/copilot-auth.js', copilotAuthJs],
   ['web/embed.js', embedJs],

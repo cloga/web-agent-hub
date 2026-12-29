@@ -2510,3 +2510,81 @@ test('handleStopSession directly removes foreign-host orphaned queueActiveTurns 
   assert.equal(after.queueOutbox.length, 1);
   assert.equal(after.queueOutbox[0].outboxId, 'ob_current');
 });
+
+test('PATCH queueCollapsed skips service.drain and returns operation-specific 503 errors without clientItemId', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession('s', {
+    queuedTurns: [{ id: 'q_idle', sessionId: 's', prompt: 'Should not drain on fold', attachments: [], clientItemId: 'idle-1', createdBy: 'owner' }],
+    queueCollapsed: false,
+  });
+
+  const collapsed = await handleSessionQueue(request({ method: 'PATCH', body: { queueCollapsed: true } }));
+  assert.equal(collapsed.status, 200);
+  assert.equal(collapsed.jsonBody.queueCollapsed, true);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 0, 'folding UI must not drain queued turns');
+
+  const origMutate = store.mutateSession.bind(store);
+  try {
+    store.mutateSession = async () => { throw new Error('Concurrent session update conflict exceeded retries.'); };
+    const busyCollapse = await handleSessionQueue(request({ method: 'PATCH', body: { queueCollapsed: false } }));
+    assert.equal(busyCollapse.status, 503);
+    assert.equal(busyCollapse.jsonBody.code, 'QUEUE_BUSY');
+    assert.doesNotMatch(busyCollapse.jsonBody.error, /clientItemId/);
+    assert.match(busyCollapse.jsonBody.error, /collapse/i);
+
+    store.mutateSession = async () => { throw new Error('Transient Azure Table outage'); };
+    const failedCollapse = await handleSessionQueue(request({ method: 'PATCH', body: { queueCollapsed: false } }));
+    assert.equal(failedCollapse.status, 503);
+    assert.equal(failedCollapse.jsonBody.code, undefined);
+    assert.doesNotMatch(failedCollapse.jsonBody.error, /clientItemId/);
+
+    const failedDelete = await handleSessionQueue(request({ method: 'DELETE' }));
+    assert.equal(failedDelete.status, 503);
+    assert.doesNotMatch(failedDelete.jsonBody.error, /clientItemId/);
+
+    const failedPost = await handleSessionQueue(request({ method: 'POST', body: { prompt: 'Keep id', clientItemId: 'cid-503' } }));
+    assert.equal(failedPost.status, 503);
+    assert.match(failedPost.jsonBody.error, /clientItemId/);
+  } finally {
+    store.mutateSession = origMutate;
+  }
+});
+
+test('AzureStorageStore.mutateSession backs off and succeeds after transient 412 ETag conflicts', async () => {
+  const { AzureStorageStore } = require('../src/lib/azureStorageStore');
+  let stored = {
+    sessionId: 's_cas',
+    memberId: 'owner',
+    hostId: 'home-pc',
+    updatedAt: '2026-12-29T00:00:00.000Z',
+    queueCollapsed: false,
+  };
+  let etag = 1;
+  let remaining412 = 2;
+  let updateCalls = 0;
+  const fakeStore = Object.create(AzureStorageStore.prototype);
+  fakeStore._ensureInit = async () => {};
+  fakeStore.sessionsTable = {
+    async getEntity() {
+      return { etag: `W/"${etag}"`, payloadJson: JSON.stringify(stored) };
+    },
+    async updateEntity(write) {
+      updateCalls += 1;
+      if (remaining412 > 0) {
+        remaining412 -= 1;
+        etag += 1;
+        const conflict = new Error('UpdateConditionNotSatisfied');
+        conflict.statusCode = 412;
+        throw conflict;
+      }
+      stored = JSON.parse(write.payloadJson);
+      etag += 1;
+    },
+  };
+
+  const startedAt = Date.now();
+  const { session } = await fakeStore.mutateSession('s_cas', () => ({ patch: { queueCollapsed: true } }), { retryBaseDelayMs: 5 });
+  assert.equal(session.queueCollapsed, true);
+  assert.equal(updateCalls, 3);
+  assert.ok(Date.now() - startedAt >= 8, 'expected jittered backoff delay across 412 retries');
+});

@@ -8157,6 +8157,7 @@
     const mergedTurns = typeof relayOptimisticQueue !== 'undefined'
       ? relayOptimisticQueue.mergeSnapshotTurns(snapshot.sessionId, mappedTurns) : mappedTurns;
     state.queuedTurns = state.queuedTurns.filter((item) => item.sessionId !== snapshot.sessionId).concat(mergedTurns);
+    const collapseResolution = typeof HubQueueCollapse !== 'undefined' ? HubQueueCollapse.resolveSnapshotCollapsed(state, snapshot.sessionId, snapshot, { nextPaused, mergedTurns }) : null;
     if (snapshot.sessionId !== state.activeSessionId) return;
     const handoff = snapshot.recoveryHandoff;
     const recoveryStarted = handoff?.turnId && !state.sessionStreams.has(snapshot.sessionId)
@@ -8171,7 +8172,7 @@
       startFallbackPolling();
       renderStreamingControls();
     }
-    state.queueCollapsed = Boolean(snapshot.queueCollapsed);
+    state.queueCollapsed = collapseResolution ? collapseResolution.collapsed : Boolean(snapshot.queueCollapsed);
     if (queueEdit?.sessionId === snapshot.sessionId && !queueEdit.saving) {
       const lock = snapshot.editLock;
       if (!lock || lock.itemId !== queueEdit.itemId || lock.lockToken !== serverQueue.lockToken
@@ -8481,13 +8482,8 @@
         }
       }));
     }
-    const toggle = button(collapsed ? '展开' : '收起', collapsed ? '展开队列' : '收起队列', async () => {
-      const sessionId = state.activeSessionId;
-      const nextCollapsed = !state.queueCollapsed;
-      try {
-        const res = await queueRequest(sessionId, 'PATCH', '', { queueCollapsed: nextCollapsed });
-        if (res?.relayOnly && res?.accepted && state.activeSessionId === sessionId) { state.queueCollapsed = nextCollapsed; renderQueueBanner(); }
-      } catch (err) { alert(`更新队列折叠状态失败：${err.message}`); }
+    const toggle = button(collapsed ? '展开' : '收起', collapsed ? '展开队列' : '收起队列', () => {
+      void window.HubQueueCollapse.toggle({ state, sessionId: state.activeSessionId, queueRequest, renderQueueBanner, isTransientNetworkError, showMsgActionToast });
     });
     toggle.classList.add('queue-toggle-btn');
     toggle.prepend(createActionSvg(collapsed ? 'chevron-down' : 'chevron-up', 14));

@@ -28,7 +28,7 @@ const checks = {
 const core = ['api', 'adapters', 'web', 'guardrails'];
 const browserShards = ['browser-probes', 'browser-auth', 'browser-suites'];
 const browserModes = new Set(['auto', 'probes', 'auth', 'suites', 'all']);
-const webContracts = new Set(['web/app.js', 'web/queue-manager.js', 'web/qr.js', 'web/staticwebapp.config.json']);
+const webContracts = new Set(['web/app.js', 'web/queue-manager.js', 'web/queue-collapse.js', 'web/qr.js', 'web/staticwebapp.config.json']);
 const apiContracts = new Set(['api/src/lib/supermaster.js', 'api/src/lib/gameengine.js', 'api/src/lib/workorderinbox.js']);
 const apiPlannerPaths = new Set([
   'scripts/verify-fast.mjs',
