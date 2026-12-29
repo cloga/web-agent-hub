@@ -314,3 +314,61 @@ test('gateway manageVoiceprints, getDiagnostics, and hubDeviceSync manage_voicep
   assert.equal(cmdResults[4].ok, true);
   assert.equal(cmdResults[4].voiceprints.profileCount, 0);
 });
+
+test('gateway manageVoiceprints rename keeps the enrolled voice identity and persists', async (t) => {
+  const tmpDir = join(__dirname, `.tmp-vp-rename-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'vp.json');
+  const seedStore = createSpeakerProfileStore({
+    storePath,
+    externalExtractor: makeStubExtractor({ 1: [1, 0, 0, 0], 2: [0, 1, 0, 0] }),
+    backend: 'stub',
+  });
+  const enrolled = await seedStore.enroll('爪咪', Buffer.from([1]));
+  await seedStore.enroll('爸爸', Buffer.from([2]));
+
+  const gw = createStackChanGateway({
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: storePath,
+    speechProvider: {
+      configured: true,
+      getProvider: () => 'auto',
+      getAsrProvider: () => 'auto',
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => '',
+      getAsrCircuitStatus: () => ({ volcengine: { open: false, failures: 0 }, azure: { open: false, failures: 0 } }),
+    },
+  });
+
+  const renamed = gw.manageVoiceprints({ action: 'rename', name: '爪咪', newName: '转咪' });
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.voiceprints.profileCount, 2);
+  const renamedProfile = renamed.voiceprints.profiles.find((p) => p.name === '转咪');
+  assert.ok(renamedProfile);
+  assert.equal(renamedProfile.id, enrolled.profile.id);
+
+  // Duplicate target and unknown source fail without changing the store.
+  assert.equal(gw.manageVoiceprints({ action: 'rename', name: '转咪', newName: '爸爸' }).ok, false);
+  assert.equal(gw.manageVoiceprints({ action: 'rename', name: '不存在', newName: '小智' }).ok, false);
+  assert.equal(gw.manageVoiceprints({ action: 'rename', name: '转咪', newName: '' }).ok, false);
+  assert.equal(gw.getDiagnostics({ logLimit: 1, asrLimit: 1 }).voiceprints.profiles.some((p) => p.name === '转咪'), true);
+
+  // A fresh gateway reloads the renamed profile from the same store.
+  const reloaded = createStackChanGateway({
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: storePath,
+    speechProvider: {
+      configured: true,
+      getProvider: () => 'auto',
+      getAsrProvider: () => 'auto',
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => '',
+      getAsrCircuitStatus: () => ({ volcengine: { open: false, failures: 0 }, azure: { open: false, failures: 0 } }),
+    },
+  });
+  assert.equal(reloaded.getDiagnostics({ logLimit: 1, asrLimit: 1 }).voiceprints.profiles.some((p) => p.name === '转咪'), true);
+});

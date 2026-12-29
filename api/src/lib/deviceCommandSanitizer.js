@@ -1,7 +1,7 @@
 'use strict';
 
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
-const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'clear']);
+const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'clear']);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 function createCommandPayloadSanitizer({
@@ -189,7 +189,7 @@ function createCommandPayloadSanitizer({
     if (action === 'manage_voiceprints') {
       const vpAction = typeof out.action === 'string' ? out.action.trim().toLowerCase() : '';
       if (!ALLOWED_VOICEPRINT_ACTIONS.includes(vpAction)) {
-        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, clear.' };
+        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, rename, clear.' };
       }
       out.action = vpAction;
       if (vpAction === 'set_policy') {
@@ -225,6 +225,35 @@ function createCommandPayloadSanitizer({
         else delete out.name;
         if (idRes.value) out.id = idRes.value;
         else delete out.id;
+      } else if (vpAction === 'rename') {
+        const parseTarget = (raw, label) => {
+          if (raw === undefined || raw === null) return { ok: true, value: '' };
+          if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty string (<= 64 chars).` };
+          const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+          if (cleaned.length > 64) return { ok: false, error: `${label} must be at most 64 characters.` };
+          return { ok: true, value: cleaned };
+        };
+        const nameRes = parseTarget(rawPayload.name, 'name');
+        if (!nameRes.ok) return nameRes;
+        const idRes = parseTarget(rawPayload.id, 'id');
+        if (!idRes.ok) return idRes;
+        if (!nameRes.value && !idRes.value) {
+          return { ok: false, error: 'rename requires a non-empty name or id (<= 64 chars).' };
+        }
+        const rawNewName = rawPayload.newName ?? rawPayload.to;
+        if (typeof rawNewName !== 'string') {
+          return { ok: false, error: 'rename requires a non-empty newName (<= 32 chars).' };
+        }
+        const cleanNewName = rawNewName.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+        if (!cleanNewName || cleanNewName.length > 32) {
+          return { ok: false, error: 'newName must be 1..32 characters.' };
+        }
+        if (nameRes.value) out.name = nameRes.value;
+        else delete out.name;
+        if (idRes.value) out.id = idRes.value;
+        else delete out.id;
+        out.newName = cleanNewName;
+        delete out.to;
       }
     }
     return { ok: true, payload: out };

@@ -284,6 +284,26 @@ export function createSpeakerProfileStore({
       return { ok: true, removed: true };
     },
 
+    renameProfile(nameOrId, newName) {
+      const key = typeof nameOrId === 'string' ? nameOrId.trim() : '';
+      const cleanName = typeof newName === 'string' ? newName.trim() : '';
+      if (!key) return { ok: false, error: 'Profile name or id is required.' };
+      if (!cleanName || cleanName.length > MAX_NAME_LENGTH) {
+        return { ok: false, error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
+      }
+      const lower = key.toLowerCase();
+      const idx = profiles.findIndex((p) => p.id === key || p.name.toLowerCase() === lower);
+      if (idx === -1) return { ok: false, error: 'Profile not found.' };
+      const target = profiles[idx];
+      const duplicate = profiles.find((p, i) => i !== idx && p.name.toLowerCase() === cleanName.toLowerCase());
+      if (duplicate) return { ok: false, error: `Profile "${cleanName}" already exists.` };
+      const previousName = target.name;
+      target.name = cleanName;
+      target.updatedAt = new Date().toISOString();
+      persist();
+      return { ok: true, profile: sanitizeProfile(target), previousName };
+    },
+
     clearProfiles() {
       const count = profiles.length;
       profiles = [];
@@ -366,6 +386,12 @@ export function manageVoiceprints(speakerProfiles, payload = {}) {
       }
       case 'delete': {
         const res = speakerProfiles.deleteProfile(payload?.name || payload?.id || '');
+        return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
+      case 'rename': {
+        const res = typeof speakerProfiles.renameProfile === 'function'
+          ? speakerProfiles.renameProfile(payload?.name || payload?.id || '', payload?.newName ?? payload?.to ?? '')
+          : { ok: false, error: 'renameProfile unsupported.' };
         return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
       }
       case 'clear': {

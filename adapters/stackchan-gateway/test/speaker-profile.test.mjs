@@ -273,6 +273,47 @@ test('createSpeakerProfileStore persists atomically to JSON, reloads, deletes, a
   assert.equal(store3.listProfiles().length, 0);
 });
 
+test('createSpeakerProfileStore renames a profile without re-enrolling and persists the new name', async (t) => {
+  const tmpDir = join(__dirname, `.tmp-speaker-rename-${process.pid}-${Date.now()}`);
+  mkdirSync(tmpDir, { recursive: true });
+  t.after(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const storePath = join(tmpDir, 'profiles.json');
+  const store = createSpeakerProfileStore({ storePath, gatePolicy: 'enrolled_only' });
+  const enrolledA = await store.enroll('爪咪', makeVoiceA());
+  const enrolledB = await store.enroll('爸爸', makeVoiceB());
+  assert.equal(enrolledA.ok, true);
+  assert.equal(enrolledB.ok, true);
+  const originalId = enrolledA.profile.id;
+
+  const renamed = store.renameProfile('爪咪', '转咪');
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.profile.name, '转咪');
+  assert.equal(renamed.profile.id, originalId);
+  assert.equal(renamed.previousName, '爪咪');
+
+  // The embedding must stay intact, so the same voice still identifies as the renamed profile.
+  const matched = await store.identify(makeVoiceA({ phaseOffset: 0.9 }));
+  assert.equal(matched.matched, true);
+  assert.equal(matched.speakerName, '转咪');
+
+  // Rename by id as well as by name.
+  const renamedById = store.renameProfile(enrolledB.profile.id, '爸爸（新）');
+  assert.equal(renamedById.ok, true);
+  assert.equal(renamedById.profile.name, '爸爸（新）');
+
+  // Invalid targets, duplicate names, and invalid names are rejected.
+  assert.equal(store.renameProfile('不存在', '小智').ok, false);
+  assert.equal(store.renameProfile('转咪', '爸爸（新）').ok, false);
+  assert.equal(store.renameProfile('转咪', '').ok, false);
+  assert.equal(store.renameProfile('转咪', 'a'.repeat(33)).ok, false);
+
+  const reloaded = createSpeakerProfileStore({ storePath });
+  assert.equal(reloaded.listProfiles().find((p) => p.id === originalId)?.name, '转咪');
+});
+
 test('createSpeakerProfileStore supports externalExtractor and enforces 20-profile cap', async () => {
   let calls = 0;
   const store = createSpeakerProfileStore({
@@ -323,4 +364,3 @@ test('createSpeakerProfileStore preserves persisted gatePolicy and minScore acro
   assert.equal(s2.listProfiles().length, 1);
   assert.equal(s2.listProfiles()[0].name, 'Owner');
 });
-

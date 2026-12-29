@@ -757,6 +757,12 @@ export function createGatewayHttpHandler({
                 const r = speakerProfiles.deleteProfile(body.name || body.id || '');
                 return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
               }
+              if (body.action === 'rename') {
+                const r = typeof speakerProfiles.renameProfile === 'function'
+                  ? speakerProfiles.renameProfile(body.name || body.id || '', body.newName ?? body.to ?? '')
+                  : { ok: false, error: 'renameProfile unsupported.' };
+                return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
+              }
               if (body.gatePolicy !== undefined) {
                 try {
                   const r = speakerProfiles.setGatePolicy(body.gatePolicy);
@@ -765,7 +771,7 @@ export function createGatewayHttpHandler({
                   return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
                 }
               }
-              return { ok: false, error: 'Expected gatePolicy or action (delete|clear).' };
+              return { ok: false, error: 'Expected gatePolicy or action (delete|clear|rename).' };
             },
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {
               autoStep: body.autoStep,
