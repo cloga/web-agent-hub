@@ -1615,5 +1615,222 @@ test('projectLogicalDevices prefers active LAN relay diagnostics, telemetry, and
   assert.equal(relaysOffline.devices[0].telemetry.turns, 0);
 });
 
+test('AzureStorageStore._saveJsonRow chunks >28K device registries across Table properties and offloads >336K to Blob (Issue #1148)', async () => {
+  const AZURE_TABLE_STRING_LIMIT_CHARS = 32768;
+  const { table } = indexedTable();
+  const assertAzurePropertyLimits = (entity) => {
+    for (const [k, v] of Object.entries(entity)) {
+      if (typeof v === 'string' && v.length > AZURE_TABLE_STRING_LIMIT_CHARS) {
+        const err = new Error(`PropertyValueTooLarge: ${k} has ${v.length} UTF-16 chars (> ${AZURE_TABLE_STRING_LIMIT_CHARS})`);
+        err.statusCode = 400;
+        err.code = 'PropertyValueTooLarge';
+        throw err;
+      }
+    }
+  };
+  const strictTable = {
+    getEntity: (...args) => table.getEntity(...args),
+    createEntity: (entity, ...rest) => { assertAzurePropertyLimits(entity); return table.createEntity(entity, ...rest); },
+    updateEntity: (entity, ...rest) => { assertAzurePropertyLimits(entity); return table.updateEntity(entity, ...rest); },
+  };
+  const blobs = new Map();
+  const blobContainer = {
+    getBlockBlobClient: (key) => ({
+      uploadData: async (buf) => { blobs.set(key, Buffer.from(buf)); },
+      downloadToBuffer: async () => {
+        if (!blobs.has(key)) { const err = new Error('BlobNotFound'); err.statusCode = 404; throw err; }
+        return blobs.get(key);
+      },
+      deleteIfExists: async () => { blobs.delete(key); },
+    }),
+  };
+  const store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: strictTable,
+    blobContainer,
+  });
+
+  // 1. Legacy inline entity (<28K) remains inline and readable
+  const smallReg = { devices: { stackchan: { deviceId: 'stackchan', hostId: 'stackchan-cloud', lastSeenAt: '2026-12-28T23:00:00.000Z' } } };
+  assert.equal(await store.saveDeviceRegistry(undefined, smallReg), true);
+  const rawSmall = await table.getEntity('devices', 'registry');
+  assert.equal(rawSmall.payloadChunkCount, undefined);
+  assert.ok(typeof rawSmall.payloadJson === 'string' && rawSmall.payloadJson.length > 0);
+  const snap1 = await store.getDeviceRegistry();
+  assert.deepEqual(snap1.value, smallReg);
+
+  // 2. Multi-device heartbeat + diagnostics commandResults pushing registry >40K chars (>32,768 Azure Table limit)
+  const makeLogs = (tag, count) => Array.from({ length: count }, (_, i) => ({
+    ts: '2026-12-28T23:15:00.000Z',
+    level: 'info',
+    message: `[${tag}] line-${i} ` + 'x'.repeat(240),
+  }));
+  const nowMs = Date.parse('2026-12-28T23:15:05.000Z');
+  for (const [devId, hostId] of [
+    ['stackchan', 'stackchan-cloud'],
+    ['stackchan-dell-7400', 'home-dell-7400-copilot'],
+    ['stackchan-home-pc', 'home-copilot'],
+  ]) {
+    const hb = await recordDeviceHeartbeat(store, {
+      hostId,
+      now: nowMs,
+      body: {
+        deviceId: devId,
+        displayName: devId,
+        kind: 'stackchan',
+        role: devId === 'stackchan' ? 'device' : 'relay',
+        commandResults: [{
+          commandId: `cmd_diag_${devId}`,
+          action: 'get_diagnostics',
+          ok: true,
+          completedAt: '2026-12-28T23:15:00.000Z',
+          diagnostics: { recentLogs: makeLogs(devId, 55) },
+        }],
+      },
+    });
+    assert.equal(hb.ok, true);
+  }
+  const rawChunked = await table.getEntity('devices', 'registry');
+  assert.ok(rawChunked.payloadChunkCount >= 2, `expected >=2 chunks, got ${rawChunked.payloadChunkCount}`);
+  assert.equal(rawChunked.payloadJson, '');
+  const snapChunked = await store.getDeviceRegistry();
+  assert.equal(Object.keys(snapChunked.value.devices).length, 3);
+  assert.equal(snapChunked.value.devices['stackchan-dell-7400'].commandResults[0].commandId, 'cmd_diag_stackchan-dell-7400');
+
+  // 3. Stale ETag returns false without corrupting chunked row
+  assert.equal(await store.saveDeviceRegistry(snap1.etag, smallReg), false);
+
+  // 4. Shrinking back <=28K returns cleanly to inline and Replace removes stale payloadChunk* fields
+  assert.equal(await store.saveDeviceRegistry(snapChunked.etag, smallReg), true);
+  const rawShrunk = await table.getEntity('devices', 'registry');
+  assert.equal(rawShrunk.payloadChunkCount, undefined);
+  assert.equal(rawShrunk.payloadChunk0, undefined);
+  assert.deepEqual((await store.getDeviceRegistry()).value, smallReg);
+
+  // 5. Ultra-large >336K JSON row offloads to Blob, reads back identically, and cleans up orphan blob on CAS conflict
+  const snapBeforeBlob = await store.getDeviceRegistry();
+  const hugeReg = { devices: { giant: { deviceId: 'giant', blobPad: 'z'.repeat(350_000) } } };
+  assert.equal(await store.saveDeviceRegistry(snapBeforeBlob.etag, hugeReg), true);
+  assert.equal(blobs.size, 1);
+  const rawBlob = await table.getEntity('devices', 'registry');
+  assert.ok(rawBlob.payloadBlobKey.startsWith('json-rows/devices/registry/'));
+  const snapBlob = await store.getDeviceRegistry();
+  assert.equal(snapBlob.value.devices.giant.blobPad.length, 350_000);
+
+  // Conflicting write in Blob mode where another writer won must delete uncommitted orphan blob and return false
+  assert.equal(await store.saveDeviceRegistry(snapBeforeBlob.etag, hugeReg), false);
+  assert.equal(blobs.size, 1, 'uncommitted orphan blob should be deleted on genuine CAS 412');
+
+  // SDK retry after lost response turns committed PUT into 412 -> read-back confirms our blob won (preserve blob, return true)
+  const retry412Table = {
+    getEntity: (...args) => strictTable.getEntity(...args),
+    createEntity: (...args) => strictTable.createEntity(...args),
+    updateEntity: async (entity, ...rest) => {
+      await strictTable.updateEntity(entity, ...rest);
+      const err = new Error('UpdateConditionNotSatisfied');
+      err.statusCode = 412;
+      throw err;
+    },
+  };
+  const retry412Store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: retry412Table,
+    blobContainer,
+  });
+  const hugeRegRetryUpdate = { devices: { giantRetryUpd: { deviceId: 'giantRetryUpd', blobPad: 'u'.repeat(350_000) } } };
+  assert.equal(await retry412Store.saveDeviceRegistry(snapBlob.etag, hugeRegRetryUpdate), true);
+  const afterRetry412 = await store.getDeviceRegistry();
+  assert.equal(afterRetry412.value.devices.giantRetryUpd.blobPad.length, 350_000);
+
+  // SDK retry after lost response turns committed POST (createEntity) into 409 -> read-back confirms our blob won
+  const freshCreateTable = indexedTable().table;
+  const freshBlobs = new Map();
+  const freshBlobContainer = {
+    getBlockBlobClient: (key) => ({
+      uploadData: async (buf) => { freshBlobs.set(key, Buffer.from(buf)); },
+      downloadToBuffer: async () => {
+        if (!freshBlobs.has(key)) { const err = new Error('BlobNotFound'); err.statusCode = 404; throw err; }
+        return freshBlobs.get(key);
+      },
+      deleteIfExists: async () => { freshBlobs.delete(key); },
+    }),
+  };
+  const retry409Table = {
+    getEntity: (...args) => freshCreateTable.getEntity(...args),
+    createEntity: async (entity, ...rest) => {
+      await freshCreateTable.createEntity(entity, ...rest);
+      const err = new Error('EntityAlreadyExists');
+      err.statusCode = 409;
+      throw err;
+    },
+    updateEntity: (...args) => freshCreateTable.updateEntity(...args),
+  };
+  const retry409Store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: retry409Table,
+    blobContainer: freshBlobContainer,
+  });
+  const hugeRegRetryCreate = { devices: { giantRetryCre: { deviceId: 'giantRetryCre', blobPad: 'c'.repeat(350_000) } } };
+  assert.equal(await retry409Store.saveDeviceRegistry(undefined, hugeRegRetryCreate), true);
+  assert.equal(freshBlobs.size, 1);
+  assert.equal((await retry409Store.getDeviceRegistry()).value.devices.giantRetryCre.blobPad.length, 350_000);
+
+  // 412 where read-back getEntity fails transiently (503) must fail safe and NOT delete the blob
+  const blobsBeforeReadFail = blobs.size;
+  const readFail412Table = {
+    getEntity: async () => { const err = new Error('ServiceUnavailable'); err.statusCode = 503; throw err; },
+    createEntity: (...args) => strictTable.createEntity(...args),
+    updateEntity: async (entity, ...rest) => {
+      await strictTable.updateEntity(entity, ...rest);
+      const err = new Error('UpdateConditionNotSatisfied');
+      err.statusCode = 412;
+      throw err;
+    },
+  };
+  const readFail412Store = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: readFail412Table,
+    blobContainer,
+  });
+  const hugeRegReadFail = { devices: { giantReadFail: { deviceId: 'giantReadFail', blobPad: 'r'.repeat(350_000) } } };
+  assert.equal(await readFail412Store.saveDeviceRegistry(afterRetry412.etag, hugeRegReadFail), false);
+  assert.equal(blobs.size, blobsBeforeReadFail + 1, 'blob must be retained when read-back cannot prove non-commit');
+  const afterReadFail = await store.getDeviceRegistry();
+  assert.equal(afterReadFail.value.devices.giantReadFail.blobPad.length, 350_000);
+
+  // Ambiguous 503/transport error after Table commit must NOT delete the committed blob
+  const ambiguousTable = {
+    getEntity: (...args) => strictTable.getEntity(...args),
+    createEntity: (...args) => strictTable.createEntity(...args),
+    updateEntity: async (entity, ...rest) => {
+      await strictTable.updateEntity(entity, ...rest);
+      const err = new Error('ServiceUnavailable');
+      err.statusCode = 503;
+      throw err;
+    },
+  };
+  const ambiguousStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: ambiguousTable,
+    blobContainer,
+  });
+  const hugeReg2 = { devices: { giant2: { deviceId: 'giant2', blobPad: 'w'.repeat(350_000) } } };
+  await assert.rejects(() => ambiguousStore.saveDeviceRegistry(afterReadFail.etag, hugeReg2), /ServiceUnavailable/);
+  const committedAfter503 = await store.getDeviceRegistry();
+  assert.equal(committedAfter503.value.devices.giant2.blobPad.length, 350_000);
+
+  // Missing blobContainer must fail closed on both >336K write and Blob-backed read
+  const noBlobStore = Object.assign(Object.create(AzureStorageStore.prototype), {
+    _ensureInit: async () => {},
+    sessionsTable: strictTable,
+  });
+  await assert.rejects(() => noBlobStore.getDeviceRegistry(), /no Blob container is configured/);
+  await assert.rejects(() => noBlobStore.saveDeviceRegistry(committedAfter503.etag, hugeReg), /no Blob container is configured/);
+
+  // Missing Blob for an existing Table row must fail closed instead of returning an empty registry
+  blobs.clear();
+  await assert.rejects(() => store.getDeviceRegistry(), /blob payload is missing/);
+});
+
 
 
