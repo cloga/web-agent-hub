@@ -612,11 +612,11 @@ test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only e
   assert.equal(awayHotspot.jsonBody.routing.sameNetwork, false);
   assert.equal(awayHotspot.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
 
-  // 3. Same ISP CGNAT egress IP (203.0.113.10) BUT different /24 subnet (10.0.5.12) -> dual-factor rejects LAN -> auto_public
+  // 3. Same ISP CGNAT egress IP (203.0.113.10) BUT different /24 subnet via real firmware board.ip (10.0.5.12) -> dual-factor rejects LAN -> auto_public
   const cgnatDifferentLan = await handleDeviceOtaBootstrap({
     url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
     headers: { 'x-azure-clientip': '203.0.113.10' },
-    json: async () => ({ network: { ip: '10.0.5.12' } }),
+    json: async () => ({ board: { type: 'm5stack-stackchan', ip: '10.0.5.12' } }),
   }, { store, env, now });
   assert.equal(cgnatDifferentLan.status, 200);
   assert.equal(cgnatDifferentLan.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
@@ -632,7 +632,7 @@ test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only e
   assert.equal(rHomeAuto.selected, false);
   assert.equal(rHomeAuto.otaStandby, true);
 
-  // 5. Pin LAN-only host (home-pc) in auto mode: at home -> home-pc LAN; away -> seamlessly falls back to sibling public host (dell-7400 wss://sc.cloga.cc/ws)
+  // 5. Pin LAN-only host (home-pc) in auto mode: at home -> home-pc LAN; away -> falls back to sibling public host; resolveRelayRoutingForDevice keeps home-pc active (otaStandby=false) and dell-7400 standby (otaStandby=true)
   await enqueueDeviceCommand(store, {
     deviceId: 'stackchan-dell-7400',
     action: 'set_relay_mode',
@@ -640,21 +640,58 @@ test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only e
     requestedBy: 'owner',
     now,
   });
+  const pinnedHomeList = await listDevices(store, { now });
+  const rHomePinned = resolveRelayRoutingForDevice({ devices: pinnedHomeList, device: pinnedHomeList.find((d) => d.deviceId === 'stackchan-home-pc'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  const rDellWhenHomePinned = resolveRelayRoutingForDevice({ devices: pinnedHomeList, device: pinnedHomeList.find((d) => d.deviceId === 'stackchan-dell-7400'), cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rHomePinned.selected, true);
+  assert.equal(rHomePinned.otaStandby, false);
+  assert.equal(rDellWhenHomePinned.selected, false);
+  assert.equal(rDellWhenHomePinned.otaStandby, true);
+  // Single LAN-only relay with global HUB_STACKCHAN_CLOUD_WS_URL in auto mode also stays active (otaStandby=false)
+  const lanOnlyDevices = [pinnedHomeList.find((d) => d.deviceId === 'stackchan-home-pc')];
+  const rSingleLanAuto = resolveRelayRoutingForDevice({ devices: lanOnlyDevices, device: lanOnlyDevices[0], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rSingleLanAuto.selected, true);
+  assert.equal(rSingleLanAuto.otaStandby, false);
+
   const homePcAtHome = await handleDeviceOtaBootstrap({
     url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
     headers: { 'x-azure-clientip': '203.0.113.10' },
-    json: async () => ({ network: { ip: '192.168.31.81' } }),
+    json: async () => ({ board: { ip: '192.168.31.81' } }),
   }, { store, env, now });
   assert.equal(homePcAtHome.jsonBody.websocket.url, 'ws://192.168.31.80:18790/ws');
   assert.equal(homePcAtHome.jsonBody.routing.tier, 'auto_lan');
   const homePcAway = await handleDeviceOtaBootstrap({
     url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret-1237',
     headers: { 'x-azure-clientip': '198.51.100.77' },
-    json: async () => ({ network: { ip: '172.20.10.2' } }),
+    json: async () => ({ board: { ip: '172.20.10.2' } }),
   }, { store, env, now });
   assert.equal(homePcAway.jsonBody.websocket.url, 'wss://sc.cloga.cc/ws');
   assert.equal(homePcAway.jsonBody.routing.tier, 'auto_public');
   assert.equal(homePcAway.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
+
+  // 5b. Auto online priority (preferredRelayHostId='') with pure-cloud canonical 'stackchan' AND online LAN relay prefers same-network LAN relay over lexicographically earlier 'stackchan'
+  const canonicalPlusLan = [
+    { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, publicUrl: 'https://aca.example.com', relayMode: 'auto', preferredRelayHostId: '', lastSeenAt: new Date(now).toISOString() },
+    { deviceId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.150:18790', publicUrl: 'https://sc.cloga.cc', _egressIp: '203.0.113.10', relayMode: 'auto', preferredRelayHostId: '', lastSeenAt: new Date(now).toISOString() },
+  ];
+  const autoAtHomeWithCloudPrimary = selectStackChanRelayTarget({
+    devices: canonicalPlusLan,
+    clientEgressIp: '203.0.113.10',
+    deviceLanIp: '192.168.31.81',
+  });
+  assert.equal(autoAtHomeWithCloudPrimary.ok, true);
+  assert.equal(autoAtHomeWithCloudPrimary.tier, 'auto_lan');
+  assert.equal(autoAtHomeWithCloudPrimary.wsUrl, 'ws://192.168.31.150:18790/ws');
+  assert.equal(autoAtHomeWithCloudPrimary.sameNetwork, true);
+
+  // 5c. toRelaySummary strips non-private/loopback lanUrl so pure-public relays never misreport LAN+public
+  const { toRelaySummary } = require('../src/lib/deviceRelayProjection');
+  const legacyPubSummary = toRelaySummary({ deviceId: 'stackchan-pub1', hostId: 'pub1', lanUrl: 'https://pub1.example.com', online: true });
+  assert.equal(legacyPubSummary.lanUrl, '');
+  assert.equal(legacyPubSummary.publicUrl, 'https://pub1.example.com');
+  const loopbackPubSummary = toRelaySummary({ deviceId: 'stackchan-pub2', hostId: 'pub2', lanUrl: 'http://127.0.0.1:18790', publicUrl: 'https://pub2.example.com', online: true });
+  assert.equal(loopbackPubSummary.lanUrl, '');
+  assert.equal(loopbackPubSummary.publicUrl, 'https://pub2.example.com');
 
   // 6. Orthogonal cloud mode preserves pinned preferredRelayHostId and prefers that host's publicUrl over global cloudWsUrl
   await enqueueDeviceCommand(store, {

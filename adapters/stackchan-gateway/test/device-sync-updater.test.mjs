@@ -1700,6 +1700,49 @@ test('Dual-entry host (STACKCHAN_LAN_URL + STACKCHAN_PUBLIC_URL) stays role=rela
     });
     await gw.handleHttpRequest(pubUnsigned.req, pubUnsigned.res);
     assert.equal(pubUnsigned.result().statusCode, 401);
+
+    // Raw loopback tunnel (127.0.0.1 WITHOUT X-Forwarded-*) spoofing Host: anything.local or LAN IP MUST NOT bypass app.bin auth
+    for (const spoofHost of ['anything.local', '192.168.31.150:18790']) {
+      const loopbackSpoof = createMockReqRes({
+        method: 'HEAD',
+        url: '/xiaozhi/ota/app.bin',
+        headers: { host: spoofHost },
+        remoteAddress: '127.0.0.1',
+      });
+      await gw.handleHttpRequest(loopbackSpoof.req, loopbackSpoof.res);
+      assert.equal(loopbackSpoof.result().statusCode, 401, `loopback spoof Host=${spoofHost} must be rejected`);
+    }
+    // Even from a private LAN socket, mismatched Host header (e.g. anything.local != configured lanUrl 192.168.31.150) must be rejected
+    const wrongLanHost = createMockReqRes({
+      method: 'HEAD',
+      url: '/xiaozhi/ota/app.bin',
+      headers: { host: 'anything.local' },
+      remoteAddress: '192.168.31.81',
+    });
+    await gw.handleHttpRequest(wrongLanHost.req, wrongLanHost.res);
+    assert.equal(wrongLanHost.result().statusCode, 401);
+
+    // In forced cloud mode (otaStandby=true), dual-entry host yields 503 ONLY on direct LAN OTA while still serving authenticated public Tunnel OTA
+    gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', selectedRelayDeviceId: 'stackchan-dell-7400' });
+    const lanStandby = createMockReqRes({
+      method: 'POST',
+      url: '/xiaozhi/ota/?token=dual-ota-tok',
+      headers: { host: '192.168.31.150:18790', 'device-id': 'dc:b4:d9:77:28:7c' },
+      remoteAddress: '192.168.31.81',
+    });
+    await gw.handleHttpRequest(lanStandby.req, lanStandby.res);
+    assert.equal(lanStandby.result().statusCode, 503);
+
+    const pubActive = createMockReqRes({
+      method: 'POST',
+      url: '/xiaozhi/ota/?token=dual-ota-tok',
+      headers: { host: 'sc.cloga.cc', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.77', 'device-id': 'dc:b4:d9:77:28:7c' },
+      remoteAddress: '127.0.0.1',
+    });
+    await gw.handleHttpRequest(pubActive.req, pubActive.res);
+    assert.equal(pubActive.result().statusCode, 200);
+    assert.equal(pubActive.result().json.websocket.url, 'wss://sc.cloga.cc/ws');
+    assert.match(pubActive.result().json.firmware.url, /^https:\/\/sc\.cloga\.cc\/xiaozhi\/ota\/app\.bin\?exp=.*&sig=/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

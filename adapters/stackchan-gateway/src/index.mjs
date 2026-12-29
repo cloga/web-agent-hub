@@ -283,7 +283,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const addr = await gateway.start();
   const bindHost = typeof addr === 'object' && addr ? addr.address : config.host;
   const bindPort = typeof addr === 'object' && addr ? addr.port : config.port;
-  const resolvedLanUrl = config.lanUrl || `http://${bindHost}:${bindPort}`;
+  const resolvedLanUrl = config.lanUrl || (config.publicBaseUrl ? '' : `http://${bindHost}:${bindPort}`);
 
   const deviceSync = createHubDeviceSync({
     hubUrl: config.hubUrl,

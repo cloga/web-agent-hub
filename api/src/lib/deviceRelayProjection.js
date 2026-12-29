@@ -479,8 +479,9 @@ function sanitizePublicUrlLocal(raw) {
 }
 
 function toRelaySummary(record) {
-  const lanUrl = sanitizeLanUrlLocal(record.lanUrl);
-  const publicUrl = sanitizePublicUrlLocal(record.publicUrl) || sanitizePublicUrlLocal(lanUrl);
+  const rawLanUrl = sanitizeLanUrlLocal(record.lanUrl);
+  const lanUrl = isPrivateLanUrl(rawLanUrl) ? rawLanUrl : '';
+  const publicUrl = sanitizePublicUrlLocal(record.publicUrl) || sanitizePublicUrlLocal(rawLanUrl);
   return {
     relayId: record.deviceId,
     hostId: record.hostId || record.deviceId,

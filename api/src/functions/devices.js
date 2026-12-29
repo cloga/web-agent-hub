@@ -351,7 +351,8 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
       const otaBody = await request.json();
       if (otaBody && typeof otaBody === 'object' && !Array.isArray(otaBody)) {
         bodyLanIp = sanitizeDeviceLanIpv4(
-          otaBody.network?.ip
+          otaBody.board?.ip
+          || otaBody.network?.ip
           || otaBody.wifi?.ip
           || otaBody.lan_ip
           || otaBody.lanIp

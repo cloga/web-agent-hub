@@ -301,9 +301,14 @@ function isPrivateLanHostUrl(rawUrl) {
 
 function isDirectDualEntryLanOta(req, otaConfig = {}) {
   if (!isDirectPrivateLanRequest(req) || !isPrivateLanHostUrl(otaConfig?.lanUrl)) return false;
+  const remote = String(req?.socket?.remoteAddress || '').trim().toLowerCase().replace(/^::ffff:/, '');
+  if (!remote || remote === '::1' || remote.startsWith('127.')) return false;
   const reqHost = parseHostHeader(req?.headers?.host);
   const h = String(reqHost?.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  return Boolean(h && isPrivateOrLoopbackHostname(h) && !LOOPBACK_ADDRS.has(h) && h !== 'localhost' && !h.startsWith('127.'));
+  try {
+    const lanHost = new URL(otaConfig.lanUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return Boolean(h && lanHost && h === lanHost);
+  } catch { return false; }
 }
 
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
@@ -421,7 +426,8 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   const method = String(req.method || 'GET').toUpperCase();
   const bodyMeta = method === 'POST' ? await drainOtaRequestBody(req) : { bytes: 0, currentVersion: '' };
   const routing = typeof getRelayRouting === 'function' ? getRelayRouting() : null;
-  if (routing?.otaStandby === true) {
+  const directDualEntryLan = isDirectDualEntryLanOta(req, { lanUrl, publicBaseUrl });
+  if (routing?.otaStandby === true && (!publicBaseUrl || directDualEntryLan)) {
     if (typeof onStandbyOtaRedirect === 'function') onStandbyOtaRedirect();
     const client = formatClientAddr(req);
     const deviceId = sanitizeLogField(req.headers['device-id'] || '', 32);
@@ -437,7 +443,6 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   }
   let wsUrl = '';
   let httpOrigin = '';
-  const directDualEntryLan = isDirectDualEntryLanOta(req, { lanUrl, publicBaseUrl });
   if (publicBaseUrl && !directDualEntryLan) {
     try {
       const parsedPublic = new URL(publicBaseUrl);
