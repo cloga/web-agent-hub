@@ -14,16 +14,68 @@ const { sendToGroup } = require('../lib/webPubSub');
 const {
   ALLOWED_STATUSES,
   createHumanDecision,
+  getHumanDecisionForMember,
   listHumanDecisions,
+  recordHumanDecisionWake,
   resolveHumanDecision,
 } = require('../lib/humanDecisions');
 const {
   collectDerivedPendingDecisions,
   mergeStandaloneAndDerivedDecisions,
 } = require('../lib/humanDecisionAggregator');
-const { wakeOrWriteBackDecisionSource } = require('../lib/humanDecisionWake');
+const {
+  buildDecisionClientItemId,
+  detectAcrossSourceAndSuccessor,
+  wakeOrWriteBackDecisionSource,
+} = require('../lib/humanDecisionWake');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
+const TERMINAL_WOKEN_STATUSES = new Set([
+  'dispatched',
+  'queued',
+  'approval_dispatched',
+  'question_dispatched',
+  'host_synced',
+]);
+
+async function dispatchHostApprovalDecision(store, member, item, sendToGroupImpl) {
+  const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
+  try {
+    const node = typeof store.getAgentNode === 'function' ? await store.getAgentNode(item.hostId) : null;
+    let canDispatch = canMemberAccessAgentNode(member, item.hostId, node);
+    if (canDispatch && item.sourceSessionId) {
+      const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
+      canDispatch = Boolean(
+        session
+        && !session.archivedAt
+        && session.hostId === item.hostId
+        && canMemberAccessSession(member, session, node),
+      );
+    }
+    if (!canDispatch) return { authorized: false, dispatched: false };
+    const dispatch = await dispatchFn({
+      group: hostGroup(item.hostId),
+      message: buildEnvelope(
+        EVENT_TYPES.TURN_APPROVAL_DECISION,
+        {
+          approvalId: item.approvalId,
+          decision: item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
+            ? 'allowed-once'
+            : 'rejected',
+          fromInbox: true,
+        },
+        {
+          sessionId: item.sourceSessionId || undefined,
+          hostId: item.hostId,
+          turnId: item.sourceTurnId || undefined,
+        },
+      ),
+    });
+    return { authorized: true, dispatched: Boolean(dispatch?.sent) };
+  } catch {
+    return { authorized: true, dispatched: false };
+  }
+}
 
 function readQueryParam(request, name) {
   if (request?.query && typeof request.query.get === 'function') return String(request.query.get(name) || '');
@@ -185,6 +237,184 @@ async function handleResolveHumanDecision(
   }
 
   const decisionId = request.params?.decisionId || '';
+  const requestedAction = String(body.action || 'resolve').trim().toLowerCase();
+
+  if (requestedAction === 'retry_wake') {
+    if (viaHost) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only signed-in members may retry waking a decision.' } };
+    }
+    const lookup = await getHumanDecisionForMember(store, { decisionId, member });
+    if (!lookup.ok) {
+      return { status: lookup.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: lookup.error } };
+    }
+    let existing = lookup.item;
+    if (existing.status !== 'resolved') {
+      return { status: 409, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only resolved decisions can retry wake.' } };
+    }
+    if (TERMINAL_WOKEN_STATUSES.has(existing.wakeStatus)) {
+      return {
+        status: 200,
+        headers: NO_STORE_HEADERS,
+        jsonBody: {
+          ok: true,
+          decision: existing,
+          alreadyResolved: true,
+          alreadyWoken: true,
+          retried: false,
+          writeBackOk: existing.wakeStatus !== 'host_synced',
+          approvalDispatched: existing.wakeStatus === 'approval_dispatched',
+          questionDispatched: existing.wakeStatus === 'question_dispatched',
+          turnDispatched: existing.wakeStatus === 'dispatched',
+          turnQueued: existing.wakeStatus === 'queued',
+          sessionWakeStatus: existing.wakeStatus,
+          ...(existing.wakeTurnId ? { wakeTurnId: existing.wakeTurnId } : {}),
+        },
+      };
+    }
+    if (!existing.sourceSessionId && !(existing.approvalId && existing.hostId)) {
+      return { status: 409, headers: NO_STORE_HEADERS, jsonBody: { error: 'Decision has no target session or host to wake.' } };
+    }
+
+    const nextAttempts = Math.max(1, Number(existing.wakeAttempts) || 1) + 1;
+    if (existing.approvalId && existing.hostId) {
+      const dispatch = await dispatchHostApprovalDecision(store, member, existing, sendToGroupImpl);
+      const wakeStatus = dispatch.dispatched ? 'approval_dispatched' : (dispatch.authorized ? 'dispatch_failed' : 'forbidden');
+      const wakeError = wakeStatus === 'dispatch_failed'
+        ? '实时审批指令未能送达宿主机，请确认宿主机在线后重试或前往原会话确认。'
+        : (wakeStatus === 'forbidden' ? '当前账号无权向目标宿主机派发审批指令。' : '');
+      const persisted = await recordHumanDecisionWake(store, {
+        decisionId: existing.decisionId,
+        wakeStatus,
+        wakeError,
+        wakeAttempts: nextAttempts,
+      });
+      if (persisted.ok && persisted.item) existing = persisted.item;
+      const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : wakeStatus;
+      const finalError = persisted.preservedTerminal ? '' : wakeError;
+      return {
+        status: 200,
+        headers: NO_STORE_HEADERS,
+        jsonBody: {
+          ok: true,
+          decision: existing,
+          alreadyResolved: true,
+          alreadyWoken: Boolean(persisted.preservedTerminal),
+          retried: !persisted.preservedTerminal,
+          writeBackOk: false,
+          approvalDispatched: finalStatus === 'approval_dispatched',
+          questionDispatched: false,
+          turnDispatched: false,
+          turnQueued: false,
+          sessionWakeStatus: finalStatus,
+          ...(finalError ? { wakeError: finalError } : {}),
+        },
+      };
+    }
+
+    const retryClientItemId = buildDecisionClientItemId(existing.decisionId, nextAttempts);
+    const candidateMemberIds = [...new Set([member.memberId, existing.resolvedBy, existing.memberId].filter(Boolean))];
+    const candidateClientIds = [...new Set([
+      existing.wakeClientItemId,
+      buildDecisionClientItemId(existing.decisionId),
+      retryClientItemId,
+    ].filter(Boolean))];
+    const latestSource = typeof store.getSession === 'function'
+      ? await store.getSession(existing.sourceSessionId).catch(() => null)
+      : null;
+    let priorLanded = null;
+    let matchedClientId = existing.wakeClientItemId || buildDecisionClientItemId(existing.decisionId);
+    for (const candMemberId of candidateMemberIds) {
+      for (const candClientId of candidateClientIds) {
+        const hit = await detectAcrossSourceAndSuccessor(
+          store,
+          existing.sourceSessionId,
+          latestSource,
+          candMemberId,
+          candClientId,
+        );
+        if (hit && (hit.status === 'queued' || hit.status === 'dispatched')) {
+          priorLanded = hit;
+          matchedClientId = candClientId;
+          break;
+        }
+      }
+      if (priorLanded) break;
+    }
+    if (priorLanded) {
+      const persisted = await recordHumanDecisionWake(store, {
+        decisionId: existing.decisionId,
+        wakeStatus: priorLanded.status,
+        wakeTurnId: priorLanded.turnId || '',
+        wakeClientItemId: matchedClientId,
+        wakeAttempts: Math.max(1, Number(existing.wakeAttempts) || 1),
+      });
+      if (persisted.ok && persisted.item) existing = persisted.item;
+      return {
+        status: 200,
+        headers: NO_STORE_HEADERS,
+        jsonBody: {
+          ok: true,
+          decision: existing,
+          alreadyResolved: true,
+          alreadyWoken: true,
+          retried: false,
+          writeBackOk: true,
+          approvalDispatched: false,
+          questionDispatched: false,
+          turnDispatched: priorLanded.status === 'dispatched',
+          turnQueued: priorLanded.status === 'queued',
+          sessionWakeStatus: priorLanded.status,
+          ...(priorLanded.turnId ? { wakeTurnId: priorLanded.turnId } : {}),
+        },
+      };
+    }
+
+    const wake = await wakeOrWriteBackDecisionSource({
+      store,
+      request,
+      member,
+      item: existing,
+      viaHost: false,
+      alreadyResolved: false,
+      approvalDispatched: false,
+      questionDispatched: false,
+      clientItemId: retryClientItemId,
+      skipPassiveFallback: existing.wakeStatus === 'write_back_only',
+      enqueueSessionTurnImpl,
+    });
+    const persisted = await recordHumanDecisionWake(store, {
+      decisionId: existing.decisionId,
+      wakeStatus: wake.sessionWakeStatus,
+      wakeTurnId: wake.wakeTurnId || '',
+      wakeError: wake.wakeError || '',
+      wakeClientItemId: wake.wakeClientItemId || retryClientItemId,
+      wakeAttempts: nextAttempts,
+    });
+    if (persisted.ok && persisted.item) existing = persisted.item;
+    const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : wake.sessionWakeStatus;
+    const finalTurnId = persisted.preservedTerminal ? (existing.wakeTurnId || '') : (wake.wakeTurnId || '');
+    const finalError = persisted.preservedTerminal ? '' : (wake.wakeError || '');
+    return {
+      status: 200,
+      headers: NO_STORE_HEADERS,
+      jsonBody: {
+        ok: true,
+        decision: existing,
+        alreadyResolved: true,
+        alreadyWoken: Boolean(persisted.preservedTerminal),
+        retried: !persisted.preservedTerminal,
+        writeBackOk: persisted.preservedTerminal ? true : wake.writeBackOk,
+        approvalDispatched: finalStatus === 'approval_dispatched',
+        questionDispatched: finalStatus === 'question_dispatched',
+        turnDispatched: finalStatus === 'dispatched',
+        turnQueued: finalStatus === 'queued',
+        sessionWakeStatus: finalStatus,
+        ...(finalTurnId ? { wakeTurnId: finalTurnId } : {}),
+        ...(finalError ? { wakeError: finalError } : {}),
+      },
+    };
+  }
+
   const result = await resolveHumanDecision(store, {
     decisionId,
     member,
@@ -198,48 +428,15 @@ async function handleResolveHumanDecision(
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
   }
 
-  const item = result.item;
+  let item = result.item;
   const alreadyResolved = Boolean(result.alreadyResolved);
   let approvalDispatched = false;
+  let approvalAuthorized = true;
 
   if (!viaHost && !alreadyResolved && item.approvalId && item.hostId) {
-    const dispatchFn = typeof sendToGroupImpl === 'function' ? sendToGroupImpl : sendToGroup;
-    try {
-      const node = typeof store.getAgentNode === 'function' ? await store.getAgentNode(item.hostId) : null;
-      let canDispatch = canMemberAccessAgentNode(member, item.hostId, node);
-      if (canDispatch && item.sourceSessionId) {
-        const session = typeof store.getSession === 'function' ? await store.getSession(item.sourceSessionId) : null;
-        canDispatch = Boolean(
-          session
-          && !session.archivedAt
-          && session.hostId === item.hostId
-          && canMemberAccessSession(member, session, node),
-        );
-      }
-      if (canDispatch) {
-        const dispatch = await dispatchFn({
-          group: hostGroup(item.hostId),
-          message: buildEnvelope(
-            EVENT_TYPES.TURN_APPROVAL_DECISION,
-            {
-              approvalId: item.approvalId,
-              decision: item.status === 'resolved' && item.chosenOption?.id === 'allowed-once'
-                ? 'allowed-once'
-                : 'rejected',
-              fromInbox: true,
-            },
-            {
-              sessionId: item.sourceSessionId || undefined,
-              hostId: item.hostId,
-              turnId: item.sourceTurnId || undefined,
-            },
-          ),
-        });
-        approvalDispatched = Boolean(dispatch?.sent);
-      }
-    } catch {
-      approvalDispatched = false;
-    }
+    const dispatch = await dispatchHostApprovalDecision(store, member, item, sendToGroupImpl);
+    approvalAuthorized = dispatch.authorized;
+    approvalDispatched = dispatch.dispatched;
   }
 
   let questionDispatched = false;
@@ -300,9 +497,31 @@ async function handleResolveHumanDecision(
     viaHost,
     alreadyResolved,
     approvalDispatched,
+    approvalAuthorized,
     questionDispatched,
     enqueueSessionTurnImpl,
   });
+
+  let preservedTerminal = false;
+  if (!alreadyResolved && requestedAction !== 'mark_expired') {
+    const persistedWakeStatus = viaHost
+      ? (item.status === 'dismissed' ? 'dismissed' : 'host_synced')
+      : wake.sessionWakeStatus;
+    const persisted = await recordHumanDecisionWake(store, {
+      decisionId: item.decisionId,
+      wakeStatus: persistedWakeStatus,
+      wakeTurnId: wake.wakeTurnId || '',
+      wakeError: wake.wakeError || '',
+      wakeClientItemId: wake.wakeClientItemId || '',
+      wakeAttempts: 1,
+    });
+    if (persisted.ok && persisted.item) item = persisted.item;
+    preservedTerminal = Boolean(persisted.preservedTerminal);
+  }
+
+  const finalStatus = preservedTerminal ? item.wakeStatus : wake.sessionWakeStatus;
+  const finalTurnId = preservedTerminal ? (item.wakeTurnId || '') : (wake.wakeTurnId || '');
+  const finalError = preservedTerminal ? '' : (wake.wakeError || '');
 
   return {
     status: 200,
@@ -310,15 +529,15 @@ async function handleResolveHumanDecision(
     jsonBody: {
       ok: true,
       decision: item,
-      writeBackOk: wake.writeBackOk,
+      writeBackOk: preservedTerminal ? (finalStatus !== 'host_synced' && finalStatus !== 'approval_dispatched') : wake.writeBackOk,
       alreadyResolved,
-      approvalDispatched,
-      questionDispatched,
-      turnDispatched: wake.turnDispatched,
-      turnQueued: wake.turnQueued,
-      sessionWakeStatus: wake.sessionWakeStatus,
-      ...(wake.wakeTurnId ? { wakeTurnId: wake.wakeTurnId } : {}),
-      ...(wake.wakeError ? { wakeError: wake.wakeError } : {}),
+      approvalDispatched: preservedTerminal ? finalStatus === 'approval_dispatched' : approvalDispatched,
+      questionDispatched: preservedTerminal ? finalStatus === 'question_dispatched' : questionDispatched,
+      turnDispatched: preservedTerminal ? finalStatus === 'dispatched' : wake.turnDispatched,
+      turnQueued: preservedTerminal ? finalStatus === 'queued' : wake.turnQueued,
+      sessionWakeStatus: finalStatus,
+      ...(finalTurnId ? { wakeTurnId: finalTurnId } : {}),
+      ...(finalError ? { wakeError: finalError } : {}),
     },
   };
 }

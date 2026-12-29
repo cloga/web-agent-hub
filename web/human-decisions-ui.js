@@ -22,9 +22,7 @@
   let refreshSeq = 0;
 
   function isAppVisible() {
-    if (document.body && document.body.classList && document.body.classList.contains('embed-mode')) {
-      return false;
-    }
+    if (document.body?.classList?.contains('embed-mode')) return false;
     const appView = document.getElementById('app-view');
     return Boolean(appView && !appView.classList.contains('hidden'));
   }
@@ -38,11 +36,7 @@
   }
 
   function countPending(decisions) {
-    let count = 0;
-    for (const item of decisions) {
-      if (item && item.status === 'pending') count += 1;
-    }
-    return count;
+    return decisions.reduce((acc, item) => acc + (item && item.status === 'pending' ? 1 : 0), 0);
   }
 
   function formatBadgeCount(count) {
@@ -52,60 +46,95 @@
 
   function createSvgIcon(paths) {
     const svg = document.createElementNS(SVG_NS, 'svg');
-    svg.setAttribute('width', '15');
-    svg.setAttribute('height', '15');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
+    for (const [k, v] of [['width', '15'], ['height', '15'], ['viewBox', '0 0 24 24'], ['fill', 'none'],
+      ['stroke', 'currentColor'], ['stroke-width', '2'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) {
+      svg.setAttribute(k, v);
+    }
     for (const def of paths) {
       const el = document.createElementNS(SVG_NS, def.tag);
-      for (const [k, v] of Object.entries(def.attrs)) {
-        el.setAttribute(k, v);
-      }
+      for (const [k, v] of Object.entries(def.attrs)) el.setAttribute(k, v);
       svg.appendChild(el);
     }
     return svg;
   }
 
   function clearNode(node) {
-    if (!node) return;
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
+    while (node && node.firstChild) node.removeChild(node.firstChild);
   }
 
   function setFeedback(type, text) {
-    if (feedbackTimer) {
-      clearTimeout(feedbackTimer);
-      feedbackTimer = null;
-    }
+    if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     state.feedback = text ? { type, text } : null;
     renderFeedback();
-    if (text && type !== 'error') {
-      feedbackTimer = setTimeout(() => {
-        feedbackTimer = null;
-        state.feedback = null;
-        renderFeedback();
-      }, FEEDBACK_TIMEOUT_MS);
+    if (text && type === 'success') {
+      feedbackTimer = setTimeout(() => { feedbackTimer = null; state.feedback = null; renderFeedback(); }, FEEDBACK_TIMEOUT_MS);
     }
   }
 
   function renderFeedback() {
-    if (!drawerRefs || !drawerRefs.feedback) return;
+    if (!drawerRefs?.feedback) return;
     const el = drawerRefs.feedback;
     el.className = 'hd-feedback';
-    if (!state.feedback || !state.feedback.text) {
-      el.textContent = '';
-      el.classList.add('hidden');
-      return;
-    }
+    if (!state.feedback?.text) { el.textContent = ''; el.classList.add('hidden'); return; }
     el.textContent = state.feedback.text;
     if (state.feedback.type === 'success') el.classList.add('is-success');
+    else if (state.feedback.type === 'warning') el.classList.add('is-warning');
     else if (state.feedback.type === 'error') el.classList.add('is-error');
+  }
+
+  const WAKE_CHIP_TABLE = Object.freeze({
+    dispatched: { text: '已唤醒 Agent', tone: 'ok' },
+    queued: { text: '已入队等待执行', tone: 'ok' },
+    approval_dispatched: { text: '已通知继续执行', tone: 'ok' },
+    question_dispatched: { text: '已回复助手', tone: 'ok' },
+    host_synced: { text: '已在原会话处理', tone: 'ok' },
+    write_back_only: { text: '未唤醒 Agent', tone: 'warn' },
+    dispatch_failed: { text: '未送达宿主机', tone: 'error' },
+    forbidden: { text: '无权限唤醒', tone: 'error' },
+  });
+
+  function describeWakeChip(decision) {
+    if (!decision || decision.status !== 'resolved') return null;
+    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
+    if (!ws) return null;
+    if (WAKE_CHIP_TABLE[ws]) return WAKE_CHIP_TABLE[ws];
+    if (ws === 'skipped' && (decision.sourceSessionId || decision.approvalId)) {
+      return { text: '未唤醒 Agent', tone: 'warn' };
+    }
+    return null;
+  }
+
+  function canRetryDecisionWake(decision) {
+    if (!decision || decision.status !== 'resolved') return false;
+    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
+    return (ws === 'write_back_only' || ws === 'dispatch_failed' || ws === 'skipped')
+      && Boolean(decision.sourceSessionId || (decision.approvalId && decision.hostId));
+  }
+
+  function createBtn({ text = '', className = 'hd-btn', disabled = false, attrs = null, onClick = null } = {}) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = className;
+    if (text) btn.textContent = text;
+    if (disabled) btn.disabled = true;
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) btn.setAttribute(k, String(v));
+      }
+    }
+    if (typeof onClick === 'function') btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  async function postJson(url, payload) {
+    const res = await root.fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = res ? await res.json().catch(() => null) : null;
+    return { res, data };
   }
 
   function updateBadge() {
@@ -122,16 +151,11 @@
     }
 
     if (badge) {
-      if (pending > 0) {
-        badge.textContent = formatBadgeCount(pending);
-        badge.classList.remove('hidden');
-      } else {
-        badge.textContent = '0';
-        badge.classList.add('hidden');
-      }
+      badge.textContent = pending > 0 ? formatBadgeCount(pending) : '0';
+      badge.classList.toggle('hidden', pending <= 0);
     }
 
-    if (drawerRefs && drawerRefs.count) {
+    if (drawerRefs?.count) {
       drawerRefs.count.textContent = formatBadgeCount(pending);
       drawerRefs.count.classList.toggle('has-pending', pending > 0);
     }
@@ -139,7 +163,6 @@
 
   function ensureDrawer() {
     if (drawerRefs) return drawerRefs;
-
     const backdrop = document.createElement('div');
     backdrop.id = 'human-decisions-drawer-backdrop';
     backdrop.className = 'hd-drawer-backdrop hidden';
@@ -149,54 +172,40 @@
 
     const drawer = document.createElement('div');
     drawer.className = 'hd-drawer';
-
     const head = document.createElement('div');
     head.className = 'hd-drawer-head';
-
     const titleWrap = document.createElement('div');
     titleWrap.className = 'hd-drawer-title-wrap';
-
     const title = document.createElement('h2');
     title.className = 'hd-drawer-title';
     title.textContent = '待你拍板';
-
     const count = document.createElement('span');
     count.className = 'hd-drawer-count';
     count.textContent = '0';
-
     titleWrap.appendChild(title);
     titleWrap.appendChild(count);
 
     const headActions = document.createElement('div');
     headActions.className = 'hd-drawer-head-actions';
-
-    const refreshBtn = document.createElement('button');
-    refreshBtn.type = 'button';
-    refreshBtn.className = 'hd-icon-btn';
-    refreshBtn.setAttribute('aria-label', '刷新待拍板列表');
-    refreshBtn.setAttribute('title', '刷新');
+    const refreshBtn = createBtn({
+      className: 'hd-icon-btn',
+      attrs: { 'aria-label': '刷新待拍板列表', title: '刷新' },
+      onClick: () => { refresh(); },
+    });
     refreshBtn.appendChild(createSvgIcon([
       { tag: 'polyline', attrs: { points: '23 4 23 10 17 10' } },
       { tag: 'polyline', attrs: { points: '1 20 1 14 7 14' } },
       { tag: 'path', attrs: { d: 'M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15' } },
     ]));
-    refreshBtn.addEventListener('click', () => {
-      refresh();
+    const closeBtn = createBtn({
+      className: 'hd-icon-btn',
+      attrs: { 'aria-label': '关闭待拍板抽屉', title: '关闭' },
+      onClick: () => { close(); },
     });
-
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'hd-icon-btn';
-    closeBtn.setAttribute('aria-label', '关闭待拍板抽屉');
-    closeBtn.setAttribute('title', '关闭');
     closeBtn.appendChild(createSvgIcon([
       { tag: 'line', attrs: { x1: '18', y1: '6', x2: '6', y2: '18' } },
       { tag: 'line', attrs: { x1: '6', y1: '6', x2: '18', y2: '18' } },
     ]));
-    closeBtn.addEventListener('click', () => {
-      close();
-    });
-
     headActions.appendChild(refreshBtn);
     headActions.appendChild(closeBtn);
     head.appendChild(titleWrap);
@@ -205,29 +214,18 @@
     const tabs = document.createElement('div');
     tabs.className = 'hd-tabs';
     tabs.setAttribute('role', 'tablist');
-
-    const pendingTab = document.createElement('button');
-    pendingTab.type = 'button';
-    pendingTab.className = 'hd-tab is-active';
-    pendingTab.setAttribute('role', 'tab');
-    pendingTab.setAttribute('aria-selected', 'true');
-    pendingTab.textContent = '待处理 (0)';
-    pendingTab.addEventListener('click', () => {
-      state.activeTab = 'pending';
-      renderDrawer();
+    const pendingTab = createBtn({
+      text: '待处理 (0)',
+      className: 'hd-tab is-active',
+      attrs: { role: 'tab', 'aria-selected': 'true' },
+      onClick: () => { state.activeTab = 'pending'; renderDrawer(); },
     });
-
-    const resolvedTab = document.createElement('button');
-    resolvedTab.type = 'button';
-    resolvedTab.className = 'hd-tab';
-    resolvedTab.setAttribute('role', 'tab');
-    resolvedTab.setAttribute('aria-selected', 'false');
-    resolvedTab.textContent = '已处理';
-    resolvedTab.addEventListener('click', () => {
-      state.activeTab = 'resolved';
-      renderDrawer();
+    const resolvedTab = createBtn({
+      text: '已处理',
+      className: 'hd-tab',
+      attrs: { role: 'tab', 'aria-selected': 'false' },
+      onClick: () => { state.activeTab = 'resolved'; renderDrawer(); },
     });
-
     tabs.appendChild(pendingTab);
     tabs.appendChild(resolvedTab);
 
@@ -235,7 +233,6 @@
     feedback.className = 'hd-feedback hidden';
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
-
     const list = document.createElement('div');
     list.className = 'hd-list';
 
@@ -244,26 +241,10 @@
     drawer.appendChild(feedback);
     drawer.appendChild(list);
     backdrop.appendChild(drawer);
+    backdrop.addEventListener('click', (event) => { if (event.target === backdrop) close(); });
+    if (document.body) document.body.appendChild(backdrop);
 
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) {
-        close();
-      }
-    });
-
-    if (document.body) {
-      document.body.appendChild(backdrop);
-    }
-
-    drawerRefs = {
-      backdrop,
-      drawer,
-      count,
-      pendingTab,
-      resolvedTab,
-      feedback,
-      list,
-    };
+    drawerRefs = { backdrop, drawer, count, pendingTab, resolvedTab, feedback, list };
     return drawerRefs;
   }
 
@@ -344,19 +325,15 @@
     }
 
     if (decision.sourceSessionId) {
-      const jumpBtn = document.createElement('button');
-      jumpBtn.type = 'button';
-      jumpBtn.className = 'hd-chip hd-chip-btn';
-      jumpBtn.textContent = '跳回原会话';
-      if (decision.sourceSessionTitle) {
-        jumpBtn.setAttribute('title', String(decision.sourceSessionTitle));
-      }
-      jumpBtn.addEventListener('click', () => {
-        jumpToSourceSession(decision.sourceSessionId);
-      });
-      meta.appendChild(jumpBtn);
+      meta.appendChild(createBtn({
+        text: '跳回原会话',
+        className: 'hd-chip hd-chip-btn',
+        attrs: decision.sourceSessionTitle ? { title: decision.sourceSessionTitle } : null,
+        onClick: () => jumpToSourceSession(decision.sourceSessionId),
+      }));
     }
 
+    const wakeChipInfo = describeWakeChip(decision);
     if (status !== 'pending') {
       const statusChip = document.createElement('span');
       statusChip.className = status === 'dismissed'
@@ -377,105 +354,92 @@
         statusChip.textContent = chosenLabel ? `已拍板：${chosenLabel}` : '已处理';
       }
       meta.appendChild(statusChip);
+      if (wakeChipInfo) {
+        const execChip = document.createElement('span');
+        execChip.className = `hd-chip hd-chip-exec is-${wakeChipInfo.tone}`;
+        execChip.textContent = wakeChipInfo.text;
+        meta.appendChild(execChip);
+      }
     }
 
-    if (meta.childNodes.length > 0) {
-      card.appendChild(meta);
+    if (meta.childNodes.length > 0) card.appendChild(meta);
+
+    if (status === 'resolved') {
+      if (decision.wakeError && wakeChipInfo && wakeChipInfo.tone !== 'ok') {
+        const errNote = document.createElement('p');
+        errNote.className = 'hd-card-wake-error';
+        errNote.textContent = String(decision.wakeError);
+        card.appendChild(errNote);
+      }
+      if (canRetryDecisionWake(decision)) {
+        const retryActions = document.createElement('div');
+        retryActions.className = 'hd-actions';
+        retryActions.appendChild(createBtn({
+          text: decision.approvalId ? '重新发送审批' : '重新唤醒 Agent',
+          className: 'hd-btn hd-btn-primary',
+          disabled: state.submittingIds.has(decisionId),
+          attrs: { 'data-action': 'retry-wake' },
+          onClick: () => retryWakeDecision(decisionId, Boolean(decision.approvalId)),
+        }));
+        card.appendChild(retryActions);
+      }
     }
 
     if (status === 'pending') {
       const actions = document.createElement('div');
       actions.className = 'hd-actions';
+      const isSubmitting = state.submittingIds.has(decisionId);
+      const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
+      const optClass = (opt) => (opt.style === 'primary' ? 'hd-btn hd-btn-primary' : (opt.style === 'danger' ? 'hd-btn hd-btn-danger' : 'hd-btn'));
 
       if (decision.readOnlyActions === true) {
         if (decision.sourceSessionId) {
-          const goBtn = document.createElement('button');
-          goBtn.type = 'button';
-          goBtn.className = 'hd-btn hd-btn-primary';
-          goBtn.textContent = '前往会话处理';
-          goBtn.setAttribute('data-action', 'jump-session');
-          goBtn.addEventListener('click', () => {
-            jumpToSourceSession(decision.sourceSessionId);
-          });
-          actions.appendChild(goBtn);
+          actions.appendChild(createBtn({
+            text: '前往会话处理',
+            className: 'hd-btn hd-btn-primary',
+            attrs: { 'data-action': 'jump-session' },
+            onClick: () => jumpToSourceSession(decision.sourceSessionId),
+          }));
         }
         if (actions.childNodes.length > 0) card.appendChild(actions);
       } else if (decision.actionTarget && decision.actionTarget.kind === 'work_order_l3') {
-        const isSubmitting = state.submittingIds.has(decisionId);
-        const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
-
         for (const opt of options) {
           if (!opt || !opt.id) continue;
-          const optBtn = document.createElement('button');
-          optBtn.type = 'button';
-          let btnClass = 'hd-btn';
-          if (opt.style === 'primary') btnClass += ' hd-btn-primary';
-          else if (opt.style === 'danger') btnClass += ' hd-btn-danger';
-          optBtn.className = btnClass;
-          optBtn.textContent = opt.label || String(opt.id);
-          optBtn.disabled = isSubmitting;
-          optBtn.setAttribute('data-option-id', String(opt.id));
-          optBtn.addEventListener('click', () => {
-            resolveWorkOrderL3Decision(decision, opt);
-          });
-          actions.appendChild(optBtn);
+          actions.appendChild(createBtn({
+            text: opt.label || String(opt.id),
+            className: optClass(opt),
+            disabled: isSubmitting,
+            attrs: { 'data-option-id': opt.id },
+            onClick: () => resolveWorkOrderL3Decision(decision, opt),
+          }));
         }
-
         if (decision.sourceSessionId) {
-          const goBtn = document.createElement('button');
-          goBtn.type = 'button';
-          goBtn.className = 'hd-btn';
-          goBtn.textContent = '前往会话';
-          goBtn.disabled = isSubmitting;
-          goBtn.setAttribute('data-action', 'jump-session');
-          goBtn.addEventListener('click', () => {
-            jumpToSourceSession(decision.sourceSessionId);
-          });
-          actions.appendChild(goBtn);
+          actions.appendChild(createBtn({
+            text: '前往会话',
+            disabled: isSubmitting,
+            attrs: { 'data-action': 'jump-session' },
+            onClick: () => jumpToSourceSession(decision.sourceSessionId),
+          }));
         }
-
         if (actions.childNodes.length > 0) card.appendChild(actions);
       } else {
-        const isSubmitting = state.submittingIds.has(decisionId);
-        const options = Array.isArray(decision.options) ? decision.options.slice(0, 3) : [];
-
         for (const opt of options) {
           if (!opt || !opt.id) continue;
-          const optBtn = document.createElement('button');
-          optBtn.type = 'button';
-          let btnClass = 'hd-btn';
-          if (opt.style === 'primary') btnClass += ' hd-btn-primary';
-          else if (opt.style === 'danger') btnClass += ' hd-btn-danger';
-          optBtn.className = btnClass;
-          optBtn.textContent = opt.label || String(opt.id);
-          optBtn.disabled = isSubmitting;
-          optBtn.setAttribute('data-option-id', String(opt.id));
-          optBtn.addEventListener('click', () => {
-            resolveDecision(decisionId, {
-              optionId: opt.id,
-              note: '',
-              action: 'resolve',
-              label: opt.label || String(opt.id),
-            });
-          });
-          actions.appendChild(optBtn);
+          actions.appendChild(createBtn({
+            text: opt.label || String(opt.id),
+            className: optClass(opt),
+            disabled: isSubmitting,
+            attrs: { 'data-option-id': opt.id },
+            onClick: () => resolveDecision(decisionId, { optionId: opt.id, note: '', action: 'resolve', label: opt.label || String(opt.id) }),
+          }));
         }
-
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'hd-btn hd-btn-ghost';
-        dismissBtn.textContent = '忽略';
-        dismissBtn.disabled = isSubmitting;
-        dismissBtn.setAttribute('data-action', 'dismiss');
-        dismissBtn.addEventListener('click', () => {
-          resolveDecision(decisionId, {
-            optionId: null,
-            note: '',
-            action: 'dismiss',
-            label: '忽略',
-          });
-        });
-        actions.appendChild(dismissBtn);
+        actions.appendChild(createBtn({
+          text: '忽略',
+          className: 'hd-btn hd-btn-ghost',
+          disabled: isSubmitting,
+          attrs: { 'data-action': 'dismiss' },
+          onClick: () => resolveDecision(decisionId, { optionId: null, note: '', action: 'dismiss', label: '忽略' }),
+        }));
         card.appendChild(actions);
       }
     }
@@ -593,26 +557,30 @@
     };
 
     try {
-      const res = await root.fetch(`/api/super-master/work-orders/${encodeURIComponent(target.workOrderId)}/decision`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = res ? await res.json().catch(() => null) : null;
+      const { res, data } = await postJson(
+        `/api/super-master/work-orders/${encodeURIComponent(target.workOrderId)}/decision`,
+        payload,
+      );
       if (!res || !res.ok || !data || data.ok === false) {
         setFeedback('error', (data && data.error) || '提交 L3 工单决策失败，请稍后重试');
         await refresh({ silent: true });
         return null;
       }
 
-      setFeedback(
-        'success',
-        action === 'approve' ? '已批准 L3 合并（SHA 校验通过）' : '已退回工单修改'
-      );
+      if (action === 'approve') {
+        const md = data.mergeDispatch && typeof data.mergeDispatch === 'object' ? data.mergeDispatch : null;
+        if (md && md.dispatched === true) {
+          setFeedback('success', md.hostId ? `已批准 L3 合并，已自动派发宿主机（${md.hostId}）执行 PR 合并` : '已批准 L3 合并，已自动派发宿主机执行 PR 合并');
+        } else if (data.workOrder?.mergeState?.status === 'awaiting_ado_completion') {
+          setFeedback('success', '已批准 ADO L3 合并，已自动路由继续完成合并');
+        } else if (md && md.dispatched === false) {
+          setFeedback('error', `已批准 L3 合并，但自动合并未派发（${md.reason || '无可用合并宿主机'}），请前往原会话处理`);
+        } else {
+          setFeedback('success', '已批准 L3 合并（SHA 校验通过）');
+        }
+      } else {
+        setFeedback('success', '已退回工单修改');
+      }
       await refresh({ silent: true });
       return data;
     } catch {
@@ -630,56 +598,116 @@
     if (state.open) renderDrawer();
 
     try {
-      const res = await root.fetch(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ optionId, note, action }),
-      });
-      const data = res ? await res.json().catch(() => null) : null;
+      const { res, data } = await postJson(`/api/decisions/${encodeURIComponent(id)}/resolve`, { optionId, note, action });
       if (!res || !res.ok || !data || data.ok === false) {
         setFeedback('error', (data && data.error) || '提交决策失败，请稍后重试');
         return null;
       }
 
       const updated = data.decision && typeof data.decision === 'object' ? data.decision : null;
+      const existingBefore = state.decisions.find((item) => item && getDecisionId(item) === id) || null;
+      const hasUpdatedWakeStatus = Boolean(updated && typeof updated.wakeStatus === 'string' && updated.wakeStatus);
+      const hasUpdatedWakeError = Boolean(updated && Object.prototype.hasOwnProperty.call(updated, 'wakeError'));
+      const effectiveWakeStatus = hasUpdatedWakeStatus
+        ? updated.wakeStatus
+        : (!data.alreadyResolved ? (data.sessionWakeStatus || '') : '');
+      const effectiveWakeError = hasUpdatedWakeError
+        ? String(updated.wakeError || '')
+        : (!data.alreadyResolved ? String(data.wakeError || '') : '');
       state.decisions = state.decisions.map((item) => {
         if (!item || getDecisionId(item) !== id) return item;
-        if (updated) return { ...item, ...updated };
+        if (updated) {
+          return {
+            ...item,
+            ...updated,
+            ...(!hasUpdatedWakeStatus && effectiveWakeStatus ? { wakeStatus: effectiveWakeStatus } : {}),
+            ...(!hasUpdatedWakeError && effectiveWakeError ? { wakeError: effectiveWakeError } : {}),
+          };
+        }
         return {
           ...item,
           status: action === 'dismiss' ? 'dismissed' : 'resolved',
           chosenOption: optionId ? { id: optionId, label: label || optionId } : null,
           note,
+          ...(effectiveWakeStatus ? { wakeStatus: effectiveWakeStatus } : {}),
+          ...(effectiveWakeError ? { wakeError: effectiveWakeError } : {}),
           resolvedAt: new Date().toISOString(),
         };
       });
       state.pendingCount = countPending(state.decisions);
       updateBadge();
       const decisionLabel = label || optionId || '已确认';
+      const hasWakeTarget = Boolean(
+        updated?.sourceSessionId || updated?.approvalId || existingBefore?.sourceSessionId || existingBefore?.approvalId,
+      );
+      let feedbackType = 'success';
       let feedbackMsg = action === 'dismiss' ? '已忽略该事项' : `已提交决策：${decisionLabel}`;
       if (action !== 'dismiss') {
-        if (data.sessionWakeStatus === 'dispatched' || data.turnDispatched) {
+        if (effectiveWakeStatus === 'host_synced') {
+          feedbackMsg = '该事项已在原会话处理';
+        } else if (effectiveWakeStatus === 'dispatched' || data.turnDispatched) {
           feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒原会话 Agent`;
-        } else if (data.sessionWakeStatus === 'queued' || data.turnQueued) {
+        } else if (effectiveWakeStatus === 'queued' || data.turnQueued) {
           feedbackMsg = `已提交决策：${decisionLabel}，已排入原会话队列等待 Agent 处理`;
-        } else if (data.sessionWakeStatus === 'question_dispatched' || data.questionDispatched) {
+        } else if (effectiveWakeStatus === 'question_dispatched' || data.questionDispatched) {
           feedbackMsg = `已将回答发送给助手：${decisionLabel}`;
-        } else if (data.sessionWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
+        } else if (effectiveWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
           feedbackMsg = `已提交决策：${decisionLabel}，已通知 Agent 继续执行`;
-        } else if (data.sessionWakeStatus === 'write_back_only') {
+        } else if (effectiveWakeStatus === 'dispatch_failed') {
+          feedbackType = 'error';
+          feedbackMsg = `已提交决策：${decisionLabel}，但未能送达宿主机${effectiveWakeError ? `：${effectiveWakeError}` : '，请点击重试或前往原会话'}`;
+        } else if (effectiveWakeStatus === 'forbidden') {
+          feedbackType = 'error';
+          feedbackMsg = `已提交决策：${decisionLabel}，但当前账号无权唤醒原会话${effectiveWakeError ? `：${effectiveWakeError}` : ''}`;
+        } else if (effectiveWakeStatus === 'write_back_only') {
+          feedbackType = 'warning';
           feedbackMsg = `已提交决策：${decisionLabel}（已写入原会话，未自动唤醒）`;
+        } else if (data.alreadyResolved) {
+          feedbackMsg = '该事项已处理';
+        } else if (effectiveWakeStatus === 'skipped' && hasWakeTarget) {
+          feedbackType = 'warning';
+          feedbackMsg = `已提交决策：${decisionLabel}（未自动唤醒原会话${effectiveWakeError ? `：${effectiveWakeError}` : ''}）`;
         }
       }
-      setFeedback('success', feedbackMsg);
+      setFeedback(feedbackType, feedbackMsg);
       if (state.open) renderDrawer();
       emitPendingQuestionSync();
       return data;
     } catch {
       setFeedback('error', '网络异常，提交决策失败');
+      return null;
+    } finally {
+      state.submittingIds.delete(id);
+      if (state.open) renderDrawer();
+    }
+  }
+
+  async function retryWakeDecision(id, isApproval = false) {
+    if (!id || state.submittingIds.has(id) || typeof root.fetch !== 'function') return null;
+    state.submittingIds.add(id);
+    if (state.open) renderDrawer();
+    try {
+      const { res, data } = await postJson(`/api/decisions/${encodeURIComponent(id)}/resolve`, { action: 'retry_wake' });
+      if (!res || !res.ok || !data || data.ok === false) {
+        setFeedback('error', (data && data.error) || '重新唤醒失败，请稍后重试');
+        return null;
+      }
+      const updated = data.decision && typeof data.decision === 'object' ? data.decision : null;
+      const effectiveWakeStatus = (updated && updated.wakeStatus) || data.sessionWakeStatus || '';
+      const effectiveWakeError = (updated && updated.wakeError) || data.wakeError || '';
+      state.decisions = state.decisions.map((item) => {
+        if (!item || getDecisionId(item) !== id) return item;
+        return updated ? { ...item, ...updated } : { ...item, ...(effectiveWakeStatus ? { wakeStatus: effectiveWakeStatus } : {}), wakeError: effectiveWakeError };
+      });
+      if (effectiveWakeStatus === 'dispatched' || data.turnDispatched) setFeedback('success', '已重新唤醒原会话 Agent');
+      else if (effectiveWakeStatus === 'queued' || data.turnQueued) setFeedback('success', '已排入原会话队列等待 Agent 处理');
+      else if (effectiveWakeStatus === 'approval_dispatched' || data.approvalDispatched) setFeedback('success', '已重新发送审批指令至宿主机');
+      else if (effectiveWakeStatus === 'question_dispatched' || data.questionDispatched) setFeedback('success', '已回复助手继续执行');
+      else setFeedback('error', `${isApproval ? '重新发送审批失败' : '重新唤醒原会话失败'}${effectiveWakeError ? `：${effectiveWakeError}` : '，请前往原会话处理'}`);
+      if (state.open) renderDrawer();
+      return data;
+    } catch {
+      setFeedback('error', '网络异常，重新唤醒失败');
       return null;
     } finally {
       state.submittingIds.delete(id);
@@ -697,17 +725,12 @@
 
   function close() {
     state.open = false;
-    if (drawerRefs && drawerRefs.backdrop) {
-      drawerRefs.backdrop.classList.add('hidden');
-    }
+    if (drawerRefs?.backdrop) drawerRefs.backdrop.classList.add('hidden');
   }
 
   function reset() {
     refreshSeq += 1;
-    if (feedbackTimer) {
-      clearTimeout(feedbackTimer);
-      feedbackTimer = null;
-    }
+    if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     state.decisions = [];
     state.pendingCount = 0;
     state.loading = false;
@@ -731,57 +754,22 @@
 
   function startPolling() {
     if (pollTimer) return;
-    pollTimer = setInterval(() => {
-      if (isAppVisible() && isDocumentVisible()) {
-        refresh();
-      }
-    }, POLL_INTERVAL_MS);
+    pollTimer = setInterval(() => { if (isAppVisible() && isDocumentVisible()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   function init() {
     if (initialized) return;
     initialized = true;
-
     const btn = document.getElementById('human-decisions-btn');
-    if (btn) {
-      btn.addEventListener('click', () => {
-        if (state.open) close();
-        else open();
-      });
-    }
-
-    document.addEventListener('keydown', (event) => {
-      if (state.open && event && event.key === 'Escape') {
-        close();
-      }
-    });
-
-    document.addEventListener('visibilitychange', () => {
-      if (isDocumentVisible() && isAppVisible()) {
-        refresh();
-      }
-    });
-
+    if (btn) btn.addEventListener('click', () => { if (state.open) close(); else open(); });
+    document.addEventListener('keydown', (event) => { if (state.open && event && event.key === 'Escape') close(); });
+    document.addEventListener('visibilitychange', () => { if (isDocumentVisible() && isAppVisible()) refresh(); });
     startPolling();
     updateBadge();
-    if (isAppVisible()) {
-      refresh();
-    }
+    if (isAppVisible()) refresh();
   }
 
-  root.HumanDecisionsUi = {
-    refresh,
-    open,
-    close,
-    reset,
-    getState,
-    findPendingQuestionForSession,
-    onSync,
-  };
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
+  root.HumanDecisionsUi = { refresh, open, close, reset, getState, findPendingQuestionForSession, onSync };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })(typeof window !== 'undefined' ? window : globalThis);

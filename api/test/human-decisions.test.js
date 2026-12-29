@@ -520,16 +520,18 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   const msgsAfterFirst = await store.listMessages('sess_alice');
   assert.equal(msgsAfterFirst.length, 1);
   assert.equal(msgsAfterFirst[0].role, 'user');
-  assert.equal(
+  assert.match(
     msgsAfterFirst[0].content,
-    '[待你拍板已处理] Merge PR #88 → 确认批准（备注：LGTM） [SHA: 0123456789ab]',
+    /^\[待你拍板已处理\] Merge PR #88 → 确认批准（备注：LGTM） \[PR #88: https:\/\/github\.com\/cloga\/web-agent-hub\/pull\/88\] \[SHA: 0123456789abcdef0123456789abcdef01234567\]\n\[自动闭环指令\].*--match-head-commit 0123456789abcdef0123456789abcdef01234567/,
   );
+  assert.equal(resolveRes.jsonBody.decision.wakeStatus, 'dispatched');
+  assert.equal(resolveRes.jsonBody.decision.wakeTurnId, resolveRes.jsonBody.wakeTurnId);
   const pendingTurnsAfterFirst = await store.listPendingTurns('host-a');
   assert.equal(pendingTurnsAfterFirst.length, 1);
   assert.equal(pendingTurnsAfterFirst[0].envelope.type, 'turn.start');
   assert.equal(
     pendingTurnsAfterFirst[0].envelope.payload.prompt,
-    '[待你拍板已处理] Merge PR #88 → 确认批准（备注：LGTM） [SHA: 0123456789ab]',
+    msgsAfterFirst[0].content,
   );
 
   // Idempotent double-resolve -> alreadyResolved: true, writeBackOk: false, no duplicate message/turn
@@ -1018,10 +1020,12 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.ok(busyResolve.jsonBody.wakeTurnId);
   const busySessionAfter = await store.getSession('sess_busy');
   assert.equal(busySessionAfter.queuedTurns.length, 1);
-  assert.equal(
+  assert.match(
     busySessionAfter.queuedTurns[0].prompt,
-    '[待你拍板已处理] Deploy canary → 允许发布（备注：先灰度 10%）',
+    /^\[待你拍板已处理\] Deploy canary → 允许发布（备注：先灰度 10%\]?\）?\n\[自动闭环指令\]/,
   );
+  assert.equal(busyResolve.jsonBody.decision.wakeStatus, 'queued');
+  assert.equal(busyResolve.jsonBody.decision.wakeTurnId, busyResolve.jsonBody.wakeTurnId);
   assert.equal(
     busySessionAfter.queuedTurns[0].clientItemId,
     `decision_${busyDec.jsonBody.decision.decisionId}`,
@@ -1122,7 +1126,7 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.equal(relayResolve.status, 200);
   assert.equal(relayCalls.length, 1);
   assert.equal(relayCalls[0].sessionId, 'sess_relay');
-  assert.equal(relayCalls[0].body.prompt, '[待你拍板已处理] Relay decision → 确认批准');
+  assert.match(relayCalls[0].body.prompt, /^\[待你拍板已处理\] Relay decision → 确认批准\n\[自动闭环指令\]/);
   assert.equal(relayResolve.jsonBody.writeBackOk, true);
   assert.equal(relayResolve.jsonBody.turnDispatched, true);
   assert.equal(relayResolve.jsonBody.turnQueued, false);
@@ -1527,4 +1531,283 @@ test('question-bound decisions: persist questionPayload, dispatch live turn.ques
   assert.equal(sentFrames.length, 0);
   assert.equal(enqueuedTurns.length, 1);
   assert.match(enqueuedTurns[0].prompt, /Delete cloud relay\? → Option 1/);
+});
+
+test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, idempotent retry_wake, approval retry, and session card dedup', async (t) => {
+  const { mergeStandaloneAndDerivedDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { formatDecisionWriteBackContent } = require('../src/lib/humanDecisionWake');
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-decisions-closed-loop-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice', allowedHosts: ['host-a'] },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-a': 'token-a' }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.upsertHost({ hostId: 'host-a', name: 'Host A', online: true, lastSeenAt: new Date().toISOString() });
+  await store.createSession({ sessionId: 'sess_cl', memberId: 'alice', hostId: 'host-a', title: 'Closed Loop Session' });
+  const aliceHeaders = { cookie: `hub_session=${signSessionToken('alice')}` };
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' };
+
+  // 1. L3 reject/defer/ambiguous options are strictly fail-closed and emit DO-NOT-MERGE directive
+  const { isL3ApprovalOption } = require('../src/lib/humanDecisionWake');
+  const { recordHumanDecisionWake } = require('../src/lib/humanDecisions');
+  for (const nonApproval of [
+    { id: 'defer', label: '暂缓合并', style: 'secondary' },
+    { id: 'do_not_merge', label: 'Do not merge', style: 'secondary' },
+    { id: 'request_changes', label: 'Request changes', style: 'secondary' },
+    { id: 'l3_reject', label: 'Reject merge', style: 'secondary' },
+    { id: 'wait', label: '先等等再看', style: 'secondary' },
+    { id: 'opt_2', label: '先不合，修改后再看', style: 'secondary' },
+    { id: 'close_pr', label: '关闭 PR', style: 'secondary' },
+    { id: 'opt_neutral', label: '仅记录意见', style: 'secondary' },
+    { id: 'approve', label: '同意合并', style: 'danger' },
+    { id: 'opt_2', label: '不同意', style: 'secondary' },
+    { id: 'opt_2', label: '不批准', style: 'secondary' },
+    { id: 'opt_2', label: '不同意合并', style: 'secondary' },
+    { id: 'opt_2', label: '不通过', style: 'secondary' },
+    { id: 'opt_2', label: '不允许', style: 'secondary' },
+    { id: 'opt_2', label: '未通过', style: 'secondary' },
+    { id: 'opt_2', label: '暂不批准', style: 'secondary' },
+    { id: 'opt_2', label: '请勿合并', style: 'secondary' },
+    { id: 'opt_2', label: '禁止合并', style: 'secondary' },
+    { id: 'opt_2', label: '先补测试再合并', style: 'secondary' },
+    { id: 'disapprove_merge', label: 'Disapprove', style: 'secondary' },
+    { id: 'opt_2', label: 'Don\u2019t merge', style: 'secondary' },
+    { id: 'rejectMerge', label: 'Merge needs fixes', style: 'secondary' },
+    { id: 'postpone_merge', label: 'Postpone', style: 'secondary' },
+  ]) {
+    assert.equal(isL3ApprovalOption(nonApproval), false, `Expected fail-closed false for ${JSON.stringify(nonApproval)}`);
+    const prompt = formatDecisionWriteBackContent({
+      decisionId: 'dec_l3_rej',
+      category: 'l3_merge',
+      title: 'L3 Merge PR #1161',
+      prNumber: 1161,
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/1161',
+      headSha: 'cb24af425f274afa845fb9d8687396d65b6484fa',
+      status: 'resolved',
+      chosenOption: nonApproval,
+    });
+    assert.match(prompt, /cb24af425f274afa845fb9d8687396d65b6484fa/);
+    assert.match(prompt, /请勿执行合并/);
+  }
+  for (const approval of [
+    { id: 'approve', label: '确认批准', style: 'primary' },
+    { id: 'approve_merge', label: '同意合并', style: 'primary' },
+    { id: 'lgtm', label: 'LGTM', style: 'secondary' },
+  ]) {
+    assert.equal(isL3ApprovalOption(approval), true, `Expected true for ${JSON.stringify(approval)}`);
+  }
+
+  // 2. Transient wake failure persists write_back_only + wakeError, then retry_wake succeeds cleanly without duplicate passive messages
+  const created = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      title: 'L3 Merge PR #1161',
+      summary: 'Workflow change',
+      category: 'l3_merge',
+      prNumber: 1161,
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/1161',
+      headSha: 'cb24af425f274afa845fb9d8687396d65b6484fa',
+      options: [{ id: 'approve_merge', label: '同意合并', style: 'primary' }, { id: 'reject', label: '拒绝', style: 'danger' }],
+    }),
+  });
+  const decId = created.jsonBody.decision.decisionId;
+
+  const failedFirst = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: decId }, json: async () => ({ optionId: 'approve_merge' }) },
+    { enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'Temporary queue outage' } }) },
+  );
+  assert.equal(failedFirst.status, 200);
+  assert.equal(failedFirst.jsonBody.sessionWakeStatus, 'write_back_only');
+  assert.equal(failedFirst.jsonBody.decision.wakeStatus, 'write_back_only');
+  assert.match(failedFirst.jsonBody.decision.wakeError, /Temporary queue outage/);
+  assert.equal((await store.listMessages('sess_cl')).length, 1);
+
+  // Host cannot call retry_wake -> 403
+  const hostRetry = await handleResolveHumanDecision({
+    headers: hostAHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ sessionId: 'sess_cl', action: 'retry_wake' }),
+  });
+  assert.equal(hostRetry.status, 403);
+
+  // Member retries wake -> succeeds via real enqueueSessionTurn, clears wakeError, promotes to dispatched
+  const retryOk = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ action: 'retry_wake' }),
+  });
+  assert.equal(retryOk.status, 200);
+  assert.equal(retryOk.jsonBody.retried, true);
+  assert.equal(retryOk.jsonBody.turnDispatched, true);
+  assert.equal(retryOk.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(retryOk.jsonBody.decision.wakeStatus, 'dispatched');
+  assert.equal(retryOk.jsonBody.decision.wakeError, '');
+  assert.equal(retryOk.jsonBody.decision.wakeAttempts, 2);
+  const pendingTurns = await store.listPendingTurns('host-a');
+  assert.equal(pendingTurns.length, 1);
+  assert.match(pendingTurns[0].envelope.payload.prompt, /--match-head-commit cb24af425f274afa845fb9d8687396d65b6484fa/);
+
+  // Repeated retry_wake after dispatched is strictly idempotent (no duplicate turn)
+  const retryDup = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: decId },
+    json: async () => ({ action: 'retry_wake' }),
+  });
+  assert.equal(retryDup.status, 200);
+  assert.equal(retryDup.jsonBody.alreadyWoken, true);
+  assert.equal(retryDup.jsonBody.retried, false);
+  assert.equal((await store.listPendingTurns('host-a')).length, 1);
+
+  // 3. Approval dispatch failure persists dispatch_failed and retry_wake re-dispatches turn.approval_decision
+  const apprCreated = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      approvalId: 'apr_retry_1',
+      title: 'Run dangerous shell',
+      summary: 'needs approval',
+      category: 'host_action',
+      options: [{ id: 'allowed-once', label: '允许本次', style: 'primary' }, { id: 'rejected', label: '拒绝', style: 'danger' }],
+    }),
+  });
+  const apprId = apprCreated.jsonBody.decision.decisionId;
+  const apprFail = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: apprId }, json: async () => ({ optionId: 'allowed-once' }) },
+    { sendToGroupImpl: async () => ({ sent: false, status: 503 }) },
+  );
+  assert.equal(apprFail.status, 200);
+  assert.equal(apprFail.jsonBody.approvalDispatched, false);
+  assert.equal(apprFail.jsonBody.sessionWakeStatus, 'dispatch_failed');
+  assert.equal(apprFail.jsonBody.decision.wakeStatus, 'dispatch_failed');
+  assert.ok(apprFail.jsonBody.decision.wakeError);
+
+  const retriedFrames = [];
+  const apprRetry = await handleResolveHumanDecision(
+    { headers: ownerHeaders, params: { decisionId: apprId }, json: async () => ({ action: 'retry_wake' }) },
+    { sendToGroupImpl: async (f) => { retriedFrames.push(f); return { sent: true, status: 202 }; } },
+  );
+  assert.equal(apprRetry.status, 200);
+  assert.equal(apprRetry.jsonBody.retried, true);
+  assert.equal(apprRetry.jsonBody.approvalDispatched, true);
+  assert.equal(apprRetry.jsonBody.decision.wakeStatus, 'approval_dispatched');
+  assert.equal(apprRetry.jsonBody.decision.wakeError, '');
+  assert.equal(retriedFrames.length, 1);
+  assert.equal(retriedFrames[0].message.payload.approvalId, 'apr_retry_1');
+
+  // 4. Monotonic recordHumanDecisionWake: stale failure cannot downgrade terminal dispatched state
+  const downgradeAttempt = await recordHumanDecisionWake(store, {
+    decisionId: decId,
+    wakeStatus: 'write_back_only',
+    wakeError: 'stale concurrent error',
+    wakeAttempts: 2,
+  });
+  assert.equal(downgradeAttempt.ok, true);
+  assert.equal(downgradeAttempt.preservedTerminal, true);
+  assert.equal(downgradeAttempt.item.wakeStatus, 'dispatched');
+  assert.ok(downgradeAttempt.item.wakeTurnId);
+  assert.equal(downgradeAttempt.item.wakeError, '');
+
+  // 5. Cross-member retry_wake dedup: owner retrying a decision whose turn already landed under alice promotes without duplicate turn
+  const crossDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      title: 'Cross-member L3 PR #1205',
+      summary: 'Already landed under alice',
+      category: 'l3_merge',
+      prNumber: 1205,
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    }),
+  });
+  const crossId = crossDec.jsonBody.decision.decisionId;
+  // Simulate pre-PR resolved item (no wakeStatus persisted) whose queue receipt already landed under alice
+  const crossResolve = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: crossId }, json: async () => ({ optionId: 'approve' }) },
+    { enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'simulated transient' } }) },
+  );
+  assert.equal(crossResolve.jsonBody.decision.wakeStatus, 'write_back_only');
+  const sessCl = await store.getSession('sess_cl');
+  await store.updateSession('sess_cl', {
+    queueReceipts: [
+      ...(sessCl.queueReceipts || []),
+      { memberId: 'alice', clientItemId: `decision_${crossId}`, itemId: 'q_prior_alice' },
+    ],
+    queueActiveTurns: {
+      ...(sessCl.queueActiveTurns || {}),
+      t_q_prior_alice: { hostId: 'host-a', memberId: 'alice', startedAt: new Date().toISOString() },
+    },
+  });
+  const ownerRetryCross = await handleResolveHumanDecision({
+    headers: ownerHeaders,
+    params: { decisionId: crossId },
+    json: async () => ({ action: 'retry_wake' }),
+  });
+  assert.equal(ownerRetryCross.status, 200);
+  assert.equal(ownerRetryCross.jsonBody.alreadyWoken, true);
+  assert.equal(ownerRetryCross.jsonBody.retried, false);
+  assert.equal(ownerRetryCross.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(ownerRetryCross.jsonBody.wakeTurnId, 't_q_prior_alice');
+  assert.equal((await store.getSession('sess_cl')).queuedTurns?.length || 0, 0);
+
+  // 5b. Initial resolve reconciles top-level response fields when concurrent wake already persisted terminal dispatched
+  const raceDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_cl',
+      title: 'Initial resolve terminal race',
+      summary: 'Concurrent retry already persisted dispatched',
+    }),
+  });
+  const raceId = raceDec.jsonBody.decision.decisionId;
+  const raceRes = await handleResolveHumanDecision(
+    { headers: aliceHeaders, params: { decisionId: raceId }, json: async () => ({ optionId: 'approve' }) },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await recordHumanDecisionWake(store, {
+          decisionId: raceId,
+          wakeStatus: 'dispatched',
+          wakeTurnId: 't_race_winner',
+          wakeAttempts: 1,
+        });
+        return { status: 503, jsonBody: { error: 'stale slower attempt' } };
+      },
+    },
+  );
+  assert.equal(raceRes.status, 200);
+  assert.equal(raceRes.jsonBody.decision.wakeStatus, 'dispatched');
+  assert.equal(raceRes.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(raceRes.jsonBody.turnDispatched, true);
+  assert.equal(raceRes.jsonBody.wakeTurnId, 't_race_winner');
+  assert.equal(raceRes.jsonBody.wakeError, undefined);
+
+  // 6. Aggregator suppresses duplicate read-only sess_att_* cards when standalone approvalId/questionId exists
+  const mergedDedup = mergeStandaloneAndDerivedDecisions(
+    [
+      { decisionId: 'dec_ap', status: 'pending', approvalId: 'apr_1', sourceSessionId: 's_1', title: '审批：powershell' },
+      { decisionId: 'dec_q', status: 'pending', questionId: 'q_1', sourceSessionId: 's_2', title: '选一个方案' },
+    ],
+    [
+      { id: 'sess_att_s_1', status: 'pending', category: 'host_action', sourceKind: 'session', sourceSessionId: 's_1', title: '待审批：会话1', readOnlyActions: true },
+      { id: 'sess_att_s_2', status: 'pending', category: 'other', sourceKind: 'session', sourceSessionId: 's_2', title: '待回答：会话2', readOnlyActions: true },
+      { id: 'sess_att_s_3', status: 'pending', category: 'host_action', sourceKind: 'session', sourceSessionId: 's_3', title: '待审批：会话3', readOnlyActions: true },
+    ],
+  );
+  assert.equal(mergedDedup.pendingCount, 3);
+  assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_1'), false);
+  assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_2'), false);
+  assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_3'), true);
 });
