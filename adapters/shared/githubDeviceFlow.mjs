@@ -68,7 +68,7 @@ export async function authorizeGitHubDevice({
     if (SETUP_ERRORS.includes(body?.error)) throw failure('device_login_unconfigured', httpStatus);
     return body;
   };
-  const device = await post('https://github.com/login/device/code', { scope: 'repo' });
+  const device = await post('https://github.com/login/device/code', { scope: 'repo workflow' });
   if (device?.verification_uri !== VERIFY_URI || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(device?.user_code || '')
     || !/^[a-zA-Z0-9]{40}$/.test(device?.device_code || '') || !validSeconds(device.interval)
     || !validSeconds(device.expires_in)) throw failure('login_failed');
