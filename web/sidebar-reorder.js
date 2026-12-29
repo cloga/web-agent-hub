@@ -21,6 +21,21 @@
     return [...new Set([...savedOrder, ...SIDEBAR_SECTION_ORDER])].filter((key) => SIDEBAR_SECTION_ORDER.includes(key));
   }
 
+  function sortMachineGroups(machineGroups, savedOrder = []) {
+    const rank = new Map();
+    for (let i = 0; i < savedOrder.length; i += 1) {
+      rank.set(savedOrder[i], i);
+    }
+    return machineGroups.slice().sort((a, b) => {
+      const aOnline = a.hosts.some((h) => h.online) ? 1 : 0;
+      const bOnline = b.hosts.some((h) => h.online) ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      const ra = rank.has(a.key) ? rank.get(a.key) : Number.MAX_SAFE_INTEGER;
+      const rb = rank.has(b.key) ? rank.get(b.key) : Number.MAX_SAFE_INTEGER;
+      return ra - rb;
+    });
+  }
+
   function createSidebarReorder(deps) {
     const {
       state,
@@ -548,6 +563,7 @@
     return {
       SIDEBAR_SECTION_ORDER,
       computeReorderedList,
+      sortMachineGroups,
       mountSidebarSections,
       captureSidebarSectionFocus,
       clearSidebarDragIndicators,

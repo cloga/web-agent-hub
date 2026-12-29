@@ -98,6 +98,29 @@ test('sidebar section order ignores stale keys, appends missing entries, and ski
   assert.deepEqual(mounted, ['devices', 'projects', 'machines']);
 });
 
+test('offline machine groups always sink below online machines while preserving custom order within each partition', () => {
+  const context = vm.createContext({ window: {} });
+  vm.runInContext(sidebarReorder, context);
+  const ctrl = context.window.HubSidebarReorder.create({ els: {} });
+  const savedOrder = ['laptop', 'desktop', 'old-box', 'dell', 'lochen'];
+  const groups = [
+    { key: 'lochen', hosts: [{ hostId: 'h1', online: true }] },
+    { key: 'laptop', hosts: [{ hostId: 'h2', online: false }, { hostId: 'h3', online: false }] },
+    { key: 'dell', hosts: [{ hostId: 'h4', online: true }, { hostId: 'h5', online: false }] },
+    { key: 'old-box', hosts: [{ hostId: 'h6', online: false }] },
+    { key: 'desktop', hosts: [{ hostId: 'h7', online: true }] },
+    { key: 'new-online', hosts: [{ hostId: 'h8', online: true }] },
+    { key: 'new-offline', hosts: [{ hostId: 'h9', online: false }] },
+  ];
+  const ordered = ctrl.sortMachineGroups(groups, savedOrder).map((g) => g.key);
+  assert.deepEqual(ordered, ['desktop', 'dell', 'lochen', 'new-online', 'laptop', 'old-box', 'new-offline']);
+
+  // When laptop comes back online, it returns to its saved position among online machines.
+  groups[1].hosts[0].online = true;
+  const recovered = ctrl.sortMachineGroups(groups, savedOrder).map((g) => g.key);
+  assert.deepEqual(recovered, ['laptop', 'desktop', 'dell', 'lochen', 'new-online', 'old-box', 'new-offline']);
+});
+
 test('ordinary sidebar session reads ignore stale responses, hydrate favorites, and respond to account changes', async () => {
   const favoritesSrc = fs.readFileSync(new URL('../../web/favorites.js', import.meta.url), 'utf8');
   const state = { member: { memberId: 'owner' } };
