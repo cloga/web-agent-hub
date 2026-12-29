@@ -4,7 +4,9 @@ import path from 'node:path';
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 const MAX_PING_SAMPLES = 10;
 const MAX_RECENT_EVENTS = 10;
+const MAX_STORED_EVENTS = 1000;
 const MAX_LOG_LINES = 1500;
+const STATUS_PERSIST_MIN_INTERVAL_MS = 15 * 60 * 1000;
 
 export const RESET_REASON_BY_CODE = Object.freeze({
   0: 'unknown',
@@ -243,10 +245,36 @@ export function createDeviceHealthStore({
   const pingHistory = [];
   let lastPingRttMs = null;
   let diskLineCount = 0;
+  let lastPersistedStatus = null;
 
   function pruneOld(nowMs) {
     const cutoff = nowMs - safeWindowMs;
     while (events.length > 0 && events[0].ts < cutoff) events.shift();
+    if (events.length > MAX_STORED_EVENTS) {
+      events.splice(0, events.length - MAX_STORED_EVENTS);
+    }
+  }
+
+  function clearOfflinePingHistory() {
+    if (pingHistory.length > 0 && !pingHistory.some(Boolean)) {
+      pingHistory.length = 0;
+    }
+  }
+
+  function resetLanPing() {
+    pingHistory.length = 0;
+  }
+
+  function shouldPersistStatus(entry) {
+    if (!lastPersistedStatus) return true;
+    if (entry.ts - lastPersistedStatus.ts >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
+    if (entry.resetReason !== lastPersistedStatus.resetReason) return true;
+    if (entry.signal !== lastPersistedStatus.signal) return true;
+    if ((entry.battery?.level ?? null) !== (lastPersistedStatus.battery?.level ?? null)) return true;
+    if ((entry.battery?.charging ?? null) !== (lastPersistedStatus.battery?.charging ?? null)) return true;
+    if (entry.rssi !== null && lastPersistedStatus.rssi !== null && Math.abs(entry.rssi - lastPersistedStatus.rssi) >= 3) return true;
+    if ((entry.rssi === null) !== (lastPersistedStatus.rssi === null)) return true;
+    return false;
   }
 
   function applySampleFields(sample, isoAt) {
@@ -280,6 +308,11 @@ export function createDeviceHealthStore({
   }
 
   function appendEvent(entry, persist = true) {
+    if (entry.kind === 'device_status') {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i].kind === 'device_status') events.splice(i, 1);
+      }
+    }
     events.push(entry);
     pruneOld(entry.ts);
     if (!persist || !logFile) return;
@@ -305,15 +338,21 @@ export function createDeviceHealthStore({
       const cutoff = nowMs - safeWindowMs;
       const lines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean);
       diskLineCount = lines.length;
-      for (const line of lines.slice(-MAX_LOG_LINES)) {
+      let latestStatusEvent = null;
+      for (const line of lines) {
         try {
           const item = JSON.parse(line);
           if (!item || typeof item !== 'object') continue;
           const ts = Number(item.ts) || Date.parse(item.at || '') || 0;
           if (!ts || ts < cutoff) continue;
           const normalized = { ...item, ts, at: item.at || new Date(ts).toISOString() };
+          if (normalized.kind === 'device_status') {
+            latestStatusEvent = normalized;
+            applySampleFields(normalized, normalized.at);
+            continue;
+          }
           events.push(normalized);
-          if (normalized.kind === 'ota_check' || normalized.kind === 'device_status') {
+          if (normalized.kind === 'ota_check') {
             applySampleFields(normalized, normalized.at);
           } else if (normalized.kind === 'disconnect') {
             state.lastDisconnect = {
@@ -325,6 +364,12 @@ export function createDeviceHealthStore({
           }
         } catch { /* skip malformed line */ }
       }
+      if (latestStatusEvent) {
+        events.push(latestStatusEvent);
+        events.sort((a, b) => a.ts - b.ts);
+        lastPersistedStatus = latestStatusEvent;
+      }
+      pruneOld(nowMs);
     } catch (err) {
       logger?.warn?.(`[device-health] load failed: ${err?.message || err}`);
     }
@@ -334,6 +379,7 @@ export function createDeviceHealthStore({
     if (!info || typeof info !== 'object') return getSnapshot();
     const ts = nowImpl();
     const at = new Date(ts).toISOString();
+    clearOfflinePingHistory();
     applySampleFields(info, at);
     appendEvent({
       ts,
@@ -357,8 +403,9 @@ export function createDeviceHealthStore({
     if (!info || typeof info !== 'object') return getSnapshot();
     const ts = nowImpl();
     const at = new Date(ts).toISOString();
+    clearOfflinePingHistory();
     applySampleFields(info, at);
-    appendEvent({
+    const entry = {
       ts,
       at,
       kind: 'device_status',
@@ -372,7 +419,10 @@ export function createDeviceHealthStore({
       uptimeS: toFiniteInt(info.uptimeS, 0, 365 * 86400),
       freeHeap: toFiniteInt(info.freeHeap, 0, 64 * 1024 * 1024),
       minFreeHeap: toFiniteInt(info.minFreeHeap, 0, 64 * 1024 * 1024),
-    });
+    };
+    const persist = shouldPersistStatus(entry);
+    if (persist) lastPersistedStatus = entry;
+    appendEvent(entry, persist);
     return getSnapshot();
   }
 
@@ -409,7 +459,7 @@ export function createDeviceHealthStore({
         else counts24h.abnormalDisconnects += 1;
       }
     }
-    const lanPingLossPct = pingHistory.length > 0
+    const lanPingLossPct = pingHistory.length >= 2 && pingHistory.some(Boolean)
       ? Math.round((pingHistory.filter((ok) => !ok).length / pingHistory.length) * 100)
       : null;
     const diagnosis = classifyHardwareHealthDiagnosis({
@@ -466,7 +516,7 @@ export function createDeviceHealthStore({
     };
   }
 
-  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordLanPing, getSnapshot };
+  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordLanPing, resetLanPing, getSnapshot };
 }
 
 export function createDeviceHealthSampler({

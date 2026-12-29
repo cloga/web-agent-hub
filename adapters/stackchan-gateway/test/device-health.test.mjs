@@ -341,3 +341,93 @@ test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, 
     await gw.stop();
   }
 });
+
+test('Critic R1 regression: offline powered-off LAN ping failures never poison lanPingLossPct=100% or trap reconnected healthy devices in wifi_weak', () => {
+  let clock = Date.parse('2026-12-30T00:00:00.000Z');
+  const store = createDeviceHealthStore({ nowImpl: () => clock });
+  store.recordOtaCheck({
+    deviceId: 'dc:b4:d9:77:28:7c',
+    rssi: -50,
+    channel: 6,
+    battery: { level: 92, charging: true, discharging: false },
+    resetReason: 'poweron',
+    resetReasonCode: 1,
+  });
+  assert.equal(store.getSnapshot().diagnosis.code, 'healthy');
+
+  // Device powers off cleanly -> 3 offline pings fail (100% unreachable != Wi-Fi packet loss)
+  clock += 30_000;
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: false, rttMs: null });
+  const whilePoweredOff = store.getSnapshot();
+  assert.equal(whilePoweredOff.lanPingLossPct, null);
+  assert.equal(whilePoweredOff.diagnosis.code, 'healthy');
+
+  // Device wakes with strong Wi-Fi and reconnects -> stays healthy with null loss
+  clock += 30_000;
+  store.resetLanPing();
+  store.recordDeviceStatus({ rssi: -51, battery: { level: 95, charging: true }, resetReason: 'poweron' });
+  const afterReconnect = store.getSnapshot();
+  assert.equal(afterReconnect.lanPingLossPct, null);
+  assert.equal(afterReconnect.diagnosis.code, 'healthy');
+
+  // Contrast: reachable device with partial packet loss (2 ok, 2 fail = 50% loss) IS flagged wifi_weak
+  store.recordLanPing({ ok: true, rttMs: 12 });
+  store.recordLanPing({ ok: false, rttMs: null });
+  store.recordLanPing({ ok: true, rttMs: 28 });
+  store.recordLanPing({ ok: false, rttMs: null });
+  const partialLoss = store.getSnapshot();
+  assert.equal(partialLoss.lanPingLossPct, 50);
+  assert.equal(partialLoss.diagnosis.code, 'wifi_weak');
+
+  // Reconnecting clears stale partial loss immediately
+  store.resetLanPing();
+  const cleared = store.getSnapshot();
+  assert.equal(cleared.lanPingLossPct, null);
+  assert.equal(cleared.diagnosis.code, 'healthy');
+});
+
+test('Critic R1 regression: 1,440 60s device_status polls over 24h do not thrash compaction or truncate earlier 24h ota_check/disconnect counters across restart', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-health-24h-'));
+  const logFile = path.join(tmpDir, 'stackchan-device-health.jsonl');
+  try {
+    let clock = Date.parse('2026-12-30T00:00:00.000Z');
+    const store1 = createDeviceHealthStore({ logFile, nowImpl: () => clock });
+    for (let i = 0; i < 20; i += 1) {
+      clock += 1000;
+      store1.recordOtaCheck({ deviceId: 'dc:b4:d9:77:28:7c', rssi: -60, resetReason: 'poweron' });
+    }
+    for (let i = 0; i < 100; i += 1) {
+      clock += 1000;
+      store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1006, reason: '' });
+    }
+    // Simulate 1,400 60-second device_status polls (~23.3 hours, all within the 24h window)
+    for (let i = 0; i < 1400; i += 1) {
+      clock += 60_000;
+      store1.recordDeviceStatus({
+        deviceId: 'dc:b4:d9:77:28:7c',
+        rssi: -58,
+        battery: { level: 88, charging: true, discharging: false },
+        resetReason: 'poweron',
+        uptimeS: 60 * (i + 1),
+      });
+    }
+
+    const beforeRestart = store1.getSnapshot();
+    assert.equal(beforeRestart.counts24h.otaChecks, 20);
+    assert.equal(beforeRestart.counts24h.abnormalDisconnects, 100);
+    const persistedLines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean).length;
+    assert.ok(persistedLines < 350, `throttled 24h log should stay compact, got ${persistedLines} lines`);
+
+    // Reload from disk in fresh store (simulates gateway restart) -> zero counter loss
+    const store2 = createDeviceHealthStore({ logFile, nowImpl: () => clock + 1000 });
+    const afterRestart = store2.getSnapshot();
+    assert.equal(afterRestart.counts24h.otaChecks, 20);
+    assert.equal(afterRestart.counts24h.abnormalDisconnects, 100);
+    assert.equal(afterRestart.wifiRssi, -58);
+    assert.equal(afterRestart.batteryLevel, 88);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

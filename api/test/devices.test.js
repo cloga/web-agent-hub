@@ -2671,6 +2671,34 @@ test('device heartbeat sanitizes, retains, and projects diagnostics.hardwareHeal
   const listed2 = await handleGetDevices({ headers: ownerHeaders });
   assert.equal(listed2.jsonBody.devices[0].diagnostics?.hardwareHealth?.resetReason, 'brownout');
   assert.equal(listed2.jsonBody.devices[0].diagnostics?.hardwareHealth?.wifiRssi, -83);
+
+  // Fresh observed heartbeat with cleared lanPingLossPct=null must NOT backfill stale lanPingLossPct=20
+  const hb3 = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: new Date(Date.now() + 5000).toISOString(),
+          wifiRssi: -52,
+          wifiSignal: 'strong',
+          batteryLevel: 95,
+          batteryCharging: true,
+          resetReason: 'poweron',
+          lanPingRttMs: 8,
+          lanPingLossPct: null,
+          counts24h: { otaChecks: 1, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 },
+          diagnosis: { status: 'ok', code: 'healthy', label: '硬件与网络健康', summary: 'Wi-Fi -52 dBm' },
+        },
+      },
+    }),
+  });
+  assert.equal(hb3.status, 200);
+  const listed3 = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed3.jsonBody.devices[0].diagnostics?.hardwareHealth?.lanPingLossPct, null);
+  assert.equal(listed3.jsonBody.devices[0].diagnostics?.hardwareHealth?.diagnosis?.code, 'healthy');
 });
 
 

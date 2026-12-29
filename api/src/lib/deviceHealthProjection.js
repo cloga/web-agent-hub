@@ -189,7 +189,7 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
     freeHeap: incoming.freeHeap !== null ? incoming.freeHeap : existing.freeHeap,
     minFreeHeap: incoming.minFreeHeap !== null ? incoming.minFreeHeap : existing.minFreeHeap,
     lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
-    lanPingLossPct: incoming.lanPingLossPct !== null ? incoming.lanPingLossPct : existing.lanPingLossPct,
+    lanPingLossPct: incoming.lanPingLossPct,
     relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
     lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
     diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (existing.diagnosis || incoming.diagnosis),

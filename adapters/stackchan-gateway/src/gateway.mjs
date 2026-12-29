@@ -747,7 +747,7 @@ export function createStackChanGateway(options = {}) {
     };
     devices.set(id, device);
     lastHardwareSeenAt = device.lastSeenAt;
-    lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req)); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt });
+    lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req)); deviceHealth.resetLanPing?.(); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt });
     clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
