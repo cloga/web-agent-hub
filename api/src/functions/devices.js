@@ -6,7 +6,7 @@ const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const {
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
-  getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
+  getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
 } = require('../lib/deviceRegistry');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const {
@@ -169,10 +169,7 @@ async function handlePostDeviceCommand(request) {
     if (!checkedPayload.ok) {
       return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checkedPayload.error } };
     }
-    const existingGrant = body.action === 'bind_session' ? await getDeviceAuthorizedGrant(store, deviceId) : null;
-    const grantResult = await validateAndBuildDeviceGrant(store, member, body.action, checkedPayload.payload, {
-      existingToolPolicy: existingGrant?.toolPolicy || '',
-    });
+    const grantResult = await validateAndBuildDeviceGrant(store, member, body.action, checkedPayload.payload);
     if (!grantResult.ok) {
       return { status: grantResult.status, headers: NO_STORE_HEADERS, jsonBody: { error: grantResult.error } };
     }

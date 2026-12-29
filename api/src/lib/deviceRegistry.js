@@ -28,7 +28,7 @@ const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
 const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
 const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
-const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly', 'full_with_approval']);
+const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly']);
 const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
@@ -110,7 +110,8 @@ function sanitizeComputeBinding(raw) {
   const hostId = sanitizeSafeId(raw.hostId), sessionId = sanitizeSafeId(raw.sessionId), model = cleanText(raw.model, 120);
   const reasoningEffort = pick(raw.reasoningEffort, ALLOWED_REASONING_EFFORTS);
   const contextTier = pick(raw.contextTier, ALLOWED_CONTEXT_TIERS);
-  const toolPolicy = pick(raw.toolPolicy, ALLOWED_TOOL_POLICIES);
+  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
+  const toolPolicy = (rawPolicy === 'safe_readonly' || rawPolicy === 'full_with_approval') ? 'safe_readonly' : '';
   const speedPreset = pick(raw.speedPreset, ALLOWED_SPEED_PRESETS);
   if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy && !speedPreset) return null;
   return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}), ...(speedPreset ? { speedPreset } : {}) };
@@ -190,8 +191,7 @@ function sanitizeAuthorizedGrant(raw) {
   const allowedSessionId = sanitizeSafeId(raw.allowedSessionId);
   const createdSessionId = sanitizeSafeId(raw.createdSessionId);
   if (!allowedHostId && !allowedSessionId && !createdSessionId) return null;
-  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
-  const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
+  const toolPolicy = 'safe_readonly';
   return {
     memberId,
     allowedHostId,
@@ -291,9 +291,8 @@ function resolveRestoreConfig(existing) {
   if (!existing || typeof existing !== 'object') return null;
   const stored = sanitizeDesiredConfig(existing.desiredConfig);
   if (stored) {
-    const grantPolicy = existing.authorizedGrant?.toolPolicy || '';
-    if (stored.computeBinding && grantPolicy) {
-      return { ...stored, computeBinding: { ...stored.computeBinding, toolPolicy: grantPolicy } };
+    if (stored.computeBinding) {
+      return { ...stored, computeBinding: { ...stored.computeBinding, toolPolicy: 'safe_readonly' } };
     }
     return stored;
   }
@@ -335,9 +334,10 @@ function projectDevice(record, now) {
   const lastSeenMs = Date.parse(record?.lastSeenAt || '');
   const offlineAgeMs = Number.isFinite(lastSeenMs) ? Math.max(0, now - lastSeenMs) : null;
   const online = Boolean(Number.isFinite(lastSeenMs) && offlineAgeMs <= DEVICE_ONLINE_WINDOW_MS);
-  const grantPolicy = record.authorizedGrant?.toolPolicy || '';
-  const computeBinding = record.computeBinding
-    ? { ...record.computeBinding, ...(grantPolicy ? { toolPolicy: grantPolicy } : {}) }
+  const grantPolicy = record.authorizedGrant ? 'safe_readonly' : '';
+  const sanitizedCb = sanitizeComputeBinding(record.computeBinding);
+  const computeBinding = sanitizedCb
+    ? { ...sanitizedCb, ...(grantPolicy ? { toolPolicy: grantPolicy } : {}) }
     : null;
   const { diagnostics: baseDiag, telemetry, storedHistory } = applyDeviceE2eProjection(
     sanitizeDeviceDiagnostics(record.diagnostics), sanitizeDeviceTelemetry(record.telemetry), record.e2eHistory,
@@ -358,7 +358,7 @@ function projectDevice(record, now) {
     hardwareReachableCheckedAt: sanitizeIso(record.hardwareReachableCheckedAt),
     activeSession: record.activeSession || null,
     computeBinding,
-    toolPolicy: grantPolicy || record.computeBinding?.toolPolicy || '',
+    toolPolicy: grantPolicy || computeBinding?.toolPolicy || '',
     werewolf: record.werewolf || null,
     stage: record.stage || null,
     lanUrl: sanitizeLanUrl(record.lanUrl), publicUrl: sanitizePublicUrl(record.publicUrl),

@@ -67,8 +67,7 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
     const reasoningEffort = ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort) ? effort : '';
     const tier = typeof raw.contextTier === 'string' ? raw.contextTier.trim().toLowerCase() : '';
     const contextTier = ['default', 'long_context'].includes(tier) ? tier : '';
-    const rawPolicy = typeof raw.toolPolicy === 'string' ? raw.toolPolicy.trim().toLowerCase() : '';
-    const toolPolicy = rawPolicy === 'full_with_approval' ? 'full_with_approval' : 'safe_readonly';
+    const toolPolicy = 'safe_readonly';
     const speedPreset = normalizeSpeedPreset(raw.speedPreset);
     const deepModel = typeof raw.deepModel === 'string' ? raw.deepModel.trim().slice(0, 120) : '';
     return {

@@ -333,12 +333,14 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   });
   assert.equal(badEffortRes.status, 400);
   assert.match(badEffortRes.jsonBody.error, /none, low, medium, high, xhigh, max/);
-  const badPolicyRes = await handlePostDeviceCommand({
-    headers: memberHeaders,
-    params: { deviceId: 'pi-host' },
-    json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', toolPolicy: 'autopilot' } }),
-  });
-  assert.equal(badPolicyRes.status, 400);
+  for (const rejectedPolicy of ['autopilot', 'full_with_approval']) {
+    const badPolicyRes = await handlePostDeviceCommand({
+      headers: memberHeaders,
+      params: { deviceId: 'pi-host' },
+      json: async () => ({ action: 'bind_compute', payload: { hostId: 'home-dsh', toolPolicy: rejectedPolicy } }),
+    });
+    assert.equal(badPolicyRes.status, 400);
+  }
   assert.equal((await handlePostDeviceCommand({
     headers: memberHeaders,
     params: { deviceId: 'pi-host' },
@@ -367,14 +369,14 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     params: { deviceId: 'pi-host' },
     json: async () => ({
       action: 'bind_compute',
-      payload: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'full_with_approval' },
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'safe_readonly' },
     }),
   });
   assert.equal(computeCmdRes.status, 202);
   assert.equal(computeCmdRes.jsonBody.command.payload.hostId, 'home-dsh');
   assert.equal(computeCmdRes.jsonBody.command.payload.sessionId, '');
   assert.equal(computeCmdRes.jsonBody.command.payload.contextTier, 'long_context');
-  assert.equal(computeCmdRes.jsonBody.command.payload.toolPolicy, 'full_with_approval');
+  assert.equal(computeCmdRes.jsonBody.command.payload.toolPolicy, 'safe_readonly');
 
   const hbWithCompute = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
@@ -386,7 +388,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbWithCompute.jsonBody.commands.length, 1);
   assert.equal(hbWithCompute.jsonBody.commands[0].action, 'bind_compute');
   assert.deepEqual(hbWithCompute.jsonBody.device.computeBinding, {
-    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'full_with_approval',
+    hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon', reasoningEffort: 'high', contextTier: 'long_context', toolPolicy: 'safe_readonly',
   });
 
   // bind_compute accepts reasoningEffort='none' and deviceRegistry persists/projects it (#1039)
@@ -395,7 +397,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
     params: { deviceId: 'pi-host' },
     json: async () => ({
       action: 'bind_compute',
-      payload: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', toolPolicy: 'full_with_approval' },
+      payload: { hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', toolPolicy: 'safe_readonly' },
     }),
   });
   assert.equal(noneEffortCmdRes.status, 202);
@@ -411,7 +413,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   assert.equal(hbWithNoneEffort.jsonBody.commands.length, 1);
   assert.equal(hbWithNoneEffort.jsonBody.commands[0].payload.reasoningEffort, 'none');
   assert.deepEqual(hbWithNoneEffort.jsonBody.device.computeBinding, {
-    hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', contextTier: '', toolPolicy: 'full_with_approval',
+    hostId: 'home-dsh', sessionId: '', model: 'gpt-5.4-mini', reasoningEffort: 'none', contextTier: '', toolPolicy: 'safe_readonly',
   });
 
   // set_speech_provider validates auto/azure/volcengine and rejects invalid values with 400
@@ -459,7 +461,7 @@ test('HTTP routes enforce host/member auth, validate inputs, and drain commands 
   });
   assert.equal(hbColdStart.status, 200);
   assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.hostId, 'home-dsh');
-  assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
+  assert.equal(hbColdStart.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'safe_readonly');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.speechProvider, 'volcengine');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.asrProvider, 'volcengine');
   assert.equal(hbColdStart.jsonBody.restoreConfig?.ttsProvider, 'volcengine');
@@ -1432,7 +1434,7 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
   assert.equal('speedPreset' in hbInvalidPreset.jsonBody.device.computeBinding, false);
   assert.equal(hbInvalidPreset.jsonBody.device.computeBinding.toolPolicy, 'safe_readonly');
 
-  // Full round-trip: bind_compute with speedPreset='deep' + reasoningEffort='high' + toolPolicy='full_with_approval'
+  // Full round-trip: bind_compute with speedPreset='deep' + reasoningEffort='high' + toolPolicy='safe_readonly'
   const deepRes = await handlePostDeviceCommand({
     headers: ownerHeaders,
     params: { deviceId: 'sc-host' },
@@ -1440,14 +1442,14 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
       action: 'bind_compute',
       payload: {
         hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
-        reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+        reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'safe_readonly', speedPreset: 'deep',
       },
     }),
   });
   assert.equal(deepRes.status, 202);
-  const fullGrant = await getDeviceAuthorizedGrant(store, 'sc-host');
-  assert.equal(fullGrant.toolPolicy, 'full_with_approval');
-  assert.equal(clampDeviceGatewayExecutionMode('hitl', fullGrant), 'hitl');
+  const lockedGrant = await getDeviceAuthorizedGrant(store, 'sc-host');
+  assert.equal(lockedGrant.toolPolicy, 'safe_readonly');
+  assert.equal(clampDeviceGatewayExecutionMode('hitl', lockedGrant), 'readonly');
 
   // Cold-start restore via desiredConfig + heartbeat + GET /api/devices
   const hbRestore = await handlePostDeviceHeartbeat({
@@ -1459,11 +1461,11 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
   assert.equal(hbRestore.jsonBody.commands[0].payload.speedPreset, 'deep');
   assert.deepEqual(hbRestore.jsonBody.restoreConfig.computeBinding, {
     hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
-    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'safe_readonly', speedPreset: 'deep',
   });
   assert.deepEqual(hbRestore.jsonBody.device.computeBinding, {
     hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
-    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'safe_readonly', speedPreset: 'deep',
   });
 
   const listRes = await handleGetDevices({ headers: ownerHeaders });
@@ -1471,13 +1473,15 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
   assert.equal(listRes.jsonBody.devices.length, 1);
   assert.deepEqual(listRes.jsonBody.devices[0].computeBinding, {
     hostId: 'home-dsh', sessionId: '', model: 'gemini-4-neon',
-    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'full_with_approval', speedPreset: 'deep',
+    reasoningEffort: 'high', contextTier: 'default', toolPolicy: 'safe_readonly', speedPreset: 'deep',
   });
-  assert.equal(listRes.jsonBody.devices[0].toolPolicy, 'full_with_approval');
+  assert.equal(listRes.jsonBody.devices[0].toolPolicy, 'safe_readonly');
 
-  // Legacy fallback restore (pre-existing record without desiredConfig) retains speedPreset alongside authorizedGrant.toolPolicy
+  // Legacy fallback restore (pre-existing record without desiredConfig, even with legacy full_with_approval)
+  // retains speedPreset and automatically coerces toolPolicy to safe_readonly
   const legacySnap = await store.getDeviceRegistry();
   delete legacySnap.value.devices['sc-host'].desiredConfig;
+  legacySnap.value.devices['sc-host'].authorizedGrant.toolPolicy = 'full_with_approval';
   await store.saveDeviceRegistry(legacySnap.etag, legacySnap.value);
   const hbLegacy = await handlePostDeviceHeartbeat({
     headers: hostHeaders,
@@ -1486,7 +1490,7 @@ test('bind_compute speedPreset validates, round-trips through desiredConfig/hear
   assert.equal(hbLegacy.status, 200);
   assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.speedPreset, 'deep');
   assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.reasoningEffort, 'high');
-  assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'full_with_approval');
+  assert.equal(hbLegacy.jsonBody.restoreConfig?.computeBinding?.toolPolicy, 'safe_readonly');
 });
 
 test('projectLogicalDevices prefers active LAN relay diagnostics, telemetry, and health when primary is online without hardware (Issue #1146)', () => {

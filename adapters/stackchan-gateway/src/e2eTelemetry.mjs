@@ -442,7 +442,7 @@ export function recordGatewayE2eTurn(store, {
     model,
     speedPreset: resolveTelemetryPresetKey(speedPreset || computeBinding),
     reasoningEffort: reasoningEffort || computeBinding?.reasoningEffort || '',
-    executionMode: executionMode || (computeBinding?.toolPolicy === 'full_with_approval' ? 'hitl' : 'readonly'),
+    executionMode: executionMode || 'readonly',
     agentTtftMs: resolvedAgentTtftMs,
     agentTotalMs: turnMetrics?.agentTotalMs ?? null,
     toolCalls: resolvedToolCalls,

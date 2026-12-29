@@ -509,7 +509,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   assert.equal(hbPayloads[1].computeBinding.hostId, 'work-copilot');
   assert.equal(hbPayloads[1].computeBinding.model, 'gpt-5.3-codex');
   assert.equal(hbPayloads[1].computeBinding.contextTier, 'default');
-  assert.equal(hbPayloads[1].computeBinding.toolPolicy, 'full_with_approval');
+  assert.equal(hbPayloads[1].computeBinding.toolPolicy, 'safe_readonly', 'legacy full_with_approval command coerces to safe_readonly');
 
   // Verify cold-start empty gateway requests needsConfigRestore=true and applies Hub restoreConfig before commands
   let restoredProvider = 'auto';
@@ -560,7 +560,7 @@ test('bind_compute persists computeBinding, reports in heartbeat, auto-creates s
   assert.equal(restoreHbs[1].needsConfigRestore, undefined);
   assert.equal(restoreHbs[1].computeBinding.hostId, 'home-dsh');
   assert.equal(restoreHbs[1].computeBinding.sessionId, 's_restored_1');
-  assert.equal(restoreHbs[1].computeBinding.toolPolicy, 'full_with_approval');
+  assert.equal(restoreHbs[1].computeBinding.toolPolicy, 'safe_readonly', 'legacy full_with_approval restoreConfig coerces to safe_readonly');
   assert.equal(restoreHbs[1].speechProvider, 'azure');
   assert.equal(restoreHbs[1].speechVoice, 'zh-CN-XiaoshuangNeural');
   assert.equal(restoreHbs[1].volume, 35);
