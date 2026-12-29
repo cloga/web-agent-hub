@@ -612,7 +612,7 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     if (failStartup) { process.exit(42); }
     const srv = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tag: ${JSON.stringify(tag)}, activated, pid: process.pid }));
+      res.end(JSON.stringify({ tag: ${JSON.stringify(tag)}, activated, pid: process.pid, updateStatus: JSON.parse(process.env.STACKCHAN_UPDATE_STATUS || 'null') }));
     });
     srv.listen(0, '127.0.0.1', () => {
       const port = srv.address().port;
@@ -705,6 +705,10 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     assert.equal(r2.tag, 'v2-good');
     assert.equal(r2.activated, true);
     assert.notEqual(r2.pid, v1Pid);
+    assert.equal(r2.updateStatus?.state, 'updated', 'promoted Green child must receive healthy updated status even after prior warmup failure');
+    assert.equal(r2.updateStatus?.lastError, null);
+    assert.equal(r2.updateStatus?.failedSha, '');
+    assert.equal(supervisor.getState().failedSha, '');
     const v2Pid = r2.pid;
 
     // 3. v2 stays busyForever (e.g. Homework Mode active) -> upgrade to v3 cleanly DEFERS without killing v2!
@@ -992,6 +996,43 @@ test('rollingProxy edge-case hardening: pending socket reset/abort, legacy activ
       assert.equal(secondAttempt.ok, true);
       assert.equal(secondAttempt.updated, true);
       assert.equal(supOta.getState().activeSha, otaNextSha);
+
+      // 5. Legacy bundle without gateway_ready is rejected by checkForUpdate() WITHOUT spawning it
+      const legacyBuf = Buffer.from(JSON.stringify({
+        version: '0.0.9-legacy',
+        files: { 'package.json': JSON.stringify({ version: '0.0.9-legacy' }), 'src/index.mjs': '// legacy without rolling IPC\n' },
+      }), 'utf8');
+      const legacySha = crypto.createHash('sha256').update(legacyBuf).digest('hex');
+      const spawnCountBefore = mockProcs.length;
+      const supLegacyDl = createGatewaySupervisor({
+        manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+        currentDir: initOta,
+        stateDir: path.join(rootOta, 'state-legacy-dl'),
+        currentSha: '4'.repeat(64),
+        pollIntervalMs: 0,
+        rollingProxy: true,
+        proxyHost: '127.0.0.1',
+        proxyPort: 0,
+        healthProbeImpl: async () => ({ ok: true }),
+        fetchImpl: makeFetchMock(() => ({ version: '0.0.9-legacy', sha256: legacySha, bundleUrl: 'bundle.bin' }), () => legacyBuf),
+        spawnImpl: mockSpawn,
+        logger: { log() {}, warn() {}, error() {} },
+      });
+      try {
+        supLegacyDl.start();
+        assert.equal(await supLegacyDl.waitForReady(3000), true);
+        const spawnsAfterBoot = mockProcs.length;
+        assert.equal(spawnsAfterBoot, spawnCountBefore + 1);
+        const legacyRes = await supLegacyDl.checkForUpdate();
+        assert.equal(legacyRes.ok, false);
+        assert.equal(legacyRes.rolledBack, true);
+        assert.equal(legacyRes.failedSha, legacySha);
+        assert.equal(mockProcs.length, spawnsAfterBoot, 'incompatible legacy bundle must NEVER be spawned under rollingProxy');
+        await supLegacyDl.stop();
+      } finally {
+        await supLegacyDl.stop().catch(() => {});
+      }
+
       await supOta.stop();
     } finally {
       await supOta.stop().catch(() => {});

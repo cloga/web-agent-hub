@@ -203,21 +203,15 @@ export function createGatewaySupervisor({
 
   function buildChildEnv({ sha = activeSha, version = activeVersion, standby = false } = {}) {
     const resolvedExtPort = edgeProxy?.getAddress()?.port || proxyPort;
-    const baseEnv = {
-      ...env,
-      STACKCHAN_SUPERVISED: '1',
-      STACKCHAN_BUNDLE_SHA: sha,
-      STACKCHAN_UPDATE_STATUS: JSON.stringify({ ...updateStatus, currentVersion: version, currentSha: sha }),
-    };
+    const childUpdateStatus = standby
+      ? { ...updateStatus, state: 'updated', currentVersion: version, currentSha: sha, lastUpdatedAt: new Date().toISOString(), lastError: null, failedSha: '', deferredReasons: [] }
+      : { ...updateStatus, currentVersion: version, currentSha: sha };
+    const baseEnv = { ...env, STACKCHAN_SUPERVISED: '1', STACKCHAN_BUNDLE_SHA: sha, STACKCHAN_UPDATE_STATUS: JSON.stringify(childUpdateStatus) };
     if (!useRollingProxy) return baseEnv;
     return {
-      ...baseEnv,
-      STACKCHAN_HOST: '127.0.0.1',
-      STACKCHAN_PORT: '0',
-      STACKCHAN_EXTERNAL_HOST: String(proxyHost || '127.0.0.1'),
-      STACKCHAN_EXTERNAL_PORT: String(resolvedExtPort),
-      STACKCHAN_PROXY_SECRET: proxySecret,
-      ...(standby ? { STACKCHAN_ROLLING_STANDBY: '1' } : { STACKCHAN_ROLLING_STANDBY: '0' }),
+      ...baseEnv, STACKCHAN_HOST: '127.0.0.1', STACKCHAN_PORT: '0',
+      STACKCHAN_EXTERNAL_HOST: String(proxyHost || '127.0.0.1'), STACKCHAN_EXTERNAL_PORT: String(resolvedExtPort),
+      STACKCHAN_PROXY_SECRET: proxySecret, STACKCHAN_ROLLING_STANDBY: standby ? '1' : '0',
     };
   }
 
@@ -564,6 +558,12 @@ export function createGatewaySupervisor({
       const nextVersion = String(manifest.version || activeVersion).trim();
       unpackGatewayBundle(bundleBuf, releaseDir);
       if (stopping) return { ok: false, updated: false, reason: 'stopping' };
+      if (useRollingProxy && !supportsRollingProxyRelease(releaseDir)) {
+        failedSha = remoteSha;
+        syncStatus({ state: 'rolled_back', lastError: 'Downloaded release incompatible with rollingProxy IPC' });
+        logger.warn?.(`[stackchan-supervisor] ${updateStatus.lastError}`);
+        return { ok: false, updated: false, rolledBack: true, failedSha: remoteSha, error: updateStatus.lastError };
+      }
 
       if (useRollingProxy && proxyStartPromise) await proxyStartPromise;
       if (useRollingProxy && child) {
@@ -633,18 +633,12 @@ export function createGatewaySupervisor({
         const oldChild = child;
         standbyChild = null;
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
-        activeOtaDownloads = 0;
-        resolveOtaDrainWaiters();
+        activeOtaDownloads = 0; resolveOtaDrainWaiters();
         previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
-        activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion;
-        pendingUpgrade = true;
-        child = greenProc;
-        activeChildPort = warm.port;
-        spawnedAt = Date.now();
+        activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; failedSha = ''; pendingUpgrade = true;
+        child = greenProc; activeChildPort = warm.port; spawnedAt = Date.now();
         edgeProxy?.setTarget({ host: '127.0.0.1', port: warm.port });
-        armHealthyTimer(greenProc);
-        attachActiveChildHandlers(greenProc);
-        greenProc.off?.('exit', onGreenEarlyExit);
+        armHealthyTimer(greenProc); attachActiveChildHandlers(greenProc); greenProc.off?.('exit', onGreenEarlyExit);
         syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null, deferredReasons: [] });
         logger.log?.(`[stackchan-supervisor] blue-green cutover -> ${activeSha.slice(0, 12)} (127.0.0.1:${warm.port}); draining previous child`);
         await stopProcGracefully(oldChild, { sendDrainFirst: true });
