@@ -59,7 +59,12 @@ test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEnd
   const store = new MemoryStore();
   await store.saveDeviceRegistry(undefined, {
     devices: {
-      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
+      'stackchan-alpha': {
+        deviceId: 'stackchan-alpha',
+        hostId: 'host-alpha',
+        kind: 'stackchan',
+        authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
+      },
     },
   });
   await store.saveCapabilityVault(undefined, {

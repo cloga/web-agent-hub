@@ -44,6 +44,7 @@ const CAPABILITY_KEY_TEMPLATES = Object.freeze({
 
 const derivedKeyCache = new Map();
 const vaultReadCache = new WeakMap();
+const vaultCacheGeneration = new WeakMap();
 
 function resolveVaultCacheTtlMs(env = process.env, explicitTtlMs = undefined) {
   const raw = explicitTtlMs !== undefined ? explicitTtlMs : env?.HUB_VAULT_CACHE_TTL_MS;
@@ -55,18 +56,22 @@ function resolveVaultCacheTtlMs(env = process.env, explicitTtlMs = undefined) {
 
 function invalidateVaultCache(store) {
   if (store && typeof store === 'object') {
+    vaultCacheGeneration.set(store, (vaultCacheGeneration.get(store) || 0) + 1);
     vaultReadCache.delete(store);
   }
 }
 
 async function readVaultWithCache(store, { env = process.env, now = Date.now(), ttlMs, bypassCache = false } = {}) {
   const effectiveTtl = bypassCache ? 0 : resolveVaultCacheTtlMs(env, ttlMs);
-  const storeVersion = store?._capabilityVaultVersion;
-  if (effectiveTtl > 0 && store && typeof store === 'object') {
+  const canCache = effectiveTtl > 0 && store && typeof store === 'object';
+  const versionBefore = store?._capabilityVaultVersion;
+  const genBefore = canCache ? (vaultCacheGeneration.get(store) || 0) : 0;
+  if (canCache) {
     const cached = vaultReadCache.get(store);
     if (
       cached
-      && cached.storeVersion === storeVersion
+      && cached.storeVersion === versionBefore
+      && cached.generation === genBefore
       && (now - cached.fetchedAt) >= 0
       && (now - cached.fetchedAt) < effectiveTtl
     ) {
@@ -74,11 +79,16 @@ async function readVaultWithCache(store, { env = process.env, now = Date.now(), 
     }
   }
   const snapshot = await store.getCapabilityVault();
-  if (effectiveTtl > 0 && store && typeof store === 'object') {
+  if (
+    canCache
+    && store._capabilityVaultVersion === versionBefore
+    && (vaultCacheGeneration.get(store) || 0) === genBefore
+  ) {
     vaultReadCache.set(store, {
       snapshot,
       fetchedAt: now,
-      storeVersion: store._capabilityVaultVersion,
+      storeVersion: versionBefore,
+      generation: genBefore,
     });
   }
   return snapshot;

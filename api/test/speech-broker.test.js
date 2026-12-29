@@ -825,10 +825,15 @@ test('Token: issues Volcengine Realtime ASR credential only to authorized speech
   const store = await makeConfiguredVaultStore(env, {
     volcengine: { apiKey: 'volc-rt-fixture-key', realtimeModel: 'seed-asr-realtime-2.5-261225' },
   });
-  // Register host-alpha as owning a StackChan speech device
+  // Register host-alpha as owning an owner-authorized StackChan speech device
   await store.saveDeviceRegistry(undefined, {
     devices: {
-      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
+      'stackchan-alpha': {
+        deviceId: 'stackchan-alpha',
+        hostId: 'host-alpha',
+        kind: 'stackchan',
+        authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
+      },
     },
   });
 
@@ -853,13 +858,63 @@ test('Token: issues Volcengine Realtime ASR credential only to authorized speech
   );
   assert.equal(allowlistedRes.status, 200);
 
-  // Ordinary coding host without speech gateway capability or device record -> 403
+  // Ordinary coding host without speech gateway capability or authorized device grant -> 403
   const codingHostRes = await handlePostSpeechToken(
     makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
     { store, env },
   );
   assert.equal(codingHostRes.status, 403);
   assert.equal(codingHostRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Self-registering via POST /api/devices/heartbeat CANNOT escalate an ordinary host into Volcengine token access
+  const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+  const selfHb = await recordDeviceHeartbeat(store, { hostId: 'host-coding-only', body: {} });
+  assert.equal(selfHb.ok, true);
+  const afterSelfHbRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(afterSelfHbRes.status, 403);
+  assert.equal(afterSelfHbRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Owner-managed agentNode with adapterType='stackchan-gateway' OR capabilities.speechGateway persists & authorizes
+  const crypto = require('node:crypto');
+  const sha = (s) => `sha256:${crypto.createHash('sha256').update(s).digest('hex')}`;
+  const savedCapNode = await store.saveAgentNode({
+    agentId: 'host-speech-cap',
+    displayName: 'Speech Cap Node',
+    adapterType: 'dsh',
+    capabilities: { speechGateway: true, speechToken: true },
+    tokenHash: sha('speech-cap-secret'),
+    allowedMembers: ['owner'],
+  });
+  assert.equal(savedCapNode.capabilities?.speechGateway, true);
+  assert.equal(savedCapNode.capabilities?.speechToken, true);
+  const capNodeRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'speech-cap-secret', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(capNodeRes.status, 200);
+
+  await store.saveAgentNode({
+    agentId: 'host-sc-gw',
+    displayName: 'Dedicated StackChan Gateway',
+    adapterType: 'stackchan-gateway',
+    tokenHash: sha('sc-gw-secret'),
+    allowedMembers: ['owner'],
+  });
+  const gwNodeRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'sc-gw-secret', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(gwNodeRes.status, 200);
+
+  // Host-reported heartbeat capabilities must NEVER persist admin-only speechGateway/speechToken flags
+  const { sanitizeHostCapabilities } = require('../src/lib/cloudAgentSanitizers');
+  const hbCaps = sanitizeHostCapabilities({ speechGateway: true, speechToken: true, sdkAvailable: true });
+  assert.equal(hbCaps.speechGateway, undefined);
+  assert.equal(hbCaps.speechToken, undefined);
+  assert.equal(hbCaps.sdkAvailable, true);
 
   // Browser/member sessions (BOTH guest AND owner!) must NEVER receive permanent Volcengine master apiKey
   const ownerRes = await handlePostSpeechToken(
@@ -890,7 +945,12 @@ test('Token: issues Volcengine Realtime ASR credential only to authorized speech
   });
   await noRtStore.saveDeviceRegistry(undefined, {
     devices: {
-      'stackchan-alpha': { deviceId: 'stackchan-alpha', hostId: 'host-alpha', kind: 'stackchan' },
+      'stackchan-alpha': {
+        deviceId: 'stackchan-alpha',
+        hostId: 'host-alpha',
+        kind: 'stackchan',
+        authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
+      },
     },
   });
   const unavailRes = await handlePostSpeechToken(

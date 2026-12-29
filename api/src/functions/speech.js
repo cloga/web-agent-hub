@@ -237,13 +237,20 @@ async function isAuthorizedVolcengineTokenHost(store, hostAuth, env = process.en
     const registry = await store.getDeviceRegistry().catch(() => null);
     const devices = registry?.value?.devices;
     if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
-      const ownsSpeechDevice = Object.values(devices).some(
-        (record) => record
-          && typeof record === 'object'
-          && record.hostId === hostId
-          && isStackChanKind(record.kind),
-      );
-      if (ownsSpeechDevice) return true;
+      const ownsAuthorizedSpeechDevice = Object.values(devices).some((record) => {
+        if (!record || typeof record !== 'object' || record.hostId !== hostId || !isStackChanKind(record.kind)) {
+          return false;
+        }
+        const grant = record.authorizedGrant;
+        return Boolean(
+          grant
+          && typeof grant === 'object'
+          && typeof grant.memberId === 'string'
+          && grant.memberId.trim()
+          && (grant.allowedHostId || grant.allowedSessionId || grant.createdSessionId),
+        );
+      });
+      if (ownsAuthorizedSpeechDevice) return true;
     }
   }
 

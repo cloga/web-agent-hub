@@ -1421,6 +1421,38 @@ test('Slice 1: Vault 30s TTL read cache avoids redundant store hits, invalidates
   assert.equal(recovered.__speechVaultError, undefined);
   assert.equal(flakyStore.calls, 2);
 
+  // Concurrent delete/write during an in-flight read must NEVER poison the 30s TTL cache with revoked keys
+  const raceStore = new MemoryStore();
+  await upsertCapabilityKey(raceStore, {
+    keyId: 'azure_speech',
+    fields: { key: 'old-revoked-key', region: 'eastus' },
+    updatedBy: 'owner',
+    env,
+    fetchImpl: makeAzureStsOkFetch(),
+  });
+  const origRaceGet = raceStore.getCapabilityVault.bind(raceStore);
+  let releaseFirstRead;
+  let firstReadPaused;
+  const firstReadStarted = new Promise((r) => { firstReadPaused = r; });
+  let pauseOnce = true;
+  raceStore.getCapabilityVault = async () => {
+    const snap = await origRaceGet();
+    if (pauseOnce) {
+      pauseOnce = false;
+      firstReadPaused();
+      await new Promise((r) => { releaseFirstRead = r; });
+    }
+    return snap;
+  };
+  const inFlightRead = resolveSpeechEnvWithVault(raceStore, env, { now: t0 });
+  await firstReadStarted;
+  const delRes = await deleteCapabilityKey(raceStore, { keyId: 'azure_speech', env });
+  assert.equal(delRes.deleted, true);
+  releaseFirstRead();
+  await inFlightRead;
+  const afterRaceRead = await resolveSpeechEnvWithVault(raceStore, env, { now: t0 + 5_000 });
+  assert.equal(afterRaceRead.HUB_AZURE_SPEECH_KEY, undefined, 'revoked key from superseded in-flight read must not poison cache');
+
   // listCapabilityKeys exposes canonical SSOT catalog for Vault UI dropdowns
   const listed = await handleListCapabilityKeys(makeReq({ memberId: 'owner', env }), { store, env });
   assert.equal(listed.status, 200);
