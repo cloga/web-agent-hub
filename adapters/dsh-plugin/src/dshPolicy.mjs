@@ -24,6 +24,10 @@ export function isApprovalOrBoundaryQuestion(question) {
 export const UNATTENDED_AUTOPILOT_QUESTION_REJECTION =
   'Unattended autopilot turn cannot wait for interactive user questions. Pick the safest reversible default, document any assumptions briefly, and continue; only stop with [WORK_ORDER_BLOCKED] if a real L3 approval, credential, or irreversible human boundary blocks progress.';
 
-export function evaluateDshHostActionApproval({ toolName, summary, permissionRequest }) {
+export function evaluateDshHostActionApproval({ toolName, summary, permissionRequest, member }) {
+  if (!member) return 'rejected';
+  const role = String(member.role || '').trim().toLowerCase();
+  const policy = String(member.approvalPolicy || '').trim().toLowerCase();
+  if (role === 'kid' || policy === 'deny_unsafe') return 'rejected';
   return classifyL3ToolApproval({ toolName, summary, permissionRequest }).isL3 ? 'rejected' : 'allowed-once';
 }

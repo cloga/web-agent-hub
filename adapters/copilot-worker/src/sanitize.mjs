@@ -26,14 +26,14 @@ export function extractToolDetail(toolName, rawArgs, fallback = '') {
   const name = String(toolName || '').trim();
   if (name === 'powershell' || name === 'bash' || name === 'shell') {
     detail = String(args.description || args.command || '');
-  } else if (name === 'view' || name === 'edit' || name === 'create') {
-    detail = String(args.path || '');
+  } else if (name === 'view' || name === 'edit' || name === 'create' || name === 'write') {
+    detail = String(args.path || args.fileName || args.filePath || '');
   } else if (name === 'grep' || name === 'rg' || name === 'glob') {
     detail = String(args.pattern || args.path || '');
   } else if (name === 'task_complete') {
     detail = String(args.summary || '');
   } else {
-    for (const key of ['description', 'summary', 'path', 'query', 'command', 'name', 'url']) {
+    for (const key of ['fileName', 'description', 'summary', 'path', 'query', 'command', 'name', 'url']) {
       if (args[key]) {
         detail = String(args[key]);
         break;

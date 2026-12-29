@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from '../../shared/bridge/host-action.mjs';
 import { buildOrdinaryDirectChatTools } from '../../shared/bridge/chief-handoff.mjs';
 import { classifyL3ToolApproval } from '../../shared/l3ToolRisk.mjs';
 import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import { extractToolDetail } from '../src/sanitize.mjs';
+import { createCopilotRunner } from '../src/runner.mjs';
 
 test('run_host_action policy classification & ordinary direct chat tool exposure (#1234)', () => {
   assert.equal(classifyL3ToolApproval({ toolName: 'run_host_action', summary: 'Run ops on dell-7400' }).isL3, true);
@@ -161,3 +165,138 @@ test('WebAgentHubBridge gates host.action_run on fromHub+serverFrame, strips hub
   await bridge.handleEnvelope(envelope, { fromHub: true, serverFrame: true });
   assert.equal(runCalls.length, 1);
 });
+
+test('L3 containment covers Copilot SDK fileName, MCP merge_pull_request, kid/deny_unsafe, real getWorkspaceTree, and forbids non-SDK fallback (#1234 Critic Round 1)', async (t) => {
+  // 1. Copilot SDK PermissionRequestWrite (`fileName`) targeting protected file MUST classify as L3
+  const writeReq = { kind: 'write', fileName: 'AGENTS.md', intention: 'Edit AGENTS.md' };
+  const writeDetail = extractToolDetail('write', writeReq, 'write');
+  assert.equal(writeDetail, 'AGENTS.md');
+  assert.equal(classifyL3ToolApproval({ toolName: 'write', summary: writeDetail, permissionRequest: writeReq }).isL3, true);
+  assert.equal(classifyL3ToolApproval({ toolName: 'write', summary: 'Edit file', permissionRequest: { kind: 'write', fileName: 'config/human-approval-paths.json' } }).isL3, true);
+
+  // 2. DSH / MCP merge_pull_request tool names (with hyphen or underscore prefixes) MUST classify as L3
+  assert.equal(classifyL3ToolApproval({
+    toolName: 'github-mcp-server-merge_pull_request',
+    summary: 'Merge ready PR #123',
+    permissionRequest: { toolName: 'github-mcp-server-merge_pull_request', reason: 'Merge ready PR #123' },
+  }).isL3, true);
+  assert.equal(classifyL3ToolApproval({
+    toolName: 'mcp__github__merge_pull_request',
+    summary: 'Ship PR',
+    permissionRequest: {},
+  }).isL3, true);
+
+  // 3. Copilot runner with non-SDK engine / unavailable SDK MUST fail closed for isHostAction (never fall back to CLI/ACP)
+  const runner = createCopilotRunner({
+    engine: 'cli',
+    copilotBin: 'copilot',
+    ownerOnly: false,
+    sdkLoader: async () => { throw new Error('SDK missing'); },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(() => runner.dispose?.());
+  await assert.rejects(
+    () => runner.runTurn({
+      sessionId: 'hact_1',
+      turnId: 'hact_1',
+      prompt: 'Run check',
+      executionMode: 'hitl',
+      isHostAction: true,
+      workspaceDir: os.tmpdir(),
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      onDelta() {},
+      onTool() {},
+      onApproval: async () => 'allowed-once',
+    }),
+    /1-hop host actions require @github\/copilot-sdk/i,
+  );
+
+  // 4. Bridge uses getWorkspaceTree() for workspaceId + non-owner ACL, rejects unknown workspaceId, and blocks kid/deny_unsafe
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-hac-ws-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const seenDirs = [];
+  const replies = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'host-b',
+    hostToken: 'tok-b',
+    workspacesBaseRoot: os.tmpdir(),
+    getWorkspaceTree: () => [{ workspaceId: 'ws-proj', path: tmpDir }],
+    runner: {
+      async runTurn(ctx) {
+        seenDirs.push(ctx.workspaceDir);
+        return { text: `ran in ${ctx.workspaceDir}` };
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  bridge._hubApiRequest = async (method, url, body) => {
+    replies.push({ method, url, body });
+    return { ok: true, httpStatus: 200, data: { ok: true } };
+  };
+
+  // 4a. Owner with valid workspaceId resolves via getWorkspaceTree()
+  await bridge.handleEnvelope({
+    type: 'host.action_run',
+    hostId: 'host-b',
+    payload: {
+      runId: 'hac_ws_1',
+      prompt: 'Check',
+      workspaceId: 'ws-proj',
+      hopCount: 1,
+      timeoutMs: 10_000,
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  }, { fromHub: true, serverFrame: true });
+  assert.equal(replies.at(-1).body.status, 'completed');
+  assert.equal(seenDirs.at(-1), tmpDir);
+
+  // 4b. Family member with allowed registered workspacePath succeeds
+  await bridge.handleEnvelope({
+    type: 'host.action_run',
+    hostId: 'host-b',
+    payload: {
+      runId: 'hac_ws_2',
+      prompt: 'Check',
+      workspacePath: tmpDir,
+      hopCount: 1,
+      timeoutMs: 10_000,
+      member: { memberId: 'alice', role: 'family', workspaceKey: 'alice' },
+    },
+  }, { fromHub: true, serverFrame: true });
+  assert.equal(replies.at(-1).body.status, 'completed');
+
+  // 4c. Unknown workspaceId is strictly rejected even if workspacePath is also provided
+  await bridge.handleEnvelope({
+    type: 'host.action_run',
+    hostId: 'host-b',
+    payload: {
+      runId: 'hac_ws_3',
+      prompt: 'Check',
+      workspaceId: 'ws-missing',
+      workspacePath: tmpDir,
+      hopCount: 1,
+      timeoutMs: 10_000,
+      member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+    },
+  }, { fromHub: true, serverFrame: true });
+  assert.equal(replies.at(-1).body.status, 'failed');
+  assert.match(replies.at(-1).body.error, /ws-missing/);
+
+  // 4d. kid / deny_unsafe rejected immediately without calling runner
+  const countBeforeKid = seenDirs.length;
+  await bridge.handleEnvelope({
+    type: 'host.action_run',
+    hostId: 'host-b',
+    payload: {
+      runId: 'hac_kid_1',
+      prompt: 'Run shell',
+      hopCount: 1,
+      timeoutMs: 10_000,
+      member: { memberId: 'kiddo', role: 'kid', workspaceKey: 'kiddo', approvalPolicy: 'deny_unsafe' },
+    },
+  }, { fromHub: true, serverFrame: true });
+  assert.equal(seenDirs.length, countBeforeKid);
+  assert.equal(replies.at(-1).body.status, 'failed');
+});
+

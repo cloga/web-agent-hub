@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import { test } from 'node:test';
 import { startRuntime } from '../src/runtime.mjs';
+import { evaluateDshHostActionApproval } from '../src/dshPolicy.mjs';
 
 test('DSH runtime supports isHostAction ephemeral turns with workspace-write, zero hubTools, L3 approval rejection, and non-blocking questions (#1234)', async () => {
   const listeners = new Map();
@@ -127,3 +128,77 @@ test('DSH runtime supports isHostAction ephemeral turns with workspace-write, ze
     await rt.stop();
   }
 });
+
+test('DSH isHostAction aborts stalled whenIdle promptly on timeout/shutdown and blocks kid/MCP merge L3 (#1234 Critic Round 1)', async () => {
+  // 1. Direct policy assertions for kid / deny_unsafe and MCP merge_pull_request
+  assert.equal(evaluateDshHostActionApproval({
+    toolName: 'bash',
+    summary: 'ls',
+    permissionRequest: { command: 'ls' },
+    member: { memberId: 'kiddo', role: 'kid', approvalPolicy: 'deny_unsafe' },
+  }), 'rejected');
+  assert.equal(evaluateDshHostActionApproval({
+    toolName: 'github-mcp-server-merge_pull_request',
+    summary: 'Merge PR #123',
+    permissionRequest: { toolName: 'github-mcp-server-merge_pull_request' },
+    member: { memberId: 'owner', role: 'owner' },
+  }), 'rejected');
+
+  // 2. Stalled agent.whenIdle() aborts promptly when signal fires instead of hanging indefinitely
+  let disposedCount = 0;
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    on() { return () => {}; },
+    agents: {
+      async create(opts) {
+        const agent = {
+          id: opts.sessionId,
+          sessionId: opts.sessionId,
+          session: { id: opts.sessionId, async append() {} },
+          ctx: { tools: { register: () => () => {} }, session: null },
+          tools: { register: () => () => {} },
+          send() {},
+          whenIdle() { return new Promise(() => {}); }, // intentionally never resolves
+        };
+        agent.ctx.session = agent.session;
+        return { agent, async dispose() { disposedCount += 1; } };
+      },
+    },
+  };
+
+  const rt = startRuntime(ctx, {
+    hubUrl: 'https://hub.example',
+    hostId: 'dsh-stall',
+    hostToken: 'tok-dsh',
+    workspacesBaseRoot: os.tmpdir(),
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    WebSocketImpl: class FakeWs { addEventListener() {} close() {} },
+  });
+
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('Host action timed out')), 40);
+    const started = Date.now();
+    await assert.rejects(
+      () => rt.runner.runTurn({
+        sessionId: 'hact_stall_1',
+        hubSessionId: 'hact_stall_1',
+        turnId: 'hact_stall_1',
+        prompt: 'Stall',
+        executionMode: 'hitl',
+        isHostAction: true,
+        member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+        workspaceDir: os.tmpdir(),
+        signal: ac.signal,
+        onDelta() {},
+        onTool() {},
+      }),
+      /timed out|aborted|cancelled/i,
+    );
+    assert.ok(Date.now() - started < 4000, 'stalled DSH host action must abort promptly');
+    assert.equal(disposedCount, 1, 'stalled DSH ephemeral AgentHandle must still be disposed');
+  } finally {
+    await rt.stop();
+  }
+});
+

@@ -22,6 +22,8 @@ function setupEnv(t, overrides = {}) {
       { role: 'owner', memberId: 'owner', displayName: 'Owner', allowedHosts: ['*'], workspaceKey: 'owner' },
       { role: 'family', memberId: 'alice', displayName: 'Alice', allowedHosts: ['host-a', 'host-b'], workspaceKey: 'alice' },
       { role: 'family', memberId: 'bob', displayName: 'Bob', allowedHosts: ['host-a'], workspaceKey: 'bob' },
+      { role: 'kid', memberId: 'kiddo', displayName: 'Kiddo', allowedHosts: ['host-a', 'host-b'], workspaceKey: 'kiddo' },
+      { role: 'family', memberId: 'locked', displayName: 'Locked', allowedHosts: ['host-a', 'host-b'], workspaceKey: 'locked', approvalPolicy: 'deny_unsafe' },
     ]),
     HUB_HOST_TOKENS_JSON: JSON.stringify({
       'host-a': 'tok-a',
@@ -350,3 +352,96 @@ test('inline approval + Decision Inbox approval dispatch server-origin sendToUse
   assert.equal((await store.getSuperMasterRun(created3.jsonBody.runId)).status, 'rejected');
   assert.equal(sentUser.length, 2);
 });
+
+test('host action prevents Owner-approval privilege escalation, blocks kid/deny_unsafe, and syncs Decision Inbox BEFORE broadcasting close (#1234 Critic Round 1)', async (t) => {
+  setupEnv(t);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  const now = Date.now();
+  const { ownerSess, aliceSess } = await seedFixture(store, now);
+  const kidSess = await store.createSession({ hostId: 'host-a', memberId: 'kiddo', title: 'Kid Session', chatPreferences: { executionMode: 'hitl' } });
+  const lockedSess = await store.createSession({ hostId: 'host-a', memberId: 'locked', title: 'Locked Session', chatPreferences: { executionMode: 'hitl' } });
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'tok-a' };
+  const ownerCookie = { cookie: `hub_session=${signSessionToken('owner')}` };
+
+  // 1. kid and deny_unsafe members cannot create host_action runs
+  for (const sess of [kidSess, lockedSess]) {
+    const denied = await handleHostActionCreate({
+      headers: hostAHeaders,
+      params: { hostId: 'host-b' },
+      json: async () => ({ sourceSessionId: sess.sessionId, summary: 'Run bash', task: 'id', hopCount: 0 }),
+    }, { store, sendToGroup: async () => ({ sent: true }), nowImpl: () => now });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.jsonBody.code, 'HOST_ACTION_POLICY_DENIED');
+  }
+
+  // 2. Owner approving non-owner (alice) host_action MUST surface workspacePath/requester in summary AND dispatch with alice's role/workspaceKey (never owner!)
+  const sentUser = [];
+  const aliceReq = await handleHostActionCreate({
+    headers: hostAHeaders,
+    params: { hostId: 'host-b' },
+    json: async () => ({
+      sourceSessionId: aliceSess.sessionId,
+      sourceTurnId: 't_alice',
+      summary: 'Check logs',
+      task: 'Inspect folder',
+      workspaceId: 'ws_proj',
+      workspacePath: '/home/owner/private',
+      hopCount: 0,
+    }),
+  }, { store, sendToGroup: async () => ({ sent: true }), nowImpl: () => now });
+  assert.equal(aliceReq.status, 202);
+  const aliceDec = (await store.getHumanDecisions()).value.items[aliceReq.jsonBody.decisionId];
+  assert.match(aliceDec.summary, /Alice/);
+  assert.match(aliceDec.summary, /ws_proj/);
+  assert.match(aliceDec.summary, /\/home\/owner\/private/);
+
+  const ownerApprove = await handleResolveHumanDecision({
+    headers: ownerCookie,
+    params: { decisionId: aliceReq.jsonBody.decisionId },
+    json: async () => ({ optionId: 'allowed-once' }),
+  }, {
+    sendToGroupImpl: async () => ({ sent: true }),
+    sendToUserImpl: async (args) => { sentUser.push(args); return { sent: true }; },
+  });
+  assert.equal(ownerApprove.status, 200);
+  assert.equal(sentUser.length, 1);
+  assert.equal(sentUser[0].message.payload.member.memberId, 'alice');
+  assert.equal(sentUser[0].message.payload.member.role, 'family');
+  assert.equal(sentUser[0].message.payload.member.workspaceKey, 'alice');
+
+  // 3. Inline approval syncs Decision Inbox to resolved BEFORE broadcasting turn.approval_decision (prevents stale refresh race)
+  const syncRun = await handleHostActionCreate({
+    headers: hostAHeaders,
+    params: { hostId: 'host-b' },
+    json: async () => ({
+      sourceSessionId: ownerSess.sessionId,
+      sourceTurnId: 't_sync',
+      summary: 'Sync check',
+      task: 'Check status',
+      hopCount: 0,
+    }),
+  }, { store, sendToGroup: async () => ({ sent: true }), nowImpl: () => now + 1000 });
+  let decisionStatusAtBroadcast = '';
+  const inlineRes = await resolveHostActionApproval({
+    store,
+    approvalId: syncRun.jsonBody.approvalId,
+    expectedSessionId: ownerSess.sessionId,
+    member: { memberId: 'owner', role: 'owner', allowedHosts: ['*'], workspaceKey: 'owner' },
+    decision: 'allowed-once',
+    fromInbox: false,
+    sendToUser: async () => ({ sent: true }),
+    sendToGroup: async (args) => {
+      if (args.message?.type === EVENT_TYPES.TURN_APPROVAL_DECISION) {
+        const dec = (await store.getHumanDecisions()).value.items[syncRun.jsonBody.decisionId];
+        decisionStatusAtBroadcast = `${dec?.status}:${dec?.wakeStatus}`;
+      }
+      return { sent: true };
+    },
+    nowImpl: () => now + 2000,
+  });
+  assert.equal(inlineRes.ok, true);
+  assert.equal(decisionStatusAtBroadcast, 'resolved:host_synced', 'Decision Inbox must be resolved BEFORE turn.approval_decision broadcast');
+});
+

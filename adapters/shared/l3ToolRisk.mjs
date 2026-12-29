@@ -29,7 +29,7 @@ const SHELL_TOOLS = new Set([
   'run_in_terminal',
 ]);
 
-const PR_MERGE_RE = /\b(?:gh\s+)?pr\s+merge\b|\bmerge_pull_request\b/i;
+const PR_MERGE_RE = /\b(?:gh\s+)?pr\s+merge\b|(?:^|[\s"'`\\/:_-])merge_pull_request(?:$|[\s"'`\\/:_-])/i;
 
 const DESTRUCTIVE_OR_FORCE_RE = new RegExp([
   String.raw`\bgit\s+push\b[^\n;|&]*(?:\s--force(?:-with-lease)?\b|\s-[a-zA-Z]*f\b)`,
@@ -52,7 +52,10 @@ const INSPECTED_KEYS = new Set([
   'path',
   'filePath',
   'file_path',
+  'fileName',
   'targetPath',
+  'toolName',
+  'intention',
   'args',
   'toolArgs',
   'arguments',
@@ -124,7 +127,7 @@ function readCommandText(permissionRequest) {
 }
 
 function readPathText(permissionRequest) {
-  return readNamedStrings(permissionRequest, ['path', 'filePath', 'file_path', 'targetPath']);
+  return readNamedStrings(permissionRequest, ['path', 'filePath', 'file_path', 'fileName', 'targetPath']);
 }
 
 export function classifyL3ToolApproval({ toolName = '', summary = '', permissionRequest = null } = {}) {
@@ -172,6 +175,7 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
     }
 
     const parts = [];
+    if (normalizedTool) parts.push(normalizedTool);
     if (summaryText.trim()) parts.push(summaryText);
     collectStrings(permissionRequest, parts);
     const combined = parts.join('\n');

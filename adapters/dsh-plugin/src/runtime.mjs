@@ -930,9 +930,9 @@ export function createCordisRunner(ctx) {
       }
 
       async function execute() {
-        const hadLiveAgent = !isSuperMasterAsk && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
+        const hadLiveAgent = !isEphemeralTurn && typeof ctx.agents.get === 'function' && Boolean(ctx.agents.get(dshSessionId));
         const openStartedAt = Date.now();
-        const agent = await withAbortSignal(open, isSuperMasterAsk ? signal : undefined).catch((error) => {
+        const agent = await withAbortSignal(open, isEphemeralTurn ? signal : undefined).catch((error) => {
           const err = error instanceof Error ? error : new Error(String(error));
           err.externalSessionId = dshSessionId;
           throw err;
@@ -1260,7 +1260,7 @@ export function createCordisRunner(ctx) {
           } else {
             throw new Error('DSH Agent does not expose followup() or send().');
           }
-          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk, isEnded: () => nativeEnded });
+          activeByQueueKey.set(sessionId, { agent, signal, isSuperMasterAsk: isEphemeralTurn, isEnded: () => nativeEnded });
 
           if (typeof agent.whenIdle === 'function') {
             if (askLifecycle) {
@@ -1270,7 +1270,7 @@ export function createCordisRunner(ctx) {
               // Agent idle can include unrelated work; wait for this prompt's safe terminal boundary instead.
               await Promise.race([nativeSettlement.promise, Promise.resolve().then(() => agent.whenIdle())]);
             } else {
-              await withAbortSignal(() => agent.whenIdle(), isSuperMasterAsk ? signal : undefined);
+              await withAbortSignal(() => agent.whenIdle(), isEphemeralTurn ? signal : undefined);
             }
           }
           if (trackPrompt && !nativeEnded && !signal.aborted) removePendingPrompt();
@@ -1495,7 +1495,7 @@ export function startRuntime(ctx, opts = {}) {
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);
     if (active.isHostAction === true) {
-      const outcome = evaluateDshHostActionApproval({ toolName, summary: formatApprovalReason(req), permissionRequest: { ...req, kind } });
+      const outcome = evaluateDshHostActionApproval({ toolName, summary: formatApprovalReason(req), permissionRequest: { ...req, kind }, member: active.member });
       active.recordApproval?.(outcome, 0);
       return outcome;
     }

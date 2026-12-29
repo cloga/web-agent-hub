@@ -47,29 +47,62 @@ export const hostActionMethods = {
 
     const replyPath = `/api/hosts/action/${encodeURIComponent(runId)}/reply`;
 
-    // Resolve and validate working directory against target host ACL.
+    const memberRole = String(member.role || '').trim().toLowerCase();
+    const memberPolicy = String(member.approvalPolicy || '').trim().toLowerCase();
+    if (memberRole === 'kid' || memberPolicy === 'deny_unsafe') {
+      await this._postHostActionReply(replyPath, {
+        status: 'failed',
+        answer: '',
+        error: '安全策略拦截：当前成员权限策略禁止执行跨机写操作。',
+      });
+      return;
+    }
+
+    // Resolve and validate working directory against target host ACL (matching super-master.mjs).
     let workspaceDir = '';
     const requestedWorkspaceId = String(payload.workspaceId || '').trim();
     const requestedWorkspacePath = String(payload.workspacePath || '').trim();
     try {
+      let memberDefaultDir = '';
+      try {
+        memberDefaultDir = resolveMemberWorkspace(
+          member.workspaceKey || member.memberId || 'owner',
+          this.workspacesMap,
+          this.workspacesBaseRoot,
+        );
+      } catch {}
+
       if (requestedWorkspaceId || requestedWorkspacePath) {
-        const registeredTree = typeof this.listWorkspaceTree === 'function'
-          ? (await Promise.resolve(this.listWorkspaceTree()).catch(() => []))
-          : (Array.isArray(this.workspaceTree) ? this.workspaceTree : []);
-        const allowedPaths = registeredTree.map((ws) => ws && ws.path).filter(Boolean);
+        let registeredTree = [];
+        if (typeof this.getWorkspaceTree === 'function') {
+          try {
+            const tree = await Promise.resolve(this.getWorkspaceTree());
+            if (Array.isArray(tree)) {
+              registeredTree = tree.filter((ws) => ws && typeof ws.path === 'string' && ws.path.trim());
+            }
+          } catch {}
+        } else if (typeof this._getCachedWorkspaceTree === 'function') {
+          try {
+            const tree = this._getCachedWorkspaceTree();
+            if (Array.isArray(tree)) {
+              registeredTree = tree.filter((ws) => ws && typeof ws.path === 'string' && ws.path.trim());
+            }
+          } catch {}
+        }
+        const allowedPaths = [];
+        if (memberDefaultDir) allowedPaths.push(memberDefaultDir);
+        for (const ws of registeredTree) allowedPaths.push(ws.path);
+
         let candidatePath = '';
         if (requestedWorkspaceId) {
-          const matched = registeredTree.find((ws) => ws && String(ws.workspaceId || '').trim() === requestedWorkspaceId);
-          if (matched?.path) {
-            if (requestedWorkspacePath && !samePath(matched.path, requestedWorkspacePath)) {
-              throw new Error('请求的工作区路径与本机已注册工作区不一致。');
-            }
-            candidatePath = matched.path;
-          } else if (requestedWorkspacePath) {
-            candidatePath = requestedWorkspacePath;
-          } else {
-            throw new Error(`未在本机已注册工作区中找到「${requestedWorkspaceId}」。`);
+          const matched = registeredTree.find((ws) => String(ws.workspaceId || '').trim() === requestedWorkspaceId);
+          if (!matched?.path) {
+            throw new Error(`未在本机已注册工作区中找到指定工作区「${requestedWorkspaceId}」，已拦截静默回退。`);
           }
+          if (requestedWorkspacePath && !samePath(matched.path, requestedWorkspacePath)) {
+            throw new Error('请求的工作区路径与本机已注册工作区不一致，已拦截静默回退。');
+          }
+          candidatePath = matched.path;
         } else {
           candidatePath = requestedWorkspacePath;
         }
@@ -81,11 +114,7 @@ export const hostActionMethods = {
           throw new Error(`目标工作目录不存在：${workspaceDir}`);
         }
       } else {
-        workspaceDir = resolveMemberWorkspace(
-          member.workspaceKey || member.memberId || 'owner',
-          this.workspacesMap,
-          this.workspacesBaseRoot,
-        );
+        workspaceDir = memberDefaultDir;
         if (workspaceDir) ensureWorkspaceDir(workspaceDir);
       }
     } catch (err) {
@@ -140,6 +169,7 @@ export const hostActionMethods = {
         },
         onTool: () => {},
         onApproval: async ({ toolName = '', summary = '', permissionRequest = null } = {}) => {
+          if (memberRole === 'kid' || memberPolicy === 'deny_unsafe') return 'rejected';
           const risk = classifyL3ToolApproval({ toolName, summary, permissionRequest });
           if (risk.isL3) return 'rejected';
           return 'allowed-once';

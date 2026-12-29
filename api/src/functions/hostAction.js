@@ -46,6 +46,12 @@ const MAX_INLINE_WAIT_SECONDS = 180;
 const APPROVAL_WAIT_GRACE_MS = 300_000;
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
+function isHostActionPolicyAllowed(member) {
+  if (!member || !member.memberId) return false;
+  if (member.role === ROLES.KID) return false;
+  return String(member.approvalPolicy || '').trim().toLowerCase() !== 'deny_unsafe';
+}
+
 function getQueryParam(request, name) {
   if (request?.query && typeof request.query.get === 'function') return request.query.get(name);
   if (request?.query && typeof request.query === 'object') return request.query[name];
@@ -120,6 +126,9 @@ async function handleHostActionCreate(
   if (!member) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'MEMBER_NOT_FOUND', error: 'Source session member is no longer active.' } };
   }
+  if (!isHostActionPolicyAllowed(member)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'HOST_ACTION_POLICY_DENIED', error: 'Member policy does not permit cross-host write actions.' } };
+  }
 
   const now = nowImpl();
   const targetCheck = await authorizeTargetHostForMember(store, member, targetHostId, workspaceId, now);
@@ -143,8 +152,14 @@ async function handleHostActionCreate(
   const targetDisplayName = targetCheck.merged.displayName || targetHostId;
   const prompt = buildDirectHostActionPrompt({ sourceSession, sourceHostId: hostAuth.hostId, summary, task });
   const approvalTitle = `跨机执行 · ${targetDisplayName}`.slice(0, 120);
-  const taskPreview = task.length > 320 ? `${task.slice(0, 320)}…` : task;
-  const approvalSummary = `${summary}\n\n${taskPreview}`.slice(0, 500);
+  const requesterLabel = cleanSingleLine(member.displayName || member.memberId, 40);
+  const scopeParts = [`发起人：${requesterLabel} (${member.role || 'member'})`];
+  if (workspaceId) scopeParts.push(`workspaceId：${workspaceId}`);
+  if (workspacePath) scopeParts.push(`路径：${workspacePath}`);
+  const headerLine = `${summary}（${scopeParts.join(' · ')}）`;
+  const remainingForTask = Math.max(60, 496 - headerLine.length);
+  const taskPreview = task.length > remainingForTask ? `${task.slice(0, remainingForTask - 1)}…` : task;
+  const approvalSummary = `${headerLine}\n\n${taskPreview}`.slice(0, 500);
 
   let decisionId = '';
   if (typeof store.getHumanDecisions === 'function' && typeof store.saveHumanDecisions === 'function') {
@@ -359,8 +374,8 @@ async function resolveHostActionApproval({
     });
     const wonReject = Boolean(rejected && rejected.rejectNonce === rejectNonce);
     if (wonReject) {
-      await broadcastApprovalClosed();
       await syncDecisionInbox('host_synced');
+      await broadcastApprovalClosed();
     }
     return {
       ok: true,
@@ -371,17 +386,54 @@ async function resolveHostActionApproval({
     };
   }
 
-  // Re-verify target host ACL and online state at approval time before transitioning state.
-  const targetCheck = await authorizeTargetHostForMember(store, member, run.targetHostId, run.workspaceId || '', now);
-  if (!targetCheck.ok) {
+  // Always authorize and execute under the originating requester's identity/role/workspace
+  // (never escalate a non-owner request to an approving Owner's role or workspace).
+  const requester = findMemberById(run.memberId);
+  if (!requester) {
     return {
       ok: false,
-      status: targetCheck.status,
-      code: targetCheck.code,
-      authorized: targetCheck.status !== 403,
+      status: 403,
+      code: 'MEMBER_NOT_FOUND',
+      authorized: false,
       dispatched: false,
-      error: targetCheck.error,
+      error: 'Requesting member is no longer active.',
     };
+  }
+  if (!isHostActionPolicyAllowed(requester) || !isHostActionPolicyAllowed(member)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'HOST_ACTION_POLICY_DENIED',
+      authorized: false,
+      dispatched: false,
+      error: 'Member policy does not permit cross-host write actions.',
+    };
+  }
+
+  // Re-verify target host ACL and online state for the requester (and approver if distinct).
+  const requesterCheck = await authorizeTargetHostForMember(store, requester, run.targetHostId, run.workspaceId || '', now);
+  if (!requesterCheck.ok) {
+    return {
+      ok: false,
+      status: requesterCheck.status,
+      code: requesterCheck.code,
+      authorized: requesterCheck.status !== 403,
+      dispatched: false,
+      error: requesterCheck.error,
+    };
+  }
+  if (member.memberId !== requester.memberId) {
+    const approverCheck = await authorizeTargetHostForMember(store, member, run.targetHostId, run.workspaceId || '', now);
+    if (!approverCheck.ok) {
+      return {
+        ok: false,
+        status: approverCheck.status,
+        code: approverCheck.code,
+        authorized: approverCheck.status !== 403,
+        dispatched: false,
+        error: approverCheck.error,
+      };
+    }
   }
 
   const timeoutSec = Math.max(
@@ -431,10 +483,11 @@ async function resolveHostActionApproval({
     approvedBy: member.memberId,
     approvedAt: nowIso,
     member: {
-      memberId: member.memberId,
-      displayName: member.displayName,
-      role: member.role,
-      workspaceKey: member.workspaceKey,
+      memberId: requester.memberId,
+      displayName: requester.displayName,
+      role: requester.role,
+      workspaceKey: requester.workspaceKey,
+      approvalPolicy: requester.approvalPolicy,
     },
   };
 
@@ -471,8 +524,8 @@ async function resolveHostActionApproval({
     };
   }
 
-  await broadcastApprovalClosed();
   await syncDecisionInbox('host_synced');
+  await broadcastApprovalClosed();
 
   return {
     ok: true,

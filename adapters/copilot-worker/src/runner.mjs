@@ -2061,7 +2061,7 @@ export function createCopilotRunner({
     ])];
     const ownerChief = ctx.isSuperMasterMain === true && ctx.member?.role === 'owner';
     const allowReadonlyDiagnostics = isAsk && ctx.allowReadonlyDiagnostics === true;
-    const allowedHubToolSpecs = (!isNoTools && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
+    const allowedHubToolSpecs = (!isNoTools && !isHostAction && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
       ? ctx.hubTools.filter(({ name }) => (isAsk
         ? (allowReadonlyDiagnostics && isReadonlyDiagnosticTool(name))
         : ((ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
@@ -3476,6 +3476,7 @@ export function createCopilotRunner({
         return { ...res, modelConfirmed: confirmed };
       };
       const restricted = isRestrictedToolMode(effectiveCtx) || effectiveCtx.disableMcp === true || Boolean(effectiveCtx.requiredMcp);
+      const requiresSdk = restricted || effectiveCtx.isHostAction === true;
       const nativeEligible = !effectiveCtx.isSuperMasterAsk && effectiveCtx.nativeContextEligible === true;
       // Re-read the epoch binding: a replacement worker can start before its predecessor drains.
       const bindingKey = effectiveCtx.sessionId;
@@ -3503,7 +3504,7 @@ export function createCopilotRunner({
         writeNativeBinding(bindingKey, '!checkpoint');
         throw nativeFailure('The active Super Master context requires the Copilot SDK; a checkpoint is needed before continuing.');
       }
-      if (engine === 'sdk' || restricted) {
+      if (engine === 'sdk' || requiresSdk) {
         try {
           const { nativeContextCheckpointRequired, ...result } = await runViaSdk(effectiveCtx);
           if (nativeEligible && result.nativeContext) {
@@ -3546,8 +3547,12 @@ export function createCopilotRunner({
             throw failure;
           }
           if (needsNativeResume) throw err;
-          if (restricted) {
-            throw new Error('Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.');
+          if (restricted || effectiveCtx.isHostAction === true) {
+            throw new Error(
+              effectiveCtx.isHostAction === true
+                ? '1-hop host actions require @github/copilot-sdk to enforce L3 permission guards; ACP/CLI fallback is forbidden.'
+                : 'Restricted tool modes require @github/copilot-sdk; ACP/CLI cannot enforce session tool visibility. Install the SDK before retrying.',
+            );
           }
           if (isCopilotRuntimeBin(copilotBin)) {
             throw new Error(
