@@ -140,8 +140,8 @@ test('moderator announces hunter skip and wolf victory without private death cau
   assert.equal(g.channels.public.at(-1).kind, 'moderator');
 });
 
-test('Werewolf public moderator TTS uses the independent narrator voice through the existing endpoint', async () => {
-  const { MODERATOR_VOICE } = require('../src/lib/gameEngine');
+test('Werewolf public moderator TTS uses Volcengine 3.0 narrator primary and maps cleanly to Azure narrator fallback', async () => {
+  const { MODERATOR_VOICE, AZURE_MODERATOR_VOICE } = require('../src/lib/gameEngine');
   const { encryptFields } = require('../src/lib/capabilityVault');
   const previous = process.env.HUB_SESSION_SECRET;
   const previousOwner = process.env.HUB_OWNER_GITHUB_LOGIN;
@@ -152,9 +152,47 @@ test('Werewolf public moderator TTS uses the independent narrator voice through 
   resetStoreForTest(store);
   try {
     const g = game();
-    assert.ok(g.seats.every((seat) => seat.voice !== MODERATOR_VOICE));
+    assert.ok(g.seats.every((seat) => seat.voice !== MODERATOR_VOICE && seat.voice !== AZURE_MODERATOR_VOICE));
     await store.saveGame(g);
+    const entry = engine.projectGameView(g, { viewMode: 'blind' }).channels.public.find((e) => e.kind === 'moderator');
+
+    // 1. Volcengine 3.0 primary path
     await store.saveCapabilityVault(undefined, {
+      keys: {
+        volcengine_speech: {
+          keyId: 'volcengine_speech',
+          encrypted: encryptFields({ apiKey: 'vault-werewolf-volc-key' }, secret),
+          updatedAt: '2026-12-29T04:00:00.000Z',
+          updatedBy: 'owner',
+        },
+      },
+    });
+    let volcUrl = '';
+    let volcBody = null;
+    const volcResult = await gamesApi.handleGameTts({
+      params: { gameId: g.gameId },
+      headers: new Headers({ cookie: `hub_session=${signSessionToken('owner')}` }),
+      async json() { return { text: entry.text, voice: MODERATOR_VOICE }; },
+    }, {
+      env: { HUB_SESSION_SECRET: secret },
+      fetchImpl: async (url, init) => {
+        volcUrl = String(url);
+        volcBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          async text() { return `${JSON.stringify({ audio: Buffer.from([73, 68, 51]).toString('base64') })}\n`; },
+        };
+      },
+    });
+    assert.equal(volcResult.status, 200);
+    assert.equal(volcResult.headers['X-Speech-Provider'], 'volcengine');
+    assert.match(volcUrl, new RegExp(`/api/v3/text-to-speech/${MODERATOR_VOICE}/streaming$`));
+    assert.equal(volcBody.text, entry.text);
+    assert.equal(volcResult.headers['Content-Type'], 'audio/mpeg');
+
+    // 2. Azure-only fallback maps Volcengine MODERATOR_VOICE -> AZURE_MODERATOR_VOICE
+    await store.saveCapabilityVault((await store.getCapabilityVault()).etag, {
       keys: {
         azure_speech: {
           keyId: 'azure_speech',
@@ -164,7 +202,6 @@ test('Werewolf public moderator TTS uses the independent narrator voice through 
         },
       },
     });
-    const entry = engine.projectGameView(g, { viewMode: 'blind' }).channels.public.find((e) => e.kind === 'moderator');
     let ssml = '';
     const result = await gamesApi.handleGameTts({
       params: { gameId: g.gameId },
@@ -178,7 +215,8 @@ test('Werewolf public moderator TTS uses the independent narrator voice through 
       },
     });
     assert.equal(result.status, 200);
-    assert.match(ssml, new RegExp(MODERATOR_VOICE));
+    assert.equal(result.headers['X-Speech-Provider'], 'azure');
+    assert.match(ssml, new RegExp(AZURE_MODERATOR_VOICE));
     assert.ok(ssml.includes(entry.text));
     assert.equal(result.headers['Content-Type'], 'audio/mpeg');
   } finally {

@@ -17,27 +17,16 @@ const GAME_PHASES = Object.freeze({
   FINISHED: 'finished',
 });
 
+const MODERATOR_VOICE = 'multi_female_wenroushunv_v3_uranus_bigtts';
+const gameVoices = require('./gameVoices');
+const { SEAT_VOICE_POOL } = gameVoices;
+
 const GAME_PERSONAS = Object.freeze([
-  { id: 'logic', name: '逻辑派', hint: '善于抓住他人描述的细节矛盾，推理清晰克制', voice: 'zh-CN-YunyangNeural' },
-  { id: 'direct', name: '直球派', hint: '说话爽快直接，想到什么说什么，偶尔容易说漏嘴', voice: 'zh-CN-YunxiNeural' },
-  { id: 'actor', name: '爱演戏', hint: '喜欢故布疑阵、制造悬念，擅长伪装和反问', voice: 'zh-CN-XiaoxiaoNeural' },
-  { id: 'cautious', name: '谨慎派', hint: '描述偏保守宽泛，先听别人说再小心表态', voice: 'zh-CN-YunzeNeural' },
-  { id: 'counter', name: '反咬派', hint: '被怀疑时会果断反击，善于把焦点引向别人', voice: 'zh-CN-XiaoyiNeural' },
-]);
-
-const MODERATOR_VOICE = 'zh-CN-XiaochenNeural';
-const SEAT_VOICE_POOL = Object.freeze([
-  'zh-CN-YunyangNeural',
-  'zh-CN-XiaoyiNeural',
-  'zh-CN-YunxiNeural',
-  'zh-CN-XiaoxiaoNeural',
-  'zh-CN-YunjianNeural',
-  'zh-CN-YunzeNeural',
-]);
-
-const ALLOWED_AZURE_VOICES = Object.freeze([
-  MODERATOR_VOICE,
-  ...SEAT_VOICE_POOL,
+  { id: 'logic', name: '逻辑派', hint: '善于抓住他人描述的细节矛盾，推理清晰克制', voice: 'multi_male_taocheng_v3_uranus_bigtts' },
+  { id: 'direct', name: '直球派', hint: '说话爽快直接，想到什么说什么，偶尔容易说漏嘴', voice: 'multi_male_yangguangqingnian_v3_uranus_bigtts' },
+  { id: 'actor', name: '爱演戏', hint: '喜欢故布疑阵、制造悬念，擅长伪装和反问', voice: 'multi_female_tuanzi_v3_uranus_bigtts' },
+  { id: 'cautious', name: '谨慎派', hint: '描述偏保守宽泛，先听别人说再小心表态', voice: 'multi_female_wenrouxiaoya_v3_uranus_bigtts' },
+  { id: 'counter', name: '反咬派', hint: '被怀疑时会果断反击，善于把焦点引向别人', voice: 'multi_female_chunribu_v3_uranus_bigtts' },
 ]);
 
 function pickSeatVoice(personaName, seatIndex, usedVoices = new Set()) {
@@ -1700,8 +1689,7 @@ module.exports = {
   GAME_PHASES,
   GAME_PERSONAS,
   MODERATOR_VOICE,
-  SEAT_VOICE_POOL,
-  ALLOWED_AZURE_VOICES,
+  ...gameVoices,
   pickSeatVoice,
   WORD_PAIRS,
   DEFAULT_MAX_ROUNDS,

@@ -568,7 +568,7 @@ export function createHubSpeechProvider({
       lastTtsProvider = 'volcengine';
       return streamRes;
     } catch (err) {
-      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
+      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.code === 'SPEECH_NOT_CONFIGURED' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
       throw err;
     }
   }

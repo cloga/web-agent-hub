@@ -109,7 +109,9 @@ test('shared memory tool is readonly and binds its request to the executing turn
   assert.equal(wwRes.game.humanRole, 'seer');
   assert.equal(wwRes.deviceBound, true);
   assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url === '/api/games' && c.body.gameType === 'werewolf' && c.body.humanSeatId === 'seat_1'), true);
-  assert.equal(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'bind_werewolf' && c.body.payload.gameId === 'game_ww_1'), true);
+  const bindCmd = apiCalls.find((c) => c.method === 'POST' && c.url.includes('/api/devices/stackchan-1/command') && c.body.action === 'bind_werewolf');
+  assert.ok(bindCmd && bindCmd.body.payload.gameId === 'game_ww_1');
+  assert.equal(bindCmd.body.payload.preferHubTts, undefined, 'werewolf_start_game must omit preferHubTts so gateway can auto-select direct Volcengine 3.0 streaming');
 
   const statusWw = devTools.find((t) => t.name === 'werewolf_get_status');
   const statusRes = await statusWw.execute({});

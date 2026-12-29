@@ -439,7 +439,6 @@ export function buildDeviceSensoryTools(bridge, {
             gameId: game.gameId,
             autoStep: autoStep !== false,
             seedExisting: false,
-            preferHubTts: true,
           },
         });
         return {
