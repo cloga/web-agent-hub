@@ -197,7 +197,7 @@ Individual WebSocket connections can run in an isolated per-device `echo` or `st
 Run the post-deploy smoke test against a deployed gateway (tokens are read strictly from environment variables and never printed):
 
 ```bash
-STACKCHAN_DEVICE_TOKEN="..." STACKCHAN_OTA_TOKEN="..." \
+STACKCHAN_DEVICE_TOKEN="..." STACKCHAN_CONTROL_TOKEN="..." STACKCHAN_OTA_TOKEN="..." \
   node adapters/stackchan-gateway/scripts/smoke-cloud.mjs \
     --url https://<your-gateway-host> \
     --mode echo \

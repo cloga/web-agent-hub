@@ -320,12 +320,13 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
   // Allow direct private LAN / loopback downloads, or valid short-lived HMAC-signed URLs / otaToken on public or proxied deployments.
   const isPrivateClient = isDirectPrivateLanAppBinRequest(req, otaConfig);
   const hasValidSig = verifyOtaDownloadSignature(reqUrl, otaConfig.otaToken || '');
-  if (!isPrivateClient && !hasValidSig && !checkOtaRequestAuth(req, res, reqUrl, {
-    otaToken: otaConfig.otaToken || '',
-    allowedMacSet: new Set(),
-    logger,
-    endpoint: '/xiaozhi/ota/app.bin',
-  })) return;
+  if (!isPrivateClient && !hasValidSig) {
+    if (!otaConfig.otaToken) {
+      logger?.warn?.(`[stackchan-ota] /xiaozhi/ota/app.bin rejected 403 (non-private or proxied client) from=${client}`);
+      return sendJson(res, 403, { ok: false, error: 'OTA download requires private LAN or signed URL' });
+    }
+    if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken: otaConfig.otaToken, allowedMacSet: new Set(), logger, endpoint: '/xiaozhi/ota/app.bin' })) return;
+  }
   const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
   if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
     logger?.warn?.(`[stackchan-ota] download ${method} /xiaozhi/ota/app.bin from=${client} -> 404 (no cached firmware)`);

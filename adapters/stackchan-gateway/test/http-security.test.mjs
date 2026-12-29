@@ -16,7 +16,7 @@ import {
   isRequestHttps,
   resolveDeviceVisionUrl,
 } from '../src/httpHelpers.mjs';
-import { parseHostHeader } from '../src/httpSecurity.mjs';
+import { isPrivateOrLoopbackHostname, parseHostHeader } from '../src/httpSecurity.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
@@ -59,14 +59,23 @@ function createMockReqRes({ method = 'GET', url = '/health', headers = {}, remot
 test('httpSecurity: detects reverse-proxy headers, blocks spoofed Host headers, and parses HTTPS scheme accurately', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/httpSecurity.mjs'));
 
-  // parseHostHeader strict validation
+  // parseHostHeader strict validation (rejects sub-delims, empty labels, and port 0)
   assert.deepEqual(parseHostHeader('sc.example.com'), { host: 'sc.example.com', hostname: 'sc.example.com' });
   assert.deepEqual(parseHostHeader('192.168.31.150:18790'), { host: '192.168.31.150:18790', hostname: '192.168.31.150' });
   assert.deepEqual(parseHostHeader('sc.example.com:80'), { host: 'sc.example.com', hostname: 'sc.example.com' });
   assert.equal(parseHostHeader('evil.example.com/inject'), null);
   assert.equal(parseHostHeader('user@evil.example.com'), null);
   assert.equal(parseHostHeader('sc.example.com\r\nX-Injected: 1'), null);
+  assert.equal(parseHostHeader('evil.com,gateway.local'), null);
+  assert.equal(parseHostHeader('evil.com;x.local'), null);
+  assert.equal(parseHostHeader('.local'), null);
+  assert.equal(parseHostHeader('..local'), null);
+  assert.equal(parseHostHeader('sc.example.com:0'), null);
+  assert.equal(parseHostHeader('127.0.0.1:0'), null);
   assert.equal(parseHostHeader(''), null);
+  assert.equal(isPrivateOrLoopbackHostname('evil.com,gateway.local'), false);
+  assert.equal(isPrivateOrLoopbackHostname('.local'), false);
+  assert.equal(isPrivateOrLoopbackHostname('gateway.local'), true);
 
   // Reverse proxy header detection (Cloudflare + standard forwarded)
   for (const hdr of [
@@ -127,10 +136,24 @@ test('httpSecurity: detects reverse-proxy headers, blocks spoofed Host headers, 
   );
   assert.equal(
     resolveDeviceVisionUrl(
-      { headers: { host: 'proxy.example.com', 'x-forwarded-proto': 'https' }, socket: { remoteAddress: '127.0.0.1' } },
+      { headers: { host: 'proxy.example.com:443', 'x-forwarded-proto': 'https' }, socket: { remoteAddress: '127.0.0.1' } },
       'https://proxy.example.com/custom/vision/explain',
     ),
     'https://proxy.example.com/custom/vision/explain',
+  );
+  assert.equal(
+    resolveDeviceVisionUrl(
+      { headers: { host: 'gateway.local', 'x-forwarded-proto': 'https' }, socket: { remoteAddress: '192.168.31.80' } },
+      'http://gateway.local/vision/explain',
+    ),
+    'https://gateway.local/vision/explain',
+  );
+  assert.equal(
+    resolveDeviceVisionUrl(
+      { headers: { host: 'evil.com,gateway.local' }, socket: { remoteAddress: '127.0.0.1' } },
+      'http://192.168.31.150:18790/vision/explain',
+    ),
+    'http://192.168.31.150:18790/vision/explain',
   );
   assert.equal(
     resolveDeviceVisionUrl(
@@ -167,10 +190,55 @@ test('reverse-proxy requests on 127.0.0.1 NEVER bypass auth on /ws, /control/*, 
   assert.equal(checkControlRequestAuth(ctrlCall.req, ctrlCall.res, { controlToken: '' }), false);
   assert.equal(ctrlCall.result().statusCode, 403);
 
-  const openGw = createStackChanGateway({ lanUrl: 'http://192.168.31.150:18790' });
+  const openGw = createStackChanGateway({ deviceToken: 'SECRET_DEV_TOK', lanUrl: 'http://192.168.31.150:18790' });
   const otaCall = createMockReqRes({ method: 'GET', url: '/xiaozhi/ota/', headers: cfHeaders, remoteAddress: '127.0.0.1' });
   await openGw.handleHttpRequest(otaCall.req, otaCall.res);
   assert.equal(otaCall.result().statusCode, 403);
+
+  // Loopback + any x-forwarded-* (including proto/prefix/server/client-cert) MUST NOT leak deviceToken on /xiaozhi/ota/
+  for (const extra of [
+    { 'x-forwarded-proto': 'https' },
+    { 'x-forwarded-prefix': '/proxy' },
+    { 'x-forwarded-server': 'edge.example.com' },
+    { 'x-forwarded-client-cert': 'Hash=abc' },
+  ]) {
+    const otaProxyCall = createMockReqRes({
+      method: 'GET',
+      url: '/xiaozhi/ota/',
+      headers: { host: '127.0.0.1:18790', ...extra },
+      remoteAddress: '127.0.0.1',
+    });
+    await openGw.handleHttpRequest(otaProxyCall.req, otaProxyCall.res);
+    assert.equal(otaProxyCall.result().statusCode, 403, `expected 403 for loopback OTA with ${Object.keys(extra)[0]}`);
+    assert.equal(JSON.stringify(otaProxyCall.result().json).includes('SECRET_DEV_TOK'), false);
+  }
+
+  // Non-loopback LAN .local with non-proto x-forwarded-prefix MUST still be rejected 403
+  const lanPrefixCall = createMockReqRes({
+    method: 'GET',
+    url: '/xiaozhi/ota/',
+    headers: { host: 'gateway.local', 'x-forwarded-proto': 'https', 'x-forwarded-prefix': '/p' },
+    remoteAddress: '192.168.31.80',
+  });
+  await openGw.handleHttpRequest(lanPrefixCall.req, lanPrefixCall.res);
+  assert.equal(lanPrefixCall.result().statusCode, 403);
+
+  // /xiaozhi/ota/app.bin with publicBaseUrl and empty otaToken MUST reject even from 127.0.0.1 (no fallback bypass)
+  const pubNoOtaGw = createStackChanGateway({
+    publicBaseUrl: 'https://sc.example.com',
+    getCachedFirmware: () => ({ version: '1.6.2.13', sha256: 'abc', filePath: '/nonexistent' }),
+  });
+  const appBinCall = createMockReqRes({
+    method: 'GET',
+    url: '/xiaozhi/ota/app.bin',
+    headers: { host: '127.0.0.1:18790' },
+    remoteAddress: '127.0.0.1',
+  });
+  await pubNoOtaGw.handleHttpRequest(appBinCall.req, appBinCall.res);
+  assert.equal(appBinCall.result().statusCode, 403);
+
+  // Malformed Host header (evil.com,gateway.local) MUST NOT bypass loopback/LAN auth
+  assert.equal(checkDeviceWsAuth({ headers: { host: 'evil.com,gateway.local' }, socket: { remoteAddress: '127.0.0.1' } }, new URL('http://localhost/ws'), {}), false);
 
   const visionCall = createMockReqRes({
     method: 'POST',

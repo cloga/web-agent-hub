@@ -24,30 +24,39 @@ export function isPrivateOrLoopbackAddress(remoteAddress) {
   return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
+const STRICT_DNS_OR_IPV4_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+const STRICT_IPV6_BRACKET_RE = /^\[[0-9a-f:]+\]$/i;
+
 export function isPrivateOrLoopbackHostname(hostname) {
   const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!clean) return false;
-  if (clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.lan') || clean.endsWith('.home.arpa')) {
-    return true;
-  }
-  return isPrivateOrLoopbackAddress(clean);
+  if (isPrivateOrLoopbackAddress(clean)) return true;
+  if (!STRICT_DNS_OR_IPV4_RE.test(clean)) return false;
+  return clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.lan') || clean.endsWith('.home.arpa');
 }
 
 export function parseHostHeader(rawHost) {
   const clean = String(rawHost || '').trim();
-  if (!clean || /[\s/?#@\\]/.test(clean)) return null;
+  if (!clean || /[\s/?#@\\,;$`'"<>]/.test(clean)) return null;
+  if (/:0$/.test(clean)) return null;
   try {
     const parsed = new URL(`http://${clean}`);
     if (!parsed.host || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
       return null;
     }
+    if (parsed.port === '0') return null;
+    const rawHostname = parsed.hostname;
+    const isValidHost = rawHostname.startsWith('[')
+      ? STRICT_IPV6_BRACKET_RE.test(rawHostname)
+      : STRICT_DNS_OR_IPV4_RE.test(rawHostname);
+    if (!isValidHost) return null;
     const normalizedInput = clean.toLowerCase();
     const parsedHostLower = parsed.host.toLowerCase();
     // Node strips explicit default :80 from parsed.host on http:// URLs; allow matching either form cleanly.
     const matchesHost = parsedHostLower === normalizedInput
       || (normalizedInput.endsWith(':80') && `${parsedHostLower}:80` === normalizedInput);
     if (!matchesHost) return null;
-    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const hostname = rawHostname.toLowerCase().replace(/^\[|\]$/g, '');
     return { host: parsed.host, hostname };
   } catch {
     return null;
@@ -59,7 +68,7 @@ export function hasReverseProxyHeaders(req, { includeProtoOnly = true } = {}) {
     const key = String(k || '').toLowerCase();
     if (String(v || '').trim().length === 0) return false;
     if (CLIENT_PROXY_HEADERS.has(key)) return true;
-    return includeProtoOnly && key.startsWith('x-forwarded-');
+    return key.startsWith('x-forwarded-') && (includeProtoOnly || key !== 'x-forwarded-proto');
   });
 }
 
@@ -78,9 +87,15 @@ export function isDirectLoopbackRequest(req) {
 }
 
 export function isDirectPrivateLanRequest(req, { allowProtoOnlyHeader = false } = {}) {
-  return isPrivateOrLoopbackAddress(req?.socket?.remoteAddress)
-    && !hasReverseProxyHeaders(req, { includeProtoOnly: !allowProtoOnlyHeader })
-    && hasOnlyPrivateOrLoopbackHostHeader(req);
+  const remoteAddress = String(req?.socket?.remoteAddress || '').trim();
+  if (!isPrivateOrLoopbackAddress(remoteAddress) || !hasOnlyPrivateOrLoopbackHostHeader(req)) {
+    return false;
+  }
+  if (!hasReverseProxyHeaders(req)) return true;
+  if (!allowProtoOnlyHeader || LOOPBACK_ADDRS.has(remoteAddress)) return false;
+  const parsedHost = parseHostHeader(req?.headers?.host);
+  if (!parsedHost || !parsedHost.hostname.endsWith('.local')) return false;
+  return !hasReverseProxyHeaders(req, { includeProtoOnly: false });
 }
 
 export function isPublicOrProxiedRequest(req) {
@@ -112,16 +127,18 @@ export function resolveDeviceVisionUrl(req, fallbackVisionUrl = '') {
   const fallback = String(fallbackVisionUrl || '').trim();
   const parsedHost = parseHostHeader(req?.headers?.host);
   if (parsedHost && !isLoopbackOrUnspecifiedHostname(parsedHost.hostname)) {
+    const proto = isRequestHttps(req) ? 'https' : 'http';
+    const effectiveHost = new URL(`${proto}://${parsedHost.host}`).host;
     if (fallback) {
       try {
         const fbUrl = new URL(fallback);
-        if ((fbUrl.protocol === 'http:' || fbUrl.protocol === 'https:') && fbUrl.host.toLowerCase() === parsedHost.host.toLowerCase()) {
-          return fallback;
+        if ((fbUrl.protocol === 'http:' || fbUrl.protocol === 'https:') && fbUrl.host.toLowerCase() === effectiveHost.toLowerCase()) {
+          const finalProto = proto === 'https' || fbUrl.protocol === 'https:' ? 'https:' : 'http:';
+          return `${finalProto}//${effectiveHost}${fbUrl.pathname}`;
         }
       } catch { /* ignore malformed fallback */ }
     }
-    const proto = isRequestHttps(req) ? 'https' : 'http';
-    return `${proto}://${parsedHost.host}/vision/explain`;
+    return `${proto}://${effectiveHost}/vision/explain`;
   }
   return fallback;
 }
