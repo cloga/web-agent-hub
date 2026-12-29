@@ -86,7 +86,10 @@
   const tabCost = make('button', 'Azure 费用', 'btn-ghost-sm');
   tabCost.type = 'button';
   tabCost.setAttribute('role', 'tab');
-  tabs.append(tabTools, tabHealth, tabCost);
+  const tabVolcCost = make('button', '火山引擎费用', 'btn-ghost-sm');
+  tabVolcCost.type = 'button';
+  tabVolcCost.setAttribute('role', 'tab');
+  tabs.append(tabTools, tabHealth, tabCost, tabVolcCost);
 
   const controls = make('div', '', 'tool-telemetry-controls');
   controls.setAttribute('role', 'group');
@@ -109,6 +112,7 @@
   let activeTab = 'tools';
   let currentHealthHours = 24;
   let currentCostDays = 14;
+  let currentCostProvider = 'azure';
   const buttons = new Map([[24, make('button', '24h', 'btn-ghost-sm')], [168, make('button', '7d', 'btn-ghost-sm')]]);
   for (const [hours, button] of buttons) {
     button.type = 'button';
@@ -133,28 +137,34 @@
   const costDayButtons = new Map([[14, make('button', '14d', 'btn-ghost-sm')], [30, make('button', '30d', 'btn-ghost-sm')]]);
   for (const [days, button] of costDayButtons) {
     button.type = 'button';
-    button.addEventListener('click', () => { void loadCost(days, false); });
+    button.addEventListener('click', () => { void loadCost(days, false, currentCostProvider); });
     costControls.appendChild(button);
   }
   const costRefreshBtn = make('button', '刷新', 'btn-ghost-sm');
   costRefreshBtn.type = 'button';
-  costRefreshBtn.addEventListener('click', () => { void loadCost(currentCostDays, true); });
+  costRefreshBtn.addEventListener('click', () => { void loadCost(currentCostDays, true, currentCostProvider); });
   costControls.appendChild(costRefreshBtn);
 
   function setTab(nextTab) {
     activeTab = nextTab;
     const isTools = nextTab === 'tools';
     const isHealth = nextTab === 'turn-health';
-    const isCost = nextTab === 'cost';
+    const isAzureCost = nextTab === 'cost';
+    const isVolcCost = nextTab === 'volcengine-cost';
+    const isAnyCost = isAzureCost || isVolcCost;
+    if (isAzureCost) currentCostProvider = 'azure';
+    if (isVolcCost) currentCostProvider = 'volcengine';
     tabTools.setAttribute('aria-selected', String(isTools));
     tabTools.setAttribute('aria-pressed', String(isTools));
     tabHealth.setAttribute('aria-selected', String(isHealth));
     tabHealth.setAttribute('aria-pressed', String(isHealth));
-    tabCost.setAttribute('aria-selected', String(isCost));
-    tabCost.setAttribute('aria-pressed', String(isCost));
+    tabCost.setAttribute('aria-selected', String(isAzureCost));
+    tabCost.setAttribute('aria-pressed', String(isAzureCost));
+    tabVolcCost.setAttribute('aria-selected', String(isVolcCost));
+    tabVolcCost.setAttribute('aria-pressed', String(isVolcCost));
     controls.hidden = !isTools;
     healthControls.hidden = !isHealth;
-    costControls.hidden = !isCost;
+    costControls.hidden = !isAnyCost;
   }
   tabTools.addEventListener('click', () => {
     if (activeTab === 'tools') return;
@@ -169,7 +179,12 @@
   tabCost.addEventListener('click', () => {
     if (activeTab === 'cost') return;
     setTab('cost');
-    void loadCost(currentCostDays, false);
+    void loadCost(currentCostDays, false, 'azure');
+  });
+  tabVolcCost.addEventListener('click', () => {
+    if (activeTab === 'volcengine-cost') return;
+    setTab('volcengine-cost');
+    void loadCost(currentCostDays, false, 'volcengine');
   });
 
   function clear() {
@@ -249,9 +264,9 @@
     }
   }
 
-  function renderCostChart(daily, currency, baselineCost, dailyBudget) {
+  function renderCostChart(daily, currency, baselineCost, dailyBudget, { providerLabel = 'Azure', timezone = 'UTC' } = {}) {
     const section = make('section', '', 'cost-trend-section');
-    section.appendChild(make('h3', '每日消费趋势（UTC）'));
+    section.appendChild(make('h3', `每日消费趋势（${timezone}）`));
     if (!Array.isArray(daily) || !daily.length) {
       section.appendChild(make('p', '暂无每日消费数据'));
       return section;
@@ -278,7 +293,7 @@
       class: 'cost-trend-svg',
       viewBox: `0 0 ${viewW} ${viewH}`,
       role: 'img',
-      'aria-label': `近 ${daily.length} 天每日 Azure 消费趋势`,
+      'aria-label': `近 ${daily.length} 天每日 ${providerLabel} 消费趋势`,
     });
     svg.appendChild(makeSvg('line', {
       class: 'cost-axis-line', x1: padL, y1: padT + plotH, x2: viewW - padR, y2: padT + plotH,
@@ -334,9 +349,34 @@
     return section;
   }
 
-  function renderCostUnconfigured(data) {
-    status.textContent = '尚未配置 Azure Cost Management 只读凭据。';
+  function renderCostUnconfigured(data, provider = 'azure') {
+    const isVolc = provider === 'volcengine';
+    status.textContent = isVolc
+      ? '尚未配置火山引擎费用中心只读凭据。'
+      : '尚未配置 Azure Cost Management 只读凭据。';
     const box = make('section', '', 'cost-setup-box');
+    if (isVolc) {
+      box.appendChild(make('h3', '开启每日火山引擎费用监控'));
+      box.appendChild(make('p', '推荐直接在「设置 → 账号与凭证 → 能力密钥库」中填写「火山引擎费用 (Billing OpenAPI)」的 AK/SK（建议授予 BillingReadOnlyAccess 只读权限）：'));
+      const openVaultBtn = make('button', '前往能力密钥库配置', 'btn-ghost-sm');
+      openVaultBtn.type = 'button';
+      openVaultBtn.addEventListener('click', () => {
+        panel.close();
+        document.getElementById('devices-btn')?.click();
+        setTimeout(() => {
+          document.getElementById('tab-btn-auth')?.click();
+          document.getElementById('auth-subtab-vault')?.click();
+        }, 60);
+      });
+      box.appendChild(openVaultBtn);
+      box.appendChild(make('p', '也可在云端应用环境变量中配置：'));
+      const list = make('ul', '', 'cost-setup-list');
+      for (const key of data.setupGuide?.requiredEnvVars || []) list.appendChild(make('li', `${key}（必填）`));
+      for (const key of data.setupGuide?.optionalEnvVars || []) list.appendChild(make('li', `${key}（可选）`));
+      box.appendChild(list);
+      results.appendChild(box);
+      return;
+    }
     box.appendChild(make('h3', '开启每日 Azure 费用监控'));
     box.appendChild(make('p', '在 SWA / Azure Functions 应用设置中配置以下环境变量，并授予目标资源组或订阅的 Cost Management Reader（只读）角色：'));
     const list = make('ul', '', 'cost-setup-list');
@@ -349,16 +389,22 @@
     results.appendChild(box);
   }
 
-  async function loadCost(days, forceRefresh) {
+  async function loadCost(days, forceRefresh, provider = currentCostProvider) {
+    const isVolc = provider === 'volcengine';
+    const providerLabel = isVolc ? '火山引擎' : 'Azure';
     currentCostDays = days;
+    currentCostProvider = isVolc ? 'volcengine' : 'azure';
     clear();
     const controller = new AbortController();
     active = controller;
     for (const [value, button] of costDayButtons) button.setAttribute('aria-pressed', String(days === value));
     costRefreshBtn.disabled = true;
-    status.textContent = forceRefresh ? '正在向 Azure 拉取最新费用趋势…' : '正在读取 Azure 费用遥测…';
+    status.textContent = forceRefresh ? `正在向${providerLabel}拉取最新费用趋势…` : `正在读取${providerLabel}费用遥测…`;
     try {
-      const url = forceRefresh ? `/api/cost-telemetry/refresh?days=${days}` : `/api/cost-telemetry?days=${days}`;
+      const providerParam = isVolc ? '&provider=volcengine' : '';
+      const url = forceRefresh
+        ? `/api/cost-telemetry/refresh?days=${days}${providerParam}`
+        : `/api/cost-telemetry?days=${days}${providerParam}`;
       const res = await fetch(url, {
         method: forceRefresh ? 'POST' : 'GET',
         cache: 'no-store',
@@ -368,18 +414,20 @@
       if (active !== controller || !panel.open) return;
       if (!res.ok) {
         status.textContent = res.status === 401 ? '登录已失效，请重新登录。'
-          : res.status === 403 ? '仅管理员（Owner）可查看 Azure 费用遥测。'
-          : res.status === 429 ? 'Azure Cost Management 接口限流，请稍后再试。'
-          : '暂时无法读取 Azure 费用遥测。';
+          : res.status === 403 ? `仅管理员（Owner）可查看${providerLabel}费用遥测。`
+          : res.status === 429 ? `${providerLabel}费用接口限流，请稍后再试。`
+          : res.status === 502 ? `${providerLabel}费用凭据鉴权或权限失败，请在能力密钥库重新验证。`
+          : `暂时无法读取${providerLabel}费用遥测。`;
         return;
       }
       const data = await res.json();
       if (active !== controller || !panel.open) return;
       if (!data.configured) {
-        renderCostUnconfigured(data);
+        renderCostUnconfigured(data, currentCostProvider);
         return;
       }
-      const cur = data.currency || 'USD';
+      const cur = data.currency || (isVolc ? 'CNY' : 'USD');
+      const timezone = data.timezone || (isVolc ? 'UTC+8' : 'UTC');
       const totals = data.totals || {};
       const health = data.health || { status: 'no_data' };
       const meta = healthMeta[health.status] || healthMeta.no_data;
@@ -411,9 +459,9 @@
       addKpi('30 天预估', money(totals.projectedMonthlyCost, cur));
 
       const svcSection = make('section');
-      svcSection.appendChild(make('h3', '按服务分布'));
+      svcSection.appendChild(make('h3', isVolc ? '按产品分布' : '按服务分布'));
       if (!Array.isArray(data.topServices) || !data.topServices.length) {
-        svcSection.appendChild(make('p', '该周期内无非零服务费用'));
+        svcSection.appendChild(make('p', isVolc ? '该周期内无非零产品费用' : '该周期内无非零服务费用'));
       } else {
         const list = make('ol', '', 'tool-telemetry-leaders');
         for (const row of data.topServices.slice(0, 8)) {
@@ -427,13 +475,13 @@
       results.append(
         badgeRow,
         kpis,
-        renderCostChart(data.daily, cur, health.baselineDailyCost, totals.dailyBudget),
+        renderCostChart(data.daily, cur, health.baselineDailyCost, totals.dailyBudget, { providerLabel, timezone }),
         svcSection,
       );
     } catch (error) {
       if (active !== controller || controller.signal.aborted) return;
-      console.warn('Azure cost telemetry request failed.', error.name);
-      status.textContent = '暂时无法读取 Azure 费用遥测。';
+      console.warn(`${providerLabel} cost telemetry request failed.`, error.name);
+      status.textContent = `暂时无法读取${providerLabel}费用遥测。`;
     } finally {
       if (active === controller) costRefreshBtn.disabled = false;
     }

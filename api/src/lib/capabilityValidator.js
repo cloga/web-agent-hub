@@ -403,12 +403,88 @@ async function validateVolcengineSpeech(
   };
 }
 
+async function validateVolcengineBilling(
+  fields,
+  {
+    fetchImpl = globalThis.fetch,
+    timeoutMs = DEFAULT_VALIDATION_TIMEOUT_MS,
+    now = Date.now(),
+  } = {},
+) {
+  const accessKeyId = String(fields?.accessKeyId || '').trim();
+  const secretAccessKey = String(fields?.secretAccessKey || '').trim();
+  if (!accessKeyId || !secretAccessKey) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_FIELDS',
+      error: '请填写火山引擎 AccessKey ID（accessKeyId）和 SecretAccessKey（secretAccessKey）。',
+    };
+  }
+
+  const rawBudget = String(fields?.dailyBudget || '').trim();
+  if (rawBudget) {
+    const budgetNum = Number(rawBudget);
+    if (!Number.isFinite(budgetNum) || budgetNum <= 0 || budgetNum > 1_000_000) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_FIELDS',
+        error: '日预算告警阈值（dailyBudget）须为大于 0 的数字（单位 CNY）。',
+      };
+    }
+  }
+
+  const { queryVolcengineDailyCosts } = require('./volcengineCostTelemetry');
+  const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_VALIDATION_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(ms);
+  try {
+    await queryVolcengineDailyCosts(
+      { accessKeyId, secretAccessKey },
+      { days: 1, nowMs: now, fetchImpl, signal, limit: 1, maxPages: 1 },
+    );
+    const billingApi = { ok: true, code: 'OK', status: 200, message: '费用中心 ListCostAnalysisOpenApi 鉴权通过' };
+    return {
+      ok: true,
+      verified: {
+        ok: true,
+        checkedAt: new Date(now).toISOString(),
+        capabilities: { billingApi: true },
+        checks: { billingApi },
+      },
+    };
+  } catch (err) {
+    const errCode = String(err?.code || 'UPSTREAM_ERROR');
+    const upstreamCode = String(err?.upstreamCode || '');
+    const httpStatus = Number(err?.httpStatus || 0);
+    let message = '火山引擎费用中心接口验证失败，请检查网络或密钥。';
+    if (errCode === 'AUTH_ERROR') {
+      message = `火山引擎 AK/SK 鉴权或权限失败（${upstreamCode || httpStatus || '403'}），请确认 AK/SK 正确且已授予 BillingReadOnlyAccess 只读权限。`;
+    } else if (errCode === 'RATE_LIMITED') {
+      message = '火山引擎费用中心接口触发限流（429），请稍后重试。';
+    } else if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+      message = `连接火山引擎费用中心超时（>${ms}ms），请稍后重试。`;
+    }
+    const billingApi = { ok: false, code: upstreamCode || errCode, status: httpStatus, message };
+    return {
+      ok: false,
+      status: 422,
+      code: 'CREDENTIAL_VALIDATION_FAILED',
+      error: message,
+      checks: { billingApi },
+    };
+  }
+}
+
 async function validateCapabilityKey(keyId, fields, options = {}) {
   if (keyId === 'azure_speech') {
     return validateAzureSpeech(fields, options);
   }
   if (keyId === 'volcengine_speech') {
     return validateVolcengineSpeech(fields, options);
+  }
+  if (keyId === 'volcengine_billing') {
+    return validateVolcengineBilling(fields, options);
   }
   return { ok: true, verified: null };
 }

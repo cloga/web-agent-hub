@@ -35,6 +35,7 @@ const SPEECH_ENV_KEYS = Object.freeze([
 const CAPABILITY_KEY_TEMPLATES = Object.freeze({
   azure_speech: Object.freeze({ keyId: 'azure_speech', label: 'Azure Speech (TTS / STT)', fields: Object.freeze(['key', 'region', 'defaultVoice', 'defaultLanguage']), secretFields: Object.freeze(['key']) }),
   volcengine_speech: Object.freeze({ keyId: 'volcengine_speech', label: '火山豆包语音 (TTS / ASR)', fields: Object.freeze(['apiKey', 'defaultVoice', 'realtimeModel', 'realtimeEndpoint']), secretFields: Object.freeze(['apiKey']) }),
+  volcengine_billing: Object.freeze({ keyId: 'volcengine_billing', label: '火山引擎费用 (Billing OpenAPI)', fields: Object.freeze(['accessKeyId', 'secretAccessKey', 'dailyBudget']), secretFields: Object.freeze(['secretAccessKey']) }),
   deepseek: Object.freeze({ keyId: 'deepseek', label: 'DeepSeek API', fields: Object.freeze(['apiKey', 'baseUrl']), secretFields: Object.freeze(['apiKey']) }),
 });
 
@@ -428,6 +429,17 @@ async function resolveSpeechEnvWithVault(store, baseEnv = process.env) {
   return overlay;
 }
 
+async function resolveCapabilityKeyFields(store, keyId, env = process.env) {
+  const cleanKeyId = sanitizeKeyId(keyId);
+  if (!cleanKeyId || !store || typeof store.getCapabilityVault !== 'function') return null;
+  const secretMaterial = getVaultSecretMaterial(env);
+  if (!secretMaterial) return null;
+  const current = await store.getCapabilityVault();
+  const entry = normalizeVault(current?.value).keys[cleanKeyId];
+  if (!entry?.encrypted) return null;
+  return decryptFields(entry.encrypted, secretMaterial);
+}
+
 module.exports = {
   CAPABILITY_KEY_TEMPLATES,
   SPEECH_ENV_KEYS,
@@ -440,5 +452,6 @@ module.exports = {
   upsertCapabilityKey,
   testCapabilityKey,
   deleteCapabilityKey,
+  resolveCapabilityKeyFields,
   resolveSpeechEnvWithVault,
 };

@@ -263,11 +263,14 @@ function summarizeDailyCostTrends(rawRows, {
   dailyBudget = null,
   scopeLabel = '',
   currency = 'USD',
+  timezoneOffsetHours = 0,
 } = {}) {
-  const todayStr = formatUtcDate(nowMs);
+  const tzOffsetMs = Number.isFinite(timezoneOffsetHours) ? timezoneOffsetHours * 60 * 60 * 1000 : 0;
+  const formatDay = (ms) => formatUtcDate(ms + tzOffsetMs);
+  const todayStr = formatDay(nowMs);
   const dateList = [];
   for (let offset = days - 1; offset >= 0; offset -= 1) {
-    dateList.push(formatUtcDate(nowMs - offset * DAY_MS));
+    dateList.push(formatDay(nowMs - offset * DAY_MS));
   }
   const dayMap = new Map(dateList.map((date) => [date, { date, cost: 0, partial: date === todayStr }]));
   const serviceTotals = new Map();
@@ -439,6 +442,8 @@ module.exports = {
   CACHE_TTL_MS,
   DEFAULT_DAYS,
   REFRESH_COOLDOWN_MS,
+  parseDailyBudget,
+  roundMoney,
   getAzureCostConfig,
   acquireArmAccessToken,
   buildCostQueryUrl,

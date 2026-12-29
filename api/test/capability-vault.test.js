@@ -380,7 +380,7 @@ test('RBAC: GET/PUT/POST-test/DELETE require Owner role (401 unauthenticated, 40
   assert.equal(listRes.status, 200);
   assert.equal(listRes.headers['Cache-Control'], 'no-store');
   assert.equal(listRes.jsonBody.vaultReady, true);
-  assert.deepEqual(listRes.jsonBody.keys.map((k) => k.keyId), ['azure_speech', 'volcengine_speech', 'deepseek']);
+  assert.deepEqual(listRes.jsonBody.keys.map((k) => k.keyId), ['azure_speech', 'volcengine_speech', 'volcengine_billing', 'deepseek']);
   assert.ok(listRes.jsonBody.keys.every((k) => k.builtIn === true && k.configured === false && k.source === 'none' && k.verified === null));
 });
 
@@ -1311,4 +1311,30 @@ test('Azure Speech device-code flow trusts https://login.microsoft.com/device an
     assert.equal(res.jsonBody.ok, false);
     assert.equal(res.jsonBody.code, 'UNTRUSTED_VERIFICATION_URI');
   }
+});
+
+test('volcengine_billing vault validation rejects invalid credentials and persists verified keys', async () => {
+  const store = new MemoryStore();
+  const env = makeEnv();
+  const missing = await upsertCapabilityKey(store, {
+    keyId: 'volcengine_billing',
+    fields: { accessKeyId: 'AKLT_ONLY' },
+    env,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 400);
+
+  const rejected = await upsertCapabilityKey(store, {
+    keyId: 'volcengine_billing',
+    fields: { accessKeyId: 'AKLT_BAD', secretAccessKey: 'SK_BAD' },
+    env,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      async json() { return { ResponseMetadata: { Error: { Code: 'AccessDenied', Message: 'No billing access' } } }; },
+    }),
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 422);
+  assert.equal(rejected.checks?.billingApi?.ok, false);
 });
