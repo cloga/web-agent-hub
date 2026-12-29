@@ -693,6 +693,32 @@ test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only e
   assert.equal(loopbackPubSummary.lanUrl, '');
   assert.equal(loopbackPubSummary.publicUrl, 'https://pub2.example.com');
 
+  // 5d. When a LAN-only relay is selected in auto mode alongside a pure-cloud primary, the cloud primary receives selected=false (so cloud->auto handoff triggers reboot) while keeping otaStandby=false
+  const cloudPrimaryPlusLanOnly = [
+    { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, publicUrl: 'https://aca.example.com', relayMode: 'auto', preferredRelayHostId: 'home-copilot', lastSeenAt: new Date(now).toISOString() },
+    { deviceId: 'stackchan-home-pc', hostId: 'home-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.80:18790', relayMode: 'auto', preferredRelayHostId: 'home-copilot', lastSeenAt: new Date(now).toISOString() },
+  ];
+  const rCloudInAuto = resolveRelayRoutingForDevice({ devices: cloudPrimaryPlusLanOnly, device: cloudPrimaryPlusLanOnly[0], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  const rLanInAuto = resolveRelayRoutingForDevice({ devices: cloudPrimaryPlusLanOnly, device: cloudPrimaryPlusLanOnly[1], cloudWsUrl: env.HUB_STACKCHAN_CLOUD_WS_URL });
+  assert.equal(rCloudInAuto.selected, false);
+  assert.equal(rCloudInAuto.otaStandby, false);
+  assert.equal(rCloudInAuto.selectedRelayDeviceId, 'stackchan-home-pc');
+  assert.equal(rLanInAuto.selected, true);
+  assert.equal(rLanInAuto.otaStandby, false);
+
+  // 5e. In cloud mode with a pinned publicUrl relay alongside an online canonical cloud primary (no live hw), standby commands route to the pinned publicUrl relay
+  const { selectRelayCommandTargets } = require('../src/lib/deviceRelayProjection');
+  const cloudTargets = selectRelayCommandTargets({
+    existing: { deviceId: 'stackchan', hostId: 'cloud-host', kind: 'stackchan', role: 'device', online: true, connectedHardware: [], desiredConfig: { relayMode: 'cloud', preferredRelayHostId: 'home-dell-7400-copilot' } },
+    siblingRelays: [{ deviceId: 'stackchan-dell-7400', hostId: 'home-dell-7400-copilot', kind: 'stackchan', role: 'relay', online: true, lanUrl: 'http://192.168.31.150:18790', publicUrl: 'https://sc.cloga.cc', connectedHardware: [] }],
+    action: 'get_diagnostics',
+    payload: {},
+    isOnline: (r) => Boolean(r.online),
+    sanitizeDeviceId: (v) => String(v || '').trim(),
+    sanitizeSafeId: (v) => String(v || '').trim(),
+  });
+  assert.deepEqual(cloudTargets, ['stackchan-dell-7400']);
+
   // 6. Orthogonal cloud mode preserves pinned preferredRelayHostId and prefers that host's publicUrl over global cloudWsUrl
   await enqueueDeviceCommand(store, {
     deviceId: 'stackchan-dell-7400',

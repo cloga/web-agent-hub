@@ -547,7 +547,7 @@ function resolveRelayRoutingForDevice({ devices = [], device = null, cloudWsUrl 
       otaStandby = true;
     }
   } else if (!isLanTarget) {
-    selected = target.relayDeviceId ? target.relayDeviceId === device.deviceId : true;
+    selected = (effectiveDevId || effectiveHostId) ? matchesTarget : true;
     otaStandby = false;
   } else {
     selected = false;

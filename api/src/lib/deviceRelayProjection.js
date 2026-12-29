@@ -756,7 +756,7 @@ function selectRelayCommandTargets({
     const prefRelay = prefHost
       ? onlineRelays.find((r) => r.hostId === prefHost || r.deviceId === prefHost)
       : null;
-    if (existingIsRelay && prefRelay) return [prefRelay.deviceId];
+    if (prefRelay && (existingIsRelay || (relayMode === 'cloud' && Boolean(sanitizePublicUrlLocal(prefRelay.publicUrl))))) return [prefRelay.deviceId];
     if (existingIsRelay && relayMode === 'cloud') {
       const pubRelay = onlineRelays.find((r) => Boolean(sanitizePublicUrlLocal(r.publicUrl)));
       if (pubRelay) return [pubRelay.deviceId];
