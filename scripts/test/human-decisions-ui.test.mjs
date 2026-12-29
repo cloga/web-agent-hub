@@ -549,3 +549,151 @@ test('HumanDecisionsUi handles work_order_l3 one-click SHA-bound approval, confl
   assert.deepEqual(h.sidebarSessionClicks.at(-1), 's_readonly_origin');
   assert.equal(h.api.getState().open, false);
 });
+
+test('web/app.js triggers immediate HumanDecisionsUi refresh in showApp() and reset in showLogin()', () => {
+  const appSrc = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+  const showAppMatch = appSrc.match(/function showApp\(\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(showAppMatch, 'showApp() should exist in web/app.js');
+  assert.match(showAppMatch[0], /if\s*\(!embedMode\)\s*\{\s*globalThis\.HumanDecisionsUi\?\.refresh\?\.\(\{\s*silent:\s*true\s*\}\);/);
+
+  const showLoginMatch = appSrc.match(/function showLogin\([^)]*\)\s*\{[\s\S]*?\n  \}/);
+  assert.ok(showLoginMatch, 'showLogin() should exist in web/app.js');
+  assert.match(showLoginMatch[0], /globalThis\.HumanDecisionsUi\?\.reset\?\.\(\);/);
+});
+
+test('HumanDecisionsUi skips hidden/embed refresh, loads immediately when app becomes visible, discards stale refresh after reset, and shows wake feedback', async () => {
+  let fetchCount = 0;
+  let resolveDeferredFetch = null;
+  let mode = 'immediate';
+  const resolvePayloads = new Map([
+    ['dec_wake', { ok: true, writeBackOk: true, turnDispatched: true, sessionWakeStatus: 'dispatched', decision: { decisionId: 'dec_wake', status: 'resolved' } }],
+    ['dec_queue', { ok: true, writeBackOk: true, turnQueued: true, sessionWakeStatus: 'queued', decision: { decisionId: 'dec_queue', status: 'resolved' } }],
+    ['dec_fallback', { ok: true, writeBackOk: true, turnDispatched: false, sessionWakeStatus: 'write_back_only', decision: { decisionId: 'dec_fallback', status: 'resolved' } }],
+  ]);
+
+  const h = createHarness(async (url) => {
+    fetchCount += 1;
+    if (url === '/api/decisions?status=all') {
+      if (mode === 'deferred') {
+        return new Promise((resolve) => {
+          resolveDeferredFetch = () => resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return { ok: true, pendingCount: 9, decisions: [{ decisionId: 'stale', status: 'pending', title: 'Stale' }] };
+            },
+          });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            pendingCount: 3,
+            decisions: [
+              { decisionId: 'dec_wake', title: 'Wake', summary: 'Idle session', status: 'pending', options: [{ id: 'approve', label: '确认批准', style: 'primary' }] },
+              { decisionId: 'dec_queue', title: 'Queue', summary: 'Busy session', status: 'pending', options: [{ id: 'approve', label: '允许继续', style: 'primary' }] },
+              { decisionId: 'dec_fallback', title: 'Fallback', summary: 'Write-back only', status: 'pending', options: [{ id: 'approve', label: '仅记录', style: 'primary' }] },
+            ],
+          };
+        },
+      };
+    }
+    const m = String(url).match(/^\/api\/decisions\/([^/]+)\/resolve$/);
+    if (m && resolvePayloads.has(m[1])) {
+      return { ok: true, status: 200, async json() { return resolvePayloads.get(m[1]); } };
+    }
+    return { ok: false, status: 404, async json() { return { error: 'Not found' }; } };
+  }, { appVisible: false });
+
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetchCount, 0, 'must not fetch while #app-view is hidden before login');
+
+  // Embed mode stays silent even if #app-view is visible
+  const appView = h.documentObj.getElementById('app-view');
+  appView.classList.remove('hidden');
+  h.body.classList.add('embed-mode');
+  await h.api.refresh({ silent: true });
+  assert.equal(fetchCount, 0, 'must not fetch in embed mode');
+
+  // Normal post-login showApp(): immediately fetches and paints topbar badge
+  h.body.classList.remove('embed-mode');
+  await h.api.refresh({ silent: true });
+  assert.equal(fetchCount, 1);
+  assert.equal(h.badge.textContent, '3');
+  assert.equal(h.badge.classList.contains('hidden'), false);
+  assert.equal(h.btn.classList.contains('has-pending'), true);
+
+  // Open drawer and verify wake status feedback copy across dispatched / queued / write_back_only
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_wake')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.text, '已提交决策：确认批准，已自动唤醒原会话 Agent');
+
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_queue')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.text, '已提交决策：允许继续，已排入原会话队列等待 Agent 处理');
+
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_fallback')[0]
+    .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.text, '已提交决策：仅记录（已写入原会话，未自动唤醒）');
+
+  // In-flight refresh resolved AFTER reset() (logout) must be discarded cleanly
+  mode = 'deferred';
+  const inflight = h.api.refresh({ silent: true });
+  assert.ok(resolveDeferredFetch, 'deferred fetch should be in flight');
+  appView.classList.add('hidden');
+  h.api.reset();
+  assert.equal(h.api.getState().open, false);
+  assert.equal(h.api.getState().pendingCount, 0);
+  assert.equal(h.badge.classList.contains('hidden'), true);
+
+  resolveDeferredFetch();
+  await inflight;
+  assert.equal(h.api.getState().pendingCount, 0, 'stale pre-logout response must not overwrite reset state');
+  assert.equal(h.api.getState().decisions.length, 0);
+});
+
+test('HumanDecisionsUi clears state.loading when a silent refresh supersedes an in-flight non-silent refresh', async () => {
+  const resolvers = [];
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  }, { appVisible: false });
+
+  const appView = h.documentObj.getElementById('app-view');
+  appView.classList.remove('hidden');
+
+  // Non-silent open() starts seq=1 (sets state.loading = true)
+  h.api.open();
+  assert.equal(h.api.getState().loading, true);
+  assert.equal(resolvers.length, 1);
+
+  // Overlapping silent refresh starts seq=2 while seq=1 is still in flight
+  const silentPromise = h.api.refresh({ silent: true });
+  assert.equal(resolvers.length, 2);
+
+  // Resolve seq=1 first, then seq=2 (empty list)
+  resolvers[0]({ ok: true, status: 200, async json() { return { ok: true, pendingCount: 1, decisions: [{ decisionId: 'old', status: 'pending', title: 'Old' }] }; } });
+  resolvers[1]({ ok: true, status: 200, async json() { return { ok: true, pendingCount: 0, decisions: [] }; } });
+  await silentPromise;
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getState().loading, false, 'state.loading must clear when superseding silent refresh completes');
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const emptyNode = backdrop.findAll((n) => n.classList.contains('hd-empty'))[0];
+  assert.ok(emptyNode, 'empty state placeholder should render');
+  assert.equal(emptyNode.textContent, '当前没有待你拍板的事项');
+});

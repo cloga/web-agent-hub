@@ -368,7 +368,7 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
     HUB_SESSION_SECRET: 'test-only-decisions-session-secret',
     HUB_MEMBERS_JSON: JSON.stringify([
       { role: 'owner', memberId: 'owner', displayName: 'Owner' },
-      { role: 'family', memberId: 'alice', displayName: 'Alice' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice', allowedHosts: ['host-a'] },
       { role: 'kid', memberId: 'bob', displayName: 'Bob' },
     ]),
     HUB_HOST_TOKENS_JSON: JSON.stringify({
@@ -385,6 +385,13 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   const store = new MemoryStore();
   resetStoreForTest(store);
   t.after(() => resetStoreForTest());
+
+  await store.upsertHost({
+    hostId: 'host-a',
+    displayName: 'Host A',
+    status: 'online',
+    lastSeenAt: new Date().toISOString(),
+  });
 
   await store.createSession({
     sessionId: 'sess_alice',
@@ -494,7 +501,7 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   });
   assert.equal(bobResolve.status, 403);
 
-  // Alice resolves -> 200, writeBackOk: true, exact message written to source session
+  // Alice resolves -> 200, auto-wakes idle source session with exact message & pending turn
   const resolveRes = await handleResolveHumanDecision({
     headers: aliceHeaders,
     params: { decisionId: decId },
@@ -504,6 +511,10 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(resolveRes.jsonBody.ok, true);
   assert.equal(resolveRes.jsonBody.alreadyResolved, false);
   assert.equal(resolveRes.jsonBody.writeBackOk, true);
+  assert.equal(resolveRes.jsonBody.turnDispatched, true);
+  assert.equal(resolveRes.jsonBody.turnQueued, false);
+  assert.equal(resolveRes.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.ok(resolveRes.jsonBody.wakeTurnId);
   assert.equal(resolveRes.jsonBody.decision.status, 'resolved');
 
   const msgsAfterFirst = await store.listMessages('sess_alice');
@@ -513,8 +524,15 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
     msgsAfterFirst[0].content,
     '[待你拍板已处理] Merge PR #88 → 确认批准（备注：LGTM） [SHA: 0123456789ab]',
   );
+  const pendingTurnsAfterFirst = await store.listPendingTurns('host-a');
+  assert.equal(pendingTurnsAfterFirst.length, 1);
+  assert.equal(pendingTurnsAfterFirst[0].envelope.type, 'turn.start');
+  assert.equal(
+    pendingTurnsAfterFirst[0].envelope.payload.prompt,
+    '[待你拍板已处理] Merge PR #88 → 确认批准（备注：LGTM） [SHA: 0123456789ab]',
+  );
 
-  // Idempotent double-resolve -> alreadyResolved: true, writeBackOk: false, no duplicate message
+  // Idempotent double-resolve -> alreadyResolved: true, writeBackOk: false, no duplicate message/turn
   const doubleResolve = await handleResolveHumanDecision({
     headers: aliceHeaders,
     params: { decisionId: decId },
@@ -523,9 +541,13 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(doubleResolve.status, 200);
   assert.equal(doubleResolve.jsonBody.alreadyResolved, true);
   assert.equal(doubleResolve.jsonBody.writeBackOk, false);
+  assert.equal(doubleResolve.jsonBody.turnDispatched, false);
+  assert.equal(doubleResolve.jsonBody.turnQueued, false);
+  assert.equal(doubleResolve.jsonBody.sessionWakeStatus, 'skipped');
   assert.equal((await store.listMessages('sess_alice')).length, 1);
+  assert.equal((await store.listPendingTurns('host-a')).length, 1);
 
-  // Member-cookie create + dismiss + write-back
+  // Member-cookie create + dismiss + passive write-back only (no extra Agent turn)
   const memberCreate = await handleCreateHumanDecision({
     headers: aliceHeaders,
     json: async () => ({
@@ -543,9 +565,13 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   assert.equal(dismissRes.status, 200);
   assert.equal(dismissRes.jsonBody.decision.status, 'dismissed');
   assert.equal(dismissRes.jsonBody.writeBackOk, true);
+  assert.equal(dismissRes.jsonBody.turnDispatched, false);
+  assert.equal(dismissRes.jsonBody.turnQueued, false);
+  assert.equal(dismissRes.jsonBody.sessionWakeStatus, 'dismissed');
   const msgsAfterDismiss = await store.listMessages('sess_alice');
   assert.equal(msgsAfterDismiss.length, 2);
   assert.equal(msgsAfterDismiss[1].content, '[待你拍板已处理] Pick icon → 已忽略');
+  assert.equal((await store.listPendingTurns('host-a')).length, 1);
 
   // Resolve after source session is archived still succeeds with writeBackOk: false
   await store.createSession({ sessionId: 'sess_temp_archive', memberId: 'owner', hostId: 'host-a', title: 'Temp Session' });
@@ -566,6 +592,8 @@ test('HTTP routes support host-session create, member ACLs, resolve write-back, 
   });
   assert.equal(orphanResolve.status, 200);
   assert.equal(orphanResolve.jsonBody.writeBackOk, false);
+  assert.equal(orphanResolve.jsonBody.turnDispatched, false);
+  assert.equal(orphanResolve.jsonBody.sessionWakeStatus, 'skipped');
   assert.equal(orphanResolve.jsonBody.decision.status, 'resolved');
 });
 
@@ -719,6 +747,10 @@ test('Phase 1: approvalId/hostId persistence, dedup, member resolve dispatches t
   assert.equal(resolveMember.status, 200);
   assert.equal(resolveMember.jsonBody.approvalDispatched, true);
   assert.equal(resolveMember.jsonBody.writeBackOk, true);
+  assert.equal(resolveMember.jsonBody.turnDispatched, false);
+  assert.equal(resolveMember.jsonBody.turnQueued, false);
+  assert.equal(resolveMember.jsonBody.sessionWakeStatus, 'approval_dispatched');
+  assert.equal((await store.listPendingTurns('host-a')).length, 0);
   assert.equal(dispatched.length, 1);
   assert.equal(dispatched[0].group, 'host:host-a');
   assert.equal(dispatched[0].message.type, 'turn.approval_decision');
@@ -753,6 +785,8 @@ test('Phase 1: approvalId/hostId persistence, dedup, member resolve dispatches t
   );
   assert.equal(resolveUnauthorizedHost.status, 200);
   assert.equal(resolveUnauthorizedHost.jsonBody.approvalDispatched, false);
+  assert.equal(resolveUnauthorizedHost.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_approval_b')).length, 0);
   assert.equal(dispatched.length, 1);
 
   const msgsBeforeSyncClose = await store.listMessages('sess_approval');
@@ -897,4 +931,440 @@ test('Phase 2: Aggregator emits actionable work_order_l3 metadata for awaiting L
   assert.equal(blockedMerge.readOnlyActions, true);
   assert.deepEqual(blockedMerge.options, []);
   assert.equal(blockedMerge.actionTarget, undefined);
+});
+
+test('Standalone decision resolve queues busy sessions, enforces host ACLs, supports relayOnly, and falls back on transient queue errors', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-decisions-wake-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice', allowedHosts: ['host-a'] },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'host-a': 'token-a',
+      'host-b': 'token-b',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.createSession({
+    sessionId: 'sess_busy',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Busy Feature Session',
+  });
+  await store.updateSession('sess_busy', {
+    queueActiveTurns: {
+      t_running_1: {
+        hostId: 'host-a',
+        memberId: 'alice',
+        startedAt: new Date().toISOString(),
+      },
+    },
+  });
+  await store.createSession({
+    sessionId: 'sess_forbidden_host',
+    memberId: 'alice',
+    hostId: 'host-b',
+    title: 'Revoked Host Session',
+  });
+  await store.createSession({
+    sessionId: 'sess_fallback',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Fallback Session',
+  });
+  await store.createSession({
+    sessionId: 'sess_relay',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Relay Session',
+    relayOnly: true,
+  });
+
+  const aliceHeaders = { cookie: `hub_session=${signSessionToken('alice')}` };
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' };
+  const hostBHeaders = { 'x-hub-host-id': 'host-b', 'x-hub-host-token': 'token-b' };
+
+  // 1. Busy session: queues safely behind active turn without duplicating static message
+  const busyDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_busy',
+      title: 'Deploy canary',
+      summary: 'Wait for current turn then proceed',
+      options: [{ id: 'go', label: '允许发布', style: 'primary' }],
+    }),
+  });
+  assert.equal(busyDec.status, 201);
+  const busyResolve = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: busyDec.jsonBody.decision.decisionId },
+    json: async () => ({ optionId: 'go', note: '先灰度 10%' }),
+  });
+  assert.equal(busyResolve.status, 200);
+  assert.equal(busyResolve.jsonBody.writeBackOk, true);
+  assert.equal(busyResolve.jsonBody.turnQueued, true);
+  assert.equal(busyResolve.jsonBody.turnDispatched, false);
+  assert.equal(busyResolve.jsonBody.sessionWakeStatus, 'queued');
+  assert.ok(busyResolve.jsonBody.wakeTurnId);
+  const busySessionAfter = await store.getSession('sess_busy');
+  assert.equal(busySessionAfter.queuedTurns.length, 1);
+  assert.equal(
+    busySessionAfter.queuedTurns[0].prompt,
+    '[待你拍板已处理] Deploy canary → 允许发布（备注：先灰度 10%）',
+  );
+  assert.equal(
+    busySessionAfter.queuedTurns[0].clientItemId,
+    `decision_${busyDec.jsonBody.decision.decisionId}`,
+  );
+  assert.equal((await store.listMessages('sess_busy')).length, 0);
+  assert.equal((await store.listPendingTurns('host-a')).length, 0);
+
+  // 2. Unauthorized host ACL (403): fail-closed, never bypasses ACL to write message or dispatch turn
+  const forbiddenDec = await handleCreateHumanDecision({
+    headers: hostBHeaders,
+    json: async () => ({
+      sessionId: 'sess_forbidden_host',
+      title: 'Run on revoked host',
+      summary: 'Alice no longer has access to host-b',
+    }),
+  });
+  assert.equal(forbiddenDec.status, 201);
+  const forbiddenResolve = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: forbiddenDec.jsonBody.decision.decisionId },
+    json: async () => ({ optionId: 'approve' }),
+  });
+  assert.equal(forbiddenResolve.status, 200);
+  assert.equal(forbiddenResolve.jsonBody.writeBackOk, false);
+  assert.equal(forbiddenResolve.jsonBody.turnDispatched, false);
+  assert.equal(forbiddenResolve.jsonBody.turnQueued, false);
+  assert.equal(forbiddenResolve.jsonBody.sessionWakeStatus, 'forbidden');
+  assert.match(forbiddenResolve.jsonBody.wakeError || '', /Host not permitted/i);
+  assert.equal((await store.listMessages('sess_forbidden_host')).length, 0);
+  assert.equal((await store.listPendingTurns('host-b')).length, 0);
+
+  // 3. Transient queue error (e.g. queue full 409 / 503): gracefully falls back to passive transcript write-back
+  const fallbackDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_fallback',
+      title: 'Queue busy fallback',
+      summary: 'Test graceful degradation',
+    }),
+  });
+  assert.equal(fallbackDec.status, 201);
+  const fallbackResolve = await handleResolveHumanDecision(
+    {
+      headers: aliceHeaders,
+      params: { decisionId: fallbackDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => ({
+        status: 409,
+        jsonBody: { error: 'Session queue is full (20 messages).' },
+      }),
+    },
+  );
+  assert.equal(fallbackResolve.status, 200);
+  assert.equal(fallbackResolve.jsonBody.writeBackOk, true);
+  assert.equal(fallbackResolve.jsonBody.turnDispatched, false);
+  assert.equal(fallbackResolve.jsonBody.turnQueued, false);
+  assert.equal(fallbackResolve.jsonBody.sessionWakeStatus, 'write_back_only');
+  assert.match(fallbackResolve.jsonBody.wakeError || '', /queue is full/i);
+  const fallbackMsgs = await store.listMessages('sess_fallback');
+  assert.equal(fallbackMsgs.length, 1);
+  assert.equal(fallbackMsgs[0].content, '[待你拍板已处理] Queue busy fallback → 确认批准');
+
+  // 4. Pure Relay session: reports dispatched via relay without writing cloud transcript messages
+  const relayDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_relay',
+      title: 'Relay decision',
+      summary: 'Wake local relay session',
+    }),
+  });
+  assert.equal(relayDec.status, 201);
+  const relayCalls = [];
+  const relayResolve = await handleResolveHumanDecision(
+    {
+      headers: aliceHeaders,
+      params: { decisionId: relayDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async (req, body) => {
+        relayCalls.push({ sessionId: req.params.sessionId, body });
+        return {
+          status: 202,
+          jsonBody: {
+            queued: true,
+            relayOnly: true,
+            realtimeDispatched: true,
+            sessionId: 'sess_relay',
+            turnId: 't_relay_wake_1',
+          },
+        };
+      },
+    },
+  );
+  assert.equal(relayResolve.status, 200);
+  assert.equal(relayCalls.length, 1);
+  assert.equal(relayCalls[0].sessionId, 'sess_relay');
+  assert.equal(relayCalls[0].body.prompt, '[待你拍板已处理] Relay decision → 确认批准');
+  assert.equal(relayResolve.jsonBody.writeBackOk, true);
+  assert.equal(relayResolve.jsonBody.turnDispatched, true);
+  assert.equal(relayResolve.jsonBody.turnQueued, false);
+  assert.equal(relayResolve.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(relayResolve.jsonBody.wakeTurnId, 't_relay_wake_1');
+  assert.equal((await store.listMessages('sess_relay')).length, 0);
+
+  // 5. Host absent/disabled at outbox flush: never falsely reports dispatched and never duplicates message
+  await store.createSession({
+    sessionId: 'sess_unregistered_host',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Unregistered Host Session',
+  });
+  const unregDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_unregistered_host',
+      title: 'Missing host record',
+      summary: 'Host removed before resolve',
+    }),
+  });
+  assert.equal(unregDec.status, 201);
+  const unregResolve = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: unregDec.jsonBody.decision.decisionId },
+    json: async () => ({ optionId: 'approve' }),
+  });
+  assert.equal(unregResolve.status, 200);
+  assert.equal(unregResolve.jsonBody.writeBackOk, true);
+  assert.equal(unregResolve.jsonBody.turnDispatched, false);
+  assert.equal(unregResolve.jsonBody.turnQueued, false);
+  assert.equal(unregResolve.jsonBody.sessionWakeStatus, 'write_back_only');
+  assert.match(unregResolve.jsonBody.wakeError || '', /not permitted|authorized/i);
+  assert.equal((await store.listMessages('sess_unregistered_host')).length, 1);
+  assert.equal((await store.listPendingTurns('host-a')).length, 0);
+
+  // 6. Denied queueOutbox alongside queueActiveTurns must NOT falsely report turnDispatched: true
+  await store.createSession({
+    sessionId: 'sess_denied_outbox',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Denied Outbox Session',
+  });
+  const deniedOutboxDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_denied_outbox',
+      title: 'Outbox denied race',
+      summary: 'queueOutbox carries deniedAt while queueActiveTurns still holds turnId',
+    }),
+  });
+  assert.equal(deniedOutboxDec.status, 201);
+  const deniedDecId = deniedOutboxDec.jsonBody.decision.decisionId;
+  const deniedOutboxRes = await handleResolveHumanDecision(
+    {
+      headers: aliceHeaders,
+      params: { decisionId: deniedDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await store.updateSession('sess_denied_outbox', {
+          queueReceipts: [{ memberId: 'alice', clientItemId: `decision_${deniedDecId}`, itemId: 'q_denied_1' }],
+          queueActiveTurns: { t_q_denied_1: { hostId: 'host-a', memberId: 'alice' } },
+          queueOutbox: [{ outboxId: 'ob_1', turnId: 't_q_denied_1', hostId: 'host-a', deniedAt: new Date().toISOString() }],
+          queueError: 'Queued message author is no longer authorized or host is not permitted.',
+        });
+        return { status: 202, jsonBody: { sessionId: 'sess_denied_outbox', queuedTurns: [] } };
+      },
+    },
+  );
+  assert.equal(deniedOutboxRes.status, 200);
+  assert.equal(deniedOutboxRes.jsonBody.turnDispatched, false);
+  assert.equal(deniedOutboxRes.jsonBody.turnQueued, false);
+  assert.equal(deniedOutboxRes.jsonBody.sessionWakeStatus, 'write_back_only');
+  assert.match(deniedOutboxRes.jsonBody.wakeError || '', /not permitted|authorized/i);
+
+  // 7. Passive write-back enforces host ACLs, readonly/verifier roles, inactive project coordinator, and Pure Relay fail-closed
+  const dismissRevokedDec = await handleCreateHumanDecision({
+    headers: hostBHeaders,
+    json: async () => ({
+      sessionId: 'sess_forbidden_host',
+      title: 'Dismiss on revoked host',
+      summary: 'Must not write passive message when host ACL fails',
+    }),
+  });
+  const dismissRevokedRes = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: dismissRevokedDec.jsonBody.decision.decisionId },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(dismissRevokedRes.status, 200);
+  assert.equal(dismissRevokedRes.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_forbidden_host')).length, 0);
+
+  const { VERIFIER_ROLE } = require('../src/lib/superMasterVerifier');
+  await store.createSession({
+    sessionId: 'sess_verifier',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE,
+    title: 'Verifier Audit Session',
+  });
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const verifierDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_verifier',
+      title: 'Dismiss on verifier',
+      summary: 'Verifier archive must stay readonly',
+    }),
+  });
+  const verifierDismissRes = await handleResolveHumanDecision({
+    headers: ownerHeaders,
+    params: { decisionId: verifierDec.jsonBody.decision.decisionId },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(verifierDismissRes.status, 200);
+  assert.equal(verifierDismissRes.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_verifier')).length, 0);
+
+  await store.createSession({
+    sessionId: 'sess_inactive_proj',
+    memberId: 'owner',
+    hostId: 'host-a',
+    sessionRole: 'project_coordinator',
+    projectId: 'proj_gone',
+    title: 'Inactive Project Lead',
+  });
+  const projDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_inactive_proj',
+      title: 'Inactive project decision',
+      summary: 'PROJECT_SESSION_UNAVAILABLE must fail closed',
+    }),
+  });
+  const projRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: projDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => ({
+        status: 409,
+        jsonBody: { error: 'Open the current Project Lead chat before changing its queue.', code: 'PROJECT_SESSION_UNAVAILABLE' },
+      }),
+    },
+  );
+  assert.equal(projRes.status, 200);
+  assert.equal(projRes.jsonBody.writeBackOk, false);
+  assert.equal(projRes.jsonBody.sessionWakeStatus, 'skipped');
+  assert.equal((await store.listMessages('sess_inactive_proj')).length, 0);
+
+  await store.createSession({
+    sessionId: 'sess_relay_lookup_fail',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Host-level Relay Fail-Closed Session',
+  });
+  const relayFailDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_relay_lookup_fail',
+      title: 'Relay lookup failure',
+      summary: 'Transient getHost error must fail closed without cloud transcript write',
+    }),
+  });
+  const origGetHost = store.getHost.bind(store);
+  store.getHost = async () => { throw new Error('storage timeout'); };
+  try {
+    const relayFailRes = await handleResolveHumanDecision(
+      {
+        headers: aliceHeaders,
+        params: { decisionId: relayFailDec.jsonBody.decision.decisionId },
+        json: async () => ({ optionId: 'approve' }),
+      },
+      {
+        enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'Relay host unavailable' } }),
+      },
+    );
+    assert.equal(relayFailRes.status, 200);
+    assert.equal(relayFailRes.jsonBody.writeBackOk, false);
+    assert.equal((await store.listMessages('sess_relay_lookup_fail')).length, 0);
+  } finally {
+    store.getHost = origGetHost;
+  }
+
+  // 8. Coordinator rollover + transient drain 503 detects successor queue item and never writes into archived source
+  await store.createSession({
+    sessionId: 's_sm_old',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    title: 'Super Master Old Phase',
+  });
+  await store.createSession({
+    sessionId: 's_sm_new',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    previousSessionId: 's_sm_old',
+    title: 'Super Master New Phase',
+  });
+  const rolloverDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_sm_old',
+      title: 'Rollover wake test',
+      summary: 'Super Master rolled over before drain failed transiently',
+    }),
+  });
+  const rolloverDecId = rolloverDec.jsonBody.decision.decisionId;
+  const rolloverRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: rolloverDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await store.updateSession('s_sm_old', {
+          archivedAt: new Date().toISOString(),
+          nextSessionId: 's_sm_new',
+          rolloverTargetId: 's_sm_new',
+        });
+        await store.updateSession('s_sm_new', {
+          queueReceipts: [{ memberId: 'owner', clientItemId: `decision_${rolloverDecId}`, itemId: 'q_roll_1' }],
+          queuedTurns: [{ id: 'q_roll_1', prompt: '[待你拍板已处理] Rollover wake test → 确认批准' }],
+        });
+        return { status: 503, jsonBody: { error: 'Transient drain failure' } };
+      },
+    },
+  );
+  assert.equal(rolloverRes.status, 200);
+  assert.equal(rolloverRes.jsonBody.writeBackOk, true);
+  assert.equal(rolloverRes.jsonBody.turnQueued, true);
+  assert.equal(rolloverRes.jsonBody.turnDispatched, false);
+  assert.equal(rolloverRes.jsonBody.sessionWakeStatus, 'queued');
+  assert.equal(rolloverRes.jsonBody.wakeTurnId, 't_q_roll_1');
+  assert.equal((await store.listMessages('s_sm_old')).length, 0);
 });

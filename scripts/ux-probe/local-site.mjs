@@ -24,6 +24,12 @@ export async function serveLocalSite({ bootstrap = false } = {}) {
       const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
       // Chromium may request its default favicon even when no icon link points here.
       if (pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+      // showApp() refreshes the Decision Inbox badge immediately; offline fixtures serve an empty inbox unless mocked by page.route().
+      if (req.method === 'GET' && pathname === '/api/decisions') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, pendingCount: 0, decisions: [] }));
+        return;
+      }
       const name = pathname === '/' ? 'index.html' : pathname.slice(1);
       const file = path.resolve(root, name);
       if (!file.startsWith(`${path.resolve(root)}${path.sep}`)) {

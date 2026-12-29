@@ -1164,6 +1164,7 @@
   function showLogin(mode = 'standard') {
     globalThis.HubToolTelemetry?.reset();
     globalThis.HubTodayView?.reset?.();
+    globalThis.HumanDecisionsUi?.reset?.();
     globalThis.__hubActiveSessionId = '';
     adminConsole.destroyAzureAuthPanel();
     githubAuth?.destroy();
@@ -1441,6 +1442,9 @@
     hideBootView();
     els.loginView.classList.add('hidden');
     els.appView.classList.remove('hidden');
+    if (!embedMode) {
+      globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
+    }
   }
 
   const sidebarCollapse = window.HubSidebarCollapse.createController({
