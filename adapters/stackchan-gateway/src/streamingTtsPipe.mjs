@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { createDownlinkPacer } from './audioCodec.mjs';
-import { isVolcengineTts3Voice } from './volcengineTts3Ws.mjs';
 
 const OGG_CAPTURE = Buffer.from('OggS', 'ascii');
 const OPUS_HEAD = Buffer.from('OpusHead', 'ascii');
@@ -496,7 +495,7 @@ export function canUseBidirectionalTts({ device, speechProvider, audioCodec = nu
   const ttsProv = String(speechProvider.getTtsProvider?.() || '').trim().toLowerCase();
   if (ttsProv === 'azure') return false;
   const effectiveVoice = String(voice || speechProvider.getVoice?.() || '').trim();
-  if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
+  if (effectiveVoice && /^[a-z]{2,3}-[A-Z]{2}-/i.test(effectiveVoice)) return false;
   return true;
 }
 

@@ -1,5 +1,5 @@
 import { parseHubErrorResponse, wrapPcm16AsWav, escapeSsml, buildAzureSsml } from './speechErrors.mjs';
-import { createDirectSpeechClient, inferDirectTtsProvider, isVolcengineTts3Voice } from './directSpeech.mjs';
+import { createDirectSpeechClient, inferDirectTtsProvider } from './directSpeech.mjs';
 import {
   ASR_CIRCUIT_PROVIDERS,
   normalizeAsrCircuitProvider,
@@ -577,10 +577,7 @@ export function createHubSpeechProvider({
     if (!configured || !enableDirectSpeech) return false;
     const explicitVoice = String(voice || activeVoice || '').trim();
     const targetProvider = inferDirectTtsProvider({ provider, voice: explicitVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
-    if (targetProvider !== 'volcengine') return false;
-    const effectiveVoice = explicitVoice || String(capabilitiesCache?.data?.providers?.volcengine?.defaultVoice || '').trim();
-    if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return false;
-    return true;
+    return targetProvider === 'volcengine';
   }
 
   async function openBidirectionalTtsStream({ voice = activeVoice, rate = '', provider = activeTtsProvider, sampleRate = 16000, signal = null } = {}) {
@@ -588,7 +585,6 @@ export function createHubSpeechProvider({
     const effectiveVoice = String(voice || activeVoice || '').trim();
     const targetProvider = inferDirectTtsProvider({ provider, voice: effectiveVoice, defaultProvider: capabilitiesCache?.data?.defaultProvider || '' });
     if (targetProvider !== 'volcengine') return null;
-    if (effectiveVoice && !isVolcengineTts3Voice(effectiveVoice)) return null;
     try {
       const session = await directClient.openVolcengineTts3Bidirectional({ voice: effectiveVoice, rate, sampleRate, signal });
       if (session) lastTtsProvider = 'volcengine';

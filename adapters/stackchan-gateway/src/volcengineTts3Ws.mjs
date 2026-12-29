@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 export const DEFAULT_VOLCENGINE_TTS3_WS_BASE = 'wss://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 export const DEFAULT_VOLCENGINE_TTS3_HTTP_BASE = 'https://voice.cn-beijing.volces.com/api/v3/text-to-speech';
 export const DEFAULT_VOLCENGINE_TTS3_MODEL = 'doubao-seed-tts-3.0';
+export const DEFAULT_VOLCENGINE_TTS3_VOICE = 'multi_female_tuanzi_v3_uranus_bigtts';
 
 const VOLCENGINE_HOST_SUFFIXES = Object.freeze(['.bytedance.com', '.volces.com', '.volcengine.com']);
 const DEFAULT_CONNECT_TIMEOUT_MS = 8_000;
@@ -11,6 +12,13 @@ const DEFAULT_PREWARM_IDLE_TIMEOUT_MS = 25_000;
 
 export function isVolcengineTts3Voice(voice) {
   return /_v3_uranus_/i.test(String(voice || '').trim());
+}
+
+export function resolveVolcengineTts3Voice(voice, fallback = DEFAULT_VOLCENGINE_TTS3_VOICE) {
+  const clean = String(voice || '').trim();
+  if (isVolcengineTts3Voice(clean)) return clean;
+  const cleanFallback = String(fallback || '').trim();
+  return isVolcengineTts3Voice(cleanFallback) ? cleanFallback : DEFAULT_VOLCENGINE_TTS3_VOICE;
 }
 
 function isTrustedVolcengineHost(hostname) {

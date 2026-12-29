@@ -581,7 +581,7 @@
         return 'auto';
       }
       if (azureVoices.some((v) => v.id === id) || /^[a-z]{2,3}-[A-Z]{2}-.*Neural$/i.test(id)) return 'azure';
-      if (volcVoices.some((v) => v.id === id) || /bigtts/i.test(id) || /^(?:BV\d+|zh_(?:female|male)_)/i.test(id)) return 'volcengine';
+      if (volcVoices.some((v) => v.id === id) || /(?:bigtts|_v3_uranus_)/i.test(id) || /^(?:BV\d+|(?:zh|multi)_(?:female|male)_)/i.test(id)) return 'volcengine';
       return activeTts;
     };
     const voiceChoices = [

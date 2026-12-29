@@ -19,14 +19,15 @@
     tts: '语音合成 TTS',
   };
   const VOLCENGINE_VOICES = [
-    { value: '', label: '默认（灿灿 · 温暖自然 · 女）' },
-    { value: 'zh_female_cancan_mars_bigtts', label: '灿灿（温暖自然 · 女）' },
-    { value: 'zh_female_shuangkuaisisi_moon_bigtts', label: '爽快思思（活泼爽朗 · 女）' },
-    { value: 'zh_male_aojiaobazong_moon_bigtts', label: '傲娇霸总（磁性低沉 · 男）' },
-    { value: 'zh_male_shaonianzixin_moon_bigtts', label: '少年梓辛（清澈少年 · 男）' },
-    { value: 'zh_female_linjia_mars_bigtts', label: '邻家女孩（亲切自然 · 女）' },
-    { value: 'zh_male_wennuanahu_moon_bigtts', label: '温暖阿虎（沉稳温暖 · 男）' },
-    { value: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0（自然双语 · 女）' },
+    { value: '', label: '默认（团子 3.0 · 双向流式 · 甜美自然 · 女）' },
+    { value: 'multi_female_tuanzi_v3_uranus_bigtts', label: '团子 3.0（双向流式 · 甜美自然 · 女）' },
+    { value: 'multi_female_wenrouxiaoya_v3_uranus_bigtts', label: '温柔小雅 3.0（双向流式 · 温柔亲切 · 女）' },
+    { value: 'multi_female_wenroushunv_v3_uranus_bigtts', label: '温柔淑女 3.0（双向流式 · 知性大方 · 女）' },
+    { value: 'multi_male_taocheng_v3_uranus_bigtts', label: '小天 3.0（双向流式 · 清朗自然 · 男）' },
+    { value: 'multi_male_yangguangqingnian_v3_uranus_bigtts', label: '阳光青年 3.0（双向流式 · 阳光活力 · 男）' },
+    { value: 'multi_female_chunribu_v3_uranus_bigtts', label: '春日部姐姐 3.0（双向流式 · 活泼陪聊 · 女）' },
+    { value: 'multi_male_kailangdidi_v3_uranus_bigtts', label: '开朗弟弟 3.0（双向流式 · 开朗少年 · 男）' },
+    { value: 'multi_male_jamie_v3_uranus_bigtts', label: 'Jamie 3.0（双向流式 · 美式英语 · 男）' },
   ];
   const VOLCENGINE_REALTIME_MODELS = [
     { value: '', label: '默认（seed-asr-realtime-2.0 · ¥1/小时）' },

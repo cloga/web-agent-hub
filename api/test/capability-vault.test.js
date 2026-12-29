@@ -127,7 +127,7 @@ function makeVolcTtsOkFetch(calls = []) {
       ok: true,
       status: 200,
       async text() {
-        return `${JSON.stringify({ code: 0, data: audio })}\n${JSON.stringify({ code: 20000000, message: 'OK' })}\n`;
+        return `${JSON.stringify({ event: 'ready' })}\n${JSON.stringify({ event: 'audio', audio })}\n${JSON.stringify({ event: 'final' })}\n`;
       },
     };
   };
@@ -721,7 +721,13 @@ test('Volcengine real loopback RFC 6455 WS server + v3 TTS validation: both fail
     assert.equal(bothPass.status, 200);
     assert.deepEqual(bothPass.jsonBody.key.verified.capabilities, { realtimeAsr: true, tts: true });
     assert.equal(ttsCalls.length, 1);
-    assert.equal(ttsCalls[0].init.headers['X-Api-Resource-Id'], 'seed-tts-2.0');
+    // Legacy 2.0 defaultVoice falls back cleanly to canonical 3.0 voice on TTS 3.0 HTTP streaming
+    assert.equal(
+      ttsCalls[0].url,
+      'https://voice.cn-beijing.volces.com/api/v3/text-to-speech/multi_female_tuanzi_v3_uranus_bigtts/streaming',
+    );
+    assert.equal(JSON.parse(ttsCalls[0].init.body).model_id, 'doubao-seed-tts-3.0');
+    assert.equal(ttsCalls[0].init.headers['X-Api-Resource-Id'], undefined);
   } finally {
     await wsServer.close();
   }
