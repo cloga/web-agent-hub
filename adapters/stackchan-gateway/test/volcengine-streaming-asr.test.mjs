@@ -729,4 +729,53 @@ test('noise_suppression self-healing retry on session.failed preserves buffered 
   const store = createAsrTelemetryStore({ maxEntries: 10 });
   recordGatewayAsrTurn(store, { streamRes: res3, transcript: res3.text, sttMs: 120, wavLen: 3244 });
   assert.equal(store.getRecent(1)[0].noiseSuppression, 1);
+
+  // 4. normalizeVolcengineRealtimeConfig is strictly idempotent across double-normalization (manager -> session)
+  for (const input of [
+    {},
+    { noiseSuppression: 'omit' },
+    { noiseSuppression: 'none', model: 'custom-legacy-asr-1.0' },
+    { noiseSuppression: false },
+    { noiseSuppression: '1' },
+    { model: 'custom-legacy-asr-1.0' },
+  ]) {
+    const once = normalizeVolcengineRealtimeConfig(input);
+    const twice = normalizeVolcengineRealtimeConfig(once);
+    assert.deepEqual(twice, once, `normalizeVolcengineRealtimeConfig must be idempotent for ${JSON.stringify(input)}`);
+  }
+
+  // 5. End-to-end manager -> session preserves explicit 'omit' AND omits noise_suppression on non-2.5 runtime auth.model
+  const { FakeWebSocket: OmitWs, instances: omitInstances } = createFakeVolcWebSocketClass();
+  const mgrOmit = createStreamingAsrManager({
+    speechProvider,
+    volcengineConfig: { noiseSuppression: 'omit' },
+    WebSocketImpl: OmitWs,
+  });
+  const sOmit = mgrOmit.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  await flushMicrotasks();
+  omitInstances[0].open();
+  assert.equal('noise_suppression' in omitInstances[0].sent[0].extension.request, false, 'explicit omit must survive manager->session double normalization');
+  sOmit.abort();
+
+  const { FakeWebSocket: Non25Ws, instances: non25Instances } = createFakeVolcWebSocketClass();
+  const mgrNon25 = createStreamingAsrManager({
+    speechProvider: {
+      configured: true,
+      getAsrProvider: () => 'volcengine',
+      issueToken: async () => ({
+        provider: 'volcengine',
+        token: 'volc-key-legacy',
+        endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
+        model: 'custom-legacy-asr-1.0',
+        expiresInSeconds: 600,
+      }),
+    },
+    volcengineConfig: {},
+    WebSocketImpl: Non25Ws,
+  });
+  const sNon25 = mgrNon25.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  await flushMicrotasks();
+  non25Instances[0].open();
+  assert.equal('noise_suppression' in non25Instances[0].sent[0].extension.request, false, 'default config must omit noise_suppression when runtime auth.model is non-2.5');
+  sNon25.abort();
 });

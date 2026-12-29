@@ -77,11 +77,17 @@ export function normalizeVolcengineRealtimeConfig(opts = {}) {
   if (rawNs === 0 || rawNs === false || (typeof rawNs === 'string' && NOISE_OFF_VALUES.has(rawNs.trim().toLowerCase()))) {
     noiseSuppression = 0;
     noiseSuppressionExplicit = true;
-  } else if (rawNs === 1 || rawNs === true || (typeof rawNs === 'string' && NOISE_ON_VALUES.has(rawNs.trim().toLowerCase()))) {
-    noiseSuppression = 1;
-    noiseSuppressionExplicit = true;
   } else if (typeof rawNs === 'string' && NOISE_OMIT_VALUES.has(rawNs.trim().toLowerCase())) {
     noiseSuppression = null;
+    noiseSuppressionExplicit = true;
+  } else if (opts.noiseSuppressionExplicit === true && (rawNs === null || rawNs === undefined)) {
+    noiseSuppression = null;
+    noiseSuppressionExplicit = true;
+  } else if (opts.noiseSuppressionExplicit === false && (rawNs === 1 || rawNs === null || rawNs === undefined)) {
+    noiseSuppression = supportsVolcengineNoiseSuppression(model) ? 1 : null;
+    noiseSuppressionExplicit = false;
+  } else if (rawNs === 1 || rawNs === true || (typeof rawNs === 'string' && NOISE_ON_VALUES.has(rawNs.trim().toLowerCase()))) {
+    noiseSuppression = 1;
     noiseSuppressionExplicit = true;
   }
   const keywords = parseKeywords(opts.keywords);
