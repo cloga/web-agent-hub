@@ -47,10 +47,10 @@ class MemoryStore {
   async saveHumanDecisions(expectedEtag, value) { return this.#saveJsonSlot('humanDecisions', expectedEtag, value); }
   async getCapabilityVault() { return structuredClone(this.#jsonSlots.get('capabilityVault')) || { etag: undefined, value: { keys: {} } }; }
   async saveCapabilityVault(expectedEtag, value) { return this.#saveJsonSlot('capabilityVault', expectedEtag, value) ? (this._capabilityVaultVersion = (this._capabilityVaultVersion || 0) + 1, true) : false; }
+  async getCapabilityUsage(dateKey) { return structuredClone(this.#jsonSlots.get(`capUsage:${dateKey}`)) || { etag: undefined, value: { dateUtc: dateKey, buckets: {} } }; }
+  async saveCapabilityUsage(dateKey, expectedEtag, value) { return this.#saveJsonSlot(`capUsage:${dateKey}`, expectedEtag, value) ? (this._capabilityUsageVersion = (this._capabilityUsageVersion || 0) + 1, true) : false; }
 
-  async getWatchBatchSet(sessionId) {
-    return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined });
-  }
+  async getWatchBatchSet(sessionId) { return structuredClone(this.watchBatchSets?.get(sessionId) || { batches: [], etag: undefined }); }
 
   async saveWatchBatchSet(sessionId, batches, expectedEtag) {
     watchBatchProperties(batches);
@@ -66,9 +66,7 @@ class MemoryStore {
       .map(([id]) => id).sort().slice(0, limit);
   }
 
-  async getPostMergeDeployBatch() {
-    return structuredClone(this.postMergeDeployBatch || null);
-  }
+  async getPostMergeDeployBatch() { return structuredClone(this.postMergeDeployBatch || null); }
 
   async savePostMergeDeployBatch(expectedEtag, value) {
     if (this.postMergeDeployBatch?.etag !== expectedEtag) return false;
@@ -76,9 +74,7 @@ class MemoryStore {
     return true;
   }
 
-  async getProtocolProbe(hostId) {
-    return structuredClone(this.protocolProbes.get(hostId) || null);
-  }
+  async getProtocolProbe(hostId) { return structuredClone(this.protocolProbes.get(hostId) || null); }
 
   async saveProtocolProbe(hostId, expectedEtag, value) {
     const previous = this.protocolProbes.get(hostId);

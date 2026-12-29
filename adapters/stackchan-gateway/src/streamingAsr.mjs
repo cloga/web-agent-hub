@@ -3,6 +3,7 @@ import { prepareUplinkPcm16 } from './audioCodec.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
 import { isPartialFlicker } from './asrTelemetry.mjs';
 import { createSpeechTokenManager } from './speechTokenManager.mjs';
+import { wrapStreamingAsrSession } from './capabilityUsageTracker.mjs';
 import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } from './volcengineStreamingAsr.mjs';
 
 const CAPABILITIES_CACHE_TTL_MS = 30_000;
@@ -243,8 +244,17 @@ export function createStreamingAsrManager({
   function startSession(device, { onPartial = null } = {}) {
     const backend = resolveBackend();
     if (!backend) return null;
+    const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
+    const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
+    const withUsage = (session) => wrapStreamingAsrSession(speechProvider?.usageTracker, session, {
+      provider: backend,
+      sampleRate,
+      channels,
+      featureTag: 'stackchan',
+      nowImpl,
+    });
     if (backend === 'volcengine') {
-      return startVolcengineRealtimeSession({
+      return withUsage(startVolcengineRealtimeSession({
         device,
         config: volcCfg,
         resolveAuth: getVolcengineAuth,
@@ -258,13 +268,11 @@ export function createStreamingAsrManager({
         onPartial,
         logger,
         nowImpl,
-      });
+      }));
     }
 
     const connectionId = randomUUID().replace(/-/g, '');
     const requestId = randomUUID().replace(/-/g, '');
-    const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
-    const channels = Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1)));
     const wsOpenState = typeof WebSocketImpl.OPEN === 'number' ? WebSocketImpl.OPEN : 1;
     const startedAt = nowImpl();
 
@@ -570,7 +578,7 @@ export function createStreamingAsrManager({
       resolveWaiter();
     };
 
-    return { requestId, connectionId, backend: 'azure', pushChunk, flush, finish, abort };
+    return withUsage({ requestId, connectionId, backend: 'azure', pushChunk, flush, finish, abort });
   }
 
   return { isAvailable, resolveBackend, invalidateToken, startSession };

@@ -119,6 +119,27 @@ export function verifyCapabilityArchitectureGuardrails(repoRoot) {
     violations.push('api/src/functions/speech.js must authorize Volcengine token hosts via isAuthorizedVolcengineTokenHost');
   }
 
+  // 4. Usage attribution & governance wiring guardrail
+  const usageLibPath = path.join(repoRoot, 'api', 'src', 'lib', 'capabilityUsage.js');
+  if (!fs.existsSync(usageLibPath)) {
+    violations.push('api/src/lib/capabilityUsage.js is missing');
+  } else {
+    delete require.cache[usageLibPath];
+    const usageLib = require(usageLibPath);
+    if (typeof usageLib.recordCapabilityUsage !== 'function') {
+      violations.push('api/src/lib/capabilityUsage.js must export recordCapabilityUsage');
+    }
+    if (typeof usageLib.sanitizeUsageEvent !== 'function') {
+      violations.push('api/src/lib/capabilityUsage.js must export sanitizeUsageEvent');
+    }
+  }
+  if (!/checkCapabilityRateLimit/.test(speechFnSrc)) {
+    violations.push('api/src/functions/speech.js must enforce checkCapabilityRateLimit');
+  }
+  if (!/recordCapabilityUsageSafe/.test(speechFnSrc)) {
+    violations.push('api/src/functions/speech.js must record usage via recordCapabilityUsageSafe');
+  }
+
   if (violations.length > 0) {
     throw new Error(`Capability architecture guardrail failed:\n  - ${violations.join('\n  - ')}`);
   }

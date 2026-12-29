@@ -196,6 +196,9 @@ export function createHubDeviceSync({
   bundleSha = '',
   lanUrl = '',
   gateway,
+  usageTracker = null,
+  getCapabilityUsageDelta = null,
+  ackCapabilityUsageDelta = null,
   onTriggerUpdate = null,
   intervalMs = 5000,
   timeoutMs = 10_000,
@@ -494,6 +497,18 @@ export function createHubDeviceSync({
       const updateStatus = buildUpdateStatusSnapshot(status?.updateStatus);
       const lastDiagnostics = normalizeLastDiagnostics(status?.lastDiagnostics);
       const lastSpeaker = lastDiagnostics?.lastSpeaker ?? status?.lastSpeaker ?? null;
+      let usageSnapshot = null;
+      try {
+        usageSnapshot = usageTracker && typeof usageTracker.peekDelta === 'function'
+          ? usageTracker.peekDelta()
+          : (typeof getCapabilityUsageDelta === 'function' ? (getCapabilityUsageDelta() || null) : null);
+      } catch (err) {
+        logger.warn?.(`[stackchan-device-sync] capability usage delta read failed: ${err?.message || err}`);
+        usageSnapshot = null;
+      }
+      const usageDeltaItems = Array.isArray(usageSnapshot?.items)
+        ? usageSnapshot.items
+        : (Array.isArray(usageSnapshot) ? usageSnapshot : null);
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -533,6 +548,7 @@ export function createHubDeviceSync({
         },
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus,
+        ...(usageDeltaItems && usageDeltaItems.length > 0 ? { capabilityUsageDelta: usageDeltaItems } : {}),
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
         ...(resultsToSend.length > 0 ? { commandResults: resultsToSend } : {}),
       };
@@ -562,6 +578,17 @@ export function createHubDeviceSync({
 
       if (resultsToSend.length > 0) {
         pendingCommandResults = pendingCommandResults.slice(resultsToSend.length);
+      }
+      if (usageSnapshot && usageDeltaItems && usageDeltaItems.length > 0) {
+        try {
+          if (usageTracker && typeof usageTracker.ackDelta === 'function') {
+            usageTracker.ackDelta(usageSnapshot);
+          } else if (typeof ackCapabilityUsageDelta === 'function') {
+            ackCapabilityUsageDelta(usageSnapshot);
+          }
+        } catch (err) {
+          logger.warn?.(`[stackchan-device-sync] capability usage delta ack failed: ${err?.message || err}`);
+        }
       }
 
       let data = {};

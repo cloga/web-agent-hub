@@ -295,6 +295,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     bundleSha: config.bundleSha,
     lanUrl: resolvedLanUrl,
     gateway,
+    usageTracker: speechProvider?.usageTracker || null,
     intervalMs: config.hubSyncIntervalMs,
   });
   if (deviceSync.configured) {
