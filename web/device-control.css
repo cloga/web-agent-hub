@@ -660,19 +660,33 @@
   display: inline-flex; align-items: center; justify-content: center;
 }
 .dvp-seg-btn:hover:not(:disabled) { border-color: var(--accent); }
-.dvp-seg-btn:focus-visible, .dvp-del-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dvp-seg-btn:focus-visible, .dvp-act-btn:focus-visible, .dvp-del-btn:focus-visible, .dvp-inline-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dvp-seg-btn.is-active { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .dvp-seg-btn.is-active:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
-.dvp-seg-btn:disabled, .dvp-del-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.dvp-seg-btn:disabled, .dvp-act-btn:disabled, .dvp-del-btn:disabled, .dvp-inline-input:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .dvp-profile-list, .dvp-filtered-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.dvp-profile-item {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 5px 8px; border-radius: var(--radius-sm); background: var(--surface-muted); min-width: 0;
+}
 .dvp-profile-row {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 5px 8px; border-radius: var(--radius-sm); background: var(--surface-muted); min-width: 0;
+  min-width: 0;
 }
 .dvp-profile-info { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
 .dvp-profile-name { font-size: 12.5px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 .dvp-profile-meta { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.dvp-profile-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; flex-shrink: 0; min-width: 0; }
+.dvp-act-btn {
+  min-height: 30px; padding: 3px 9px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-family: var(--font-sans); font-size: 11.5px; font-weight: 500; cursor: pointer;
+  flex-shrink: 0; box-sizing: border-box;
+}
+.dvp-act-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.dvp-act-btn.is-primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+.dvp-act-btn.is-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--surface); }
 .dvp-del-btn {
   min-height: 30px; padding: 3px 10px; border-radius: var(--radius-sm);
   border: 1px solid var(--border); background: var(--surface); color: var(--danger);
@@ -680,6 +694,23 @@
   flex-shrink: 0; box-sizing: border-box;
 }
 .dvp-del-btn:hover:not(:disabled) { border-color: var(--danger); background: var(--danger); color: var(--surface); }
+.dvp-inline-form {
+  display: flex; flex-direction: column; gap: 5px;
+  padding-top: 6px; border-top: 1px solid var(--border); min-width: 0; max-width: 100%;
+}
+.dvp-inline-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; max-width: 100%;
+}
+.dvp-inline-label { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
+.dvp-inline-input {
+  flex: 1 1 130px; min-width: 0; max-width: 100%; min-height: 32px; padding: 4px 8px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text);
+  font-family: var(--font-sans); font-size: 12.5px; box-sizing: border-box;
+}
+.dvp-inline-select { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+.dvp-inline-hint { font-size: 11px; line-height: 1.4; color: var(--text-muted); overflow-wrap: anywhere; }
+.dvp-inline-hint.is-error { color: var(--danger); }
 
 .dvp-filtered-row {
   display: flex; flex-direction: column; gap: 3px;
@@ -693,5 +724,5 @@
 @media (max-width: 768px) {
   .device-workspace-view { padding: 8px 10px 20px; }
   .device-session-bar { padding: 8px 10px; }
-  .device-setup-input, .dt-phrase-input, .dt-mode-select { font-size: 16px; }
+  .device-setup-input, .dt-phrase-input, .dt-mode-select, .dvp-inline-input, .dvp-inline-select { font-size: 16px; }
 }

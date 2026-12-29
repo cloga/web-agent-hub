@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
 import fs from 'node:fs';
 import { buildOtaFirmwarePayload } from './audioCodec.mjs';
+import { handleControlVoiceprints } from './speakerProfile.mjs';
 import {
   LOOPBACK_ADDRS,
   isPrivateOrLoopbackAddress,
@@ -747,32 +748,7 @@ export function createGatewayHttpHandler({
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
             '/control/emote': () => emoteMove(body),
-            '/control/voiceprints': () => {
-              if (!speakerProfiles) return { ok: false, error: 'Speaker profiles unsupported.' };
-              if (body.action === 'clear') {
-                const r = speakerProfiles.clearProfiles();
-                return { ok: true, ...(r && typeof r === 'object' ? r : {}), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
-              }
-              if (body.action === 'delete') {
-                const r = speakerProfiles.deleteProfile(body.name || body.id || '');
-                return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
-              }
-              if (body.action === 'rename') {
-                const r = typeof speakerProfiles.renameProfile === 'function'
-                  ? speakerProfiles.renameProfile(body.name || body.id || '', body.newName ?? body.to ?? '')
-                  : { ok: false, error: 'renameProfile unsupported.' };
-                return { ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
-              }
-              if (body.gatePolicy !== undefined) {
-                try {
-                  const r = speakerProfiles.setGatePolicy(body.gatePolicy);
-                  return { ...(r && typeof r === 'object' ? r : { ok: true }), gatePolicy: speakerProfiles.getGatePolicy(), profiles: speakerProfiles.listProfiles() };
-                } catch (err) {
-                  return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
-                }
-              }
-              return { ok: false, error: 'Expected gatePolicy or action (delete|clear|rename).' };
-            },
+            '/control/voiceprints': () => handleControlVoiceprints(speakerProfiles, body),
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {
               autoStep: body.autoStep,
               seedExisting: body.seedExisting,

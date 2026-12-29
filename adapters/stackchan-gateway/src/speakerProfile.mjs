@@ -77,6 +77,64 @@ function l2Normalize(vec) {
   return Number.isFinite(norm) && norm > 0 ? vec.map((v) => v / norm) : vec.map(() => 0);
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isValidEmbedding(vec) {
+  if (!Array.isArray(vec) || vec.length === 0) return false;
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    const v = vec[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+    sumSq += v * v;
+  }
+  return Number.isFinite(sumSq) && sumSq > 0;
+}
+
+function validateNewProfileName(rawName, label = 'Name') {
+  if (typeof rawName !== 'string') {
+    return { ok: false, error: `${label} must be a non-empty string (1..${MAX_NAME_LENGTH} characters).` };
+  }
+  if (CONTROL_CHAR_RE.test(rawName)) {
+    return { ok: false, error: `${label} must not contain control characters or illegal whitespace.` };
+  }
+  const cleanName = rawName.trim();
+  if (!cleanName || cleanName.length > MAX_NAME_LENGTH) {
+    return { ok: false, error: `${label} must be 1..${MAX_NAME_LENGTH} characters.` };
+  }
+  return { ok: true, value: cleanName };
+}
+
+function findProfileIndex(list, key) {
+  const byId = list.findIndex((p) => p.id === key);
+  if (byId !== -1) return byId;
+  const lower = key.toLowerCase();
+  return list.findIndex((p) => p.name.toLowerCase() === lower);
+}
+
+function pickMergeField(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  let fallback;
+  let hasFallback = false;
+  for (const k of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k) || obj[k] === undefined) continue;
+    const v = obj[k];
+    if (typeof v !== 'string') return v;
+    if (v.trim()) return v;
+    if (!hasFallback) { fallback = v; hasFallback = true; }
+  }
+  return hasFallback ? fallback : undefined;
+}
+
+export function resolveMergePayload(payload) {
+  const source = pickMergeField(payload, ['source', 'sourceId', 'sourceName', 'from', 'name', 'id']);
+  const rawTarget = pickMergeField(payload, ['target', 'targetId', 'targetName', 'to', 'into']);
+  const hasExplicitNewName = Boolean(payload && typeof payload === 'object' && Object.prototype.hasOwnProperty.call(payload, 'newName') && payload.newName !== undefined);
+  if (rawTarget === undefined && hasExplicitNewName) {
+    return { source, target: payload.newName, options: undefined };
+  }
+  return { source, target: rawTarget, options: hasExplicitNewName ? { newName: payload.newName } : undefined };
+}
+
 function stripWavHeader(buffer) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
   if (buf.length >= 44 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE') {
@@ -304,6 +362,153 @@ export function createSpeakerProfileStore({
       return { ok: true, profile: sanitizeProfile(target), previousName };
     },
 
+    /**
+     * Merge `sourceNameOrId` into `targetNameOrIdOrNewName`:
+     * - If target resolves to another existing profile (by id or normalized name),
+     *   merges embeddings via sample-weighted average + L2 re-normalization, sums
+     *   samples, retains target's id, removes source, and persists atomically.
+     *   Optional 3rd arg (`newName` string or `{ newName }`) renames the merged profile.
+     * - If target does not match an existing profile (and no extra `newName` is passed),
+     *   validates target as a new 1..32-char name, renames source in place, and persists.
+     * Rejects invalid inputs or incompatible embeddings without mutating any state.
+     */
+    mergeProfiles(sourceNameOrId, targetNameOrIdOrNewName, optionsOrNewName) {
+      if (typeof sourceNameOrId !== 'string') {
+        return { ok: false, error: 'Source profile name or id must be a non-empty string.' };
+      }
+      if (typeof targetNameOrIdOrNewName !== 'string') {
+        return { ok: false, error: 'Target profile name, id, or new name must be a non-empty string.' };
+      }
+      if (CONTROL_CHAR_RE.test(sourceNameOrId)) {
+        return { ok: false, error: 'Source identifier must not contain control characters or illegal whitespace.' };
+      }
+      if (CONTROL_CHAR_RE.test(targetNameOrIdOrNewName)) {
+        return { ok: false, error: 'Target identifier must not contain control characters or illegal whitespace.' };
+      }
+      const sourceKey = sourceNameOrId.trim();
+      const targetKey = targetNameOrIdOrNewName.trim();
+      if (!sourceKey) return { ok: false, error: 'Source profile name or id is required.' };
+      if (!targetKey) return { ok: false, error: 'Target profile name, id, or new name is required.' };
+
+      let hasExplicitNewName = false;
+      let explicitNewName = '';
+      if (optionsOrNewName !== undefined) {
+        if (typeof optionsOrNewName === 'string') {
+          hasExplicitNewName = true;
+          const check = validateNewProfileName(optionsOrNewName, 'newName');
+          if (!check.ok) return check;
+          explicitNewName = check.value;
+        } else if (optionsOrNewName && typeof optionsOrNewName === 'object' && !Array.isArray(optionsOrNewName)) {
+          if (Object.prototype.hasOwnProperty.call(optionsOrNewName, 'newName') && optionsOrNewName.newName !== undefined) {
+            hasExplicitNewName = true;
+            const check = validateNewProfileName(optionsOrNewName.newName, 'newName');
+            if (!check.ok) return check;
+            explicitNewName = check.value;
+          }
+        } else {
+          return { ok: false, error: 'Invalid merge options.' };
+        }
+      }
+
+      const sourceIdx = findProfileIndex(profiles, sourceKey);
+      if (sourceIdx === -1) return { ok: false, error: 'Source profile not found.' };
+      const source = profiles[sourceIdx];
+
+      const targetIdx = findProfileIndex(profiles, targetKey);
+      if (targetIdx === sourceIdx) {
+        return { ok: false, error: 'Cannot merge a profile into itself.' };
+      }
+
+      if (targetIdx !== -1) {
+        const target = profiles[targetIdx];
+        if (hasExplicitNewName) {
+          const conflict = profiles.find((p, i) => i !== sourceIdx && i !== targetIdx && p.name.toLowerCase() === explicitNewName.toLowerCase());
+          if (conflict) return { ok: false, error: `Profile "${explicitNewName}" already exists.` };
+        }
+        if (!Array.isArray(source.embedding) || source.embedding.length === 0 || !Array.isArray(target.embedding) || target.embedding.length === 0) {
+          return { ok: false, error: 'Profile embedding is invalid.' };
+        }
+        if (source.embedding.length !== target.embedding.length) {
+          return { ok: false, error: `Incompatible embedding dimensions (${source.embedding.length} vs ${target.embedding.length}).` };
+        }
+        if (!isValidEmbedding(source.embedding) || !isValidEmbedding(target.embedding)) {
+          return { ok: false, error: 'Profile embedding contains invalid or zero-norm values.' };
+        }
+
+        const wSource = Math.max(1, Math.floor(Number(source.samples) || 1));
+        const wTarget = Math.max(1, Math.floor(Number(target.samples) || 1));
+        const totalSamples = wTarget + wSource;
+        const srcUnit = l2Normalize(source.embedding);
+        const tgtUnit = l2Normalize(target.embedding);
+        const weighted = tgtUnit.map((v, idx) => (v * wTarget + srcUnit[idx] * wSource) / totalSamples);
+        const mergedEmbedding = l2Normalize(weighted);
+        if (!isValidEmbedding(mergedEmbedding)) {
+          return { ok: false, error: 'Merged embedding has zero norm.' };
+        }
+
+        const now = new Date().toISOString();
+        const finalName = hasExplicitNewName ? explicitNewName : target.name;
+        const mergedTarget = {
+          id: target.id,
+          name: finalName,
+          embedding: mergedEmbedding,
+          samples: totalSamples,
+          updatedAt: now,
+        };
+        const nextProfiles = profiles
+          .filter((_, i) => i !== sourceIdx)
+          .map((p) => (p.id === target.id ? mergedTarget : p));
+        const prevProfiles = profiles;
+        profiles = nextProfiles;
+        try {
+          persist();
+        } catch (err) {
+          profiles = prevProfiles;
+          throw err;
+        }
+        return {
+          ok: true,
+          merged: true,
+          profile: sanitizeProfile(mergedTarget),
+          mergedFrom: sanitizeProfile(source),
+          removedId: source.id,
+          previousName: target.name,
+        };
+      }
+
+      // Target does not exist yet: merge-with-rename to a new profile name.
+      if (hasExplicitNewName) {
+        return { ok: false, error: 'Target profile not found.' };
+      }
+      const nameCheck = validateNewProfileName(targetNameOrIdOrNewName);
+      if (!nameCheck.ok) return nameCheck;
+      if (!isValidEmbedding(source.embedding)) {
+        return { ok: false, error: 'Profile embedding contains invalid or zero-norm values.' };
+      }
+      const now = new Date().toISOString();
+      const updatedSource = {
+        ...source,
+        name: nameCheck.value,
+        updatedAt: now,
+      };
+      const nextProfiles = profiles.map((p, i) => (i === sourceIdx ? updatedSource : p));
+      const prevProfiles = profiles;
+      profiles = nextProfiles;
+      try {
+        persist();
+      } catch (err) {
+        profiles = prevProfiles;
+        throw err;
+      }
+      return {
+        ok: true,
+        merged: false,
+        renamed: true,
+        profile: sanitizeProfile(updatedSource),
+        previousName: source.name,
+      };
+    },
+
     clearProfiles() {
       const count = profiles.length;
       profiles = [];
@@ -394,6 +599,15 @@ export function manageVoiceprints(speakerProfiles, payload = {}) {
           : { ok: false, error: 'renameProfile unsupported.' };
         return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
       }
+      case 'merge': {
+        const { source, target, options } = resolveMergePayload(payload);
+        const res = typeof speakerProfiles.mergeProfiles === 'function'
+          ? (options !== undefined
+            ? speakerProfiles.mergeProfiles(source, target, options)
+            : speakerProfiles.mergeProfiles(source, target))
+          : { ok: false, error: 'mergeProfiles unsupported.' };
+        return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
       case 'clear': {
         const res = speakerProfiles.clearProfiles();
         return { ...(res && typeof res === 'object' ? res : { ok: Boolean(res) }), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
@@ -404,4 +618,44 @@ export function manageVoiceprints(speakerProfiles, payload = {}) {
   } catch (err) {
     return { ok: false, error: err?.message || String(err), voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
   }
+}
+
+export function handleControlVoiceprints(speakerProfiles, body = {}) {
+  if (!speakerProfiles) return { ok: false, error: 'Speaker profiles unsupported.' };
+  const wrap = (r, extra = {}) => ({
+    ...extra,
+    ...(r && typeof r === 'object' ? r : { ok: Boolean(r) }),
+    gatePolicy: speakerProfiles.getGatePolicy(),
+    profiles: speakerProfiles.listProfiles(),
+  });
+  if (body?.action === 'clear') {
+    return wrap(speakerProfiles.clearProfiles(), { ok: true });
+  }
+  if (body?.action === 'delete') {
+    return wrap(speakerProfiles.deleteProfile(body.name || body.id || ''));
+  }
+  if (body?.action === 'rename') {
+    const r = typeof speakerProfiles.renameProfile === 'function'
+      ? speakerProfiles.renameProfile(body.name || body.id || '', body.newName ?? body.to ?? '')
+      : { ok: false, error: 'renameProfile unsupported.' };
+    return wrap(r);
+  }
+  if (body?.action === 'merge') {
+    const { source, target, options } = resolveMergePayload(body);
+    const r = typeof speakerProfiles.mergeProfiles === 'function'
+      ? (options !== undefined
+        ? speakerProfiles.mergeProfiles(source, target, options)
+        : speakerProfiles.mergeProfiles(source, target))
+      : { ok: false, error: 'mergeProfiles unsupported.' };
+    return wrap(r);
+  }
+  if (body?.gatePolicy !== undefined) {
+    try {
+      const r = speakerProfiles.setGatePolicy(body.gatePolicy);
+      return wrap(r && typeof r === 'object' ? r : { ok: true });
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
+    }
+  }
+  return { ok: false, error: 'Expected gatePolicy or action (delete|clear|rename|merge).' };
 }

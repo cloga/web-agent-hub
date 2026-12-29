@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const UI_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-ui.js'), 'utf8');
+
+function makeElement(tag = 'div') {
+  const listeners = new Map();
+  const attrs = new Map();
+  const classes = new Set();
+  let classNameStr = '';
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    type: '',
+    value: '',
+    placeholder: '',
+    maxLength: 0,
+    disabled: false,
+    hidden: false,
+    title: '',
+    dataset: {},
+    children: [],
+    _text: '',
+    get className() { return classNameStr; },
+    set className(v) {
+      classNameStr = String(v ?? '');
+      classes.clear();
+      for (const token of classNameStr.split(/\s+/).filter(Boolean)) classes.add(token);
+    },
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v ?? ''); },
+    classList: {
+      add: (...names) => { names.forEach((n) => classes.add(n)); classNameStr = [...classes].join(' '); },
+      remove: (...names) => { names.forEach((n) => classes.delete(n)); classNameStr = [...classes].join(' '); },
+      contains: (name) => classes.has(name),
+    },
+    setAttribute(k, v) { attrs.set(String(k), String(v)); },
+    getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null; },
+    appendChild(child) { this.children.push(child); return child; },
+    append(...nodes) { for (const n of nodes) this.appendChild(n); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, evt = {}) {
+      for (const fn of listeners.get(type) || []) fn({ target: this, preventDefault() {}, ...evt });
+    },
+    focus() {},
+    find(predicate) {
+      if (predicate(this)) return this;
+      for (const c of this.children) {
+        const hit = c.find(predicate);
+        if (hit) return hit;
+      }
+      return null;
+    },
+    findAll(predicate, out = []) {
+      if (predicate(this)) out.push(this);
+      for (const c of this.children) c.findAll(predicate, out);
+      return out;
+    },
+  };
+  return el;
+}
+
+function loadVoiceprintUi() {
+  const windowObj = {};
+  const documentObj = {
+    createElement: (tag) => makeElement(tag),
+    createElementNS: (_ns, tag) => makeElement(tag),
+  };
+  vm.runInNewContext(UI_SRC, { window: windowObj, document: documentObj });
+  return windowObj.DeviceVoiceprintUi;
+}
+
+test('device-voiceprint-ui obeys strict CSP (no innerHTML or inline style attributes)', () => {
+  assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(UI_SRC), false);
+  assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(UI_SRC), false);
+});
+
+test('device-voiceprint-ui supports merging duplicate profiles, renaming, rename-conflict auto-merge, and preserves delete', async () => {
+  const ui = loadVoiceprintUi();
+  const commands = [];
+  let refreshCount = 0;
+
+  const section = ui.renderVoiceprintSection({
+    diagnostics: {
+      voiceprints: {
+        backend: 'onnx-3d-speaker',
+        gatePolicy: 'enrolled_only',
+        minScore: 0.75,
+        profiles: [
+          { id: 'vp_main', name: '转咪的爸爸', sampleCount: 3 },
+          { id: 'vp_dup', name: '转迷的爸爸', sampleCount: 1 },
+        ],
+      },
+    },
+    onCommand: async (action, payload, msg) => {
+      commands.push({ action, payload, msg });
+      return true;
+    },
+    onRefresh: () => { refreshCount += 1; },
+  });
+
+  // 1. Explicit merge flow: click 合并 on duplicate -> confirm -> dispatches merge command
+  const mergeBtn = section.find((n) => n.dataset.vpMergeBtn === '转迷的爸爸');
+  const mergeForm = section.find((n) => n.dataset.vpMergeForm === '转迷的爸爸');
+  const mergeSelect = section.find((n) => n.dataset.vpMergeTarget === '转迷的爸爸');
+  const mergeHint = section.find((n) => n.dataset.vpMergeHint === '转迷的爸爸');
+  const mergeConfirm = section.find((n) => n.dataset.vpMergeConfirm === '转迷的爸爸');
+  assert.ok(mergeBtn && mergeForm && mergeSelect && mergeHint && mergeConfirm);
+  assert.equal(mergeForm.hidden, true);
+
+  mergeBtn.dispatch('click');
+  assert.equal(mergeForm.hidden, false);
+  assert.equal(mergeSelect.value, 'vp_main');
+  assert.match(mergeHint.textContent, /共 4 条样本/);
+
+  mergeConfirm.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(mergeForm.hidden, true);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].action, 'manage_voiceprints');
+  assert.deepEqual({ ...commands[0].payload }, { action: 'merge', source: 'vp_dup', target: 'vp_main' });
+  assert.equal(refreshCount, 1);
+
+  // 2. Rename flow: unique new name -> dispatches rename; invalid names blocked with inline error
+  const renameBtn = section.find((n) => n.dataset.vpRenameBtn === '转迷的爸爸');
+  const renameForm = section.find((n) => n.dataset.vpRenameForm === '转迷的爸爸');
+  const renameInput = section.find((n) => n.dataset.vpRenameInput === '转迷的爸爸');
+  const renameHint = section.find((n) => n.dataset.vpRenameHint === '转迷的爸爸');
+  const renameConfirm = section.find((n) => n.dataset.vpRenameConfirm === '转迷的爸爸');
+  assert.ok(renameBtn && renameForm && renameInput && renameHint && renameConfirm);
+
+  renameBtn.dispatch('click');
+  assert.equal(renameForm.hidden, false);
+
+  for (const bad of ['   ', 'a'.repeat(33), 'Bad\nName', '转迷的爸爸']) {
+    renameInput.value = bad;
+    renameConfirm.dispatch('click');
+    assert.equal(renameHint.hidden, false);
+    assert.equal(renameHint.classList.contains('is-error'), true);
+  }
+  assert.equal(commands.length, 1);
+
+  // Rename conflict with existing profile switches confirm button to 合并 and dispatches merge
+  renameInput.value = '转咪的爸爸';
+  renameInput.dispatch('input');
+  assert.equal(renameConfirm.textContent, '合并');
+  assert.equal(renameHint.hidden, false);
+  assert.equal(renameHint.classList.contains('is-error'), false);
+  assert.match(renameHint.textContent, /共 4 条/);
+  renameConfirm.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(commands.length, 2);
+  assert.deepEqual({ ...commands[1].payload }, { action: 'merge', source: 'vp_dup', target: 'vp_main' });
+
+  // Unique new name dispatches rename
+  renameBtn.dispatch('click');
+  renameInput.value = '老爸';
+  renameInput.dispatch('input');
+  assert.equal(renameConfirm.textContent, '保存');
+  renameConfirm.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(commands.length, 3);
+  assert.deepEqual({ ...commands[2].payload }, { action: 'rename', id: 'vp_dup', name: '转迷的爸爸', newName: '老爸' });
+
+  // 3. Existing delete button behavior preserved
+  const delBtn = section.find((n) => n.dataset.vpDeleteName === '转迷的爸爸');
+  assert.ok(delBtn);
+  delBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(commands.length, 4);
+  assert.deepEqual({ ...commands[3].payload }, { action: 'delete', name: '转迷的爸爸' });
+});
+
+test('device-voiceprint-ui hides merge action when only one profile exists', () => {
+  const ui = loadVoiceprintUi();
+  const section = ui.renderVoiceprintSection({
+    diagnostics: {
+      voiceprints: {
+        backend: 'spectral',
+        gatePolicy: 'tag',
+        minScore: 0.78,
+        profiles: [{ id: 'vp_only', name: '爸爸', sampleCount: 2 }],
+      },
+    },
+  });
+  assert.ok(section.find((n) => n.dataset.vpRenameBtn === '爸爸'));
+  assert.equal(section.find((n) => n.dataset.vpMergeBtn === '爸爸'), null);
+  assert.ok(section.find((n) => n.dataset.vpDeleteName === '爸爸'));
+});

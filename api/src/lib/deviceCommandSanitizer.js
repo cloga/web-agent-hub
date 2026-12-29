@@ -1,7 +1,7 @@
 'use strict';
 
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
-const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'clear']);
+const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'merge', 'clear']);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 function createCommandPayloadSanitizer({
@@ -189,7 +189,7 @@ function createCommandPayloadSanitizer({
     if (action === 'manage_voiceprints') {
       const vpAction = typeof out.action === 'string' ? out.action.trim().toLowerCase() : '';
       if (!ALLOWED_VOICEPRINT_ACTIONS.includes(vpAction)) {
-        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, rename, clear.' };
+        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, rename, merge, clear.' };
       }
       out.action = vpAction;
       if (vpAction === 'set_policy') {
@@ -254,6 +254,52 @@ function createCommandPayloadSanitizer({
         else delete out.id;
         out.newName = cleanNewName;
         delete out.to;
+      } else if (vpAction === 'merge') {
+        const parseMergeIdent = (raw, label, maxLen = 64) => {
+          if (raw === undefined) return { ok: true, provided: false, value: '' };
+          if (typeof raw !== 'string') return { ok: false, error: `${label} must be a non-empty string (<= ${maxLen} chars).` };
+          if (/[\x00-\x1f\x7f]/.test(raw)) return { ok: false, error: `${label} must not contain control characters or illegal whitespace.` };
+          const cleaned = raw.trim();
+          if (!cleaned || cleaned.length > maxLen) return { ok: false, error: `${label} must be 1..${maxLen} characters.` };
+          return { ok: true, provided: true, value: cleaned };
+        };
+        const sourceKeys = ['source', 'sourceId', 'sourceName', 'from', 'name', 'id'];
+        const targetKeys = ['target', 'targetId', 'targetName', 'to', 'into'];
+        let sourceVal = '';
+        for (const k of sourceKeys) {
+          if (!Object.prototype.hasOwnProperty.call(rawPayload, k)) continue;
+          const parsed = parseMergeIdent(rawPayload[k], k, 64);
+          if (!parsed.ok) return parsed;
+          if (parsed.provided && !sourceVal) sourceVal = parsed.value;
+        }
+        if (!sourceVal) {
+          return { ok: false, error: 'merge requires a non-empty source (<= 64 chars).' };
+        }
+        let targetVal = '';
+        for (const k of targetKeys) {
+          if (!Object.prototype.hasOwnProperty.call(rawPayload, k)) continue;
+          const parsed = parseMergeIdent(rawPayload[k], k, 64);
+          if (!parsed.ok) return parsed;
+          if (parsed.provided && !targetVal) targetVal = parsed.value;
+        }
+        let newNameVal = '';
+        if (Object.prototype.hasOwnProperty.call(rawPayload, 'newName') && rawPayload.newName !== undefined) {
+          const parsedNew = parseMergeIdent(rawPayload.newName, 'newName', 32);
+          if (!parsedNew.ok) return parsedNew;
+          newNameVal = parsedNew.value;
+        }
+        if (!targetVal && !newNameVal) {
+          return { ok: false, error: 'merge requires a non-empty target (<= 64 chars).' };
+        }
+        const effectiveTarget = targetVal || newNameVal;
+        const effectiveNewName = targetVal ? newNameVal : '';
+        if (sourceVal.toLowerCase() === effectiveTarget.toLowerCase()) {
+          return { ok: false, error: 'merge source and target must refer to different profiles.' };
+        }
+        for (const k of [...sourceKeys, ...targetKeys, 'newName']) delete out[k];
+        out.source = sourceVal;
+        out.target = effectiveTarget;
+        if (effectiveNewName) out.newName = effectiveNewName;
       }
     }
     return { ok: true, payload: out };
