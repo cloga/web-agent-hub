@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { isValidGameId, createWerewolfClient } from '../src/werewolfClient.mjs';
+import { createSpeechProvider } from '../src/speech.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
 import {
   MODERATOR_VOICE,
   AZURE_MODERATOR_VOICE,
@@ -26,6 +28,9 @@ function makeJsonResponse(status, body) {
     headers: new Headers({ 'content-type': 'application/json' }),
     async text() {
       return text;
+    },
+    async json() {
+      return JSON.parse(text);
     },
     async arrayBuffer() {
       const buf = Buffer.from(text, 'utf8');
@@ -1217,10 +1222,11 @@ describe('createWerewolfController', () => {
     assert.equal(mapWerewolfVoiceToProvider(MODERATOR_VOICE, 'azure'), AZURE_MODERATOR_VOICE);
     assert.equal(mapWerewolfVoiceToProvider('invalid-voice', 'volcengine'), MODERATOR_VOICE);
 
-    const makeProv = ({ explicit = 'auto', volcOk = false, azureOk = false, hasStream = true } = {}) => ({
+    const makeProv = ({ explicit = 'auto', volcOk = false, azureOk = false, hasStream = true, bidiOk = true } = {}) => ({
       configured: true,
       getTtsProvider: () => explicit,
       ...(hasStream ? { synthesizeStream: async () => null } : {}),
+      canOpenBidirectionalTtsStream: () => bidiOk && explicit !== 'azure',
       getCachedCapabilities: () => ({
         providers: {
           volcengine: { configured: volcOk, capabilities: { tts: volcOk } },
@@ -1232,9 +1238,67 @@ describe('createWerewolfController', () => {
     assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: true, azureOk: true }) }), true);
     assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: true }) }), 'azure');
     assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: true }) }), false);
+    // Explicit azure must never be overridden to volcengine even when only volcengine is configured
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: false }) }), 'azure');
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ explicit: 'azure', volcOk: true, azureOk: false }) }), false);
+    // Explicit volcengine with unconfigured volcengine must NOT claim direct streamability
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ explicit: 'volcengine', volcOk: false, azureOk: false }) }), false);
+    // directSpeech=false on real createHubSpeechProvider must NOT claim direct streamability
+    const noDirectHubSpeech = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'tok-1',
+      directSpeech: false,
+      fetchImpl: async () => makeJsonResponse(200, {
+        defaultProvider: 'volcengine',
+        providers: {
+          volcengine: { configured: true, capabilities: { tts: true, realtimeAsr: true } },
+          azure: { configured: true, capabilities: { tts: true, stt: true } },
+        },
+      }),
+    });
+    await noDirectHubSpeech.getCapabilities();
+    assert.ok(noDirectHubSpeech.getCachedCapabilities(), 'capabilities must be populated');
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: noDirectHubSpeech }), 'volcengine');
+    assert.equal(canUseDirectWerewolfSpeech({ speechProvider: noDirectHubSpeech }), false);
     assert.equal(resolveWerewolfTtsProvider({ speechProvider: makeProv({ volcOk: false, azureOk: true }) }), 'azure');
     assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: false, azureOk: true }) }), false);
     assert.equal(canUseDirectWerewolfSpeech({ speechProvider: makeProv({ volcOk: true, hasStream: false }) }), false);
+
+    // Cold-start gateway.bindWerewolf warms capabilities even when preferHubTts is passed explicitly (Azure-only setup)
+    let capFetches = 0;
+    const azureOnlySpeech = createSpeechProvider({
+      provider: 'hub',
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'tok-az',
+      directSpeech: true,
+      fetchImpl: async () => {
+        capFetches += 1;
+        return makeJsonResponse(200, {
+          defaultProvider: 'azure',
+          providers: {
+            volcengine: { configured: false, capabilities: { tts: false, realtimeAsr: false } },
+            azure: { configured: true, capabilities: { tts: true, stt: true } },
+          },
+        });
+      },
+    });
+    const coldGw = createStackChanGateway({
+      port: 0,
+      speechProvider: azureOnlySpeech,
+      werewolfClient: {
+        async getGame() { return makeSampleGame({ gameId: 'ww_cold_az', isHumanTurn: false, channels: { public: [] }, speeches: [] }); },
+        async stepGame() { return { game: makeSampleGame({ gameId: 'ww_cold_az' }), stepped: false }; },
+        async submitHumanAction() { return { game: makeSampleGame({ gameId: 'ww_cold_az' }) }; },
+      },
+      logger: { log() {}, warn() {}, debug() {} },
+    });
+    const coldBound = await coldGw.bindWerewolf('ww_cold_az', { seedExisting: true, autoStep: false, preferHubTts: true });
+    assert.equal(coldBound.ok, true);
+    assert.equal(capFetches, 1, 'bindWerewolf must warm capabilities on cold start even with explicit preferHubTts');
+    assert.equal(resolveWerewolfTtsProvider({ speechProvider: azureOnlySpeech }), 'azure');
+    coldGw.unbindWerewolf();
+    await coldGw.stop();
 
     // 2. Direct Volcengine 3.0 streaming skips Hub TTS proxy, maps legacy Azure seat voices, and passes rate='+5%'
     const directSpoken = [];

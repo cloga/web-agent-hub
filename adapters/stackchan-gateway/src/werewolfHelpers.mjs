@@ -29,18 +29,26 @@ export function resolveWerewolfTtsProvider({ speechProvider = null, getTtsProvid
     : null;
   const volcUsable = Boolean(caps?.providers?.volcengine?.configured && caps?.providers?.volcengine?.capabilities?.tts !== false);
   const azureUsable = Boolean(caps?.providers?.azure?.configured && caps?.providers?.azure?.capabilities?.tts !== false);
-  if (explicit === 'azure') return azureUsable || !volcUsable ? 'azure' : 'volcengine';
+  if (explicit === 'azure') return 'azure';
   if (explicit === 'volcengine') return volcUsable || !azureUsable ? 'volcengine' : 'azure';
   if (caps?.providers) return volcUsable ? 'volcengine' : (azureUsable ? 'azure' : '');
   return speechProvider.provider === 'azure' ? 'azure' : '';
 }
 
 export function canUseDirectWerewolfSpeech({ speechProvider = null, getTtsProvider = null } = {}) {
-  return Boolean(
-    speechProvider?.configured
-    && typeof speechProvider.synthesizeStream === 'function'
-    && resolveWerewolfTtsProvider({ speechProvider, getTtsProvider }) === 'volcengine',
-  );
+  if (!speechProvider?.configured || typeof speechProvider.synthesizeStream !== 'function') return false;
+  if (resolveWerewolfTtsProvider({ speechProvider, getTtsProvider }) !== 'volcengine') return false;
+  if (typeof speechProvider.canOpenBidirectionalTtsStream === 'function'
+    && !speechProvider.canOpenBidirectionalTtsStream({ voice: MODERATOR_VOICE })) {
+    return false;
+  }
+  const caps = typeof speechProvider.getCachedCapabilities === 'function'
+    ? speechProvider.getCachedCapabilities({ allowStale: true })
+    : null;
+  if (caps?.providers) {
+    return Boolean(caps.providers.volcengine?.configured && caps.providers.volcengine?.capabilities?.tts !== false);
+  }
+  return false;
 }
 
 export function computeSeatPanAngle(seatNumber, seatCount = 9) {

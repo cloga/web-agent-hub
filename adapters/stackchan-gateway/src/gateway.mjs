@@ -432,7 +432,7 @@ export function createStackChanGateway(options = {}) {
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; hardwareCtrl.stopPulse(dev); }
       releaseDialogFocus(dev, 'superseded');
     }
-    if (opts?.preferHubTts === undefined && speechProvider?.configured && typeof speechProvider.getCapabilities === 'function' && !speechProvider.getCachedCapabilities?.({ allowStale: true })) {
+    if (speechProvider?.configured && typeof speechProvider.getCapabilities === 'function' && !speechProvider.getCachedCapabilities?.({ allowStale: true })) {
       await speechProvider.getCapabilities().catch(() => null);
     }
     const res = await werewolf.bindGame(gameId, opts);
