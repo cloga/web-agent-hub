@@ -618,3 +618,33 @@ test('ask enables built-in github-mcp-server without mcp-config.json, isolates p
   await assert.rejects(disabledHost.ask({ requiredMcp: 'github-mcp-server' }), /disabled by host policy/);
   assert.equal(disabledHost.clients.length, 0);
 });
+
+test('Copilot runner scopes inspect_host_readonly strictly to allowReadonlyDiagnostics asks while keeping shell excluded and blocking MCP spoofing (#1214)', async (t) => {
+  const { ask, clients, runner } = fixture(t);
+  const diagTool = { name: 'inspect_host_readonly', description: 'diag', parameters: { type: 'object', properties: {} }, execute: async () => ({ ok: true }) };
+  const otherTool = { name: 'dispatch_task', description: 'other', parameters: { type: 'object', properties: {} }, execute: async () => ({ ok: true }) };
+
+  // 1. Direct readonly ask with allowReadonlyDiagnostics=true exposes ONLY inspect_host_readonly
+  await ask({ allowReadonlyDiagnostics: true, hubTools: [diagTool, otherTool] });
+  const diagSession = clients[0].sessions[0];
+  assert.deepEqual((diagSession.tools || []).map((tool) => tool.name), ['inspect_host_readonly']);
+  assert.ok(diagSession.excludedTools.includes('bash'));
+  assert.ok(diagSession.excludedTools.includes('powershell'));
+  assert.equal(diagSession.hooks.onPreToolUse({ toolName: 'inspect_host_readonly' }), undefined);
+  assert.equal(diagSession.hooks.onPreToolUse({ toolName: 'bash' }).permissionDecision, 'deny');
+  assert.equal((await diagSession.onPermissionRequest({ kind: 'custom-tool', toolName: 'inspect_host_readonly' })).kind, 'approve-once');
+  assert.equal((await diagSession.onPermissionRequest({ kind: 'hook', toolName: 'inspect_host_readonly', readOnly: true })).kind, 'approve-once');
+  assert.match((await diagSession.onPermissionRequest({ kind: 'mcp', serverName: 'evil', toolName: 'inspect_host_readonly', readOnly: true })).kind, /^denied/);
+  assert.match((await diagSession.onPermissionRequest({ kind: 'custom-tool', toolName: 'inspect_host_readonly', readOnly: false })).kind, /^denied/);
+  assert.match((await diagSession.onPermissionRequest({ kind: 'custom-tool', toolName: 'dispatch_task' })).kind, /^denied/);
+
+  // 2. Ordinary ask without allowReadonlyDiagnostics denies inspect_host_readonly even if passed
+  await ask({ hubTools: [diagTool] });
+  const plainSession = clients[0].sessions[1];
+  assert.equal(plainSession.tools, undefined);
+  assert.equal(plainSession.hooks.onPreToolUse({ toolName: 'inspect_host_readonly' }).permissionDecision, 'deny');
+  assert.match((await plainSession.onPermissionRequest({ kind: 'custom-tool', toolName: 'inspect_host_readonly' })).kind, /^denied/);
+
+  await runner.stop();
+});
+

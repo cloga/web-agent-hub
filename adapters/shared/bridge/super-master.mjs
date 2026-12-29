@@ -6,6 +6,7 @@ import { annotateAzurePrompt, resolveAzureProfile } from '../azureAuth.mjs';
 import { annotateGitHubPrompt, resolveGitHubProfileForRepo } from '../githubAuth.mjs';
 import { askProjectRepoInput, canonicalAskScope } from '../interactive-wrap.mjs';
 import { ensureWorkspaceDir, resolveMemberWorkspace, validateRequestedWorkspacePath } from '../policy.mjs';
+import { buildHostReadonlyDiagnosticsTool } from '../readonlyDiagnostics.mjs';
 
 export function isBackgroundProjectLead(payload) {
   return Boolean(payload?.sessionRole === 'project_coordinator' && !payload.isSuperMaster
@@ -1577,24 +1578,18 @@ export const superMasterMethods = {
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, resolvedWorkspaceId, askTurnId);
       if (isExpired()) return;
+      const allowReadonlyDiagnostics = runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask' && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
       const result = await this.runner.runTurn({
-        sessionId: askSessionId,
-        hubSessionId: askSessionId,
-        turnId: askTurnId,
+        sessionId: askSessionId, hubSessionId: askSessionId, turnId: askTurnId,
         prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, {
           ...this.githubPromptOptions, readOnly: true,
         }),
         ...(githubContext && githubContext.profileId !== 'default' ? { githubConfigDir: githubContext.configDir } : {}),
         ...(payload.azureContext ? { azureConfigDir: resolveAzureProfile(payload.azureContext.profileId, this.azurePromptOptions).configDir } : {}),
-        attachments: [],
-        executionMode: 'readonly',
-        autoApprove: false,
-        isSuperMasterAsk: true,
+        attachments: [], executionMode: 'readonly', autoApprove: false, isSuperMasterAsk: true,
+        ...(allowReadonlyDiagnostics ? { allowReadonlyDiagnostics: true } : {}),
         ...(requiredMcp ? { requiredMcp } : { disableMcp: true }),
-        reasoningEffort,
-        member,
-        workspaceDir,
-        signal: abortController.signal,
+        reasoningEffort, member, workspaceDir, signal: abortController.signal,
         ...(witness || reportUnboundStages ? {
           askLifecycle: {
             submitted: () => { submitted = true; },
@@ -1606,7 +1601,7 @@ export const superMasterMethods = {
             terminal: (value) => { if (submitted && !outcome) outcome = value; },
           },
         } : {}),
-        hubTools: [],
+        hubTools: allowReadonlyDiagnostics ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : [],
         onDelta: (chunk) => {
           answerText += String(chunk || '');
         },

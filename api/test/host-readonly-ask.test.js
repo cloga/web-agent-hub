@@ -190,8 +190,46 @@ test('Layer 3: direct worker-to-worker readonly ask enforces auth, ACL, no-self-
   assert.equal(sent[0].group, 'host:host-b');
   assert.equal(sent[0].message.payload.executionMode, 'readonly');
   assert.equal(sent[0].message.payload.allowWrite, false);
+  assert.equal(sent[0].message.payload.purpose, 'direct_readonly_ask');
+  assert.equal(sent[0].message.payload.allowReadonlyDiagnostics, true);
+  assert.match(sent[0].message.payload.prompt, /inspect_host_readonly/);
   assert.equal(sent[0].message.payload.hopCount, 1);
   assert.equal(sent[0].message.payload.timeoutMs, 50_000);
+
+  // Generic Super Master ask_agents strips reserved purpose='direct_readonly_ask' and never sets allowReadonlyDiagnostics
+  const { resetStoreForTest } = require('../src/lib/store');
+  const { handleSuperMasterAsk } = require('../src/functions/superMaster');
+  resetStoreForTest(store);
+  try {
+    const smSession = await store.createSession({
+      sessionId: 's_sm_chief_1',
+      hostId: 'host-a',
+      memberId: 'owner',
+      isSuperMaster: true,
+      title: 'Chief',
+    });
+    const userMsg = await store.appendMessage(smSession.sessionId, { role: 'user', content: 'Check host', memberId: 'owner' });
+    const smAskRes = await handleSuperMasterAsk(
+      makeReq({
+        body: {
+          superMasterSessionId: smSession.sessionId,
+          sourceMessageId: userMsg.messageId,
+          question: 'Check host',
+          targets: ['host-b'],
+          purpose: 'direct_readonly_ask',
+          async: true,
+        },
+      }),
+      { log() {} },
+    );
+    assert.equal(smAskRes.status, 200, JSON.stringify(smAskRes.jsonBody));
+    const smRun = await store.getSuperMasterRun(smAskRes.jsonBody.runId);
+    assert.ok(smRun.runId.startsWith('smr_'));
+    assert.equal(smRun.purpose, '');
+    assert.equal(smRun.allowReadonlyDiagnostics, undefined);
+  } finally {
+    resetStoreForTest();
+  }
 
   // 6. Simulate real target host reply via handleSuperMasterRunReply format (results[0].status = 'ok', run.status stays 'running')
   const runId = okRes.jsonBody.runId;
