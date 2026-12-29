@@ -638,7 +638,7 @@ function projectLogicalDevices(rawDevices) {
       { hasExternalRecords },
     );
     const logicalHw = resolveLogicalHardwareHealth(baseDiagnostics, allSources);
-    const logicalAvail = resolveLogicalAvailability(baseDiagnostics, stateHead, allSources);
+    const logicalAvail = resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { hardwareHealth: logicalHw, online: anyOnline });
     const effectiveDiagnostics = (effectiveE2e || logicalHw || logicalAvail)
       ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}), ...(logicalAvail ? { availability: logicalAvail } : {}) }
       : baseDiagnostics;

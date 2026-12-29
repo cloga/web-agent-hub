@@ -192,7 +192,16 @@ function updateDeviceAvailability(existingRaw, {
   const hasPrior = Number.isFinite(effectivePrevSeen) && safeNow > effectivePrevSeen;
   const gapMs = hasPrior ? safeNow - effectivePrevSeen : 0;
   const isOfflineGap = hasPrior && gapMs > DEVICE_ONLINE_WINDOW_MS;
-  const processRestarted = Boolean(effectivePrevStarted && nextStartedAt && effectivePrevStarted !== nextStartedAt);
+  const prevStartedMs = effectivePrevStarted ? Date.parse(effectivePrevStarted) : NaN;
+  const incomingStartedIso = sanitizeIso(startedAt);
+  const incomingStartedMs = incomingStartedIso ? Date.parse(incomingStartedIso) : NaN;
+  const isStaleRetiringBeat = Boolean(
+    !isOfflineGap
+    && Number.isFinite(prevStartedMs)
+    && Number.isFinite(incomingStartedMs)
+    && incomingStartedMs < prevStartedMs,
+  );
+  const processRestarted = Boolean(!isStaleRetiringBeat && effectivePrevStarted && nextStartedAt && effectivePrevStarted !== nextStartedAt);
 
   if (isOfflineGap || processRestarted) {
     const reason = classifyRelayTransition({
@@ -244,9 +253,11 @@ function updateDeviceAvailability(existingRaw, {
   }
   if (segs.length > MAX_ROBOT_SEGMENTS) segs.splice(0, segs.length - MAX_ROBOT_SEGMENTS);
 
-  st.lastSeenMs = safeNow;
-  if (nextStartedAt) st.startedAt = nextStartedAt;
-  if (nextSha) st.bundleSha = nextSha;
+  st.lastSeenMs = Math.max(st.lastSeenMs || 0, safeNow);
+  if (!isStaleRetiringBeat) {
+    if (nextStartedAt) st.startedAt = nextStartedAt;
+    if (nextSha) st.bundleSha = nextSha;
+  }
   return st;
 }
 
@@ -425,13 +436,47 @@ function pickRelayAvailabilitySummary(record) {
   };
 }
 
-function resolveLogicalAvailability(baseDiagnostics, stateHead, allSources) {
-  const direct = stateHead?.diagnostics?.availability || baseDiagnostics?.availability || null;
-  if (direct) return direct;
-  for (const src of (Array.isArray(allSources) ? allSources : [])) {
-    if (src?.diagnostics?.availability) return src.diagnostics.availability;
+function isRobotObserved(robot) {
+  if (!robot || typeof robot !== 'object') return false;
+  return (Number(robot.observedWindowMs) || 0) > 0 || (Boolean(robot.currentState) && robot.currentState !== 'unknown');
+}
+
+function resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { hardwareHealth = null, online = true } = {}) {
+  let base = stateHead?.diagnostics?.availability || baseDiagnostics?.availability || null;
+  const sources = Array.isArray(allSources) ? allSources : [];
+  if (!base) {
+    for (const src of sources) {
+      if (src?.diagnostics?.availability) {
+        base = src.diagnostics.availability;
+        break;
+      }
+    }
   }
-  return null;
+  if (!base) return null;
+
+  let effectiveRobot = base.robot || null;
+  if (!isRobotObserved(effectiveRobot)) {
+    let best = null;
+    for (const src of sources) {
+      const candidate = src?.diagnostics?.availability?.robot;
+      if (!isRobotObserved(candidate)) continue;
+      if (!best
+        || ((candidate.currentState !== 'unknown') && best.currentState === 'unknown')
+        || ((Number(candidate.observedWindowMs) || 0) > (Number(best.observedWindowMs) || 0))) {
+        best = candidate;
+      }
+    }
+    if (best) effectiveRobot = best;
+  }
+
+  const effectiveHw = hardwareHealth || baseDiagnostics?.hardwareHealth || null;
+  const primaryAttribution = resolvePrimaryAttribution({
+    relay: base.relay,
+    robot: effectiveRobot,
+    hardwareHealth: effectiveHw,
+    online,
+  });
+  return { ...base, robot: effectiveRobot, primaryAttribution };
 }
 
 function updateRecordAvailability({
@@ -443,20 +488,20 @@ function updateRecordAvailability({
   mergedHardwareHealth = null,
   now = Date.now(),
 } = {}) {
-  const nextStartedAt = sanitizeIso(body?.startedAt) || sanitizeIso(mergedHardwareHealth?.relayStartedAt);
+  const incomingStartedAt = sanitizeIso(body?.startedAt) || sanitizeIso(mergedHardwareHealth?.relayStartedAt);
   const availabilityState = updateDeviceAvailability(existing?.availabilityState, {
     now,
     prevSeenMs: Date.parse(existing?.lastSeenAt || '') || null,
     prevStartedAt: existing?.startedAt || existing?.availabilityState?.startedAt || '',
     prevBundleSha: existing?.bundleSha || '',
-    startedAt: nextStartedAt,
+    startedAt: incomingStartedAt,
     bundleSha: cleanText(body?.bundleSha, 64),
     relayLifecycle: body?.relayLifecycle,
     updateStatus,
     connectedCount: Array.isArray(connectedHardware) ? connectedHardware.length : 0,
     hardwareReachable,
   });
-  return { nextStartedAt, availabilityState };
+  return { nextStartedAt: availabilityState.startedAt || incomingStartedAt, availabilityState };
 }
 
 module.exports = {

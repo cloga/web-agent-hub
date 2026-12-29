@@ -242,3 +242,155 @@ test('deviceRegistry persists availability across heartbeats, emits Anomaly Inbo
   assert.equal(typeof devices[0].relays[0].onlinePct24h, 'number');
   assert.equal(devices[0].relays[0].lastRecovery?.reason, 'program_crash');
 });
+
+test('Critic R1 regression: out-of-order retiring oldChild heartbeat during blue-green hot_update never regresses startedAt or fires false program_crash', async () => {
+  const store = new MemoryStore();
+  const recorded = [];
+  store.recordAnomaly = async (entry) => { recorded.push(entry); };
+  const t0 = Date.parse('2026-12-30T02:00:00.000Z');
+  const startV1 = new Date(t0).toISOString();
+  const startV2 = new Date(t0 + 10_000).toISOString();
+
+  // Old child booted earlier via crash_restart
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startV1,
+      bundleSha: 'sha-v1',
+      relayLifecycle: { bootReason: 'crash_restart', lastExit: { at: new Date(t0 - 2000).toISOString(), code: 1, signal: '', uptimeMs: 10_000 } },
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // Green child activates and beats first with startV2 + hot_update
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 10_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startV2,
+      bundleSha: 'sha-v2',
+      relayLifecycle: { bootReason: 'hot_update', lastExit: null },
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // Retiring oldChild's in-flight heartbeat arrives 100ms later with stale startV1 + old crash_restart env
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 10_100,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startV1,
+      bundleSha: 'sha-v1',
+      relayLifecycle: { bootReason: 'crash_restart', lastExit: { at: new Date(t0 - 2000).toISOString(), code: 1, signal: '', uptimeMs: 10_000 } },
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // Green child beats again 5s later
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 15_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startV2,
+      bundleSha: 'sha-v2',
+      relayLifecycle: { bootReason: 'hot_update', lastExit: null },
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  const dev = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 15_500 });
+  const relay = dev.diagnostics.availability.relay;
+  assert.equal(relay.startedAt, startV2);
+  assert.equal(relay.counts24h.hotUpdate, 1);
+  assert.equal(relay.counts24h.programCrash, 0);
+  assert.equal(relay.lastRecovery, null);
+  assert.equal(dev.diagnostics.availability.primaryAttribution.category, 'healthy');
+  assert.equal(recorded.filter((a) => a.signalKey?.includes('stackchan_relay_crash')).length, 0);
+});
+
+test('Critic R1 regression: projectLogicalDevices reconciles availability.primaryAttribution and robot metrics against cross-relay hardwareHealth and anyOnline', async () => {
+  const store = new MemoryStore();
+  const t0 = Date.parse('2026-12-30T03:00:00.000Z');
+
+  // Relay 1 (dell-7400) observed ESP32 brownout & robot offline, then goes offline itself
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: new Date(t0).toISOString(),
+      connectedHardware: [],
+      hardwareReachable: false,
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: new Date(t0).toISOString(),
+          wifiRssi: -54,
+          batteryLevel: 12,
+          batteryCharging: false,
+          resetReason: 'brownout',
+          resetReasonCode: 9,
+          counts24h: { otaChecks: 4, pingTimeouts: 0, abnormalDisconnects: 2, relayShutdowns: 0, normalDisconnects: 0 },
+          diagnosis: { status: 'critical', code: 'power_brownout', label: '欠压重启', summary: 'ESP32 brownout' },
+        },
+      },
+    },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 30_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: new Date(t0).toISOString(),
+      connectedHardware: [],
+      hardwareReachable: false,
+    },
+  });
+
+  // Relay 2 (alpha-pc) is online without ever seeing hardware -> stateHead becomes alpha-pc when dell-7400 is idle/offline
+  const tCheck = t0 + 120_000;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-alpha-copilot',
+    now: tCheck,
+    body: {
+      deviceId: 'stackchan-alpha-pc',
+      displayName: 'StackChan (alpha-pc LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.88:18790',
+      startedAt: new Date(t0).toISOString(),
+      connectedHardware: [],
+      hardwareReachable: null,
+    },
+  });
+
+  const all = await listDevices(store, { now: tCheck + 1000 });
+  const { devices } = projectLogicalDevices(all);
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].online, true);
+  assert.equal(devices[0].diagnostics.hardwareHealth?.diagnosis?.code, 'power_brownout');
+  assert.equal(devices[0].diagnostics.availability?.primaryAttribution?.category, 'power');
+  assert.equal(devices[0].diagnostics.availability?.primaryAttribution?.code, 'power_brownout');
+  assert.equal(devices[0].diagnostics.availability?.robot?.currentState, 'offline');
+  assert.equal(devices[0].diagnostics.availability?.robot?.observedWindowMs, 30_000);
+});
