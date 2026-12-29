@@ -2513,10 +2513,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(initialVoiceTexts.some((t) => t.includes('自动容灾')), false);
         await popover.getByText('语音链路：ASR Azure（待对话） · TTS Azure（待对话）', { exact: true }).waitFor();
 
-        // Non-clobbering diagnostic error banner renders both STT and TTS errors cleanly
+        // Non-clobbering diagnostic error banner renders both ASR and TTS errors cleanly
         const diagAlert = popover.locator('.dc-diag-alert[data-device-diagnostics="dell-7400"]');
         await diagAlert.waitFor({ state: 'visible' });
-        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('STT 识别', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('ASR 识别', { exact: true }).waitFor();
         await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('火山豆包实时语音识别鉴权未通过', { exact: true }).waitFor();
         await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('请前往「设置 → 云能力密钥」检查火山豆包 API Key', { exact: true }).waitFor();
         await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('TTS 播报', { exact: true }).waitFor();

@@ -612,7 +612,7 @@
     if (telemetry) {
       pills.appendChild(createEl('span', 'dt-chip', `轮次 ${telemetry.turns ?? 0}`));
       if (telemetry.noiseFiltered > 0) pills.appendChild(createEl('span', 'dt-chip', `滤噪 ${telemetry.noiseFiltered}`));
-      if (telemetry.sttErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `STT 错 ${telemetry.sttErrors}`));
+      if (telemetry.sttErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `ASR 错 ${telemetry.sttErrors}`));
       if (telemetry.ttsErrors > 0) pills.appendChild(createEl('span', 'dt-chip is-warn', `TTS 错 ${telemetry.ttsErrors}`));
     }
     const asrCircuit = device?.asrCircuit || diag?.asrCircuit || null;
