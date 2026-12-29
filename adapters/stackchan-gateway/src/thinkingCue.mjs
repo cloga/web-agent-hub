@@ -3,7 +3,7 @@ import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
-export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 2000;
+export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 4000;
 const MAX_CACHE_ENTRIES = 12;
 
 export const THINKING_CUE_PHRASES = Object.freeze({
@@ -218,9 +218,10 @@ export function createThinkingCueController({
       signal?.removeEventListener?.('abort', onTurnAbort);
     };
 
-    const markPostCueAutoListenSuppress = () => {
-      if (safeSuppressMs > 0 && device && !signal?.aborted) {
-        const until = Date.now() + safeSuppressMs;
+    const markPostCueAutoListenSuppress = (windowMs = safeSuppressMs) => {
+      const effectiveMs = Math.max(0, Number(windowMs) || 0);
+      if (effectiveMs > 0 && device && !signal?.aborted) {
+        const until = Date.now() + effectiveMs;
         device.suppressAutoListenUntil = Math.max(Number(device.suppressAutoListenUntil) || 0, until);
       }
     };
@@ -261,6 +262,10 @@ export function createThinkingCueController({
               sentStart = true;
               cueEpoch = (Number(device.audioEpoch) || 0) + 1;
               device.audioEpoch = cueEpoch;
+              if (safeSuppressMs > 0) {
+                const frameMs = Math.max(20, Number(device?.audioFrameDurationMs) || 60);
+                markPostCueAutoListenSuppress(safeSuppressMs + packets.length * frameMs + 500);
+              }
               device.conn.sendJson(buildTtsState('start'));
               device.conn.sendJson(buildTtsState('sentence_start', phrase));
               await sendDownlinkAudio(device, Buffer.alloc(0), {

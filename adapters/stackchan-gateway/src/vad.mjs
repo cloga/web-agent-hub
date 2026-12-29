@@ -185,6 +185,7 @@ export function createAutoListenVad({
   speechDetector = null,
   preprocessPcm16 = null,
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
+  enforceMinRmsWithNeuralVad = false,
   preRollFrames = DEFAULT_PRE_ROLL_FRAMES,
   keepListeningOnNoSpeech = false,
   dtxMaxBytes = 8,
@@ -402,9 +403,11 @@ export function createAutoListenVad({
       try {
         const res = speechDetector.acceptPcm16(pcm);
         if (res && typeof res.isSpeech === 'boolean') {
+          const rmsPass = !enforceMinRmsWithNeuralVad || rms >= safeRmsThreshold;
+          const neuralAny = typeof res.anySpeech === 'boolean' ? res.anySpeech : res.isSpeech;
           return {
-            isSpeech: res.isSpeech,
-            anySpeech: typeof res.anySpeech === 'boolean' ? res.anySpeech : res.isSpeech,
+            isSpeech: rmsPass && res.isSpeech,
+            anySpeech: rmsPass && neuralAny,
             trailingSilenceMs: typeof res.trailingSilenceMs === 'number' && Number.isFinite(res.trailingSilenceMs)
               ? res.trailingSilenceMs
               : null,
