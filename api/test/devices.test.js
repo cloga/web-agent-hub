@@ -15,6 +15,7 @@ const {
   recordDeviceHeartbeat,
   listDevices,
   enqueueDeviceCommand,
+  dispatchDeviceCommand,
 } = require('../src/lib/deviceRegistry');
 const {
   handlePostDeviceHeartbeat,
@@ -2389,5 +2390,208 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintGatePolicy, 'enrolled_only');
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintMinScore, 0.74);
 });
+
+test('relay-only StackChan deployment (no legacy cloud primary) keeps preferred online relay for projection, live commands, and targeted trigger_update (#1231)', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-relay-only-routing-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([{ role: 'owner', memberId: 'owner' }]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({
+      'home-dell-7400-copilot': 'dell-tok',
+      'home-copilot': 'homepc-tok',
+    }),
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const prev = process.env[key];
+    process.env[key] = value;
+    t.after(() => (prev === undefined ? delete process.env[key] : (process.env[key] = prev)));
+  }
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const dellHeaders = { 'x-hub-host-id': 'home-dell-7400-copilot', 'x-hub-host-token': 'dell-tok' };
+  const homePcHeaders = { 'x-hub-host-id': 'home-copilot', 'x-hub-host-token': 'homepc-tok' };
+
+  const t0 = Date.now() - 4000;
+  // Both relays are online & bound, NO legacy non-relay 'stackchan' primary exists; home-pc heartbeats newer than dell-7400
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: { audioFrontend: { denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' } },
+    },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-copilot',
+    now: t0 + 2000,
+    body: {
+      deviceId: 'stackchan-home-pc',
+      displayName: 'StackChan (home-pc LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.80:18790',
+      diagnostics: { audioFrontend: { denoiseAvailable: false, denoiseBackend: 'highpass', vadAvailable: false, vadBackend: 'rms' } },
+    },
+  });
+
+  // Set preferred relay to dell-7400 (fans out desiredConfig to both relays)
+  const setRelayRes = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-dell-7400' },
+    json: async () => ({ action: 'set_relay_mode', payload: { mode: 'lan', relayHostId: 'home-dell-7400-copilot' } }),
+  });
+  assert.equal(setRelayRes.status, 202);
+  // Drain fanout command from both relays (with home-pc beating later than dell-7400)
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 3000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      diagnostics: { audioFrontend: { denoiseAvailable: true, denoiseBackend: 'sherpa-onnx-gtcrn', vadAvailable: true, vadBackend: 'silero-onnx' } },
+    },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-copilot',
+    now: t0 + 4000,
+    body: {
+      deviceId: 'stackchan-home-pc',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.80:18790',
+      diagnostics: { audioFrontend: { denoiseAvailable: false, denoiseBackend: 'highpass', vadAvailable: false, vadBackend: 'rms' } },
+    },
+  });
+
+  // 1. projectLogicalDevices stabilizes on preferred online relay (dell-7400) even when home-pc has newer lastSeenAt
+  const listed = await handleGetDevices({ headers: ownerHeaders });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.jsonBody.devices.length, 1);
+  assert.equal(listed.jsonBody.devices[0].deviceId, 'stackchan-dell-7400');
+  assert.equal(listed.jsonBody.devices[0].displayName, 'StackChan');
+  assert.equal(listed.jsonBody.devices[0].diagnostics.audioFrontend.denoiseBackend, 'sherpa-onnx-gtcrn');
+
+  // 2. Live hardware command (get_diagnostics without relayId) routes to preferred online relay dell-7400, NOT standby sibling home-pc
+  const diagCmd = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-dell-7400' },
+    json: async () => ({ action: 'get_diagnostics', payload: {} }),
+  });
+  assert.equal(diagCmd.status, 202);
+  const hbDellDiag = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790' }),
+  });
+  const hbHomeDiag = await handlePostDeviceHeartbeat({
+    headers: homePcHeaders,
+    json: async () => ({ deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' }),
+  });
+  assert.equal(hbDellDiag.jsonBody.commands.some((c) => c.action === 'get_diagnostics'), true, 'dell-7400 must receive get_diagnostics');
+  assert.equal(hbHomeDiag.jsonBody.commands.some((c) => c.action === 'get_diagnostics'), false, 'standby home-pc must NOT receive get_diagnostics');
+
+  // 3. Explicit trigger_update with payload.relayId === existing.deviceId targets ONLY dell-7400 (no fanout to home-pc)
+  const updCmd = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-dell-7400' },
+    json: async () => ({ action: 'trigger_update', payload: { relayId: 'stackchan-dell-7400' } }),
+  });
+  assert.equal(updCmd.status, 202);
+  const hbDellUpd = await handlePostDeviceHeartbeat({
+    headers: dellHeaders,
+    json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790' }),
+  });
+  const hbHomeUpd = await handlePostDeviceHeartbeat({
+    headers: homePcHeaders,
+    json: async () => ({ deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' }),
+  });
+  assert.equal(hbDellUpd.jsonBody.commands.some((c) => c.action === 'trigger_update'), true, 'dell-7400 must receive targeted trigger_update');
+  assert.equal(hbHomeUpd.jsonBody.commands.some((c) => c.action === 'trigger_update'), false, 'home-pc must NOT receive trigger_update targeted at dell-7400');
+
+  // 4. When preferredRelayHostId is cleared and existing (dell-7400) is online, commands to dell-7400 still stay on dell-7400 instead of bouncing to sibling
+  await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-dell-7400' },
+    json: async () => ({ action: 'set_relay_mode', payload: { mode: 'lan', relayHostId: '' } }),
+  });
+  await handlePostDeviceHeartbeat({ headers: dellHeaders, json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790' }) });
+  await handlePostDeviceHeartbeat({ headers: homePcHeaders, json: async () => ({ deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' }) });
+  const headCmd = await handlePostDeviceCommand({
+    headers: ownerHeaders,
+    params: { deviceId: 'stackchan-dell-7400' },
+    json: async () => ({ action: 'move_head', payload: { yaw: 10, pitch: 5 } }),
+  });
+  assert.equal(headCmd.status, 202);
+  const hbDellHead = await handlePostDeviceHeartbeat({ headers: dellHeaders, json: async () => ({ deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790' }) });
+  const hbHomeHead = await handlePostDeviceHeartbeat({ headers: homePcHeaders, json: async () => ({ deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' }) });
+  assert.equal(hbDellHead.jsonBody.commands.some((c) => c.action === 'move_head'), true, 'online relay primary must keep move_head when prefHost is unset');
+  assert.equal(hbHomeHead.jsonBody.commands.some((c) => c.action === 'move_head'), false, 'sibling relay must not hijack move_head from online relay primary');
+
+  // 5. Failover: when dell-7400 goes offline, commands to stackchan-dell-7400 fail over to online sibling home-pc
+  const staleNow = Date.now() + DEVICE_ONLINE_WINDOW_MS + 60_000;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-copilot',
+    now: staleNow,
+    body: { deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' },
+  });
+  const failoverRes = await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan-dell-7400',
+    action: 'get_diagnostics',
+    payload: {},
+    now: staleNow + 1000,
+  });
+  assert.equal(failoverRes.ok, true);
+  assert.equal(failoverRes.deviceOnline, true);
+  assert.deepEqual(failoverRes.targetDeviceIds, ['stackchan-home-pc']);
+  const hbHomeFailover = await recordDeviceHeartbeat(store, {
+    hostId: 'home-copilot',
+    now: staleNow + 2000,
+    body: { deviceId: 'stackchan-home-pc', role: 'relay', lanUrl: 'http://192.168.31.80:18790' },
+  });
+  assert.equal(hbHomeFailover.commands.some((c) => c.action === 'get_diagnostics'), true, 'offline relay primary must fail over to online sibling');
+
+  // 6. Legacy non-relay cloud primary still keeps cloud-mode commands when online and delegates to LAN relay in lan mode
+  const legacyNow = staleNow + 10_000;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-cloud',
+    now: legacyNow,
+    body: { deviceId: 'stackchan', role: 'device' },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: legacyNow,
+    body: { deviceId: 'stackchan-dell-7400', role: 'relay', lanUrl: 'http://192.168.31.150:18790' },
+  });
+  await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'cloud' },
+    now: legacyNow + 100,
+  });
+  const cloudDiag = await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'get_diagnostics',
+    payload: {},
+    now: legacyNow + 200,
+  });
+  assert.deepEqual(cloudDiag.targetDeviceIds, ['stackchan'], 'online non-relay cloud primary must keep cloud-mode commands');
+  await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'set_relay_mode',
+    payload: { mode: 'lan', relayHostId: 'home-dell-7400-copilot' },
+    now: legacyNow + 300,
+  });
+  const lanDiag = await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan',
+    action: 'get_diagnostics',
+    payload: {},
+    now: legacyNow + 400,
+  });
+  assert.deepEqual(lanDiag.targetDeviceIds, ['stackchan-dell-7400'], 'online non-relay cloud primary must delegate lan-mode commands to preferred LAN relay');
+});
+
 
 
