@@ -357,7 +357,7 @@
     const box = make('section', '', 'cost-setup-box');
     if (isVolc) {
       box.appendChild(make('h3', '开启每日火山引擎费用监控'));
-      box.appendChild(make('p', '推荐直接在「设置 → 账号与凭证 → 能力密钥库」中填写「火山引擎费用 (Billing OpenAPI)」的 AK/SK（建议授予 BillingReadOnlyAccess 只读权限）：'));
+      box.appendChild(make('p', '推荐直接在「设置 → 账号与凭证 → 能力密钥库」中填写「火山引擎费用 (Billing OpenAPI)」的 AK/SK（建议授予 BillingCenterReadOnlyAccess 只读权限）：'));
       const openVaultBtn = make('button', '前往能力密钥库配置', 'btn-ghost-sm');
       openVaultBtn.type = 'button';
       openVaultBtn.addEventListener('click', () => {
@@ -442,6 +442,11 @@
       }
       if (data.cooldownActive) {
         badgeRow.appendChild(make('span', '刷新冷却中（60s）', 'tool-telemetry-badge is-benign'));
+      }
+      if (isVolc && data.amountBasis === 'discount') {
+        badgeRow.appendChild(make('span', '口径：折后消费（含代金券抵扣）', 'tool-telemetry-badge is-benign'));
+      } else if (isVolc && data.amountBasis === 'original') {
+        badgeRow.appendChild(make('span', '口径：原价消费（含资源包/额度抵扣）', 'tool-telemetry-badge is-benign'));
       }
 
       const kpis = make('div', '', 'cost-kpi-grid');

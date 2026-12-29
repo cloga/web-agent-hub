@@ -443,7 +443,7 @@ async function validateVolcengineBilling(
       { accessKeyId, secretAccessKey },
       { days: 1, nowMs: now, fetchImpl, signal, limit: 1, maxPages: 1 },
     );
-    const billingApi = { ok: true, code: 'OK', status: 200, message: '费用中心 ListCostAnalysisOpenApi 鉴权通过' };
+    const billingApi = { ok: true, code: 'OK', status: 200, message: '费用中心 OpenAPI 鉴权通过' };
     return {
       ok: true,
       verified: {
@@ -459,7 +459,7 @@ async function validateVolcengineBilling(
     const httpStatus = Number(err?.httpStatus || 0);
     let message = '火山引擎费用中心接口验证失败，请检查网络或密钥。';
     if (errCode === 'AUTH_ERROR') {
-      message = `火山引擎 AK/SK 鉴权或权限失败（${upstreamCode || httpStatus || '403'}），请确认 AK/SK 正确且已授予 BillingReadOnlyAccess 只读权限。`;
+      message = `火山引擎 AK/SK 鉴权或权限失败（${upstreamCode || httpStatus || '403'}），请确认 AK/SK 正确且已授予 BillingCenterReadOnlyAccess 只读权限。`;
     } else if (errCode === 'RATE_LIMITED') {
       message = '火山引擎费用中心接口触发限流（429），请稍后重试。';
     } else if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
