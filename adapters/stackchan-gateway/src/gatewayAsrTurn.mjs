@@ -194,7 +194,8 @@ export function createGatewayAsrTurnHandler({
       ]);
       lastStreamRes = streamRes;
       if (!wav) {
-        wavLen = Number(streamRes?.audioBytes) || rawChunkBytes;
+        const streamPcmBytes = Number(streamRes?.metrics?.audioBytes ?? streamRes?.audioBytes) || 0;
+        wavLen = streamPcmBytes > 0 ? streamPcmBytes + 44 : rawChunkBytes;
         lastDiagnostics.lastSttBytes = wavLen;
       }
 

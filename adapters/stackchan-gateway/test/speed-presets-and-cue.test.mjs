@@ -1066,6 +1066,7 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
     speedPreset: 'fast',
   });
   const addr = await gateway.start();
+  t.after(async () => { await gateway.stop(); });
   const dev = await connectMockDevice({ port: addr.port, deviceId: 'sc-opt-test' });
   t.after(() => dev.close());
   dev.sendJson({ type: 'hello', version: 2, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
@@ -1088,6 +1089,36 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.ok(sentTurns[1].prompt.startsWith(VOICE_TURN_PROMPT_COMPACT_PREFIX), 'Turn 2 must use compact voice prompt prefix');
   assert.equal(sentTurns[1].model, 'deepseek-official/deepseek-v4-pro');
   assert.equal(sentTurns[1].reasoningEffort, 'high');
+
+  // Turn 3: computeBinding.deepModel='off' survives bindCompute() and disables deep model upgrade
+  gateway.bindCompute({
+    hostId: 'home-dell-7400-dsh',
+    sessionId: 's_opt_1',
+    model: 'deepseek-official/deepseek-flash',
+    reasoningEffort: '',
+    toolPolicy: 'safe_readonly',
+    speedPreset: 'deep',
+    deepModel: 'off',
+  });
+  assert.equal(gateway.getStatus().computeBinding.deepModel, 'off');
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'stop', text: '分析这个系统的瓶颈' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  assert.equal(sentTurns.length, 3);
+  assert.equal(sentTurns[2].model, 'deepseek-official/deepseek-flash');
+  assert.equal(sentTurns[2].reasoningEffort, 'high');
+
+  // Turn 4: computeBinding.deepModel explicit override persists across sessionRouter reload
+  const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-deep-model-'));
+  try {
+    const statePath = path.join(tmpStateDir, 'state.json');
+    const r1 = createSessionRouter({ defaultSessionId: 's_dm', stateFile: statePath });
+    r1.bindCompute({ hostId: 'h1', sessionId: 's_dm', model: 'deepseek-official/deepseek-flash', speedPreset: 'deep', deepModel: 'volcengine/doubao-seed-2-1-pro-260915' });
+    const r2 = createSessionRouter({ defaultSessionId: 's_dm', stateFile: statePath });
+    assert.equal(r2.getComputeBinding().deepModel, 'volcengine/doubao-seed-2-1-pro-260915');
+  } finally {
+    fs.rmSync(tmpStateDir, { recursive: true, force: true });
+  }
 
   await gateway.stop();
   assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');

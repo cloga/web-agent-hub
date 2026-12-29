@@ -500,14 +500,26 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
     conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
   });
 
-  // Case A: Streaming ASR succeeds with 0 enrolled profiles -> denoise is completely skipped!
-  await handleListenStop(makeDevice({
-    backend: 'volcengine-ws',
-    finish: async () => ({ ok: true, provider: 'volcengine-ws', text: '今天天气怎么样', audioBytes: 3200 }),
-    abort() {},
-  }), {});
+  // Case A: Streaming ASR succeeds with 0 enrolled profiles -> denoise is completely skipped,
+  // and lastSttBytes uses decoded PCM metrics.audioBytes + 44-byte WAV header (not compressed Opus bytes)!
+  const opusLikeDev = {
+    ...makeDevice({
+      backend: 'volcengine-ws',
+      finish: async () => ({
+        ok: true,
+        provider: 'volcengine-ws',
+        text: '今天天气怎么样',
+        metrics: { provider: 'volcengine-ws', model: 'seed-asr-realtime-2.0', audioBytes: 32000, audioDurationMs: 1000 },
+      }),
+      abort() {},
+    }),
+    audioChunks: [Buffer.alloc(400, 1)],
+    audioBytes: 400,
+  };
+  await handleListenStop(opusLikeDev, {});
   assert.equal(denoiseCalls, 0, 'streaming ASR with 0 voiceprints must skip redundant post-utterance GTCRN denoise');
   assert.equal(lastDiagnostics.lastDenoiseMs, 0);
+  assert.equal(lastDiagnostics.lastSttBytes, 32044, 'lastSttBytes must derive from streamRes.metrics.audioBytes + 44 instead of compressed Opus chunk size');
   assert.equal(hubTurns.length, 1);
 
   // Case B: Streaming ASR fails under auto -> lazily builds denoised WAV for Azure REST fallback

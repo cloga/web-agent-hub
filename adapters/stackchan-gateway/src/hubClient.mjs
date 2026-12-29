@@ -438,13 +438,7 @@ export function createHubClient({
 
   async function ensurePersistentConn(safeId, signal) {
     if (shutdownController.signal.aborted || signal?.aborted) return null;
-    const reuse = isPersistentConnUsable(persistentConn, safeId);
-    if (reuse === true) {
-      return sendJoinGroup(persistentConn, `session:${safeId}`) ? persistentConn : null;
-    }
-    if (reuse === 'one_shot') return 'one_shot';
-
-    if (connectingPromise) {
+    while (connectingPromise) {
       await raceWithSignal(connectingPromise, signal);
       if (shutdownController.signal.aborted || signal?.aborted) return null;
       const afterWait = isPersistentConnUsable(persistentConn, safeId);
@@ -453,6 +447,11 @@ export function createHubClient({
       }
       if (afterWait === 'one_shot') return 'one_shot';
     }
+    const reuse = isPersistentConnUsable(persistentConn, safeId);
+    if (reuse === true) {
+      return sendJoinGroup(persistentConn, `session:${safeId}`) ? persistentConn : null;
+    }
+    if (reuse === 'one_shot') return 'one_shot';
 
     const startConnect = (async () => {
       let neg;
@@ -504,6 +503,9 @@ export function createHubClient({
           }
         },
       };
+      if (persistentConn && persistentConn !== conn && !persistentConn.closed) {
+        persistentConn.close('replaced');
+      }
       persistentConn = conn;
 
       attachWsListeners(ws, {
@@ -539,12 +541,11 @@ export function createHubClient({
       return conn;
     })();
 
-    connectingPromise = startConnect;
-    try {
-      await raceWithSignal(startConnect, signal);
-    } finally {
-      if (connectingPromise === startConnect) connectingPromise = null;
-    }
+    const tracked = startConnect.finally(() => {
+      if (connectingPromise === tracked) connectingPromise = null;
+    });
+    connectingPromise = tracked;
+    await raceWithSignal(tracked, signal);
     if (shutdownController.signal.aborted || signal?.aborted) return null;
     const ready = isPersistentConnUsable(persistentConn, safeId);
     if (ready === true) {

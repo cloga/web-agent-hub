@@ -1396,6 +1396,53 @@ test('hubClient persistentPubSub reuses single WebSocket across turns, rotates n
   mSub1.close();
   memberClient.close();
   assert.equal(wsInstances[memberWsStart].closed, true);
+
+  // 6. Aborting Turn 1's signal mid-negotiate must NOT start a concurrent negotiate or leak an open WS
+  const abortWsStart = wsInstances.length;
+  let abortNegotiates = 0;
+  let releaseNegotiate = null;
+  const abortClient = createHubClient({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'host-tok',
+    persistentPubSub: true,
+    nowImpl: () => nowMs,
+    WebSocketImpl: MockWebSocket,
+    fetchImpl: async () => {
+      abortNegotiates += 1;
+      await new Promise((r) => { releaseNegotiate = r; });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          mode: 'webpubsub',
+          hostGroup: 'host:h1',
+          url: `wss://wps.example.test/abort?n=${abortNegotiates}`,
+          expiresAt: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+        }),
+      };
+    },
+  });
+  const ac1 = new AbortController();
+  const subAbortedPromise = abortClient.subscribeTurnDeltas('s_ab', 't_ab1', { onDelta: () => {}, signal: ac1.signal });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(abortNegotiates, 1);
+  ac1.abort();
+  const subAborted = await subAbortedPromise;
+  assert.equal(subAborted.isConnected(), false);
+
+  // Turn 2 starts while Turn 1's negotiate is STILL in-flight -> joins the same single in-flight connect
+  const subSecondPromise = abortClient.subscribeTurnDeltas('s_ab', 't_ab2', { onDelta: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(abortNegotiates, 1, 'Turn 2 must await Turn 1 in-flight negotiate instead of starting a duplicate');
+  releaseNegotiate();
+  const subSecond = await subSecondPromise;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(abortNegotiates, 1);
+  assert.equal(wsInstances.length - abortWsStart, 1, 'only 1 WebSocket may be created');
+  assert.equal(subSecond.isConnected(), true);
+  subSecond.close();
+  abortClient.close();
+  assert.deepEqual(wsInstances.slice(abortWsStart).map((w) => w.closed), [true], 'hubClient.close() must leave zero leaked open WebSockets');
 });
 
 
