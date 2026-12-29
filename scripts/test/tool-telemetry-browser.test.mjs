@@ -315,6 +315,7 @@ test('Turn health tab reads nested turns.byStorageMode, turns.latency, turns.tok
         compactionCount: 3,
       },
       tools: { totalCalls: 90, totalFailures: 4, loopDetections: 0, traceIncompleteTurns: 0 },
+      journal: { samples: 35, avgBytes: 64 * 1024 * 1024, p95Bytes: 180 * 1024 * 1024, maxBytes: 270 * 1024 * 1024, over250MbTurns: 2 },
     },
     friction: {
       totalEvents: 21,
@@ -364,6 +365,7 @@ test('Turn health tab reads nested turns.byStorageMode, turns.latency, turns.tok
         await panel.getByText('125.0k / 18.4k', { exact: true }).waitFor();
         await panel.getByText('60.0%', { exact: true }).waitFor();
         await panel.getByText('42.5%', { exact: true }).waitFor();
+        await panel.getByText('180 MB / 270 MB', { exact: true }).waitFor();
         const frictionText = await panel.locator('.th-friction-list').textContent();
         assert.match(frictionText, /Stop2/);
         assert.match(frictionText, /Steer4/);

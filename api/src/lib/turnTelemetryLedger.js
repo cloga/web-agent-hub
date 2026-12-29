@@ -11,6 +11,8 @@ const MAX_TELEMETRY_EVENTS = 5000;
 const MAX_EVENT_BATCH = 50;
 const MAX_MS = 86400000;
 const MAX_TOKENS = 100000000;
+const MAX_JOURNAL_BYTES = 10 * 1024 * 1024 * 1024;
+const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
 const MAX_COUNT = 10000;
 const MAX_FAILURE_CLUSTERS = 15;
 
@@ -205,6 +207,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
     latencyBreakdown: sanitizeLatencyBreakdown(src.latencyBreakdown),
     tokenUsage: sanitizeTokenUsage(src.tokenUsage),
     toolSummary: sanitizeToolSummary(src.toolSummary),
+    journalBytes: nonNegInt(src.journalBytes, MAX_JOURNAL_BYTES),
     compactionCount: nonNegInt(src.compactionCount, 1000) ?? 0,
     compactionTokensRemoved: nonNegInt(src.compactionTokensRemoved, MAX_TOKENS) ?? 0,
     subagentCount,
@@ -340,6 +343,7 @@ function buildTurnRecordFromMessage({
       traceIncomplete: tel.traceIncomplete === true,
       topTools: tel.topTools || topTools,
     },
+    journalBytes: body.journalBytes ?? tel.journalBytes ?? session?.journalBytes,
     compactionCount: tel.compactionCount ?? (body.nativeCompaction?.count || 0),
     compactionTokensRemoved: tel.compactionTokensRemoved ?? 0,
     subagentCount: tel.subagentCount ?? 0,
@@ -405,6 +409,8 @@ function buildTelemetrySummary(turns = [], events = [], { windowHours = 24, now 
   const approvalWaits = [];
   const generations = [];
   const contextPcts = [];
+  const journalSizes = [];
+  let over250MbTurns = 0;
 
   let inputTokens = 0;
   let cachedInputTokens = 0;
@@ -440,6 +446,10 @@ function buildTelemetrySummary(turns = [], events = [], { windowHours = 24, now 
     if (Number.isFinite(tu.outputTokens)) outputTokens += tu.outputTokens;
     if (Number.isFinite(tu.reasoningTokens)) reasoningTokens += tu.reasoningTokens;
     if (Number.isFinite(tu.contextPct)) contextPcts.push(tu.contextPct);
+    if (Number.isFinite(t.journalBytes) && t.journalBytes >= 0) {
+      journalSizes.push(t.journalBytes);
+      if (t.journalBytes >= JOURNAL_WARNING_BYTES) over250MbTurns += 1;
+    }
     if (Number.isFinite(t.compactionCount)) compactionCount += t.compactionCount;
 
     const ts = t.toolSummary || {};
@@ -546,6 +556,13 @@ function buildTelemetrySummary(turns = [], events = [], { windowHours = 24, now 
         totalFailures,
         loopDetections,
         traceIncompleteTurns,
+      },
+      journal: {
+        samples: journalSizes.length,
+        avgBytes: average(journalSizes),
+        p95Bytes: percentile(journalSizes, 95),
+        maxBytes: journalSizes.length ? Math.max(...journalSizes) : null,
+        over250MbTurns,
       },
     },
     friction: {
