@@ -2,21 +2,31 @@ import crypto from 'node:crypto';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
 import fs from 'node:fs';
 import { buildOtaFirmwarePayload } from './audioCodec.mjs';
+import {
+  LOOPBACK_ADDRS,
+  isPrivateOrLoopbackAddress,
+  isPrivateOrLoopbackHostname,
+  parseHostHeader,
+  hasReverseProxyHeaders,
+  isDirectLoopbackRequest,
+  isDirectPrivateLanRequest,
+  isPublicOrProxiedRequest,
+  isRequestHttps,
+  resolveDeviceVisionUrl,
+} from './httpSecurity.mjs';
 
 export const MAX_HTTP_BODY_BYTES = 1024 * 1024;
-export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-
-export function isPrivateOrLoopbackAddress(remoteAddress) {
-  let addr = String(remoteAddress || '').trim().toLowerCase();
-  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
-  if (addr === '::1') return true;
-  const parts = addr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!parts) return false;
-  const octets = parts.slice(1).map(Number);
-  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = octets;
-  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
-}
+export {
+  LOOPBACK_ADDRS,
+  isPrivateOrLoopbackAddress,
+  isPrivateOrLoopbackHostname,
+  hasReverseProxyHeaders,
+  isDirectLoopbackRequest,
+  isDirectPrivateLanRequest,
+  isPublicOrProxiedRequest,
+  isRequestHttps,
+  resolveDeviceVisionUrl,
+};
 
 export function safeTokenEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
@@ -201,7 +211,7 @@ export function checkDeviceWsAuth(req, url, { deviceToken = '', controlToken = '
   if (controlToken && safeTokenEqual(candidate, controlToken)) {
     return { authenticated: true, via: 'controlToken' };
   }
-  if (LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+  if (isDirectLoopbackRequest(req)) {
     return { authenticated: true, loopback: true };
   }
   return false;
@@ -216,7 +226,7 @@ export function checkControlRequestAuth(req, res, { controlToken = '' } = {}) {
     }
     return true;
   }
-  if (!LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim())) {
+  if (!isDirectLoopbackRequest(req)) {
     sendJson(res, 403, { ok: false, error: 'Control API requires loopback or STACKCHAN_CONTROL_TOKEN' });
     return false;
   }
@@ -242,8 +252,8 @@ function checkOtaRequestAuth(req, res, reqUrl, { otaToken = '', allowedMacSet = 
       sendJson(res, 401, { ok: false, error: 'Unauthorized OTA request' });
       return false;
     }
-  } else if (!isPrivateOrLoopbackAddress(req.socket?.remoteAddress)) {
-    logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 403 (non-private client) from=${client}`);
+  } else if (!isDirectPrivateLanRequest(req, { allowProtoOnlyHeader: true })) {
+    logger?.warn?.(`[stackchan-ota] ${endpoint} rejected 403 (non-private or proxied client) from=${client}`);
     sendJson(res, 403, { ok: false, error: 'OTA endpoint is restricted to loopback or private LAN clients' });
     return false;
   }
@@ -272,13 +282,6 @@ function notifyOtaTransferState() {
 
 const OTA_DOWNLOAD_SIG_TTL_MS = 15 * 60 * 1000;
 
-function isPrivateOrLoopbackHostname(hostname) {
-  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!clean) return false;
-  if (clean === 'localhost') return true;
-  return isPrivateOrLoopbackAddress(clean);
-}
-
 export function signOtaDownloadParams(otaToken, { nowMs = Date.now(), ttlMs = OTA_DOWNLOAD_SIG_TTL_MS } = {}) {
   if (typeof otaToken !== 'string' || !otaToken) return '';
   const exp = Math.floor((nowMs + ttlMs) / 1000);
@@ -299,21 +302,11 @@ export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now(
 }
 
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
-  if (!isPrivateOrLoopbackAddress(req?.socket?.remoteAddress)) return false;
-  if (Object.entries(req?.headers || {}).some(([k, v]) => {
-    const key = String(k || '').toLowerCase();
-    return (key.startsWith('x-forwarded-') || key === 'forwarded') && String(v || '').trim().length > 0;
-  })) return false;
+  if (!isDirectPrivateLanRequest(req)) return false;
   const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
   if (pubBase) {
     try {
       if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) return false;
-    } catch { return false; }
-  }
-  const reqHost = String(req?.headers?.host || '').trim();
-  if (reqHost) {
-    try {
-      if (!isPrivateOrLoopbackHostname(new URL(`http://${reqHost}`).hostname)) return false;
     } catch { return false; }
   }
   return true;
@@ -327,12 +320,13 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
   // Allow direct private LAN / loopback downloads, or valid short-lived HMAC-signed URLs / otaToken on public or proxied deployments.
   const isPrivateClient = isDirectPrivateLanAppBinRequest(req, otaConfig);
   const hasValidSig = verifyOtaDownloadSignature(reqUrl, otaConfig.otaToken || '');
-  if (!isPrivateClient && !hasValidSig && !checkOtaRequestAuth(req, res, reqUrl, {
-    otaToken: otaConfig.otaToken || '',
-    allowedMacSet: new Set(),
-    logger,
-    endpoint: '/xiaozhi/ota/app.bin',
-  })) return;
+  if (!isPrivateClient && !hasValidSig) {
+    if (!otaConfig.otaToken) {
+      logger?.warn?.(`[stackchan-ota] /xiaozhi/ota/app.bin rejected 403 (non-private or proxied client) from=${client}`);
+      return sendJson(res, 403, { ok: false, error: 'OTA download requires private LAN or signed URL' });
+    }
+    if (!checkOtaRequestAuth(req, res, reqUrl, { otaToken: otaConfig.otaToken, allowedMacSet: new Set(), logger, endpoint: '/xiaozhi/ota/app.bin' })) return;
+  }
   const cached = typeof otaConfig.getCachedFirmware === 'function' ? otaConfig.getCachedFirmware() : null;
   if (!cached?.filePath || !fs.existsSync(cached.filePath)) {
     logger?.warn?.(`[stackchan-ota] download ${method} /xiaozhi/ota/app.bin from=${client} -> 404 (no cached firmware)`);
@@ -443,8 +437,9 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
     } catch { /* fall back to request host */ }
   }
   if (!wsUrl) {
-    const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
-    const reqHost = String(req.headers.host || '').trim();
+    const https = isRequestHttps(req);
+    const parsedReqHost = parseHostHeader(req.headers.host);
+    const reqHost = parsedReqHost ? parsedReqHost.host : '';
     const parsedLan = !reqHost && lanUrl ? new URL(lanUrl) : null;
     const wsProto = https || parsedLan?.protocol === 'https:' ? 'wss' : 'ws';
     const httpProto = wsProto === 'wss' ? 'https' : 'http';
@@ -648,7 +643,16 @@ export function createGatewayHttpHandler({
     }
     const { pathname } = reqUrl;
     const method = String(req.method || 'GET').toUpperCase();
-    if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) return sendJson(res, 200, getStatus());
+    if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) {
+      if (isPublicOrProxiedRequest(req)) {
+        const ctrlTok = String(stageAuthOpts?.controlToken || '').trim();
+        const provided = extractBearerToken(req.headers.authorization) || String(req.headers['x-control-token'] || '').trim();
+        if (!ctrlTok || !safeTokenEqual(provided, ctrlTok)) {
+          return sendJson(res, 200, { ok: true }, { 'Cache-Control': 'no-store' });
+        }
+      }
+      return sendJson(res, 200, getStatus(), { 'Cache-Control': 'no-store' });
+    }
 
     if ((method === 'GET' || method === 'POST') && (pathname === '/xiaozhi/ota' || pathname === '/xiaozhi/ota/')) {
       return handleXiaozhiOtaRequest(req, res, reqUrl, otaConfig);
@@ -661,7 +665,7 @@ export function createGatewayHttpHandler({
       const { deviceToken = '' } = otaConfig || {};
       const authed = deviceToken
         ? safeTokenEqual(extractBearerToken(req.headers.authorization) || String(reqUrl.searchParams.get('token') || '').trim(), deviceToken)
-        : LOOPBACK_ADDRS.has(String(req.socket?.remoteAddress || '').trim());
+        : isDirectLoopbackRequest(req);
       if (!authed) return sendJson(res, 401, { success: false, message: 'Unauthorized vision upload' });
       try {
         const rawBuf = await readRawBody(req);

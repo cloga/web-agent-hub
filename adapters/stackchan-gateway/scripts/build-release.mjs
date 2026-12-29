@@ -28,6 +28,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/homeworkBridge.mjs',
   'src/homeworkWiring.mjs',
   'src/httpHelpers.mjs',
+  'src/httpSecurity.mjs',
   'src/hubClient.mjs',
   'src/hubDeviceSync.mjs',
   'src/index.mjs',

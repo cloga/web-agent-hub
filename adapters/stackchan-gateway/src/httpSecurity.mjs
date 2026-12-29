@@ -1,0 +1,144 @@
+export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+const CLIENT_PROXY_HEADERS = new Set([
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-port',
+  'forwarded',
+  'cf-connecting-ip',
+  'cf-ray',
+  'cf-visitor',
+  'true-client-ip',
+  'x-real-ip',
+]);
+
+export function isPrivateOrLoopbackAddress(remoteAddress) {
+  let addr = String(remoteAddress || '').trim().toLowerCase();
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);
+  if (addr === '::1') return true;
+  const parts = addr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!parts) return false;
+  const octets = parts.slice(1).map(Number);
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+const STRICT_DNS_OR_IPV4_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+const STRICT_IPV6_BRACKET_RE = /^\[[0-9a-f:]+\]$/i;
+
+export function isPrivateOrLoopbackHostname(hostname) {
+  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  if (isPrivateOrLoopbackAddress(clean)) return true;
+  if (!STRICT_DNS_OR_IPV4_RE.test(clean)) return false;
+  return clean === 'localhost' || clean.endsWith('.local') || clean.endsWith('.lan') || clean.endsWith('.home.arpa');
+}
+
+export function parseHostHeader(rawHost) {
+  const clean = String(rawHost || '').trim();
+  if (!clean || /[\s/?#@\\,;$`'"<>]/.test(clean)) return null;
+  if (/:0$/.test(clean)) return null;
+  try {
+    const parsed = new URL(`http://${clean}`);
+    if (!parsed.host || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      return null;
+    }
+    if (parsed.port === '0') return null;
+    const rawHostname = parsed.hostname;
+    const isValidHost = rawHostname.startsWith('[')
+      ? STRICT_IPV6_BRACKET_RE.test(rawHostname)
+      : STRICT_DNS_OR_IPV4_RE.test(rawHostname);
+    if (!isValidHost) return null;
+    const normalizedInput = clean.toLowerCase();
+    const parsedHostLower = parsed.host.toLowerCase();
+    // Node strips explicit default :80 from parsed.host on http:// URLs; allow matching either form cleanly.
+    const matchesHost = parsedHostLower === normalizedInput
+      || (normalizedInput.endsWith(':80') && `${parsedHostLower}:80` === normalizedInput);
+    if (!matchesHost) return null;
+    const hostname = rawHostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return { host: parsed.host, hostname };
+  } catch {
+    return null;
+  }
+}
+
+export function hasReverseProxyHeaders(req, { includeProtoOnly = true } = {}) {
+  return Object.entries(req?.headers || {}).some(([k, v]) => {
+    const key = String(k || '').toLowerCase();
+    if (String(v || '').trim().length === 0) return false;
+    if (CLIENT_PROXY_HEADERS.has(key)) return true;
+    return key.startsWith('x-forwarded-') && (includeProtoOnly || key !== 'x-forwarded-proto');
+  });
+}
+
+export function hasOnlyPrivateOrLoopbackHostHeader(req) {
+  const rawHost = String(req?.headers?.host || '').trim();
+  if (!rawHost) return true;
+  const parsed = parseHostHeader(rawHost);
+  if (!parsed) return false;
+  return isPrivateOrLoopbackHostname(parsed.hostname);
+}
+
+export function isDirectLoopbackRequest(req) {
+  return LOOPBACK_ADDRS.has(String(req?.socket?.remoteAddress || '').trim())
+    && !hasReverseProxyHeaders(req)
+    && hasOnlyPrivateOrLoopbackHostHeader(req);
+}
+
+export function isDirectPrivateLanRequest(req, { allowProtoOnlyHeader = false } = {}) {
+  const remoteAddress = String(req?.socket?.remoteAddress || '').trim();
+  if (!isPrivateOrLoopbackAddress(remoteAddress) || !hasOnlyPrivateOrLoopbackHostHeader(req)) {
+    return false;
+  }
+  if (!hasReverseProxyHeaders(req)) return true;
+  if (!allowProtoOnlyHeader || LOOPBACK_ADDRS.has(remoteAddress)) return false;
+  const parsedHost = parseHostHeader(req?.headers?.host);
+  if (!parsedHost || !parsedHost.hostname.endsWith('.local')) return false;
+  return !hasReverseProxyHeaders(req, { includeProtoOnly: false });
+}
+
+export function isPublicOrProxiedRequest(req) {
+  return !isDirectPrivateLanRequest(req);
+}
+
+export function isRequestHttps(req) {
+  if (req?.socket?.encrypted === true) return true;
+  const xfp = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfp === 'https') return true;
+  const cfVisitor = String(req?.headers?.['cf-visitor'] || '').trim();
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor);
+      if (String(parsed?.scheme || '').trim().toLowerCase() === 'https') return true;
+    } catch { /* ignore malformed cf-visitor */ }
+  }
+  const fwd = String(req?.headers?.forwarded || '');
+  if (fwd && /(?:^|[;,\s])proto\s*=\s*"?https"?(?=[;,\s]|$)/i.test(fwd)) return true;
+  return false;
+}
+
+function isLoopbackOrUnspecifiedHostname(hostname) {
+  const clean = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return !clean || clean === 'localhost' || clean === '::1' || clean === '0.0.0.0' || clean === '::' || clean.startsWith('127.');
+}
+
+export function resolveDeviceVisionUrl(req, fallbackVisionUrl = '') {
+  const fallback = String(fallbackVisionUrl || '').trim();
+  const parsedHost = parseHostHeader(req?.headers?.host);
+  if (parsedHost && !isLoopbackOrUnspecifiedHostname(parsedHost.hostname)) {
+    const proto = isRequestHttps(req) ? 'https' : 'http';
+    const effectiveHost = new URL(`${proto}://${parsedHost.host}`).host;
+    if (fallback) {
+      try {
+        const fbUrl = new URL(fallback);
+        if ((fbUrl.protocol === 'http:' || fbUrl.protocol === 'https:') && fbUrl.host.toLowerCase() === effectiveHost.toLowerCase()) {
+          const finalProto = proto === 'https' || fbUrl.protocol === 'https:' ? 'https:' : 'http:';
+          return `${finalProto}//${effectiveHost}${fbUrl.pathname}`;
+        }
+      } catch { /* ignore malformed fallback */ }
+    }
+    return `${proto}://${effectiveHost}/vision/explain`;
+  }
+  return fallback;
+}

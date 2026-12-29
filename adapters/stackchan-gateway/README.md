@@ -171,7 +171,24 @@ Key container environment variables:
 - `STACKCHAN_OTA_TOKEN=<strong-random-secret>` (and optional `STACKCHAN_ALLOWED_MACS=aa:bb:cc:dd:ee:ff`)
 - `STACKCHAN_DEVICE_TOKEN=<strong-random-secret>`, `STACKCHAN_CONTROL_TOKEN=<strong-random-secret>`
 - `HUB_URL=https://<your-hub-host>`, `HUB_HOST_TOKEN=<registered-host-token>`, `STACKCHAN_SPEECH_PROVIDER=hub`
-- Liveness/readiness probe: `GET /healthz` (alias for `GET /health`).
+- Liveness/readiness probe: `GET /healthz` (alias for `GET /health`). Unauthenticated public or reverse-proxied requests receive minimal `{ "ok": true }` without exposing session/STT diagnostics; pass `Authorization: Bearer $STACKCHAN_CONTROL_TOKEN` for full diagnostics.
+
+### Exposing a Home LAN Relay via Outbound Tunnel (e.g. Cloudflare Tunnel)
+
+To use a full-featured home Linux host (GTCRN denoise + Silero ONNX VAD + voiceprints) both directly on LAN at home and over mobile hotspots away from home:
+
+1. Configure all strong secrets on the home gateway (`STACKCHAN_DEVICE_TOKEN`, `STACKCHAN_CONTROL_TOKEN`, `STACKCHAN_OTA_TOKEN`, `STACKCHAN_ALLOWED_MACS`) while keeping `STACKCHAN_LAN_URL=http://<lan-ip>:18790` and `STACKCHAN_GATEWAY_ROLE=relay`.
+2. Enforce a **default-deny path allowlist** in your `cloudflared` ingress config so `/control/*`, `/stage*`, and `/health*` are blocked at the edge:
+
+```yaml
+ingress:
+  - hostname: sc.example.com
+    path: ^/(ws|vision/explain)/?$
+    service: http://127.0.0.1:18790
+  - service: http_status:404
+```
+
+3. Point Hub's `HUB_STACKCHAN_CLOUD_WS_URL` to `wss://sc.example.com/ws` (with matching `HUB_STACKCHAN_CLOUD_DEVICE_TOKEN`). The gateway automatically resolves per-connection `/vision/explain` URLs from the sanitized WS `Host` + `X-Forwarded-Proto` / `CF-Visitor` headers (`http://<lan-ip>:18790/vision/explain` on LAN; `https://sc.example.com/vision/explain` over tunnel) and never honors loopback/LAN auth exemptions when reverse-proxy headers or public `Host` headers are present.
 
 ### Post-Deploy Cloud Smoke Test (Zero Impact on Live Devices)
 
@@ -180,7 +197,7 @@ Individual WebSocket connections can run in an isolated per-device `echo` or `st
 Run the post-deploy smoke test against a deployed gateway (tokens are read strictly from environment variables and never printed):
 
 ```bash
-STACKCHAN_DEVICE_TOKEN="..." STACKCHAN_OTA_TOKEN="..." \
+STACKCHAN_DEVICE_TOKEN="..." STACKCHAN_CONTROL_TOKEN="..." STACKCHAN_OTA_TOKEN="..." \
   node adapters/stackchan-gateway/scripts/smoke-cloud.mjs \
     --url https://<your-gateway-host> \
     --mode echo \
