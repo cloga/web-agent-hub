@@ -260,6 +260,28 @@ function sanitizeAsrCircuit(raw) {
     activeProvider: cleanText(raw.activeProvider, 40),
     fallbackActive: Boolean(raw.fallbackActive),
   };
+  if (isPlainObjectLocal(raw.providers)) {
+    const providers = {};
+    for (const key of ['azure', 'volcengine']) {
+      const p = raw.providers[key];
+      if (!isPlainObjectLocal(p)) continue;
+      let trippedUntil = null;
+      if (typeof p.trippedUntil === 'number' && Number.isFinite(p.trippedUntil) && p.trippedUntil >= 0) {
+        trippedUntil = Math.floor(p.trippedUntil);
+      } else if (typeof p.trippedUntil === 'string') {
+        trippedUntil = sanitizeIsoLocal(p.trippedUntil) || null;
+      }
+      providers[key] = {
+        consecutiveFailures: sanitizeBoundedNonNegInt(p.consecutiveFailures, 100_000) ?? 0,
+        tripped: Boolean(p.tripped),
+        trippedUntil,
+        remainingCooldownMs: sanitizeBoundedNonNegInt(p.remainingCooldownMs, 86_400_000) ?? 0,
+        ...(p.lastFailureAt ? { lastFailureAt: sanitizeIsoLocal(p.lastFailureAt) || '' } : {}),
+        ...(p.lastError ? { lastError: cleanText(p.lastError, 120) } : {}),
+      };
+    }
+    if (Object.keys(providers).length > 0) out.providers = providers;
+  }
   let extraCount = 0;
   for (const [k, v] of Object.entries(raw)) {
     if (extraCount >= 12) break;

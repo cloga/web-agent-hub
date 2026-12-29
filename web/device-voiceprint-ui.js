@@ -324,7 +324,7 @@
       for (const p of vp.profiles) {
         const name = String(p?.name || p?.id || '').trim();
         if (!name) continue;
-        const samples = Math.max(1, Number(p?.samples) || 1);
+        const samples = Math.max(1, Number(p?.sampleCount ?? p?.samples) || 1);
         const row = el('div', 'dvp-profile-row');
         const info = el('div', 'dvp-profile-info');
         info.append(el('span', 'dvp-profile-name', name), el('span', 'dvp-profile-meta', `${samples} 条样本`));
@@ -352,8 +352,9 @@
     if (items.length > 0) {
       const list = el('div', 'dvp-filtered-list');
       for (const item of items) {
-        const rawReason = String(item?.reason || item?.type || item?.kind || '').trim().toLowerCase();
-        const isVpBlock = rawReason.includes('voiceprint') || rawReason.includes('speaker') || rawReason.includes('threshold') || rawReason.includes('stranger') || rawReason.includes('enrolled');
+        const rawKind = String(item?.kind || '').trim().toLowerCase();
+        const rawReason = String(item?.reason || item?.type || rawKind).trim().toLowerCase();
+        const isVpBlock = rawKind === 'voiceprint_drop' || rawReason.includes('voiceprint') || rawReason.includes('speaker') || rawReason.includes('threshold') || rawReason.includes('stranger') || rawReason.includes('enrolled');
         const row = el('div', 'dvp-filtered-row');
         const top = el('div', 'dvp-filtered-top');
         top.append(
@@ -369,7 +370,7 @@
           top.appendChild(el('span', 'dvp-filtered-score', scoreLabel));
         }
         row.appendChild(top);
-        const preview = truncateText(item?.text || item?.transcript || item?.preview || '');
+        const preview = truncateText(item?.transcriptPreview || item?.text || item?.transcript || item?.preview || '');
         if (preview) row.appendChild(el('div', 'dvp-filtered-preview', preview));
         list.appendChild(row);
       }

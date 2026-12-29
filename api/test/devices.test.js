@@ -2217,6 +2217,10 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
           cooldownUntil: '2026-12-29T08:06:00.000Z',
           activeProvider: 'azure',
           fallbackActive: true,
+          providers: {
+            volcengine: { consecutiveFailures: 3, tripped: true, trippedUntil: 1798536000000, remainingCooldownMs: 45000, lastError: 'timeout' },
+            azure: { consecutiveFailures: 0, tripped: false, trippedUntil: null, remainingCooldownMs: 0 },
+          },
           lastFailureCode: 'timeout',
           token: 'must-strip',
           nested: { ignored: true },
@@ -2251,6 +2255,10 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     cooldownUntil: '2026-12-29T08:06:00.000Z',
     activeProvider: 'azure',
     fallbackActive: true,
+    providers: {
+      azure: { consecutiveFailures: 0, tripped: false, trippedUntil: null, remainingCooldownMs: 0 },
+      volcengine: { consecutiveFailures: 3, tripped: true, trippedUntil: 1798536000000, remainingCooldownMs: 45000, lastError: 'timeout' },
+    },
     lastFailureCode: 'timeout',
   });
   assert.equal(diag.recentFiltered.length, 15);
