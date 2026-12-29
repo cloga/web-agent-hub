@@ -1,10 +1,11 @@
 'use strict';
 
 const { app } = require('@azure/functions');
-const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
+const { authenticateHostRequestAsync, authenticateMemberRequest, findMemberById } = require('../lib/auth');
+const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { resolveSpeechEnvWithVault } = require('../lib/capabilityVault');
-const { isStackChanKind } = require('../lib/deviceRelayProjection');
+const { isStackChanKind, isStackChanRelayDevice } = require('../lib/deviceRelayProjection');
 const {
   MAX_STT_AUDIO_BYTES,
   getSpeechCapabilities,
@@ -237,20 +238,31 @@ async function isAuthorizedVolcengineTokenHost(store, hostAuth, env = process.en
     const registry = await store.getDeviceRegistry().catch(() => null);
     const devices = registry?.value?.devices;
     if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
-      const ownsAuthorizedSpeechDevice = Object.values(devices).some((record) => {
-        if (!record || typeof record !== 'object' || record.hostId !== hostId || !isStackChanKind(record.kind)) {
+      const ownsDirectOwnerGrantedDevice = Object.values(devices).some((record) => {
+        if (
+          !record
+          || typeof record !== 'object'
+          || record.hostId !== hostId
+          || !isStackChanKind(record.kind)
+          || isStackChanRelayDevice(record)
+        ) {
           return false;
         }
         const grant = record.authorizedGrant;
-        return Boolean(
-          grant
-          && typeof grant === 'object'
-          && typeof grant.memberId === 'string'
-          && grant.memberId.trim()
-          && (grant.allowedHostId || grant.allowedSessionId || grant.createdSessionId),
-        );
+        if (
+          !grant
+          || typeof grant !== 'object'
+          || grant.viaFanout === true
+          || typeof grant.memberId !== 'string'
+          || !grant.memberId.trim()
+          || !(grant.allowedHostId || grant.allowedSessionId || grant.createdSessionId)
+        ) {
+          return false;
+        }
+        const grantor = findMemberById(grant.memberId, env);
+        return Boolean(grantor && grantor.role === ROLES.OWNER);
       });
-      if (ownsAuthorizedSpeechDevice) return true;
+      if (ownsDirectOwnerGrantedDevice) return true;
     }
   }
 

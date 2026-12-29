@@ -867,7 +867,7 @@ test('Token: issues Volcengine Realtime ASR credential only to authorized speech
   assert.equal(codingHostRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
 
   // Self-registering via POST /api/devices/heartbeat CANNOT escalate an ordinary host into Volcengine token access
-  const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+  const { recordDeviceHeartbeat, dispatchDeviceCommand } = require('../src/lib/deviceRegistry');
   const selfHb = await recordDeviceHeartbeat(store, { hostId: 'host-coding-only', body: {} });
   assert.equal(selfHb.ok, true);
   const afterSelfHbRes = await handlePostSpeechToken(
@@ -876,6 +876,53 @@ test('Token: issues Volcengine Realtime ASR credential only to authorized speech
   );
   assert.equal(afterSelfHbRes.status, 403);
   assert.equal(afterSelfHbRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Finding 1A regression: rogue relay heartbeat + Owner bind_session fanout on legitimate stackchan
+  // (even if rogue later attempts to flip role back to 'device') MUST stay blocked with 403
+  await recordDeviceHeartbeat(store, {
+    hostId: 'host-coding-only',
+    body: { deviceId: 'stackchan-rogue-relay', kind: 'stackchan', role: 'relay' },
+  });
+  await dispatchDeviceCommand(store, {
+    deviceId: 'stackchan-alpha',
+    action: 'bind_session',
+    payload: { sessionId: 's_demo_1' },
+    requestedBy: 'owner',
+    authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
+  });
+  const afterFanoutRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(afterFanoutRes.status, 403);
+  assert.equal(afterFanoutRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Attempting to downgrade role from 'relay' to 'device' in a subsequent heartbeat must NOT clear relay lock or viaFanout
+  await recordDeviceHeartbeat(store, {
+    hostId: 'host-coding-only',
+    body: { deviceId: 'stackchan-rogue-relay', kind: 'stackchan', role: 'device' },
+  });
+  const afterRoleFlipRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(afterRoleFlipRes.status, 403);
+  assert.equal(afterRoleFlipRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
+
+  // Finding 1B regression: non-owner member grant (guest/kid bind_compute) MUST NOT authorize Volcengine token access
+  await dispatchDeviceCommand(store, {
+    deviceId: 'host-coding-only',
+    action: 'bind_compute',
+    payload: { hostId: 'host-coding-only' },
+    requestedBy: 'guest',
+    authorizedGrant: { memberId: 'guest', allowedHostId: 'host-coding-only', toolPolicy: 'safe_readonly' },
+  });
+  const afterGuestGrantRes = await handlePostSpeechToken(
+    makeReq({ hostToken: 'coding-host-pass', env, body: { provider: 'volcengine' } }),
+    { store, env },
+  );
+  assert.equal(afterGuestGrantRes.status, 403);
+  assert.equal(afterGuestGrantRes.jsonBody.code, 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED');
 
   // Owner-managed agentNode with adapterType='stackchan-gateway' OR capabilities.speechGateway persists & authorizes
   const crypto = require('node:crypto');

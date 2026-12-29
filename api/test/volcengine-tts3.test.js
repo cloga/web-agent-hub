@@ -91,6 +91,7 @@ test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEnd
     store,
     env: {
       HUB_VAULT_KEY: vaultSecret,
+      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]),
       HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-alpha': 'host-secret' }),
       HUB_VOLCENGINE_TTS3_WS_URL: customWs,
       HUB_VOLCENGINE_TTS3_HTTP_URL: customHttp,
