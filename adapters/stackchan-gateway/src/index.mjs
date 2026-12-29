@@ -83,6 +83,11 @@ function isPrivateLanUrl(rawUrl) {
 
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
+  const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
+  const rawE2eFile = env.STACKCHAN_E2E_TELEMETRY_FILE;
+  const e2eTelemetryFile = rawE2eFile === undefined
+    ? defaultE2eTelemetryFile
+    : (['0', 'false', 'off', 'none', 'no'].includes(String(rawE2eFile).trim().toLowerCase()) ? '' : String(rawE2eFile).trim());
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
   const hubUrl = env.HUB_URL || '';
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
@@ -170,6 +175,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       keywords: env.STACKCHAN_VOLCENGINE_ASR_KEYWORDS || '',
     },
     asrTelemetryFile: env.STACKCHAN_ASR_TELEMETRY_FILE || '',
+    e2eTelemetryFile,
     onnxPosture: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_ONNX_POSTURE ?? 'true').trim().toLowerCase()),
     postureModelPath: env.STACKCHAN_POSTURE_MODEL || '',
     azureSpeechKey,
@@ -254,6 +260,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     audioFrontendConfig: config.audioFrontendConfig,
     volcengineAsr: config.volcengineAsr,
     asrTelemetryFile: config.asrTelemetryFile,
+    e2eTelemetryFile: config.e2eTelemetryFile,
     onnxPosture: config.onnxPosture,
     ...(config.postureModelPath ? { postureModelPath: config.postureModelPath } : {}),
     hubUrl: config.hubUrl,

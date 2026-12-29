@@ -4,6 +4,8 @@ import { resolveTelemetryPresetKey } from './speedPresets.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const RECENT_SUMMARY_LIMIT = 8;
+const MAX_RELOAD_BYTES = 1024 * 1024;
+const COMPACT_MULTIPLIER = 5;
 
 function toFiniteNonNeg(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
@@ -90,9 +92,86 @@ export function createE2eTelemetryStore({
 } = {}) {
   const cap = Math.max(10, Math.min(2000, Math.floor(Number(maxEntries) || DEFAULT_MAX_ENTRIES)));
   const resolvedLogFile = String(logFile || '').trim();
+  const compactThreshold = Math.max(cap * COMPACT_MULTIPLIER, cap + 50);
   const entries = [];
   let dirReady = false;
   let logWarned = false;
+  let persistedLines = 0;
+
+  function compactLogFile() {
+    if (!resolvedLogFile) return;
+    try {
+      if (!dirReady) {
+        fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
+        dirReady = true;
+      }
+      const payload = entries.length > 0 ? `${entries.map((e) => JSON.stringify(e)).join('\n')}\n` : '';
+      const tmpPath = `${resolvedLogFile}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, resolvedLogFile);
+      persistedLines = entries.length;
+    } catch (err) {
+      if (!logWarned) {
+        logWarned = true;
+        logger?.warn?.(`[e2e-telemetry] failed to compact JSONL log (${resolvedLogFile}): ${err?.message || err}`);
+      }
+    }
+  }
+
+  function loadPersistedEntries() {
+    if (!resolvedLogFile) return;
+    try {
+      if (!fs.existsSync(resolvedLogFile)) return;
+      const stat = fs.statSync(resolvedLogFile);
+      if (!stat.isFile() || stat.size <= 0) return;
+      let rawText = '';
+      let truncatedHead = false;
+      if (stat.size <= MAX_RELOAD_BYTES) {
+        rawText = fs.readFileSync(resolvedLogFile, 'utf8');
+      } else {
+        truncatedHead = true;
+        const fd = fs.openSync(resolvedLogFile, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(MAX_RELOAD_BYTES);
+          const bytesRead = fs.readSync(fd, buf, 0, MAX_RELOAD_BYTES, stat.size - MAX_RELOAD_BYTES);
+          rawText = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      const lines = rawText.split(/\r?\n/);
+      if (truncatedHead && lines.length > 0) lines.shift();
+      let malformed = 0;
+      let nonEmptyLines = 0;
+      const loaded = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        nonEmptyLines += 1;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            loaded.push(normalizeE2eTurnRecord(parsed, nowImpl));
+          } else {
+            malformed += 1;
+          }
+        } catch {
+          malformed += 1;
+        }
+      }
+      const tail = loaded.length > cap ? loaded.slice(-cap) : loaded;
+      entries.push(...tail);
+      persistedLines = nonEmptyLines;
+      if (malformed > 0) {
+        logger?.warn?.(`[e2e-telemetry] skipped ${malformed} malformed JSONL line(s) while reloading ${resolvedLogFile}`);
+      }
+      if (truncatedHead || nonEmptyLines >= compactThreshold) {
+        compactLogFile();
+      }
+    } catch (err) {
+      logger?.warn?.(`[e2e-telemetry] failed to reload JSONL log (${resolvedLogFile}): ${err?.message || err}`);
+    }
+  }
 
   function persistLine(record) {
     if (!resolvedLogFile) return;
@@ -101,7 +180,11 @@ export function createE2eTelemetryStore({
         fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
         dirReady = true;
       }
-      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, 'utf8');
+      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+      persistedLines += 1;
+      if (persistedLines >= compactThreshold) {
+        compactLogFile();
+      }
     } catch (err) {
       if (!logWarned) {
         logWarned = true;
@@ -109,6 +192,8 @@ export function createE2eTelemetryStore({
       }
     }
   }
+
+  loadPersistedEntries();
 
   function record(raw) {
     const item = normalizeE2eTurnRecord(raw, nowImpl);

@@ -19,6 +19,7 @@ const {
   sanitizeAsrHealth,
   emitStackChanHeartbeatAnomalies,
 } = require('./deviceHeartbeatAnomalies');
+const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
@@ -341,7 +342,10 @@ function projectDevice(record, now) {
   const computeBinding = record.computeBinding
     ? { ...record.computeBinding, ...(grantPolicy ? { toolPolicy: grantPolicy } : {}) }
     : null;
-  return {
+  const { diagnostics, telemetry, storedHistory } = applyDeviceE2eProjection(
+    sanitizeDeviceDiagnostics(record.diagnostics), sanitizeDeviceTelemetry(record.telemetry), record.e2eHistory,
+  );
+  const projected = {
     deviceId: record.deviceId,
     hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
@@ -367,8 +371,8 @@ function projectDevice(record, now) {
     speechVoice: sanitizeSpeechVoice(record.speechVoice),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
-    telemetry: sanitizeDeviceTelemetry(record.telemetry),
-    diagnostics: sanitizeDeviceDiagnostics(record.diagnostics),
+    telemetry,
+    diagnostics,
     asrHealth: sanitizeAsrHealth(record.asrHealth),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
     updateStatus: record.updateStatus ?? null,
@@ -376,6 +380,8 @@ function projectDevice(record, now) {
     online,
     offlineAgeMs,
   };
+  if (storedHistory.length > 0) Object.defineProperty(projected, '_e2eHistory', { value: storedHistory, enumerable: false });
+  return projected;
 }
 
 function evictOldestOfflineIfNeeded(devices, now) {
@@ -462,6 +468,10 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
         }
       }
     }
+    const sanitizedDiagnostics = sanitizeDeviceDiagnostics(isPlainObject(body?.diagnostics)
+      ? (isPlainObject(body?.audioFrontend) && !body.diagnostics.audioFrontend ? { ...body.diagnostics, audioFrontend: body.audioFrontend } : body.diagnostics)
+      : (isPlainObject(body?.audioFrontend) ? { audioFrontend: body.audioFrontend } : null));
+    const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
@@ -486,13 +496,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
       volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
-      diagnostics: sanitizeDeviceDiagnostics(
-        isPlainObject(body?.diagnostics)
-          ? (isPlainObject(body?.audioFrontend) && !body.diagnostics.audioFrontend
-            ? { ...body.diagnostics, audioFrontend: body.audioFrontend }
-            : body.diagnostics)
-          : (isPlainObject(body?.audioFrontend) ? { audioFrontend: body.audioFrontend } : null),
-      ),
+      diagnostics: sanitizedDiagnostics,
+      ...(e2eHistory.length > 0 ? { e2eHistory } : {}),
       asrHealth: sanitizeAsrHealth(body?.asrHealth ?? body?.diagnostics?.asrHealth),
       cachedFirmware: sanitizeCachedFirmware(body?.cachedFirmware),
       updateStatus: sanitizeUpdateStatus(body?.updateStatus),

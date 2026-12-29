@@ -161,3 +161,64 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
     await gw.stop();
   }
 });
+
+test('e2eTelemetry persists JSONL, reloads across restarts skipping malformed lines, compacts bounded log, and defaults in loadConfigFromEnv (#1197)', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createE2eTelemetryStore } = await import('../src/e2eTelemetry.mjs');
+  const { loadConfigFromEnv } = await import('../src/index.mjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-e2e-persist-'));
+  try {
+    const logPath = path.join(tmpDir, 'e2e.jsonl');
+    const warnings = [];
+    const logger = { warn: (m) => warnings.push(String(m)) };
+
+    // 1. Record 3 turns and verify reload in a brand-new store instance (simulating gateway hot-update/restart)
+    const store1 = createE2eTelemetryStore({ maxEntries: 10, logFile: logPath, logger });
+    store1.record({ ts: '2026-12-29T01:00:00.000Z', ok: true, model: 'deepseek-flash', speedPreset: 'fast', ttsProvider: 'volcengine', sttMs: 300, agentTtftMs: 380, ttsFirstMs: 170, ttfaMs: 920, totalMs: 2100, streamed: true });
+    store1.record({ ts: '2026-12-29T01:01:00.000Z', ok: true, model: 'deepseek-flash', speedPreset: 'fast', ttsProvider: 'volcengine', sttMs: 320, agentTtftMs: 410, ttsFirstMs: 180, ttfaMs: 980, totalMs: 2300, streamed: true });
+    // Inject a corrupted partial JSONL line + non-object JSON line as if crashed mid-write
+    fs.appendFileSync(logPath, '{truncated-json\n"just-a-string"\n', 'utf8');
+    store1.record({ ts: '2026-12-29T01:02:00.000Z', ok: true, model: 'gemini-4-neon', speedPreset: 'deep', ttsProvider: 'azure', sttMs: 400, agentTtftMs: 900, ttsFirstMs: 260, ttfaMs: 1650, totalMs: 3900, streamed: false });
+
+    const store2 = createE2eTelemetryStore({ maxEntries: 10, logFile: logPath, logger });
+    const sum2 = store2.getSummary();
+    assert.equal(sum2.total, 3);
+    assert.equal(sum2.ok, 3);
+    assert.equal(sum2.byModel['deepseek-flash'].total, 2);
+    assert.equal(sum2.byModel['gemini-4-neon'].total, 1);
+    assert.equal(sum2.byPreset.fast.total, 2);
+    assert.equal(sum2.byPreset.deep.total, 1);
+    assert.equal(sum2.recent.length, 3);
+    assert.equal(sum2.recent[0].model, 'gemini-4-neon');
+    assert.ok(warnings.some((w) => w.includes('skipped 2 malformed')));
+
+    // 2. Compaction triggers cleanly once file grows past compactThreshold (cap=10 -> threshold=60)
+    for (let i = 0; i < 65; i += 1) {
+      store2.record({
+        ts: new Date(Date.parse('2026-12-29T02:00:00.000Z') + i * 1000).toISOString(),
+        ok: true,
+        model: 'deepseek-flash',
+        ttsProvider: 'volcengine',
+        sttMs: 250 + i,
+        ttfaMs: 800 + i,
+        totalMs: 1800 + i,
+      });
+    }
+    const compactedLines = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/);
+    assert.ok(compactedLines.length <= 20, `expected compacted JSONL <= 20 lines, got ${compactedLines.length}`);
+    const store3 = createE2eTelemetryStore({ maxEntries: 10, logFile: logPath, logger });
+    assert.equal(store3.getSummary().total, 10, 'reloaded store keeps latest cap=10 turns');
+
+    // 3. loadConfigFromEnv defaults e2eTelemetryFile and supports opt-out ('off'/'false') & custom path
+    const defCfg = loadConfigFromEnv({});
+    assert.ok(defCfg.e2eTelemetryFile.endsWith(path.join('.web-agent-hub', 'stackchan-e2e-telemetry.jsonl')));
+    assert.equal(loadConfigFromEnv({ STACKCHAN_E2E_TELEMETRY_FILE: 'off' }).e2eTelemetryFile, '');
+    assert.equal(loadConfigFromEnv({ STACKCHAN_E2E_TELEMETRY_FILE: 'false' }).e2eTelemetryFile, '');
+    assert.equal(loadConfigFromEnv({ STACKCHAN_E2E_TELEMETRY_FILE: logPath }).e2eTelemetryFile, logPath);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
