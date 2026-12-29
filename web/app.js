@@ -11,7 +11,6 @@
   const WORKSPACE_FOLD_STORAGE_KEY = 'hub_ws_fold_v1';
   const MACHINE_FOLD_STORAGE_KEY = 'hub_machine_fold_v1';
   const MACHINE_ORDER_STORAGE_KEY = 'hub_machine_order_v1';
-  const SIDEBAR_SECTION_ORDER_STORAGE_KEY = 'hub_sidebar_section_order_v1';
   const AGENT_ORDER_STORAGE_KEY = 'hub_agent_order_v1';
   const WORKSPACE_SESSION_PREVIEW_LIMIT = 6;
   const {
@@ -406,7 +405,6 @@
     sidebarReorderMode: false,
     canReorderSidebar: false,
     pendingSessionRender: false,
-    sidebarSectionOrder: loadStringOrder(SIDEBAR_SECTION_ORDER_STORAGE_KEY),
     machineOrder: loadStringOrder(MACHINE_ORDER_STORAGE_KEY),
     agentOrder: loadStringOrder(AGENT_ORDER_STORAGE_KEY),
     expandedOfflineHosts: new Set(),
@@ -2973,20 +2971,19 @@
   }
 
   const sidebarReorder = window.HubSidebarReorder.create({
-    state, els, embedMode, nav,
+    state, els, embedMode, nav, loadStringOrder,
     renderSessions: (...a) => renderSessions(...a),
     createSessionStatusIndicator: (...a) => createSessionStatusIndicator(...a),
     createActionSvg: (...a) => createActionSvg(...a),
     renderSidebarDisclosure: (...a) => renderSidebarDisclosure(...a),
-    getHubFavorites: () => hubFavorites,
+    getHubFavorites: () => hubFavorites, getChiefLabel: () => branding.displayRole('chief'),
   });
   const {
-    SIDEBAR_SECTION_ORDER, computeReorderedList, clearSidebarDragIndicators,
-    resolveSidebarDropTarget, applySidebarDropIndicator, finalizeSidebarDrag,
+    computeReorderedList, captureSidebarSectionFocus, mountSidebarSections,
     closeSidebarActionMenu, openSidebarActionMenu, createSidebarMoreButton,
     createSidebarSessionMeta, createSidebarSessionActions, createDragHandleIcon,
     bindSidebarReorder, createMachineSessionItem, createSidebarSection,
-    createSidebarAddButton, orderSidebarSections,
+    createSidebarAddButton,
   } = sidebarReorder;
 
   const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
@@ -2999,9 +2996,9 @@
       state.pendingSessionRender = true;
       return;
     }
+    const sectionOrderFocus = captureSidebarSectionFocus();
     closeSidebarActionMenu();
     const favoriteFocus = document.activeElement?.dataset.favoriteControl;
-    const sectionOrderFocus = document.activeElement?.dataset.sectionOrderFocus;
     els.sessionList.textContent = '';
     const hosts = state.hosts.length > 0
       ? state.hosts
@@ -4382,21 +4379,14 @@
         if (queue) serverQueue.accept(queue, session.sessionId);
       },
     });
-    const topSections = {
+    const canReorderSections = mountSidebarSections({
       'super-master': smSec,
       projects: projectSection,
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
       machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
-    };
-    const canReorderSections = !embedMode && Boolean(state.member);
-    for (const [key, section] of Object.entries(topSections)) {
-      if (canReorderSections && section) section.dataset.sidebarSection = key;
-    }
-    for (const section of orderSidebarSections(topSections, canReorderSections ? state.sidebarSectionOrder : undefined)) {
-      els.sessionList.appendChild(section);
-    }
+    }, sectionOrderFocus);
 
     if (unlinkedOfflineHosts.length > 0) {
       const offlineSection = document.createElement('div');
@@ -4441,25 +4431,9 @@
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
     state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
-    state.canReorderSidebar = (canReorderSections && Object.values(topSections).filter(Boolean).length > 1)
-      || orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
+    state.canReorderSidebar = canReorderSections || orderedMachineGroups.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
-    if (state.sidebarReorderMode && canReorderSections && Object.values(topSections).filter(Boolean).length > 1) {
-      sidebarReorder.bindSidebarSectionReorder(topSections,
-        (key) => key === 'super-master' ? branding.displayRole('chief') : nav(key === 'game-room' ? 'games' : key),
-        (order) => {
-          state.sidebarSectionOrder = order;
-          try {
-            localStorage.setItem(SIDEBAR_SECTION_ORDER_STORAGE_KEY, JSON.stringify(order));
-          } catch (error) {
-            console.warn('[sidebar] Could not save section order', error);
-          }
-        });
-      if (sectionOrderFocus) {
-        els.sessionList.querySelector(`[data-section-order-focus="${CSS.escape(sectionOrderFocus)}"]`)?.focus();
-      }
-    }
     hubFavorites.restoreFocus(favoriteFocus);
   }
 

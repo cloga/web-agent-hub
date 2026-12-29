@@ -6,7 +6,7 @@ Date: 2026-12-11. Scope: web navigation and message action presentation only.
 
 Verified 2026-12-29. Recheck if the reorder UI switches to dragging or the preference starts syncing across browsers. [WCAG 2.5.7](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements.html) requires a single-pointer alternative to dragging, and the [WAI rearrangeable list example](https://www.w3.org/WAI/ARIA/apg/patterns/listbox/examples/listbox-rearrangeable/) demonstrates directional actions and retaining focus on the moved item.
 
-Top-level menus use the existing Reorder mode, drag grip, and More → Move up/down commands. Stable section IDs stay in the current browser without changing nested sorting or syncing to a server. `web-experience.test.mjs` checks missing, stale, and unavailable sections; `sidebar-navigation-browser.test.mjs` checks desktop dragging, touch and keyboard menu moves, focus, width, and reload.
+Chief, Projects, Favorites, Group Chat, Game Room, Compute, and Devices use the existing Reorder mode, drag grip, and More → Move up/down commands. The conditional Disconnected status list stays below the navigation. Stable section IDs stay in the current browser without changing nested sorting or syncing to a server. `web-experience.test.mjs` checks missing, stale, and unavailable sections; `sidebar-navigation-browser.test.mjs` checks mouse and touch dragging, menu moves, keyboard focus across a refresh, width, and reload.
 
 ## Verified references
 

@@ -61,13 +61,12 @@ test('sidebar section order restores Favorites and places Machines and Devices l
   const ctrl = context.window.HubSidebarReorder.create({ els: {} });
   assert.deepEqual(Array.from(ctrl.SIDEBAR_SECTION_ORDER), expected);
   const sections = Object.fromEntries([...expected].reverse().map((key) => [key, { key }]));
-  assert.deepEqual(Array.from(ctrl.orderSidebarSections(sections)), expected.map((key) => sections[key]));
 
   const renderStart = app.indexOf('  function renderSessions(');
   const renderEnd = app.indexOf('\n  function ', renderStart + 1);
   const renderer = app.slice(renderStart, renderEnd > renderStart ? renderEnd : app.length);
-  const mount = renderer.match(/const topSections = \{[\s\S]+?for \(const section of orderSidebarSections\([^\n]+\)\) \{\s+els\.sessionList\.appendChild\(section\);\s+\}/);
-  assert.ok(mount, 'renderSessions must mount through orderSidebarSections');
+  const mount = renderer.match(/const canReorderSections = mountSidebarSections\(\{[\s\S]+?\}, sectionOrderFocus\);/);
+  assert.ok(mount, 'renderSessions must mount through mountSidebarSections');
   const nodes = { smSec: sections[expected[0]], projectSection: sections[expected[1]],
     roomSec: sections[expected[3]], gameNavSec: sections[expected[4]], machinesSec: sections[expected[5]],
     isMachineViewActive: false, activeSession: null, hasActiveFavorite: false,
@@ -78,21 +77,25 @@ test('sidebar section order restores Favorites and places Machines and Devices l
   for (const [embedMode, saved, target] of [[false, [], expected], [false, ['devices'], ['devices', ...expected.slice(0, -1)]],
     [true, ['devices'], expected]]) {
     const mounted = [];
-    vm.runInNewContext(mount[0], { ...nodes, embedMode, state: { member: {}, sidebarSectionOrder: saved },
-      orderSidebarSections: ctrl.orderSidebarSections, els: { sessionList: { appendChild: (node) => mounted.push(node.key) } } });
+    const { mountSidebarSections } = context.window.HubSidebarReorder.create({ embedMode, state: { member: {} },
+      loadStringOrder: () => saved, els: { sessionList: { addEventListener() {}, append: (node) => mounted.push(node.key) } } });
+    vm.runInNewContext(mount[0], { ...nodes, mountSidebarSections, sectionOrderFocus: {} });
     assert.deepEqual(mounted, target);
   }
   assert.deepEqual(Array.from(renderer.matchAll(/els\.sessionList\.appendChild\((\w+)\)/g), ([, node]) => node),
-    ['favoritesSection', 'empty', 'section', 'offlineSection']);
+    ['favoritesSection', 'empty', 'offlineSection']);
 });
 
 test('sidebar section order ignores stale keys, appends missing entries, and skips unavailable sections', () => {
   const context = vm.createContext({ window: {} });
   vm.runInContext(sidebarReorder, context);
-  const ctrl = context.window.HubSidebarReorder.create({ els: {} });
   const saved = ['devices', 'obsolete', 'projects', 'devices', 'favorites'];
-  assert.deepEqual(Array.from(ctrl.orderSidebarSections({ devices: 'devices', projects: 'projects', machines: 'machines' }, saved)),
-    ['devices', 'projects', 'machines']);
+  const mounted = [];
+  const ctrl = context.window.HubSidebarReorder.create({ state: { member: {} },
+    loadStringOrder: () => saved, els: { sessionList: { addEventListener() {}, append: (node) => mounted.push(node.dataset.sidebarSection) } } });
+  const sections = Object.fromEntries(['devices', 'projects', 'machines'].map((key) => [key, { dataset: {} }]));
+  ctrl.mountSidebarSections(sections, {});
+  assert.deepEqual(mounted, ['devices', 'projects', 'machines']);
 });
 
 test('ordinary sidebar session reads ignore stale responses, hydrate favorites, and respond to account changes', async () => {

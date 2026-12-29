@@ -14,6 +14,7 @@ for (const width of [360, 1280]) {
     const page = await browser.newPage({ viewport: { width, height: 800 }, locale: 'en', hasTouch: mobile, isMobile: mobile });
     page.setDefaultTimeout(8000);
     page.setDefaultNavigationTimeout(20_000);
+    if (!mobile) await page.clock.install();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
@@ -57,6 +58,12 @@ for (const width of [360, 1280]) {
         await up.tap();
       } else {
         await more.press('Enter');
+        if (index === original.length - 1) {
+          const beforeRefresh = await more.elementHandle();
+          await page.clock.fastForward(15_001);
+          await page.waitForFunction((node) => !node.isConnected, beforeRefresh);
+          await beforeRefresh.dispose();
+        }
         assert.equal(await up.evaluate((el) => el === document.activeElement), true);
         await page.keyboard.press('Enter');
         assert.equal(await more.evaluate((el) => el === document.activeElement), true);
