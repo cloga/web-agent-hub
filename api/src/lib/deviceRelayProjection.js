@@ -670,10 +670,19 @@ function projectLogicalDevices(rawDevices) {
     const primaryIdx = Math.max(0, physicalStackchans.findIndex((d) => d.deviceId === 'stackchan'));
     projectedStackchans = physicalStackchans.map((d, idx) => (idx === primaryIdx ? attachRelays(d) : { ...d, relays: [], activeRelay: null }));
   } else {
+    const preferredHost = String(
+      relayRecords.find((r) => r.online && r.preferredRelayHostId)?.preferredRelayHostId
+      || relayRecords.find((r) => r.preferredRelayHostId)?.preferredRelayHostId
+      || '',
+    ).trim();
+    const isPreferred = (r) => Boolean(preferredHost && (r.hostId === preferredHost || r.deviceId === preferredHost));
     const sortedRelays = [...relayRecords].sort((a, b) => {
       const aHw = a.online && Array.isArray(a.connectedHardware) && a.connectedHardware.length > 0 ? 1 : 0;
       const bHw = b.online && Array.isArray(b.connectedHardware) && b.connectedHardware.length > 0 ? 1 : 0;
       if (bHw !== aHw) return bHw - aHw;
+      const aPrefOnline = a.online && isPreferred(a) ? 1 : 0;
+      const bPrefOnline = b.online && isPreferred(b) ? 1 : 0;
+      if (bPrefOnline !== aPrefOnline) return bPrefOnline - aPrefOnline;
       const aBound = a.computeBinding?.hostId || a.activeSession?.sessionId ? 1 : 0;
       const bBound = b.computeBinding?.hostId || b.activeSession?.sessionId ? 1 : 0;
       if (bBound !== aBound) return bBound - aBound;
@@ -707,12 +716,12 @@ function selectRelayCommandTargets({
   }
   if (action === 'trigger_update') {
     const reqRelay = sanitizeDeviceId(payload?.relayId || '');
-    if (reqRelay && siblingRelays.some((r) => r.deviceId === reqRelay)) return [reqRelay];
+    if (reqRelay && (reqRelay === safeDeviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     return [safeDeviceId, ...siblingRelays.filter(isOnline).map((r) => r.deviceId)];
   }
   if (LIVE_HARDWARE_ACTIONS.has(action) || action === 'manage_voiceprints') {
     const reqRelay = (action === 'get_diagnostics' || action === 'manage_voiceprints') ? sanitizeDeviceId(payload?.relayId || '') : '';
-    if (reqRelay && (reqRelay === existing.deviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
+    if (reqRelay && (reqRelay === safeDeviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates
       .filter((r) => Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0)
@@ -721,14 +730,21 @@ function selectRelayCommandTargets({
 
     const relayMode = sanitizeRelayModeLocal(existing.desiredConfig?.relayMode) || 'lan';
     const prefHost = sanitizeSafeId(existing.desiredConfig?.preferredRelayHostId);
-    const onlineRelays = siblingRelays
-      .filter(isOnline)
+    const existingIsRelay = isStackChanRelayDevice(existing);
+    const existingOnline = isOnline(existing);
+    const onlineRelays = [existing, ...siblingRelays]
+      .filter((r) => isOnline(r) && isStackChanRelayDevice(r))
       .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
     const prefRelay = prefHost
       ? onlineRelays.find((r) => r.hostId === prefHost || r.deviceId === prefHost)
       : null;
-    if ((!isOnline(existing) || relayMode === 'lan') && onlineRelays.length > 0) {
-      return [(prefRelay || onlineRelays[0]).deviceId];
+    if (existingIsRelay && prefRelay) {
+      return [prefRelay.deviceId];
+    }
+    if ((!existingOnline || relayMode === 'lan') && onlineRelays.length > 0) {
+      if (prefRelay) return [prefRelay.deviceId];
+      if (existingOnline && existingIsRelay) return [safeDeviceId];
+      return [onlineRelays[0].deviceId];
     }
   }
   return [safeDeviceId];
