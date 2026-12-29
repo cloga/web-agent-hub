@@ -288,6 +288,52 @@ test('reverse-proxy requests on 127.0.0.1 NEVER bypass auth on /ws, /control/*, 
   assert.equal(localHealth.result().statusCode, 200);
   assert.equal(localHealth.result().json.activeSession.sessionId, 's_private_session');
 
+  // Proxied /xiaozhi/ota/ WITHOUT token MUST still be rejected 401 even when otaToken is configured
+  const cfOtaUnauthed = createMockReqRes({
+    method: 'GET',
+    url: '/xiaozhi/ota/',
+    headers: cfHeaders,
+    remoteAddress: '127.0.0.1',
+  });
+  await hardenedGw.handleHttpRequest(cfOtaUnauthed.req, cfOtaUnauthed.res);
+  assert.equal(cfOtaUnauthed.result().statusCode, 401);
+
+  // Direct private LAN ESP32 /xiaozhi/ota/ WITHOUT token succeeds when otaToken is configured,
+  // while wrong token still returns 401 and allowedDeviceMacs is still enforced.
+  const lanOtaTokenless = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: { host: '192.168.31.150:18790', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+    remoteAddress: '192.168.31.81',
+  });
+  await hardenedGw.handleHttpRequest(lanOtaTokenless.req, lanOtaTokenless.res);
+  assert.equal(lanOtaTokenless.result().statusCode, 200);
+  assert.equal(lanOtaTokenless.result().json.websocket.url, 'ws://192.168.31.150:18790/ws');
+
+  const lanOtaWrongTok = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/?token=wrong-secret',
+    headers: { host: '192.168.31.150:18790', 'device-id': 'aa:bb:cc:dd:ee:ff' },
+    remoteAddress: '192.168.31.81',
+  });
+  await hardenedGw.handleHttpRequest(lanOtaWrongTok.req, lanOtaWrongTok.res);
+  assert.equal(lanOtaWrongTok.result().statusCode, 401);
+
+  const macGw = createStackChanGateway({
+    deviceToken: 'dev-secret-123',
+    otaToken: 'ota-secret-789',
+    allowedDeviceMacs: 'aa:bb:cc:dd:ee:ff',
+    lanUrl: 'http://192.168.31.150:18790',
+  });
+  const lanBadMac = createMockReqRes({
+    method: 'POST',
+    url: '/xiaozhi/ota/',
+    headers: { host: '192.168.31.150:18790', 'device-id': '11:22:33:44:55:66' },
+    remoteAddress: '192.168.31.81',
+  });
+  await macGw.handleHttpRequest(lanBadMac.req, lanBadMac.res);
+  assert.equal(lanBadMac.result().statusCode, 403);
+
   // Proxied /xiaozhi/ota/ WITH valid otaToken derives wss://sc.example.com/ws from CF-Visitor + Host
   const cfOtaAuthed = createMockReqRes({
     method: 'GET',

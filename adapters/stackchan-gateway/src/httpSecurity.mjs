@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 export const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 const CLIENT_PROXY_HEADERS = new Set([
@@ -141,4 +143,33 @@ export function resolveDeviceVisionUrl(req, fallbackVisionUrl = '') {
     return `${proto}://${effectiveHost}/vision/explain`;
   }
   return fallback;
+}
+
+export function safeTokenEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+const OTA_DOWNLOAD_SIG_TTL_MS = 15 * 60 * 1000;
+
+export function signOtaDownloadParams(otaToken, { nowMs = Date.now(), ttlMs = OTA_DOWNLOAD_SIG_TTL_MS } = {}) {
+  if (typeof otaToken !== 'string' || !otaToken) return '';
+  const exp = Math.floor((nowMs + ttlMs) / 1000);
+  const sig = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
+  return `exp=${exp}&sig=${sig}`;
+}
+
+export function verifyOtaDownloadSignature(reqUrl, otaToken, { nowMs = Date.now() } = {}) {
+  if (!reqUrl || typeof otaToken !== 'string' || !otaToken) return false;
+  const rawExp = String(reqUrl.searchParams.get('exp') || '').trim();
+  const sig = String(reqUrl.searchParams.get('sig') || '').trim().toLowerCase();
+  if (!/^\d{10,12}$/.test(rawExp) || !/^[0-9a-f]{32}$/.test(sig)) return false;
+  const exp = Number(rawExp);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (!Number.isSafeInteger(exp) || exp < nowSec || exp > nowSec + 24 * 60 * 60) return false;
+  const expected = crypto.createHmac('sha256', otaToken).update(`ota-app-bin:${exp}`).digest('hex').slice(0, 32);
+  return safeTokenEqual(sig, expected);
 }
