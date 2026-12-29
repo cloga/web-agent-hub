@@ -669,9 +669,105 @@
     return section;
   }
 
+  function formatDurationCompactMs(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m`;
+    return `${(s / 3600).toFixed(1)}h`;
+  }
+
+  const RELAY_RECOVERY_ZH = Object.freeze({
+    network_or_sleep: '网络/休眠（进程未崩溃）',
+    program_crash: '程序崩溃重启',
+    hot_update: '热更新切换',
+    process_restarted: '进程重启',
+  });
+
+  function renderAvailabilitySection(avail) {
+    if (!avail || typeof avail !== 'object') return null;
+    const relay = avail.relay && typeof avail.relay === 'object' ? avail.relay : null;
+    const robot = avail.robot && typeof avail.robot === 'object' ? avail.robot : null;
+    const attr = avail.primaryAttribution && typeof avail.primaryAttribution === 'object' ? avail.primaryAttribution : null;
+    if (!relay && !robot) return null;
+
+    const cat = String(attr?.category || 'unknown').trim().toLowerCase();
+    const badgeMod = (cat === 'program' || cat === 'power')
+      ? ' is-tripped'
+      : ((cat === 'network' || cat === 'relay') ? ' is-degraded' : (cat === 'healthy' ? ' is-healthy' : ''));
+    const attrLabel = String(attr?.label || '待观测').trim();
+
+    const section = el('div', 'dt-section');
+    section.dataset.availabilitySection = '1';
+    section.dataset.availabilityCategory = cat;
+
+    const head = el('div', 'dt-section-head');
+    head.append(
+      el('span', 'dt-section-title', '24h 在线率与程序/网络归因'),
+      el('span', `dt-chip dvp-asr-badge${badgeMod}`, attrLabel),
+    );
+    section.appendChild(head);
+
+    if (attr?.summary) {
+      section.appendChild(el('div', `dt-status${(cat === 'program' || cat === 'power') ? ' is-error' : ''}`, attr.summary));
+    }
+
+    const grid = el('div', 'dt-stat-grid');
+    const makeTile = (label, value, sub) => {
+      const tile = el('div', 'dt-stat-tile');
+      tile.append(el('span', 'dt-stat-label', label), el('span', 'dt-stat-value', value));
+      if (sub) tile.appendChild(el('span', 'dt-stat-sub', sub));
+      return tile;
+    };
+
+    const relayPct = typeof relay?.onlinePct24h === 'number' && Number.isFinite(relay.onlinePct24h) ? `${relay.onlinePct24h.toFixed(1)}%` : '—';
+    const relayObs = formatDurationCompactMs(relay?.observedWindowMs);
+    const relayOffCnt = Number(relay?.offlineCount24h) || 0;
+    const relaySub = relayOffCnt > 0
+      ? `已观测 ${relayObs} · 离线 ${relayOffCnt} 次 (${formatDurationCompactMs(relay?.offlineMs24h)})`
+      : `已观测 ${relayObs} · 0 次离线`;
+
+    const rc = relay?.counts24h && typeof relay.counts24h === 'object' ? relay.counts24h : {};
+    const cNet = Number(rc.networkOrSleep) || 0;
+    const cCrash = Number(rc.programCrash) || 0;
+    const cHot = Number(rc.hotUpdate) || 0;
+    const cRestart = Number(rc.processRestarted) || 0;
+
+    const robotPct = typeof robot?.reachablePct24h === 'number' && Number.isFinite(robot.reachablePct24h) ? `${robot.reachablePct24h.toFixed(1)}%` : '—';
+    const connPct = typeof robot?.connectedPct24h === 'number' && Number.isFinite(robot.connectedPct24h) ? `${robot.connectedPct24h.toFixed(1)}%` : '—';
+    const robotOffCnt = Number(robot?.offlineCount24h) || 0;
+    const robotSub = `WS 连接 ${connPct} · 离线 ${robotOffCnt} 次`;
+
+    const stateLabel = robot?.currentState === 'connected' ? '在线对话' : (robot?.currentState === 'standby_reachable' ? 'Wi-Fi 待机' : (robot?.currentState === 'offline' ? '不可达/离线' : '待采样'));
+
+    grid.append(
+      makeTile('中继 24h 在线率', relayPct, relaySub),
+      makeTile('中继掉线归因', `网络 ${cNet} · 崩溃 ${cCrash}`, `热更新 ${cHot} · 重启 ${cRestart}`),
+      makeTile('机器人 24h 可达率', robotPct, robotSub),
+      makeTile('当前状态 / 归因', attrLabel, `硬件：${stateLabel}`),
+    );
+    section.appendChild(grid);
+
+    const lr = relay?.lastRecovery;
+    if (lr && typeof lr === 'object') {
+      const reasonText = RELAY_RECOVERY_ZH[lr.reason] || lr.reason || '已恢复';
+      const durText = lr.offlineDurationMs > 0 ? `离线 ${formatDurationCompactMs(lr.offlineDurationMs)} · ` : '';
+      const timeText = lr.recoveredAt ? formatTimeHms(lr.recoveredAt) : '';
+      const row = el('div', `dt-row-item${lr.reason === 'program_crash' ? ' is-error' : ''}`);
+      row.append(
+        el('span', 'dt-row-name', `最近中继恢复：${reasonText}`),
+        el('span', 'dt-row-metrics', `${durText}${timeText}`),
+      );
+      section.appendChild(row);
+    }
+
+    return section;
+  }
+
   window.DeviceVoiceprintUi = {
     renderVoiceprintSection,
     renderHardwareHealthSection,
+    renderAvailabilitySection,
     renderE2eWaterfall,
     renderSpeakerPill,
     renderAsrHealthBadge,

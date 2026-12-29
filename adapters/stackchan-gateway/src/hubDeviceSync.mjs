@@ -186,6 +186,28 @@ function capturePhotoCoalesceKey(payload) {
   const hasPrompt = Boolean(p.prompt);
   return `${deviceId}|${sessionId}|${uploadToHub ? '1' : '0'}|${hasPrompt ? '1' : '0'}`;
 }
+const ALLOWED_BOOT_REASONS = new Set(['cold_start', 'hot_update', 'crash_restart', 'rollback_restart', 'process_restarted']);
+
+export function buildRelayLifecycleSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const bootReason = truncateText(String(raw.bootReason || ''), 32).toLowerCase();
+  const safeReason = ALLOWED_BOOT_REASONS.has(bootReason) ? bootReason : '';
+  let lastExit = null;
+  if (raw.lastExit && typeof raw.lastExit === 'object' && !Array.isArray(raw.lastExit)) {
+    const le = raw.lastExit;
+    const code = Number.isInteger(Number(le.code)) && le.code !== null && le.code !== '' ? Number(le.code) : null;
+    const uptimeMs = Number.isFinite(Number(le.uptimeMs)) && Number(le.uptimeMs) >= 0 ? Math.round(Number(le.uptimeMs)) : null;
+    lastExit = {
+      at: truncateText(String(le.at || ''), 40),
+      ...(code !== null ? { code } : {}),
+      signal: truncateText(String(le.signal || ''), 24),
+      ...(uptimeMs !== null ? { uptimeMs } : {}),
+    };
+  }
+  if (!safeReason && !lastExit) return null;
+  return { ...(safeReason ? { bootReason: safeReason } : {}), ...(lastExit ? { lastExit } : {}) };
+}
+
 export function createHubDeviceSync({
   hubUrl = '',
   hostToken = '',
@@ -194,6 +216,8 @@ export function createHubDeviceSync({
   role = '',
   version = '0.1.0',
   bundleSha = '',
+  startedAt = '',
+  relayLifecycle = null,
   lanUrl = '',
   publicUrl = '',
   gateway,
@@ -208,6 +232,8 @@ export function createHubDeviceSync({
 } = {}) {
   const baseUrl = String(hubUrl || '').trim().replace(/\/+$/, '');
   const cleanHostToken = String(hostToken || '').trim();
+  const resolvedStartedAt = String(startedAt || '').trim() || new Date().toISOString();
+  const cleanRelayLifecycle = buildRelayLifecycleSnapshot(relayLifecycle);
   const configured = Boolean(baseUrl && cleanHostToken);
   const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
   const resolvedDisplayName = String(displayName || '').trim() || resolvedDeviceId;
@@ -518,6 +544,8 @@ export function createHubDeviceSync({
         ...(resolvedRole ? { role: resolvedRole } : {}),
         version: String(version || '0.1.0'),
         bundleSha: String(bundleSha || ''),
+        startedAt: resolvedStartedAt,
+        ...(cleanRelayLifecycle ? { relayLifecycle: cleanRelayLifecycle } : {}),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
         lastHardwareSeenAt: status?.lastHardwareSeenAt || '',
         hardwareReachable: typeof status?.hardwareReachable === 'boolean' ? status.hardwareReachable : null,

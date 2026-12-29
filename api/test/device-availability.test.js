@@ -1,0 +1,244 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MemoryStore } = require('../src/lib/memoryStore');
+const { recordDeviceHeartbeat, getDevice, listDevices } = require('../src/lib/deviceRegistry');
+const { projectLogicalDevices } = require('../src/lib/deviceRelayProjection');
+const {
+  updateDeviceAvailability,
+  projectDeviceAvailability,
+  resolvePrimaryAttribution,
+} = require('../src/lib/deviceAvailability');
+
+function beatOnline(st, fromMs, toMs, opts, stepMs = 30_000) {
+  let cur = st;
+  let prev = fromMs;
+  for (let ts = fromMs + stepMs; ts <= toMs; ts += stepMs) {
+    cur = updateDeviceAvailability(cur, { ...opts, now: ts, prevSeenMs: prev });
+    prev = ts;
+  }
+  if (prev < toMs) {
+    cur = updateDeviceAvailability(cur, { ...opts, now: toMs, prevSeenMs: prev });
+  }
+  return cur;
+}
+
+test('deviceAvailability distinguishes relay network_or_sleep vs program_crash vs hot_update vs process_restarted and computes 24h onlinePct24h', () => {
+  const t0 = Date.parse('2026-12-30T00:00:00.000Z');
+  const startA = new Date(t0).toISOString();
+
+  // 1. Initial heartbeat: relay online, robot connected
+  let st = updateDeviceAvailability(null, {
+    now: t0,
+    startedAt: startA,
+    bundleSha: 'aaa111',
+    relayLifecycle: { bootReason: 'cold_start', lastExit: null },
+    connectedCount: 1,
+    hardwareReachable: true,
+    updateStatus: null,
+  });
+
+  // 2. Normal 10m healthy operation (steady heartbeats every 30s)
+  const t1 = t0 + 10 * 60_000;
+  st = beatOnline(st, t0, t1, {
+    startedAt: startA,
+    bundleSha: 'aaa111',
+    connectedCount: 1,
+    hardwareReachable: true,
+  });
+
+  // 3. 10m relay outage where startedAt stays identical -> network_or_sleep (NOT program crash!)
+  const t2 = t1 + 10 * 60_000;
+  st = updateDeviceAvailability(st, {
+    now: t2,
+    prevSeenMs: t1,
+    prevStartedAt: startA,
+    prevBundleSha: 'aaa111',
+    startedAt: startA,
+    bundleSha: 'aaa111',
+    connectedCount: 1,
+    hardwareReachable: true,
+  });
+  let proj = projectDeviceAvailability(st, { now: t2, online: true, hardwareHealth: null });
+  assert.equal(proj.relay.lastRecovery.reason, 'network_or_sleep');
+  assert.equal(proj.relay.lastRecovery.category, 'network');
+  assert.equal(proj.relay.lastRecovery.processRestarted, false);
+  assert.equal(proj.relay.counts24h.networkOrSleep, 1);
+  assert.equal(proj.relay.counts24h.programCrash, 0);
+  // 10m online + 10m offline = 50% online over 20m observed
+  assert.equal(proj.relay.onlinePct24h, 50);
+  // Crucially, robot availability excludes the unobserved 10m relay-offline blind gap!
+  assert.equal(proj.robot.connectedPct24h, 100);
+  assert.equal(proj.robot.reachablePct24h, 100);
+  assert.equal(proj.robot.offlineCount24h, 0);
+
+  // 4. Fast blue-green hot_update (5s later, new startedAt + new bundleSha + bootReason=hot_update)
+  const t3 = t2 + 5_000;
+  const startB = new Date(t3).toISOString();
+  st = updateDeviceAvailability(st, {
+    now: t3,
+    prevSeenMs: t2,
+    prevStartedAt: startA,
+    prevBundleSha: 'aaa111',
+    startedAt: startB,
+    bundleSha: 'bbb222',
+    relayLifecycle: { bootReason: 'hot_update', lastExit: null },
+    connectedCount: 1,
+    hardwareReachable: true,
+  });
+  proj = projectDeviceAvailability(st, { now: t3, online: true, hardwareHealth: null });
+  assert.equal(proj.relay.counts24h.hotUpdate, 1);
+  assert.equal(proj.relay.counts24h.programCrash, 0);
+
+  // 5. Unexpected child crash restart with 60s gap -> program_crash!
+  const t4 = t3 + 60_000;
+  const startC = new Date(t4).toISOString();
+  st = updateDeviceAvailability(st, {
+    now: t4,
+    prevSeenMs: t3,
+    prevStartedAt: startB,
+    prevBundleSha: 'bbb222',
+    startedAt: startC,
+    bundleSha: 'bbb222',
+    relayLifecycle: { bootReason: 'crash_restart', lastExit: { at: new Date(t3 + 5000).toISOString(), code: 137, signal: 'SIGKILL', uptimeMs: 5000 } },
+    connectedCount: 1,
+    hardwareReachable: true,
+  });
+  proj = projectDeviceAvailability(st, { now: t4, online: true, hardwareHealth: null });
+  assert.equal(proj.relay.lastRecovery.reason, 'program_crash');
+  assert.equal(proj.relay.lastRecovery.category, 'program');
+  assert.equal(proj.relay.lastRecovery.processRestarted, true);
+  assert.equal(proj.relay.counts24h.programCrash, 1);
+  assert.equal(proj.primaryAttribution.category, 'program');
+
+  // 6. Ongoing offline relay right now penalizes onlinePct24h live at projection time
+  const tNowOffline = t4 + 10 * 60_000;
+  const offlineProj = projectDeviceAvailability(st, { now: tNowOffline, online: false, hardwareHealth: null });
+  assert.ok(offlineProj.relay.onlinePct24h < proj.relay.onlinePct24h, 'live offline relay must decrease onlinePct24h');
+  assert.equal(offlineProj.relay.offlineMs24h, proj.relay.offlineMs24h + 10 * 60_000);
+});
+
+test('deviceAvailability computes robot connectedPct24h vs reachablePct24h and attributes network vs power vs program vs relay', () => {
+  const t0 = Date.parse('2026-12-30T00:00:00.000Z');
+  const startA = new Date(t0).toISOString();
+
+  // 10m connected -> 10m standby_reachable -> 20m offline (40m total relay-online window with steady 30s heartbeats)
+  let st = updateDeviceAvailability(null, { now: t0, startedAt: startA, connectedCount: 1, hardwareReachable: true });
+  st = beatOnline(st, t0, t0 + 10 * 60_000, { startedAt: startA, connectedCount: 1, hardwareReachable: true });
+  st = updateDeviceAvailability(st, { now: t0 + 10 * 60_000, prevSeenMs: t0 + 10 * 60_000, startedAt: startA, connectedCount: 0, hardwareReachable: true });
+  st = beatOnline(st, t0 + 10 * 60_000, t0 + 20 * 60_000, { startedAt: startA, connectedCount: 0, hardwareReachable: true });
+  st = updateDeviceAvailability(st, { now: t0 + 20 * 60_000, prevSeenMs: t0 + 20 * 60_000, startedAt: startA, connectedCount: 0, hardwareReachable: false });
+  const tEnd = t0 + 40 * 60_000;
+  st = beatOnline(st, t0 + 20 * 60_000, tEnd, { startedAt: startA, connectedCount: 0, hardwareReachable: false });
+
+  const projWeakWifi = projectDeviceAvailability(st, {
+    now: tEnd,
+    online: true,
+    hardwareHealth: {
+      wifiRssi: -82,
+      counts24h: { otaChecks: 4, pingTimeouts: 3, abnormalDisconnects: 2, relayShutdowns: 0, normalDisconnects: 0 },
+      diagnosis: { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: 'Wi-Fi -82 dBm' },
+    },
+  });
+  assert.equal(projWeakWifi.robot.connectedPct24h, 25);
+  assert.equal(projWeakWifi.robot.reachablePct24h, 50);
+  assert.equal(projWeakWifi.robot.offlineCount24h, 1);
+  assert.equal(projWeakWifi.robot.longestOutageMs24h, 20 * 60_000);
+  assert.equal(projWeakWifi.primaryAttribution.category, 'network');
+
+  const brownoutAttr = resolvePrimaryAttribution({
+    relay: { counts24h: { networkOrSleep: 0, programCrash: 0, hotUpdate: 0, processRestarted: 0 }, onlinePct24h: 100 },
+    robot: { reachablePct24h: 70, offlineCount24h: 3 },
+    hardwareHealth: { resetReason: 'brownout', diagnosis: { status: 'critical', code: 'power_brownout', label: '欠压重启', summary: 'ESP32 brownout' } },
+  });
+  assert.equal(brownoutAttr.category, 'power');
+
+  const fwCrashAttr = resolvePrimaryAttribution({
+    relay: { counts24h: { networkOrSleep: 0, programCrash: 0, hotUpdate: 0, processRestarted: 0 }, onlinePct24h: 100 },
+    robot: { reachablePct24h: 85, offlineCount24h: 2 },
+    hardwareHealth: { resetReason: 'task_wdt', diagnosis: { status: 'critical', code: 'firmware_crash', label: '固件异常重启', summary: 'ESP32 task_wdt' } },
+  });
+  assert.equal(fwCrashAttr.category, 'program');
+
+  const offlineAttr = resolvePrimaryAttribution({
+    relay: { counts24h: { networkOrSleep: 0, programCrash: 0, hotUpdate: 0, processRestarted: 0 }, onlinePct24h: 99.8 },
+    robot: { reachablePct24h: 100, offlineCount24h: 0 },
+    online: false,
+  });
+  assert.equal(offlineAttr.code, 'relay_offline');
+  assert.equal(offlineAttr.category, 'relay');
+});
+
+test('deviceRegistry persists availability across heartbeats, emits Anomaly Inbox alert on relay program_crash only, and projects through projectLogicalDevices', async () => {
+  const store = new MemoryStore();
+  const recorded = [];
+  const resolved = [];
+  store.recordAnomaly = async (entry) => { recorded.push(entry); };
+  store.resolveAnomaly = async (entry) => { resolved.push(entry); };
+
+  const t0 = Date.parse('2026-12-30T01:00:00.000Z');
+  const start1 = new Date(t0).toISOString();
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: start1,
+      bundleSha: 'sha-v1',
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // Network outage (same startedAt, 2m gap) -> NO crash anomaly
+  const t1 = t0 + 120_000;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t1,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: start1,
+      bundleSha: 'sha-v1',
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+  assert.equal(recorded.filter((a) => a.signalKey?.includes('stackchan_relay_crash')).length, 0);
+
+  // Program crash restart (new startedAt + crash_restart lifecycle) -> emits Anomaly Inbox entry!
+  const t2 = t1 + 60_000;
+  const start2 = new Date(t2).toISOString();
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t2,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: start2,
+      bundleSha: 'sha-v1',
+      relayLifecycle: { bootReason: 'crash_restart', lastExit: { at: new Date(t1 + 5000).toISOString(), code: 1, signal: '', uptimeMs: 125_000 } },
+      connectedHardware: [{ id: 'sc_1', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+  assert.equal(recorded.filter((a) => a.signalKey === 'stackchan_relay_crash:stackchan-dell-7400').length, 1);
+
+  const dev = await getDevice(store, 'stackchan-dell-7400', { now: t2 + 1000 });
+  assert.equal(dev.diagnostics?.availability?.relay?.lastRecovery?.reason, 'program_crash');
+  assert.equal(dev.diagnostics?.availability?.relay?.counts24h?.networkOrSleep, 1);
+  assert.equal(dev.diagnostics?.availability?.relay?.counts24h?.programCrash, 1);
+
+  const all = await listDevices(store, { now: t2 + 1000 });
+  const { devices } = projectLogicalDevices(all);
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].diagnostics?.availability?.relay?.lastRecovery?.reason, 'program_crash');
+  assert.equal(typeof devices[0].relays[0].onlinePct24h, 'number');
+  assert.equal(devices[0].relays[0].lastRecovery?.reason, 'program_crash');
+});

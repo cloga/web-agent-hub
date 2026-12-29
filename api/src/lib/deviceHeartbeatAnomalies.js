@@ -191,6 +191,43 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
       // Non-fatal
     }
   }
+
+  const prevRec = existing?.availabilityState?.lastRecovery;
+  const nextRec = record?.availabilityState?.lastRecovery;
+  if (nextRec?.reason === 'program_crash' && canRecord) {
+    const unchanged = prevRec?.reason === 'program_crash' && prevRec?.recoveredAt === nextRec.recoveredAt;
+    if (!unchanged) {
+      try {
+        await store.recordAnomaly({
+          category: 'silent_degradation',
+          severity: 'error',
+          source: 'stackchan_device_heartbeat',
+          signalKey: `stackchan_relay_crash:${deviceId}`,
+          hostId,
+          message: `StackChan relay crashed and restarted (${deviceId})`,
+          sample: {
+            deviceId,
+            reason: 'program_crash',
+            recoveredAt: sanitizeIso(nextRec.recoveredAt),
+            offlineDurationMs: sanitizeBoundedNonNegInt(nextRec.offlineDurationMs) ?? 0,
+          },
+        }, now);
+      } catch {
+        // Non-fatal
+      }
+    }
+  } else if (prevRec?.reason === 'program_crash' && nextRec?.reason !== 'program_crash' && canResolve) {
+    try {
+      await store.resolveAnomaly({
+        category: 'silent_degradation',
+        source: 'stackchan_device_heartbeat',
+        signalKey: `stackchan_relay_crash:${deviceId}`,
+        hostId,
+      }, now);
+    } catch {
+      // Non-fatal
+    }
+  }
 }
 
 module.exports = {

@@ -149,3 +149,31 @@ test('health snapshot helpers safely handle older gateways with absent fields an
   assert.equal(posted[0].audioFrontend, null);
   assert.equal(posted[0].asrHealth, null);
 });
+
+test('createHubDeviceSync sends relay startedAt and bounded relayLifecycle for program-vs-network attribution (#1254)', async () => {
+  const posted = [];
+  const startedAt = '2026-12-30T01:00:00.000Z';
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-life',
+    deviceId: 'stackchan-dell-7400',
+    startedAt,
+    relayLifecycle: {
+      bootReason: 'crash_restart',
+      lastExit: { at: '2026-12-30T00:59:55.000Z', code: 137, signal: 'SIGKILL', uptimeMs: 42_000 },
+      extraSecret: 'must-strip',
+    },
+    gateway: { getStatus: () => ({ connectedDevices: [] }) },
+    fetchImpl: async (_url, init) => {
+      posted.push(JSON.parse(init.body));
+      return { ok: true, status: 200, async json() { return { ok: true, commands: [] }; } };
+    },
+  });
+  const res = await sync.beat();
+  assert.equal(res.ok, true);
+  assert.equal(posted[0].startedAt, startedAt);
+  assert.equal(posted[0].relayLifecycle.bootReason, 'crash_restart');
+  assert.equal(posted[0].relayLifecycle.lastExit.code, 137);
+  assert.equal(posted[0].relayLifecycle.lastExit.signal, 'SIGKILL');
+  assert.equal('extraSecret' in posted[0].relayLifecycle, false);
+});
