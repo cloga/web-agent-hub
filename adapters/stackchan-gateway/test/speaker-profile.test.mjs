@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -363,4 +364,216 @@ test('createSpeakerProfileStore preserves persisted gatePolicy and minScore acro
   assert.equal(s2.getInfo().minScore, 0.76);
   assert.equal(s2.listProfiles().length, 1);
   assert.equal(s2.listProfiles()[0].name, 'Owner');
+});
+
+test('createSpeakerProfileStore mergeProfiles computes sample-weighted L2 embedding, sums samples, retains target id, and persists atomically', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wah-vp-merge-math-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'profiles.json');
+  const vecMap = {
+    1: [1, 0, 0, 0],
+    2: [0, 1, 0, 0],
+    3: [0.95, 0.31, 0, 0],
+  };
+  const externalExtractor = async (buf) => ({
+    ok: true,
+    embedding: vecMap[buf[0]] || [1, 0, 0, 0],
+    rms: 600,
+    voicedFrames: 10,
+  });
+
+  const store = createSpeakerProfileStore({ storePath, gatePolicy: 'enrolled_only', externalExtractor, backend: 'stub' });
+  // Target "转咪的爸爸" with 3 samples along [1, 0, 0, 0]
+  const t1 = await store.enroll('转咪的爸爸', Buffer.from([1]));
+  await store.enroll('转咪的爸爸', Buffer.from([1]));
+  const t3 = await store.enroll('转咪的爸爸', Buffer.from([1]));
+  // Duplicate ASR profile "转迷的爸爸" with 1 sample along [0, 1, 0, 0]
+  const s1 = await store.enroll('转迷的爸爸', Buffer.from([2]));
+  assert.equal(t3.profile.samples, 3);
+  assert.equal(s1.profile.samples, 1);
+  const targetId = t1.profile.id;
+  const sourceId = s1.profile.id;
+  const beforeUpdatedAt = t3.profile.updatedAt;
+
+  await new Promise((r) => setTimeout(r, 10));
+
+  const merged = store.mergeProfiles('转迷的爸爸', '转咪的爸爸');
+  assert.equal(merged.ok, true);
+  assert.equal(merged.merged, true);
+  assert.equal(merged.profile.id, targetId);
+  assert.equal(merged.profile.name, '转咪的爸爸');
+  assert.equal(merged.profile.samples, 4);
+  assert.equal(merged.removedId, sourceId);
+  assert.equal('embedding' in merged.profile, false);
+  assert.notEqual(merged.profile.updatedAt, beforeUpdatedAt);
+  assert.equal(store.listProfiles().length, 1);
+  assert.equal(existsSync(`${storePath}.tmp`), false);
+
+  // Verify exact persisted sample-weighted L2-normalized embedding: normalize([3, 1, 0, 0])
+  const persisted = JSON.parse(readFileSync(storePath, 'utf8'));
+  assert.equal(persisted.profiles.length, 1);
+  const saved = persisted.profiles[0];
+  assert.equal(saved.id, targetId);
+  assert.equal(saved.name, '转咪的爸爸');
+  assert.equal(saved.samples, 4);
+  const expected0 = 3 / Math.sqrt(10);
+  const expected1 = 1 / Math.sqrt(10);
+  assert.ok(Math.abs(saved.embedding[0] - expected0) < 1e-9, `expected e[0]≈${expected0}, got ${saved.embedding[0]}`);
+  assert.ok(Math.abs(saved.embedding[1] - expected1) < 1e-9, `expected e[1]≈${expected1}, got ${saved.embedding[1]}`);
+  assert.equal(saved.embedding[2], 0);
+  assert.equal(saved.embedding[3], 0);
+  const norm = Math.sqrt(saved.embedding.reduce((acc, v) => acc + v * v, 0));
+  assert.ok(Math.abs(norm - 1) < 1e-9, `expected L2 unit norm, got ${norm}`);
+
+  // Cold reload restores exact merged profile and speaker identity
+  const reloaded = createSpeakerProfileStore({ storePath, externalExtractor, backend: 'stub' });
+  assert.equal(reloaded.listProfiles().length, 1);
+  assert.equal(reloaded.listProfiles()[0].id, targetId);
+  assert.equal(reloaded.listProfiles()[0].samples, 4);
+  const idRes = await reloaded.identify(Buffer.from([1]));
+  assert.equal(idRes.matched, true);
+  assert.equal(idRes.speakerName, '转咪的爸爸');
+  assert.ok(Math.abs(idRes.score - Number(expected0.toFixed(3))) <= 0.002);
+  const idBlend = await reloaded.identify(Buffer.from([3]));
+  assert.equal(idBlend.matched, true);
+  assert.equal(idBlend.speakerName, '转咪的爸爸');
+  assert.ok(idBlend.score > 0.99);
+});
+
+test('createSpeakerProfileStore mergeProfiles preserves spectral identity, supports id merge, merge+newName, and rename-when-target-absent', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wah-vp-merge-spectral-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'profiles.json');
+  const store = createSpeakerProfileStore({ storePath, gatePolicy: 'enrolled_only' });
+  const a1 = await store.enroll('转咪的爸爸', makeVoiceA({ phaseOffset: 0 }));
+  await store.enroll('转咪的爸爸', makeVoiceA({ f0: 141, phaseOffset: 0.5 }));
+  const aDup = await store.enroll('转迷的爸爸', makeVoiceA({ f0: 143, phaseOffset: 1.4 }));
+  const mom = await store.enroll('妈妈', makeVoiceB({ phaseOffset: 0.3 }));
+  assert.equal(a1.ok, true);
+  assert.equal(aDup.ok, true);
+  assert.equal(mom.ok, true);
+
+  // Merge by id with explicit newName
+  const merged = store.mergeProfiles(aDup.profile.id, a1.profile.id, { newName: '爸爸' });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.merged, true);
+  assert.equal(merged.profile.id, a1.profile.id);
+  assert.equal(merged.profile.name, '爸爸');
+  assert.equal(merged.profile.samples, 3);
+  assert.equal(store.listProfiles().length, 2);
+
+  // Merged voice still identifies accurately without degrading other speakers
+  const matchDad = await store.identify(makeVoiceA({ f0: 142, phaseOffset: 2.2 }));
+  assert.equal(matchDad.matched, true);
+  assert.equal(matchDad.speakerName, '爸爸');
+  assert.ok(matchDad.score >= DEFAULT_VOICEPRINT_MIN_SCORE);
+
+  const matchMom = await store.identify(makeVoiceB({ phaseOffset: 1.1 }));
+  assert.equal(matchMom.matched, true);
+  assert.equal(matchMom.speakerName, '妈妈');
+
+  // Merge onto a brand new non-existent target name renames cleanly and preserves id/samples
+  const renamedViaMerge = store.mergeProfiles('爸爸', '转咪爸爸');
+  assert.equal(renamedViaMerge.ok, true);
+  assert.equal(renamedViaMerge.merged, false);
+  assert.equal(renamedViaMerge.renamed, true);
+  assert.equal(renamedViaMerge.profile.id, a1.profile.id);
+  assert.equal(renamedViaMerge.profile.name, '转咪爸爸');
+  assert.equal(renamedViaMerge.profile.samples, 3);
+  assert.equal(renamedViaMerge.previousName, '爸爸');
+
+  const reloaded = createSpeakerProfileStore({ storePath });
+  const dadReloaded = reloaded.listProfiles().find((p) => p.id === a1.profile.id);
+  assert.ok(dadReloaded);
+  assert.equal(dadReloaded.name, '转咪爸爸');
+  assert.equal(dadReloaded.samples, 3);
+});
+
+test('createSpeakerProfileStore mergeProfiles rejects invalid inputs and incompatible embeddings with zero state mutation', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wah-vp-merge-invalid-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'profiles.json');
+  const initialJson = JSON.stringify({
+    version: 1,
+    gatePolicy: 'tag',
+    minScore: 0.78,
+    profiles: [
+      { id: 'id-alpha', name: 'Alpha', embedding: [1, 0, 0, 0], samples: 2, updatedAt: '2026-12-29T00:00:00.000Z' },
+      { id: 'id-beta', name: 'Beta', embedding: [0, 1, 0, 0], samples: 1, updatedAt: '2026-12-29T00:00:00.000Z' },
+      { id: 'id-dim8', name: 'DimEight', embedding: [1, 0, 0, 0, 0, 0, 0, 0], samples: 1, updatedAt: '2026-12-29T00:00:00.000Z' },
+      { id: 'id-zero', name: 'ZeroVec', embedding: [0, 0, 0, 0], samples: 1, updatedAt: '2026-12-29T00:00:00.000Z' },
+      { id: 'id-unit', name: 'UnitPos', embedding: [1, 0, 0, 0], samples: 1, updatedAt: '2026-12-29T00:00:00.000Z' },
+      { id: 'id-opp', name: 'UnitNeg', embedding: [-1, 0, 0, 0], samples: 1, updatedAt: '2026-12-29T00:00:00.000Z' },
+    ],
+  }, null, 2);
+  writeFileSync(storePath, initialJson, 'utf8');
+
+  const store = createSpeakerProfileStore({ storePath });
+  const snapshotProfiles = structuredClone(store.listProfiles());
+  const snapshotDisk = readFileSync(storePath, 'utf8');
+
+  const invalidCalls = [
+    // Missing / non-string identifiers
+    () => store.mergeProfiles(),
+    () => store.mergeProfiles('Alpha'),
+    () => store.mergeProfiles(undefined, 'Beta'),
+    () => store.mergeProfiles('Alpha', undefined),
+    () => store.mergeProfiles(null, 'Beta'),
+    () => store.mergeProfiles('Alpha', null),
+    () => store.mergeProfiles(123, 'Beta'),
+    () => store.mergeProfiles('Alpha', 456),
+    () => store.mergeProfiles(['Alpha'], 'Beta'),
+    () => store.mergeProfiles('Alpha', { name: 'Beta' }),
+    // Blank or illegal whitespace / control chars
+    () => store.mergeProfiles('', 'Beta'),
+    () => store.mergeProfiles('   ', 'Beta'),
+    () => store.mergeProfiles('Alpha', ''),
+    () => store.mergeProfiles('Alpha', '   '),
+    () => store.mergeProfiles('Alpha\n', 'Beta'),
+    () => store.mergeProfiles('Alpha', 'Beta\t'),
+    () => store.mergeProfiles('Alpha', 'New\nName'),
+    // Self-merge (exact name, normalized case/whitespace, id-to-id, id-to-name, name-to-id)
+    () => store.mergeProfiles('Alpha', 'Alpha'),
+    () => store.mergeProfiles('Alpha', '  alpha  '),
+    () => store.mergeProfiles('id-alpha', 'id-alpha'),
+    () => store.mergeProfiles('id-alpha', 'Alpha'),
+    () => store.mergeProfiles('ALPHA', 'id-alpha'),
+    // Unknown source
+    () => store.mergeProfiles('Missing', 'Beta'),
+    () => store.mergeProfiles('Missing', 'FreshName'),
+    // New name too long or invalid options
+    () => store.mergeProfiles('Alpha', 'a'.repeat(33)),
+    () => store.mergeProfiles('Alpha', 'Beta', { newName: 'a'.repeat(33) }),
+    () => store.mergeProfiles('Alpha', 'Beta', { newName: '   ' }),
+    () => store.mergeProfiles('Alpha', 'Beta', { newName: 'Bad\nName' }),
+    () => store.mergeProfiles('Alpha', 'Beta', { newName: 42 }),
+    () => store.mergeProfiles('Alpha', 'Beta', 123),
+    () => store.mergeProfiles('Alpha', 'Beta', null),
+    // Third-profile name collision on newName
+    () => store.mergeProfiles('Alpha', 'Beta', { newName: 'DimEight' }),
+    // Explicit newName when target does not exist
+    () => store.mergeProfiles('Alpha', 'NoSuchTarget', { newName: 'ValidName' }),
+    // Incompatible embedding dimensions (4 vs 8)
+    () => store.mergeProfiles('Alpha', 'DimEight'),
+    // Corrupted zero-norm embedding
+    () => store.mergeProfiles('Alpha', 'ZeroVec'),
+    () => store.mergeProfiles('ZeroVec', 'Alpha'),
+    () => store.mergeProfiles('ZeroVec', 'RenamedZero'),
+    // Equal-weight opposite vectors cancelling to zero norm
+    () => store.mergeProfiles('UnitNeg', 'UnitPos'),
+  ];
+
+  for (const [idx, call] of invalidCalls.entries()) {
+    const res = call();
+    assert.equal(res.ok, false, `expected invalid call #${idx} to fail, got ${JSON.stringify(res)}`);
+    assert.equal(typeof res.error, 'string');
+    assert.ok(res.error.length > 0);
+  }
+
+  // Zero memory and zero disk state pollution
+  assert.deepEqual(store.listProfiles(), snapshotProfiles);
+  assert.equal(readFileSync(storePath, 'utf8'), snapshotDisk);
 });

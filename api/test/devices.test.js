@@ -2278,6 +2278,11 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     [{ action: 'delete', id: 'vp_1' }, (p) => assert.deepEqual(p, { action: 'delete', id: 'vp_1' })],
     [{ action: 'rename', name: '  Alice  ', newName: '  Alice2  ' }, (p) => assert.deepEqual(p, { action: 'rename', name: 'Alice', newName: 'Alice2' })],
     [{ action: 'rename', id: 'vp_1', to: 'Bob' }, (p) => assert.deepEqual(p, { action: 'rename', id: 'vp_1', newName: 'Bob' })],
+    [{ action: 'merge', source: '  转迷的爸爸  ', target: '  转咪的爸爸  ' }, (p) => assert.deepEqual(p, { action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸' })],
+    [{ action: 'merge', from: 'vp_1', to: 'vp_2' }, (p) => assert.deepEqual(p, { action: 'merge', source: 'vp_1', target: 'vp_2' })],
+    [{ action: 'merge', sourceId: '550e8400-e29b-41d4-a716-446655440000', targetId: '550e8400-e29b-41d4-a716-446655440001' }, (p) => assert.deepEqual(p, { action: 'merge', source: '550e8400-e29b-41d4-a716-446655440000', target: '550e8400-e29b-41d4-a716-446655440001' })],
+    [{ action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸', newName: '  爸爸  ' }, (p) => assert.deepEqual(p, { action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸', newName: '爸爸' })],
+    [{ action: 'merge', name: '转迷的爸爸', newName: '转咪的爸爸' }, (p) => assert.deepEqual(p, { action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸' })],
     [{ action: 'clear' }, (p) => assert.deepEqual(p, { action: 'clear' })],
   ]) {
     const res = await handlePostDeviceCommand({
@@ -2313,6 +2318,25 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     { action: 'rename', name: 'a'.repeat(65), newName: 'Bob' },
     { action: 'rename', id: 'b'.repeat(65), newName: 'Bob' },
     { action: 'rename', name: 'Alice', newName: 123 },
+    { action: 'merge' },
+    { action: 'merge', source: 'Alice' },
+    { action: 'merge', target: 'Bob' },
+    { action: 'merge', source: '   ', target: 'Bob' },
+    { action: 'merge', source: 'Alice', target: '   ' },
+    { action: 'merge', source: 'Alice', target: 'Alice' },
+    { action: 'merge', source: 'Alice', target: '  alice  ' },
+    { action: 'merge', source: 123, target: 'Bob' },
+    { action: 'merge', source: 'Alice', target: 456 },
+    { action: 'merge', source: null, target: 'Bob' },
+    { action: 'merge', source: 'Alice', target: 'Bob', newName: '' },
+    { action: 'merge', source: 'Alice', target: 'Bob', newName: '   ' },
+    { action: 'merge', source: 'Alice', target: 'Bob', newName: 'a'.repeat(33) },
+    { action: 'merge', source: 'Alice', target: 'Bob', newName: 123 },
+    { action: 'merge', source: 'Alice', target: 'Bob', newName: 'Bad\nName' },
+    { action: 'merge', source: 'a'.repeat(65), target: 'Bob' },
+    { action: 'merge', source: 'Alice', target: 'b'.repeat(65) },
+    { action: 'merge', source: 'Alice\n1', target: 'Bob' },
+    { action: 'merge', source: 'Alice', target: 'Bob\t2' },
   ]) {
     const badRes = await handlePostDeviceCommand({
       headers: ownerHeaders,
@@ -2350,6 +2374,5 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintGatePolicy, 'enrolled_only');
   assert.equal(hbRestoreRelay.jsonBody.restoreConfig.voiceprintMinScore, 0.74);
 });
-
 
 

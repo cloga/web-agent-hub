@@ -6,6 +6,8 @@
   const WATERFALL_VIEW_H = 14;
   const MAX_FILTERED_ITEMS = 8;
   const MAX_PREVIEW_LEN = 48;
+  const MAX_PROFILE_NAME_LEN = 32;
+  const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
   const POLICY_SPECS = Object.freeze([
     { id: 'off', label: '关闭' },
@@ -250,11 +252,18 @@
 
   function renderVoiceprintSection({ diagnostics = null, onCommand = null, onRefresh = null, isBusy = false } = {}) {
     const vp = resolveVoiceprintData(diagnostics);
+    const validProfiles = vp.profiles
+      .map((p) => ({
+        id: String(p?.id || '').trim(),
+        name: String(p?.name || p?.id || '').trim(),
+        samples: Math.max(1, Number(p?.sampleCount ?? p?.samples) || 1),
+      }))
+      .filter((p) => p.name);
     const policyLabel = POLICY_SPECS.find((p) => p.id === vp.gatePolicy)?.label || '仅标注';
     const section = el('details', 'dt-telemetry dvp-details');
     section.dataset.voiceprintSection = '1';
 
-    const summary = el('summary', 'dt-telemetry-summary', `声纹管理 · ${policyLabel} · ${vp.profiles.length} 人`);
+    const summary = el('summary', 'dt-telemetry-summary', `声纹管理 · ${policyLabel} · ${validProfiles.length} 人`);
     section.appendChild(summary);
 
     const body = el('div', 'dvp-body');
@@ -317,17 +326,38 @@
 
     const profBlock = el('div', 'dt-section');
     const profHead = el('div', 'dt-section-head');
-    profHead.append(el('span', 'dt-section-title', '已录入声纹'), el('span', 'dt-section-meta', `${vp.profiles.length} 个`));
+    profHead.append(el('span', 'dt-section-title', '已录入声纹'), el('span', 'dt-section-meta', `${validProfiles.length} 个`));
     profBlock.appendChild(profHead);
-    if (vp.profiles.length > 0) {
+    if (validProfiles.length > 0) {
       const list = el('div', 'dvp-profile-list');
-      for (const p of vp.profiles) {
-        const name = String(p?.name || p?.id || '').trim();
-        if (!name) continue;
-        const samples = Math.max(1, Number(p?.sampleCount ?? p?.samples) || 1);
+      for (const p of validProfiles) {
+        const { id, name, samples } = p;
+        const sourceRef = id || name;
+        const otherProfiles = validProfiles.filter((other) => other !== p);
+        const item = el('div', 'dvp-profile-item');
         const row = el('div', 'dvp-profile-row');
         const info = el('div', 'dvp-profile-info');
         info.append(el('span', 'dvp-profile-name', name), el('span', 'dvp-profile-meta', `${samples} 条样本`));
+        const actions = el('div', 'dvp-profile-actions');
+
+        const renameBtn = el('button', 'dvp-act-btn', '改名');
+        renameBtn.type = 'button';
+        renameBtn.disabled = Boolean(isBusy);
+        renameBtn.dataset.vpRenameBtn = name;
+        renameBtn.setAttribute('aria-expanded', 'false');
+        actions.appendChild(renameBtn);
+
+        let mergeBtn = null;
+        let mergeForm = null;
+        if (otherProfiles.length > 0) {
+          mergeBtn = el('button', 'dvp-act-btn', '合并');
+          mergeBtn.type = 'button';
+          mergeBtn.disabled = Boolean(isBusy);
+          mergeBtn.dataset.vpMergeBtn = name;
+          mergeBtn.setAttribute('aria-expanded', 'false');
+          actions.appendChild(mergeBtn);
+        }
+
         const delBtn = el('button', 'dvp-del-btn', '删除');
         delBtn.type = 'button';
         delBtn.disabled = Boolean(isBusy);
@@ -335,8 +365,168 @@
         delBtn.addEventListener('click', () => {
           void runVpCmd({ action: 'delete', name }, `已删除声纹「${name}」`);
         });
-        row.append(info, delBtn);
-        list.appendChild(row);
+        actions.appendChild(delBtn);
+        row.append(info, actions);
+        item.appendChild(row);
+
+        const renameForm = el('div', 'dvp-inline-form');
+        renameForm.hidden = true;
+        renameForm.dataset.vpRenameForm = name;
+        const renameRow = el('div', 'dvp-inline-row');
+        const renameInput = el('input', 'dvp-inline-input');
+        renameInput.type = 'text';
+        renameInput.maxLength = MAX_PROFILE_NAME_LEN;
+        renameInput.value = name;
+        renameInput.placeholder = `输入新名称（最多 ${MAX_PROFILE_NAME_LEN} 字）`;
+        renameInput.disabled = Boolean(isBusy);
+        renameInput.dataset.vpRenameInput = name;
+        renameInput.setAttribute('aria-label', `重命名声纹 ${name}`);
+        const renameConfirmBtn = el('button', 'dvp-act-btn is-primary', '保存');
+        renameConfirmBtn.type = 'button';
+        renameConfirmBtn.disabled = Boolean(isBusy);
+        renameConfirmBtn.dataset.vpRenameConfirm = name;
+        const renameCancelBtn = el('button', 'dvp-act-btn', '取消');
+        renameCancelBtn.type = 'button';
+        renameCancelBtn.dataset.vpRenameCancel = name;
+        renameRow.append(renameInput, renameConfirmBtn, renameCancelBtn);
+        const renameHint = el('div', 'dvp-inline-hint');
+        renameHint.hidden = true;
+        renameHint.dataset.vpRenameHint = name;
+        renameForm.append(renameRow, renameHint);
+        item.appendChild(renameForm);
+
+        const closeForms = () => {
+          renameForm.hidden = true;
+          renameBtn.setAttribute('aria-expanded', 'false');
+          if (mergeForm && mergeBtn) {
+            mergeForm.hidden = true;
+            mergeBtn.setAttribute('aria-expanded', 'false');
+          }
+        };
+
+        const evaluateRenameInput = () => {
+          const raw = String(renameInput.value ?? '');
+          if (CONTROL_CHAR_RE.test(raw)) return { ok: false, error: '名称不能包含换行或非法空白' };
+          const clean = raw.trim();
+          if (!clean) return { ok: false, error: `请输入 1–${MAX_PROFILE_NAME_LEN} 个字符的名称` };
+          if (clean.length > MAX_PROFILE_NAME_LEN) return { ok: false, error: `名称不能超过 ${MAX_PROFILE_NAME_LEN} 个字符` };
+          if (clean === name) return { ok: false, error: '请输入新的名称' };
+          const conflict = otherProfiles.find((o) => o.name.toLowerCase() === clean.toLowerCase());
+          if (conflict) return { ok: true, mode: 'merge', target: conflict };
+          return { ok: true, mode: 'rename', newName: clean };
+        };
+
+        const syncRenameHint = () => {
+          const res = evaluateRenameInput();
+          if (res.ok && res.mode === 'merge') {
+            renameHint.hidden = false;
+            renameHint.classList.remove('is-error');
+            renameHint.textContent = `已存在「${res.target.name}」，确认后将合并样本（共 ${samples + res.target.samples} 条）`;
+            renameConfirmBtn.textContent = '合并';
+          } else {
+            renameHint.hidden = true;
+            renameHint.classList.remove('is-error');
+            renameHint.textContent = '';
+            renameConfirmBtn.textContent = '保存';
+          }
+        };
+
+        const submitRename = () => {
+          const res = evaluateRenameInput();
+          if (!res.ok) {
+            renameHint.hidden = false;
+            renameHint.classList.add('is-error');
+            renameHint.textContent = res.error;
+            return;
+          }
+          closeForms();
+          if (res.mode === 'merge') {
+            const targetRef = res.target.id || res.target.name;
+            void runVpCmd({ action: 'merge', source: sourceRef, target: targetRef }, `已将声纹「${name}」合并到「${res.target.name}」`);
+          } else {
+            const payload = id ? { action: 'rename', id, name, newName: res.newName } : { action: 'rename', name, newName: res.newName };
+            void runVpCmd(payload, `已将声纹「${name}」改名为「${res.newName}」`);
+          }
+        };
+
+        renameInput.addEventListener('input', syncRenameHint);
+        renameInput.addEventListener('keydown', (evt) => {
+          if (evt?.key === 'Enter') {
+            evt.preventDefault?.();
+            submitRename();
+          } else if (evt?.key === 'Escape') {
+            closeForms();
+          }
+        });
+        renameConfirmBtn.addEventListener('click', submitRename);
+        renameCancelBtn.addEventListener('click', closeForms);
+        renameBtn.addEventListener('click', () => {
+          const willOpen = renameForm.hidden;
+          closeForms();
+          if (willOpen) {
+            renameInput.value = name;
+            syncRenameHint();
+            renameForm.hidden = false;
+            renameBtn.setAttribute('aria-expanded', 'true');
+            if (typeof renameInput.focus === 'function') renameInput.focus();
+          }
+        });
+
+        if (mergeBtn && otherProfiles.length > 0) {
+          mergeForm = el('div', 'dvp-inline-form');
+          mergeForm.hidden = true;
+          mergeForm.dataset.vpMergeForm = name;
+          const mergeRow = el('div', 'dvp-inline-row');
+          mergeRow.appendChild(el('span', 'dvp-inline-label', '合并到'));
+          const mergeSelect = el('select', 'device-select dvp-inline-select');
+          mergeSelect.disabled = Boolean(isBusy);
+          mergeSelect.dataset.vpMergeTarget = name;
+          mergeSelect.setAttribute('aria-label', `将声纹 ${name} 合并到目标声纹`);
+          for (const other of otherProfiles) {
+            const opt = el('option', '', `${other.name}（${other.samples} 条样本）`);
+            opt.value = other.id || other.name;
+            mergeSelect.appendChild(opt);
+          }
+          mergeSelect.value = otherProfiles[0].id || otherProfiles[0].name;
+          const mergeConfirmBtn = el('button', 'dvp-act-btn is-primary', '确认合并');
+          mergeConfirmBtn.type = 'button';
+          mergeConfirmBtn.disabled = Boolean(isBusy);
+          mergeConfirmBtn.dataset.vpMergeConfirm = name;
+          const mergeCancelBtn = el('button', 'dvp-act-btn', '取消');
+          mergeCancelBtn.type = 'button';
+          mergeCancelBtn.dataset.vpMergeCancel = name;
+          mergeRow.append(mergeSelect, mergeConfirmBtn, mergeCancelBtn);
+          const mergeHint = el('div', 'dvp-inline-hint');
+          mergeHint.dataset.vpMergeHint = name;
+          const getSelectedTarget = () => otherProfiles.find((o) => (o.id || o.name) === mergeSelect.value) || otherProfiles[0];
+          const syncMergeHint = () => {
+            const tgt = getSelectedTarget();
+            if (!tgt) return;
+            mergeHint.textContent = `合并后保留「${tgt.name}」，共 ${samples + tgt.samples} 条样本`;
+          };
+          syncMergeHint();
+          mergeSelect.addEventListener('change', syncMergeHint);
+          mergeConfirmBtn.addEventListener('click', () => {
+            const tgt = getSelectedTarget();
+            if (!tgt) return;
+            closeForms();
+            void runVpCmd({ action: 'merge', source: sourceRef, target: tgt.id || tgt.name }, `已将声纹「${name}」合并到「${tgt.name}」`);
+          });
+          mergeCancelBtn.addEventListener('click', closeForms);
+          mergeBtn.addEventListener('click', () => {
+            const willOpen = mergeForm.hidden;
+            closeForms();
+            if (willOpen) {
+              syncMergeHint();
+              mergeForm.hidden = false;
+              mergeBtn.setAttribute('aria-expanded', 'true');
+            }
+          });
+          mergeForm.append(mergeRow, mergeHint);
+          item.appendChild(mergeForm);
+        }
+
+        list.appendChild(item);
       }
       profBlock.appendChild(list);
     } else {

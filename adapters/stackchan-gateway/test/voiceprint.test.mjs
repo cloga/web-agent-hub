@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
@@ -8,6 +10,7 @@ import { createStackChanGateway } from '../src/gateway.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 import { createAsrTelemetryStore } from '../src/asrTelemetry.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -371,4 +374,182 @@ test('gateway manageVoiceprints rename keeps the enrolled voice identity and per
     },
   });
   assert.equal(reloaded.getDiagnostics({ logLimit: 1, asrLimit: 1 }).voiceprints.profiles.some((p) => p.name === '转咪'), true);
+});
+
+test('gateway manageVoiceprints merge and hubDeviceSync execute merge, sum samples, and persist', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wah-vp-gw-merge-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'vp.json');
+  const seedStore = createSpeakerProfileStore({
+    storePath,
+    externalExtractor: makeStubExtractor({ 1: [1, 0, 0, 0], 2: [0, 1, 0, 0], 3: [0, 0, 1, 0] }),
+    backend: 'stub',
+  });
+  const target = await seedStore.enroll('转咪的爸爸', Buffer.from([1]));
+  await seedStore.enroll('转咪的爸爸', Buffer.from([1]));
+  await seedStore.enroll('转咪的爸爸', Buffer.from([1]));
+  await seedStore.enroll('转迷的爸爸', Buffer.from([2]));
+  await seedStore.enroll('转咪的爸', Buffer.from([3]));
+
+  const makeSpeechStub = () => ({
+    configured: true,
+    getProvider: () => 'auto',
+    getAsrProvider: () => 'auto',
+    getTtsProvider: () => 'volcengine',
+    getVoice: () => '',
+    getAsrCircuitStatus: () => ({ volcengine: { open: false, failures: 0 }, azure: { open: false, failures: 0 } }),
+  });
+
+  const gw = createStackChanGateway({
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: storePath,
+    speechProvider: makeSpeechStub(),
+  });
+
+  // Invalid merge attempts fail cleanly without mutating profiles
+  assert.equal(gw.manageVoiceprints({ action: 'merge', source: '转咪的爸爸', target: '转咪的爸爸' }).ok, false);
+  assert.equal(gw.manageVoiceprints({ action: 'merge', source: '不存在', target: '转咪的爸爸' }).ok, false);
+  assert.equal(gw.manageVoiceprints({ action: 'merge', source: 123, target: '转咪的爸爸' }).ok, false);
+  assert.equal(gw.getDiagnostics({ logLimit: 1, asrLimit: 1 }).voiceprints.profileCount, 3);
+
+  // Direct gateway manageVoiceprints merge
+  const merged = gw.manageVoiceprints({ action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸' });
+  assert.equal(merged.ok, true);
+  assert.equal(merged.merged, true);
+  assert.equal(merged.voiceprints.profileCount, 2);
+  const dad = merged.voiceprints.profiles.find((p) => p.name === '转咪的爸爸');
+  assert.ok(dad);
+  assert.equal(dad.id, target.profile.id);
+  assert.equal(dad.sampleCount, 4);
+
+  // Merge second duplicate via hubDeviceSync command dispatch
+  const postedBodies = [];
+  let beatCount = 0;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test',
+    hostToken: 'tok-vp-merge',
+    deviceId: 'stackchan-vp-merge',
+    gateway: gw,
+    fetchImpl: async (_url, init) => {
+      beatCount += 1;
+      postedBodies.push(JSON.parse(init.body));
+      if (beatCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              commands: [
+                { commandId: 'cmd_vp_merge', action: 'manage_voiceprints', payload: { action: 'merge', source: '转咪的爸', target: '转咪的爸爸' } },
+              ],
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, commands: [] }; } };
+    },
+  });
+  await sync.beat();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(postedBodies.length >= 2);
+  const cmdRes = postedBodies[1].commandResults.find((c) => c.commandId === 'cmd_vp_merge');
+  assert.ok(cmdRes);
+  assert.equal(cmdRes.ok, true);
+  assert.equal(cmdRes.voiceprints.profileCount, 1);
+  assert.equal(cmdRes.voiceprints.profiles[0].id, target.profile.id);
+  assert.equal(cmdRes.voiceprints.profiles[0].sampleCount, 5);
+
+  // Cold reload confirms persisted merged state
+  const reloaded = createStackChanGateway({
+    lanPresenceProbe: false,
+    onnxVoiceprint: false,
+    voiceprintStorePath: storePath,
+    speechProvider: makeSpeechStub(),
+  });
+  const diag = reloaded.getDiagnostics({ logLimit: 1, asrLimit: 1 });
+  assert.equal(diag.voiceprints.profileCount, 1);
+  assert.equal(diag.voiceprints.profiles[0].id, target.profile.id);
+  assert.equal(diag.voiceprints.profiles[0].name, '转咪的爸爸');
+  assert.equal(diag.voiceprints.profiles[0].sampleCount, 5);
+});
+
+test('HTTP POST /control/voiceprints supports action merge and rejects invalid merge requests', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'wah-vp-http-merge-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const storePath = join(tmpDir, 'vp.json');
+  const speakerProfiles = createSpeakerProfileStore({
+    storePath,
+    externalExtractor: makeStubExtractor({ 1: [1, 0, 0, 0], 2: [0, 1, 0, 0] }),
+    backend: 'stub',
+  });
+  const target = await speakerProfiles.enroll('转咪的爸爸', Buffer.from([1]));
+  await speakerProfiles.enroll('转咪的爸爸', Buffer.from([1]));
+  await speakerProfiles.enroll('转迷的爸爸', Buffer.from([2]));
+
+  const handler = createGatewayHttpHandler({
+    speakerProfiles,
+    checkControlAuth: () => true,
+    getStatus: () => ({ ok: true }),
+    getDiagnostics: () => ({ ok: true }),
+    sessionRouter: { listAliases: () => ({}) },
+    stage: { getState: () => ({}), getStageToken: () => '' },
+    werewolf: { getState: () => ({}) },
+    devices: new Map(),
+    logger: { info() {}, warn() {} },
+  });
+
+  async function postVoiceprints(bodyObj) {
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.url = '/control/voiceprints';
+    req.headers = { host: '127.0.0.1:18790', 'content-type': 'application/json' };
+    req.socket = { remoteAddress: '127.0.0.1' };
+    const payload = Buffer.from(JSON.stringify(bodyObj));
+    let statusCode = 0;
+    let raw = '';
+    const res = {
+      writeHead(code) { statusCode = code; },
+      end(chunk = '') { raw += String(chunk); },
+    };
+    const done = handler(req, res);
+    queueMicrotask(() => {
+      req.emit('data', payload);
+      req.emit('end');
+    });
+    await done;
+    return { statusCode, json: JSON.parse(raw) };
+  }
+
+  // Merge duplicate into existing target -> 200
+  const okMerge = await postVoiceprints({ action: 'merge', source: '转迷的爸爸', target: '转咪的爸爸' });
+  assert.equal(okMerge.statusCode, 200);
+  assert.equal(okMerge.json.ok, true);
+  assert.equal(okMerge.json.merged, true);
+  assert.equal(okMerge.json.profiles.length, 1);
+  assert.equal(okMerge.json.profiles[0].id, target.profile.id);
+  assert.equal(okMerge.json.profiles[0].samples, 3);
+
+  // Self-merge and missing source -> 400 with zero state change
+  const selfMerge = await postVoiceprints({ action: 'merge', source: '转咪的爸爸', target: '转咪的爸爸' });
+  assert.equal(selfMerge.statusCode, 400);
+  assert.equal(selfMerge.json.ok, false);
+  assert.equal(selfMerge.json.profiles.length, 1);
+
+  const missingSrc = await postVoiceprints({ action: 'merge', source: '不存在', target: '转咪的爸爸' });
+  assert.equal(missingSrc.statusCode, 400);
+  assert.equal(missingSrc.json.ok, false);
+
+  // Merge to new non-existent target name -> 200 rename-via-merge
+  const renameMerge = await postVoiceprints({ action: 'merge', name: '转咪的爸爸', newName: '爸爸' });
+  assert.equal(renameMerge.statusCode, 200);
+  assert.equal(renameMerge.json.ok, true);
+  assert.equal(renameMerge.json.renamed, true);
+  assert.equal(renameMerge.json.profiles[0].id, target.profile.id);
+  assert.equal(renameMerge.json.profiles[0].name, '爸爸');
+  assert.equal(renameMerge.json.profiles[0].samples, 3);
 });
