@@ -543,10 +543,10 @@
     } catch {
       return null;
     } finally {
-      if (!silent && seq === refreshSeq) {
+      if (seq === refreshSeq) {
         state.loading = false;
+        if (state.open) renderDrawer();
       }
-      if (state.open && seq === refreshSeq) renderDrawer();
     }
   }
 

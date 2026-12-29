@@ -785,6 +785,8 @@ test('Phase 1: approvalId/hostId persistence, dedup, member resolve dispatches t
   );
   assert.equal(resolveUnauthorizedHost.status, 200);
   assert.equal(resolveUnauthorizedHost.jsonBody.approvalDispatched, false);
+  assert.equal(resolveUnauthorizedHost.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_approval_b')).length, 0);
   assert.equal(dispatched.length, 1);
 
   const msgsBeforeSyncClose = await store.listMessages('sess_approval');
@@ -1157,4 +1159,212 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.match(unregResolve.jsonBody.wakeError || '', /not permitted|authorized/i);
   assert.equal((await store.listMessages('sess_unregistered_host')).length, 1);
   assert.equal((await store.listPendingTurns('host-a')).length, 0);
+
+  // 6. Denied queueOutbox alongside queueActiveTurns must NOT falsely report turnDispatched: true
+  await store.createSession({
+    sessionId: 'sess_denied_outbox',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Denied Outbox Session',
+  });
+  const deniedOutboxDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_denied_outbox',
+      title: 'Outbox denied race',
+      summary: 'queueOutbox carries deniedAt while queueActiveTurns still holds turnId',
+    }),
+  });
+  assert.equal(deniedOutboxDec.status, 201);
+  const deniedDecId = deniedOutboxDec.jsonBody.decision.decisionId;
+  const deniedOutboxRes = await handleResolveHumanDecision(
+    {
+      headers: aliceHeaders,
+      params: { decisionId: deniedDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await store.updateSession('sess_denied_outbox', {
+          queueReceipts: [{ memberId: 'alice', clientItemId: `decision_${deniedDecId}`, itemId: 'q_denied_1' }],
+          queueActiveTurns: { t_q_denied_1: { hostId: 'host-a', memberId: 'alice' } },
+          queueOutbox: [{ outboxId: 'ob_1', turnId: 't_q_denied_1', hostId: 'host-a', deniedAt: new Date().toISOString() }],
+          queueError: 'Queued message author is no longer authorized or host is not permitted.',
+        });
+        return { status: 202, jsonBody: { sessionId: 'sess_denied_outbox', queuedTurns: [] } };
+      },
+    },
+  );
+  assert.equal(deniedOutboxRes.status, 200);
+  assert.equal(deniedOutboxRes.jsonBody.turnDispatched, false);
+  assert.equal(deniedOutboxRes.jsonBody.turnQueued, false);
+  assert.equal(deniedOutboxRes.jsonBody.sessionWakeStatus, 'write_back_only');
+  assert.match(deniedOutboxRes.jsonBody.wakeError || '', /not permitted|authorized/i);
+
+  // 7. Passive write-back enforces host ACLs, readonly/verifier roles, inactive project coordinator, and Pure Relay fail-closed
+  const dismissRevokedDec = await handleCreateHumanDecision({
+    headers: hostBHeaders,
+    json: async () => ({
+      sessionId: 'sess_forbidden_host',
+      title: 'Dismiss on revoked host',
+      summary: 'Must not write passive message when host ACL fails',
+    }),
+  });
+  const dismissRevokedRes = await handleResolveHumanDecision({
+    headers: aliceHeaders,
+    params: { decisionId: dismissRevokedDec.jsonBody.decision.decisionId },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(dismissRevokedRes.status, 200);
+  assert.equal(dismissRevokedRes.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_forbidden_host')).length, 0);
+
+  const { VERIFIER_ROLE } = require('../src/lib/superMasterVerifier');
+  await store.createSession({
+    sessionId: 'sess_verifier',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: VERIFIER_ROLE,
+    title: 'Verifier Audit Session',
+  });
+  const ownerHeaders = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const verifierDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_verifier',
+      title: 'Dismiss on verifier',
+      summary: 'Verifier archive must stay readonly',
+    }),
+  });
+  const verifierDismissRes = await handleResolveHumanDecision({
+    headers: ownerHeaders,
+    params: { decisionId: verifierDec.jsonBody.decision.decisionId },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(verifierDismissRes.status, 200);
+  assert.equal(verifierDismissRes.jsonBody.writeBackOk, false);
+  assert.equal((await store.listMessages('sess_verifier')).length, 0);
+
+  await store.createSession({
+    sessionId: 'sess_inactive_proj',
+    memberId: 'owner',
+    hostId: 'host-a',
+    sessionRole: 'project_coordinator',
+    projectId: 'proj_gone',
+    title: 'Inactive Project Lead',
+  });
+  const projDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_inactive_proj',
+      title: 'Inactive project decision',
+      summary: 'PROJECT_SESSION_UNAVAILABLE must fail closed',
+    }),
+  });
+  const projRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: projDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => ({
+        status: 409,
+        jsonBody: { error: 'Open the current Project Lead chat before changing its queue.', code: 'PROJECT_SESSION_UNAVAILABLE' },
+      }),
+    },
+  );
+  assert.equal(projRes.status, 200);
+  assert.equal(projRes.jsonBody.writeBackOk, false);
+  assert.equal(projRes.jsonBody.sessionWakeStatus, 'skipped');
+  assert.equal((await store.listMessages('sess_inactive_proj')).length, 0);
+
+  await store.createSession({
+    sessionId: 'sess_relay_lookup_fail',
+    memberId: 'alice',
+    hostId: 'host-a',
+    title: 'Host-level Relay Fail-Closed Session',
+  });
+  const relayFailDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 'sess_relay_lookup_fail',
+      title: 'Relay lookup failure',
+      summary: 'Transient getHost error must fail closed without cloud transcript write',
+    }),
+  });
+  const origGetHost = store.getHost.bind(store);
+  store.getHost = async () => { throw new Error('storage timeout'); };
+  try {
+    const relayFailRes = await handleResolveHumanDecision(
+      {
+        headers: aliceHeaders,
+        params: { decisionId: relayFailDec.jsonBody.decision.decisionId },
+        json: async () => ({ optionId: 'approve' }),
+      },
+      {
+        enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'Relay host unavailable' } }),
+      },
+    );
+    assert.equal(relayFailRes.status, 200);
+    assert.equal(relayFailRes.jsonBody.writeBackOk, false);
+    assert.equal((await store.listMessages('sess_relay_lookup_fail')).length, 0);
+  } finally {
+    store.getHost = origGetHost;
+  }
+
+  // 8. Coordinator rollover + transient drain 503 detects successor queue item and never writes into archived source
+  await store.createSession({
+    sessionId: 's_sm_old',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    title: 'Super Master Old Phase',
+  });
+  await store.createSession({
+    sessionId: 's_sm_new',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    previousSessionId: 's_sm_old',
+    title: 'Super Master New Phase',
+  });
+  const rolloverDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_sm_old',
+      title: 'Rollover wake test',
+      summary: 'Super Master rolled over before drain failed transiently',
+    }),
+  });
+  const rolloverDecId = rolloverDec.jsonBody.decision.decisionId;
+  const rolloverRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: rolloverDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        await store.updateSession('s_sm_old', {
+          archivedAt: new Date().toISOString(),
+          nextSessionId: 's_sm_new',
+          rolloverTargetId: 's_sm_new',
+        });
+        await store.updateSession('s_sm_new', {
+          queueReceipts: [{ memberId: 'owner', clientItemId: `decision_${rolloverDecId}`, itemId: 'q_roll_1' }],
+          queuedTurns: [{ id: 'q_roll_1', prompt: '[待你拍板已处理] Rollover wake test → 确认批准' }],
+        });
+        return { status: 503, jsonBody: { error: 'Transient drain failure' } };
+      },
+    },
+  );
+  assert.equal(rolloverRes.status, 200);
+  assert.equal(rolloverRes.jsonBody.writeBackOk, true);
+  assert.equal(rolloverRes.jsonBody.turnQueued, true);
+  assert.equal(rolloverRes.jsonBody.turnDispatched, false);
+  assert.equal(rolloverRes.jsonBody.sessionWakeStatus, 'queued');
+  assert.equal(rolloverRes.jsonBody.wakeTurnId, 't_q_roll_1');
+  assert.equal((await store.listMessages('s_sm_old')).length, 0);
 });

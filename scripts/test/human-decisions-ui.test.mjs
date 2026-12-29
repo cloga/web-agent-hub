@@ -661,3 +661,39 @@ test('HumanDecisionsUi skips hidden/embed refresh, loads immediately when app be
   assert.equal(h.api.getState().pendingCount, 0, 'stale pre-logout response must not overwrite reset state');
   assert.equal(h.api.getState().decisions.length, 0);
 });
+
+test('HumanDecisionsUi clears state.loading when a silent refresh supersedes an in-flight non-silent refresh', async () => {
+  const resolvers = [];
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    }
+    return { ok: false, status: 404, async json() { return {}; } };
+  }, { appVisible: false });
+
+  const appView = h.documentObj.getElementById('app-view');
+  appView.classList.remove('hidden');
+
+  // Non-silent open() starts seq=1 (sets state.loading = true)
+  h.api.open();
+  assert.equal(h.api.getState().loading, true);
+  assert.equal(resolvers.length, 1);
+
+  // Overlapping silent refresh starts seq=2 while seq=1 is still in flight
+  const silentPromise = h.api.refresh({ silent: true });
+  assert.equal(resolvers.length, 2);
+
+  // Resolve seq=1 first, then seq=2 (empty list)
+  resolvers[0]({ ok: true, status: 200, async json() { return { ok: true, pendingCount: 1, decisions: [{ decisionId: 'old', status: 'pending', title: 'Old' }] }; } });
+  resolvers[1]({ ok: true, status: 200, async json() { return { ok: true, pendingCount: 0, decisions: [] }; } });
+  await silentPromise;
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getState().loading, false, 'state.loading must clear when superseding silent refresh completes');
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const emptyNode = backdrop.findAll((n) => n.classList.contains('hd-empty'))[0];
+  assert.ok(emptyNode, 'empty state placeholder should render');
+  assert.equal(emptyNode.textContent, '当前没有待你拍板的事项');
+});

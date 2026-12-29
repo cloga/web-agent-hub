@@ -1,12 +1,23 @@
 'use strict';
 
-const { ROLES } = require('./protocol');
+const { canMemberAccessSession } = require('./auth');
+const { PROJECT_COORDINATOR_ROLE, ROLES, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { isRelayOnlyTarget } = require('./cloudAgentSanitizers');
+const { VERIFIER_ROLE } = require('./superMasterVerifier');
+const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
+const { activeProjectForLead, isProjectCoordinator } = require('./projects');
 
 const HARD_DENIAL_CODES = new Set([
   'DIRECT_PHASE_ARCHIVED',
   'SUPER_MASTER_ARCHIVED',
   'VERIFIER_READONLY_ARCHIVE',
+  'PROJECT_SESSION_UNAVAILABLE',
+]);
+
+const READONLY_INTERNAL_ROLES = new Set([
+  VERIFIER_ROLE,
+  LEAD_TRIAGE_ROLE,
+  ROUTED_FOLLOWUP_ROLE,
 ]);
 
 function formatDecisionWriteBackContent(item) {
@@ -21,6 +32,18 @@ function formatDecisionWriteBackContent(item) {
 function buildDecisionClientItemId(decisionId) {
   const safe = String(decisionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
   return `decision_${safe || 'unknown'}`.slice(0, 64);
+}
+
+async function isReadonlyWatchTarget(store, session) {
+  if (!session || !session.dshSessionId || session.kind === 'room') return false;
+  if (typeof store.listHosts !== 'function') return true;
+  const hosts = await store.listHosts();
+  const host = (Array.isArray(hosts) ? hosts : []).find((item) => item && item.hostId === session.hostId);
+  return Boolean(
+    host?.adapterType === 'copilot-cli'
+    && (host.workspaceTree || []).some((workspace) =>
+      (workspace.sessions || []).some((entry) => entry && entry.sessionId === session.dshSessionId)),
+  );
 }
 
 async function detectQueuedOrDispatched(store, sessionId, memberId, clientItemId, snapshotBody = null) {
@@ -38,6 +61,16 @@ async function detectQueuedOrDispatched(store, sessionId, memberId, clientItemId
     : (Array.isArray(latestSession.queuedTurns) ? latestSession.queuedTurns : []);
   if (queuedTurns.some((entry) => entry && entry.id === itemId)) {
     return { status: 'queued', turnId };
+  }
+  const hasDeniedOutbox = (latestSession.queueOutbox || []).some(
+    (entry) => entry && entry.turnId === turnId && Boolean(entry.deniedAt),
+  );
+  if (hasDeniedOutbox) {
+    return {
+      status: 'write_back_only',
+      turnId,
+      ...(latestSession.queueError ? { error: String(latestSession.queueError).slice(0, 300) } : {}),
+    };
   }
   const hasActiveOrDispatch = Boolean(
     latestSession.queueActiveTurns?.[turnId]
@@ -59,13 +92,36 @@ async function detectQueuedOrDispatched(store, sessionId, memberId, clientItemId
   return null;
 }
 
+async function detectAcrossSourceAndSuccessor(store, sourceSessionId, latestSource, memberId, clientItemId) {
+  const candidates = [];
+  for (const sid of [sourceSessionId, latestSource?.nextSessionId, latestSource?.rolloverTargetId]) {
+    if (sid && !candidates.includes(sid)) candidates.push(sid);
+  }
+  for (const sid of candidates) {
+    const detected = await detectQueuedOrDispatched(store, sid, memberId, clientItemId, null);
+    if (detected) return detected;
+  }
+  return null;
+}
+
 async function appendPassiveWriteBack(store, session, member, sourceSessionId, content) {
-  const canWriteSession = Boolean(
-    session && !session.archivedAt && (member.role === ROLES.OWNER || session.memberId === member.memberId),
-  );
-  if (!canWriteSession || typeof store.appendMessage !== 'function') return false;
-  if (await isRelayOnlyTarget(store, session).catch(() => false)) return false;
+  if (!session || session.archivedAt || session.rolloverTargetId) return false;
+  if (READONLY_INTERNAL_ROLES.has(session.sessionRole)) return false;
+  if ((session.isSuperMaster || session.sessionRole === PROJECT_COORDINATOR_ROLE) && session.memberId !== member.memberId) {
+    return false;
+  }
+  if (member.role !== ROLES.OWNER && session.memberId !== member.memberId) return false;
+  if (typeof store.appendMessage !== 'function') return false;
+
   try {
+    if (await isRelayOnlyTarget(store, session)) return false;
+    if (await isReadonlyWatchTarget(store, session)) return false;
+    if (isProjectCoordinator(session) && !await activeProjectForLead(store, session)) return false;
+    const nodes = typeof store.listAgentNodes === 'function' ? await store.listAgentNodes() : [];
+    const nodeMap = new Map((Array.isArray(nodes) ? nodes : []).map((node) => [node.agentId, node]));
+    if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+      return false;
+    }
     await store.appendMessage(sourceSessionId, {
       role: 'user',
       content,
@@ -213,7 +269,10 @@ async function wakeOrWriteBackDecisionSource({
         sessionWakeStatus: 'dispatched',
       };
     }
-    const writeBackOk = await appendPassiveWriteBack(store, session, member, item.sourceSessionId, content);
+    const latestSourceOnOk = typeof store.getSession === 'function'
+      ? await store.getSession(item.sourceSessionId).catch(() => null)
+      : null;
+    const writeBackOk = await appendPassiveWriteBack(store, latestSourceOnOk, member, item.sourceSessionId, content);
     return {
       writeBackOk,
       turnDispatched: false,
@@ -223,8 +282,17 @@ async function wakeOrWriteBackDecisionSource({
     };
   }
 
-  // If mutate succeeded before a transient drain failure, avoid duplicating the user message.
-  const partial = await detectQueuedOrDispatched(store, item.sourceSessionId, member.memberId, clientItemId, null);
+  // Re-read source session after wake attempt (coordinator rollover may have archived source and enqueued on successor).
+  const latestSource = typeof store.getSession === 'function'
+    ? await store.getSession(item.sourceSessionId).catch(() => null)
+    : null;
+  const partial = await detectAcrossSourceAndSuccessor(
+    store,
+    item.sourceSessionId,
+    latestSource,
+    member.memberId,
+    clientItemId,
+  );
   if (partial?.status === 'queued') {
     return {
       writeBackOk: true,
@@ -271,7 +339,7 @@ async function wakeOrWriteBackDecisionSource({
     };
   }
 
-  const writeBackOk = await appendPassiveWriteBack(store, session, member, item.sourceSessionId, content);
+  const writeBackOk = await appendPassiveWriteBack(store, latestSource, member, item.sourceSessionId, content);
   return {
     writeBackOk,
     turnDispatched: false,
