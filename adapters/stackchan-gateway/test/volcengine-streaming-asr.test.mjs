@@ -63,7 +63,7 @@ async function flushMicrotasks() {
   await new Promise((r) => setImmediate(r));
 }
 
-test('buildVolcengineSessionCreateEvent defaults to 2.5-261225, auto-upgrades deprecated 2.0, and includes mode for 2.5', () => {
+test('buildVolcengineSessionCreateEvent defaults to 2.5-261225 with noise_suppression=1, auto-upgrades 2.0, and supports opt-out/non-2.5 models', () => {
   const cfgLegacy = normalizeVolcengineRealtimeConfig({
     model: 'seed-asr-realtime-2.0',
     delay: 'low',
@@ -78,20 +78,47 @@ test('buildVolcengineSessionCreateEvent defaults to 2.5-261225, auto-upgrades de
   assert.deepEqual(evtLegacy.session.audio.input.transcription.keywords, ['StackChan', '小鸡蛋', '梦梦']);
   assert.equal(evtLegacy.session.audio.input.turn_detection, null);
   assert.equal(evtLegacy.extension.request.mode, 'smart');
-  assert.equal('noise_suppression' in evtLegacy.extension.request, false, 'noise_suppression must be omitted by default');
-  assert.equal(cfgLegacy.noiseSuppression, null);
+  assert.equal(evtLegacy.extension.request.noise_suppression, 1, 'noise_suppression defaults to 1 on 2.5+');
+  assert.equal(cfgLegacy.noiseSuppression, 1);
+  assert.equal(cfgLegacy.noiseSuppressionExplicit, false);
   assert.equal(evtLegacy.extension.request.recognition_scenario, 'voice_assistant');
 
   const cfgDefault = normalizeVolcengineRealtimeConfig({});
   assert.equal(cfgDefault.model, 'seed-asr-realtime-2.5-261225');
+  assert.equal(cfgDefault.noiseSuppression, 1);
 
   const cfgNoiseOff = normalizeVolcengineRealtimeConfig({ noiseSuppression: false });
   assert.equal(cfgNoiseOff.noiseSuppression, 0);
+  assert.equal(cfgNoiseOff.noiseSuppressionExplicit, true);
   assert.equal(buildVolcengineSessionCreateEvent({ config: cfgNoiseOff }).extension.request.noise_suppression, 0);
+
+  const cfgNoiseOffStr = normalizeVolcengineRealtimeConfig({ noiseSuppression: 'off' });
+  assert.equal(cfgNoiseOffStr.noiseSuppression, 0);
+  assert.equal(buildVolcengineSessionCreateEvent({ config: cfgNoiseOffStr }).extension.request.noise_suppression, 0);
+
+  const cfgNoiseOmit = normalizeVolcengineRealtimeConfig({ noiseSuppression: 'omit' });
+  assert.equal(cfgNoiseOmit.noiseSuppression, null);
+  assert.equal(cfgNoiseOmit.noiseSuppressionExplicit, true);
+  assert.equal('noise_suppression' in buildVolcengineSessionCreateEvent({ config: cfgNoiseOmit }).extension.request, false);
 
   const cfgNoiseOn = normalizeVolcengineRealtimeConfig({ noiseSuppression: '1' });
   assert.equal(cfgNoiseOn.noiseSuppression, 1);
+  assert.equal(cfgNoiseOn.noiseSuppressionExplicit, true);
   assert.equal(buildVolcengineSessionCreateEvent({ config: cfgNoiseOn }).extension.request.noise_suppression, 1);
+
+  // Non-2.5 custom model omits noise_suppression by default, both statically and via runtime model override
+  const cfgCustom = normalizeVolcengineRealtimeConfig({ model: 'custom-legacy-asr-1.0' });
+  assert.equal(cfgCustom.noiseSuppression, null);
+  assert.equal('noise_suppression' in buildVolcengineSessionCreateEvent({ config: cfgCustom }).extension.request, false);
+  assert.equal(
+    'noise_suppression' in buildVolcengineSessionCreateEvent({ config: { ...cfgDefault, model: 'custom-legacy-asr-1.0' } }).extension.request,
+    false,
+  );
+  // Runtime upgrade from non-2.5 default config to 2.5 enables noise_suppression: 1 automatically
+  assert.equal(
+    buildVolcengineSessionCreateEvent({ config: { ...cfgCustom, model: 'seed-asr-realtime-2.5-261225' } }).extension.request.noise_suppression,
+    1,
+  );
 
   const cfg25 = normalizeVolcengineRealtimeConfig({
     model: 'seed-asr-realtime-2.5-261225',
@@ -100,7 +127,7 @@ test('buildVolcengineSessionCreateEvent defaults to 2.5-261225, auto-upgrades de
   });
   const evt25 = buildVolcengineSessionCreateEvent({ sampleRate: 16000, config: cfg25 });
   assert.equal(evt25.extension.request.mode, 'smart');
-  assert.equal('noise_suppression' in evt25.extension.request, false);
+  assert.equal(evt25.extension.request.noise_suppression, 1);
 });
 
 test('Volcengine Realtime preserves structured error details on session.failed, resolveAuth failure, and abnormal WS close', async () => {
@@ -594,4 +621,161 @@ test('SSRF guardrail: volcengineStreamingAsr rejects untrusted wss hosts, IP lit
   assert.equal(instances.length, 0, 'WebSocket must never be constructed for untrusted endpoint');
   assert.equal(result.ok, false);
   assert.equal(result.errorCode, 'UNTRUSTED_ENDPOINT');
+});
+
+test('noise_suppression self-healing retry on session.failed preserves buffered audio, caches per model, resets on token invalidation, and reports telemetry', async () => {
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+  const warnings = [];
+  const speechProvider = {
+    configured: true,
+    getAsrProvider: () => 'volcengine',
+    issueToken: async () => ({
+      provider: 'volcengine',
+      token: 'volc-key-1',
+      endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
+      model: 'seed-asr-realtime-2.5-261225',
+      expiresInSeconds: 600,
+    }),
+  };
+
+  const mgr = createStreamingAsrManager({
+    speechProvider,
+    WebSocketImpl: FakeWebSocket,
+    batchFrames: 1,
+    logger: { warn: (m) => warnings.push(String(m)) },
+  });
+
+  // Turn 1: initial WS sends noise_suppression: 1 -> server rejects with session.failed -> seamless retry without noise_suppression
+  const s1 = mgr.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  s1.pushChunk(Buffer.alloc(3200, 1));
+  await flushMicrotasks();
+  assert.equal(instances.length, 1);
+  instances[0].open();
+  assert.equal(instances[0].sent[0].type, 'session.create');
+  assert.equal(instances[0].sent[0].extension.request.noise_suppression, 1);
+
+  const finishPromise1 = s1.finish({ timeoutMs: 1000 });
+  await flushMicrotasks();
+  // Simulate server rejecting noise_suppression before session.created
+  instances[0].receiveJson({
+    type: 'session.failed',
+    error: {
+      type: 'invalid_request_error',
+      code: 'invalid_value',
+      param: 'extension.request.noise_suppression',
+      message: 'noise_suppression is not enabled for this appid',
+    },
+  });
+  await flushMicrotasks();
+
+  // Retry socket should immediately open without noise_suppression and drain buffered audio + session.close
+  assert.equal(instances.length, 2);
+  assert.equal(instances[0].closed, true);
+  instances[1].open();
+  assert.equal(instances[1].sent[0].type, 'session.create');
+  assert.equal('noise_suppression' in instances[1].sent[0].extension.request, false);
+  instances[1].receiveJson({ type: 'session.created', session: { id: 'sess_retry_1' } });
+  await flushMicrotasks();
+  assert.ok(instances[1].sent.some((e) => e.type === 'input_audio_buffer.append'), 'buffered audio must survive retry');
+  assert.ok(instances[1].sent.some((e) => e.type === 'session.close'), 'queued session.close must survive retry');
+  instances[1].receiveJson({
+    type: 'conversation.item.input_audio_transcription.completed',
+    transcript: '降级重连成功',
+  });
+  instances[1].receiveJson({ type: 'session.closed' });
+
+  const res1 = await finishPromise1;
+  assert.equal(res1.ok, true);
+  assert.equal(res1.text, '降级重连成功');
+  assert.equal(res1.metrics.noiseSuppression, undefined);
+  assert.equal(res1.metrics.errorCode, undefined);
+  assert.ok(warnings.some((w) => w.includes('retrying without noise_suppression')));
+
+  // Turn 2: model is cached as unsupported -> directly omits noise_suppression on first socket (zero wasted handshake)
+  const s2 = mgr.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  s2.pushChunk(Buffer.alloc(3200, 2));
+  await flushMicrotasks();
+  assert.equal(instances.length, 3);
+  instances[2].open();
+  assert.equal('noise_suppression' in instances[2].sent[0].extension.request, false);
+  instances[2].receiveJson({ type: 'session.created', session: { id: 'sess_cached_2' } });
+  instances[2].receiveJson({
+    type: 'conversation.item.input_audio_transcription.completed',
+    transcript: '缓存生效',
+  });
+  instances[2].receiveJson({ type: 'session.closed' });
+  const res2 = await s2.finish({ timeoutMs: 1000 });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.text, '缓存生效');
+
+  // Turn 3: after token invalidation (e.g. key rotation), manager re-enables noise_suppression: 1 and telemetry records it
+  mgr.invalidateToken('volcengine');
+  const s3 = mgr.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  s3.pushChunk(Buffer.alloc(3200, 3));
+  await flushMicrotasks();
+  assert.equal(instances.length, 4);
+  instances[3].open();
+  assert.equal(instances[3].sent[0].extension.request.noise_suppression, 1);
+  instances[3].receiveJson({ type: 'session.created', session: { id: 'sess_ok_3' } });
+  instances[3].receiveJson({
+    type: 'conversation.item.input_audio_transcription.completed',
+    transcript: '主说话人降噪已开启',
+  });
+  instances[3].receiveJson({ type: 'session.closed' });
+  const res3 = await s3.finish({ timeoutMs: 1000 });
+  assert.equal(res3.ok, true);
+  assert.equal(res3.metrics.noiseSuppression, 1);
+
+  const store = createAsrTelemetryStore({ maxEntries: 10 });
+  recordGatewayAsrTurn(store, { streamRes: res3, transcript: res3.text, sttMs: 120, wavLen: 3244 });
+  assert.equal(store.getRecent(1)[0].noiseSuppression, 1);
+
+  // 4. normalizeVolcengineRealtimeConfig is strictly idempotent across double-normalization (manager -> session)
+  for (const input of [
+    {},
+    { noiseSuppression: 'omit' },
+    { noiseSuppression: 'none', model: 'custom-legacy-asr-1.0' },
+    { noiseSuppression: false },
+    { noiseSuppression: '1' },
+    { model: 'custom-legacy-asr-1.0' },
+  ]) {
+    const once = normalizeVolcengineRealtimeConfig(input);
+    const twice = normalizeVolcengineRealtimeConfig(once);
+    assert.deepEqual(twice, once, `normalizeVolcengineRealtimeConfig must be idempotent for ${JSON.stringify(input)}`);
+  }
+
+  // 5. End-to-end manager -> session preserves explicit 'omit' AND omits noise_suppression on non-2.5 runtime auth.model
+  const { FakeWebSocket: OmitWs, instances: omitInstances } = createFakeVolcWebSocketClass();
+  const mgrOmit = createStreamingAsrManager({
+    speechProvider,
+    volcengineConfig: { noiseSuppression: 'omit' },
+    WebSocketImpl: OmitWs,
+  });
+  const sOmit = mgrOmit.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  await flushMicrotasks();
+  omitInstances[0].open();
+  assert.equal('noise_suppression' in omitInstances[0].sent[0].extension.request, false, 'explicit omit must survive manager->session double normalization');
+  sOmit.abort();
+
+  const { FakeWebSocket: Non25Ws, instances: non25Instances } = createFakeVolcWebSocketClass();
+  const mgrNon25 = createStreamingAsrManager({
+    speechProvider: {
+      configured: true,
+      getAsrProvider: () => 'volcengine',
+      issueToken: async () => ({
+        provider: 'volcengine',
+        token: 'volc-key-legacy',
+        endpoint: 'wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime',
+        model: 'custom-legacy-asr-1.0',
+        expiresInSeconds: 600,
+      }),
+    },
+    volcengineConfig: {},
+    WebSocketImpl: Non25Ws,
+  });
+  const sNon25 = mgrNon25.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  await flushMicrotasks();
+  non25Instances[0].open();
+  assert.equal('noise_suppression' in non25Instances[0].sent[0].extension.request, false, 'default config must omit noise_suppression when runtime auth.model is non-2.5');
+  sNon25.abort();
 });

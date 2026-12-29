@@ -83,6 +83,7 @@ The gateway finishes the farewell, turns off the status LED, resets the head, an
 | `STACKCHAN_VAD_MAX_UTTERANCE_MS` / `STACKCHAN_CONTINUATION_CAPTURE` | `60000` / `true` | Maximum single-utterance duration cap (ms) and pre-TTS continuation capture/merge when the user resumes speaking before StackChan starts replying |
 | `STACKCHAN_SPEECH_PROVIDER` | `hub` (when `HUB_URL` set & no `AZURE_SPEECH_KEY`), else `azure` | `hub` (zero-secret edge), `azure` (local fallback), or `mock` |
 | `STACKCHAN_HUB_SPEECH_PROVIDER` | `auto` | Upstream Hub Speech Broker provider (`auto`, `azure`, `volcengine`) |
+| `STACKCHAN_VOLCENGINE_ASR_MODEL` / `STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION` | `seed-asr-realtime-2.5-261225` / `1` (auto on `2.5+`) | Volcengine Realtime v3 ASR model and cloud primary-speaker suppression (`1` enabled by default on `2.5+` with automatic fallback if rejected; set `0`/`false`/`off` to disable or `omit` to omit the field) |
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Optional local Azure Speech key & region (only for `provider=azure`) |
 | `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
 | `HUB_URL` / `HUB_AUTH_HEADER` / `HUB_HOST_TOKEN` | `""` | Web Agent Hub API endpoint & credentials |
