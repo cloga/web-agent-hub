@@ -204,7 +204,6 @@ function sanitizeAuthorizedGrant(raw) {
     allowedSessionId,
     createdSessionId,
     toolPolicy,
-    ...(raw.viaFanout === true ? { viaFanout: true } : {}),
     updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
   };
 }
@@ -427,10 +426,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, now = Date.now() }) 
     const lastHardwareSeenAt = connectedHardware.length > 0
       ? new Date(now).toISOString()
       : (bodyLastHw && (!prevLastHw || Date.parse(bodyLastHw) >= Date.parse(prevLastHw)) ? bodyLastHw : prevLastHw);
-    const existingRole = sanitizeDeviceRole(existing?.role);
-    const requestedRole = sanitizeDeviceRole(body?.role);
-    // Security: once registered as a relay, heartbeats cannot downgrade role back to 'device' to bypass relay boundaries.
-    const role = existingRole === 'relay' ? 'relay' : (requestedRole || existingRole || '');
+    const role = sanitizeDeviceRole(body?.role) || sanitizeDeviceRole(existing?.role) || '';
     const candidateForRole = {
       deviceId,
       displayName: cleanText(body?.displayName, 80) || existing?.displayName || deviceId,
@@ -593,12 +589,8 @@ async function dispatchDeviceCommand(store, {
       const rec = registry.devices[tid];
       if (!rec) continue;
       const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) => isCommandFresh(c, now));
-      const isDirectTarget = tid === safeDeviceId;
-      const incomingGrant = authorizedGrant !== undefined && authorizedGrant !== null && !isDirectTarget
-        ? { ...authorizedGrant, viaFanout: true }
-        : authorizedGrant;
-      const nextGrant = incomingGrant !== undefined
-        ? sanitizeAuthorizedGrant(incomingGrant)
+      const nextGrant = authorizedGrant !== undefined
+        ? sanitizeAuthorizedGrant(authorizedGrant)
         : sanitizeAuthorizedGrant(rec.authorizedGrant);
       const nextGame = authorizedGame !== undefined
         ? sanitizeAuthorizedGame(authorizedGame)

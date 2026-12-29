@@ -472,6 +472,22 @@ export function createHubSpeechProvider({
     };
   }
 
+  function isDirectTokenUnavailableError(err, extraCodes = []) {
+    const code = String(err?.code || '').trim();
+    if (
+      code === 'DIRECT_TOKEN_INCOMPLETE'
+      || code === 'SPEECH_CAPABILITY_UNAVAILABLE'
+      || code === 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED'
+      || extraCodes.includes(code)
+    ) {
+      return true;
+    }
+    if (err?.status === 403 && !err?.upstreamStatus && (code === 'FORBIDDEN' || code === 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED')) {
+      return true;
+    }
+    return err?.status === 404 || err?.status === 405 || err?.status === 501;
+  }
+
   async function synthesize(
     text,
     {
@@ -505,10 +521,7 @@ export function createHubSpeechProvider({
           lastTtsProvider = targetProvider;
           return directRes;
         } catch (err) {
-          const tokenMissing = err?.code === 'DIRECT_TOKEN_INCOMPLETE'
-            || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE'
-            || err?.status === 404 || err?.status === 405 || err?.status === 501;
-          if (!tokenMissing) throw err;
+          if (!isDirectTokenUnavailableError(err)) throw err;
           logger?.debug?.(`[stackchan-gateway] direct ${targetProvider} TTS fallback to Hub: ${err?.message || err}`);
         }
       }
@@ -568,7 +581,7 @@ export function createHubSpeechProvider({
       lastTtsProvider = 'volcengine';
       return streamRes;
     } catch (err) {
-      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.code === 'SPEECH_NOT_CONFIGURED' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
+      if (isDirectTokenUnavailableError(err, ['SPEECH_NOT_CONFIGURED'])) return null;
       throw err;
     }
   }
@@ -590,7 +603,7 @@ export function createHubSpeechProvider({
       if (session) lastTtsProvider = 'volcengine';
       return session;
     } catch (err) {
-      if (err?.code === 'DIRECT_TOKEN_INCOMPLETE' || err?.code === 'SPEECH_CAPABILITY_UNAVAILABLE' || err?.code === 'WEBSOCKET_UNAVAILABLE' || err?.status === 404 || err?.status === 405 || err?.status === 501) return null;
+      if (isDirectTokenUnavailableError(err, ['WEBSOCKET_UNAVAILABLE'])) return null;
       throw err;
     }
   }

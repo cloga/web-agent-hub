@@ -114,7 +114,11 @@ export function classifySpeechError(err, { stage = 'stt', provider = '' } = {}) 
   let userMessage = '';
   let defaultHint = '';
 
-  if ((status === 401 || status === 403) && !upstreamStatus && upperCode !== 'SPEECH_UPSTREAM_ERROR') {
+  if (upperCode === 'SPEECH_TOKEN_HOST_NOT_AUTHORIZED') {
+    normProvider = normProvider || 'volcengine';
+    userMessage = '宿主机未授权直连火山语音，请在 Hub 开启 speechGateway。';
+    defaultHint = 'Authorize this host with capabilities.speechGateway=true or HUB_SPEECH_TOKEN_ALLOWED_HOSTS in Hub.';
+  } else if ((status === 401 || status === 403) && !upstreamStatus && upperCode !== 'SPEECH_UPSTREAM_ERROR') {
     userMessage = `网关 Hub 鉴权失败(${status})，请检查宿主机 Token。`;
     defaultHint = 'Verify HUB_HOST_TOKEN on the StackChan gateway host.';
   } else if (

@@ -57,16 +57,6 @@ test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEnd
 
   const vaultSecret = 'test-vault-secret-0123456789abcdef';
   const store = new MemoryStore();
-  await store.saveDeviceRegistry(undefined, {
-    devices: {
-      'stackchan-alpha': {
-        deviceId: 'stackchan-alpha',
-        hostId: 'host-alpha',
-        kind: 'stackchan',
-        authorizedGrant: { memberId: 'owner', allowedSessionId: 's_demo_1', toolPolicy: 'safe_readonly' },
-      },
-    },
-  });
   await store.saveCapabilityVault(undefined, {
     keys: {
       volcengine_speech: {
@@ -91,7 +81,7 @@ test('issueSpeechToken and POST /api/speech/token route forward custom tts3WsEnd
     store,
     env: {
       HUB_VAULT_KEY: vaultSecret,
-      HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'owner', role: 'owner', allowedHosts: ['*'] }]),
+      HUB_SPEECH_TOKEN_ALLOWED_HOSTS: 'host-alpha',
       HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-alpha': 'host-secret' }),
       HUB_VOLCENGINE_TTS3_WS_URL: customWs,
       HUB_VOLCENGINE_TTS3_HTTP_URL: customHttp,
