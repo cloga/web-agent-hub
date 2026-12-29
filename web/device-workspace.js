@@ -155,13 +155,14 @@
   }
 
   function resolveRelayMachineName(device, override = null) {
-    const mode = String(override?.mode ?? device?.relayMode ?? '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
-    if (mode === 'cloud') return '';
+    const rawMode = String(override?.mode ?? device?.relayMode ?? '').trim().toLowerCase();
+    const mode = rawMode === 'auto' || rawMode === 'cloud' ? rawMode : 'lan';
     const preferredHost = String(
       override && Object.prototype.hasOwnProperty.call(override, 'relayHostId')
         ? (override.relayHostId || '')
         : (device?.preferredRelayHostId || ''),
     ).trim();
+    if (mode === 'cloud' && !preferredHost) return '';
     const relays = Array.isArray(device?.relays) ? device.relays : [];
     if (preferredHost) {
       const matched = relays.find((r) => String(r?.hostId || '').trim() === preferredHost || String(r?.relayId || '').trim() === preferredHost);
@@ -265,56 +266,52 @@
     return { row, grouped };
   }
 
+  function formatRelayPillText(device) {
+    const raw = String(device?.relayMode || '').trim().toLowerCase();
+    const mode = raw === 'auto' || raw === 'cloud' ? raw : 'lan';
+    const prefix = mode === 'auto' ? '自动' : (mode === 'cloud' ? '公网' : 'LAN');
+    if (device?.activeRelay?.online) return `${prefix} · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`;
+    if (mode !== 'cloud') return '';
+    const pref = String(device?.preferredRelayHostId || '').trim();
+    const matched = pref ? (device?.relays || []).find((r) => r?.hostId === pref || r?.relayId === pref) : null;
+    const label = String(matched?.displayName || stripRelayPrefix(pref)).trim();
+    return label ? `公网 · ${label}` : '公网 Tunnel';
+  }
+
   function buildRelayModeRow(device, { isBusy = false, onChange = null } = {}) {
-    const mode = String(device?.relayMode || '').trim().toLowerCase() === 'cloud' ? 'cloud' : 'lan';
-    const preferredHost = mode === 'lan' ? String(device?.preferredRelayHostId || '').trim() : '';
+    const rawMode = String(device?.relayMode || '').trim().toLowerCase();
+    const mode = rawMode === 'auto' || rawMode === 'cloud' ? rawMode : 'lan';
+    const preferredHost = String(device?.preferredRelayHostId || '').trim();
     const relays = Array.isArray(device?.relays) ? device.relays : [];
     const onlineCount = relays.filter((r) => r?.online).length;
-    const selectedValue = mode === 'cloud' ? 'cloud' : (preferredHost ? `lan:${preferredHost}` : 'lan');
-
-    const row = el('div', 'device-config-row');
-    const select = document.createElement('select');
-    select.className = 'device-select';
-    select.setAttribute('data-device-relay-mode-select', '');
-    select.setAttribute('aria-label', '中继模式');
-    select.disabled = Boolean(isBusy);
-
-    const options = [
-      ['lan', onlineCount > 0 ? `局域网优先（默认，${onlineCount} 台在线）` : '局域网优先（默认，同网直连）'],
-    ];
+    const makeSel = (attr, ariaLabel, opts, selectedVal) => {
+      const s = Object.assign(document.createElement('select'), { className: 'device-select', disabled: Boolean(isBusy) });
+      s.setAttribute(attr, ''); s.setAttribute('aria-label', ariaLabel);
+      for (const [val, label] of opts) {
+        const opt = Object.assign(document.createElement('option'), { value: val, textContent: label, selected: val === selectedVal });
+        s.appendChild(opt);
+      }
+      return s;
+    };
+    const hostOpts = [['', onlineCount > 0 ? `自动（${onlineCount} 台在线）` : '自动（在线优先）']];
     const seenHosts = new Set();
     for (const relay of relays) {
       const hostKey = String(relay?.hostId || relay?.relayId || '').trim();
       if (!hostKey || seenHosts.has(hostKey)) continue;
       seenHosts.add(hostKey);
       const labelName = String(relay?.displayName || hostKey).trim();
-      const statusTag = relay?.online
-        ? (Number(relay?.hardwareCount) > 0 ? '在线 · 已连硬件' : '在线')
-        : '离线';
-      options.push([`lan:${hostKey}`, `LAN · ${labelName}（${statusTag}）`]);
+      const capTag = relay?.lanUrl && relay?.publicUrl ? 'LAN+公网' : (relay?.publicUrl ? '仅公网' : '仅LAN');
+      const statusTag = relay?.online ? (Number(relay?.hardwareCount) > 0 ? `在线·已连·${capTag}` : `在线·${capTag}`) : '离线';
+      hostOpts.push([hostKey, `${labelName}（${statusTag}）`]);
     }
-    if (preferredHost && !seenHosts.has(preferredHost)) {
-      options.push([`lan:${preferredHost}`, `LAN · ${preferredHost}（离线）`]);
-    }
-    options.push(['cloud', '公网入口（Tunnel · 跨网兜底）']);
-
-    for (const [val, label] of options) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = label;
-      if (val === selectedValue) opt.selected = true;
-      select.appendChild(opt);
-    }
-    select.addEventListener('change', () => {
-      if (select.value === 'cloud') {
-        onChange?.('cloud', '');
-      } else if (select.value.startsWith('lan:')) {
-        onChange?.('lan', select.value.slice(4));
-      } else {
-        onChange?.('lan', '');
-      }
-    });
-    row.append(el('span', 'device-config-label', '中继'), select);
+    if (preferredHost && !seenHosts.has(preferredHost)) hostOpts.push([preferredHost, `${stripRelayPrefix(preferredHost)}（离线）`]);
+    const hostSelect = makeSel('data-device-relay-host-select', '中继宿主机', hostOpts, preferredHost);
+    const modeSelect = makeSel('data-device-relay-mode-select', '网络通路', [['auto', '自动（同网/公网）'], ['lan', '仅局域网'], ['cloud', '强制公网']], mode);
+    const emit = () => onChange?.(modeSelect.value, hostSelect.value);
+    hostSelect.addEventListener('change', emit); modeSelect.addEventListener('change', emit);
+    const hostHalf = el('div', 'device-config-half'); hostHalf.append(el('span', 'device-config-label', '中继'), hostSelect);
+    const pathHalf = el('div', 'device-config-half'); pathHalf.append(el('span', 'device-config-label', '通路'), modeSelect);
+    const row = el('div', 'device-config-row device-config-split'); row.append(hostHalf, pathHalf);
     return row;
   }
 
@@ -402,9 +399,8 @@
       el('span', 'device-session-bar-name', device.displayName || device.name || device.deviceId),
       el('span', `device-pill is-${presence}`, statusText),
     );
-    if (!isCamera && device.activeRelay?.online) {
-      info.appendChild(el('span', 'device-pill', `LAN · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`));
-    }
+    const relayPillText = !isCamera ? formatRelayPillText(device) : '';
+    if (relayPillText) info.appendChild(el('span', 'device-pill', relayPillText));
     if (!isCamera && device.cachedFirmware?.version) {
       info.appendChild(el('span', 'device-pill is-version', `FW v${String(device.cachedFirmware.version).replace(/^v/i, '')}`));
     }
@@ -771,6 +767,7 @@
     buildOnboardingSection,
     buildVoiceCommandCheatSheet,
     buildRelayModeRow,
+    formatRelayPillText,
     buildComputeSelectRow,
     groupComputeHostsByRelay,
     resolveRelayMachineName,

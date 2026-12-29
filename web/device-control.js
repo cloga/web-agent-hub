@@ -319,8 +319,8 @@
         if (typeof payload?.speed === 'number' && Number.isFinite(payload.speed)) device.speechSpeed = payload.speed;
         if (typeof payload?.pitch === 'number' && Number.isFinite(payload.pitch)) device.speechPitch = payload.pitch;
       } else if (res.ok && action === 'set_relay_mode' && payload?.mode) {
-        device.relayMode = payload.mode === 'cloud' ? 'cloud' : 'lan';
-        device.preferredRelayHostId = device.relayMode === 'cloud' ? '' : String(payload.relayHostId || '');
+        device.relayMode = payload.mode === 'auto' || payload.mode === 'cloud' ? payload.mode : 'lan';
+        if (payload.relayHostId !== undefined) device.preferredRelayHostId = String(payload.relayHostId || '');
       } else if (res.ok && action === 'bind_session' && payload?.sessionId) {
         const matched = sessions.find((s) => s.sessionId === payload.sessionId);
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
@@ -431,9 +431,10 @@
       isBusy,
       onChange: async (mode, relayHostId = '') => {
         const curHost = getComputeBinding(device).hostId;
-        const linked = mode === 'lan' ? window.DeviceWorkspaceUi?.groupComputeHostsByRelay?.(device, hostList, curHost, { mode, relayHostId }) : null;
+        const linked = (mode !== 'cloud' || relayHostId) ? window.DeviceWorkspaceUi?.groupComputeHostsByRelay?.(device, hostList, curHost, { mode, relayHostId }) : null;
         const autoLink = Boolean(linked?.recommendedHostId && !linked.sameMachine?.some((h) => h.hostId === curHost));
-        const baseMsg = mode === 'cloud' ? '已切换为公网入口（Tunnel）' : (relayHostId ? `已指定 LAN 中继：${relayHostId}` : '已切换为局域网优先（默认）');
+        const modeLabel = mode === 'auto' ? '自动通路（同网直连/跨网公网）' : (mode === 'cloud' ? '强制公网通路' : '仅局域网通路');
+        const baseMsg = relayHostId ? `已切换中继 ${relayHostId} · ${modeLabel}` : `已切换为${modeLabel}`;
         const ok = await sendCommand(device, 'set_relay_mode', { mode, relayHostId }, autoLink ? `${baseMsg}，算力已联动预选同机节点（请点击应用配置）` : baseMsg);
         if (ok && autoLink) { updateDraft({ hostId: linked.recommendedHostId, model: '', sessionId: '' }); renderViews(); }
       },
@@ -506,13 +507,8 @@
     if (volRow) grid.appendChild(volRow);
 
     applyFooter = window.DeviceWorkspaceUi?.buildConfigApplyFooter?.({
-      isDirty: draftBindings.has(device.deviceId),
-      isBusy,
-      onApply: () => {
-        const cur = getComputeBinding(device);
-        if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; }
-        sendCompute(cur, '已下发算力大脑配置');
-      },
+      isDirty: draftBindings.has(device.deviceId), isBusy,
+      onApply: () => { const cur = getComputeBinding(device); if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; } sendCompute(cur, '已下发算力大脑配置'); },
     });
     if (applyFooter) grid.appendChild(applyFooter);
     return grid;
@@ -528,7 +524,8 @@
     const { presence, badge: statusText, hardware: hwLabel } = window.DeviceWorkspaceUi.getPresenceLabels(device, false);
     badges.appendChild(createEl('span', `device-pill is-${presence}`, statusText));
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
-    if (!isCamera && device.activeRelay?.online) badges.appendChild(createEl('span', 'device-pill', `LAN · ${String(device.activeRelay.displayName || device.activeRelay.hostId || 'LAN').trim()}`));
+    const relayPillText = !isCamera ? window.DeviceWorkspaceUi?.formatRelayPillText?.(device) : '';
+    if (relayPillText) badges.appendChild(createEl('span', 'device-pill', relayPillText));
     const presetLabel = !isCamera ? window.DeviceWorkspaceUi?.formatSpeedPresetLabel?.(getComputeBinding(device).speedPreset) : '';
     if (presetLabel) badges.appendChild(createEl('span', 'device-pill is-preset', presetLabel));
     if (device.version) badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));

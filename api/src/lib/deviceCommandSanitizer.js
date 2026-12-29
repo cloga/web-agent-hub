@@ -145,7 +145,7 @@ function createCommandPayloadSanitizer({
     if (action === 'set_relay_mode') {
       const mode = typeof out.mode === 'string' ? out.mode.toLowerCase() : '';
       if (!ALLOWED_RELAY_MODES.includes(mode)) {
-        return { ok: false, error: 'mode must be one of: lan, cloud.' };
+        return { ok: false, error: 'mode must be one of: auto, lan, cloud.' };
       }
       out.mode = mode;
       if (out.relayHostId !== undefined) {

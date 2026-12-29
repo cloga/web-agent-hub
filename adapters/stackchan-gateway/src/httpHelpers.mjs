@@ -290,12 +290,30 @@ function notifyOtaTransferState() {
   }
 }
 
+function isPrivateLanHostUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  try {
+    const h = new URL(clean).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return Boolean(h && isPrivateOrLoopbackHostname(h) && !LOOPBACK_ADDRS.has(h) && h !== 'localhost' && !h.startsWith('127.'));
+  } catch { return false; }
+}
+
+function isDirectDualEntryLanOta(req, otaConfig = {}) {
+  if (!isDirectPrivateLanRequest(req) || !isPrivateLanHostUrl(otaConfig?.lanUrl)) return false;
+  const reqHost = parseHostHeader(req?.headers?.host);
+  const h = String(reqHost?.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return Boolean(h && isPrivateOrLoopbackHostname(h) && !LOOPBACK_ADDRS.has(h) && h !== 'localhost' && !h.startsWith('127.'));
+}
+
 function isDirectPrivateLanAppBinRequest(req, otaConfig = {}) {
   if (!isDirectPrivateLanRequest(req)) return false;
   const pubBase = String(otaConfig?.publicBaseUrl || '').trim();
   if (pubBase) {
     try {
-      if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) return false;
+      if (!isPrivateOrLoopbackHostname(new URL(pubBase).hostname)) {
+        return isDirectDualEntryLanOta(req, otaConfig);
+      }
     } catch { return false; }
   }
   return true;
@@ -419,7 +437,8 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   }
   let wsUrl = '';
   let httpOrigin = '';
-  if (publicBaseUrl) {
+  const directDualEntryLan = isDirectDualEntryLanOta(req, { lanUrl, publicBaseUrl });
+  if (publicBaseUrl && !directDualEntryLan) {
     try {
       const parsedPublic = new URL(publicBaseUrl);
       if (parsedPublic.host && ['https:', 'http:', 'wss:', 'ws:'].includes(parsedPublic.protocol)) {
@@ -448,7 +467,7 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
     const cached = getCachedFirmware();
     if (cached?.version && cached?.filePath && httpOrigin) {
       effFwVersion = cached.version;
-      let needsSig = !isDirectPrivateLanAppBinRequest(req, { publicBaseUrl });
+      let needsSig = !isDirectPrivateLanAppBinRequest(req, { lanUrl, publicBaseUrl });
       if (!needsSig) {
         try { needsSig = !isPrivateOrLoopbackHostname(new URL(httpOrigin).hostname); } catch { /* ignore */ }
       }
@@ -576,7 +595,7 @@ export function createRelayHandoffController({
       relayRouting = {
         selected: next.selected !== false,
         otaStandby: nextStandby,
-        relayMode: next.relayMode === 'cloud' ? 'cloud' : 'lan',
+        relayMode: ['auto', 'lan', 'cloud'].includes(next.relayMode) ? next.relayMode : 'lan',
         tier: String(next.tier || '').trim().slice(0, 40),
         selectedRelayDeviceId: String(next.selectedRelayDeviceId || '').trim().slice(0, 80),
         selectedRelayHostId: String(next.selectedRelayHostId || '').trim().slice(0, 80),
