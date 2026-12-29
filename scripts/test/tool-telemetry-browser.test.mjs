@@ -279,3 +279,104 @@ test('Volcengine cost telemetry tab renders CNY daily trend SVG (UTC+8), product
     });
   }
 });
+
+test('Turn health tab reads nested turns.byStorageMode, turns.latency, turns.tokens, and friction keys from /api/telemetry/summary', async (t) => {
+  const site = await serveLocalSite();
+  t.after(() => site.close());
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const summarySample = {
+    ok: true,
+    windowHours: 24,
+    generatedAt: '2026-12-29T04:00:00.000Z',
+    turns: {
+      total: 40,
+      byFinishReason: { completed: 37, stopped: 2, failed: 1 },
+      completionRate: 0.925,
+      byStorageMode: { cloud: 31, relay: 9 },
+      byAdapterType: { 'copilot-sdk': 28, dsh: 12 },
+      latency: {
+        ttftP50Ms: 650,
+        ttftP95Ms: 2400,
+        totalP50Ms: 5200,
+        totalP95Ms: 18500,
+        avgTtftMs: 780,
+        avgToolWaitMs: 3100,
+        avgApprovalWaitMs: null,
+        avgGenerationMs: 4200,
+      },
+      tokens: {
+        inputTokens: 125000,
+        cachedInputTokens: 75000,
+        outputTokens: 18400,
+        reasoningTokens: 4200,
+        cacheHitRate: 0.6,
+        avgContextPct: 42.5,
+        compactionCount: 3,
+      },
+      tools: { totalCalls: 90, totalFailures: 4, loopDetections: 0, traceIncompleteTurns: 0 },
+    },
+    friction: {
+      totalEvents: 21,
+      stopClicked: 2,
+      stopRate: 0.05,
+      steered: 4,
+      queued: 3,
+      approvalDecided: 5,
+      approvalRejected: 1,
+      approvalRejectRate: 0.2,
+      avgApprovalWaitMs: 1500,
+      replyCopied: 6,
+      deliverableOpened: 1,
+      modelSwitched: 3,
+      wsReconnected: 2,
+      wsFallbackPolling: 0,
+      clientErrors: 1,
+    },
+    failureClusters: [
+      { signature: 'copilot-sdk|gemini-4-neon|completed|not_found', adapterType: 'copilot-sdk', model: 'gemini-4-neon', count: 4 },
+    ],
+  };
+
+  for (const width of [1440, 390]) {
+    await t.test(`${width}px`, async () => {
+      const page = await browser.newPage({ viewport: { width, height: 900 }, hasTouch: width < 768, serviceWorkers: 'block' });
+      try {
+        await page.addInitScript(() => localStorage.setItem('hub_sidebar_language_v1', 'zh-CN'));
+        const errors = [];
+        page.on('pageerror', (err) => errors.push(err.message));
+        page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+        await page.route('**/api/tool-telemetry?*', (route) => route.fulfill({ status: 200, json: { totals: { calls: 0 } } }));
+        await page.route('**/api/telemetry/summary?*', (route) => route.fulfill({ status: 200, json: summarySample }));
+        await page.goto(site.url);
+        await page.evaluate(renderLocalState, 'idle');
+        if (width < 768) await page.locator('#menu-btn').click();
+        await page.getByRole('button', { name: '工具遥测', exact: true }).click();
+        const panel = page.getByRole('dialog', { name: '工具遥测', exact: true });
+        await panel.getByRole('tab', { name: '轮次健康', exact: true }).click();
+        await panel.getByText('Cloud 31 · Relay 9', { exact: true }).waitFor();
+        await panel.getByText('5.0%', { exact: true }).waitFor();
+        await panel.getByText('2.40 s', { exact: true }).waitFor();
+        await panel.getByText('780 ms', { exact: true }).waitFor();
+        await panel.getByText('3.10 s', { exact: true }).waitFor();
+        await panel.getByText('1.50 s', { exact: true }).waitFor();
+        await panel.getByText('4.20 s', { exact: true }).waitFor();
+        await panel.getByText('125.0k / 18.4k', { exact: true }).waitFor();
+        await panel.getByText('60.0%', { exact: true }).waitFor();
+        await panel.getByText('42.5%', { exact: true }).waitFor();
+        const frictionText = await panel.locator('.th-friction-list').textContent();
+        assert.match(frictionText, /Stop2/);
+        assert.match(frictionText, /Steer4/);
+        assert.match(frictionText, /切模型3/);
+        assert.match(frictionText, /复制回复6/);
+        assert.match(frictionText, /WS 重连2/);
+        assert.match(frictionText, /前端报错1/);
+        assert.ok(await panel.evaluate((node) => [node, ...node.querySelectorAll('li, .cost-kpi-card, .th-metric-row')].every((el) =>
+          el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1)));
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});

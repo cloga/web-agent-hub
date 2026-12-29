@@ -536,16 +536,19 @@
         status.textContent = '该时间范围内暂无轮次样本。';
         return;
       }
-      const cloudTurns = count(totals.cloudTurns ?? totals.cloud);
-      const relayTurns = count(totals.relayTurns ?? totals.relay);
+      const byStorageMode = totals.byStorageMode && typeof totals.byStorageMode === 'object' ? totals.byStorageMode : {};
+      const byFinishReason = totals.byFinishReason && typeof totals.byFinishReason === 'object' ? totals.byFinishReason : {};
+      const ux = data.friction || data.ux || data.clientEvents || {};
+      const cloudTurns = count(byStorageMode.cloud ?? totals.cloudTurns ?? totals.cloud);
+      const relayTurns = count(byStorageMode.relay ?? totals.relayTurns ?? totals.relay);
       const completionRate = Number.isFinite(totals.completionRate)
-        ? totals.completionRate : count(totals.completedTurns ?? totals.completed) / totalTurns;
-      const stopRate = Number.isFinite(totals.stopRate)
-        ? totals.stopRate : count(totals.stoppedTurns ?? totals.stopped ?? totals.cancelledTurns) / totalTurns;
-      const lat = data.latency || {};
-      const tok = data.tokens || {};
+        ? totals.completionRate : count(byFinishReason.completed ?? totals.completedTurns ?? totals.completed) / totalTurns;
+      const stopRate = Number.isFinite(ux.stopRate) ? ux.stopRate
+        : (Number.isFinite(totals.stopRate)
+          ? totals.stopRate : count(byFinishReason.stopped ?? totals.stoppedTurns ?? totals.stopped ?? totals.cancelledTurns) / totalTurns);
+      const lat = totals.latency || data.latency || {};
+      const tok = totals.tokens || data.tokens || {};
       const ctx = data.context || {};
-      const ux = data.ux || data.friction || data.clientEvents || {};
       const windowLabel = hours === 168 ? '7d' : `${hours}h`;
       status.textContent = `近 ${windowLabel} · 共 ${totalTurns} 轮 · 完成率 ${percent(completionRate)} · 中途停止 ${percent(stopRate)}`;
 
@@ -562,14 +565,16 @@
       addKpi('TTFT P95', duration(lat.ttftP95Ms ?? lat.p95TtftMs ?? totals.ttftP95Ms));
 
       const cacheRate = Number.isFinite(tok.cacheHitRate) ? percent(tok.cacheHitRate) : '—';
-      const ctxUtil = Number.isFinite(ctx.avgUtilization ?? tok.avgContextUtilization)
-        ? percent(ctx.avgUtilization ?? tok.avgContextUtilization) : '—';
-      const compactions = count(ctx.compactionCount ?? ctx.compactions ?? tok.compactionCount);
+      const ctxUtil = Number.isFinite(tok.avgContextPct)
+        ? `${tok.avgContextPct.toFixed(1)}%`
+        : (Number.isFinite(ctx.avgUtilization ?? tok.avgContextUtilization)
+          ? percent(ctx.avgUtilization ?? tok.avgContextUtilization) : '—');
+      const compactions = count(tok.compactionCount ?? ctx.compactionCount ?? ctx.compactions);
 
       const perfSection = addMetricGrid('耗时与 Token 概览', [
         ['平均 TTFT', duration(lat.avgTtftMs)],
         ['工具等待', duration(lat.avgToolWaitMs)],
-        ['审批等待', duration(lat.avgApprovalWaitMs)],
+        ['审批等待', duration(lat.avgApprovalWaitMs ?? ux.avgApprovalWaitMs)],
         ['生成耗时', duration(lat.avgGenerationMs ?? lat.avgDurationMs)],
         ['输入 / 输出 Token', `${compactNum(tok.inputTokens)} / ${compactNum(tok.outputTokens)}`],
         ['缓存命中率', cacheRate],
@@ -581,12 +586,12 @@
       frictionSection.appendChild(make('h3', '用户摩擦与前端健康'));
       const frictionList = make('div', '', 'th-friction-list');
       const frictionItems = [
-        ['Stop', String(count(ux.stopClicks ?? ux['turn.stop_clicked']))],
-        ['Steer', String(count(ux.steers ?? ux['turn.steered']))],
+        ['Stop', String(count(ux.stopClicked ?? ux.stopClicks ?? ux['turn.stop_clicked']))],
+        ['Steer', String(count(ux.steered ?? ux.steers ?? ux['turn.steered']))],
         ['审批拒绝率', Number.isFinite(ux.approvalRejectRate) ? percent(ux.approvalRejectRate) : '—'],
-        ['切模型', String(count(ux.modelSwitches ?? ux['model.switched']))],
-        ['复制回复', String(count(ux.replyCopies ?? ux['reply.copied']))],
-        ['WS 重连', String(count(ux.wsReconnects ?? ux['ws.reconnected']))],
+        ['切模型', String(count(ux.modelSwitched ?? ux.modelSwitches ?? ux['model.switched']))],
+        ['复制回复', String(count(ux.replyCopied ?? ux.replyCopies ?? ux['reply.copied']))],
+        ['WS 重连', String(count(ux.wsReconnected ?? ux.wsReconnects ?? ux['ws.reconnected']))],
         ['前端报错', String(count(ux.clientErrors ?? ux['client.error']))],
       ];
       for (const [label, val] of frictionItems) {
