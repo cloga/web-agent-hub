@@ -1632,7 +1632,102 @@ test('HubQueueCollapse.toggle updates optimistically, suppresses stale polls, re
   assert.equal(serverCollapsed, true);
   assert.equal(state2.queueCollapsed, true);
 
-  // 7. First PATCH fails with 403 while user already clicked second toggle -> stale failure skipped, second desired synced
+  // 7. Supersession mid-flight (append auto-expands at v12 while PATCH #1 v11 is delayed) -> re-collapse starts new chain and MUST emit PATCH #2
+  serverVersion = 10;
+  serverCollapsed = false;
+  let serverTurns = [turn('q1', 's_sup'), turn('q2', 's_sup')];
+  const supPatches = [];
+  const supSent = [];
+  let failNextSup403 = false;
+  const state3 = {
+    activeSessionId: 's_sup',
+    queuedTurns: serverTurns.slice(),
+    queueCollapsed: false,
+  };
+  let context3;
+  const supQueue = QueueManager.createServerQueue({
+    api: (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      supSent.push(body.queueCollapsed);
+      return new Promise((resolve, reject) => {
+        if (failNextSup403) {
+          failNextSup403 = false;
+          const err = new Error('forbidden');
+          err.status = 403;
+          reject(err);
+          return;
+        }
+        // Snapshot the response version at commit time (server may advance before response arrives)
+        if (serverCollapsed !== body.queueCollapsed) {
+          serverCollapsed = body.queueCollapsed;
+          serverVersion += 1;
+        }
+        const committedSnap = snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: serverCollapsed });
+        supPatches.push(() => resolve(committedSnap));
+      });
+    },
+    onSnapshot: (snap) => context3.applyQueueSnapshot(snap),
+    uuid: () => 'sup-win',
+  });
+  context3 = actualFunctions(['applyQueueSnapshot'], {
+    state: state3,
+    queueEdit: null,
+    HubQueueCollapse,
+    renderQueueBanner: () => {},
+  });
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  const supOpts = {
+    state: state3,
+    sessionId: 's_sup',
+    queueRequest: (sid, method, itemId, body) => supQueue.request(sid, method, itemId, body),
+    renderQueueBanner: () => {},
+    isTransientNetworkError,
+    showMsgActionToast,
+    retryDelayMs: 5,
+  };
+  const s1 = HubQueueCollapse.toggle(supOpts); // false -> true; commits v11 on server, response delayed
+  assert.equal(state3.queueCollapsed, true);
+  assert.equal(supPatches.length, 1);
+  // Newer server append arrives (v12, queueCollapsed: false) superseding pending collapse
+  serverTurns = [turn('q1', 's_sup'), turn('q2', 's_sup'), turn('q3', 's_sup')];
+  serverCollapsed = false;
+  serverVersion = 12;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  assert.equal(state3.queueCollapsed, false);
+  // User clicks collapse again while stale PATCH #1 (v11) is still in flight
+  const s2 = HubQueueCollapse.toggle(supOpts); // false -> true (new chainId)
+  assert.equal(s2, s1);
+  assert.equal(state3.queueCollapsed, true);
+  // Delayed PATCH #1 (v11) resolves -> MUST NOT satisfy new chain; worker emits PATCH #2 (true -> v13)
+  supPatches.shift()();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(supSent.length, 2, 'new chain after supersession must emit PATCH #2');
+  assert.equal(supPatches.length, 1);
+  supPatches.shift()();
+  await s1;
+  assert.deepEqual(supSent, [true, true]);
+  assert.equal(serverVersion, 13);
+  assert.equal(serverCollapsed, true);
+  assert.equal(state3.queueCollapsed, true);
+
+  // 8. Supersession + double-toggle + 403 on PATCH #2: stale PATCH #1 must not clobber post-supersession originCollapsed (false)
+  serverCollapsed = false;
+  serverVersion = 20;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  supSent.length = 0;
+  const r1 = HubQueueCollapse.toggle(supOpts); // false -> true (v21 delayed)
+  serverTurns = [...serverTurns, turn('q4', 's_sup')];
+  serverCollapsed = false;
+  serverVersion = 22;
+  supQueue.accept(snapshot('s_sup', serverVersion, serverTurns.slice(), { queueCollapsed: false }));
+  HubQueueCollapse.toggle(supOpts); // false -> true (chain 2, originCollapsed: false)
+  HubQueueCollapse.toggle(supOpts); // true -> false (chain 2, desired: false, originCollapsed: false)
+  failNextSup403 = true;
+  supPatches.shift()(); // delayed PATCH #1 resolves -> must NOT set chain 2 originCollapsed to true
+  await r1;
+  assert.equal(state3.queueCollapsed, false, '403 rollback restores post-supersession originCollapsed (false), not stale PATCH #1 true');
+
+  // 9. First PATCH fails with 403 while user already clicked second toggle -> stale failure skipped, second desired synced
   let rejectFirst;
   let callNum = 0;
   responder = (_sid, _method, _itemId, body) => {

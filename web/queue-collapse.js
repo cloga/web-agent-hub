@@ -43,8 +43,10 @@
       (state.queuedTurns || []).filter((item) => item.sessionId === sessionId),
     );
     const originCollapsed = prevPending ? prevPending.originCollapsed : prevCollapsed;
+    const chainId = prevPending ? prevPending.chainId : seq;
     state.pendingQueueCollapse.set(sessionId, {
       seq,
+      chainId,
       desired: nextCollapsed,
       originCollapsed,
       baseItemSig,
@@ -63,7 +65,7 @@
       while (true) {
         const current = state.pendingQueueCollapse.get(sessionId);
         if (!current) return;
-        const { seq: sentSeq, desired: sentDesired } = current;
+        const { seq: sentSeq, chainId: sentChainId, desired: sentDesired } = current;
         let synced = false;
         let lastRes = null;
         let lastError = null;
@@ -91,7 +93,8 @@
         const latest = state.pendingQueueCollapse.get(sessionId);
         if (!latest) return;
         if (latest.seq !== sentSeq) {
-          if (synced && latest.desired === sentDesired) {
+          const sameChain = latest.chainId === sentChainId;
+          if (synced && sameChain && latest.desired === sentDesired) {
             state.pendingQueueCollapse.delete(sessionId);
             if (state.activeSessionId === sessionId) {
               if (lastRes?.relayOnly && lastRes?.accepted) {
@@ -104,7 +107,7 @@
             }
             return;
           }
-          if (synced) latest.originCollapsed = sentDesired;
+          if (synced && sameChain) latest.originCollapsed = sentDesired;
           continue;
         }
 
