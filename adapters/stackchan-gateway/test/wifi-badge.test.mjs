@@ -112,6 +112,7 @@ test('firmware badge stacks with network alert and the optional HUD and is idemp
     const source = withHud ? patchStackChanDisplaySource(alertDisplay).source : alertDisplay;
     const patched = patchWifiBadgeDisplaySource(source);
     assert.match(patched.source, /LV_ALIGN_TOP_RIGHT, -6, 6/);
+    assert.match(patched.source, /lv_obj_get_style_text_font\(wifi_badge_label_, LV_PART_MAIN\)/);
     assert.match(patched.source, /lv_obj_del\(wifi_badge_\)/);
     assert.match(patched.source, /is_sleeping_.*preview_image_/s);
     assert.match(patched.source, /wifi_badge_active_ \|\| \(bubble && bubble->getVisible\(\)\)/);

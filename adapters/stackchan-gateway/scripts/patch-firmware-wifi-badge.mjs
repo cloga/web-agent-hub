@@ -106,7 +106,7 @@ void StackChanAvatarDisplay::RenderWifiBadge()
         return;
     }
     lv_obj_remove_flag(wifi_badge_label_, LV_OBJ_FLAG_HIDDEN);
-    const auto* font = lv_obj_get_style_text_font(wifi_badge_label_, 0);
+    const auto* font = lv_obj_get_style_text_font(wifi_badge_label_, LV_PART_MAIN);
     auto can_show = [font](uint32_t a, uint32_t b, uint32_t c = 0) {
         lv_font_glyph_dsc_t glyph;
         return lv_font_get_glyph_dsc(font, &glyph, a, 0) && !glyph.is_placeholder &&
