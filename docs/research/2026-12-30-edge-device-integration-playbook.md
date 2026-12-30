@@ -17,6 +17,10 @@
   - `adapters/stackchan-gateway/scripts/patch-firmware-network-alert.mjs`
   - `api/src/lib/deviceAvailability.js`
   - `api/src/lib/deviceGatewayAuth.js`
+  - `api/src/lib/deviceOtaRouter.js`
+  - `api/src/lib/deviceRegistry.js`
+  - `adapters/camera-device/src/index.mjs`
+  - `.github/workflows/build-stackchan-firmware.yml`
   - `web/device-control.js`
   - `web/device-workspace.js`
   - `web/device-voiceprint-ui.js`
@@ -101,10 +105,51 @@
 
 ---
 
-## 7. 新 Edge 设备接入 Checklist（交付前必核）
+## 7. 通用边缘设备底座泛化蓝图（去 StackChan 硬编码）
 
-- [ ] **拓扑**：实时媒体走局域网中继 + 隧道兜底，热更新具备活跃度排空。
+随着后续接入**摄像头**、**智能小车**等多品类边缘硬件，当前代码中仍存在若干按 StackChan 单品类硬编码的耦合点，建议沉淀为统一的边缘底座：
+
+1. **网络路由与中继底座去品类化**：
+   - 现状：`api/src/lib/deviceOtaRouter.js` 大量依赖 `isStackChanDevice` 过滤与选路。
+   - 目标：泛化为按 `deviceKind / capabilities` 选路的通用 Edge Relay 路由器，所有品类共享「双因子同网段校验（出口 IP + `/24` 子网）+ 局域网优先 + 公网/隧道兜底」以及 `supervisor.mjs` 蓝绿预热保活能力（PR `#1243`、`#1274`），更新中继时不打断摄像头推流或小车控制连接。
+2. **多品类 OTA 清单与防变砖基线**：
+   - 现状：`.github/workflows/build-stackchan-firmware.yml` 与 OTA 路由面向单一固件产物。
+   - 目标：云端 `/api/devices/ota` 按 `(deviceClass, board, channel)` 返回版本清单与 `sha256`，LAN 中继统一承担局域网固件缓存代理；MCU/ESP32 类设备强制采用 **双分区（`ota_0`/`ota_1`）+ 启动自检通过后再 `mark_app_valid`** 的自动回滚契约，同时坚持「NVS 存云端主入口 + LAN 仅作 2.5s 非阻塞加速缓存」，彻底消除串口救砖。
+3. **能力声明（Capability Schema）替代写死命令白名单**：
+   - 现状：`api/src/lib/deviceRegistry.js` 将 `ALLOWED_DEVICE_COMMANDS`（如 `move_head`、`set_led`、`bind_werewolf`）写死在注册中心。
+   - 目标：底座仅统一收敛通用信封与生命周期命令（`heartbeat`、`diagnostics`、`ota`、`bind_session`、`trigger_update`），各品类在注册时声明自身 `capabilities` 与参数校验规则（如摄像头 `capture_photo / stream / ptz / motion_trigger`；小车 `drive / stop / patrol / dock`）。
+4. **统一健康与 24h 可用性账本**：
+   - 所有边缘设备及其中继默认接入 `deviceAvailability.js`（网络抖动 vs 程序崩溃归因）与标准硬件健康字段（RSSI、电量/供电、温度/内存、`reset_reason`）。
+
+---
+
+## 8. 后续品类专项规范：摄像头与智能小车
+
+### 8.1 摄像头（Camera）
+现有 `adapters/camera-device` 已实现隐私优先的按需单帧抓拍（`capture_photo`）；面向常驻/多路摄像头需补齐：
+1. **端侧视觉预筛 + 云端 VLM 复核**：复用 StackChan 坐姿检测范式，帧差/运动检测、YOLO/MoveNet 等高频推理下沉到 LAN 中继本地执行，仅在命中高价值事件时上传关键帧给云端 VLM 复核，避免 24h 视频流直推云端。
+2. **双模隐私传输**：默认零后台上传；实时预览走局域网 MJPEG/WebRTC，外网按需经隧道按需拉流；显式暴露镜头状态/隐私开关与采样指示。
+3. **长连与健康观测**：对 `rtsp://` / UVC 设备补齐断流指数退避重连，并将抓拍成功率、丢帧率与在线率接入 24h 可用性账本。
+
+### 8.2 智能小车（Mobile Robot）
+与桌面静态设备最大的本质差异在于**物理执行风险**与**移动弱网环境**，接入前必须固化以下硬约束：
+1. **固件级急停看门狗（Dead-man's Switch）**：绝不依赖云端下发 `stop`。底盘 MCU 只要超过 `300~500ms` 未收到有效控制心跳、Wi-Fi/WS 断开或避障/悬崖传感器触发，**本地立即 `vel=0` 急停**并给出声光告警。
+2. **决策面与控制面分层 + 硬限幅**：云端 Agent 仅下发高层任务或受限动作（强制携带最大速度、单次位移/时长上限、电量下限与地理/防撞护栏），底盘 PID、实时避障与紧急制动全部在 MCU 或车载中继本地闭环；高风险动作仍走审批护栏。
+3. **移动漫游与弱网容错**：跨 AP 漫游伴随 RSSI 剧烈波动和瞬时丢包，控制链路优先走本地低延迟轻量心跳（必要时车载中继直连底盘），低电量或弱信号时自动拒接巡航任务并原地安全待命/回充。
+
+### 8.3 分阶段演进路线（小步快跑）
+- **Step 1（底座泛化）**：泛化 `deviceOtaRouter.js` 支持多 `deviceKind / board` 路由与 OTA 分发；将 Hub 同步、健康上报、24h 可用性归因与中继蓝绿保活抽离为共享 `edge-relay-core`。
+- **Step 2（摄像头增强）**：为 `adapters/camera-device` 接入通用健康/可用性账本、LAN 本地视觉预筛钩子与按需实时预览流。
+- **Step 3（小车安全契约先行）**：先固化「MCU 急停看门狗 + 速度/时长/电量硬限幅 + OTA 双分区自检回滚」标准模板，再落地首台小车适配器。
+
+---
+
+## 9. 新 Edge 设备接入 Checklist（交付前必核）
+
+- [ ] **拓扑与热更新**：实时媒体/控制流走局域网中继 + 隧道兜底，热更新具备活跃度排空与长连接保护。
+- [ ] **固件与 OTA**：NVS 永存云端总入口、LAN 仅作带同网段校验的非阻塞加速缓存；支持 `sha256` 校验与双分区启动自检回滚。
 - [ ] **离线体验**：中继断云端有本地缓存语音/灯效；硬件断 Wi-Fi 有机身本地灯/屏/提示音。
-- [ ] **权限边界**：默认锁死 `readonly` 前台，写操作统一走异步审批派单，不用正则决定工具开关。
+- [ ] **权限与物理安全**：默认锁死 `readonly` 前台，写操作走异步审批派单；涉及物理移动/执行器（小车/云台）必须具备固件级超时急停看门狗与速度/时长硬限幅。
+- [ ] **隐私与端云协同**：摄像头类设备默认零后台上传、具备显式隐私态，高频视觉推理优先在 LAN 中继预筛后再交云端 VLM 复核。
 - [ ] **可观测性**：接入 24h 可用性账本（网络 vs 程序归因）、硬件健康字段与阶段耗时 P50/P90。
 - [ ] **防误触与稳定性**：移动端 360px 零溢出、分 Tab 导航、防误触关键控件、刷新保留滚动与折叠态。
