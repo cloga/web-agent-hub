@@ -16,6 +16,7 @@ import { isContinuousListen } from './playbackBargeIn.mjs';
 import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
+import { createNeteaseMusicClient } from './neteaseMusic.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
 import { redactLogText } from './logRing.mjs';
@@ -245,8 +246,14 @@ export function createGatewayDeviceSession({
     options, env, devices, visionBuffer, hardwareCtrl, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
     hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
   });
+  const neteaseMusic = options.neteaseMusic || createNeteaseMusicClient({
+    apiBaseUrl: options.neteaseApiUrl !== undefined ? options.neteaseApiUrl : env.STACKCHAN_NETEASE_API_URL,
+    ...(options.neteaseAuthFile || env.STACKCHAN_NETEASE_AUTH_FILE ? { authFile: options.neteaseAuthFile || env.STACKCHAN_NETEASE_AUTH_FILE } : {}),
+    ...(options.neteaseFetchImpl ? { fetchImpl: options.neteaseFetchImpl } : {}),
+    logger,
+  });
   const musicPlayer = options.musicPlayer || createMusicPlayer({
-    musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
+    musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
     ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
@@ -532,7 +539,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, speakerGaze,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer,
+    homework, musicPlayer, neteaseMusic,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection,

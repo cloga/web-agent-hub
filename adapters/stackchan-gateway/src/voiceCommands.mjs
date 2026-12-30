@@ -1,5 +1,6 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
+import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
   stripWakeWordPrefix,
@@ -247,6 +248,9 @@ export function parseLayer1VoiceCommand(transcript, {
     return { matched: true, command: 'voiceprint', type: 'voiceprint', action: 'enroll', name: enrollMatch[1].trim() };
   }
 
+  const musicQueryCmd = parseMusicQueryVoiceCommand(cleaned);
+  if (musicQueryCmd.matched) return musicQueryCmd;
+
   const smartCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive: false });
   if (smartCmd.matched) return smartCmd;
 
@@ -348,7 +352,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (cmd.action === 'play') {
-        const res = await musicPlayer.play({ deviceId: device?.id || '' });
+        const res = await musicPlayer.play({ deviceId: device?.id || '', ...(cmd.query ? { query: cmd.query } : {}) });
         const msg = res?.ok
           ? (res.track?.name ? `好的，为你播放 ${res.track.name}。` : '好的，开始播放音乐。')
           : `暂时无法播放音乐：${res?.error || '未找到可播放文件'}`;

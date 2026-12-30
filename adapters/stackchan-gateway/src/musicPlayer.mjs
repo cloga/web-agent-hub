@@ -318,6 +318,7 @@ function killChild(child) {
 
 export function createMusicPlayer({
   musicDir = process.env.STACKCHAN_MUSIC_DIR || DEFAULT_MUSIC_DIR,
+  neteaseMusic = null,
   audioFocus = null,
   devices = null,
   getTargetDevice = null,
@@ -337,7 +338,7 @@ export function createMusicPlayer({
   logger = console,
 } = {}) {
   const resolvedMusicDir = String(musicDir || DEFAULT_MUSIC_DIR).trim() || DEFAULT_MUSIC_DIR;
-  let state = 'idle', playlist = [], currentIndex = -1, currentTrack = null, targetDeviceId = '', activeDeviceId = '';
+  let state = 'idle', playlist = [], currentIndex = -1, remotePlaylist = [], remoteIndex = -1, currentTrack = null, targetDeviceId = '', activeDeviceId = '';
   let positionMs = 0, packetsSentTotal = 0, userPaused = false, lastError = '';
   let focusHandle = null, activeChild = null, activeUpstreamStream = null, activeAbort = null, activeRunId = 0, activeRunPromise = null;
 
@@ -437,22 +438,40 @@ export function createMusicPlayer({
       child.on?.('error', (err) => { streamError = err; });
       try {
         if (isRemote) {
-          const opened = await openValidatedPublicStream(currentTrack.input, { lookupImpl, httpImpl, httpsImpl, signal });
-          if (signal.aborted || runId !== activeRunId) {
-            if (opened.ok) { try { opened.stream?.destroy?.(); } catch { /* ignore */ } }
-            return;
+          let streamUrl = currentTrack.input;
+          if (currentTrack.source === 'netease' && currentTrack.songId && neteaseMusic?.resolveSongUrl && nowImpl() >= (currentTrack.urlExpiresAtMs || 0)) {
+            const refreshed = await neteaseMusic.resolveSongUrl(currentTrack.songId);
+            if (!refreshed.ok) {
+              streamError = new Error(refreshed.error || '刷新网易云播放链接失败');
+            } else {
+              const revalidated = await validatePublicStreamUrl(refreshed.url, { lookupImpl });
+              if (!revalidated.ok) {
+                streamError = new Error(revalidated.error);
+              } else {
+                currentTrack.input = revalidated.url;
+                currentTrack.urlExpiresAtMs = refreshed.expiresAtMs;
+                streamUrl = revalidated.url;
+              }
+            }
           }
-          if (!opened.ok) {
-            streamError = new Error(opened.error);
-          } else {
-            runUpstream = opened.stream;
-            activeUpstreamStream = opened.stream;
-            opened.stream.on?.('error', (err) => {
-              if (!signal.aborted && runId === activeRunId) streamError = err;
-              try { child.stdin?.end?.(); } catch { /* ignore */ }
-            });
-            child.once?.('close', () => { try { opened.stream?.destroy?.(); } catch { /* ignore */ } });
-            if (child.stdin) opened.stream.pipe(child.stdin);
+          if (!streamError) {
+            const opened = await openValidatedPublicStream(streamUrl, { lookupImpl, httpImpl, httpsImpl, signal });
+            if (signal.aborted || runId !== activeRunId) {
+              if (opened.ok) { try { opened.stream?.destroy?.(); } catch { /* ignore */ } }
+              return;
+            }
+            if (!opened.ok) {
+              streamError = new Error(opened.error);
+            } else {
+              runUpstream = opened.stream;
+              activeUpstreamStream = opened.stream;
+              opened.stream.on?.('error', (err) => {
+                if (!signal.aborted && runId === activeRunId) streamError = err;
+                try { child.stdin?.end?.(); } catch { /* ignore */ }
+              });
+              child.once?.('close', () => { try { opened.stream?.destroy?.(); } catch { /* ignore */ } });
+              if (child.stdin) opened.stream.pipe(child.stdin);
+            }
           }
         }
         if (!streamError) {
@@ -504,27 +523,65 @@ export function createMusicPlayer({
         await play({ index: currentIndex + 1, deviceId: targetDeviceId });
         return;
       }
+      if (!streamError && currentTrack?.source === 'netease' && remotePlaylist.length > 1 && remoteIndex >= 0 && remoteIndex + 1 < remotePlaylist.length) {
+        await stepRemotePlaylist(1, { deviceId: targetDeviceId });
+        return;
+      }
       resetToIdle('track_complete', { resetPosition: true });
     })();
     return { ok: true };
   }
 
-  async function play({ track = '', url = '', index = null, seekSec = 0, deviceId = '' } = {}) {
+  async function play({ track = '', url = '', query = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}) {
     if (deviceId) targetDeviceId = String(deviceId).trim();
     const device = resolveDevice(targetDeviceId);
     if (!device) return { ok: false, error: 'No connected StackChan device' };
 
-    if (url) {
+    const cleanQuery = String(query || '').trim();
+    const numericSongId = songId !== null && songId !== undefined && String(songId).trim() !== '' ? Number(songId) : null;
+
+    if (cleanQuery || (Number.isInteger(numericSongId) && numericSongId > 0)) {
+      if (!neteaseMusic || typeof neteaseMusic.isEnabled !== 'function' || !neteaseMusic.isEnabled()) {
+        return { ok: false, error: '网易云在线音乐服务未启用' };
+      }
+      let resolvedTrack;
+      if (cleanQuery) {
+        const res = await neteaseMusic.searchAndResolve(cleanQuery);
+        if (!res.ok) return { ok: false, error: res.error || '未找到可播放的网易云歌曲' };
+        resolvedTrack = res.track;
+        remotePlaylist = Array.isArray(res.candidates) ? res.candidates : [];
+        remoteIndex = Number.isInteger(res.candidateIndex) ? res.candidateIndex : 0;
+      } else {
+        const res = await neteaseMusic.resolveSongUrl(numericSongId);
+        if (!res.ok) return { ok: false, error: res.error || '获取网易云歌曲播放链接失败' };
+        resolvedTrack = {
+          kind: 'url',
+          source: 'netease',
+          songId: numericSongId,
+          name: String(trackName || '').trim() || `网易云歌曲 #${numericSongId}`,
+          input: res.url,
+          urlExpiresAtMs: res.expiresAtMs,
+        };
+      }
+      const validated = await validatePublicStreamUrl(resolvedTrack.input, { lookupImpl });
+      if (!validated.ok) return { ok: false, error: validated.error };
+      currentTrack = { ...resolvedTrack, input: validated.url };
+      currentIndex = -1;
+    } else if (url) {
       const validated = await validatePublicStreamUrl(url, { lookupImpl });
       if (!validated.ok) return { ok: false, error: validated.error };
-      currentTrack = { kind: 'url', name: validated.hostname, input: validated.url };
+      currentTrack = { kind: 'url', name: String(trackName || '').trim() || validated.hostname, input: validated.url };
       currentIndex = -1;
+      remotePlaylist = [];
+      remoteIndex = -1;
     } else if (track) {
       const resolved = resolveSafeMusicTrackPath(resolvedMusicDir, track);
       if (!resolved.ok) return { ok: false, error: resolved.error };
       playlist = listLocalTracks(resolvedMusicDir);
       currentIndex = playlist.findIndex((t) => t.filePath === resolved.filePath);
       currentTrack = { kind: 'local', name: resolved.name, input: resolved.filePath, relativePath: resolved.relativePath };
+      remotePlaylist = [];
+      remoteIndex = -1;
     } else {
       playlist = listLocalTracks(resolvedMusicDir);
       if (playlist.length === 0) return { ok: false, error: `No playable audio files found in ${resolvedMusicDir}` };
@@ -534,6 +591,8 @@ export function createMusicPlayer({
       currentIndex = pickedIdx;
       const picked = playlist[pickedIdx];
       currentTrack = { kind: 'local', name: picked.name, input: picked.filePath, relativePath: picked.relativePath };
+      remotePlaylist = [];
+      remoteIndex = -1;
     }
 
     userPaused = false;
@@ -578,7 +637,23 @@ export function createMusicPlayer({
     return started.ok ? { ok: true, ...getStatus() } : started;
   }
 
+  async function stepRemotePlaylist(delta, { deviceId = '' } = {}) {
+    if (remotePlaylist.length === 0) return { ok: false, error: '没有可切换的在线歌曲列表' };
+    const len = remotePlaylist.length;
+    for (let step = 1; step <= len; step += 1) {
+      const idx = ((remoteIndex >= 0 ? remoteIndex : 0) + delta * step + len * 10) % len;
+      const song = remotePlaylist[idx];
+      if (!song?.id) continue;
+      const res = await play({ songId: song.id, trackName: song.name, deviceId: deviceId || targetDeviceId });
+      if (res.ok) { remoteIndex = idx; return res; }
+    }
+    return { ok: false, error: '列表中的候选歌曲均无法播放' };
+  }
+
   const stepPlaylist = (delta, { deviceId = '' } = {}) => {
+    if (currentTrack?.source === 'netease' && remotePlaylist.length > 1) {
+      return stepRemotePlaylist(delta, { deviceId });
+    }
     playlist = listLocalTracks(resolvedMusicDir);
     if (playlist.length === 0) return { ok: false, error: `No playable audio files found in ${resolvedMusicDir}` };
     const idx = currentIndex >= 0 ? (currentIndex + delta + playlist.length) % playlist.length : 0;
@@ -610,8 +685,15 @@ export function createMusicPlayer({
     const tracks = listLocalTracks(resolvedMusicDir).map(({ index, name, relativePath }) => ({ index, name, relativePath }));
     return {
       ok: true, state, active: isActive(), userPaused, musicDir: resolvedMusicDir, positionMs, packetsSent: packetsSentTotal,
-      track: currentTrack ? { kind: currentTrack.kind, name: currentTrack.name, ...(currentTrack.relativePath ? { relativePath: currentTrack.relativePath } : {}) } : null,
+      track: currentTrack ? {
+        kind: currentTrack.kind,
+        name: currentTrack.name,
+        ...(currentTrack.source ? { source: currentTrack.source } : {}),
+        ...(currentTrack.songId ? { songId: currentTrack.songId } : {}),
+        ...(currentTrack.relativePath ? { relativePath: currentTrack.relativePath } : {}),
+      } : null,
       trackIndex: currentIndex, tracks, lastError: lastError || null,
+      netease: neteaseMusic && typeof neteaseMusic.getAuthStatus === 'function' ? neteaseMusic.getAuthStatus() : { enabled: false },
     };
   }
 
