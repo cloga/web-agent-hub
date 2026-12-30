@@ -136,9 +136,77 @@
     return { ...list.at(-1), turnId: turnId || list.at(-1).turnId || '', tools, totalCount: Math.max(totalCount, tools.length), ...(steered.size ? { steeredTurnIds: [...steered] } : {}) };
   }
 
+  function syncLiveStatusProgress(status, {
+    stream, hostOnline = true, hasPendingGate = false, waiting = false, waitingVisual = false,
+    now = Date.now(), formatTurnDuration,
+  } = {}) {
+    let latestStep = null;
+    if (stream && !stream.queued && !stream.awaiting && !stream.unsynced && hostOnline !== false && !hasPendingGate) {
+      const tools = Array.isArray(stream.tools) ? stream.tools : [];
+      const total = Math.max(Number(stream.totalCount) || 0, tools.length);
+      const runningStep = [...tools].reverse().find((step) => step && step.status === 'running');
+      if (runningStep) {
+        const rawLabel = executionStepLabel(runningStep).trim();
+        if (rawLabel) {
+          const ordinal = Number.isSafeInteger(runningStep.ordinal) && runningStep.ordinal > 0 ? runningStep.ordinal : total;
+          const text = `${total > 1 && ordinal > 0 ? `第 ${ordinal} 步：` : ''}${rawLabel}`;
+          latestStep = { text, running: true, stepStartedAt: executionStepAt(runningStep.at) || (stream.lastProgressAt > 0 ? stream.lastProgressAt : 0), total };
+        }
+      } else {
+        const lastStep = tools.length ? tools[tools.length - 1] : null;
+        const lastLabel = executionStepLabel(lastStep).trim();
+        if (lastLabel) {
+          const ordinal = Number.isSafeInteger(lastStep?.ordinal) && lastStep.ordinal > 0 ? lastStep.ordinal : total;
+          latestStep = { text: `${total > 1 && ordinal > 0 ? `最近（第 ${ordinal} 步）：` : '最近：'}${lastLabel}`, running: false, stepStartedAt: 0, total };
+        } else {
+          const hint = typeof stream.tool === 'string' ? stream.tool.trim() : '';
+          if (hint && !window.LiveStreamTimeline?.isAlertEcho?.(hint, stream.runawayAlert)) {
+            latestStep = { text: hint, running: false, stepStartedAt: 0, total };
+          }
+        }
+      }
+    }
+    let latestStepEl = status.querySelector('[data-live-latest-step]');
+    if (!latestStepEl) {
+      latestStepEl = document.createElement('span');
+      latestStepEl.className = 'activity-latest-step';
+      latestStepEl.dataset.liveLatestStep = '1';
+      latestStepEl.hidden = true;
+      const roleStatus = status.querySelector('[role="status"]');
+      if (roleStatus) roleStatus.after(latestStepEl);
+      else status.appendChild(latestStepEl);
+    }
+    const stepText = latestStep?.text || '';
+    if (latestStepEl.textContent !== stepText) latestStepEl.textContent = stepText;
+    if (stepText) latestStepEl.title = stepText;
+    else latestStepEl.removeAttribute('title');
+    latestStepEl.hidden = !stepText;
+
+    let stepElapsedEl = status.querySelector('[data-live-step-elapsed]');
+    if (!stepElapsedEl) {
+      stepElapsedEl = document.createElement('span');
+      stepElapsedEl.className = 'turn-step-elapsed';
+      stepElapsedEl.dataset.liveStepElapsed = '1';
+      stepElapsedEl.title = '当前执行步骤已用时间';
+      stepElapsedEl.hidden = true;
+      const freshness = status.querySelector('[data-live-freshness]');
+      if (freshness) freshness.before(stepElapsedEl);
+      else status.appendChild(stepElapsedEl);
+    }
+    const stepStart = !waiting && !waitingVisual && latestStep?.running ? Number(latestStep.stepStartedAt || 0) : 0;
+    const stepMs = stepStart > 0 ? Math.max(0, now - stepStart) : 0;
+    const totalMs = Number(stream?.startedAt) > 0 ? Math.max(0, now - Number(stream.startedAt)) : 0;
+    const showStepElapsed = stepMs >= 1000 && (latestStep.total >= 2 || Math.abs(totalMs - stepMs) >= 2000);
+    const stepElapsedText = showStepElapsed && typeof formatTurnDuration === 'function'
+      ? `当前步 ${formatTurnDuration(stepMs, { live: true })}` : '';
+    if (stepElapsedEl.textContent !== stepElapsedText) stepElapsedEl.textContent = stepElapsedText;
+    stepElapsedEl.hidden = !stepElapsedText;
+    status.classList.toggle('is-tooling', Boolean(!waitingVisual && latestStep?.running));
+  }
+
   window.HubExecutionTrace = Object.freeze({
     EXECUTION_TRACE_LIMIT, executionStepLabel, executionStepAt, normalizeExecutionStep, formatExecutionStepTime,
     traceCount, hasExecutionEvidence, mergeStreamTextWithProgress, appendExecutionStep, snapshotToolHint,
-    mergeIdentifiedTrace, restoreExecutionTrace, combineExecutionTraces,
+    mergeIdentifiedTrace, restoreExecutionTrace, combineExecutionTraces, syncLiveStatusProgress,
   });
 })();

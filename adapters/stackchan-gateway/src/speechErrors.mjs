@@ -297,6 +297,22 @@ export function formatTurnError(err, { sessionId = '', hostId = '' } = {}) {
   };
 }
 
+export function toStreamError(err, res, fallbackProvider) {
+  if (err instanceof Error) {
+    if (!err.provider && fallbackProvider) err.provider = fallbackProvider;
+    return err;
+  }
+  const detail = String(res?.error || res?.reason || err || 'Streaming ASR failed').trim();
+  const e = new Error(detail);
+  const code = String(res?.errorCode || res?.code || '').trim();
+  if (code) e.code = code;
+  if (res?.status !== undefined && res?.status !== null && Number.isFinite(Number(res.status))) e.status = Number(res.status);
+  if (res?.upstreamStatus !== undefined && res?.upstreamStatus !== null && Number.isFinite(Number(res.upstreamStatus))) e.upstreamStatus = Number(res.upstreamStatus);
+  if (res?.hint) e.hint = String(res.hint);
+  e.provider = String(res?.provider || fallbackProvider || '').trim().toLowerCase().replace(/-ws$/, '');
+  return e;
+}
+
 export function syncDiagnosticsLastError(lastDiagnostics) {
   if (!lastDiagnostics || typeof lastDiagnostics !== 'object') return '';
   const next = lastDiagnostics.lastSttError?.summary

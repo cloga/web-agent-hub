@@ -4777,6 +4777,27 @@ body.msg-sheet-open {
   white-space: nowrap;
 }
 
+.activity-latest-step {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.activity-latest-step::before {
+  content: '·';
+  margin-inline-end: 6px;
+  opacity: 0.6;
+}
+
+.activity-status.is-tooling .activity-pulse {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 .live-turn-prompt-ref {
   align-self: flex-start;
   margin-top: 4px;
@@ -4827,6 +4848,7 @@ button.live-turn-prompt-ref:focus-visible {
 
 .turn-elapsed,
 .turn-wait-duration,
+.turn-step-elapsed,
 .turn-freshness-meta {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -4835,6 +4857,14 @@ button.live-turn-prompt-ref:focus-visible {
   color: var(--text-muted);
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.turn-step-elapsed {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
 }
 
 .turn-freshness-meta {
