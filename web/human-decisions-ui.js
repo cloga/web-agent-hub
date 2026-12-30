@@ -359,7 +359,12 @@
     const card = makeNode('article', `hd-card is-${status}`);
     card.setAttribute('data-decision-id', decisionId);
     card.appendChild(makeNode('h3', 'hd-card-title', decision.title || '待确认事项'));
-    if (decision.summary) card.appendChild(makeNode('p', 'hd-card-summary', String(decision.summary)));
+    if (decision.summary) {
+      const summaryText = String(decision.summary);
+      const summaryEl = makeNode('p', 'hd-card-summary', summaryText);
+      if (summaryText.length > 120) summaryEl.setAttribute('title', summaryText);
+      card.appendChild(summaryEl);
+    }
     const meta = makeNode('div', 'hd-card-meta');
     if (decision.category) meta.appendChild(makeNode('span', 'hd-chip', String(decision.category)));
     if (isSafeHttpsUrl(decision.prUrl)) {

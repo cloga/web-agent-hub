@@ -9,7 +9,8 @@ const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { isInternalWorkOrder } = require('./workOrderInbox');
+const { isInternalWorkOrder, buildDecisionBrief } = require('./workOrderInbox');
+const { cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
 const { canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
 
 const MAX_WO_CONTAINERS = 30;
@@ -136,6 +137,124 @@ function isInactiveWorkOrder(wo) {
   return ['stopped', 'cancelled', 'canceled', 'archived', 'superseded', 'closed'].includes(st);
 }
 
+function normalizeSummaryCompare(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[\s*_`~#>\[\]()（）【】「」：:，,。.!！?？-]+/g, '')
+    .trim();
+}
+
+function orderedWorkOrderNodes(wo) {
+  const nodes = wo?.nodes && typeof wo.nodes === 'object' ? wo.nodes : {};
+  const targets = Array.isArray(wo?.targets) ? wo.targets : [];
+  const targetHostIds = Array.isArray(wo?.targetHostIds) ? wo.targetHostIds : [];
+  const preferredIds = [targets[0]?.hostId, wo?.targetHostId, targetHostIds[0]].filter(Boolean);
+  const seen = new Set();
+  const ordered = [];
+  for (const id of [...preferredIds, ...Object.keys(nodes)]) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (nodes[id] && typeof nodes[id] === 'object') ordered.push(nodes[id]);
+  }
+  return ordered;
+}
+
+function extractCriteriaOverview(wo, skipTitle = '', maxLen = 180) {
+  const rawList = Array.isArray(wo?.acceptanceCriteria) ? wo.acceptanceCriteria : [];
+  const functional = [];
+  const fallback = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed || /^deliveryContract\s*:/i.test(trimmed)) continue;
+    const cleaned = cleanReadableSummaryText(trimmed, { skipTitle, maxLen: 140 });
+    if (!cleaned) continue;
+    if (/^(?:遵循\s*AGENTS\.md|follow\s+AGENTS\.md)/i.test(cleaned)) fallback.push(cleaned);
+    else functional.push(cleaned);
+  }
+  const chosen = functional.length > 0 ? functional : fallback;
+  if (chosen.length === 0) return '';
+  return cleanReadableSummaryText(chosen.slice(0, 2).join('；'), { skipTitle, maxLen });
+}
+
+function extractWorkOrderNodePreview(wo, skipTitle = '', maxLen = 180) {
+  const directCandidates = [
+    wo?.resultSummary,
+    wo?.resultPreview,
+    typeof wo?.summary === 'string' ? wo.summary : wo?.summary?.text,
+    ...(Array.isArray(wo?.targets) ? wo.targets.map((t) => t?.summary) : []),
+  ];
+  for (const raw of directCandidates) {
+    if (typeof raw !== 'string' || !raw.trim() || /^\s*\[WORK_ORDER_BLOCKED\]/i.test(raw)) continue;
+    const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+    if (cleaned) return cleaned;
+  }
+  for (const node of orderedWorkOrderNodes(wo)) {
+    for (const raw of [node.latestAppendPreview, node.resultPreview]) {
+      if (typeof raw !== 'string' || !raw.trim() || /^\s*\[WORK_ORDER_BLOCKED\]/i.test(raw)) continue;
+      const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function extractWorkOrderDecisionReason(wo, pendingDecision, skipTitle = '', maxLen = 135) {
+  const nodes = orderedWorkOrderNodes(wo);
+  const blockedPreviews = [];
+  for (const raw of [wo?.resultPreview, ...nodes.flatMap((n) => [n?.latestAppendPreview, n?.resultPreview])]) {
+    if (typeof raw === 'string' && /^\s*\[WORK_ORDER_BLOCKED\]/i.test(raw)) blockedPreviews.push(raw);
+  }
+  const explicit = [
+    pendingDecision?.reason,
+    wo?.failureReason,
+    wo?.blockedReason,
+    wo?.escalationMeta?.whyNotSelfHealable,
+    wo?.triageReason,
+    wo?.error,
+    ...nodes.map((n) => n?.error),
+    ...blockedPreviews,
+  ];
+  for (const raw of explicit) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+    if (cleaned) return cleaned;
+  }
+  const brief = buildDecisionBrief(wo);
+  if (brief?.whatHappened) {
+    return cleanReadableSummaryText(brief.whatHappened, { skipTitle, maxLen });
+  }
+  return '';
+}
+
+function joinDecisionSentences(partA, partB, maxLen = 320) {
+  const a = cleanReadableSummaryText(partA, { maxLen });
+  const b = cleanReadableSummaryText(partB, { maxLen });
+  if (!a) return b;
+  if (!b) return a;
+  const na = normalizeSummaryCompare(a);
+  const nb = normalizeSummaryCompare(b);
+  if (!na || nb.includes(na)) return b;
+  if (!nb || na.includes(nb)) return a;
+  const sep = /[。！？.!?…]$/.test(a) ? ' ' : '。 ';
+  return cleanReadableSummaryText(`${a}${sep}${b}`, { maxLen });
+}
+
+function buildWorkOrderDecisionSummary(wo, woTitle, pendingDecision = null) {
+  const explicitDesc = cleanReadableSummaryText(
+    pendingDecision?.summary || pendingDecision?.prompt || '',
+    { skipTitle: woTitle, maxLen: 170 },
+  );
+  const promptDesc = extractWorkOrderPromptPreview(wo?.promptPreview || wo?.prompt || '', woTitle, 170);
+  const nodeDesc = extractWorkOrderNodePreview(wo, woTitle, 170);
+  const criteriaDesc = extractCriteriaOverview(wo, woTitle, 170);
+  const whatItDoes = explicitDesc || promptDesc || nodeDesc || criteriaDesc;
+  const whyDecision = extractWorkOrderDecisionReason(wo, pendingDecision, woTitle, 135);
+  const combined = joinDecisionSentences(whatItDoes, whyDecision, 320);
+  if (combined) return combined;
+  return pendingDecision ? '工单等待你拍板确认' : '工单等待你确认下一步操作。';
+}
+
 function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   if (isInactiveWorkOrder(wo)) return [];
   const woId = cleanText(wo.workOrderId || wo.id || '', 80);
@@ -157,10 +276,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
       const hint = `${d.type || ''} ${d.category || ''} ${d.reason || ''} ${d.title || ''}`;
       const category = (awaitingL3 || /l3|merge/i.test(hint)) ? 'l3_merge' : 'other';
       const title = cleanText(d.title || woTitle, 120) || woTitle;
-      const summary = cleanText(
-        d.summary || d.reason || d.prompt || wo.resultSummary || wo.resultPreview || '工单等待你拍板确认',
-        400,
-      );
+      const summary = buildWorkOrderDecisionSummary(wo, title, d);
       const prMeta = extractPrMeta(wo, d);
       out.push({
         id: `wo_dec_${woId}_${dId}`.slice(0, 120),
@@ -185,11 +301,15 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   const needsHuman = awaitingL3 || wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
   if (!needsHuman) return [];
 
-  const summary = cleanText(
-    wo.failureReason || wo.blockedReason || wo.resultSummary || wo.resultPreview || `工单状态：${woStatus || '待人工决策'}`,
-    400,
+  const summary = buildWorkOrderDecisionSummary(wo, woTitle, null);
+  const explicitL3Signal = `${woTitle} ${wo.failureReason || ''} ${wo.blockedReason || ''}`;
+  const isL3 = Boolean(
+    awaitingL3
+    || wo.riskTier === 'L3'
+    || wo.deliveryEvidence?.riskTier === 'L3'
+    || wo.escalationMeta?.blockerCategory === 'l3_human_approval'
+    || /l3|merge/i.test(explicitL3Signal),
   );
-  const isL3 = Boolean(awaitingL3 || wo.riskTier === 'L3' || /l3|merge/i.test(`${woTitle} ${summary}`));
   const category = isL3 ? 'l3_merge' : 'other';
   const prMeta = extractPrMeta(wo);
   out.push({

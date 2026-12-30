@@ -1811,3 +1811,157 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
   assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_2'), false);
   assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_3'), true);
 });
+
+test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions instead of raw status fallbacks (#1335)', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const now = Date.parse('2026-12-30T12:50:00.000Z');
+  const fullSha = 'fec6981a5f4b803e8f043e659434bdb3f95cdbbf';
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+
+  const newL3Full = {
+    workOrderId: 'wo_l3_new',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'feat(stackchan): render low-intrusion Wi-Fi RSSI & connection badge on device sc',
+    status: 'completed',
+    riskTier: 'L3',
+    pendingHumanApproval: true,
+    mergeState: { status: 'awaiting_l3_approval', headSha: fullSha, prNumber: 1325 },
+    prNumber: 1325,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1325',
+    headSha: fullSha,
+    prompt: [
+      '[Super Master 直派执行指令]',
+      '<work_order_context>来源会话：Super Master</work_order_context>',
+      '<permission_boundary>禁止越权</permission_boundary>',
+      '<task_instruction>',
+      '在 `cloga/web-agent-hub` 中为 StackChan 屏幕实现低侵入的 **Wi-Fi 信号强度（0–4 格 + RSSI）与连接状态角标显示**，兼顾设备主屏与伴随屏（`/stage`），零额外轮询。',
+      '',
+      '### 架构选型依据',
+      '- 使用 token=ghp_supersecret1234567890abcd 测试脱敏。',
+      '</task_instruction>',
+    ].join('\n'),
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'completed',
+        latestAppendPreview: '[PR #1325](https://github.com/cloga/web-agent-hub/pull/1325) 的返工提交 [`fec6981a`](https://github.com/cloga/web-agent-hub/commit/fec6981a) 已提交复审。两项 P1 均已修复。',
+      },
+    },
+    updatedAt: new Date(now - 1000).toISOString(),
+  };
+
+  // Simulate an already-persisted legacy summary row without prompt/promptPreview
+  const legacyL3Summary = {
+    workOrderId: 'wo_l3_legacy',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'feat(stackchan): render low-intrusion Wi-Fi RSSI & connection badge on device sc',
+    status: 'completed',
+    pendingHumanApproval: true,
+    mergeState: { status: 'awaiting_l3_approval', headSha: fullSha, prNumber: 1325 },
+    prNumber: 1325,
+    headSha: fullSha,
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'completed',
+        latestAppendPreview: '[PR #1325](https://github.com/cloga/web-agent-hub/pull/1325) 的返工提交 [`fec6981a`](https://github.com/cloga/web-agent-hub/commit/fec6981a) 已提交复审。两项 P1 均已修复：角标按实际字体尺寸布局，空闲时断网告警不再隐藏离线态。',
+      },
+    },
+    updatedAt: new Date(now - 2000).toISOString(),
+  };
+
+  // Blocked order whose node preview starts with [WORK_ORDER_BLOCKED] and mentions "merge", with functional acceptanceCriteria + escalationMeta
+  const blockedOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_blocked_doa',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: '[自治改派] feat(stackchan): add dual-mic DOA telemetry, gaze arbitration, manifest p',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: {
+      blockerCategory: 'interactive_auth',
+      whyNotSelfHealable: '受控 GitHub OAuth 缺少 workflow scope，推送 .github/workflows/build-stackchan-firmware.yml 被拒（Authorization: Bearer sk-live-secret99999999）。',
+    },
+    acceptanceCriteria: [
+      'deliveryContract: pr_merged #1319 abcdef1234567890abcdef1234567890abcdef12',
+      '新增双麦 DOA 遥测与语音/视觉转头仲裁能力，并把固件清单溯源写入缓存',
+    ],
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'blocked',
+        resultPreview: '[WORK_ORDER_BLOCKED]\n\n等待补充 workflow 权限后再推送并 merge。',
+      },
+    },
+    updatedAt: new Date(now - 3000).toISOString(),
+  });
+
+  // Order with only raw [WORK_ORDER_BLOCKED] node preview (no escalationMeta/error) + criteria
+  const rawBlockedOnly = {
+    workOrderId: 'wo_raw_blocked',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'Raw blocked task',
+    status: 'blocked',
+    acceptanceCriteria: ['为副屏增加离线兜底提示'],
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'blocked',
+        resultPreview: '[WORK_ORDER_BLOCKED]\n\n需要人工完成宿主机二次验证后才能继续。',
+      },
+    },
+    updatedAt: new Date(now - 4000).toISOString(),
+  };
+
+  const summarizedNewL3 = buildWorkOrderListSummary(newL3Full);
+  assert.ok(summarizedNewL3.promptPreview, 'buildWorkOrderListSummary should persist promptPreview');
+  assert.doesNotMatch(summarizedNewL3.promptPreview, /work_order_context|permission_boundary|架构选型依据|ghp_supersecret/);
+  assert.match(summarizedNewL3.promptPreview, /Wi-Fi 信号强度/);
+
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders(roomId) {
+      return roomId === 's_chief' ? [summarizedNewL3, legacyL3Summary, blockedOrder, rawBlockedOnly] : [];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+  assert.equal(derived.length, 4);
+
+  const dNew = derived.find((d) => d.workOrderId === 'wo_l3_new');
+  assert.equal(dNew.category, 'l3_merge');
+  assert.doesNotMatch(dNew.summary, /工单状态：completed/);
+  assert.match(dNew.summary, /Wi-Fi 信号强度/);
+  assert.match(dNew.summary, /PR #1325/);
+  assert.doesNotMatch(dNew.summary, /ghp_supersecret|https:\/\/github\.com/);
+
+  const dLegacy = derived.find((d) => d.workOrderId === 'wo_l3_legacy');
+  assert.equal(dLegacy.category, 'l3_merge');
+  assert.doesNotMatch(dLegacy.summary, /工单状态：completed|https:\/\/github\.com|\[PR #1325\]/);
+  assert.match(dLegacy.summary, /角标按实际字体尺寸布局/);
+
+  const dBlocked = derived.find((d) => d.workOrderId === 'wo_blocked_doa');
+  assert.equal(dBlocked.category, 'other', 'non-L3 blocked order must not turn into l3_merge just because node prose mentions merge');
+  assert.doesNotMatch(dBlocked.summary, /工单状态：blocked|deliveryContract|sk-live-secret/);
+  assert.match(dBlocked.summary, /双麦 DOA 遥测/);
+  assert.match(dBlocked.summary, /workflow scope/);
+
+  const dRawBlocked = derived.find((d) => d.workOrderId === 'wo_raw_blocked');
+  assert.match(dRawBlocked.summary, /为副屏增加离线兜底提示/);
+  assert.match(dRawBlocked.summary, /需要人工完成宿主机二次验证/);
+  assert.doesNotMatch(dRawBlocked.summary, /\[WORK_ORDER_BLOCKED\]|工单状态：blocked/);
+});

@@ -1172,4 +1172,41 @@ test('HumanDecisionsUi.bindAppNavigation recovers cleanly on dual network failur
   }
 });
 
+test('HumanDecisionsUi renders 1-2 sentence descriptions up to 5 lines and sets title tooltip only for long summaries (#1335)', async () => {
+  const css = fs.readFileSync(path.join(root, 'web', 'human-decisions-ui.css'), 'utf8');
+  assert.match(css, /\.hd-card-summary\s*\{[^}]*-webkit-line-clamp:\s*5\s*;/s);
+
+  const longSummary = '在 cloga/web-agent-hub 中为 StackChan 屏幕实现低侵入的 Wi-Fi 信号强度（0–4 格 + RSSI）与连接状态角标显示，兼顾设备主屏与伴随屏（/stage），零额外网络轮询与语音延迟影响。 PR #1325 命中 L3 风险，等待人工批准。';
+  const shortSummary = 'PR #101 命中 L3 风险，等待人工批准。';
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return {
+        ok: true,
+        async json() {
+          return {
+            ok: true,
+            pendingCount: 2,
+            decisions: [
+              { decisionId: 'dec_long', status: 'pending', category: 'l3_merge', title: 'Wi-Fi badge PR #1325', summary: longSummary, options: [] },
+              { decisionId: 'dec_short', status: 'pending', category: 'l3_merge', title: 'PR #101', summary: shortSummary, options: [] },
+            ],
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const longEl = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_long')[0]
+    .findAll((n) => n.classList.contains('hd-card-summary'))[0];
+  const shortEl = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_short')[0]
+    .findAll((n) => n.classList.contains('hd-card-summary'))[0];
+  assert.equal(longEl.textContent, longSummary);
+  assert.equal(longEl.getAttribute('title'), longSummary);
+  assert.equal(shortEl.textContent, shortSummary);
+  assert.equal(shortEl.getAttribute('title'), null);
+});
+
 
