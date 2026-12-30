@@ -169,7 +169,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -313,7 +313,7 @@ export function createStackChanGateway(options = {}) {
 
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, stage: stageFacade, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
@@ -382,6 +382,7 @@ export function createStackChanGateway(options = {}) {
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     musicControl: musicPlayer.control, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
+    tvPlayVideo: tvVideoRouter.playVideo,
     musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,
     musicAssistantPlay: musicAssistant.playMedia, musicAssistantControl: musicAssistant.controlPlayer,
     neteaseStatus: () => ({ ok: true, auth: neteaseMusic.getAuthStatus() }),

@@ -4,6 +4,7 @@ export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'smart_home_list',
   'smart_home_control',
   'music_control',
+  'tv_play_video',
 ]);
 
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
@@ -688,6 +689,46 @@ export function buildGlobalConnectorTools(bridge, {
           pollIntervalMs: commandPollIntervalMs,
           signal,
           timeoutError: 'Timed out waiting for music_control result.',
+        });
+      },
+    },
+    {
+      name: 'tv_play_video',
+      description: 'Play video on TV via unified A+B router: Route A casts public Bilibili/YouTube/direct video streams to DLNA media_player, and Route B launches allowlisted Android TV apps (bilibili/tencent/iqiyi/youku/youtube) via Home Assistant ADB with automatic fallback.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          query: { type: 'string', description: 'Video search query or title (e.g. 航拍中国).' },
+          url: { type: 'string', description: 'Optional public HTTP(S) video page or direct mp4/m3u8 URL.' },
+          app: { type: 'string', enum: ['bilibili', 'tencent', 'iqiyi', 'youku', 'youtube'], description: 'Optional allowlisted Android TV app to launch via ADB.' },
+          mode: { type: 'string', enum: ['auto', 'dlna', 'adb'], description: 'Routing mode: auto (default, DLNA with ADB fallback), dlna, or adb.' },
+          source: { type: 'string', enum: ['auto', 'ytdlp', 'bilibili', 'youtube'], description: 'Optional yt-dlp search source preference.' },
+          playerEntityId: { type: 'string', description: 'Optional explicit Home Assistant DLNA media_player entity_id.' },
+          adbEntityId: { type: 'string', description: 'Optional explicit Home Assistant Android TV ADB entity_id.' },
+          deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
+        },
+      },
+      async execute({ query = '', url = '', app = '', mode = '', source = '', playerEntityId = '', adbEntityId = '', deviceId = '' } = {}) {
+        notify(`电视投屏/播放视频（${app || query || url || 'auto'}）…`);
+        const payload = {
+          ...(query ? { query: String(query).trim() } : {}),
+          ...(url ? { url: String(url).trim() } : {}),
+          ...(app ? { app: String(app).trim().toLowerCase() } : {}),
+          ...(mode ? { mode: String(mode).trim().toLowerCase() } : {}),
+          ...(source ? { source: String(source).trim().toLowerCase() } : {}),
+          ...(playerEntityId ? { playerEntityId: String(playerEntityId).trim() } : {}),
+          ...(adbEntityId ? { adbEntityId: String(adbEntityId).trim() } : {}),
+        };
+        return dispatchAndWaitConnectorCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'tv_play_video',
+          payload,
+          timeoutMs: commandWaitTimeoutMs,
+          pollIntervalMs: commandPollIntervalMs,
+          signal,
+          timeoutError: 'Timed out waiting for tv_play_video result.',
         });
       },
     },

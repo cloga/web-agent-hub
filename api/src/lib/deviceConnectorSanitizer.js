@@ -13,6 +13,7 @@ const CONNECTOR_COMMAND_ACTIONS = new Set([
   'music_assistant_players',
   'music_assistant_play',
   'music_assistant_control',
+  'tv_play_video',
 ]);
 
 const NETEASE_AUTH_MUTATION_ACTIONS = new Set([
@@ -34,6 +35,10 @@ const KID_BLOCKED_SMART_HOME_DOMAINS = new Set([
 const ALLOWED_MUSIC_ACTIONS = new Set(['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status']);
 const ALLOWED_MUSIC_SOURCES = new Set(['auto', 'netease', 'ytdlp', 'bilibili', 'youtube']);
 const ALLOWED_MA_CONTROL_ACTIONS = new Set(['play', 'pause', 'stop', 'next', 'previous']);
+const ALLOWED_TV_MODES = new Set(['auto', 'dlna', 'adb']);
+const ALLOWED_TV_APPS = new Set(['bilibili', 'tencent', 'iqiyi', 'youku', 'youtube']);
+const ALLOWED_TV_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
+const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
@@ -278,6 +283,51 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     clean.action = maAction;
     return { ok: true, payload: clean };
   }
+  if (action === 'tv_play_video') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const query = cleanText(src.query, 512);
+    const url = src.url !== undefined && src.url !== '' ? sanitizeHttpUrl(src.url, { maxLen: 1024, stripQuery: false }) : '';
+    if (src.url !== undefined && src.url !== '' && !url) {
+      return { ok: false, error: 'Invalid url.' };
+    }
+    let app = '';
+    if (src.app !== undefined && src.app !== '') {
+      app = cleanText(src.app, 32).toLowerCase();
+      if (!ALLOWED_TV_APPS.has(app)) {
+        return { ok: false, error: 'tv_play_video app must be one of: bilibili, tencent, iqiyi, youku, youtube.' };
+      }
+    }
+    if (!query && !url && !app) {
+      return { ok: false, error: 'tv_play_video requires query, url, or app.' };
+    }
+    if (query) clean.query = query;
+    if (url) clean.url = url;
+    if (app) clean.app = app;
+    if (src.mode !== undefined && src.mode !== '') {
+      const mode = cleanText(src.mode, 16).toLowerCase();
+      if (!ALLOWED_TV_MODES.has(mode)) {
+        return { ok: false, error: 'tv_play_video mode must be one of: auto, dlna, adb.' };
+      }
+      clean.mode = mode;
+    }
+    if (src.source !== undefined && src.source !== '') {
+      const tvSource = cleanText(src.source, 32).toLowerCase();
+      if (!ALLOWED_TV_SOURCES.has(tvSource)) {
+        return { ok: false, error: 'tv_play_video source must be one of: auto, ytdlp, bilibili, youtube.' };
+      }
+      clean.source = tvSource;
+    }
+    if (src.playerEntityId !== undefined && src.playerEntityId !== '') {
+      const playerEntityId = cleanText(src.playerEntityId, 120).toLowerCase();
+      if (playerEntityId) clean.playerEntityId = playerEntityId;
+    }
+    if (src.adbEntityId !== undefined && src.adbEntityId !== '') {
+      const adbEntityId = cleanText(src.adbEntityId, 120).toLowerCase();
+      if (adbEntityId) clean.adbEntityId = adbEntityId;
+    }
+    return { ok: true, payload: clean };
+  }
   return { ok: true, payload: out };
 }
 
@@ -381,6 +431,17 @@ function sanitizeConnectorResultFields(action, inner) {
     out = {
       ...(inner.playerId ? { playerId: cleanText(inner.playerId, 120) } : {}),
       ...(ALLOWED_MA_CONTROL_ACTIONS.has(maAction) ? { action: maAction } : {}),
+    };
+  } else if (action === 'tv_play_video') {
+    const route = cleanText(inner.route, 16).toLowerCase();
+    const app = cleanText(inner.app, 32).toLowerCase();
+    out = {
+      ...(ALLOWED_TV_ROUTES.has(route) ? { route } : {}),
+      ...(inner.entityId ? { entityId: cleanText(inner.entityId, 120) } : {}),
+      ...(inner.title ? { title: cleanText(inner.title, 160) } : {}),
+      ...(ALLOWED_TV_APPS.has(app) ? { app } : {}),
+      ...(inner.fallbackFrom ? { fallbackFrom: cleanText(inner.fallbackFrom, 240) } : {}),
+      ...(inner.hint ? { hint: cleanText(inner.hint, 240) } : {}),
     };
   } else if (action === 'netease_status' || action === 'netease_logout') {
     const auth = sanitizeNeteaseDiagnostics(inner.auth);

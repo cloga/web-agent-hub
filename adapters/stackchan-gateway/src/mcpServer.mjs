@@ -269,6 +269,23 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'tv_play_video',
+    description: 'Play video on TV via unified A+B router: Route A casts public Bilibili/YouTube/direct video streams to DLNA media_player, and Route B launches allowlisted Android TV apps (bilibili/tencent/iqiyi/youku/youtube) via Home Assistant ADB with automatic fallback.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Video search query or title (e.g. 航拍中国).' },
+        url: { type: 'string', description: 'Optional public HTTP(S) video page or direct mp4/m3u8 URL.' },
+        app: { type: 'string', enum: ['bilibili', 'tencent', 'iqiyi', 'youku', 'youtube'], description: 'Optional allowlisted Android TV app to launch via ADB.' },
+        mode: { type: 'string', enum: ['auto', 'dlna', 'adb'], description: 'Routing mode: auto (default, DLNA with ADB fallback), dlna, or adb.' },
+        source: { type: 'string', enum: ['auto', 'ytdlp', 'bilibili', 'youtube'], description: 'Optional yt-dlp search source preference.' },
+        playerEntityId: { type: 'string', description: 'Optional explicit Home Assistant DLNA media_player entity_id.' },
+        adbEntityId: { type: 'string', description: 'Optional explicit Home Assistant Android TV ADB entity_id.' },
+      },
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -359,6 +376,7 @@ export function createHttpControlClient({
       return request('GET', `/control/smart-home/devices${qs ? `?${qs}` : ''}`);
     },
     smartHomeControl: (args = {}) => request('POST', '/control/smart-home/control', args),
+    tvPlayVideo: (args = {}) => request('POST', '/control/tv/play', args),
   };
 }
 
@@ -423,6 +441,8 @@ export function createStackChanMcpServer({
         return client.smartHomeList(args);
       case 'smart_home_control':
         return client.smartHomeControl(args);
+      case 'tv_play_video':
+        return client.tvPlayVideo(args);
       default:
         return null;
     }

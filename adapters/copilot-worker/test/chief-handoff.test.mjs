@@ -285,6 +285,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'run_host_action',
     'smart_home_control',
     'smart_home_list',
+    'tv_play_video',
     'werewolf_get_status',
     'werewolf_start_game',
     'werewolf_stop_game',

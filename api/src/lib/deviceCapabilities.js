@@ -21,6 +21,7 @@ const CONNECTOR_DEVICE_COMMANDS = Object.freeze([
   'music_assistant_players',
   'music_assistant_play',
   'music_assistant_control',
+  'tv_play_video',
 ]);
 
 const DEVICE_KIND_CAPABILITIES = Object.freeze({
