@@ -30,13 +30,19 @@ def patch(root):
         (
             "xiaozhi-esp32/main/application.cc",
             '            } else if (strcmp(state->valuestring, "stop") == 0) {\n'
-            '                Schedule([this]() {',
+            '#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS\n'
+            '                audio_service_.EndReplyMetrics("stop");\n'
+            '#endif\n'
+            '                Schedule([this]() {\n'
+            '                    if (GetDeviceState() == kDeviceStateSpeaking) {',
             '            } else if (strcmp(state->valuestring, "stop") == 0) {\n'
             '                const bool interrupt = cJSON_IsTrue(cJSON_GetObjectItem(root, "interrupt"));\n'
+            '#ifdef CONFIG_STACKCHAN_AI_AUDIO_METRICS\n'
+            '                audio_service_.EndReplyMetrics("stop");\n'
+            '#endif\n'
             '                Schedule([this, interrupt]() {\n'
-            '                    if (interrupt && GetDeviceState() == kDeviceStateSpeaking) {\n'
-            '                        audio_service_.ResetDecoder();\n'
-            '                    }',
+            '                    if (GetDeviceState() == kDeviceStateSpeaking) {\n'
+            '                        if (interrupt) audio_service_.ResetDecoder();',
         ),
     )
     edits = {}
