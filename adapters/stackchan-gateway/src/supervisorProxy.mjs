@@ -148,6 +148,7 @@ export function createSupervisorEdgeProxy({
   port = 18790,
   proxySecret = '',
   targetWaitTimeoutMs = 5000,
+  onStatsChange = null,
   logger = console,
 } = {}) {
   let target = null;
@@ -155,7 +156,27 @@ export function createSupervisorEdgeProxy({
   let listening = false;
   let activeHttpRequests = 0;
   const openTunnelSockets = new Set();
+  const hardwareTunnels = new Map();
   const targetWaiters = new Set();
+  const deviceConnections = new Map();
+  let cutovers = 0;
+  let lastCutoverAt = '';
+
+  function connectionStats() {
+    const activePort = target?.port || 0;
+    return Array.from(deviceConnections, ([deviceId, { connectionId, ...info }]) => ({
+      deviceId,
+      ...info,
+      status: info.connected
+        ? (activePort && info.port === activePort ? 'online' : 'preserved')
+        : 'reconnecting',
+      disconnectedMs: info.connected ? 0 : (info.disconnectedAtMs > 0 ? Math.max(0, Date.now() - info.disconnectedAtMs) : 0),
+    }));
+  }
+
+  function notifyStats() {
+    onStatsChange?.({ cutovers, lastCutoverAt, devices: connectionStats() });
+  }
 
   const resolveWaiters = (val) => {
     for (const fn of [...targetWaiters]) {
@@ -166,11 +187,16 @@ export function createSupervisorEdgeProxy({
 
   function setTarget(next) {
     if (next && Number.isInteger(Number(next.port)) && Number(next.port) > 0) {
+      if (target && target.port !== Number(next.port)) {
+        cutovers += 1;
+        lastCutoverAt = new Date().toISOString();
+      }
       target = { host: String(next.host || '127.0.0.1'), port: Number(next.port) };
       resolveWaiters(target);
     } else {
       target = null;
     }
+    notifyStats();
   }
 
   function waitForTarget() {
@@ -289,14 +315,75 @@ export function createSupervisorEdgeProxy({
       return;
     }
 
+    let url;
+    try { url = new URL(req.url || '/', 'http://localhost'); }
+    catch {
+      try { clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch { /* ignore */ }
+      return;
+    }
+
     upstream = net.connect({ host: activeTarget.host, port: activeTarget.port });
     let connected = false;
+    let accepted = false;
+    let responseHead = '';
+    let deviceId = '';
+    if (url.pathname === '/ws' || url.pathname === '/stackChan/ws') {
+      hardwareTunnels.set(clientSocket, activeTarget.port);
+      deviceId = String(url.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 64);
+    }
     openTunnelSockets.add(clientSocket);
     openTunnelSockets.add(upstream);
 
+    const onUpstreamData = (chunk) => {
+      responseHead += chunk.toString('latin1').slice(0, 256 - responseHead.length);
+      if (!responseHead.includes('\r\n') && responseHead.length < 256) return;
+      upstream.off('data', onUpstreamData);
+      if (!/^HTTP\/1\.[01] 101\b/.test(responseHead)) return;
+      accepted = true;
+      const previous = deviceConnections.get(deviceId);
+      const now = Date.now();
+      if (!previous && deviceConnections.size >= 64) {
+        const offline = Array.from(deviceConnections).find(([, info]) => !info.connected);
+        if (offline) deviceConnections.delete(offline[0]);
+        else { deviceId = ''; return; }
+      }
+      const reconnected = Boolean(previous && !previous.connected);
+      deviceConnections.set(deviceId, {
+        connected: true,
+        connectionId: clientSocket,
+        port: activeTarget.port,
+        connectedAt: new Date(now).toISOString(),
+        disconnectedAt: previous?.disconnectedAt || '',
+        reconnectCount: (previous?.reconnectCount || 0) + (reconnected ? 1 : 0),
+        lastDisconnectDurationMs: reconnected && previous.disconnectedAtMs > 0
+          ? Math.max(0, now - previous.disconnectedAtMs)
+          : (previous?.lastDisconnectDurationMs ?? null),
+        disconnectedAtMs: 0,
+      });
+      notifyStats();
+    };
+    if (deviceId) upstream.on('data', onUpstreamData);
+
     const cleanup = () => {
+      upstream.off('data', onUpstreamData);
+      if (accepted && deviceId) {
+        const info = deviceConnections.get(deviceId);
+        if (info?.connectionId === clientSocket) {
+          const now = Date.now();
+          info.connected = false;
+          info.connectionId = null;
+          info.disconnectedAtMs = now;
+          info.disconnectedAt = new Date(now).toISOString();
+          notifyStats();
+        }
+        accepted = false;
+      }
       openTunnelSockets.delete(clientSocket);
       openTunnelSockets.delete(upstream);
+      hardwareTunnels.delete(clientSocket);
     };
 
     upstream.once('connect', () => {
@@ -367,6 +454,10 @@ export function createSupervisorEdgeProxy({
       target: target ? { ...target } : null,
       activeHttpRequests,
       activeUpgradeSockets: Math.floor(openTunnelSockets.size / 2),
+      hardwareTunnelPorts: Array.from(hardwareTunnels.values()),
+      cutovers,
+      lastCutoverAt,
+      devices: connectionStats(),
     }),
   };
 }

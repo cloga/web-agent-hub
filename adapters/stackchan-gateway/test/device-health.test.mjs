@@ -240,6 +240,22 @@ test('createDeviceHealthStore persists OTA, MCP status, and WS disconnects acros
     assert.equal(snap2.counts24h.pingTimeouts, 1);
     assert.equal(snap2.counts24h.abnormalDisconnects, 1);
     assert.equal(snap2.diagnosis.code, 'power_brownout');
+
+    // Cross-child 1012 Service Restart disconnect + reconnect duration tracking
+    clock += 2_000;
+    store1.recordDisconnect({ deviceId: 'dc:b4:d9:77:28:7c', code: 1012, reason: 'Gateway restarting' });
+    clock += 1_500;
+    const snap3 = store2.recordConnect({ deviceId: 'dc:b4:d9:77:28:7c' });
+    assert.equal(snap3.counts24h.relayShutdowns, 1);
+    assert.equal(snap3.lastDisconnect.code, 1012);
+    assert.equal(snap3.lastDisconnect.bucket, 'relay_shutdown');
+    assert.equal(snap3.reconnects24h, 1);
+    assert.equal(snap3.lastDisconnectDurationMs, 2_500);
+    const store3 = createDeviceHealthStore({ logFile, nowImpl: () => clock + 2_000 });
+    const snapReloaded = store3.getSnapshot();
+    assert.equal(snapReloaded.counts24h.relayShutdowns, 1);
+    assert.equal(snapReloaded.reconnects24h, 1);
+    assert.equal(snapReloaded.lastDisconnectDurationMs, 2_500);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

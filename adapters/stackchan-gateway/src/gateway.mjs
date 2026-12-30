@@ -747,6 +747,7 @@ export function createStackChanGateway(options = {}) {
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
+    deviceHealth.recordConnect?.({ deviceId: id });
     lastHardwareSeenAt = device.lastSeenAt;
     lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req)); deviceHealth.resetLanPing?.(); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt });
     clearStaleWerewolfUi();
@@ -781,7 +782,7 @@ export function createStackChanGateway(options = {}) {
       stopDeviceVad(dev); resetContinuationState(dev); abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
-      try { dev.conn?.close?.(1001, 'Gateway shutting down'); } catch { /* ignore */ }
+      try { dev.conn?.close?.(1012, 'Gateway restarting'); } catch { /* ignore */ }
     }
     devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.(); wss.close();
     if (!httpServer.listening) return resolve();

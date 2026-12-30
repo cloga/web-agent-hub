@@ -224,6 +224,17 @@ Run under the built-in digest-driven auto-update supervisor (`npm run start:supe
 - Automatically rolls back to the previous release and skips the bad digest if the new child exits non-zero within the crash window (`10s`).
 - Build deterministic release artifacts with `npm run build:release -- --out <dir>`.
 
+### Blue-Green Connection Preservation
+
+The L7 edge proxy (`src/supervisorProxy.mjs`) permanently holds the external port and routes **new** HTTP/WS traffic to the pre-warmed Green child once current turn/OTA activity becomes idle. Existing hardware WebSocket tunnels remain pinned to their original Blue child; an idle conversation is **not** an offline robot. On cutover, Blue receives `begin_retirement`, stops firmware refresh and Hub heartbeat ownership, and continues serving its existing hardware WebSockets until all hardware disconnects and activity is idle. At most one draining Blue child is retained; subsequent upgrades defer (`previous_child_draining`) until it retires.
+
+- `STACKCHAN_RETIRE_TIMEOUT_MS` defaults to `1800000` (30 minutes).
+- `STACKCHAN_RETIRE_POLICY=preserve` (default) keeps connected hardware past the deadline (`retirement.state = "retained"`) rather than forcibly kicking unpatched robots.
+- `STACKCHAN_RETIRE_POLICY=restart` (opt-in) imposes a bounded deadline (plus a short active-turn grace window so live speech/OTA is not chopped mid-sentence) and closes remaining device WebSockets with **1012 Service Restart** (`Gateway restarting`). Signal shutdown also closes with `1012`.
+- Authenticated `/health` (and Hub heartbeat snapshots) expose `updateStatus.rollingUpdate`: `cutovers`, `lastCutoverAt`, `retirement` (`state`, `port`, `startedAt`, `deadlineAt`, `finishedAt`, `policy`, `connectedDevices`), and per-device `devices[]` (`deviceId`, `connected`, `status`: `online` | `preserved` | `reconnecting`, `port`, `reconnectCount`, `disconnectedMs`, `lastDisconnectDurationMs`). Note that a device preserved on Blue is reported in `updateStatus.rollingUpdate.devices` (`status: "preserved"`) rather than Green's local `connectedDevices` until it reconnects to Green. `hardwareHealth` also persists `reconnects24h` and `lastDisconnectDurationMs` across child restarts.
+- Firmware cache coordination (`src/firmwareCache.mjs`): Standby loads verified disk metadata without fetching; promotion defers initial refresh (`60s` retry when stale) and reuses fresh verified metadata; Blue stops and aborts any in-flight refresh on retirement without logging a spurious error; a shared `refresh.lock` prevents concurrent cross-child fetches; `STACKCHAN_FIRMWARE_TIMEOUT_MS` defaults to `60000` ms and covers both response headers and body.
+- Note: An already-running pre-fix `supervisor.mjs` parent process does not reload its own JS when a child bundle updates; existing supervisors require one normal supervisor restart to adopt the new retirement policy.
+
 ## Ubuntu `systemd --user` Deployment (Foolproof One-Command Installer)
 
 ```bash
@@ -246,6 +257,7 @@ sudo loginctl enable-linger "$USER"
 `scripts/` includes idempotent firmware source patchers for `m5stack/StackChan`:
 
 - `scripts/patch-firmware-ota-retry.mjs` — Auto LAN OTA fallback/retry handling.
+- `scripts/patch-firmware-ws-reconnect.mjs` — Standalone idempotent patcher for `xiaozhi-esp32` v2.5.2 (can be applied directly to a `m5stack/StackChan` firmware tree or wired into `.github/workflows/build-stackchan-firmware.yml`): schedules silent background WebSocket reconnects on the Application main task clock after unexpected remote disconnects (`1001`/`1012`/TCP loss), starting at `1s` with bounded exponential backoff (`2s -> 4s -> 8s -> 16s -> 30s`) and suppressing error chimes during background retries. Intentional local `CloseAudioChannel()` and gateway `{"type":"goodbye"}` (sent before `sleep` / `night_sleep`) disable auto-reconnect until the next wake. Upstream `WebsocketProtocol::Start()` opens only on demand and `OnDisconnected` otherwise drops to `kDeviceStateIdle` without automatic reconnect; changing gateway close codes alone cannot restore unpatched devices.
 - `scripts/patch-firmware-idle-motion.mjs` — Disables random idle head swaying while preserving blinking, expressions, and explicit servo motion.
 - `scripts/patch-firmware-werewolf-hud.mjs` — Adds on-screen LVGL Werewolf HUD via MCP `self.screen.set_werewolf_hud`.
 - `scripts/patch-firmware-camera-stream.mjs` — Adds continuous camera streaming via MCP `self.camera.set_stream`.

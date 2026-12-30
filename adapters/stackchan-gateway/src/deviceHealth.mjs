@@ -205,7 +205,7 @@ export function classifyHardwareHealthDiagnosis(metrics = {}) {
 function classifyDisconnectBucket({ code, reason = '', isSleep = false }) {
   const cleanReason = cleanStr(reason, 80).toLowerCase();
   if (isSleep || code === 1000) return 'sleep_normal';
-  if (code === 1001 && (cleanReason.includes('shutting down') || cleanReason.includes('shutdown') || cleanReason.includes('standby'))) {
+  if (code === 1012 || (code === 1001 && (cleanReason.includes('shutting down') || cleanReason.includes('shutdown') || cleanReason.includes('standby')))) {
     return 'relay_shutdown';
   }
   if (cleanReason.includes('ping timeout') || (code === 1001 && cleanReason.includes('timeout'))) {
@@ -439,6 +439,50 @@ export function createDeviceHealthStore({
     return getSnapshot();
   }
 
+  function recordConnect({ deviceId = '' } = {}) {
+    const ts = nowImpl();
+    const id = cleanStr(deviceId, 48);
+    let previous = events.findLast((ev) => ev.deviceId === id && (ev.kind === 'disconnect' || ev.kind === 'connect'));
+    let fromDisk = false;
+    if (logFile && fs.existsSync(logFile)) {
+      try {
+        const lines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/).filter(Boolean).slice(-MAX_LOG_LINES).reverse();
+        for (const line of lines) {
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (!ev || typeof ev !== 'object' || ev.deviceId !== id || (ev.kind !== 'disconnect' && ev.kind !== 'connect')) continue;
+          const evTs = Number(ev.ts) || Date.parse(ev.at || '') || 0;
+          if (!evTs) continue;
+          if (!previous || evTs > previous.ts) {
+            previous = { ...ev, ts: evTs, at: ev.at || new Date(evTs).toISOString() };
+            fromDisk = true;
+          }
+          break;
+        }
+      } catch (err) {
+        logger?.warn?.(`[device-health] reconnect history load failed: ${err?.message || err}`);
+      }
+    }
+    if (fromDisk && previous?.kind === 'disconnect') {
+      const alreadyLoaded = events.some((ev) => ev.kind === 'disconnect' && ev.deviceId === id && ev.ts === previous.ts);
+      if (!alreadyLoaded) {
+        appendEvent(previous, false);
+        const curLastTs = Date.parse(state.lastDisconnect?.at || '') || 0;
+        if (!state.lastDisconnect || previous.ts >= curLastTs) {
+          state.lastDisconnect = {
+            at: previous.at,
+            code: previous.code ?? null,
+            reason: cleanStr(previous.reason, 80),
+            bucket: previous.bucket || 'tcp_abnormal',
+          };
+        }
+      }
+    }
+    const disconnectedMs = previous?.kind === 'disconnect' ? Math.max(0, ts - previous.ts) : null;
+    appendEvent({ ts, at: new Date(ts).toISOString(), kind: 'connect', deviceId: id, disconnectedMs });
+    return getSnapshot();
+  }
+
   function recordLanPing({ ok, rttMs = null } = {}) {
     const success = Boolean(ok);
     const cleanRtt = success ? toFiniteInt(rttMs, 0, 10_000) : null;
@@ -450,6 +494,7 @@ export function createDeviceHealthStore({
   function getSnapshot({ relayUpdateState = '' } = {}) {
     pruneOld(nowImpl());
     const counts24h = { otaChecks: 0, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 };
+    const reconnects = events.filter((ev) => ev.kind === 'connect' && ev.disconnectedMs !== null && ev.disconnectedMs !== undefined);
     for (const ev of events) {
       if (ev.kind === 'ota_check') counts24h.otaChecks += 1;
       else if (ev.kind === 'disconnect') {
@@ -510,13 +555,15 @@ export function createDeviceHealthStore({
       lanPingLossPct,
       relayStartedAt,
       counts24h,
+      reconnects24h: reconnects.length,
+      lastDisconnectDurationMs: reconnects.at(-1)?.disconnectedMs ?? null,
       lastDisconnect: state.lastDisconnect ? { ...state.lastDisconnect } : null,
       diagnosis,
       recentEvents,
     };
   }
 
-  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordLanPing, resetLanPing, getSnapshot };
+  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordConnect, recordLanPing, resetLanPing, getSnapshot };
 }
 
 export function createDeviceHealthSampler({

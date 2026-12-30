@@ -141,6 +141,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
     firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
     firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
+    firmwareTimeoutMs: Number(env.STACKCHAN_FIRMWARE_TIMEOUT_MS || 60_000),
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${externalPort}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
@@ -260,9 +261,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   const firmwareCache = createFirmwareCache({
     manifestUrl: config.firmwareManifestUrl,
+    timeoutMs: config.firmwareTimeoutMs,
     ...(config.firmwareCacheDir ? { cacheDir: config.firmwareCacheDir } : {}),
   });
   const version = readPackageVersion();
+  let rollingUpdate = null;
   const gateway = createStackChanGateway({
     host: config.host,
     port: config.port,
@@ -301,6 +304,18 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     lanUrl: config.lanUrl,
     version,
     updateStatus: config.updateStatus,
+    getUpdateStatus: () => (rollingUpdate ? {
+      ...(config.updateStatus || {}),
+      rollingUpdate: {
+        ...rollingUpdate,
+        devices: Array.isArray(rollingUpdate.devices)
+          ? rollingUpdate.devices.map((info) => ({
+            ...info,
+            disconnectedMs: info.connected ? 0 : (info.disconnectedAtMs > 0 ? Math.max(0, Date.now() - info.disconnectedAtMs) : 0),
+          }))
+          : [],
+      },
+    } : config.updateStatus),
     speechProvider,
     hubClient,
   });
@@ -332,7 +347,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     if (activated) return;
     activated = true;
     if (deviceSync.configured) deviceSync.start();
-    firmwareCache.start();
+    firmwareCache.start({ deferInitialRefresh: config.rollingStandby });
     if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
       void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
     }
@@ -388,6 +403,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         try { process.send({ type: 'gateway_activated', pid: process.pid, port: bindPort }); } catch { /* ignore */ }
       } else if (msg.type === 'drain_and_shutdown') {
         void shutdown('rolling_drain');
+      } else if (msg.type === 'begin_retirement') {
+        firmwareCache.stop();
+        deviceSync.stop();
+      } else if (msg.type === 'rolling_state') {
+        rollingUpdate = msg.rollingUpdate && typeof msg.rollingUpdate === 'object' ? msg.rollingUpdate : null;
       }
     });
   }

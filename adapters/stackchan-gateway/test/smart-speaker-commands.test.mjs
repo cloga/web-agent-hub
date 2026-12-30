@@ -247,6 +247,7 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
       mode: 'auto',
       conn: {
         readyState: 'open',
+        sendJson: (msg) => calls.push(['json', msg]),
         close: (code, reason) => closed.push({ code, reason }),
       },
       ...deviceOverrides,
@@ -280,7 +281,7 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
   const r1 = await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: false }, s1.ctx);
   assert.deepEqual(r1, { handled: true, closedDevice: true });
   assert.equal(s1.spoken[0].text, '好哒，我先休息啦，有事叫我。');
-  assert.deepEqual(s1.calls, [['sleep', { screenOff: false }]]);
+  assert.deepEqual(s1.calls, [['sleep', { screenOff: false }], ['json', { type: 'goodbye', reason: 'sleep' }]]);
   assert.deepEqual(s1.closed, [{ code: 1000, reason: 'sleep' }]);
 
   // Night screen-off sleep (must NOT emit 'sleepy' emotion, which latches stock firmware is_sleeping_)
@@ -290,7 +291,7 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
   assert.equal(s2.spoken[0].text, '晚安，我先息屏休息啦，有事随时叫我。');
   assert.equal(s2.spoken[0].emotion, 'neutral');
   assert.notEqual(s2.spoken[0].emotion, 'sleepy');
-  assert.deepEqual(s2.calls, [['sleep', { screenOff: true }]]);
+  assert.deepEqual(s2.calls, [['sleep', { screenOff: true }], ['json', { type: 'goodbye', reason: 'night_sleep' }]]);
   assert.deepEqual(s2.closed, [{ code: 1000, reason: 'night_sleep' }]);
 
   // Reboot supported vs unsupported
@@ -544,6 +545,7 @@ test('executeSmartSpeakerCommand guards abort, missing MCP support, mcpTools Set
   const standbySteps = [];
   const devWin = { id: 'sc-win', mcpSupported: true, mode: 'auto', conn: {
     readyState: 'open',
+    sendJson(msg) { standbySteps.push(['goodbye', msg.reason]); },
     close() { standbySteps.push(['close', devWin.sleepTransition?.closing]); },
   } };
   await executeSmartSpeakerCommand({ command: 'power', action: 'sleep', screenOff: true }, {
@@ -552,7 +554,7 @@ test('executeSmartSpeakerCommand guards abort, missing MCP support, mcpTools Set
     speakToDevice: async () => { standbySteps.push(['farewell', devWin.sleepTransition?.closing]); },
     hardwareCtrl: { sleepDevice: async () => { standbySteps.push(['standby', devWin.sleepTransition?.closing]); } },
   });
-  assert.deepEqual(standbySteps, [['farewell', false], ['standby', true], ['close', true]]);
+  assert.deepEqual(standbySteps, [['farewell', false], ['standby', true], ['goodbye', 'night_sleep'], ['close', true]]);
   assert.equal(devWin.sleepTransition, null);
 
   const acBarge = new AbortController();

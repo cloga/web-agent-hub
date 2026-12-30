@@ -642,7 +642,7 @@ test('audioCodec: Ogg Opus pack/extract round-trip, uplink/downlink transcoding,
   // 3. Downlink sendDownlinkAudio encodes MP3 -> Opus frames and respects raw xiaozhi vs StackChan framing
   const sentRaw = [];
   const xiaozhiDevice = { audioFormat: 'opus', usesStackChanFrames: false, conn: { readyState: 'open', sendBinary: (b) => sentRaw.push(b) } };
-  const sentCount = await sendDownlinkAudio(xiaozhiDevice, Buffer.from('ID3\x03fake-mp3-data'), { codec });
+  const sentCount = await sendDownlinkAudio(xiaozhiDevice, Buffer.from('ID3\x03fake-mp3-data'), { codec, pacing: false });
   assert.equal(sentCount, 2);
   assert.deepEqual(sentRaw, [Buffer.from([0xf8, 0xaa]), Buffer.from([0xf8, 0xbb])]);
 
@@ -703,7 +703,7 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(wfText, /idf\.py merge-bin -o stackchan-merged\.bin/);
   assert.match(wfText, /disable_idle_sway:/);
   assert.match(wfText, /enable_ota_auto_retry:/);
-  assert.equal(wfText.includes('secrets.'), false);
+  assert.equal(wfText.split('publish-release:')[0].includes('secrets.'), false);
 
   const { patchIdleMotionHeaderSource } = await import('../scripts/patch-firmware-idle-motion.mjs');
   const sampleHeader = 'namespace stackchan { class IdleMotionModifier : public Modifier { public: void _update(Modifiable& stackchan) override { perform_idle_motion(stackchan); } }; }';

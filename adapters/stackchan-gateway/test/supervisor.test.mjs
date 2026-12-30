@@ -711,6 +711,8 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     assert.equal(r2.updateStatus?.failedSha, '');
     assert.equal(supervisor.getState().failedSha, '');
     const v2Pid = r2.pid;
+    for (let i = 0; i < 100 && supervisor.getState().retirement?.state !== 'retired'; i += 1) await delay(20);
+    assert.equal(supervisor.getState().retirement?.state, 'retired');
 
     // 3. v2 stays busyForever (e.g. Homework Mode active) -> upgrade to v3 cleanly DEFERS without killing v2!
     curBundle = bV3;
