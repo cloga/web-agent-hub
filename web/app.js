@@ -9231,7 +9231,7 @@
               }
             }
             if (matchedMember) {
-              memberJoinAckId = null;
+              memberJoinAckId = null; globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
             }
             if (joinAckId === null && memberJoinAckId === null && !sawQuotaDisconnect && !sawJoinFailure) {
               if (state.wsStableTimer) {
@@ -10194,6 +10194,9 @@
 
   function handleHubEvent(env) {
     if (!env || typeof env !== 'object') return;
+    const inboxChanged = env.type === 'decision.inbox.changed'
+      || (['turn.approval_request', 'turn.approval_decision'].includes(env.type) && String(env.payload?.approvalId || '').startsWith('apr_chh_'));
+    if (inboxChanged) return !embedMode && globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
     if (env.type === 'game.changed') {
       if (!embedMode) queueGameViewRefresh(env.payload);
       return;
@@ -10221,7 +10224,7 @@
     const roomSession = state.sessions.find((s) => s.sessionId === targetSid);
     const directHistory = !isRoomSession(roomSession) && !roomSession?.isSuperMaster;
     const incomingTurn = env.turnId || env.payload?.turnId;
-    if ((['turn.delta', 'turn.tool', 'turn.approval_request', 'turn.question_request'].includes(env.type) || (env.type === 'turn.state' && env.payload?.active)) && !(env.type === 'turn.approval_request' && String(env.payload?.approvalId || '').startsWith('apr_chh_'))) {
+    if (['turn.delta', 'turn.tool', 'turn.approval_request', 'turn.question_request'].includes(env.type) || (env.type === 'turn.state' && env.payload?.active)) {
       if (incomingTurn && (state.retiredTraceTurns.has(JSON.stringify([targetSid, incomingTurn]))
         || (isActive && state.messages.some((msg) => msg.turnId === incomingTurn && isTurnTerminalMessage(msg))))) return;
       const current = !isRoomSession(roomSession) && state.sessionStreams.get(targetSid);
@@ -10380,7 +10383,7 @@
         }), p.turnId || env.turnId);
         if (!had) sidebarDirty = true;
       } else if (env.type === 'turn.approval_request') {
-        if (targetSid) { state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批', ...(String(env.payload?.approvalId || '').startsWith('apr_chh_') ? { deferred: true } : {}) }); if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: env.payload?.title || '有待确认的审批操作' }); sidebarDirty = true; }
+        if (targetSid) { state.sessionAttention.set(targetSid, { kind: 'approval', label: '待确认审批' }); if (isRealTransition) globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'needs_you', { title: roomSession?.title || 'Manifest', body: env.payload?.title || '有待确认的审批操作' }); sidebarDirty = true; }
         window.HumanDecisionsUi?.refresh?.({ silent: true });
       } else if (env.type === 'turn.approval_decision') {
         if (window.HumanDecisionsUi?.applyApprovalDecision?.(state, env, targetSid, { active: false })) sidebarDirty = true;
@@ -10419,7 +10422,7 @@
         }
         if (isRoomSession(roomSession)) removeRoomStream(targetSid, env.turnId, env.hostId, env.payload?.participantId);
         if (targetSid && isRealTransition) {
-          if (!state.sessionAttention.get(targetSid)?.deferred) state.sessionAttention.delete(targetSid);
+          state.sessionAttention.delete(targetSid);
           markSessionUnread(targetSid);
           globalThis.HubPhoneAlertGate?.notifyForSession?.(targetSid, state.activeSessionId, 'done', { title: roomSession?.title || 'Manifest', body: '回复已完成' });
         }
@@ -10807,7 +10810,7 @@
       } else {
         clearSessionStream(targetSid, { preserveTrace: directHistory || !hasSilentEmptyReply, expectedTurnId: env.turnId, terminal: terminalTrace });
       }
-      if (state.pendingApproval?.turnId === env.turnId && !String(state.pendingApproval?.approvalId || '').startsWith('apr_chh_')) state.pendingApproval = null;
+      if (state.pendingApproval?.turnId === env.turnId) state.pendingApproval = null;
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;
       if (targetSid && !state.pendingApproval && !state.pendingQuestion
         && (activeIsRoom || !state.sessionStreams.has(targetSid))) state.sessionAttention.delete(targetSid);
@@ -10838,7 +10841,7 @@
       } else {
         clearSessionStream(targetSid, { preserveTrace: true, expectedTurnId: env.turnId });
       }
-      if (state.pendingApproval?.turnId === env.turnId && !String(state.pendingApproval?.approvalId || '').startsWith('apr_chh_')) state.pendingApproval = null;
+      if (state.pendingApproval?.turnId === env.turnId) state.pendingApproval = null;
       if (state.pendingQuestion?.turnId === env.turnId) state.pendingQuestion = null;
       renderApproval();
       renderQuestion();

@@ -29,7 +29,7 @@ const {
   wakeOrWriteBackDecisionSource,
 } = require('../lib/humanDecisionWake');
 const { resolveHostActionApproval } = require('./hostAction');
-const { resolveChiefHandoffApproval } = require('../lib/chiefHandoffApproval');
+const { broadcastChiefHandoffInboxChanged, resolveChiefHandoffApproval } = require('../lib/chiefHandoffApproval');
 
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const TERMINAL_WOKEN_STATUSES = new Set([
@@ -40,7 +40,7 @@ const TERMINAL_WOKEN_STATUSES = new Set([
   'host_synced',
 ]);
 
-async function dispatchChiefHandoffDecision(store, member, item, { sendToGroupImpl = null } = {}) {
+async function dispatchChiefHandoffDecision(store, member, item) {
   const isApprove = item.status === 'resolved' && item.chosenOption?.id === 'allowed-once';
   const decision = isApprove ? 'allowed-once' : 'rejected';
   const res = await resolveChiefHandoffApproval({
@@ -50,7 +50,6 @@ async function dispatchChiefHandoffDecision(store, member, item, { sendToGroupIm
     member,
     decision,
     fromInbox: true,
-    ...(typeof sendToGroupImpl === 'function' ? { sendToGroup: sendToGroupImpl } : {}),
   });
   if (!isApprove) {
     const authorized = res.authorized !== false && res.status !== 403;
@@ -351,7 +350,7 @@ async function handleResolveHumanDecision(
 
     const nextAttempts = Math.max(1, Number(existing.wakeAttempts) || 1) + 1;
     if (existing.chiefHandoffRunId) {
-      const dispatch = await dispatchChiefHandoffDecision(store, member, existing, { sendToGroupImpl });
+      const dispatch = await dispatchChiefHandoffDecision(store, member, existing);
       const persisted = await recordHumanDecisionWake(store, {
         decisionId: existing.decisionId,
         wakeStatus: dispatch.sessionWakeStatus,
@@ -360,6 +359,9 @@ async function handleResolveHumanDecision(
         wakeAttempts: nextAttempts,
       });
       if (persisted.ok && persisted.item) existing = persisted.item;
+      if (persisted.ok && !persisted.preservedTerminal) {
+        await broadcastChiefHandoffInboxChanged(existing.memberId, sendToGroupImpl);
+      }
       const finalStatus = persisted.preservedTerminal ? existing.wakeStatus : dispatch.sessionWakeStatus;
       const finalTurnId = persisted.preservedTerminal ? (existing.wakeTurnId || '') : (dispatch.wakeTurnId || '');
       const finalError = persisted.preservedTerminal ? '' : (dispatch.wakeError || '');
@@ -576,7 +578,7 @@ async function handleResolveHumanDecision(
   let chiefHandoffWake = null;
 
   if (!viaHost && !alreadyResolved && item.chiefHandoffRunId) {
-    chiefHandoffWake = await dispatchChiefHandoffDecision(store, member, item, { sendToGroupImpl });
+    chiefHandoffWake = await dispatchChiefHandoffDecision(store, member, item);
     approvalAuthorized = chiefHandoffWake.authorized;
     approvalDispatched = chiefHandoffWake.dispatched;
   } else if (!viaHost && !alreadyResolved && item.hostActionRunId) {
@@ -668,6 +670,9 @@ async function handleResolveHumanDecision(
     });
     if (persisted.ok && persisted.item) item = persisted.item;
     preservedTerminal = Boolean(persisted.preservedTerminal);
+    if (chiefHandoffWake) {
+      await broadcastChiefHandoffInboxChanged(item.memberId, sendToGroupImpl);
+    }
   }
 
   const finalStatus = preservedTerminal ? item.wakeStatus : wake.sessionWakeStatus;

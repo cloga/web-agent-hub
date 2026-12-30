@@ -7,6 +7,96 @@ import { launchBrowser } from '../ux-probe/browser.mjs';
 import { renderLocalState, serveLocalSite } from '../ux-probe/local-site.mjs';
 
 for (const width of [360, 1280]) {
+  test(`real browser: deferred Chief handoffs refresh only the global Decision Inbox at ${width}px`, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: width === 360 });
+    const card = {
+      decisionId: 'dec_chief_fixture', category: 'chief_handoff', status: 'pending',
+      title: 'Send the request to Chief', sourceSessionId: 'chat', approvalId: 'apr_chh_fixture',
+      options: [{ id: 'allowed-once', label: 'Approve handoff' }, { id: 'rejected', label: 'Reject handoff' }],
+    };
+    let decisions = [];
+    let reads = 0;
+    const actions = [];
+    await page.route('**/api/decisions?status=all', async (route) => {
+      await route.fulfill({ json: { ok: true, decisions, pendingCount: decisions.filter((item) => item.status === 'pending').length } });
+      reads++;
+    });
+    await page.route('**/api/decisions/dec_chief_fixture/resolve', async (route) => {
+      const { action, optionId } = route.request().postDataJSON();
+      actions.push(optionId || action);
+      const wakeStatus = action === 'retry_wake' ? 'dispatched' : (optionId === 'rejected' ? 'host_synced' : 'dispatch_failed');
+      const chosenOption = card.options.find((item) => item.id === optionId) || decisions[0].chosenOption;
+      const decision = { ...card, status: 'resolved', chosenOption, wakeStatus };
+      decisions = [decision];
+      await route.fulfill({ json: { ok: true, decision, sessionWakeStatus: wakeStatus } });
+    });
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.locator('#human-decisions-btn').click();
+    const drawer = page.locator('#human-decisions-drawer-backdrop');
+    await drawer.getByText('当前没有待你拍板的事项').waitFor();
+    const badge = page.locator('#human-decisions-badge');
+    const deliver = (event) => page.evaluate((env) => window.uxFixture.handleHubEvent(env), event);
+
+    await t.test('legacy source event never opens an inline confirmation', async () => {
+      const approval = page.locator('#approval-banner');
+      await deliver({ type: 'turn.approval_request', sessionId: 'chat', turnId: 'voice-turn',
+        payload: { approvalId: 'apr_chh_fixture', title: 'Legacy deferred banner' } });
+      assert.equal(await approval.isVisible(), false);
+      assert.equal(await page.evaluate(() => window.uxFixture.state.sessionAttention.has('chat')), false);
+      await deliver({ type: 'turn.approval_request', sessionId: 'chat', turnId: 'normal-turn',
+        payload: { approvalId: 'apr_normal', toolName: 'handoff_to_chief', title: 'Normal approval' } });
+      assert.equal(await approval.isVisible(), true);
+      await deliver({ type: 'turn.approval_decision', sessionId: 'chat', turnId: 'normal-turn',
+        payload: { approvalId: 'apr_normal', decision: 'allowed-once' } });
+      assert.equal(await approval.isVisible(), false);
+    });
+
+    await t.test('member event refreshes the open drawer and badge without the source session', async () => {
+      await page.evaluate(() => { window.uxFixture.state.activeSessionId = 'watch'; });
+      const before = reads;
+      decisions = [card];
+      await deliver({ type: 'decision.inbox.changed', payload: {} });
+      await drawer.getByText(card.title).waitFor({ timeout: 2500 });
+      assert.ok(reads > before);
+      assert.equal(await badge.isVisible(), true);
+      assert.equal(await badge.textContent(), '1');
+      assert.equal(await drawer.getByRole('button', { name: 'Approve handoff' }).isVisible(), true);
+      assert.equal(await drawer.getByRole('button', { name: 'Reject handoff' }).isVisible(), true);
+      decisions = [];
+      await deliver({ type: 'decision.inbox.changed', payload: {} });
+      await badge.waitFor({ state: 'hidden', timeout: 2500 });
+      assert.equal(await drawer.getByText(card.title).count(), 0);
+    });
+
+    await t.test('Inbox actions approve, retry Chief, and reject without using the source chat', async () => {
+      const setPending = async () => {
+        decisions = [card];
+        await deliver({ type: 'decision.inbox.changed', payload: {} });
+        await badge.waitFor({ timeout: 2500 });
+      };
+      await setPending();
+      await drawer.getByRole('button', { name: 'Approve handoff' }).click();
+      await badge.waitFor({ state: 'hidden', timeout: 2500 });
+      const handled = drawer.getByRole('tab', { name: /已处理/ });
+      await handled.click();
+      await drawer.getByRole('button', { name: '重试派发 Chief' }).click();
+      await drawer.getByText('已重新唤醒 Chief', { exact: true }).waitFor();
+
+      await setPending();
+      await drawer.getByRole('tab', { name: /待处理/ }).click();
+      await drawer.getByRole('button', { name: 'Reject handoff' }).click();
+      await badge.waitFor({ state: 'hidden', timeout: 2500 });
+      await drawer.getByText('已提交决策：Reject handoff', { exact: true }).waitFor();
+      assert.deepEqual(actions, ['allowed-once', 'retry_wake', 'rejected']);
+      assert.equal(await page.locator('#approval-banner').isVisible(), false);
+    });
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: reorder top-level sidebar sections at ${width}px`, async (t) => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());

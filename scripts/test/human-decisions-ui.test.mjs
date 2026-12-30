@@ -970,12 +970,3 @@ test('HumanDecisionsUi.applyApprovalDecision clears matching active/inactive app
   assert.ok(refreshes > before, 'inbox should refresh on approval decision');
 });
 
-test('web/app.js preserves deferred apr_chh_ Chief handoff inline approval banners across turn.done/turn.error and post-terminal arrival (#1255)', () => {
-  const appSrc = fs.readFileSync(new URL('../../web/app.js', import.meta.url), 'utf8');
-  assert.match(appSrc, /!\(env\.type === 'turn\.approval_request' && String\(env\.payload\?\.approvalId \|\| ''\)\.startsWith\('apr_chh_'\)\)/);
-  assert.match(appSrc, /String\(env\.payload\?\.approvalId \|\| ''\)\.startsWith\('apr_chh_'\) \? \{ deferred: true \} : \{\}/);
-  assert.match(appSrc, /if \(!state\.sessionAttention\.get\(targetSid\)\?\.deferred\) state\.sessionAttention\.delete\(targetSid\);/);
-  const guardedClears = appSrc.match(/if \(state\.pendingApproval\?\.turnId === env\.turnId && !String\(state\.pendingApproval\?\.approvalId \|\| ''\)\.startsWith\('apr_chh_'\)\) state\.pendingApproval = null;/g) || [];
-  assert.equal(guardedClears.length, 2, 'both turn.done and turn.error must preserve deferred apr_chh_ pendingApproval');
-});
-
