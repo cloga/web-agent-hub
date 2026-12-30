@@ -599,6 +599,7 @@ export function createStreamingSpeaker({
     if (lastDiagnostics && sentPackets > 0) {
       lastDiagnostics.lastTtsPackets = sentPackets;
       lastDiagnostics.lastTtsAt = new Date().toISOString();
+      lastDiagnostics.lastTtsMuted = volume === 0;
       if (ttsErrors === 0) {
         lastDiagnostics.lastTtsError = null;
         syncDiagnosticsLastError(lastDiagnostics);
@@ -616,6 +617,7 @@ export function createStreamingSpeaker({
     return {
       streamed: true, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs,
       ttsTotalMs: ttsStartAt !== null ? Math.max(0, Date.now() - ttsStartAt) : null,
+      ttsMuted: sentPackets > 0 && volume === 0,
       ttsUnderruns: pacerStats.underruns ?? 0, ttsMaxGapMs: pacerStats.maxGapMs ?? 0, firstAudioAt,
     };
   }
@@ -788,6 +790,7 @@ export async function runStreamingTurnReply({
     metrics: {
       ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
       sentPackets: speakResult?.sentPackets ?? 0, ttsFirstMs: speakResult?.ttsFirstMs ?? null, ttsTotalMs: speakResult?.ttsTotalMs ?? null,
+      ttsMuted: speakResult?.ttsMuted === true,
       ttsUnderruns: speakResult?.ttsUnderruns ?? null, ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null, firstAudioAt: speakResult?.firstAudioAt ?? null,
     },
   };

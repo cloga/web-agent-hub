@@ -256,9 +256,12 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
     audioCodec: { async encodeAudioToOpus() { return [Buffer.from([0x18, 0x01])]; } },
     downlinkPacing: false,
     agentDispatchAt: dispatchAt1,
+    volume: 0,
   });
   assert.equal(streamOut.completed, true);
   assert.equal(streamOut.metrics.streamed, true);
+  assert.ok(streamOut.metrics.sentPackets > 0);
+  assert.equal(streamOut.metrics.ttsMuted, true);
   assert.equal(streamOut.metrics.model, 'gpt-5-mini');
   assert.equal(streamOut.metrics.toolCalls, 0);
   assert.ok(typeof streamOut.metrics.agentTtftMs === 'number' && streamOut.metrics.agentTtftMs >= 20);

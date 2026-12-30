@@ -81,7 +81,7 @@ function parseVolumeNumber(raw) {
     return n >= 0 && n <= 100 ? n : null;
   }
   if (s === '一百' || s === '满' || s === '最大') return 100;
-  if (s === '零' || s === '最小') return 0;
+  if (s === '最小') return 1;
   if (s === '一半') return 50;
   const m = s.match(/^([一二两三四五六七八九])?十([一二两三四五六七八九])?$/u);
   if (m) {
@@ -330,7 +330,12 @@ export async function executeLayer1VoiceCommand(cmd, {
       return true;
     case 'set_volume': {
       const current = typeof getVolume === 'function' ? getVolume() : 70;
-      const target = cmd.volume !== undefined ? cmd.volume : Math.max(0, Math.min(100, current + (cmd.delta || 0)));
+      if (cmd.volume === undefined && cmd.delta < 0 && current === 0) { toIdle(); return true; }
+      const target = cmd.volume ?? Math.max(1, Math.min(100, current + (cmd.delta || 0)));
+      if (cmd.volume === undefined && target === current) {
+        await speakToDevice(device, `音量已是 ${current}%`, { emotion: 'neutral', signal });
+        return true;
+      }
       const res = typeof setVolume === 'function' ? setVolume(target) : { ok: false, error: 'Volume control unsupported.' };
       if (!res.ok) {
         await speakToDevice(device, `调节音量失败：${res.error}`, { emotion: 'sad', signal });

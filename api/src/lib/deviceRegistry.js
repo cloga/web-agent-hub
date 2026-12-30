@@ -7,7 +7,7 @@ const {
   isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
-const { createCommandPayloadSanitizer } = require('./deviceCommandSanitizer');
+const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitStackChanHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -158,13 +158,6 @@ function sanitizeSpeechVoice(raw) {
   return sanitizeSafeId(raw);
 }
 
-function sanitizeVolume(raw) {
-  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return null;
-  return Math.max(0, Math.min(100, Math.round(num)));
-}
-
 function sanitizeVoiceCommands(raw) {
   if (!isPlainObject(raw)) return null;
   const cleanGroup = (arr) => (Array.isArray(arr) ? arr.slice(0, 12) : [])
@@ -221,8 +214,7 @@ function sanitizeDesiredConfig(raw) {
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice), speechSpeed = sanitizeSpeechSpeed(raw.speechSpeed), speechPitch = sanitizeSpeechPitch(raw.speechPitch), volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode), preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
   const vpPolicy = ['off', 'tag', 'enrolled_only'].includes(String(raw.voiceprintGatePolicy || '').trim().toLowerCase()) ? String(raw.voiceprintGatePolicy).trim().toLowerCase() : '';
-  const vpScoreNum = Number(raw.voiceprintMinScore);
-  const voiceprintMinScore = raw.voiceprintMinScore !== undefined && raw.voiceprintMinScore !== null && raw.voiceprintMinScore !== '' && Number.isFinite(vpScoreNum) && vpScoreNum >= 0.35 && vpScoreNum <= 0.98 ? Math.round(vpScoreNum * 1000) / 1000 : null;
+  const voiceprintMinScore = sanitizeVoiceprintMinScore(raw.voiceprintMinScore);
   if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && speechSpeed === null && speechPitch === null && volume === null && !relayMode && !preferredRelayHostId && !vpPolicy && voiceprintMinScore === null) return null;
   return {
     ...(computeBinding ? { computeBinding } : {}), ...(activeSession ? { activeSession } : {}),
@@ -318,7 +310,7 @@ function resolveRestoreConfig(existing) {
   const sp = sanitizeSpeechProvider(existing.speechProvider), ap = sanitizeSpeechProvider(existing.asrProvider), tp = sanitizeSpeechProvider(existing.ttsProvider);
   const sv = sanitizeSpeechVoice(existing.speechVoice), ss = sanitizeSpeechSpeed(existing.speechSpeed), spt = sanitizeSpeechPitch(existing.speechPitch), vol = sanitizeVolume(existing.volume);
   if (sp) fallback.speechProvider = sp; if (ap) fallback.asrProvider = ap; if (tp) fallback.ttsProvider = tp; if (sv) fallback.speechVoice = sv;
-  if (ss !== null) fallback.speechSpeed = ss; if (spt !== null) fallback.speechPitch = spt; if (vol !== null) fallback.volume = vol;
+  if (ss !== null) fallback.speechSpeed = ss; if (spt !== null) fallback.speechPitch = spt; if (vol > 0) fallback.volume = vol;
   return sanitizeDesiredConfig(fallback);
 }
 
@@ -463,6 +455,14 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       }
     }
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
+    const reportedVolume = sanitizeVolume(body?.volume);
+    if (restoreConfig && isPlainObject(body?.localAudioSettings)) {
+      const local = body.localAudioSettings;
+      restoreConfig = sanitizeDesiredConfig({ ...restoreConfig,
+        ...(local.volume === true && reportedVolume !== null ? { volume: undefined } : {}),
+        ...(local.voiceprintGatePolicy === true && rawSanitizedDiagnostics?.voiceprints?.gatePolicy ? { voiceprintGatePolicy: undefined } : {}),
+        ...(local.voiceprintMinScore === true && rawSanitizedDiagnostics?.voiceprints?.minScore != null ? { voiceprintMinScore: undefined } : {}) });
+    }
     const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, (isPlainObject(body?.diagnostics) && body.diagnostics.hardwareHealth !== undefined ? body.diagnostics.hardwareHealth : body?.hardwareHealth) ?? rawSanitizedDiagnostics?.hardwareHealth);
     const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
     const nextHardwareReachable = typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null);
@@ -499,7 +499,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       speechVoice: restoreConfig?.speechVoice ?? sanitizeSpeechVoice(body?.speechVoice),
       speechSpeed: restoreConfig?.speechSpeed !== undefined ? restoreConfig.speechSpeed : sanitizeSpeechSpeed(body?.speechSpeed),
       speechPitch: restoreConfig?.speechPitch !== undefined ? restoreConfig.speechPitch : sanitizeSpeechPitch(body?.speechPitch),
-      volume: restoreConfig?.volume !== undefined ? restoreConfig.volume : sanitizeVolume(body?.volume),
+      volume: restoreConfig?.volume ?? reportedVolume,
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
       telemetry: sanitizeDeviceTelemetry(body?.telemetry),
       diagnostics: sanitizedDiagnostics,

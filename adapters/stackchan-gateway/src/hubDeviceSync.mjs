@@ -340,6 +340,8 @@ export function createHubDeviceSync({
 
   async function applyRestoreConfig(cfg) {
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return false;
+    // Re-read after the request: a local command may have landed while restore was in flight.
+    const local = gateway.getLocalAudioSettings?.() || {};
     let applied = false;
     if (cfg.computeBinding && (cfg.computeBinding.hostId || cfg.computeBinding.sessionId) && typeof gateway.bindCompute === 'function') {
       const r = gateway.bindCompute(cfg.computeBinding);
@@ -359,7 +361,7 @@ export function createHubDeviceSync({
       const r = gateway.setSpeechProvider(cfg.speechProvider || '', opts);
       if (r?.ok) applied = true;
     }
-    if (cfg.volume !== undefined && cfg.volume !== null && typeof gateway.setVolume === 'function') {
+    if (!local.volume && cfg.volume !== undefined && cfg.volume !== null && typeof gateway.setVolume === 'function') {
       const r = gateway.setVolume(cfg.volume);
       if (r?.ok) applied = true;
     }
@@ -367,11 +369,11 @@ export function createHubDeviceSync({
       const r = gateway.setSpeedPreset(cfg.speedPreset);
       if (r?.ok) applied = true;
     }
-    if (cfg.voiceprintGatePolicy && typeof gateway.manageVoiceprints === 'function') {
+    if (!local.voiceprintGatePolicy && cfg.voiceprintGatePolicy && typeof gateway.manageVoiceprints === 'function') {
       const r = gateway.manageVoiceprints({ action: 'set_policy', gatePolicy: cfg.voiceprintGatePolicy });
       if (r?.ok) applied = true;
     }
-    if (cfg.voiceprintMinScore !== undefined && cfg.voiceprintMinScore !== null && typeof gateway.manageVoiceprints === 'function') {
+    if (!local.voiceprintMinScore && cfg.voiceprintMinScore !== undefined && cfg.voiceprintMinScore !== null && typeof gateway.manageVoiceprints === 'function') {
       const r = gateway.manageVoiceprints({ action: 'set_min_score', minScore: cfg.voiceprintMinScore });
       if (r?.ok) applied = true;
     }
@@ -528,6 +530,7 @@ export function createHubDeviceSync({
     let shouldAckFollowup = false;
     try {
       const status = gateway.getStatus();
+      const localAudioSettings = gateway.getLocalAudioSettings?.();
       const hasLocalBinding = Boolean(status?.computeBinding?.hostId || status?.activeSession?.sessionId);
       const needsConfigRestore = !configRestored && !hasLocalBinding;
       const resultsToSend = pendingCommandResults.slice(0, 8);
@@ -577,6 +580,7 @@ export function createHubDeviceSync({
         ...(typeof status?.speechSpeed === 'number' && Number.isFinite(status.speechSpeed) ? { speechSpeed: status.speechSpeed } : {}),
         ...(typeof status?.speechPitch === 'number' && Number.isFinite(status.speechPitch) ? { speechPitch: status.speechPitch } : {}),
         volume: status?.volume ?? null,
+        ...(needsConfigRestore && localAudioSettings ? { localAudioSettings } : {}),
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,
         audioFrontend,

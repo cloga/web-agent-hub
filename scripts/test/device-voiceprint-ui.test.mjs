@@ -82,6 +82,22 @@ test('device-voiceprint-ui obeys strict CSP (no innerHTML or inline style attrib
   assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(UI_SRC), false);
 });
 
+test('DeviceWorkspaceUi.buildDiagnosticsBanner differentiates muted playback from current mute', () => {
+  const windowObj = {};
+  const workspaceSrc = fs.readFileSync(path.join(ROOT, 'web', 'device-workspace.js'), 'utf8');
+  vm.runInNewContext(workspaceSrc, { window: windowObj, document: { createElement: makeElement } });
+  const mutedPlaybackBanner = windowObj.DeviceWorkspaceUi.buildDiagnosticsBanner({
+    volume: 0,
+    diagnostics: { lastDiagnostics: { lastTtsMuted: true } },
+  });
+  assert.ok(mutedPlaybackBanner.find((node) => /最近一次播报的音量为 0%.*无声/.test(node.textContent)));
+  const currentMuteBanner = windowObj.DeviceWorkspaceUi.buildDiagnosticsBanner({
+    volume: 0,
+    diagnostics: { lastDiagnostics: {} },
+  });
+  assert.ok(currentMuteBanner.find((node) => /当前音量为 0%.*不会出声/.test(node.textContent)));
+});
+
 test('device-voiceprint-ui supports merging duplicate profiles, renaming, rename-conflict auto-merge, and preserves delete', async () => {
   const ui = loadVoiceprintUi();
   const commands = [];

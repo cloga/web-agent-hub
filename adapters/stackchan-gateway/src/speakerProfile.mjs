@@ -26,11 +26,9 @@ export const MAX_VOICEPRINT_SCORE = 0.98;
 const VALID_GATE_POLICIES = new Set(['off', 'tag', 'enrolled_only']);
 
 function normalizeMinScore(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
   const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  const clamped = Math.max(MIN_VOICEPRINT_SCORE, Math.min(MAX_VOICEPRINT_SCORE, n));
-  return Math.round(clamped * 100) / 100;
+  return Number.isFinite(n) && n >= MIN_VOICEPRINT_SCORE && n <= MAX_VOICEPRINT_SCORE ? n : null;
 }
 
 const filterbankCache = new Map();
@@ -253,6 +251,7 @@ export function createSpeakerProfileStore({
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
   let profiles = [];
+  const persistedSettings = {};
   const stickySpeakers = new Map();
   const lastAdaptedAt = new Map();
 
@@ -261,10 +260,12 @@ export function createSpeakerProfileStore({
       const parsed = JSON.parse(readFileSync(safeStorePath, 'utf8'));
       if (VALID_GATE_POLICIES.has(parsed?.gatePolicy)) {
         activeGatePolicy = parsed.gatePolicy;
+        persistedSettings.voiceprintGatePolicy = true;
       }
       const persistedMinScore = normalizeMinScore(parsed?.minScore);
       if (persistedMinScore !== null) {
         activeMinScore = persistedMinScore;
+        persistedSettings.voiceprintMinScore = true;
       }
       const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
       profiles = list
@@ -278,13 +279,14 @@ export function createSpeakerProfileStore({
     }
   }
 
-  function persist() {
+  function persist({ gatePolicy = activeGatePolicy, minScore = activeMinScore } = {}) {
     if (!safeStorePath) return;
     const dir = dirname(safeStorePath);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmpPath = `${safeStorePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy: activeGatePolicy, minScore: activeMinScore, profiles }, null, 2), 'utf8');
+    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy, minScore, profiles }, null, 2), 'utf8');
     renameSync(tmpPath, safeStorePath);
+    Object.assign(persistedSettings, { voiceprintGatePolicy: true, voiceprintMinScore: true });
   }
 
   const extract = (pcm16Buffer, sampleRate) => (
@@ -297,10 +299,11 @@ export function createSpeakerProfileStore({
     getInfo: () => ({ backend: activeBackend, minScore: activeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length }),
     listProfiles: () => profiles.map(sanitizeProfile),
     getGatePolicy: () => activeGatePolicy,
+    getPersistedSettings: () => ({ ...persistedSettings }),
     setGatePolicy(policy) {
       if (!VALID_GATE_POLICIES.has(policy)) throw new Error(`Invalid gatePolicy "${policy}". Expected "off", "tag", or "enrolled_only".`);
+      persist({ gatePolicy: policy });
       activeGatePolicy = policy;
-      persist();
       return activeGatePolicy;
     },
     setMinScore(value) {
@@ -308,9 +311,9 @@ export function createSpeakerProfileStore({
       if (normalized === null) {
         return { ok: false, error: `minScore must be a finite number between ${MIN_VOICEPRINT_SCORE} and ${MAX_VOICEPRINT_SCORE}.` };
       }
+      persist({ minScore: normalized });
       activeMinScore = normalized;
       stickySpeakers.clear();
-      persist();
       return { ok: true, minScore: activeMinScore };
     },
 
@@ -711,6 +714,9 @@ export function handleControlVoiceprints(speakerProfiles, body = {}) {
       : { ok: false, error: 'mergeProfiles unsupported.' };
     return wrap(r);
   }
+  if (body?.action === 'set_min_score') {
+    return wrap(manageVoiceprints(speakerProfiles, body));
+  }
   if (body?.gatePolicy !== undefined) {
     try {
       const r = speakerProfiles.setGatePolicy(body.gatePolicy);
@@ -719,5 +725,5 @@ export function handleControlVoiceprints(speakerProfiles, body = {}) {
       return { ok: false, error: err?.message || 'Invalid gatePolicy.' };
     }
   }
-  return { ok: false, error: 'Expected gatePolicy or action (delete|clear|rename|merge).' };
+  return { ok: false, error: 'Expected gatePolicy or action (delete|clear|rename|merge|set_min_score).' };
 }

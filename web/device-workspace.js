@@ -676,6 +676,7 @@
 
   function buildDiagnosticsBanner(device, { formatEngineLabel = null } = {}) {
     const items = extractDiagnosticErrors(device, formatEngineLabel);
+    if (device?.volume === 0) items.unshift({ key: 'mutedVolume', stageLabel: '扬声器静音', message: device.diagnostics?.lastDiagnostics?.lastTtsMuted === true ? '最近一次播报的音量为 0%，因此无声。' : '当前音量为 0%，语音播报不会出声。', hint: '提高扬声器音量即可解除静音。' });
     if (items.length === 0) return null;
     const box = el('div', 'dc-diag-alert');
     box.setAttribute('role', 'alert');

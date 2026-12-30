@@ -1,5 +1,19 @@
 'use strict';
 
+function sanitizeVolume(raw) {
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  if (value === 0) return typeof raw === 'number' || /^0+(?:\.0+)?$/.test(raw.trim()) ? 0 : null;
+  return Math.round(value) || null;
+}
+
+function sanitizeVoiceprintMinScore(raw) {
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0.35 && value <= 0.98 ? value : null;
+}
+
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
 const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'merge', 'clear']);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
@@ -134,13 +148,11 @@ function createCommandPayloadSanitizer({
       }
     }
     if (action === 'set_volume') {
-      const rawVol = out.volume;
-      const isNumLike = typeof rawVol === 'number' || (typeof rawVol === 'string' && rawVol.trim() !== '');
-      const vol = isNumLike ? Number(rawVol) : NaN;
-      if (!Number.isFinite(vol) || vol < 0 || vol > 100) {
-        return { ok: false, error: 'volume must be a number between 0 and 100.' };
+      const vol = sanitizeVolume(out.volume);
+      if (vol === null) {
+        return { ok: false, error: 'volume must be 0 (mute) or a percentage that rounds to 1–100.' };
       }
-      out.volume = Math.round(vol);
+      out.volume = vol;
     }
     if (action === 'set_relay_mode') {
       const mode = typeof out.mode === 'string' ? out.mode.toLowerCase() : '';
@@ -199,13 +211,11 @@ function createCommandPayloadSanitizer({
         }
         out.gatePolicy = policy;
       } else if (vpAction === 'set_min_score') {
-        const rawScore = out.minScore;
-        const isNumLike = typeof rawScore === 'number' || (typeof rawScore === 'string' && rawScore.trim() !== '');
-        const score = isNumLike ? Number(rawScore) : NaN;
-        if (!Number.isFinite(score) || score < 0.35 || score > 0.98) {
+        const score = sanitizeVoiceprintMinScore(out.minScore);
+        if (score === null) {
           return { ok: false, error: 'minScore must be a number between 0.35 and 0.98.' };
         }
-        out.minScore = Math.round(score * 100) / 100;
+        out.minScore = score;
       } else if (vpAction === 'delete') {
         const parseTarget = (raw, label) => {
           if (raw === undefined || raw === null) return { ok: true, value: '' };
@@ -306,4 +316,4 @@ function createCommandPayloadSanitizer({
   };
 }
 
-module.exports = { createCommandPayloadSanitizer };
+module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore };

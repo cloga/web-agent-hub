@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { signOtaDownloadParams, verifyOtaDownloadSignature } from '../src/httpHelpers.mjs';
@@ -282,7 +282,7 @@ test('createHubDeviceSync posts heartbeat payload and executes remote commands s
   assert.equal(failRes.ok, false);
 });
 
-test('buildGatewayBundle is deterministic and unpackGatewayBundle rejects path traversal', () => {
+test('buildGatewayBundle is deterministic, loads its entry, and rejects path traversal', async () => {
   const b1 = buildGatewayBundle(REPO_ROOT);
   const b2 = buildGatewayBundle(REPO_ROOT);
   assert.equal(b1.sha256, b2.sha256);
@@ -295,7 +295,8 @@ test('buildGatewayBundle is deterministic and unpackGatewayBundle rejects path t
     const okTarget = path.join(tmpRoot, 'good');
     const unpacked = unpackGatewayBundle(b1.buffer, okTarget);
     assert.equal(unpacked.fileCount, GATEWAY_BUNDLE_FILES.length);
-    assert.equal(fs.existsSync(path.join(okTarget, 'src', 'index.mjs')), true);
+    const { runCli } = await import(pathToFileURL(path.join(okTarget, 'src', 'index.mjs')).href);
+    assert.equal(typeof runCli, 'function');
 
     for (const badPath of ['../escape.mjs', '/abs/escape.mjs', 'src/../../escape.mjs']) {
       const badBundle = Buffer.from(JSON.stringify({
