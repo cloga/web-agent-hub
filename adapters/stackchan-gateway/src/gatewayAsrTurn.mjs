@@ -4,7 +4,7 @@ import { classifySpeechError, formatTurnError, syncDiagnosticsLastError } from '
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
-import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
+import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs } from './turnTrace.mjs';
@@ -143,6 +143,7 @@ export function createGatewayAsrTurnHandler({
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
     let wavLen = 0;
+    let denoise = updateLastDenoiseDiagnostics(lastDiagnostics);
     const recordedFailureProviders = new Set();
     const recordAsrFailureOnce = (provider, err) => {
       const p = String(provider || '').trim().toLowerCase().replace(/-ws$/, '');
@@ -165,7 +166,7 @@ export function createGatewayAsrTurnHandler({
         if (!wavPromise) {
           const preprocessPcm16 = (pcm, opts) => {
             const res = audioFrontend.processUtterancePcm16(pcm, opts);
-            lastDiagnostics.lastDenoiseMs = res.latencyMs;
+            denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: res.latencyMs, denoiseBackend: res.backend, denoiseApplied: Boolean(res.denoised), denoiseChunks: res.denoised ? 1 : 0, denoiseMode: 'utterance' });
             return res.pcm;
           };
           wavPromise = prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger })
@@ -181,6 +182,8 @@ export function createGatewayAsrTurnHandler({
         return wavPromise;
       };
 
+      // #1162: Streaming uplink denoises batches during capture. Skip the duplicate
+      // synchronous utterance pass unless REST or voiceprints need their own WAV.
       const needUpfrontWav = !asrSession || hasEnrolledSpeakerProfiles(speakerProfiles);
       let wav = null;
       let contentType = 'audio/wav';
@@ -192,10 +195,6 @@ export function createGatewayAsrTurnHandler({
           asrSession?.abort?.();
           return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
         }
-      } else {
-        // Streaming ASR is active and no voiceprints are enrolled: skip redundant post-utterance
-        // synchronous GTCRN denoise and finish streaming ASR immediately (lazily build WAV only on REST fallback or enroll).
-        lastDiagnostics.lastDenoiseMs = 0;
       }
 
       const sttStart = Date.now();
@@ -223,6 +222,7 @@ export function createGatewayAsrTurnHandler({
       }
       lastStreamRes = streamRes;
       if (!wav) {
+        denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: 0, ...streamRes?.metrics });
         const streamPcmBytes = Number(streamRes?.metrics?.audioBytes ?? streamRes?.audioBytes) || 0;
         wavLen = streamPcmBytes > 0 ? streamPcmBytes + 44 : rawChunkBytes;
         lastDiagnostics.lastSttBytes = wavLen;
@@ -310,7 +310,7 @@ export function createGatewayAsrTurnHandler({
       const sttMs = Date.now() - sttStart;
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
-        vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs,
+        vadMethod: lastDiagnostics.lastVadMethod, denoise,
       });
       lastDiagnostics.lastSttText = transcript.slice(0, 200);
       lastDiagnostics.lastSttAt = new Date().toISOString();
@@ -330,7 +330,7 @@ export function createGatewayAsrTurnHandler({
       const classified = classifySpeechError(err, { stage: 'stt', provider: errProvider });
       recordGatewayAsrTurn(asrTelemetry, {
         streamRes: lastStreamRes, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,
-        vadMethod: lastDiagnostics.lastVadMethod, denoiseMs: lastDiagnostics.lastDenoiseMs, error: err,
+        vadMethod: lastDiagnostics.lastVadMethod, denoise, error: err,
       });
       lastDiagnostics.lastSttError = classified;
       lastDiagnostics.lastError = classified.summary;

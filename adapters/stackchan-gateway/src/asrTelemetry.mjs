@@ -39,6 +39,29 @@ function summarizeSeries(values) {
   };
 }
 
+export function normalizeDenoiseMetrics(raw = {}) {
+  const value = raw.denoiseMs;
+  const ms = value == null || value === '' || typeof value === 'boolean' ? NaN : Number(value);
+  return {
+    denoiseMs: Number.isFinite(ms) && ms >= 0 ? Number(ms.toFixed(3)) : null,
+    ...(Number.isInteger(raw.denoiseChunks) && raw.denoiseChunks >= 0 ? { denoiseChunks: raw.denoiseChunks } : {}),
+    ...(typeof raw.denoiseApplied === 'boolean' ? { denoiseApplied: raw.denoiseApplied } : {}),
+    ...(raw.denoiseBackend ? { denoiseBackend: String(raw.denoiseBackend).slice(0, 40) } : {}),
+    ...(raw.denoiseMode ? { denoiseMode: String(raw.denoiseMode).slice(0, 40) } : {}),
+    ...(typeof raw.denoiseDegraded === 'string' ? { denoiseDegraded: raw.denoiseDegraded.slice(0, 40) } : {}),
+  };
+}
+
+export function updateLastDenoiseDiagnostics(diagnostics, raw) {
+  const metrics = normalizeDenoiseMetrics(raw);
+  Object.assign(diagnostics, {
+    lastDenoiseMs: metrics.denoiseMs, lastDenoiseChunks: metrics.denoiseChunks ?? 0,
+    lastDenoiseApplied: metrics.denoiseApplied ?? false, lastDenoiseBackend: metrics.denoiseBackend ?? '',
+    lastDenoiseMode: metrics.denoiseMode ?? '', lastDenoiseDegraded: metrics.denoiseDegraded ?? '',
+  });
+  return metrics;
+}
+
 /**
  * Normalize a single ASR turn telemetry record into a safe, serializable shape.
  */
@@ -72,7 +95,8 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
     partialFlickerCount,
     textChars: toFiniteNonNeg(raw.textChars) ?? 0,
     ...(raw.vadMethod ? { vadMethod: String(raw.vadMethod) } : {}),
-    denoiseMs: toFiniteNonNeg(raw.denoiseMs),
+    ...normalizeDenoiseMetrics(raw),
+    ...(raw.streamingDenoise ? { streamingDenoise: normalizeDenoiseMetrics(raw.streamingDenoise) } : {}),
   };
 }
 
@@ -226,6 +250,7 @@ export function recordGatewayAsrTurn(store, {
   speechProvider = null,
   vadMethod = '',
   denoiseMs = null,
+  denoise = null,
   error = null,
 } = {}) {
   if (!store || typeof store.record !== 'function') return null;
@@ -242,6 +267,9 @@ export function recordGatewayAsrTurn(store, {
   const reason = error
     ? String(error?.message || error).slice(0, 120)
     : (usedFallback && streamRes?.reason ? `fallback:${streamRes.reason}` : (base?.reason || streamRes?.reason || (ok ? '' : 'empty_transcript')));
+  const denoiseMetrics = normalizeDenoiseMetrics(denoise ?? { ...base, denoiseMs: denoiseMs ?? base?.denoiseMs });
+  const streamingDenoise = denoiseMetrics.denoiseMode === 'utterance' && streamRes?.metrics?.denoiseMode
+    ? normalizeDenoiseMetrics(streamRes.metrics) : null;
   const rec = store.record({
     provider,
     model,
@@ -263,13 +291,16 @@ export function recordGatewayAsrTurn(store, {
     partialFlickerCount: base?.partialFlickerCount ?? 0,
     textChars: String(transcript || '').length,
     vadMethod,
-    denoiseMs,
+    ...denoiseMetrics,
+    ...(streamingDenoise ? { streamingDenoise } : {}),
   });
   return {
     asrProvider: rec.provider,
     asrModel: rec.model,
     asrUsedStreaming: rec.usedStreaming,
     asrFallback: rec.fallbackUsed,
+    ...denoiseMetrics,
+    ...(streamingDenoise ? { streamingDenoise } : {}),
     ...(rec.connectMs !== null ? { asrConnectMs: rec.connectMs } : {}),
     ...(rec.ttftMs !== null ? { asrTtftMs: rec.ttftMs } : {}),
     ...(rec.e2fMs !== null ? { asrE2fMs: rec.e2fMs } : {}),

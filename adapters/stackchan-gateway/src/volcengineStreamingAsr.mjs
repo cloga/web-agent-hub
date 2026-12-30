@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { prepareUplinkPcm16 } from './audioCodec.mjs';
+import { createStreamingAsrUplink } from './streamingAsrUplink.mjs';
 import { isPartialFlicker } from './asrTelemetry.mjs';
 import {
   DEFAULT_VOLCENGINE_REALTIME_URL,
@@ -191,6 +191,7 @@ export function startVolcengineRealtimeSession({
   audioCodec = null,
   preprocessPcm16 = null,
   createChunkPreprocessState = null,
+  createStreamingDenoiseSession = null,
   WebSocketImpl = globalThis.WebSocket,
   batchFrames = 4,
   finishTimeoutMs = 2500,
@@ -238,6 +239,7 @@ export function startVolcengineRealtimeSession({
   const outboundEvents = [];
   const completedParts = [];
   const smartEditedParts = [];
+  const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, logger });
 
   const resolveWaiter = () => {
     if (!finishWaiter) return;
@@ -247,6 +249,7 @@ export function startVolcengineRealtimeSession({
     w.resolve();
   };
   const closeWsSafely = () => {
+    uplink.release();
     closed = true;
     sessionReady = false;
     try { ws?.close?.(); } catch { /* ignore */ }
@@ -308,24 +311,21 @@ export function startVolcengineRealtimeSession({
     }
   };
 
-  const preprocessState = typeof createChunkPreprocessState === 'function' ? createChunkPreprocessState() : null;
-  const chunkPreprocess = typeof preprocessPcm16 === 'function'
-    ? (pcm, opts) => preprocessPcm16(pcm, { ...opts, state: preprocessState })
-    : null;
+  const sendPcm = (pcm) => {
+    if (aborted || closed || failedReason || !pcm?.length) return;
+    audioBytes += pcm.length;
+    sendJsonEvent({
+      type: 'input_audio_buffer.append',
+      event_id: randomUUID(),
+      audio: pcm.toString('base64'),
+    });
+  };
 
   const enqueueDecodeBatch = (batch) => {
     decodeChain = decodeChain
       .then(async () => {
-        if (aborted || failedReason || batch.length === 0) return;
-        const pcm = await prepareUplinkPcm16(batch, device, { codec: audioCodec, preprocessPcm16: chunkPreprocess, logger });
-        if (!aborted && !failedReason && pcm?.length) {
-          audioBytes += pcm.length;
-          sendJsonEvent({
-            type: 'input_audio_buffer.append',
-            event_id: randomUUID(),
-            audio: pcm.toString('base64'),
-          });
-        }
+        if (aborted || closed || failedReason || batch.length === 0) return;
+        sendPcm(await uplink.decode(batch));
       })
       .catch((err) => {
         logger?.warn?.(`[stackchan-gateway] volcengine streaming ASR decode failed: ${err?.message || err}`);
@@ -473,6 +473,7 @@ export function startVolcengineRealtimeSession({
       },
       close: (evtOrCode, maybeReason) => {
         if (supersededSockets.has(currentWs) || ws !== currentWs) return;
+        uplink.release();
         closed = true;
         sessionReady = false;
         const closeCode = typeof evtOrCode === 'number'
@@ -583,6 +584,7 @@ export function startVolcengineRealtimeSession({
       e2fMs,
       totalMs: Math.max(0, endAt - startedAt),
       audioBytes,
+      ...uplink.getMetrics(),
       audioDurationMs: serverAudioDurationMs,
       partialsCount,
       partialFlickerCount,
@@ -604,8 +606,9 @@ export function startVolcengineRealtimeSession({
     signal?.addEventListener?.('abort', onAbort, { once: true });
     try {
       await flush();
-      if (!aborted && !closeSent) {
+      if (!aborted && !closed && !failedReason && !closeSent) {
         closeSent = true;
+        sendPcm(uplink.finish());
         sendJsonEvent({ type: 'session.close', event_id: `close_${sessionReqId}` });
       }
       if (!sessionClosed && !aborted && !closed && !failedReason) {

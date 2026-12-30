@@ -104,7 +104,7 @@ export function createStackChanGateway(options = {}) {
   const lastDiagnostics = {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
-    lastVadMethod: '', lastVadSilenceMs: null, lastDenoiseMs: null, lastError: '',
+    lastVadMethod: '', lastVadSilenceMs: null, lastDenoiseMs: null, lastDenoiseChunks: 0, lastDenoiseApplied: false, lastDenoiseBackend: '', lastDenoiseMode: '', lastDenoiseDegraded: '', lastError: '',
     lastAbortReason: '', lastAbortAt: null,
     lastContinuationAt: null,
     lastNoiseDroppedText: '', lastNoiseDroppedAt: null, lastSpeaker: null,
@@ -140,7 +140,7 @@ export function createStackChanGateway(options = {}) {
     speechProvider,
     audioCodec,
     preprocessPcm16: audioFrontend.preprocessChunkPcm16,
-    createChunkPreprocessState: createHighpassState,
+    createChunkPreprocessState: createHighpassState, createStreamingDenoiseSession: audioFrontend.createStreamingDenoiseSession,
     volcengineConfig: options.volcengineAsr || null,
     ...(options.streamingAsrWebSocketImpl ? { WebSocketImpl: options.streamingAsrWebSocketImpl } : {}),
     enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'),

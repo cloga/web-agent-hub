@@ -84,6 +84,7 @@ The gateway finishes the farewell, turns off the status LED, resets the head, an
 | `STACKCHAN_SPEECH_PROVIDER` | `hub` (when `HUB_URL` set & no `AZURE_SPEECH_KEY`), else `azure` | `hub` (zero-secret edge), `azure` (local fallback), or `mock` |
 | `STACKCHAN_HUB_SPEECH_PROVIDER` | `auto` | Upstream Hub Speech Broker provider (`auto`, `azure`, `volcengine`) |
 | `STACKCHAN_VOLCENGINE_ASR_MODEL` / `STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION` | `seed-asr-realtime-2.5-261225` / `1` (auto on `2.5+`) | Volcengine Realtime v3 ASR model and cloud primary-speaker suppression (`1` enabled by default on `2.5+` with automatic fallback if rejected; set `0`/`false`/`off` to disable or `omit` to omit the field) |
+| `STACKCHAN_STREAMING_DENOISE` | `on` | Apply local GTCRN/DPDFNet to Azure and Volcengine streaming uplink when the model and addon are available. Accepts `true`/`on`/`1` or `false`/`off`/`0`; `off` leaves streaming high-pass, VAD and whole-utterance processing unchanged. |
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Optional local Azure Speech key & region (only for `provider=azure`) |
 | `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
 | `HUB_URL` / `HUB_AUTH_HEADER` / `HUB_HOST_TOKEN` | `""` | Web Agent Hub API endpoint & credentials |
@@ -179,6 +180,16 @@ Key container environment variables:
 - `STACKCHAN_DEVICE_TOKEN=<strong-random-secret>`, `STACKCHAN_CONTROL_TOKEN=<strong-random-secret>`
 - `HUB_URL=https://<your-hub-host>`, `HUB_HOST_TOKEN=<registered-host-token>`, `STACKCHAN_SPEECH_PROVIDER=hub`
 - Liveness/readiness probe: `GET /healthz` (alias for `GET /health`). Unauthenticated public or reverse-proxied requests receive minimal `{ "ok": true }` without exposing session/STT diagnostics; pass `Authorization: Bearer $STACKCHAN_CONTROL_TOKEN` for full diagnostics.
+
+### Local streaming ASR denoise
+
+Azure and Volcengine apply local neural denoise while audio is being captured (normally four 60 ms frames per batch). The gateway detects Sherpa's native `OnlineSpeechDenoiser`, reuses one isolated native handle, and drains its buffered tail before closing the cloud stream. Older addons with only `OfflineSpeechDenoiser` use up to 120 ms of already high-passed history, pad offline model tails before cropping, and apply a 5 ms boundary correction without replaying samples. If the native handle is already in use, the next turn uses the offline path when available. DPDFNet's `attenuationLimitDb` is offline-only upstream.
+
+A failed inference, incompatible rate/length, batch longer than 480 ms, single inference at or above 80 ms, or two consecutive batches above 0.5 real-time factor switches that turn to high-pass (or passthrough if high-pass is disabled). The budget is measured after each synchronous native call; it does not interrupt an inference already running. Subsequent turns can try neural denoise again. Without a model/addon, use high-pass only. Volcengine cloud `noise_suppression` is independent and retains its default; if both filters attenuate quiet speech, set `STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION=0` or disable local streaming denoise.
+
+`/health.audioFrontend` reports `streamingDenoiseEnabled` and the preferred `streamingDenoiseMode`. `lastDiagnostics` and both turn telemetry stores report actual `denoiseMs`, attempted `denoiseChunks`, `denoiseBackend`, `denoiseApplied`, `denoiseMode`, and `denoiseDegraded` (the fallback reason, if any). If a separate whole WAV was needed, its processing metrics take precedence and turn telemetry retains the streaming metrics under `streamingDenoise`. As in #1162, normal streaming never repeats synchronous whole-WAV denoise at utterance end; REST fallback and voiceprint identification/enrollment still use a separate WAV built from the original capture. VAD remains high-pass only.
+
+**Maintenance (2026-12-30):** Recheck the [Sherpa JS contract](https://k2-fsa.github.io/sherpa/onnx/javascript-api/examples/api_speech_denoiser.html), [native buffering](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/sherpa-onnx/csrc/online-speech-denoiser-stft-impl.h), and [upstream GTCRN test](https://github.com/k2-fsa/sherpa-onnx/blob/master/nodejs-addon-examples/test_online_speech_enhancement_gtcrn.js) when upgrading Sherpa. `npm run test:stackchan` checks exact PCM sample counts, bounded fallback, and both cloud wire paths without credentials.
 
 ### Exposing a Home LAN Relay via Outbound Tunnel (e.g. Cloudflare Tunnel)
 
