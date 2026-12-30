@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
 import { fetchWithRetry, http1Fetch } from '../../shared/http1Fetch.mjs';
+import { createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 import { createSupervisorMemoryWatchdog } from './memoryWatchdog.mjs';
 import { buildCopilotWorkerBundle } from './releaseBundle.mjs';
 
@@ -280,19 +281,16 @@ export class CopilotWorkerSupervisor {
     this._spawnedGitShaPromise = null;
 
     const ptr = this._readRuntimePointer();
+    this.upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(this.runtimeDir, 'upgrade-health.json') });
+    this._activeUpgradeStage = 'check'; this._attemptStartedInCheck = false;
     this.updateStatus = {
-      managed: true,
-      mode: this.updateMode,
+      managed: true, mode: this.updateMode,
       currentVersion: (ptr && ptr.version) || readLocalPackageVersion(this.repoRoot) || '',
       currentSha: (ptr && ptr.sha256) ? String(ptr.sha256).slice(0, 12) : '',
-      latestVersion: '',
-      lastCheckedAt: '',
-      lastResult: 'idle',
-      lastError: '',
-      supervisorVersion: this.supervisorVersion,
-      supervisorSha: this.selfSha256.slice(0, 12),
+      latestVersion: '', lastCheckedAt: '', lastResult: 'idle', lastError: '',
+      supervisorVersion: this.supervisorVersion, supervisorSha: this.selfSha256.slice(0, 12),
       supervisorAutoUpdateCapable: Boolean(env && env.COPILOT_SUPERVISOR_TRAMPOLINE_VERSION),
-      pendingSupervisorUpgrade: false,
+      pendingSupervisorUpgrade: false, upgradeHealth: this.upgradeHealth.getSnapshot(),
     };
   }
 
@@ -352,12 +350,9 @@ export class CopilotWorkerSupervisor {
   }
 
   _pushStatusToChild(child = this.child) {
+    this.updateStatus.upgradeHealth = this.upgradeHealth.getSnapshot();
     if (!child || !child.connected || typeof child.send !== 'function') return;
-    try {
-      child.send({ type: 'supervisor-status', updateStatus: { ...this.updateStatus } });
-    } catch {
-      // ignore IPC errors during shutdown
-    }
+    try { child.send({ type: 'supervisor-status', updateStatus: { ...this.updateStatus } }); } catch {}
   }
 
   start() {
@@ -390,18 +385,10 @@ export class CopilotWorkerSupervisor {
   async stop({ drainCurrent = false } = {}) {
     this.stopped = true;
     this.memoryWatchdog.stop();
-    if (this.initialCheckTimer) {
-      clearTimeout(this.initialCheckTimer);
-      this.initialCheckTimer = null;
-    }
-    if (this.updateTimer) {
-      clearInterval(this.updateTimer);
-      this.updateTimer = null;
-    }
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
+    this.upgradeHealth.clearCommitWindow();
+    if (this.initialCheckTimer) { clearTimeout(this.initialCheckTimer); this.initialCheckTimer = null; }
+    if (this.updateTimer) { clearInterval(this.updateTimer); this.updateTimer = null; }
+    if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
     if (this.supervisorUpgradeTimer) {
       clearInterval(this.supervisorUpgradeTimer);
       this.supervisorUpgradeTimer = null;
@@ -532,6 +519,7 @@ export class CopilotWorkerSupervisor {
     this.updateStatus.currentSha = next.sha256 ? String(next.sha256).slice(0, 12) : '';
     this.updateStatus.lastResult = 'rolled-back';
     this.updateStatus.lastError = `新版本 v${next.rolledBackFrom || '?'} 连续启动失败，已自动回滚到 v${next.version || '上一版本'}`;
+    this.upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: next.version || '' });
     this.logger.error(`[copilot-supervisor] ${this.updateStatus.lastError}`);
     return true;
   }
@@ -597,6 +585,14 @@ export class CopilotWorkerSupervisor {
     } else {
       this._spawnedGitShaPromise = null;
     }
+    this.upgradeHealth.clearCommitWindow();
+    if (target.isRuntimeRelease) {
+      this.upgradeHealth.armCommitWindow({
+        delayMs: this.rollbackWindowMs, targetVersion: target.version, targetSha: target.sha256,
+        isStillActive: () => !this.stopped && this.child === child,
+        onCommitted: () => this._pushStatusToChild(child),
+      });
+    }
     this._pushStatusToChild(child);
 
     child.on('message', (msg) => {
@@ -649,8 +645,8 @@ export class CopilotWorkerSupervisor {
         return;
       }
       if (this.child === child) {
-        this.child = null;
-        this.activeSessionsSnapshot = null;
+        this.upgradeHealth.clearCommitWindow();
+        this.child = null; this.activeSessionsSnapshot = null;
       }
       else return;
       if (this.stopped) return;
@@ -847,6 +843,9 @@ export class CopilotWorkerSupervisor {
       if (baselineMatches) this.updateStatus.currentSha = remoteSha.slice(0, 12);
       return { status: 'up-to-date', version: currentVer || remoteVersion, sha256: remoteSha };
     }
+    this._attemptStartedInCheck = true;
+    this.upgradeHealth.beginAttempt({ fromVersion: currentVer, toVersion: remoteVersion, fromSha: currentSha, toSha: remoteSha, stage: 'download' });
+    this._activeUpgradeStage = 'download';
 
     let workerStatus = null;
     let statusFromCache = false;
@@ -862,47 +861,40 @@ export class CopilotWorkerSupervisor {
       }
       if (!workerStatus) {
         this.logger.warn('[copilot-supervisor] unable to verify worker status; deferring update.');
+        this.upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
         return { status: 'deferred', reason: 'status-unavailable', from: currentVer, to: remoteVersion };
       }
       const busy = (workerStatus.activeTurns || 0) > 0 || (workerStatus.queuedTurns || 0) > 0;
       if (busy && (!this.byTurnDrain || !this.child.connected)) {
         const idleCheck = await this._checkWorkerIdle({ from: currentVer, to: remoteVersion });
-        if (!idleCheck.idle) return idleCheck.result;
+        if (!idleCheck.idle) { this.upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' }); return idleCheck.result; }
       }
     }
 
     const remoteUncompressedSha = String((manifest && manifest.uncompressedSha256) || '').trim().toLowerCase();
     const bundleUrl = resolveBundleUrl(this.manifestUrl, manifest);
-    const bundleRes = await fetchWithRetry(
-      this.fetchImpl,
-      `${bundleUrl}${bundleUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`,
-      { headers: { 'Accept-Encoding': 'identity' } },
-    );
+    const bundleRes = await fetchWithRetry(this.fetchImpl, `${bundleUrl}${bundleUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`, { headers: { 'Accept-Encoding': 'identity' } });
     const rawBuffer = Buffer.from(await bundleRes.arrayBuffer());
+    this.upgradeHealth.recordStage('download', 'succeeded'); this._activeUpgradeStage = 'verify';
     const actualSha = crypto.createHash('sha256').update(rawBuffer).digest('hex');
     const isGzip = rawBuffer.length >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b;
     let jsonText = '';
     if (actualSha === remoteSha && isGzip) {
       jsonText = zlib.gunzipSync(rawBuffer).toString('utf8');
-    } else if (
-      !isGzip
-      && /^[0-9a-f]{64}$/.test(remoteUncompressedSha)
-      && actualSha === remoteUncompressedSha
-    ) {
-      // Intermediary CDN/proxy transparently decompressed the gzipped bundle;
-      // integrity is still cryptographically verified via uncompressedSha256.
+    } else if (!isGzip && /^[0-9a-f]{64}$/.test(remoteUncompressedSha) && actualSha === remoteUncompressedSha) {
       jsonText = rawBuffer.toString('utf8');
     } else {
+      this.upgradeHealth.recordStage('verify', 'failed', { errorCode: 'SHA_MISMATCH' });
       return { status: 'error', reason: 'sha256-mismatch', expected: remoteSha, actual: actualSha };
     }
-
+    this.upgradeHealth.recordStage('verify', 'succeeded'); this._activeUpgradeStage = 'stage'; this.upgradeHealth.recordStage('stage', 'in_progress');
     const bundle = JSON.parse(jsonText);
     if (!bundle || typeof bundle.files !== 'object' || !bundle.entry || !isSafeRelativePath(bundle.entry)) {
-      return { status: 'error', reason: 'invalid-bundle' };
+      this.upgradeHealth.recordStage('stage', 'failed', { errorCode: 'MANIFEST_INVALID' }); return { status: 'error', reason: 'invalid-bundle' };
     }
     const supervisorEntry = manifest.supervisorEntry || bundle.supervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs';
     if (!isSafeRelativePath(supervisorEntry)) {
-      return { status: 'error', reason: 'invalid-supervisor-entry' };
+      this.upgradeHealth.recordStage('stage', 'failed', { errorCode: 'MANIFEST_INVALID' }); return { status: 'error', reason: 'invalid-supervisor-entry' };
     }
 
     const releasesRoot = path.join(this.runtimeDir, 'releases');
@@ -932,13 +924,16 @@ export class CopilotWorkerSupervisor {
     }
 
     this._linkHostNodeModules(releaseDir);
+    this.upgradeHealth.recordStage('stage', 'succeeded'); this._activeUpgradeStage = 'apply';
 
     if (this.child !== statusChild) {
+      this.upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
       return { status: 'deferred', reason: 'status-unavailable', from: currentVer, to: remoteVersion };
     }
     if (statusFromCache) {
       workerStatus = this._freshActiveSessions(statusChild);
       if (!workerStatus) {
+        this.upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
         return { status: 'deferred', reason: 'status-unavailable', from: currentVer, to: remoteVersion };
       }
     } else {
@@ -976,34 +971,32 @@ export class CopilotWorkerSupervisor {
         updatedAt: new Date().toISOString(),
       };
     });
-    if (!nextPtr) return { status: 'deferred', reason: 'runtime-pointer-changed', from: currentVer, to: remoteVersion };
-
-    this.logger.info(
-      `[copilot-supervisor] applying HTTP release v${remoteVersion} (${remoteSha.slice(0, 8)}) -> ${releaseDir}`,
-    );
+    if (!nextPtr) {
+      this.upgradeHealth.recordStage('apply', 'deferred', { errorCode: 'BUSY_DEFERRED' });
+      return { status: 'deferred', reason: 'runtime-pointer-changed', from: currentVer, to: remoteVersion };
+    }
+    this.upgradeHealth.recordStage('apply', 'succeeded');
+    this._activeUpgradeStage = 'handoff';
+    this.logger.info(`[copilot-supervisor] applying HTTP release v${remoteVersion} (${remoteSha.slice(0, 8)}) -> ${releaseDir}`);
     const isBusy = Boolean(workerStatus && ((workerStatus.activeTurns || 0) > 0 || (workerStatus.queuedTurns || 0) > 0));
     let drained = false;
     if (this.child && (isBusy || statusFromCache) && this.byTurnDrain && this.child.connected) {
+      this.upgradeHealth.recordStage('drain', 'in_progress');
       const turns = Array.isArray(workerStatus.turns) ? workerStatus.turns : [];
       const latestSnapshot = this._freshActiveSessions(this.child);
-      const drainingSessionIds = [...new Set([
-        ...(workerStatus.sessionIds || []),
-        ...turns.map((t) => t && t.sessionId),
-        ...(latestSnapshot?.sessionIds || []),
-      ].filter(Boolean))];
-      this.logger.info(
-        `[copilot-supervisor] draining old worker (${workerStatus.activeTurns || 0} active turns) while spawning v${remoteVersion} immediately.`,
-      );
+      const drainingSessionIds = [...new Set([...(workerStatus.sessionIds || []), ...turns.map((t) => t && t.sessionId), ...(latestSnapshot?.sessionIds || [])].filter(Boolean))];
+      this.logger.info(`[copilot-supervisor] draining old worker (${workerStatus.activeTurns || 0} active turns) while spawning v${remoteVersion} immediately.`);
       const snapshotAt = Math.max(Number(workerStatus?.at) || 0, Number(latestSnapshot?.at) || 0);
       this._drainChild(this.child, drainingSessionIds, snapshotAt);
       drained = true;
-      if (!this.stopped) {
-        this._spawnWorker();
-      }
+      this.upgradeHealth.recordStage('handoff', 'in_progress');
+      if (!this.stopped) this._spawnWorker();
     } else if (this.child) {
+      this.upgradeHealth.recordStage('handoff', 'in_progress');
       this.restartingForUpdate = true;
       await this._stopChildGracefully(this.child);
     } else if (!this.stopped) {
+      this.upgradeHealth.recordStage('handoff', 'in_progress');
       this._spawnWorker();
     }
     return {
@@ -1080,6 +1073,7 @@ export class CopilotWorkerSupervisor {
   async checkForUpdate() {
     if (this.stopped || this.checkingUpdate || this.performingSupervisorUpgrade) return { status: 'skipped', reason: 'busy-or-stopped' };
     this.checkingUpdate = true;
+    this._activeUpgradeStage = 'check'; this._attemptStartedInCheck = false;
     try {
       const result = this.updateMode === 'http'
         ? await this._checkForHttpUpdate()
@@ -1104,6 +1098,7 @@ export class CopilotWorkerSupervisor {
       this._pushStatusToChild();
       return result;
     } catch (err) {
+      if (this._attemptStartedInCheck) this.upgradeHealth.recordError(this._activeUpgradeStage || 'check', err);
       this.updateStatus.lastCheckedAt = new Date().toISOString();
       this.updateStatus.lastResult = 'error';
       this.updateStatus.lastError = String((err && err.message) || err || 'update failed').slice(0, 200);
@@ -1316,7 +1311,11 @@ export class SupervisorTrampoline {
           updatedAt: new Date(this.now()).toISOString(),
         };
       });
-      if (next) this.logger.warn(`[copilot-trampoline] supervisor release failed; ${next.activeReleaseDir !== failedReleaseDir ? 'rolled back' : 'using local supervisor'}: ${failedReleaseDir}`);
+      if (next) {
+        createUpgradeHealthTracker({ statePath: path.join(this.runtimeDir, 'upgrade-health.json') })
+          .recordRollback({ stage: 'handoff', errorCode: 'EARLY_EXIT', restoredVersion: next.version || '' });
+        this.logger.warn(`[copilot-trampoline] supervisor release failed; ${next.activeReleaseDir !== failedReleaseDir ? 'rolled back' : 'using local supervisor'}: ${failedReleaseDir}`);
+      }
     } catch (error) {
       this.logger.warn(`[copilot-trampoline] could not persist supervisor rollback: ${error.message}`);
     }

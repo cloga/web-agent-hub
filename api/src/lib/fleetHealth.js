@@ -8,6 +8,7 @@ const { isValidProfileId, resolveGithubBindingForRepo } = require('./githubAuth'
 const { normalizeGithubRepo } = require('./githubRepoAddress');
 const { parseAdoGitRepo } = require('./adoGit.cjs');
 const { recommendedAdapterRelease, isHostUpdateAvailable, dispatchHostUpdate } = require('./hostUpdates');
+const { sanitizeUpgradeHealth, summarizeFleetUpgradeHealth } = require('./upgradeHealth');
 const { MAX_LABEL_LENGTH } = require('./agentOperations');
 const { mapWithConcurrency } = require('./storeShared');
 const { roomSweepSignal, roomSweepRemainingMs, withRoomSweepDeadline } = require('./roomSweepDeadline');
@@ -191,12 +192,14 @@ function sampleHost({ node, hb, slot, nowMs, githubConfig, env, observe }) {
   const cooldown = state?.cooldown;
   const cooldowns = cooldown?.expiresAtMs > nowMs ? [{ key: UPDATE, expiresAt: iso(cooldown.expiresAtMs) }] : [];
   const { autoUpdateAllowed, ...displayPolicy } = policy;
+  const upgradeHealth = sanitizeUpgradeHealth(hb?.updateStatus?.upgradeHealth);
   return {
     sample: { hostId, slot, observations, nowMs, inOfflineGrace },
     host: {
       hostId, displayName: node?.displayName || hb?.displayName || hostId, registered: Boolean(node),
       version: hb?.version || '', lastSeenAt: hb?.lastSeenAt || null,
       ...displayPolicy, executionHealthy, cooldowns, defects,
+      ...(upgradeHealth ? { upgradeHealth } : {}),
       inactiveMutedDefects: policy.mutedDefects.filter((key) => validFleetDefectKey(key) && !defects.some((defect) => defect.key === key)),
     },
   };
@@ -243,6 +246,7 @@ async function readFleetHealth({ store, owner, nowMs = Date.now(), env = process
         && !enabled.some(({ sample }) => sample.inOfflineGrace);
       return {
         ...envelope, state: failed ? 'failed' : 'healthy', activeRepos, hosts,
+        upgradeHealth: summarizeFleetUpgradeHealth(hosts),
         metrics: {
           activeRepos: activeRepos.length, enabledHosts: enabled.length, healthyOnlineHosts,
           onlineHosts: enabled.filter(({ host }) => host.online).length,

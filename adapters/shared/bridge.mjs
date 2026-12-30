@@ -14,6 +14,7 @@ import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syn
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
 import { needsTurnPreflight, runTurnPreflight, workspacePreflightReason } from './hostPreflight.mjs';
 import { createHostTelemetry } from './hostTelemetry.mjs';
+import { createHostRuntimeMetrics } from './runtimeMetrics.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEditPolicy, isSuperMasterRestrictedLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy, needsSeparateProjectLeadTurn, resolveMemberWorkspace, resolveTurnExecutionMode, resolveTurnLocalEditPolicy, validateRequestedWorkspacePath } from './policy.mjs';
@@ -297,6 +298,7 @@ export class WebAgentHubBridge {
       workspaces: this.workspaceMode === 'local' ? Object.values(this.workspacesMap) : [],
       managedRoot: this.workspaceMode === 'local' ? this.managedReposRoot : '',
     });
+    this.runtimeMetrics = createHostRuntimeMetrics();
     this.rearview = rearview || createRearviewLedger({ ...rearviewOptions, logger: this.logger });
     this.deltaIntervalMs = deltaIntervalMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;

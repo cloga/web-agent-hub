@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
+import { classifyUpgradeError, createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 export const DEFAULT_RUNTIME_DIR = path.join(os.homedir(), '.dsh', 'web-agent-hub-runtime');
 export const DSH_PLUGIN_MANIFEST_FORMAT = 'web-agent-hub-dsh-plugin-manifest-v1';
 export const DSH_PLUGIN_BUNDLE_FORMAT = 'web-agent-hub-dsh-plugin-bundle-v1';
@@ -273,16 +274,13 @@ export class DshHotUpdater {
 
     const ptr = this._readPointer();
     this.failedShas = new Set(Array.isArray(ptr && ptr.failedShas) ? ptr.failedShas.map((s) => String(s || '').toLowerCase()).filter(Boolean) : []);
-
+    this.upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(this.runtimeDir, 'upgrade-health.json') });
+    this._upgradeCommitTimer = null; this._activeUpgradeStage = 'check';
     this.updateStatus = {
-      managed: Boolean(this.autoUpdate && this.manifestUrl),
-      mode: 'http',
-      currentVersion: this.shellVersion,
-      currentSha: '',
-      latestVersion: '',
-      lastCheckedAt: '',
-      lastResult: 'idle',
-      lastError: '',
+      managed: Boolean(this.autoUpdate && this.manifestUrl), mode: 'http',
+      currentVersion: this.shellVersion, currentSha: '', latestVersion: '',
+      lastCheckedAt: '', lastResult: 'idle', lastError: '',
+      upgradeHealth: this.upgradeHealth.getSnapshot(),
     };
   }
 
@@ -389,7 +387,7 @@ export class DshHotUpdater {
       version,
       dshToHubSession: this.dshToHubSession,
       externalDrainingSessions: new Set(this.drainingSessions),
-      getUpdateStatus: () => ({ ...this.updateStatus, drainingCount: this.drainingRuntimes.size }),
+      getUpdateStatus: () => ({ ...this.updateStatus, upgradeHealth: this.upgradeHealth.getSnapshot(), drainingCount: this.drainingRuntimes.size }),
       onUpdateRequested: () => {
         if (this.stopped) return;
         this.checkForUpdate({ force: true }).catch((err) => {
@@ -514,26 +512,34 @@ export class DshHotUpdater {
     }
   }
 
+  _armUpgradeCommitTimer(runtime) {
+    if (this._upgradeCommitTimer) clearTimeout(this._upgradeCommitTimer);
+    this._upgradeCommitTimer = setTimeout(() => {
+      this._upgradeCommitTimer = null;
+      if (this.stopped || this.currentRuntime !== runtime) return;
+      this.upgradeHealth.recordStage('health', 'succeeded');
+      this.upgradeHealth.recordStage('register', 'succeeded');
+      this.upgradeHealth.recordStage('commit', 'committed');
+    }, this.rollbackWindowMs);
+    this._upgradeCommitTimer.unref?.();
+  }
+
   async _bootExternalOrFallback(ptr) {
     if (this.stopped) return;
     try {
-      await this._startExternalRelease({
-        releaseDir: ptr.activeReleaseDir,
-        entryRel: ptr.entry,
-        version: ptr.version,
-        sha256: ptr.sha256,
-      });
+      await this._startExternalRelease({ releaseDir: ptr.activeReleaseDir, entryRel: ptr.entry, version: ptr.version, sha256: ptr.sha256 });
+      if (this.upgradeHealth.isReadyForActivation(ptr.sha256)) {
+        this.upgradeHealth.recordStage('activate', 'succeeded', { toVersion: ptr.version, toSha: ptr.sha256 });
+        this.upgradeHealth.recordStage('health', 'in_progress');
+        this._armUpgradeCommitTimer(this.currentRuntime);
+      }
     } catch (err) {
-      this.logger.error?.(
-        `[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`,
-        err?.message || err,
-      );
+      this.logger.error?.(`[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`, err?.message || err);
       this._recordFailedSha(ptr.sha256);
+      this.upgradeHealth.recordRollback({ stage: 'activate', errorCode: classifyUpgradeError(err).errorCode, restoredVersion: this.shellVersion });
       this.updateStatus.lastResult = 'rolled-back';
       this.updateStatus.lastError = `启动缓存版本 v${ptr.version || '?'} 失败，已回退到内置基线 v${this.shellVersion}`;
-      if (!this.stopped) {
-        this._startBaselineSync();
-      }
+      if (!this.stopped) this._startBaselineSync();
     }
   }
 
@@ -567,6 +573,7 @@ export class DshHotUpdater {
     }
     if (this.checkingUpdate) return { updated: false, reason: 'already-checking' };
     this.checkingUpdate = true;
+    this._activeUpgradeStage = 'check'; this._attemptStartedInCheck = false;
 
     try {
       this.updateStatus.lastCheckedAt = new Date().toISOString();
@@ -589,8 +596,9 @@ export class DshHotUpdater {
 
       if (minShellVersion && compareSemver(this.shellVersion, minShellVersion) < 0) {
         const msg = `新版本 v${remoteVersion} 需要插件壳子 >= v${minShellVersion}（当前 v${this.shellVersion}），请运行 dsh.cmd plugin --profile desktop add 更新壳子`;
-        this.updateStatus.lastResult = 'shell-upgrade-required';
-        this.updateStatus.lastError = msg;
+        this.upgradeHealth.beginAttempt({ fromVersion: this.activeVersion, toVersion: remoteVersion, toSha: remoteSha, stage: 'check' });
+        this.upgradeHealth.recordStage('check', 'blocked', { errorCode: 'INCOMPATIBLE_SHELL' });
+        this.updateStatus.lastResult = 'shell-upgrade-required'; this.updateStatus.lastError = msg;
         this.logger.warn?.(`[dsh-hot-updater] ${msg}`);
         return { updated: false, reason: 'shell-upgrade-required', minShellVersion };
       }
@@ -615,39 +623,31 @@ export class DshHotUpdater {
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
       }
 
+      this._attemptStartedInCheck = true;
+      this.upgradeHealth.beginAttempt({ fromVersion: this.activeVersion, toVersion: remoteVersion, fromSha: this.activeSha256, toSha: remoteSha, trigger: force ? 'manual' : 'automatic', stage: 'download' });
+      this._activeUpgradeStage = 'download';
       const bundleUrl = resolveBundleUrl(this.manifestUrl, manifest.bundlePath || manifest.bundleUrl);
       const bundleSep = bundleUrl.includes('?') ? '&' : '?';
-      const bundleRes = await fetchWithTimeout(
-        this.fetchImpl,
-        `${bundleUrl}${bundleSep}_t=${Date.now()}`,
-        this.fetchTimeoutMs,
-      );
+      const bundleRes = await fetchWithTimeout(this.fetchImpl, `${bundleUrl}${bundleSep}_t=${Date.now()}`, this.fetchTimeoutMs);
       const gzBuffer = Buffer.from(await bundleRes.arrayBuffer());
+      this.upgradeHealth.recordStage('download', 'succeeded'); this._activeUpgradeStage = 'verify';
       const safeVer = remoteVersion.replace(/[^a-zA-Z0-9._-]/g, '_') || 'unknown';
       const targetDir = path.join(this.runtimeDir, 'releases', `v${safeVer}-${remoteSha.slice(0, 8)}`);
       const extracted = verifyAndExtractDshBundle(gzBuffer, manifest, targetDir);
-
+      this.upgradeHealth.recordStage('verify', 'succeeded'); this.upgradeHealth.recordStage('stage', 'succeeded');
       this.pendingUpdate = extracted;
 
-      if (
-        this.currentRuntime
-        && this.currentRuntime.isBusy()
-        && (!this.byTurnDrain || typeof this.currentRuntime.drain !== 'function')
-      ) {
-        const diag = typeof this.currentRuntime.getBusyDiagnostics === 'function'
-          ? this.currentRuntime.getBusyDiagnostics()
-          : {};
-        this.updateStatus.lastResult = 'deferred-busy';
-        this.updateStatus.lastError = '';
-        this.logger.info?.(
-          `[dsh-hot-updater] update v${extracted.version} staged; deferring while busy (${JSON.stringify(diag)})`,
-        );
+      if (this.currentRuntime && this.currentRuntime.isBusy() && (!this.byTurnDrain || typeof this.currentRuntime.drain !== 'function')) {
+        const diag = typeof this.currentRuntime.getBusyDiagnostics === 'function' ? this.currentRuntime.getBusyDiagnostics() : {};
+        this.upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
+        this.updateStatus.lastResult = 'deferred-busy'; this.updateStatus.lastError = '';
+        this.logger.info?.(`[dsh-hot-updater] update v${extracted.version} staged; deferring while busy (${JSON.stringify(diag)})`);
         this._scheduleIdlePoll();
         return { updated: false, deferred: true, reason: 'busy', version: extracted.version };
       }
-
       return await this.applyPendingUpdate();
     } catch (err) {
+      if (this._attemptStartedInCheck) this.upgradeHealth.recordError(this._activeUpgradeStage || 'check', err);
       this.updateStatus.lastResult = 'error';
       this.updateStatus.lastError = String(err && err.message ? err.message : err).slice(0, 240);
       this.logger.warn?.('[dsh-hot-updater] update check failed:', this.updateStatus.lastError);
@@ -759,20 +759,22 @@ export class DshHotUpdater {
         previousEntry: prevState.entryRel,
       });
       this._pruneOldReleases([candidate.releaseDir, prevState.releaseDir]);
+      this.upgradeHealth.recordStage('apply', 'succeeded');
+      this.upgradeHealth.recordStage('activate', 'succeeded');
+      this.upgradeHealth.recordStage('health', 'in_progress');
+      this._armUpgradeCommitTimer(this.currentRuntime);
 
       this.updateStatus.lastResult = drained ? 'updated-draining' : 'updated';
       this.updateStatus.lastError = '';
-      this.logger.info?.(
-        `[dsh-hot-updater] hot-swapped DSH runtime to v${candidate.version} (${candidate.sha256.slice(0, 8)})${drained ? ' (old runtime draining in-flight turns)' : ''}`,
-      );
+      this.logger.info?.(`[dsh-hot-updater] hot-swapped DSH runtime to v${candidate.version} (${candidate.sha256.slice(0, 8)})${drained ? ' (old runtime draining in-flight turns)' : ''}`);
       return { updated: true, drained, version: candidate.version, sha256: candidate.sha256 };
     } catch (err) {
-      this.pendingUpdate = null;
-      this._clearIdlePoll();
-      this._recordFailedSha(candidate.sha256);
+      this.pendingUpdate = null; this._clearIdlePoll(); this._recordFailedSha(candidate.sha256);
       const errMsg = String(err && err.message ? err.message : err);
+      const classified = classifyUpgradeError(err);
+      this.upgradeHealth.recordError('apply', err);
       this.logger.error?.(`[dsh-hot-updater] hot-swap to v${candidate.version} failed; rolling back:`, errMsg);
-      await this._restorePreviousOrBaseline(prevState, candidate.version, errMsg);
+      await this._restorePreviousOrBaseline(prevState, candidate.version, errMsg, { stage: 'apply', errorCode: classified.errorCode });
       return { updated: false, rolledBack: true, reason: 'rollback', error: errMsg };
     } finally {
       this.swapping = false;
@@ -802,7 +804,7 @@ export class DshHotUpdater {
     }
   }
 
-  async _restorePreviousOrBaseline(prevState, failedVersion, reason) {
+  async _restorePreviousOrBaseline(prevState, failedVersion, reason, { stage = 'health', errorCode = 'EARLY_EXIT' } = {}) {
     if (this.stopped) return;
     if (
       prevState &&
@@ -826,27 +828,15 @@ export class DshHotUpdater {
           entry: prevState.entryRel,
           rolledBackFrom: failedVersion || '',
         });
+        this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: prevState.version });
         this.updateStatus.lastResult = 'rolled-back';
         this.updateStatus.lastError = `新版本 v${failedVersion || '?'} 启动失败（${String(reason || '').slice(0, 80)}），已回滚到 v${prevState.version}`;
         return;
-      } catch {
-        // fall through to built-in baseline
-      }
+      } catch {}
     }
-
-    // If currentRuntime is still running (pre-swap import failed before stop), keep it alive
-    if (!this.currentRuntime || (this.currentRuntime.bridge && this.currentRuntime.bridge.stopped)) {
-      this._startBaselineSync();
-    }
-    try {
-      this._writePointer({
-        version: this.shellVersion,
-        sha256: '',
-        activeReleaseDir: '',
-        entry: '',
-        rolledBackFrom: failedVersion || '',
-      });
-    } catch {}
+    if (!this.currentRuntime || (this.currentRuntime.bridge && this.currentRuntime.bridge.stopped)) this._startBaselineSync();
+    try { this._writePointer({ version: this.shellVersion, sha256: '', activeReleaseDir: '', entry: '', rolledBackFrom: failedVersion || '' }); } catch {}
+    this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: this.activeVersion });
     this.updateStatus.lastResult = 'rolled-back';
     this.updateStatus.lastError = `新版本 v${failedVersion || '?'} 加载失败，已回滚到 v${this.activeVersion}`;
   }
@@ -854,14 +844,9 @@ export class DshHotUpdater {
   async stop() {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.initialCheckTimer) {
-      clearTimeout(this.initialCheckTimer);
-      this.initialCheckTimer = null;
-    }
-    if (this.updateTimer) {
-      clearInterval(this.updateTimer);
-      this.updateTimer = null;
-    }
+    if (this._upgradeCommitTimer) { clearTimeout(this._upgradeCommitTimer); this._upgradeCommitTimer = null; }
+    if (this.initialCheckTimer) { clearTimeout(this.initialCheckTimer); this.initialCheckTimer = null; }
+    if (this.updateTimer) { clearInterval(this.updateTimer); this.updateTimer = null; }
     this._clearIdlePoll();
     this.pendingUpdate = null;
     const rt = this.currentRuntime;
