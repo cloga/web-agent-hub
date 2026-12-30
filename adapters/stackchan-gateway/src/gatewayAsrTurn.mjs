@@ -701,6 +701,7 @@ export function createGatewayAsrTurnHandler({
             compact: useCompactPrompt, readonlyFrontDesk: true,
           }),
           executionMode: turnExec.executionMode,
+          ...(turnExec.disableSkills ? { disableSkills: true } : {}),
           ...(turnExec.model ? { model: turnExec.model } : {}),
           ...(turnExec.reasoningEffort ? { reasoningEffort: turnExec.reasoningEffort } : {}),
           ...(cb?.contextTier ? { contextTier: cb.contextTier } : {}),

@@ -6,7 +6,8 @@ export const SPEED_PRESETS = Object.freeze({
     label: '快速模式',
     shortLabel: '快速',
     reasoningEffort: 'none',
-    preferNoTools: true,
+    preferNoTools: false,
+    disableSkills: true,
     promptHint: '请用极简自然口语直接回答，优先 1~2 句，不寒暄不展开长列表。',
   }),
   balanced: Object.freeze({
@@ -15,6 +16,7 @@ export const SPEED_PRESETS = Object.freeze({
     shortLabel: '均衡',
     reasoningEffort: 'none',
     preferNoTools: false,
+    disableSkills: false,
     promptHint: '',
   }),
   deep: Object.freeze({
@@ -23,6 +25,7 @@ export const SPEED_PRESETS = Object.freeze({
     shortLabel: '深入思考',
     reasoningEffort: 'high',
     preferNoTools: false,
+    disableSkills: false,
     promptHint: '请充分深入分析后再给出结论，最终口语播报保持条理清晰、先说核心结论。',
   }),
 });
@@ -118,6 +121,7 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
   const explicitDeep = (typeof computeBinding?.deepModel === 'string' && computeBinding.deepModel.trim())
     || (typeof deepModel === 'string' ? deepModel.trim() : '');
   let toolEscaped = false;
+  let disableSkills = false;
   let executionMode = basePolicy;
   let reasoningEffort = '';
   let effectivePreset = '';
@@ -128,7 +132,8 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
     effectivePreset = 'deep';
   } else if (presetId === 'fast') {
     toolEscaped = hasToolIntent(transcript);
-    executionMode = toolEscaped ? basePolicy : 'no_tools';
+    executionMode = basePolicy;
+    disableSkills = true;
     reasoningEffort = boundEffort || 'none';
     effectivePreset = 'fast';
   } else if (presetId === 'balanced') {
@@ -154,6 +159,7 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
 
   return {
     executionMode,
+    disableSkills,
     reasoningEffort,
     presetId,
     effectivePreset,

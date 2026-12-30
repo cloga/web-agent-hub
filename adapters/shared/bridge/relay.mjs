@@ -100,6 +100,7 @@ export function extractBridgeTurnOptions(payload) {
     const contextTier = payload.contextTier.trim().toLowerCase();
     if (contextTier === 'default' || contextTier === 'long_context') out.contextTier = contextTier;
   }
+  if (payload.disableSkills === true) out.disableSkills = true;
   return out;
 }
 

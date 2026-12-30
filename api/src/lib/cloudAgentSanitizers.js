@@ -333,6 +333,7 @@ function sanitizeTurnOptions(raw) {
     ...(namedAgentId ? { namedAgentId } : {}),
     ...(timeZone ? { timeZone } : {}),
     ...(contextFileUrls.length > 0 ? { contextFileUrls } : {}),
+    ...(raw.disableSkills === true ? { disableSkills: true } : {}),
   };
 }
 
