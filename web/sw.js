@@ -1,14 +1,18 @@
 'use strict';
 
-const CACHE_NAME = 'manifest-pwa-v1';
+const CACHE_NAME = 'manifest-pwa-v2';
+const SHELL_URL = '/index.html';
+const NAV_TIMEOUT_MS = 4000;
 const PRECACHE_URLS = [
+  SHELL_URL,
+  '/theme-init.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/icon.svg',
 ];
 const BYPASS_PREFIXES = ['/api/', '/.auth/', '/releases/'];
-const BYPASS_EXACT = new Set(['/sw.js', '/embed', '/embed.html']);
+const BYPASS_EXACT = new Set(['/sw.js', '/embed', '/embed.html', '/preview-sandbox.html']);
 
 const OFFLINE_HTML = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" />'
   + '<meta name="viewport" content="width=device-width,initial-scale=1" />'
@@ -30,6 +34,7 @@ function shouldHandleRequest(request, scopeOrigin) {
   if (BYPASS_EXACT.has(url.pathname)) return false;
   if (BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) return false;
   return request.mode === 'navigate'
+    || url.pathname === '/theme-init.js'
     || url.pathname === '/manifest.webmanifest'
     || url.pathname.startsWith('/icons/');
 }
@@ -42,6 +47,112 @@ function createOfflineResponse() {
       'Cache-Control': 'no-store',
     },
   });
+}
+
+async function handleNavigationRequest(request, {
+  fetchImpl = (req) => fetch(req),
+  cachesApi = typeof caches !== 'undefined' ? caches : null,
+  timeoutMs = NAV_TIMEOUT_MS,
+} = {}) {
+  let cache = null;
+  try {
+    if (cachesApi && typeof cachesApi.open === 'function') {
+      cache = await cachesApi.open(CACHE_NAME);
+    }
+  } catch {
+    cache = null;
+  }
+
+  let timer = null;
+  const networkPromise = Promise.resolve()
+    .then(() => fetchImpl(request))
+    .then((res) => {
+      if (res && res.ok && cache && (res.headers?.get?.('content-type') || '').includes('text/html')) {
+        cache.put(SHELL_URL, res.clone()).catch(() => {});
+      }
+      return res;
+    });
+  // Prevent unhandled rejections if timeout wins the race and network rejects later.
+  networkPromise.catch(() => {});
+
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(1, Number(timeoutMs) || NAV_TIMEOUT_MS));
+  });
+
+  try {
+    const raced = await Promise.race([networkPromise, timeoutPromise]);
+    if (raced) return raced;
+  } catch {
+    // Fall through to cached shell or offline fallback.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+
+  if (cache && typeof cache.match === 'function') {
+    try {
+      const cachedShell = await cache.match(SHELL_URL);
+      if (cachedShell) return cachedShell;
+    } catch {
+      // Ignore cache read error.
+    }
+  }
+  return createOfflineResponse();
+}
+
+async function handleShellAssetRequest(request, {
+  fetchImpl = (req) => fetch(req),
+  cachesApi = typeof caches !== 'undefined' ? caches : null,
+  timeoutMs = NAV_TIMEOUT_MS,
+} = {}) {
+  let cache = null;
+  let canonicalKey = '';
+  try {
+    canonicalKey = new URL(request.url).pathname;
+  } catch {
+    canonicalKey = '';
+  }
+  try {
+    if (cachesApi && typeof cachesApi.open === 'function') {
+      cache = await cachesApi.open(CACHE_NAME);
+    }
+  } catch {
+    cache = null;
+  }
+
+  let timer = null;
+  const networkPromise = Promise.resolve()
+    .then(() => fetchImpl(request))
+    .then((res) => {
+      if (res && res.ok && res.type === 'basic' && cache) {
+        cache.put(canonicalKey || request, res.clone()).catch(() => {});
+      }
+      return res;
+    });
+  networkPromise.catch(() => {});
+
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(1, Number(timeoutMs) || NAV_TIMEOUT_MS));
+  });
+
+  try {
+    const raced = await Promise.race([networkPromise, timeoutPromise]);
+    if (raced) return raced;
+  } catch {
+    // Fall through to cached copy.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+
+  if (cache && typeof cache.match === 'function') {
+    try {
+      const hit = (canonicalKey ? await cache.match(canonicalKey) : null)
+        || await cache.match(request, { ignoreSearch: true });
+      if (hit) return hit;
+    } catch {
+      // Ignore cache read error.
+    }
+  }
+  return Response.error();
 }
 
 function parsePushPayload(data) {
@@ -200,9 +311,14 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     if (!shouldHandleRequest(event.request, scopeOrigin)) return;
 
     if (event.request.mode === 'navigate') {
-      event.respondWith(
-        fetch(event.request).catch(() => createOfflineResponse()),
-      );
+      event.respondWith(handleNavigationRequest(event.request));
+      return;
+    }
+
+    let reqPath = '';
+    try { reqPath = new URL(event.request.url).pathname; } catch { reqPath = ''; }
+    if (reqPath === '/theme-init.js') {
+      event.respondWith(handleShellAssetRequest(event.request));
       return;
     }
 
@@ -239,9 +355,13 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
 if (typeof globalThis !== 'undefined') {
   globalThis.__HubPwaSw = {
     CACHE_NAME,
+    SHELL_URL,
+    NAV_TIMEOUT_MS,
     PRECACHE_URLS,
     shouldHandleRequest,
     createOfflineResponse,
+    handleNavigationRequest,
+    handleShellAssetRequest,
     parsePushPayload,
     sanitizeNotificationUrl,
     buildPushNotification,

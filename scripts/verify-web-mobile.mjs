@@ -148,6 +148,11 @@ for (const [name, src] of [
   ['web/host-switcher.js', fs.readFileSync(path.join(root, 'web', 'host-switcher.js'), 'utf8')],
   ['web/pwa.js', fs.readFileSync(path.join(root, 'web', 'pwa.js'), 'utf8')],
   ['web/sw.js', fs.readFileSync(path.join(root, 'web', 'sw.js'), 'utf8')],
+  ['web/theme-init.js', fs.readFileSync(path.join(root, 'web', 'theme-init.js'), 'utf8')],
+  ['web/preview-sandbox.js', fs.readFileSync(path.join(root, 'web', 'preview-sandbox.js'), 'utf8')],
+  ['web/office-zip-reader.js', fs.readFileSync(path.join(root, 'web', 'office-zip-reader.js'), 'utf8')],
+  ['web/document-preview.js', fs.readFileSync(path.join(root, 'web', 'document-preview.js'), 'utf8')],
+  ['web/device-route-diagnostic.js', fs.readFileSync(path.join(root, 'web', 'device-route-diagnostic.js'), 'utf8')],
   ['web/thread-ledger.js', fs.readFileSync(path.join(root, 'web', 'thread-ledger.js'), 'utf8')],
   ['web/phone-alert-gate.js', fs.readFileSync(path.join(root, 'web', 'phone-alert-gate.js'), 'utf8')],
   ['web/today-view.js', fs.readFileSync(path.join(root, 'web', 'today-view.js'), 'utf8')],
@@ -272,7 +277,9 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   for (const m of css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
     definedVars.add(m[1]);
   }
-  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss]]) {
+  const documentPreviewCss = fs.readFileSync(path.join(root, 'web', 'document-preview.css'), 'utf8');
+  const routeDiagnosticCss = fs.readFileSync(path.join(root, 'web', 'device-route-diagnostic.css'), 'utf8');
+  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss], ['web/document-preview.css', documentPreviewCss], ['web/device-route-diagnostic.css', routeDiagnosticCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);

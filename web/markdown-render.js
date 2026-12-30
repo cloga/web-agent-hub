@@ -214,7 +214,7 @@
         } else {
           appendInlineCodeLabel(parent, label || '图片');
         }
-      } else if (angled || drivePath || target.startsWith('/') || /^[^\s<>]+\.(?:png|jpe?g|webp|gif|pdf|docx?|pptx?|xlsx?|csv|md|txt|zip)$/i.test(target)) {
+      } else if (angled || drivePath || target.startsWith('/') || /^[^\s<>]+\.(?:png|jpe?g|webp|gif|pdf|docx?|pptx?|xlsx?|html?|csv|md|txt|zip)$/i.test(target)) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'inline-file-link';
@@ -226,7 +226,24 @@
             requestHostFileDownload(target, attachments, btn, options);
           }
         });
-        parent.appendChild(btn);
+        const previewKind = window.HubDocumentPreview?.detectPreviewKind?.(null, target);
+        if (previewKind && typeof requestHostFileDownload === 'function') {
+          const group = document.createElement('span');
+          group.className = 'attachment-item-group';
+          const previewBtn = document.createElement('button');
+          previewBtn.type = 'button';
+          previewBtn.className = 'attachment-preview-btn';
+          previewBtn.dataset.docPreviewBtn = previewKind;
+          previewBtn.textContent = '预览';
+          previewBtn.setAttribute('aria-label', `预览 ${label || target}`);
+          previewBtn.addEventListener('click', () => {
+            requestHostFileDownload(target, attachments, previewBtn, { ...options, preview: true });
+          });
+          group.append(btn, previewBtn);
+          parent.appendChild(group);
+        } else {
+          parent.appendChild(btn);
+        }
       } else {
         return false;
       }

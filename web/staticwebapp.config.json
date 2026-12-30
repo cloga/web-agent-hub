@@ -46,6 +46,15 @@
       }
     },
     {
+      "route": "/preview-sandbox.html",
+      "headers": {
+        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        "X-Frame-Options": "",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-cache"
+      }
+    },
+    {
       "route": "/icons/*",
       "headers": {
         "Cache-Control": "public, max-age=86400"
@@ -66,7 +75,7 @@
   ],
   "navigationFallback": {
     "rewrite": "/index.html",
-    "exclude": ["/api/*", "/.auth/*", "/releases/*", "/embed", "/embed.html", "/sw.js", "/icons/*", "/*.css", "/*.js", "/manifest.webmanifest", "/install.sh", "/install.ps1"]
+    "exclude": ["/api/*", "/.auth/*", "/releases/*", "/embed", "/embed.html", "/preview-sandbox.html", "/sw.js", "/icons/*", "/*.css", "/*.js", "/manifest.webmanifest", "/install.sh", "/install.ps1"]
   },
   "globalHeaders": {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' wss://*.webpubsub.azure.com https://*.blob.core.windows.net; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",

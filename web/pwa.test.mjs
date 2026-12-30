@@ -100,15 +100,165 @@ test('manifest.webmanifest defines full PWA installability metadata and valid ic
   assert.deepEqual(readPngDimensions(appleIcon), { width: 180, height: 180 });
 });
 
-test('staticwebapp.config.json serves /sw.js with no-cache and excludes PWA assets from SPA fallback', () => {
+test('staticwebapp.config.json serves /sw.js with no-cache, configures /preview-sandbox.html isolated CSP, and excludes PWA/sandbox assets from SPA fallback', () => {
   const config = JSON.parse(fs.readFileSync(path.join(WEB_DIR, 'staticwebapp.config.json'), 'utf8'));
   const swRoute = config.routes.find((r) => r.route === '/sw.js');
   assert.equal(swRoute?.headers?.['Cache-Control'], 'no-cache');
+  const sandboxRoute = config.routes.find((r) => r.route === '/preview-sandbox.html');
+  assert.ok(sandboxRoute, 'must configure dedicated route headers for /preview-sandbox.html');
+  assert.equal(sandboxRoute.headers?.['X-Frame-Options'], '');
+  assert.equal(sandboxRoute.headers?.['Referrer-Policy'], 'no-referrer');
+  assert.match(sandboxRoute.headers?.['Content-Security-Policy'] || '', /connect-src 'none'/);
+  assert.match(sandboxRoute.headers?.['Content-Security-Policy'] || '', /form-action 'none'/);
+  assert.match(sandboxRoute.headers?.['Content-Security-Policy'] || '', /frame-ancestors 'self'/);
   const exclude = config.navigationFallback?.exclude || [];
   assert.ok(exclude.includes('/sw.js'), 'navigationFallback.exclude must include /sw.js');
+  assert.ok(exclude.includes('/preview-sandbox.html'), 'navigationFallback.exclude must include /preview-sandbox.html');
   assert.ok(exclude.includes('/icons/*'), 'navigationFallback.exclude must include /icons/*');
   assert.equal(config.mimeTypes?.['.png'], 'image/png');
   assert.equal(config.mimeTypes?.['.svg'], 'image/svg+xml');
+});
+
+test('sw.js races navigation fetch against 4000ms timeout and falls back to cached app shell on slow/offline networks', async () => {
+  const sandbox = loadScriptInSandbox('sw.js', { setTimeout, clearTimeout });
+  const { NAV_TIMEOUT_MS, SHELL_URL, PRECACHE_URLS, handleNavigationRequest } = sandbox.__HubPwaSw;
+  assert.equal(NAV_TIMEOUT_MS, 4000);
+  assert.equal(SHELL_URL, '/index.html');
+  assert.ok(PRECACHE_URLS.includes('/index.html'), 'PRECACHE_URLS must include /index.html shell');
+  assert.ok(PRECACHE_URLS.includes('/theme-init.js'), 'PRECACHE_URLS must include /theme-init.js');
+
+  const store = new Map();
+  const fakeCaches = {
+    async open() {
+      return {
+        async put(k, v) { store.set(typeof k === 'string' ? k : k.url, v); },
+        async match(k) {
+          const hit = store.get(typeof k === 'string' ? k : k.url);
+          return hit ? hit.clone() : undefined;
+        },
+      };
+    },
+  };
+
+  // 1. Fast network response wins and refreshes cached shell
+  const freshHtml = new Response('<!doctype html><html><body>fresh</body></html>', {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+  });
+  const res1 = await handleNavigationRequest({ url: 'https://manifest.example/', mode: 'navigate' }, {
+    fetchImpl: async () => freshHtml.clone(),
+    cachesApi: fakeCaches,
+    timeoutMs: 80,
+  });
+  assert.equal(res1.status, 200);
+  assert.match(await res1.text(), /fresh/);
+  assert.ok(store.has('/index.html'), 'successful HTML navigation must update cached shell');
+
+  // 2. Stalled network past timeout immediately returns cached app shell (does not hang)
+  let releaseSlow;
+  const slowFetch = () => new Promise((resolve) => { releaseSlow = resolve; });
+  const started = Date.now();
+  const res2 = await handleNavigationRequest({ url: 'https://manifest.example/?session=s1', mode: 'navigate' }, {
+    fetchImpl: slowFetch,
+    cachesApi: fakeCaches,
+    timeoutMs: 40,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(res2.status, 200);
+  assert.match(await res2.text(), /fresh/);
+  assert.ok(elapsed < 2000, `expected fast fallback to cached shell, took ${elapsed}ms`);
+  releaseSlow?.(new Response('late', { status: 200, headers: { 'Content-Type': 'text/html' } }));
+
+  // 3. Offline with empty cache returns 503 offline HTML
+  const emptyCaches = { async open() { return { async put() {}, async match() { return undefined; } }; } };
+  const res3 = await handleNavigationRequest({ url: 'https://manifest.example/', mode: 'navigate' }, {
+    fetchImpl: async () => { throw new TypeError('Failed to fetch'); },
+    cachesApi: emptyCaches,
+    timeoutMs: 40,
+  });
+  assert.equal(res3.status, 503);
+  assert.match(await res3.text(), /当前网络已断开/);
+
+  // 4. Regression (P1 #2): Stalled network + empty cache MUST return 503 immediately at timeout (never hang)
+  const stalledStart = Date.now();
+  const res4 = await handleNavigationRequest({ url: 'https://manifest.example/', mode: 'navigate' }, {
+    fetchImpl: () => new Promise(() => {}),
+    cachesApi: emptyCaches,
+    timeoutMs: 35,
+  });
+  const stalledElapsed = Date.now() - stalledStart;
+  assert.equal(res4.status, 503);
+  assert.ok(stalledElapsed < 2000, `stalled navigation with empty cache must not hang (took ${stalledElapsed}ms)`);
+
+  // 5. Regression (P1 #3): /theme-init.js?v=<hash> is handled by SW and falls back to cached /theme-init.js on stall
+  const { shouldHandleRequest, handleShellAssetRequest } = sandbox.__HubPwaSw;
+  assert.equal(shouldHandleRequest({ method: 'GET', url: 'https://manifest.example/theme-init.js?v=0123456789ab', mode: 'no-cors' }, 'https://manifest.example'), true);
+  const assetStore = new Map([['/theme-init.js', new Response('/* cached theme-init */', { status: 200, headers: { 'Content-Type': 'text/javascript' } })]]);
+  const assetCaches = {
+    async open() {
+      return {
+        async put(k, v) { assetStore.set(typeof k === 'string' ? k : k.url, v); },
+        async match(k) {
+          const hit = assetStore.get(typeof k === 'string' ? k : k.url);
+          return hit ? hit.clone() : undefined;
+        },
+      };
+    },
+  };
+  const assetRes = await handleShellAssetRequest({ url: 'https://manifest.example/theme-init.js?v=0123456789ab' }, {
+    fetchImpl: () => new Promise(() => {}),
+    cachesApi: assetCaches,
+    timeoutMs: 30,
+  });
+  assert.equal(assetRes.status, 200);
+  assert.match(await assetRes.text(), /cached theme-init/);
+});
+
+test('theme-init.js synchronously applies saved dark/light theme and meta theme-color before first paint', () => {
+  const indexHtml = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+  const themeScriptIdx = indexHtml.indexOf('<script src="/theme-init.js"></script>');
+  const stylesLinkIdx = indexHtml.indexOf('<link rel="stylesheet" href="/styles.css"');
+  assert.ok(themeScriptIdx > 0, 'web/index.html must include synchronous <script src="/theme-init.js"></script>');
+  assert.ok(themeScriptIdx < stylesLinkIdx, 'theme-init.js must execute before /styles.css to prevent dark-mode flash');
+
+  const runThemeInit = ({ savedTheme = null, prefersDark = false } = {}) => {
+    const htmlAttrs = {};
+    const metaAttrs = { content: '#F6F7F9' };
+    const doc = {
+      documentElement: {
+        setAttribute(k, v) { htmlAttrs[k] = String(v); },
+        getAttribute(k) { return htmlAttrs[k] ?? null; },
+      },
+      querySelector(sel) {
+        return sel.includes('theme-color') ? {
+          setAttribute(k, v) { metaAttrs[k] = String(v); },
+          getAttribute(k) { return metaAttrs[k] ?? null; },
+        } : null;
+      },
+    };
+    const sandbox = loadScriptInSandbox('theme-init.js', {
+      document: doc,
+      localStorage: { getItem: (k) => (k === 'hub_last_theme_v1' ? savedTheme : null) },
+      matchMedia: () => ({ matches: prefersDark }),
+      window: {},
+    });
+    return { htmlAttrs, metaAttrs, api: sandbox.window.HubThemeInit };
+  };
+
+  const darkSaved = runThemeInit({ savedTheme: 'tech', prefersDark: false });
+  assert.equal(darkSaved.htmlAttrs['data-theme'], 'tech');
+  assert.equal(darkSaved.htmlAttrs['data-color-mode'], 'dark');
+  assert.equal(darkSaved.metaAttrs.content, '#141517');
+
+  const playfulSaved = runThemeInit({ savedTheme: 'playful', prefersDark: true });
+  assert.equal(playfulSaved.htmlAttrs['data-theme'], 'playful');
+  assert.equal(playfulSaved.htmlAttrs['data-color-mode'], 'light');
+  assert.equal(playfulSaved.metaAttrs.content, '#FAF7F2');
+
+  const osDarkFirstVisit = runThemeInit({ savedTheme: null, prefersDark: true });
+  assert.equal(osDarkFirstVisit.htmlAttrs['data-theme'], undefined, 'first visit without saved theme preserves CSS media fallback & role default');
+  assert.equal(osDarkFirstVisit.htmlAttrs['data-color-mode'], 'dark');
+  assert.equal(osDarkFirstVisit.metaAttrs.content, '#141517');
 });
 
 test('sw.js bypasses API, auth, releases, embed, non-GET, and cross-origin requests', () => {
