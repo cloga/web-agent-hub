@@ -178,7 +178,9 @@ test('request_human_decision is allowed under readonly policy and posts expected
   const { buildHumanDecisionTools, DECISION_TOOL_NAMES } = await import('../../shared/bridge/decision-tools.mjs');
   assert.deepEqual(DECISION_TOOL_NAMES, ['request_human_decision']);
   assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'readonly'), true);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'orchestrate_only'), true);
   assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'readonly', { serverName: 'untrusted' }), false);
+  assert.equal(isToolAllowedUnderLocalEditPolicy('request_human_decision', 'orchestrate_only', { serverName: 'untrusted' }), false);
 
   const apiCalls = [];
   const toolEvents = [];
@@ -209,6 +211,24 @@ test('request_human_decision is allowed under readonly policy and posts expected
 
   const decisionTool = tools.find((toolItem) => toolItem.name === 'request_human_decision');
   assert.ok(decisionTool);
+  assert.match(decisionTool.description, /plain chat text|clickable options/i);
+
+  const chiefTool = buildHumanDecisionTools({ _hubApiRequest: async () => ({ ok: true, data: { decision: { id: 'd' } } }) }, {
+    sessionId: 's_sm',
+    turnId: 't_sm',
+    role: 'chief',
+  })[0];
+  assert.match(chiefTool.description, /L1\/L2/i);
+  assert.match(chiefTool.description, /L3/i);
+  assert.match(chiefTool.description, /clickable options/i);
+
+  const leadTool = buildHumanDecisionTools({ _hubApiRequest: async () => ({ ok: true, data: { decision: { id: 'd' } } }) }, {
+    sessionId: 's_pl',
+    turnId: 't_pl',
+    role: 'project_lead',
+  })[0];
+  assert.match(leadTool.description, /L1\/L2/i);
+  assert.match(leadTool.description, /L3/i);
 
   const okRes = await decisionTool.execute({
     title: 'Approve L3 merge #901',

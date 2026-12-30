@@ -4753,7 +4753,11 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         { serverId: 'workiq', displayName: 'WorkIQ', status: 'auth_required', checkedAt: '2026-04-12T08:00:00.000Z' },
       ],
       fetchImpl: async (url, init) => {
-        apiCalls.push({ url, method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+        const body = init && init.body ? JSON.parse(init.body) : null;
+        apiCalls.push({ url, method: (init && init.method) || 'GET', body });
+        if (String(url).endsWith('/api/decisions')) {
+          return { ok: true, status: 201, json: async () => ({ ok: true, decision: { decisionId: 'dec_dsh_sm_1', status: 'pending', title: body?.title || '' } }) };
+        }
         return { ok: true, status: 200, json: async () => ({ ok: true, run: { runId: 'smr_1' } }) };
       },
       runner: null,
@@ -4800,9 +4804,17 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
                   const stopTool = registeredTools.get('stop_task');
                   const verifyTool = registeredTools.get('verify_task');
                   const watchTool = registeredTools.get('manage_watch_batch');
+                  const decisionTool = registeredTools.get('request_human_decision');
                   assert.ok(dirTool && askTool && dispatchTool && statusTool && appendTool && stopTool && verifyTool);
                   assert.ok(watchTool);
+                  assert.ok(decisionTool, 'DSH Super Master must register request_human_decision');
                   await watchTool.execute({ action: 'list' });
+                  await decisionTool.execute({
+                    title: 'DSH Chief L3 确认',
+                    summary: '确认凭据存放方式。',
+                    category: 'design_choice',
+                    options: [{ id: 'ok', label: '确认', style: 'primary' }],
+                  });
                   await dirTool.execute({});
                   await askTool.execute({ targets: ['node-a'], question: '查今天会议', requiredMcp: ['workiq'] });
                   await dispatchTool.execute({ roomId: 'room_proj', title: '查进度', prompt: '核查 PR', targetHostId: 'node-a' });
@@ -4862,6 +4874,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'manage_watch_batch',
         'music_control',
         'read_session_reference',
+        'request_human_decision',
         'smart_home_control',
         'smart_home_list',
         'stop_task',
@@ -4869,6 +4882,10 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'verify_task',
       ],
     );
+    const dshDecisionCall = apiCalls.find((c) => String(c.url).endsWith('/api/decisions'));
+    assert.ok(dshDecisionCall, 'DSH Chief request_human_decision must POST /api/decisions');
+    assert.equal(dshDecisionCall.body.sessionId, 's_super_master_1');
+    assert.equal(dshDecisionCall.body.sourceTurnId, 't_sm_1');
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
     assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_super_master_1/watch-batches?sourceMessageId=msg_sm_human_1')));
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));

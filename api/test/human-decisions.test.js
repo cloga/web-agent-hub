@@ -1385,6 +1385,182 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.equal(rolloverRes.jsonBody.sessionWakeStatus, 'queued');
   assert.equal(rolloverRes.jsonBody.wakeTurnId, 't_q_roll_1');
   assert.equal((await store.listMessages('s_sm_old')).length, 0);
+
+  // 10. Pre-existing Chief / Project Lead phase rollover (multi-hop archived -> live successor) wakes live phase seamlessly and rejects mismatched-lineage links (#1368)
+  await store.createSession({
+    sessionId: 's_chief_p1',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Chief Phase 1',
+  });
+  await store.createSession({
+    sessionId: 's_chief_p2',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Chief Phase 2',
+  });
+  await store.updateSession('s_chief_p2', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_chief_p3',
+    rolloverTargetId: 's_chief_p3',
+  });
+  await store.createSession({
+    sessionId: 's_chief_p3',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Chief Phase 3',
+  });
+  const preRollDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_chief_p1',
+      sourceTurnId: 't_chief_p1',
+      title: 'Chief 方案确认',
+      summary: '网易云音乐凭据存储确认。',
+      category: 'design_choice',
+      options: [
+        { id: 'local_0600', label: '按推荐方案推进', style: 'primary' },
+        { id: 'defer', label: '暂缓', style: 'secondary' },
+      ],
+    }),
+  });
+  assert.equal(preRollDec.status, 201);
+  // Chief rolls over P1 -> P2 -> P3 BEFORE user clicks the Decision Inbox button
+  await store.updateSession('s_chief_p1', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_chief_p2',
+    rolloverTargetId: 's_chief_p2',
+  });
+  const wokenSessionIds = [];
+  const preRollRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: preRollDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'local_0600' }),
+    },
+    {
+      enqueueSessionTurnImpl: async (req, body) => {
+        wokenSessionIds.push(req.params.sessionId);
+        await store.updateSession(req.params.sessionId, {
+          queueReceipts: [{ memberId: 'owner', clientItemId: body.clientItemId, itemId: 'q_chief_p3_1' }],
+          queueActiveTurns: { t_q_chief_p3_1: { startedAt: new Date().toISOString() } },
+        });
+        return { status: 202, jsonBody: { queued: true, sessionId: req.params.sessionId, turnId: 't_q_chief_p3_1' } };
+      },
+    },
+  );
+  assert.equal(preRollRes.status, 200);
+  assert.deepEqual(wokenSessionIds, ['s_chief_p3'], 'must follow multi-hop rollover chain to live Chief Phase 3');
+  assert.equal(preRollRes.jsonBody.turnDispatched, true);
+  assert.equal(preRollRes.jsonBody.sessionWakeStatus, 'dispatched');
+  assert.equal(preRollRes.jsonBody.wakeTurnId, 't_q_chief_p3_1');
+
+  // Cross-member rollover link must fail closed (never wake another member's session)
+  await store.createSession({
+    sessionId: 's_chief_evil_src',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Chief Evil Src',
+  });
+  await store.createSession({
+    sessionId: 's_alice_target',
+    memberId: 'alice',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    sessionRole: 'super_master',
+    title: 'Alice Chief',
+  });
+  const evilDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_chief_evil_src',
+      title: 'Cross-member rollover guard',
+      summary: 'Must never follow successor across member boundary',
+    }),
+  });
+  await store.updateSession('s_chief_evil_src', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_alice_target',
+    rolloverTargetId: 's_alice_target',
+  });
+  let evilWakeCalled = false;
+  const evilRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: evilDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        evilWakeCalled = true;
+        return { status: 202, jsonBody: { queued: true } };
+      },
+    },
+  );
+  assert.equal(evilRes.status, 200);
+  assert.equal(evilWakeCalled, false);
+  assert.equal(evilRes.jsonBody.sessionWakeStatus, 'skipped');
+
+  // Project Lead rollover (same projectId -> wakes successor; mismatched projectId -> fail-closed)
+  await store.createSession({
+    sessionId: 's_proj_p1',
+    memberId: 'owner',
+    hostId: 'host-a',
+    sessionRole: 'project_coordinator',
+    projectId: 'proj_alpha',
+    title: 'Alpha Phase 1',
+  });
+  await store.createSession({
+    sessionId: 's_proj_p2',
+    memberId: 'owner',
+    hostId: 'host-a',
+    sessionRole: 'project_coordinator',
+    projectId: 'proj_alpha',
+    title: 'Alpha Phase 2',
+  });
+  const projRollDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_proj_p1',
+      title: 'Alpha L3 boundary',
+      summary: 'Confirm cloud budget.',
+      category: 'design_choice',
+    }),
+  });
+  await store.updateSession('s_proj_p1', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_proj_p2',
+    rolloverTargetId: 's_proj_p2',
+  });
+  const projWoken = [];
+  const projRollRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: projRollDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async (req, body) => {
+        projWoken.push(req.params.sessionId);
+        await store.updateSession(req.params.sessionId, {
+          queueReceipts: [{ memberId: 'owner', clientItemId: body.clientItemId, itemId: 'q_proj_p2' }],
+          queuedTurns: [{ id: 'q_proj_p2', prompt: body.prompt }],
+        });
+        return { status: 202, jsonBody: { queued: true, sessionId: req.params.sessionId } };
+      },
+    },
+  );
+  assert.equal(projRollRes.status, 200);
+  assert.deepEqual(projWoken, ['s_proj_p2']);
+  assert.equal(projRollRes.jsonBody.sessionWakeStatus, 'queued');
 });
 
 test('question-bound decisions: persist questionPayload, dispatch live turn.question_answer, and auto-wake expired questions via humanDecisionWake', async (t) => {

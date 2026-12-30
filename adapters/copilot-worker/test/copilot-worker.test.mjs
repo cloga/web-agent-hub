@@ -3831,16 +3831,27 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
                 const watchTool = (opts.tools || []).find((t) => t.name === 'manage_watch_batch');
                 const listProjectsTool = opts.tools.find((t) => t.name === 'list_projects');
                 const createProjectTool = opts.tools.find((t) => t.name === 'create_project');
+                const decisionTool = opts.tools.find((t) => t.name === 'request_human_decision');
                 assert.ok(dirTool && dirTool.skipPermission === true);
                 assert.ok(askTool && askTool.skipPermission === true);
                 assert.ok(watchTool && watchTool.skipPermission === true);
                 assert.ok(authTool && authTool.skipPermission === true);
                 assert.ok(listProjectsTool?.skipPermission && createProjectTool?.skipPermission);
+                assert.ok(decisionTool && decisionTool.skipPermission === true, 'Chief must mount request_human_decision');
                 await dirTool.handler({});
                 await authTool.handler({ hostId: 'dsh-a' });
                 for (const [tool, toolArgs] of [
                   [listProjectsTool, { repo: 'example/infra' }],
                   [createProjectTool, { name: 'Infra', primaryRepo: 'example/infra' }],
+                  [decisionTool, {
+                    title: '网易云凭据存放确认',
+                    summary: '确认是否在 dell-7400 本机 0600 存放凭据。',
+                    category: 'design_choice',
+                    options: [
+                      { id: 'local_0600', label: '按推荐方案推进', style: 'primary' },
+                      { id: 'defer', label: '暂缓', style: 'secondary' },
+                    ],
+                  }],
                 ]) {
                   assert.equal(await opts.hooks.onPreToolUse({ toolName: tool.name, toolArgs }), undefined);
                   assert.equal((await opts.onPermissionRequest({ kind: 'custom-tool', toolName: tool.name })).kind, 'approve-once');
@@ -3875,7 +3886,11 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         workspacesMap: { owner: wsDir },
         runner,
         fetchImpl: async (url, init) => {
-          apiCalls.push({ url, method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+          const body = init && init.body ? JSON.parse(init.body) : null;
+          apiCalls.push({ url, method: (init && init.method) || 'GET', body });
+          if (String(url).endsWith('/api/decisions')) {
+            return { ok: true, status: 201, json: async () => ({ ok: true, decision: { decisionId: 'dec_cp_sm_1', status: 'pending', title: body?.title || '' } }) };
+          }
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
         },
       },
@@ -3923,6 +3938,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'manage_watch_batch',
         'music_control',
         'read_session_reference',
+        'request_human_decision',
         'smart_home_control',
         'smart_home_list',
         'stop_task',
@@ -3930,6 +3946,12 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'verify_task',
       ],
     );
+    const chiefDecisionCall = apiCalls.find((c) => String(c.url).endsWith('/api/decisions'));
+    assert.ok(chiefDecisionCall, 'Chief request_human_decision must POST /api/decisions');
+    assert.equal(chiefDecisionCall.method, 'POST');
+    assert.equal(chiefDecisionCall.body.sessionId, 's_cp_super_master_1');
+    assert.equal(chiefDecisionCall.body.sourceTurnId, 't_cp_sm_1');
+    assert.equal(chiefDecisionCall.body.category, 'design_choice');
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
     const authCall = apiCalls.find((c) => c.url.includes('/api/super-master/github-auth?'));
     assert.equal(authCall.method, 'GET');
