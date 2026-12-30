@@ -5,7 +5,7 @@ export const DEFAULT_ACTIVE_WINDOW_MS = 60_000;
 export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 0; // 0 = unlimited append-only retention (no time or line cap)
 
 const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
-const SILENT_ONLY_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\][\s.。!！?？]*$/iu;
+const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+[\s\S]*$)/iu;
 const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
 const WAKE_OR_DIRECT_CALL_RE = /(?:小智|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
 
@@ -32,13 +32,13 @@ export function isPotentialControlPrefix(rawText) {
 export function parseAgentReplyDirective(rawContent) {
   const text = String(rawContent || '').trim();
   if (!text) return { silent: false, enterPassive: false, spokenText: '', directive: '' };
-  if (SILENT_ONLY_RE.test(text)) {
+  if (SILENT_PREFIX_RE.test(text)) {
     return { silent: true, enterPassive: false, spokenText: '', directive: 'silent' };
   }
   const passiveMatch = PASSIVE_PREFIX_RE.exec(text);
   if (passiveMatch) {
     const rest = String(passiveMatch[1] || '').trim();
-    if (!rest || SILENT_ONLY_RE.test(rest)) {
+    if (!rest || SILENT_PREFIX_RE.test(rest)) {
       return { silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent' };
     }
     return { silent: false, enterPassive: true, spokenText: rest, directive: 'passive_ack' };
@@ -69,7 +69,7 @@ export function createListenModeController({
     const key = String(deviceId || 'default');
     let st = states.get(key);
     if (!st) {
-      st = { mode: 'ambient', activeUntilMs: 0, passiveReason: '', updatedAt: nowImpl() };
+      st = { mode: 'ambient', activeUntilMs: 0, passiveReason: '', quietUntilWake: false, updatedAt: nowImpl() };
       states.set(key, st);
     }
     return st;
@@ -79,14 +79,15 @@ export function createListenModeController({
     const st = getOrCreate(deviceId);
     const now = nowImpl();
     if (st.mode === 'passive') {
-      return { mode: 'passive', remainingActiveMs: 0, passiveReason: st.passiveReason };
+      return { mode: 'passive', remainingActiveMs: 0, passiveReason: st.passiveReason, quietUntilWake: Boolean(st.quietUntilWake) };
     }
     if (st.mode === 'active' && st.activeUntilMs > now) {
-      return { mode: 'active', remainingActiveMs: st.activeUntilMs - now, passiveReason: '' };
+      return { mode: 'active', remainingActiveMs: st.activeUntilMs - now, passiveReason: '', quietUntilWake: false };
     }
     st.mode = 'ambient';
     st.activeUntilMs = 0;
-    return { mode: 'ambient', remainingActiveMs: 0, passiveReason: '' };
+    st.quietUntilWake = false;
+    return { mode: 'ambient', remainingActiveMs: 0, passiveReason: '', quietUntilWake: false };
   }
 
   function enterActive(deviceId) {
@@ -95,18 +96,36 @@ export function createListenModeController({
     st.mode = 'active';
     st.activeUntilMs = now + windowMs;
     st.passiveReason = '';
+    st.quietUntilWake = false;
     st.updatedAt = now;
     return getState(deviceId);
   }
 
-  function enterPassive(deviceId, reason = 'user_request') {
+  function exitActive(deviceId) {
+    const st = getOrCreate(deviceId);
+    if (st.mode === 'active') {
+      st.mode = 'ambient';
+      st.activeUntilMs = 0;
+      st.passiveReason = '';
+      st.quietUntilWake = false;
+      st.updatedAt = nowImpl();
+    }
+    return getState(deviceId);
+  }
+
+  function enterPassive(deviceId, reason = 'user_request', { quietUntilWake = false } = {}) {
     const st = getOrCreate(deviceId);
     const now = nowImpl();
     st.mode = 'passive';
     st.activeUntilMs = 0;
     st.passiveReason = String(reason || 'user_request').slice(0, 60);
+    st.quietUntilWake = Boolean(quietUntilWake);
     st.updatedAt = now;
     return getState(deviceId);
+  }
+
+  function enterQuietLock(deviceId, reason = 'quiet_lock') {
+    return enterPassive(deviceId, reason, { quietUntilWake: true });
   }
 
   function shouldSkipAgentInPassive(deviceId, transcript) {
@@ -122,7 +141,9 @@ export function createListenModeController({
   return {
     getState,
     enterActive,
+    exitActive,
     enterPassive,
+    enterQuietLock,
     markReplied: enterActive,
     shouldSkipAgentInPassive,
     clearDevice: (deviceId) => states.delete(String(deviceId || 'default')),

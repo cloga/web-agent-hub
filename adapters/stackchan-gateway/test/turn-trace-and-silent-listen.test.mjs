@@ -30,8 +30,17 @@ test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PA
   assert.deepEqual(parseAgentReplyDirective('[SILENT]'), {
     silent: true, enterPassive: false, spokenText: '', directive: 'silent',
   });
+  assert.deepEqual(parseAgentReplyDirective('[SILENT]（旁人点菜）'), {
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+  });
+  assert.deepEqual(parseAgentReplyDirective('[SILENT] - background chatter'), {
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+  });
   assert.deepEqual(parseAgentReplyDirective('  [no_reply]。 '), {
     silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+  });
+  assert.deepEqual(parseAgentReplyDirective('[PASSIVE] [SILENT]（旁听）'), {
+    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent',
   });
   assert.deepEqual(parseAgentReplyDirective('[PASSIVE]'), {
     silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent',
@@ -54,17 +63,25 @@ test('createListenModeController manages ambient, active window, passive skip, a
   ctrl.markReplied('dev-1');
   assert.equal(ctrl.getState('dev-1').mode, 'active');
 
+  ctrl.exitActive('dev-1');
+  assert.equal(ctrl.getState('dev-1').mode, 'ambient');
+
+  ctrl.markReplied('dev-1');
+  assert.equal(ctrl.getState('dev-1').mode, 'active');
+
   now += 35_000;
   assert.equal(ctrl.getState('dev-1').mode, 'ambient');
 
-  ctrl.enterPassive('dev-1', 'user_request');
+  ctrl.enterQuietLock('dev-1', 'quiet_lock');
   assert.equal(ctrl.getState('dev-1').mode, 'passive');
+  assert.equal(ctrl.getState('dev-1').quietUntilWake, true);
   assert.equal(ctrl.shouldSkipAgentInPassive('dev-1', '这顿米线味道不错'), true);
   assert.equal(ctrl.getState('dev-1').mode, 'passive');
 
   assert.equal(isExplicitWakeOrDirectCall('小智，帮我查下天气'), true);
   assert.equal(ctrl.shouldSkipAgentInPassive('dev-1', '小智，帮我查下天气'), false);
   assert.equal(ctrl.getState('dev-1').mode, 'active');
+  assert.equal(ctrl.getState('dev-1').quietUntilWake, false);
 });
 
 test('createTurnTraceStore persists local 0600 JSONL with unlimited retention by default and summarizes by decision', async (t) => {

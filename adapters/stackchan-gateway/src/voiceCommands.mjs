@@ -1,4 +1,5 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
+import { isContinuousListen } from './playbackBargeIn.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
   stripWakeWordPrefix,
@@ -110,8 +111,11 @@ export function parseLayer1VoiceCommand(transcript, {
 
   // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
   if (cleaned.length <= LAYER1_MAX_CHARS) {
-    if (/^(?:暂停|暂停播放|暂停播报|停一下|先停一下|闭嘴|安静|先别说了)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+    if (/^(?:暂停|暂停播放|暂停播报|停一下|先停一下)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'pause' };
+    }
+    if (/^(?:闭嘴|别说话了?|先别说话|不要说话|别出声|安静(?:点|一点|一下)?|先别说了|别讲话了?)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'quiet_lock' };
     }
     if (/^(?:先?别插嘴|不要插嘴|别搭话|别接话|旁听模式|进入旁听|开启旁听|只听不说|我们先吃饭|你先别插嘴)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'passive' };
@@ -265,6 +269,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   speakerGaze,
   speakerProfiles,
   listenMode = null,
+  ambientGate = null,
   hardwareCtrl,
   resumeAutoListening,
   timezone,
@@ -411,6 +416,19 @@ export async function executeLayer1VoiceCommand(cmd, {
       return true;
     }
     case 'listen_mode': {
+      if (cmd.action === 'quiet_lock') {
+        audioFocus?.pauseContent?.();
+        hardwareCtrl?.stopPulse?.(device);
+        if (typeof listenMode?.enterQuietLock === 'function') listenMode.enterQuietLock(device?.id, 'quiet_lock');
+        else listenMode?.enterPassive?.(device?.id, 'quiet_lock', { quietUntilWake: true });
+        ambientGate?.recordQuietLock?.(device?.id);
+        if (isContinuousListen(device?.mode) && device?.conn?.readyState === 'open' && typeof resumeAutoListening === 'function') {
+          resumeAutoListening(device);
+        } else {
+          toIdle();
+        }
+        return true;
+      }
       if (cmd.action === 'passive') {
         listenMode?.enterPassive?.(device?.id, 'voice_command');
         await speakToDevice(device, '好，我先旁听不插嘴，叫我再聊。', { emotion: 'happy', signal });

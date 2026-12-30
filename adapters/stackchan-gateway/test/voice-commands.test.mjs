@@ -14,7 +14,7 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   const sessionRouter = createSessionRouter({ defaultSessionId: 's_default', aliases: { chief: 's_chief' } });
   const deps = { sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl };
 
-  assert.deepEqual(parseLayer1VoiceCommand('闭嘴！', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
+  assert.deepEqual(parseLayer1VoiceCommand('闭嘴！', deps), { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'quiet_lock' });
   assert.deepEqual(parseLayer1VoiceCommand('停一下', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
   assert.deepEqual(parseLayer1VoiceCommand('暂停', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
   assert.deepEqual(parseLayer1VoiceCommand('暂停播放', deps), { matched: true, command: 'media', type: 'media', action: 'pause' });
