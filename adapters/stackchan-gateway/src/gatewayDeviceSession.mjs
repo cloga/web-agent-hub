@@ -345,6 +345,9 @@ export function createGatewayDeviceSession({
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
   });
+  if (typeof ytdlpMedia.isAvailable === 'function' && ytdlpMedia.isEnabled?.()) {
+    void ytdlpMedia.isAvailable().catch(() => {});
+  }
   const musicAssistant = options.musicAssistant || createMusicAssistantClient({
     baseUrl: options.maUrl !== undefined ? options.maUrl : env.STACKCHAN_MA_URL,
     token: options.maToken !== undefined ? options.maToken : env.STACKCHAN_MA_TOKEN,

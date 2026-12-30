@@ -117,7 +117,7 @@ function sanitizeYtdlpDiagnostics(raw) {
   if (!isPlainObject(raw)) return null;
   return {
     enabled: Boolean(raw.enabled),
-    available: typeof raw.available === 'boolean' ? raw.available : null,
+    ...(typeof raw.available === 'boolean' ? { available: raw.available } : {}),
     bin: cleanText(raw.bin, 120),
   };
 }

@@ -58,7 +58,7 @@ function sanitizeYtdlpSummary(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   return {
     enabled: Boolean(raw.enabled),
-    available: typeof raw.available === 'boolean' ? raw.available : null,
+    ...(typeof raw.available === 'boolean' ? { available: raw.available } : {}),
     bin: truncateText(String(raw.bin || ''), 120),
   };
 }
