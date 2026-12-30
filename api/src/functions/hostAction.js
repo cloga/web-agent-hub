@@ -29,6 +29,7 @@ const {
   MAX_TASK_CHARS,
   cleanSingleLine,
   cleanMultiline,
+  classifyHostActionOutcome,
   buildDirectHostActionPrompt,
   formatHostActionCallbackCard,
   publishCallbackCardIfNeeded,
@@ -150,7 +151,7 @@ async function handleHostActionCreate(
   const nowIso = new Date(now).toISOString();
   const inlineWaitDeadlineAt = new Date(now + APPROVAL_WAIT_GRACE_MS + waitSeconds * 1000).toISOString();
   const targetDisplayName = targetCheck.merged.displayName || targetHostId;
-  const prompt = buildDirectHostActionPrompt({ sourceSession, sourceHostId: hostAuth.hostId, summary, task });
+  const prompt = buildDirectHostActionPrompt({ sourceSession, sourceHostId: hostAuth.hostId, targetHostId, targetDisplayName, summary, task });
   const approvalTitle = `跨机执行 · ${targetDisplayName}`.slice(0, 120);
   const requesterLabel = cleanSingleLine(member.displayName || member.memberId, 40);
   const scopeParts = [`发起人：${requesterLabel} (${member.role || 'member'})`];
@@ -593,7 +594,7 @@ async function handleHostActionReadback(request, { store: injectedStore = null }
 
 async function handleHostActionDetach(
   request,
-  { store: injectedStore = null, sendToGroup = defaultSendToGroup } = {},
+  { store: injectedStore = null, sendToGroup = defaultSendToGroup, enqueueSessionTurnImpl = null } = {},
 ) {
   const store = injectedStore || getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store);
@@ -622,7 +623,7 @@ async function handleHostActionDetach(
   )) || run;
 
   if (['completed', 'failed', 'timeout'].includes(String(updated.status || '')) && !updated.callbackMessageId && !updated.consumedInline) {
-    await publishCallbackCardIfNeeded(store, updated, { sendToGroup });
+    await publishCallbackCardIfNeeded(store, updated, { sendToGroup, enqueueSessionTurnImpl });
   }
 
   return {
@@ -634,7 +635,7 @@ async function handleHostActionDetach(
 
 async function handleHostActionReply(
   request,
-  { store: injectedStore = null, sendToGroup = defaultSendToGroup, nowImpl = Date.now } = {},
+  { store: injectedStore = null, sendToGroup = defaultSendToGroup, enqueueSessionTurnImpl = null, nowImpl = Date.now } = {},
 ) {
   const store = injectedStore || getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store);
@@ -665,12 +666,14 @@ async function handleHostActionReply(
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'FORBIDDEN', error: 'Host is not the target of this action run.' } };
   }
 
-  const rawStatus = String(body.status || 'ok').trim().toLowerCase();
-  const finalStatus = rawStatus === 'ok' || rawStatus === 'completed'
-    ? 'completed'
-    : (rawStatus === 'timeout' ? 'timeout' : 'failed');
-  const answer = cleanMultiline(body.answer || '', MAX_ANSWER_CHARS);
-  const error = cleanSingleLine(body.error || '', MAX_ERROR_CHARS);
+  const outcome = classifyHostActionOutcome(
+    body.status,
+    cleanMultiline(body.answer || '', MAX_ANSWER_CHARS),
+    cleanSingleLine(body.error || '', MAX_ERROR_CHARS),
+  );
+  const finalStatus = outcome.status;
+  const answer = outcome.answer;
+  const error = outcome.error;
   const now = nowImpl();
   const nowIso = new Date(now).toISOString();
 
@@ -702,15 +705,20 @@ async function handleHostActionReply(
   }
 
   let callbackPosted = false;
+  let callbackWakeStatus = '';
   if (updated.notifySessionOnComplete && !updated.consumedInline) {
-    const saved = await publishCallbackCardIfNeeded(store, updated, { sendToGroup });
+    const saved = await publishCallbackCardIfNeeded(store, updated, { sendToGroup, enqueueSessionTurnImpl });
     callbackPosted = Boolean(saved);
+    if (callbackPosted) {
+      const latestAfterWake = await store.getSuperMasterRun(runId).catch(() => null);
+      callbackWakeStatus = String(latestAfterWake?.callbackWakeStatus || '');
+    }
   }
 
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, runId, status: finalStatus, callbackPosted },
+    jsonBody: { ok: true, runId, status: finalStatus, callbackPosted, ...(callbackWakeStatus ? { callbackWakeStatus } : {}) },
   };
 }
 
