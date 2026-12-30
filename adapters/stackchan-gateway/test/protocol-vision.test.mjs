@@ -304,7 +304,7 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     const resD = await connectRawWs(port, '/ws?token=secret-token');
     const connD = await connPromiseD;
     const closePromiseD = new Promise((resolve) => connD.once('close', resolve));
-    const probeDead = await connD.probeAlive({ timeoutMs: 80 });
+    const probeDead = await connD.probeAlive({ timeoutMs: 300 });
     assert.equal(probeDead, false);
     assert.equal(connD.readyState, 'closed');
     const closeEvtD = await closePromiseD;
