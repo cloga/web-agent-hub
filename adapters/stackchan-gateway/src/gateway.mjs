@@ -132,7 +132,7 @@ export function createStackChanGateway(options = {}) {
   const audioFrontend = createAudioFrontendFromOptions(options, process.env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({ logFile: options.asrTelemetryFile ?? process.env.STACKCHAN_ASR_TELEMETRY_FILE ?? '', logger });
   const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({ logFile: options.e2eTelemetryFile ?? process.env.STACKCHAN_E2E_TELEMETRY_FILE ?? '', logger });
-  const turnTrace = options.turnTrace || createTurnTraceStore({ logFile: options.turnTraceFile ?? process.env.STACKCHAN_TURN_TRACE_FILE ?? '', logger });
+  const turnTrace = options.turnTrace || createTurnTraceStore({ logFile: options.turnTraceFile ?? process.env.STACKCHAN_TURN_TRACE_FILE ?? '', maxEntries: options.turnTraceMaxEntries ?? process.env.STACKCHAN_TURN_TRACE_MAX_ENTRIES ?? 0, logger });
   const listenMode = options.listenMode || createListenModeController({ activeWindowMs: options.activeWindowMs ?? process.env.STACKCHAN_ACTIVE_WINDOW_MS });
   const deviceHealth = options.deviceHealth || createDeviceHealthStore({ logFile: options.deviceHealthFile ?? '', logger });
   const getHardwareHealthSnapshot = () => deviceHealth.getSnapshot({ relayUpdateState: (typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus)?.state || '' });
