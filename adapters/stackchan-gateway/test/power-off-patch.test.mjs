@@ -205,7 +205,7 @@ test('patchPowerOffFiles patches all 3 firmware files on disk idempotently and t
   assert.throws(() => patchPowerOffFiles(path.join(os.tmpdir(), 'nonexistent-stackchan-fw-dir-1177')), /Required firmware file not found/);
 });
 
-test('build-stackchan-firmware.yml wires enable_power_off and self.system.power_off patch without L3 keywords', () => {
+test('build-stackchan-firmware.yml wires enable_power_off and invokes patch-firmware-power-off.mjs without L3 keywords', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const wfPath = path.resolve(testDir, '../../../.github/workflows/build-stackchan-firmware.yml');
   const wfText = fs.readFileSync(wfPath, 'utf8');
@@ -213,14 +213,14 @@ test('build-stackchan-firmware.yml wires enable_power_off and self.system.power_
   assert.match(wfText, /enable_power_off:/);
   assert.match(wfText, /ENABLE_POWER_OFF:\s*\$\{\{\s*github\.event\.inputs\.enable_power_off\s*\}\}/);
   assert.ok(wfText.includes('Apply optional MCP power-off patch'));
-  assert.ok(wfText.includes(POWER_OFF_MARKER));
-  assert.ok(wfText.includes('"self.system.power_off"'));
-  assert.ok(wfText.includes('void board_power_off(int delay_ms = 1000);'));
-  assert.ok(wfText.includes('pmic_->PowerOff();'));
   const stepStart = wfText.indexOf('- name: Apply optional MCP power-off patch');
   assert.ok(stepStart >= 0, 'Expected Apply optional MCP power-off patch step');
   const nextStep = wfText.indexOf('\n      - name:', stepStart + 1);
   const stepBlock = nextStep >= 0 ? wfText.slice(stepStart, nextStep) : wfText.slice(stepStart);
+  assert.ok(
+    stepBlock.includes('node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-power-off.mjs" /tmp/stackchan/firmware'),
+    'workflow must delegate to SSOT patch-firmware-power-off.mjs',
+  );
   assert.equal(stepBlock.includes('secrets.'), false);
   assert.equal(stepBlock.includes('permissions:'), false);
   assert.equal(stepBlock.includes('pull_request_target'), false);
