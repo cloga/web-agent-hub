@@ -10,7 +10,7 @@ export const DEFAULT_ONNX_MODEL_PATH = path.join(
   DEFAULT_ONNX_MODEL_DIR,
   '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx',
 );
-export const DEFAULT_ONNX_MIN_SCORE = 0.55;
+export const DEFAULT_ONNX_MIN_SCORE = 0.48;
 const MIN_ONNX_SAMPLES = 3200; // 200ms @ 16kHz
 
 function stripWavHeader(buf) {
