@@ -4,12 +4,6 @@ const STALL_MS = 150;
 const SUPPRESSION_REASONS = new Set(['', 'tool', 'epoch_reset', 'missed_prefix', 'no_delta']);
 export const PAUSE_SERIES = ['preTtsWaitMs', 'ttsSentenceFirstMaxMs', 'ttsMaxInterSentenceGapMs'];
 
-export function finiteNonNeg(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
-}
-
 export function startSentencePreparation(prepare, sentence) {
   const job = { startedAt: Date.now(), readyAt: null, hasAudio: false, promise: null };
   job.promise = prepare(sentence).then((result) => {
@@ -123,7 +117,7 @@ export function normalizePlaybackPause(raw) {
     const value = number(raw[key], 3_600_000);
     if (value !== null) metrics[key] = value;
   }
-  for (const key of ['ttsPrefetchCount', 'ttsPrefetchHits', 'streamSuppressCount']) {
+  for (const key of ['ttsPrefetchCount', 'ttsPrefetchHits', 'streamSuppressCount', 'streamToolSuppressCount']) {
     const value = number(raw[key], 10_000);
     if (value !== null) metrics[key] = value;
   }
@@ -143,11 +137,13 @@ export function normalizePlaybackPause(raw) {
 export function summarizePlaybackPause(entries) {
   const pauseBreakdown = {};
   let streamSuppressedCount = 0, streamSuppressedByToolCount = 0, streamSuppressCount = 0, playbackStallCount = 0;
-  let ttsPrefetchCount = 0, ttsPrefetchHits = 0;
+  let ttsPrefetchCount = 0, ttsPrefetchHits = 0, streamToolSuppressCount = 0, ttsUnderrunsTotal = 0;
   for (const item of entries) {
     if (item.streamSuppressed === true) streamSuppressedCount += 1;
     if (item.streamSuppressedByTool === true) streamSuppressedByToolCount += 1;
     streamSuppressCount += item.streamSuppressCount ?? 0;
+    streamToolSuppressCount += item.streamToolSuppressCount ?? 0;
+    ttsUnderrunsTotal += item.ttsUnderruns ?? 0;
     ttsPrefetchCount += item.ttsPrefetchCount ?? 0;
     ttsPrefetchHits += item.ttsPrefetchHits ?? 0;
     if (item.pauseDiagnosis) {
@@ -155,5 +151,5 @@ export function summarizePlaybackPause(entries) {
       if (item.pauseDiagnosis === 'mixed' || item.pauseDiagnosis.startsWith('playback_')) playbackStallCount += 1;
     }
   }
-  return { streamSuppressedCount, streamSuppressedByToolCount, streamSuppressCount, playbackStallCount, ttsPrefetchCount, ttsPrefetchHits, pauseBreakdown };
+  return { streamSuppressedCount, streamSuppressedByToolCount, streamSuppressCount, streamToolSuppressCount, ttsUnderrunsTotal, playbackStallCount, ttsPrefetchCount, ttsPrefetchHits, pauseBreakdown };
 }

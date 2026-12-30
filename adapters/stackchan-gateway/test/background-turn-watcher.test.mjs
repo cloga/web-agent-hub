@@ -129,8 +129,9 @@ test('runStreamingTurnReply speaks background handoff phrase and tracks turn on 
   assert.deepEqual(spoken, [BACKGROUND_HANDOFF_PHRASE]);
 });
 
-test('lease timeout hands off prepared but unsent reply audio, not a reply already heard', async () => {
-  for (const audioWasSent of [false, true]) {
+test('lease timeout hands off only when no reply audio was sent and the user did not cancel', async () => {
+  for (const [audioWasSent, cancelDuringCleanup] of [[false, false], [true, false], [false, true]]) {
+    const controller = new AbortController();
     const touches = [];
     const spoken = [];
     const tracked = [];
@@ -144,7 +145,7 @@ test('lease timeout hands off prepared but unsent reply audio, not a reply alrea
     const subscription = { close() { closed = true; } };
     const device = { id: 'sc-lease', usesStackChanFrames: false, conn: { readyState: 'open', sendJson() {}, sendBinary: sawPacket } };
     const out = await runStreamingTurnReply({
-      device, sessionId: 's_1', turnId: 't_lease', downlinkPacing: false,
+      device, sessionId: 's_1', turnId: 't_lease', downlinkPacing: false, signal: controller.signal,
       hubClient: {
         createTurnLease: () => activityLease,
         async subscribeTurnDeltas(_sid, _tid, { onDelta, onActivity }) {
@@ -156,7 +157,10 @@ test('lease timeout hands off prepared but unsent reply audio, not a reply alrea
           assert.equal(opts.activityLease, activityLease);
           assert.equal(opts.wakeSource, subscription);
           if (audioWasSent) await packetSent;
-          else setImmediate(() => releaseSynth({ audio: Buffer.from([1]) }));
+          else setImmediate(() => {
+            if (cancelDuringCleanup) controller.abort();
+            releaseSynth({ audio: Buffer.from([1]) });
+          });
           return { status: 'timeout', timeoutReason: 'hard_cap', leaseExtensions: touches.length };
         },
       },
@@ -170,8 +174,9 @@ test('lease timeout hands off prepared but unsent reply audio, not a reply alrea
     assert.equal(closed, true);
     assert.equal(out.completed, false);
     assert.equal(out.metrics.preTtsWaitMs, undefined, 'timeout notice is not Agent playback');
-    assert.equal(Boolean(out.backgrounded), !audioWasSent);
-    assert.deepEqual(tracked.map(({ turnId }) => turnId), audioWasSent ? [] : ['t_lease']);
-    assert.deepEqual(spoken, audioWasSent ? [] : [BACKGROUND_HANDOFF_PHRASE]);
+    const handedOff = !audioWasSent && !cancelDuringCleanup;
+    assert.equal(Boolean(out.backgrounded), handedOff);
+    assert.deepEqual(tracked.map(({ turnId }) => turnId), handedOff ? ['t_lease'] : []);
+    assert.deepEqual(spoken, handedOff ? [BACKGROUND_HANDOFF_PHRASE] : []);
   }
 });

@@ -7,7 +7,8 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PAUSE_DIAGNOSES = new Set(['smooth', 'gen_wait_tool', 'gen_wait_llm', 'playback_synth_gap', 'playback_underrun', 'mixed']);
 const SUPPRESSION_REASONS = new Set(['', 'tool', 'epoch_reset', 'missed_prefix', 'no_delta']);
 const PAUSE_SERIES = ['preTtsWaitMs', 'ttsSentenceFirstMaxMs', 'ttsMaxInterSentenceGapMs'];
-const PAUSE_COUNTS = ['streamSuppressedCount', 'streamSuppressedByToolCount', 'streamSuppressCount', 'playbackStallCount', 'ttsPrefetchCount', 'ttsPrefetchHits'];
+const TURN_PAUSE_COUNTS = ['streamSuppressCount', 'streamToolSuppressCount', 'ttsPrefetchCount', 'ttsPrefetchHits'];
+const PAUSE_COUNTS = [...TURN_PAUSE_COUNTS, 'streamSuppressedCount', 'streamSuppressedByToolCount', 'ttsUnderrunsTotal', 'playbackStallCount'];
 
 function isPlainObjectLocal(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -79,7 +80,7 @@ function sanitizePlaybackPause(raw) {
     const value = integer(raw[key], 3_600_000);
     if (value !== null) metrics[key] = value;
   }
-  for (const key of ['ttsPrefetchCount', 'ttsPrefetchHits', 'streamSuppressCount']) {
+  for (const key of TURN_PAUSE_COUNTS) {
     const value = integer(raw[key], 10_000);
     if (value !== null) metrics[key] = value;
   }
@@ -300,7 +301,8 @@ function summarizeE2eHistory(history) {
     if (typeof item.toolCalls === 'number' && item.toolCalls > 0) toolTurnCount += 1;
     if (item.streamSuppressed === true) pauseCounts.streamSuppressedCount += 1;
     if (item.streamSuppressedByTool === true) pauseCounts.streamSuppressedByToolCount += 1;
-    for (const key of ['streamSuppressCount', 'ttsPrefetchCount', 'ttsPrefetchHits']) pauseCounts[key] += item[key] ?? 0;
+    for (const key of TURN_PAUSE_COUNTS) pauseCounts[key] += item[key] ?? 0;
+    pauseCounts.ttsUnderrunsTotal += item.ttsUnderruns ?? 0;
     if (PAUSE_DIAGNOSES.has(item.pauseDiagnosis)) {
       pauseBreakdown[item.pauseDiagnosis] = (pauseBreakdown[item.pauseDiagnosis] ?? 0) + 1;
       if (item.pauseDiagnosis === 'mixed' || item.pauseDiagnosis.startsWith('playback_')) pauseCounts.playbackStallCount += 1;

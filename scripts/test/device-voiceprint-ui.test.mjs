@@ -84,22 +84,28 @@ test('device-voiceprint-ui obeys strict CSP (no innerHTML or inline style attrib
 
 test('device telemetry renders generation and playback separately, with no diagnosis invented for old records', () => {
   const windowObj = {};
-  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'web', 'device-telemetry.js'), 'utf8'), {
-    window: windowObj, document: { createElement: makeElement },
-  });
+  const index = fs.readFileSync(path.join(ROOT, 'web', 'index.html'), 'utf8');
+  const scripts = [...index.matchAll(/<script src="\/(device-(?:playback-)?telemetry\.js)" defer><\/script>/g)].map((match) => match[1]);
+  for (const script of scripts) {
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'web', script), 'utf8'), {
+      window: windowObj, document: { createElement: makeElement },
+    });
+  }
   const lastTurn = {
     ok: true, totalMs: 2450, pauseDiagnosis: 'gen_wait_tool', preTtsWaitMs: 870, ttsSentenceFirstMaxMs: 200,
     ttsMaxInterSentenceGapMs: 12, ttsUnderruns: 0, ttsPrefetchCount: 2, ttsPrefetchHits: 1, streamSuppressedByTool: true,
+    streamToolSuppressCount: 3,
   };
   const root = windowObj.DeviceTelemetryUi.buildTelemetrySection({
     deviceId: 'stackchan-test', telemetry: { lastTurn },
     diagnostics: { e2eTelemetry: {
       total: 3, ok: 3, series: { preTtsWaitMs: { count: 2, p50: 450, p90: 870 } },
       pauseBreakdown: { gen_wait_tool: 1, playback_underrun: 1 }, streamSuppressedByToolCount: 1, playbackStallCount: 1,
+      streamToolSuppressCount: 3, ttsUnderrunsTotal: 2,
       recent: [lastTurn, { ...lastTurn, pauseDiagnosis: 'playback_underrun', ttsUnderruns: 2 }, { ok: true, totalMs: 800 }],
     } },
   });
-  for (const text of ['等生成（工具抑制流式）', '播放中卡顿（音频欠载）', '每句首包最大等待', '450ms / 870ms', '50%（1/2）']) {
+  for (const text of ['等生成（工具抑制流式）', '播放中卡顿（音频欠载）', '每句首包最大等待', '450ms / 870ms', '50%（1/2）', '1 轮 / 3 次', '音频欠载 2 次']) {
     assert.ok(root.find((node) => node.textContent.includes(text)), text);
   }
   const rows = root.findAll((node) => node.className === 'dt-row-metrics');

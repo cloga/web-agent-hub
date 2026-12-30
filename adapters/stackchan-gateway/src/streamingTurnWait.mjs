@@ -1,10 +1,39 @@
 import { isRealToolExecutionEvent } from './spokenFilter.mjs';
-import { finiteNonNeg } from './playbackPause.mjs';
+
+function finiteNonNeg(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount }) {
+  const rm = msg?.reasoningMeta;
+  return {
+    agentTtftMs: firstRawDeltaAt !== null
+      ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
+      : (finiteNonNeg(rm?.ttftMs) ?? finiteNonNeg(msg?.turnTelemetry?.ttftMs)),
+    agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
+    toolCalls: finiteNonNeg(rm?.toolCalls)
+      ?? finiteNonNeg(msg?.toolCallCount)
+      ?? finiteNonNeg(msg?.turnTelemetry?.toolCalls)
+      ?? finiteNonNeg(msg?.toolTrace?.totalCount)
+      ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null)
+      ?? (observedToolCount > 0 ? observedToolCount : null),
+    model: String(
+      msg?.effectiveModel
+      || rm?.responseEvidence?.model
+      || rm?.configuredModel
+      || msg?.turnTelemetry?.effectiveModel
+      || msg?.model
+      || '',
+    ).trim(),
+  };
+}
 
 export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker, onToolEvent, logger }) {
   let firstRawDeltaAt = null, observedToolCount = 0, deltaSub = null, failed = false;
   try {
-    const activityLease = hubClient.createTurnLease?.();
+    const activityLease = typeof hubClient.createTurnLease === 'function' ? hubClient.createTurnLease() : null;
     if (typeof hubClient.subscribeTurnDeltas === 'function') {
       deltaSub = await hubClient.subscribeTurnDeltas(sessionId, turnId, {
         onDelta: (ev) => {

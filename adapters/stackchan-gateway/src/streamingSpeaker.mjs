@@ -9,8 +9,8 @@ import { BACKGROUND_HANDOFF_PHRASE } from './backgroundTurnWatcher.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
-import { createPlaybackPauseTracker, finiteNonNeg, mergePlaybackPauseMetrics, PREFETCH_AHEAD, startSentencePreparation } from './playbackPause.mjs';
-import { waitForVoiceTurnReply } from './streamingTurnWait.mjs';
+import { createPlaybackPauseTracker, mergePlaybackPauseMetrics, PREFETCH_AHEAD, startSentencePreparation } from './playbackPause.mjs';
+import { buildAgentTimingMetrics, waitForVoiceTurnReply } from './streamingTurnWait.mjs';
 
 export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
@@ -28,7 +28,7 @@ export function createStreamingSpeaker({
   // A thinking cue can use its own epoch before the reply acquires playback.
   const isStaleEpoch = () => audioEpoch !== null && Number(device?.audioEpoch || 0) !== audioEpoch;
   let missedPrefix = false, suppressMidTurnStreaming = false, pendingRaw = '', startedTts = false, stoppedTts = false;
-  let streamSuppressCount = 0, streamSuppressReason = '';
+  let streamSuppressCount = 0, streamToolSuppressCount = 0, streamSuppressReason = '';
   let firstSpeechHookRan = false, spokenSentences = 0, spokenChars = 0, sentPackets = 0, ttsErrors = 0, finishing = false;
   let firstDeltaAt = null, ttsStartAt = null, firstAudioAt = null, firstSubtitleAt = null, ttsFirstMs = null;
   let streamTruncated = false, detailHintQueued = false;
@@ -517,6 +517,7 @@ export function createStreamingSpeaker({
 
   function noteSuppression(reason) {
     streamSuppressCount += 1;
+    if (reason === 'tool') streamToolSuppressCount += 1;
     if (!streamSuppressReason || reason === 'tool') streamSuppressReason = reason;
   }
 
@@ -536,8 +537,7 @@ export function createStreamingSpeaker({
   }
 
   function notifyTool(ev) {
-    if (finishing || effectiveSignal.aborted) return;
-    if (!isRealToolExecutionEvent(ev)) return;
+    if (finishing || effectiveSignal.aborted || !isRealToolExecutionEvent(ev)) return;
     if (streamSuppressReason === 'tool' && String(ev?.phase || '').toLowerCase() === 'finish') return;
     suppressStreaming('tool');
   }
@@ -588,9 +588,8 @@ export function createStreamingSpeaker({
       ensureTtsStopped();
       detachExternalAbort();
       const suppression = {
-        streamSuppressed: true,
-        streamSuppressedByTool: streamSuppressReason === 'tool',
-        streamSuppressCount, streamSuppressReason,
+        streamSuppressed: true, streamSuppressedByTool: streamToolSuppressCount > 0,
+        streamSuppressCount, streamToolSuppressCount, streamSuppressReason,
       };
       if (!effectiveSignal.aborted && !isStaleEpoch() && typeof fallbackSpeak === 'function') {
         await runBeforeFirstSpeech();
@@ -669,7 +668,7 @@ export function createStreamingSpeaker({
       streamed: true, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs,
       ttsTotalMs: ttsStartAt !== null ? Math.max(0, Date.now() - ttsStartAt) : null,
       ttsMuted: sentPackets > 0 && volume === 0,
-      streamSuppressed: false, streamSuppressedByTool: false, streamSuppressCount: 0, streamSuppressReason: '',
+      streamSuppressed: false, streamSuppressedByTool: false, streamSuppressCount: 0, streamToolSuppressCount: 0, streamSuppressReason: '',
       ...getPlaybackMetrics(),
     };
   }
@@ -730,28 +729,7 @@ export async function runStreamingTurnReply({
     logger?.warn?.(`[stackchan-gateway] Turn reply timed out (reason=${reply.timeoutReason || 'timeout'}, extensions=${reply.leaseExtensions ?? 0}, elapsedMs=${reply.elapsedMs ?? (Date.now() - agentDispatchAt)})`);
   }
   const replyReadyAt = Date.now();
-  const msg = reply?.message || null;
-  const rm = msg?.reasoningMeta || null;
-  const baseAgentMetrics = {
-    agentTtftMs: firstRawDeltaAt !== null
-      ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
-      : (finiteNonNeg(rm?.ttftMs) ?? finiteNonNeg(msg?.turnTelemetry?.ttftMs)),
-    agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
-    toolCalls: finiteNonNeg(rm?.toolCalls)
-      ?? finiteNonNeg(msg?.toolCallCount)
-      ?? finiteNonNeg(msg?.turnTelemetry?.toolCalls)
-      ?? finiteNonNeg(msg?.toolTrace?.totalCount)
-      ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null)
-      ?? (observedToolCount > 0 ? observedToolCount : null),
-    model: String(
-      msg?.effectiveModel
-      || rm?.responseEvidence?.model
-      || rm?.configuredModel
-      || msg?.turnTelemetry?.effectiveModel
-      || msg?.model
-      || '',
-    ).trim(),
-  };
+  const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount });
   if (signal?.aborted || reply.status === 'aborted') {
     await streamingSpeaker.abort();
     return {
@@ -763,10 +741,10 @@ export async function runStreamingTurnReply({
   if (reply.status !== 'completed' || !reply.content) {
     await streamingSpeaker.abort();
     const alreadySpoke = streamingSpeaker.hasSentReplyAudio();
-    const handedOff = reply.status === 'timeout' && !alreadySpoke && typeof onBackgroundTimeout === 'function'
+    const handedOff = reply.status === 'timeout' && !signal?.aborted && !alreadySpoke && typeof onBackgroundTimeout === 'function'
       ? Boolean(onBackgroundTimeout({ sessionId, turnId, deviceId: device?.id || '', reply }))
       : false;
-    if (!alreadySpoke) {
+    if (!alreadySpoke && !signal?.aborted) {
       if (ensureBeforeFirstSpeech) await ensureBeforeFirstSpeech();
       if (!signal?.aborted) {
         if (handedOff) {

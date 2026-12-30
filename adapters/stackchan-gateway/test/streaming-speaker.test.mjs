@@ -313,6 +313,7 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   assert.equal(toolOut.metrics.streamSuppressedByTool, true);
   assert.equal(toolOut.metrics.streamSuppressReason, 'tool');
   assert.equal(toolOut.metrics.streamSuppressCount, 1);
+  assert.equal(toolOut.metrics.streamToolSuppressCount, 1);
 
   // Case 3: Real Hub persisted message schema (effectiveModel, toolCallCount, reasoningMeta) + null/''/boolean non-coercion
   const hubRealSchema = {

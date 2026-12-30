@@ -396,11 +396,12 @@ export function recordGatewayE2eTurn(store, {
   completed = false,
   turnMetrics = null,
   error = null,
+  logger = null,
   nowImpl = Date.now,
 } = {}) {
   const now = nowImpl();
   const totalMs = turnStartedAt > 0 ? Math.max(0, now - turnStartedAt) : null;
-  const firstOutputAt = turnMetrics?.firstAudioAt ?? turnMetrics?.firstSubtitleAt;
+  const firstOutputAt = Number(turnMetrics?.firstAudioAt ?? turnMetrics?.firstSubtitleAt);
   const ttfaMs = turnStartedAt > 0 && Number.isFinite(firstOutputAt) && firstOutputAt >= turnStartedAt
     ? Math.max(0, firstOutputAt - turnStartedAt)
     : null;
@@ -504,5 +505,8 @@ export function recordGatewayE2eTurn(store, {
     ...normalizePlaybackPause(record),
     ...(asrTurnSummary || {}),
   };
+  if (lastTurn.pauseDiagnosis) {
+    logger?.info?.(`[stackchan-gateway] playback diag: cause=${lastTurn.pauseDiagnosis} streamed=${lastTurn.streamed} preTtsWaitMs=${lastTurn.preTtsWaitMs ?? '-'} maxGapMs=${lastTurn.ttsMaxInterSentenceGapMs ?? '-'} underruns=${lastTurn.ttsUnderruns ?? '-'} suppressedByTool=${lastTurn.streamSuppressedByTool === true}`);
+  }
   return { record, lastTurn };
 }

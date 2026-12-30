@@ -738,7 +738,7 @@ export function createGatewayAsrTurnHandler({
           turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
           computeBinding: effectiveBindingForTelemetry, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
           executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
-          speechProvider, reply, completed, turnMetrics,
+          speechProvider, reply, completed, turnMetrics, logger,
         }).lastTurn;
       } else {
         const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();
@@ -750,10 +750,6 @@ export function createGatewayAsrTurnHandler({
           ...(usedTts ? { ttsProvider: usedTts } : {}),
           ...(asrTurnSummary || {}),
         };
-      }
-      const playback = telemetry.lastTurn;
-      if (playback?.pauseDiagnosis) {
-        logger.info?.(`[stackchan-gateway] playback diag: cause=${playback.pauseDiagnosis} streamed=${playback.streamed} preTtsWaitMs=${playback.preTtsWaitMs ?? '-'} maxGapMs=${playback.ttsMaxInterSentenceGapMs ?? '-'} underruns=${playback.ttsUnderruns ?? '-'} suppressedByTool=${playback.streamSuppressedByTool === true}`);
       }
       if (!completed) return;
       const cachedReply = String(reply?.content || '').trim();

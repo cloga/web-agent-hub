@@ -1122,7 +1122,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
     interSentenceGapsMs: [180], ttsMaxInterSentenceGapMs: 180, ttsTotalInterSentenceGapMs: 180,
     interSentenceSynthWaitMaxMs: 170, interSentenceLlmWaitMaxMs: 10,
     ttsUnderruns: 1, ttsPrefetchCount: 1, ttsPrefetchHits: 0,
-    streamSuppressed: true, streamSuppressedByTool: true, streamSuppressCount: 2, streamSuppressReason: 'tool', pauseDiagnosis: 'mixed',
+    streamSuppressed: true, streamSuppressedByTool: true, streamSuppressCount: 2, streamToolSuppressCount: 1, streamSuppressReason: 'tool', pauseDiagnosis: 'mixed',
   };
   const hb = await recordDeviceHeartbeat(store, {
     hostId: 'dell-relay',
@@ -1177,6 +1177,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
           streamedCount: 2,
           toolTurnCount: 1,
           streamSuppressedCount: 1, streamSuppressedByToolCount: 1, streamSuppressCount: 2, playbackStallCount: 1,
+          streamToolSuppressCount: 1, ttsUnderrunsTotal: 1,
           pauseBreakdown: { mixed: 1, not_a_diagnosis: 99 },
           ttsPrefetchCount: 1, ttsPrefetchHits: 0,
           series: {
@@ -1267,6 +1268,8 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   assert.equal(dev.diagnostics.e2eTelemetry.series.ttfaMs.p50, 820);
   assert.equal(dev.diagnostics.e2eTelemetry.series.preTtsWaitMs.p50, 610);
   assert.equal(dev.diagnostics.e2eTelemetry.streamSuppressedByToolCount, 1);
+  assert.equal(dev.diagnostics.e2eTelemetry.streamToolSuppressCount, 1);
+  assert.equal(dev.diagnostics.e2eTelemetry.ttsUnderrunsTotal, 1);
   assert.deepEqual(dev.diagnostics.e2eTelemetry.pauseBreakdown, { mixed: 1 });
   for (const [key, value] of Object.entries(playback)) {
     assert.deepEqual(dev.telemetry.lastTurn[key], value, `lastTurn.${key}`);

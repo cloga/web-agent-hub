@@ -70,6 +70,7 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
 test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and exposes /control/telemetry/e2e', async () => {
   const { createE2eTelemetryStore, recordGatewayE2eTurn } = await import('../src/e2eTelemetry.mjs');
   const store = createE2eTelemetryStore({ maxEntries: 20 });
+  const logs = [];
 
   const turn1 = recordGatewayE2eTurn(store, {
     turnStartedAt: 1000,
@@ -108,8 +109,9 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
       agentTtftMs: 920, agentTotalMs: 2100, ttsFirstMs: 340, ttsTotalMs: 1100, firstAudioAt: 7900,
       streamed: false, spokenSentences: 1, sentPackets: 12, toolCalls: 2, model: 'claude-sonnet',
       preTtsWaitMs: 2440, fallbackSynthWaitMs: 340, streamSuppressed: true, streamSuppressedByTool: true,
-      streamSuppressCount: 2, streamSuppressReason: 'tool', sentenceFirstWaitMs: [340], ttsSentenceFirstMaxMs: 340,
+      streamSuppressCount: 2, streamToolSuppressCount: 1, streamSuppressReason: 'tool', sentenceFirstWaitMs: [340], ttsSentenceFirstMaxMs: 340,
     },
+    logger: { info: (line) => logs.push(line) },
     nowImpl: () => 8900,
   });
 
@@ -120,9 +122,11 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
   assert.equal(summary.toolTurnCount, 1);
   assert.equal(summary.streamSuppressedByToolCount, 1);
   assert.equal(summary.streamSuppressCount, 2);
+  assert.equal(summary.streamToolSuppressCount, 1);
   assert.deepEqual(summary.pauseBreakdown, { gen_wait_tool: 1 });
   assert.equal(summary.series.preTtsWaitMs.p90, 2440);
   assert.equal(summary.lastTurn.pauseDiagnosis, 'gen_wait_tool');
+  assert.match(logs[0], /playback diag: cause=gen_wait_tool streamed=false preTtsWaitMs=2440 .*suppressedByTool=true/);
   assert.equal(summary.series.sttMs.p50, 220);
   assert.equal(summary.series.sttMs.p90, 410);
   assert.equal(summary.series.ttfaMs.p50, 740);
