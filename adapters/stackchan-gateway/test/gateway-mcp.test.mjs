@@ -1197,9 +1197,16 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
   releaseStep.resolve();
   await stepPromise;
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('天亮了'));
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(stepCalls, 1);
 
   // Regression: abort during active dialog + 15ms gap before next listen:start must NOT drop queued Werewolf narration
+  // Enter dialog #2 and confirm focusPaused=true BEFORE queuing new Werewolf narration so the 30ms poll cannot race ahead
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  for (let i = 0; i < 40 && !gateway.getWerewolfState().focusPaused; i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(gateway.getWerewolfState().focusPaused, true);
   currentGame = {
     ...currentGame,
     revision: 3,
@@ -1212,9 +1219,6 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
     },
   };
   dev.textMessages.length = 0;
-  // Enter dialog #2 (focusPaused=true), then receive abort followed 15ms later by listen:start
-  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
-  await new Promise((r) => setTimeout(r, 15));
   const spokenCountBeforeAbort = gateway.getWerewolfState().spokenCount;
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
   await new Promise((r) => setTimeout(r, 15));

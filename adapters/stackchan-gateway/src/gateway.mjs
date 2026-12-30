@@ -75,7 +75,7 @@ export function createStackChanGateway(options = {}) {
     captureCameraOnListen = true,
     maxKeyframesPerTurn = 4,
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
-    lanUrl = '',
+    lanUrl = '', externalPort = Number(process.env.STACKCHAN_EXTERNAL_PORT) || 0,
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
     deepModel = String(process.env.STACKCHAN_DEEP_MODEL || '').trim(),
@@ -607,7 +607,7 @@ export function createStackChanGateway(options = {}) {
         },
       }));
       if (device.mcpSupported) {
-        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
+        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort })); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
       }
       if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
       else hardwareCtrl.setFeedbackState(device, 'idle');
@@ -654,7 +654,8 @@ export function createStackChanGateway(options = {}) {
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
-      hardwareCtrl.handleMcpResponse?.(device, msg.payload);
+      const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
+      if (!handled && msg.payload.error) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${typeof msg.payload.error === 'string' ? msg.payload.error : (msg.payload.error?.message || JSON.stringify(msg.payload.error))}`);
       const result = msg.payload.result;
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         if (typeof result.serverInfo?.version === 'string') {

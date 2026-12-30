@@ -548,6 +548,7 @@ async function stage(number, label, check) {
 let stubRoot = '';
 let dshTestHome = '';
 let workerTestHome = '';
+let stackchanTestHome = '';
 let lock;
 let hadFailure = false;
 try {
@@ -651,15 +652,26 @@ try {
   };
 
   const runStage4 = async () => {
-    await stage(4, 'Copilot worker unit tests', async () => {
+    await stage(4, 'Copilot worker, StackChan & camera unit tests', async () => {
       workerTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-worker-test-home-'));
-      await runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
+      const runCopilot = () => runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
         ...ciEnv,
         HOME: workerTestHome,
         USERPROFILE: workerTestHome,
         COPILOT_WORKER_REPO_ROOT: '',
         COPILOT_WORKER_RUNTIME_DIR: path.join(workerTestHome, 'runtime'),
       }, 4);
+      const deviceTests = [
+        ...(fs.existsSync(path.join(root, 'adapters/stackchan-gateway/test')) ? listTests('adapters/stackchan-gateway/test', '.test.mjs') : []),
+        ...(fs.existsSync(path.join(root, 'adapters/camera-device/test')) ? listTests('adapters/camera-device/test', '.test.mjs') : []),
+      ];
+      if (!deviceTests.length) { await runCopilot(); return; }
+      stackchanTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-stackchan-test-home-'));
+      const deviceEnv = { ...ciEnv, HOME: stackchanTestHome, USERPROFILE: stackchanTestHome };
+      for (const k of Object.keys(deviceEnv)) if (k.toUpperCase().startsWith('STACKCHAN_')) delete deviceEnv[k];
+      const runDevice = () => runNode([...testArgs, ...deviceTests], deviceEnv, 4);
+      if (runParallel) await Promise.all([runCopilot(), runDevice()]);
+      else { await runCopilot(); await runDevice(); }
     });
   };
 
@@ -757,6 +769,7 @@ try {
   try {
     if (stubRoot) fs.rmSync(stubRoot, { recursive: true, force: true });
     if (workerTestHome) fs.rmSync(workerTestHome, { recursive: true, force: true });
+    if (stackchanTestHome) fs.rmSync(stackchanTestHome, { recursive: true, force: true });
   } finally {
     lock?.release();
     process.removeListener('SIGINT', onSigint);

@@ -668,18 +668,25 @@ export function createGatewayHttpHandler({
     }
 
     if (method === 'POST' && (pathname === '/vision/explain' || pathname === '/vision/explain/')) {
-      const { deviceToken = '' } = otaConfig || {};
+      const { deviceToken = '', logger } = otaConfig || {};
       const authed = deviceToken
         ? safeTokenEqual(extractBearerToken(req.headers.authorization) || String(reqUrl.searchParams.get('token') || '').trim(), deviceToken)
         : isDirectLoopbackRequest(req);
-      if (!authed) return sendJson(res, 401, { success: false, message: 'Unauthorized vision upload' });
+      if (!authed) {
+        logger?.warn?.(`[stackchan-vision] /vision/explain rejected 401 from=${formatClientAddr(req)}`);
+        return sendJson(res, 401, { success: false, message: 'Unauthorized vision upload' });
+      }
       try {
         const rawBuf = await readRawBody(req);
         const jpeg = extractJpegFromUpload(rawBuf, req.headers['content-type'] || '');
-        if (!jpeg) return sendJson(res, 400, { success: false, message: 'Valid JPEG image is required.' });
+        if (!jpeg) {
+          logger?.warn?.(`[stackchan-vision] /vision/explain rejected 400 (invalid JPEG, bytes=${rawBuf.length}) from=${formatClientAddr(req)}`);
+          return sendJson(res, 400, { success: false, message: 'Valid JPEG image is required.' });
+        }
         if (typeof onVisionUpload === 'function') onVisionUpload(jpeg, { isStreamFrame: String(req.headers['x-stream-frame'] || '') === '1', deviceId: sanitizeLogField(req.headers['device-id'] || 'mcp-camera', 64) });
         return sendJson(res, 200, { success: true, text: '已捕获实时画面并同步。', bytes: jpeg.length });
       } catch (err) {
+        logger?.warn?.(`[stackchan-vision] /vision/explain failed 400 from=${formatClientAddr(req)}: ${err?.message || err}`);
         return sendJson(res, 400, { success: false, message: err?.message || 'Upload failed' });
       }
     }

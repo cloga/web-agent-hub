@@ -262,6 +262,8 @@ test('the shards preserve all six stages, parallel local runner invariants, and 
   assert.match(harnessSetMatch[1], /'verify-ci-local-parallel\.test\.mjs'/);
 
   assert.match(runner, /if \(wants\('adapters'\)\) \{[\s\S]*?stages: \[2, 3\][\s\S]*?stages: \[4\]/);
+  assert.match(runner, /adapters\/stackchan-gateway\/test/, 'CI adapters stage must execute stackchan-gateway unit tests');
+  assert.match(runner, /adapters\/camera-device\/test/, 'CI adapters stage must execute camera-device unit tests');
   assert.match(runner, /const browserProbes = wants\('browser', 'browser-probes'\);/);
   assert.match(runner, /if \(wants\('web'\) \|\| browserProbes\) lanes\.push\(\{ stages: \[5\], run: runStage5 \}\);/);
   assert.match(runner, /'verify-web-mobile\.mjs'\), \.\.\.\(!browserProbes \? \['--static-only'\] : \[\]\)/);

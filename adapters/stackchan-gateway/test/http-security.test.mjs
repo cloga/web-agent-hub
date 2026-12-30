@@ -429,6 +429,16 @@ test('gateway dynamically advertises per-connection /vision/explain URL for LAN 
     token: 'dev-tok-dual',
   });
 
+  // 1b. Real xiaozhi-esp32 (78/esp-ml307 web_socket.cc:154) omits :port in WS Host header ("Host: 192.168.31.150") -> MUST still preserve :18790!
+  const esp32PortlessLanVision = await connectAndReadVisionUrl({
+    hostHeader: '192.168.31.150',
+    extraHeaders: ['Device-Id: aa:bb:cc:dd:ee:12'],
+  });
+  assert.deepEqual(esp32PortlessLanVision, {
+    url: 'http://192.168.31.150:18790/vision/explain',
+    token: 'dev-tok-dual',
+  });
+
   // 2. Tunnel robot via Cloudflare gets https://sc.example.com/vision/explain dynamically on the SAME gateway
   const tunnelVision = await connectAndReadVisionUrl({
     hostHeader: 'sc.example.com',
@@ -490,5 +500,202 @@ test('resolveClientRemoteAddress enforces loopback + STACKCHAN_PROXY_SECRET + va
     if (prevSecret === undefined) delete process.env.STACKCHAN_PROXY_SECRET;
     else process.env.STACKCHAN_PROXY_SECRET = prevSecret;
   }
+});
+
+test('resolveDeviceVisionUrl preserves non-80 LAN port for portless ESP32 Host headers on dual-entry & rollingProxy gateways (#1260)', async (t) => {
+  const { PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } = await import('../src/httpSecurity.mjs');
+  const { createSupervisorEdgeProxy } = await import('../src/supervisorProxy.mjs');
+  const secret = 'fedcba9876543210fedcba9876543210';
+  const prevSecret = process.env.STACKCHAN_PROXY_SECRET;
+  process.env.STACKCHAN_PROXY_SECRET = secret;
+  t.after(() => {
+    if (prevSecret === undefined) delete process.env.STACKCHAN_PROXY_SECRET;
+    else process.env.STACKCHAN_PROXY_SECRET = prevSecret;
+  });
+
+  // 1. Dual-entry gateway behind supervisorProxy (ephemeral child localPort 44711, publicBaseUrl set, lanUrl :18790) + ESP32 portless Host
+  const proxiedLanReq = {
+    socket: { remoteAddress: '127.0.0.1', localPort: 44711 },
+    headers: { host: '192.168.31.150', [PROXY_AUTH_HEADER]: secret, [PROXY_CLIENT_IP_HEADER]: '192.168.31.81' },
+  };
+  assert.equal(
+    resolveDeviceVisionUrl(proxiedLanReq, 'https://sc.example.com/vision/explain', {
+      lanUrl: 'http://192.168.31.150:18790',
+      externalPort: 18790,
+    }),
+    'http://192.168.31.150:18790/vision/explain',
+  );
+
+  // 2. Direct LAN socket without lanUrl/externalPort borrows socket.localPort (non-proxied)
+  assert.equal(
+    resolveDeviceVisionUrl(
+      { socket: { remoteAddress: '192.168.31.81', localPort: 18790 }, headers: { host: '192.168.31.150' } },
+      'https://sc.example.com/vision/explain',
+    ),
+    'http://192.168.31.150:18790/vision/explain',
+  );
+
+  // 3. Explicit :80 Host header must NOT be overwritten with :18790
+  assert.equal(
+    resolveDeviceVisionUrl(
+      { socket: { remoteAddress: '192.168.31.81', localPort: 18790 }, headers: { host: '192.168.31.150:80' } },
+      'https://sc.example.com/vision/explain',
+      { lanUrl: 'http://192.168.31.150:18790', externalPort: 18790 },
+    ),
+    'http://192.168.31.150/vision/explain',
+  );
+
+  // 4. Cloudflare Tunnel HTTPS request MUST NEVER receive :18790 even when lanUrl/externalPort are configured
+  assert.equal(
+    resolveDeviceVisionUrl(
+      {
+        socket: { remoteAddress: '127.0.0.1', localPort: 44711 },
+        headers: { host: 'sc.example.com', 'cf-visitor': '{"scheme":"https"}', 'x-forwarded-proto': 'https', 'cf-connecting-ip': '198.51.100.33' },
+      },
+      'https://sc.example.com/vision/explain',
+      { lanUrl: 'http://192.168.31.150:18790', externalPort: 18790 },
+    ),
+    'https://sc.example.com/vision/explain',
+  );
+
+  // 5. End-to-end: rollingProxy + dual-entry gateway + ESP32 portless WS Host -> MCP vision.url -> capturePhoto -> chunked multipart JPEG -> frameCount=1
+  const proxy = createSupervisorEdgeProxy({ host: '127.0.0.1', port: 0, proxySecret: secret, logger: { log() {}, warn() {} } });
+  const proxyAddr = await proxy.start();
+  t.after(() => proxy.close());
+  const extPort = proxyAddr.port;
+
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    externalPort: extPort,
+    deviceToken: 'dev-cam-e2e',
+    publicBaseUrl: 'https://sc.example.com',
+    lanUrl: `http://192.168.31.150:${extPort}`,
+    lanPresenceProbe: false,
+    logger: { log() {}, info() {}, warn() {}, error() {}, debug() {} },
+  });
+  const childAddr = await gateway.start();
+  t.after(() => gateway.stop());
+  proxy.setTarget({ host: '127.0.0.1', port: childAddr.port });
+
+  const wsRes = await new Promise((resolve, reject) => {
+    const sock = net.connect(extPort, '127.0.0.1');
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    let visionCap = null;
+    const msgs = [];
+    const timer = setTimeout(() => { sock.destroy(); reject(new Error('E2E WS timeout')); }, 4000);
+
+    sock.on('connect', () => {
+      sock.write([
+        'GET /ws HTTP/1.1',
+        'Host: 192.168.31.150', // exact 78/esp-ml307 web_socket.cc:154 portless Host header!
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+        'Authorization: Bearer dev-cam-e2e',
+        'Device-Id: dc:b4:d9:77:28:7c',
+        '', '',
+      ].join('\r\n'));
+    });
+
+    sock.on('data', (chunk) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        upgraded = true;
+        buf = buf.subarray(idx + 4);
+        sock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({
+          type: 'hello', version: 2, transport: 'websocket', features: { mcp: true },
+        }), 'utf8'), { masked: true }));
+      }
+      while (buf.length >= 2) {
+        const op = buf[0] & 0x0f;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len);
+        buf = buf.subarray(off + len);
+        if (op === 0x1) {
+          const msg = JSON.parse(payload.toString('utf8'));
+          msgs.push(msg);
+          if (msg.type === 'mcp' && msg.payload?.method === 'initialize') {
+            visionCap = msg.payload.params?.capabilities?.vision || null;
+            clearTimeout(timer);
+            resolve({ sock, visionCap, msgs });
+          }
+        }
+      }
+    });
+    sock.on('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+  t.after(() => wsRes.sock.destroy());
+
+  assert.deepEqual(wsRes.visionCap, {
+    url: `http://192.168.31.150:${extPort}/vision/explain`,
+    token: 'dev-cam-e2e',
+  });
+
+  // Trigger capturePhoto, intercept self.camera.take_photo, and upload chunked multipart JPEG to the resolved port via proxy
+  const resolvedUrl = new URL(wsRes.visionCap.url);
+  assert.equal(Number(resolvedUrl.port), extPort);
+  const capturePromise = gateway.capturePhoto({ deviceId: 'dc:b4:d9:77:28:7c', question: 'check desk', timeoutMs: 4000 });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const boundary = '----ESP32_CAMERA_BOUNDARY';
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1024, 0x33), Buffer.from([0xff, 0xd9])]);
+  const chunk = (b) => {
+    const bb = Buffer.isBuffer(b) ? b : Buffer.from(b, 'utf8');
+    return Buffer.concat([Buffer.from(`${bb.length.toString(16)}\r\n`), bb, Buffer.from('\r\n')]);
+  };
+  await new Promise((resolve, reject) => {
+    const up = net.connect(Number(resolvedUrl.port), '127.0.0.1');
+    let resp = '';
+    up.on('connect', () => {
+      up.write(
+        `POST ${resolvedUrl.pathname} HTTP/1.1\r\n` +
+        `Host: ${resolvedUrl.host}\r\n` +
+        `Authorization: Bearer ${wsRes.visionCap.token}\r\n` +
+        `Device-Id: dc:b4:d9:77:28:7c\r\n` +
+        `Content-Type: multipart/form-data; boundary=${boundary}\r\n` +
+        `Transfer-Encoding: chunked\r\n` +
+        `Connection: close\r\n\r\n`,
+      );
+      up.write(chunk(`--${boundary}\r\nContent-Disposition: form-data; name="question"\r\n\r\ncheck desk\r\n`));
+      up.write(chunk(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="camera.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`));
+      up.write(chunk(jpeg));
+      up.write(chunk(`\r\n--${boundary}--\r\n`));
+      up.write('0\r\n\r\n');
+    });
+    up.on('data', (d) => { resp += d.toString('utf8'); });
+    up.on('end', () => {
+      assert.match(resp, /^HTTP\/1\.1 200 /);
+      resolve();
+    });
+    up.on('error', reject);
+  });
+
+  const capRes = await capturePromise;
+  assert.equal(capRes.ok, true);
+  assert.equal(capRes.frameCount, 1);
+
+  // 6. Negative path: unauthorized /vision/explain logs a diagnostic warning into gateway recentLogs
+  await new Promise((resolve, reject) => {
+    const bad = net.connect(extPort, '127.0.0.1');
+    let resp = '';
+    bad.on('connect', () => {
+      bad.write(`POST /vision/explain HTTP/1.1\r\nHost: 192.168.31.150:${extPort}\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    });
+    bad.on('data', (d) => { resp += d.toString('utf8'); });
+    bad.on('end', () => { assert.match(resp, /^HTTP\/1\.1 401 /); resolve(); });
+    bad.on('error', reject);
+  });
+  const logs = gateway.getDiagnostics({ logLimit: 20 }).recentLogs.map((l) => l.message).join('\n');
+  assert.match(logs, /\/vision\/explain.*401/);
 });
 

@@ -703,7 +703,8 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(wfText, /idf\.py merge-bin -o stackchan-merged\.bin/);
   assert.match(wfText, /disable_idle_sway:/);
   assert.match(wfText, /enable_ota_auto_retry:/);
-  assert.equal(wfText.split('publish-release:')[0].includes('secrets.'), false);
+  const buildJobOnly = wfText.split(/\r?\n  publish-release:/)[0];
+  assert.equal(buildJobOnly.includes('secrets.'), false);
 
   const { patchIdleMotionHeaderSource } = await import('../scripts/patch-firmware-idle-motion.mjs');
   const sampleHeader = 'namespace stackchan { class IdleMotionModifier : public Modifier { public: void _update(Modifiable& stackchan) override { perform_idle_motion(stackchan); } }; }';
