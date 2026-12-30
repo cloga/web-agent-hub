@@ -9,7 +9,7 @@ const {
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
-const { sanitizeUpdateStatus, sanitizeAsrHealth, emitStackChanHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
+const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
 const { mergeHardwareHealth } = require('./deviceHealthProjection');
 const { updateRecordAvailability, projectDeviceAvailability } = require('./deviceAvailability');
@@ -474,7 +474,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     };
     registry.devices[deviceId] = record;
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      await emitStackChanHeartbeatAnomalies(store, { existing, record, now });
+      await emitDeviceHeartbeatAnomalies(store, { existing, record, now });
       const projected = projectDevice(record, now);
       const allDevices = Object.values(registry.devices).map((r) => projectDevice(r, now));
       return {

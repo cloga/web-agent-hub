@@ -25,6 +25,13 @@ function sanitizeFilename(raw, fallback) {
   return cleaned.endsWith('.jpg') || cleaned.endsWith('.jpeg') ? cleaned : `${cleaned}.jpg`;
 }
 
+function resolveCameraSourceType(source, platform = process.platform) {
+  if (/^rtsps?:\/\//i.test(source)) return 'rtsp';
+  if (platform === 'win32') return 'dshow';
+  if (platform === 'darwin') return 'avfoundation';
+  return 'uvc';
+}
+
 export function loadCameraConfig(env = process.env) {
   const parsedInterval = Number.parseInt(String(env.CAMERA_POLL_INTERVAL_MS || '5000'), 10);
   return {
@@ -53,6 +60,7 @@ export function createCameraDeviceClient({
   defaultSessionId = '',
   intervalMs = 5000,
   timeoutMs = 10_000,
+  platform = process.platform,
   captureFrame = captureSingleFrame,
   fetchImpl = globalThis.fetch,
   logger = console,
@@ -67,6 +75,9 @@ export function createCameraDeviceClient({
   const resolvedResolution = String(resolution || '').trim() || '1280x720';
   const resolvedIntervalMs = Math.max(1000, Number(intervalMs) || 5000);
   const resolvedTimeoutMs = Math.max(1000, Number(timeoutMs) || 10_000);
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const sourceType = resolveCameraSourceType(resolvedSource, platform);
   const configured = Boolean(baseUrl && cleanHostToken);
 
   let activeSessionId = sanitizeSessionId(defaultSessionId);
@@ -185,6 +196,13 @@ export function createCameraDeviceClient({
         displayName: resolvedDisplayName,
         kind: 'camera',
         version: VERSION,
+        startedAt,
+        health: {
+          uptimeS: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+          freeMemBytes: os.freemem(),
+          rssBytes: process.memoryUsage().rss,
+          sourceType,
+        },
         connectedHardware: [{
           id: resolvedSource || 'default-camera',
           mode,
