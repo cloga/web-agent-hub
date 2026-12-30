@@ -552,6 +552,13 @@ test('host action prompt enforces local no-SSH execution, classifies explicit/un
   const okMsgs = (await store.listMessages(ownerSess.sessionId)).filter((m) => m.role === 'assistant');
   assert.match(okMsgs[1].content, /✅ 跨机执行完成/);
   assert.doesNotMatch(okMsgs[1].content, /\[HOST_ACTION_OK\]/);
+
+  // Case 3: Pure Chinese unmarked failure (without SSH/exit code) and explicit error overriding [HOST_ACTION_OK]
+  const { classifyHostActionOutcome } = require('../src/lib/hostActionHelpers');
+  assert.equal(classifyHostActionOutcome('completed', '执行受阻：服务未安装').status, 'failed');
+  assert.equal(classifyHostActionOutcome('completed', '**执行失败**：权限不足').status, 'failed');
+  assert.equal(classifyHostActionOutcome('completed', '已完成\n[HOST_ACTION_OK]', 'upstream_error').status, 'failed');
+  assert.equal(classifyHostActionOutcome('completed', '重启成功，退出码 0').status, 'completed');
 });
 
 

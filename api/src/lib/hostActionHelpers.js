@@ -20,7 +20,7 @@ const MAX_TASK_CHARS = 6000;
 const HOST_ACTION_OK_RE = /\[HOST_ACTION_OK\]/gi;
 const HOST_ACTION_FAILED_RE = /\[HOST_ACTION_FAILED\]/gi;
 const UNMARKED_FAILURE_PATTERNS = Object.freeze([
-  /^\s*(?:\*{0,2})(?:执行受阻|执行失败|操作失败|任务失败|无法执行|部署失败)\b/m,
+  /^\s*(?:\*{0,2})(?:执行受阻|执行失败|操作失败|任务失败|无法执行|部署失败)(?:\*{0,2})(?:$|[\s：:，,。!！\-—])/m,
   /Host key verification failed/i,
   /退出码[：:\s*]*[1-9]\d*/,
   /\bexit\s*code[：:\s*]*[1-9]\d*/i,
@@ -58,13 +58,13 @@ function classifyHostActionOutcome(rawStatus, rawAnswer = '', rawError = '') {
   }
   const hasFailedMarker = /\[HOST_ACTION_FAILED\]/i.test(String(rawAnswer || ''));
   const hasOkMarker = /\[HOST_ACTION_OK\]/i.test(String(rawAnswer || ''));
-  if (hasFailedMarker) {
+  if (hasFailedMarker || cleanError) {
     return { status: 'failed', answer: cleanAnswer, error: cleanError };
   }
   if (hasOkMarker) {
     return { status: 'completed', answer: cleanAnswer, error: cleanError };
   }
-  if (cleanError || UNMARKED_FAILURE_PATTERNS.some((re) => re.test(cleanAnswer))) {
+  if (UNMARKED_FAILURE_PATTERNS.some((re) => re.test(cleanAnswer))) {
     return { status: 'failed', answer: cleanAnswer, error: cleanError };
   }
   return { status: 'completed', answer: cleanAnswer, error: cleanError };
