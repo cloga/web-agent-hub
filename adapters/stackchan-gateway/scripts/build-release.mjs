@@ -9,80 +9,35 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GATEWAY_DIR = path.resolve(__dirname, '..');
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
-export const GATEWAY_BUNDLE_FILES = Object.freeze([
-  'package.json',
-  'src/ambientGate.mjs',
-  'src/asrCircuitBreaker.mjs',
-  'src/asrTelemetry.mjs',
-  'src/audioCodec.mjs',
-  'src/audioFocus.mjs',
-  'src/audioFrontend.mjs',
-  'src/cameraStream.mjs',
-  'src/capabilityUsageTracker.mjs',
-  'src/continuationWatch.mjs',
-  'src/controlSpeak.mjs',
-  'src/deviceHealth.mjs',
-  'src/deviceMcpClient.mjs',
-  'src/deviceSpeaker.mjs',
-  'src/directSpeech.mjs',
-  'src/downlinkBuffer.mjs',
-  'src/e2eTelemetry.mjs',
-  'src/firmwareCache.mjs',
-  'src/gateway.mjs',
-  'src/gatewayAsrTurn.mjs',
-  'src/homeworkBridge.mjs',
-  'src/homeworkWiring.mjs',
-  'src/httpHelpers.mjs',
-  'src/httpSecurity.mjs',
-  'src/hubClient.mjs',
-  'src/hubDeviceSync.mjs',
-  'src/hubPubSub.mjs',
-  'src/index.mjs',
-  'src/lanPresence.mjs',
-  'src/logRing.mjs',
-  'src/mcpServer.mjs',
-  'src/musicPlayer.mjs',
-  'src/networkAlert.mjs',
-  'src/onnxPosture.mjs',
-  'src/onnxVoiceprint.mjs',
-  'src/pipelineMode.mjs',
-  'src/playbackBargeIn.mjs',
-  'src/protocol.mjs',
-  'src/sessionRouter.mjs',
-  'src/smartSpeakerCommands.mjs',
-  'src/speakerGaze.mjs',
-  'src/speakerProfile.mjs',
-  'src/speakerVolume.mjs',
-  'src/speech.mjs',
-  'src/speechErrors.mjs',
-  'src/speechTokenManager.mjs',
-  'src/speedPresets.mjs',
-  'src/spokenFilter.mjs',
-  'src/stageHomeworkFragment.mjs',
-  'src/stageHub.mjs',
-  'src/stagePage.mjs',
-  'src/streamingAsr.mjs',
-  'src/streamingAsrUplink.mjs',
-  'src/streamingDenoise.mjs',
-  'src/streamingSpeaker.mjs',
-  'src/streamingTtsPipe.mjs',
-  'src/supervisor.mjs',
-  'src/supervisorDrain.mjs',
-  'src/supervisorProxy.mjs',
-  'src/thinkingCue.mjs',
-  'src/turnTrace.mjs',
-  'src/vad.mjs',
-  'src/visionBuffer.mjs',
-  'src/voiceCommands.mjs',
-  'src/voiceprintAdaptive.mjs',
-  'src/volcengineEndpoints.mjs',
-  'src/volcengineStreamingAsr.mjs',
-  'src/volcengineTts3Ws.mjs',
-  'src/werewolfBridge.mjs',
-  'src/werewolfClient.mjs',
-  'src/werewolfHelpers.mjs',
-  'src/wsServer.mjs',
-]);
+export function discoverGatewayBundleFiles(gatewayDir = DEFAULT_GATEWAY_DIR) {
+  const resolvedDir = path.resolve(gatewayDir);
+  const discovered = [];
+  if (fs.existsSync(path.join(resolvedDir, 'package.json'))) {
+    discovered.push('package.json');
+  }
+
+  const srcRoot = path.join(resolvedDir, 'src');
+  if (fs.existsSync(srcRoot)) {
+    const walk = (absDir, relPrefix) => {
+      const entries = fs.readdirSync(absDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (entry.name === 'test') continue;
+          walk(path.join(absDir, entry.name), `${relPrefix}/${entry.name}`);
+        } else if (entry.isFile()) {
+          if (!entry.name.endsWith('.mjs') || entry.name.endsWith('.test.mjs')) continue;
+          discovered.push(`${relPrefix}/${entry.name}`);
+        }
+      }
+    };
+    walk(srcRoot, 'src');
+  }
+
+  discovered.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return discovered;
+}
+
+export const GATEWAY_BUNDLE_FILES = Object.freeze(discoverGatewayBundleFiles(DEFAULT_GATEWAY_DIR));
 
 function resolveGatewayDir(repoRoot = DEFAULT_REPO_ROOT) {
   const nested = path.join(repoRoot, 'adapters', 'stackchan-gateway');
@@ -93,7 +48,7 @@ function resolveGatewayDir(repoRoot = DEFAULT_REPO_ROOT) {
 
 export function buildGatewayBundle(repoRoot = DEFAULT_REPO_ROOT) {
   const gatewayDir = resolveGatewayDir(repoRoot);
-  const sortedFiles = [...GATEWAY_BUNDLE_FILES].sort();
+  const sortedFiles = discoverGatewayBundleFiles(gatewayDir);
   const files = {};
 
   for (const relPath of sortedFiles) {
