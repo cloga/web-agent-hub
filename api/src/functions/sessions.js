@@ -1306,7 +1306,7 @@ async function handleAppendMessage(request, {
     await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
-  if (session.isSuperMaster && body.turnId && session.chiefHandoffCallbacks) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch(() => {});
+  if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch(() => {});
 
   const phaseChange = body.turnId && await rolloverCoordinatorAfterTurn(store, session);
 

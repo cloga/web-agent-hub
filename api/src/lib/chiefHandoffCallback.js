@@ -1,6 +1,5 @@
 'use strict';
 
-const crypto = require('node:crypto');
 const { findMemberById, signSessionToken } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sessionGroup } = require('./protocol');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
@@ -104,34 +103,33 @@ function buildChiefHandoffWakePrompt(entry, { ok, body }) {
 }
 
 async function claimMatchingCallbacks(store, chiefSession, candidateTurnIds) {
-  const rawMap = chiefSession?.chiefHandoffCallbacks;
+  const latestSnapshot = typeof store.getSession === 'function'
+    ? await store.getSession(chiefSession.sessionId).catch(() => chiefSession)
+    : chiefSession;
+  const rawMap = latestSnapshot?.chiefHandoffCallbacks;
   if (!rawMap || typeof rawMap !== 'object') return [];
   const matchedIds = candidateTurnIds.filter((id) => id && rawMap[id] && !rawMap[id].claimedAt);
   if (matchedIds.length === 0) return [];
 
-  const claimed = [];
   if (typeof store.mutateSession === 'function') {
-    const claimNonce = `chcb_${crypto.randomBytes(6).toString('hex')}`;
-    const updated = await store.mutateSession(chiefSession.sessionId, (latest) => {
+    const mutation = await store.mutateSession(chiefSession.sessionId, (latest) => {
       const map = latest?.chiefHandoffCallbacks;
-      if (!map || typeof map !== 'object') return null;
+      if (!map || typeof map !== 'object') return { abort: true, result: [] };
       const next = { ...map };
-      let changed = false;
-      for (const id of matchedIds) {
-        if (next[id] && !next[id].claimedAt) {
-          claimed.push({ ...next[id], turnId: id, claimNonce });
+      const claimedThisAttempt = [];
+      for (const id of candidateTurnIds) {
+        if (id && next[id] && !next[id].claimedAt) {
+          claimedThisAttempt.push({ ...next[id], turnId: id });
           delete next[id];
-          changed = true;
         }
       }
-      if (!changed) return null;
-      return { patch: { chiefHandoffCallbacks: next } };
+      if (claimedThisAttempt.length === 0) return { abort: true, result: [] };
+      return { patch: { chiefHandoffCallbacks: next }, result: claimedThisAttempt };
     }).catch(() => null);
-    if (!updated) return [];
-    return claimed;
+    return Array.isArray(mutation?.result) ? mutation.result : [];
   }
 
-  for (const id of matchedIds) claimed.push({ ...rawMap[id], turnId: id });
+  const claimed = matchedIds.map((id) => ({ ...rawMap[id], turnId: id }));
   if (typeof store.updateSession === 'function') {
     const next = { ...rawMap };
     for (const id of matchedIds) delete next[id];

@@ -842,5 +842,64 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   const roMsgs = (await store.listMessages('s_ro_frontdesk')).filter((m) => m.role === 'assistant');
   assert.equal(roMsgs.length, 1);
   assert.match(roMsgs[0].content, /✅ Chief 交接已完成/);
+
+  // 5. Critic regression: stale chiefSession snapshot + mutateSession 412 retry & concurrent claimer lose cleanly without duplicates
+  const staleChiefSnapshot = { sessionId: 's_chief', hostId: 'host-b', isSuperMaster: true }; // missing chiefHandoffCallbacks
+  const raceActRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_act_cb_retry',
+    summary: '412 冲突重试单次认领',
+    prompt: '并发认领回归测试',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(raceActRes.status, 202);
+  const raceTurnId = raceActRes.jsonBody.turnId;
+
+  // Simulate a 412 retry where mutator runs twice before committing, and a concurrent loser where attempt 1 sees entry already gone
+  const origMutate = store.mutateSession.bind(store);
+  let retrySimDone = false;
+  store.mutateSession = async (sid, mutator) => {
+    if (sid === 's_chief' && !retrySimDone) {
+      retrySimDone = true;
+      const cur = await store.getSession(sid);
+      mutator(cur); // simulated failed 412 attempt 0
+    }
+    return origMutate(sid, mutator);
+  };
+  const cbRetry = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: staleChiefSnapshot,
+    turnIds: [raceTurnId],
+    message: { role: 'assistant', content: '冲突重试后仅发一次。' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbRetry.length, 1);
+  assert.equal(cbRetry[0].posted, true);
+  assert.equal(wakes.length, 3);
+
+  // Concurrent loser: attempt 0 sees stale entry, attempt 1 sees empty map -> must return [] and NOT duplicate!
+  const loserStore = {
+    getSession: async () => ({
+      sessionId: 's_chief',
+      hostId: 'host-b',
+      isSuperMaster: true,
+      chiefHandoffCallbacks: { [raceTurnId]: { turnId: raceTurnId, sourceSessionId: 's_ordinary', memberId: 'owner-1', summary: 'race' } },
+    }),
+    mutateSession: async (_sid, mutator) => {
+      mutator({ chiefHandoffCallbacks: { [raceTurnId]: { turnId: raceTurnId, sourceSessionId: 's_ordinary', memberId: 'owner-1', summary: 'race' } } });
+      const second = mutator({ chiefHandoffCallbacks: {} });
+      return { session: { sessionId: 's_chief', chiefHandoffCallbacks: {} }, result: second?.result ?? null };
+    },
+  };
+  const cbLoser = await publishChiefHandoffCallbacksIfNeeded(loserStore, {
+    chiefSession: staleChiefSnapshot,
+    turnIds: [raceTurnId],
+    message: { role: 'assistant', content: 'loser should not emit' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbLoser.length, 0);
+  assert.equal(wakes.length, 3);
 });
 
