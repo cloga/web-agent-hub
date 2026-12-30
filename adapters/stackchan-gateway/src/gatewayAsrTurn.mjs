@@ -731,9 +731,13 @@ export function createGatewayAsrTurnHandler({
       if (continuationTriggered || abortController.signal.aborted) { logTrace(continuationTriggered ? 'continuation_merged' : 'aborted', continuationTriggered ? 'continuation_merge' : 'aborted'); return; }
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');
       if (silent) {
+        resetIfOwner();
+        if (cueHandle) await stopActiveCue();
         recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('silent', enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
+        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
+        else hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
       if (completed && !enterPassive) listenMode?.markReplied?.(device.id);

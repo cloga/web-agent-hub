@@ -15,6 +15,7 @@ import { buildVoiceTurnPrompt, runStreamingTurnReply } from '../src/streamingSpe
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 
 test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PASSIVE], and normal replies', () => {
   assert.equal(isPotentialControlPrefix(''), true);
@@ -224,4 +225,60 @@ test('loadConfigFromEnv enables default stackchan-turn-trace.jsonl, supports opt
   assert.match(defCfg.turnTraceFile, /stackchan-turn-trace\.jsonl$/);
   assert.equal(loadConfigFromEnv({ STACKCHAN_TURN_TRACE_FILE: 'off' }).turnTraceFile, '');
   assert.equal(GATEWAY_BUNDLE_FILES.includes('src/turnTrace.mjs'), true);
+});
+
+test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle state after [SILENT]', async () => {
+  const runCase = async (mode) => {
+    const feedbackStates = [];
+    let resumedAuto = 0;
+    const turnTrace = createTurnTraceStore();
+    const listenMode = createListenModeController();
+    const handler = createGatewayAsrTurnHandler({
+      captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+      downlinkPacing: false, downlinkPrebufferFrames: 0,
+      supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+      createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+      resumeAutoListening: () => { resumedAuto += 1; },
+      startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+      computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+      getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+      getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+      getVolume: () => 80, setVolume: () => {},
+      speechProvider: { textToSpeech: async () => { throw new Error('must not speak on [SILENT]'); } },
+      audioCodec: {}, audioFrontend: {}, asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
+      thinkingCue: null, networkAlert: null, speakerProfiles: null, speakerGaze: null, listenMode, turnTrace,
+      hardwareCtrl: {
+        setFeedbackState: (_d, st) => feedbackStates.push(st),
+        stopPulse: () => {},
+        getVolume: () => 80,
+      },
+      stage: { updateSubtitle: () => {} },
+      sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }), getComputeBinding: () => ({ hostId: 'h1' }) },
+      hubClient: {
+        sendTurn: async () => ({ turnId: 't-silent' }),
+        subscribeTurnDeltas: async () => ({ close() {} }),
+        waitForTurnReply: async () => ({ status: 'completed', content: '[SILENT]' }),
+      },
+      werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+      clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+      audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+      resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
+      speakToDevice: async () => { throw new Error('must not fallback-speak on [SILENT]'); },
+      recordFiltered: () => {}, lastDiagnostics: {},
+      telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const device = { id: 'dev-1', mode, listening: true, audioChunks: [], audioBytes: 0, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+    await handler(device, { type: 'listen', state: 'stop', text: '回头得跟王雨辰妈妈聊聊' });
+    return { feedbackStates, resumedAuto, recentTrace: turnTrace.getRecent(1)[0] };
+  };
+
+  const autoRes = await runCase('auto');
+  assert.equal(autoRes.resumedAuto, 1);
+  assert.equal(autoRes.recentTrace?.decision, 'silent');
+
+  const manualRes = await runCase('manual');
+  assert.equal(manualRes.resumedAuto, 0);
+  assert.equal(manualRes.feedbackStates[manualRes.feedbackStates.length - 1], 'idle');
+  assert.equal(manualRes.recentTrace?.decision, 'silent');
 });
