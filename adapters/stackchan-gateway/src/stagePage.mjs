@@ -557,6 +557,13 @@ export function renderStageJs() {
     return bar;
   }
 
+  function getWerewolfOfflineNotice() {
+    const ww = currentState.werewolf;
+    return ww?.isHumanTurn && ww.phase !== 'finished' && (ww.offlineNotice || currentState.hardware?.connected !== true)
+      ? (ww.offlineNotice || '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）')
+      : '';
+  }
+
   function renderWerewolf() {
     const ww = currentState.werewolf;
     if (!ww) return renderIdle();
@@ -585,9 +592,7 @@ export function renderStageJs() {
     });
     wrap.appendChild(grid);
 
-    const offlineNotice = ww.isHumanTurn && ww.phase !== 'finished' && (ww.offlineNotice || currentState.hardware?.connected !== true)
-      ? (ww.offlineNotice || '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）')
-      : '';
+    const offlineNotice = getWerewolfOfflineNotice();
     if (offlineNotice) wrap.appendChild(el('div', 'werewolf-offline-banner', offlineNotice));
 
     const actionBar = buildHumanActionBar(ww);
@@ -636,11 +641,12 @@ ${renderStageHomeworkJs()}
       if (sameCamera) { renderTopbar(); updateCameraHud(); renderSubtitleBar(); }
       else renderMain();
     } else if (msg.type === 'stage.hardware') {
+      const offlineNotice = getWerewolfOfflineNotice();
       if (msg.state) currentState = msg.state;
       else if (msg.hardware) currentState.hardware = msg.hardware;
       renderConnStatus();
       updateCameraHud();
-      if (currentState.kind === 'werewolf') renderMain();
+      if (currentState.kind === 'werewolf' && offlineNotice !== getWerewolfOfflineNotice()) renderMain();
     } else if (msg.type === 'stage.camera') {
       if (msg.state) currentState = msg.state;
       else if (msg.camera) currentState.camera = msg.camera;

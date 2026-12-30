@@ -617,7 +617,7 @@ describe('stagePage CSP and static guarantees', () => {
     hub.close();
   });
 
-  it('renders strict-CSP homework stage CSS and JS with live timer, posture trend, and control actions', async () => {
+  it('renders safe hardware updates, homework timers and controls, and the Werewolf offline notice', async () => {
     const html = renderStageHtml();
     const css = renderStageCss();
     const js = renderStageJs();
@@ -662,7 +662,6 @@ describe('stagePage CSP and static guarantees', () => {
       assert.equal(js.includes(token), true, `Expected JS to include ${token}`);
     }
 
-    // Behavioral execution inside a lightweight DOM mock to verify live rendering & button controls
     class MockClassList {
       constructor(node) { this.node = node; }
       add(...cls) {
@@ -748,7 +747,6 @@ describe('stagePage CSP and static guarantees', () => {
       return out;
     };
 
-    // Deliver a focus homework snapshot with 15 posture items -> capped at 12 dots, live clock, 4 focus buttons
     const focusEndsAt = Date.now() + 125_000;
     wsInstance.emit('message', {
       data: JSON.stringify({
@@ -795,7 +793,6 @@ describe('stagePage CSP and static guarantees', () => {
 
     const timerNode = findNodes(byId['stage-main'], (n) => n.className.includes('hw-timer'))[0];
     assert.match(timerNode.textContent, /^02:0[456]$/);
-    // Ticking interval updates homework timer cleanly
     intervals[0]();
     assert.match(timerNode.textContent, /^02:0[3456]$/);
 
@@ -804,7 +801,6 @@ describe('stagePage CSP and static guarantees', () => {
     buttons[1].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'pause' });
 
-    // Deliver paused state -> verify remainingMs formatting and paused control set
     wsInstance.emit('message', {
       data: JSON.stringify({
         type: 'stage.homework',
@@ -822,7 +818,6 @@ describe('stagePage CSP and static guarantees', () => {
     pausedBtns[0].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'resume' });
 
-    // Break and calibrating button sets
     wsInstance.emit('message', {
       data: JSON.stringify({
         type: 'stage.homework',
@@ -850,6 +845,14 @@ describe('stagePage CSP and static guarantees', () => {
     assert.deepEqual(calBtns.map((b) => b.textContent), ['取消退出']);
     calBtns[0].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'stop' });
+    const werewolf = { kind: 'werewolf', werewolf: makeWerewolfGame({ isHumanTurn: true }), hardware: { connected: true } };
+    const deliver = (type, state) => wsInstance.emit('message', { data: JSON.stringify({ type, state }) });
+    deliver('stage.state', werewolf);
+    const main = byId['stage-main'], table = main.firstChild;
+    deliver('stage.hardware', { ...werewolf, hardware: { connected: true, wifiRssi: -60, wifiUpdatedAt: new Date().toISOString() } });
+    assert.equal(main.firstChild, table, 'health-only updates keep the Werewolf table mounted');
+    deliver('stage.hardware', { ...werewolf, hardware: { connected: false } });
+    assert.match(findNodes(main, (n) => n.className === 'werewolf-offline-banner')[0].textContent, /已离线/);
   });
 
   it('shows and clears werewolf offline waiting banner on hardware disconnect/reconnect during isHumanTurn (#1315)', () => {
@@ -873,6 +876,5 @@ describe('stagePage CSP and static guarantees', () => {
 
     assert.match(renderStageCss(), /\.werewolf-offline-banner/);
     assert.match(renderStageJs(), /werewolf-offline-banner/);
-    assert.match(renderStageJs(), /if \(currentState\.kind === 'werewolf'\) renderMain\(\)/);
   });
 });
