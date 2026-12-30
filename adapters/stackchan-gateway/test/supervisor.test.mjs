@@ -1039,3 +1039,57 @@ test('rollingProxy edge-case hardening: pending socket reset/abort, legacy activ
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('supervisor IPC shutdown and activity probes handle closed/closing IPC channels without uncaught ERR_IPC_CHANNEL_CLOSED', async () => {
+  const { queryGatewayActivity } = await import('../src/supervisorDrain.mjs');
+  for (const mode of ['already_closed', 'async_close']) {
+    const root = makeScratchRoot(`sup-ipc-${mode}`);
+    const initialDir = makeInitialDir(root);
+    fs.writeFileSync(path.join(initialDir, 'src', 'index.mjs'), '// gateway_ready\n', 'utf8');
+    const kills = [];
+    let sendCalls = 0;
+    let procRef = null;
+    const supervisor = createGatewaySupervisor({
+      manifestUrl: '',
+      currentDir: initialDir,
+      stateDir: path.join(root, 'state'),
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      stopTimeoutMs: 500,
+      spawnImpl: () => {
+        const proc = new EventEmitter();
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.connected = mode !== 'already_closed';
+        proc.send = (_msg, cb) => {
+          sendCalls += 1;
+          if (typeof cb === 'function') {
+            queueMicrotask(() => cb(Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' })));
+          }
+          return false;
+        };
+        proc.kill = (sig) => {
+          kills.push(sig);
+          queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+        };
+        procRef = proc;
+        queueMicrotask(() => proc.emit('message', { type: 'gateway_ready', host: '127.0.0.1', port: 41999 }));
+        return proc;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supervisor.start();
+      assert.equal(await supervisor.waitForReady(3000), true);
+      const act = await queryGatewayActivity(procRef, { timeoutMs: 200 });
+      assert.equal(act.supported, false);
+      await supervisor.stop();
+      assert.equal(kills.includes('SIGTERM'), true, `${mode}: must fall back to SIGTERM`);
+      if (mode === 'already_closed') assert.equal(sendCalls, 0, 'closed IPC must not call proc.send');
+    } finally {
+      await supervisor.stop().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

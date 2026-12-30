@@ -279,7 +279,8 @@ export function queryGatewayActivity(proc, { timeoutMs = 600, otaDownloads = 0 }
     proc.once?.('exit', onExit);
     const timer = setTimeout(() => finish(fallback()), Math.max(50, Number(timeoutMs) || 600));
     timer.unref?.();
-    try { proc.send({ type: 'query_activity', requestId }); }
+    if (proc.connected === false) { finish(fallback()); return; }
+    try { proc.send({ type: 'query_activity', requestId }, (err) => { if (err) finish(fallback()); }); }
     catch { finish(fallback()); }
   });
 }
