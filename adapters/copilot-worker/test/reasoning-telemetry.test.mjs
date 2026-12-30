@@ -484,11 +484,14 @@ test('runner (SDK): forwards contextTier on createSession, falls back cleanly on
   assert.equal(expRes.telemetry.contextTierFallback, true);
 });
 
-test('bridge: extracts valid contextTier in turn options and drops invalid values', async () => {
+test('bridge: extracts valid contextTier and disableSkills in turn options and drops invalid values', async () => {
   const { extractBridgeTurnOptions } = await import('../../shared/bridge/relay.mjs');
   assert.deepEqual(extractBridgeTurnOptions({ contextTier: 'long_context' }), { contextTier: 'long_context' });
   assert.deepEqual(extractBridgeTurnOptions({ contextTier: 'DEFAULT' }), { contextTier: 'default' });
   assert.deepEqual(extractBridgeTurnOptions({ contextTier: '10M' }), {});
+  assert.deepEqual(extractBridgeTurnOptions({ disableSkills: true }), { disableSkills: true });
+  assert.deepEqual(extractBridgeTurnOptions({ disableSkills: false }), {});
+  assert.deepEqual(extractBridgeTurnOptions({ disableSkills: 'true' }), {});
 });
 
 test('runner (SDK): auto-downgrades unsupported reasoningEffort emitted via session.error during sendAndWait without failing the turn', async () => {

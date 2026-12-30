@@ -587,12 +587,12 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   let synthLog = [];
   const speechProvider = {
     configured: true,
-    getProvider: () => 'volcengine',
-    getAsrProvider: () => 'volcengine',
+    getProvider: () => 'azure',
+    getAsrProvider: () => 'azure',
     getTtsProvider: () => 'volcengine',
     getVoice: () => 'zh_female_test',
     async transcribe() {
-      return { text: asrText, provider: 'volcengine' };
+      return { text: asrText, provider: 'azure' };
     },
     async synthesize(text) {
       synthLog.push(text);
