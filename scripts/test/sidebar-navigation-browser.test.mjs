@@ -97,6 +97,173 @@ for (const width of [360, 1280]) {
 }
 
 for (const width of [360, 1280]) {
+  test(`real browser: Global Decision Inbox runs in-place work-order recheck/rework/resolve without duplicate topbar red badges at ${width}px (#1335, #1338)`, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 844 }, hasTouch: width === 360 });
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => { if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`); });
+    page.on('requestfailed', (req) => { if (req.failure()?.errorText !== 'net::ERR_ABORTED') errors.push(`requestfailed: ${req.url()}`); });
+    page.on('response', (res) => { if (res.status() >= 400) errors.push(`http ${res.status()}: ${res.url()}`); });
+
+    const turnPosts = [];
+    const decisionPosts = [];
+    let decisions = [
+      {
+        decisionId: 'wo_att_auth_1319',
+        workOrderId: 'wo_auth_1319',
+        status: 'pending',
+        category: 'other',
+        title: '[自治改派] feat(stackchan): add dual-mic DOA telemetry',
+        summary: '新增双麦 DOA 遥测与语音/视觉转头仲裁能力，并把固件清单溯源写入缓存。',
+        sourceSessionId: 'chief',
+        sourceSessionTitle: 'Chief',
+        decisionBrief: {
+          decisionKind: 'auth_or_credential',
+          badgeLabel: '需要认证',
+          whatHappened: '执行遇到了需要人工完成的登录或凭据验证。',
+          whyNeedYou: '受控 GitHub OAuth 缺少 workflow scope，推送 workflow 被拒。',
+          whatToDo: '在可信的宿主机界面完成认证，再提交重检；不要在聊天中发送凭据。',
+          recommendedAction: 'recheck',
+        },
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_decision',
+          roomId: 'chief',
+          workOrderId: 'wo_auth_1319',
+          recheckSessionId: 'chief',
+          projectRepo: 'cloga/web-agent-hub',
+          title: '[自治改派] feat(stackchan): add dual-mic DOA telemetry',
+          expectedUpdatedAt: '2026-12-30T12:00:00.000Z',
+          expectedDecisionVersion: 0,
+          decisionKind: 'auth_or_credential',
+          recommendedAction: 'recheck',
+          canApprove: false,
+          canRework: false,
+          canResolve: true,
+          canRecheck: true,
+          canChatRetry: false,
+        },
+      },
+      {
+        decisionId: 'wo_att_cb_1',
+        workOrderId: 'wo_cb_1',
+        status: 'pending',
+        category: 'other',
+        title: 'Fix audio buffer race',
+        summary: '重构音频缓冲队列，避免并发写入导致丢帧。',
+        sourceSessionId: 'chief',
+        sourceSessionTitle: 'Chief',
+        decisionBrief: {
+          decisionKind: 'circuit_breaker',
+          badgeLabel: '自动恢复已暂停',
+          whatHappened: '最近一轮审校拦下 1 个 P1，自动返工已暂停。',
+          whyNeedYou: '首要阻塞：缓冲区边界竞态未覆盖。',
+          whatToDo: '决定要修哪一处并提交返工意见；若不继续，关闭记录。',
+          recommendedAction: 'reject_rework',
+        },
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_decision',
+          roomId: 'chief',
+          workOrderId: 'wo_cb_1',
+          recheckSessionId: 'chief',
+          title: 'Fix audio buffer race',
+          expectedUpdatedAt: '2026-12-30T12:05:00.000Z',
+          expectedDecisionVersion: 0,
+          decisionKind: 'circuit_breaker',
+          recommendedAction: 'reject_rework',
+          canApprove: false,
+          canRework: true,
+          canResolve: true,
+          canRecheck: false,
+          canChatRetry: false,
+        },
+      },
+    ];
+
+    await page.route('**/api/decisions?status=all', (route) => route.fulfill({
+      json: { ok: true, pendingCount: decisions.filter((d) => d.status === 'pending').length, decisions },
+    }));
+    await page.route('**/api/sessions/chief/turns', (route) => {
+      const body = route.request().postDataJSON();
+      turnPosts.push(body);
+      return route.fulfill({ json: { queued: true, sessionId: 'chief', queuedTurns: [], queueVersion: 2 } });
+    });
+    await page.route('**/api/super-master/work-orders/*/decision', (route) => {
+      const woId = new URL(route.request().url()).pathname.split('/')[4];
+      const body = route.request().postDataJSON();
+      decisionPosts.push({ woId, body });
+      decisions = decisions.filter((d) => d.workOrderId !== woId);
+      return route.fulfill({ json: { ok: true, workOrder: { roomId: 'chief', workOrderId: woId, bucket: 'completed_digest', humanResolvedAt: '2026-12-30T12:15:00.000Z' } } });
+    });
+
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.evaluate(() => {
+      const { state } = window.uxFixture;
+      state.sessions.push({ sessionId: 'chief', hostId: 'host-0', isSuperMaster: true, title: 'Chief', updatedAt: '2026-12-30T12:00:00Z' });
+    });
+    await page.evaluate(() => window.HumanDecisionsUi.refresh());
+    await page.locator('#human-decisions-badge').getByText('2', { exact: true }).waitFor();
+    assert.equal(await page.locator('#sm-ledger-badge').isVisible(), false, 'sm-ledger-badge must not duplicate red dot');
+
+    await page.locator('#human-decisions-btn').click();
+    const drawer = page.locator('#human-decisions-drawer-backdrop');
+    const authCard = drawer.locator('[data-decision-id="wo_att_auth_1319"]');
+    await authCard.getByText('需要认证', { exact: true }).waitFor();
+    await authCard.getByText(/workflow scope/).waitFor();
+    await authCard.getByText(/双麦 DOA 遥测/).waitFor();
+
+    // In-place recheck keeps user on 'chat' session without navigating away
+    await authCard.getByRole('button', { name: '我已完成登录，重检' }).click();
+    await drawer.getByText(/已提交重检.*无需切回会话/).waitFor();
+    assert.equal(turnPosts.length, 1);
+    assert.match(turnPosts[0].prompt, /continuationOf: chief\/wo_auth_1319/);
+    assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 'chat', 'recheck must not redirect away from current chat');
+    assert.equal(await authCard.locator('[data-action="wo-recheck"]').isDisabled(), true);
+
+    // Inline rework opens textarea with 16px mobile font, zero overflow, and submits reject_rework
+    const cbCard = drawer.locator('[data-decision-id="wo_att_cb_1"]');
+    await cbCard.getByRole('button', { name: '写一句方向重做' }).click();
+    const textarea = cbCard.locator('[data-hd-rework-input="wo_att_cb_1"]');
+    await textarea.waitFor({ state: 'visible' });
+    const metrics = await page.evaluate(() => {
+      const box = document.querySelector('#human-decisions-drawer-backdrop .hd-drawer');
+      const input = document.querySelector('[data-hd-rework-input="wo_att_cb_1"]');
+      const buttons = [...document.querySelectorAll('#human-decisions-drawer-backdrop .hd-btn')];
+      return {
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        drawerOverflow: box.scrollWidth > box.clientWidth + 1,
+        fontSize: parseFloat(getComputedStyle(input).fontSize),
+        minBtnHeight: Math.min(...buttons.map((b) => b.getBoundingClientRect().height)),
+      };
+    });
+    assert.equal(metrics.docOverflow, false, `${width}px document must not overflow horizontally`);
+    assert.equal(metrics.drawerOverflow, false, `${width}px drawer must not overflow horizontally`);
+    if (width <= 768) {
+      assert.ok(metrics.fontSize >= 16, `360px rework textarea must be >= 16px (got ${metrics.fontSize})`);
+      assert.ok(metrics.minBtnHeight >= 36, `360px decision buttons must be >= 36px tall (got ${metrics.minBtnHeight})`);
+    }
+    await textarea.fill('加锁并补并发回归测试');
+    await cbCard.getByRole('button', { name: '提交返工意见' }).click();
+    await page.locator('#human-decisions-badge').getByText('1', { exact: true }).waitFor();
+
+    // Ignore / resolve clears the remaining card and hides the global badge
+    await authCard.getByRole('button', { name: '暂不配置，忽略' }).click();
+    await page.locator('#human-decisions-badge').waitFor({ state: 'hidden' });
+    assert.deepEqual(decisionPosts.map((p) => [p.woId, p.body.action]), [
+      ['wo_cb_1', 'reject_rework'],
+      ['wo_auth_1319', 'resolve'],
+    ]);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: Decision Inbox jump-to-source-session switches sessions and recovers on missing session at ${width}px (#1290)`, async (t) => {
     const site = await serveLocalSite(); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
@@ -1127,7 +1294,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     assert.equal(bindings, 1);
     assert.equal(await page.locator('.project-dialog[open]').count(), 0);
     assert.equal(await section.locator('[aria-current=true]').count(), 1);
-    await page.locator('#project-inbox-badge').getByText('1', { exact: true }).waitFor();
+    assert.equal(await page.locator('#project-inbox-badge').isVisible(), false, 'project-inbox-badge does not duplicate work-order red dot');
     await capture('chat');
     await page.getByRole('button', { name: '项目决策收件箱' }).click();
     await dialog.getByRole('tab', { name: /待你拍板.*1/ }).waitFor();

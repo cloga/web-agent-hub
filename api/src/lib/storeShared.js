@@ -9,7 +9,7 @@ const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
 const { hasBlockedHumanDecision } = require('./humanBoundaryGate');
 const anomalyInbox = require('./anomalyInbox');
 const { askElapsed, TERMINAL_WINDOW_MS } = require('./superMasterSourceAttempt');
-const { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
+const { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, ledgerExcerpt, cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
 const { compactPrDeliverySummary } = require('./prPhaseTracker');
 
 function hasPendingLeaseFence(record) {
@@ -857,6 +857,7 @@ function buildWorkOrderListSummary(record) {
       typeof item === 'string' ? truncateSummaryText(item, 200) : item
     ))
     : [];
+  const promptPreview = record.prompt ? extractWorkOrderPromptPreview(record.prompt, record.title, 220) : cleanReadableSummaryText(record.promptPreview, { skipTitle: record.title, maxLen: 220 });
   const summary = {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
@@ -922,7 +923,7 @@ function buildWorkOrderListSummary(record) {
     ...(appends.length ? { appends } : {}),
     ...(compactCfg ? { configSnapshot: compactCfg } : {}),
     ...(record.resultPreview ? { resultPreview: truncateSummaryText(record.resultPreview, 2000) } : {}),
-    ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
+    ...(promptPreview ? { promptPreview } : {}), ...(record.summary ? { summary: truncateSummaryText(record.summary, 2000) } : {}),
     ...(record.error ? { error: truncateSummaryText(record.error, 400) } : {}),
     ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
     ...(record.verificationStrategy ? { verificationStrategy: record.verificationStrategy } : {}),

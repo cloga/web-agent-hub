@@ -1811,3 +1811,318 @@ test('Closed-loop decision inbox: L3 reject directive, persisted wakeStatus, ide
   assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_2'), false);
   assert.equal(mergedDedup.items.some((i) => i.id === 'sess_att_s_3'), true);
 });
+
+test('Aggregator emits 1-2 sentence redacted task summaries, structured decisionBrief, and actionable work_order_decision metadata (#1335, #1338)', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const { cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('../src/lib/workOrderLedgerEvidence');
+  const now = Date.parse('2026-12-30T14:00:00.000Z');
+  const fullSha = 'fec6981a5f4b803e8f043e659434bdb3f95cdbbf';
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+
+  // 1. Every Markdown-wrapped, cross-line, and PAT secret format is verified INDIVIDUALLY (never masked by 220-char truncation)
+  const syntheticPat = `${'ghp'}_${'supersecret1234567890abcd'}`;
+  const secretSamples = [
+    [`- token=${syntheticPat}`, syntheticPat],
+    ['- **password**: s3cr3tPass!', 's3cr3tPass'],
+    ['- **password:** insideBoldSecret99', 'insideBoldSecret99'],
+    ['- `password:` insideCodeSecret88', 'insideCodeSecret88'],
+    ['- ``password:`` doubleTickSecret55', 'doubleTickSecret55'],
+    ['- __secret:__ insideUnderSecret77', 'insideUnderSecret77'],
+    ['- __api_key:__ snakeUnderColon44', 'snakeUnderColon44'],
+    ['- __api_key__: snakeUnderOuter33', 'snakeUnderOuter33'],
+    ['- _api_key_: snakeItalic22', 'snakeItalic22'],
+    ['- _api_key:_ snakeItalicColon21', 'snakeItalicColon21'],
+    ['- *password*=italicEqSecret11', 'italicEqSecret11'],
+    ['- _password_=underEqSecret00', 'underEqSecret00'],
+    ['- `api_key`: my_custom_secret_key', 'my_custom_secret_key'],
+    ['- **Bearer** custom_bearer_xyz', 'custom_bearer_xyz'],
+    ['"password":\n"quotedNextLineSecret67"', 'quotedNextLineSecret67'],
+    ['Bearer\ncrossLineBearer99', 'crossLineBearer99'],
+    ['token:\nnextLineSecret66', 'nextLineSecret66'],
+    ['token:\n```\nunclosedFenceSecret54', 'unclosedFenceSecret54'],
+  ];
+  for (const [sample, secretLiteral] of secretSamples) {
+    const summarized = buildWorkOrderListSummary({
+      workOrderId: 'wo_sec_probe',
+      roomId: 's_chief',
+      title: 'Auth probe',
+      status: 'blocked',
+      prompt: sample,
+    });
+    assert.equal(summarized.promptPreview.includes(secretLiteral), false, `Secret leaked for ${JSON.stringify(sample)}: ${summarized.promptPreview}`);
+    if (!sample.includes('```')) {
+      assert.ok(summarized.promptPreview.includes('[redacted]'), `Expected [redacted] for ${JSON.stringify(sample)}, got ${JSON.stringify(summarized.promptPreview)}`);
+    }
+  }
+  const titleMatchedSecret = buildWorkOrderListSummary({
+    workOrderId: 'wo_sec_title',
+    roomId: 's_chief',
+    title: 'API Key',
+    status: 'blocked',
+    prompt: 'api_key:\nmyTitleMatchedSecret42',
+  });
+  assert.doesNotMatch(titleMatchedSecret.promptPreview, /myTitleMatchedSecret42/);
+  assert.match(titleMatchedSecret.promptPreview, /\[redacted\]/);
+  assert.equal(cleanReadableSummaryText('Normal snake_case_name stays intact.'), 'Normal snake_case_name stays intact.');
+
+  // 2. Multi-line <task_instruction> blocks and inline XML wrapper tags in prose preserve task body without truncation
+  const promptCases = [
+    ['Fix Wi-Fi badge', '<task_instruction>\n## Fix Wi-Fi badge\nRender RSSI badge cleanly on home screen.\n</task_instruction>', 'Render RSSI badge cleanly on home screen.'],
+    ['Blank lead', '<task_instruction>\n\nImplement Wi-Fi RSSI badge cleanly.\n</task_instruction>', 'Implement Wi-Fi RSSI badge cleanly.'],
+    ['Lead-in task', '<task_instruction>\n任务目标：\n在 cloga/web-agent-hub 中实现低侵入 Wi-Fi 信号角标。\n</task_instruction>', '在 cloga/web-agent-hub 中实现低侵入 Wi-Fi 信号角标。'],
+    ['Truncated task', '<task_instruction>\nFirst line summary.\nSecond line with important details.', 'First line summary. Second line with important details.'],
+    ['Render criteria', 'Update `<acceptance_criteria>` rendering in workOrders.js to include PR links.', 'Update <acceptance_criteria> rendering in workOrders.js to include PR links.'],
+    ['Enforce boundary', 'Enforce <permission_boundary> for readonly work orders across all hosts.', 'Enforce <permission_boundary> for readonly work orders across all hosts.'],
+    ['Fix parser', 'Fix how `extractWorkOrderPromptPreview` parses `<task_instruction>` and `<work_order_context>` tags in `workOrderLedgerEvidence.js`.', 'Fix how extractWorkOrderPromptPreview parses <task_instruction> and <work_order_context> tags in workOrderLedgerEvidence.js.'],
+  ];
+  for (const [title, rawPrompt, expected] of promptCases) {
+    assert.equal(extractWorkOrderPromptPreview(rawPrompt, title, 220), expected);
+  }
+
+  // 3. Derived WorkOrder cards across all decision kinds + archived-phase rollover resolution for recheckSessionId
+  const l3Recovered = buildWorkOrderListSummary({
+    workOrderId: 'wo_l3_recovered',
+    roomId: 's_chief_old',
+    dispatchedBySuperMasterSessionId: 's_chief_old',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'feat(stackchan): render low-intrusion Wi-Fi RSSI & connection badge on device sc',
+    status: 'completed',
+    riskTier: 'L3',
+    pendingHumanApproval: true,
+    mergeState: { status: 'awaiting_l3_approval', headSha: fullSha, prNumber: 1325 },
+    prNumber: 1325,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1325',
+    headSha: fullSha,
+    prompt: '<task_instruction>\n在 `cloga/web-agent-hub` 中为 StackChan 屏幕实现低侵入的 **Wi-Fi 信号强度（0–4 格 + RSSI）与连接状态角标显示**，兼顾设备主屏与伴随屏（`/stage`）。\n</task_instruction>',
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'completed',
+        error: 'stale attempt 1 network timeout',
+        resultPreview: '[WORK_ORDER_BLOCKED]\n\n旧尝试曾阻塞。',
+      },
+    },
+    updatedAt: new Date(now - 1000).toISOString(),
+  });
+
+  const authBlocked = buildWorkOrderListSummary({
+    workOrderId: 'wo_auth_1319',
+    roomId: 's_chief_old',
+    dispatchedBySuperMasterSessionId: 's_chief_old',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    projectRepo: 'cloga/web-agent-hub',
+    title: '[自治改派] feat(stackchan): add dual-mic DOA telemetry, gaze arbitration, manifest p',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: {
+      blockerCategory: 'interactive_auth',
+      whyNotSelfHealable: '受控 GitHub OAuth 缺少 workflow scope，推送 .github/workflows/build-stackchan-firmware.yml 被拒。',
+    },
+    acceptanceCriteria: [
+      'deliveryContract: pr_merged #1319 abcdef1234567890abcdef1234567890abcdef12',
+      '新增双麦 DOA 遥测与语音/视觉转头仲裁能力，并把固件清单溯源写入缓存',
+    ],
+    humanDecisionVersion: 2,
+    updatedAt: new Date(now - 2000).toISOString(),
+  });
+
+  const circuitBreaker = buildWorkOrderListSummary({
+    workOrderId: 'wo_cb_1',
+    roomId: 's_chief_live',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'Fix flaky audio bridge',
+    status: 'completed',
+    verificationStatus: 'escalated',
+    verificationAttempts: 2,
+    escalationTier: 'needs_human_decision',
+    escalationMeta: {
+      blockerCategory: 'autonomy_budget_exhausted',
+      whyNotSelfHealable: '连续两次独立审查在音频缓冲区边界上拦下 P1。',
+    },
+    prompt: '重构音频缓冲队列，避免并发写入导致丢帧。',
+    updatedAt: new Date(now - 3000).toISOString(),
+  });
+
+  const timeoutOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_timeout_1',
+    roomId: 's_chief_live',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'Large refactor timeout',
+    status: 'timed_out',
+    timedOut: true,
+    escalationTier: 'needs_human_decision',
+    error: 'Timed out after 2400s',
+    prompt: '拆分前端状态模块并补齐端到端验证。',
+    updatedAt: new Date(now - 4000).toISOString(),
+  });
+
+  const activeTriageOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_in_triage',
+    roomId: 's_chief_live',
+    hostId: 'host-a',
+    title: 'Autonomous triage in progress',
+    status: 'blocked',
+    triageState: 'needs_lead_triage',
+    updatedAt: new Date(now - 5000).toISOString(),
+  });
+
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief_old', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, archivedAt: new Date(now - 9000).toISOString(), nextSessionId: 's_chief_live', title: 'Chief Phase 1', updatedAt: new Date(now - 10000).toISOString() },
+        { sessionId: 's_chief_live', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+        { sessionId: 's_proj_old', memberId: 'owner', hostId: 'host-a', sessionRole: 'project_coordinator', projectId: 'proj_alpha', archivedAt: new Date(now - 8000).toISOString(), nextSessionId: 's_proj_live', title: 'Alpha Phase 1', updatedAt: new Date(now - 8000).toISOString() },
+        { sessionId: 's_proj_live', memberId: 'owner', hostId: 'host-a', sessionRole: 'project_coordinator', projectId: 'proj_alpha', title: 'Alpha', updatedAt: new Date(now - 500).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders(roomId) {
+      if (roomId === 's_chief_old') return [l3Recovered, authBlocked];
+      if (roomId === 's_chief_live') return [circuitBreaker, timeoutOrder, activeTriageOrder];
+      if (roomId === 's_proj_old') {
+        return [
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_proj_cost',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Provision new Azure GPU pool',
+            status: 'completed',
+            pendingHumanApproval: true,
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'cost_or_cloud_resource', whyNotSelfHealable: '新增云端 GPU 节点会产生额外费用，需确认预算。' },
+            prompt: '在 Azure 东亚区新建按需 GPU 计算池。',
+            updatedAt: new Date(now - 2500).toISOString(),
+          }),
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_proj_policy_sha',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Enable public guest sharing toggle',
+            status: 'completed',
+            headSha: fullSha,
+            pendingHumanApproval: true,
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'product_or_safety_policy', whyNotSelfHealable: '开启游客公开分享涉及产品安全边界，需明确授权。' },
+            prompt: '为演示站点打开只读游客访问开关。',
+            updatedAt: new Date(now - 2600).toISOString(),
+          }),
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_superseded_old',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Blocked order superseded by recheck',
+            status: 'blocked',
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '等待登录授权。' },
+            createdAt: new Date(now - 6500).toISOString(),
+            updatedAt: new Date(now - 6000).toISOString(),
+          }),
+        ];
+      }
+      if (roomId === 's_proj_live') {
+        return [
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_superseded_new',
+            roomId: 's_proj_live',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Blocked order superseded by recheck',
+            status: 'completed',
+            verificationStatus: 'verified',
+            continuationOf: { roomId: 's_proj_old', workOrderId: 'wo_superseded_old' },
+            createdAt: new Date(now - 2000).toISOString(),
+            updatedAt: new Date(now - 1500).toISOString(),
+          }),
+        ];
+      }
+      return [];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+  assert.equal(derived.length, 6, 'in-progress Lead Triage and continuation-superseded orders must be excluded while rolled-over archived phases remain visible');
+  assert.equal(derived.some((d) => d.workOrderId === 'wo_superseded_old'), false, 'blocked order superseded by continuationOf must not produce a phantom badge');
+
+  // Non-L3 approval_or_choice orders (with and without 40-char SHA) reach work_order_decision with canApprove: true
+  for (const id of ['wo_proj_cost', 'wo_proj_policy_sha']) {
+    const item = derived.find((d) => d.workOrderId === id);
+    assert.ok(item, `Expected rolled-over project approval ${id} to be surfaced`);
+    assert.equal(item.category, 'other');
+    assert.equal(item.readOnlyActions, false);
+    assert.equal(item.actionTarget.kind, 'work_order_decision');
+    assert.equal(item.actionTarget.projectId, 'proj_alpha');
+    assert.equal(item.actionTarget.recheckSessionId, 's_proj_live');
+    assert.equal(item.actionTarget.canApprove, true);
+    assert.equal(item.actionTarget.canRework, true);
+    assert.equal(item.actionTarget.canResolve, true);
+  }
+
+  // When a room/container has no live writable coordinator, recheckSessionId stays empty (canRecheck: false)
+  const unwritableStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief_readonly', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, nextSessionId: 's_missing', title: 'Rolled-over Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders() { return [authBlocked]; },
+  };
+  const noWritableDerived = await collectDerivedPendingDecisions(unwritableStore, member, { now });
+  assert.equal(noWritableDerived[0].actionTarget.recheckSessionId, undefined);
+  assert.equal(noWritableDerived[0].actionTarget.canRecheck, false);
+
+  const dL3 = derived.find((d) => d.workOrderId === 'wo_l3_recovered');
+  assert.equal(dL3.category, 'l3_merge');
+  assert.equal(dL3.readOnlyActions, false);
+  assert.equal(dL3.actionTarget.kind, 'work_order_l3');
+  assert.match(dL3.summary, /Wi-Fi 信号强度/);
+  assert.doesNotMatch(dL3.summary, /工单状态：completed/);
+  assert.equal(dL3.decisionBrief.decisionKind, 'approval_or_choice');
+  assert.match(dL3.decisionBrief.whatHappened, /PR #1325 命中 L3 风险，等待人工批准/);
+  assert.doesNotMatch(dL3.decisionBrief.whyNeedYou, /stale attempt 1|旧尝试曾阻塞/);
+
+  const dAuth = derived.find((d) => d.workOrderId === 'wo_auth_1319');
+  assert.equal(dAuth.category, 'other');
+  assert.equal(dAuth.readOnlyActions, false);
+  assert.match(dAuth.summary, /双麦 DOA 遥测/);
+  assert.doesNotMatch(dAuth.summary, /deliveryContract|工单状态：blocked/);
+  assert.equal(dAuth.decisionBrief.decisionKind, 'auth_or_credential');
+  assert.equal(dAuth.decisionBrief.badgeLabel, '需要认证');
+  assert.match(dAuth.decisionBrief.whyNeedYou, /workflow scope/);
+  assert.equal(dAuth.actionTarget.kind, 'work_order_decision');
+  assert.equal(dAuth.actionTarget.recheckSessionId, 's_chief_live', 'archived Chief phase must resolve to live writable Chief session');
+  assert.equal(dAuth.actionTarget.canRecheck, true);
+  assert.equal(dAuth.actionTarget.canResolve, true);
+  assert.equal(dAuth.actionTarget.canApprove, false);
+  assert.equal(dAuth.actionTarget.canRework, false);
+  assert.equal(dAuth.actionTarget.expectedDecisionVersion, 2);
+
+  const dCb = derived.find((d) => d.workOrderId === 'wo_cb_1');
+  assert.equal(dCb.readOnlyActions, false);
+  assert.equal(dCb.decisionBrief.decisionKind, 'circuit_breaker');
+  assert.equal(dCb.actionTarget.kind, 'work_order_decision');
+  assert.equal(dCb.actionTarget.canRework, true);
+  assert.equal(dCb.actionTarget.canResolve, true);
+  assert.equal(dCb.actionTarget.canRecheck, false);
+
+  const dTimeout = derived.find((d) => d.workOrderId === 'wo_timeout_1');
+  assert.equal(dTimeout.readOnlyActions, false);
+  assert.equal(dTimeout.decisionBrief.decisionKind, 'timeout_retry');
+  assert.equal(dTimeout.actionTarget.kind, 'work_order_decision');
+  assert.equal(dTimeout.actionTarget.canChatRetry, true);
+  assert.equal(dTimeout.actionTarget.canResolve, true);
+});

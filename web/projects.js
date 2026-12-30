@@ -304,7 +304,7 @@
 
   function updateBadge(current) {
     if (!badge) return;
-    const count = window.DecisionInboxCounts(current.ledger?.orders || []).needsDecision + (window.HubWorkflowUI?.countNeedsInput?.(current.ledger?.projectId) || 0);
+    const count = window.HubWorkflowUI?.countNeedsInput?.(current.ledger?.projectId) || 0;
     badge.textContent = String(count);
     badge.classList.toggle('hidden', count === 0);
   }

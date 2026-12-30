@@ -31,6 +31,94 @@ function ledgerExcerpt(value, limit = 240) {
     .replace(/`+/g, '').replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
+const PROMPT_WRAPPER_TAGS = 'work_order_context|permission_boundary|delivery_baseline|execution_guidance|acceptance_criteria';
+const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>(?:[ \\t]*\\r?\\n[\\s\\S]*?^[ \\t]*|[^\\r\\n]*)<\\/\\1>[ \\t]*(?:\\r?\\n|$)`, 'gim');
+const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*(?![\\s\\S])`, 'gim');
+const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|(?![\s\S]))|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
+const SENSITIVE_KEY_LEADIN_RE = /(?:\b[\w.-]*(?:token|password|secret|api[_-]?key|authorization|cookie|credential|signature|accountkey|sig)["']?\s*[:=]|(?:\b(?:Bearer|Basic)))\s*$/i;
+
+function normalizeCompareText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[\s*_`~#>\[\]()（）【】「」：:，,。.!！?？-]+/g, '')
+    .trim();
+}
+
+function clipReadableText(text, maxLen = 200) {
+  const limit = Number.isFinite(Number(maxLen)) && Number(maxLen) > 1 ? Math.floor(Number(maxLen)) : 200;
+  const s = String(text || '').trim();
+  if (s.length <= limit) return s;
+  const slice = s.slice(0, limit - 1);
+  const sentenceEnd = slice.search(/[。！？.!?](?=[^。！？.!?]*$)/);
+  if (sentenceEnd >= Math.floor(limit * 0.55)) {
+    return slice.slice(0, sentenceEnd + 1).trim();
+  }
+  const boundary = slice.search(/[\s,，；;、](?=[^\s,，；;、]*$)/);
+  const clipped = boundary >= Math.floor(limit * 0.7) ? slice.slice(0, boundary) : slice;
+  return `${clipped.replace(/[\s,，:：;；—-]+$/, '')}…`;
+}
+
+function unwrapInlineMarkdown(line) {
+  let out = String(line || '')
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>+\s*/, '')
+    .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  for (let pass = 0; pass < 2; pass += 1) {
+    const next = out
+      .replace(/(`+)([^`\n]+)\1/g, '$2')
+      .replace(/\*\*((?:(?!\*\*)[^\n])+)\*\*/g, '$1')
+      .replace(/(^|[\s(["'])__((?:(?!__)[^\n])+)__(?=$|[\s),.;:!?="'])/g, '$1$2')
+      .replace(/~~((?:(?!~~)[^\n])+)~~/g, '$1')
+      .replace(/(^|[\s(["'])\*([^*\n]+)\*(?=$|[\s),.;:!?="'])/g, '$1$2')
+      .replace(/(^|[\s(["'])_([^\s_\n](?:[^\n]*?[^\s_\n])??)_(?=$|[\s),.;:!?="'])/g, '$1$2');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const safe = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(PEM_PRIVATE_KEY_RE, '[redacted]')
+    .replace(/^\[WORK_ORDER_BLOCKED\]\s*/gim, '')
+    .replace(/\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]+/gi, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ');
+  const normalizedTitle = normalizeCompareText(skipTitle);
+  const lines = [];
+  for (const rawLine of safe.split('\n')) {
+    let line = rawLine.trim();
+    if (!line || /^[-*_]{3,}$/.test(line)) continue;
+    const isHeading = /^#{1,6}\s+/.test(line);
+    line = redactLedgerText(unwrapInlineMarkdown(line)).replace(/\s+/g, ' ').trim();
+    if (!line) continue;
+    const isSensitiveLead = SENSITIVE_KEY_LEADIN_RE.test(line);
+    if (!isSensitiveLead && normalizedTitle && normalizeCompareText(line) === normalizedTitle) continue;
+    lines.push({ line, isLeadIn: !isSensitiveLead && (isHeading || (/[:：]$/.test(line) && line.length <= 48)) });
+  }
+  const substantive = lines.filter((item) => !item.isLeadIn).map((item) => item.line);
+  const chosen = substantive.length > 0 ? substantive : lines.map((item) => item.line);
+  if (chosen.length === 0) return '';
+  return clipReadableText(redactLedgerText(chosen.join(' ')).replace(/\s+/g, ' ').trim(), maxLen);
+}
+
+function extractWorkOrderPromptPreview(rawPrompt, skipTitle = '', maxLen = 220) {
+  if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) return '';
+  const taskMatch = TASK_INSTRUCTION_RE.exec(rawPrompt);
+  const body = taskMatch
+    ? (taskMatch[1] ?? taskMatch[2] ?? '')
+    : rawPrompt
+      .replace(PROMPT_WRAPPER_BLOCK_RE, '\n')
+      .replace(PROMPT_WRAPPER_UNCLOSED_RE, '\n')
+      .replace(/^\s*\[Super Master[^\]]*\]\s*/gim, '');
+  return cleanReadableSummaryText(body, { skipTitle, maxLen });
+}
+
 function prIdentity(source) {
   const prUrl = typeof source.prUrl === 'string' && source.prUrl.length <= 512 ? source.prUrl : '';
   const github = GH_PR.exec(prUrl);
@@ -174,4 +262,11 @@ function ledgerEvidenceFor(order) {
   };
 }
 
-module.exports = { LEDGER_EVIDENCE_VERSION, ledgerEvidenceFor, redactLedgerText, ledgerExcerpt };
+module.exports = {
+  LEDGER_EVIDENCE_VERSION,
+  ledgerEvidenceFor,
+  redactLedgerText,
+  ledgerExcerpt,
+  cleanReadableSummaryText,
+  extractWorkOrderPromptPreview,
+};

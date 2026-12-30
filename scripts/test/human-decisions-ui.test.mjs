@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 const root = path.resolve(import.meta.dirname, '..', '..');
 const html = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
+const woJsSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-workorders.js'), 'utf8');
 const jsSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-ui.js'), 'utf8');
 const cssSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-ui.css'), 'utf8');
 const stylesCss = fs.readFileSync(path.join(root, 'web', 'styles.css'), 'utf8');
@@ -19,10 +20,16 @@ function createMockElement(tagName, id = '') {
     tagName: String(tagName).toUpperCase(),
     id,
     textContent: '',
+    value: '',
+    placeholder: '',
+    rows: 0,
+    maxLength: 0,
     disabled: false,
     type: '',
     parentNode: null,
     childNodes: children,
+    hasAttribute(name) { return attrs.has(name); },
+    focus() {},
     get firstChild() {
       return children[0] || null;
     },
@@ -195,6 +202,7 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
     Promise,
     Date,
     Set,
+    Map,
     Array,
     Object,
     String,
@@ -205,10 +213,12 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
     encodeURIComponent,
   });
 
+  vm.runInContext(woJsSrc, context, { filename: 'web/human-decisions-workorders.js' });
   vm.runInContext(jsSrc, context, { filename: 'web/human-decisions-ui.js' });
 
   return {
     api: context.window.HumanDecisionsUi,
+    woApi: context.window.HumanDecisionsWorkOrders,
     btn,
     badge,
     body,
@@ -221,8 +231,8 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
 
 test('web/index.html loads human-decisions-ui assets cleanly without ?v=, removes Today Digest trigger, and includes topbar elements', () => {
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/human-decisions-ui\.css"\s*\/>/);
-  assert.match(html, /<script\s+src="\/human-decisions-ui\.js"\s+defer><\/script>/);
-  assert.doesNotMatch(html, /human-decisions-ui\.(?:css|js)\?v=/);
+  assert.match(html, /<script\s+src="\/human-decisions-workorders\.js"\s+defer><\/script>\s*<script\s+src="\/human-decisions-ui\.js"\s+defer><\/script>/);
+  assert.doesNotMatch(html, /human-decisions-(?:ui|workorders)\.(?:css|js)\?v=/);
   assert.match(html, /id="human-decisions-btn"/);
   assert.match(html, /id="human-decisions-badge"/);
   assert.doesNotMatch(html, /id="today-digest-open"/);
@@ -230,8 +240,10 @@ test('web/index.html loads human-decisions-ui assets cleanly without ?v=, remove
 });
 
 test('web/human-decisions-ui.js has zero HTML sinks and CSS tokens are all defined in :root', () => {
-  assert.doesNotMatch(jsSrc, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
-  assert.doesNotMatch(jsSrc, /\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i);
+  for (const src of [jsSrc, woJsSrc]) {
+    assert.doesNotMatch(src, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
+    assert.doesNotMatch(src, /\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i);
+  }
 
   const definedVars = new Set();
   for (const m of stylesCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
@@ -1170,6 +1182,292 @@ test('HumanDecisionsUi.bindAppNavigation recovers cleanly on dual network failur
     assert.equal(adminClosed, 1);
     assert.deepEqual(previews, [], 'dismissing workorders/admin overlay should not emit redundant 已在原会话 toast');
   }
+});
+
+test('HumanDecisionsUi renders decisionBrief and executes in-place work_order_decision recheck, rework, continuation, chat_retry, and resolve (#1335, #1338)', async () => {
+  assert.match(cssSrc, /\.hd-card-summary\s*\{[^}]*-webkit-line-clamp:\s*5\s*;/s);
+  const requests = [];
+  const recheckCalls = [];
+  const chatRetryCalls = [];
+  const updatedOrders = [];
+  let reworkShouldRequireContinuation = false;
+
+  let currentDecisions = [
+    {
+      decisionId: 'wo_att_auth',
+      workOrderId: 'wo_auth',
+      status: 'pending',
+      category: 'other',
+      title: 'DOA telemetry work order',
+      summary: '新增双麦 DOA 遥测与语音/视觉转头仲裁能力，并把固件清单溯源写入缓存，零额外轮询开销且兼容旧固件版本安全降级。'.repeat(3),
+      sourceSessionId: 's_chief_old',
+      sourceSessionTitle: 'Chief',
+      decisionBrief: {
+        decisionKind: 'auth_or_credential',
+        badgeLabel: '需要认证',
+        whatHappened: '执行遇到了需要人工完成的登录或凭据验证。',
+        whyNeedYou: '受控 GitHub OAuth 缺少 workflow scope，推送 workflow 被拒。',
+        whatToDo: '在可信的宿主机界面完成认证，再提交重检；不要在聊天中发送凭据。',
+        recommendedAction: 'recheck',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_old',
+        workOrderId: 'wo_auth',
+        recheckSessionId: 's_chief_live',
+        projectRepo: 'cloga/web-agent-hub',
+        title: 'DOA telemetry work order',
+        expectedUpdatedAt: '2026-12-30T12:00:00.000Z',
+        expectedDecisionVersion: 1,
+        decisionKind: 'auth_or_credential',
+        recommendedAction: 'recheck',
+        canApprove: false,
+        canRework: false,
+        canResolve: true,
+        canRecheck: true,
+        canChatRetry: false,
+      },
+    },
+    {
+      decisionId: 'wo_att_cb',
+      workOrderId: 'wo_cb',
+      status: 'pending',
+      category: 'other',
+      title: 'Circuit breaker order',
+      summary: '重构音频缓冲队列，避免并发写入导致丢帧。',
+      sourceSessionId: 's_chief_live',
+      decisionBrief: {
+        decisionKind: 'circuit_breaker',
+        badgeLabel: '自动恢复已暂停',
+        whatHappened: '最近一轮审校拦下 1 个 P1，自动返工已暂停。',
+        whyNeedYou: '首要阻塞：缓冲区边界竞态未覆盖。',
+        whatToDo: '决定要修哪一处并提交返工意见；若不继续，关闭记录。',
+        recommendedAction: 'reject_rework',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_live',
+        workOrderId: 'wo_cb',
+        recheckSessionId: 's_chief_live',
+        title: 'Circuit breaker order',
+        expectedUpdatedAt: '2026-12-30T12:01:00.000Z',
+        expectedDecisionVersion: 0,
+        decisionKind: 'circuit_breaker',
+        recommendedAction: 'reject_rework',
+        canApprove: false,
+        canRework: true,
+        canResolve: true,
+        canRecheck: false,
+        canChatRetry: false,
+      },
+    },
+    {
+      decisionId: 'wo_att_timeout',
+      workOrderId: 'wo_timeout',
+      status: 'pending',
+      category: 'other',
+      title: 'Timeout order',
+      summary: '拆分前端状态模块。',
+      sourceSessionId: 's_chief_live',
+      decisionBrief: {
+        decisionKind: 'timeout_retry',
+        badgeLabel: '执行超时 · 待重派',
+        whatHappened: '执行因超时中断，已有交付仍需重新核对。',
+        whyNeedYou: 'Timed out after 2400s',
+        whatToDo: '回到会话核对现有交付，再决定重派、拆单或关闭。',
+        recommendedAction: 'chat_retry',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_live',
+        workOrderId: 'wo_timeout',
+        recheckSessionId: 's_chief_live',
+        title: 'Timeout order',
+        expectedUpdatedAt: '2026-12-30T12:02:00.000Z',
+        expectedDecisionVersion: 0,
+        decisionKind: 'timeout_retry',
+        recommendedAction: 'chat_retry',
+        canApprove: false,
+        canRework: false,
+        canResolve: true,
+        canRecheck: false,
+        canChatRetry: true,
+      },
+    },
+  ];
+
+  const h = createHarness(async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, method: init.method || 'GET', body });
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: currentDecisions.filter((d) => d.status === 'pending').length, decisions: currentDecisions }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_cb/decision') {
+      if (reworkShouldRequireContinuation) {
+        return { ok: false, status: 409, async json() { return { ok: false, error: 'Cannot append to retired session', continuation: { required: true } }; } };
+      }
+      currentDecisions = currentDecisions.filter((d) => d.workOrderId !== 'wo_cb');
+      return { ok: true, status: 200, async json() { return { ok: true, workOrder: { roomId: 's_chief_live', workOrderId: 'wo_cb', status: 'running' } }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_auth/decision') {
+      currentDecisions = currentDecisions.filter((d) => d.workOrderId !== 'wo_auth');
+      return { ok: true, status: 200, async json() { return { ok: true, workOrder: { roomId: 's_chief_old', workOrderId: 'wo_auth', humanResolvedAt: '2026-12-30T12:10:00.000Z' } }; } };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const selectedSessions = [];
+  h.api.bindAppNavigation({
+    state: { activeSessionId: 's_other', sessions: [{ sessionId: 's_other' }] },
+    selectSession: async (sid) => { selectedSessions.push(sid); },
+    recheckWorkOrder: async (target, prompt) => {
+      recheckCalls.push({ target, prompt });
+      return { sessionId: target.recheckSessionId, sessionTitle: 'Chief' };
+    },
+    chatRetryWorkOrder: async (target, prompt) => {
+      chatRetryCalls.push({ target, prompt });
+    },
+    onWorkOrderUpdated: (wo) => { updatedOrders.push(wo); },
+  });
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. Auth card renders badgeLabel (without raw 'other'), decisionBrief, long-summary title tooltip, and in-place recheck without navigating away
+  const authCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_auth')[0];
+  const authSummary = authCard.findAll((n) => n.classList.contains('hd-card-summary'))[0];
+  assert.ok(authSummary.getAttribute('title'), 'long summary sets full-text title tooltip');
+  const authChips = authCard.findAll((n) => n.classList.contains('hd-chip')).map((n) => n.textContent);
+  assert.ok(authChips.includes('需要认证'));
+  assert.equal(authChips.includes('other'), false, 'raw other chip should be replaced by badgeLabel');
+  const briefText = authCard.findAll((n) => n.classList.contains('hd-brief'))[0]
+    .findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(briefText, /卡在哪里：/);
+  assert.match(briefText, /workflow scope/);
+  assert.match(briefText, /需要你做什么：/);
+
+  const recheckBtn = authCard.findAll((n) => n.getAttribute('data-action') === 'wo-recheck')[0];
+  assert.equal(recheckBtn.textContent, '我已完成登录，重检');
+  recheckBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(recheckCalls.length, 1);
+  assert.equal(recheckCalls[0].target.recheckSessionId, 's_chief_live');
+  assert.match(recheckCalls[0].prompt, /continuationOf: s_chief_old\/wo_auth/);
+  assert.deepEqual(selectedSessions, [], 'in-place recheck must NOT navigate away from current session');
+  assert.equal(h.api.getState().open, true, 'drawer stays open with confirmation feedback after in-place recheck');
+  assert.match(h.api.getState().feedback.text, /已提交重检.*无需切回会话/);
+  const recheckBtnAfter = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_auth')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'wo-recheck')[0];
+  assert.equal(recheckBtnAfter.disabled, true);
+  assert.equal(recheckBtnAfter.textContent, '已提交重检（后台核查中）');
+
+  // Resolve ('暂不配置，忽略') calls /decision with action: 'resolve'
+  const ignoreBtn = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_auth')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.equal(ignoreBtn.textContent, '暂不配置，忽略');
+  ignoreBtn.click();
+  await new Promise((r) => setImmediate(r));
+  const resolveReq = requests.find((r) => r.url === '/api/super-master/work-orders/wo_auth/decision');
+  assert.equal(resolveReq.body.action, 'resolve');
+  assert.equal(resolveReq.body.roomId, 's_chief_old');
+  assert.equal(updatedOrders.length, 1);
+
+  // 2. Circuit breaker inline rework rejects empty note, handles continuation.required, and submits reject_rework with note
+  const cbCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_cb')[0];
+  cbCard.findAll((n) => n.getAttribute('data-action') === 'wo-write-direction')[0].click();
+  const cbCardOpen = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_cb')[0];
+  cbCardOpen.findAll((n) => n.getAttribute('data-action') === 'wo-submit-rework')[0].click();
+  assert.match(h.api.getState().feedback.text, /请先填写具体返工意见/);
+  assert.equal(requests.filter((r) => r.url.includes('/wo_cb/decision')).length, 0);
+
+  const textarea = cbCardOpen.findAll((n) => n.getAttribute('data-hd-rework-input') === 'wo_att_cb')[0];
+  textarea.value = '补上 ring buffer 互斥锁并加并发单测';
+  textarea.dispatchEvent({ type: 'input', target: textarea });
+  reworkShouldRequireContinuation = true;
+  cbCardOpen.findAll((n) => n.getAttribute('data-action') === 'wo-submit-rework')[0].click();
+  await new Promise((r) => setImmediate(r));
+  const cbWithCont = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_cb')[0];
+  const contBtn = cbWithCont.findAll((n) => n.getAttribute('data-action') === 'wo-continuation')[0];
+  assert.ok(contBtn, 'continuation button appears when server requires continuation');
+
+  reworkShouldRequireContinuation = false;
+  cbWithCont.findAll((n) => n.getAttribute('data-action') === 'wo-submit-rework')[0].click();
+  await new Promise((r) => setImmediate(r));
+  const reworkReqs = requests.filter((r) => r.url === '/api/super-master/work-orders/wo_cb/decision');
+  assert.equal(reworkReqs.at(-1).body.action, 'reject_rework');
+  assert.equal(reworkReqs.at(-1).body.note, '补上 ring buffer 互斥锁并加并发单测');
+
+  // 3. Timeout card chat_retry invokes chatRetryWorkOrder and closes drawer
+  const timeoutCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_timeout')[0];
+  const retryBtn = timeoutCard.findAll((n) => n.getAttribute('data-action') === 'wo-chat-retry')[0];
+  assert.equal(retryBtn.textContent, '去聊天重派/拆单');
+  retryBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(chatRetryCalls.length, 1);
+  assert.match(chatRetryCalls[0].prompt, /continuationOf: s_chief_live\/wo_timeout/);
+  assert.equal(h.api.getState().open, false);
+
+  // 4. createAppWorkOrderActions resolves rolled-over Super Master session, respects project isolation, handles automatic phaseChange, and keeps project updates out of Chief cache
+  const appended = [];
+  const accepted = [];
+  const chiefUpserts = [];
+  let projectRefreshes = 0;
+  const appState = {
+    activeSessionId: 's_normal_chat',
+    executionMode: 'autopilot',
+    sessions: [
+      { sessionId: 's_chief_old', isSuperMaster: true, rolloverTargetId: 's_chief_live', title: 'Old Chief' },
+      { sessionId: 's_chief_live', isSuperMaster: true, title: 'Chief' },
+      { sessionId: 's_proj_old', sessionRole: 'project_coordinator', projectId: 'proj_alpha', archivedAt: '2026-12-30T11:00:00Z', nextSessionId: 's_proj_phase2', title: 'Alpha Old' },
+    ],
+  };
+  let nextTurnResponse = { queued: true, sessionId: 's_chief_live', queuedTurns: [], queueVersion: 2 };
+  const actions = h.woApi.createAppWorkOrderActions({
+    state: appState,
+    els: { promptInput: { value: '', focus() {} } },
+    api: async (url, opts) => { appended.push({ url, body: JSON.parse(opts.body) }); return nextTurnResponse; },
+    serverQueue: {
+      append: async (sid, payload, post) => post({ ...payload, clientItemId: 'c_1' }),
+      accept: (snap, sid) => accepted.push({ snap, sid }),
+    },
+    isQueueSnapshot: (snap, sid) => Boolean(snap && snap.sessionId === sid),
+    isWritableSuperMasterSession: (s) => Boolean(s?.isSuperMaster && !s.rolloverTargetId && !s.nextSessionId && !s.archivedAt),
+    getCurrentSuperMasterSession: () => appState.sessions[1],
+    isRoomSession: () => false,
+    isReadonlyWatchSession: () => false,
+    selectSession: async () => { throw new Error('recheckWorkOrder must not call selectSession'); },
+    upsertSuperMasterWorkOrder: (rid, wo) => chiefUpserts.push({ rid, wo }),
+    refreshProjectLedger: () => { projectRefreshes += 1; },
+  });
+  const info = await actions.recheckWorkOrder({ roomId: 's_chief_old', recheckSessionId: 's_chief_old' }, 'recheck prompt');
+  assert.equal(info.sessionId, 's_chief_live');
+  assert.equal(appState.activeSessionId, 's_normal_chat');
+  assert.equal(appended[0].url, '/api/sessions/s_chief_live/turns');
+  assert.equal(accepted[0].sid, 's_chief_live');
+
+  // 4b. Project Lead work order with server-resolved recheckSessionId not yet cached in appState.sessions must NOT fall back to Chief
+  nextTurnResponse = { queued: true, sessionId: 's_proj_phase3', phaseChange: { sessionId: 's_proj_phase3' }, queuedTurns: [], queueVersion: 1 };
+  const projInfo = await actions.recheckWorkOrder(
+    { roomId: 's_proj_old', projectId: 'proj_alpha', recheckSessionId: 's_proj_phase2' },
+    'project recheck prompt',
+  );
+  assert.equal(appended[1].url, '/api/sessions/s_proj_phase2/turns', 'must target Project Lead recheckSessionId, never Chief');
+  assert.equal(projInfo.sessionId, 's_proj_phase3', 'must honor automatic phaseChange.sessionId');
+  assert.equal(accepted[1].sid, 's_proj_phase3', 'serverQueue.accept must bind to phaseChange.sessionId');
+
+  // 4c. Project workOrder update refreshes project ledger without polluting Chief cache
+  actions.onWorkOrderUpdated({ roomId: 's_proj_old', workOrderId: 'wo_p1', projectId: 'proj_alpha' });
+  assert.equal(projectRefreshes, 1);
+  assert.equal(chiefUpserts.length, 0);
+  actions.onWorkOrderUpdated({ roomId: 's_chief_live', workOrderId: 'wo_c1' });
+  assert.equal(chiefUpserts.length, 1);
 });
 
 
