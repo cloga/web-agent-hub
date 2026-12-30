@@ -63,6 +63,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/supervisorDrain.mjs',
   'src/supervisorProxy.mjs',
   'src/thinkingCue.mjs',
+  'src/turnTrace.mjs',
   'src/vad.mjs',
   'src/visionBuffer.mjs',
   'src/voiceCommands.mjs',

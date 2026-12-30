@@ -1,0 +1,288 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  isPotentialControlPrefix,
+  parseAgentReplyDirective,
+  isExplicitWakeOrDirectCall,
+  createListenModeController,
+  createTurnTraceStore,
+  rmsToDbfs,
+} from '../src/turnTrace.mjs';
+import { buildVoiceTurnPrompt, runStreamingTurnReply } from '../src/streamingSpeaker.mjs';
+import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
+import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
+
+test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PASSIVE], and normal replies', () => {
+  assert.equal(isPotentialControlPrefix(''), true);
+  assert.equal(isPotentialControlPrefix('['), true);
+  assert.equal(isPotentialControlPrefix('[SIL'), true);
+  assert.equal(isPotentialControlPrefix('[SILENT]'), true);
+  assert.equal(isPotentialControlPrefix('[PAS'), true);
+  assert.equal(isPotentialControlPrefix('[PASSIVE] 好'), true);
+  assert.equal(isPotentialControlPrefix('好的，没问题'), false);
+  assert.equal(isPotentialControlPrefix('[测试] 这是一条普通回复'), false);
+
+  assert.deepEqual(parseAgentReplyDirective('[SILENT]'), {
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+  });
+  assert.deepEqual(parseAgentReplyDirective('  [no_reply]。 '), {
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+  });
+  assert.deepEqual(parseAgentReplyDirective('[PASSIVE]'), {
+    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent',
+  });
+  assert.deepEqual(parseAgentReplyDirective('[PASSIVE] 好，我先不插嘴，叫我再聊。'), {
+    silent: false, enterPassive: true, spokenText: '好，我先不插嘴，叫我再聊。', directive: 'passive_ack',
+  });
+  assert.deepEqual(parseAgentReplyDirective('今天晴天，适合出门。'), {
+    silent: false, enterPassive: false, spokenText: '今天晴天，适合出门。', directive: '',
+  });
+});
+
+test('createListenModeController manages ambient, active window, passive skip, and wake-word resume', () => {
+  let now = 1_000_000;
+  const ctrl = createListenModeController({ activeWindowMs: 30_000, nowImpl: () => now });
+
+  assert.equal(ctrl.getState('dev-1').mode, 'ambient');
+  assert.equal(ctrl.shouldSkipAgentInPassive('dev-1', '一键买单叠加四张券'), false);
+
+  ctrl.markReplied('dev-1');
+  assert.equal(ctrl.getState('dev-1').mode, 'active');
+
+  now += 35_000;
+  assert.equal(ctrl.getState('dev-1').mode, 'ambient');
+
+  ctrl.enterPassive('dev-1', 'user_request');
+  assert.equal(ctrl.getState('dev-1').mode, 'passive');
+  assert.equal(ctrl.shouldSkipAgentInPassive('dev-1', '这顿米线味道不错'), true);
+  assert.equal(ctrl.getState('dev-1').mode, 'passive');
+
+  assert.equal(isExplicitWakeOrDirectCall('小智，帮我查下天气'), true);
+  assert.equal(ctrl.shouldSkipAgentInPassive('dev-1', '小智，帮我查下天气'), false);
+  assert.equal(ctrl.getState('dev-1').mode, 'active');
+});
+
+test('createTurnTraceStore persists local 0600 JSONL, compacts beyond cap, and summarizes by decision', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-turn-trace-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const logFile = path.join(tmpDir, 'stackchan-turn-trace.jsonl');
+  const store = createTurnTraceStore({ logFile, maxEntries: 50 });
+
+  store.record({
+    turnId: 't-1',
+    sessionId: 's-1',
+    deviceId: 'd-1',
+    listenState: 'ambient',
+    audio: { durationMs: 3200, vadMethod: 'silero-onnx', peakRms: 0.1 },
+    speaker: { name: '主人', score: 0.72, minScore: 0.68, gatePolicy: 'tag' },
+    asr: { transcript: '回头得跟王雨辰妈妈聊聊', reason: 'ok' },
+    decision: 'silent',
+    decisionReason: 'agent_silent_tag',
+    agent: { dispatched: true, reply: '[SILENT]', spoken: '', toolCalls: 0 },
+  });
+  store.record({
+    deviceId: 'd-1',
+    listenState: 'passive',
+    asr: { transcript: '我要个芒果汁' },
+    decision: 'passive_skip',
+    decisionReason: 'passive_listen_mode',
+  });
+  await store.flush();
+
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].decision, 'silent');
+  assert.equal(lines[0].audio.peakRmsDb, rmsToDbfs(0.1));
+  assert.equal(lines[0].asr.transcript, '回头得跟王雨辰妈妈聊聊');
+  assert.equal(lines[1].decision, 'passive_skip');
+
+  const summary = store.getSummary();
+  assert.equal(summary.total, 2);
+  assert.equal(summary.byDecision.silent, 1);
+  assert.equal(summary.byDecision.passive_skip, 1);
+});
+
+test('buildVoiceTurnPrompt injects ambient silent protocol only when ambientSilent=true', () => {
+  const legacy = buildVoiceTurnPrompt('你好');
+  assert.doesNotMatch(legacy, /\[SILENT\]/);
+
+  const ambient = buildVoiceTurnPrompt('一键买单吧', {
+    ambientSilent: true,
+    listenState: 'ambient',
+    peakRmsDb: -22.5,
+    speakerName: '主人',
+  });
+  assert.match(ambient, /\[SILENT\]/);
+  assert.match(ambient, /\[PASSIVE\]/);
+  assert.match(ambient, /开放环境旁听/);
+  assert.match(ambient, /-22\.5 dBFS/);
+  assert.match(ambient, /说话人：主人/);
+});
+
+test('Layer 1 listen_mode voice commands switch passive and active modes', async () => {
+  const passiveCmd = parseLayer1VoiceCommand('先别插嘴');
+  assert.equal(passiveCmd.matched, true);
+  assert.equal(passiveCmd.command, 'listen_mode');
+  assert.equal(passiveCmd.action, 'passive');
+
+  const activeCmd = parseLayer1VoiceCommand('继续聊');
+  assert.equal(activeCmd.matched, true);
+  assert.equal(activeCmd.command, 'listen_mode');
+  assert.equal(activeCmd.action, 'active');
+
+  const listenMode = createListenModeController();
+  const spoken = [];
+  const speakStub = async (_dev, text) => { spoken.push(text); };
+
+  assert.equal(await executeLayer1VoiceCommand(passiveCmd, { device: { id: 'd1' }, listenMode, speakToDevice: speakStub }), true);
+  assert.equal(listenMode.getState('d1').mode, 'passive');
+  assert.match(spoken[0], /旁听/);
+
+  assert.equal(await executeLayer1VoiceCommand(activeCmd, { device: { id: 'd1' }, listenMode, speakToDevice: speakStub }), true);
+  assert.equal(listenMode.getState('d1').mode, 'active');
+  assert.match(spoken[1], /回来了/);
+});
+
+test('runStreamingTurnReply holds control prefix deltas and suppresses TTS/subtitle on [SILENT]', async () => {
+  const subtitles = [];
+  const fallbackSpoken = [];
+  let deltaHandler = null;
+
+  const hubClient = {
+    subscribeTurnDeltas: async (_sid, _tid, { onDelta }) => {
+      deltaHandler = onDelta;
+      return { close() {} };
+    },
+    waitForTurnReply: async () => {
+      deltaHandler?.({ delta: '[', textEpoch: 0 });
+      deltaHandler?.({ delta: 'SIL', textEpoch: 0 });
+      deltaHandler?.({ delta: 'ENT]', textEpoch: 0 });
+      return { status: 'completed', content: '[SILENT]' };
+    },
+  };
+
+  const silentOut = await runStreamingTurnReply({
+    hubClient,
+    sessionId: 's1',
+    turnId: 't1',
+    device: { id: 'd1', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } },
+    signal: new AbortController().signal,
+    stage: { updateSubtitle: (ev) => subtitles.push(ev) },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }) },
+    speakToDevice: async (_d, text) => { fallbackSpoken.push(text); return { sentPackets: 1 }; },
+    speechProvider: { textToSpeech: async () => { throw new Error('TTS must not be called for [SILENT]'); } },
+    audioCodec: {},
+    volume: 80,
+    downlinkPacing: false,
+    downlinkPrebufferFrames: 0,
+    hardwareCtrl: {},
+    lastDiagnostics: {},
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  assert.equal(silentOut.completed, true);
+  assert.equal(silentOut.silent, true);
+  assert.equal(silentOut.enterPassive, false);
+  assert.equal(subtitles.length, 0);
+  assert.equal(fallbackSpoken.length, 0);
+
+  // Now verify [PASSIVE] ack strips tag and sets enterPassive=true
+  hubClient.waitForTurnReply = async () => ({ status: 'completed', content: '[PASSIVE] 好，先不插嘴。' });
+  const passiveOut = await runStreamingTurnReply({
+    hubClient,
+    sessionId: 's1',
+    turnId: 't2',
+    device: { id: 'd1', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } },
+    signal: new AbortController().signal,
+    stage: { updateSubtitle: (ev) => subtitles.push(ev) },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }) },
+    speakToDevice: async (_d, text) => { fallbackSpoken.push(text); return { sentPackets: 1 }; },
+    speechProvider: { textToSpeech: async () => Buffer.alloc(0) },
+    audioCodec: {},
+    volume: 80,
+    downlinkPacing: false,
+    downlinkPrebufferFrames: 0,
+    hardwareCtrl: {},
+    lastDiagnostics: {},
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  assert.equal(passiveOut.completed, true);
+  assert.equal(passiveOut.silent, false);
+  assert.equal(passiveOut.enterPassive, true);
+  assert.equal(passiveOut.spokenText, '好，先不插嘴。');
+  assert.equal(subtitles[0].text, '好，先不插嘴。');
+  assert.equal(fallbackSpoken[0], '好，先不插嘴。');
+});
+
+test('loadConfigFromEnv enables default stackchan-turn-trace.jsonl, supports opt-out, and bundle registers turnTrace.mjs', () => {
+  const defCfg = loadConfigFromEnv({});
+  assert.match(defCfg.turnTraceFile, /stackchan-turn-trace\.jsonl$/);
+  assert.equal(loadConfigFromEnv({ STACKCHAN_TURN_TRACE_FILE: 'off' }).turnTraceFile, '');
+  assert.equal(GATEWAY_BUNDLE_FILES.includes('src/turnTrace.mjs'), true);
+});
+
+test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle state after [SILENT]', async () => {
+  const runCase = async (mode) => {
+    const feedbackStates = [];
+    let resumedAuto = 0;
+    const turnTrace = createTurnTraceStore();
+    const listenMode = createListenModeController();
+    const handler = createGatewayAsrTurnHandler({
+      captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+      downlinkPacing: false, downlinkPrebufferFrames: 0,
+      supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+      createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+      resumeAutoListening: () => { resumedAuto += 1; },
+      startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+      computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+      schedulePostTurn: () => {},
+      getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+      getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+      getVolume: () => 80, setVolume: () => {},
+      speechProvider: { textToSpeech: async () => { throw new Error('must not speak on [SILENT]'); } },
+      audioCodec: {}, audioFrontend: {}, asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
+      thinkingCue: null, networkAlert: null, speakerProfiles: null, speakerGaze: null, listenMode, turnTrace,
+      hardwareCtrl: {
+        setFeedbackState: (_d, st) => feedbackStates.push(st),
+        stopPulse: () => {},
+        getVolume: () => 80,
+      },
+      stage: { updateSubtitle: () => {} },
+      sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }), getComputeBinding: () => ({ hostId: 'h1' }) },
+      hubClient: {
+        sendTurn: async () => ({ turnId: 't-silent' }),
+        subscribeTurnDeltas: async () => ({ close() {} }),
+        waitForTurnReply: async () => ({ status: 'completed', content: '[SILENT]' }),
+      },
+      werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+      clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+      audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+      resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
+      speakToDevice: async () => { throw new Error('must not fallback-speak on [SILENT]'); },
+      recordFiltered: () => {}, lastDiagnostics: {},
+      telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const device = { id: 'dev-1', mode, listening: true, audioChunks: [], audioBytes: 0, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+    const stopMsg = mode === 'auto'
+      ? { vadReason: 'silence', text: '回头得跟王雨辰妈妈聊聊' }
+      : { type: 'listen', state: 'stop', text: '回头得跟王雨辰妈妈聊聊' };
+    await handler(device, stopMsg);
+    return { feedbackStates, resumedAuto, recentTrace: turnTrace.getRecent(1)[0] };
+  };
+
+  const autoRes = await runCase('auto');
+  assert.equal(autoRes.resumedAuto, 1);
+  assert.equal(autoRes.recentTrace?.decision, 'silent');
+
+  const manualRes = await runCase('manual');
+  assert.equal(manualRes.resumedAuto, 0);
+  assert.equal(manualRes.feedbackStates[manualRes.feedbackStates.length - 1], 'idle');
+  assert.equal(manualRes.recentTrace?.decision, 'silent');
+});

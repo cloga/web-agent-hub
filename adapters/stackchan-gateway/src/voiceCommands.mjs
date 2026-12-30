@@ -34,6 +34,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'new_phase', title: '开启新阶段', examples: Object.freeze(['新开对话', '换个话题', '开启新阶段']) }),
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
+    Object.freeze({ id: 'listen_mode', title: '旁听/对话切换', examples: Object.freeze(['先别插嘴', '旁听模式', '继续聊']) }),
     Object.freeze({ id: 'media', title: '播放控制', examples: Object.freeze(['暂停', '继续播放', '跳过', '下一位']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
@@ -111,6 +112,12 @@ export function parseLayer1VoiceCommand(transcript, {
   if (cleaned.length <= LAYER1_MAX_CHARS) {
     if (/^(?:暂停|暂停播放|暂停播报|停一下|先停一下|闭嘴|安静|先别说了)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'pause' };
+    }
+    if (/^(?:先?别插嘴|不要插嘴|别搭话|别接话|旁听模式|进入旁听|开启旁听|只听不说|我们先吃饭|你先别插嘴)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'passive' };
+    }
+    if (/^(?:退出旁听|关闭旁听|继续聊|可以说话了|正常模式|恢复对话)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'active' };
     }
     if (/^(?:继续|继续播放|继续播报|接着播|接着说|恢复播放)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'resume' };
@@ -257,6 +264,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   hubClient,
   speakerGaze,
   speakerProfiles,
+  listenMode = null,
   hardwareCtrl,
   resumeAutoListening,
   timezone,
@@ -396,6 +404,19 @@ export async function executeLayer1VoiceCommand(cmd, {
       }
       await speakToDevice(device, '请先在网页端绑定算力节点后再开启新阶段。', { emotion: 'neutral', signal });
       return true;
+    }
+    case 'listen_mode': {
+      if (cmd.action === 'passive') {
+        listenMode?.enterPassive?.(device?.id, 'voice_command');
+        await speakToDevice(device, '好，我先旁听不插嘴，叫我再聊。', { emotion: 'happy', signal });
+        return true;
+      }
+      if (cmd.action === 'active') {
+        listenMode?.enterActive?.(device?.id);
+        await speakToDevice(device, '好嘞，我回来了，你说吧。', { emotion: 'happy', signal });
+        return true;
+      }
+      return false;
     }
     case 'gaze': {
       if (!speakerGaze) {

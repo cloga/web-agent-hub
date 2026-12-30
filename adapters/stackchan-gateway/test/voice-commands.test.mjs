@@ -72,8 +72,9 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.equal(parseLayer1VoiceCommand('小智，你把自己音量大一点声，音量怎么这么小？', deps).matched, false);
 
   const catalog = getVoiceCommandCatalog();
-  assert.equal(catalog.layer1.length, 19);
+  assert.equal(catalog.layer1.length, 20);
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
+  assert.ok(catalog.layer1.some((c) => c.id === 'listen_mode'));
   assert.ok(catalog.layer1.some((c) => c.id === 'homework'));
   assert.ok(catalog.layer1.some((c) => c.id === 'speed_preset'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));

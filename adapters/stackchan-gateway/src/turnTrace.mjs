@@ -1,0 +1,253 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const DEFAULT_ACTIVE_WINDOW_MS = 60_000;
+export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 5000;
+
+const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
+const SILENT_ONLY_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\][\s.。!！?？]*$/iu;
+const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
+const WAKE_OR_DIRECT_CALL_RE = /(?:小智|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+
+/**
+ * Returns true if the leading streaming delta buffer could still turn into
+ * a control directive like `[SILENT]` or `[PASSIVE]`, so streaming TTS should
+ * hold off splitting until the prefix resolves.
+ */
+export function isPotentialControlPrefix(rawText) {
+  const trimmed = String(rawText || '').trimStart();
+  if (!trimmed) return true;
+  if (!trimmed.startsWith('[')) return false;
+  const upper = trimmed.toUpperCase();
+  for (const tag of CONTROL_DIRECTIVES) {
+    if (tag.startsWith(upper)) return true;
+    if (upper.startsWith(tag)) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse `[SILENT]` / `[NO_REPLY]` / `[IGNORE]` / `[PASSIVE]` directives from an Agent reply.
+ */
+export function parseAgentReplyDirective(rawContent) {
+  const text = String(rawContent || '').trim();
+  if (!text) return { silent: false, enterPassive: false, spokenText: '', directive: '' };
+  if (SILENT_ONLY_RE.test(text)) {
+    return { silent: true, enterPassive: false, spokenText: '', directive: 'silent' };
+  }
+  const passiveMatch = PASSIVE_PREFIX_RE.exec(text);
+  if (passiveMatch) {
+    const rest = String(passiveMatch[1] || '').trim();
+    if (!rest || SILENT_ONLY_RE.test(rest)) {
+      return { silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent' };
+    }
+    return { silent: false, enterPassive: true, spokenText: rest, directive: 'passive_ack' };
+  }
+  return { silent: false, enterPassive: false, spokenText: text, directive: '' };
+}
+
+export function isExplicitWakeOrDirectCall(transcript) {
+  const clean = String(transcript || '').trim();
+  if (!clean) return false;
+  return WAKE_OR_DIRECT_CALL_RE.test(clean);
+}
+
+/**
+ * Per-device Active / Ambient / Passive listen state machine.
+ * - `active`: within `activeWindowMs` of a real conversation turn; smooth multi-turn follow-up.
+ * - `ambient`: open-environment listening; Agent evaluates addressing intent and returns `[SILENT]` when not addressed.
+ * - `passive`: explicitly told not to chime in ("先别插嘴" / `[PASSIVE]`); skips Agent dispatch unless explicitly called by wake word or Layer 1 command.
+ */
+export function createListenModeController({
+  activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
+  nowImpl = Date.now,
+} = {}) {
+  const windowMs = Math.max(5_000, Math.min(600_000, Math.floor(Number(activeWindowMs) || DEFAULT_ACTIVE_WINDOW_MS)));
+  const states = new Map();
+
+  const getOrCreate = (deviceId) => {
+    const key = String(deviceId || 'default');
+    let st = states.get(key);
+    if (!st) {
+      st = { mode: 'ambient', activeUntilMs: 0, passiveReason: '', updatedAt: nowImpl() };
+      states.set(key, st);
+    }
+    return st;
+  };
+
+  function getState(deviceId) {
+    const st = getOrCreate(deviceId);
+    const now = nowImpl();
+    if (st.mode === 'passive') {
+      return { mode: 'passive', remainingActiveMs: 0, passiveReason: st.passiveReason };
+    }
+    if (st.mode === 'active' && st.activeUntilMs > now) {
+      return { mode: 'active', remainingActiveMs: st.activeUntilMs - now, passiveReason: '' };
+    }
+    st.mode = 'ambient';
+    st.activeUntilMs = 0;
+    return { mode: 'ambient', remainingActiveMs: 0, passiveReason: '' };
+  }
+
+  function enterActive(deviceId) {
+    const st = getOrCreate(deviceId);
+    const now = nowImpl();
+    st.mode = 'active';
+    st.activeUntilMs = now + windowMs;
+    st.passiveReason = '';
+    st.updatedAt = now;
+    return getState(deviceId);
+  }
+
+  function enterPassive(deviceId, reason = 'user_request') {
+    const st = getOrCreate(deviceId);
+    const now = nowImpl();
+    st.mode = 'passive';
+    st.activeUntilMs = 0;
+    st.passiveReason = String(reason || 'user_request').slice(0, 60);
+    st.updatedAt = now;
+    return getState(deviceId);
+  }
+
+  function shouldSkipAgentInPassive(deviceId, transcript) {
+    const st = getState(deviceId);
+    if (st.mode !== 'passive') return false;
+    if (isExplicitWakeOrDirectCall(transcript)) {
+      enterActive(deviceId);
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    getState,
+    enterActive,
+    enterPassive,
+    markReplied: enterActive,
+    shouldSkipAgentInPassive,
+    clearDevice: (deviceId) => states.delete(String(deviceId || 'default')),
+  };
+}
+
+function toFiniteNumberOrNull(v, digits = 0) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  if (digits > 0) {
+    const factor = 10 ** digits;
+    return Math.round(n * factor) / factor;
+  }
+  return Math.round(n);
+}
+
+export function rmsToDbfs(rms) {
+  const n = Number(rms);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.round(20 * Math.log10(Math.min(1, n)) * 10) / 10;
+}
+
+export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
+  const clip = (s, maxLen = 600) => String(s || '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
+  const peakRmsDb = raw.audio?.peakRmsDb !== undefined
+    ? toFiniteNumberOrNull(raw.audio.peakRmsDb, 1)
+    : rmsToDbfs(raw.audio?.peakRms);
+  return {
+    ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
+    turnId: clip(raw.turnId, 80),
+    sessionId: clip(raw.sessionId, 80),
+    deviceId: clip(raw.deviceId, 80),
+    listenState: clip(raw.listenState, 24) || 'ambient',
+    audio: {
+      durationMs: toFiniteNumberOrNull(raw.audio?.durationMs),
+      vadMethod: clip(raw.audio?.vadMethod, 40),
+      peakRmsDb,
+    },
+    speaker: {
+      name: clip(raw.speaker?.name, 60),
+      score: toFiniteNumberOrNull(raw.speaker?.score, 3),
+      minScore: toFiniteNumberOrNull(raw.speaker?.minScore, 3),
+      gatePolicy: clip(raw.speaker?.gatePolicy, 32),
+    },
+    asr: {
+      transcript: clip(raw.asr?.transcript, 600),
+      mergedPrefix: clip(raw.asr?.mergedPrefix, 300),
+      reason: clip(raw.asr?.reason, 80),
+    },
+    decision: clip(raw.decision, 40) || 'unknown',
+    decisionReason: clip(raw.decisionReason, 120),
+    agent: {
+      dispatched: Boolean(raw.agent?.dispatched),
+      reply: clip(raw.agent?.reply, 600),
+      spoken: clip(raw.agent?.spoken, 600),
+      toolCalls: toFiniteNumberOrNull(raw.agent?.toolCalls) ?? 0,
+    },
+  };
+}
+
+/**
+ * Local-only (0600) append-only JSONL store for raw voice-turn decision traces.
+ * Fire-and-forget async writes ensure zero latency overhead on the real-time voice path.
+ */
+export function createTurnTraceStore({
+  logFile = '',
+  maxEntries = DEFAULT_TURN_TRACE_MAX_ENTRIES,
+  memoryCap = 100,
+  logger = console,
+  nowImpl = Date.now,
+} = {}) {
+  const resolvedLogFile = String(logFile || '').trim();
+  const maxFileEntries = Math.max(50, Math.min(50_000, Math.floor(Number(maxEntries) || DEFAULT_TURN_TRACE_MAX_ENTRIES)));
+  const memCap = Math.max(10, Math.min(500, Math.floor(Number(memoryCap) || 100)));
+  const recent = [];
+  const counts = Object.create(null);
+  let persistedCount = 0;
+  let dirReady = false;
+  let writeWarned = false;
+  let writeQueue = Promise.resolve();
+
+  function enqueuePersist(item) {
+    if (!resolvedLogFile) return;
+    const line = `${JSON.stringify(item)}\n`;
+    writeQueue = writeQueue.then(async () => {
+      if (!dirReady) {
+        await fs.promises.mkdir(path.dirname(resolvedLogFile), { recursive: true });
+        dirReady = true;
+      }
+      await fs.promises.appendFile(resolvedLogFile, line, { encoding: 'utf8', mode: 0o600 });
+      try { await fs.promises.chmod(resolvedLogFile, 0o600); } catch { /* ignore on Windows */ }
+      persistedCount += 1;
+      if (persistedCount >= Math.floor(maxFileEntries * 1.25)) {
+        const text = await fs.promises.readFile(resolvedLogFile, 'utf8');
+        const lines = text.split('\n').filter(Boolean);
+        if (lines.length > maxFileEntries) {
+          const kept = `${lines.slice(lines.length - maxFileEntries).join('\n')}\n`;
+          await fs.promises.writeFile(resolvedLogFile, kept, { encoding: 'utf8', mode: 0o600 });
+          persistedCount = maxFileEntries;
+        } else {
+          persistedCount = lines.length;
+        }
+      }
+    }).catch((err) => {
+      if (!writeWarned) {
+        writeWarned = true;
+        logger?.warn?.(`[turn-trace] failed to write JSONL (${resolvedLogFile}): ${err?.message || err}`);
+      }
+    });
+  }
+
+  function record(raw) {
+    const item = normalizeTurnTraceRecord(raw, nowImpl);
+    recent.unshift(item);
+    if (recent.length > memCap) recent.length = memCap;
+    counts[item.decision] = (counts[item.decision] || 0) + 1;
+    enqueuePersist(item);
+    return item;
+  }
+
+  return {
+    record,
+    flush: () => writeQueue,
+    getRecent: (limit = 20) => recent.slice(0, Math.max(1, Math.min(memCap, Math.floor(Number(limit) || 20)))).map((e) => ({ ...e })),
+    getSummary: () => ({ total: Object.values(counts).reduce((a, b) => a + b, 0), byDecision: { ...counts }, logFile: resolvedLogFile ? path.basename(resolvedLogFile) : '' }),
+  };
+}
