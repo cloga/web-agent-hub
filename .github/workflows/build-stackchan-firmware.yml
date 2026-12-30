@@ -64,6 +64,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_network_alert:
+        description: "Show amber-red LED, sad emotion, bubble, and local alert sound on Wi-Fi disconnect and clear on recovery"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -2019,6 +2024,105 @@ jobs:
               )
               mcp_path.write_text(mcp, encoding="utf-8")
               print("Patched hal_mcp.cpp with dual-mic DOA callback and MCP calibration tools.")
+          PY
+          fi
+
+      - name: Apply optional local network-disconnect alert patch
+        env:
+          ENABLE_NETWORK_ALERT: ${{ github.event.inputs.enable_network_alert }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_NETWORK_ALERT:-true}" = "true" ]; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          fw = Path("/tmp/stackchan/firmware")
+          marker = "STACKCHAN_NETWORK_ALERT_PATCHED"
+
+          # 1. main/hal/board/stackchan_display.cc
+          disp_path = fw / "main/hal/board/stackchan_display.cc"
+          disp = disp_path.read_text(encoding="utf-8")
+          if marker not in disp:
+              m = re.search(
+                  r"([ \t]*GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);\r?\n[ \t]*GetHAL\(\)\.refreshRgb\(\);\r?\n[ \t]*\}\s*else\s*\{\r?\n[ \t]*avatar\.setSpeech\(status\);\r?\n[ \t]*\})",
+                  disp,
+              )
+              if not m:
+                  raise SystemExit("Failed to locate SetStatus() SPEAKING / else branch in stackchan_display.cc")
+              im = re.match(r"^([ \t]*)GetHAL\(\)\.setRgbColor", m.group(1))
+              indent = im.group(1) if im else "        "
+              brace_indent = indent[:-4] if len(indent) >= 4 else ""
+              rep = (
+                  f"{indent}GetHAL().setRgbColor(0, 0, 0, 50);\n"
+                  f"{indent}GetHAL().refreshRgb();\n"
+                  f"{brace_indent}}} else if (strcmp(status, Lang::Strings::ERROR) == 0) {{\n"
+                  f"{indent}/* {marker} */\n"
+                  f"{indent}GetHAL().setRgbColor(0, 168, 36, 0);\n"
+                  f"{indent}GetHAL().refreshRgb();\n"
+                  f"{indent}avatar.setSpeech(status);\n"
+                  f"{brace_indent}}} else {{\n"
+                  f"{indent}avatar.setSpeech(status);\n"
+                  f"{brace_indent}}}"
+              )
+              disp = disp[:m.start()] + rep + disp[m.end():]
+              disp_path.write_text(disp, encoding="utf-8")
+              print("Patched stackchan_display.cc with amber-red LED on ERROR status.")
+
+          # 2. xiaozhi-esp32/main/application.cc
+          app_path = fw / "xiaozhi-esp32/main/application.cc"
+          app = app_path.read_text(encoding="utf-8")
+          if marker not in app:
+              sig = "void Application::HandleNetworkConnectedEvent() {"
+              if sig not in app:
+                  raise SystemExit("Failed to locate HandleNetworkConnectedEvent() in application.cc")
+              app = app.replace(
+                  sig,
+                  f"/* {marker} */\n"
+                  "static bool s_stackchan_net_disconnected_alert = false;\n"
+                  "static int64_t s_stackchan_last_net_alert_sound_us = 0;\n\n"
+                  + sig,
+                  1,
+              )
+              app, n1 = re.subn(
+                  r"(void Application::HandleNetworkConnectedEvent\(\)\s*\{[\s\S]*?display->UpdateStatusBar\(true\);\r?\n)(\})",
+                  r"\1"
+                  "    if (s_stackchan_net_disconnected_alert) {\n"
+                  "        s_stackchan_net_disconnected_alert = false;\n"
+                  "        DismissAlert();\n"
+                  "        audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);\n"
+                  "    }\n"
+                  r"\2",
+                  app,
+                  count=1,
+              )
+              if n1 != 1:
+                  raise SystemExit("Failed to patch HandleNetworkConnectedEvent() epilogue in application.cc")
+              net_disc_block = (
+                  "    if (state != kDeviceStateStarting && state != kDeviceStateWifiConfiguring &&\n"
+                  "        state != kDeviceStateActivating) {\n"
+                  "        s_stackchan_net_disconnected_alert = true;\n"
+                  "        const int64_t now_us = esp_timer_get_time();\n"
+                  "        const bool play_sound = (s_stackchan_last_net_alert_sound_us == 0) ||\n"
+                  "                                (now_us - s_stackchan_last_net_alert_sound_us >= 30LL * 1000 * 1000);\n"
+                  "        if (play_sound) {\n"
+                  "            s_stackchan_last_net_alert_sound_us = now_us;\n"
+                  "        }\n"
+                  + r'        last_error_message_ = "\xe7\xbd\x91\xe7\xbb\x9c\xe5\xb7\xb2\xe6\x96\xad\xe5\xbc\x80\xef\xbc\x8c\xe6\xad\xa3\xe5\x9c\xa8\xe9\x87\x8d\xe8\xbf\x9e\xe2\x80\xa6";' + "\n"
+                  + '        Alert(Lang::Strings::ERROR, last_error_message_.c_str(),\n'
+                  + '              "sad", play_sound ? Lang::Sounds::OGG_EXCLAMATION : std::string_view{});\n'
+                  + "    }\n"
+              )
+              app, n2 = re.subn(
+                  r"(void Application::HandleNetworkDisconnectedEvent\(\)\s*\{[\s\S]*?display->UpdateStatusBar\(true\);\r?\n)(\})",
+                  lambda m: m.group(1) + net_disc_block + m.group(2),
+                  app,
+                  count=1,
+              )
+              if n2 != 1:
+                  raise SystemExit("Failed to patch HandleNetworkDisconnectedEvent() epilogue in application.cc")
+              app_path.write_text(app, encoding="utf-8")
+              print("Patched application.cc with Wi-Fi disconnect/recovery local alert.")
           PY
           fi
 
