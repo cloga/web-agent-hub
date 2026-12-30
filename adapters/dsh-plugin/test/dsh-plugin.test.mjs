@@ -4753,7 +4753,11 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         { serverId: 'workiq', displayName: 'WorkIQ', status: 'auth_required', checkedAt: '2026-04-12T08:00:00.000Z' },
       ],
       fetchImpl: async (url, init) => {
-        apiCalls.push({ url, method: (init && init.method) || 'GET', body: init && init.body ? JSON.parse(init.body) : null });
+        const body = init && init.body ? JSON.parse(init.body) : null;
+        apiCalls.push({ url, method: (init && init.method) || 'GET', body });
+        if (String(url).endsWith('/api/decisions')) {
+          return { ok: true, status: 201, json: async () => ({ ok: true, decision: { decisionId: 'dec_dsh_sm_1', status: 'pending', title: body?.title || '' } }) };
+        }
         return { ok: true, status: 200, json: async () => ({ ok: true, run: { runId: 'smr_1' } }) };
       },
       runner: null,
@@ -4770,8 +4774,16 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
     assert.equal(hbCall.body.mcpServers[0].status, 'auth_required');
 
     // 2. Super Master turn registers get_global_directory, ask_agents, and Phase 1 tools on DSH registry
+    const cordisListeners = new Map();
+    const emitCordis = (event, ...args) => {
+      for (const fn of (cordisListeners.get(event) || [])) fn(...args);
+    };
     const fakeCordisCtx = {
-      on() { return () => {}; },
+      on(event, fn) {
+        if (!cordisListeners.has(event)) cordisListeners.set(event, new Set());
+        cordisListeners.get(event).add(fn);
+        return () => cordisListeners.get(event)?.delete(fn);
+      },
       agents: {
         async create(opts) {
           const tools = {
@@ -4786,12 +4798,17 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
             await opts.setup({ tools });
           }
           let pendingWork = Promise.resolve();
+          const sessionObj = { id: opts.sessionId };
           return {
             agent: {
               tools,
-              session: { id: opts.sessionId },
-              send() {
+              session: sessionObj,
+              inbox: { remove() { return false; } },
+              cancel() {},
+              send(message) {
                 pendingWork = (async () => {
+                  emitCordis('session/event', sessionObj, { type: 'turn/start', data: { turn: 1 } });
+                  emitCordis('session/event', sessionObj, { type: 'user/message', data: message });
                   const dirTool = registeredTools.get('get_global_directory');
                   const askTool = registeredTools.get('ask_agents');
                   const dispatchTool = registeredTools.get('dispatch_task');
@@ -4800,9 +4817,17 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
                   const stopTool = registeredTools.get('stop_task');
                   const verifyTool = registeredTools.get('verify_task');
                   const watchTool = registeredTools.get('manage_watch_batch');
+                  const decisionTool = registeredTools.get('request_human_decision');
                   assert.ok(dirTool && askTool && dispatchTool && statusTool && appendTool && stopTool && verifyTool);
                   assert.ok(watchTool);
+                  assert.ok(decisionTool, 'DSH Super Master must register request_human_decision');
                   await watchTool.execute({ action: 'list' });
+                  await decisionTool.execute({
+                    title: 'DSH Chief L3 确认',
+                    summary: '确认凭据存放方式。',
+                    category: 'design_choice',
+                    options: [{ id: 'ok', label: '确认', style: 'primary' }],
+                  });
                   await dirTool.execute({});
                   await askTool.execute({ targets: ['node-a'], question: '查今天会议', requiredMcp: ['workiq'] });
                   await dispatchTool.execute({ roomId: 'room_proj', title: '查进度', prompt: '核查 PR', targetHostId: 'node-a' });
@@ -4818,6 +4843,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
                   await appendTool.execute({ workOrderId: 'wo_direct_1', content: '补充单测' });
                   await stopTool.execute({ workOrderId: 'wo_direct_1' });
                   await verifyTool.execute({ workOrderId: 'wo_direct_1', verdict: 'verified', evidence: 'commit abc123' });
+                  emitCordis('session/event', sessionObj, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
                 })();
               },
               async whenIdle() { await pendingWork; },
@@ -4832,18 +4858,20 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
     await bridge.handleEnvelope({
       v: '1.0',
       type: 'turn.start',
+      hostId: 'dsh-sm',
       sessionId: 's_super_master_1',
       turnId: 't_sm_1',
       payload: {
         prompt: '我今天有什么紧急工作？',
         isSuperMaster: true,
+        turnProfile: 'super_master_interactive',
         executionMode: 'readonly',
         localEditPolicy: 'orchestrate_only',
         sourceMessageId: 'msg_sm_human_1',
         superMasterSystemPrompt: '你是 Super Master。',
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
       },
-    });
+    }, { fromHub: true });
 
     assert.deepEqual(
       Array.from(registeredTools.keys()).sort(),
@@ -4862,6 +4890,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'manage_watch_batch',
         'music_control',
         'read_session_reference',
+        'request_human_decision',
         'smart_home_control',
         'smart_home_list',
         'stop_task',
@@ -4869,6 +4898,10 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'verify_task',
       ],
     );
+    const dshDecisionCall = apiCalls.find((c) => String(c.url).endsWith('/api/decisions'));
+    assert.ok(dshDecisionCall, 'DSH Chief request_human_decision must POST /api/decisions');
+    assert.equal(dshDecisionCall.body.sessionId, 's_super_master_1');
+    assert.equal(dshDecisionCall.body.sourceTurnId, 't_sm_1');
     assert.ok(apiCalls.some((c) => c.url.includes('/api/super-master/directory')));
     assert.ok(apiCalls.some((c) => c.url.endsWith('/api/sessions/s_super_master_1/watch-batches?sourceMessageId=msg_sm_human_1')));
     const askCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/ask-bounded'));

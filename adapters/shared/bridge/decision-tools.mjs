@@ -2,17 +2,25 @@ export const DECISION_TOOL_NAMES = Object.freeze([
   'request_human_decision',
 ]);
 
+const DECISION_TOOL_DESCRIPTIONS = Object.freeze({
+  direct: 'Record a pending human decision (such as an L3 PR merge approval bound to an exact head SHA, a design/plan confirmation, or a host action confirmation) into the user\'s global Decision Inbox ("待你拍板") so it appears with a global badge and one-click action buttons from any session and automatically wakes this session when clicked. Whenever you pause a turn to ask the user to approve or choose between plans/approaches rather than executing immediately, call this tool with 1-3 concise clickable options (recommended option first with style "primary") instead of leaving the request only in plain chat text.',
+  chief: 'Record a pending human decision into the user\'s global Decision Inbox ("待你拍板") so it appears with a global badge and one-click action buttons from any session and automatically wakes Chief when clicked. Keep L1/L2 engineering work autonomous — NEVER use this for routine L1/L2 choices; ONLY call it when stopping for a genuine L3 boundary or explicit user confirm guard (e.g., new credentials/secrets or storage choice, cloud cost/resources, security/ACL downgrade, product direction choice, or L3 PR merge approval bound to exact headSha). Whenever stopping for such confirmation before dispatching work, call this tool with 1-3 concise clickable options (recommended option first with style "primary") instead of pausing only in plain chat text.',
+  project_lead: 'Record a pending human decision into the user\'s global Decision Inbox ("待你拍板") so it appears with a global badge and one-click action buttons from any session and automatically wakes this Project Lead when clicked. Keep L1/L2 engineering work autonomous — NEVER use this for routine L1/L2 choices; ONLY call it when stopping for a genuine L3 boundary or explicit user confirm guard (e.g., new credentials/secrets, cloud cost/resources, security/ACL downgrade, product direction choice, or L3 PR merge approval bound to exact headSha). Whenever stopping for such confirmation before dispatching work, call this tool with 1-3 concise clickable options (recommended option first with style "primary") instead of pausing only in plain chat text.',
+});
+
 export function buildHumanDecisionTools(bridge, {
   sessionId,
   turnId = '',
   onTool = null,
+  role = 'direct',
 } = {}) {
   const sid = String(sessionId || '').trim();
   const tid = String(turnId || '').trim();
+  const description = DECISION_TOOL_DESCRIPTIONS[role] || DECISION_TOOL_DESCRIPTIONS.direct;
   return [
     {
       name: 'request_human_decision',
-      description: 'Record a pending human decision (such as an L3 PR merge approval bound to an exact head SHA, a design choice, or a host action confirmation) into the user\'s global Decision Inbox ("待你拍板") so it appears with a global badge and one-click action buttons from any session.',
+      description,
       parameters: {
         type: 'object',
         additionalProperties: false,

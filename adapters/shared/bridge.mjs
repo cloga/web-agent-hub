@@ -38,6 +38,7 @@ import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-mast
 import { hostActionMethods } from './bridge/host-action-runner.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildOrdinaryDirectChatTools } from './bridge/chief-handoff.mjs';
+import { buildHumanDecisionTools } from './bridge/decision-tools.mjs';
 import { buildGlobalConnectorTools } from './bridge/device-tools.mjs';
 import { buildGetHostTelemetryTool } from './bridge/host-telemetry.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
@@ -182,7 +183,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.143',
+    version = '0.2.144',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -2901,6 +2902,16 @@ export class WebAgentHubBridge {
         && isSuperMasterTurn && !isLeadTriageTurn && !scopedFollowupRunner) {
         hubTools.push(buildGetHostTelemetryTool(this, { sessionId, onTool: emitTool }));
         hubTools.push(...buildGlobalConnectorTools(this, { sessionId, signal: abortController.signal, onTool: emitTool }));
+        if (env[TRUSTED_SUPER_MASTER_START] === true && !isRelayOnly
+          && (!payload.sessionRole || payload.sessionRole === 'super_master')
+          && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
+          hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'chief' }));
+        }
+      }
+      if (!watchBatchReport && !isRelayOnly && executionMode !== 'no_tools'
+        && isProjectLeadTurn && member.role === 'owner' && projectId && sourceMessageId
+        && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
+        hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'project_lead' }));
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, buildGetHostTelemetryTool }));

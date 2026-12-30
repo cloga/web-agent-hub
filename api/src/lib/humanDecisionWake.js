@@ -152,10 +152,78 @@ async function detectQueuedOrDispatched(store, sessionId, memberId, clientItemId
   return null;
 }
 
+const MAX_ROLLOVER_HOPS = 8;
+
+function normalizedRolloverRole(session) {
+  const role = String(session?.sessionRole || '').trim();
+  if (role) return role;
+  return session?.isSuperMaster ? 'super_master' : '';
+}
+
+function matchesRolloverLineage(origin, candidate) {
+  if (!origin || !candidate || candidate.hidden) return false;
+  if (!origin.memberId || candidate.memberId !== origin.memberId) return false;
+  if (Boolean(origin.isSuperMaster) !== Boolean(candidate.isSuperMaster)) return false;
+  const originRole = normalizedRolloverRole(origin);
+  const candidateRole = normalizedRolloverRole(candidate);
+  if (originRole !== candidateRole || READONLY_INTERNAL_ROLES.has(originRole)) return false;
+  if ((origin.projectId || '') !== (candidate.projectId || '')) return false;
+  if (!origin.isSuperMaster && originRole !== PROJECT_COORDINATOR_ROLE) {
+    const originRoot = origin.phaseRootSessionId || origin.sessionId;
+    const candidateRoot = candidate.phaseRootSessionId || candidate.sessionId;
+    if (!originRoot || originRoot !== candidateRoot) return false;
+  }
+  return true;
+}
+
+async function resolveLiveWakeTarget(store, sourceSessionId, initialSession) {
+  if (!initialSession) return { session: null, sessionId: sourceSessionId, rolledOver: false };
+  if (!initialSession.archivedAt && !initialSession.rolloverTargetId) {
+    return { session: initialSession, sessionId: sourceSessionId, rolledOver: false };
+  }
+  if (typeof store?.getSession !== 'function') {
+    return { session: initialSession, sessionId: sourceSessionId, rolledOver: false };
+  }
+  const visited = new Set([sourceSessionId]);
+  let cur = initialSession;
+  for (let hop = 0; hop < MAX_ROLLOVER_HOPS; hop += 1) {
+    const nextId = String(cur.nextSessionId || cur.rolloverTargetId || '').trim();
+    if (!nextId || visited.has(nextId)) break;
+    visited.add(nextId);
+    const next = await store.getSession(nextId).catch(() => null);
+    if (!matchesRolloverLineage(initialSession, next)) break;
+    cur = next;
+    if (!cur.archivedAt && !cur.rolloverTargetId) {
+      return { session: cur, sessionId: cur.sessionId, rolledOver: true };
+    }
+  }
+  return { session: initialSession, sessionId: sourceSessionId, rolledOver: false };
+}
+
 async function detectAcrossSourceAndSuccessor(store, sourceSessionId, latestSource, memberId, clientItemId) {
   const candidates = [];
-  for (const sid of [sourceSessionId, latestSource?.nextSessionId, latestSource?.rolloverTargetId]) {
-    if (sid && !candidates.includes(sid)) candidates.push(sid);
+  const visited = new Set();
+  const pushId = (sid) => {
+    const clean = String(sid || '').trim();
+    if (clean && !visited.has(clean)) {
+      visited.add(clean);
+      candidates.push(clean);
+    }
+  };
+  pushId(sourceSessionId);
+  if (latestSource && typeof store?.getSession === 'function') {
+    let cur = latestSource;
+    for (let hop = 0; hop < MAX_ROLLOVER_HOPS; hop += 1) {
+      const nextId = String(cur.nextSessionId || cur.rolloverTargetId || '').trim();
+      if (!nextId || visited.has(nextId)) break;
+      const next = await store.getSession(nextId).catch(() => null);
+      if (!matchesRolloverLineage(latestSource, next)) break;
+      pushId(nextId);
+      cur = next;
+    }
+  } else {
+    pushId(latestSource?.nextSessionId);
+    pushId(latestSource?.rolloverTargetId);
   }
   for (const sid of candidates) {
     const detected = await detectQueuedOrDispatched(store, sid, memberId, clientItemId, null);
@@ -256,9 +324,15 @@ async function wakeOrWriteBackDecisionSource({
     };
   }
 
-  const session = typeof store.getSession === 'function'
+  const rawSourceSession = typeof store.getSession === 'function'
     ? await store.getSession(item.sourceSessionId).catch(() => null)
     : null;
+  const isLiveHookOnly = Boolean(item.approvalId || (item.questionId && !item.questionTimedOut && questionDispatched));
+  const resolvedTarget = isLiveHookOnly
+    ? { session: rawSourceSession, sessionId: item.sourceSessionId, rolledOver: false }
+    : await resolveLiveWakeTarget(store, item.sourceSessionId, rawSourceSession);
+  const session = resolvedTarget.session;
+  const wakeSessionId = resolvedTarget.sessionId || item.sourceSessionId;
   if (!session || session.archivedAt) {
     const archivedStatus = item.approvalId
       ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
@@ -283,7 +357,7 @@ async function wakeOrWriteBackDecisionSource({
   if (item.approvalId || isLiveQuestionHandled || item.status === 'dismissed') {
     const writeBackOk = skipPassiveFallback
       ? false
-      : await appendPassiveWriteBack(store, session, member, item.sourceSessionId, passiveContent);
+      : await appendPassiveWriteBack(store, session, member, wakeSessionId, passiveContent);
     const sessionWakeStatus = item.approvalId
       ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
       : (isLiveQuestionHandled ? 'question_dispatched' : (writeBackOk ? 'dismissed' : 'skipped'));
@@ -313,7 +387,7 @@ async function wakeOrWriteBackDecisionSource({
       {
         method: 'POST',
         headers: request.headers,
-        params: { sessionId: item.sourceSessionId },
+        params: { sessionId: wakeSessionId },
       },
       {
         prompt: wakeContent,
@@ -337,7 +411,7 @@ async function wakeOrWriteBackDecisionSource({
         sessionWakeStatus: dispatched ? 'dispatched' : 'queued',
       };
     }
-    const targetSessionId = body.sessionId || item.sourceSessionId;
+    const targetSessionId = body.sessionId || wakeSessionId;
     const detected = await detectQueuedOrDispatched(store, targetSessionId, member.memberId, clientItemId, body);
     if (detected?.status === 'queued') {
       return {
@@ -380,12 +454,12 @@ async function wakeOrWriteBackDecisionSource({
         sessionWakeStatus: 'dispatched',
       };
     }
-    const latestSourceOnOk = typeof store.getSession === 'function'
-      ? await store.getSession(item.sourceSessionId).catch(() => null)
+    const latestTargetOnOk = typeof store.getSession === 'function'
+      ? await store.getSession(wakeSessionId).catch(() => null)
       : null;
     const writeBackOk = skipPassiveFallback
       ? true
-      : await appendPassiveWriteBack(store, latestSourceOnOk, member, item.sourceSessionId, passiveContent);
+      : await appendPassiveWriteBack(store, latestTargetOnOk, member, wakeSessionId, passiveContent);
     return {
       writeBackOk,
       turnDispatched: false,
@@ -396,14 +470,14 @@ async function wakeOrWriteBackDecisionSource({
     };
   }
 
-  // Re-read source session after wake attempt (coordinator rollover may have archived source and enqueued on successor).
-  const latestSource = typeof store.getSession === 'function'
-    ? await store.getSession(item.sourceSessionId).catch(() => null)
+  // Re-read target session after wake attempt (coordinator rollover may have archived target and enqueued on successor).
+  const latestTarget = typeof store.getSession === 'function'
+    ? await store.getSession(wakeSessionId).catch(() => null)
     : null;
   const partial = await detectAcrossSourceAndSuccessor(
     store,
-    item.sourceSessionId,
-    latestSource,
+    wakeSessionId,
+    latestTarget,
     member.memberId,
     clientItemId,
   );
@@ -459,7 +533,7 @@ async function wakeOrWriteBackDecisionSource({
 
   const writeBackOk = skipPassiveFallback
     ? true
-    : await appendPassiveWriteBack(store, latestSource, member, item.sourceSessionId, passiveContent);
+    : await appendPassiveWriteBack(store, latestTarget, member, wakeSessionId, passiveContent);
   return {
     writeBackOk,
     turnDispatched: false,

@@ -111,7 +111,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(trusted.systemPrompt, 'Scoped Owner policy');
     const scopedTools = ['append_task', 'ask_agents', 'dispatch_task', 'get_github_auth_status', 'get_project_directory',
       'get_task_status', 'list_repo_pull_requests', 'manage_task_followup', 'manage_watch_batch',
-      'read_session_reference', 'stop_task'];
+      'read_session_reference', 'request_human_decision', 'stop_task'];
     assert.deepEqual(trusted.hubTools.map((tool) => tool.name).sort(), scopedTools);
     assert.ok(!untrusted.hubTools.some((tool) => scopedTools.includes(tool.name)));
     assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
