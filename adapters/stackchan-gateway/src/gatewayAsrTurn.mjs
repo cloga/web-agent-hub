@@ -1,6 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { parseSpeechVoiceCommand } from './speech.mjs';
-import { classifySpeechError, formatTurnError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { classifySpeechError, formatTurnError, syncDiagnosticsLastError, toStreamError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
@@ -9,6 +9,7 @@ import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemet
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
+import { createThinkingProgressTracker } from './thinkingProgress.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
@@ -18,22 +19,6 @@ import {
   dispatchTurnWithPhaseFollow,
   maybeAutoRolloverAfterTurn,
 } from './voiceCommands.mjs';
-
-function toStreamError(err, res, fallbackProvider) {
-  if (err instanceof Error) {
-    if (!err.provider && fallbackProvider) err.provider = fallbackProvider;
-    return err;
-  }
-  const detail = String(res?.error || res?.reason || err || 'Streaming ASR failed').trim();
-  const e = new Error(detail);
-  const code = String(res?.errorCode || res?.code || '').trim();
-  if (code) e.code = code;
-  if (res?.status !== undefined && res?.status !== null && Number.isFinite(Number(res.status))) e.status = Number(res.status);
-  if (res?.upstreamStatus !== undefined && res?.upstreamStatus !== null && Number.isFinite(Number(res.upstreamStatus))) e.upstreamStatus = Number(res.upstreamStatus);
-  if (res?.hint) e.hint = String(res.hint);
-  e.provider = String(res?.provider || fallbackProvider || '').trim().toLowerCase().replace(/-ws$/, '');
-  return e;
-}
 
 function isEmptyStreamSilence(res, err) {
   if (err || !res) return false;
@@ -395,8 +380,11 @@ export function createGatewayAsrTurnHandler({
     let resolvedTranscript = '';
     let continuationTriggered = false;
     let cueHandle = null;
+    let thinkingProgress = null;
     let effectiveAsrSession = asrSession;
     const stopActiveCue = async () => {
+      thinkingProgress?.stop?.();
+      thinkingProgress = null;
       if (!cueHandle) return;
       const h = cueHandle;
       cueHandle = null;
@@ -452,6 +440,8 @@ export function createGatewayAsrTurnHandler({
           const activeCue = cueHandle;
           cueHandle = null;
           activeCue?.cancel?.();
+          thinkingProgress?.stop?.();
+          thinkingProgress = null;
           device.activeTurnAbort = null;
           device.activeTurnSessionId = ''; device.activeTurnId = '';
           abortController.abort(new Error('User continued speaking'));
@@ -661,11 +651,12 @@ export function createGatewayAsrTurnHandler({
 
       clearStaleWerewolfUi();
       hardwareCtrl.setFeedbackState(device, 'thinking');
-      stage.updateSubtitle({ author: 'StackChan', text: '正在思考…', emotion: 'thinking', session: sessionRouter.getActiveSession() });
       const keyframes = visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
       const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript, deepModel });
       const agentDispatchAt = Date.now();
+      thinkingProgress = createThinkingProgressTracker({ device, hardwareCtrl, stage, sessionRouter, startedAt: agentDispatchAt, shouldSuppressHardware: () => Boolean(cueHandle?.fired?.()), logger });
+      thinkingProgress.start();
       currentTurnSessionId = resolved.sessionId || '';
       currentTurnHostId = cb?.hostId || '';
       if (resolved.sessionId && typeof hubClient?.prewarmPubSub === 'function') {
@@ -716,11 +707,10 @@ export function createGatewayAsrTurnHandler({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
-        onBeforeFirstSpeech: async () => { if (cueHandle) await stopActiveCue(); },
+        onBeforeFirstSpeech: async () => { await stopActiveCue(); },
         onToolEvent: (ev) => {
           cueHandle?.triggerToolCue?.(ev);
-          const label = String(ev?.label || '').trim();
-          if (label) stage.updateSubtitle({ author: 'StackChan', text: label, emotion: 'thinking', session: sessionRouter.getActiveSession() });
+          thinkingProgress?.onToolEvent?.(ev);
         },
         logger, agentDispatchAt,
       });
@@ -732,7 +722,7 @@ export function createGatewayAsrTurnHandler({
         const detailedReason = silentReason ? `${baseSilentReason}: ${silentReason}` : baseSilentReason;
         ambientGate?.recordAgentSilent?.(device.id, { transcript, reason: detailedReason, speaker: speakerMatch?.speakerName || '' });
         resetIfOwner();
-        if (cueHandle) await stopActiveCue();
+        await stopActiveCue();
         recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: detailedReason, transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('silent', detailedReason, { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);

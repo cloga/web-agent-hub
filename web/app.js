@@ -5025,6 +5025,10 @@
     const duration = status.querySelector('[data-live-wait-duration]');
     if (duration.textContent !== elapsed) duration.textContent = elapsed;
     duration.hidden = !elapsed;
+    window.HubExecutionTrace?.syncLiveStatusProgress?.(status, {
+      stream, hostOnline: host?.online !== false, hasPendingGate: phase === '等待审批' || phase === '等待回答',
+      waiting, waitingVisual, now, formatTurnDuration,
+    });
     const freshness = status.querySelector('[data-live-freshness]');
     if (freshness) {
       const silentMs = !waiting && !stream.queued && phase !== '等待审批' && phase !== '等待回答'

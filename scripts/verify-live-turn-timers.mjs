@@ -219,6 +219,9 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
           if (room) check(duration(bubble(finishedPeer.content)) === '1s', 'an independently finished participant retains its measured duration');
           check(status().includes('进行中') && status().includes('1 项运行中') && !status().includes('complete'),
             'one of two same-name calls is still running; observed: ' + status());
+          const latestStepEl = live?.querySelector('[data-live-latest-step]');
+          check(Boolean(latestStepEl && !latestStepEl.hidden && latestStepEl.textContent.includes('read')),
+            'live status inlines the latest execution step; observed: ' + (latestStepEl?.textContent || ''));
           const trace = live?.querySelector('details.activity-trace');
           check(trace && live.querySelectorAll('details.activity-trace').length === 1
             && live?.querySelectorAll('.turn-elapsed.is-live').length === 1, 'one trace and one live timer');
