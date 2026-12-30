@@ -1,6 +1,6 @@
 'use strict';
 
-const { sanitizeLatencySeries, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
+const { sanitizeLatencySeries, sanitizePlaybackPause, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
@@ -145,6 +145,7 @@ function sanitizeDeviceTelemetry(raw) {
         ...(lt.ttsMuted === true ? { ttsMuted: true } : {}),
         ...(ttsUnderruns !== null ? { ttsUnderruns } : {}),
         ...(ttsMaxGapMs !== null ? { ttsMaxGapMs } : {}),
+        ...sanitizePlaybackPause(lt),
         ...(toolCalls !== null ? { toolCalls } : {}),
         ...(typeof lt.streamed === 'boolean' ? { streamed: lt.streamed } : {}),
         ...(spokenSentences !== null ? { spokenSentences } : {}),

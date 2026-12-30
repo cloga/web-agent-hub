@@ -4,6 +4,10 @@ const MAX_STORED_E2E_HISTORY = 50;
 const RECENT_SUMMARY_LIMIT = 8;
 const ALLOWED_PRESETS = new Set(['fast', 'balanced', 'deep']);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const PAUSE_DIAGNOSES = new Set(['smooth', 'gen_wait_tool', 'gen_wait_llm', 'playback_synth_gap', 'playback_underrun', 'mixed']);
+const SUPPRESSION_REASONS = new Set(['', 'tool', 'epoch_reset', 'missed_prefix', 'no_delta']);
+const PAUSE_SERIES = ['preTtsWaitMs', 'ttsSentenceFirstMaxMs', 'ttsMaxInterSentenceGapMs'];
+const PAUSE_COUNTS = ['streamSuppressedCount', 'streamSuppressedByToolCount', 'streamSuppressCount', 'playbackStallCount', 'ttsPrefetchCount', 'ttsPrefetchHits'];
 
 function isPlainObjectLocal(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -68,6 +72,45 @@ function sanitizeLatencySeries(raw) {
   };
 }
 
+function sanitizePlaybackPause(raw) {
+  const metrics = {};
+  const integer = (value, cap) => typeof value === 'number' ? sanitizeBoundedNonNegInt(value, cap) : null;
+  for (const key of [...PAUSE_SERIES, 'fallbackSynthWaitMs', 'ttsTotalInterSentenceGapMs', 'interSentenceSynthWaitMaxMs', 'interSentenceLlmWaitMaxMs']) {
+    const value = integer(raw[key], 3_600_000);
+    if (value !== null) metrics[key] = value;
+  }
+  for (const key of ['ttsPrefetchCount', 'ttsPrefetchHits', 'streamSuppressCount']) {
+    const value = integer(raw[key], 10_000);
+    if (value !== null) metrics[key] = value;
+  }
+  for (const key of ['sentenceFirstWaitMs', 'interSentenceGapsMs']) {
+    if (Array.isArray(raw[key])) metrics[key] = raw[key].slice(0, 12).map((v) => integer(v, 3_600_000)).filter((v) => v !== null);
+  }
+  for (const key of ['streamSuppressed', 'streamSuppressedByTool']) {
+    if (typeof raw[key] === 'boolean') metrics[key] = raw[key];
+  }
+  if (SUPPRESSION_REASONS.has(raw.streamSuppressReason)) metrics.streamSuppressReason = raw.streamSuppressReason;
+  if (PAUSE_DIAGNOSES.has(raw.pauseDiagnosis)) metrics.pauseDiagnosis = raw.pauseDiagnosis;
+  return metrics;
+}
+
+function sanitizePauseSummary(raw) {
+  const summary = {};
+  for (const key of PAUSE_COUNTS) {
+    const value = typeof raw[key] === 'number' ? sanitizeBoundedNonNegInt(raw[key]) : null;
+    if (value !== null) summary[key] = value;
+  }
+  if (isPlainObjectLocal(raw.pauseBreakdown)) {
+    summary.pauseBreakdown = {};
+    for (const key of PAUSE_DIAGNOSES) {
+      const value = raw.pauseBreakdown[key];
+      const count = typeof value === 'number' ? sanitizeBoundedNonNegInt(value) : null;
+      if (count !== null) summary.pauseBreakdown[key] = count;
+    }
+  }
+  return summary;
+}
+
 function sanitizeE2eRecentRecord(raw) {
   if (!isPlainObjectLocal(raw)) return null;
   const errText = cleanText(raw.error, 120);
@@ -100,6 +143,7 @@ function sanitizeE2eRecentRecord(raw) {
     ...(raw.ttsMuted === true ? { ttsMuted: true } : {}),
     ...(sanitizeBoundedNonNegInt(raw.ttsUnderruns, 10_000) !== null ? { ttsUnderruns: sanitizeBoundedNonNegInt(raw.ttsUnderruns, 10_000) } : {}),
     ...(sanitizeBoundedNonNegInt(raw.ttsMaxGapMs, 3_600_000) !== null ? { ttsMaxGapMs: sanitizeBoundedNonNegInt(raw.ttsMaxGapMs, 3_600_000) } : {}),
+    ...sanitizePlaybackPause(raw),
     streamed: Boolean(raw.streamed),
     spokenSentences: sanitizeBoundedNonNegInt(raw.spokenSentences, 1000) ?? 0,
     ttfaMs: sanitizeBoundedNonNegInt(raw.ttfaMs, 3_600_000),
@@ -118,6 +162,7 @@ function sanitizeE2eTelemetry(raw) {
     ttsFirstMs: sanitizeLatencySeries(seriesRaw.ttsFirstMs),
     ttfaMs: sanitizeLatencySeries(seriesRaw.ttfaMs),
     totalMs: sanitizeLatencySeries(seriesRaw.totalMs),
+    ...Object.fromEntries(PAUSE_SERIES.map((key) => [key, sanitizeLatencySeries(seriesRaw[key])])),
   };
   const byModel = {};
   if (isPlainObjectLocal(raw.byModel)) {
@@ -183,6 +228,8 @@ function sanitizeE2eTelemetry(raw) {
     failed: sanitizeBoundedNonNegInt(raw.failed) ?? 0,
     streamedCount: sanitizeBoundedNonNegInt(raw.streamedCount) ?? 0,
     toolTurnCount: sanitizeBoundedNonNegInt(raw.toolTurnCount) ?? 0,
+    ...sanitizePauseSummary(raw),
+    ...(isPlainObjectLocal(raw.lastTurn) ? { lastTurn: sanitizeE2eRecentRecord(raw.lastTurn) } : {}),
     series,
     byModel,
     byTtsProvider,
@@ -210,7 +257,9 @@ function mergeE2eHistory(existingHistory, incomingRecords, { cap = MAX_STORED_E2
     for (const raw of list) {
       const rec = sanitizeE2eRecentRecord(raw);
       if (!rec || !rec.ts) continue;
-      byKey.set(buildE2eDedupKey(rec), rec);
+      const key = buildE2eDedupKey(rec);
+      const previous = byKey.get(key);
+      byKey.set(key, previous ? { ...sanitizePlaybackPause(previous), ...rec } : rec);
     }
   };
   ingest(existingHistory);
@@ -231,6 +280,8 @@ function summarizeE2eHistory(history) {
   let failedCount = 0;
   let streamedCount = 0;
   let toolTurnCount = 0;
+  const pauseBreakdown = {};
+  const pauseCounts = Object.fromEntries(PAUSE_COUNTS.map((key) => [key, 0]));
   const denoiseList = [];
   const sttList = [];
   const agentTtftList = [];
@@ -247,6 +298,13 @@ function summarizeE2eHistory(history) {
     else failedCount += 1;
     if (item.streamed) streamedCount += 1;
     if (typeof item.toolCalls === 'number' && item.toolCalls > 0) toolTurnCount += 1;
+    if (item.streamSuppressed === true) pauseCounts.streamSuppressedCount += 1;
+    if (item.streamSuppressedByTool === true) pauseCounts.streamSuppressedByToolCount += 1;
+    for (const key of ['streamSuppressCount', 'ttsPrefetchCount', 'ttsPrefetchHits']) pauseCounts[key] += item[key] ?? 0;
+    if (PAUSE_DIAGNOSES.has(item.pauseDiagnosis)) {
+      pauseBreakdown[item.pauseDiagnosis] = (pauseBreakdown[item.pauseDiagnosis] ?? 0) + 1;
+      if (item.pauseDiagnosis === 'mixed' || item.pauseDiagnosis.startsWith('playback_')) pauseCounts.playbackStallCount += 1;
+    }
 
     if (item.denoiseMs !== null && item.denoiseMs !== undefined) denoiseList.push(item.denoiseMs);
     if (item.sttMs !== null && item.sttMs !== undefined) sttList.push(item.sttMs);
@@ -347,7 +405,10 @@ function summarizeE2eHistory(history) {
     failed: failedCount,
     streamedCount,
     toolTurnCount,
+    ...pauseCounts,
+    pauseBreakdown,
     series: {
+      ...Object.fromEntries(PAUSE_SERIES.map((key) => [key, summarizeLatencySeries(entries.map((item) => item[key]))])),
       denoiseMs: summarizeLatencySeries(denoiseList),
       sttMs: summarizeLatencySeries(sttList),
       agentTtftMs: summarizeLatencySeries(agentTtftList),
@@ -359,6 +420,7 @@ function summarizeE2eHistory(history) {
     byModel,
     byTtsProvider,
     byPreset,
+    lastTurn: entries.at(-1),
     recent: entries.slice(-RECENT_SUMMARY_LIMIT).reverse(),
   };
 }
@@ -392,6 +454,7 @@ function buildLastTurnFromE2eRecord(rec) {
     ...(rec.ttsMuted === true ? { ttsMuted: true } : {}),
     ...(rec.ttsUnderruns !== null && rec.ttsUnderruns !== undefined ? { ttsUnderruns: rec.ttsUnderruns } : {}),
     ...(rec.ttsMaxGapMs !== null && rec.ttsMaxGapMs !== undefined ? { ttsMaxGapMs: rec.ttsMaxGapMs } : {}),
+    ...sanitizePlaybackPause(rec),
     ...(rec.toolCalls !== null && rec.toolCalls !== undefined ? { toolCalls: rec.toolCalls } : {}),
     streamed: Boolean(rec.streamed),
     spokenSentences: rec.spokenSentences ?? 0,
@@ -430,7 +493,7 @@ function mergeEffectiveTelemetry(liveTelemetry, effectiveE2e) {
   const liveLastMs = Date.parse(liveLast?.updatedAt || '') || 0;
   const lastTurn = (!liveLast || latestRecMs > liveLastMs)
     ? (buildLastTurnFromE2eRecord(latestRec) || liveLast)
-    : liveLast;
+    : latestRecMs === liveLastMs ? { ...sanitizePlaybackPause(latestRec), ...liveLast } : liveLast;
   return {
     turns: Math.max(liveTelemetry?.turns ?? 0, effectiveE2e.total),
     sttErrors: liveTelemetry?.sttErrors ?? 0,
@@ -455,6 +518,7 @@ module.exports = {
   RECENT_SUMMARY_LIMIT,
   summarizeLatencySeries,
   sanitizeLatencySeries,
+  sanitizePlaybackPause,
   sanitizeE2eRecentRecord,
   sanitizeE2eTelemetry,
   buildE2eDedupKey,

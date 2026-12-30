@@ -14,6 +14,20 @@
   }
 
   const PRESET_LABELS = { fast: '快速', balanced: '均衡', deep: '深入思考', custom: '自定义' };
+  const PAUSE_LABELS = new Map([
+    ['smooth', '播报流畅'],
+    ['gen_wait_tool', '等生成（工具抑制流式）'],
+    ['gen_wait_llm', '等生成（模型出句慢）'],
+    ['playback_synth_gap', '播放中卡顿（句间合成等待）'],
+    ['playback_underrun', '播放中卡顿（音频欠载）'],
+    ['mixed', '混合原因（等生成与播放卡顿）'],
+  ]);
+
+  function formatPrefetch(stats) {
+    const { ttsPrefetchCount: count, ttsPrefetchHits: hits } = stats;
+    if (!(count > 0) || typeof hits !== 'number') return '—';
+    return `${Math.round((hits / count) * 100)}%（${hits}/${count}）`;
+  }
   function formatPresetLabel(value) {
     const raw = String(value || '').trim().toLowerCase();
     return PRESET_LABELS[raw] || (String(value || '').trim() || '自定义');
@@ -656,6 +670,7 @@
         lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
+        PAUSE_LABELS.get(lt.pauseDiagnosis),
         lt.ttsMuted === true ? '播报音量 0% · 无声' : '',
         typeof lt.toolCalls === 'number' && lt.toolCalls > 0 ? `工具 ${lt.toolCalls}` : '',
         lt.updatedAt ? formatShortTime(lt.updatedAt) : '',
@@ -670,6 +685,17 @@
         makeStatTile('首音 TTFA', formatMs(lt.ttfaMs), lt.spokenSentences ? `${lt.spokenSentences} 句` : ''),
         makeStatTile('端到端总计', formatMs(lt.totalMs), lt.ok ? '成功' : '异常'),
       );
+      if (PAUSE_LABELS.has(lt.pauseDiagnosis)) {
+        grid.append(
+          makeStatTile('播前等待', formatMs(lt.preTtsWaitMs), lt.fallbackSynthWaitMs != null ? `回退首包 ${formatMs(lt.fallbackSynthWaitMs)}` : ''),
+          makeStatTile('每句首包最大等待', formatMs(lt.ttsSentenceFirstMaxMs)),
+          makeStatTile('句间最大静音', formatMs(lt.ttsMaxInterSentenceGapMs), lt.ttsMaxInterSentenceGapMs != null
+            ? `等模型 ${formatMs(lt.interSentenceLlmWaitMaxMs)} · 等合成 ${formatMs(lt.interSentenceSynthWaitMaxMs)}` : ''),
+          makeStatTile('音频欠载', lt.ttsUnderruns != null ? `${lt.ttsUnderruns} 次` : '—'),
+          makeStatTile('工具抑制流式', lt.streamSuppressedByTool ? `${lt.streamSuppressCount ?? 0} 次抑制` : '否'),
+          makeStatTile('句间预取命中率', formatPrefetch(lt)),
+        );
+      }
       appendSec('最近一轮全链路拆解', metaBadges.join(' · '), grid);
     }
 
@@ -679,6 +705,20 @@
         ['ASR P50/P90', e2e.series.sttMs], ['Agent 首字', e2e.series.agentTtftMs], ['Agent 总计', e2e.series.agentTotalMs],
         ['TTS 首音', e2e.series.ttsFirstMs], ['首音 TTFA', e2e.series.ttfaMs], ['端到端总计', e2e.series.totalMs],
       ]) grid.appendChild(makeStatTile(label, formatP50P90(series), `n=${series?.count ?? 0}`));
+      const pauses = [...PAUSE_LABELS].filter(([key]) => e2e.pauseBreakdown?.[key] > 0);
+      if (pauses.length > 0) {
+        for (const [label, series] of [
+          ['播前等待', e2e.series.preTtsWaitMs],
+          ['每句首包最大等待', e2e.series.ttsSentenceFirstMaxMs],
+          ['句间最大静音', e2e.series.ttsMaxInterSentenceGapMs],
+        ]) grid.appendChild(makeStatTile(label, formatP50P90(series), `n=${series?.count ?? 0}`));
+        grid.append(
+          makeStatTile('工具抑制流式', `${e2e.streamSuppressedByToolCount ?? 0} 轮`, `共抑制 ${e2e.streamSuppressedCount ?? 0} 轮 / ${e2e.streamSuppressCount ?? 0} 次`),
+          makeStatTile('句间预取命中率', formatPrefetch(e2e)),
+          makeStatTile('播放中卡顿', `${e2e.playbackStallCount ?? 0} 轮`),
+        );
+        for (const [key, label] of pauses) grid.appendChild(makeStatTile(label, `${e2e.pauseBreakdown[key]} 轮`));
+      }
       appendSec('全链路统计（P50 / P90）', `成功 ${e2e.ok}/${e2e.total} · 流式 ${e2e.streamedCount || 0} · 工具轮 ${e2e.toolTurnCount || 0}`, grid);
     }
 
@@ -745,6 +785,10 @@
         const presetTag = r.speedPreset ? `[${formatPresetLabel(r.speedPreset)}] ` : '';
         const left = `${formatShortTime(r.ts)} · ${presetTag}${formatEngineLabel(r.asrProvider)} → ${r.model || 'default'} → ${formatEngineLabel(r.ttsProvider)}`;
         list.appendChild(makeRow(left, [
+          PAUSE_LABELS.get(r.pauseDiagnosis),
+          r.preTtsWaitMs != null ? `播前 ${formatMs(r.preTtsWaitMs)}` : '',
+          r.ttsMaxInterSentenceGapMs != null ? `句间静音 ${formatMs(r.ttsMaxInterSentenceGapMs)}` : '',
+          PAUSE_LABELS.has(r.pauseDiagnosis) && r.ttsUnderruns != null ? `欠载 ${r.ttsUnderruns} 次` : '',
           `ASR ${formatMs(r.sttMs)}`,
           r.agentTotalMs !== null && r.agentTotalMs !== undefined ? `Agent ${formatMs(r.agentTotalMs)}` : '',
           r.ttfaMs !== null && r.ttfaMs !== undefined ? `TTFA ${formatMs(r.ttfaMs)}` : '',

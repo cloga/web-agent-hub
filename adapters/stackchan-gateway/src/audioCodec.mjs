@@ -435,13 +435,21 @@ export function createDownlinkPacer({
   let maxGapMs = 0;
   let lastEmitAt = null;
 
-  const isUnderrun = (now = nowImpl()) => Boolean(
-    pacing && windowStart !== null && windowSent > 0 && now >= windowStart + windowSent * safeFrameMs,
-  );
+  const getPlayoutHorizonMs = () => windowStart === null || windowSent === 0
+    ? null : windowStart + windowSent * safeFrameMs;
+  const isUnderrun = (now = nowImpl()) => {
+    const horizon = getPlayoutHorizonMs();
+    return horizon !== null && now >= horizon;
+  };
 
   return {
     get totalSent() { return totalSent; },
     isUnderrun,
+    getPlayoutHorizonMs,
+    getRemainingBufferMs(now = nowImpl()) {
+      const horizon = getPlayoutHorizonMs();
+      return horizon === null ? 0 : Math.max(0, horizon - now);
+    },
     getStats() {
       return { totalSent, underruns, maxGapMs };
     },
@@ -541,6 +549,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
   pacing = true,
   prebufferFrames = DEFAULT_PREBUFFER_FRAMES,
   expectedAudioEpoch = null,
+  onFirstPacket = null,
   sleepImpl = defaultSleep,
   nowImpl = Date.now,
 } = {}) {
@@ -579,6 +588,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
         if (isStaleOrAborted() || device.conn.readyState !== 'open') break;
         sendPacket(packets[i]);
         sent += 1;
+        if (sent === 1) onFirstPacket?.(nowImpl());
       }
       if (shouldDrain && sent > 0 && !isStaleOrAborted() && device.conn.readyState === 'open') {
         await activePacer.drain(signal);
@@ -589,6 +599,7 @@ export async function sendDownlinkAudio(device, audioBuffer, {
 
   if (isStaleOrAborted() || device.conn.readyState !== 'open') return 0;
   sendPacket(buf);
+  onFirstPacket?.(nowImpl());
   return 1;
 }
 

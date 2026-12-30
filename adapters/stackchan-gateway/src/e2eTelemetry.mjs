@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeDenoiseMetrics } from './asrTelemetry.mjs';
 import { resolveTelemetryPresetKey } from './speedPresets.mjs';
+import { normalizePlaybackPause, PAUSE_SERIES, summarizePlaybackPause } from './playbackPause.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const RECENT_SUMMARY_LIMIT = 8;
@@ -77,6 +78,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     ...(raw.ttsMuted === true ? { ttsMuted: true } : {}),
     ttsUnderruns: toFiniteNonNeg(raw.ttsUnderruns),
     ttsMaxGapMs: toFiniteNonNeg(raw.ttsMaxGapMs),
+    ...normalizePlaybackPause(raw),
     streamed: Boolean(raw.streamed),
     spokenSentences: toFiniteNonNeg(raw.spokenSentences) ?? 0,
     sentPackets: toFiniteNonNeg(raw.sentPackets) ?? 0,
@@ -342,8 +344,10 @@ export function createE2eTelemetryStore({
       failed: failedCount,
       streamedCount,
       toolTurnCount,
+      ...summarizePlaybackPause(entries),
       logFile: resolvedLogFile || null,
       series: {
+        ...Object.fromEntries(PAUSE_SERIES.map((key) => [key, summarizeLatencySeries(entries.map((item) => item[key]))])),
         denoiseMs: summarizeLatencySeries(denoiseList),
         sttMs: summarizeLatencySeries(sttList),
         agentTtftMs: summarizeLatencySeries(agentTtftList),
@@ -396,9 +400,9 @@ export function recordGatewayE2eTurn(store, {
 } = {}) {
   const now = nowImpl();
   const totalMs = turnStartedAt > 0 ? Math.max(0, now - turnStartedAt) : null;
-  const firstAudioAt = Number(turnMetrics?.firstAudioAt);
-  const ttfaMs = turnStartedAt > 0 && Number.isFinite(firstAudioAt) && firstAudioAt >= turnStartedAt
-    ? Math.max(0, firstAudioAt - turnStartedAt)
+  const firstOutputAt = turnMetrics?.firstAudioAt ?? turnMetrics?.firstSubtitleAt;
+  const ttfaMs = turnStartedAt > 0 && Number.isFinite(firstOutputAt) && firstOutputAt >= turnStartedAt
+    ? Math.max(0, firstOutputAt - turnStartedAt)
     : null;
   const usedAsr = cleanStr(asrTurnSummary?.asrProvider || sttResult?.provider || speechProvider?.getLastAsrProvider?.() || speechProvider?.getAsrProvider?.(), 40);
   const usedTts = cleanStr(speechProvider?.getLastTtsProvider?.() || speechProvider?.getTtsProvider?.(), 40);
@@ -461,6 +465,7 @@ export function recordGatewayE2eTurn(store, {
     streamed: Boolean(turnMetrics?.streamed),
     spokenSentences: turnMetrics?.spokenSentences ?? 0,
     sentPackets: turnMetrics?.sentPackets ?? 0,
+    ...normalizePlaybackPause(turnMetrics ?? {}),
     ttfaMs,
     totalMs,
   };
@@ -496,6 +501,7 @@ export function recordGatewayE2eTurn(store, {
     ...(record.toolCalls !== null ? { toolCalls: record.toolCalls } : {}),
     streamed: record.streamed,
     spokenSentences: record.spokenSentences,
+    ...normalizePlaybackPause(record),
     ...(asrTurnSummary || {}),
   };
   return { record, lastTurn };

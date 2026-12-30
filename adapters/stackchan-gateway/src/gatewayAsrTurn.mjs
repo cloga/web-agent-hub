@@ -751,6 +751,10 @@ export function createGatewayAsrTurnHandler({
           ...(asrTurnSummary || {}),
         };
       }
+      const playback = telemetry.lastTurn;
+      if (playback?.pauseDiagnosis) {
+        logger.info?.(`[stackchan-gateway] playback diag: cause=${playback.pauseDiagnosis} streamed=${playback.streamed} preTtsWaitMs=${playback.preTtsWaitMs ?? '-'} maxGapMs=${playback.ttsMaxInterSentenceGapMs ?? '-'} underruns=${playback.ttsUnderruns ?? '-'} suppressedByTool=${playback.streamSuppressedByTool === true}`);
+      }
       if (!completed) return;
       const cachedReply = String(reply?.content || '').trim();
       if (cachedReply) device.lastAssistantReply = cachedReply;

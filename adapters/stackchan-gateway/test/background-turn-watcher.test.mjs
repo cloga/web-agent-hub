@@ -128,3 +128,50 @@ test('runStreamingTurnReply speaks background handoff phrase and tracks turn on 
   assert.equal(tracked[0].turnId, 't_timeout_bg');
   assert.deepEqual(spoken, [BACKGROUND_HANDOFF_PHRASE]);
 });
+
+test('lease timeout hands off prepared but unsent reply audio, not a reply already heard', async () => {
+  for (const audioWasSent of [false, true]) {
+    const touches = [];
+    const spoken = [];
+    const tracked = [];
+    let sawPacket;
+    const packetSent = new Promise((resolve) => { sawPacket = resolve; });
+    let releaseSynth;
+    const pendingSynth = new Promise((resolve) => { releaseSynth = resolve; });
+    const content = '这句话已经开始准备，但不一定已经播放。';
+    const activityLease = { touch: (kind) => touches.push(kind) };
+    let closed = false;
+    const subscription = { close() { closed = true; } };
+    const device = { id: 'sc-lease', usesStackChanFrames: false, conn: { readyState: 'open', sendJson() {}, sendBinary: sawPacket } };
+    const out = await runStreamingTurnReply({
+      device, sessionId: 's_1', turnId: 't_lease', downlinkPacing: false,
+      hubClient: {
+        createTurnLease: () => activityLease,
+        async subscribeTurnDeltas(_sid, _tid, { onDelta, onActivity }) {
+          onActivity();
+          onDelta({ delta: content, textEnd: content.length });
+          return subscription;
+        },
+        async waitForTurnReply(_sid, _tid, opts) {
+          assert.equal(opts.activityLease, activityLease);
+          assert.equal(opts.wakeSource, subscription);
+          if (audioWasSent) await packetSent;
+          else setImmediate(() => releaseSynth({ audio: Buffer.from([1]) }));
+          return { status: 'timeout', timeoutReason: 'hard_cap', leaseExtensions: touches.length };
+        },
+      },
+      stage: { updateSubtitle() {} },
+      sessionRouter: { getActiveSession: () => null },
+      speechProvider: { configured: true, synthesize: () => audioWasSent ? { audio: Buffer.from([1]) } : pendingSynth },
+      speakToDevice: async (_dev, text) => { spoken.push(text); },
+      onBackgroundTimeout: (info) => { tracked.push(info); return true; },
+    });
+    assert.deepEqual(touches, ['state', 'delta']);
+    assert.equal(closed, true);
+    assert.equal(out.completed, false);
+    assert.equal(out.metrics.preTtsWaitMs, undefined, 'timeout notice is not Agent playback');
+    assert.equal(Boolean(out.backgrounded), !audioWasSent);
+    assert.deepEqual(tracked.map(({ turnId }) => turnId), audioWasSent ? [] : ['t_lease']);
+    assert.deepEqual(spoken, audioWasSent ? [] : [BACKGROUND_HANDOFF_PHRASE]);
+  }
+});

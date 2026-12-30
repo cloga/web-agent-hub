@@ -1116,6 +1116,14 @@ test('sanitizeDeviceTelemetry validates bounded counters/lastTurn, heartbeat per
 test('heartbeat and projection preserve rich E2E telemetry & diagnostics while stripping raw PII fields', async () => {
   const store = new MemoryStore();
   const now = Date.parse('2026-12-28T05:00:00.000Z');
+  const playback = {
+    preTtsWaitMs: 610, fallbackSynthWaitMs: 220,
+    sentenceFirstWaitMs: [220, 290], ttsSentenceFirstMaxMs: 290,
+    interSentenceGapsMs: [180], ttsMaxInterSentenceGapMs: 180, ttsTotalInterSentenceGapMs: 180,
+    interSentenceSynthWaitMaxMs: 170, interSentenceLlmWaitMaxMs: 10,
+    ttsUnderruns: 1, ttsPrefetchCount: 1, ttsPrefetchHits: 0,
+    streamSuppressed: true, streamSuppressedByTool: true, streamSuppressCount: 2, streamSuppressReason: 'tool', pauseDiagnosis: 'mixed',
+  };
   const hb = await recordDeviceHeartbeat(store, {
     hostId: 'dell-relay',
     now,
@@ -1155,6 +1163,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
           toolCalls: 1,
           streamed: true,
           spokenSentences: 2,
+          ...playback,
           secretPrompt: 'MUST_BE_STRIPPED',
         },
         noiseFiltered: 4,
@@ -1167,6 +1176,9 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
           failed: 0,
           streamedCount: 2,
           toolTurnCount: 1,
+          streamSuppressedCount: 1, streamSuppressedByToolCount: 1, streamSuppressCount: 2, playbackStallCount: 1,
+          pauseBreakdown: { mixed: 1, not_a_diagnosis: 99 },
+          ttsPrefetchCount: 1, ttsPrefetchHits: 0,
           series: {
             denoiseMs: { count: 3, p50: 12, p90: 18, avg: 13 },
             sttMs: { count: 3, p50: 210, p90: 320, avg: 230 },
@@ -1175,6 +1187,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
             ttsFirstMs: { count: 3, p50: 220, p90: 310, avg: 240 },
             ttfaMs: { count: 3, p50: 820, p90: 1200, avg: 900 },
             totalMs: { count: 3, p50: 1940, p90: 2600, avg: 2100 },
+            preTtsWaitMs: { count: 1, p50: 610, p90: 610, avg: 610 },
           },
           byModel: {
             'gpt-5-mini': {
@@ -1230,6 +1243,7 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
               ttsFirstMs: 220,
               ttfaMs: 820,
               totalMs: 1940,
+              ...playback,
               rawTranscript: 'SHOULD_NOT_SURVIVE',
             },
           ],
@@ -1251,6 +1265,13 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   assert.equal(dev.telemetry.lastTurn.reasoningEffort, 'none');
   assert.equal('secretPrompt' in dev.telemetry.lastTurn, false);
   assert.equal(dev.diagnostics.e2eTelemetry.series.ttfaMs.p50, 820);
+  assert.equal(dev.diagnostics.e2eTelemetry.series.preTtsWaitMs.p50, 610);
+  assert.equal(dev.diagnostics.e2eTelemetry.streamSuppressedByToolCount, 1);
+  assert.deepEqual(dev.diagnostics.e2eTelemetry.pauseBreakdown, { mixed: 1 });
+  for (const [key, value] of Object.entries(playback)) {
+    assert.deepEqual(dev.telemetry.lastTurn[key], value, `lastTurn.${key}`);
+    assert.deepEqual(dev.diagnostics.e2eTelemetry.recent[0][key], value, `recent.${key}`);
+  }
   assert.equal(dev.diagnostics.e2eTelemetry.byModel['gpt-5-mini'].total, 3);
   assert.equal(dev.diagnostics.e2eTelemetry.byTtsProvider.volcengine.streamedCount, 2);
   assert.equal(dev.diagnostics.e2eTelemetry.byPreset.fast.ttfaMs.p50, 720);
