@@ -306,7 +306,7 @@ export function createStackChanGateway(options = {}) {
     };
   }
 
-  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl });
+  const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl, lanUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
   const handleHttpRequest = createGatewayHttpHandler({
@@ -318,7 +318,7 @@ export function createStackChanGateway(options = {}) {
       visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) });
       cameraStream.pushFrame(jpeg, meta);
     },
-    checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
+    checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl, lanUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
