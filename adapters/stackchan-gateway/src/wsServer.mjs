@@ -69,6 +69,7 @@ export function createWebSocketServer({
   authenticate = null,
   maxPayloadBytes = 4 * 1024 * 1024,
   pingIntervalMs = 8_000,
+  maxMissedPongs = 2,
 } = {}) {
   if (!httpServer || typeof httpServer.on !== 'function') {
     throw new TypeError('createWebSocketServer requires an httpServer');
@@ -76,14 +77,18 @@ export function createWebSocketServer({
 
   const wss = new EventEmitter();
   wss.clients = new Set();
+  const safeMaxMissed = Math.max(1, Math.min(10, Math.floor(Number(maxMissedPongs) || 2)));
 
   let pingTimer = null;
   if (pingIntervalMs > 0) {
     pingTimer = setInterval(() => {
       for (const conn of wss.clients) {
         if (!conn.isAlive) {
-          conn.close(1001, 'Ping timeout');
-          continue;
+          conn.missedPongs = (conn.missedPongs || 0) + 1;
+          if (conn.missedPongs >= safeMaxMissed) {
+            conn.close(1001, 'Ping timeout');
+            continue;
+          }
         }
         conn.isAlive = false;
         conn.ping();
@@ -178,6 +183,7 @@ export function createWebSocketServer({
 
 function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   try { socket?.setNoDelay?.(true); } catch { /* ignore */ }
+  try { socket?.setKeepAlive?.(true, 15_000); } catch { /* ignore */ }
   const conn = new EventEmitter();
   conn.id = crypto.randomBytes(8).toString('hex');
   conn.req = req;
@@ -185,6 +191,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   conn.auth = auth;
   conn.readyState = 'open';
   conn.isAlive = true;
+  conn.missedPongs = 0;
 
   let buffer = Buffer.alloc(0);
   let fragOpcode = null;
@@ -204,6 +211,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
 
   const markAlive = () => {
     conn.isAlive = true;
+    conn.missedPongs = 0;
     notifyLivenessWaiters(true);
   };
 
