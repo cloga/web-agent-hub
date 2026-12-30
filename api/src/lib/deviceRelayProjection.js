@@ -5,6 +5,7 @@ const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./devi
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
+const { CONNECTOR_COMMAND_ACTIONS, sanitizeSmartHomeDiagnostics, sanitizeNeteaseDiagnostics } = require('./deviceConnectorSanitizer');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -12,7 +13,7 @@ const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only'
 
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
 const CONFIG_FANOUT_ACTIONS = new Set(['bind_compute', 'bind_session', 'set_speech_provider', 'set_volume', 'set_relay_mode']);
-const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics']);
+const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics', ...CONNECTOR_COMMAND_ACTIONS]);
 
 function cleanText(raw, maxLen = 120) {
   return typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
@@ -379,21 +380,16 @@ function sanitizeDeviceDiagnostics(raw) {
       byProvider,
     };
   }
-  const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry);
-  const voiceprints = sanitizeVoiceprints(raw.voiceprints);
-  const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit);
-  const recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
-  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth);
-  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth) return null;
+  const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry), voiceprints = sanitizeVoiceprints(raw.voiceprints);
+  const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit), recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
+  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth), smartHome = sanitizeSmartHomeDiagnostics(raw.smartHome), netease = sanitizeNeteaseDiagnostics(raw.netease);
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth && !smartHome && !netease) return null;
   return {
-    ...(audioFrontend ? { audioFrontend } : {}),
-    ...(lastDiagnostics ? { lastDiagnostics } : {}),
-    ...(asrTelemetry ? { asrTelemetry } : {}),
-    ...(e2eTelemetry ? { e2eTelemetry } : {}),
-    ...(voiceprints ? { voiceprints } : {}),
-    ...(asrCircuit ? { asrCircuit } : {}),
-    ...(recentFiltered ? { recentFiltered } : {}),
-    ...(hardwareHealth ? { hardwareHealth } : {}),
+    ...(audioFrontend ? { audioFrontend } : {}), ...(lastDiagnostics ? { lastDiagnostics } : {}),
+    ...(asrTelemetry ? { asrTelemetry } : {}), ...(e2eTelemetry ? { e2eTelemetry } : {}),
+    ...(voiceprints ? { voiceprints } : {}), ...(asrCircuit ? { asrCircuit } : {}),
+    ...(recentFiltered ? { recentFiltered } : {}), ...(hardwareHealth ? { hardwareHealth } : {}),
+    ...(smartHome ? { smartHome } : {}), ...(netease ? { netease } : {}),
   };
 }
 
@@ -640,8 +636,10 @@ function projectLogicalDevices(rawDevices) {
     );
     const logicalHw = resolveLogicalHardwareHealth(baseDiagnostics, allSources);
     const logicalAvail = resolveLogicalAvailability(baseDiagnostics, stateHead, allSources, { hardwareHealth: logicalHw, online: anyOnline });
-    const effectiveDiagnostics = (effectiveE2e || logicalHw || logicalAvail)
-      ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}), ...(logicalAvail ? { availability: logicalAvail } : {}) }
+    const logicalSmartHome = baseDiagnostics?.smartHome || allSources.find((r) => r?.online && r?.diagnostics?.smartHome?.enabled)?.diagnostics?.smartHome || allSources.find((r) => r?.diagnostics?.smartHome)?.diagnostics?.smartHome || null;
+    const logicalNetease = baseDiagnostics?.netease || allSources.find((r) => r?.online && r?.diagnostics?.netease?.enabled)?.diagnostics?.netease || allSources.find((r) => r?.diagnostics?.netease)?.diagnostics?.netease || null;
+    const effectiveDiagnostics = (effectiveE2e || logicalHw || logicalAvail || logicalSmartHome || logicalNetease)
+      ? { ...(baseDiagnostics || {}), ...(effectiveE2e ? { e2eTelemetry: effectiveE2e } : {}), ...(logicalHw ? { hardwareHealth: logicalHw } : {}), ...(logicalAvail ? { availability: logicalAvail } : {}), ...(logicalSmartHome ? { smartHome: logicalSmartHome } : {}), ...(logicalNetease ? { netease: logicalNetease } : {}) }
       : baseDiagnostics;
     const effectiveTelemetry = mergeEffectiveTelemetry(baseTelemetry, effectiveE2e);
 
@@ -738,7 +736,7 @@ function selectRelayCommandTargets({
     return [safeDeviceId, ...siblingRelays.filter(isOnline).map((r) => r.deviceId)];
   }
   if (LIVE_HARDWARE_ACTIONS.has(action) || action === 'manage_voiceprints') {
-    const reqRelay = (action === 'get_diagnostics' || action === 'manage_voiceprints') ? sanitizeDeviceId(payload?.relayId || '') : '';
+    const reqRelay = (action === 'get_diagnostics' || action === 'manage_voiceprints' || CONNECTOR_COMMAND_ACTIONS.has(action)) ? sanitizeDeviceId(payload?.relayId || '') : '';
     if (reqRelay && (reqRelay === safeDeviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates

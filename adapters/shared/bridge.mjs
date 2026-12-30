@@ -38,6 +38,7 @@ import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-mast
 import { hostActionMethods } from './bridge/host-action-runner.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildOrdinaryDirectChatTools } from './bridge/chief-handoff.mjs';
+import { buildGlobalConnectorTools } from './bridge/device-tools.mjs';
 import { buildGetHostTelemetryTool } from './bridge/host-telemetry.mjs';
 import { buildReplyProvenanceTelemetry, DEFERRED_DRAINING_STEER_GRACE_MS, nativeContextReceiptFields, transportMethods } from './bridge/transport.mjs';
 import { workspaceMethods } from './bridge/workspace.mjs';
@@ -2899,6 +2900,7 @@ export class WebAgentHubBridge {
       if (!watchBatchReport && executionMode !== 'no_tools'
         && isSuperMasterTurn && !isLeadTriageTurn && !scopedFollowupRunner) {
         hubTools.push(buildGetHostTelemetryTool(this, { sessionId, onTool: emitTool }));
+        hubTools.push(...buildGlobalConnectorTools(this, { sessionId, signal: abortController.signal, onTool: emitTool }));
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, buildGetHostTelemetryTool }));

@@ -2,6 +2,7 @@
 
 const { sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
+const { sanitizeConnectorResultFields } = require('./deviceConnectorSanitizer');
 
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
@@ -143,6 +144,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
       ...(typeof inner.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: inner.triggeredDeviceCapture } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(diagnostics ? { diagnostics } : {}),
+      ...sanitizeConnectorResultFields(action, inner),
       completedAt,
     });
   }

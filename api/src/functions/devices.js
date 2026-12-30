@@ -15,6 +15,7 @@ const {
   normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
 const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
+const { NETEASE_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
 
@@ -23,6 +24,7 @@ const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
+  'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status',
 ]);
 
 function readQuerySessionId(request) {
@@ -175,6 +177,12 @@ async function handlePostDeviceCommand(request) {
   }
   if (body.action === 'trigger_update' && member.role !== ROLES.OWNER) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only an owner may trigger device updates.' } };
+  }
+  if (member.role === ROLES.KID && NETEASE_AUTH_MUTATION_ACTIONS.has(body.action)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden: kid role cannot manage Netease account login.' } };
+  }
+  if (member.role === ROLES.KID && body.action === 'smart_home_control' && isKidBlockedSmartHomeControl(effectivePayload)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden: kid role cannot control restricted smart-home domains.' } };
   }
 
   let authorizedGrant;

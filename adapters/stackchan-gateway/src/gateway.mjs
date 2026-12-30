@@ -379,6 +379,11 @@ export function createStackChanGateway(options = {}) {
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     musicControl: musicPlayer.control, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
+    smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
+    neteaseStatus: () => ({ ok: true, auth: neteaseMusic.getAuthStatus() }),
+    neteaseQrStart: neteaseMusic.startQrLogin,
+    neteaseQrCheck: (args = {}) => neteaseMusic.checkQrLogin(args.key),
+    neteaseLogout: neteaseMusic.logout,
     doaStatus: doaControl.handleGet, doaControl: doaControl.handlePost, flushDoaTelemetry: doaTelemetry.flush,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
   };

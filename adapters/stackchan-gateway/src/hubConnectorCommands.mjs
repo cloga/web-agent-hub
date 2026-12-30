@@ -1,0 +1,151 @@
+export const CONNECTOR_COMMAND_ACTIONS = Object.freeze(new Set([
+  'smart_home_status',
+  'smart_home_list',
+  'smart_home_control',
+  'music_control',
+  'netease_status',
+  'netease_qr_start',
+  'netease_qr_check',
+  'netease_logout',
+]));
+
+function truncateText(value, maxLen = 200) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
+}
+
+function sanitizeSmartHomeSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const blockedDomains = Array.isArray(raw.blockedDomains)
+    ? raw.blockedDomains.slice(0, 20).map((d) => truncateText(String(d || ''), 48).toLowerCase()).filter(Boolean)
+    : [];
+  const denyCount = Number(raw.denyKeywordsCount);
+  return {
+    configured: Boolean(raw.configured),
+    enabled: Boolean(raw.enabled),
+    baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? truncateText(raw.baseUrl, 240) : null,
+    denyKeywordsCount: Number.isFinite(denyCount) && denyCount >= 0 ? Math.floor(denyCount) : 0,
+    blockedDomains,
+  };
+}
+
+function sanitizeNeteaseAuthSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    loggedIn: Boolean(raw.loggedIn),
+    nickname: truncateText(String(raw.nickname || ''), 64),
+    isVip: Boolean(raw.isVip),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? truncateText(raw.updatedAt, 40) : null,
+    expiresHint: truncateText(String(raw.expiresHint || ''), 120),
+  };
+}
+
+export function buildConnectorDiagnosticsSnapshot(status) {
+  const smartHome = sanitizeSmartHomeSummary(status?.smartHome);
+  const netease = sanitizeNeteaseAuthSummary(status?.music?.netease);
+  return {
+    ...(smartHome ? { smartHome } : {}),
+    ...(netease ? { netease } : {}),
+  };
+}
+
+export async function executeConnectorCommand(type, payload, gateway) {
+  switch (type) {
+    case 'smart_home_status':
+      return typeof gateway.smartHomeStatus === 'function'
+        ? { ok: true, ...gateway.smartHomeStatus() }
+        : { ok: false, error: 'Gateway does not support smartHomeStatus.' };
+    case 'smart_home_list':
+      return typeof gateway.smartHomeList === 'function'
+        ? await gateway.smartHomeList(payload)
+        : { ok: false, error: 'Gateway does not support smartHomeList.' };
+    case 'smart_home_control':
+      return typeof gateway.smartHomeControl === 'function'
+        ? await gateway.smartHomeControl(payload)
+        : { ok: false, error: 'Gateway does not support smartHomeControl.' };
+    case 'music_control':
+      return typeof gateway.musicControl === 'function'
+        ? await gateway.musicControl(payload)
+        : { ok: false, error: 'Gateway does not support musicControl.' };
+    case 'netease_status':
+      return typeof gateway.neteaseStatus === 'function'
+        ? gateway.neteaseStatus()
+        : { ok: false, error: 'Gateway does not support neteaseStatus.' };
+    case 'netease_qr_start':
+      return typeof gateway.neteaseQrStart === 'function'
+        ? await gateway.neteaseQrStart()
+        : { ok: false, error: 'Gateway does not support neteaseQrStart.' };
+    case 'netease_qr_check':
+      return typeof gateway.neteaseQrCheck === 'function'
+        ? await gateway.neteaseQrCheck(payload)
+        : { ok: false, error: 'Gateway does not support neteaseQrCheck.' };
+    case 'netease_logout':
+      return typeof gateway.neteaseLogout === 'function'
+        ? gateway.neteaseLogout()
+        : { ok: false, error: 'Gateway does not support neteaseLogout.' };
+    default:
+      return null;
+  }
+}
+
+export function projectConnectorCommandResult(action, result) {
+  if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !result || typeof result !== 'object') return {};
+  if (action === 'smart_home_status') {
+    const summary = sanitizeSmartHomeSummary(result);
+    return summary || {};
+  }
+  if (action === 'smart_home_list') {
+    const devices = Array.isArray(result.devices) ? result.devices.slice(0, 100) : [];
+    return {
+      count: typeof result.count === 'number' ? result.count : devices.length,
+      devices,
+    };
+  }
+  if (action === 'smart_home_control') {
+    return {
+      ...(result.code ? { code: String(result.code).slice(0, 64) } : {}),
+      ...(result.entityId ? { entityId: String(result.entityId).slice(0, 120) } : {}),
+      ...(result.name ? { name: String(result.name).slice(0, 120) } : {}),
+      ...(result.domain ? { domain: String(result.domain).slice(0, 48) } : {}),
+      ...(result.service ? { service: String(result.service).slice(0, 48) } : {}),
+      ...(result.params && typeof result.params === 'object' && !Array.isArray(result.params) ? { params: result.params } : {}),
+    };
+  }
+  if (action === 'music_control') {
+    const netease = sanitizeNeteaseAuthSummary(result.netease);
+    return {
+      ...(result.state ? { state: String(result.state).slice(0, 32) } : {}),
+      ...(typeof result.active === 'boolean' ? { active: result.active } : {}),
+      ...(typeof result.userPaused === 'boolean' ? { userPaused: result.userPaused } : {}),
+      ...(typeof result.positionMs === 'number' ? { positionMs: result.positionMs } : {}),
+      ...(typeof result.packetsSent === 'number' ? { packetsSent: result.packetsSent } : {}),
+      ...(result.track !== undefined ? { track: result.track } : {}),
+      ...(typeof result.trackIndex === 'number' ? { trackIndex: result.trackIndex } : {}),
+      ...(Array.isArray(result.tracks) ? { tracks: result.tracks.slice(0, 100) } : {}),
+      ...(result.lastError !== undefined ? { lastError: result.lastError ? String(result.lastError).slice(0, 200) : null } : {}),
+      ...(netease ? { netease } : {}),
+    };
+  }
+  if (action === 'netease_status' || action === 'netease_logout') {
+    const auth = sanitizeNeteaseAuthSummary(result.auth);
+    return auth ? { auth } : {};
+  }
+  if (action === 'netease_qr_start') {
+    return {
+      ...(result.key ? { key: String(result.key).slice(0, 128) } : {}),
+      ...(typeof result.qrimg === 'string' && result.qrimg.startsWith('data:image/') ? { qrimg: result.qrimg.slice(0, 32768) } : {}),
+      ...(typeof result.qrurl === 'string' ? { qrurl: result.qrurl.slice(0, 1024) } : {}),
+    };
+  }
+  if (action === 'netease_qr_check') {
+    const auth = sanitizeNeteaseAuthSummary(result.auth);
+    return {
+      ...(typeof result.code === 'number' ? { code: result.code } : {}),
+      ...(result.status ? { status: String(result.status).slice(0, 32) } : {}),
+      ...(result.message ? { message: String(result.message).slice(0, 200) } : {}),
+      ...(auth ? { auth } : {}),
+    };
+  }
+  return {};
+}
