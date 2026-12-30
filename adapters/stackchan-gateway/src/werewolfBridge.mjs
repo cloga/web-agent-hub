@@ -206,6 +206,7 @@ export function createWerewolfController({
   ttsRate = '+5%',
   pollIntervalMs = 2000,
   interItemGapMs = 350,
+  onAutoUnbind = null,
   logger = console,
 } = {}) {
   let boundGameId = '';
@@ -565,6 +566,7 @@ export function createWerewolfController({
             if (consecutiveFatalTicks >= 3) {
               logger?.warn?.(`[werewolfBridge] auto-unbinding ${boundGameId} after ${consecutiveFatalTicks} fatal API errors`);
               unbindGame();
+              try { onAutoUnbind?.('fatal_api_error'); } catch { /* ignore */ }
               return;
             }
           }

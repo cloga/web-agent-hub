@@ -175,6 +175,7 @@ export function createGatewayDeviceSession({
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
+    onAutoUnbind: () => clearWerewolfUi(),
     getFocusSignal: () => audioFocus.getActiveSignal(AUDIO_CHANNELS.CONTENT),
     pollIntervalMs: werewolfPollIntervalMs,
     logger,
@@ -230,6 +231,10 @@ export function createGatewayDeviceSession({
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
+    if (reason === 'voice_barge_in' && audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
+      if (werewolf.isActive()) werewolf.interruptNarration();
+      acquireDialogFocus(device);
+    }
     playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
     device.listening = false; device.suppressAutoListenUntil = 0; device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
@@ -346,8 +351,13 @@ export function createGatewayDeviceSession({
       }
     } else if (msg.type === 'abort') {
       device.powerTransitionUntil = 0;
-      releaseDialogAfterAbort(device, msg.reason === 'wake_word_detected', releaseDialogFocus);
-      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
+      const isWakeAbort = msg.reason === 'wake_word_detected';
+      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
+        if (werewolf.isActive()) werewolf.interruptNarration();
+        if (isWakeAbort) acquireDialogFocus(device);
+        else audioFocus.pauseContent();
+      }
+      releaseDialogAfterAbort(device, isWakeAbort, releaseDialogFocus);
       abortDeviceTurn(device, { reason: 'device_abort' });
     }
   }
