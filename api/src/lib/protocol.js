@@ -1,5 +1,14 @@
 'use strict';
 
+const {
+  MIN_PROTOCOL_VERSION,
+  MAX_PROTOCOL_VERSION,
+  BINARY_FRAME_KIND,
+  BINARY_FRAME_CONTENT_TYPE,
+  resolveServerProtocolCap,
+  negotiateProtocol,
+} = require('./binaryProtocol');
+
 const PROTOCOL_VERSION = '1.0';
 const DEFAULT_PUBSUB_HUB = 'agenthub';
 const EXECUTION_MODES = Object.freeze(['autopilot', 'hitl', 'readonly', 'no_tools']);
@@ -120,6 +129,12 @@ function buildEnvelope(type, payload, meta = {}) {
 
 module.exports = {
   PROTOCOL_VERSION,
+  MIN_PROTOCOL_VERSION,
+  MAX_PROTOCOL_VERSION,
+  BINARY_FRAME_KIND,
+  BINARY_FRAME_CONTENT_TYPE,
+  resolveServerProtocolCap,
+  negotiateProtocol,
   DEFAULT_PUBSUB_HUB,
   EXECUTION_MODES,
   DEFAULT_EXECUTION_MODE,

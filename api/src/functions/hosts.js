@@ -13,7 +13,8 @@ const {
   sha256Hex,
   toPublicMember,
 } = require('../lib/auth');
-const { ROLES, sanitizeId } = require('../lib/protocol');
+const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = require('../lib/protocol');
+const { handlePingHost } = require('../lib/reachabilityPing');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
 const { sanitizeAdapterType, resolveAdapterTypeInput, sanitizeAdapterLabel, sanitizeHostModels, agentNodeInputCloudFields, mergeCapabilitiesMonotonic } = require('../lib/cloudAgentSanitizers');
 const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
@@ -643,8 +644,10 @@ async function handleHostHeartbeat(request) {
   const updaterPolicy = [body.controlPlane?.autoUpdateEnabled, body.controlPlane?.autoUpdateCapable,
     body.controlPlane?.canDispatchSelfHeal];
   let previous;
+  const negotiatedProtocol = negotiateProtocol(body.protocol, resolveServerProtocolCap(process.env));
   const record = await store.upsertHost({
     hostId: hostAuth.hostId,
+    protocol: negotiatedProtocol,
     displayName: body.displayName || (node && node.displayName) || hostAuth.hostId,
     adapterType,
     ...(adapterLabel !== undefined ? { adapterLabel } : {}),
@@ -736,7 +739,7 @@ async function handleHostHeartbeat(request) {
     status: 200,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      ok: true, host: record, pendingTurnCount: pendingTurns.length,
+      ok: true, host: record, pendingTurnCount: pendingTurns.length, protocol: negotiatedProtocol, negotiatedProtocol,
       ...(hbState.verificationBaseRetryPending ? { verificationBaseRetryPending: true } : {}),
       ...(automationFailure ? { automation: automationFailure } : {}),
     },
@@ -1205,6 +1208,7 @@ for (const [name, methods, route, handler] of [
   ['hostsPair', ['POST'], 'hosts/pair', handleHostPair],
   ['hostsPendingTurnsList', ['GET'], 'hosts/pending-turns', handleListPendingTurns],
   ['hostsPendingTurnAck', ['POST'], 'hosts/pending-turns/{turnId}/ack', handleAckPendingTurn],
+  ['hostsPing', ['GET'], 'hosts/{hostId}/ping', handlePingHost],
   ['adminDeleteAgent', ['DELETE'], 'agents/manage/{agentId}', handleAdminDeleteAgent],
 ]) app.http(name, { methods, authLevel: 'anonymous', route, handler });
 
@@ -1218,12 +1222,9 @@ module.exports = {
   filterWorkspaceTreeForMember,
   mergeAgentWithHeartbeat,
   loadGithubReadinessBindings,
-  sanitizeMcpServers,
-  sanitizeScheduledTasks,
-  handleListHosts,
-  handleHostHeartbeat,
-  flushHeartbeatOrchestrationSweeps,
-  handleHostVerificationBaseRetry,
+  sanitizeMcpServers, sanitizeScheduledTasks,
+  handleListHosts, handleHostHeartbeat, handlePingHost,
+  flushHeartbeatOrchestrationSweeps, handleHostVerificationBaseRetry,
   handleListPendingTurns,
   handleAckPendingTurn,
   handleTriggerHostUpdate,

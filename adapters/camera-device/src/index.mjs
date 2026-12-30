@@ -81,6 +81,8 @@ export function createCameraDeviceClient({
   const configured = Boolean(baseUrl && cleanHostToken);
 
   let activeSessionId = sanitizeSessionId(defaultSessionId);
+  const maxClientProtocol = String(process.env.HUB_PROTOCOL_VERSION || '').trim() === '1' ? 1 : 2;
+  let negotiatedProtocol = 1;
   let timer = null;
   let inFlight = false;
   let stopped = false;
@@ -109,6 +111,33 @@ export function createCameraDeviceClient({
     }
   }
 
+  async function postBinary(urlPath, buffer, { filename, mime = 'image/jpeg', memberId } = {}) {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(new Error(`Request to ${urlPath} timed out after ${resolvedTimeoutMs}ms`)), resolvedTimeoutMs);
+    abortTimer.unref?.();
+    try {
+      const headers = {
+        'Content-Type': mime,
+        Accept: 'application/json',
+        'X-Hub-Host-Token': cleanHostToken,
+        'X-Hub-Protocol': '2',
+        'X-Hub-Filename': encodeURIComponent(String(filename || 'camera.jpg').replace(/[\0\r\n]/g, '')),
+        'X-Hub-Mime': String(mime || 'image/jpeg').replace(/[\0\r\n]/g, ''),
+        ...(memberId ? { 'X-Hub-Member-Id': String(memberId).replace(/[\0\r\n]/g, '') } : {}),
+      };
+      const res = await fetchImpl(`${baseUrl}${urlPath}`, {
+        method: 'POST',
+        headers,
+        body: buffer,
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      return { ok: res.ok, status: res.status, data };
+    } finally {
+      clearTimeout(abortTimer);
+    }
+  }
+
   async function handleCapturePhoto(payload, cmd = null) {
     const requestedSession = payload.sessionId !== undefined ? sanitizeSessionId(payload.sessionId) : '';
     const targetSessionId = requestedSession || activeSessionId;
@@ -123,14 +152,29 @@ export function createCameraDeviceClient({
     });
     const fallbackName = `camera-${resolvedDeviceId.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.jpg`;
     const filename = sanitizeFilename(payload.filename, fallbackName);
-    const attachmentBody = {
-      filename,
-      mime: 'image/jpeg',
-      dataBase64: frame.buffer.toString('base64'),
-      memberId: targetMemberId,
-    };
+    const uploadPath = `/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`;
 
-    const uploadRes = await postJson(`/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`, attachmentBody);
+    let uploadRes = null;
+    if (negotiatedProtocol >= 2) {
+      uploadRes = await postBinary(uploadPath, frame.buffer, {
+        filename,
+        mime: 'image/jpeg',
+        memberId: targetMemberId,
+      });
+      if (!uploadRes.ok && (uploadRes.status === 415 || uploadRes.status === 400)) {
+        negotiatedProtocol = 1;
+        uploadRes = null;
+      }
+    }
+    if (!uploadRes) {
+      const attachmentBody = {
+        filename,
+        mime: 'image/jpeg',
+        dataBase64: frame.buffer.toString('base64'),
+        memberId: targetMemberId,
+      };
+      uploadRes = await postJson(uploadPath, attachmentBody);
+    }
     if (!uploadRes.ok) {
       return { ok: false, status: uploadRes.status, error: uploadRes.data?.error || `Upload failed (${uploadRes.status})` };
     }
@@ -196,6 +240,7 @@ export function createCameraDeviceClient({
         displayName: resolvedDisplayName,
         kind: 'camera',
         version: VERSION,
+        protocol: maxClientProtocol,
         startedAt,
         health: {
           uptimeS: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
@@ -217,6 +262,11 @@ export function createCameraDeviceClient({
         logger.warn?.(`[camera-device] heartbeat rejected with HTTP ${res.status}`);
         return { ok: false, status: res.status };
       }
+
+      const srvProto = Number(res.data?.negotiatedProtocol ?? res.data?.protocol);
+      negotiatedProtocol = Number.isInteger(srvProto) && srvProto >= 1
+        ? Math.min(srvProto, maxClientProtocol)
+        : 1;
 
       const commands = Array.isArray(res.data?.commands) ? res.data.commands : [];
       const results = [];

@@ -2,7 +2,8 @@
 
 const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessAgentNode, findMemberById } = require('../lib/auth');
-const { ROLES, sanitizeId } = require('../lib/protocol');
+const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = require('../lib/protocol');
+const { handlePingDevice: handlePingDeviceCore } = require('../lib/reachabilityPing');
 const { getStore } = require('../lib/store');
 const {
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
@@ -92,11 +93,14 @@ async function handlePostDeviceHeartbeat(request) {
     device: result.device,
     cloudWsUrl: process.env.HUB_STACKCHAN_CLOUD_WS_URL || '',
   });
+  const negotiatedProtocol = negotiateProtocol(body.protocol, resolveServerProtocolCap(process.env));
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
     jsonBody: {
       ok: true,
+      protocol: negotiatedProtocol,
+      negotiatedProtocol,
       device: result.device,
       commands: result.commands,
       ...(result.restoreConfig ? { restoreConfig: result.restoreConfig } : {}),
@@ -450,6 +454,17 @@ app.http('deleteDevice', {
   handler: handleDeleteDevice,
 });
 
+async function handlePingDevice(request) {
+  return handlePingDeviceCore(request, { resolveCaller: resolveCallerMemberForDevices });
+}
+
+app.http('pingDevice', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'devices/{deviceId}/ping',
+  handler: handlePingDevice,
+});
+
 app.http('deviceOtaBootstrap', {
   methods: ['GET', 'POST'],
   authLevel: 'anonymous',
@@ -460,6 +475,7 @@ app.http('deviceOtaBootstrap', {
 module.exports = {
   handlePostDeviceHeartbeat,
   handleGetDevices,
+  handlePingDevice,
   handlePostDeviceCommand,
   handleGetDeviceCommandResult,
   handleDeleteDevice,

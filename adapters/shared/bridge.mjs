@@ -374,6 +374,7 @@ export class WebAgentHubBridge {
     this._mcpServerCache = new Map(); // serverId -> { serverId, displayName, status, authenticated, checkedAt, error }
     this._lastHeartbeatOkAt = 0;
     this._lastHeartbeatError = '';
+    this.negotiatedProtocol = 1;
     this.activeTurns = new Map(); // turnId -> { cancel, member, sessionId, startedAt, lastActivityAt, reaped }
     this._preparingTurns = new Map();
     this.activeSessionTurns = new Map(); // queueKey -> { sessionId, participantId, turnId, cancel, ... }
@@ -3125,6 +3126,7 @@ export class WebAgentHubBridge {
             'X-Hub-Host-Token': this.hostToken,
             'X-Hub-Host-Id': this.hostId,
           },
+          protocolVersion: this.negotiatedProtocol,
           fetchImpl: this.fetchImpl,
           logger: this.logger,
         });

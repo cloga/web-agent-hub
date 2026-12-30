@@ -5,7 +5,144 @@ const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { sanitizeCaptureUploadGrant } = require('../lib/deviceRegistry');
 const { ROLES, sanitizeId } = require('../lib/protocol');
+const {
+  BINARY_FRAME_CONTENT_TYPE,
+  BINARY_FRAME_KIND,
+  decodeBinaryFrame,
+  resolveServerProtocolCap,
+} = require('../lib/binaryProtocol');
 const { buildContentDisposition, getStore } = require('../lib/store');
+
+const BINARY_UPLOAD_ALLOWED_KINDS = new Set([
+  BINARY_FRAME_KIND.HCHUNK,
+  BINARY_FRAME_KIND.HBODY,
+  BINARY_FRAME_KIND.WBIN,
+]);
+
+function readRequestHeader(request, name) {
+  const target = String(name || '').toLowerCase();
+  const headers = request?.headers;
+  if (!headers) return '';
+  if (typeof headers.get === 'function') {
+    return String(headers.get(target) ?? '');
+  }
+  if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (String(k).toLowerCase() === target) return String(v ?? '');
+    }
+  }
+  return '';
+}
+
+function decodeMetadataHeader(raw, { decodeUri = false } = {}) {
+  if (/[\0\r\n]/.test(raw)) return { ok: false, error: 'Invalid metadata header.' };
+  const trimmed = raw.trim();
+  if (!decodeUri) return { ok: true, value: trimmed };
+  try {
+    const decoded = decodeURIComponent(trimmed);
+    if (/[\0\r\n]/.test(decoded)) return { ok: false, error: 'Invalid metadata header.' };
+    return { ok: true, value: decoded };
+  } catch {
+    return { ok: false, error: 'Invalid encoded metadata header.' };
+  }
+}
+
+async function parseUploadRequest(request) {
+  const rawContentType = readRequestHeader(request, 'content-type');
+  const contentType = rawContentType.split(';')[0].trim().toLowerCase();
+  const isBinaryUpload = Boolean(
+    contentType === BINARY_FRAME_CONTENT_TYPE
+    || (contentType && contentType !== 'application/json' && !contentType.endsWith('+json')),
+  );
+
+  if (!isBinaryUpload) {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      return { ok: false, status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+    }
+    return {
+      ok: true,
+      mode: 'json',
+      sessionId: body?.sessionId,
+      memberId: body?.memberId,
+      filename: body?.filename || 'upload',
+      mime: body?.mime || 'application/octet-stream',
+      relativePath: body?.relativePath || '',
+      dataBase64: body?.dataBase64,
+    };
+  }
+
+  if (resolveServerProtocolCap(process.env) < 2) {
+    return {
+      ok: false,
+      status: 415,
+      headers: { 'Cache-Control': 'no-store' },
+      jsonBody: { error: 'Protocol 2 binary upload is disabled.', code: 'PROTOCOL_V2_DISABLED' },
+    };
+  }
+
+  const filenameHdr = decodeMetadataHeader(readRequestHeader(request, 'x-hub-filename'), { decodeUri: true });
+  const relativePathHdr = decodeMetadataHeader(readRequestHeader(request, 'x-hub-relative-path'), { decodeUri: true });
+  const mimeHdr = decodeMetadataHeader(readRequestHeader(request, 'x-hub-mime'));
+  const memberIdHdr = decodeMetadataHeader(readRequestHeader(request, 'x-hub-member-id'));
+  const sessionIdHdr = decodeMetadataHeader(readRequestHeader(request, 'x-hub-session-id'));
+  for (const check of [filenameHdr, relativePathHdr, mimeHdr, memberIdHdr, sessionIdHdr]) {
+    if (!check.ok) return { ok: false, status: 400, jsonBody: { error: check.error } };
+  }
+
+  const fallbackMime = contentType === BINARY_FRAME_CONTENT_TYPE ? 'application/octet-stream' : contentType;
+  return {
+    ok: true,
+    mode: 'binary',
+    contentType,
+    sessionId: sessionIdHdr.value,
+    memberId: memberIdHdr.value,
+    filename: filenameHdr.value || 'upload',
+    mime: mimeHdr.value || fallbackMime || 'application/octet-stream',
+    relativePath: relativePathHdr.value || '',
+  };
+}
+
+async function resolveUploadBuffer(request, parsed) {
+  if (parsed.mode === 'json') {
+    const dataBase64 = String(parsed.dataBase64 || '').trim();
+    if (!dataBase64) return { ok: false, status: 400, jsonBody: { error: 'dataBase64 is required.' } };
+    try {
+      return { ok: true, buffer: Buffer.from(dataBase64, 'base64') };
+    } catch {
+      return { ok: false, status: 400, jsonBody: { error: 'Invalid base64 payload.' } };
+    }
+  }
+
+  let rawBuffer;
+  try {
+    if (typeof request.arrayBuffer === 'function') {
+      const ab = await request.arrayBuffer();
+      rawBuffer = Buffer.isBuffer(ab) ? ab : Buffer.from(ab);
+    } else if (Buffer.isBuffer(request.body)) {
+      rawBuffer = request.body;
+    } else {
+      return { ok: false, status: 400, jsonBody: { error: 'Unable to read binary body.' } };
+    }
+  } catch {
+    return { ok: false, status: 400, jsonBody: { error: 'Invalid binary payload.' } };
+  }
+
+  let buffer = rawBuffer;
+  if (parsed.contentType === BINARY_FRAME_CONTENT_TYPE) {
+    const frame = decodeBinaryFrame(rawBuffer);
+    if (!frame || !BINARY_UPLOAD_ALLOWED_KINDS.has(frame.kind)) {
+      return { ok: false, status: 400, jsonBody: { error: 'Invalid Protocol 2 binary frame.' } };
+    }
+    buffer = frame.payload;
+  }
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, status: 400, jsonBody: { error: 'Binary payload must not be empty.' } };
+  }
+  return { ok: true, buffer };
+}
 
 async function rejectRelayOnlyAttachment(store, sessionId, hostAuth = null) {
   const relayErr = {
@@ -89,18 +226,20 @@ async function handleUploadAttachment(request) {
     return { status: 401, jsonBody: { error: 'Unauthorized' } };
   }
 
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
+  const parsed = await parseUploadRequest(request);
+  if (!parsed.ok) {
+    return {
+      status: parsed.status,
+      ...(parsed.headers ? { headers: parsed.headers } : {}),
+      jsonBody: parsed.jsonBody,
+    };
   }
 
-  const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || body.sessionId, hostAuth);
+  const relayBlocked = await rejectRelayOnlyAttachment(store, request.params?.sessionId || parsed.sessionId, hostAuth);
   if (relayBlocked) return relayBlocked;
 
   let targetMemberId = hostAuth
-    ? sanitizeId(body.memberId)
+    ? sanitizeId(parsed.memberId)
     : member.memberId;
   if (hostAuth && !targetMemberId) {
     const paramSessionId = sanitizeId(request.params?.sessionId);
@@ -141,25 +280,18 @@ async function handleUploadAttachment(request) {
   if (!targetMemberId) {
     return { status: 400, jsonBody: { error: 'memberId is required for host upload.' } };
   }
-  const dataBase64 = String(body.dataBase64 || '').trim();
-  if (!dataBase64) {
-    return { status: 400, jsonBody: { error: 'dataBase64 is required.' } };
-  }
-
-  let buffer;
-  try {
-    buffer = Buffer.from(dataBase64, 'base64');
-  } catch {
-    return { status: 400, jsonBody: { error: 'Invalid base64 payload.' } };
+  const resolvedBody = await resolveUploadBuffer(request, parsed);
+  if (!resolvedBody.ok) {
+    return { status: resolvedBody.status, jsonBody: resolvedBody.jsonBody };
   }
 
   try {
     const saved = await store.saveAttachment({
       memberId: targetMemberId,
-      filename: body.filename || 'upload',
-      mime: body.mime || 'application/octet-stream',
-      relativePath: body.relativePath || '',
-      buffer,
+      filename: parsed.filename || 'upload',
+      mime: parsed.mime || 'application/octet-stream',
+      relativePath: parsed.relativePath || '',
+      buffer: resolvedBody.buffer,
     });
     return {
       status: 201,

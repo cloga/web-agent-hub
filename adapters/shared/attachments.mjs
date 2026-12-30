@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { http1Fetch } from './http1Fetch.mjs';
+import { postInlineAttachment } from './binaryProtocol.mjs';
 import {
   isInlineImageAttachment,
   summarizeInlineAttachments,
@@ -705,12 +706,14 @@ export async function uploadDeliverables({
   memberId,
   hubUrl,
   authHeaders,
+  protocolVersion = 1,
   fetchImpl = http1Fetch,
   logger = console,
 }) {
   if (!Array.isArray(files) || files.length === 0 || !memberId || !hubUrl) return [];
   const base = String(hubUrl).replace(/\/+$/, '');
   const uploaded = [];
+  let effectiveProtocol = Number(protocolVersion) || 1;
 
   for (const file of files) {
     if (!file || !file.localPath || !fs.existsSync(file.localPath)) continue;
@@ -767,19 +770,11 @@ export async function uploadDeliverables({
           logger.warn?.(`[web-agent-hub] deliverable ${file.filename} exceeds inline upload limit (${inlineLimit} bytes)`);
           continue;
         }
-        const uploadRes = await fetchImpl(`${base}/api/attachments`, {
-          method: 'POST',
-          headers: {
-            ...authHeaders,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            memberId,
-            filename: file.filename,
-            mime: file.mime,
-            relativePath: file.relativePath || '',
-            dataBase64: buffer.toString('base64'),
-          }),
+        const uploadRes = await postInlineAttachment({
+          baseUrl: base, authHeaders, memberId, file, buffer,
+          protocolVersion: effectiveProtocol,
+          onDowngrade: () => { effectiveProtocol = 1; },
+          fetchImpl,
         });
         if (!uploadRes.ok) {
           logger.warn?.(`[web-agent-hub] deliverable inline upload failed for ${file.filename} (HTTP ${uploadRes.status})`);
