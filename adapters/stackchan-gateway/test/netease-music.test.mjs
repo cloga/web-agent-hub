@@ -14,6 +14,7 @@ import {
 import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-netease-test-'));
@@ -425,6 +426,51 @@ test('gateway serves /stage/netease and /control/music/netease/status with auth 
     assert.equal(js.includes('innerHTML'), false);
   } finally {
     await gateway.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('dual-entry host (publicBaseUrl + lanUrl) issues stage LAN cookie for direct LAN /stage/netease while blocking proxied public requests', async () => {
+  const tmpDir = makeTmpDir();
+  const authFile = path.join(tmpDir, 'netease-auth.json');
+  try {
+    const neteaseMusic = createNeteaseMusicClient({ apiBaseUrl: 'http://127.0.0.1:18792', authFile });
+    const handler = createGatewayHttpHandler({
+      getStatus: () => ({ ok: true }),
+      neteaseMusic,
+      checkStageAuth: () => false,
+      checkControlAuth: () => false,
+      stageAuthOpts: { controlToken: 'ctrl-secret-123', publicBaseUrl: 'https://stackchan.example.com' },
+      otaConfig: { publicBaseUrl: 'https://stackchan.example.com', lanUrl: 'http://192.168.31.150:18790' },
+    });
+
+    const invoke = async ({ remoteAddress, headers }) => {
+      let status = 0;
+      let resHeaders = {};
+      let body = '';
+      const res = {
+        writeHead(code, h = {}) { status = code; resHeaders = h; },
+        end(chunk = '') { body += String(chunk || ''); },
+      };
+      await handler({ method: 'GET', url: '/stage/netease', headers, socket: { remoteAddress } }, res);
+      return { status, headers: resHeaders, body };
+    };
+
+    // Direct LAN browser request -> 200 + wah_stage cookie
+    const lanRes = await invoke({
+      remoteAddress: '192.168.31.88',
+      headers: { host: '192.168.31.150:18790' },
+    });
+    assert.equal(lanRes.status, 200);
+    assert.match(String(lanRes.headers['Set-Cookie'] || ''), /wah_stage=/);
+
+    // Proxied public Cloudflare Tunnel request -> still 401
+    const pubRes = await invoke({
+      remoteAddress: '127.0.0.1',
+      headers: { host: 'stackchan.example.com', 'x-forwarded-for': '203.0.113.5' },
+    });
+    assert.equal(pubRes.status, 401);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

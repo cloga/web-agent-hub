@@ -662,7 +662,8 @@ export function createGatewayHttpHandler({
     const issueStageLanCookie = (r) => {
       const s = String(stageAuthOpts?.controlToken || stageAuthOpts?.deviceToken || '').trim();
       const pub = String(stageAuthOpts?.publicBaseUrl || otaConfig?.publicBaseUrl || '').trim();
-      return s && isDirectPrivateLanAppBinRequest(r, { publicBaseUrl: pub }) ? createStageSessionCookie(s, { secure: Boolean(r.socket?.encrypted) }) : '';
+      const lan = String(stageAuthOpts?.lanUrl || otaConfig?.lanUrl || '').trim();
+      return s && isDirectPrivateLanAppBinRequest(r, { publicBaseUrl: pub, lanUrl: lan }) ? createStageSessionCookie(s, { secure: Boolean(r.socket?.encrypted) }) : '';
     };
     if (neteaseMusic && (pathname.startsWith('/stage/netease') || pathname.startsWith('/control/music/netease')) && await neteaseMusic.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, sendStatic, checkControlAuth, checkStageAuth, issueStageLanCookie })) return;
     if (homeAssistant && pathname.startsWith('/control/smart-home') && await homeAssistant.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
