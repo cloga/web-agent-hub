@@ -609,7 +609,8 @@ export function createStackChanGateway(options = {}) {
       if (device.mcpSupported) {
         hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
       }
-      hardwareCtrl.setFeedbackState(device, 'idle');
+      if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
+      else hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
         alias: msg.sessionId && msg.alias ? msg.alias : '',
@@ -749,7 +750,6 @@ export function createStackChanGateway(options = {}) {
     lastHardwareSeenAt = device.lastSeenAt;
     lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req)); deviceHealth.resetLanPing?.(); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt });
     clearStaleWerewolfUi();
-    networkAlert.onDeviceConnected(device);
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
     conn.on('close', (ev = {}) => {

@@ -257,12 +257,23 @@ export function createNetworkAlertController({
 
   async function deliverLocalCueToDevice(device, { kind, bubbleText, emotion, led, speakAudio = true }) {
     if (!device || device?.conn?.readyState !== 'open') return { ok: false, spoke: false };
-    if (led) applyLed(led, device.id);
-    if (emotion) {
-      try {
-        device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(emotion, device)));
-      } catch { /* ignore */ }
-    }
+    const applyVisuals = () => {
+      if (device?.conn?.readyState !== 'open') return;
+      if (led) applyLed(led, device.id);
+      if (emotion) {
+        try {
+          device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(emotion, device)));
+        } catch { /* ignore */ }
+      }
+    };
+    const persistOfflineVisualsAfterTtsStop = () => {
+      // Firmware tts:stop -> STANDBY resets RGB LED to (0,0,0) and emotion to neutral,
+      // so re-apply the persistent offline amber-red LED and sad face afterward.
+      if (kind === 'offline' && alertActive) applyVisuals();
+      else if (kind === 'recovered' && led && device?.conn?.readyState === 'open') applyLed(led, device.id);
+    };
+
+    applyVisuals();
 
     const busy = Boolean(device._speakingNow || device.listening);
     const packets = speakAudio ? getCachedPackets(kind) : null;
@@ -273,6 +284,7 @@ export function createNetworkAlertController({
           device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
           device.conn.sendJson(buildTtsState('stop'));
         } catch { /* ignore */ }
+        persistOfflineVisualsAfterTtsStop();
       }
       return { ok: true, spoke: false, bubbleOnly: !busy };
     }
@@ -298,12 +310,14 @@ export function createNetworkAlertController({
       if (device?.conn?.readyState === 'open' && Number(device.audioEpoch || 0) === epoch) {
         device.conn.sendJson(buildTtsState('sentence_end', bubbleText || OFFLINE_ALERT_PHRASES[kind] || ''));
         device.conn.sendJson(buildTtsState('stop'));
+        persistOfflineVisualsAfterTtsStop();
       }
       return { ok: true, spoke: true };
     } catch (err) {
       logger?.debug?.(`[stackchan-network-alert] local cue delivery failed (${kind}): ${err?.message || err}`);
       if (device?.conn?.readyState === 'open' && Number(device.audioEpoch || 0) === epoch) {
         try { device.conn.sendJson(buildTtsState('stop')); } catch { /* ignore */ }
+        persistOfflineVisualsAfterTtsStop();
       }
       return { ok: false, spoke: false };
     } finally {

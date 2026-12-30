@@ -107,7 +107,8 @@ export function patchNetworkAlertApplicationSource(source) {
       + '        if (play_sound) {\n'
       + '            s_stackchan_last_net_alert_sound_us = now_us;\n'
       + '        }\n'
-      + '        Alert(Lang::Strings::ERROR, "\\xe7\\xbd\\x91\\xe7\\xbb\\x9c\\xe5\\xb7\\xb2\\xe6\\x96\\xad\\xe5\\xbc\\x80\\xef\\xbc\\x8c\\xe6\\xad\\xa3\\xe5\\x9c\\xa8\\xe9\\x87\\x8d\\xe8\\xbf\\x9e\\xe2\\x80\\xa6",\n'
+      + '        last_error_message_ = "\\xe7\\xbd\\x91\\xe7\\xbb\\x9c\\xe5\\xb7\\xb2\\xe6\\x96\\xad\\xe5\\xbc\\x80\\xef\\xbc\\x8c\\xe6\\xad\\xa3\\xe5\\x9c\\xa8\\xe9\\x87\\x8d\\xe8\\xbf\\x9e\\xe2\\x80\\xa6";\n'
+      + '        Alert(Lang::Strings::ERROR, last_error_message_.c_str(),\n'
       + '              "sad", play_sound ? Lang::Sounds::OGG_EXCLAMATION : std::string_view{});\n'
       + `    }\n${closing}`,
     'HandleNetworkDisconnectedEvent() epilogue in application.cc',

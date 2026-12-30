@@ -122,8 +122,11 @@ test('networkAlert: triggers offline LED + cached audio after threshold and clea
   assert.equal(ctrl.getState().online, false);
   assert.equal(ctrl.getState().alertActive, true);
   assert.deepEqual(ledCalls[0], { ...OFFLINE_ALERT_LED, deviceId: 'robot-1' });
+  assert.ok(ledCalls.length >= 2 && ledCalls.at(-1).red === OFFLINE_ALERT_LED.red, 'expected offline LED re-applied after tts:stop');
   assert.ok(device.binarySent.length >= 2, 'expected cached offline Opus frames to be sent');
-  assert.ok(device.jsonSent.some((m) => m.type === 'llm' && m.emotion === 'sad'));
+  const lastStopIdx = device.jsonSent.findLastIndex((m) => m.type === 'tts' && m.state === 'stop');
+  const lastSadIdx = device.jsonSent.findLastIndex((m) => m.type === 'llm' && m.emotion === 'sad');
+  assert.ok(lastSadIdx > lastStopIdx, 'expected sad emotion re-applied after tts:stop');
   assert.equal(subtitles.at(-1)?.text, OFFLINE_ALERT_BUBBLES.offline);
 
   // Recovery clears LED, sends happy emotion, plays recovered audio
@@ -260,7 +263,8 @@ void Application::HandleNetworkDisconnectedEvent() {
   assert.equal(a1.changed, true);
   assert.ok(a1.source.includes(NETWORK_ALERT_MARKER));
   assert.ok(a1.source.includes('s_stackchan_net_disconnected_alert = true;'));
-  assert.ok(a1.source.includes('Alert(Lang::Strings::ERROR,'));
+  assert.ok(a1.source.includes('last_error_message_ = '));
+  assert.ok(a1.source.includes('Alert(Lang::Strings::ERROR, last_error_message_.c_str(),'));
   assert.ok(a1.source.includes('DismissAlert();'));
   assert.ok(a1.source.includes('OGG_SUCCESS'));
   assert.equal(patchNetworkAlertApplicationSource(a1.source).changed, false);
