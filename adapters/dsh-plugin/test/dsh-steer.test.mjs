@@ -253,23 +253,30 @@ test('WebAgentHubBridge treats trusted continuation_merge turn.cancel as steered
     }, { fromHub: true });
     assert.equal(cancelCalls, 0, `${adapterType}: a voice stop cannot cancel a turn in another session`);
 
-    await bridge.handleEnvelope({
+    const scopedCancel = {
       v: '1.0',
-      type: 'turn.cancel',
-      sessionId: 's-cont-1',
-      turnId: 't-queued-2',
-      hostId: `${adapterType}-host-cont`,
-      payload: { reason: 'continuation_merge' },
-    }, { fromHub: true });
-
-    await bridge.handleEnvelope({
-      v: '1.0',
-      type: 'turn.cancel',
+      type: 'turn.cancel.scoped',
       sessionId: 's-cont-1',
       turnId: 't-run-1',
       hostId: `${adapterType}-host-cont`,
       payload: { reason: 'continuation_merge' },
-    }, { fromHub: true });
+    };
+    const receiveRelayCancel = (data, from = 'server') => bridge._handlePubSubMessage({ type: 'message', from, dataType: 'json', data });
+    await receiveRelayCancel(scopedCancel, 'group');
+    await receiveRelayCancel({ ...scopedCancel, sessionId: '' });
+    assert.equal(cancelCalls, 0, `${adapterType}: relay cancel requires trusted routing and a session binding`);
+
+    await receiveRelayCancel({
+      v: '1.0',
+      type: 'turn.cancel.scoped',
+      sessionId: 's-cont-1',
+      turnId: 't-queued-2',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    });
+
+    await receiveRelayCancel(scopedCancel);
+    assert.equal(cancelCalls, 1, `${adapterType}: trusted relay cancellation must stop the bound active turn`);
 
     await runningTurn;
     await new Promise((r) => setTimeout(r, 20));

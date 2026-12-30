@@ -29,6 +29,7 @@ const EVENT_TYPES = Object.freeze({
   TURN_DONE: 'turn.done',
   TURN_ERROR: 'turn.error',
   TURN_CANCEL: 'turn.cancel',
+  TURN_CANCEL_SCOPED: 'turn.cancel.scoped',
   ROOM_HANDOFF: 'room.handoff',
   ROOM_BATCH: 'room.batch',
   ROOM_WORK_ORDER: 'room.work_order',

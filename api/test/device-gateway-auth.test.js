@@ -282,7 +282,7 @@ test('voice stop honors an independently authorized gateway grant without lettin
   const cancellations = [];
   t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
     const message = JSON.parse(body);
-    if (message.type === 'turn.cancel') cancellations.push(message);
+    if (message.type === 'turn.cancel' || message.type === 'turn.cancel.scoped') cancellations.push(message);
     return new Response(null, { status: 202 });
   });
   const owner = { cookie: `hub_session=${signSessionToken('owner')}` };
@@ -330,6 +330,7 @@ test('voice stop honors an independently authorized gateway grant without lettin
   });
   const result = await client.stopTurn(session.sessionId, { reason: 'voice_barge_in', turnId: 't_voice' });
   assert.deepEqual(result.cancelled, [{ hostId: 'compute-host', turnId: 't_voice' }]);
+  assert.equal(cancellations[0].type, 'turn.cancel');
   assert.equal(cancellations[0].sessionId, session.sessionId);
   assert.equal(cancellations[0].payload.reason, 'voice_barge_in');
   const after = await store.getSession(session.sessionId);
@@ -348,6 +349,7 @@ test('voice stop honors an independently authorized gateway grant without lettin
   for (const reason of ['voice_barge_in', 'continuation_merge']) {
     const relayStop = await client.stopTurn(session.sessionId, { reason, turnId: 't_relay' });
     assert.deepEqual(relayStop.cancelled, [{ hostId: 'compute-host', turnId: 't_relay' }]);
+    assert.equal(cancellations.at(-1).type, 'turn.cancel.scoped', 'legacy runners must not receive unverified turn IDs as ordinary cancels');
     assert.equal(cancellations.at(-1).turnId, 't_relay');
     assert.equal(cancellations.at(-1).sessionId, session.sessionId);
     assert.equal(cancellations.at(-1).payload.reason, reason);

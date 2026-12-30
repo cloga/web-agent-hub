@@ -166,6 +166,8 @@ Speech alone can interrupt playback only on firmware that both advertises `featu
 
 With device AEC, the gateway requires 360 ms of sustained decoded audio above its playback energy floor and also requires Silero agreement when configured. Failed decoding never falls back to packet sizes for interruption. The gateway stops old audio immediately, replays the new speech onset into a fresh utterance, and requests cancellation of the exact Hub turn in the same conversation. The existing Hub device command `get_diagnostics` returns these `diagnostics.telemetry` fields: `bargeIns`, `lastBargeInStopMs` (receipt of first qualifying frame to stop command, not acoustic silence), `stopTurnRequests`, `stopTurnErrors`, `stopTurnFailureRate`, and `postCueSuppressed`.
 
+Pure Relay cancellation requires the updated DSH or Copilot host adapter. Older hosts ignore the scoped stop signal; local playback still stops, but the remote turn may finish until its host updates.
+
 Before promoting this firmware, verify on an authorized test device: speak a continuation during thinking; interrupt a running DSH and Copilot response without a wake word; measure acoustic silence from speech onset (<1 s); confirm both exact-turn cancellations and preservation of the first word; run uninterrupted replies at typical and maximum volume to check for self-interrupts. Simulator evidence does not replace this test.
 
 ## Xiaozhi OTA Handshake (`GET`/`POST /xiaozhi/ota/`)

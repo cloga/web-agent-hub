@@ -42,7 +42,7 @@ const {
 } = require('./groupChat');
 const { getStore } = require('./store');
 const { pendingTurnDigest } = require('./storeShared');
-const { sendToGroup } = require('./webPubSub');
+const { sendToGroup, sendToUser } = require('./webPubSub');
 const { isPrimaryPhase } = require('./superMasterHandover');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 
@@ -208,7 +208,7 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
   if (scopedTurnId && pairs.size === 0 && session.kind !== 'room'
     && isRelayOnlySnapshot(session, hostMap.get(session.hostId), nodeMap.get(session.hostId))) {
     const directHostId = sanitizeId(session.hostId);
-    if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId });
+    if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId, relayScoped: true });
   }
   for (const [tId, pid] of Object.entries(activeMap)) {
     const hId = session.kind === 'room'
@@ -268,12 +268,13 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
   }
 
   const cancelPayload = voiceStop ? { reason: 'voice_barge_in' } : (cancelReason ? { reason: cancelReason } : {});
-  for (const { hostId, turnId } of pairs.values()) {
+  for (const { hostId, turnId, relayScoped } of pairs.values()) {
     if (!hostId || !turnId) continue;
-    const delivery = await sendToGroup({
-      group: hostGroup(hostId),
-      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, { sessionId, turnId, hostId }),
-    }).catch(() => null);
+    const target = { sessionId, turnId, hostId };
+    const delivery = await (relayScoped
+      ? sendToUser({ userId: hostGroup(hostId), message: buildEnvelope(EVENT_TYPES.TURN_CANCEL_SCOPED, cancelPayload, target) })
+      : sendToGroup({ group: hostGroup(hostId), message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, target) })
+    ).catch(() => null);
     if (voiceStop && !delivery?.sent) {
       return { status: 503, jsonBody: { error: 'Voice stop could not reach the host.', code: 'VOICE_STOP_UNDELIVERED' } };
     }

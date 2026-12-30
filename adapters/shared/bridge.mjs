@@ -2004,7 +2004,9 @@ export class WebAgentHubBridge {
       return;
     }
 
-    if (env.type === 'turn.cancel') {
+    if (env.type === 'turn.cancel.scoped' && (!fromHub || !serverFrame || env.hostId !== this.hostId
+      || !env.sessionId || !env.turnId || !['continuation_merge', 'voice_barge_in'].includes(env.payload?.reason))) return;
+    if (env.type === 'turn.cancel' || env.type === 'turn.cancel.scoped') {
       if (fromHub && env.hostId === this.hostId && env.payload?.reason === 'work_order_stop') this._markTurnSeen(env.turnId);
       const isContinuationSuperseded = Boolean(fromHub && env.payload?.reason === 'continuation_merge');
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
