@@ -9232,7 +9232,7 @@
             }
             if (matchedMember) {
               memberJoinAckId = null;
-              window.HumanDecisionsUi?.refresh?.({ silent: true });
+              globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
             }
             if (joinAckId === null && memberJoinAckId === null && !sawQuotaDisconnect && !sawJoinFailure) {
               if (state.wsStableTimer) {
@@ -10198,7 +10198,7 @@
     if (env.type === 'decision.inbox.changed'
       || ((env.type === 'turn.approval_request' || env.type === 'turn.approval_decision')
         && String(env.payload?.approvalId || '').startsWith('apr_chh_'))) {
-      if (!embedMode) window.HumanDecisionsUi?.refresh?.({ silent: true });
+      if (!embedMode) globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
       return;
     }
     if (env.type === 'game.changed') {

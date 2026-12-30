@@ -593,6 +593,7 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   let fallbackStarted = 0;
   let fallbackStopped = 0;
   let reconcileStarted = 0;
+  let inboxRefreshes = 0;
   const state = {
     activeSessionId: 's1',
     ws: null,
@@ -639,6 +640,7 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
     },
     clearInterval(id) { activeTimers.delete(id); },
     api: async () => ({ mode: 'webpubsub', url: 'wss://example.test/ws', memberGroup: 'member:m1' }),
+    HumanDecisionsUi: { refresh({ silent }) { assert.equal(silent, true); inboxRefreshes += 1; } },
     startFallbackPolling() { fallbackStarted += 1; },
     ensureActiveTurnReconcile() { reconcileStarted += 1; },
     refreshQueue() {},
@@ -654,10 +656,12 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   ws1.emit('open');
   assert.equal(ws1.sent.length, 2);
   assert.equal(reconcileStarted, 0);
+  assert.equal(inboxRefreshes, 0);
 
   // Fire only memberGroup ack -> still waiting on session join ACK, not healthy yet
   ws1.emit('message', { data: JSON.stringify({ type: 'ack', ackId: ws1.sent[0].ackId, success: true }) });
   assert.equal(reconcileStarted, 0);
+  assert.equal(inboxRefreshes, 1, 'joining the member group catches up inbox changes missed while disconnected');
 
   // Fire Duplicate ACK for session join -> treated as success -> markRealtimeHealthy + reconcile started
   ws1.emit('message', {
@@ -665,6 +669,7 @@ test('real connectRealtime requires joinGroup ACK, handles WS error, and closes 
   });
   await connectPromise;
   assert.equal(reconcileStarted, 1);
+  assert.equal(inboxRefreshes, 1, 'a session group ACK does not refresh the global inbox');
 
   // 2. Do not probe a hidden tab or a socket idle for less than three minutes.
   const livenessTimer = [...activeTimers.values()].find((t) => t.interval && t.ms === 30000);
