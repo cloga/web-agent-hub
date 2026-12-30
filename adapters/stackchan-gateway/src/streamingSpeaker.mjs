@@ -1,9 +1,13 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
-import { extractSpokenSentences, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences } from './spokenFilter.mjs';
+import {
+  extractSpokenSentences, DETAIL_HINT, DEFAULT_SPOKEN_MAX_CHARS, DEFAULT_SPOKEN_MAX_SENTENCES,
+  VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent,
+  buildVoiceTurnPrompt, splitCompletedStreamingSentences, stripAlreadySpokenPrefix, computeStreamingFinalTail,
+} from './spokenFilter.mjs';
 import { isPotentialControlPrefix, parseAgentReplyDirective } from './turnTrace.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
-import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 
 export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
@@ -11,48 +15,19 @@ const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;
 
 export function createStreamingSpeaker({
-  device,
-  emotion = 'happy',
-  style = '',
-  voice = '',
-  volume = null,
-  signal = null,
-  speechProvider = null,
-  audioCodec = null,
-  downlinkPacing = true,
-  downlinkPrebufferFrames = 5,
-  ttsStartAudioDelayMs = downlinkPacing ? DEFAULT_TTS_START_AUDIO_DELAY_MS : 0,
-  leadInSilenceMs = undefined,
-  hardwareCtrl = null,
-  lastDiagnostics = null,
-  preservePrimaryError = false,
-  onTtsError = null,
-  onBeforeFirstSpeech = null,
-  logger = console,
-  maxSentences = 8,
-  maxChars = 600,
+  device, emotion = 'happy', style = '', voice = '', rate = '', speed = null, pitch = '', volume = null,
+  signal = null, speechProvider = null, audioCodec = null, downlinkPacing = true, downlinkPrebufferFrames = 5,
+  ttsStartAudioDelayMs = downlinkPacing ? DEFAULT_TTS_START_AUDIO_DELAY_MS : 0, leadInSilenceMs = undefined,
+  hardwareCtrl = null, lastDiagnostics = null, preservePrimaryError = false, onTtsError = null,
+  onBeforeFirstSpeech = null, logger = console, maxSentences = DEFAULT_SPOKEN_MAX_SENTENCES, maxChars = DEFAULT_SPOKEN_MAX_CHARS,
 } = {}) {
-  let activeEpoch = 0;
-  let audioEpoch = null;
+  let activeEpoch = 0, audioEpoch = null, speakerApi = null, epochRawReceived = 0, epochFullText = '';
   const isStaleEpoch = () => audioEpoch !== null && Number(device?.audioEpoch || 0) !== audioEpoch;
-  let speakerApi = null;
-  let epochRawReceived = 0;
-  let epochFullText = '';
-  let missedPrefix = false;
-  let suppressMidTurnStreaming = false;
-  let pendingRaw = '';
-  let startedTts = false;
-  let stoppedTts = false;
-  let firstSpeechHookRan = false;
-  let spokenSentences = 0;
-  let spokenChars = 0;
-  let sentPackets = 0;
-  let ttsErrors = 0;
-  let finishing = false;
-  let firstDeltaAt = null;
-  let ttsStartAt = null;
-  let firstAudioAt = null;
-  let ttsFirstMs = null;
+  let missedPrefix = false, suppressMidTurnStreaming = false, pendingRaw = '', startedTts = false, stoppedTts = false;
+  let firstSpeechHookRan = false, spokenSentences = 0, spokenChars = 0, sentPackets = 0, ttsErrors = 0, finishing = false;
+  let firstDeltaAt = null, ttsStartAt = null, firstAudioAt = null, ttsFirstMs = null;
+  let streamTruncated = false, detailHintQueued = false;
+  const enqueuedChunkTexts = [];
 
   const queue = []; // Array<{ sentence: string, prep: Promise<{ audio, preparedPackets, error? }> }>
   const internalAbort = new AbortController(), settleAbort = new AbortController();
@@ -75,7 +50,7 @@ export function createStreamingSpeaker({
   let workerPromise = null;
 
   const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
-  const synthOpts = voice ? { style, voice } : { style };
+  const synthOpts = buildTtsSynthOpts({ style, voice, rate, speed, pitch, speechProvider });
   const pacer = createDownlinkPacer({
     frameDurationMs: device?.audioFrameDurationMs || 60,
     prebufferFrames: downlinkPrebufferFrames,
@@ -406,18 +381,24 @@ export function createStreamingSpeaker({
     })();
   }
 
-  function pushToQueue(sentence) {
-    if (!sentence || effectiveSignal.aborted) return 0;
-    if (countAllocatedSentences() >= maxSentences) return 0;
-    spokenChars += sentence.length + 1;
+  function pushToQueue(sentence, { allowOverflow = false } = {}) {
+    const clean = allowOverflow ? String(sentence || '').trim() : stripAlreadySpokenPrefix(sentence, enqueuedChunkTexts);
+    if (!clean || effectiveSignal.aborted) return 0;
+    if (!allowOverflow && countAllocatedSentences() >= maxSentences) {
+      streamTruncated = true;
+      return 0;
+    }
+    enqueuedChunkTexts.push(clean);
+    if (clean.includes(DETAIL_HINT)) detailHintQueued = true;
+    spokenChars += clean.length + 1;
     const isFirstSentence = enqueuedSentences === 0;
     enqueuedSentences += 1;
-    if (bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(sentence)) {
-      bidiSentences.push(sentence);
+    if (bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(clean)) {
+      bidiSentences.push(clean);
       if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
         if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-        bidiSubtitle = sentence;
-        device.conn.sendJson(buildTtsState('sentence_start', sentence));
+        bidiSubtitle = clean;
+        device.conn.sendJson(buildTtsState('sentence_start', clean));
       }
       return 1;
     }
@@ -426,9 +407,9 @@ export function createStreamingSpeaker({
       else schedulePostStartBidiDrain();
     }
     if (isFirstSentence && allowDirectStream && canSynth) {
-      queue.push({ sentence, streamDirect: true, prep: null });
+      queue.push({ sentence: clean, streamDirect: true, prep: null });
     } else {
-      queue.push({ sentence, streamDirect: false, prep: prepareSentence(sentence) });
+      queue.push({ sentence: clean, streamDirect: false, prep: prepareSentence(clean) });
     }
     return 1;
   }
@@ -446,22 +427,25 @@ export function createStreamingSpeaker({
   }
 
   function enqueueRawChunk(rawChunk, { flush = false } = {}) {
-    if (!rawChunk || effectiveSignal.aborted || countAllocatedSentences() >= maxSentences) {
-      return flush ? flushCoalesced() : 0;
-    }
+    if (!rawChunk || effectiveSignal.aborted) return flush ? flushCoalesced() : 0;
     const remainingSentences = Math.max(0, maxSentences - countAllocatedSentences());
     const remainingChars = Math.max(0, maxChars - spokenChars - coalesceBuf.length);
     if (remainingSentences === 0 || remainingChars <= 0) {
+      if (extractSpokenSentences(rawChunk, { maxSentences: 1, maxChars: 64 }).sentences.length > 0) streamTruncated = true;
       return flush ? flushCoalesced() : 0;
     }
-    const { sentences } = extractSpokenSentences(rawChunk, {
+    const { sentences, truncated, hadCodeBlocks } = extractSpokenSentences(rawChunk, {
       maxSentences: remainingSentences,
       maxChars: remainingChars,
     });
+    if (truncated || hadCodeBlocks) streamTruncated = true;
     let added = 0;
     for (const sentence of sentences) {
-      if (!sentence) continue;
-      if (countAllocatedSentences() >= maxSentences) break;
+      if (!sentence || sentence === DETAIL_HINT) continue;
+      if (countAllocatedSentences() >= maxSentences) {
+        streamTruncated = true;
+        break;
+      }
       const canUseLiveBidi = Boolean(bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0);
       if ((enqueuedSentences === 0 || canUseLiveBidi) && !coalesceBuf) {
         added += pushToQueue(sentence);
@@ -561,13 +545,18 @@ export function createStreamingSpeaker({
       return { streamed: false, spokenSentences, sentPackets, ttsErrors, firstDeltaAt, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
     }
 
-    const cleanFinal = String(finalContent || '');
-    if (epochFullText && cleanFinal.startsWith(epochFullText) && cleanFinal.length > epochFullText.length) {
-      pendingRaw += cleanFinal.slice(epochFullText.length);
+    const missingTail = computeStreamingFinalTail(epochFullText, finalContent);
+    if (missingTail) pendingRaw += missingTail;
+    const dedupedPending = stripAlreadySpokenPrefix(pendingRaw, enqueuedChunkTexts);
+    pendingRaw = '';
+    if ((dedupedPending || coalesceBuf) && !effectiveSignal.aborted) {
+      enqueueRawChunk(dedupedPending, { flush: true });
     }
-    if ((pendingRaw.trim() || coalesceBuf) && !effectiveSignal.aborted) {
-      enqueueRawChunk(pendingRaw, { flush: true });
-      pendingRaw = '';
+    if (streamTruncated && !detailHintQueued && !effectiveSignal.aborted) {
+      if (pushToQueue(DETAIL_HINT, { allowOverflow: true }) > 0 && queue.length > 0) {
+        startWorkerIfNeeded();
+        notifyWorker();
+      }
     }
     if (bidi && !bidiHandedOff && bidi.hasSentText()) {
       const bidiRes = await bidi.finish();
@@ -653,26 +642,10 @@ function finiteNonNeg(value) {
 }
 
 export async function runStreamingTurnReply({
-  hubClient,
-  sessionId,
-  turnId,
-  device,
-  signal,
-  stage,
-  sessionRouter,
-  speakToDevice,
-  speechProvider,
-  audioCodec,
-  volume,
-  downlinkPacing,
-  downlinkPrebufferFrames,
-  hardwareCtrl,
-  lastDiagnostics,
-  telemetry = null,
-  onBeforeFirstSpeech = null,
-  onToolEvent = null,
-  logger,
-  agentDispatchAt = Date.now(),
+  hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
+  speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
+  downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics,
+  telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, logger, agentDispatchAt = Date.now(),
 }) {
   let firstRawDeltaAt = null;
   let observedToolCount = 0;
@@ -685,16 +658,9 @@ export async function runStreamingTurnReply({
     }
     : null;
   const streamingSpeaker = createStreamingSpeaker({
-    device,
-    emotion: 'happy',
-    volume,
-    signal,
-    speechProvider,
-    audioCodec,
-    downlinkPacing,
-    downlinkPrebufferFrames,
-    hardwareCtrl,
-    lastDiagnostics,
+    device, emotion: 'happy', rate, speed, pitch, volume, signal,
+    speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames,
+    hardwareCtrl, lastDiagnostics,
     onTtsError: () => { if (telemetry) telemetry.ttsErrors += 1; },
     onBeforeFirstSpeech: ensureBeforeFirstSpeech,
     logger,
@@ -785,7 +751,7 @@ export async function runStreamingTurnReply({
   const effectiveReplyText = directive.spokenText || reply.content;
   stage.updateSubtitle({ author: 'StackChan', text: effectiveReplyText, emotion: 'happy', session: sessionRouter.getActiveSession() });
   const speakResult = await streamingSpeaker.finish(effectiveReplyText, {
-    fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', signal }),
+    fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', ...(rate ? { rate } : {}), ...(speed !== null && speed !== undefined ? { speed } : {}), ...(pitch !== '' && pitch !== undefined && pitch !== null ? { pitch } : {}), signal }),
   });
   return {
     reply, completed: true, silent: false, enterPassive: directive.enterPassive, spokenText: effectiveReplyText,

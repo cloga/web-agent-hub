@@ -25,6 +25,7 @@ import { createDeviceHealthStore, createDeviceHealthSampler, extractOtaSystemInf
 import { createUplinkListenController } from './continuationWatch.mjs';
 import { createPlaybackBargeIn, createVoiceTurnStop, isContinuousListen } from './playbackBargeIn.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
+import { createControlSpeakCoordinator, selectPrimarySpeakTarget } from './controlSpeak.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
 import { createGatewayNetworkAlert } from './networkAlert.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
@@ -234,7 +235,7 @@ export function createStackChanGateway(options = {}) {
     : ['1', 'true', 'on', 'yes'].includes(String(process.env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase());
   const toolCueEnabled = options.toolCue !== undefined
     ? Boolean(options.toolCue)
-    : !['0', 'false', 'off', 'no'].includes(String(process.env.STACKCHAN_TOOL_CUE ?? 'true').trim().toLowerCase());
+    : ['1', 'true', 'on', 'yes'].includes(String(process.env.STACKCHAN_TOOL_CUE ?? 'false').trim().toLowerCase());
   const thinkingCue = options.thinkingCueController || createThinkingCueController({
     speechProvider,
     audioCodec,
@@ -349,17 +350,23 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak(args = {}) {
-    const { text = '', emotion = 'neutral', style = '', voice = '', rate = '', pitch = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = args;
+  const controlSpeak = createControlSpeakCoordinator({ audioFocus, AUDIO_CHANNELS, ...(options.controlSpeakDedupMs !== undefined ? { dedupWindowMs: options.controlSpeakDedupMs } : {}) });
+
+  async function runSpeak(args = {}, { useAlertFocus = true } = {}) {
+    const { text = '', audio = null, deviceId = '', signal = null } = args;
     const cleanText = String(text || '').trim();
-    const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
-    if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
-    const targets = selectTargetDevices(deviceId);
+    if (!cleanText && !((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0)) return { ok: false, error: 'text is required' };
+    const targets = useAlertFocus ? selectPrimarySpeakTarget(devices, deviceId) : selectTargetDevices(deviceId);
     if (targets.length === 0) { const fwd = await forwardDraining('/control/speak', args); return fwd || { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' }; }
-    if (!skipStageSubtitle && cleanText) { clearStaleWerewolfUi(); stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() }); }
-    const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, rate, pitch, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
-    return { ok: true, deviceCount: targets.length, spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0), sentPackets: results.reduce((a, r) => a + r.sentPackets, 0) };
+    const execute = async (effectiveSignal) => {
+      if (!args.skipStageSubtitle && cleanText) { clearStaleWerewolfUi(); stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: args.emotion || 'neutral', session: sessionRouter.getActiveSession() }); }
+      const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { ...args, signal: effectiveSignal })));
+      return { ok: true, deviceCount: targets.length, deviceId: targets[0]?.id || '', spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0), sentPackets: results.reduce((a, r) => a + r.sentPackets, 0) };
+    };
+    return useAlertFocus ? controlSpeak.runControlSpeak({ text: cleanText, targetKey: targets[0]?.id || String(deviceId || ''), signal, execute }) : execute(signal);
   }
+  const speakDirect = (args = {}) => runSpeak(args, { useAlertFocus: false });
+  const speak = (args = {}) => runSpeak(args, { useAlertFocus: true });
 
   function emoteMove(args = {}) {
     const { emotion = '', pan = null, tilt = null, deviceId = '' } = args;
@@ -428,7 +435,7 @@ export function createStackChanGateway(options = {}) {
           stage.updateSubtitle({ author: stageAuthor, text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
         }
       }
-      return speak({ text, voice, rate, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true, signal });
+      return speakDirect({ text, voice, rate, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true, signal });
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
@@ -466,7 +473,7 @@ export function createStackChanGateway(options = {}) {
   }
 
   const homework = createGatewayHomeworkIntegration({
-    options, env: process.env, devices, visionBuffer, hardwareCtrl, speak, stage, audioFocus, AUDIO_CHANNELS,
+    options, env: process.env, devices, visionBuffer, hardwareCtrl, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
     hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
   });
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());

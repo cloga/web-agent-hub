@@ -375,6 +375,24 @@ export function speechSpeedToRateString(speed) {
   return `${pct > 0 ? '+' : ''}${pct}%`;
 }
 
+export function buildTtsSynthOpts({ style = '', voice = '', rate = '', speed = null, pitch = '', speechProvider = null } = {}) {
+  const providerSpeed = typeof speechProvider?.getSpeed === 'function' ? speechProvider.getSpeed() : null;
+  const providerPitch = typeof speechProvider?.getPitch === 'function' ? speechProvider.getPitch() : null;
+  const resolvedSpeed = normalizeSpeechSpeed(speed) ?? normalizeSpeechSpeed(providerSpeed);
+  const effectiveRate = String(rate || '').trim() || (resolvedSpeed !== null ? speechSpeedToRateString(resolvedSpeed) : '');
+  const hasExplicitPitch = pitch !== '' && pitch !== undefined && pitch !== null;
+  const effectivePitch = hasExplicitPitch
+    ? pitch
+    : (providerPitch !== '' && providerPitch !== undefined && providerPitch !== null && providerPitch !== 0 ? providerPitch : '');
+  return {
+    style,
+    ...(voice ? { voice } : {}),
+    ...(effectiveRate ? { rate: effectiveRate } : {}),
+    ...(resolvedSpeed !== null && resolvedSpeed !== 1 ? { speed: resolvedSpeed } : {}),
+    ...(effectivePitch !== '' ? { pitch: effectivePitch } : {}),
+  };
+}
+
 export function formatAzureSsmlPitch(pitch) {
   if (pitch === undefined || pitch === null || pitch === '' || typeof pitch === 'boolean') return '';
   if (typeof pitch === 'number') {

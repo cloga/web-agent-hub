@@ -2,7 +2,7 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
-import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 export { formatUnhandledMcpError };
@@ -440,6 +440,7 @@ export async function speakToDevice(
     style = '',
     voice = '',
     rate = '',
+    speed = null,
     pitch = '',
     volume = null,
     audio = null,
@@ -587,7 +588,7 @@ export async function speakToDevice(
       }
     } else {
       const canSynth = Boolean(speechProvider?.configured && typeof speechProvider.synthesize === 'function');
-      const synthOpts = { style, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}), ...(pitch !== '' && pitch !== undefined && pitch !== null ? { pitch } : {}) };
+      const synthOpts = buildTtsSynthOpts({ style, voice, rate, speed, pitch, speechProvider });
       const prepareItem = async (sentence) => {
         if (!canSynth || isAborted() || device.conn.readyState !== 'open') return { audio: null, preparedPackets: null, synthMs: null };
         const synthStart = Date.now();

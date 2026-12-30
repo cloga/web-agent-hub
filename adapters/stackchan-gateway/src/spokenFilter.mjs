@@ -1,4 +1,6 @@
-const DETAIL_HINT = '详细内容请在网页端查看。';
+export const DETAIL_HINT = '详细内容请在网页端查看。';
+export const DEFAULT_SPOKEN_MAX_CHARS = 320;
+export const DEFAULT_SPOKEN_MAX_SENTENCES = 5;
 
 function stripMarkdownNoise(markdown) {
   let hadCodeBlocks = false;
@@ -37,6 +39,16 @@ function stripMarkdownNoise(markdown) {
     }
     return token;
   });
+
+  // Strip internal opaque IDs (sessions, work orders, decisions, approvals, host actions, follow-ups, turns, messages)
+  text = text.replace(/(?<![a-z0-9_])s_[0-9a-f]{8,}(?![a-z0-9_])/gi, '');
+  text = text.replace(/(?<![a-z0-9_])(?:wo|dec|apr|hac|fu|t|m)_[a-z0-9_]{6,}(?![a-z0-9_])/gi, '');
+
+  // Strip standalone 7-40 char hex git SHAs (require at least one digit and one a-f letter)
+  text = text.replace(/(?<![a-z0-9_])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![a-z0-9_])/gi, '');
+
+  // Remove empty parentheses/brackets left behind after stripping IDs/URLs/SHAs
+  text = text.replace(/[（(\[]\s*[）)\]]/g, '');
 
   // Strip horizontal rules, headings, blockquotes, and list markers
   text = text.replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '\n');
@@ -86,7 +98,7 @@ function splitSentences(text) {
   return rawParts.filter((s) => /[\p{L}\p{N}]/u.test(s));
 }
 
-export function extractSpokenSentences(markdown, { maxChars = 600, maxSentences = 8 } = {}) {
+export function extractSpokenSentences(markdown, { maxChars = DEFAULT_SPOKEN_MAX_CHARS, maxSentences = DEFAULT_SPOKEN_MAX_SENTENCES } = {}) {
   const { text: cleaned, hadCodeBlocks } = stripMarkdownNoise(markdown);
   const allSentences = splitSentences(cleaned);
 
@@ -103,8 +115,8 @@ export function extractSpokenSentences(markdown, { maxChars = 600, maxSentences 
     return { text: '', sentences: [], truncated: false, hadCodeBlocks: false };
   }
 
-  const limitSentences = Math.max(1, Number.isFinite(maxSentences) ? Math.floor(maxSentences) : 8);
-  const limitChars = Math.max(1, Number.isFinite(maxChars) ? Math.floor(maxChars) : 600);
+  const limitSentences = Math.max(1, Number.isFinite(maxSentences) ? Math.floor(maxSentences) : DEFAULT_SPOKEN_MAX_SENTENCES);
+  const limitChars = Math.max(1, Number.isFinite(maxChars) ? Math.floor(maxChars) : DEFAULT_SPOKEN_MAX_CHARS);
 
   let truncated = false;
   const selected = [];
@@ -315,4 +327,34 @@ export function splitCompletedStreamingSentences(buffer, { earlySplit = false, e
     readyRaw: text.slice(0, finalCut),
     remainder: text.slice(finalCut),
   };
+}
+
+export function stripAlreadySpokenPrefix(text, spokenChunks = []) {
+  let remaining = String(text || '').trim();
+  if (!remaining || !Array.isArray(spokenChunks) || spokenChunks.length === 0) return remaining;
+  for (const rawPrev of spokenChunks) {
+    const prev = String(rawPrev || '').trim();
+    if (!prev) continue;
+    if (remaining === prev) return '';
+    if (prev.length >= 6 && remaining.startsWith(prev)) {
+      remaining = remaining.slice(prev.length).replace(/^[\s,，;；:：]+/, '').trim();
+      if (!remaining) return '';
+    }
+  }
+  return remaining;
+}
+
+export function computeStreamingFinalTail(epochFullText, finalContent) {
+  const cleanFinal = String(finalContent || '');
+  const epoch = String(epochFullText || '');
+  if (!epoch || !cleanFinal) return '';
+  if (cleanFinal.startsWith(epoch)) {
+    return cleanFinal.length > epoch.length ? cleanFinal.slice(epoch.length) : '';
+  }
+  const trimmedEpoch = epoch.trimStart();
+  const trimmedFinal = cleanFinal.trimStart();
+  if (trimmedEpoch && trimmedFinal.startsWith(trimmedEpoch)) {
+    return trimmedFinal.length > trimmedEpoch.length ? trimmedFinal.slice(trimmedEpoch.length) : '';
+  }
+  return '';
 }
