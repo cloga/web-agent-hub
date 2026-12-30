@@ -235,7 +235,10 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     res.socket.write(encodeWsFrame(0x8, closePayload, { masked: true }));
 
     const closeEvent = await serverClosePromise;
-    assert.deepEqual(closeEvent, { code: 1000, reason: 'bye!' });
+    assert.equal(closeEvent.code, 1000);
+    assert.equal(closeEvent.reason, 'bye!');
+    assert.equal(closeEvent.initiator, 'remote_close_frame');
+    assert.equal(typeof closeEvent.durationMs, 'number');
     assert.equal(conn.readyState, 'closed');
     assert.equal(wss.clients.size, 0);
 
@@ -305,7 +308,10 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     assert.equal(probeDead, false);
     assert.equal(connD.readyState, 'closed');
     const closeEvtD = await closePromiseD;
-    assert.deepEqual(closeEvtD, { code: 1001, reason: 'Ping timeout' });
+    assert.equal(closeEvtD.code, 1001);
+    assert.equal(closeEvtD.reason, 'Ping timeout');
+    assert.equal(closeEvtD.initiator, 'local_ping_timeout');
+    assert.equal(typeof closeEvtD.durationMs, 'number');
     resD.socket.destroy();
   }
 });

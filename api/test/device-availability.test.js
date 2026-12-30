@@ -666,3 +666,77 @@ test('camera and mobile_robot heartbeats populate 24h availability without false
     assert.equal(recorded[0].signalKey, `${kind}_relay_crash:${deviceId}`);
   }
 });
+
+test('Hub deviceHealthProjection & deviceAvailability preserve power_reboot_loop, tcp_drop_strong_wifi, and close initiator without reverting to wifi_weak (#1315)', async () => {
+  const store = new MemoryStore();
+  const t0 = Date.parse('2026-12-30T10:15:00.000Z');
+  const startedAt = new Date(t0 - 60_000).toISOString();
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-1315-power',
+      role: 'relay',
+      startedAt,
+      bundleSha: 'sha-1315',
+      connectedHardware: [{ id: 'dc:b4:d9:77:28:7c', mode: 'manual', listening: false }],
+      hardwareReachable: true,
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: new Date(t0).toISOString(),
+          deviceId: 'dc:b4:d9:77:28:7c',
+          wifiRssi: -50,
+          wifiSignal: 'strong',
+          resetReason: 'poweron',
+          resetReasonCode: 1,
+          uptimeS: 4,
+          counts24h: {
+            otaChecks: 3,
+            pingTimeouts: 0,
+            abnormalDisconnects: 3,
+            relayShutdowns: 0,
+            normalDisconnects: 0,
+            powerResets: 3,
+            powerResetBurst10m: 3,
+          },
+          lastDisconnect: {
+            at: new Date(t0 - 5000).toISOString(),
+            code: 1006,
+            reason: '',
+            bucket: 'tcp_abnormal',
+            initiator: 'remote_eof',
+          },
+          diagnosis: {
+            status: 'warn',
+            code: 'power_reboot_loop',
+            label: '高频电源复位',
+            summary: '检测到短时间多次上电/掉电复位（10 分钟内 3 次）',
+          },
+        },
+      },
+    },
+  });
+
+  const dev = await getDevice(store, 'stackchan-1315-power', { now: t0 + 1000 });
+  const hh = dev.diagnostics?.hardwareHealth;
+  assert.equal(hh?.diagnosis?.code, 'power_reboot_loop');
+  assert.equal(hh?.lastDisconnect?.initiator, 'remote_eof');
+  assert.equal(hh?.counts24h?.powerResetBurst10m, 3);
+  assert.equal(dev.diagnostics?.availability?.primaryAttribution?.category, 'power');
+  assert.equal(dev.diagnostics?.availability?.primaryAttribution?.code, 'power_reboot_loop');
+
+  const strongDropAttr = resolvePrimaryAttribution({
+    relay: { counts24h: { networkOrSleep: 0, programCrash: 0, hotUpdate: 0, processRestarted: 0 }, onlinePct24h: 100 },
+    robot: { reachablePct24h: 95, offlineCount24h: 3 },
+    hardwareHealth: {
+      wifiRssi: -51,
+      lanPingLossPct: 0,
+      counts24h: { otaChecks: 0, pingTimeouts: 0, abnormalDisconnects: 3, relayShutdowns: 0, normalDisconnects: 0 },
+      diagnosis: { status: 'warn', code: 'tcp_drop_strong_wifi', label: '强信号异常断链', summary: 'Wi-Fi -51 dBm 信号正常，但 TCP 频繁异常中断' },
+    },
+  });
+  assert.equal(strongDropAttr.category, 'network');
+  assert.equal(strongDropAttr.code, 'tcp_drop_strong_wifi');
+  assert.notEqual(strongDropAttr.code, 'wifi_weak');
+});

@@ -302,22 +302,35 @@ function resolvePrimaryAttribution({ relay = null, robot = null, hardwareHealth 
   if (hwCode === 'power_brownout' || BROWNOUT_RESET_REASONS.has(rr)) {
     return { category: 'power', code: 'power_brownout', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || `ESP32 报告 ${rr || 'brownout'} 欠压重启` };
   }
+  if (hwCode === 'power_reboot_loop' || (Number(hwCounts.powerResetBurst10m) || 0) >= 3) {
+    return { category: 'power', code: 'power_reboot_loop', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || '检测到设备短时间多次上电/掉电复位，建议检查供电线/底座接触' };
+  }
   if (hwCode === 'battery_low') {
     return { category: 'power', code: 'battery_low', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || '机器人电池电量偏低' };
   }
   if (online === false) {
     return { category: 'relay', code: 'relay_offline', label: '中继离线', summary: '中继当前心跳中断，重连后将自动区分网络断线或程序重启' };
   }
-  const hasWifiWeak = hwCode === 'wifi_weak'
-    || (Number(hwCounts.pingTimeouts) || 0) >= 2
+  const isStrongWifi = typeof hardwareHealth?.wifiRssi === 'number'
+    && Number.isFinite(hardwareHealth.wifiRssi)
+    && hardwareHealth.wifiRssi >= -65;
+  const hasHighPingLoss = typeof hardwareHealth?.lanPingLossPct === 'number'
+    && Number.isFinite(hardwareHealth.lanPingLossPct)
+    && hardwareHealth.lanPingLossPct >= 25;
+  const hasFrequentDrops = (Number(hwCounts.pingTimeouts) || 0) >= 2
     || (Number(hwCounts.abnormalDisconnects) || 0) >= 3;
+  const hasStrongWifiTcpDrop = hwCode === 'tcp_drop_strong_wifi'
+    || (hasFrequentDrops && isStrongWifi && !hasHighPingLoss && hwCode !== 'wifi_weak');
+  const hasWifiWeak = hwCode === 'wifi_weak' || (hasFrequentDrops && !hasStrongWifiTcpDrop);
   const hasRelayNet = (Number(rCounts.networkOrSleep) || 0) > 0 || relay?.lastRecovery?.reason === 'network_or_sleep';
-  if (hasWifiWeak || hasRelayNet || (Number(robot?.offlineCount24h) || 0) >= 2) {
+  if (hasWifiWeak || hasStrongWifiTcpDrop || hasRelayNet || (Number(robot?.offlineCount24h) || 0) >= 2) {
     const parts = [];
     if (hasWifiWeak) parts.push(hardwareHealth?.diagnosis?.summary || '小机器人 Wi-Fi 链路波动');
+    else if (hasStrongWifiTcpDrop) parts.push(hardwareHealth?.diagnosis?.summary || 'Wi-Fi 信号正常但 TCP 频繁异常中断');
     if (hasRelayNet) parts.push(`中继网络/休眠离线 ${Math.max(1, Number(rCounts.networkOrSleep) || 0)} 次（进程未崩溃）`);
     if (parts.length === 0) parts.push(`机器人 24h 离线 ${robot.offlineCount24h} 次，中继进程 0 崩溃`);
-    return { category: 'network', code: hasWifiWeak ? 'wifi_weak' : 'relay_network', label: '网络问题', summary: parts.join(' · ') };
+    const netCode = hasWifiWeak ? 'wifi_weak' : (hasStrongWifiTcpDrop ? 'tcp_drop_strong_wifi' : 'relay_network');
+    return { category: 'network', code: netCode, label: '网络问题', summary: parts.join(' · ') };
   }
   if ((Number(rCounts.processRestarted) || 0) > 0 || hwCode === 'relay_unstable' || (typeof relay?.onlinePct24h === 'number' && relay.onlinePct24h < 98)) {
     return { category: 'relay', code: 'relay_restarted', label: '中继波动', summary: `24h 中继在线率 ${relay?.onlinePct24h ?? '—'}%，重启 ${Number(rCounts.processRestarted) || 0} 次` };

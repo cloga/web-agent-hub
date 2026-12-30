@@ -1,6 +1,13 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildEmotionMessage } from './protocol.mjs';
 import { createWerewolfClient } from './werewolfClient.mjs';
-import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload, resolveWerewolfTtsProvider, canUseDirectWerewolfSpeech } from './werewolfBridge.mjs';
+import {
+  createWerewolfController,
+  formatWerewolfSubtitlePrefix,
+  buildWerewolfHudPayload,
+  resolveWerewolfTtsProvider,
+  canUseDirectWerewolfSpeech,
+  WEREWOLF_OFFLINE_WAITING_NOTICE,
+} from './werewolfBridge.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController } from './speakerGaze.mjs';
@@ -11,6 +18,25 @@ import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
+import { redactLogText } from './logRing.mjs';
+
+function cleanWsLogField(raw, maxLen = 80) {
+  const cleaned = redactLogText(String(raw ?? '').replace(/[\r\n\t]+/g, ' '), maxLen).trim();
+  return cleaned || '-';
+}
+
+function extractWsErrorCode(err) {
+  const raw = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim()
+    : (typeof err?.name === 'string' && err.name.trim() && err.name !== 'Error' ? err.name.trim() : 'SOCKET_ERROR');
+  return raw.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48) || 'SOCKET_ERROR';
+}
+
+function formatAgeMs(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? String(Math.round(n)) : '-';
+}
 
 function applyDeviceEmotions(device, rawList) {
   if (!device || !Array.isArray(rawList)) return;
@@ -127,7 +153,7 @@ export function createGatewayDeviceSession({
 
   let latestStageWerewolfGame = null;
   let werewolfFocusHandle = null;
-  const syncWerewolfHud = (game, opts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts));
+  const syncWerewolfHud = (game, opts = {}, targetOpts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts), targetOpts);
   const clearWerewolfUi = () => {
     werewolfFocusHandle?.release('unbind');
     werewolfFocusHandle = null;
@@ -175,9 +201,14 @@ export function createGatewayDeviceSession({
     },
     emoteMove,
     onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
-    onAutoUnbind: () => clearWerewolfUi(),
+    onAutoUnbind: () => {
+      clearWerewolfUi();
+      relayHandoff.schedulePostTurn('werewolf_end');
+    },
     getFocusSignal: () => audioFocus.getActiveSignal(AUDIO_CHANNELS.CONTENT),
     pollIntervalMs: werewolfPollIntervalMs,
+    fatalErrorThreshold: options.werewolfFatalErrorThreshold ?? 2,
+    reconnectCueCooldownMs: options.werewolfReconnectCueCooldownMs ?? 15_000,
     logger,
   });
 
@@ -311,6 +342,19 @@ export function createGatewayDeviceSession({
       }
       if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
       else hardwareCtrl.setFeedbackState(device, 'idle');
+      if (werewolf.isActive()) {
+        if (latestStageWerewolfGame) {
+          stage.updateWerewolf(latestStageWerewolfGame, { offlineNotice: '' });
+          syncWerewolfHud(latestStageWerewolfGame, {}, { deviceId: device.id });
+        }
+        const wwState = werewolf.getState();
+        if (wwState?.isHumanTurn && wwState.phase !== 'finished' && !networkAlert.getState().alertActive) {
+          hardwareCtrl.setFeedbackState(device, 'listening');
+          void werewolf.onDeviceReconnected?.().catch?.((err) => {
+            logger.warn?.(`[stackchan-gateway] werewolf reconnect cue failed: ${err?.message || err}`);
+          });
+        }
+      }
     } else if (msg.type === 'session' && msg.action === 'bind') {
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
       device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
@@ -418,10 +462,44 @@ export function createGatewayDeviceSession({
     clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
+    conn.on('error', (err) => {
+      const safeConnId = cleanWsLogField(conn.id, 32);
+      const safeDeviceId = cleanWsLogField(id, 64);
+      const errCode = extractWsErrorCode(err);
+      logger.warn?.(
+        `[stackchan-gateway] ws error connId=${safeConnId} deviceId=${safeDeviceId} errorCode=${errCode}`,
+      );
+    });
     conn.on('close', (ev = {}) => {
       telemetry.disconnects += 1;
       healthSampler.clearDevice(device);
-      deviceHealth.recordDisconnect({ deviceId: id, code: ev?.code ?? null, reason: ev?.reason || '', isSleep: Boolean(device.sleepTransition) });
+      const closeCode = ev?.code ?? null;
+      const closeReason = ev?.reason || '';
+      const closeInitiator = String(ev?.initiator || conn.closeInitiator || '').trim() || 'unknown';
+      const closeErrorCode = String(ev?.errorCode || conn.socketErrorCode || '').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
+      const closeLine = `[stackchan-gateway] ws close connId=${cleanWsLogField(conn.id, 32)}`
+        + ` deviceId=${cleanWsLogField(id, 64)}`
+        + ` code=${closeCode ?? '-'}`
+        + ` reason=${cleanWsLogField(closeReason, 80)}`
+        + ` initiator=${cleanWsLogField(closeInitiator, 32)}`
+        + ` durationMs=${formatAgeMs(ev?.durationMs)}`
+        + ` lastRxAgeMs=${formatAgeMs(ev?.lastRxAgeMs)}`
+        + ` lastPongAgeMs=${formatAgeMs(ev?.lastPongAgeMs)}`
+        + ` errorCode=${closeErrorCode || '-'}`;
+      const isAbnormalClose = closeCode === 1006
+        || closeInitiator === 'local_ping_timeout'
+        || closeInitiator === 'tcp_error'
+        || closeInitiator === 'remote_eof';
+      if (isAbnormalClose) logger.warn?.(closeLine);
+      else logger.info?.(closeLine);
+      deviceHealth.recordDisconnect({
+        deviceId: id,
+        code: closeCode,
+        reason: closeReason,
+        initiator: closeInitiator === 'unknown' ? '' : closeInitiator,
+        errorCode: closeErrorCode,
+        isSleep: Boolean(device.sleepTransition),
+      });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
       hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
       speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
@@ -430,6 +508,22 @@ export function createGatewayDeviceSession({
       if (devices.get(id) === device) {
         devices.delete(id);
         stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: getLastHardwareSeenAt() });
+        if (devices.size === 0 && werewolf.isActive()) {
+          const wwState = werewolf.getState();
+          if (wwState?.isHumanTurn && wwState.phase !== 'finished') {
+            logger.info?.(`[stackchan-gateway] werewolf human turn waiting for hardware reconnect gameId=${wwState.gameId || '-'}`);
+            if (latestStageWerewolfGame) {
+              stage.updateWerewolf(latestStageWerewolfGame, {
+                offlineNotice: WEREWOLF_OFFLINE_WAITING_NOTICE,
+                speakingAuthor: '系统',
+                subtitle: WEREWOLF_OFFLINE_WAITING_NOTICE,
+                emotion: 'sad',
+              });
+            } else {
+              stage.updateSubtitle({ author: '系统', text: WEREWOLF_OFFLINE_WAITING_NOTICE, emotion: 'sad' });
+            }
+          }
+        }
       }
     });
   }

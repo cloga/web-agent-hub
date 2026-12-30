@@ -851,4 +851,28 @@ describe('stagePage CSP and static guarantees', () => {
     calBtns[0].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'stop' });
   });
+
+  it('shows and clears werewolf offline waiting banner on hardware disconnect/reconnect during isHumanTurn (#1315)', () => {
+    const stage = createStageHub();
+    const client = makeMockConn();
+    stage.attachClient(client);
+
+    stage.updateHardwareStatus({ connected: true, reachable: true, lastSeenAt: '2026-12-30T10:00:00.000Z' });
+    stage.updateWerewolf(makeWerewolfGame({ isHumanTurn: true }));
+    assert.equal(stage.getState().werewolf.offlineNotice, '');
+
+    // Hardware drops during human turn -> offline waiting notice populated and broadcast
+    stage.updateHardwareStatus({ connected: false, reachable: false, lastSeenAt: '2026-12-30T10:01:00.000Z' });
+    assert.match(stage.getState().werewolf.offlineNotice, /已离线/);
+    assert.equal(client.sent.at(-1)?.type, 'stage.hardware');
+    assert.match(client.sent.at(-1)?.state?.werewolf?.offlineNotice || '', /等待重连/);
+
+    // Hardware reconnects -> offline waiting notice cleared
+    stage.updateHardwareStatus({ connected: true, reachable: true, lastSeenAt: '2026-12-30T10:01:30.000Z' });
+    assert.equal(stage.getState().werewolf.offlineNotice, '');
+
+    assert.match(renderStageCss(), /\.werewolf-offline-banner/);
+    assert.match(renderStageJs(), /werewolf-offline-banner/);
+    assert.match(renderStageJs(), /if \(currentState\.kind === 'werewolf'\) renderMain\(\)/);
+  });
 });

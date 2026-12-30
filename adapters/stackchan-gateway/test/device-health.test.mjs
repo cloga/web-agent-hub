@@ -447,3 +447,83 @@ test('Critic R1 regression: 1,440 60s device_status polls over 24h do not thrash
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('deviceHealth never misdiagnoses strong-RSSI poweron reset bursts or TCP drops as wifi_weak (#1315)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-health-1315-'));
+  const logFile = path.join(tmpDir, 'stackchan-device-health.jsonl');
+  try {
+    // 1. Exact 2026-12-30 incident replay: RSSI -49..-53 dBm, 3x poweron (uptimeS=4) within 60s + 3x 1006 remote_eof
+    let clock = Date.parse('2026-12-30T10:12:51.000Z');
+    const store = createDeviceHealthStore({ logFile, nowImpl: () => clock });
+    const rssis = [-49, -51, -53];
+    const offsetsMs = [0, 35_000, 60_000];
+    for (let i = 0; i < 3; i += 1) {
+      clock = Date.parse('2026-12-30T10:12:51.000Z') + offsetsMs[i];
+      store.recordOtaCheck({
+        deviceId: 'dc:b4:d9:77:28:7c',
+        firmwareVersion: '1.6.2.25',
+        rssi: rssis[i],
+        channel: 6,
+        resetReason: 'poweron',
+        resetReasonCode: 1,
+        uptimeS: 4,
+      });
+      clock += 2_000;
+      store.recordDisconnect({
+        deviceId: 'dc:b4:d9:77:28:7c',
+        code: 1006,
+        reason: '',
+        initiator: 'remote_eof',
+      });
+    }
+
+    const immediate = store.getSnapshot();
+    assert.equal(immediate.counts24h.powerResets, 3);
+    assert.equal(immediate.counts24h.powerResetBurst10m, 3);
+    assert.equal(immediate.counts24h.abnormalDisconnects, 3);
+    assert.equal(immediate.lastDisconnect?.initiator, 'remote_eof');
+    assert.equal(immediate.diagnosis.code, 'power_reboot_loop');
+    assert.notEqual(immediate.diagnosis.code, 'wifi_weak');
+    assert.equal(immediate.diagnosis.label.includes('Wi-Fi 弱信号'), false);
+    assert.match(immediate.diagnosis.summary, /供电|底座/);
+
+    // 30 minutes later (and across disk reload), sliding 10m burst still attributes power_reboot_loop (never flips to wifi_weak)
+    clock += 30 * 60 * 1000;
+    const reloaded = createDeviceHealthStore({ logFile, nowImpl: () => clock }).getSnapshot();
+    assert.equal(reloaded.diagnosis.code, 'power_reboot_loop');
+    assert.equal(reloaded.lastDisconnect?.initiator, 'remote_eof');
+
+    // 2. Strong Wi-Fi (-50 dBm and -65 dBm boundary) + 0% LAN ping loss + frequent TCP drops without power reset burst -> tcp_drop_strong_wifi
+    const strongDrop50 = classifyHardwareHealthDiagnosis({
+      wifiRssi: -50,
+      pingLossPct: 0,
+      resetReason: 'poweron',
+      abnormalDisconnects24h: 3,
+      lastDisconnectInitiator: 'tcp_error',
+    });
+    assert.equal(strongDrop50.code, 'tcp_drop_strong_wifi');
+    assert.notEqual(strongDrop50.code, 'wifi_weak');
+    assert.match(strongDrop50.summary, /信号正常/);
+    assert.match(strongDrop50.summary, /tcp_error/);
+
+    const strongDropBoundary = classifyHardwareHealthDiagnosis({
+      wifiRssi: -65,
+      pingLossPct: 0,
+      resetReason: 'poweron',
+      pingTimeouts24h: 2,
+      lastDisconnectInitiator: 'local_ping_timeout',
+    });
+    assert.equal(strongDropBoundary.code, 'tcp_drop_strong_wifi');
+
+    // 3. Single normal poweron boot (uptimeS=4) with strong RSSI stays healthy
+    const singleBootStore = createDeviceHealthStore({ nowImpl: () => clock });
+    singleBootStore.recordOtaCheck({ deviceId: 'dc:b4:d9:77:28:7c', rssi: -52, resetReason: 'poweron', resetReasonCode: 1, uptimeS: 4 });
+    assert.equal(singleBootStore.getSnapshot().diagnosis.code, 'healthy');
+
+    // 4. Genuine weak RSSI (-80 dBm) and high LAN ping loss still diagnose wifi_weak
+    assert.equal(classifyHardwareHealthDiagnosis({ wifiRssi: -80, abnormalDisconnects24h: 3 }).code, 'wifi_weak');
+    assert.equal(classifyHardwareHealthDiagnosis({ wifiRssi: -52, pingLossPct: 35, abnormalDisconnects24h: 3 }).code, 'wifi_weak');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

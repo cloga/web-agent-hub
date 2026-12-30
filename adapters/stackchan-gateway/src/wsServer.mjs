@@ -60,6 +60,13 @@ function buildClosePayload(code, reason) {
   return buf;
 }
 
+function sanitizeSocketErrorCode(err) {
+  const raw = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim()
+    : (typeof err?.name === 'string' && err.name.trim() && err.name !== 'Error' ? err.name.trim() : 'SOCKET_ERROR');
+  return raw.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48) || 'SOCKET_ERROR';
+}
+
 /**
  * Create a lightweight RFC 6455 WebSocket server attached to an existing Node HTTP server.
  */
@@ -86,7 +93,7 @@ export function createWebSocketServer({
         if (!conn.isAlive) {
           conn.missedPongs = (conn.missedPongs || 0) + 1;
           if (conn.missedPongs >= safeMaxMissed) {
-            conn.close(1001, 'Ping timeout');
+            conn.close(1001, 'Ping timeout', { initiator: 'local_ping_timeout' });
             continue;
           }
         }
@@ -173,7 +180,7 @@ export function createWebSocketServer({
     }
     httpServer.off('upgrade', onUpgrade);
     for (const conn of Array.from(wss.clients)) {
-      conn.close(1001, 'Server shutting down');
+      conn.close(1001, 'Server shutting down', { initiator: 'local_shutdown' });
     }
     wss.clients.clear();
   };
@@ -184,6 +191,7 @@ export function createWebSocketServer({
 function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   try { socket?.setNoDelay?.(true); } catch { /* ignore */ }
   try { socket?.setKeepAlive?.(true, 15_000); } catch { /* ignore */ }
+  const connectedAtMs = Date.now();
   const conn = new EventEmitter();
   conn.id = crypto.randomBytes(8).toString('hex');
   conn.req = req;
@@ -192,6 +200,12 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   conn.readyState = 'open';
   conn.isAlive = true;
   conn.missedPongs = 0;
+  conn.connectedAtMs = connectedAtMs;
+  conn.lastRxAtMs = null;
+  conn.lastPingAtMs = null;
+  conn.lastPongAtMs = null;
+  conn.closeInitiator = '';
+  conn.socketErrorCode = '';
 
   let buffer = Buffer.alloc(0);
   let fragOpcode = null;
@@ -215,29 +229,56 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     notifyLivenessWaiters(true);
   };
 
-  const finalizeClose = (code, reason) => {
+  const finalizeClose = (code, reason, { initiator = 'local_close', errorCode = '' } = {}) => {
     if (closed) {
       return;
     }
     closed = true;
     conn.readyState = 'closed';
+    const closedAtMs = Date.now();
+    const resolvedInitiator = String(initiator || '').trim() || 'local_close';
+    const resolvedErrorCode = String(errorCode || conn.socketErrorCode || '').trim();
+    conn.closeInitiator = resolvedInitiator;
+    if (resolvedErrorCode) conn.socketErrorCode = resolvedErrorCode;
+    const durationMs = Math.max(0, closedAtMs - connectedAtMs);
+    const lastRxAgeMs = conn.lastRxAtMs !== null ? Math.max(0, closedAtMs - conn.lastRxAtMs) : null;
+    const lastPongAgeMs = conn.lastPongAtMs !== null ? Math.max(0, closedAtMs - conn.lastPongAtMs) : null;
     wss.clients.delete(conn);
     notifyLivenessWaiters(false);
-    conn.emit('close', { code, reason });
+    conn.emit('close', {
+      code,
+      reason,
+      initiator: resolvedInitiator,
+      durationMs,
+      lastRxAgeMs,
+      lastPongAgeMs,
+      errorCode: resolvedErrorCode,
+    });
   };
 
   const safeWrite = (frame) => {
     if (conn.readyState !== 'open' || socket.destroyed || !socket.writable) {
       return false;
     }
-    socket.write(frame);
-    return true;
+    try {
+      socket.write(frame);
+      return true;
+    } catch (err) {
+      const errorCode = sanitizeSocketErrorCode(err);
+      if (!conn.socketErrorCode) conn.socketErrorCode = errorCode;
+      finalizeClose(1006, '', { initiator: 'tcp_error', errorCode });
+      return false;
+    }
   };
 
   conn.sendText = (str) => safeWrite(encodeWsFrame(OP.TEXT, Buffer.from(String(str), 'utf8')));
   conn.sendJson = (obj) => conn.sendText(JSON.stringify(obj));
   conn.sendBinary = (buf) => safeWrite(encodeWsFrame(OP.BINARY, Buffer.isBuffer(buf) ? buf : Buffer.from(buf)));
-  conn.ping = (payload = Buffer.alloc(0)) => safeWrite(encodeWsFrame(OP.PING, payload));
+  conn.ping = (payload = Buffer.alloc(0)) => {
+    const ok = safeWrite(encodeWsFrame(OP.PING, payload));
+    if (ok) conn.lastPingAtMs = Date.now();
+    return ok;
+  };
 
   conn.probeAlive = ({ timeoutMs = 1500, signal = null } = {}) => {
     if (closed || conn.readyState !== 'open' || socket.destroyed || !socket.writable || signal?.aborted) {
@@ -267,7 +308,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         if (settled) return;
         settled = true;
         cleanup();
-        if (!closed) conn.close(1001, 'Ping timeout');
+        if (!closed) conn.close(1001, 'Ping timeout', { initiator: 'local_ping_timeout' });
         resolve(false);
       }, safeTimeout);
       livenessWaiters.add(onActivity);
@@ -275,13 +316,18 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     });
   };
 
-  conn.close = (code = 1000, reason = '') => {
+  conn.close = (code = 1000, reason = '', opts = null) => {
     if (closed) return;
+    const initiator = typeof opts?.initiator === 'string' && opts.initiator.trim()
+      ? opts.initiator.trim()
+      : 'local_close';
     if (!socket.destroyed && socket.writable) {
-      socket.write(encodeWsFrame(OP.CLOSE, buildClosePayload(code, reason)));
-      socket.end();
+      try {
+        socket.write(encodeWsFrame(OP.CLOSE, buildClosePayload(code, reason)));
+        socket.end();
+      } catch { /* ignore */ }
     }
-    finalizeClose(code, reason);
+    finalizeClose(code, reason, { initiator });
   };
 
   const processBuffer = () => {
@@ -341,6 +387,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         continue;
       }
       if (opcode === OP.PONG) {
+        conn.lastPongAtMs = Date.now();
         markAlive();
         continue;
       }
@@ -348,10 +395,12 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
         const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
         if (!socket.destroyed && socket.writable) {
-          socket.write(encodeWsFrame(OP.CLOSE, payload.subarray(0, 125)));
-          socket.end();
+          try {
+            socket.write(encodeWsFrame(OP.CLOSE, payload.subarray(0, 125)));
+            socket.end();
+          } catch { /* ignore */ }
         }
-        finalizeClose(code, reason);
+        finalizeClose(code, reason, { initiator: 'remote_close_frame' });
         return;
       }
 
@@ -406,6 +455,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     if (conn.readyState !== 'open' || !chunk || chunk.length === 0) {
       return;
     }
+    conn.lastRxAtMs = Date.now();
     buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
     processBuffer();
   };
@@ -413,19 +463,25 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   socket.on('data', conn._ingest);
 
   socket.on('error', (err) => {
+    const errorCode = sanitizeSocketErrorCode(err);
+    if (!conn.socketErrorCode) conn.socketErrorCode = errorCode;
     if (conn.listenerCount('error') > 0) {
       conn.emit('error', err);
     }
-    finalizeClose(1006, '');
+    finalizeClose(1006, '', { initiator: 'tcp_error', errorCode });
   });
 
   socket.on('end', () => {
     if (!socket.destroyed) socket.destroy();
-    finalizeClose(1006, '');
+    finalizeClose(1006, '', { initiator: 'remote_eof' });
   });
 
-  socket.on('close', () => {
-    finalizeClose(1006, '');
+  socket.on('close', (hadError) => {
+    const hasErr = Boolean(hadError || conn.socketErrorCode);
+    finalizeClose(1006, '', {
+      initiator: hasErr ? 'tcp_error' : 'remote_eof',
+      errorCode: hasErr ? (conn.socketErrorCode || 'SOCKET_ERROR') : '',
+    });
   });
 
   return conn;

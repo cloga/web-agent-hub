@@ -179,6 +179,10 @@ html, body {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px;
   border-radius: 12px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4);
 }
+.werewolf-offline-banner {
+  padding: 10px 14px; border-radius: 12px; font-size: 14px; font-weight: 600;
+  color: #fde68a; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.5);
+}
 .action-label { font-size: 14px; font-weight: 600; color: var(--accent); margin-right: 4px; }
 .action-btn {
   min-height: 36px; padding: 6px 14px; border-radius: 10px;
@@ -555,6 +559,11 @@ export function renderStageJs() {
     });
     wrap.appendChild(grid);
 
+    const offlineNotice = ww.isHumanTurn && ww.phase !== 'finished' && (ww.offlineNotice || currentState.hardware?.connected !== true)
+      ? (ww.offlineNotice || '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）')
+      : '';
+    if (offlineNotice) wrap.appendChild(el('div', 'werewolf-offline-banner', offlineNotice));
+
     const actionBar = buildHumanActionBar(ww);
     if (actionBar) wrap.appendChild(actionBar);
     const entries = Array.isArray(ww.publicEntries) ? ww.publicEntries : [];
@@ -605,6 +614,7 @@ ${renderStageHomeworkJs()}
       else if (msg.hardware) currentState.hardware = msg.hardware;
       renderConnStatus();
       updateCameraHud();
+      if (currentState.kind === 'werewolf') renderMain();
     } else if (msg.type === 'stage.camera') {
       if (msg.state) currentState = msg.state;
       else if (msg.camera) currentState.camera = msg.camera;

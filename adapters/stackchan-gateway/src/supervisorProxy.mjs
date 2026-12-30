@@ -6,6 +6,20 @@ import { PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } from './httpSecurity.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
+
+function extractProxyErrorCode(err) {
+  const raw = typeof err?.code === 'string' && err.code.trim()
+    ? err.code.trim()
+    : (typeof err?.name === 'string' && err.name.trim() && err.name !== 'Error' ? err.name.trim() : 'SOCKET_ERROR');
+  return raw.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48) || 'SOCKET_ERROR';
+}
+
+function sanitizeProxyDeviceId(raw) {
+  return String(raw || '')
+    .replace(/[\x00-\x1f\x7f\s]+/g, '')
+    .trim()
+    .slice(0, 64);
+}
 const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/vision/explain',
   '/vision/explain/',
@@ -357,8 +371,51 @@ export function createSupervisorEdgeProxy({
 
   server.on('upgrade', async (req, clientSocket, head) => {
     const clientIp = String(req.socket?.remoteAddress || '').trim();
+    const tunnelStartedAtMs = Date.now();
     let upstream = null;
-    const onClientError = () => {
+    let targetPort = 0;
+    let handshake101 = false;
+    let lastErrorSide = '';
+    let lastErrorCode = '';
+    let closeLogged = false;
+    let earlyDeviceId = '';
+    try {
+      const earlyUrl = new URL(req.url || '/', 'http://localhost');
+      if (earlyUrl.pathname === '/ws' || earlyUrl.pathname === '/stackChan/ws') {
+        earlyDeviceId = sanitizeProxyDeviceId(
+          earlyUrl.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '',
+        );
+      }
+    } catch { /* validated below */ }
+    let logDeviceId = earlyDeviceId || '-';
+
+    const logTunnelError = (side, err) => {
+      const errorCode = extractProxyErrorCode(err);
+      lastErrorSide = side;
+      lastErrorCode = errorCode;
+      const durationMs = Math.max(0, Date.now() - tunnelStartedAtMs);
+      const logFn = logger?.warn || logger?.log;
+      logFn?.call(
+        logger,
+        `[stackchan-supervisor] ws tunnel error deviceId=${logDeviceId} targetPort=${targetPort} side=${side} errorCode=${errorCode} durationMs=${durationMs} handshake101=${handshake101}`,
+      );
+    };
+
+    const logTunnelClose = (side, hadError = false) => {
+      if (closeLogged) return;
+      closeLogged = true;
+      const durationMs = Math.max(0, Date.now() - tunnelStartedAtMs);
+      const errorCode = (lastErrorSide === side && lastErrorCode) || lastErrorCode || (hadError ? 'SOCKET_ERROR' : '-');
+      const isAbnormal = Boolean(hadError || lastErrorCode || !handshake101);
+      const logFn = isAbnormal ? (logger?.warn || logger?.log) : (logger?.info || logger?.log);
+      logFn?.call(
+        logger,
+        `[stackchan-supervisor] ws tunnel close deviceId=${logDeviceId} targetPort=${targetPort} side=${side} errorCode=${errorCode} durationMs=${durationMs} handshake101=${handshake101}`,
+      );
+    };
+
+    const onClientError = (err) => {
+      logTunnelError('client', err);
       try { upstream?.destroy(); } catch { /* ignore */ }
       try { if (!clientSocket.destroyed) clientSocket.destroy(); } catch { /* ignore */ }
     };
@@ -386,6 +443,7 @@ export function createSupervisorEdgeProxy({
       return;
     }
 
+    targetPort = activeTarget.port;
     upstream = net.connect({ host: activeTarget.host, port: activeTarget.port });
     let connected = false;
     let accepted = false;
@@ -393,10 +451,10 @@ export function createSupervisorEdgeProxy({
     let deviceId = '';
     if (url.pathname === '/ws' || url.pathname === '/stackChan/ws') {
       hardwareTunnels.set(clientSocket, activeTarget.port);
-      deviceId = String(url.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '')
-        .replace(/[\x00-\x1f\x7f]/g, '')
-        .trim()
-        .slice(0, 64);
+      deviceId = sanitizeProxyDeviceId(
+        url.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '',
+      );
+      if (deviceId) logDeviceId = deviceId;
     }
     openTunnelSockets.add(clientSocket);
     openTunnelSockets.add(upstream);
@@ -406,6 +464,8 @@ export function createSupervisorEdgeProxy({
       if (!responseHead.includes('\r\n') && responseHead.length < 256) return;
       upstream.off('data', onUpstreamData);
       if (!/^HTTP\/1\.[01] 101\b/.test(responseHead)) return;
+      handshake101 = true;
+      if (!deviceId) return;
       accepted = true;
       const previous = deviceConnections.get(deviceId);
       const now = Date.now();
@@ -429,7 +489,7 @@ export function createSupervisorEdgeProxy({
       });
       notifyStats();
     };
-    if (deviceId) upstream.on('data', onUpstreamData);
+    upstream.on('data', onUpstreamData);
 
     const cleanup = () => {
       upstream.off('data', onUpstreamData);
@@ -467,7 +527,8 @@ export function createSupervisorEdgeProxy({
       upstream.pipe(clientSocket);
     });
 
-    upstream.on('error', () => {
+    upstream.on('error', (err) => {
+      logTunnelError('upstream', err);
       if (!connected && !clientSocket.destroyed) {
         try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch { /* ignore */ }
       } else {
@@ -475,11 +536,13 @@ export function createSupervisorEdgeProxy({
       }
       cleanup();
     });
-    upstream.on('close', () => {
+    upstream.on('close', (hadError) => {
+      logTunnelClose('upstream', hadError);
       try { if (!clientSocket.destroyed) clientSocket.destroy(); } catch { /* ignore */ }
       cleanup();
     });
-    clientSocket.on('close', () => {
+    clientSocket.on('close', (hadError) => {
+      logTunnelClose('client', hadError);
       try { if (!upstream.destroyed) upstream.destroy(); } catch { /* ignore */ }
       cleanup();
     });

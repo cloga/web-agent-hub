@@ -70,7 +70,10 @@ test('wsServer tolerates a single missed pong (maxMissedPongs=2) and closes only
   // Now stop responding: after 2+ missed ping intervals, closes with 1001 Ping timeout
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(conn.readyState, 'closed');
-  assert.deepEqual(closedEvt, { code: 1001, reason: 'Ping timeout' });
+  assert.equal(closedEvt?.code, 1001);
+  assert.equal(closedEvt?.reason, 'Ping timeout');
+  assert.equal(closedEvt?.initiator, 'local_ping_timeout');
+  assert.equal(typeof closedEvt?.durationMs, 'number');
   assert.ok(encodeWsFrame(0x09, Buffer.alloc(0)).length >= 2);
 });
 

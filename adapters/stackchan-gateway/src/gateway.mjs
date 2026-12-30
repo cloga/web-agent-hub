@@ -330,7 +330,7 @@ export function createStackChanGateway(options = {}) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
-      try { dev.conn?.close?.(1012, 'Gateway restarting'); } catch { /* ignore */ }
+      try { dev.conn?.close?.(1012, 'Gateway restarting', { initiator: 'local_shutdown' }); } catch { /* ignore */ }
     }
     devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.(); wss.close();
     if (!httpServer.listening) return resolve();
