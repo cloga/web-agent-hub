@@ -48,6 +48,7 @@ struct CoreS3DoaStatus {
     int mic1_rms = 0;
     int mic2_rms = 0;
     uint32_t updates = 0;
+    uint32_t turns = 0;
 };
 
 class CoreS3AudioCodec : public AudioCodec {`;
@@ -93,7 +94,7 @@ export function patchCoreS3AudioCodecSource(source) {
   text = ensureIncludes(
     text,
     '#include "cores3_audio_codec.h"',
-    ['#include <cmath>', '#include <esp_timer.h>', '#include <mutex>'],
+    ['#include <atomic>', '#include <cmath>', '#include <esp_timer.h>', '#include <mutex>'],
     'cores3_audio_codec.cc includes',
   );
 
@@ -104,12 +105,15 @@ namespace {
 constexpr int kDoaMaxLag = 3;
 constexpr int kDoaLagCount = kDoaMaxLag * 2 + 1;
 constexpr int kDoaWindowFrames = 2880; // ~120 ms at 24 kHz
-constexpr int kDoaMinSpeechRms = 260;
-constexpr int kDoaMaxRefPeak = 650;
-constexpr float kDoaMinNcc = 0.35f;
-constexpr int kDoaDeadzoneDeg = 12;
-constexpr int kDoaMinDeltaDeg = 12;
-constexpr int64_t kDoaManualPauseMs = 5000;
+constexpr int kDoaMinSpeechRms = 180;
+constexpr int kDoaMaxRefPeak = 2500;
+constexpr float kDoaMinNcc = 0.25f;
+constexpr int kDoaDeadzoneDeg = 8;
+constexpr int kDoaMinDeltaDeg = 10;
+constexpr int64_t kDoaManualPauseMs = 1500;
+constexpr int64_t kDoaSpeakerTailMs = 250;
+
+std::atomic<int64_t> s_last_audio_write_ms{0};
 
 struct DualMicDoaState {
     std::mutex mutex;
@@ -248,6 +252,7 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
             && std::abs(target_yaw - st.last_turned_yaw) >= kDoaMinDeltaDeg) {
             st.last_turn_ms = now_ms;
             st.last_turned_yaw = target_yaw;
+            st.status.turns += 1;
             emit_yaw = target_yaw;
             cb_copy = st.turn_cb;
             should_turn = true;
@@ -350,7 +355,9 @@ void CoreS3AudioCodec::SetDoaTurnCallback(std::function<void(int)> callback) {
                 dest[i] = tdm_scratch_[i * 2];
             }
         }
-        FeedDualMicDoa(tdm_scratch_.data(), frames, hw_channels, input_reference_, output_enabled_);
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        const bool speaker_active = (now_ms - s_last_audio_write_ms.load(std::memory_order_relaxed)) < kDoaSpeakerTailMs;
+        FeedDualMicDoa(tdm_scratch_.data(), frames, hw_channels, input_reference_, speaker_active);
         return samples;
     }
     const int result = esp_codec_dev_read(input_dev_, dest, samples * sizeof(*dest));
@@ -361,6 +368,16 @@ void CoreS3AudioCodec::SetDoaTurnCallback(std::function<void(int)> callback) {
     return samples;
 }`;
   text = replaceOnce(text, readNeedle, readRepl, 'CoreS3AudioCodec::Read');
+
+  text = replaceOnce(
+    text,
+    'int CoreS3AudioCodec::Write(const int16_t* data, int samples) {\n    if (!output_enabled_ || samples <= 0)\n        return 0;',
+    `int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
+    if (!output_enabled_ || samples <= 0)
+        return 0;
+    s_last_audio_write_ms.store(esp_timer_get_time() / 1000, std::memory_order_relaxed);`,
+    'CoreS3AudioCodec::Write',
+  );
 
   return { changed: true, source: text };
 }
@@ -389,7 +406,7 @@ export function patchHalMcpDualMicDoaSource(source) {
     text,
     '                           if (yaw != -9999) {\n                               motion.yawServo().moveWithSpeed(yaw * 10, speed);\n                           }',
     `                           if (yaw != -9999) {
-                               CoreS3AudioCodec::NotifyManualHeadMove();
+                               if (yaw != 0) CoreS3AudioCodec::NotifyManualHeadMove();
                                motion.yawServo().moveWithSpeed(yaw * 10, speed);
                            }`,
     'set_head_angles manual yaw guard',
@@ -416,9 +433,9 @@ export function patchHalMcpDualMicDoaSource(source) {
                            (void)properties;
                            const auto st = CoreS3AudioCodec::GetDoaStatus();
                            return fmt::format(
-                               R"({{"enabled":{},"invert":{},"cooldown_ms":{},"yaw":{},"lag":{:.2f},"ild_db":{:.1f},"ncc":{:.2f},"mic1_rms":{},"mic2_rms":{},"updates":{}}})",
+                               R"({{"enabled":{},"invert":{},"cooldown_ms":{},"yaw":{},"lag":{:.2f},"ild_db":{:.1f},"ncc":{:.2f},"mic1_rms":{},"mic2_rms":{},"updates":{},"turns":{}}})",
                                st.enabled ? "true" : "false", st.invert ? "true" : "false", st.cooldown_ms,
-                               st.yaw_deg, st.lag_samples, st.ild_db, st.ncc, st.mic1_rms, st.mic2_rms, st.updates);
+                               st.yaw_deg, st.lag_samples, st.ild_db, st.ncc, st.mic1_rms, st.mic2_rms, st.updates, st.turns);
                        });
 
     mclog::tagInfo(_tag, "add robot.set_doa_tracking tool");
