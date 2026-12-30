@@ -1112,5 +1112,79 @@ test('DshHotUpdater enforces Ed25519 signature, monotonic seq anti-rollback, ETa
   }
 });
 
+test('DshHotUpdater: boot crash restores previousAcceptedSeq and cross-zlib baseline uncompressedSha256 does not trigger false rollback (#1293)', async () => {
+  // 1. Cached release boot failure restores acceptedSeq/currentSeq/current.json from previousAcceptedSeq
+  const tmpBoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-boot-seq-'));
+  const brokenDir = path.join(tmpBoot, 'releases', 'v0.2.26-broken');
+  fs.mkdirSync(brokenDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenDir, 'entry.mjs'), 'export function startRuntime() { throw new Error("boot boom"); }\n');
+  fs.writeFileSync(path.join(tmpBoot, 'current.json'), JSON.stringify({
+    version: '0.2.26',
+    sha256: 'b'.repeat(64),
+    seq: 200,
+    acceptedSeq: 200,
+    previousVersion: '0.2.25',
+    previousSha256: 'a'.repeat(64),
+    previousSeq: 100,
+    previousAcceptedSeq: 100,
+    activeReleaseDir: brokenDir,
+    entry: 'entry.mjs',
+  }));
+  const updaterBoot = new DshHotUpdater({
+    ctx: createTrackingCtx(),
+    shellVersion: '0.2.24',
+    startBaselineRuntime: () => ({ version: '0.2.24', isBusy: () => false, async stop() {} }),
+    hubUrl: '',
+    runtimeDir: tmpBoot,
+    autoUpdate: false,
+  });
+  try {
+    updaterBoot.start();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(updaterBoot.acceptedSeq, 100);
+    assert.equal(updaterBoot.updateStatus.currentSeq, 100);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpBoot, 'current.json'), 'utf8'));
+    assert.equal(persisted.acceptedSeq, 100);
+    assert.ok(persisted.failedShas.includes('b'.repeat(64)));
+  } finally {
+    await updaterBoot.stop().catch(() => {});
+    fs.rmSync(tmpBoot, { recursive: true, force: true });
+  }
+
+  // 2. Cross-zlib baseline match via uncompressedSha256 stays up-to-date across repeated non-304 polls
+  const tmpZlib = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zlib-seq-'));
+  const manifest = {
+    format: DSH_PLUGIN_MANIFEST_FORMAT,
+    version: '0.2.24',
+    minShellVersion: '0.2.24',
+    seq: 100,
+    sha256: '2'.repeat(64), // differs from baseline gzip sha256
+    uncompressedSha256: '9'.repeat(64), // matches baseline uncompressedSha256
+    bundlePath: '/releases/dsh-plugin/bundle.bin',
+  };
+  const updaterZlib = new DshHotUpdater({
+    ctx: createTrackingCtx(),
+    shellVersion: '0.2.24',
+    startBaselineRuntime: () => ({ version: '0.2.24', isBusy: () => false, async stop() {} }),
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpZlib,
+    baselineBundle: { sha256: '1'.repeat(64), uncompressedSha256: '9'.repeat(64) },
+    autoUpdate: true,
+    initialCheckDelayMs: 0,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(manifest) }),
+  });
+  try {
+    updaterZlib.start();
+    const p1 = await updaterZlib.checkForUpdate({ force: true });
+    assert.equal(p1.reason, 'up-to-date');
+    assert.equal(updaterZlib.acceptedSeq, 100);
+    const p2 = await updaterZlib.checkForUpdate({ force: true });
+    assert.equal(p2.reason, 'up-to-date', 'repeated poll on cross-zlib baseline must not false-trigger rollback-detected');
+  } finally {
+    await updaterZlib.stop().catch(() => {});
+    fs.rmSync(tmpZlib, { recursive: true, force: true });
+  }
+});
+
 
 

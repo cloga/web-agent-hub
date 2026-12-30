@@ -178,7 +178,7 @@ test('fetchSignedManifest supports ETag/304 conditional polling and fail-closed 
   assert.equal(seenHeaders.at(-1)['If-None-Match'], '"etag-v1"');
   assert.equal(seenUrls.filter((u) => u.endsWith('/manifest.sig')).length, 1);
 
-  // Missing manifest.sig fails closed when keys are pinned
+  // Missing manifest.sig fails closed when keys are pinned and sets explicit status='signature-missing'
   const missingSig = await fetchSignedManifest({
     fetchImpl: async (url) => (String(url).endsWith('/manifest.json')
       ? { ok: true, status: 200, arrayBuffer: async () => manifestRaw }
@@ -188,6 +188,18 @@ test('fetchSignedManifest supports ETag/304 conditional polling and fail-closed 
   });
   assert.equal(missingSig.ok, false);
   assert.equal(missingSig.reason, 'signature-missing');
+  assert.equal(missingSig.status, 'signature-missing');
+
+  // Non-2xx manifest fetch exposes httpStatus without colliding with signatureStatus field
+  const httpErr = await fetchSignedManifest({
+    fetchImpl: async () => ({ ok: false, status: 503 }),
+    manifestUrl: 'https://hub.example.test/releases/copilot-worker/manifest.json',
+    trustedKeys: keys,
+  });
+  assert.equal(httpErr.ok, false);
+  assert.equal(httpErr.reason, 'manifest-fetch-failed');
+  assert.equal(httpErr.httpStatus, 503);
+  assert.equal(httpErr.status, undefined);
 });
 
 test('scheduleDelayedReleasePrune retains active, previous, and draining dirs and prunes stale dirs after grace delay', async (t) => {

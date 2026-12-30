@@ -278,8 +278,10 @@ test('three short release crashes roll back supervisor and worker metadata', (t)
   fs.writeFileSync(path.join(previous, 'worker.mjs'), '');
   f.writePointer({
     activeReleaseDir: broken, entry: 'bad-worker.mjs', version: '2', sha256: 'bad',
+    seq: 200, acceptedSeq: 200,
     previousReleaseDir: previous, previousSupervisorEntry: 'old-supervisor.mjs',
     previousEntry: 'worker.mjs', previousVersion: '1', previousSha256: 'good',
+    previousSeq: 100, previousAcceptedSeq: 100,
   });
   f.trampoline.start();
   for (let i = 0; i < 3; i++) {
@@ -293,6 +295,8 @@ test('three short release crashes roll back supervisor and worker metadata', (t)
   assert.equal(pointer.entry, 'worker.mjs');
   assert.equal(pointer.version, '1');
   assert.equal(pointer.sha256, 'good');
+  assert.equal(pointer.acceptedSeq, 100);
+  assert.deepEqual(pointer.failedShas, ['bad']);
   assert.equal(pointer.failedSupervisorReleaseDir, broken);
 });
 

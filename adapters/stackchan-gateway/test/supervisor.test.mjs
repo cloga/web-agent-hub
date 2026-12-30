@@ -1280,6 +1280,83 @@ test('createGatewaySupervisor enforces Ed25519 signature, monotonic seq anti-rol
     const rb = await sup.checkForUpdate();
     assert.equal(rb.ok, false);
     assert.equal(rb.reason, 'rollback-detected');
+
+    // HTTP 503 on manifest must NOT corrupt signatureStatus to numeric 503, while 404 manifest.sig sets 'signature-missing'
+    let failMode = 'http503';
+    const supErr = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: initialDir,
+      stateDir: path.join(root, 'state-err'),
+      pollIntervalMs: 0,
+      releasePublicKeys: [kp.publicKeyBase64],
+      fetchImpl: async (url) => {
+        if (failMode === 'http503') return { ok: false, status: 503 };
+        if (String(url).endsWith('manifest.json')) return { ok: true, status: 200, arrayBuffer: async () => r1.raw };
+        return { ok: false, status: 404 };
+      },
+      spawnImpl: () => {
+        const proc = new EventEmitter();
+        proc.exitCode = null; proc.signalCode = null;
+        proc.kill = (sig) => queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+        return proc;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supErr.start();
+      await supErr.checkForUpdate();
+      assert.equal(supErr.getState().updateStatus.signatureStatus, 'pinned');
+      failMode = 'sig404';
+      const missingRes = await supErr.checkForUpdate();
+      assert.equal(missingRes.reason, 'signature-missing');
+      assert.equal(supErr.getState().updateStatus.signatureStatus, 'signature-missing');
+    } finally {
+      await supErr.stop().catch(() => {});
+    }
+
+    // Delayed prune on commitPendingUpgrade preserves committed previousDir even when an intermediate failed dir is newer
+    const pruneRoot = makeScratchRoot('sup-prune-keep');
+    const pruneState = path.join(pruneRoot, 'state');
+    const relsDir = path.join(pruneState, 'releases');
+    const rPrevDir = path.join(relsDir, 'r-prev');
+    const rStaleDir = path.join(relsDir, 'r-stale');
+    fs.mkdirSync(path.join(rPrevDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(rPrevDir, 'package.json'), JSON.stringify({ version: '0.1.0' }));
+    fs.writeFileSync(path.join(rPrevDir, 'src', 'index.mjs'), '// prev\n');
+    fs.mkdirSync(rStaleDir, { recursive: true });
+    fs.writeFileSync(path.join(rStaleDir, 'marker'), 'stale');
+    const oldDt = new Date(1000_000);
+    const midDt = new Date(2000_000);
+    fs.utimesSync(rPrevDir, oldDt, oldDt);
+    fs.utimesSync(rStaleDir, midDt, midDt);
+    const supPrune = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: rPrevDir,
+      stateDir: pruneState,
+      currentSha: '1'.repeat(64),
+      pollIntervalMs: 0,
+      crashWindowMs: 20,
+      pruneDelayMs: 0,
+      fetchImpl: makeFetchMock(() => ({ seq: 200, version: b1.version, sha256: b1.sha256, bytes: b1.buffer.length, bundleUrl: 'bundle.bin' }), () => b1.buffer),
+      spawnImpl: () => {
+        const proc = new EventEmitter();
+        proc.exitCode = null; proc.signalCode = null;
+        proc.kill = (sig) => queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+        return proc;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    try {
+      supPrune.start();
+      const up = await supPrune.checkForUpdate();
+      assert.equal(up.updated, true);
+      await delay(50);
+      assert.equal(fs.existsSync(rPrevDir), true, 'committed previous release dir must be preserved during prune');
+      assert.equal(fs.existsSync(up.activeDir), true, 'active release dir must be preserved');
+    } finally {
+      await supPrune.stop().catch(() => {});
+      fs.rmSync(pruneRoot, { recursive: true, force: true });
+    }
   } finally {
     await sup.stop().catch(() => {});
     fs.rmSync(root, { recursive: true, force: true });

@@ -610,6 +610,7 @@ export function createGatewayRetirement({
     reclaimIfMatches,
     hasChild: () => Boolean(child),
     getPort: () => childPort,
+    getReleaseDir: () => childMeta?.releaseDir || '',
     isExpired: () => Boolean(child && deadlineMs > 0 && Date.now() >= deadlineMs),
     getState: () => (state ? { ...state } : null),
   };

@@ -327,7 +327,7 @@ export async function fetchSignedManifest({
     return { ok: true, notModified: true, etag: nextEtag || String(etag || '').trim(), signature: null };
   }
   if (!res.ok) {
-    return { ok: false, status: res.status || 0, reason: 'manifest-fetch-failed', error: `HTTP ${res.status || 'ERR'} fetching ${cleanUrl}` };
+    return { ok: false, httpStatus: res.status || 0, reason: 'manifest-fetch-failed', error: `HTTP ${res.status || 'ERR'} fetching ${cleanUrl}` };
   }
 
   let rawBytes = null;
@@ -335,7 +335,7 @@ export async function fetchSignedManifest({
   if (trustedKeys.length > 0) {
     if (typeof res.arrayBuffer === 'function') rawBytes = Buffer.from(await res.arrayBuffer());
     else if (typeof res.text === 'function') rawBytes = Buffer.from(await res.text(), 'utf8');
-    else return { ok: false, reason: 'signature-invalid', error: 'Raw manifest bytes unavailable for Ed25519 verification' };
+    else return { ok: false, status: 'signature-invalid', reason: 'signature-invalid', error: 'Raw manifest bytes unavailable for Ed25519 verification' };
   } else if (typeof res.text === 'function') {
     rawBytes = Buffer.from(await res.text(), 'utf8');
   } else if (typeof res.json === 'function') {
@@ -363,10 +363,10 @@ export async function fetchSignedManifest({
       return { ok: false, reason: 'signature-fetch-failed', error: err?.message || String(err) };
     }
     if (!sigRes || sigRes.status === 404 || sigRes.status === 410) {
-      return { ok: false, reason: 'signature-missing', error: `Manifest signature not found at ${sigUrl}` };
+      return { ok: false, status: 'signature-missing', reason: 'signature-missing', error: `Manifest signature not found at ${sigUrl}` };
     }
     if (!sigRes.ok) {
-      return { ok: false, reason: 'signature-fetch-failed', error: `HTTP ${sigRes.status} fetching ${sigUrl}` };
+      return { ok: false, httpStatus: sigRes.status || 0, reason: 'signature-fetch-failed', error: `HTTP ${sigRes.status} fetching ${sigUrl}` };
     }
     const sigText = typeof sigRes.text === 'function'
       ? await sigRes.text()

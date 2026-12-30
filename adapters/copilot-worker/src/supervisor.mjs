@@ -768,7 +768,7 @@ export class CopilotWorkerSupervisor {
       etag: this.manifestEtag,
       trustedKeys: this.trustedReleaseKeys,
       acceptedSeq,
-      resolveActiveSha: (m) => currentSha || (this.baselineBundle?.sha256 && currentVer === String(m?.version || '').trim() ? this.baselineBundle.sha256 : ''),
+      resolveActiveSha: (m, rSha) => currentSha || (!ptr?.activeReleaseDir && currentVer === String(m?.version || '').trim() && matchesBaselineBundle(this.baselineBundle, { ...m, sha256: rSha }) ? rSha : ''),
     });
     if (!fetched.ok) {
       this.manifestEtag = '';
@@ -953,7 +953,11 @@ export class CopilotWorkerSupervisor {
     if (this.pruneHandle) this.pruneHandle.cancel();
     this.pruneHandle = scheduleDelayedReleasePrune({
       releasesDir: releasesRoot,
-      getKeepDirs: () => [releaseDir, nextPtr.previousReleaseDir, ...Array.from(this.drainingChildren.keys()).map((c) => c?.__releaseDir || '')],
+      keepDirs: [releaseDir, nextPtr.previousReleaseDir],
+      getKeepDirs: () => {
+        const livePtr = this._readRuntimePointer();
+        return [releaseDir, livePtr?.activeReleaseDir || '', livePtr?.previousReleaseDir || '', ...Array.from(this.drainingChildren.keys()).map((c) => c?.__releaseDir || '')];
+      },
       delayMs: this.pruneDelayMs,
       logger: this.logger,
     });
@@ -1279,8 +1283,13 @@ export class SupervisorTrampoline {
         const previousWorker = this._releaseEntry(pointer.previousReleaseDir, pointer.previousEntry || '');
         const usable = pointer.previousReleaseDir !== failedReleaseDir && previousSupervisor && previousWorker
           && supportsSupervisorDelegation(previousSupervisor);
+        const failedShas = [...new Set([
+          ...(Array.isArray(pointer.failedShas) ? pointer.failedShas : []),
+          String(pointer.sha256 || '').trim().toLowerCase(),
+        ].filter(Boolean))].slice(-20);
         return {
           ...pointer,
+          ...(failedShas.length ? { failedShas } : {}),
           ...(usable ? {
             activeReleaseDir: pointer.previousReleaseDir,
             supervisorEntry: pointer.previousSupervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs',

@@ -384,10 +384,18 @@ export class DshHotUpdater {
     } catch (err) {
       this.logger.error?.(`[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`, err?.message || err);
       this._recordFailedSha(ptr.sha256);
-      this.upgradeHealth.recordRollback({ stage: 'activate', errorCode: classifyUpgradeError(err).errorCode, restoredVersion: this.shellVersion });
-      this.updateStatus.lastResult = 'rolled-back';
-      this.updateStatus.lastError = `启动缓存版本 v${ptr.version || '?'} 失败，已回退到内置基线 v${this.shellVersion}`;
-      if (!this.stopped) this._startBaselineSync();
+      const prevState = {
+        source: (ptr.previousReleaseDir && ptr.previousEntry) ? 'release' : 'baseline',
+        version: ptr.previousVersion || this.shellVersion,
+        sha256: ptr.previousSha256 || '',
+        seq: normalizeReleaseSeq(ptr.previousSeq) || 0,
+        acceptedSeq: normalizeReleaseSeq(ptr.previousAcceptedSeq || ptr.previousSeq) || 0,
+        releaseDir: ptr.previousReleaseDir || '',
+        entryRel: ptr.previousEntry || '',
+      };
+      if (!this.stopped) {
+        await this._restorePreviousOrBaseline(prevState, ptr.version, err?.message || String(err), { stage: 'activate', errorCode: classifyUpgradeError(err).errorCode });
+      }
     }
   }
 
@@ -433,12 +441,12 @@ export class DshHotUpdater {
         timeoutMs: this.fetchTimeoutMs,
         acceptedSeq: this.acceptedSeq,
         expectedFormat: DSH_PLUGIN_MANIFEST_FORMAT,
-        resolveActiveSha: (m) => this.activeSha256 || (this.activeSource === 'baseline' && this.activeVersion === String(m?.version || '').trim() ? (this.baselineBundle?.sha256 || '') : ''),
+        resolveActiveSha: (m, rSha) => this.activeSha256 || (this.activeSource === 'baseline' && this.activeVersion === String(m?.version || '').trim() && matchesBaselineBundle(this.baselineBundle, { ...m, sha256: rSha }) ? rSha : ''),
       });
       if (!fetched.ok) {
         this.manifestEtag = '';
         if (['signature-missing', 'signature-invalid', 'unknown-key', 'rollback-detected', 'invalid-seq'].includes(fetched.reason)) {
-          if (fetched.status) this.updateStatus.signatureStatus = fetched.status;
+          if (['signature-missing', 'signature-invalid', 'unknown-key'].includes(fetched.status)) this.updateStatus.signatureStatus = fetched.status;
           this.updateStatus.lastResult = fetched.reason;
           this.updateStatus.lastError = String(fetched.error || fetched.reason).slice(0, 240);
           this.logger.warn?.(`[dsh-hot-updater] rejected manifest: ${this.updateStatus.lastError}`);

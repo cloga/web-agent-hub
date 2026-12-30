@@ -163,6 +163,7 @@ export function createGatewaySupervisor({
 
   function commitPendingUpgrade() {
     if (!pendingUpgrade) return;
+    const committedPreviousDir = previousDir;
     pendingUpgrade = false;
     previousDir = ''; previousSha = ''; previousVersion = ''; previousSeq = 0; previousAcceptedSeq = 0;
     persistActiveRelease();
@@ -172,7 +173,8 @@ export function createGatewaySupervisor({
     if (pruneHandle) pruneHandle.cancel();
     pruneHandle = scheduleDelayedReleasePrune({
       releasesDir: path.join(resolvedStateDir, 'releases'),
-      getKeepDirs: () => [activeDir, previousDir, retirement.getState?.()?.releaseDir || ''],
+      keepDirs: [committedPreviousDir],
+      getKeepDirs: () => [activeDir, previousDir, retirement.getReleaseDir?.() || ''],
       delayMs: resolvedPruneDelayMs,
       logger,
     });
@@ -498,7 +500,8 @@ export function createGatewaySupervisor({
       });
       if (!fetched.ok) {
         manifestEtag = '';
-        syncStatus({ state: 'error', lastError: fetched.error || fetched.reason, ...(fetched.status ? { signatureStatus: fetched.status } : {}) });
+        const sigStatus = ['signature-missing', 'signature-invalid', 'unknown-key'].includes(fetched.status) ? fetched.status : '';
+        syncStatus({ state: 'error', lastError: fetched.error || fetched.reason, ...(sigStatus ? { signatureStatus: sigStatus } : {}) });
         if (fetched.reason === 'rollback-detected' || fetched.reason === 'invalid-seq') logger.warn?.(`[stackchan-supervisor] rejected manifest: ${fetched.error}`);
         return { ok: false, updated: false, reason: fetched.reason, error: fetched.error || fetched.reason };
       }
