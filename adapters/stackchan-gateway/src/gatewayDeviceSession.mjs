@@ -309,6 +309,7 @@ export function createGatewayDeviceSession({
     ...(options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE ? { authFile: options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE } : {}),
     allowedSwitches: options.haAllowedSwitches !== undefined ? options.haAllowedSwitches : env.STACKCHAN_HA_ALLOWED_SWITCHES,
     denyKeywords: options.haDenyKeywords !== undefined ? options.haDenyKeywords : env.STACKCHAN_HA_DENY_KEYWORDS,
+    allowAll: options.haAllowAll !== undefined ? options.haAllowAll : env.STACKCHAN_HA_ALLOW_ALL,
     ...(options.haFetchImpl ? { fetchImpl: options.haFetchImpl } : {}),
     logger,
   });
