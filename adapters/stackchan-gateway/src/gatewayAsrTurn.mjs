@@ -8,7 +8,7 @@ import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
-import { rmsToDbfs } from './turnTrace.mjs';
+import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 import {
   parseLayer1VoiceCommand,
@@ -567,25 +567,30 @@ export function createGatewayAsrTurnHandler({
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
-      const applySilentVisualCue = (kind, { isPassive = false } = {}) => {
-        const passiveActive = isPassive || kind === 'passive_skip' || listenMode?.getState?.(device.id)?.mode === 'passive';
+      const applySilentVisualCue = (kind, { isPassive = false, reason = '', silentReason = '' } = {}) => {
+        const curMode = listenMode?.getState?.(device.id)?.mode || 'ambient';
+        const passiveActive = isPassive || kind === 'passive_skip' || curMode === 'passive';
         const fbState = passiveActive ? 'passive' : 'silent';
-        const bubble = passiveActive
-          ? '已静音旁听 · 叫小智再聊'
-          : (kind === 'voiceprint_drop' ? '非已录声纹 · 已忽略' : '旁听中 · 未插嘴');
+        const summary = formatSilentStatusSummary({
+          kind, reason, silentReason, listenState: curMode,
+          speakerName: speakerMatch?.speakerName || '',
+          speakerScore: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null,
+          isPassive: passiveActive,
+        });
         if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
           resumeAutoListening(device, { feedbackState: fbState });
         } else {
           hardwareCtrl.setFeedbackState(device, passiveActive ? 'passive' : 'idle');
         }
-        hardwareCtrl.showScreenBubble?.(device, bubble);
-        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: bubble, emotion: 'neutral', session: sessionRouter.getActiveSession() });
+        hardwareCtrl.showScreenBubble?.(device, summary.bubble);
+        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: summary.detail, emotion: 'neutral', session: sessionRouter.getActiveSession() });
+        return summary;
       };
       const finishFiltered = (kind, traceDecision, reason, sp = {}) => {
         recordFiltered?.({ at: new Date().toISOString(), kind, speakerName: sp.name ?? (speakerMatch?.speakerName || ''), score: sp.score ?? (Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null), minScore: sp.minScore ?? null, reason, transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace(traceDecision, reason);
         resetIfOwner();
-        applySilentVisualCue(kind);
+        applySilentVisualCue(kind, { reason });
       };
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
@@ -694,7 +699,7 @@ export function createGatewayAsrTurnHandler({
       currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
       currentTurnId = dispatched.turnId || '';
       device.activeTurnId = currentTurnId;
-      const { reply, completed, silent = false, enterPassive = false, spokenText = '', metrics: turnMetrics } = await runStreamingTurnReply({
+      const { reply, completed, silent = false, enterPassive = false, silentReason = '', spokenText = '', metrics: turnMetrics } = await runStreamingTurnReply({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
@@ -710,13 +715,15 @@ export function createGatewayAsrTurnHandler({
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');
       if (silent) {
         if (!enterPassive && listenMode?.getState?.(device.id)?.mode === 'active') listenMode?.exitActive?.(device.id);
-        ambientGate?.recordAgentSilent?.(device.id, { transcript, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', speaker: speakerMatch?.speakerName || '' });
+        const baseSilentReason = enterPassive ? 'agent_passive_silent' : 'agent_silent_tag';
+        const detailedReason = silentReason ? `${baseSilentReason}: ${silentReason}` : baseSilentReason;
+        ambientGate?.recordAgentSilent?.(device.id, { transcript, reason: detailedReason, speaker: speakerMatch?.speakerName || '' });
         resetIfOwner();
         if (cueHandle) await stopActiveCue();
-        recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', transcriptPreview: String(transcript || '').slice(0, 60) });
-        logTrace('silent', enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
+        recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: detailedReason, transcriptPreview: String(transcript || '').slice(0, 60) });
+        logTrace('silent', detailedReason, { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
-        applySilentVisualCue('agent_silent', { isPassive: enterPassive });
+        applySilentVisualCue('agent_silent', { isPassive: enterPassive, reason: baseSilentReason, silentReason });
         return;
       }
       if (completed && !enterPassive) listenMode?.markReplied?.(device.id);

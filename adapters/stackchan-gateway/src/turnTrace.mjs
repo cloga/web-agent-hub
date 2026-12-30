@@ -5,9 +5,63 @@ export const DEFAULT_ACTIVE_WINDOW_MS = 60_000;
 export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 0; // 0 = unlimited append-only retention (no time or line cap)
 
 const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
-const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+[\s\S]*$)/iu;
+const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+([\s\S]*)$)/iu;
 const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
 const WAKE_OR_DIRECT_CALL_RE = /(?:小智|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+
+function cleanSilentReason(raw) {
+  let s = String(raw || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!s) return '';
+  s = s.replace(/^[(\[（【\s\-—–:：]+/, '').replace(/[)\]）】\s.。!！]+$/, '').trim();
+  s = s.replace(/^(?:原因|理由|reason)\s*[:：\-—–]?\s*/iu, '').trim();
+  return s.slice(0, 40);
+}
+
+const GATE_REASON_LABELS = Object.freeze({
+  restaurant_or_checkout: '点菜/买单',
+  phone_call: '打电话/语音消息',
+  family_side_chatter: '家人/旁人闲聊',
+  short_filler: '短语气词',
+  ambient_defer: '短句等待续说',
+  passive_listen_mode: '旁听锁已开启',
+  unmatched_speaker: '非已录声纹',
+});
+
+export function formatSilentStatusSummary({
+  kind = '',
+  reason = '',
+  silentReason = '',
+  listenState = '',
+  speakerName = '',
+  speakerScore = null,
+  isPassive = false,
+} = {}) {
+  const passiveActive = Boolean(isPassive || kind === 'passive_skip' || listenState === 'passive');
+  const humanReason = cleanSilentReason(silentReason)
+    || GATE_REASON_LABELS[String(reason || '').trim()]
+    || '';
+  let bubble = '旁听中 · 未插嘴';
+  if (passiveActive) {
+    bubble = humanReason && humanReason !== '旁听锁已开启' ? `静音旁听 · ${humanReason}` : '已静音旁听 · 叫小智再聊';
+  } else if (kind === 'voiceprint_drop') {
+    bubble = '非已录声纹 · 已忽略';
+  } else if (kind === 'ambient_defer') {
+    bubble = '等待续说 · 短句合并';
+  } else if (kind === 'ambient_drop') {
+    bubble = humanReason ? `本地跳过 · ${humanReason}` : '本地跳过 · 背景对话';
+  } else if (humanReason) {
+    bubble = `未插嘴 · ${humanReason}`;
+  }
+  const modeLabel = passiveActive ? '旁听锁' : (listenState === 'active' ? '活跃态' : '开放旁听');
+  const speakerLabel = speakerName
+    ? speakerName
+    : (Number.isFinite(speakerScore) ? `陌生人(${Number(speakerScore).toFixed(2)})` : '未识别');
+  const ruleLabel = passiveActive
+    ? '旁听锁'
+    : (kind === 'ambient_drop' || kind === 'ambient_defer' ? '本地门控' : (kind === 'voiceprint_drop' ? '声纹门控' : 'LLM静默'));
+  const detail = `${bubble}（${modeLabel} · 声纹:${speakerLabel} · ${ruleLabel}）`;
+  return { bubble: bubble.slice(0, 36), detail: detail.slice(0, 100), humanReason };
+}
 
 /**
  * Returns true if the leading streaming delta buffer could still turn into
@@ -31,19 +85,21 @@ export function isPotentialControlPrefix(rawText) {
  */
 export function parseAgentReplyDirective(rawContent) {
   const text = String(rawContent || '').trim();
-  if (!text) return { silent: false, enterPassive: false, spokenText: '', directive: '' };
-  if (SILENT_PREFIX_RE.test(text)) {
-    return { silent: true, enterPassive: false, spokenText: '', directive: 'silent' };
+  if (!text) return { silent: false, enterPassive: false, spokenText: '', directive: '', silentReason: '' };
+  const silentMatch = SILENT_PREFIX_RE.exec(text);
+  if (silentMatch) {
+    return { silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: cleanSilentReason(silentMatch[1] || '') };
   }
   const passiveMatch = PASSIVE_PREFIX_RE.exec(text);
   if (passiveMatch) {
     const rest = String(passiveMatch[1] || '').trim();
-    if (!rest || SILENT_PREFIX_RE.test(rest)) {
-      return { silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent' };
+    const nestedSilent = rest ? SILENT_PREFIX_RE.exec(rest) : null;
+    if (!rest || nestedSilent) {
+      return { silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent', silentReason: cleanSilentReason(nestedSilent?.[1] || '') };
     }
-    return { silent: false, enterPassive: true, spokenText: rest, directive: 'passive_ack' };
+    return { silent: false, enterPassive: true, spokenText: rest, directive: 'passive_ack', silentReason: '' };
   }
-  return { silent: false, enterPassive: false, spokenText: text, directive: '' };
+  return { silent: false, enterPassive: false, spokenText: text, directive: '', silentReason: '' };
 }
 
 export function isExplicitWakeOrDirectCall(transcript) {

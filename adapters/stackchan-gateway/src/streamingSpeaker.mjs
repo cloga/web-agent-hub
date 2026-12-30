@@ -744,7 +744,7 @@ export async function runStreamingTurnReply({
   if (directive.silent) {
     await streamingSpeaker.abort();
     return {
-      reply, completed: true, silent: true, enterPassive: directive.enterPassive, spokenText: '',
+      reply, completed: true, silent: true, enterPassive: directive.enterPassive, silentReason: directive.silentReason || '', spokenText: '',
       metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
     };
   }

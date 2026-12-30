@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   isPotentialControlPrefix,
   parseAgentReplyDirective,
+  formatSilentStatusSummary,
   isExplicitWakeOrDirectCall,
   createListenModeController,
   createTurnTraceStore,
@@ -29,28 +30,31 @@ test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PA
   assert.equal(isPotentialControlPrefix('[测试] 这是一条普通回复'), false);
 
   assert.deepEqual(parseAgentReplyDirective('[SILENT]'), {
-    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: '',
+  });
+  assert.deepEqual(parseAgentReplyDirective('[SILENT] 原因：旁人闲聊未呼唤我'), {
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: '旁人闲聊未呼唤我',
   });
   assert.deepEqual(parseAgentReplyDirective('[SILENT]（旁人点菜）'), {
-    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: '旁人点菜',
   });
   assert.deepEqual(parseAgentReplyDirective('[SILENT] - background chatter'), {
-    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: 'background chatter',
   });
   assert.deepEqual(parseAgentReplyDirective('  [no_reply]。 '), {
-    silent: true, enterPassive: false, spokenText: '', directive: 'silent',
+    silent: true, enterPassive: false, spokenText: '', directive: 'silent', silentReason: '',
   });
   assert.deepEqual(parseAgentReplyDirective('[PASSIVE] [SILENT]（旁听）'), {
-    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent',
+    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent', silentReason: '旁听',
   });
   assert.deepEqual(parseAgentReplyDirective('[PASSIVE]'), {
-    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent',
+    silent: true, enterPassive: true, spokenText: '', directive: 'passive_silent', silentReason: '',
   });
   assert.deepEqual(parseAgentReplyDirective('[PASSIVE] 好，我先不插嘴，叫我再聊。'), {
-    silent: false, enterPassive: true, spokenText: '好，我先不插嘴，叫我再聊。', directive: 'passive_ack',
+    silent: false, enterPassive: true, spokenText: '好，我先不插嘴，叫我再聊。', directive: 'passive_ack', silentReason: '',
   });
   assert.deepEqual(parseAgentReplyDirective('今天晴天，适合出门。'), {
-    silent: false, enterPassive: false, spokenText: '今天晴天，适合出门。', directive: '',
+    silent: false, enterPassive: false, spokenText: '今天晴天，适合出门。', directive: '', silentReason: '',
   });
 });
 
@@ -440,4 +444,28 @@ test('silent & passive visual cues show distinct LED states, zero-audio screen b
   assert.deepEqual(resumedOpts, [{ feedbackState: 'passive' }]);
   assert.match(bubbles[0], /已静音旁听/);
   assert.match(subtitles[0]?.text || '', /已静音旁听/);
+
+  // Verify formatSilentStatusSummary formats transparent bubbles and context tags for LLM & local gate drops
+  const llmSummary = formatSilentStatusSummary({
+    kind: 'agent_silent',
+    reason: 'agent_silent_tag',
+    silentReason: '旁人闲聊未呼唤我',
+    listenState: 'ambient',
+    speakerName: '',
+    speakerScore: 0.14,
+  });
+  assert.equal(llmSummary.bubble, '未插嘴 · 旁人闲聊未呼唤我');
+  assert.match(llmSummary.detail, /开放旁听/);
+  assert.match(llmSummary.detail, /陌生人\(0\.14\)/);
+  assert.match(llmSummary.detail, /LLM静默/);
+
+  const gateSummary = formatSilentStatusSummary({
+    kind: 'ambient_drop',
+    reason: 'restaurant_or_checkout',
+    listenState: 'ambient',
+    speakerName: '主人',
+  });
+  assert.equal(gateSummary.bubble, '本地跳过 · 点菜/买单');
+  assert.match(gateSummary.detail, /声纹:主人/);
+  assert.match(gateSummary.detail, /本地门控/);
 });
