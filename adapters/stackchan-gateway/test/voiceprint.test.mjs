@@ -112,7 +112,7 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
     stopDeviceVad: () => {},
     abortDeviceAsr: () => {},
     releaseDialogFocus: () => {},
-    resumeAutoListening: () => {},
+    resumeAutoListening: (device) => { device.listening = true; },
     schedulePostTurn: () => {},
     getDevicePipelineMode: () => 'agent',
     getSpeechProvider: () => 'azure',
@@ -194,6 +194,17 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
   assert.equal(recentFiltered[0].kind, 'noise_filter');
   assert.equal(recentFiltered[0].reason, 'background_noise');
   assert.equal(recentFiltered[0].transcriptPreview, 'a.');
+
+  for (const [phrase, pending] of [['确认重启', null], ['别重启', { expiresAt: Date.now() - 1 }]]) {
+    nextTranscript = phrase;
+    nextIdentify = { matched: false, shouldDrop: true, reason: 'below_threshold', gatePolicy: 'enrolled_only' };
+    const device = { ...makeDevice(), mode: 'auto', pendingReboot: pending };
+    await handleListenStop(device, { type: 'listen', state: 'stop', vadReason: 'silence' });
+    assert.equal(recentFiltered[0].kind, 'voiceprint_drop');
+    assert.equal(recentFiltered[0].transcriptPreview, phrase);
+    assert.equal(device.pendingReboot, null);
+    assert.equal(device.listening, true);
+  }
 
   // 3. Ring buffer stays capped at 15 entries
   for (let i = 0; i < 20; i += 1) {

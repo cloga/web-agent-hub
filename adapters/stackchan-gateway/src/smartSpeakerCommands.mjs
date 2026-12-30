@@ -1,4 +1,4 @@
-import { executeDeviceRebootVoice, isRebootVoiceCommand } from './deviceReboot.mjs';
+import { executeDeviceRebootVoice, isActionableRebootVoiceCommand } from './deviceReboot.mjs';
 
 export const POWER_OFF_CONFIRM_TTL_MS = 20_000;
 
@@ -171,12 +171,16 @@ export function parseSmartSpeakerCommand(cleaned, { homeworkActive = false, pend
   const text = cleaned.trim().replace(/[。！？!?.，,；;\s]+$/u, '');
   if (!text) return { matched: false };
 
-  if (/^(?:确认重启|确定重启|重启吧)$/u.test(text) || (pendingRebootActive && /^(?:确定|确认|好的|是的|yes|confirm)$/iu.test(text))) {
-    return { matched: true, command: 'power', type: 'power', action: 'reboot_confirm' };
+  const explicitRebootConfirm = /^(?:确认重启|确定重启|重启吧)$/u.test(text);
+  const explicitRebootCancel = /^(?:取消重启|不重启|别重启)$/u.test(text);
+  let rebootAction;
+  if (pendingRebootActive) {
+    if (explicitRebootConfirm || /^(?:确定|确认|好的|是的|yes|confirm)$/iu.test(text)) rebootAction = 'reboot_confirm';
+    else if (explicitRebootCancel || /^(?:取消|算了|不用|cancel|no)$/iu.test(text)) rebootAction = 'reboot_cancel';
+  } else if (explicitRebootConfirm || explicitRebootCancel) {
+    rebootAction = 'reboot_inactive';
   }
-  if (/^(?:取消重启|不重启|别重启)$/u.test(text) || (pendingRebootActive && /^(?:取消|算了|不用|cancel|no)$/iu.test(text))) {
-    return { matched: true, command: 'power', type: 'power', action: 'reboot_cancel' };
-  }
+  if (rebootAction) return { matched: true, command: 'power', type: 'power', action: rebootAction };
 
   // Priority 1: pending 2-step power-off confirmation
   if (pendingPowerOffActive && text.length <= SHORT_CMD_MAX_CHARS) {
@@ -311,7 +315,9 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
         }
         return { handled: true, closedDevice: true };
       }
-      if (isRebootVoiceCommand({ type, action: cmd.action })) return executeDeviceRebootVoice(cmd.action, ctx, say, getNow);
+      if (cmd.action === 'reboot_inactive' || isActionableRebootVoiceCommand({ type, action: cmd.action })) {
+        return executeDeviceRebootVoice(cmd.action, ctx, say, getNow);
+      }
       if (cmd.action === 'power_off_request') {
         if (device?.mcpSupported && !(device.mcpTools instanceof Set) && typeof hardwareCtrl?.discoverMcpTools === 'function') {
           await safeHw(() => hardwareCtrl.discoverMcpTools(device, { timeoutMs: 1500, ...sigOpt }), null);

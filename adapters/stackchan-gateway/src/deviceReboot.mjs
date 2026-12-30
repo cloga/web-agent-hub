@@ -1,5 +1,6 @@
 import { parseMcpJsonResult } from './deviceMcpClient.mjs';
 import { redactLogText } from './logRing.mjs';
+import { isContinuousListen } from './playbackBargeIn.mjs';
 
 export const DEVICE_REBOOT_TOOL = 'self.reboot';
 export const REBOOT_CONFIRM_TTL_MS = 20_000;
@@ -8,13 +9,15 @@ const ANNOUNCEMENT = '好的，马上重启设备，稍等十几秒再叫我。'
 const speakingWorked = (result) => result?.sentPackets > 0 && !result.ttsMuted && !result.ttsErrors;
 const isOpen = (device) => device?.conn?.readyState === 'open';
 
-export function isRebootVoiceCommand(cmd) {
+export function isActionableRebootVoiceCommand(cmd) {
   return cmd.type === 'power' && ['reboot_request', 'reboot_confirm', 'reboot_cancel'].includes(cmd.action);
 }
 
 export function resolveRebootConfirmation(device, parse, nowMs = Date.now()) {
-  const cmd = parse(Boolean(device.pendingReboot?.expiresAt > nowMs));
-  if (device.pendingReboot && !(cmd.type === 'power' && ['reboot_confirm', 'reboot_cancel'].includes(cmd.action))) {
+  const pending = device.pendingReboot?.expiresAt > nowMs;
+  const cmd = parse(pending);
+  if (device.rebootPrompt) device.rebootPrompt = null;
+  if (device.pendingReboot && (!pending || !(cmd.type === 'power' && ['reboot_confirm', 'reboot_cancel'].includes(cmd.action)))) {
     device.pendingReboot = null;
   }
   return cmd;
@@ -49,9 +52,11 @@ export function createDeviceRebootHardware({ mcpClient, stopPulse, logger }) {
   async function rebootDevice(device, { timeoutMs, signal } = {}) {
     const support = await checkDeviceRebootSupport(device, { timeoutMs, signal });
     if (!support.ok) return support;
+    if (signal?.aborted) return failure('Device reboot aborted.');
     stopPulse(device);
     try {
-      const raw = await mcpClient.callTool(device, DEVICE_REBOOT_TOOL, {}, { timeoutMs, signal });
+      // Aborting voice playback cannot take back an already-sent hardware command.
+      const raw = await mcpClient.callTool(device, DEVICE_REBOOT_TOOL, {}, { timeoutMs });
       if (raw !== true && parseMcpJsonResult(raw) !== true) return failure('Device did not acknowledge the reboot.');
       return { ok: true, delivery: 'acknowledged' };
     } catch (err) {
@@ -76,23 +81,33 @@ export function createDeviceRebootController({ devices, getPreservedDevices, har
 
   async function requestDeviceReboot(device, { source, requestedBy = '', reason = '', announce = true, signal } = {}) {
     const base = receipt(device.id);
-    if (inFlight.has(device.id) || device.powerTransitionUntil > Date.now()) {
+    const isCurrent = () => isOpen(device) && (!devices || devices.get(device.id) === device);
+    if (inFlight.has(device.id) || device.sleepTransition || device.powerTransitionUntil > Date.now()) {
       return { ...base, ...failure('A device power transition is already in progress.') };
     }
+    if (signal?.aborted || !isCurrent()) return { ...base, ...failure('Device reboot interrupted before dispatch.') };
     inFlight.add(device.id);
+    device.rebootPrompt = null;
+    device.pendingReboot = null;
+    const previousTransition = device.powerTransitionUntil;
+    let transitionUntil;
     let reboot;
     let result;
     let dispatched = false;
     try {
       result = await hardwareCtrl.checkDeviceRebootSupport(device, { signal });
       if (!result.ok) return { ...base, ...result };
-      device.pendingReboot = null;
-      device.powerTransitionUntil = Date.now() + 30_000;
+      if (signal?.aborted || !isCurrent() || device.sleepTransition || device.powerTransitionUntil !== previousTransition) {
+        return { ...base, ...failure('Device reboot interrupted during capability discovery.') };
+      }
+      transitionUntil = device.powerTransitionUntil = Date.now() + 30_000;
       if (announce) {
         const speech = await speakToDevice(device, ANNOUNCEMENT, { signal });
         if (!speakingWorked(speech)) return { ...base, ...failure('Device reboot announcement was not played.') };
       }
-      if (signal?.aborted || !isOpen(device)) return { ...base, ...failure('Device reboot interrupted before dispatch.') };
+      if (signal?.aborted || !isCurrent() || device.sleepTransition || device.powerTransitionUntil !== transitionUntil) {
+        return { ...base, ...failure('Device reboot interrupted before dispatch.') };
+      }
       reboot = deviceHealth.recordDeviceReboot({ deviceId: device.id, source, requestedBy, reason });
       result = await hardwareCtrl.rebootDevice(device, { signal });
       dispatched = result.ok || result.uncertain === true;
@@ -102,9 +117,11 @@ export function createDeviceRebootController({ devices, getPreservedDevices, har
       logger?.warn?.(`[stackchan-gateway] Device reboot failed (${device.id}): ${detail}`);
       return { ...receipt(device.id, reboot), ...failure(detail) };
     } finally {
-      if (reboot) deviceHealth.finishDeviceReboot(reboot, result);
-      device.powerTransitionUntil = dispatched ? Date.now() + 5000 : 0;
+      if (transitionUntil && device.powerTransitionUntil === transitionUntil) {
+        device.powerTransitionUntil = dispatched ? Date.now() + 5000 : 0;
+      }
       inFlight.delete(device.id);
+      if (reboot) deviceHealth.finishDeviceReboot(reboot, result);
     }
   }
 
@@ -129,46 +146,60 @@ export function createDeviceRebootController({ devices, getPreservedDevices, har
 }
 
 export async function executeDeviceRebootVoice(action, {
-  device, signal, speakerMatch, speakerProfiles, hardwareCtrl, requestDeviceReboot, resumeAutoListening,
+  device, signal, speakerMatch, speakerProfiles, hardwareCtrl, requestDeviceReboot, resumeAutoListening, setIdle,
 }, say, getNow) {
   const canReply = () => !signal?.aborted && isOpen(device);
   if (!canReply()) return true;
   const pending = device.pendingReboot;
   device.pendingReboot = null;
-  const reply = async (text) => {
-    const speech = await say(text);
-    if (canReply()) resumeAutoListening?.(device);
-    return speech;
-  };
-  if (action !== 'reboot_request' && !(pending?.expiresAt > getNow().getTime())) return true;
-  if (action === 'reboot_cancel') {
-    await reply('好的，已取消重启。');
-    return true;
-  }
-  const info = speakerProfiles?.getInfo?.();
-  if (info?.profileCount > 0 && info.gatePolicy !== 'off' && (speakerMatch?.matched !== true || speakerMatch.sticky)) {
-    await reply('为了防止误触，只有已登记的家人才能语音重启设备哦。');
-    return true;
-  }
-  if (action === 'reboot_request') {
-    const support = await hardwareCtrl.checkDeviceRebootSupport(device, { timeoutMs: 1500, signal });
-    if (!canReply()) return true;
-    if (!support.ok) {
-      await reply(support.unsupported ? '当前固件暂不支持重启设备。' : '暂时无法检查设备能否重启，请稍后再试。');
+  let prompt;
+  let dispatched = false;
+  let uncertain = false;
+  try {
+    if (action === 'reboot_inactive' || (action !== 'reboot_request' && !(pending?.expiresAt > getNow().getTime()))) {
+      await say('没有正在等待确认的重启请求。');
       return true;
     }
-    const speech = await say('确定要重启小机器人设备吗？重启大概需要十几秒并会重新连接 Wi-Fi，请说确认重启或取消。');
-    if (speakingWorked(speech) && canReply()) {
-      device.pendingReboot = { expiresAt: getNow().getTime() + REBOOT_CONFIRM_TTL_MS, requestedBy: speakerMatch?.speakerName || '' };
-      resumeAutoListening?.(device);
+    if (action === 'reboot_cancel') {
+      await say('好的，已取消重启。');
+      return true;
+    }
+    const info = speakerProfiles?.getInfo?.();
+    if (info?.profileCount > 0 && info.gatePolicy !== 'off' && (speakerMatch?.matched !== true || speakerMatch.sticky)) {
+      await say('为了防止误触，只有已登记的家人才能语音重启设备哦。');
+      return true;
+    }
+    if (action === 'reboot_request') {
+      if (device.powerTransitionUntil > Date.now()) return true;
+      prompt = device.rebootPrompt = {};
+      const stillPrompting = () => canReply() && device.rebootPrompt === prompt;
+      const support = await hardwareCtrl.checkDeviceRebootSupport(device, { timeoutMs: 1500, signal });
+      if (!stillPrompting()) return true;
+      if (!support.ok) {
+        await say(support.unsupported ? '当前固件暂不支持重启设备。' : '暂时无法检查设备能否重启，请稍后再试。');
+        return true;
+      }
+      const speech = await say('确定要重启小机器人设备吗？重启大概需要十几秒并会重新连接 Wi-Fi，请说确认重启或取消。');
+      if (speakingWorked(speech) && stillPrompting()) {
+        device.pendingReboot = { expiresAt: getNow().getTime() + REBOOT_CONFIRM_TTL_MS, requestedBy: speakerMatch?.speakerName || '' };
+      }
+      return true;
+    }
+    const result = await requestDeviceReboot(device, { source: 'voice', requestedBy: pending.requestedBy, signal });
+    dispatched = result.ok;
+    uncertain = result.uncertain;
+    if (dispatched) return { handled: true, closedDevice: true };
+    if (canReply()) {
+      if (uncertain) await say('暂时无法确认设备是否已重启，请稍等并检查设备是否重新上线。');
+      else await say(result.unsupported ? '当前固件暂不支持重启设备。' : '没能确认重启指令已发送，请稍后再试。');
     }
     return true;
+  } finally {
+    const ownsFeedback = !device.rebootPrompt || device.rebootPrompt === prompt;
+    if (prompt && device.rebootPrompt === prompt) device.rebootPrompt = null;
+    if (ownsFeedback && !dispatched && canReply() && (uncertain || !(device.powerTransitionUntil > Date.now()))) {
+      if (isContinuousListen(device.mode)) resumeAutoListening?.(device);
+      else setIdle?.();
+    }
   }
-  const result = await requestDeviceReboot(device, { source: 'voice', requestedBy: pending.requestedBy, signal });
-  if (result.ok) return { handled: true, closedDevice: true };
-  if (canReply()) {
-    if (result.uncertain) await say('暂时无法确认设备是否已重启，请稍等并检查设备是否重新上线。');
-    else await reply(result.unsupported ? '当前固件暂不支持重启设备。' : '没能确认重启指令已发送，请稍后再试。');
-  }
-  return true;
 }

@@ -11,28 +11,28 @@ import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voice
 
 const rebootTool = 'self.reboot';
 
-function voiceFixture({ gatePolicy = 'off', profileCount = 0 } = {}) {
+function voiceFixture({ gatePolicy = 'off', profileCount = 0, mode = 'auto', playSpeech = () => ({ sentPackets: 1 }), discover } = {}) {
   const calls = [];
-  const device = { id: 'robot-a', mcpSupported: true, mode: 'auto', conn: { readyState: 'open' }, pendingReboot: null };
+  const device = { id: 'robot-a', mcpSupported: true, mode, conn: { readyState: 'open' }, pendingReboot: null };
   let time = 0;
   const hardwareCtrl = {
-    checkDeviceRebootSupport: async () => ({ ok: true }),
+    checkDeviceRebootSupport: discover || (async () => ({ ok: true })),
     rebootDevice: async () => { calls.push(['reboot']); return { ok: true, delivery: 'acknowledged' }; },
   };
-  const speakToDevice = async (_device, text) => { calls.push(text); return { sentPackets: 1 }; };
+  const speakToDevice = async (_device, text) => { calls.push(text); return playSpeech(text); };
   const deviceHealth = createDeviceHealthStore({ nowImpl: () => time, logger: {} });
   const { requestDeviceReboot } = createDeviceRebootController({ hardwareCtrl, deviceHealth, speakToDevice });
   const context = {
     device, now: () => new Date(time), hardwareCtrl, requestDeviceReboot, speakToDevice,
     speakerProfiles: { getInfo: () => ({ gatePolicy, profileCount }) },
-    resumeAutoListening: () => calls.push('resume'),
+    resumeAutoListening: () => calls.push('resume'), setIdle: () => calls.push('idle'), logger: {},
   };
   const say = async (text, speakerMatch = null) => {
     const cmd = resolveRebootConfirmation(device, (pendingRebootActive) => parseLayer1VoiceCommand(text, { pendingRebootActive }), time);
     if (cmd.type === 'power') await executeLayer1VoiceCommand(cmd, { ...context, speakerMatch });
     return cmd;
   };
-  return { calls, device, deviceHealth, say, advance: (ms) => { time += ms; } };
+  return { calls, device, deviceHealth, context, say, requestDeviceReboot, advance: (ms) => { time += ms; } };
 }
 
 test('Layer-1 requests, confirms, cancels and rejects expired device reboots', async () => {
@@ -63,6 +63,77 @@ test('Layer-1 requests, confirms, cancels and rejects expired device reboots', a
   assert.match(f.calls.at(-2), /马上重启设备/u);
   assert.deepEqual(f.calls.at(-1), ['reboot']);
   assert.equal(f.device.pendingReboot, null);
+});
+
+test('inactive confirmation and cancellation restore feedback without arming or dispatching', async () => {
+  for (const [mode, feedback] of [['auto', 'resume'], ['manual', 'idle']]) {
+    const f = voiceFixture({ mode });
+    for (const phrase of ['确认重启', '确定重启', '重启吧', '取消重启', '不重启', '别重启']) {
+      assert.equal((await f.say(phrase)).action, 'reboot_inactive', phrase);
+      assert.equal(f.calls.at(-1), feedback, phrase);
+    }
+    await f.say('重启设备');
+    f.advance(20_000);
+    assert.equal((await f.say('取消重启')).action, 'reboot_inactive');
+    assert.equal(f.calls.at(-1), feedback);
+    assert.equal(f.device.pendingReboot, null);
+    assert.ok(!f.calls.some(Array.isArray));
+    await f.say('重启设备');
+    const activeConfirm = parseLayer1VoiceCommand('确认重启', { pendingRebootActive: true });
+    f.advance(20_000);
+    await executeLayer1VoiceCommand(activeConfirm, f.context);
+    assert.equal(f.calls.at(-1), feedback, 'expiry between parsing and execution still restores feedback');
+    assert.ok(!f.calls.some(Array.isArray));
+  }
+});
+
+test('failed or throwing reboot prompt does not arm confirmation or stop auto listening', async () => {
+  const f = voiceFixture({ playSpeech: () => ({ sentPackets: 0, ttsErrors: 1 }) });
+  await f.say('重启设备');
+  assert.equal(f.device.pendingReboot, null);
+  assert.equal(f.calls.at(-1), 'resume');
+  const failed = voiceFixture({ playSpeech: () => { throw new Error('TTS unavailable'); } });
+  await assert.rejects(() => failed.say('重启设备'), /TTS unavailable/);
+  assert.equal(failed.device.pendingReboot, null);
+  assert.equal(failed.calls.at(-1), 'resume');
+});
+
+test('an HTTP reboot invalidates an in-progress voice prompt and holds the device lock', async () => {
+  const prompt = Promise.withResolvers();
+  const promptStarted = Promise.withResolvers();
+  const f = voiceFixture({ playSpeech: () => { promptStarted.resolve(); return prompt.promise; } });
+  const voice = f.say('重启设备');
+  await promptStarted.promise;
+  assert.equal((await f.requestDeviceReboot(f.device, { source: 'http', announce: false })).ok, true);
+  assert.equal((await f.requestDeviceReboot(f.device, { source: 'mcp', announce: false })).ok, false);
+  prompt.resolve({ sentPackets: 1 });
+  await voice;
+  assert.equal(f.device.pendingReboot, null);
+  assert.equal(f.calls.filter(Array.isArray).length, 1);
+  assert.equal(f.calls.filter((call) => call === 'resume').length, 0);
+});
+
+test('a newer power transition during discovery prevents dispatch and keeps its feedback guard', async () => {
+  const discovery = Promise.withResolvers();
+  const f = voiceFixture({ discover: () => discovery.promise });
+  const reboot = f.requestDeviceReboot(f.device, { source: 'http', announce: false });
+  const otherTransition = Date.now() + 10_000;
+  f.device.powerTransitionUntil = otherTransition;
+  discovery.resolve({ ok: true });
+  assert.equal((await reboot).ok, false);
+  assert.equal(f.device.powerTransitionUntil, otherTransition);
+  assert.ok(!f.calls.some(Array.isArray));
+});
+
+test('an uncertain send resumes auto listening without releasing the duplicate-reboot cooldown', async () => {
+  const f = voiceFixture();
+  f.context.hardwareCtrl.rebootDevice = async () => ({ ok: false, uncertain: true, error: 'Timed out awaiting receipt' });
+  await f.say('重启设备');
+  await f.say('确认重启');
+  assert.match(f.calls.at(-2), /暂时无法确认/u);
+  assert.equal(f.calls.at(-1), 'resume');
+  assert.ok(f.device.powerTransitionUntil > Date.now());
+  assert.equal(f.deviceHealth.getSnapshot().lastDeviceReboot.delivery, 'uncertain');
 });
 
 test('voice reboot requires a verified speaker on both legs with tag or enrolled_only', async () => {
@@ -115,8 +186,9 @@ test('a failed announcement or an ambiguous or preserved HTTP target cannot caus
 });
 
 test('hardware reboot discovers the firmware user tool and distinguishes ack, disconnect and failure', async () => {
-  for (const outcome of ['ack', 'disconnect', 'send_failure', 'error', 'unsupported', 'offline', 'timeout']) {
+  for (const outcome of ['ack', 'abort_after_send', 'disconnect', 'send_failure', 'error', 'unsupported', 'offline', 'timeout']) {
     const sent = [];
+    const abort = new AbortController();
     const hardware = createHardwareController({ devices: new Map(), logger: {} });
     const device = {
       id: 'robot-a', mcpSupported: true, mcpTools: new Set(['self.get_device_status']),
@@ -132,6 +204,7 @@ test('hardware reboot discovers the firmware user tool and distinguishes ack, di
             device.conn.readyState = 'closed';
             hardware.clearDeviceMcp(device);
           } else if (outcome !== 'timeout') {
+            if (outcome === 'abort_after_send') abort.abort();
             hardware.handleMcpResponse(device, outcome === 'error'
               ? { id: payload.id, error: { code: -32603, message: 'Reboot failed' } }
               : { id: payload.id, result: { content: [{ type: 'text', text: 'true' }], isError: false } });
@@ -139,8 +212,8 @@ test('hardware reboot discovers the firmware user tool and distinguishes ack, di
         },
       },
     };
-    const result = await hardware.rebootDevice(device, { timeoutMs: 30 });
-    assert.equal(result.ok, ['ack', 'disconnect'].includes(outcome), outcome);
+    const result = await hardware.rebootDevice(device, { timeoutMs: 30, signal: abort.signal });
+    assert.equal(result.ok, ['ack', 'abort_after_send', 'disconnect'].includes(outcome), outcome);
     assert.equal(Boolean(result.unsupported), outcome === 'unsupported', outcome);
     assert.equal(Boolean(result.uncertain), outcome === 'timeout', outcome);
     if (outcome === 'offline') assert.equal(sent.length, 0);
@@ -226,6 +299,7 @@ test('gateway voice, authenticated HTTP and MCP reboot only the device and repor
     return {
       ws, messages,
       say: (text) => send({ type: 'listen', state: 'stop', text }),
+      autoListen: () => send({ type: 'listen', state: 'start', mode: 'auto' }),
       close: async () => { const closed = once(ws, 'close'); ws.close(); await closed; },
     };
   };
@@ -237,6 +311,9 @@ test('gateway voice, authenticated HTTP and MCP reboot only the device and repor
   assert.equal((await post('/control/reboot', { announce: false })).status, 401);
   assert.equal((await post('/control/reboot', { deviceId: 'unknown', announce: false }, auth)).status, 400);
   assert.ok(!dev.messages.some(isReboot));
+  dev.autoListen();
+  const isListening = () => gateway.getStatus().connectedDevices.find((device) => device.deviceId === deviceId)?.listening;
+  await waitFor(isListening);
   dev.say('重启设备');
   await waitFor(() => stoppedSpeech(dev.messages) >= 0);
   dev.say('现在几点');
@@ -244,6 +321,7 @@ test('gateway voice, authenticated HTTP and MCP reboot only the device and repor
   await waitFor(() => stoppedSpeech(dev.messages, previousStop + 1) >= 0);
   dev.say('确认重启');
   await waitFor(() => dev.messages.some((msg) => msg.type === 'stt' && msg.text === '确认重启'));
+  await waitFor(isListening);
   assert.ok(!dev.messages.some(isReboot));
   const beforeRequest = dev.messages.length;
   dev.say('重启机器人');

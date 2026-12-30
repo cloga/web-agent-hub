@@ -10,7 +10,7 @@ import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
-import { isRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
+import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -596,7 +596,7 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         applySilentVisualCue(kind, { reason });
       };
-      if (speakerMatch?.shouldDrop && layer1Cmd.type !== 'voiceprint' && !isRebootVoiceCommand(layer1Cmd)) {
+      if (speakerMatch?.shouldDrop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
       }
