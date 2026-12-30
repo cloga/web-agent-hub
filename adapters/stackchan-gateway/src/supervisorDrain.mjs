@@ -79,6 +79,66 @@ export function buildRollingUpdatePayload(edgeProxy, retirement) {
   };
 }
 
+export function createRollingStatusController(initialUpdateStatus = null) {
+  let liveUpdateStatus = initialUpdateStatus && typeof initialUpdateStatus === 'object' && !Array.isArray(initialUpdateStatus)
+    ? { ...initialUpdateStatus }
+    : initialUpdateStatus;
+  let rollingUpdate = liveUpdateStatus?.rollingUpdate && typeof liveUpdateStatus.rollingUpdate === 'object' && !Array.isArray(liveUpdateStatus.rollingUpdate)
+    ? liveUpdateStatus.rollingUpdate
+    : null;
+  let lastSeq = 0;
+
+  function apply(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    const hasSeq = Number.isSafeInteger(msg.seq) && msg.seq > 0;
+    if (hasSeq) {
+      if (msg.seq < lastSeq) return false;
+      if (msg.seq === lastSeq && msg.type === 'rolling_state') return false;
+      lastSeq = msg.seq;
+    }
+    if (msg.updateStatus && typeof msg.updateStatus === 'object' && !Array.isArray(msg.updateStatus)) {
+      liveUpdateStatus = { ...msg.updateStatus };
+      if (msg.rollingUpdate === undefined && msg.updateStatus.rollingUpdate && typeof msg.updateStatus.rollingUpdate === 'object' && !Array.isArray(msg.updateStatus.rollingUpdate)) {
+        rollingUpdate = msg.updateStatus.rollingUpdate;
+      }
+    }
+    if (msg.rollingUpdate !== undefined) {
+      rollingUpdate = msg.rollingUpdate && typeof msg.rollingUpdate === 'object' && !Array.isArray(msg.rollingUpdate)
+        ? msg.rollingUpdate
+        : null;
+    }
+    return true;
+  }
+
+  function getUpdateStatus() {
+    if (!rollingUpdate) return liveUpdateStatus;
+    return {
+      ...(liveUpdateStatus && typeof liveUpdateStatus === 'object' ? liveUpdateStatus : {}),
+      rollingUpdate: {
+        ...rollingUpdate,
+        devices: Array.isArray(rollingUpdate.devices)
+          ? rollingUpdate.devices.map((info) => ({
+            ...info,
+            disconnectedMs: info.connected ? 0 : (info.disconnectedAtMs > 0 ? Math.max(0, Date.now() - info.disconnectedAtMs) : 0),
+          }))
+          : [],
+      },
+    };
+  }
+
+  function getPreservedDevices() {
+    return Array.isArray(rollingUpdate?.devices)
+      ? rollingUpdate.devices.filter((info) => info && info.connected && info.status === 'preserved')
+      : [];
+  }
+
+  function getDrainingBackend() {
+    return rollingUpdate?.drainingBackend || null;
+  }
+
+  return { apply, getUpdateStatus, getPreservedDevices, getDrainingBackend };
+}
+
 export function sanitizeRollingUpdateSnapshot(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const devices = Array.isArray(raw.devices)

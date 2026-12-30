@@ -332,9 +332,103 @@ test('StackChan heartbeat sanitizers preserve updateStatus.rollingUpdate and har
     body: {
       deviceId: 'stackchan-dell-7400',
       kind: 'stackchan',
-      diagnostics: { hardwareHealth: { relayStartedAt: '2026-12-30T01:00:02.000Z' } },
+      diagnostics: { hardwareHealth: { relayStartedAt: '2026-12-30T01:00:02.000Z', reconnects24h: 0, lastDisconnectDurationMs: null } },
     },
   });
-  assert.equal(hb2.device.diagnostics?.hardwareHealth?.reconnects24h, 1);
+  assert.equal(hb2.device.diagnostics?.hardwareHealth?.reconnects24h, 1, 'cold restart empty snapshot must preserve prior reconnects24h');
   assert.equal(hb2.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, 1450);
+
+  // Partial observed heartbeat omitting reconnects24h and counts24h must preserve historical counts/durations
+  const hbPartial = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t0 + 10_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: '2026-12-30T01:00:10.000Z',
+          wifiRssi: -58,
+        },
+      },
+    },
+  });
+  assert.equal(hbPartial.device.diagnostics?.hardwareHealth?.wifiRssi, -58);
+  assert.equal(hbPartial.device.diagnostics?.hardwareHealth?.reconnects24h, 1, 'missing reconnects24h must not clobber history with default 0');
+  assert.equal(hbPartial.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, 1450);
+  assert.equal(hbPartial.device.diagnostics?.hardwareHealth?.counts24h?.relayShutdowns, 1, 'missing counts24h must preserve prior counters');
+
+  // Invalid / boolean reconnects24h values must not overwrite historical positive count
+  for (const badVal of ['bad', -3, true, false, 999_999]) {
+    const hbInvalid = await recordDeviceHeartbeat(store, {
+      hostId: 'home-dell-7400',
+      now: t0 + 15_000,
+      body: {
+        deviceId: 'stackchan-dell-7400',
+        kind: 'stackchan',
+        diagnostics: {
+          hardwareHealth: {
+            updatedAt: '2026-12-30T01:00:15.000Z',
+            wifiRssi: -57,
+            reconnects24h: badVal,
+            lastDisconnectDurationMs: 'invalid',
+          },
+        },
+      },
+    });
+    assert.equal(hbInvalid.device.diagnostics?.hardwareHealth?.reconnects24h, 1, `invalid reconnects24h=${String(badVal)} must preserve existing count`);
+    assert.equal(hbInvalid.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, 1450);
+  }
+
+  // Out-of-order / stale heartbeat with older updatedAt must NOT regress newer reconnects24h or wifiRssi
+  const hbStale = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t0 + 20_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: '2026-12-30T00:50:00.000Z',
+          wifiRssi: -88,
+          counts24h: { otaChecks: 0, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 },
+          reconnects24h: 0,
+          lastDisconnectDurationMs: null,
+        },
+      },
+    },
+  });
+  assert.equal(hbStale.device.diagnostics?.hardwareHealth?.wifiRssi, -57, 'stale heartbeat must not overwrite newer wifiRssi');
+  assert.equal(hbStale.device.diagnostics?.hardwareHealth?.reconnects24h, 1, 'stale heartbeat must not zero newer reconnects24h');
+  assert.equal(hbStale.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, 1450);
+
+  // Fresh observed heartbeat after 24h sliding window expires with explicit valid 0 MUST clear reconnects24h -> 0 and lastDisconnectDurationMs -> null
+  const t25h = t0 + 25 * 3600 * 1000;
+  const hbCleared = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t25h,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: new Date(t25h).toISOString(),
+          wifiRssi: -52,
+          wifiSignal: 'strong',
+          counts24h: { otaChecks: 0, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 },
+          reconnects24h: 0,
+          lastDisconnectDurationMs: null,
+        },
+      },
+    },
+  });
+  assert.equal(hbCleared.device.diagnostics?.hardwareHealth?.reconnects24h, 0, 'fresh explicit 0 after 24h expiry must clear reconnects24h');
+  assert.equal(hbCleared.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, null, 'explicit reconnects24h=0 with null duration must clear stale duration');
+  assert.equal(hbCleared.device.diagnostics?.hardwareHealth?.counts24h?.relayShutdowns, 0);
+
+  // Verify persisted read-back via getDevice retains explicit 0
+  const { getDevice } = require('../src/lib/deviceRegistry');
+  const persisted = await getDevice(store, 'stackchan-dell-7400', { now: t25h + 1000 });
+  assert.equal(persisted.diagnostics?.hardwareHealth?.reconnects24h, 0);
+  assert.equal(persisted.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, null);
 });

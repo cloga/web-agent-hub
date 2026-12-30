@@ -164,6 +164,7 @@ export function createGatewaySupervisor({
     rollingProxy: useRollingProxy,
   };
   let nextBootReason = 'cold_start'; let lastChildExit = null;
+  let rollingStateSeq = 0;
   const syncStatus = (patch = {}) => Object.assign(updateStatus, { currentVersion: activeVersion, currentSha: activeSha, failedSha, ...patch });
   const getPortHardwareCount = (port) => (edgeProxy?.getStats().hardwareTunnelPorts || []).filter((v) => v === port).length;
   retirement = createGatewayRetirement({
@@ -172,12 +173,16 @@ export function createGatewaySupervisor({
   });
 
   function publishRollingState() {
-    if (!useRollingProxy || !edgeProxy || !retirement) return;
+    if (!useRollingProxy || !edgeProxy || !retirement) return null;
     const rollingUpdate = buildRollingUpdatePayload(edgeProxy, retirement);
     updateStatus.rollingUpdate = rollingUpdate;
-    if (!child || typeof child.send !== 'function' || !child.connected) return;
-    try { child.send({ type: 'rolling_state', rollingUpdate }); }
-    catch (err) { logger.warn?.(`[stackchan-supervisor] rolling telemetry IPC failed: ${err?.message || err}`); }
+    const snapshot = { ...updateStatus, rollingUpdate };
+    rollingStateSeq += 1;
+    if (child && typeof child.send === 'function' && child.connected) {
+      try { child.send({ type: 'rolling_state', seq: rollingStateSeq, updateStatus: snapshot, rollingUpdate }); }
+      catch (err) { logger.warn?.(`[stackchan-supervisor] rolling telemetry IPC failed: ${err?.message || err}`); }
+    }
+    return snapshot;
   }
 
   function buildChildEnv({ sha = activeSha, version = activeVersion, standby = false } = {}) {
@@ -251,8 +256,9 @@ export function createGatewaySupervisor({
           child = reclaimed.proc; child.__retired = false; activeChildPort = reclaimed.port; spawnedAt = Date.now();
           edgeProxy?.setDrainingTarget?.(null); edgeProxy?.setTarget({ host: '127.0.0.1', port: reclaimed.port });
           armHealthyTimer(child); attachActiveChildHandlers(child);
-          try { child.send?.({ type: 'activate' }); } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
-          publishRollingState();
+          const rollbackStatus = publishRollingState();
+          try { child.send?.({ type: 'activate', seq: rollingStateSeq, updateStatus: rollbackStatus, rollingUpdate: rollbackStatus?.rollingUpdate || null }); }
+          catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
           return;
         }
         spawnChild();
@@ -621,10 +627,10 @@ export function createGatewaySupervisor({
         activeOtaDownloads = 0; resolveOtaDrainWaiters();
         previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
         activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; failedSha = ''; pendingUpgrade = true;
+        syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null, deferredReasons: [] });
         child = greenProc; activeChildPort = warm.port; spawnedAt = Date.now();
         edgeProxy?.setTarget({ host: '127.0.0.1', port: warm.port });
         armHealthyTimer(greenProc); attachActiveChildHandlers(greenProc); greenProc.off?.('exit', onGreenEarlyExit);
-        syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null, deferredReasons: [] });
         logger.log?.(`[stackchan-supervisor] blue-green cutover -> ${activeSha.slice(0, 12)} (127.0.0.1:${warm.port}); draining previous child`);
         if (retirement.hasChild()) await stopProcGracefully(oldChild, { sendDrainFirst: true });
         else retirement.start(oldChild, oldPort, { releaseDir: previousDir, sha: previousSha, version: previousVersion });
@@ -652,6 +658,7 @@ export function createGatewaySupervisor({
       return { ok: false, updated: false, error: message };
     } finally {
       checking = false;
+      if (useRollingProxy && child && !stopping) publishRollingState();
     }
   }
 

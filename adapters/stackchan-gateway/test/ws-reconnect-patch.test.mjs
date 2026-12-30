@@ -62,7 +62,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
 }`,
 };
 
-test('firmware reconnect patch is idempotent and rejects incompatible source before writing', () => {
+test('firmware reconnect patch is idempotent, documents exact backoff progression, and rejects incompatible source before writing', () => {
+  const scriptSrc = fs.readFileSync(new URL('../scripts/patch-firmware-ws-reconnect.mjs', import.meta.url), 'utf8');
+  assert.match(scriptSrc, /2s -> 4s -> 8s -> 16s -> 30s/);
   for (const [kind, fixture] of Object.entries(fixtures)) {
     const first = patchWsReconnectSource(fixture, kind);
     assert.equal(first.changed, true);

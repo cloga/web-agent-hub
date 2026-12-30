@@ -751,8 +751,8 @@ export function createGatewayHttpHandler({
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
             '/control/mode': () => (
               body.deviceId !== undefined && body.deviceId !== null && String(body.deviceId).trim() !== '' && typeof setDevicePipelineMode === 'function'
-                ? setDevicePipelineMode(String(body.deviceId).trim(), body.mode)
-                : setPipelineMode(body.mode)
+                ? setDevicePipelineMode(String(body.deviceId).trim(), body.mode, body)
+                : setPipelineMode(body.mode, body)
             ),
             '/control/speak': () => speak(body),
             '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),

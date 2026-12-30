@@ -14,7 +14,6 @@ const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/control/move-head',
   '/control/led',
   '/control/emote',
-  '/control/mode',
   '/control/camera/stream',
   '/stage/camera.mjpeg',
   '/stage/camera/latest.jpg',
@@ -429,6 +428,10 @@ export function createSupervisorEdgeProxy({
 
     const cleanup = () => {
       upstream.off('data', onUpstreamData);
+      openTunnelSockets.delete(clientSocket);
+      openTunnelSockets.delete(upstream);
+      const hadHardwareTunnel = hardwareTunnels.delete(clientSocket);
+      let notified = false;
       if (accepted && deviceId) {
         const info = deviceConnections.get(deviceId);
         if (info?.connectionId === clientSocket) {
@@ -438,12 +441,13 @@ export function createSupervisorEdgeProxy({
           info.disconnectedAtMs = now;
           info.disconnectedAt = new Date(now).toISOString();
           notifyStats();
+          notified = true;
         }
         accepted = false;
       }
-      openTunnelSockets.delete(clientSocket);
-      openTunnelSockets.delete(upstream);
-      hardwareTunnels.delete(clientSocket);
+      if (hadHardwareTunnel && !notified) {
+        notifyStats();
+      }
     };
 
     upstream.once('connect', () => {

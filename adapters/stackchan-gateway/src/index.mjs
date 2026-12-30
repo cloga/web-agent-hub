@@ -8,7 +8,7 @@ import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
-import { forwardControlToDrainingChild } from './supervisorDrain.mjs';
+import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -269,7 +269,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     ...(config.firmwareCacheDir ? { cacheDir: config.firmwareCacheDir } : {}),
   });
   const version = readPackageVersion();
-  let rollingUpdate = null;
+  const rollingStatus = createRollingStatusController(config.updateStatus);
   const gateway = createStackChanGateway({
     host: config.host,
     port: config.port,
@@ -308,23 +308,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     lanUrl: config.lanUrl,
     version,
     updateStatus: config.updateStatus,
-    getUpdateStatus: () => (rollingUpdate ? {
-      ...(config.updateStatus || {}),
-      rollingUpdate: {
-        ...rollingUpdate,
-        devices: Array.isArray(rollingUpdate.devices)
-          ? rollingUpdate.devices.map((info) => ({
-            ...info,
-            disconnectedMs: info.connected ? 0 : (info.disconnectedAtMs > 0 ? Math.max(0, Date.now() - info.disconnectedAtMs) : 0),
-          }))
-          : [],
-      },
-    } : config.updateStatus),
-    getPreservedDevices: () => (Array.isArray(rollingUpdate?.devices)
-      ? rollingUpdate.devices.filter((info) => info && info.connected && info.status === 'preserved')
-      : []),
+    getUpdateStatus: rollingStatus.getUpdateStatus,
+    getPreservedDevices: rollingStatus.getPreservedDevices,
     forwardToDraining: (controlPath, payload) => forwardControlToDrainingChild({
-      drainingBackend: rollingUpdate?.drainingBackend || null,
+      drainingBackend: rollingStatus.getDrainingBackend(),
       controlPath,
       payload,
       controlToken: config.controlToken,
@@ -413,6 +400,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
           });
         } catch { /* ignore */ }
       } else if (msg.type === 'activate') {
+        rollingStatus.apply(msg);
         activateServices();
         try { process.send({ type: 'gateway_activated', pid: process.pid, port: bindPort }); } catch { /* ignore */ }
       } else if (msg.type === 'drain_and_shutdown') {
@@ -422,7 +410,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         try { firmwareCache.stop(); } catch { /* ignore */ }
         try { deviceSync.stop(); } catch { /* ignore */ }
       } else if (msg.type === 'rolling_state') {
-        rollingUpdate = msg.rollingUpdate && typeof msg.rollingUpdate === 'object' ? msg.rollingUpdate : null;
+        rollingStatus.apply(msg);
       }
     });
   }

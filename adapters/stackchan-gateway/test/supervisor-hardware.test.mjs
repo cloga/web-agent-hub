@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { createGatewaySupervisor } from '../src/supervisor.mjs';
-import { createGatewayRetirement, forwardControlToDrainingChild, normalizeRetirePolicy } from '../src/supervisorDrain.mjs';
-import { probeGatewayHealthz } from '../src/supervisorProxy.mjs';
+import { createGatewayRetirement, createRollingStatusController, forwardControlToDrainingChild, normalizeRetirePolicy } from '../src/supervisorDrain.mjs';
+import { createSupervisorEdgeProxy, probeGatewayHealthz } from '../src/supervisorProxy.mjs';
 import { buildGatewayBundle } from '../scripts/build-release.mjs';
 
 const gatewayDir = fileURLToPath(new URL('..', import.meta.url));
@@ -187,6 +188,49 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         blue.ws.send(JSON.stringify({ type: 'session', action: 'bind', session_id: 's_blue_after_cutover' }));
         await waitFor(() => blue.messages.some((msg) => msg.type === 'session' && msg.ok), 'Blue continues serving frames');
 
+        // 3b. Global /control/mode updates BOTH Green (active + future devices) AND Blue (preserved device),
+        //     while per-device /control/mode targets only the specified device on Blue without mutating Green's global mode.
+        if (policy === 'preserve') {
+          const globalModeRes = await (await fetch(proxyUrl('/control/mode'), {
+            method: 'POST',
+            headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'echo' }),
+          })).json();
+          assert.equal(globalModeRes.ok, true);
+          assert.equal(globalModeRes.mode, 'echo');
+          const greenModeCheck = await (await fetch(proxyUrl('/control/mode'), {
+            headers: { Authorization: 'Bearer control-test' },
+          })).json();
+          assert.equal(greenModeCheck.mode, 'echo', 'global /control/mode must update Green global pipelineMode');
+          const greenDirectMode = await (await fetch(`http://127.0.0.1:${greenPort}/control/mode`, {
+            headers: { Authorization: 'Bearer control-test' },
+          })).json();
+          assert.equal(greenDirectMode.mode, 'echo', 'Green direct /control/mode must reflect global echo');
+          assert.equal((await health()).pipelineMode, 'echo', 'Green /health pipelineMode must reflect global echo');
+          const blueDirectMode = await (await fetch(`http://127.0.0.1:${oldPort}/control/mode`, {
+            headers: { Authorization: 'Bearer control-test' },
+          })).json();
+          assert.equal(blueDirectMode.mode, 'echo', 'global /control/mode must mirror to preserved Blue');
+          const perDevModeRes = await (await fetch(proxyUrl('/control/mode'), {
+            method: 'POST',
+            headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: 'robot-blue', mode: 'stt_only' }),
+          })).json();
+          assert.equal(perDevModeRes.ok, true);
+          assert.equal(perDevModeRes.deviceId, 'robot-blue');
+          assert.equal(perDevModeRes.mode, 'stt_only');
+          const greenStillEcho = await (await fetch(proxyUrl('/control/mode'), {
+            headers: { Authorization: 'Bearer control-test' },
+          })).json();
+          assert.equal(greenStillEcho.mode, 'echo', 'per-device mode override must not alter Green global pipelineMode');
+          // Restore global mode back to agent
+          await fetch(proxyUrl('/control/mode'), {
+            method: 'POST',
+            headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'agent' }),
+          });
+        }
+
         // 4. Non-wedging upgrade of empty Green (v2 -> v3) while Blue (v1) is retained in preserve mode!
         if (policy === 'preserve') {
           await waitFor(() => supervisor.getState().retirement?.state === 'retained', 'preserved at deadline');
@@ -261,12 +305,30 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
   }
 });
 
-test('crash-window rollback reclaims live draining Blue child without spawning duplicate or dropping robot WebSocket', async () => {
+test('crash-window rollback reclaims live draining Blue child without spawning duplicate, propagates rolled_back to /health -> deviceHealth -> Hub anomaly', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-rollback-reclaim-'));
   const badBundle = makeCrashingStandbyBundle('0.9.9-crash');
   const logs = [];
   const sockets = [];
+  const heartbeats = [];
   let spawnCount = 0;
+
+  const mockHub = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/api/devices/heartbeat') {
+        try { heartbeats.push(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { /* ignore */ }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, commands: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+  const hubPort = mockHub.address().port;
 
   const supervisor = createGatewaySupervisor({
     manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
@@ -283,6 +345,10 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
     retirePolicy: 'preserve',
     env: {
       HOME: root,
+      HUB_URL: `http://127.0.0.1:${hubPort}`,
+      HUB_HOST_TOKEN: 'hub-host-secret',
+      STACKCHAN_DEVICE_ID: 'stackchan-reclaim-test',
+      STACKCHAN_HUB_SYNC_INTERVAL_MS: '60',
       STACKCHAN_DEVICE_TOKEN: 'device-test',
       STACKCHAN_CONTROL_TOKEN: 'control-test',
       STACKCHAN_FIRMWARE_MANIFEST_URL: 'off',
@@ -331,8 +397,10 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
     await waitFor(() => ws.readyState === WebSocket.OPEN, 'ws open');
     ws.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: false } }));
     await waitFor(() => messages.some((m) => m.type === 'hello'), 'hello');
+    await waitFor(() => heartbeats.length >= 1, 'initial Blue heartbeat');
 
     const bluePort = supervisor.getState().activeChildPort;
+    const hbCountBeforeCutover = heartbeats.length;
     const cutover = await supervisor.checkForUpdate();
     assert.equal(cutover.updated, true);
     assert.equal(spawnCount, 2, 'only initial Blue + crashing Green should have spawned');
@@ -346,17 +414,167 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
     assert.equal(closeEvt, null, 'active robot WebSocket must survive crash-window rollback without disconnect');
     assert.equal(ws.readyState, WebSocket.OPEN);
 
-    // Reclaimed Blue serves both WS frames and /health directly
-    ws.send(JSON.stringify({ type: 'session', action: 'bind', session_id: 's_after_rollback' }));
-    await waitFor(() => messages.some((m) => m.type === 'session' && m.ok), 'reclaimed Blue serves WS');
+    // 1. Reclaimed Blue /health IMMEDIATELY surfaces rolled_back status, failedSha, lastError, and relay_unstable diagnosis
     const h = await (await fetch(`http://127.0.0.1:${supervisor.getProxyAddress().port}/health`, {
       headers: { Authorization: 'Bearer control-test' },
     })).json();
     assert.equal(h.connectedDevices.length, 1);
     assert.equal(h.connectedDevices[0].deviceId, 'robot-reclaim');
     assert.equal(Boolean(h.connectedDevices[0].preservedOnDrainingChild), false, 'reclaimed Blue is active again');
+    assert.equal(h.updateStatus?.state, 'rolled_back', 'reclaimed Blue /health must report rolled_back');
+    assert.equal(h.updateStatus?.failedSha, badBundle.sha256, 'reclaimed Blue /health must report failedSha');
+    assert.match(String(h.updateStatus?.lastError || ''), /crashed.*rolled back/i);
+    assert.equal(h.hardwareHealth?.diagnosis?.code, 'relay_unstable', 'deviceHealth must diagnose relay_unstable on rolled_back');
+
+    // 2. The VERY FIRST Hub heartbeat emitted by reclaimed Blue after rollback carries rolled_back (never stale idle/updated!)
+    await waitFor(() => heartbeats.slice(hbCountBeforeCutover).some((hb) => hb.bundleSha === '1'.repeat(64)), 'post-rollback Blue heartbeat');
+    const postRollbackBlueHbs = heartbeats.slice(hbCountBeforeCutover).filter((hb) => hb.bundleSha === '1'.repeat(64));
+    assert.equal(postRollbackBlueHbs[0].updateStatus?.state, 'rolled_back', 'first post-rollback heartbeat must carry rolled_back, not stale idle/updated');
+    assert.equal(postRollbackBlueHbs[0].updateStatus?.failedSha, badBundle.sha256);
+    assert.match(String(postRollbackBlueHbs[0].updateStatus?.lastError || ''), /crashed.*rolled back/i);
+
+    // 3. Feeding the captured post-rollback heartbeat into real Hub deviceRegistry emits stackchan_update_rolled_back anomaly
+    const { createRequire } = await import('node:module');
+    const reqApi = createRequire(import.meta.url);
+    const { MemoryStore } = reqApi('../../../api/src/lib/memoryStore');
+    const { recordDeviceHeartbeat } = reqApi('../../../api/src/lib/deviceRegistry');
+    const hubStore = new MemoryStore();
+    const recordedSignals = [];
+    const origRecordAnomaly = hubStore.recordAnomaly.bind(hubStore);
+    hubStore.recordAnomaly = async (input, now) => {
+      recordedSignals.push(input.signalKey);
+      return origRecordAnomaly(input, now);
+    };
+    const hbIngest = await recordDeviceHeartbeat(hubStore, {
+      hostId: 'test-host',
+      body: postRollbackBlueHbs[0],
+    });
+    assert.equal(hbIngest.ok, true);
+    assert.deepEqual(recordedSignals, ['stackchan_update_rolled_back:stackchan-reclaim-test']);
+    const anomalies = await hubStore.listAnomalies();
+    assert.equal(anomalies.length, 1);
+    assert.equal(anomalies[0].category, 'host_upgrade_issue');
+    assert.match(anomalies[0].message, /rolled back/i);
+    assert.match(anomalies[0].sample, new RegExp(badBundle.sha256.slice(0, 12)));
+
+    // 4. Reclaimed Blue still serves live WS frames
+    ws.send(JSON.stringify({ type: 'session', action: 'bind', session_id: 's_after_rollback' }));
+    await waitFor(() => messages.some((m) => m.type === 'session' && m.ok), 'reclaimed Blue serves WS');
   } finally {
     for (const ws of sockets) ws.close();
+    await supervisor.stop();
+    await new Promise((resolve) => mockHub.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('supervisorProxy cleanup removes closed hardware tunnel BEFORE invoking onStatsChange', async () => {
+  const { createWebSocketServer } = await import('../src/wsServer.mjs');
+  const backend = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+  const wss = createWebSocketServer({ httpServer: backend });
+  await new Promise((resolve) => backend.listen(0, '127.0.0.1', resolve));
+  const observedOnDisconnect = [];
+  let proxy;
+  proxy = createSupervisorEdgeProxy({
+    host: '127.0.0.1',
+    port: 0,
+    onStatsChange: () => {
+      const st = proxy.getStats();
+      const dev = st.devices.find((d) => d.deviceId === 'tunnel-order-bot');
+      if (dev && !dev.connected) {
+        observedOnDisconnect.push(st.hardwareTunnelPorts.length);
+      }
+    },
+    logger: { log() {}, warn() {} },
+  });
+  try {
+    const addr = await proxy.start();
+    proxy.setTarget({ host: '127.0.0.1', port: backend.address().port });
+    const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?deviceId=tunnel-order-bot`);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true });
+      ws.addEventListener('error', reject, { once: true });
+    });
+    assert.equal(proxy.getStats().hardwareTunnelPorts.length, 1);
+    ws.close(1000, 'bye');
+    for (let i = 0; i < 50 && observedOnDisconnect.length === 0; i += 1) await delay(15);
+    assert.deepEqual(observedOnDisconnect, [0], 'hardwareTunnelPorts must already be 0 when disconnect onStatsChange fires');
+  } finally {
+    await proxy.close();
+    wss.close();
+    await new Promise((resolve) => backend.close(resolve));
+  }
+});
+
+test('regular non-reclaim rollback (no active hardware on Blue) spawns replacement Blue with rolled_back /health and relay_unstable diagnosis', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-rollback-fresh-'));
+  const badBundle = makeCrashingStandbyBundle('0.9.8-crash');
+  const logs = [];
+  let spawnCount = 0;
+  const supervisor = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: gatewayDir,
+    stateDir: path.join(root, 'state'),
+    currentSha: '2'.repeat(64),
+    pollIntervalMs: 0,
+    crashWindowMs: 5000,
+    rollingProxy: true,
+    proxyPort: 0,
+    idleQuietWindowMs: 20,
+    idlePollIntervalMs: 15,
+    retireTimeoutMs: 60_000,
+    retirePolicy: 'preserve',
+    restartBackoffBaseMs: 20,
+    env: {
+      HOME: root,
+      STACKCHAN_DEVICE_TOKEN: 'device-test',
+      STACKCHAN_CONTROL_TOKEN: 'control-test',
+      STACKCHAN_FIRMWARE_MANIFEST_URL: 'off',
+      STACKCHAN_SPEECH_PROVIDER: 'mock',
+      STACKCHAN_SESSION_STATE_FILE: path.join(root, 'session.json'),
+      STACKCHAN_DEVICE_HEALTH_FILE: path.join(root, 'health.jsonl'),
+      STACKCHAN_E2E_TELEMETRY_FILE: 'off',
+      STACKCHAN_VOICEPRINT_PATH: 'off',
+      STACKCHAN_ONNX_POSTURE: 'false',
+      STACKCHAN_ONNX_DENOISE: 'false',
+      STACKCHAN_SILERO_VAD: 'false',
+      STACKCHAN_LAN_PROBE: 'false',
+    },
+    spawnImpl: (exec, args, opts) => {
+      spawnCount += 1;
+      const proc = spawn(exec, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      proc.stdout.on('data', (chunk) => logs.push(String(chunk)));
+      proc.stderr.on('data', (chunk) => logs.push(String(chunk)));
+      return proc;
+    },
+    fetchImpl: async (url) => (String(url).endsWith('manifest.json')
+      ? { ok: true, json: async () => ({ version: badBundle.version, sha256: badBundle.sha256, bundleUrl: 'bundle.bin' }) }
+      : { ok: true, arrayBuffer: async () => badBundle.buffer }),
+    logger: { log: (msg) => logs.push(msg), warn: (msg) => logs.push(msg) },
+  });
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 250; i += 1) {
+      if (predicate()) return;
+      await delay(20);
+    }
+    assert.fail(`${label}\n${logs.join('')}`);
+  };
+  try {
+    supervisor.start();
+    assert.equal(await supervisor.waitForReady(5000), true);
+    const initialPort = supervisor.getState().activeChildPort;
+    const cutover = await supervisor.checkForUpdate();
+    assert.equal(cutover.updated, true);
+    // No hardware on Blue -> Blue retires immediately; when Green crashes, supervisor spawns a fresh replacement Blue (spawnCount === 3)
+    await waitFor(() => supervisor.getState().updateStatus.state === 'rolled_back' && supervisor.getState().activeChildPort > 0 && supervisor.getState().activeChildPort !== initialPort, 'fresh rollback Blue ready');
+    assert.equal(spawnCount, 3);
+    const h = await (await fetch(`http://127.0.0.1:${supervisor.getProxyAddress().port}/health`, {
+      headers: { Authorization: 'Bearer control-test' },
+    })).json();
+    assert.equal(h.updateStatus?.state, 'rolled_back');
+    assert.equal(h.updateStatus?.failedSha, badBundle.sha256);
+    assert.equal(h.hardwareHealth?.diagnosis?.code, 'relay_unstable');
+  } finally {
     await supervisor.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -367,6 +585,36 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   assert.equal(normalizeRetirePolicy(' Preserve '), 'preserve');
   assert.equal(normalizeRetirePolicy('RESTART'), 'restart');
   assert.throws(() => normalizeRetirePolicy('invalid'), /preserve or restart/);
+
+  // createRollingStatusController: ordered seq, duplicate/late rejection, legacy activate compatibility
+  const ctrl = createRollingStatusController({ state: 'idle', currentSha: 'a'.repeat(64) });
+  assert.equal(ctrl.getUpdateStatus().state, 'idle');
+  // Legacy healthy activate without updateStatus preserves initial status cleanly
+  assert.equal(ctrl.apply({ type: 'activate' }), true);
+  assert.equal(ctrl.getUpdateStatus().state, 'idle');
+  // Sequenced rollback status update
+  assert.equal(ctrl.apply({
+    type: 'rolling_state',
+    seq: 5,
+    updateStatus: { state: 'rolled_back', failedSha: 'b'.repeat(64), lastError: 'crashed' },
+    rollingUpdate: { cutovers: 1, devices: [], retirement: { state: 'reclaimed' } },
+  }), true);
+  assert.equal(ctrl.getUpdateStatus().state, 'rolled_back');
+  assert.equal(ctrl.getUpdateStatus().failedSha, 'b'.repeat(64));
+  // Duplicate seq rolling_state and stale lower seq must be ignored
+  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 5, updateStatus: { state: 'updated' } }), false);
+  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 3, updateStatus: { state: 'idle' } }), false);
+  assert.equal(ctrl.getUpdateStatus().state, 'rolled_back');
+  // Same seq activate carrying rollback updateStatus still applies without regressing
+  assert.equal(ctrl.apply({
+    type: 'activate',
+    seq: 5,
+    updateStatus: { state: 'rolled_back', failedSha: 'b'.repeat(64), lastError: 'crashed' },
+  }), true);
+  assert.equal(ctrl.getUpdateStatus().state, 'rolled_back');
+  // Newer seq supersedes cleanly
+  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 6, updateStatus: { state: 'up_to_date', failedSha: 'b'.repeat(64) } }), true);
+  assert.equal(ctrl.getUpdateStatus().state, 'up_to_date');
 
   // Forwarding boundary & loop guards + graceful error handling
   assert.equal(await forwardControlToDrainingChild({

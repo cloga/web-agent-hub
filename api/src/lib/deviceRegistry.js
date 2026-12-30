@@ -463,7 +463,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       }
     }
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
-    const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, rawSanitizedDiagnostics?.hardwareHealth);
+    const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, (isPlainObject(body?.diagnostics) && body.diagnostics.hardwareHealth !== undefined ? body.diagnostics.hardwareHealth : body?.hardwareHealth) ?? rawSanitizedDiagnostics?.hardwareHealth);
     const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
     const nextHardwareReachable = typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null);
     const nextUpdateStatus = sanitizeUpdateStatus(body?.updateStatus);

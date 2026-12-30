@@ -6,7 +6,7 @@
  *    automatic reconnect regardless of server close code (1001, 1012, or TCP drop).
  *  - This patch schedules a silent background reconnect on the Application main task clock tick
  *    (never inside the WebSocket receive callback) after unexpected remote disconnects:
- *      1s initial delay, then bounded exponential backoff (2s -> 4s -> 8s -> 15s -> 30s cap),
+ *      1s initial delay, then bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap),
  *      suppressing on_network_error_ during background retries so outages never spam error chimes,
  *      and invoking on_connected_() upon recovery to dismiss any stale alert.
  *  - Intentional local CloseAudioChannel() and server {"type":"goodbye"} (sent before gateway

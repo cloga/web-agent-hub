@@ -96,12 +96,10 @@ export function createStackChanGateway(options = {}) {
   });
   const releaseDialogFocus = (device, reason = 'done') => { device?.dialogFocus?.release(reason); if (device) device.dialogFocus = null; };
   let lastHardwareSeenAt = '';
-  const {
-    getPipelineMode,
-    setPipelineMode,
-    getDevicePipelineMode,
-    setDevicePipelineMode,
-  } = createPipelineModeController({ initialMode: pipelineMode, devices });
+  const forwardDraining = (p, payload) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload) : Promise.resolve(null));
+  const { getPipelineMode, setPipelineMode: setLocalPipelineMode, getDevicePipelineMode, setDevicePipelineMode: setLocalDevicePipelineMode } = createPipelineModeController({ initialMode: pipelineMode, devices });
+  const setPipelineMode = (mode, opts = {}) => { const res = setLocalPipelineMode(mode); return (!res.ok || opts?.__drainForwarded || typeof options.forwardToDraining !== 'function') ? res : forwardDraining('/control/mode', { mode: res.mode }).then(() => res); };
+  const setDevicePipelineMode = (deviceId, mode, opts = {}) => (devices.has(String(deviceId || '').trim()) || opts?.__drainForwarded || typeof options.forwardToDraining !== 'function' ? setLocalDevicePipelineMode(deviceId, mode) : forwardDraining('/control/mode', { deviceId, mode }).then((r) => r || setLocalDevicePipelineMode(deviceId, mode)));
   const lastDiagnostics = {
     lastSttText: '', lastSttAt: null, lastSttBytes: 0, lastTtsPackets: 0,
     lastTtsAt: null, lastVadReason: '', lastVadRms: null, peakVadRms: null,
@@ -298,7 +296,6 @@ export function createStackChanGateway(options = {}) {
     defaultPitch: options.gazePitch ?? process.env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? process.env.STACKCHAN_GAZE_IDLE_PITCH, logger,
   });
   hardwareCtrl.setGazeController(speakerGaze);
-  const forwardDraining = (p, payload) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload) : Promise.resolve(null));
   const { getVolume } = hardwareCtrl;
   const moveHead = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function' ? hardwareCtrl.moveHead(args) : forwardDraining('/control/move-head', args).then((r) => r || hardwareCtrl.moveHead(args)));
   const setLed = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function' ? hardwareCtrl.setLed(args) : forwardDraining('/control/led', args).then((r) => r || hardwareCtrl.setLed(args)));
