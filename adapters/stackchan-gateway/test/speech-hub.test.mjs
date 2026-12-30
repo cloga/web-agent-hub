@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it, after } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import { createSessionRouter } from '../src/sessionRouter.mjs';
 import { extractSpokenSentences } from '../src/spokenFilter.mjs';
@@ -19,8 +19,7 @@ import {
 import { createHubClient } from '../src/hubClient.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const tmpRoot = path.join(__dirname, `.tmp-speech-hub-${process.pid}`);
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-speech-hub-'));
 
 after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

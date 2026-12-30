@@ -1,18 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 import { createAsrTelemetryStore } from '../src/asrTelemetry.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
 import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function makeStubExtractor(vecMap) {
   return async (buf) => {
@@ -23,8 +20,7 @@ function makeStubExtractor(vecMap) {
 }
 
 test('speakerProfile supports gatePolicy "off" and setMinScore validation/clamping/persistence', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-vp-diag-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-vp-diag-'));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
   const storePath = join(tmpDir, 'voiceprints.json');
@@ -214,8 +210,7 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
 });
 
 test('gateway manageVoiceprints, getDiagnostics, and hubDeviceSync manage_voiceprints + heartbeat diagnostics', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-vp-sync-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-vp-sync-'));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
   const storePath = join(tmpDir, 'vp.json');
@@ -319,8 +314,7 @@ test('gateway manageVoiceprints, getDiagnostics, and hubDeviceSync manage_voicep
 });
 
 test('gateway manageVoiceprints rename keeps the enrolled voice identity and persists', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-vp-rename-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-vp-rename-'));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
   const storePath = join(tmpDir, 'vp.json');

@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import {
   DEFAULT_VOICEPRINT_MIN_SCORE,
   DEFAULT_VOICEPRINT_MIN_RMS,
@@ -13,7 +12,6 @@ import {
 } from '../src/speakerProfile.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
 const SAMPLE_RATE = 16000;
 
 /**
@@ -220,8 +218,7 @@ test('createSpeakerProfileStore enroll, identify, low-RMS, and enrolled_only gat
 });
 
 test('createSpeakerProfileStore persists atomically to JSON, reloads, deletes, and clears', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-speaker-profile-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-speaker-profile-'));
   t.after(() => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -275,8 +272,7 @@ test('createSpeakerProfileStore persists atomically to JSON, reloads, deletes, a
 });
 
 test('createSpeakerProfileStore renames a profile without re-enrolling and persists the new name', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-speaker-rename-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-speaker-rename-'));
   t.after(() => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -347,8 +343,7 @@ test('loadConfigFromEnv defaults voiceprintStorePath to ~/.web-agent-hub/stackch
 });
 
 test('createSpeakerProfileStore preserves persisted gatePolicy and minScore across restart even when env default gatePolicy is provided (#1212)', async (t) => {
-  const tmpDir = join(__dirname, `.tmp-speaker-profile-persist-${process.pid}-${Date.now()}`);
-  mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'stackchan-speaker-profile-persist-'));
   t.after(() => {
     rmSync(tmpDir, { recursive: true, force: true });
   });

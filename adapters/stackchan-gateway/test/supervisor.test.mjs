@@ -2,21 +2,13 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { createGatewaySupervisor } from '../src/supervisor.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TEST_SCRATCH_BASE = path.resolve(__dirname, '..');
-
 function makeScratchRoot(prefix) {
-  const dir = path.join(
-    TEST_SCRATCH_BASE,
-    `.tmp-${prefix}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
-  );
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  return fs.mkdtempSync(path.join(os.tmpdir(), `stackchan-${prefix}-`));
 }
 
 function makeBundle(version, marker = version) {
