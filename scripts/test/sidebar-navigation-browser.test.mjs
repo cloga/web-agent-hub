@@ -330,9 +330,49 @@ for (const width of [360, 1280]) {
         updatedAt: staleIso,
         options: [{ id: 'dual', label: '双公钥过渡', style: 'primary' }],
       },
+      {
+        decisionId: 'wo_att_cont_1346',
+        workOrderId: 'wo_cont_1346',
+        status: 'pending',
+        category: 'other',
+        title: '开放式角色扮演沙盒方案 A (MVP)',
+        summary: '基于已推送分支收尾上线并补齐部署证据。',
+        projectRepo: 'cloga/web-agent-hub',
+        targetHostLabel: 'home-mama-copilot',
+        sourceSessionId: 'chief',
+        sourceSessionTitle: 'Chief',
+        createdAt: recentIso,
+        updatedAt: recentIso,
+        decisionBrief: {
+          decisionKind: 'timeout_retry',
+          badgeLabel: '执行中断 · 待重派',
+          whatHappened: '执行在完成前中断，需要检查当前进度。',
+          whyNeedYou: '原交接提交来源及生产部署证据缺失。',
+          whatToDo: '点击「一键继续」直接核对已有交付并续跑；如需拆单可点「去聊天重派/拆单」，不再需要则关闭。',
+          recommendedAction: 'chat_retry',
+        },
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_decision',
+          roomId: 'chief',
+          workOrderId: 'wo_cont_1346',
+          recheckSessionId: 'chief',
+          projectRepo: 'cloga/web-agent-hub',
+          title: '开放式角色扮演沙盒方案 A (MVP)',
+          expectedUpdatedAt: recentIso,
+          expectedDecisionVersion: 0,
+          decisionKind: 'timeout_retry',
+          recommendedAction: 'chat_retry',
+          canContinue: true,
+          canChatRetry: true,
+          canResolve: false,
+        },
+      },
     ];
 
     const pageRequests = [];
+    const continueTurnPosts = [];
     const chiefSession = { sessionId: 'chief', hostId: 'host-0', isSuperMaster: true, title: 'Chief', updatedAt: recentIso };
     const workOrderRecord = {
       workOrderId: 'wo_jump_1341',
@@ -381,6 +421,10 @@ for (const width of [360, 1280]) {
     await page.route('**/api/sessions/chief/queue', (route) => route.fulfill({
       json: { sessionId: 'chief', queuedTurns: [], queueVersion: 1 },
     }));
+    await page.route('**/api/sessions/chief/turns', (route) => {
+      continueTurnPosts.push(route.request().postDataJSON());
+      return route.fulfill({ json: { queued: true, sessionId: 'chief', queuedTurns: [], queueVersion: 2 } });
+    });
     await page.route('**/api/super-master/work-orders**', (route) => route.fulfill({
       json: { workOrders: [workOrderRecord], offset: 0, total: 1, hasMore: false },
     }));
@@ -394,15 +438,35 @@ for (const width of [360, 1280]) {
     await page.evaluate(renderLocalState, 'idle');
     await page.evaluate((chief) => { window.uxFixture.state.sessions.push(chief); }, chiefSession);
     await page.evaluate(() => window.HumanDecisionsUi.refresh());
-    await page.locator('#human-decisions-badge').getByText('2', { exact: true }).waitFor();
+    await page.locator('#human-decisions-badge').getByText('3', { exact: true }).waitFor();
 
     await page.locator('#human-decisions-btn').click();
     const drawer = page.locator('#human-decisions-drawer-backdrop');
     const woCard = drawer.locator('[data-decision-id="wo_att_jump_1341"]');
     const staleCard = drawer.locator('[data-decision-id="dec_stale_1341"]');
+    const contCard = drawer.locator('[data-decision-id="wo_att_cont_1346"]');
     await woCard.locator('.hd-card-context').getByText(/cloga\/web-agent-hub.*desktop-corp/).waitFor();
     await woCard.locator('.hd-card-time').getByText(/分钟前/).waitFor();
     await staleCard.locator('.hd-card-time.is-stale').getByText(/较早.*4天前/).waitFor();
+
+    // 0. Click primary 一键继续 on retryable interrupted card -> queues turn in place without leaving current chat
+    const contBtn = contCard.locator('[data-action="wo-continue"]');
+    await contBtn.scrollIntoViewIfNeeded();
+    await contBtn.getByText('一键继续', { exact: true }).waitFor();
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await mkdir(process.env.DECISION_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `continue-before-${width}.png`) });
+    }
+    await contBtn.click();
+    await drawer.getByText(/已提交继续.*Chief.*无需切回会话/).waitFor();
+    assert.equal(continueTurnPosts.length, 1);
+    assert.equal(continueTurnPosts[0].deliveryMode, 'queue');
+    assert.match(continueTurnPosts[0].prompt, /continuationOf: chief\/wo_cont_1346/);
+    assert.equal(await contBtn.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 'chat', 'one-click continue must stay in current chat');
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `continue-after-${width}.png`) });
+    }
 
     const layoutOk = await page.evaluate(() => {
       const box = document.querySelector('#human-decisions-drawer-backdrop .hd-drawer');

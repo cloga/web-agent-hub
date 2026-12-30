@@ -244,10 +244,11 @@
   }
 
   function bindAppNavigation(deps = {}) {
-    const { recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail } = deps;
-    if (typeof recheckWorkOrder === 'function' || typeof chatRetryWorkOrder === 'function'
+    const { recheckWorkOrder, continueWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail } = deps;
+    if (typeof recheckWorkOrder === 'function' || typeof continueWorkOrder === 'function'
+      || typeof chatRetryWorkOrder === 'function'
       || typeof onWorkOrderUpdated === 'function' || typeof openWorkOrderDetail === 'function') {
-      workOrderActions = { recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail };
+      workOrderActions = { recheckWorkOrder, continueWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail };
     }
     if (!deps.state || typeof deps.selectSession !== 'function') return () => {};
     const navigate = root.HumanDecisionsWorkOrders?.createAppNavigator?.(deps) || (() => {});
@@ -487,6 +488,8 @@
     return card;
   }
 
+  let lastRenderedTab = 'pending';
+
   function renderDrawer() {
     if (!drawerRefs) return;
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -502,6 +505,9 @@
     drawerRefs.pendingTab.setAttribute('aria-selected', pendingActive ? 'true' : 'false');
     drawerRefs.resolvedTab.classList.toggle('is-active', !pendingActive);
     drawerRefs.resolvedTab.setAttribute('aria-selected', !pendingActive ? 'true' : 'false');
+    const tabChanged = state.activeTab !== lastRenderedTab;
+    lastRenderedTab = state.activeTab;
+    const prevScrollTop = tabChanged ? 0 : (Number(drawerRefs.list.scrollTop) || 0);
     updateBadge();
     renderFeedback();
     clearNode(drawerRefs.list);
@@ -514,6 +520,7 @@
       return;
     }
     for (const item of items) drawerRefs.list.appendChild(renderCard(item));
+    if (prevScrollTop > 0) drawerRefs.list.scrollTop = prevScrollTop;
     if (focusedReworkId && typeof drawerRefs.list.querySelector === 'function') {
       const escaped = focusedReworkId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       const nextInput = drawerRefs.list.querySelector(`[data-hd-rework-input="${escaped}"]`);

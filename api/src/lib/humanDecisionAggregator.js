@@ -124,14 +124,26 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
     && !hasLiveWork(wo)
     && classifyWorkOrder(wo) === 'needs_decision',
   );
-  if (canDecide && decisionBrief) {
-    const kind = decisionBrief.decisionKind || 'manual_review';
+  const kind = decisionBrief?.decisionKind || 'manual_review';
+  const isRetryableKind = ['timeout_retry', 'host_offline'].includes(kind);
+  const canContinueOnly = Boolean(
+    !canDecide
+    && woId
+    && sourceSessionId
+    && TERMINAL_STATUSES.has(woStatus)
+    && !hasLiveWork(wo)
+    && !awaitingL3Merge
+    && isRetryableKind
+    && recheckSessionId,
+  );
+  if ((canDecide || canContinueOnly) && decisionBrief) {
     const projectRepo = cleanText(wo.projectRepo || wo.configSnapshot?.projectRepo || parentSession?.projectRepo || '', 120);
     const projectId = cleanText(wo.projectId || parentSession?.projectId || '', 80);
-    const canRecheck = Boolean(kind === 'auth_or_credential' && recheckSessionId);
-    const canChatRetry = Boolean(['timeout_retry', 'host_offline'].includes(kind) && recheckSessionId);
-    const canApprove = Boolean(kind === 'approval_or_choice' && wo.pendingHumanApproval === true);
-    const canRework = Boolean(['circuit_breaker', 'manual_review', 'approval_or_choice'].includes(kind));
+    const canRecheck = Boolean(canDecide && kind === 'auth_or_credential' && recheckSessionId);
+    const canContinue = Boolean(isRetryableKind && recheckSessionId);
+    const canChatRetry = Boolean(isRetryableKind && recheckSessionId);
+    const canApprove = Boolean(canDecide && kind === 'approval_or_choice' && wo.pendingHumanApproval === true);
+    const canRework = Boolean(canDecide && ['circuit_breaker', 'manual_review', 'approval_or_choice'].includes(kind));
     return {
       readOnlyActions: false,
       options: [],
@@ -149,8 +161,9 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
         recommendedAction: decisionBrief.recommendedAction || 'reject_rework',
         canApprove,
         canRework,
-        canResolve: true,
+        canResolve: canDecide,
         canRecheck,
+        canContinue,
         canChatRetry,
       },
     };

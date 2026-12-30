@@ -4,6 +4,7 @@
   const drafts = new Map();
   const idempotencyKeys = new Map();
   const recheckedVersions = new Set();
+  const continuedVersions = new Set();
 
   function getDecisionId(decision) {
     return String(decision?.decisionId || decision?.id || '').trim();
@@ -17,14 +18,20 @@
 
   function buildWorkOrderPrompt(decision, { recheck = false, continuation = null } = {}) {
     const target = decision?.actionTarget || {};
+    const kind = target.decisionKind || decision?.decisionBrief?.decisionKind || '';
     const title = String(target.title || decision?.title || '原任务').replace(/\s+/g, ' ').trim();
     const roomId = String(target.roomId || decision?.sourceSessionId || '').trim();
     const workOrderId = String(target.workOrderId || decision?.workOrderId || '').trim();
     const repo = String(target.projectRepo || '').trim();
+    const leadIn = recheck
+      ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
+      : continuation
+        ? '请核对原任务的已有交付与中断原因，保留已有成果，并按以下返工意见新建续跑工单。'
+        : kind === 'host_offline'
+          ? '请先核查原执行节点及同类在线节点状态，保留已有成果，安全续跑未完成部分。'
+          : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。';
     return [
-      recheck ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
-        : continuation ? '请核对原任务的已有交付与中断原因，保留已有成果，并按以下返工意见新建续跑工单。'
-          : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。',
+      leadIn,
       `原任务：${title}`,
       repo && `仓库：${repo}`,
       roomId && workOrderId && `continuationOf: ${roomId}/${workOrderId}`,
@@ -125,44 +132,51 @@
     }
   }
 
-  async function submitWorkOrderRecheck(decision, ctx) {
+  async function submitWorkOrderQueuedAction(decision, ctx, { recheck = false } = {}) {
     const decisionId = getDecisionId(decision);
     const target = decision?.actionTarget;
     if (!decisionId || !target || ctx.submittingIds.has(decisionId)) return null;
-    const prompt = buildWorkOrderPrompt(decision, { recheck: true });
+    const prompt = buildWorkOrderPrompt(decision, { recheck });
+    const label = recheck ? '重检' : '继续';
     ctx.submittingIds.add(decisionId);
     ctx.renderDrawer();
     try {
       let info = null;
-      if (typeof ctx.workOrderActions?.recheckWorkOrder === 'function') {
-        info = await ctx.workOrderActions.recheckWorkOrder(target, prompt);
+      const queueFn = recheck
+        ? ctx.workOrderActions?.recheckWorkOrder
+        : (ctx.workOrderActions?.continueWorkOrder || ctx.workOrderActions?.recheckWorkOrder);
+      if (typeof queueFn === 'function') {
+        info = await queueFn(target, prompt);
       } else if (typeof root.fetch === 'function') {
         const sid = String(target.recheckSessionId || target.roomId || decision.sourceSessionId || '').trim();
-        if (!sid) throw new Error('未找到可用的重检会话');
+        if (!sid) throw new Error(`未找到可用的${label}会话`);
         const safeId = String(target.workOrderId || decisionId).replace(/[^\w-]/g, '_').slice(0, 36);
-        const clientItemId = `hd_recheck_${safeId}_${Date.now()}`.slice(0, 64);
+        const clientItemId = `hd_${recheck ? 'recheck' : 'cont'}_${safeId}_${Date.now()}`.slice(0, 64);
         const { res, data } = await ctx.postJson(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
           prompt, deliveryMode: 'queue', executionMode: 'autopilot', clientItemId,
         });
         if (!res || !res.ok || data?.queued !== true) {
-          throw new Error((data && data.error) || '未收到有效的重检提交回执，请重试。');
+          throw new Error((data && data.error) || `未收到有效的${label}提交回执，请重试。`);
         }
-        info = { sessionId: sid, sessionTitle: decision.sourceSessionTitle || 'Chief' };
+        info = { sessionId: data?.phaseChange?.sessionId || sid, sessionTitle: decision.sourceSessionTitle || 'Chief' };
       } else {
-        throw new Error('当前环境不支持提交重检');
+        throw new Error(`当前环境不支持提交${label}`);
       }
-      recheckedVersions.add(versionKey(decision));
+      (recheck ? recheckedVersions : continuedVersions).add(versionKey(decision));
       const dest = info?.sessionTitle ? `「${info.sessionTitle}」` : 'Chief';
-      ctx.setFeedback('success', `已提交重检至${dest}（无需切回会话，后台正在核查并续跑）`);
+      ctx.setFeedback('success', `已提交${label}至${dest}（无需切回会话，后台正在核查并续跑）`);
       return info;
     } catch (err) {
-      ctx.setFeedback('error', `重检提交失败：${err?.message || '请稍后重试'}`);
+      ctx.setFeedback('error', `${label}提交失败：${err?.message || '请稍后重试'}`);
       return null;
     } finally {
       ctx.submittingIds.delete(decisionId);
       ctx.renderDrawer();
     }
   }
+
+  const submitWorkOrderRecheck = (decision, ctx) => submitWorkOrderQueuedAction(decision, ctx, { recheck: true });
+  const submitWorkOrderContinue = (decision, ctx) => submitWorkOrderQueuedAction(decision, ctx, { recheck: false });
 
   async function submitWorkOrderChatRetry(decision, ctx, continuation = null) {
     const decisionId = getDecisionId(decision);
@@ -321,7 +335,10 @@
     if (target.kind !== 'work_order_decision') return null;
     const kind = target.decisionKind || decision.decisionBrief?.decisionKind || 'manual_review';
     const draft = drafts.get(decisionId);
-    const alreadyRechecked = recheckedVersions.has(versionKey(decision));
+    const verKey = versionKey(decision);
+    const alreadyRechecked = recheckedVersions.has(verKey);
+    const alreadyContinued = continuedVersions.has(verKey);
+    const showContinue = target.canContinue !== undefined ? Boolean(target.canContinue) : Boolean(target.canChatRetry);
 
     if (target.canRecheck) {
       actions.appendChild(ctx.createBtn({
@@ -331,14 +348,25 @@
         attrs: { 'data-action': 'wo-recheck' },
         onClick: () => submitWorkOrderRecheck(decision, ctx),
       }));
-    } else if (target.canChatRetry) {
-      actions.appendChild(ctx.createBtn({
-        text: kind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑',
-        className: 'hd-btn hd-btn-primary',
-        disabled: isSubmitting,
-        attrs: { 'data-action': 'wo-chat-retry' },
-        onClick: () => submitWorkOrderChatRetry(decision, ctx, null),
-      }));
+    } else if (showContinue || target.canChatRetry) {
+      if (showContinue) {
+        actions.appendChild(ctx.createBtn({
+          text: alreadyContinued ? '已提交继续（后台推进中）' : '一键继续',
+          className: 'hd-btn hd-btn-primary',
+          disabled: isSubmitting || alreadyContinued,
+          attrs: { 'data-action': 'wo-continue' },
+          onClick: () => submitWorkOrderContinue(decision, ctx),
+        }));
+      }
+      if (target.canChatRetry) {
+        actions.appendChild(ctx.createBtn({
+          text: kind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑',
+          className: showContinue ? 'hd-btn' : 'hd-btn hd-btn-primary',
+          disabled: isSubmitting,
+          attrs: { 'data-action': 'wo-chat-retry' },
+          onClick: () => submitWorkOrderChatRetry(decision, ctx, null),
+        }));
+      }
     } else if (kind === 'approval_or_choice') {
       if (target.canApprove) {
         actions.appendChild(ctx.createBtn({
@@ -446,27 +474,29 @@
       }
       return getCurrentSuperMasterSession?.() || null;
     };
-    return {
-      recheckWorkOrder: async (target, prompt) => {
-        const session = findWritable(target);
-        const sessionId = session?.sessionId || target?.recheckSessionId || target?.roomId || '';
-        if (!sessionId) throw new Error('未找到可用的 Chief / 项目会话，请先打开该会话后重试。');
-        const snapshot = await serverQueue.append(sessionId, {
-          prompt, deliveryMode: 'queue', executionMode: appState?.executionMode || appState?.defaultExecutionMode || 'autopilot',
-        }, async (payload) => {
-          const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
-            method: 'POST', body: JSON.stringify(payload),
-          });
-          const acceptedSid = result?.phaseChange?.sessionId || sessionId;
-          if (result?.queued !== true || (typeof isQueueSnapshot === 'function' && !isQueueSnapshot(result, acceptedSid))) {
-            throw new Error('未收到有效的重检提交回执，请重试。');
-          }
-          return result;
+    const queueCoordinatorTurn = async (target, prompt, actionLabel) => {
+      const session = findWritable(target);
+      const sessionId = session?.sessionId || target?.recheckSessionId || target?.roomId || '';
+      if (!sessionId) throw new Error('未找到可用的 Chief / 项目会话，请先打开该会话后重试。');
+      const snapshot = await serverQueue.append(sessionId, {
+        prompt, deliveryMode: 'queue', executionMode: appState?.executionMode || appState?.defaultExecutionMode || 'autopilot',
+      }, async (payload) => {
+        const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
+          method: 'POST', body: JSON.stringify(payload),
         });
-        const acceptedSid = snapshot?.phaseChange?.sessionId || sessionId;
-        serverQueue.accept(snapshot, acceptedSid);
-        return { sessionId: acceptedSid, sessionTitle: session?.title || (session?.isSuperMaster ? 'Chief' : '原会话') };
-      },
+        const acceptedSid = result?.phaseChange?.sessionId || sessionId;
+        if (result?.queued !== true || (typeof isQueueSnapshot === 'function' && !isQueueSnapshot(result, acceptedSid))) {
+          throw new Error(`未收到有效的${actionLabel}提交回执，请重试。`);
+        }
+        return result;
+      });
+      const acceptedSid = snapshot?.phaseChange?.sessionId || sessionId;
+      serverQueue.accept(snapshot, acceptedSid);
+      return { sessionId: acceptedSid, sessionTitle: session?.title || (session?.isSuperMaster ? 'Chief' : '原会话') };
+    };
+    return {
+      recheckWorkOrder: (target, prompt) => queueCoordinatorTurn(target, prompt, '重检'),
+      continueWorkOrder: (target, prompt) => queueCoordinatorTurn(target, prompt, '继续'),
       chatRetryWorkOrder: async (target, prompt) => {
         const session = findWritable(target);
         const sessionId = session?.sessionId || target?.recheckSessionId || target?.roomId || '';
@@ -647,6 +677,7 @@
     drafts.clear();
     idempotencyKeys.clear();
     recheckedVersions.clear();
+    continuedVersions.clear();
   }
 
   root.HumanDecisionsWorkOrders = {

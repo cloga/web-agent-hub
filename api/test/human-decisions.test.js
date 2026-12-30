@@ -928,11 +928,15 @@ test('Phase 2: Aggregator emits actionable work_order_l3 metadata for awaiting L
   assert.deepEqual(l3Short.options, []);
   assert.equal(l3Short.actionTarget, undefined);
 
-  // Blocked order mentioning 'merge' without pendingHumanApproval stays readOnlyActions: true
+  // Blocked order mentioning 'merge' without pendingHumanApproval must NEVER become work_order_l3 or allow approve; exposes safe one-click continue only
   const blockedMerge = derived.find((d) => d.workOrderId === 'wo_blocked_mentions_merge');
-  assert.equal(blockedMerge.readOnlyActions, true);
+  assert.equal(blockedMerge.readOnlyActions, false);
   assert.deepEqual(blockedMerge.options, []);
-  assert.equal(blockedMerge.actionTarget, undefined);
+  assert.equal(blockedMerge.actionTarget.kind, 'work_order_decision');
+  assert.equal(blockedMerge.actionTarget.canApprove, false);
+  assert.equal(blockedMerge.actionTarget.canRework, false);
+  assert.equal(blockedMerge.actionTarget.canResolve, false);
+  assert.equal(blockedMerge.actionTarget.canContinue, true);
 });
 
 test('Standalone decision resolve queues busy sessions, enforces host ACLs, supports relayOnly, and falls back on transient queue errors', async (t) => {
@@ -2277,4 +2281,90 @@ test('Decision Inbox strips <prior_evidence>/ops boilerplate, filters stale zomb
   assert.doesNotMatch(doa.summary, /prior_evidence|untrusted_data/i);
   assert.match(doa.decisionBrief.whyNeedYou, /doa-telemetry\.test\.mjs assertion failed/, 'concrete node failure must surface instead of generic triage exhaustion only');
 });
+
+test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-stale blocked orders without granting L3 approval (#1346)', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const now = Date.parse('2026-12-31T03:30:00.000Z');
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const fullSha = 'a3a6f0c1234567890abcdef1234567890abcdef1';
+  const freshIso = new Date(now - 600_000).toISOString();
+
+  const freshBlockedNotNeedsDecision = buildWorkOrderListSummary({
+    workOrderId: 'wo_sandbox_blocked',
+    roomId: 's_chief_old',
+    hostId: 'home-mama-copilot',
+    targetHostId: 'home-mama-copilot',
+    title: '[超时续跑] [接力合入] 开放式角色扮演沙盒方案 A (MVP) merge',
+    status: 'blocked',
+    blockedReason: '原交接提交来源及生产部署证据缺失，需核查后继续。',
+    headSha: fullSha,
+    createdAt: freshIso,
+    updatedAt: freshIso,
+  });
+
+  const offlineNeedsDecision = buildWorkOrderListSummary({
+    workOrderId: 'wo_host_offline_1',
+    roomId: 's_chief_live',
+    hostId: 'home-mama-copilot',
+    targetHostId: 'home-mama-copilot',
+    title: 'Build firmware on home host',
+    status: 'failed',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'host_offline_unreachable', whyNotSelfHealable: '宿主机 home-mama-copilot 离线。' },
+    createdAt: freshIso,
+    updatedAt: freshIso,
+  });
+
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief_old', memberId: 'owner', hostId: 'home-mama-copilot', isSuperMaster: true, archivedAt: new Date(now - 7200_000).toISOString(), nextSessionId: 's_chief_live', title: 'Chief Phase 1', updatedAt: new Date(now - 7200_000).toISOString() },
+        { sessionId: 's_chief_live', memberId: 'owner', hostId: 'home-mama-copilot', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'home-mama-copilot', allowedMembers: ['owner'] }]; },
+    async listWorkOrders(roomId) {
+      if (roomId === 's_chief_old') return [freshBlockedNotNeedsDecision];
+      if (roomId === 's_chief_live') return [offlineNeedsDecision];
+      return [];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+  const sandbox = derived.find((d) => d.workOrderId === 'wo_sandbox_blocked');
+  assert.ok(sandbox);
+  assert.equal(sandbox.readOnlyActions, false, 'fresh blocked order with writable coordinator must expose one-click continue');
+  assert.deepEqual(sandbox.options, [], 'blocked order mentioning merge must never emit L3 approve options');
+  assert.equal(sandbox.actionTarget.kind, 'work_order_decision');
+  assert.equal(sandbox.actionTarget.recheckSessionId, 's_chief_live');
+  assert.equal(sandbox.actionTarget.canContinue, true);
+  assert.equal(sandbox.actionTarget.canChatRetry, true);
+  assert.equal(sandbox.actionTarget.canApprove, false);
+  assert.equal(sandbox.actionTarget.canRework, false);
+  assert.equal(sandbox.actionTarget.canResolve, false, 'non-needs_decision blocked order must not expose /decision resolve that would 409');
+
+  const offline = derived.find((d) => d.workOrderId === 'wo_host_offline_1');
+  assert.ok(offline);
+  assert.equal(offline.readOnlyActions, false);
+  assert.equal(offline.actionTarget.canContinue, true);
+  assert.equal(offline.actionTarget.canChatRetry, true);
+  assert.equal(offline.actionTarget.canResolve, true);
+  assert.match(offline.decisionBrief.whatToDo, /一键继续/);
+
+  // Fail closed when no writable coordinator exists for a non-needs_decision blocked order
+  const noWritableStore = {
+    async listSessionsForMember() {
+      return [{ sessionId: 's_chief_ro', memberId: 'owner', hostId: 'home-mama-copilot', isSuperMaster: true, nextSessionId: 's_missing', title: 'Old Chief', updatedAt: freshIso }];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'home-mama-copilot', allowedMembers: ['owner'] }]; },
+    async listWorkOrders() { return [freshBlockedNotNeedsDecision]; },
+  };
+  const roDerived = await collectDerivedPendingDecisions(noWritableStore, member, { now });
+  assert.equal(roDerived[0].readOnlyActions, true);
+  assert.equal(roDerived[0].actionTarget, undefined);
+});
+
 
