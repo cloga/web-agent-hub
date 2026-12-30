@@ -29,7 +29,7 @@ function sanitizeIso(raw) {
 }
 
 function sanitizeBoundedInt(raw, min, max) {
-  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
   const r = Math.round(n);
@@ -53,6 +53,8 @@ function sanitizeHardwareHealth(raw) {
   const minFreeHeap = sanitizeBoundedInt(raw.minFreeHeap, 0, 64 * 1024 * 1024);
   const lanPingRttMs = sanitizeBoundedInt(raw.lanPingRttMs, 0, 10_000);
   const lanPingLossPct = sanitizeBoundedInt(raw.lanPingLossPct, 0, 100);
+  const reconnects24h = sanitizeBoundedInt(raw.reconnects24h, 0, 100_000);
+  const lastDisconnectDurationMs = sanitizeBoundedInt(raw.lastDisconnectDurationMs, 0, 365 * 86400 * 1000);
 
   const c = isPlainObject(raw.counts24h) ? raw.counts24h : {};
   const counts24h = {
@@ -118,7 +120,9 @@ function sanitizeHardwareHealth(raw) {
   const hasAny = Boolean(
     updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || batteryLevel !== null
     || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
-    || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0,
+    || reconnects24h !== null || lastDisconnectDurationMs !== null
+    || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0
+    || counts24h.relayShutdowns > 0 || counts24h.normalDisconnects > 0,
   );
   if (!hasAny) return null;
 
@@ -143,6 +147,8 @@ function sanitizeHardwareHealth(raw) {
     lanPingLossPct,
     relayStartedAt,
     counts24h,
+    reconnects24h,
+    lastDisconnectDurationMs,
     lastDisconnect,
     diagnosis,
     recentEvents,
@@ -154,7 +160,8 @@ function hasHardwareHealthObservation(hw) {
   return Boolean(
     hw.wifiRssi !== null || hw.wifiSignal || hw.batteryLevel !== null || hw.resetReason
     || hw.lanPingRttMs !== null || hw.lastDisconnect
-    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0)),
+    || (hw.reconnects24h !== null && hw.reconnects24h > 0) || hw.lastDisconnectDurationMs !== null
+    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0 || hw.counts24h.relayShutdowns > 0 || hw.counts24h.normalDisconnects > 0)),
   );
 }
 
@@ -169,6 +176,33 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
       relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
     };
   }
+  const existingUpdatedMs = Date.parse(existing.updatedAt || '');
+  const incomingUpdatedMs = Date.parse(incoming.updatedAt || '');
+  if (
+    Number.isFinite(existingUpdatedMs) && Number.isFinite(incomingUpdatedMs)
+    && incomingUpdatedMs < existingUpdatedMs && hasHardwareHealthObservation(existing)
+  ) {
+    return {
+      ...existing,
+      relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
+    };
+  }
+  const incomingRawCounts = isPlainObject(incomingRaw?.counts24h) ? incomingRaw.counts24h : null;
+  const nextCounts24h = incomingRawCounts
+    ? {
+      otaChecks: sanitizeBoundedInt(incomingRawCounts.otaChecks, 0, 100_000) ?? existing.counts24h.otaChecks,
+      pingTimeouts: sanitizeBoundedInt(incomingRawCounts.pingTimeouts, 0, 100_000) ?? existing.counts24h.pingTimeouts,
+      abnormalDisconnects: sanitizeBoundedInt(incomingRawCounts.abnormalDisconnects, 0, 100_000) ?? existing.counts24h.abnormalDisconnects,
+      relayShutdowns: sanitizeBoundedInt(incomingRawCounts.relayShutdowns, 0, 100_000) ?? existing.counts24h.relayShutdowns,
+      normalDisconnects: sanitizeBoundedInt(incomingRawCounts.normalDisconnects, 0, 100_000) ?? existing.counts24h.normalDisconnects,
+    }
+    : existing.counts24h;
+  const incomingHasLanPingLoss = isPlainObject(incomingRaw) && Object.prototype.hasOwnProperty.call(incomingRaw, 'lanPingLossPct');
+  const hasExplicitReconnects = incoming.reconnects24h !== null;
+  const nextReconnects24h = hasExplicitReconnects ? incoming.reconnects24h : existing.reconnects24h;
+  const nextLastDisconnectDurationMs = incoming.lastDisconnectDurationMs !== null
+    ? incoming.lastDisconnectDurationMs
+    : (hasExplicitReconnects && incoming.reconnects24h === 0 ? null : existing.lastDisconnectDurationMs);
   return {
     ...existing,
     ...incoming,
@@ -189,8 +223,11 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
     freeHeap: incoming.freeHeap !== null ? incoming.freeHeap : existing.freeHeap,
     minFreeHeap: incoming.minFreeHeap !== null ? incoming.minFreeHeap : existing.minFreeHeap,
     lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
-    lanPingLossPct: incoming.lanPingLossPct,
+    lanPingLossPct: incomingHasLanPingLoss ? incoming.lanPingLossPct : existing.lanPingLossPct,
     relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
+    counts24h: nextCounts24h,
+    reconnects24h: nextReconnects24h,
+    lastDisconnectDurationMs: nextLastDisconnectDurationMs,
     lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
     diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (existing.diagnosis || incoming.diagnosis),
     recentEvents: incoming.recentEvents.length > 0 ? incoming.recentEvents : existing.recentEvents,

@@ -27,6 +27,75 @@ function sanitizeBoundedNonNegInt(raw, max = 1_000_000_000) {
   return Math.min(max, Math.floor(num));
 }
 
+const ALLOWED_RETIREMENT_STATES = new Set(['draining', 'retained', 'retiring', 'restarting', 'retired', 'reclaimed']);
+const ALLOWED_RETIREMENT_POLICIES = new Set(['preserve', 'restart']);
+const ALLOWED_ROLLING_DEVICE_STATUSES = new Set(['online', 'preserved', 'reconnecting']);
+const MAX_ROLLING_DURATION_MS = 365 * 86400 * 1000;
+
+function sanitizeRollingUpdate(raw) {
+  if (!isPlainObject(raw)) return null;
+  const cutovers = sanitizeBoundedNonNegInt(raw.cutovers, 100_000) ?? 0;
+  const lastCutoverAt = sanitizeIso(raw.lastCutoverAt);
+  let retirement = null;
+  if (isPlainObject(raw.retirement)) {
+    const r = raw.retirement;
+    const rState = cleanText(String(r.state || ''), 24).toLowerCase();
+    const rPolicy = cleanText(String(r.policy || ''), 24).toLowerCase();
+    const rPort = sanitizeBoundedNonNegInt(r.port, 65535);
+    const startedAt = sanitizeIso(r.startedAt);
+    const deadlineAt = sanitizeIso(r.deadlineAt);
+    const finishedAt = sanitizeIso(r.finishedAt);
+    const connectedDevices = sanitizeBoundedNonNegInt(r.connectedDevices, 1024) ?? 0;
+    if (ALLOWED_RETIREMENT_STATES.has(rState)) {
+      retirement = {
+        state: rState,
+        ...(rPort !== null ? { port: rPort } : {}),
+        ...(startedAt ? { startedAt } : {}),
+        ...(deadlineAt ? { deadlineAt } : {}),
+        ...(finishedAt ? { finishedAt } : {}),
+        ...(ALLOWED_RETIREMENT_POLICIES.has(rPolicy) ? { policy: rPolicy } : {}),
+        connectedDevices,
+      };
+    }
+  }
+  const devices = Array.isArray(raw.devices)
+    ? raw.devices.slice(0, 64).map((d) => {
+      if (!isPlainObject(d)) return null;
+      const deviceId = cleanText(String(d.deviceId || ''), 64);
+      if (!deviceId) return null;
+      const connected = Boolean(d.connected);
+      const rawStatus = cleanText(String(d.status || ''), 24).toLowerCase();
+      const status = ALLOWED_ROLLING_DEVICE_STATUSES.has(rawStatus)
+        ? rawStatus
+        : (connected ? 'online' : 'reconnecting');
+      const port = sanitizeBoundedNonNegInt(d.port, 65535);
+      const reconnectCount = sanitizeBoundedNonNegInt(d.reconnectCount, 100_000) ?? 0;
+      const disconnectedMs = sanitizeBoundedNonNegInt(d.disconnectedMs, MAX_ROLLING_DURATION_MS) ?? 0;
+      const lastDisconnectDurationMs = sanitizeBoundedNonNegInt(d.lastDisconnectDurationMs, MAX_ROLLING_DURATION_MS);
+      const connectedAt = sanitizeIso(d.connectedAt);
+      const disconnectedAt = sanitizeIso(d.disconnectedAt);
+      return {
+        deviceId,
+        connected,
+        status,
+        ...(port !== null ? { port } : {}),
+        reconnectCount,
+        disconnectedMs,
+        lastDisconnectDurationMs,
+        ...(connectedAt ? { connectedAt } : {}),
+        ...(disconnectedAt ? { disconnectedAt } : {}),
+      };
+    }).filter(Boolean)
+    : [];
+  if (cutovers === 0 && !lastCutoverAt && !retirement && devices.length === 0) return null;
+  return {
+    cutovers,
+    ...(lastCutoverAt ? { lastCutoverAt } : {}),
+    retirement,
+    devices,
+  };
+}
+
 function sanitizeUpdateStatus(raw) {
   if (typeof raw === 'string') return cleanText(raw, 80) || null;
   if (!isPlainObject(raw)) return null;
@@ -42,6 +111,8 @@ function sanitizeUpdateStatus(raw) {
   if (raw.updatedAt !== undefined && raw.updatedAt !== null) out.updatedAt = sanitizeIso(String(raw.updatedAt));
   if (raw.lastCheckedAt !== undefined && raw.lastCheckedAt !== null) out.lastCheckedAt = sanitizeIso(String(raw.lastCheckedAt));
   if (raw.lastUpdatedAt !== undefined && raw.lastUpdatedAt !== null) out.lastUpdatedAt = sanitizeIso(String(raw.lastUpdatedAt));
+  const rollingUpdate = sanitizeRollingUpdate(raw.rollingUpdate);
+  if (rollingUpdate) out.rollingUpdate = rollingUpdate;
   return Object.keys(out).length ? out : null;
 }
 

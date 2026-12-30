@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
@@ -53,6 +54,10 @@ export function buildUpdateStatusSnapshot(raw) {
   const rawUpdatedAt = raw.lastUpdatedAt !== undefined ? raw.lastUpdatedAt : raw.updatedAt;
   if (rawUpdatedAt !== undefined && rawUpdatedAt !== null) {
     out.lastUpdatedAt = truncateText(String(rawUpdatedAt), 40);
+  }
+  if (raw.rollingUpdate && typeof raw.rollingUpdate === 'object' && !Array.isArray(raw.rollingUpdate)) {
+    const cleanRolling = sanitizeRollingUpdateSnapshot(raw.rollingUpdate);
+    if (cleanRolling) out.rollingUpdate = cleanRolling;
   }
   return Object.keys(out).length > 0 ? out : null;
 }
@@ -204,8 +209,13 @@ export function buildRelayLifecycleSnapshot(raw) {
       ...(uptimeMs !== null ? { uptimeMs } : {}),
     };
   }
-  if (!safeReason && !lastExit) return null;
-  return { ...(safeReason ? { bootReason: safeReason } : {}), ...(lastExit ? { lastExit } : {}) };
+  const activatedAt = truncateText(String(raw.activatedAt || ''), 40);
+  if (!safeReason && !lastExit && !activatedAt) return null;
+  return {
+    ...(safeReason ? { bootReason: safeReason } : {}),
+    ...(lastExit ? { lastExit } : {}),
+    ...(activatedAt ? { activatedAt } : {}),
+  };
 }
 
 export function createHubDeviceSync({
@@ -218,6 +228,7 @@ export function createHubDeviceSync({
   bundleSha = '',
   startedAt = '',
   relayLifecycle = null,
+  getRelayLifecycle = null,
   lanUrl = '',
   publicUrl = '',
   gateway,
@@ -537,6 +548,9 @@ export function createHubDeviceSync({
       const usageDeltaItems = Array.isArray(usageSnapshot?.items)
         ? usageSnapshot.items
         : (Array.isArray(usageSnapshot) ? usageSnapshot : null);
+      const currentRelayLifecycle = typeof getRelayLifecycle === 'function'
+        ? buildRelayLifecycleSnapshot(getRelayLifecycle())
+        : cleanRelayLifecycle;
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -545,7 +559,7 @@ export function createHubDeviceSync({
         version: String(version || '0.1.0'),
         bundleSha: String(bundleSha || ''),
         startedAt: resolvedStartedAt,
-        ...(cleanRelayLifecycle ? { relayLifecycle: cleanRelayLifecycle } : {}),
+        ...(currentRelayLifecycle ? { relayLifecycle: currentRelayLifecycle } : {}),
         connectedHardware: Array.isArray(status?.connectedDevices) ? status.connectedDevices : [],
         lastHardwareSeenAt: status?.lastHardwareSeenAt || '',
         hardwareReachable: typeof status?.hardwareReachable === 'boolean' ? status.hardwareReachable : null,

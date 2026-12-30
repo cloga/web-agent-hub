@@ -293,7 +293,10 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
               logger.warn?.(`[stackchan-gateway] Sleep hardware reset failed: ${err?.message || err}`);
             }
             await waitAbortable(sleepDelayMs, signal);
-            if (isOpen()) device.conn.close(1000, screenOff ? 'night_sleep' : 'sleep');
+            if (isOpen()) {
+              device.conn.sendJson?.({ type: 'goodbye', reason: screenOff ? 'night_sleep' : 'sleep' });
+              device.conn.close(1000, screenOff ? 'night_sleep' : 'sleep');
+            }
           }
         } finally {
           if (device.sleepTransition === transition) device.sleepTransition = null;

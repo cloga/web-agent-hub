@@ -418,3 +418,145 @@ test('Critic R1 regression: projectLogicalDevices reconciles availability.primar
   assert.equal(devices[0].diagnostics.availability?.robot?.currentState, 'offline');
   assert.equal(devices[0].diagnostics.availability?.robot?.observedWindowMs, 30_000);
 });
+
+test('Critic R3 regression: reclaimed Blue with honest older startedAt and fresh rollback activatedAt recovers bundleSha, robotSegments, and program_crash attribution while rejecting stale Green/Blue frames', async () => {
+  const store = new MemoryStore();
+  const recorded = [];
+  store.recordAnomaly = async (entry) => { recorded.push(entry); };
+  const t0 = Date.parse('2026-12-30T03:00:00.000Z');
+  const startBlue = new Date(t0).toISOString();
+  const startGreen = new Date(t0 + 10_000).toISOString();
+  const reclaimAt = new Date(t0 + 12_000).toISOString();
+
+  // 1. Blue starts at T0
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startBlue,
+      bundleSha: 'sha-blue',
+      relayLifecycle: { bootReason: 'cold_start', lastExit: null, activatedAt: startBlue },
+      connectedHardware: [{ deviceId: 'robot-1', mode: 'auto', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // 2. Green promotes at T1 and beats with newer startedAt=T1 + sha-green
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 10_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startGreen,
+      bundleSha: 'sha-green',
+      relayLifecycle: { bootReason: 'hot_update', lastExit: null, activatedAt: startGreen },
+      connectedHardware: [{ deviceId: 'robot-1', mode: 'auto', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  // 3. Green crashes -> live Blue is reclaimed at T2 with HONEST startedAt=T0 (< T1) and fresh activatedAt=T2
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 12_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startBlue,
+      bundleSha: 'sha-blue',
+      updateStatus: { state: 'rolled_back', currentSha: 'sha-blue', failedSha: 'sha-green', lastError: 'New release crashed (code=77)' },
+      relayLifecycle: {
+        bootReason: 'rollback_restart',
+        lastExit: { at: new Date(t0 + 11_900).toISOString(), code: 77, signal: '', uptimeMs: 1900 },
+        activatedAt: reclaimAt,
+      },
+      connectedHardware: [{ deviceId: 'robot-1', mode: 'auto', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+
+  const afterReclaim = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 12_500 });
+  const storedAfterReclaim = (await store.getDeviceRegistry()).value.devices['stackchan-dell-7400'];
+  assert.equal(afterReclaim.bundleSha, 'sha-blue', 'bundleSha must recover to sha-blue, not freeze at sha-green');
+  assert.equal(storedAfterReclaim.startedAt, startBlue, 'startedAt must preserve honest Blue process start T0');
+  assert.equal(storedAfterReclaim.availabilityState.activeAt, reclaimAt, 'availability activeAt must advance to reclaim timestamp T2');
+  assert.equal(afterReclaim.diagnostics.availability.relay.counts24h.programCrash, 1, 'rollback reclaim must record program_crash');
+  assert.equal(afterReclaim.diagnostics.availability.relay.lastRecovery?.reason, 'program_crash');
+  assert.equal(afterReclaim.diagnostics.availability.primaryAttribution?.code, 'relay_crash');
+  assert.equal(recorded.filter((a) => a.signalKey === 'stackchan_relay_crash:stackchan-dell-7400').length, 1);
+  assert.equal(recorded.filter((a) => a.signalKey === 'stackchan_update_rolled_back:stackchan-dell-7400').length, 1);
+
+  // 4. Subsequent continuous heartbeats from reclaimed Blue do NOT duplicate programCrash AND advance robotSegments!
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 17_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startBlue,
+      bundleSha: 'sha-blue',
+      updateStatus: { state: 'rolled_back', currentSha: 'sha-blue', failedSha: 'sha-green', lastError: 'New release crashed (code=77)' },
+      relayLifecycle: {
+        bootReason: 'rollback_restart',
+        lastExit: { at: new Date(t0 + 11_900).toISOString(), code: 77, signal: '', uptimeMs: 1900 },
+        activatedAt: reclaimAt,
+      },
+      connectedHardware: [],
+      hardwareReachable: false,
+    },
+  });
+  const afterNextBeat = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 17_500 });
+  assert.equal(afterNextBeat.diagnostics.availability.relay.counts24h.programCrash, 1, 'continuous beats must not double-count programCrash');
+  assert.equal(afterNextBeat.diagnostics.availability.robot.currentState, 'offline', 'robotSegments must continue tracking transitions (not frozen)');
+  assert.equal(afterNextBeat.diagnostics.availability.robot.offlineCount24h, 1);
+
+  // 5. Late in-flight Green frame (T1 < T2) is STILL rejected as stale!
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400-copilot',
+    now: t0 + 18_000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      startedAt: startGreen,
+      bundleSha: 'sha-green',
+      relayLifecycle: { bootReason: 'hot_update', lastExit: null, activatedAt: startGreen },
+      connectedHardware: [{ deviceId: 'robot-1', mode: 'auto', listening: false }],
+      hardwareReachable: true,
+    },
+  });
+  const afterLateGreen = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 18_500 });
+  assert.equal(afterLateGreen.bundleSha, 'sha-blue', 'late Green beat must not regress bundleSha');
+  assert.equal(afterLateGreen.diagnostics.availability.robot.currentState, 'offline', 'late Green beat must not corrupt robotSegments');
+
+  // 6. Late pre-reclaim Blue frame (T0, no reclaim activatedAt) AND spoofed far-future activatedAt are STILL rejected as stale!
+  for (const staleLifecycle of [
+    { bootReason: 'cold_start', lastExit: null, activatedAt: startBlue },
+    { bootReason: 'rollback_restart', lastExit: null, activatedAt: '2099-01-01T00:00:00.000Z' },
+  ]) {
+    await recordDeviceHeartbeat(store, {
+      hostId: 'home-dell-7400-copilot',
+      now: t0 + 19_000,
+      body: {
+        deviceId: 'stackchan-dell-7400',
+        role: 'relay',
+        lanUrl: 'http://192.168.31.150:18790',
+        startedAt: startBlue,
+        bundleSha: 'sha-stale-old',
+        relayLifecycle: staleLifecycle,
+        connectedHardware: [{ deviceId: 'robot-1', mode: 'auto', listening: false }],
+        hardwareReachable: true,
+      },
+    });
+    const afterStale = await getDevice(store, 'stackchan-dell-7400', { now: t0 + 19_500 });
+    assert.equal(afterStale.bundleSha, 'sha-blue');
+    assert.equal(afterStale.diagnostics.availability.robot.currentState, 'offline');
+  }
+});

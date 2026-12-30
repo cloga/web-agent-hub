@@ -6,6 +6,18 @@ import { PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } from './httpSecurity.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
+const DRAIN_HARDWARE_HTTP_PATHS = new Set([
+  '/vision/explain',
+  '/vision/explain/',
+  '/control/speak',
+  '/control/photo',
+  '/control/move-head',
+  '/control/led',
+  '/control/emote',
+  '/control/camera/stream',
+  '/stage/camera.mjpeg',
+  '/stage/camera/latest.jpg',
+]);
 
 export function supportsRollingProxyRelease(dir) {
   if (!dir || typeof dir !== 'string') return false;
@@ -148,14 +160,70 @@ export function createSupervisorEdgeProxy({
   port = 18790,
   proxySecret = '',
   targetWaitTimeoutMs = 5000,
+  onStatsChange = null,
   logger = console,
 } = {}) {
   let target = null;
+  let drainingTarget = null;
   let closing = false;
   let listening = false;
   let activeHttpRequests = 0;
   const openTunnelSockets = new Set();
+  const hardwareTunnels = new Map();
   const targetWaiters = new Set();
+  const deviceConnections = new Map();
+  let cutovers = 0;
+  let lastCutoverAt = '';
+
+  function countHardwareOnPort(portNum) {
+    if (!portNum) return 0;
+    let count = 0;
+    for (const p of hardwareTunnels.values()) {
+      if (p === portNum) count += 1;
+    }
+    return count;
+  }
+
+  function resolveHttpBackend(req, activeTarget) {
+    if (!activeTarget || !drainingTarget || drainingTarget.port === activeTarget.port) return activeTarget;
+    if (countHardwareOnPort(drainingTarget.port) <= 0) return activeTarget;
+    let parsed;
+    try { parsed = new URL(req.url || '/', 'http://localhost'); }
+    catch { return activeTarget; }
+    if (!DRAIN_HARDWARE_HTTP_PATHS.has(parsed.pathname)) return activeTarget;
+    const reqDeviceId = String(req.headers['device-id'] || req.headers['x-device-id'] || parsed.searchParams.get('deviceId') || '')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim()
+      .slice(0, 64);
+    if (reqDeviceId) {
+      const info = deviceConnections.get(reqDeviceId);
+      if (info?.connected) {
+        if (info.port === drainingTarget.port) return drainingTarget;
+        if (info.port === activeTarget.port) return activeTarget;
+      }
+    }
+    return countHardwareOnPort(activeTarget.port) === 0 ? drainingTarget : activeTarget;
+  }
+
+  function connectionStats() {
+    const activePort = target?.port || 0;
+    return Array.from(deviceConnections, ([deviceId, { connectionId, ...info }]) => ({
+      deviceId,
+      ...info,
+      status: info.connected
+        ? (activePort && info.port === activePort ? 'online' : 'preserved')
+        : 'reconnecting',
+      disconnectedMs: info.connected ? 0 : (info.disconnectedAtMs > 0 ? Math.max(0, Date.now() - info.disconnectedAtMs) : 0),
+    }));
+  }
+
+  function notifyStats() {
+    try {
+      onStatsChange?.({ cutovers, lastCutoverAt, devices: connectionStats() });
+    } catch (err) {
+      logger?.warn?.(`[stackchan-supervisor] proxy stats callback failed: ${err?.message || err}`);
+    }
+  }
 
   const resolveWaiters = (val) => {
     for (const fn of [...targetWaiters]) {
@@ -166,10 +234,26 @@ export function createSupervisorEdgeProxy({
 
   function setTarget(next) {
     if (next && Number.isInteger(Number(next.port)) && Number(next.port) > 0) {
+      if (target && target.port !== Number(next.port)) {
+        cutovers += 1;
+        lastCutoverAt = new Date().toISOString();
+      }
       target = { host: String(next.host || '127.0.0.1'), port: Number(next.port) };
+      if (drainingTarget && drainingTarget.port === target.port) {
+        drainingTarget = null;
+      }
       resolveWaiters(target);
     } else {
       target = null;
+    }
+    notifyStats();
+  }
+
+  function setDrainingTarget(next) {
+    if (next && Number.isInteger(Number(next.port)) && Number(next.port) > 0) {
+      drainingTarget = { host: String(next.host || '127.0.0.1'), port: Number(next.port) };
+    } else {
+      drainingTarget = null;
     }
   }
 
@@ -211,6 +295,7 @@ export function createSupervisorEdgeProxy({
       return;
     }
     const headers = buildSanitizedHttpHeaders(req.headers, { proxySecret, clientIp });
+    const httpBackend = resolveHttpBackend(req, activeTarget);
     activeHttpRequests += 1;
     let finished = false;
     const markDone = () => {
@@ -221,8 +306,8 @@ export function createSupervisorEdgeProxy({
     };
 
     const proxyReq = http.request({
-      host: activeTarget.host,
-      port: activeTarget.port,
+      host: httpBackend.host,
+      port: httpBackend.port,
       method: req.method,
       path: req.url,
       headers,
@@ -289,14 +374,80 @@ export function createSupervisorEdgeProxy({
       return;
     }
 
+    let url;
+    try { url = new URL(req.url || '/', 'http://localhost'); }
+    catch {
+      try { clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); } catch { /* ignore */ }
+      return;
+    }
+
     upstream = net.connect({ host: activeTarget.host, port: activeTarget.port });
     let connected = false;
+    let accepted = false;
+    let responseHead = '';
+    let deviceId = '';
+    if (url.pathname === '/ws' || url.pathname === '/stackChan/ws') {
+      hardwareTunnels.set(clientSocket, activeTarget.port);
+      deviceId = String(url.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .trim()
+        .slice(0, 64);
+    }
     openTunnelSockets.add(clientSocket);
     openTunnelSockets.add(upstream);
 
+    const onUpstreamData = (chunk) => {
+      responseHead += chunk.toString('latin1').slice(0, 256 - responseHead.length);
+      if (!responseHead.includes('\r\n') && responseHead.length < 256) return;
+      upstream.off('data', onUpstreamData);
+      if (!/^HTTP\/1\.[01] 101\b/.test(responseHead)) return;
+      accepted = true;
+      const previous = deviceConnections.get(deviceId);
+      const now = Date.now();
+      if (!previous && deviceConnections.size >= 64) {
+        const offline = Array.from(deviceConnections).find(([, info]) => !info.connected);
+        if (offline) deviceConnections.delete(offline[0]);
+        else { deviceId = ''; return; }
+      }
+      const reconnected = Boolean(previous && !previous.connected);
+      deviceConnections.set(deviceId, {
+        connected: true,
+        connectionId: clientSocket,
+        port: activeTarget.port,
+        connectedAt: new Date(now).toISOString(),
+        disconnectedAt: previous?.disconnectedAt || '',
+        reconnectCount: (previous?.reconnectCount || 0) + (reconnected ? 1 : 0),
+        lastDisconnectDurationMs: reconnected && previous.disconnectedAtMs > 0
+          ? Math.max(0, now - previous.disconnectedAtMs)
+          : (previous?.lastDisconnectDurationMs ?? null),
+        disconnectedAtMs: 0,
+      });
+      notifyStats();
+    };
+    if (deviceId) upstream.on('data', onUpstreamData);
+
     const cleanup = () => {
+      upstream.off('data', onUpstreamData);
       openTunnelSockets.delete(clientSocket);
       openTunnelSockets.delete(upstream);
+      const hadHardwareTunnel = hardwareTunnels.delete(clientSocket);
+      let notified = false;
+      if (accepted && deviceId) {
+        const info = deviceConnections.get(deviceId);
+        if (info?.connectionId === clientSocket) {
+          const now = Date.now();
+          info.connected = false;
+          info.connectionId = null;
+          info.disconnectedAtMs = now;
+          info.disconnectedAt = new Date(now).toISOString();
+          notifyStats();
+          notified = true;
+        }
+        accepted = false;
+      }
+      if (hadHardwareTunnel && !notified) {
+        notifyStats();
+      }
     };
 
     upstream.once('connect', () => {
@@ -344,11 +495,13 @@ export function createSupervisorEdgeProxy({
 
   const close = () => new Promise((resolve) => {
     closing = true;
+    drainingTarget = null;
     resolveWaiters(null);
     for (const sock of [...openTunnelSockets]) {
       try { sock.destroy(); } catch { /* ignore */ }
     }
     openTunnelSockets.clear();
+    hardwareTunnels.clear();
     if (!listening) return resolve();
     listening = false;
     server.close(() => resolve());
@@ -360,13 +513,20 @@ export function createSupervisorEdgeProxy({
     start,
     close,
     setTarget,
+    setDrainingTarget,
     getTarget: () => (target ? { ...target } : null),
+    getDrainingTarget: () => (drainingTarget ? { ...drainingTarget } : null),
     getAddress: () => (listening ? server.address() : null),
     getStats: () => ({
       listening,
       target: target ? { ...target } : null,
+      drainingTarget: drainingTarget ? { ...drainingTarget } : null,
       activeHttpRequests,
       activeUpgradeSockets: Math.floor(openTunnelSockets.size / 2),
+      hardwareTunnelPorts: Array.from(hardwareTunnels.values()),
+      cutovers,
+      lastCutoverAt,
+      devices: connectionStats(),
     }),
   };
 }

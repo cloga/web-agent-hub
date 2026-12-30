@@ -745,13 +745,14 @@ export function createGatewayHttpHandler({
         }
         if (method === 'POST') {
           const body = await readJsonBody(req);
+          if (String(req.headers['x-stackchan-drain-forward'] || '').trim() === '1') body.__drainForwarded = true;
           const handlers = {
             '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
             '/control/mode': () => (
               body.deviceId !== undefined && body.deviceId !== null && String(body.deviceId).trim() !== '' && typeof setDevicePipelineMode === 'function'
-                ? setDevicePipelineMode(String(body.deviceId).trim(), body.mode)
-                : setPipelineMode(body.mode)
+                ? setDevicePipelineMode(String(body.deviceId).trim(), body.mode, body)
+                : setPipelineMode(body.mode, body)
             ),
             '/control/speak': () => speak(body),
             '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),

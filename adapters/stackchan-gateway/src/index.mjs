@@ -8,6 +8,7 @@ import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
+import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -141,6 +142,10 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
     firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
     firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
+    firmwareTimeoutMs: (() => {
+      const n = Number(env.STACKCHAN_FIRMWARE_TIMEOUT_MS);
+      return Number.isFinite(n) && n >= 1000 ? n : 60_000;
+    })(),
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${externalPort}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
@@ -260,9 +265,11 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   const firmwareCache = createFirmwareCache({
     manifestUrl: config.firmwareManifestUrl,
+    timeoutMs: config.firmwareTimeoutMs,
     ...(config.firmwareCacheDir ? { cacheDir: config.firmwareCacheDir } : {}),
   });
   const version = readPackageVersion();
+  const rollingStatus = createRollingStatusController(config.updateStatus, config.relayLifecycle);
   const gateway = createStackChanGateway({
     host: config.host,
     port: config.port,
@@ -301,6 +308,15 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     lanUrl: config.lanUrl,
     version,
     updateStatus: config.updateStatus,
+    getUpdateStatus: rollingStatus.getUpdateStatus,
+    getPreservedDevices: rollingStatus.getPreservedDevices,
+    forwardToDraining: (controlPath, payload) => forwardControlToDrainingChild({
+      drainingBackend: rollingStatus.getDrainingBackend(),
+      controlPath,
+      payload,
+      controlToken: config.controlToken,
+      timeoutMs: controlPath === '/control/photo' ? 15_000 : 25_000,
+    }),
     speechProvider,
     hubClient,
   });
@@ -320,6 +336,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     bundleSha: config.bundleSha,
     startedAt: new Date().toISOString(),
     relayLifecycle: config.relayLifecycle,
+    getRelayLifecycle: rollingStatus.getRelayLifecycle,
     lanUrl: resolvedLanUrl,
     publicUrl: config.publicBaseUrl,
     gateway,
@@ -328,17 +345,18 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   });
 
   let activated = false;
-  const activateServices = () => {
-    if (activated) return;
-    activated = true;
-    if (deviceSync.configured) deviceSync.start();
-    firmwareCache.start();
-    if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
-      void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
+  const activateServices = ({ startDeviceSync = true } = {}) => {
+    if (!activated) {
+      activated = true;
+      firmwareCache.start({ deferInitialRefresh: config.rollingStandby });
+      if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
+        void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
+      }
+      if (speechProvider?.configured) {
+        void Promise.resolve(gateway.warmOfflineAlertCues?.()).catch(() => {});
+      }
     }
-    if (speechProvider?.configured) {
-      void Promise.resolve(gateway.warmOfflineAlertCues?.()).catch(() => {});
-    }
+    if (startDeviceSync && deviceSync.configured) deviceSync.start();
   };
 
   if (!config.rollingStandby) {
@@ -384,10 +402,20 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
           });
         } catch { /* ignore */ }
       } else if (msg.type === 'activate') {
-        activateServices();
+        rollingStatus.apply(msg);
+        activateServices({ startDeviceSync: !msg.deferDeviceSync });
         try { process.send({ type: 'gateway_activated', pid: process.pid, port: bindPort }); } catch { /* ignore */ }
       } else if (msg.type === 'drain_and_shutdown') {
         void shutdown('rolling_drain');
+      } else if (msg.type === 'begin_retirement') {
+        activated = false;
+        try { firmwareCache.stop(); } catch { /* ignore */ }
+        try { deviceSync.stop(); } catch { /* ignore */ }
+      } else if (msg.type === 'rolling_state') {
+        const applied = rollingStatus.apply(msg);
+        if (activated && msg.startDeviceSync && deviceSync.configured && (applied || !msg.seq || msg.seq >= rollingStatus.getLastSeq())) {
+          deviceSync.start();
+        }
       }
     });
   }
