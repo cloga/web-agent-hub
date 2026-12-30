@@ -527,8 +527,8 @@
       const res = filterUi.renderFilterAndCleanupBar({
         container: drawerRefs.filterBar, pendingItems, activeFilter: state.activeFilter,
         bulkConfirmOpen: state.bulkConfirmOpen, bulkRunning: state.bulkRunning, makeNode, createBtn,
-        onSelectFilter: (key) => { state.activeFilter = key; state.bulkConfirmOpen = false; renderDrawer(); },
-        onToggleBulkConfirm: (openFlag) => { state.bulkConfirmOpen = Boolean(openFlag); renderDrawer(); },
+        onSelectFilter: (key) => { if (state.bulkRunning) return; state.activeFilter = key; state.bulkConfirmOpen = false; renderDrawer(); },
+        onToggleBulkConfirm: (openFlag) => { if (state.bulkRunning) return; state.bulkConfirmOpen = Boolean(openFlag); renderDrawer(); },
         onRunBulkCleanup: async (candidates) => {
           if (state.bulkRunning) return;
           state.bulkRunning = true; renderDrawer();

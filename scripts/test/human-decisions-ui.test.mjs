@@ -221,6 +221,7 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
   return {
     api: context.window.HumanDecisionsUi,
     woApi: context.window.HumanDecisionsWorkOrders,
+    filterApi: context.window.HumanDecisionsFilters,
     btn,
     badge,
     body,
@@ -1835,6 +1836,28 @@ test('HumanDecisionsUi renders titleTags, relatedMergedPr hint, collapsible evid
       options: [{ id: 'a', label: '方案 A', style: 'primary' }],
     },
     {
+      decisionId: 'dec_stale_host_action',
+      status: 'pending',
+      category: 'host_action',
+      title: 'Stale standalone host_action approval',
+      summary: 'Standalone approval without approvalId must NEVER be bulk-dismissed.',
+      sourceSessionId: 's_chat',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'go', label: '批准执行', style: 'primary' }],
+    },
+    {
+      decisionId: 'dec_stale_chief_handoff',
+      status: 'pending',
+      category: 'chief_handoff',
+      title: 'Stale chief handoff approval',
+      summary: 'Standalone chief_handoff must NEVER be bulk-dismissed.',
+      sourceSessionId: 's_chat',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'allowed-once', label: '批准转交', style: 'primary' }],
+    },
+    {
       decisionId: 'wo_l3_protected',
       workOrderId: 'wo_l3_prot',
       status: 'pending',
@@ -1916,8 +1939,49 @@ test('HumanDecisionsUi renders titleTags, relatedMergedPr hint, collapsible evid
   assert.ok(requests.some((r) => r.url === '/api/super-master/work-orders/wo_merged_hint/decision' && r.body.action === 'resolve'));
   assert.ok(requests.some((r) => r.url === '/api/decisions/dec_stale_design/resolve' && r.body.action === 'dismiss'));
   assert.equal(requests.some((r) => r.url.includes('wo_l3_prot')), false, 'L3 merge approval MUST NEVER be touched by bulk cleanup');
-  assert.equal(h.api.getState().pendingCount, 1);
+  assert.equal(requests.some((r) => r.url.includes('dec_stale_host_action')), false, 'standalone host_action approval MUST NEVER be bulk-dismissed');
+  assert.equal(requests.some((r) => r.url.includes('dec_stale_chief_handoff')), false, 'standalone chief_handoff approval MUST NEVER be bulk-dismissed');
+  assert.equal(h.api.getState().pendingCount, 3);
   assert.match(h.api.getState().feedback?.text || '', /已关闭 2/);
+
+  // 4. executeBulkCleanup locks submittingIds during in-flight writes, rejects unfiltered non-closable items, skips already-submitting IDs, and counts alreadyResolved: true as skipped
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const inFlightSubmittingSnapshots = [];
+  const bulkCtxSubmitting = new Set(['dec_already_in_flight']);
+  const feedbacks = [];
+  const bulkPromise = h.filterApi.executeBulkCleanup([
+    { decisionId: 'dec_stale_1', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_stale_already_done', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_already_in_flight', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_unfiltered_host_action', status: 'pending', category: 'host_action', createdAt: staleIso, updatedAt: staleIso },
+  ], {
+    submittingIds: bulkCtxSubmitting,
+    renderDrawer: () => {},
+    postJson: async (url) => {
+      inFlightSubmittingSnapshots.push([...bulkCtxSubmitting]);
+      if (url.includes('dec_stale_1')) {
+        await firstGate;
+        return { res: { ok: true }, data: { ok: true, decision: { decisionId: 'dec_stale_1', status: 'dismissed' } } };
+      }
+      if (url.includes('dec_stale_already_done')) {
+        return { res: { ok: true }, data: { ok: true, alreadyResolved: true } };
+      }
+      throw new Error(`Must not post protected/busy item: ${url}`);
+    },
+    setFeedback: (type, text) => feedbacks.push({ type, text }),
+    refresh: async () => {},
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(inFlightSubmittingSnapshots[0].includes('dec_stale_1') && inFlightSubmittingSnapshots[0].includes('dec_stale_already_done'),
+    'all eligible candidate IDs must be locked in submittingIds while batch is running');
+  releaseFirst();
+  const bulkRes = await bulkPromise;
+  assert.deepEqual({ ...bulkRes }, { closed: 1, skipped: 3 }, 'alreadyResolved, in-flight, and protected items must all count as skipped');
+  assert.equal(bulkCtxSubmitting.has('dec_stale_1'), false, 'batch locks must clear on completion');
+  assert.equal(bulkCtxSubmitting.has('dec_already_in_flight'), true, 'pre-existing external lock must not be clobbered');
+  assert.equal(feedbacks.at(-1)?.type, 'warning');
+  assert.match(feedbacks.at(-1)?.text || '', /已关闭 1 条.*3 条/);
 });
 
 

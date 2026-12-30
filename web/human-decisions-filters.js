@@ -30,9 +30,11 @@
     if (!decision || decision.status !== 'pending') return false;
     if (!decision.relatedMergedPr?.prNumber && !isDecisionStale(decision, nowMs)) return false;
     const cat = String(decision.category || '').trim().toLowerCase();
+    const kind = decision.actionTarget?.decisionKind || decision.decisionBrief?.decisionKind || '';
     const target = decision.actionTarget;
-    if (cat === 'l3_merge' || decision.approvalId || decision.questionId) return false;
-    if (target?.kind === 'work_order_l3' || target?.canApprove === true) return false;
+    if (cat === 'l3_merge' || cat === 'host_action' || cat === 'chief_handoff') return false;
+    if (decision.approvalId || decision.questionId || decision.hostActionRunId || decision.chiefHandoffRunId) return false;
+    if (target?.kind === 'work_order_l3' || target?.canApprove === true || kind === 'approval_or_choice') return false;
     if (target?.kind === 'work_order_decision') return target.canResolve === true;
     return decision.readOnlyActions !== true && !target;
   }
@@ -61,6 +63,7 @@
         row.appendChild(createBtn({
           text: `${label} (${counts[key]})`,
           className: effectiveFilter === key ? 'hd-filter-pill is-active' : 'hd-filter-pill',
+          disabled: bulkRunning,
           attrs: { 'data-hd-filter': key, 'aria-pressed': effectiveFilter === key ? 'true' : 'false' },
           onClick: () => onSelectFilter(key),
         }));
@@ -116,28 +119,49 @@
   async function executeBulkCleanup(candidates, ctx) {
     let closed = 0;
     let skipped = 0;
+    const nowMs = Date.now();
+    const eligible = [];
+    const lockedIds = [];
     for (const item of (Array.isArray(candidates) ? candidates : [])) {
       const id = getDecisionId(item);
       if (!id) continue;
-      try {
-        if (item.actionTarget?.kind === 'work_order_decision' && item.actionTarget.workOrderId && item.actionTarget.canResolve) {
-          const t = item.actionTarget;
-          const { res, data } = await ctx.postJson(`/api/super-master/work-orders/${encodeURIComponent(t.workOrderId)}/decision`, {
-            roomId: t.roomId, action: 'resolve', expectedUpdatedAt: t.expectedUpdatedAt,
-            expectedDecisionVersion: t.expectedDecisionVersion, idempotencyKey: makeBulkKey(t.workOrderId), note: '',
-          });
-          if (res?.ok && data?.ok !== false) { closed += 1; if (data.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder); }
-          else skipped += 1;
-        } else {
-          const { res, data } = await ctx.postJson(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
-            optionId: null, note: '', action: 'dismiss',
-          });
-          if (res?.ok && data?.ok !== false) closed += 1;
-          else skipped += 1;
-        }
-      } catch {
+      if (!isBulkClosable(item, nowMs) || ctx.submittingIds?.has(id)) {
         skipped += 1;
+        continue;
       }
+      eligible.push({ id, item });
+      if (ctx.submittingIds) {
+        ctx.submittingIds.add(id);
+        lockedIds.push(id);
+      }
+    }
+    if (lockedIds.length > 0) ctx.renderDrawer?.();
+    try {
+      for (const { id, item } of eligible) {
+        try {
+          if (item.actionTarget?.kind === 'work_order_decision' && item.actionTarget.workOrderId && item.actionTarget.canResolve) {
+            const t = item.actionTarget;
+            const { res, data } = await ctx.postJson(`/api/super-master/work-orders/${encodeURIComponent(t.workOrderId)}/decision`, {
+              roomId: t.roomId, action: 'resolve', expectedUpdatedAt: t.expectedUpdatedAt,
+              expectedDecisionVersion: t.expectedDecisionVersion, idempotencyKey: makeBulkKey(t.workOrderId), note: '',
+            });
+            if (res?.ok && data?.ok !== false) { closed += 1; if (data.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder); }
+            else skipped += 1;
+          } else {
+            const { res, data } = await ctx.postJson(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
+              optionId: null, note: '', action: 'dismiss',
+            });
+            if (res?.ok && data?.ok !== false && data?.alreadyResolved !== true) closed += 1;
+            else skipped += 1;
+          }
+        } catch {
+          skipped += 1;
+        } finally {
+          ctx.submittingIds?.delete(id);
+        }
+      }
+    } finally {
+      for (const id of lockedIds) ctx.submittingIds?.delete(id);
     }
     if (closed > 0 && skipped === 0) ctx.setFeedback('success', `已关闭 ${closed} 条较早/已合入记录`);
     else if (closed > 0) ctx.setFeedback('warning', `已关闭 ${closed} 条记录，另有 ${skipped} 条状态已变更已跳过`);

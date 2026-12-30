@@ -2399,7 +2399,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
     updatedAt: new Date(now - 3000_000).toISOString(),
   });
 
-  // Confirmed merged delivery on the same repo & same Issue #1319 (different title so not auto-superseded by title similarity)
+  // Confirmed merged delivery in REAL production shape (mergeState + releaseStatus.merged only, NO top-level prNumber/prUrl)
   const mergedForIssue1319 = buildWorkOrderListSummary({
     workOrderId: 'wo_merged_1334',
     roomId: 's_chief',
@@ -2410,10 +2410,43 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
     status: 'completed',
     verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', repo: 'cloga/web-agent-hub' },
-    prNumber: 1334,
-    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334',
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 1334 } },
     createdAt: new Date(now - 1200_000).toISOString(),
     updatedAt: new Date(now - 600_000).toISOString(),
+  });
+
+  // Rework-append confirmed merge: initial deliveryEvidence was PR #100 (unmerged), later append merged PR #101 for Issue #1400 (title also mentions #101 as its own PR)
+  const failedForIssue1400 = buildWorkOrderListSummary({
+    workOrderId: 'wo_fail_1400',
+    roomId: 's_chief',
+    hostId: 'desktop-corp',
+    targetHostId: 'desktop-corp',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Early failed attempt (#1400)',
+    status: 'failed',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'self_heal_exhausted', whyNotSelfHealable: 'Timed out' },
+    createdAt: new Date(now - 5000_000).toISOString(),
+    updatedAt: new Date(now - 4500_000).toISOString(),
+  });
+  const mergedRework1400 = buildWorkOrderListSummary({
+    workOrderId: 'wo_rework_merged_101',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Rework delivery (#1400) replaces #100 via #101',
+    status: 'completed',
+    verificationStatus: 'verified',
+    deliveryEvidence: { prNumber: 100, prUrl: 'https://github.com/cloga/web-agent-hub/pull/100', repo: 'cloga/web-agent-hub' },
+    appends: [{
+      appendId: 'ap_2',
+      status: 'completed',
+      deliveryEvidence: { prNumber: 101, prUrl: 'https://github.com/cloga/web-agent-hub/pull/101', repo: 'cloga/web-agent-hub' },
+    }],
+    mergeState: { status: 'merged', deliveryKey: '1:1', prNumber: 101, prUrl: 'https://github.com/cloga/web-agent-hub/pull/101', repo: 'cloga/web-agent-hub' },
+    createdAt: new Date(now - 1000_000).toISOString(),
+    updatedAt: new Date(now - 500_000).toISOString(),
   });
 
   // A different repo referencing #1319 must NOT cross-contaminate
@@ -2427,7 +2460,6 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
     status: 'completed',
     verificationStatus: 'verified',
     mergeState: { status: 'merged', prNumber: 999, repo: 'other/repo' },
-    prNumber: 999,
     createdAt: new Date(now - 500_000).toISOString(),
     updatedAt: new Date(now - 500_000).toISOString(),
   });
@@ -2459,7 +2491,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
       ];
     },
     async listWorkOrders(roomId) {
-      return roomId === 's_chief' ? [failedWithIssueAndEvidence, mergedForIssue1319, mergedOtherRepo] : [];
+      return roomId === 's_chief' ? [failedWithIssueAndEvidence, mergedForIssue1319, failedForIssue1400, mergedRework1400, mergedOtherRepo] : [];
     },
   };
 
@@ -2470,7 +2502,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
   assert.ok(sessCard);
   assert.equal(sessCard.sourceTurnId, 't_active_appr');
 
-  // 2. Work-order card extracts clean title + titleTags, detects same-repo relatedMergedPr, and redacts evidenceLines
+  // 2. Work-order card extracts clean title + titleTags, detects same-repo relatedMergedPr (including mergeState-only & rework-append), and redacts evidenceLines
   const doaCard = derived.find((d) => d.workOrderId === 'wo_doa_issue_1319');
   assert.ok(doaCard);
   assert.deepEqual(doaCard.titleTags, ['自治改派', 'Host Ops']);
@@ -2481,6 +2513,14 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
     prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334',
     workOrderId: 'wo_merged_1334',
   });
+  const card1400 = derived.find((d) => d.workOrderId === 'wo_fail_1400');
+  assert.ok(card1400);
+  assert.deepEqual(card1400.relatedMergedPr, {
+    issueNumber: 1400,
+    prNumber: 101,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/101',
+    workOrderId: 'wo_rework_merged_101',
+  }, 'rework-append merge must index confirmed-merged PR #101, never stale initial deliveryEvidence PR #100');
   assert.ok(Array.isArray(doaCard.evidenceLines) && doaCard.evidenceLines.length >= 2);
   const joinedEvidence = doaCard.evidenceLines.join('\n');
   assert.match(joinedEvidence, /Missing auth check on \/control\/doa/);

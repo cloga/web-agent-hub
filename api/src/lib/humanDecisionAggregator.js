@@ -14,13 +14,17 @@ const {
   buildDecisionBrief,
   classifyWorkOrder,
   createWorkOrderInboxProjector,
-  hasConfirmedMerge,
   hasLiveWork,
   isInternalWorkOrder,
   normalizeContextualOrder,
   parseWorkOrderTitlePrefixes,
 } = require('./workOrderInbox');
-const { cleanReadableSummaryText, extractWorkOrderPromptPreview, ledgerEvidenceFor } = require('./workOrderLedgerEvidence');
+const { cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
+const {
+  buildMergedIssueIndex,
+  buildWorkOrderEvidenceLines,
+  resolveRelatedMergedPr,
+} = require('./humanDecisionEvidence');
 const { canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
 
 const MAX_WO_CONTAINERS = 30;
@@ -377,95 +381,6 @@ function buildWorkOrderTaskOverview(wo, woTitle, pendingDecision = null, decisio
   return pendingDecision ? '工单等待你拍板确认' : '工单等待你确认下一步操作。';
 }
 
-function workOrderRepoKey(wo, parentSession = null) {
-  const raw = typeof wo?.projectRepo === 'string'
-    ? wo.projectRepo
-    : (wo?.projectRepo?.repo || wo?.configSnapshot?.projectRepo?.repo || wo?.configSnapshot?.projectRepo || parentSession?.projectRepo || '');
-  return cleanText(raw, 120).toLowerCase();
-}
-
-function extractIssueNumbers(wo, excludePrNumber = null) {
-  const nums = new Set();
-  const skipPr = new Set([excludePrNumber, wo?.prNumber, wo?.mergeState?.prNumber, wo?.deliveryEvidence?.prNumber].map(Number).filter((n) => Number.isSafeInteger(n) && n > 0));
-  for (const raw of [wo?.issueNumber, wo?.sourceIssueNumber]) {
-    const n = Number(raw);
-    if (Number.isSafeInteger(n) && n > 0 && !skipPr.has(n)) nums.add(n);
-  }
-  const title = String(wo?.title || '');
-  const re = /(?:\b(?:PR|pull\s+request)\s*)?#([1-9]\d{1,6})\b/gi;
-  let m;
-  while ((m = re.exec(title)) !== null) {
-    if (/^(?:pr|pull)/i.test(m[0])) continue;
-    const n = Number(m[1]);
-    if (Number.isSafeInteger(n) && n > 0 && !skipPr.has(n)) nums.add(n);
-  }
-  return [...nums];
-}
-
-function buildMergedIssueIndex(projectedOrders = []) {
-  const index = new Map();
-  for (const wo of projectedOrders) {
-    if (!wo || !hasConfirmedMerge(wo)) continue;
-    const repo = workOrderRepoKey(wo);
-    if (!repo) continue;
-    const prMeta = extractPrMeta(wo);
-    const prNumber = prMeta.prNumber || (Number.isSafeInteger(Number(wo.releaseStatus?.merged?.prNumber)) ? Number(wo.releaseStatus.merged.prNumber) : null);
-    if (!prNumber) continue;
-    const atMs = Date.parse(wo.updatedAt || wo.completedAt || wo.createdAt || '') || 0;
-    for (const issueNumber of extractIssueNumbers(wo, prNumber)) {
-      const key = `${repo}#${issueNumber}`;
-      const existing = index.get(key);
-      if (!existing || atMs >= existing.atMs) {
-        index.set(key, {
-          issueNumber, prNumber, ...(prMeta.prUrl ? { prUrl: prMeta.prUrl } : {}), workOrderId: cleanText(wo.workOrderId || wo.id || '', 80), atMs,
-        });
-      }
-    }
-  }
-  return index;
-}
-
-function buildWorkOrderEvidenceLines(wo, decisionBrief = null) {
-  const lines = [];
-  const seen = new Set();
-  const pushLine = (raw) => {
-    if (lines.length >= 4) return;
-    const cleaned = cleanReadableSummaryText(raw, { maxLen: 220 });
-    if (!cleaned) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    lines.push(cleaned);
-  };
-  const { latestReview } = ledgerEvidenceFor(wo);
-  for (const f of (Array.isArray(latestReview?.blockingFindings) ? latestReview.blockingFindings : [])) {
-    if (f?.message) pushLine(`[${f.severity || 'P1'}] ${f.message}`);
-  }
-  for (const node of orderedWorkOrderNodes(wo)) {
-    if (node?.error) pushLine(`${node.hostId ? `节点 ${node.hostId}：` : ''}${node.error}`);
-  }
-  for (const extra of [wo?.verificationEvidence, wo?.blockedReason, wo?.failureReason]) {
-    if (typeof extra === 'string' && extra.trim()) pushLine(extra);
-  }
-  if (lines.length === 1 && decisionBrief?.whyNeedYou && lines[0].toLowerCase() === String(decisionBrief.whyNeedYou).trim().toLowerCase()) {
-    return [];
-  }
-  return lines;
-}
-
-function resolveRelatedMergedPr(wo, woId, repoKey, prNumber, mergedByIssue) {
-  if (!repoKey || !mergedByIssue || mergedByIssue.size === 0) return null;
-  for (const issueNumber of extractIssueNumbers(wo, prNumber)) {
-    const hit = mergedByIssue.get(`${repoKey}#${issueNumber}`);
-    if (hit && hit.workOrderId && hit.workOrderId !== woId) {
-      return {
-        issueNumber: hit.issueNumber, prNumber: hit.prNumber, ...(hit.prUrl ? { prUrl: hit.prUrl } : {}), workOrderId: hit.workOrderId,
-      };
-    }
-  }
-  return null;
-}
-
 function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions = [], mergedByIssue = null) {
   if (isInactiveWorkOrder(wo)) return [];
   const woId = cleanText(wo.workOrderId || wo.id || '', 80);
@@ -518,7 +433,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
       const decisionBrief = buildAggregatedDecisionBrief(wo, d, { awaitingL3Merge });
       const summary = buildWorkOrderTaskOverview(wo, title, d, decisionBrief);
       const prMeta = extractPrMeta(wo, d);
-      const evidenceLines = buildWorkOrderEvidenceLines(wo, decisionBrief);
+      const evidenceLines = buildWorkOrderEvidenceLines(wo, orderedWorkOrderNodes(wo), decisionBrief);
       const relatedMergedPr = !awaitingL3Merge ? resolveRelatedMergedPr(wo, woId, repoKey, prMeta.prNumber, mergedByIssue) : null;
       out.push({
         id: `wo_dec_${woId}_${dId}`.slice(0, 120),
@@ -558,7 +473,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
   const decisionBrief = buildAggregatedDecisionBrief(wo, null, { awaitingL3Merge });
   const summary = buildWorkOrderTaskOverview(wo, woTitle, null, decisionBrief);
   const prMeta = extractPrMeta(wo);
-  const evidenceLines = buildWorkOrderEvidenceLines(wo, decisionBrief);
+  const evidenceLines = buildWorkOrderEvidenceLines(wo, orderedWorkOrderNodes(wo), decisionBrief);
   const relatedMergedPr = !awaitingL3Merge ? resolveRelatedMergedPr(wo, woId, repoKey, prMeta.prNumber, mergedByIssue) : null;
   out.push({
     id: `wo_att_${woId}`.slice(0, 120),
@@ -718,7 +633,7 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
         visibleRecords.map((entry) => entry.order),
         { includeBrief: false },
       ).projectAll(now);
-      const mergedByIssue = buildMergedIssueIndex(projected);
+      const mergedByIssue = buildMergedIssueIndex(projected, extractPrMeta);
       for (let i = 0; i < visibleRecords.length; i += 1) {
         derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, accessible, mergedByIssue));
       }
