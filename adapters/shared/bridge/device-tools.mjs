@@ -31,13 +31,18 @@ async function fetchAccessibleDevices(bridge, sessionId) {
       devices: [],
     };
   }
-  return { ok: true, httpStatus: res.httpStatus, devices: Array.isArray(res.data.devices) ? res.data.devices : [] };
+  return {
+    ok: true,
+    httpStatus: res.httpStatus,
+    devices: Array.isArray(res.data.devices) ? res.data.devices : [],
+    relays: Array.isArray(res.data.relays) ? res.data.relays : [],
+  };
 }
 
-async function resolveTargetDeviceId(bridge, sessionId, explicitDeviceId = '', preferKind = 'stackchan') {
+async function resolveTargetDeviceId(bridge, sessionId, explicitDeviceId = '', preferKind = 'stackchan', listed = null) {
   const cleanId = String(explicitDeviceId || '').trim();
   if (cleanId) return { ok: true, deviceId: cleanId };
-  const listed = await fetchAccessibleDevices(bridge, sessionId);
+  listed ??= await fetchAccessibleDevices(bridge, sessionId);
   if (!listed.ok) return listed;
   const list = listed.devices;
   const bound = list.find((d) => d?.activeSession?.sessionId === sessionId || d?.computeBinding?.sessionId === sessionId);
@@ -523,6 +528,17 @@ export function buildDeviceSensoryTools(bridge, {
   ];
 }
 
+function unsupportedGatewayCommand(deviceId, action) {
+  return {
+    ok: false,
+    code: 'GATEWAY_COMMAND_UNSUPPORTED',
+    error: `目标设备网关暂不支持 ${action} 命令（半部署/版本滞后）`,
+    hint: '请等待目标设备网关蓝绿热更新完成，或在设备工作台触发在线升级后重试。',
+    deviceId,
+    action,
+  };
+}
+
 async function dispatchAndWaitConnectorCommand(bridge, {
   sessionId,
   deviceId = '',
@@ -533,7 +549,21 @@ async function dispatchAndWaitConnectorCommand(bridge, {
   signal = null,
   timeoutError = 'Timed out waiting for connector command result.',
 }) {
-  const dispatched = await dispatchDeviceCommand(bridge, { sessionId, deviceId, action, payload });
+  const listed = await fetchAccessibleDevices(bridge, sessionId);
+  if (!listed.ok) return { ok: false, httpStatus: listed.httpStatus, error: listed.error };
+  const resolved = await resolveTargetDeviceId(bridge, sessionId, deviceId, 'stackchan', listed);
+  if (!resolved.ok) return { ok: false, error: resolved.error };
+  const target = listed.devices.find((device) => device?.deviceId === resolved.deviceId)
+    || listed.relays.find((relay) => relay?.relayId === resolved.deviceId);
+  const supported = target?.supportedCommands;
+  if (Array.isArray(supported) && supported.length > 0 && !supported.includes(action)) {
+    const gatewayVersion = target.connectorGatewayVersion || target.version;
+    return {
+      ...unsupportedGatewayCommand(resolved.deviceId, action),
+      ...(gatewayVersion ? { gatewayVersion } : {}),
+    };
+  }
+  const dispatched = await dispatchDeviceCommand(bridge, { sessionId, deviceId: resolved.deviceId, action, payload });
   if (!dispatched.ok) return dispatched;
   if (!dispatched.deviceOnline) {
     return { ok: false, deviceId: dispatched.deviceId, deviceOnline: false, error: 'Target device is currently offline.' };
@@ -557,6 +587,9 @@ async function dispatchAndWaitConnectorCommand(bridge, {
     };
   }
   const cmdRes = waited.result || {};
+  if (cmdRes.ok === false && typeof cmdRes.error === 'string' && /^Unknown command:/i.test(cmdRes.error)) {
+    return { ...cmdRes, ...unsupportedGatewayCommand(dispatched.deviceId, action), commandId: dispatched.commandId };
+  }
   return {
     ...cmdRes,
     ok: cmdRes.ok !== false,

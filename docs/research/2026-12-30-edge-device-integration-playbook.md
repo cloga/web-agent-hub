@@ -37,6 +37,13 @@
 1. **数据面就近，控制面云端**：Edge 实时音视频流必须走 **局域网就近中继（LAN Relay）+ 隧道兜底**（PR `#1239`），云端仅负责路由表、鉴权、会话编排与可观测性聚合。
 2. **活跃度排空与长连接保护**：中继自更新必须纳入 `supervisor.mjs` 托管，按活跃度（对话中 / OTA 下载中 / 陪读或游戏进行中）排空，并优先保持硬件长连接不中断。
 
+### 连接器混版契约（verified_at: 2026-12-31）
+
+- 网关心跳的可选 `supportedCommands` 从连接器处理表生成；拍照和诊断同时记录工具名和现有 RPC 名，不扩展 Hub 命令权限。
+- `GET /api/devices` 对 `devices` 和顶层 `relays` 返回默认连接器路由对应的能力（最多 64 个安全标识符）及 `connectorGatewayVersion`。不借用展示中继或其他中继的能力；旧网关心跳缺字段即清除旧声明。
+- DSH/Copilot 只有看到非空声明且目标命令不在其中时才跳过派发；没有声明不等于不支持。已派发的命令返回 `Unknown command:` 时给出升级指引，不自动重试。
+- 取舍参考：[MCP 能力协商](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#capability-negotiation)、[Kubernetes Discovery API](https://kubernetes.io/docs/concepts/overview/kubernetes-api/#discovery-api)；不做全局能力合并，也不按 semver 推断能力。变更路由或切流策略时重跑网关、Hub、共享工具的混版回归。
+
 ---
 
 ## 2. 固件与 OTA 生命线：控制面解耦 + 本地声光反馈

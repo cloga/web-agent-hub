@@ -738,10 +738,13 @@ function selectRelayCommandTargets({
   if (LIVE_HARDWARE_ACTIONS.has(action) || action === 'manage_voiceprints') {
     const reqRelay = (action === 'get_diagnostics' || action === 'manage_voiceprints' || CONNECTOR_COMMAND_ACTIONS.has(action)) ? sanitizeDeviceId(payload?.relayId || '') : '';
     if (reqRelay && (reqRelay === safeDeviceId || siblingRelays.some((r) => r.deviceId === reqRelay))) return [reqRelay];
+    // Listing and dispatch can enumerate relays in different orders.
+    const newestFirst = (a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0)
+      || (CONNECTOR_COMMAND_ACTIONS.has(action) ? Number(b === existing) - Number(a === existing) || a.deviceId.localeCompare(b.deviceId) : 0);
     const candidates = [existing, ...siblingRelays].filter(isOnline);
     const withHw = candidates
       .filter((r) => Array.isArray(r.connectedHardware) && r.connectedHardware.length > 0)
-      .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
+      .sort(newestFirst);
     if (withHw.length > 0) return [withHw[0].deviceId];
 
     const relayMode = sanitizeRelayModeLocal(existing.desiredConfig?.relayMode) || 'lan';
@@ -750,7 +753,7 @@ function selectRelayCommandTargets({
     const existingOnline = isOnline(existing);
     const onlineRelays = [existing, ...siblingRelays]
       .filter((r) => isOnline(r) && isStackChanRelayDevice(r))
-      .sort((a, b) => (Date.parse(b.lastSeenAt || '') || 0) - (Date.parse(a.lastSeenAt || '') || 0));
+      .sort(newestFirst);
     const prefRelay = prefHost
       ? onlineRelays.find((r) => r.hostId === prefHost || r.deviceId === prefHost)
       : null;

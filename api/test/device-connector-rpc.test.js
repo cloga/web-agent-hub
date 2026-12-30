@@ -48,6 +48,60 @@ function cookieFor(memberId) {
   return `hub_session=${signSessionToken(memberId, process.env)}`;
 }
 
+test('GET /api/devices allowlists bounded command identifiers and forgets capabilities on a legacy heartbeat', async (t) => {
+  const store = setupEnv(t);
+  const device = { deviceId: 'stackchan-dell-7400', role: 'relay', version: '0.4.0' };
+  const valid = ['smart_home_list', 'tv_play_video', ...Array.from({ length: 70 }, (_, i) => `future_${i}`)];
+  const list = () => handleGetDevices(makeRequest({ headers: { cookie: cookieFor('owner1') } }));
+  const beat = (body) => recordDeviceHeartbeat(store, { hostId: device.deviceId, body: { ...device, ...body } });
+
+  const heartbeat = await beat({
+    supportedCommands: ['bad-command?', 'tv_play_video\n', ' with_space', '__proto__', 'a'.repeat(100), {}, 42, valid[0], ...valid],
+  });
+  assert.deepEqual(heartbeat.device.supportedCommands, valid.slice(0, 64));
+  let { devices, relays } = (await list()).jsonBody;
+  assert.deepEqual(devices[0].supportedCommands, valid.slice(0, 64));
+  assert.deepEqual(relays[0].supportedCommands, valid.slice(0, 64));
+
+  for (const body of [{ supportedCommands: 'tv_play_video' }, { supportedCommands: ['invalid!'] }, {}]) {
+    await beat(body);
+    ({ devices, relays } = (await list()).jsonBody);
+    assert.equal(Object.hasOwn(devices[0], 'supportedCommands'), false);
+    assert.equal(Object.hasOwn(relays[0], 'supportedCommands'), false);
+  }
+});
+
+test('GET /api/devices reports the same connector target as dispatch, not the display relay or a legacy sibling', async (t) => {
+  const store = setupEnv(t);
+  const now = Date.now();
+  const primary = {
+    deviceId: 'stackchan', role: 'device', version: '0.3.0', supportedCommands: ['music_control'],
+    connectedHardware: [{ id: 'primary-hw' }],
+  };
+  const relay = {
+    deviceId: 'stackchan-dell-7400', role: 'relay', version: '0.4.0', supportedCommands: ['tv_play_video'],
+    connectedHardware: [{ id: 'relay-hw' }],
+  };
+  await recordDeviceHeartbeat(store, { hostId: primary.deviceId, body: primary, now: now - 1000 });
+  await recordDeviceHeartbeat(store, { hostId: relay.deviceId, body: relay, now });
+  const headers = { cookie: cookieFor('owner1') };
+  const list = () => handleGetDevices(makeRequest({ headers }));
+  const command = await handlePostDeviceCommand(makeRequest({
+    method: 'POST', headers, params: { deviceId: primary.deviceId },
+    body: { action: 'tv_play_video', payload: { query: 'example' } },
+  }));
+  assert.equal(command.status, 202);
+  assert.deepEqual(command.jsonBody.targetDeviceIds, [relay.deviceId]);
+  let stackchan = (await list()).jsonBody.devices[0];
+  assert.equal(stackchan.version, primary.version);
+  assert.equal(stackchan.connectorGatewayVersion, relay.version);
+  assert.deepEqual(stackchan.supportedCommands, relay.supportedCommands);
+
+  await recordDeviceHeartbeat(store, { hostId: relay.deviceId, body: { ...relay, supportedCommands: undefined }, now });
+  stackchan = (await list()).jsonBody.devices[0];
+  assert.equal(Object.hasOwn(stackchan, 'supportedCommands'), false);
+});
+
 test('GET /api/devices preserves diagnostics.smartHome and diagnostics.netease without leaking secrets', async (t) => {
   const store = setupEnv(t);
   await recordDeviceHeartbeat(store, {
