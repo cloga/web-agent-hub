@@ -417,9 +417,10 @@ export function createMusicPlayer({
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
     const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
-    const isRemote = currentTrack.kind === 'url';
+    const trackSnapshot = currentTrack;
+    const isRemote = trackSnapshot.kind === 'url';
     const args = buildFfmpegMusicArgs({
-      input: isRemote ? 'pipe:0' : currentTrack.input,
+      input: isRemote ? 'pipe:0' : trackSnapshot.input,
       kind: isRemote ? 'pipe' : 'local',
       seekSec: basePositionMs / 1000, sampleRate, channels, frameDurationMs, bitrate,
     });
@@ -438,18 +439,20 @@ export function createMusicPlayer({
       child.on?.('error', (err) => { streamError = err; });
       try {
         if (isRemote) {
-          let streamUrl = currentTrack.input;
-          if (currentTrack.source === 'netease' && currentTrack.songId && neteaseMusic?.resolveSongUrl && nowImpl() >= (currentTrack.urlExpiresAtMs || 0)) {
-            const refreshed = await neteaseMusic.resolveSongUrl(currentTrack.songId);
+          let streamUrl = trackSnapshot.input;
+          if (trackSnapshot.source === 'netease' && trackSnapshot.songId && neteaseMusic?.resolveSongUrl && nowImpl() >= (trackSnapshot.urlExpiresAtMs || 0)) {
+            const refreshed = await neteaseMusic.resolveSongUrl(trackSnapshot.songId);
+            if (signal.aborted || runId !== activeRunId) return;
             if (!refreshed.ok) {
               streamError = new Error(refreshed.error || '刷新网易云播放链接失败');
             } else {
               const revalidated = await validatePublicStreamUrl(refreshed.url, { lookupImpl });
+              if (signal.aborted || runId !== activeRunId) return;
               if (!revalidated.ok) {
                 streamError = new Error(revalidated.error);
               } else {
-                currentTrack.input = revalidated.url;
-                currentTrack.urlExpiresAtMs = refreshed.expiresAtMs;
+                trackSnapshot.input = revalidated.url;
+                trackSnapshot.urlExpiresAtMs = refreshed.expiresAtMs;
                 streamUrl = revalidated.url;
               }
             }
@@ -524,8 +527,8 @@ export function createMusicPlayer({
         return;
       }
       if (!streamError && currentTrack?.source === 'netease' && remotePlaylist.length > 1 && remoteIndex >= 0 && remoteIndex + 1 < remotePlaylist.length) {
-        await stepRemotePlaylist(1, { deviceId: targetDeviceId });
-        return;
+        const advanced = await stepRemotePlaylist(1, { deviceId: targetDeviceId, wrap: false });
+        if (advanced?.ok) return;
       }
       resetToIdle('track_complete', { resetPosition: true });
     })();
@@ -637,11 +640,14 @@ export function createMusicPlayer({
     return started.ok ? { ok: true, ...getStatus() } : started;
   }
 
-  async function stepRemotePlaylist(delta, { deviceId = '' } = {}) {
+  async function stepRemotePlaylist(delta, { deviceId = '', wrap = true } = {}) {
     if (remotePlaylist.length === 0) return { ok: false, error: '没有可切换的在线歌曲列表' };
     const len = remotePlaylist.length;
-    for (let step = 1; step <= len; step += 1) {
-      const idx = ((remoteIndex >= 0 ? remoteIndex : 0) + delta * step + len * 10) % len;
+    const base = remoteIndex >= 0 ? remoteIndex : 0;
+    for (let step = 1; step < len; step += 1) {
+      const rawIdx = base + delta * step;
+      if (!wrap && (rawIdx < 0 || rawIdx >= len)) break;
+      const idx = ((rawIdx % len) + len) % len;
       const song = remotePlaylist[idx];
       if (!song?.id) continue;
       const res = await play({ songId: song.id, trackName: song.name, deviceId: deviceId || targetDeviceId });

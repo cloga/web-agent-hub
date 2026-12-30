@@ -124,6 +124,12 @@ test('parseMusicQueryVoiceCommand parses song queries and ignores generic or non
   assert.equal(parseMusicQueryVoiceCommand('播放音乐').matched, false);
   assert.equal(parseMusicQueryVoiceCommand('播放视频').matched, false);
   assert.equal(parseMusicQueryVoiceCommand('播放狼人杀').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('放学了').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('放心吧').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('放假了').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('放大一点').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('我想听个故事').matched, false);
+  assert.equal(parseMusicQueryVoiceCommand('我要听笑话').matched, false);
 });
 
 test('QR login flow persists 0600 auth file without leaking cookie in status and supports logout', async () => {
@@ -317,6 +323,35 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
     const blocked = await ssrfPlayer.play({ query: '稻香', deviceId: device.id });
     assert.equal(blocked.ok, false);
     assert.match(blocked.error, /Blocked/i);
+
+    // Auto-advance falls back cleanly to idle when remaining remote candidates are VIP/unplayable (no infinite loop / wedged focus)
+    const vipTailFetch = async (url, init) => {
+      const u = new URL(url);
+      const body = init?.body ? JSON.parse(init.body) : {};
+      if (u.pathname === '/cloudsearch') {
+        return { ok: true, status: 200, json: async () => ({ result: { songs: [{ id: 3001, name: '歌A', ar: [] }, { id: 3002, name: '歌B', ar: [] }] } }) };
+      }
+      if (u.pathname === '/song/url/v1') {
+        if (body.id === 3001) return { ok: true, status: 200, json: async () => ({ data: [{ id: 3001, url: 'https://m701.music.126.net/3001.mp3', freeTrialInfo: null }] }) };
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: 3002, url: 'https://m701.music.126.net/3002.mp3', freeTrialInfo: { start: 0, end: 30 } }] }) };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const vipTailClient = createNeteaseMusicClient({ apiBaseUrl: 'http://127.0.0.1:18792', authFile, fetchImpl: vipTailFetch });
+    const tailPlayer = createMusicPlayer({
+      musicDir: tmpDir,
+      neteaseMusic: vipTailClient,
+      devices,
+      spawnImpl: makeFakeSpawn().spawnImpl,
+      httpsImpl: makeFakeHttp().impl,
+      lookupImpl,
+      pacing: false,
+      logger: { warn() {}, log() {}, info() {} },
+    });
+    const tailPlay = await tailPlayer.play({ query: '歌A', deviceId: device.id });
+    assert.equal(tailPlay.ok, true);
+    await tailPlayer.waitForIdle();
+    assert.equal(tailPlayer.getStatus().state, 'idle');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

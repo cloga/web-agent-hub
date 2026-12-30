@@ -13,6 +13,7 @@ const QR_KEY_TTL_MS = 5 * 60 * 1000;
 const MAX_ACTIVE_QR_KEYS = 8;
 
 const NON_MUSIC_QUERY_RE = /^(?:音乐|歌|首歌|一首歌|点歌|点音乐|视频|电影|新闻|播客|狼人杀|副屏|摄像头|作业|写作业|闹钟|提醒|刚才|上一段|暂停|继续|停止|下一首|上一首|这首歌)$/u;
+const NON_MUSIC_LISTEN_RE = /(?:故事|笑话|相声|评书|天气|日程|新闻|广播|你讲|你说|你唱吗|解释|课文|绘本)/u;
 
 export function validateLoopbackApiUrl(rawUrl) {
   const text = String(rawUrl || '').trim();
@@ -29,15 +30,17 @@ export function parseMusicQueryVoiceCommand(cleaned) {
   if (typeof cleaned !== 'string') return { matched: false };
   const text = cleaned.trim();
   if (!text || text.length > 32) return { matched: false };
-  const m = text.match(/^(?:请)?(?:帮我|给我)?(?:放一首|放首|来一首|来首|点一首|点首|播放一首|播放|放|我想听|我要听|听一首|听首)\s*(.+?)[呀啊吧哦啦。！？!?.]*$/u);
-  if (!m || !m[1]) return { matched: false };
-  const query = m[1]
+  const m = text.match(/^(?:请)?(?:帮我|给我)?(放一首|放首|来一首|来首|点一首|点首|播放一首|播放歌曲|播放|我想听|我要听|听一首|听首)\s*(.+?)[呀啊吧哦啦。！？!?.]*$/u);
+  if (!m || !m[2]) return { matched: false };
+  const verb = m[1];
+  const query = m[2]
     .trim()
     .replace(/^(?:一首|首|歌曲|歌)\s*/u, '')
     .replace(/\s*(?:这首歌|这首|歌曲|吧|呀|啊|哦|啦)$/u, '')
     .trim();
   if (!query || query.length > 28 || NON_MUSIC_QUERY_RE.test(query)) return { matched: false };
   if (/^(?:视频|副屏|摄像头|狼人杀|播报|画面|网页)/u.test(query)) return { matched: false };
+  if ((verb === '我想听' || verb === '我要听') && NON_MUSIC_LISTEN_RE.test(query)) return { matched: false };
   return { matched: true, command: 'music', type: 'music', action: 'play', query };
 }
 
