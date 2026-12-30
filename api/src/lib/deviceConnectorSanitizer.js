@@ -302,12 +302,15 @@ function sanitizeConnectorResultFields(action, inner) {
 }
 
 function isKidBlockedSmartHomeControl(payload) {
-  if (!isPlainObject(payload)) return false;
+  if (!isPlainObject(payload)) return true;
   const domain = cleanText(payload.domain, 48).toLowerCase();
-  if (domain && KID_BLOCKED_SMART_HOME_DOMAINS.has(domain)) return true;
   const entityId = cleanText(payload.entityId, 120).toLowerCase();
   const dot = entityId.indexOf('.');
-  if (dot > 0 && KID_BLOCKED_SMART_HOME_DOMAINS.has(entityId.slice(0, dot))) return true;
+  const entityDomain = dot > 0 ? entityId.slice(0, dot) : '';
+  // Fail closed for kid role: must specify either a valid entityId or explicit domain (no unscoped query-only bypass).
+  if (!domain && !entityDomain) return true;
+  if (domain && KID_BLOCKED_SMART_HOME_DOMAINS.has(domain)) return true;
+  if (entityDomain && KID_BLOCKED_SMART_HOME_DOMAINS.has(entityDomain)) return true;
   return false;
 }
 

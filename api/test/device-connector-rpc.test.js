@@ -202,6 +202,15 @@ test('POST /api/devices/{deviceId}/command supports member & host-token connecto
   }));
   assert.equal(kidLock.status, 403);
 
+  // Kid query-only payload without explicit safe domain/entityId MUST fail closed (403)
+  const kidQueryBypass = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'smart_home_control', payload: { query: 'lock.front_door', action: 'unlock' } },
+  }));
+  assert.equal(kidQueryBypass.status, 403);
+
   // 6. Kid role allowed for normal light control
   const kidLight = await handlePostDeviceCommand(makeRequest({
     method: 'POST',
