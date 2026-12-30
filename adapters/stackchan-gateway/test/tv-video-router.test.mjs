@@ -31,6 +31,13 @@ function makeMockHa({ devices = [], playMediaOk = true, adbOk = true } = {}) {
   };
 }
 
+test('buildSafeAdbLaunchCommand rejects Object.prototype keys like constructor and __proto__', () => {
+  assert.equal(Object.getPrototypeOf(TV_APP_CATALOG), null);
+  assert.equal(buildSafeAdbLaunchCommand({ app: 'constructor' }).ok, false);
+  assert.equal(buildSafeAdbLaunchCommand({ app: '__proto__' }).ok, false);
+  assert.equal(buildSafeAdbLaunchCommand({ app: 'toString' }).ok, false);
+});
+
 test('ytdlpMedia.resolveVideo uses DLNA-friendly mp4 format, -- separator, and SSRF validation', async () => {
   const args = buildYtdlpVideoArgs('--exec=id');
   assert.equal(args[args.length - 2], '--');

@@ -1,12 +1,12 @@
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 
-export const TV_APP_CATALOG = Object.freeze({
+export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
   bilibili: Object.freeze({ label: '云视听小电视 (B站)', pkg: 'com.xiaodianshi.tv.yst' }),
   tencent: Object.freeze({ label: '云视听极光 (腾讯视频)', pkg: 'com.ktcp.video' }),
   iqiyi: Object.freeze({ label: '银河奇异果 (爱奇艺)', pkg: 'com.gitvdemo.video' }),
   youku: Object.freeze({ label: '酷喵影视 (优酷)', pkg: 'com.cibn.tv' }),
   youtube: Object.freeze({ label: 'YouTube TV', pkg: 'com.google.android.youtube.tv' }),
-});
+}));
 
 const ALLOWED_MODES = new Set(['auto', 'dlna', 'adb']);
 const DIRECT_VIDEO_EXT_RE = /\.(?:mp4|m3u8|webm|mkv)(?:$|[?#])/i;
@@ -21,7 +21,7 @@ function strictEncodeUriComponent(value) {
 
 export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
   const key = String(app || '').trim().toLowerCase();
-  const entry = TV_APP_CATALOG[key];
+  const entry = Object.hasOwn(TV_APP_CATALOG, key) ? TV_APP_CATALOG[key] : null;
   if (!entry) {
     return {
       ok: false,
@@ -94,7 +94,7 @@ function discoverTvEntities(devices, { playerEntityId = '', adbEntityId = '' } =
 
 function inferFallbackApp(query, explicitApp = '') {
   const cleanApp = String(explicitApp || '').trim().toLowerCase();
-  if (cleanApp && TV_APP_CATALOG[cleanApp]) return cleanApp;
+  if (cleanApp && Object.hasOwn(TV_APP_CATALOG, cleanApp)) return cleanApp;
   const text = String(query || '');
   if (/爱奇艺|奇异果/u.test(text)) return 'iqiyi';
   if (/优酷|酷喵/u.test(text)) return 'youku';
@@ -166,7 +166,7 @@ export function createTvVideoRouter({
     if (!ALLOWED_MODES.has(cleanMode)) {
       return { ok: false, error: `不支持的电视播放模式：${cleanMode}（支持 auto / dlna / adb）` };
     }
-    if (cleanApp && !TV_APP_CATALOG[cleanApp]) {
+    if (cleanApp && !Object.hasOwn(TV_APP_CATALOG, cleanApp)) {
       return {
         ok: false,
         error: `不支持的电视应用：${cleanApp}（支持：${Object.keys(TV_APP_CATALOG).join(', ')}）`,
