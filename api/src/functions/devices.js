@@ -11,8 +11,9 @@ const {
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const {
   safeTokenEqual, normalizeMac, parseAllowedMacSet, extractRequestEgressIp, sanitizeDeviceLanIpv4,
-  selectStackChanRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
+  normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
+const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 
 const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
@@ -342,11 +343,13 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     }
   }
 
+  let otaBody = null;
   let bodyLanIp = '';
   if (typeof request?.json === 'function') {
     try {
-      const otaBody = await request.json();
-      if (otaBody && typeof otaBody === 'object' && !Array.isArray(otaBody)) {
+      const parsed = await request.json();
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        otaBody = parsed;
         bodyLanIp = sanitizeDeviceLanIpv4(
           otaBody.board?.ip
           || otaBody.network?.ip
@@ -365,15 +368,31 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
     || readHeader(request, 'x-device-lan-ip')
     || bodyLanIp,
   );
+  const deviceClass = normalizeDeviceKind(
+    readQueryParam(request, 'device_class')
+    || readQueryParam(request, 'deviceClass')
+    || otaBody?.device_class
+    || otaBody?.deviceClass
+    || 'stackchan',
+  );
+  const rawBodyBoard = typeof otaBody?.board === 'string'
+    ? otaBody.board
+    : (otaBody?.board?.type || otaBody?.board?.name || otaBody?.board_type || '');
+  const board = normalizeBoardId(readQueryParam(request, 'board') || rawBodyBoard);
+  const channel = normalizeOtaChannel(readQueryParam(request, 'channel') || otaBody?.channel || 'stable');
+  const cloudWsUrl = deviceClass === 'stackchan'
+    ? (env?.HUB_STACKCHAN_CLOUD_WS_URL || '')
+    : (env?.[`HUB_${deviceClass.toUpperCase()}_CLOUD_WS_URL`] || '');
 
   const activeStore = store || getStore();
   const devices = await listDevices(activeStore, { now });
-  const target = selectStackChanRelayTarget({
+  const target = selectEdgeRelayTarget({
     devices,
+    deviceKind: deviceClass,
     requestedHostId: readQueryParam(request, 'hostId'),
     requestedDeviceId: readQueryParam(request, 'deviceId'),
     requestedRelayMode: readQueryParam(request, 'relayMode'),
-    cloudWsUrl: env?.HUB_STACKCHAN_CLOUD_WS_URL || '',
+    cloudWsUrl,
     clientEgressIp,
     deviceLanIp,
   });
@@ -383,7 +402,7 @@ async function handleDeviceOtaBootstrap(request, { store = null, env = process.e
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: buildHubOtaResponse({ target, env, now }),
+    jsonBody: buildHubOtaResponse({ target, env, now, deviceClass, board, channel }),
   };
 }
 

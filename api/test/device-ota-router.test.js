@@ -5,10 +5,13 @@ const assert = require('node:assert/strict');
 const {
   isPrivateLanUrl,
   toWebSocketUrl,
+  normalizeBoardId,
+  selectEdgeRelayTarget,
   selectStackChanRelayTarget,
   resolveRelayRoutingForDevice,
   buildHubOtaResponse,
 } = require('../src/lib/deviceOtaRouter');
+const { isEdgeRelayDevice, isStackChanRelayDevice } = require('../src/lib/deviceRelayProjection');
 const { handleDeviceOtaBootstrap, handlePostDeviceHeartbeat } = require('../src/functions/devices');
 const { recordDeviceHeartbeat, enqueueDeviceCommand, dispatchDeviceCommand, listDevices, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
@@ -737,6 +740,377 @@ test('Host x Transport Path (auto/lan/cloud): per-relay publicUrl, server-only e
   assert.equal(forcedPublic.jsonBody.routing.relayDeviceId, 'stackchan-dell-7400');
   const afterCloudPin = await listDevices(store, { now });
   assert.equal(afterCloudPin.find((d) => d.deviceId === 'stackchan-dell-7400').preferredRelayHostId, 'home-dell-7400-copilot');
+});
+
+test('Slice 3B golden compatibility: legacy StackChan OTA call (no device_class) produces exact expected response', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-30T08:00:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    egressIp: '203.0.113.10',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.150:18790',
+      computeBinding: { hostId: 'home-dell-7400', sessionId: 's_golden' },
+    },
+    now,
+  });
+
+  const env = {
+    HUB_STACKCHAN_OTA_TOKEN: 'golden-ota-tok',
+    HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'golden-lan-tok',
+    HUB_STACKCHAN_FIRMWARE_VERSION: '1.2.3',
+    HUB_STACKCHAN_FIRMWARE_URL: 'https://fw.example.com/stackchan-1.2.3.bin',
+  };
+
+  const res = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=golden-ota-tok',
+    headers: { 'x-azure-clientip': '203.0.113.10' },
+    json: async () => ({ board: { ip: '192.168.31.81' } }),
+  }, { store, env, now });
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.jsonBody, {
+    websocket: {
+      url: 'ws://192.168.31.150:18790/ws',
+      token: 'golden-lan-tok',
+    },
+    lan_ota_url: 'http://192.168.31.150:18790/xiaozhi/ota/',
+    server_time: { timestamp: now, timezone_offset: 0 },
+    firmware: {
+      version: '1.2.3',
+      url: 'https://fw.example.com/stackchan-1.2.3.bin',
+    },
+    routing: {
+      tier: 'bound_host_lan',
+      relayMode: 'lan',
+      transport: 'lan',
+      relayDeviceId: 'stackchan-dell-7400',
+      relayHostId: 'home-dell-7400',
+      targetHostId: 'home-dell-7400',
+    },
+  });
+});
+
+test('Slice 3B cross-kind isolation: camera OTA selects only camera or supportedKinds relays and never stackchan relays', async () => {
+  const now = Date.parse('2026-12-30T09:00:00.000Z');
+  const nowIso = new Date(now).toISOString();
+
+  // isEdgeRelayDevice generalizes beyond stackchan while preserving isStackChanRelayDevice
+  const camRelay = {
+    deviceId: 'camera-dell-7400',
+    hostId: 'home-dell-7400',
+    displayName: 'Camera (dell-7400 LAN)',
+    kind: 'camera',
+    role: 'relay',
+    online: true,
+    lanUrl: 'http://192.168.31.151:18800',
+    publicUrl: 'https://cam.cloga.cc',
+    _egressIp: '203.0.113.10',
+    relayMode: 'auto',
+    lastSeenAt: nowIso,
+  };
+  const scRelay = {
+    deviceId: 'stackchan-dell-7400',
+    hostId: 'home-dell-7400',
+    displayName: 'StackChan (dell-7400 LAN)',
+    kind: 'stackchan',
+    role: 'relay',
+    online: true,
+    lanUrl: 'http://192.168.31.150:18790',
+    publicUrl: 'https://sc.cloga.cc',
+    _egressIp: '203.0.113.10',
+    relayMode: 'auto',
+    lastSeenAt: nowIso,
+  };
+  assert.equal(isEdgeRelayDevice(camRelay), true);
+  assert.equal(isStackChanRelayDevice(camRelay), false);
+  assert.equal(isEdgeRelayDevice(scRelay), true);
+  assert.equal(isStackChanRelayDevice(scRelay), true);
+
+  // When only stackchan relay exists, camera selection fails closed (never hijacked by stackchan)
+  const noCam = selectEdgeRelayTarget({
+    devices: [scRelay],
+    deviceKind: 'camera',
+    clientEgressIp: '203.0.113.10',
+    deviceLanIp: '192.168.31.88',
+  });
+  assert.equal(noCam.ok, false);
+
+  // When only camera relay exists, legacy selectStackChanRelayTarget fails closed
+  const noSc = selectStackChanRelayTarget({
+    devices: [camRelay],
+    clientEgressIp: '203.0.113.10',
+    deviceLanIp: '192.168.31.88',
+  });
+  assert.equal(noSc.ok, false);
+
+  // When both exist: camera picks camera relay with dual-factor LAN-first + public fallback
+  const camLan = selectEdgeRelayTarget({
+    devices: [scRelay, camRelay],
+    deviceKind: 'camera',
+    clientEgressIp: '203.0.113.10',
+    deviceLanIp: '192.168.31.88',
+  });
+  assert.equal(camLan.ok, true);
+  assert.equal(camLan.tier, 'auto_lan');
+  assert.equal(camLan.relayDeviceId, 'camera-dell-7400');
+  assert.equal(camLan.wsUrl, 'ws://192.168.31.151:18800/ws');
+
+  const camPub = selectEdgeRelayTarget({
+    devices: [scRelay, camRelay],
+    deviceKind: 'camera',
+    clientEgressIp: '198.51.100.77',
+    deviceLanIp: '172.20.10.2',
+  });
+  assert.equal(camPub.ok, true);
+  assert.equal(camPub.tier, 'auto_public');
+  assert.equal(camPub.relayDeviceId, 'camera-dell-7400');
+  assert.equal(camPub.wsUrl, 'wss://cam.cloga.cc/ws');
+
+  // Shared relay advertising supportedKinds: ['camera'] is selected for camera, never for stackchan
+  const sharedCamOnlyRelay = {
+    deviceId: 'edge-shared-1',
+    hostId: 'home-shared',
+    kind: 'stackchan',
+    supportedKinds: ['camera'],
+    role: 'relay',
+    online: true,
+    lanUrl: 'http://192.168.31.160:18800',
+    lastSeenAt: nowIso,
+  };
+  const camViaSupported = selectEdgeRelayTarget({ devices: [scRelay, sharedCamOnlyRelay], deviceKind: 'camera' });
+  assert.equal(camViaSupported.ok, true);
+  assert.equal(camViaSupported.relayDeviceId, 'edge-shared-1');
+  const scIgnoresCamOnlySupported = selectStackChanRelayTarget({ devices: [sharedCamOnlyRelay] });
+  assert.equal(scIgnoresCamOnlySupported.ok, false);
+
+  // HTTP endpoint: device_class=camera does not fall back to HUB_STACKCHAN_CLOUD_WS_URL
+  const store = new MemoryStore();
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.31.150:18790' },
+    now,
+  });
+  const otaNoCam = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret&device_class=camera',
+    headers: {},
+  }, {
+    store,
+    env: {
+      HUB_STACKCHAN_OTA_TOKEN: 'ota-secret',
+      HUB_STACKCHAN_CLOUD_WS_URL: 'wss://sc-cloud.example.com/ws',
+    },
+    now,
+  });
+  assert.equal(otaNoCam.status, 503);
+});
+
+test('Slice 3B multi-class manifest: mobile_robot resolves valid sha256 from HUB_EDGE_OTA_MANIFESTS_JSON and rejects malformed sha256', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-30T10:00:00.000Z');
+  const validSha = 'a'.repeat(64);
+  const canarySha = 'b'.repeat(64);
+  const cachedSha = 'c'.repeat(64);
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    egressIp: '203.0.113.10',
+    body: {
+      deviceId: 'mobile-robot-dell-7400',
+      displayName: 'SmartCar (dell-7400 LAN)',
+      kind: 'mobile_robot',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.170:18810',
+    },
+    now,
+  });
+
+  const manifests = {
+    mobile_robot: {
+      'esp32s3-car': {
+        stable: {
+          version: '2.1.0',
+          url: 'https://fw.example.com/esp32s3-car-2.1.0.bin',
+          sha256: validSha.toUpperCase(),
+        },
+        canary: {
+          version: '2.2.0-rc1',
+          url: 'https://fw.example.com/esp32s3-car-2.2.0-rc1.bin',
+          sha256: canarySha,
+          force: true,
+        },
+      },
+      'esp32s3-badsha': {
+        stable: {
+          version: '2.1.1',
+          url: 'https://fw.example.com/esp32s3-car-bad.bin',
+          sha256: 'not-a-64-char-hex',
+        },
+      },
+      'esp32s3-nosha': {
+        stable: {
+          version: '2.1.2',
+          url: 'https://fw.example.com/esp32s3-car-nosha.bin',
+        },
+      },
+    },
+  };
+  const env = {
+    HUB_STACKCHAN_OTA_TOKEN: 'ota-secret',
+    HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-dev-tok',
+    HUB_EDGE_OTA_MANIFESTS_JSON: JSON.stringify(manifests),
+  };
+
+  // Stable channel via JSON body
+  const okStable = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret',
+    headers: {},
+    json: async () => ({ device_class: 'mobile_robot', board: 'esp32s3-car', channel: 'stable' }),
+  }, { store, env, now });
+  assert.equal(okStable.status, 200);
+  assert.equal(okStable.jsonBody.websocket.url, 'ws://192.168.31.170:18810/ws');
+  assert.equal(okStable.jsonBody.firmware.version, '2.1.0');
+  assert.equal(okStable.jsonBody.firmware.url, 'https://fw.example.com/esp32s3-car-2.1.0.bin');
+  assert.equal(okStable.jsonBody.firmware.sha256, validSha);
+  assert.equal(okStable.jsonBody.firmware.force, undefined);
+
+  // Canary channel via query params
+  const okCanary = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret&device_class=mobile_robot&board=esp32s3-car&channel=canary',
+    headers: {},
+  }, { store, env, now });
+  assert.equal(okCanary.status, 200);
+  assert.equal(okCanary.jsonBody.firmware.version, '2.2.0-rc1');
+  assert.equal(okCanary.jsonBody.firmware.url, 'https://fw.example.com/esp32s3-car-2.2.0-rc1.bin');
+  assert.equal(okCanary.jsonBody.firmware.sha256, canarySha);
+  assert.equal(okCanary.jsonBody.firmware.force, 1);
+
+  // Malformed sha256 fails closed: binary URL must NOT be served
+  const badShaRes = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret&device_class=mobile_robot&board=esp32s3-badsha',
+    headers: {},
+  }, { store, env, now });
+  assert.equal(badShaRes.status, 200);
+  assert.equal(badShaRes.jsonBody.firmware.url, '');
+  assert.equal(badShaRes.jsonBody.firmware.sha256, undefined);
+
+  // Missing sha256 fails closed: binary URL must NOT be served
+  const noShaRes = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret&device_class=mobile_robot&board=esp32s3-nosha',
+    headers: {},
+  }, { store, env, now });
+  assert.equal(noShaRes.status, 200);
+  assert.equal(noShaRes.jsonBody.firmware.url, '');
+  assert.equal(noShaRes.jsonBody.firmware.sha256, undefined);
+
+  // LAN relay cachedFirmware keyed by deviceClass/board works when valid sha256 is present
+  const cachedRes = buildHubOtaResponse({
+    target: {
+      tier: 'sibling_lan',
+      relayMode: 'lan',
+      wsUrl: 'ws://192.168.31.170:18810/ws',
+      relayDeviceId: 'mobile-robot-dell-7400',
+      relayHostId: 'home-dell-7400',
+      targetHostId: '',
+      cachedFirmware: {
+        byTarget: {
+          'mobile_robot/esp32s3-car': { version: '2.0.5', sha256: cachedSha },
+        },
+      },
+    },
+    deviceClass: 'mobile_robot',
+    board: 'esp32s3-car',
+    channel: 'stable',
+    env: { HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-dev-tok' },
+    now,
+  });
+  assert.equal(cachedRes.firmware.version, '2.0.5');
+  assert.equal(cachedRes.firmware.url, 'http://192.168.31.170:18810/xiaozhi/ota/app.bin');
+  assert.equal(cachedRes.firmware.sha256, cachedSha);
+});
+
+test('Slice 3B security: prototype keys (__proto__, constructor, prototype) are rejected and never resolve manifest entries', () => {
+  const now = Date.parse('2026-12-30T11:00:00.000Z');
+  const validSha = 'a'.repeat(64);
+  assert.equal(normalizeBoardId('__proto__'), '');
+  assert.equal(normalizeBoardId('constructor'), '');
+  assert.equal(normalizeBoardId('prototype'), '');
+
+  const manifests = {
+    mobile_robot: {
+      stable: { version: '2.0.0', url: 'https://fw.example.com/fallback.bin', sha256: validSha },
+      'esp32s3-car': { stable: { version: '2.1.0', url: 'https://fw.example.com/car.bin', sha256: validSha } },
+    },
+  };
+  const target = {
+    tier: 'sibling_lan',
+    relayMode: 'lan',
+    wsUrl: 'ws://192.168.31.170:18810/ws',
+    relayDeviceId: 'mobile-robot-dell-7400',
+    relayHostId: 'home-dell-7400',
+    targetHostId: '',
+  };
+  const env = { HUB_EDGE_OTA_MANIFESTS_JSON: JSON.stringify(manifests) };
+
+  const protoClass = buildHubOtaResponse({ target, env, now, deviceClass: '__proto__', board: 'esp32s3-car', channel: 'stable' });
+  assert.deepEqual(protoClass.firmware, { version: '0.0.0', url: '' });
+
+  const ctorBoard = buildHubOtaResponse({ target, env, now, deviceClass: 'mobile_robot', board: 'constructor', channel: 'stable' });
+  assert.deepEqual(ctorBoard.firmware, { version: '0.0.0', url: '' });
+
+  const protoBoard = buildHubOtaResponse({ target, env, now, deviceClass: 'mobile_robot', board: 'prototype', channel: 'stable' });
+  assert.deepEqual(protoBoard.firmware, { version: '0.0.0', url: '' });
+});
+
+test('Slice 3B end-to-end: recordDeviceHeartbeat preserves byTarget cachedFirmware and handleDeviceOtaBootstrap serves cached LAN firmware', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-30T11:30:00.000Z');
+  const cachedSha = 'c'.repeat(64);
+
+  const rec = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    egressIp: '203.0.113.10',
+    body: {
+      deviceId: 'mobile-robot-dell-7400',
+      displayName: 'SmartCar (dell-7400 LAN)',
+      kind: 'mobile_robot',
+      role: 'relay',
+      lanUrl: 'http://192.168.31.170:18810',
+      cachedFirmware: {
+        byTarget: {
+          'mobile_robot/esp32s3-car': { version: '2.0.5', sha256: cachedSha },
+          constructor: { version: '9.9.9', sha256: 'd'.repeat(64) },
+          'mobile_robot/prototype': { version: '9.9.9', sha256: 'e'.repeat(64) },
+        },
+      },
+    },
+    now,
+  });
+  assert.deepEqual(rec.device.cachedFirmware, {
+    byTarget: {
+      'mobile_robot/esp32s3-car': { version: '2.0.5', sha256: cachedSha },
+    },
+  });
+
+  const res = await handleDeviceOtaBootstrap({
+    url: 'https://ai.cloga.cc/api/devices/ota?token=ota-secret&device_class=mobile_robot&board=esp32s3-car',
+    headers: {},
+  }, {
+    store,
+    env: {
+      HUB_STACKCHAN_OTA_TOKEN: 'ota-secret',
+      HUB_STACKCHAN_LAN_DEVICE_TOKEN: 'lan-dev-tok',
+    },
+    now,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.jsonBody.firmware.version, '2.0.5');
+  assert.equal(res.jsonBody.firmware.url, 'http://192.168.31.170:18810/xiaozhi/ota/app.bin');
+  assert.equal(res.jsonBody.firmware.sha256, cachedSha);
 });
 
 
