@@ -359,7 +359,7 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
   let bytesSent = 0;
   logger?.log?.(`[stackchan-ota] download start /xiaozhi/ota/app.bin from=${client} v=${cached.version} size=${stat.size} active=${activeOtaDownloads}`);
   let released = false;
-  const stream = fs.createReadStream(cached.filePath);
+  const stream = fs.createReadStream(cached.filePath, stat.size > 0 ? { end: stat.size - 1 } : undefined);
   const release = (outcome, detail = '') => {
     if (released) return;
     released = true;
@@ -377,8 +377,9 @@ export function handleXiaozhiOtaAppBinRequest(req, res, reqUrl, otaConfig = {}) 
   res.once('finish', () => release('completed'));
   res.once('close', () => {
     if (!released) {
+      const completedBeforeClose = res.writableFinished || (bytesSent === stat.size && res.writableLength === 0 && !res.errored);
       stream.destroy();
-      release('aborted');
+      release(completedBeforeClose ? 'completed' : 'aborted');
     }
   });
   stream.on('error', (err) => {

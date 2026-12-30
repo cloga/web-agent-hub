@@ -960,6 +960,48 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download start /xiaozhi/ota/app.bin') && line.includes('v=1.6.2.99')));
       assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download complete /xiaozhi/ota/app.bin') && line.includes(`bytes=${fakeApp.length}/${fakeApp.length}`)));
       assert.ok(otaLogs.every((line) => !line.includes('strict-ota-tok')));
+
+      // Regression: Connection: close FIN race emitting 'close' after all bytes flushed (before 'finish') must still log complete, while a truncated mid-stream abort logs aborted.
+      const { EventEmitter } = await import('node:events');
+      const { Writable } = await import('node:stream');
+      const makeOtaReq = () => {
+        const r = new EventEmitter();
+        r.method = 'GET';
+        r.url = new URL(otaJson.firmware.url).pathname + new URL(otaJson.firmware.url).search;
+        r.headers = { host: `127.0.0.1:${addr.port}` };
+        r.socket = { remoteAddress: '127.0.0.1' };
+        return r;
+      };
+      const logsBeforeEarlyClose = otaLogs.length;
+      const warnsBeforeEarlyClose = otaWarns.length;
+      await new Promise((resolve) => {
+        const earlyCloseRes = new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+            queueMicrotask(() => { earlyCloseRes.emit('close'); resolve(); });
+          },
+        });
+        earlyCloseRes.writeHead = () => {};
+        void gw.handleHttpRequest(makeOtaReq(), earlyCloseRes);
+      });
+      const earlyCloseSlice = otaLogs.slice(logsBeforeEarlyClose);
+      const earlyCloseWarns = otaWarns.slice(warnsBeforeEarlyClose);
+      assert.ok(earlyCloseSlice.some((line) => line.includes('[stackchan-ota] download complete /xiaozhi/ota/app.bin') && line.includes(`bytes=${fakeApp.length}/${fakeApp.length}`)));
+      assert.ok(!earlyCloseWarns.some((line) => line.includes('download aborted')));
+
+      const warnsBeforeAbort = otaWarns.length;
+      await new Promise((resolve) => {
+        const abortRes = new Writable({
+          write(_chunk, _enc, _cb) {
+            // Simulate client reset while bytes remain buffered (writableLength > 0, never calling cb)
+            queueMicrotask(() => { abortRes.emit('close'); resolve(); });
+          },
+        });
+        abortRes.writeHead = () => {};
+        void gw.handleHttpRequest(makeOtaReq(), abortRes);
+      });
+      const abortWarns = otaWarns.slice(warnsBeforeAbort);
+      assert.ok(abortWarns.some((line) => line.includes('[stackchan-ota] download aborted /xiaozhi/ota/app.bin')));
     } finally {
       await gw.stop();
     }

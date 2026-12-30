@@ -219,12 +219,14 @@ export function createGatewaySupervisor({
           edgeProxy?.setDrainingTarget?.(null); edgeProxy?.setTarget({ host: '127.0.0.1', port: reclaimed.port });
           armHealthyTimer(child); attachActiveChildHandlers(child);
           const rollbackStatus = publishRollingState();
-          try {
-            child.send?.({
-              type: 'activate', seq: rollingStateSeq, updateStatus: rollbackStatus,
-              rollingUpdate: rollbackStatus?.rollingUpdate || null, relayLifecycle: activeRelayLifecycle,
-            });
-          } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
+          if (typeof child.send === 'function' && child.connected !== false) {
+            try {
+              child.send({
+                type: 'activate', seq: rollingStateSeq, updateStatus: rollbackStatus,
+                rollingUpdate: rollbackStatus?.rollingUpdate || null, relayLifecycle: activeRelayLifecycle,
+              }, (err) => { if (err) logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); });
+            } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
+          }
           return;
         }
         spawnChild();

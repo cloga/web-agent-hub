@@ -468,8 +468,13 @@ export function createGatewayRetirement({
       policy,
       connectedDevices: initialConnected,
     };
-    try { proc.send?.({ type: 'begin_retirement' }); }
-    catch (err) { logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`); }
+    if (typeof proc.send === 'function' && proc.connected !== false) {
+      try {
+        proc.send({ type: 'begin_retirement' }, (err) => {
+          if (err) logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`);
+        });
+      } catch (err) { logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`); }
+    }
     onChange?.();
 
     exitListener = () => finishProc(proc, 'retired');

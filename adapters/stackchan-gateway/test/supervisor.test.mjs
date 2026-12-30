@@ -1040,13 +1040,16 @@ test('rollingProxy edge-case hardening: pending socket reset/abort, legacy activ
   }
 });
 
-test('supervisor IPC shutdown and activity probes handle closed/closing IPC channels without uncaught ERR_IPC_CHANNEL_CLOSED', async () => {
-  const { queryGatewayActivity } = await import('../src/supervisorDrain.mjs');
+test('supervisor IPC shutdown, retirement, rollback reclaim, and activity probes handle closed/closing IPC channels without uncaught ERR_IPC_CHANNEL_CLOSED', async () => {
+  const { createGatewayRetirement, queryGatewayActivity } = await import('../src/supervisorDrain.mjs');
+  const makeIpcErr = () => Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' });
+
   for (const mode of ['already_closed', 'async_close']) {
     const root = makeScratchRoot(`sup-ipc-${mode}`);
     const initialDir = makeInitialDir(root);
     fs.writeFileSync(path.join(initialDir, 'src', 'index.mjs'), '// gateway_ready\n', 'utf8');
     const kills = [];
+    const warnings = [];
     let sendCalls = 0;
     let procRef = null;
     const supervisor = createGatewaySupervisor({
@@ -1064,9 +1067,7 @@ test('supervisor IPC shutdown and activity probes handle closed/closing IPC chan
         proc.connected = mode !== 'already_closed';
         proc.send = (_msg, cb) => {
           sendCalls += 1;
-          if (typeof cb === 'function') {
-            queueMicrotask(() => cb(Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' })));
-          }
+          if (typeof cb === 'function') queueMicrotask(() => cb(makeIpcErr()));
           return false;
         };
         proc.kill = (sig) => {
@@ -1077,7 +1078,7 @@ test('supervisor IPC shutdown and activity probes handle closed/closing IPC chan
         queueMicrotask(() => proc.emit('message', { type: 'gateway_ready', host: '127.0.0.1', port: 41999 }));
         return proc;
       },
-      logger: { log() {}, warn() {}, error() {} },
+      logger: { log() {}, warn: (m) => warnings.push(String(m)), error() {} },
     });
     try {
       supervisor.start();
@@ -1087,9 +1088,115 @@ test('supervisor IPC shutdown and activity probes handle closed/closing IPC chan
       await supervisor.stop();
       assert.equal(kills.includes('SIGTERM'), true, `${mode}: must fall back to SIGTERM`);
       if (mode === 'already_closed') assert.equal(sendCalls, 0, 'closed IPC must not call proc.send');
+
+      // Exercise begin_retirement IPC guard directly
+      const retireWarnings = [];
+      let retireSendCalls = 0;
+      const retireProc = new EventEmitter();
+      retireProc.exitCode = null;
+      retireProc.signalCode = null;
+      retireProc.connected = mode !== 'already_closed';
+      retireProc.send = (_msg, cb) => {
+        retireSendCalls += 1;
+        if (typeof cb === 'function') queueMicrotask(() => cb(makeIpcErr()));
+        return false;
+      };
+      retireProc.kill = () => { retireProc.exitCode = 0; retireProc.emit('exit', 0, 'SIGTERM'); };
+      const retirement = createGatewayRetirement({
+        logger: { log() {}, warn: (m) => retireWarnings.push(String(m)) },
+        stopProc: async (p) => p.kill('SIGTERM'),
+        queryActivity: async () => ({ supported: true, busy: false, reasons: [], connectedDevices: 1 }),
+        getConnectedCount: () => 1,
+        timeoutMs: 5000,
+        pollIntervalMs: 1000,
+        policy: 'preserve',
+      });
+      retirement.start(retireProc, 42001, { releaseDir: initialDir, sha: '0'.repeat(64) });
+      await delay(20);
+      if (mode === 'already_closed') assert.equal(retireSendCalls, 0, 'closed retirement IPC must not call proc.send');
+      else assert.ok(retireWarnings.some((w) => w.includes('retirement IPC failed')), 'async_close retirement error must be warned, not uncaught');
+      await retirement.stop();
     } finally {
       await supervisor.stop().catch(() => {});
       fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    // Exercise crash-window rollback reclaim activate IPC guard when reclaimed Blue child IPC is closed/closing
+    const rbRoot = makeScratchRoot(`sup-reclaim-ipc-${mode}`);
+    const rbInit = makeInitialDir(rbRoot, '0.1.0');
+    fs.writeFileSync(path.join(rbInit, 'src', 'index.mjs'), '// gateway_ready\n', 'utf8');
+    const badBuf = Buffer.from(JSON.stringify({
+      version: '0.2.0-crash',
+      files: { 'package.json': JSON.stringify({ version: '0.2.0-crash' }), 'src/index.mjs': '// gateway_ready\n' },
+    }), 'utf8');
+    const badSha = crypto.createHash('sha256').update(badBuf).digest('hex');
+    const rbWarnings = [];
+    const rbProcs = [];
+    let blueActivateAttempts = 0;
+    const rbSup = createGatewaySupervisor({
+      manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+      currentDir: rbInit,
+      stateDir: path.join(rbRoot, 'state'),
+      currentSha: '5'.repeat(64),
+      pollIntervalMs: 0,
+      crashWindowMs: 5000,
+      rollingProxy: true,
+      proxyHost: '127.0.0.1',
+      proxyPort: 0,
+      retireTimeoutMs: 5000,
+      retirePolicy: 'preserve',
+      idleQuietWindowMs: 0,
+      idlePollIntervalMs: 10,
+      healthProbeImpl: async () => ({ ok: true }),
+      fetchImpl: makeFetchMock(() => ({ version: '0.2.0-crash', sha256: badSha, bundleUrl: 'bundle.bin' }), () => badBuf),
+      spawnImpl: () => {
+        const idx = rbProcs.length;
+        const proc = new EventEmitter();
+        proc.exitCode = null;
+        proc.signalCode = null;
+        proc.connected = true;
+        proc.send = (msg, cb) => {
+          if (idx === 0 && msg?.type === 'query_activity') {
+            queueMicrotask(() => proc.emit('message', { type: 'activity_state', requestId: msg.requestId, busy: false, reasons: [], connectedDevices: 1 }));
+          } else if (idx === 0 && msg?.type === 'begin_retirement') {
+            if (mode === 'already_closed') proc.connected = false;
+          } else if (idx === 0 && msg?.type === 'activate') {
+            blueActivateAttempts += 1;
+            if (typeof cb === 'function') queueMicrotask(() => cb(makeIpcErr()));
+            return false;
+          } else if (idx === 0 && msg?.type === 'rolling_state') {
+            if (mode === 'async_close' && typeof cb === 'function') queueMicrotask(() => cb(makeIpcErr()));
+          } else if (idx === 1 && msg?.type === 'activate') {
+            queueMicrotask(() => proc.emit('message', { type: 'gateway_activated' }));
+          } else if (msg?.type === 'drain_and_shutdown') {
+            queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, null); });
+          }
+          return true;
+        };
+        proc.kill = (sig) => queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+        rbProcs.push(proc);
+        queueMicrotask(() => proc.emit('message', { type: 'gateway_ready', host: '127.0.0.1', port: 42100 + idx }));
+        return proc;
+      },
+      logger: { log() {}, warn: (m) => rbWarnings.push(String(m)), error() {} },
+    });
+    try {
+      rbSup.start();
+      assert.equal(await rbSup.waitForReady(3000), true);
+      const cutover = await rbSup.checkForUpdate();
+      assert.equal(cutover.updated, true);
+      assert.equal(rbProcs.length, 2);
+      // Crash Green inside crashWindowMs -> triggers rollback reclaim of live Blue
+      rbProcs[1].exitCode = 77;
+      rbProcs[1].emit('exit', 77, null);
+      await delay(40);
+      assert.equal(rbSup.getState().updateStatus.state, 'rolled_back');
+      assert.equal(rbProcs.length, 2, 'reclaimed Blue without spawning duplicate');
+      if (mode === 'already_closed') assert.equal(blueActivateAttempts, 0, 'closed reclaimed Blue must not call child.send');
+      else assert.ok(rbWarnings.some((w) => w.includes('rollback reactivate IPC failed')), 'async_close rollback reactivate must warn cleanly');
+    } finally {
+      await rbSup.stop().catch(() => {});
+      fs.rmSync(rbRoot, { recursive: true, force: true });
     }
   }
 });
