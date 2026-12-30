@@ -68,67 +68,21 @@ function hasEnrolledSpeakerProfiles(speakerProfiles) {
 }
 
 export function createGatewayAsrTurnHandler({
-  captureCameraOnListen,
-  maxKeyframesPerTurn,
-  voicePromptHint,
-  deepModel = '',
-  inactivityProbeTimeoutMs = 1500,
-  sleepDelayMs = 150,
-  timezone = '',
-  downlinkPacing,
-  downlinkPrebufferFrames,
-  supportsStackChanFrames,
-  stopDeviceVad,
-  abortDeviceAsr,
-  createDeferredAsrSession = null,
-  acquireDialogFocus = null,
-  releaseDialogFocus,
-  resumeAutoListening,
-  startContinuationWatch = null,
-  stopContinuationWatch = null,
-  resetContinuationState = null,
-  computePreSttMergePlan = null,
-  resumeContinuationListening = null,
-  schedulePostTurn,
-  getDevicePipelineMode,
-  getSpeechProvider,
-  getAsrProvider,
-  getSpeechVoice,
-  setSpeechProvider,
-  getSpeedPreset,
-  setSpeedPreset,
-  getVolume,
-  setVolume,
-  speechProvider,
-  audioCodec,
-  audioFrontend,
-  asrTelemetry,
-  e2eTelemetry = null,
-  recordGatewayE2eTurn = null,
-  thinkingCue = null,
-  networkAlert = null,
-  speakerProfiles,
-  speakerGaze,
-  listenMode = null,
-  turnTrace = null,
-  hardwareCtrl,
-  stage,
-  sessionRouter,
-  hubClient,
-  werewolf,
-  unbindWerewolf,
-  homework = null,
-  clearWerewolfUi,
-  clearStaleWerewolfUi,
-  audioFocus,
-  visionBuffer,
-  resolveTargetSession,
-  speakToDevice,
-  stopVoiceTurn,
-  recordFiltered = null,
-  lastDiagnostics,
-  telemetry,
-  logger,
+  captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel = '',
+  inactivityProbeTimeoutMs = 1500, sleepDelayMs = 150, timezone = '',
+  downlinkPacing, downlinkPrebufferFrames, supportsStackChanFrames,
+  stopDeviceVad, abortDeviceAsr, createDeferredAsrSession = null,
+  acquireDialogFocus = null, releaseDialogFocus, resumeAutoListening,
+  startContinuationWatch = null, stopContinuationWatch = null, resetContinuationState = null,
+  computePreSttMergePlan = null, resumeContinuationListening = null, schedulePostTurn,
+  getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider,
+  getSpeedPreset, setSpeedPreset, getVolume, setVolume,
+  speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
+  thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
+  listenMode = null, ambientGate = null, turnTrace = null, hardwareCtrl, stage, sessionRouter, hubClient,
+  werewolf, unbindWerewolf, homework = null, clearWerewolfUi, clearStaleWerewolfUi,
+  audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
+  recordFiltered = null, lastDiagnostics, telemetry, logger,
 }) {
   const sessionPromptTurns = new Map();
   const recordSessionPromptTurn = (sessionId) => {
@@ -613,12 +567,15 @@ export function createGatewayAsrTurnHandler({
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
-      if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
-        recordFiltered?.({ at: new Date().toISOString(), kind: 'voiceprint_drop', speakerName: speakerMatch.speakerName || '', score: Number.isFinite(speakerMatch.score) ? speakerMatch.score : null, minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null, reason: speakerMatch.reason || 'unmatched_speaker', transcriptPreview: String(transcript || '').slice(0, 60) });
-        logTrace('voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker');
+      const finishFiltered = (kind, traceDecision, reason, sp = {}) => {
+        recordFiltered?.({ at: new Date().toISOString(), kind, speakerName: sp.name ?? (speakerMatch?.speakerName || ''), score: sp.score ?? (Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null), minScore: sp.minScore ?? null, reason, transcriptPreview: String(transcript || '').slice(0, 60) });
+        logTrace(traceDecision, reason);
         resetIfOwner();
         if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
+      };
+      if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
+        finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
       }
 
@@ -632,26 +589,37 @@ export function createGatewayAsrTurnHandler({
 
       if (layer1Cmd.matched) {
         resetIfOwner();
+        ambientGate?.clearPendingDefer?.(device.id);
         if (layer1Cmd.type === 'power' && layer1Cmd.action === 'sleep') abortDeviceAsr(device);
         if (layer1Cmd.type === 'voiceprint' && layer1Cmd.action === 'enroll' && (!uplinkWav || uplinkWav.length === 0) && typeof ensureUplinkWav === 'function') {
           const built = await ensureUplinkWav().catch(() => null);
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
-        if (execRes) { logTrace('layer1_cmd', layer1Cmd.command || layer1Cmd.type || 'matched'); return; }
+        if (execRes) { logTrace('layer1_cmd', layer1Cmd.action === 'quiet_lock' ? 'quiet_lock' : (layer1Cmd.command || layer1Cmd.type || 'matched')); return; }
       }
 
       if (listenMode?.shouldSkipAgentInPassive?.(device.id, transcript)) {
-        recordFiltered?.({ at: new Date().toISOString(), kind: 'passive_skip', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: 'passive_listen_mode', transcriptPreview: String(transcript || '').slice(0, 60) });
-        logTrace('passive_skip', 'passive_listen_mode');
-        resetIfOwner();
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
-        else hardwareCtrl.setFeedbackState(device, 'idle');
+        ambientGate?.recordAmbientContext?.(device.id, { transcript, reason: 'passive_listen_mode', category: 'passive', speaker: speakerMatch?.speakerName || '' });
+        finishFiltered('passive_skip', 'passive_skip', 'passive_listen_mode');
         return;
+      }
+
+      if (ambientGate) {
+        const gateRes = ambientGate.evaluate({ deviceId: device.id, transcript, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient', speaker: speakerMatch?.speakerName || '' });
+        if (gateRes.action === 'DROP' || gateRes.action === 'DEFER') {
+          const kind = gateRes.action === 'DEFER' ? 'ambient_defer' : 'ambient_drop';
+          finishFiltered(kind, kind, gateRes.reason);
+          return;
+        }
+        if (gateRes.effectiveTranscript && gateRes.effectiveTranscript !== transcript) {
+          transcript = gateRes.effectiveTranscript;
+          resolvedTranscript = transcript;
+        }
       }
 
       const resolved = await resolveTargetSession();
@@ -728,6 +696,8 @@ export function createGatewayAsrTurnHandler({
       if (continuationTriggered || abortController.signal.aborted) { logTrace(continuationTriggered ? 'continuation_merged' : 'aborted', continuationTriggered ? 'continuation_merge' : 'aborted'); return; }
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');
       if (silent) {
+        if (!enterPassive && listenMode?.getState?.(device.id)?.mode === 'active') listenMode?.exitActive?.(device.id);
+        ambientGate?.recordAgentSilent?.(device.id, { transcript, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', speaker: speakerMatch?.speakerName || '' });
         resetIfOwner();
         if (cueHandle) await stopActiveCue();
         recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', transcriptPreview: String(transcript || '').slice(0, 60) });

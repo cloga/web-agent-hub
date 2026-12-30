@@ -11,6 +11,7 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 
 export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'package.json',
+  'src/ambientGate.mjs',
   'src/asrCircuitBreaker.mjs',
   'src/asrTelemetry.mjs',
   'src/audioCodec.mjs',
