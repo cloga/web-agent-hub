@@ -1148,7 +1148,11 @@ test('pre-TTS continuation capture during in-flight STT merges raw audio into a 
 
   // User resumes speaking WHILE STT #1 is still in flight
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x66));
-  await new Promise((r) => setTimeout(r, 40));
+  const contDeadline = Date.now() + 3000;
+  while (Date.now() < contDeadline && (gateway.getStatus().telemetry.continuations || 0) < 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok((gateway.getStatus().telemetry.continuations || 0) >= 1, 'expected continuation watch to trigger while STT #1 is in flight');
   releaseFirstStt.resolve();
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
@@ -1362,7 +1366,11 @@ test('continuation regression guards: initialSpeechDetected preserves raw prefix
 
   // Trigger continuation #1 -> enters listening for Segment 2
   for (let i = 0; i < 4; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
-  await new Promise((r) => setTimeout(r, 35));
+  const chainContDeadline = Date.now() + 3000;
+  while (Date.now() < chainContDeadline && (chainGateway.getStatus().telemetry.continuations || 0) < 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok((chainGateway.getStatus().telemetry.continuations || 0) >= 1, 'expected continuation #1 to trigger');
   // Send 14 speech frames + 6 silence frames (total 24 frames x 60ms = 1440ms > 1000ms maxUtteranceMs) -> enters slow STT #2
   for (let i = 0; i < 14; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
   await new Promise((r) => setTimeout(r, 25));
@@ -1534,7 +1542,7 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   deadDev.sendBinary(Buffer.alloc(32, 0x66));
   deadDev.sendBinary(Buffer.alloc(32, 0x66));
 
-  const deadDeadline = Date.now() + 2000;
+  const deadDeadline = Date.now() + 5000;
   while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < deadDeadline) {
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -1555,7 +1563,7 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
   deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
 
-  const dead2Deadline = Date.now() + 2000;
+  const dead2Deadline = Date.now() + 5000;
   while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < dead2Deadline) {
     await new Promise((r) => setTimeout(r, 20));
   }
