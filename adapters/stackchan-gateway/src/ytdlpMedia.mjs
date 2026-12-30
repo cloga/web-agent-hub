@@ -39,6 +39,22 @@ export function buildYtdlpArgs(target) {
   ];
 }
 
+export function buildYtdlpVideoArgs(target) {
+  return [
+    '--no-playlist',
+    '--no-warnings',
+    '--skip-download',
+    '-f',
+    'best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best',
+    '--print',
+    '%(title)s\t%(uploader)s\t%(webpage_url)s\t%(url)s',
+    '--socket-timeout',
+    '10',
+    '--',
+    String(target),
+  ];
+}
+
 function parseYtdlpOutput(stdout, fallbackTitle = '') {
   const lines = String(stdout || '')
     .split(/\r?\n/)
@@ -54,6 +70,34 @@ function parseYtdlpOutput(stdout, fallbackTitle = '') {
     const title = rawTitle || fallbackTitle || '未知音频';
     const name = rawUploader && !title.includes(rawUploader) ? `${title} - ${rawUploader}` : title;
     return { title, uploader: rawUploader, name: name.slice(0, 160), url: streamUrl };
+  }
+  return null;
+}
+
+function parseYtdlpVideoOutput(stdout, fallbackTitle = '') {
+  const lines = String(stdout || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const rawTitle = parts[0] === 'NA' ? '' : parts[0].trim();
+    const rawUploader = parts[1] === 'NA' ? '' : parts[1].trim();
+    const hasWebpage = parts.length >= 4;
+    const rawWebpage = hasWebpage && parts[2] !== 'NA' ? parts[2].trim() : '';
+    const streamUrl = (hasWebpage ? parts.slice(3).join('\t') : parts[2]).trim();
+    if (!streamUrl) continue;
+    const title = rawTitle || fallbackTitle || '未知视频';
+    const name = rawUploader && !title.includes(rawUploader) ? `${title} - ${rawUploader}` : title;
+    const webpageUrl = isDirectHttpUrl(rawWebpage) ? rawWebpage : '';
+    return {
+      title,
+      uploader: rawUploader,
+      name: name.slice(0, 160),
+      url: streamUrl,
+      ...(webpageUrl ? { webpageUrl } : {}),
+    };
   }
   return null;
 }
@@ -200,10 +244,97 @@ export function createYtdlpMediaClient({
     return { ok: false, error: lastError };
   }
 
+  async function resolveVideoTarget(target, fallbackTitle = '', resolvedSource = 'ytdlp') {
+    const args = buildYtdlpVideoArgs(target);
+    const res = await runExecFile(execFileImpl, resolvedBin, args, {
+      timeout: safeTimeoutMs,
+      windowsHide: true,
+      maxBuffer: safeMaxBuffer,
+    });
+    if (!res.ok) {
+      if (res.code === 'ENOENT') {
+        cachedAvailable = false;
+        return { ok: false, missingBin: true, error: `yt-dlp 未安装或不可用（${resolvedBin}）` };
+      }
+      const msg = res.killed ? 'yt-dlp 解析视频超时' : (res.error || 'yt-dlp 解析视频失败');
+      return { ok: false, error: msg };
+    }
+    cachedAvailable = true;
+    const parsed = parseYtdlpVideoOutput(res.stdout, fallbackTitle);
+    if (!parsed) {
+      return { ok: false, error: 'yt-dlp 未返回可用的视频流地址' };
+    }
+    const validated = await validatePublicStreamUrl(parsed.url, { lookupImpl });
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    return {
+      ok: true,
+      video: {
+        title: parsed.title,
+        uploader: parsed.uploader,
+        name: parsed.name,
+        url: validated.url,
+        source: resolvedSource,
+        ...(parsed.webpageUrl ? { webpageUrl: parsed.webpageUrl } : {}),
+      },
+    };
+  }
+
+  async function resolveVideo(rawQueryOrUrl, { source = 'auto' } = {}) {
+    if (!isClientEnabled) {
+      return { ok: false, error: 'yt-dlp 通用视频解析服务未启用' };
+    }
+    const cleanQuery = String(rawQueryOrUrl || '').trim();
+    if (!cleanQuery || /[\0\r\n]/.test(cleanQuery) || cleanQuery.length > 512) {
+      return { ok: false, error: '无效的视频关键词或链接' };
+    }
+    const cleanSource = String(source || 'auto').trim().toLowerCase();
+    if (!ALLOWED_SOURCES.has(cleanSource)) {
+      return { ok: false, error: `不支持的视频来源：${cleanSource}` };
+    }
+
+    if (isDirectHttpUrl(cleanQuery)) {
+      const validatedInput = await validatePublicStreamUrl(cleanQuery, { lookupImpl });
+      if (!validatedInput.ok) {
+        return { ok: false, error: validatedInput.error };
+      }
+      return resolveVideoTarget(validatedInput.url, validatedInput.hostname, cleanSource === 'auto' ? 'ytdlp' : cleanSource);
+    }
+
+    let targets;
+    if (cleanSource === 'bilibili') {
+      targets = [{ target: `bilisearch1:${cleanQuery}`, source: 'bilibili' }];
+    } else if (cleanSource === 'youtube') {
+      targets = [{ target: `ytsearch1:${cleanQuery}`, source: 'youtube' }];
+    } else if (HAS_CJK_RE.test(cleanQuery)) {
+      targets = [
+        { target: `bilisearch1:${cleanQuery}`, source: 'bilibili' },
+        { target: `ytsearch1:${cleanQuery}`, source: 'youtube' },
+      ];
+    } else {
+      targets = [
+        { target: `ytsearch1:${cleanQuery}`, source: 'youtube' },
+        { target: `bilisearch1:${cleanQuery}`, source: 'bilibili' },
+      ];
+    }
+
+    let lastError = '未找到可播放视频';
+    for (const item of targets) {
+      const res = await resolveVideoTarget(item.target, cleanQuery, item.source);
+      if (res.ok) return res;
+      lastError = res.error || lastError;
+      if (res.missingBin) return { ok: false, error: lastError };
+      logger?.warn?.(`[ytdlp-media] video target ${item.target.slice(0, 48)} failed: ${lastError}`);
+    }
+    return { ok: false, error: lastError };
+  }
+
   return {
     isEnabled,
     isAvailable,
     getStatus,
     searchAndResolve,
+    resolveVideo,
   };
 }

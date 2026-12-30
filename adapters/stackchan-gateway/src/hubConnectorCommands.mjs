@@ -11,6 +11,7 @@ export const CONNECTOR_COMMAND_ACTIONS = Object.freeze(new Set([
   'music_assistant_players',
   'music_assistant_play',
   'music_assistant_control',
+  'tv_play_video',
 ]));
 
 function truncateText(value, maxLen = 200) {
@@ -126,6 +127,10 @@ export async function executeConnectorCommand(type, payload, gateway) {
       return typeof gateway.musicAssistantControl === 'function'
         ? await gateway.musicAssistantControl(payload)
         : { ok: false, error: 'Gateway does not support musicAssistantControl.' };
+    case 'tv_play_video':
+      return typeof gateway.tvPlayVideo === 'function'
+        ? await gateway.tvPlayVideo(payload)
+        : { ok: false, error: 'Gateway does not support tvPlayVideo.' };
     default:
       return null;
   }
@@ -190,6 +195,16 @@ export function projectConnectorCommandResult(action, result) {
     return {
       ...(result.playerId ? { playerId: truncateText(String(result.playerId), 120) } : {}),
       ...(result.action ? { action: truncateText(String(result.action), 32) } : {}),
+    };
+  }
+  if (action === 'tv_play_video') {
+    return {
+      ...(result.route ? { route: truncateText(String(result.route), 16) } : {}),
+      ...(result.entityId ? { entityId: truncateText(String(result.entityId), 120) } : {}),
+      ...(result.title ? { title: truncateText(String(result.title), 160) } : {}),
+      ...(result.app ? { app: truncateText(String(result.app), 32) } : {}),
+      ...(result.fallbackFrom ? { fallbackFrom: truncateText(String(result.fallbackFrom), 240) } : {}),
+      ...(result.hint ? { hint: truncateText(String(result.hint), 240) } : {}),
     };
   }
   if (action === 'netease_status' || action === 'netease_logout') {

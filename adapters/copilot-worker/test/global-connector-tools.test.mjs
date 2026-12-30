@@ -9,7 +9,7 @@ import {
 import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
 test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and allowed in readonly policy', () => {
-  assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], ['smart_home_list', 'smart_home_control', 'music_control']);
+  assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], ['smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video']);
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) {
     assert.ok(DEVICE_SENSORY_TOOL_NAMES.includes(name));
     assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'readonly'), true);
@@ -71,6 +71,17 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
           },
         };
       }
+      if (method === 'GET' && url.includes('/commands/cmd_tv_play_video')) {
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            ok: true,
+            status: 'completed',
+            result: { ok: true, route: 'dlna', entityId: 'media_player.xiaomi_tv_dlna', title: '航拍中国' },
+          },
+        };
+      }
       return { ok: false, httpStatus: 404, error: `Unexpected ${method} ${url}` };
     },
   };
@@ -98,6 +109,11 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
   assert.equal(musicRes.state, 'playing');
   assert.equal(musicRes.track.name, '青花瓷 - 周杰伦');
 
+  const tvRes = await tools.get('tv_play_video').execute({ query: '航拍中国', mode: 'auto' });
+  assert.equal(tvRes.ok, true);
+  assert.equal(tvRes.route, 'dlna');
+  assert.equal(tvRes.entityId, 'media_player.xiaomi_tv_dlna');
+
   const postActions = apiCalls.filter((c) => c.method === 'POST').map((c) => c.body.action);
-  assert.deepEqual(postActions, ['smart_home_list', 'smart_home_control', 'music_control']);
+  assert.deepEqual(postActions, ['smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video']);
 });

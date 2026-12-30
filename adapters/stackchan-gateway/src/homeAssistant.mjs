@@ -395,6 +395,29 @@ export function createHomeAssistantClient({
     };
   }
 
+  async function callService(domain, service, data = {}) {
+    if (!isEnabled()) return { ok: false, error: 'Home Assistant 智能家居控制未启用' };
+    const cleanDomain = String(domain || '').trim().toLowerCase();
+    const cleanService = String(service || '').trim().toLowerCase();
+    if (!cleanDomain || !SAFE_ACTION_RE.test(cleanDomain)) {
+      return { ok: false, code: 'INVALID_DOMAIN', error: '无效的 Home Assistant 服务域' };
+    }
+    if (BLOCKED_DOMAINS.has(cleanDomain)) {
+      logger?.warn?.(`[home-assistant] blocked callService domain=${cleanDomain} service=${cleanService}`);
+      return { ok: false, code: 'BLOCKED_DOMAIN', error: `禁止调用 Home Assistant 系统级服务（${cleanDomain}）` };
+    }
+    if (!cleanService || !SAFE_ACTION_RE.test(cleanService)) {
+      return { ok: false, code: 'INVALID_SERVICE', error: '无效的 Home Assistant 服务动作' };
+    }
+    const safeData = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+    const callRes = await haRequest(`/api/services/${encodeURIComponent(cleanDomain)}/${encodeURIComponent(cleanService)}`, {
+      method: 'POST',
+      body: safeData,
+    });
+    if (!callRes.ok) return callRes;
+    return { ok: true, domain: cleanDomain, service: cleanService, data: callRes.data };
+  }
+
   async function handleHttpRequest(req, res, pathname, reqUrl, {
     readJsonBody,
     sendJson,
@@ -437,6 +460,7 @@ export function createHomeAssistantClient({
     getStatus,
     listDevices,
     controlDevice,
+    callService,
     handleHttpRequest,
   };
 }

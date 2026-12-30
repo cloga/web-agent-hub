@@ -24,6 +24,7 @@ import { createNeteaseMusicClient } from './neteaseMusic.mjs';
 import { createYtdlpMediaClient } from './ytdlpMedia.mjs';
 import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
+import { createTvVideoRouter } from './tvVideoRouter.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
 import { redactLogText } from './logRing.mjs';
@@ -361,6 +362,12 @@ export function createGatewayDeviceSession({
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
   });
+  const tvVideoRouter = options.tvVideoRouter || createTvVideoRouter({
+    homeAssistant,
+    ytdlpMedia,
+    ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
+    logger,
+  });
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   const relayHandoff = createRelayHandoffController({
@@ -666,7 +673,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, visionWatch,
+    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

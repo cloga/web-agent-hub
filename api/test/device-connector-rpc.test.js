@@ -392,3 +392,99 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   assert.equal(playRes.status, 200);
   assert.equal(playRes.jsonBody.result.uri, 'spotify://track/123');
 });
+
+test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and sanitizes results', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.10:18790' },
+  });
+  await store.createSession({
+    sessionId: 's_tv_test',
+    memberId: 'family1',
+    hostId: 'work-host',
+    title: 'TV Test Chat',
+  });
+
+  // Valid host-token tv_play_video RPC
+  const tvCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: {
+      sessionId: 's_tv_test',
+      action: 'tv_play_video',
+      payload: {
+        query: '航拍中国',
+        mode: 'auto',
+        source: 'bilibili',
+        app: 'bilibili',
+        playerEntityId: 'media_player.xiaomi_tv_dlna',
+        adbEntityId: 'media_player.android_tv_living',
+      },
+    },
+  }));
+  assert.equal(tvCmd.status, 202);
+  assert.equal(tvCmd.jsonBody.command.payload.query, '航拍中国');
+  assert.equal(tvCmd.jsonBody.command.payload.mode, 'auto');
+  assert.equal(tvCmd.jsonBody.command.payload.source, 'bilibili');
+  assert.equal(tvCmd.jsonBody.command.payload.app, 'bilibili');
+
+  // Validation failures return 400
+  const emptyTv = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'tv_play_video', payload: {} },
+  }));
+  assert.equal(emptyTv.status, 400);
+
+  const badApp = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'tv_play_video', payload: { app: 'evil_shell_app' } },
+  }));
+  assert.equal(badApp.status, 400);
+
+  const badMode = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'tv_play_video', payload: { query: 'test', mode: 'ssh' } },
+  }));
+  assert.equal(badMode.status, 400);
+
+  // Result readback sanitizes allowed fields and strips unknown/secret fields
+  const tvCmdId = tvCmd.jsonBody.command.commandId;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      commandResults: [{
+        commandId: tvCmdId,
+        action: 'tv_play_video',
+        ok: true,
+        route: 'adb',
+        entityId: 'media_player.android_tv_living',
+        title: '云视听小电视 (B站)',
+        app: 'bilibili',
+        fallbackFrom: '未找到 DLNA 播放器',
+        hint: '已通过 ADB 启动',
+        token: 'SHOULD_STRIP',
+      }],
+    },
+  });
+
+  const tvRes = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: tvCmdId },
+    headers: { cookie: cookieFor('family1', 'family') },
+  }));
+  assert.equal(tvRes.status, 200);
+  assert.equal(tvRes.jsonBody.result.route, 'adb');
+  assert.equal(tvRes.jsonBody.result.entityId, 'media_player.android_tv_living');
+  assert.equal(tvRes.jsonBody.result.app, 'bilibili');
+  assert.equal(tvRes.jsonBody.result.fallbackFrom, '未找到 DLNA 播放器');
+  assert.equal(tvRes.jsonBody.result.token, undefined);
+});
