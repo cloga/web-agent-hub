@@ -185,7 +185,7 @@ test('cameraStream hub auto-stops orphan streams with 0 viewers and does not res
   hub.close();
 });
 
-test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jpg and bridges MCP self.camera.set_stream', async () => {
+test('authenticated Stage MJPEG and snapshots stay active while homework borrows the camera stream', async () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/cameraStream.mjs'));
   assert.deepEqual(parseStageVoiceControl('打开摄像头'), { matched: true, action: 'camera_on' });
   assert.deepEqual(parseStageVoiceControl('关闭摄像头'), { matched: true, action: 'camera_off' });
@@ -197,6 +197,8 @@ test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jp
     controlToken: 'ctrl-cam-tok',
     lanPresenceProbe: false,
     cameraStreamStopGraceMs: 60,
+    postureDetector: { available: true, async analyzeFrame() { return { status: 'focused', metrics: { present: true, headY: 0.3 } }; } },
+    homework: { calibrationDelayMs: 0, calibrationFrames: 1, localCheckIntervalMs: 60_000 },
   });
   const addr = await gw.start();
   const base = `http://127.0.0.1:${addr.port}`;
@@ -222,7 +224,7 @@ test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jp
     assert.equal(emptySnap.status, 404);
 
     // 3. Connect MCP-capable StackChan device + /stage/ws client
-    devWs = await connectRawWs(addr.port, '/ws?token=dev-cam-tok');
+    devWs = await connectRawWs(addr.port, '/ws?token=dev-cam-tok&deviceId=stage-camera');
     devWs.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, frame_duration: 60 } });
     await devWs.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'initialize');
 
@@ -236,6 +238,7 @@ test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jp
     assert.equal(gw.getStageState().kind, 'camera');
 
     // 5. Open /stage/camera.mjpeg with LAN cookie and upload raw JPEG via POST /vision/explain (X-Stream-Frame: 1)
+    let homeworkStart;
     const mjpegReceived = await new Promise((resolve, reject) => {
       const req = http.get(`${base}/stage/camera.mjpeg`, { headers: { Cookie: cookiePair } }, (res) => {
         assert.equal(res.statusCode, 200);
@@ -249,13 +252,14 @@ test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jp
             resolve(merged);
           }
         });
-        // Trigger device upload after MJPEG viewer attached
+        homeworkStart = gw.startHomework({ speakPrompt: false });
         void fetch(`${base}/vision/explain`, {
           method: 'POST',
           headers: {
             Authorization: 'Bearer dev-cam-tok',
             'Content-Type': 'image/jpeg',
             'X-Stream-Frame': '1',
+            'Device-Id': 'stage-camera',
           },
           body: SAMPLE_JPEG_A,
         }).catch(reject);
@@ -267,6 +271,10 @@ test('gateway serves authenticated /stage/camera.mjpeg & /stage/camera/latest.jp
     });
     assert.ok(mjpegReceived.includes(Buffer.from(`--${MJPEG_BOUNDARY}`)));
     assert.ok(mjpegReceived.includes(SAMPLE_JPEG_A));
+    assert.equal((await homeworkStart).state.calibrated, true);
+    assert.deepEqual(devWs.textMessages.filter((m) => m.payload?.params?.name === 'self.camera.set_stream')
+      .map((m) => m.payload.params.arguments.enabled), [true], 'homework must not restart or stop an active Stage stream');
+    await gw.stopHomework({ postSummary: false, speakGoodbye: false });
 
     // Latest snapshot now returns 200 image/jpeg with exact frame bytes
     const snapRes = await fetch(`${base}/stage/camera/latest.jpg`, { headers: { Cookie: cookiePair } });

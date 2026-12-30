@@ -13,6 +13,7 @@ export function createGatewayHomeworkIntegration({
   devices,
   visionBuffer,
   hardwareCtrl,
+  silentCamera,
   speak,
   stage,
   audioFocus,
@@ -39,34 +40,42 @@ export function createGatewayHomeworkIntegration({
     }
   };
 
-  async function captureFrame({ fresh = false } = {}) {
+  const allowAudibleFallback = options.allowAudibleHomeworkFallback
+    ?? (String(env.STACKCHAN_HOMEWORK_ALLOW_AUDIBLE_FALLBACK ?? '').trim().toLowerCase() === 'true');
+  const warnedUnsupported = new WeakSet();
+  let captureDiagnostic = '';
+
+  async function captureFrame({ fresh = false, signal } = {}) {
+    if (signal?.aborted) return null;
     if (typeof options.captureHomeworkFrame === 'function') {
-      return options.captureHomeworkFrame({ fresh: Boolean(fresh) });
+      return options.captureHomeworkFrame({ fresh: Boolean(fresh), signal });
     }
     if (!fresh) {
       const recent = visionBuffer?.sampleFrames?.({ seconds: 4, maxFrames: 1 }) || [];
       if (recent.length > 0 && recent[0]?.data) return recent[0].data;
     }
-    const targets = Array.from(devices?.values?.() || []).filter((d) => d?.conn?.readyState === 'open');
-    if (targets.length === 0 || !targets[0].mcpSupported) return null;
-    const dev = targets[0];
-    const startedAt = Date.now();
-    dev.capturingPhotoCount = (dev.capturingPhotoCount || 0) + 1;
-    try {
-      const triggered = hardwareCtrl?.requestMcpPhoto?.(dev, 'Homework posture check');
-      if (!triggered) return null;
-      const frames = await visionBuffer.waitForFrame(startedAt, { seconds: 6, maxFrames: 1, timeoutMs: 5000, deviceId: dev.id });
-      return frames[0]?.data || null;
-    } catch {
-      return null;
-    } finally {
-      dev.capturingPhotoCount = Math.max(0, (dev.capturingPhotoCount || 1) - 1);
+    const device = Array.from(devices?.values?.() || []).find((d) => d?.conn?.readyState === 'open');
+    const { jpeg, reason } = await silentCamera.captureFrame(device, { signal });
+    if (signal?.aborted || reason === 'capture_cancelled') return null;
+    const previousDiagnostic = captureDiagnostic;
+    captureDiagnostic = reason || '';
+    if (reason === 'silent_capture_unsupported') {
+      if (!warnedUnsupported.has(device)) {
+        warnedUnsupported.add(device);
+        logger?.warn?.(`[stackchan-homework] ${reason}: upgrade StackChan firmware for silent posture capture.`);
+      }
+      if (allowAudibleFallback === true && device.mcpSupported) {
+        return silentCamera.captureLegacyHomeworkFrame(device, { signal });
+      }
+    } else if (reason && reason !== 'device_unavailable' && reason !== previousDiagnostic) {
+      logger?.warn?.(`[stackchan-homework] ${reason}: no silent posture frame from self.camera.set_stream.`);
     }
+    return jpeg || null;
   }
 
-  async function verifyWithVlm(jpegBuffer, { strictness = 'balanced', localHint = '' } = {}) {
+  async function verifyWithVlm(jpegBuffer, { strictness = 'balanced', localHint = '', signal } = {}) {
     if (typeof options.verifyHomeworkWithVlm === 'function') {
-      return options.verifyHomeworkWithVlm(jpegBuffer, { strictness, localHint });
+      return options.verifyHomeworkWithVlm(jpegBuffer, { strictness, localHint, signal });
     }
     if (!jpegBuffer) {
       return { status: 'unknown', reason: 'vlm_unavailable' };
@@ -74,76 +83,41 @@ export function createGatewayHomeworkIntegration({
 
     const hintLine = localHint ? `\n本地初筛提示：${localHint}（严格度：${strictness}）` : '';
     const prompt = `${VLM_POSTURE_PROMPT}${hintLine}`;
-    let visionUnconfigured = false;
-
-    if (typeof hubClient?.analyzeVision === 'function') {
-      let visionRes;
-      try {
-        visionRes = await hubClient.analyzeVision({
-          imageBuffer: jpegBuffer,
-          mimeType: 'image/jpeg',
-          prompt,
-          responseFormat: 'json',
-          featureTag: 'homework_posture',
-          maxTokens: 160,
-          timeoutMs: 12_000,
-        });
-      } catch (err) {
-        logger?.warn?.(`[stackchan-gateway] homework vision analyze error: ${err?.message || err}`);
-        return { status: 'unknown', reason: 'vision_http_error' };
+    if (typeof hubClient?.analyzeVision !== 'function') return { status: 'unknown', reason: 'vision_not_configured' };
+    let visionRes;
+    try {
+      visionRes = await hubClient.analyzeVision({
+        imageBuffer: jpegBuffer,
+        mimeType: 'image/jpeg',
+        prompt,
+        responseFormat: 'json',
+        featureTag: 'homework_posture',
+        maxTokens: 160,
+        timeoutMs: 12_000,
+        signal,
+      });
+    } catch (err) {
+      if (!signal?.aborted) logger?.warn?.(`[stackchan-gateway] homework vision analyze error: ${err?.message || err}`);
+      return { status: 'unknown', reason: 'vision_http_error' };
+    }
+    if (signal?.aborted) return { status: 'unknown', reason: 'vision_aborted' };
+    if (visionRes?.ok) {
+      if (visionRes.parsedJson && typeof visionRes.parsedJson === 'object' && !Array.isArray(visionRes.parsedJson)) {
+        const parsedVerdict = parseVlmPostureVerdict(JSON.stringify(visionRes.parsedJson));
+        if (parsedVerdict.status !== 'unknown' || !visionRes.text) return parsedVerdict;
       }
-
-      if (visionRes?.ok) {
-        if (visionRes.parsedJson && typeof visionRes.parsedJson === 'object' && !Array.isArray(visionRes.parsedJson)) {
-          const parsedVerdict = parseVlmPostureVerdict(JSON.stringify(visionRes.parsedJson));
-          if (parsedVerdict.status !== 'unknown' || !visionRes.text) {
-            return parsedVerdict;
-          }
-        }
-        return parseVlmPostureVerdict(visionRes.text || '');
-      }
-
-      const status = Number(visionRes?.status || 0);
-      const code = String(visionRes?.code || '').trim();
-      const isGovernanceBlock = code === 'CAPABILITY_RATE_LIMITED' || code === 'CAPABILITY_BUDGET_EXCEEDED';
-      const canFallbackToLegacy = !isGovernanceBlock && (
-        code === 'VISION_NOT_CONFIGURED'
-        || status === 404
-        || status === 405
-        || status === 501
-      );
-
-      if (!canFallbackToLegacy) {
-        const reason = code || `vision_http_${status || 'error'}`;
-        logger?.warn?.(`[stackchan-gateway] homework vision analyze failed (${status || 'network'}): ${reason}${visionRes?.error ? ` - ${visionRes.error}` : ''}`);
-        return { status: 'unknown', reason };
-      }
-      visionUnconfigured = true;
+      return parseVlmPostureVerdict(visionRes.text || '');
     }
 
-    if (typeof hubClient?.uploadAttachment !== 'function' || typeof hubClient?.sendTurn !== 'function') {
-      return { status: 'unknown', reason: visionUnconfigured ? 'vision_not_configured' : 'vlm_unavailable' };
+    const status = Number(visionRes?.status || 0);
+    const code = String(visionRes?.code || '').trim();
+    const governanceBlock = code === 'CAPABILITY_RATE_LIMITED' || code === 'CAPABILITY_BUDGET_EXCEEDED';
+    if (!governanceBlock && (code === 'VISION_NOT_CONFIGURED' || code === 'HUB_NOT_CONFIGURED' || [404, 405, 501].includes(status))) {
+      return { status: 'unknown', reason: 'vision_not_configured' };
     }
-    const resolved = await resolveTargetSession();
-    if (!resolved?.ok || !resolved.sessionId) return { status: 'unknown', reason: 'no_session' };
-    const cb = typeof sessionRouter?.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-    const attachment = await hubClient.uploadAttachment(resolved.sessionId, {
-      buffer: jpegBuffer,
-      filename: `homework-check-${Date.now()}.jpg`,
-      mime: 'image/jpeg',
-    });
-    const { turnId } = await hubClient.sendTurn(resolved.sessionId, {
-      prompt,
-      attachments: [attachment],
-      executionMode: 'no_tools',
-      ...(cb?.model ? { model: cb.model } : {}),
-      ...(cb?.reasoningEffort ? { reasoningEffort: cb.reasoningEffort } : {}),
-    });
-    if (!turnId || typeof hubClient?.waitForTurnReply !== 'function') {
-      return { status: 'unknown', reason: 'no_turn' };
-    }
-    const reply = await hubClient.waitForTurnReply(resolved.sessionId, turnId, { timeoutMs: 15_000 });
-    return parseVlmPostureVerdict(reply?.content || '');
+    const reason = code || `vision_http_${status || 'error'}`;
+    logger?.warn?.(`[stackchan-gateway] homework vision analyze failed (${status || 'network'}): ${reason}`);
+    return { status: 'unknown', reason };
   }
 
   async function postParentSummary(summaryText, snapshot) {
@@ -164,8 +138,7 @@ export function createGatewayHomeworkIntegration({
   }
 
   const hasVlm = typeof options.verifyHomeworkWithVlm === 'function'
-    || typeof hubClient?.analyzeVision === 'function'
-    || (typeof hubClient?.uploadAttachment === 'function' && typeof hubClient?.sendTurn === 'function');
+    || typeof hubClient?.analyzeVision === 'function';
 
   const slouchPreAlertVlmVerify = options.slouchPreAlertVlmVerify
     ?? (String(env.STACKCHAN_HOMEWORK_SLOUCH_VLM_VERIFY ?? '').trim().toLowerCase() !== 'false');
@@ -192,6 +165,7 @@ export function createGatewayHomeworkIntegration({
     ...(options.homework && typeof options.homework === 'object' ? options.homework : {}),
     logger,
   });
+  const getState = () => ({ ...controller.getState(), captureDiagnostic });
 
   async function startHomework(opts = {}) {
     if (typeof unbindWerewolf === 'function') unbindWerewolf();
@@ -240,7 +214,7 @@ export function createGatewayHomeworkIntegration({
 
   async function handleHttpControl(method, pathname, body) {
     if (method === 'GET' && pathname === '/control/homework') {
-      return { handled: true, result: { ok: true, ...controller.getState() } };
+      return { handled: true, result: { ok: true, ...getState() } };
     }
     if (method === 'POST' && pathname === '/control/homework/start') {
       return { handled: true, result: await startHomework(body || {}) };
@@ -263,7 +237,7 @@ export function createGatewayHomeworkIntegration({
     controller,
     postureDetector,
     isActive: () => controller.isActive(),
-    getState: () => controller.getState(),
+    getState,
     getPromptHint: () => controller.getPromptHint(),
     recordQuestion: (q) => controller.recordQuestion(q),
     startHomework,

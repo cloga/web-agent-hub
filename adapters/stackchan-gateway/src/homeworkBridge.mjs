@@ -228,11 +228,12 @@ export function createHomeworkController({
     pendingVlmConfirm: '', pendingVlmConfirmAt: -Infinity,
     questions: [], questionKeys: new Set(),
     postureHistory: [], goodSamples: 0, totalSamples: 0,
-    streakKind: '', streakCount: 0, amberWarnedForSlouch: false, focusPaused: false, lastSummary: '', samplingInFlight: false,
+    streakKind: '', streakCount: 0, amberWarnedForSlouch: false, focusPaused: false, lastSummary: '',
   });
 
   const st = makeBlankState();
   let sessionEpoch = 0, sessionAbort = null, calibrationAbort = null, activeSpeechAbort = null, phaseTimer = null, monitorTimer = null;
+  let monitorAbort = null;
 
   const canUseLocalOnnx = () => Boolean(postureDetector?.available) && typeof postureDetector?.analyzeFrame === 'function' && typeof captureFrame === 'function';
   const canUseVlm = () => typeof verifyWithVlm === 'function' && typeof captureFrame === 'function';
@@ -262,7 +263,11 @@ export function createHomeworkController({
   const abortActiveSpeech = () => { if (activeSpeechAbort) { activeSpeechAbort.abort(); activeSpeechAbort = null; } };
   const abortCalibration = () => { if (calibrationAbort) { calibrationAbort.abort(); calibrationAbort = null; } };
   const clearPhaseTimer = () => { if (phaseTimer) { clearInterval(phaseTimer); phaseTimer = null; } };
-  const clearMonitorTimer = () => { if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; } };
+  const abortMonitorSample = () => { monitorAbort?.abort(); monitorAbort = null; };
+  const clearMonitorTimer = () => {
+    if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
+    abortMonitorSample();
+  };
   const clearTimers = () => { clearPhaseTimer(); clearMonitorTimer(); };
   const resetStreaks = () => { st.streakKind = ''; st.streakCount = 0; st.amberWarnedForSlouch = false; st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity; };
   const teardownTimersAndAborts = () => { clearTimers(); abortCalibration(); abortActiveSpeech(); if (sessionAbort) { sessionAbort.abort(); sessionAbort = null; } };
@@ -315,7 +320,7 @@ export function createHomeworkController({
     safeSetLed(led); startPhaseTimer(); notifyState();
   }
   function enterIdleState() {
-    Object.assign(st, { phase: 'idle', postureStatus: 'idle', phaseStartedAt: 0, phaseEndsAt: 0, pausedRemainingMs: 0, pausedFromPhase: '', focusSegmentStartedAt: 0, bannerText: '', bannerTone: 'info', focusPaused: false, samplingInFlight: false });
+    Object.assign(st, { phase: 'idle', postureStatus: 'idle', phaseStartedAt: 0, phaseEndsAt: 0, pausedRemainingMs: 0, pausedFromPhase: '', focusSegmentStartedAt: 0, bannerText: '', bannerTone: 'info', focusPaused: false });
     resetStreaks();
   }
   function checkPhaseTick() {
@@ -352,7 +357,7 @@ export function createHomeworkController({
         for (let i = 0; i < cfg.calFrames; i += 1) {
           if (stepMs > 0) await sleepAbortable(stepMs, calSignal);
           if (aborted()) return { completed: false, nextBaseline: null };
-          const jpeg = await safeCaptureFrame({ fresh: true });
+          const jpeg = await safeCaptureFrame({ fresh: true, signal: calSignal });
           if (aborted()) return { completed: false, nextBaseline: null };
           if (!jpeg) continue;
           try {
@@ -475,37 +480,40 @@ export function createHomeworkController({
     return { action: cooldownOk ? 'suppressed_focus_paused' : 'suppressed_cooldown' };
   }
 
-  async function runVlmCheck(jpeg, localHint, epoch, { swallowError = false } = {}) {
+  async function runVlmCheck(jpeg, localHint, signal, { swallowError = false } = {}) {
     const ts = now();
     st.lastVlmCallAt = ts;
     st.lastVlmAuditAt = ts;
     try {
-      const raw = await verifyWithVlm(jpeg, { baselineNote: formatBaselineNote(st.baseline), strictness: st.strictness, localHint });
-      return (epoch === sessionEpoch && st.phase === 'focus') ? parseVlmPostureVerdict(raw) : null;
+      const raw = await verifyWithVlm(jpeg, { baselineNote: formatBaselineNote(st.baseline), strictness: st.strictness, localHint, signal });
+      return signal.aborted ? null : parseVlmPostureVerdict(raw);
     } catch (err) {
+      if (signal.aborted) return null;
       if (!swallowError) throw err;
-      if (epoch === sessionEpoch) logger?.warn?.('[homeworkBridge] VLM verification error (falling back to local ONNX):', err?.message || err);
-      return (epoch === sessionEpoch && st.phase === 'focus') ? { status: 'unknown', reason: 'vlm_error' } : null;
+      logger?.warn?.('[homeworkBridge] VLM verification error (falling back to local ONNX):', err?.message || err);
+      return { status: 'unknown', reason: 'vlm_error' };
     }
   }
 
   async function runMonitorSample() {
-    if (st.phase !== 'focus' || st.focusPaused || st.samplingInFlight) {
+    if (st.phase !== 'focus' || st.focusPaused || monitorAbort) {
       return { skipped: true, reason: st.phase !== 'focus' ? 'not_focus' : (st.focusPaused ? 'focus_paused' : 'in_flight') };
     }
     const mode = resolveDetectionMode();
     if (mode === 'timer_only') return { skipped: true, reason: 'timer_only' };
     const epoch = sessionEpoch;
-    st.samplingInFlight = true;
+    const sampleAbort = new AbortController();
+    const { signal } = sampleAbort;
+    monitorAbort = sampleAbort;
     try {
-      const jpeg = await safeCaptureFrame();
-      if (epoch !== sessionEpoch || st.phase !== 'focus' || !jpeg) return { skipped: true, reason: !jpeg ? 'no_frame' : 'stale' };
+      const jpeg = await safeCaptureFrame({ signal });
+      if (signal.aborted || !jpeg) return { skipped: true, reason: signal.aborted ? 'stale' : 'no_frame' };
       let status = 'unknown', source = mode === 'local_onnx' ? 'onnx' : 'vlm', reason = '';
       let vlmThrottled = false, vlmAudit = false, vlmConfirmedSlouch = false;
 
       if (mode === 'local_onnx') {
         const localRes = await postureDetector.analyzeFrame(jpeg, { baseline: st.baseline, strictness: st.strictness });
-        if (epoch !== sessionEpoch || st.phase !== 'focus') return { skipped: true, reason: 'stale' };
+        if (signal.aborted) return { skipped: true, reason: 'stale' };
         if (localRes?.ok === false && localRes?.needsVlmVerify !== true) {
           return { skipped: false, status: 'unknown', source: 'onnx', reason: String(localRes.reason || '') };
         }
@@ -513,7 +521,7 @@ export function createHomeworkController({
         if (localRes?.needsVlmVerify === true) {
           if (typeof verifyWithVlm === 'function') {
             if (canCallVlmNow) {
-              const verdict = await runVlmCheck(jpeg, String(localRes.reason || localRes.status || 'distracted_suspect'), epoch);
+              const verdict = await runVlmCheck(jpeg, String(localRes.reason || localRes.status || 'distracted_suspect'), signal);
               if (!verdict) return { skipped: true, reason: 'stale' };
               ({ status, reason } = verdict);
               source = 'onnx+vlm';
@@ -536,7 +544,7 @@ export function createHomeworkController({
           if (shouldHoldForPendingVlm) {
             if (canCallVlmNow) {
               const hint = `periodic_audit_confirm:${st.pendingVlmConfirm}（请复核孩子当前是否仍在玩手机/玩具/走神或姿态异常）`;
-              const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+              const verdict = await runVlmCheck(jpeg, hint, signal, { swallowError: true });
               if (!verdict) return { skipped: true, reason: 'stale' };
               vlmAudit = true;
               if (verdict.status !== 'unknown') { status = verdict.status; reason = verdict.reason || reason; source = 'onnx+vlm'; }
@@ -555,7 +563,7 @@ export function createHomeworkController({
             if (aboutToSpeakSlouch) {
               if (canCallVlmNow) {
                 const hint = `slouching_pre_alert:${reason || 'slouching'}（本地骨架初筛疑似趴桌，请重点区分明显趴桌与正常低头写字/画画）`;
-                const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+                const verdict = await runVlmCheck(jpeg, hint, signal, { swallowError: true });
                 if (!verdict) return { skipped: true, reason: 'stale' };
                 if (verdict.status !== 'unknown') {
                   status = verdict.status;
@@ -572,7 +580,7 @@ export function createHomeworkController({
             if (status === 'focused' && typeof verifyWithVlm === 'function'
               && cfg.vlmAuditInterval > 0 && (ts - st.lastVlmAuditAt >= cfg.vlmAuditInterval) && canCallVlmNow) {
               const hint = 'periodic_focus_audit（本地骨架姿态正常，请重点检查桌面和手中是否在看手机/平板/玩具/课外书）';
-              const verdict = await runVlmCheck(jpeg, hint, epoch, { swallowError: true });
+              const verdict = await runVlmCheck(jpeg, hint, signal, { swallowError: true });
               if (!verdict) return { skipped: true, reason: 'stale' };
               vlmAudit = true;
               if (verdict.status !== 'unknown') { status = verdict.status; reason = verdict.reason || reason; source = 'onnx+vlm'; }
@@ -580,7 +588,7 @@ export function createHomeworkController({
           }
         }
       } else {
-        const verdict = await runVlmCheck(jpeg, '', epoch);
+        const verdict = await runVlmCheck(jpeg, '', signal);
         if (!verdict) return { skipped: true, reason: 'stale' };
         ({ status, reason } = verdict);
       }
@@ -592,17 +600,18 @@ export function createHomeworkController({
       if (status === 'focused') st.goodSamples += 1;
       const effectiveDebounce = vlmConfirmedSlouch ? cfg.debounceLocal : (source === 'onnx' ? cfg.debounceLocal : cfg.debounceVlm);
       const feedback = await applyPostureFeedback({ status, effectiveDebounce, epoch });
-      if (source === 'onnx+vlm' && (feedback.action === 'debouncing' || feedback.action === 'tier1_visual') && (status === 'distracted' || status === 'slouching' || status === 'away')) {
+      if (!signal.aborted && source === 'onnx+vlm' && (feedback.action === 'debouncing' || feedback.action === 'tier1_visual') && (status === 'distracted' || status === 'slouching' || status === 'away')) {
         st.pendingVlmConfirm = status; st.pendingVlmConfirmAt = now();
       } else {
         st.pendingVlmConfirm = ''; st.pendingVlmConfirmAt = -Infinity;
       }
       return { skipped: false, status, source, reason, ...(vlmAudit ? { vlmAudit } : {}), ...(vlmConfirmedSlouch ? { vlmConfirmedSlouch } : {}), ...feedback };
     } catch (err) {
-      if (epoch === sessionEpoch) logger?.warn?.('[homeworkBridge] runMonitorSample failed:', err?.message || err);
+      if (signal.aborted) return { skipped: true, reason: 'stale' };
+      logger?.warn?.('[homeworkBridge] runMonitorSample failed:', err?.message || err);
       return { skipped: true, reason: 'error', error: err?.message || String(err) };
     } finally {
-      st.samplingInFlight = false;
+      if (monitorAbort === sampleAbort) monitorAbort = null;
     }
   }
 
@@ -625,7 +634,7 @@ export function createHomeworkController({
     const next = Boolean(paused);
     if (next === st.focusPaused) return;
     st.focusPaused = next;
-    if (st.focusPaused) abortActiveSpeech();
+    if (st.focusPaused) { abortActiveSpeech(); abortMonitorSample(); }
     else if (isActive() && st.phase !== 'paused') safeSetLed(currentPhaseLed());
     if (isActive()) notifyState();
   }

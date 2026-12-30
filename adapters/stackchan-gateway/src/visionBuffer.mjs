@@ -195,11 +195,17 @@ export function createVisionRingBuffer({
     totalBytes = 0;
   };
 
-  const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000, deviceId = '', signal = null } = {}) => {
-    const check = () => sampleFrames({ seconds, maxFrames: limit }).filter((f) => f.ts >= sinceTs);
+  const pushTransient = (data, { deviceId, key }) => {
+    if (!Buffer.isBuffer(data) || !data.length || data.length > maxTotalBytes) return;
+    const frame = { ts: now(), data, size: data.length, meta: { deviceId } };
+    for (const notify of waiters) notify(frame, key);
+  };
+
+  const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000, deviceId = '', signal = null, transientKey = '' } = {}) => {
+    const check = () => transientKey ? [] : sampleFrames({ seconds, maxFrames: limit }).filter((f) => f.ts >= sinceTs);
+    if (signal?.aborted) return Promise.resolve([]);
     const immediate = check();
     if (immediate.length > 0) return Promise.resolve(immediate);
-    if (signal?.aborted) return Promise.resolve([]);
     return new Promise((resolve) => {
       let settled = false;
       let timer = null;
@@ -212,7 +218,11 @@ export function createVisionRingBuffer({
         signal?.removeEventListener?.('abort', onAbort);
         resolve(found);
       };
-      const onPush = () => {
+      const onPush = (transient, key) => {
+        if (transient || transientKey) {
+          if (transient && key === transientKey && deviceId === transient.meta.deviceId && transient.ts >= sinceTs) done([transient]);
+          return;
+        }
         const fresh = check();
         if (fresh.length > 0) done(fresh);
       };
@@ -227,6 +237,7 @@ export function createVisionRingBuffer({
 
   return {
     push,
+    pushTransient,
     sampleFrames,
     waitForFrame,
     cancelWaiters,

@@ -262,11 +262,13 @@ test('buildGatewayBundle registers all Homework Companion runtime modules', () =
   assert.ok(bundle.sha256);
 });
 
-test('Homework Mode on MCP device emits zero set_head_angles, preserves LEDs, requests fresh calibration photos, and omits hardcoded reasoningEffort:none', async (t) => {
+test('Homework Mode silently captures fresh calibration frames, preserves LEDs and leaves the public camera unchanged', async (t) => {
   const sentTurns = [];
   const uploadedAttachments = [];
-  let photoReqs = 0;
+  let postureChecks = 0;
+  let captureRequests = 0;
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const publicJpeg = Buffer.from([0xff, 0xd8, 0xff, 0x01, 0xff, 0xd9]);
 
   const gateway = createStackChanGateway({
     host: '127.0.0.1',
@@ -294,6 +296,10 @@ test('Homework Mode on MCP device emits zero set_head_angles, preserves LEDs, re
     },
     homework: { calibrationDelayMs: 20, calibrationFrames: 2, localCheckIntervalMs: 40, vlmCheckIntervalMs: 10, tickIntervalMs: 60_000 },
     hubClient: {
+      async analyzeVision() {
+        postureChecks += 1;
+        return { ok: true, parsedJson: { status: 'focused', reason: 'reading' } };
+      },
       async uploadAttachment(sessionId, att) {
         uploadedAttachments.push({ sessionId, filename: att.filename });
         return { attachmentId: `att_${uploadedAttachments.length}` };
@@ -341,21 +347,22 @@ test('Homework Mode on MCP device emits zero set_head_angles, preserves LEDs, re
   dev.sendJson({ type: 'hello', version: 2, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
   await dev.waitForJson((m) => m.type === 'hello');
 
-  // Seed a stale frame in visionBuffer (<4s old) before calibration to verify calibration skips cache and triggers fresh MCP photo
+  // A recent public frame may be reused by the monitor, but never by calibration.
   await fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
     method: 'POST',
     headers: { 'Content-Type': 'image/jpeg', 'device-id': 'hw-mcp-robot' },
-    body: fakeJpeg,
+    body: publicJpeg,
   });
 
-  // Auto-respond to self.camera.take_photo MCP tool calls by uploading a fresh JPEG frame
+  // Also respond to the old shutter command so the regression fails on the command, not a timeout.
   const respondToPhotos = setInterval(() => {
-    const reqs = dev.messages.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.camera.take_photo');
-    while (photoReqs < reqs.length) {
-      photoReqs += 1;
+    const reqs = dev.messages.filter((m) => m.payload?.method === 'tools/call'
+      && (m.payload.params.name === 'self.camera.take_photo' || (m.payload.params.name === 'self.camera.set_stream' && m.payload.params.arguments.enabled)));
+    while (captureRequests < reqs.length) {
+      const stream = reqs[captureRequests++].payload.params.name === 'self.camera.set_stream';
       void fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
         method: 'POST',
-        headers: { 'Content-Type': 'image/jpeg', 'device-id': 'hw-mcp-robot' },
+        headers: { 'Content-Type': 'image/jpeg', 'device-id': 'hw-mcp-robot', ...(stream ? { 'X-Stream-Frame': '1' } : {}) },
         body: fakeJpeg,
       });
     }
@@ -367,12 +374,14 @@ test('Homework Mode on MCP device emits zero set_head_angles, preserves LEDs, re
 
   // Wait for calibration + opening speech + 1 local->VLM escalation check to run
   await new Promise((r) => setTimeout(r, 120));
-  assert.equal(photoReqs, 2, '2-frame calibration must bypass 4s visionBuffer cache and request 2 fresh MCP photos');
-  assert.ok(uploadedAttachments.length >= 1, 'distracted_suspect escalation must call default verifyWithVlm');
-  assert.ok(sentTurns.length >= 1, 'default verifyWithVlm must invoke hubClient.sendTurn');
-  assert.equal('reasoningEffort' in sentTurns[0], false, 'verifyWithVlm must NOT hardcode reasoningEffort:none when binding leaves it unset');
-
   const mcpCallsAfterStart = dev.messages.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call');
+  assert.equal(mcpCallsAfterStart.some((m) => m.payload.params.name === 'self.camera.take_photo'), false, 'calibration must not trigger the shutter');
+  assert.deepEqual(mcpCallsAfterStart.filter((m) => m.payload.params.name === 'self.camera.set_stream').map((m) => m.payload.params.arguments.enabled),
+    [true, false, true, false], '2-frame calibration must bypass cache and release each stream');
+  assert.ok(postureChecks > 0, 'local escalation must use stateless vision');
+  assert.equal(uploadedAttachments.length, 0);
+  assert.equal(sentTurns.length, 0);
+  assert.equal(gateway.getStatus().visionStats.count, 1, 'only the ordinary camera frame is available to chat and Stage');
   assert.equal(mcpCallsAfterStart.some((m) => m.payload.params.name === 'self.robot.set_head_angles'), false, 'startHomework must emit ZERO set_head_angles');
   const ledsAfterStart = mcpCallsAfterStart.filter((m) => m.payload.params.name === 'self.robot.set_led_color').map((m) => m.payload.params.arguments);
   assert.deepEqual(ledsAfterStart.at(-1), { red: 0, green: 96, blue: 56 }, 'focus LED must NOT be extinguished to {0,0,0} after opening cue');
@@ -653,7 +662,7 @@ test('homeworkWiring uses stateless hubClient.analyzeVision with zero uploadAtta
   assert.equal(visionOnly.getState().detectionMode, 'vlm_only');
 });
 
-test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy chat turn, and blocks fallback on 429 CAPABILITY_BUDGET_EXCEEDED', async (t) => {
+test('homeworkWiring never falls back to chat uploads when stateless vision is unavailable or blocked', async (t) => {
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
   const warnings = [];
   let uploadCalls = 0;
@@ -681,18 +690,21 @@ test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy ch
 
   await integration.startHomework();
 
-  // 1. 503 VISION_NOT_CONFIGURED falls back cleanly to legacy uploadAttachment + sendTurn
-  const res503 = await integration.controller.runMonitorSample();
-  assert.equal(res503.status, 'slouching');
-  assert.equal(uploadCalls, 1);
-  assert.equal(sendTurnCalls, 1);
+  for (const unavailable of [nextVisionRes, ...[404, 405, 501].map((status) => ({ ok: false, status }))]) {
+    nextVisionRes = unavailable;
+    const result = await integration.controller.runMonitorSample();
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.reason, 'vision_not_configured');
+    assert.equal(uploadCalls, 0);
+    assert.equal(sendTurnCalls, 0);
+  }
 
   // 2. 429 CAPABILITY_BUDGET_EXCEEDED returns unknown WITHOUT falling back to legacy chat turns
   nextVisionRes = { ok: false, status: 429, code: 'CAPABILITY_BUDGET_EXCEEDED', error: 'Monthly vision budget exceeded' };
   const res429 = await integration.controller.runMonitorSample();
   assert.equal(res429.status, 'unknown');
-  assert.equal(uploadCalls, 1, '429 budget block must NOT bypass governance by falling back to uploadAttachment');
-  assert.equal(sendTurnCalls, 1, '429 budget block must NOT bypass governance by falling back to sendTurn');
+  assert.equal(uploadCalls, 0);
+  assert.equal(sendTurnCalls, 0);
   assert.ok(warnings.some((w) => w.includes('CAPABILITY_BUDGET_EXCEEDED')));
 
   // 2b. Transient/Vault 503 errors (VAULT_READ_FAILED, VAULT_DECRYPT_FAILED, generic 503) MUST NOT pollute chat history via legacy fallback
@@ -704,12 +716,11 @@ test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy ch
     nextVisionRes = nonFallback503;
     const resTransient = await integration.controller.runMonitorSample();
     assert.equal(resTransient.status, 'unknown');
-    assert.equal(uploadCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to uploadAttachment`);
-    assert.equal(sendTurnCalls, 1, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to sendTurn`);
+    assert.equal(uploadCalls, 0, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to uploadAttachment`);
+    assert.equal(sendTurnCalls, 0, `503 (${nonFallback503.code || 'generic'}) must NOT fall back to sendTurn`);
   }
 
-  // 3. 503 VISION_NOT_CONFIGURED without legacy uploadAttachment/sendTurn returns unknown cleanly without crashing
-  const noLegacy = createGatewayHomeworkIntegration({
+  const noVision = createGatewayHomeworkIntegration({
     options: {
       onnxPosture: false,
       captureHomeworkFrame: async () => fakeJpeg,
@@ -718,14 +729,15 @@ test('homeworkWiring degrades smoothly on 503 VISION_NOT_CONFIGURED to legacy ch
     },
     speak: async () => {},
     hubClient: {
-      async analyzeVision() { return { ok: false, status: 503, code: 'VISION_NOT_CONFIGURED', error: 'not configured' }; },
+      async uploadAttachment() { assert.fail('no attachment fallback'); },
+      async sendTurn() { assert.fail('no chat fallback'); },
     },
     logger: { info() {}, log() {}, warn() {}, error() {} },
   });
-  t.after(() => noLegacy.destroy());
-  await noLegacy.startHomework();
-  const resNoLegacy = await noLegacy.controller.runMonitorSample();
-  assert.equal(resNoLegacy.status, 'unknown');
+  t.after(() => noVision.destroy());
+  await noVision.startHomework();
+  assert.equal(noVision.getState().detectionMode, 'timer_only');
+  assert.equal((await noVision.controller.runMonitorSample()).reason, 'timer_only');
 });
 
 test('homeworkWiring wires STACKCHAN_HOMEWORK_SLOUCH_VLM_VERIFY and STACKCHAN_HOMEWORK_VLM_AUDIT_MS env controls (#1240)', async (t) => {

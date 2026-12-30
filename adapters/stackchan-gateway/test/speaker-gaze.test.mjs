@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createSilentCamera } from '../src/silentCamera.mjs';
+import { createVisionRingBuffer } from '../src/visionBuffer.mjs';
 import {
   DEFAULT_GAZE_PITCH,
   DEFAULT_IDLE_PITCH,
@@ -303,53 +305,42 @@ test('createSpeakerGazeController: idlePitch=0, explicit pan/tilt when disabled,
   assert.equal(zeroMoves.length, 1);
 });
 
-test('createSpeakerGazeController: silent camera stream capture avoids take_photo preview, always stops on exit, and preserves active viewer stream', async () => {
-  const moves = [];
+test('silent speaker gaze and homework share a stream, cancel independently and never request a photo', async () => {
   const streamCalls = [];
-  let photoCalls = 0;
-  let viewerStreaming = false;
-  let returnEmpty = false;
-
+  const dev = { id: 'dev-silent', mcpSupported: true, conn: { readyState: 'open' } };
+  const cam = createSilentCamera({
+    devices: new Map([[dev.id, dev]]),
+    visionBuffer: createVisionRingBuffer(),
+    hardwareCtrl: { setCameraStream: (args) => { streamCalls.push(args); return { deviceCount: 1 }; } },
+  });
   const ctrl = createSpeakerGazeController({
-    moveHead: (cmd) => moves.push(cmd),
-    requestMcpPhoto: () => { photoCalls += 1; return true; },
-    setCameraStream: (args) => { streamCalls.push(args); return { ok: true, deviceCount: 1 }; },
-    isCameraStreaming: () => viewerStreaming,
-    waitForFrame: async () => (returnEmpty ? [] : [{ data: Buffer.from([0xff, 0xd8, 0xff]) }]),
+    requestMcpPhoto: () => assert.fail('silent gaze must not request a photo'),
+    captureSilentFrame: cam.captureFrame,
     decodeJpeg: async () => makeRgbFrame(64, 48, [{ x: 0.72, y: 0.1, w: 0.2, h: 0.22 }]),
     scanCooldownMs: 0,
   });
 
-  const dev = { id: 'dev-silent', mcpSupported: true, conn: { readyState: 'open' } };
+  const inspect = ctrl.trackSpeakerVisually(dev);
+  const signal = new AbortController();
+  const homework = cam.captureFrame(dev, { signal: signal.signal });
+  signal.abort();
+  assert.equal((await homework).reason, 'capture_cancelled');
+  assert.deepEqual(streamCalls.map((call) => call.enabled), [true], 'homework cancellation must not stop gaze');
 
-  // 1. When no viewer stream is active: starts silent stream, grabs 1 frame, stops stream, never calls take_photo
-  const res1 = await ctrl.trackSpeakerVisually(dev);
-  assert.equal(res1.ok, true);
-  assert.equal(res1.found, true);
-  assert.equal(photoCalls, 0);
-  assert.equal(streamCalls.length, 2);
-  assert.equal(streamCalls[0].enabled, true);
-  assert.equal(streamCalls[0].deviceId, 'dev-silent');
-  assert.equal(streamCalls[1].enabled, false);
-  assert.equal(streamCalls[1].deviceId, 'dev-silent');
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff]);
+  const nextHomework = cam.captureFrame(dev);
+  assert.equal(cam.routeUpload(Buffer.from([0xff, 0xd8, 0x10]), { deviceId: 'another-robot', isStreamFrame: true }), false);
+  cam.routeUpload(jpeg, { deviceId: dev.id, isStreamFrame: true });
+  assert.deepEqual((await nextHomework).jpeg, jpeg);
+  assert.equal((await inspect).found, true);
+  assert.deepEqual(streamCalls.map((call) => [call.deviceId, call.enabled]), [[dev.id, true], [dev.id, false]]);
 
-  // 2. When no frame arrives (timeout/empty): still stops the silent stream cleanly
   streamCalls.length = 0;
-  returnEmpty = true;
-  const res2 = await ctrl.trackSpeakerVisually(dev, { force: true });
-  assert.equal(res2.ok, false);
-  assert.equal(res2.reason, 'no_frame');
-  assert.equal(streamCalls.length, 2);
-  assert.equal(streamCalls[0].enabled, true);
-  assert.equal(streamCalls[1].enabled, false);
+  assert.equal((await cam.captureFrame(dev, { timeoutMs: 200 })).reason, 'silent_capture_timeout');
+  assert.deepEqual(streamCalls.map((call) => call.enabled), [true, false]);
 
-  // 3. When a live viewer stream is already active: reuses incoming frames without toggling firmware stream
-  streamCalls.length = 0;
-  returnEmpty = false;
-  viewerStreaming = true;
-  const res3 = await ctrl.trackSpeakerVisually(dev, { force: true });
-  assert.equal(res3.ok, true);
-  assert.equal(res3.found, true);
-  assert.equal(streamCalls.length, 0);
-  assert.equal(photoCalls, 0);
+  const pending = cam.captureFrame(dev);
+  dev.conn.readyState = 'closed';
+  cam.disconnect(dev);
+  assert.equal((await pending).reason, 'capture_cancelled');
 });
