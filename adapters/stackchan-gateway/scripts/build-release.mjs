@@ -39,6 +39,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/lanPresence.mjs',
   'src/logRing.mjs',
   'src/mcpServer.mjs',
+  'src/networkAlert.mjs',
   'src/onnxPosture.mjs',
   'src/onnxVoiceprint.mjs',
   'src/pipelineMode.mjs',

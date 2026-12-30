@@ -336,6 +336,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
       void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
     }
+    if (speechProvider?.configured) {
+      void Promise.resolve(gateway.warmOfflineAlertCues?.()).catch(() => {});
+    }
   };
 
   if (!config.rollingStandby) {
