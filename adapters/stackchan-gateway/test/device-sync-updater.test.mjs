@@ -1261,8 +1261,13 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
 
       // Once listening stops and turn finishes, deferred one-shot self.reboot fires automatically
       ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
-      await new Promise((r) => setTimeout(r, 60));
-      const rebootCallsAfterTurn = received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot');
+      const rebootDeadline = Date.now() + 2000;
+      let rebootCallsAfterTurn = [];
+      while (Date.now() < rebootDeadline) {
+        rebootCallsAfterTurn = received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot');
+        if (rebootCallsAfterTurn.length >= 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
       assert.equal(rebootCallsAfterTurn.length, 1);
 
       // Subsequent non-command heartbeat update must NOT send a duplicate self.reboot
@@ -1297,10 +1302,16 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       await gw.handleHttpRequest(cloudOtaCheck.req, cloudOtaCheck.res);
       assert.equal(cloudOtaCheck.result().statusCode, 200);
 
-      await new Promise((r) => setTimeout(r, 30));
       const countReboots = () => received.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call' && m.payload?.params?.name === 'self.reboot').length;
+      const waitForReboots = async (expected, timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline && countReboots() < expected) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        assert.equal(countReboots(), expected);
+      };
+      await waitForReboots(2);
       const beforeExtra = countReboots();
-      assert.equal(beforeExtra, 2);
 
       // 5. Abort while listening triggers deferred handoff once device returns to idle
       ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
@@ -1309,8 +1320,7 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       assert.equal(abortDeferred.rebootedDevices, 0);
       assert.equal(abortDeferred.handoffPending, true);
       ws.send(JSON.stringify({ type: 'abort' }));
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(countReboots(), beforeExtra + 1);
+      await waitForReboots(beforeExtra + 1);
 
       // 6. no_speech stop while listening triggers deferred handoff once device returns to idle
       ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
@@ -1319,8 +1329,7 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       assert.equal(noSpeechDeferred.rebootedDevices, 0);
       assert.equal(noSpeechDeferred.handoffPending, true);
       ws.send(JSON.stringify({ type: 'listen', state: 'stop', vadReason: 'no_speech' }));
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(countReboots(), beforeExtra + 2);
+      await waitForReboots(beforeExtra + 2);
 
       // 7. Serving standby 503 on /xiaozhi/ota/ clears pending handoff so subsequent turn end emits NO stale self.reboot
       ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
@@ -1337,10 +1346,12 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       // 8. Active GET /xiaozhi/ota/app.bin download blocks self.reboot until download finishes
       const { Writable } = await import('node:stream');
       let resumeWrite = null;
+      let resolveFirstWrite = null;
+      const firstWriteStarted = new Promise((resolve) => { resolveFirstWrite = resolve; });
       const slowRes = new Writable({
         highWaterMark: 16,
         write(_chunk, _enc, cb) {
-          if (!resumeWrite) { resumeWrite = cb; return; }
+          if (!resumeWrite) { resumeWrite = cb; resolveFirstWrite?.(); return; }
           cb();
         },
       });
@@ -1351,16 +1362,15 @@ test('Standby LAN relay yields /xiaozhi/ota/ with 503 while preserving /xiaozhi/
       getBinReq.headers = { host: '192.168.31.150:18790' };
       getBinReq.socket = { remoteAddress: '192.168.31.81' };
       void gw.handleHttpRequest(getBinReq, slowRes);
-      await new Promise((r) => setTimeout(r, 30));
+      await firstWriteStarted;
       const otaBlocked = gw.setRelayRouting({ selected: false, otaStandby: true, relayMode: 'cloud', tier: 'cloud_selected' }, { triggerHandoffReboot: true });
       assert.equal(otaBlocked.rebootedDevices, 0);
       assert.equal(otaBlocked.handoffPending, true);
       assert.equal(countReboots(), beforeExtra + 2);
       const finishSlow = new Promise((resolve) => slowRes.once('finish', resolve));
-      if (resumeWrite) resumeWrite();
+      resumeWrite();
       await finishSlow;
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(countReboots(), beforeExtra + 3);
+      await waitForReboots(beforeExtra + 3);
 
       // 9. Multiple set_relay_mode commands in one heartbeat batch emit at most 1 self.reboot
       let sentMultiBatch = false;

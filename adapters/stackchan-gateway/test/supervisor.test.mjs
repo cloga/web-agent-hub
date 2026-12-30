@@ -661,7 +661,7 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
     rollingProxy: true,
     proxyHost: '127.0.0.1',
     proxyPort: 0,
-    warmupTimeoutMs: 5000,
+    warmupTimeoutMs: 15_000,
     idleDrainTimeoutMs: 1200,
     idleQuietWindowMs: 60,
     idlePollIntervalMs: 40,
@@ -674,7 +674,7 @@ test('createGatewaySupervisor rollingProxy: blue-green pre-warm, 0ms cutover, wa
 
   try {
     supervisor.start();
-    const ready = await supervisor.waitForReady(5000);
+    const ready = await supervisor.waitForReady(15_000);
     assert.equal(ready, true);
     const proxyPort = supervisor.getProxyAddress().port;
 

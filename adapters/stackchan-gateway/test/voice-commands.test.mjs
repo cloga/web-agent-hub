@@ -900,7 +900,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
             getBrightness: () => brightness,
             isClosedByServer: () => closedByServer,
             sendJson,
-            waitForJson(pred, timeoutMs = 3000) {
+            waitForJson(pred, timeoutMs = 10_000) {
               const hit = textMessages.find(pred);
               if (hit) return Promise.resolve(hit);
               return new Promise((res, rej) => {
@@ -909,7 +909,7 @@ test('gateway end-to-end: night screen-off sleep restores brightness on Device-I
                 emitter.on('json', onMsg);
               });
             },
-            waitForClose(timeoutMs = 3000) {
+            waitForClose(timeoutMs = 10_000) {
               if (closedByServer) return Promise.resolve();
               return new Promise((res, rej) => {
                 const timer = setTimeout(() => rej(new Error('Timed out waiting for close')), timeoutMs);

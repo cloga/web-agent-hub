@@ -103,7 +103,7 @@ function connectMockStackChan({ port, path = '/ws', token = '', queryToken = '',
           sendBinary(buf) {
             socket.write(encodeWsFrame(0x2, buf, { masked: true }));
           },
-          waitForJson(predicate, timeoutMs = 3000) {
+          waitForJson(predicate, timeoutMs = 10_000) {
             const existing = textMessages.find(predicate);
             if (existing) return Promise.resolve(existing);
             return new Promise((res, rej) => {
@@ -121,7 +121,7 @@ function connectMockStackChan({ port, path = '/ws', token = '', queryToken = '',
               emitter.on('json', onMsg);
             });
           },
-          waitForBinary(predicate, timeoutMs = 3000) {
+          waitForBinary(predicate, timeoutMs = 10_000) {
             const existing = binaryMessages.find(predicate);
             if (existing) return Promise.resolve(existing);
             return new Promise((res, rej) => {

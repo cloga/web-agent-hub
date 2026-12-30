@@ -657,22 +657,25 @@ try {
   const runStage4 = async () => {
     await stage(4, 'Copilot worker, StackChan & camera unit tests', async () => {
       workerTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-worker-test-home-'));
-      const runCopilot = () => runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
+      const deviceTests = [
+        ...(fs.existsSync(path.join(root, 'adapters/stackchan-gateway/test')) ? listTests('adapters/stackchan-gateway/test', '.test.mjs') : []),
+        ...(fs.existsSync(path.join(root, 'adapters/camera-device/test')) ? listTests('adapters/camera-device/test', '.test.mjs') : []),
+      ];
+      const stage4TestArgs = runParallel && deviceTests.length
+        ? ['--test', `--test-concurrency=${Math.max(1, Math.floor(testConcurrency / 2))}`]
+        : testArgs;
+      const runCopilot = () => runNode([...stage4TestArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
         ...ciEnv,
         HOME: workerTestHome,
         USERPROFILE: workerTestHome,
         COPILOT_WORKER_REPO_ROOT: '',
         COPILOT_WORKER_RUNTIME_DIR: path.join(workerTestHome, 'runtime'),
       }, 4);
-      const deviceTests = [
-        ...(fs.existsSync(path.join(root, 'adapters/stackchan-gateway/test')) ? listTests('adapters/stackchan-gateway/test', '.test.mjs') : []),
-        ...(fs.existsSync(path.join(root, 'adapters/camera-device/test')) ? listTests('adapters/camera-device/test', '.test.mjs') : []),
-      ];
       if (!deviceTests.length) { await runCopilot(); return; }
       stackchanTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-stackchan-test-home-'));
       const deviceEnv = { ...ciEnv, HOME: stackchanTestHome, USERPROFILE: stackchanTestHome };
       for (const k of Object.keys(deviceEnv)) if (k.toUpperCase().startsWith('STACKCHAN_')) delete deviceEnv[k];
-      const runDevice = () => runNode([...testArgs, ...deviceTests], deviceEnv, 4);
+      const runDevice = () => runNode([...stage4TestArgs, ...deviceTests], deviceEnv, 4);
       if (runParallel) {
         let firstErr = null;
         await Promise.all([runCopilot, runDevice].map(async (run) => {

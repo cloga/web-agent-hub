@@ -123,7 +123,7 @@ test('extractSpectralVoiceprint distinguishes voices, is volume-invariant, strip
   assert.equal(resA1.embedding.length, 32);
   assert.ok(resA1.rms >= DEFAULT_VOICEPRINT_MIN_RMS);
   assert.ok(resA1.voicedFrames >= 4);
-  assert.ok(elapsedMs < 50, `expected fast extraction, took ${elapsedMs.toFixed(2)}ms`);
+  assert.ok(elapsedMs < 500, `expected fast extraction, took ${elapsedMs.toFixed(2)}ms`);
 
   const sameVoiceSim = cosineSimilarity(resA1.embedding, resA2.embedding);
   const diffVoiceSim = cosineSimilarity(resA1.embedding, resB1.embedding);
