@@ -1,18 +1,21 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { normalizeDeviceKind } = require('./deviceCapabilities');
 const {
   sanitizeLanUrl,
   sanitizeDeviceId,
   isLoopbackOrUnspecifiedHostname,
   isPrivateLanHostname,
   isPrivateLanUrl,
-  isStackChanRelayDevice,
+  isEdgeRelayDevice,
 } = require('./deviceRegistry');
 
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/;
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const IPV6_RE = /^[0-9a-f:]{2,45}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const BOARD_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 function parseIpv4Octets(raw) {
   const m = IPV4_RE.exec(String(raw || '').trim());
@@ -165,9 +168,21 @@ function toWebSocketUrl(rawUrl) {
   }
 }
 
+function normalizeSupportedKinds(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((k) => (typeof k === 'string' ? k.trim().toLowerCase() : '')).filter(Boolean);
+}
+
+function matchesEdgeDeviceKind(device, deviceKind = 'stackchan') {
+  if (!device || typeof device !== 'object') return false;
+  const targetKind = normalizeDeviceKind(deviceKind);
+  const supported = normalizeSupportedKinds(device.supportedKinds);
+  if (supported.length > 0) return supported.includes(targetKind);
+  return normalizeDeviceKind(device.kind) === targetKind;
+}
+
 function isStackChanDevice(d) {
-  const kind = String(d?.kind || 'stackchan').trim().toLowerCase();
-  return !kind || kind === 'stackchan';
+  return matchesEdgeDeviceKind(d, 'stackchan');
 }
 
 function sortByRecentSeen(list) {
@@ -237,8 +252,9 @@ function isRelayOnSameNetwork(relay, { clientEgressIp = '', deviceLanIp = '' } =
   return false;
 }
 
-function selectStackChanRelayTarget({
+function selectEdgeRelayTarget({
   devices = [],
+  deviceKind = 'stackchan',
   requestedHostId = '',
   requestedDeviceId = '',
   requestedRelayMode = '',
@@ -246,34 +262,35 @@ function selectStackChanRelayTarget({
   clientEgressIp = '',
   deviceLanIp = '',
 } = {}) {
-  const stackchans = (Array.isArray(devices) ? devices : []).filter(isStackChanDevice);
-  const onlineStackchans = sortByRecentSeen(stackchans.filter((d) => d?.online === true));
-  const onlineLanRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => isPrivateLanUrl(d.lanUrl)));
-  const onlinePublicRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => Boolean(resolveRelayPublicWsUrl(d))));
+  const normalizedKind = normalizeDeviceKind(deviceKind);
+  const kindDevices = (Array.isArray(devices) ? devices : []).filter((d) => matchesEdgeDeviceKind(d, normalizedKind));
+  const onlineDevices = sortByRecentSeen(kindDevices.filter((d) => d?.online === true));
+  const onlineLanRelays = rankOnlineLanRelays(onlineDevices.filter((d) => isPrivateLanUrl(d.lanUrl)));
+  const onlinePublicRelays = rankOnlineLanRelays(onlineDevices.filter((d) => Boolean(resolveRelayPublicWsUrl(d))));
   const onlineExplicitPublicRelays = onlinePublicRelays.filter((d) => Boolean(sanitizePublicUrl(d.publicUrl)));
   const onlineLegacyPublicRelays = onlinePublicRelays.filter((d) => !sanitizePublicUrl(d.publicUrl));
-  const onlineAnyRelays = rankOnlineLanRelays(onlineStackchans.filter((d) => Boolean(resolveRelayLanWsUrl(d) || resolveRelayPublicWsUrl(d))));
+  const onlineAnyRelays = rankOnlineLanRelays(onlineDevices.filter((d) => Boolean(resolveRelayLanWsUrl(d) || resolveRelayPublicWsUrl(d))));
 
   const cleanReqHost = sanitizeDeviceId(requestedHostId);
   const cleanReqDev = sanitizeDeviceId(requestedDeviceId);
-  const sortedStackchans = sortByRecentSeen(stackchans);
-  const canonicalDevices = sortedStackchans.filter((d) => !isStackChanRelayDevice(d));
-  const matchedDevice = cleanReqDev ? stackchans.find((d) => d.deviceId === cleanReqDev) : null;
+  const sortedDevices = sortByRecentSeen(kindDevices);
+  const canonicalDevices = sortedDevices.filter((d) => !isEdgeRelayDevice(d));
+  const matchedDevice = cleanReqDev ? kindDevices.find((d) => d.deviceId === cleanReqDev) : null;
   const hostMatchedDevice = cleanReqHost
-    ? (onlineStackchans.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
-      || sortedStackchans.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
+    ? (onlineDevices.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
+      || sortedDevices.find((d) => d.hostId === cleanReqHost || d.deviceId === cleanReqHost)
       || null)
     : null;
   const boundDevice = matchedDevice?.computeBinding?.hostId
     ? matchedDevice
-    : (canonicalDevices.find((d) => d?.computeBinding?.hostId) || sortedStackchans.find((d) => d?.computeBinding?.hostId));
+    : (canonicalDevices.find((d) => d?.computeBinding?.hostId) || sortedDevices.find((d) => d?.computeBinding?.hostId));
   const targetHostId = cleanReqHost || String(boundDevice?.computeBinding?.hostId || '').trim();
   const preferredRelayHostId = sanitizeDeviceId(
     matchedDevice?.preferredRelayHostId
     || canonicalDevices.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
     || boundDevice?.preferredRelayHostId
-    || onlineStackchans.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
-    || sortedStackchans.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
+    || onlineDevices.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
+    || sortedDevices.find((d) => d?.preferredRelayHostId)?.preferredRelayHostId
     || '',
   );
   const relayMode = normalizeRelayMode(requestedRelayMode)
@@ -281,8 +298,8 @@ function selectStackChanRelayTarget({
     || normalizeRelayMode(canonicalDevices[0]?.relayMode)
     || normalizeRelayMode(hostMatchedDevice?.relayMode)
     || normalizeRelayMode(boundDevice?.relayMode)
-    || normalizeRelayMode(onlineStackchans[0]?.relayMode)
-    || normalizeRelayMode(sortedStackchans[0]?.relayMode)
+    || normalizeRelayMode(onlineDevices[0]?.relayMode)
+    || normalizeRelayMode(sortedDevices[0]?.relayMode)
     || 'lan';
 
   const findByHost = (list, hostOrDevId) => (
@@ -462,7 +479,143 @@ function selectStackChanRelayTarget({
     if (cloudFallback) return cloudFallback;
   }
 
-  return { ok: false, error: 'No online StackChan LAN relay or cloud fallback is available.' };
+  return {
+    ok: false,
+    error: normalizedKind === 'stackchan'
+      ? 'No online StackChan LAN relay or cloud fallback is available.'
+      : `No online ${normalizedKind} LAN relay or cloud fallback is available.`,
+  };
+}
+
+function selectStackChanRelayTarget(opts = {}) {
+  return selectEdgeRelayTarget({ ...opts, deviceKind: 'stackchan' });
+}
+
+function normalizeBoardId(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return BOARD_ID_RE.test(s) ? s : '';
+}
+
+function normalizeOtaChannel(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return s === 'canary' ? 'canary' : 'stable';
+}
+
+function normalizeSha256(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return SHA256_HEX_RE.test(s) ? s : '';
+}
+
+function sanitizeFirmwareUrl(raw) {
+  const clean = sanitizeLanUrl(raw);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    return isLoopbackOrUnspecifiedHostname(parsed.hostname) ? '' : clean;
+  } catch {
+    return '';
+  }
+}
+
+function isPlainRecord(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function pickManifestEntryFromNode(node, channel) {
+  if (!isPlainRecord(node)) return null;
+  if (typeof node.version === 'string' || typeof node.url === 'string' || typeof node.sha256 === 'string') {
+    const entryChannel = node.channel ? normalizeOtaChannel(node.channel) : 'stable';
+    if (entryChannel === 'canary' && channel !== 'canary') return null;
+    return node;
+  }
+  if (channel === 'canary' && isPlainRecord(node.canary)) return node.canary;
+  if (isPlainRecord(node.stable)) return node.stable;
+  return null;
+}
+
+function lookupEdgeManifestEntry(manifests, { deviceClass, board, channel }) {
+  if (Array.isArray(manifests)) {
+    const matches = manifests.filter((item) => {
+      if (!isPlainRecord(item)) return false;
+      const itemClass = normalizeDeviceKind(item.deviceClass || item.device_class || '');
+      if (itemClass !== deviceClass) return false;
+      const itemBoard = normalizeBoardId(item.board);
+      if (board && itemBoard && itemBoard !== board) return false;
+      if (!board && itemBoard) return false;
+      const itemChannel = item.channel ? normalizeOtaChannel(item.channel) : 'stable';
+      return itemChannel === channel || (channel === 'canary' && itemChannel === 'stable');
+    });
+    matches.sort((a, b) => {
+      const score = (m) => (normalizeBoardId(m.board) === board ? 2 : 0) + ((m.channel ? normalizeOtaChannel(m.channel) : 'stable') === channel ? 1 : 0);
+      return score(b) - score(a);
+    });
+    return matches[0] || null;
+  }
+  if (!isPlainRecord(manifests)) return null;
+  if (board) {
+    for (const key of [`${deviceClass}/${board}/${channel}`, `${deviceClass}/${board}`, `${deviceClass}:${board}`]) {
+      const hit = pickManifestEntryFromNode(manifests[key], channel);
+      if (hit) return hit;
+    }
+  }
+  const classNode = manifests[deviceClass];
+  if (isPlainRecord(classNode)) {
+    if (board && isPlainRecord(classNode[board])) {
+      const boardHit = pickManifestEntryFromNode(classNode[board], channel);
+      if (boardHit) return boardHit;
+    }
+    const classHit = pickManifestEntryFromNode(classNode, channel);
+    if (classHit) return classHit;
+  }
+  return null;
+}
+
+function validateEdgeFirmwareEntry(entry, { fallbackUrl = '' } = {}) {
+  if (!isPlainRecord(entry)) return { version: '0.0.0', url: '' };
+  const rawUrl = typeof entry.url === 'string' && entry.url.trim() ? entry.url.trim() : fallbackUrl;
+  const version = String(entry.version || '').trim().slice(0, 40) || '0.0.0';
+  const sha256 = normalizeSha256(entry.sha256);
+  const url = sanitizeFirmwareUrl(rawUrl);
+  const forceVal = entry.force;
+  const force = forceVal === true || forceVal === 1 || String(forceVal || '').trim().toLowerCase() === 'true' || String(forceVal || '').trim() === '1';
+  if (rawUrl) {
+    if (!url || !sha256) return { version: '0.0.0', url: '' };
+    return { version, url, sha256, ...(force ? { force: 1 } : {}) };
+  }
+  return { version, url: '' };
+}
+
+function lookupCachedEdgeFirmware(cachedFirmware, { deviceClass, board, channel }) {
+  if (!isPlainRecord(cachedFirmware)) return null;
+  if (isPlainRecord(cachedFirmware.byTarget)) {
+    const hit = lookupEdgeManifestEntry(cachedFirmware.byTarget, { deviceClass, board, channel });
+    if (hit) return hit;
+  }
+  const nestedHit = lookupEdgeManifestEntry(cachedFirmware, { deviceClass, board, channel });
+  if (nestedHit) return nestedHit;
+  if (cachedFirmware.deviceClass && normalizeDeviceKind(cachedFirmware.deviceClass) === deviceClass) {
+    const cachedBoard = normalizeBoardId(cachedFirmware.board);
+    if (!board || !cachedBoard || cachedBoard === board) return cachedFirmware;
+  }
+  return null;
+}
+
+function resolveEdgeFirmware({ target, env, deviceClass, board, channel, isLan, lanOtaUrl }) {
+  const rawJson = String(env?.HUB_EDGE_OTA_MANIFESTS_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      const entry = lookupEdgeManifestEntry(parsed, { deviceClass, board, channel });
+      if (entry) return validateEdgeFirmwareEntry(entry);
+    } catch {
+      return { version: '0.0.0', url: '' };
+    }
+  }
+  if (isLan && lanOtaUrl && target?.cachedFirmware) {
+    const cached = lookupCachedEdgeFirmware(target.cachedFirmware, { deviceClass, board, channel });
+    if (cached) return validateEdgeFirmwareEntry(cached, { fallbackUrl: `${lanOtaUrl}app.bin` });
+  }
+  return { version: '0.0.0', url: '' };
 }
 
 function deriveLanOtaUrl(wsUrl) {
@@ -481,8 +634,45 @@ function deriveLanOtaUrl(wsUrl) {
 
 const LAN_TIERS = new Set(['auto_lan', 'preferred_lan', 'bound_host_lan', 'sibling_lan']);
 
-function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
+function buildHubOtaResponse({ target, env = process.env, now = Date.now(), deviceClass = 'stackchan', board = '', channel = 'stable' }) {
   const isLan = LAN_TIERS.has(target.tier);
+  const normalizedClass = normalizeDeviceKind(deviceClass);
+  const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
+
+  if (normalizedClass !== 'stackchan') {
+    const cleanBoard = normalizeBoardId(board);
+    const cleanChannel = normalizeOtaChannel(channel);
+    const classPrefix = `HUB_${normalizedClass.toUpperCase()}`;
+    const token = String(
+      (isLan
+        ? (env?.[`${classPrefix}_LAN_DEVICE_TOKEN`] || env?.HUB_EDGE_LAN_DEVICE_TOKEN || env?.HUB_STACKCHAN_LAN_DEVICE_TOKEN)
+        : (env?.[`${classPrefix}_CLOUD_DEVICE_TOKEN`] || env?.HUB_EDGE_CLOUD_DEVICE_TOKEN || env?.HUB_STACKCHAN_CLOUD_DEVICE_TOKEN))
+      || env?.[`${classPrefix}_DEVICE_TOKEN`]
+      || env?.HUB_EDGE_DEVICE_TOKEN
+      || env?.HUB_STACKCHAN_DEVICE_TOKEN
+      || '',
+    ).trim();
+    const firmware = resolveEdgeFirmware({ target, env, deviceClass: normalizedClass, board: cleanBoard, channel: cleanChannel, isLan, lanOtaUrl });
+    return {
+      websocket: { url: target.wsUrl, token },
+      lan_ota_url: lanOtaUrl,
+      server_time: { timestamp: now, timezone_offset: 0 },
+      firmware,
+      routing: {
+        tier: target.tier,
+        relayMode: target.relayMode || 'lan',
+        transport: isLan ? 'lan' : 'public',
+        ...(typeof target.sameNetwork === 'boolean' ? { sameNetwork: target.sameNetwork } : {}),
+        deviceClass: normalizedClass,
+        ...(cleanBoard ? { board: cleanBoard } : {}),
+        channel: cleanChannel,
+        relayDeviceId: target.relayDeviceId,
+        relayHostId: target.relayHostId,
+        targetHostId: target.targetHostId,
+      },
+    };
+  }
+
   const token = String(
     (isLan ? env?.HUB_STACKCHAN_LAN_DEVICE_TOKEN : env?.HUB_STACKCHAN_CLOUD_DEVICE_TOKEN)
     || env?.HUB_STACKCHAN_DEVICE_TOKEN
@@ -492,7 +682,6 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
   let fwVersion = String(env?.HUB_STACKCHAN_FIRMWARE_VERSION || '0.1.0').trim().slice(0, 40) || '0.1.0';
   const fwForce = String(env?.HUB_STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase();
   let force = fwForce === 'true' || fwForce === '1';
-  const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
   if (!fwUrl && isLan && lanOtaUrl && target.cachedFirmware?.version) {
     fwVersion = String(target.cachedFirmware.version).trim().slice(0, 40) || fwVersion;
     fwUrl = `${lanOtaUrl}app.bin`;
@@ -521,8 +710,13 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now() }) {
 }
 
 function resolveRelayRoutingForDevice({ devices = [], device = null, cloudWsUrl = '' } = {}) {
-  if (!device || !isStackChanDevice(device)) return null;
-  const target = selectStackChanRelayTarget({ devices, cloudWsUrl });
+  if (!device || typeof device !== 'object') return null;
+  const deviceKind = normalizeDeviceKind(device.kind);
+  const target = selectEdgeRelayTarget({
+    devices,
+    deviceKind,
+    cloudWsUrl: deviceKind === 'stackchan' ? cloudWsUrl : '',
+  });
   if (!target?.ok) return null;
   const isLanRelay = isPrivateLanUrl(device.lanUrl);
   const isLanTarget = LAN_TIERS.has(target.tier);
@@ -578,6 +772,11 @@ module.exports = {
   isPrivateLanUrl,
   toWebSocketUrl,
   deriveLanOtaUrl,
+  normalizeBoardId,
+  normalizeOtaChannel,
+  normalizeSha256,
+  matchesEdgeDeviceKind,
+  selectEdgeRelayTarget,
   selectStackChanRelayTarget,
   resolveRelayRoutingForDevice,
   buildHubOtaResponse,

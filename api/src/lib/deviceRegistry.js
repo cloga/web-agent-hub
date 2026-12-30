@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const {
   ALLOWED_DEVICE_ROLES, sanitizeSpeechSpeed, sanitizeSpeechPitch, sanitizeDeviceRole, sanitizePublicUrl, sanitizeDeviceTelemetry, sanitizeDeviceDiagnostics, sanitizeHeartbeatDiagnostics,
   isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
-  isStackChanKind, isStackChanRelayDevice, cleanRelayDisplayName,
+  isStackChanKind, isEdgeRelayDevice, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
@@ -297,7 +297,8 @@ function projectDevice(record, now) {
     hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
     kind: record.kind || 'stackchan',
-    role: sanitizeDeviceRole(record.role) || (isStackChanRelayDevice(record) ? 'relay' : 'device'),
+    role: sanitizeDeviceRole(record.role) || (isEdgeRelayDevice(record) ? 'relay' : 'device'),
+    ...(Array.isArray(record.supportedKinds) && record.supportedKinds.length > 0 ? { supportedKinds: record.supportedKinds } : {}),
     version: record.version || '',
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
@@ -435,6 +436,9 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       displayName: candidateForRole.displayName,
       kind: candidateForRole.kind,
       ...(role ? { role } : {}),
+      ...(Array.isArray(body?.supportedKinds)
+        ? { supportedKinds: Array.from(new Set(body.supportedKinds.map((k) => cleanText(k, 40).toLowerCase()).filter(Boolean))).slice(0, 8) }
+        : (Array.isArray(existing?.supportedKinds) && existing.supportedKinds.length > 0 ? { supportedKinds: existing.supportedKinds } : {})),
       version: cleanText(body?.version, 40),
       bundleSha: nextBundleSha,
       ...(nextStartedAt ? { startedAt: nextStartedAt } : {}),
@@ -739,7 +743,7 @@ module.exports = {
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_DEVICE_ROLES, ALLOWED_SPEED_PRESETS,
   normalizeDeviceKind, isCommandAllowedForKind,
   sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
-  sanitizeDeviceRole, sanitizeDeviceTelemetry, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
+  sanitizeDeviceRole, sanitizeDeviceTelemetry, isEdgeRelayDevice, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,
   recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,
   CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant,

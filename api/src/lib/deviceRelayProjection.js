@@ -4,13 +4,13 @@ const { sanitizeLatencySeries, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, bu
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
+const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 
 const ALLOWED_DEVICE_ROLES = Object.freeze(['device', 'relay']);
-const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
 const CONFIG_FANOUT_ACTIONS = new Set(['bind_compute', 'bind_session', 'set_speech_provider', 'set_volume', 'set_relay_mode']);
 const LIVE_HARDWARE_ACTIONS = new Set(['speak', 'capture_photo', 'move_head', 'set_led', 'stage_show', 'stage_control', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics']);
 
@@ -441,22 +441,20 @@ function isPrivateLanUrl(rawUrl) {
   }
 }
 
-function isStackChanKind(kind) {
-  const norm = String(kind || 'stackchan').trim().toLowerCase();
-  return !norm || norm === 'stackchan';
-}
+const isStackChanKind = (kind) => normalizeDeviceKind(kind) === 'stackchan';
 
-function isStackChanRelayDevice(record) {
+function isEdgeRelayDevice(record) {
   if (!record || typeof record !== 'object') return false;
-  if (!isStackChanKind(record.kind)) return false;
   const explicit = sanitizeDeviceRole(record.role);
   if (explicit === 'relay') return true;
   if (explicit === 'device') return false;
   if (!isPrivateLanUrl(record.lanUrl)) return false;
   const id = String(record.deviceId || '').trim().toLowerCase();
-  const name = String(record.displayName || '').trim();
-  return id.startsWith('stackchan-') || /\bLAN\)\s*$/i.test(name);
+  const kind = normalizeDeviceKind(record.kind);
+  return id.startsWith(`${kind}-`) || id.startsWith('stackchan-') || /\bLAN\)\s*$/i.test(String(record.displayName || '').trim());
 }
+
+const isStackChanRelayDevice = (record) => Boolean(record && isStackChanKind(record.kind) && isEdgeRelayDevice(record));
 
 function cleanRelayDisplayName(record) {
   const hostId = String(record?.hostId || '').trim();
@@ -790,6 +788,7 @@ module.exports = {
   isPrivateLanHostname,
   isPrivateLanUrl,
   isStackChanKind,
+  isEdgeRelayDevice,
   isStackChanRelayDevice,
   cleanRelayDisplayName,
   toRelaySummary,
