@@ -1048,6 +1048,31 @@ test('bulk cleanup notification node lookup failure degrades to syncPending with
   assert.ok((await f.store.getWorkOrder('sm', 'notify_node_fail')).humanResolvedAt);
 });
 
+test('supersession ignores internal reassignment/retry bracket prefixes in titles (#1349)', () => {
+  const reassigned = {
+    ...old,
+    workOrderId: 'wo_reassigned_old',
+    title: '[自治改派] [超时续跑] feat(stackchan): add dual-mic DOA telemetry and gaze arbitration',
+    projectRepo: 'cloga/web-agent-hub',
+    dispatchKey: '',
+    status: 'failed',
+    createdAt: '2026-12-10T01:00:00Z',
+  };
+  const mergedClean = {
+    ...old,
+    workOrderId: 'wo_clean_merged',
+    title: 'feat(stackchan): add dual-mic DOA telemetry and gaze arbitration',
+    projectRepo: 'cloga/web-agent-hub',
+    dispatchKey: '',
+    status: 'completed',
+    verificationStatus: 'verified',
+    createdAt: '2026-12-10T03:00:00Z',
+  };
+  const [projectedOld] = inbox.projectWorkOrderInbox([reassigned, mergedClean], NOW);
+  assert.equal(projectedOld.autoArchivedReason, 'superseded');
+  assert.equal(projectedOld.supersededByWorkOrderId, 'wo_clean_merged');
+});
+
 const cookie = (id) => buildSessionCookie(signSessionToken(id), { secure: false }).split(';')[0];
 
 async function fixture(t, adapterType = 'copilot-cli') {

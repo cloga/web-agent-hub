@@ -2367,4 +2367,126 @@ test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-
   assert.equal(roDerived[0].actionTarget, undefined);
 });
 
+test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedMergedPr hints, and secret-redacted evidenceLines (#1349)', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const now = Date.parse('2026-12-31T04:10:00.000Z');
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+
+  const failedWithIssueAndEvidence = buildWorkOrderListSummary({
+    workOrderId: 'wo_doa_issue_1319',
+    roomId: 's_chief',
+    hostId: 'desktop-corp',
+    targetHostId: 'desktop-corp',
+    projectRepo: 'cloga/web-agent-hub',
+    title: '[自治改派] [Host Ops] feat(stackchan): add dual-mic DOA telemetry (#1319)',
+    status: 'failed',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'autonomy_budget_exhausted', whyNotSelfHealable: '连续两轮复核未通过。' },
+    verificationStatus: 'escalated',
+    verificationAttempts: 2,
+    verificationHistory: [{
+      verdict: 'rejected',
+      blockingFindings: [
+        { severity: 'P1', category: 'regression', message: 'HPF cutoff mismatch; token=ghp_SecretToken1234567890' },
+        { severity: 'P0', category: 'security', message: 'Missing auth check on /control/doa' },
+      ],
+    }],
+    nodes: {
+      'desktop-corp': { hostId: 'desktop-corp', status: 'failed', error: 'doa-telemetry.test.mjs exited with code 1' },
+    },
+    createdAt: new Date(now - 3600_000).toISOString(),
+    updatedAt: new Date(now - 3000_000).toISOString(),
+  });
+
+  // Confirmed merged delivery on the same repo & same Issue #1319 (different title so not auto-superseded by title similarity)
+  const mergedForIssue1319 = buildWorkOrderListSummary({
+    workOrderId: 'wo_merged_1334',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Ship DOA gaze arbitration & offline eval (#1319)',
+    status: 'completed',
+    verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', repo: 'cloga/web-agent-hub' },
+    prNumber: 1334,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334',
+    createdAt: new Date(now - 1200_000).toISOString(),
+    updatedAt: new Date(now - 600_000).toISOString(),
+  });
+
+  // A different repo referencing #1319 must NOT cross-contaminate
+  const mergedOtherRepo = buildWorkOrderListSummary({
+    workOrderId: 'wo_other_repo',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'other/repo',
+    title: 'Unrelated #1319',
+    status: 'completed',
+    verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 999, repo: 'other/repo' },
+    prNumber: 999,
+    createdAt: new Date(now - 500_000).toISOString(),
+    updatedAt: new Date(now - 500_000).toISOString(),
+  });
+
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+        {
+          sessionId: 's_sess_approval',
+          memberId: 'owner',
+          hostId: 'home-copilot',
+          kind: 'direct',
+          title: 'Local Shell Approval',
+          pendingApproval: true,
+          queueActiveTurns: {
+            t_older: { startedAt: new Date(now - 5000).toISOString() },
+            t_active_appr: { startedAt: new Date(now - 1000).toISOString() },
+          },
+          updatedAt: new Date(now - 1000).toISOString(),
+        },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() {
+      return [
+        { agentId: 'home-copilot', allowedMembers: ['owner'] },
+        { agentId: 'desktop-corp', allowedMembers: ['owner'] },
+      ];
+    },
+    async listWorkOrders(roomId) {
+      return roomId === 's_chief' ? [failedWithIssueAndEvidence, mergedForIssue1319, mergedOtherRepo] : [];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+
+  // 1. Session pending card exposes active sourceTurnId
+  const sessCard = derived.find((d) => d.sourceKind === 'session' && d.sourceSessionId === 's_sess_approval');
+  assert.ok(sessCard);
+  assert.equal(sessCard.sourceTurnId, 't_active_appr');
+
+  // 2. Work-order card extracts clean title + titleTags, detects same-repo relatedMergedPr, and redacts evidenceLines
+  const doaCard = derived.find((d) => d.workOrderId === 'wo_doa_issue_1319');
+  assert.ok(doaCard);
+  assert.deepEqual(doaCard.titleTags, ['自治改派', 'Host Ops']);
+  assert.equal(doaCard.title, 'feat(stackchan): add dual-mic DOA telemetry (#1319)');
+  assert.deepEqual(doaCard.relatedMergedPr, {
+    issueNumber: 1319,
+    prNumber: 1334,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334',
+    workOrderId: 'wo_merged_1334',
+  });
+  assert.ok(Array.isArray(doaCard.evidenceLines) && doaCard.evidenceLines.length >= 2);
+  const joinedEvidence = doaCard.evidenceLines.join('\n');
+  assert.match(joinedEvidence, /Missing auth check on \/control\/doa/);
+  assert.match(joinedEvidence, /doa-telemetry\.test\.mjs exited with code 1/);
+  assert.doesNotMatch(joinedEvidence, /ghp_SecretToken1234567890/);
+});
+
+
 

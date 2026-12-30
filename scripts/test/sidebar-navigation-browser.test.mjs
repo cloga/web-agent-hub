@@ -504,6 +504,156 @@ for (const width of [360, 1280]) {
 }
 
 for (const width of [360, 1280]) {
+  test(`real browser: Decision Inbox renders merged-PR hints, collapsible evidence, filter pills, and safe two-step bulk cleanup at ${width}px (#1349)`, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 844 }, hasTouch: width === 360 });
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => { if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`); });
+    page.on('requestfailed', (req) => { if (req.failure()?.errorText !== 'net::ERR_ABORTED') errors.push(`requestfailed: ${req.url()}`); });
+    page.on('response', (res) => { if (res.status() >= 400) errors.push(`http ${res.status()}: ${res.url()}`); });
+
+    const nowMs = Date.now();
+    const freshIso = new Date(nowMs - 6 * 60_000).toISOString();
+    const staleIso = new Date(nowMs - 4 * 86_400_000).toISOString();
+    const fullSha = 'abcdef1234567890abcdef1234567890abcdef12';
+    const closedPosts = [];
+    let decisions = [
+      {
+        decisionId: 'wo_att_ev_1349',
+        workOrderId: 'wo_ev_1349',
+        status: 'pending',
+        category: 'other',
+        title: 'feat(stackchan): add dual-mic DOA telemetry (#1319)',
+        titleTags: ['自治改派'],
+        summary: '新增双麦 DOA 遥测与视线仲裁。',
+        projectRepo: 'cloga/web-agent-hub',
+        targetHostLabel: 'desktop-corp',
+        sourceSessionId: 'chief',
+        sourceSessionTitle: 'Chief',
+        createdAt: freshIso,
+        updatedAt: freshIso,
+        relatedMergedPr: { issueNumber: 1319, prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', workOrderId: 'wo_m_1334' },
+        evidenceLines: ['[P0] Missing auth check on /control/doa', '节点 desktop-corp：doa-telemetry.test.mjs 断言失败'],
+        decisionBrief: {
+          decisionKind: 'circuit_breaker',
+          badgeLabel: '自动恢复已暂停',
+          whatHappened: '审校拦下 1 个 P0，自动返工已暂停。',
+          whyNeedYou: '连续两轮复核未通过。',
+          whatToDo: '查看报错与验收证据后决定修改或关闭。',
+          recommendedAction: 'reject_rework',
+        },
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_decision',
+          roomId: 'chief',
+          workOrderId: 'wo_ev_1349',
+          recheckSessionId: 'chief',
+          expectedUpdatedAt: freshIso,
+          expectedDecisionVersion: 0,
+          decisionKind: 'circuit_breaker',
+          canRework: true,
+          canResolve: true,
+        },
+      },
+      {
+        decisionId: 'dec_stale_1349',
+        status: 'pending',
+        category: 'design_choice',
+        title: '确认离线签名公钥轮换周期',
+        summary: '请确认双公钥过渡期长度。',
+        sourceSessionId: 'chat',
+        sourceSessionTitle: '架构讨论',
+        createdAt: staleIso,
+        updatedAt: staleIso,
+        options: [{ id: '30d', label: '30 天过渡', style: 'primary' }],
+      },
+      {
+        decisionId: 'wo_l3_keep_1349',
+        workOrderId: 'wo_l3_keep',
+        status: 'pending',
+        category: 'l3_merge',
+        title: 'L3 合并确认：PR #1299',
+        summary: '受保护路径需主人拍板。',
+        sourceSessionId: 'chief',
+        prNumber: 1299,
+        prUrl: 'https://github.com/cloga/web-agent-hub/pull/1299',
+        headSha: fullSha,
+        createdAt: staleIso,
+        updatedAt: staleIso,
+        options: [{ id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' }],
+        actionTarget: {
+          kind: 'work_order_l3',
+          roomId: 'chief',
+          workOrderId: 'wo_l3_keep',
+          headSha: fullSha,
+          expectedUpdatedAt: staleIso,
+          expectedDecisionVersion: 0,
+        },
+      },
+    ];
+
+    await page.route('**/api/decisions?status=all', (route) => route.fulfill({
+      json: { ok: true, pendingCount: decisions.filter((d) => d.status === 'pending').length, decisions },
+    }));
+    await page.route('**/api/super-master/work-orders/wo_ev_1349/decision', (route) => {
+      closedPosts.push({ kind: 'wo', body: route.request().postDataJSON() });
+      decisions = decisions.filter((d) => d.workOrderId !== 'wo_ev_1349');
+      return route.fulfill({ json: { ok: true, workOrder: { roomId: 'chief', workOrderId: 'wo_ev_1349', humanResolvedAt: freshIso } } });
+    });
+    await page.route('**/api/decisions/dec_stale_1349/resolve', (route) => {
+      closedPosts.push({ kind: 'dec', body: route.request().postDataJSON() });
+      decisions = decisions.map((d) => (d.decisionId === 'dec_stale_1349' ? { ...d, status: 'dismissed' } : d));
+      return route.fulfill({ json: { ok: true, decision: decisions.find((d) => d.decisionId === 'dec_stale_1349') } });
+    });
+
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.evaluate(() => window.HumanDecisionsUi.refresh());
+    await page.locator('#human-decisions-badge').getByText('3', { exact: true }).waitFor();
+
+    await page.locator('#human-decisions-btn').click();
+    const drawer = page.locator('#human-decisions-drawer-backdrop');
+    const evCard = drawer.locator('[data-decision-id="wo_att_ev_1349"]');
+    await evCard.locator('.hd-merged-hint').getByText(/Issue #1319.*PR #1334/).waitFor();
+    await evCard.locator('.hd-chip-tag').getByText('自治改派', { exact: true }).waitFor();
+    await evCard.locator('.hd-evidence-summary').click();
+    await evCard.locator('.hd-evidence-list').getByText(/Missing auth check/).waitFor();
+
+    const overflowBefore = await page.evaluate(() => {
+      const box = document.querySelector('#human-decisions-drawer-backdrop .hd-drawer');
+      return document.documentElement.scrollWidth > window.innerWidth + 1 || box.scrollWidth > box.clientWidth + 1;
+    });
+    assert.equal(overflowBefore, false, `${width}px drawer with filter bar, merged hint, and expanded evidence must not overflow`);
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await mkdir(process.env.DECISION_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `slice3-expanded-${width}.png`) });
+    }
+
+    // Filter pill narrows to 已有合入 (1), then back to 全部
+    await drawer.locator('[data-hd-filter="merged"]').click();
+    assert.equal(await drawer.locator('.hd-card').count(), 1);
+    await drawer.locator('[data-hd-filter="all"]').click();
+    assert.equal(await drawer.locator('.hd-card').count(), 3);
+
+    // Two-step bulk cleanup closes the 2 eligible cards and strictly preserves the L3 merge card
+    await drawer.locator('[data-action="hd-bulk-cleanup"]').click();
+    await drawer.locator('.hd-bulk-confirm').waitFor({ state: 'visible' });
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `slice3-confirm-${width}.png`) });
+    }
+    await drawer.locator('[data-action="hd-bulk-cleanup-confirm"]').click();
+    await page.locator('#human-decisions-badge').getByText('1', { exact: true }).waitFor();
+    await drawer.getByText(/已关闭 2 条/).waitFor();
+    assert.equal(await drawer.locator('[data-decision-id="wo_l3_keep_1349"]').count(), 1, 'L3 merge approval must survive bulk cleanup');
+    assert.equal(closedPosts.length, 2);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: Decision Inbox jump-to-source-session switches sessions and recovers on missing session at ${width}px (#1290)`, async (t) => {
     const site = await serveLocalSite(); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
