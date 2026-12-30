@@ -86,6 +86,7 @@ function isPrivateLanUrl(rawUrl) {
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
+  const defaultAsrTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-asr-telemetry.jsonl');
   const defaultTurnTraceFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-turn-trace.jsonl');
   const defaultAsrTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-asr-telemetry.jsonl');
   const defaultAudioDiagDir = path.join(os.homedir(), '.web-agent-hub', 'stackchan-audio-diag');
@@ -242,6 +243,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       keywords: env.STACKCHAN_VOLCENGINE_ASR_KEYWORDS || '',
     },
     asrTelemetryFile,
+    asrDebugCapture: String(env.STACKCHAN_ASR_DEBUG_CAPTURE || '').trim().toLowerCase() === 'true',
     audioDiagDir,
     audioDiagMode,
     e2eTelemetryFile,
@@ -362,6 +364,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     audioFrontendConfig: config.audioFrontendConfig,
     volcengineAsr: config.volcengineAsr,
     asrTelemetryFile: config.asrTelemetryFile,
+    asrDebugCapture: config.asrDebugCapture,
     audioDiagDir: config.audioDiagDir,
     audioDiagMode: config.audioDiagMode,
     e2eTelemetryFile: config.e2eTelemetryFile,

@@ -176,7 +176,7 @@ export function createStackChanGateway(options = {}) {
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
     lastDiagnostics, recentFiltered, recordFiltered, snapshotLastDiagnostics,
-    telemetry, stopVoiceTurn, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, turnTrace, listenMode, ambientGate,
+    telemetry, stopVoiceTurn, audioFrontend, asrTelemetry, audioDiagSampler, asrAudioCapture, e2eTelemetry, turnTrace, listenMode, ambientGate,
     speakerProfiles, manageVoiceprints, getVoiceprintSnapshot, uplink,
     getSpeechProvider, getAsrProvider, getTtsProvider, getSpeechVoice, getSpeechSpeed, getSpeechPitch, setSpeechProvider, getAsrCircuit,
     getSpeedPreset, setSpeedPreset, thinkingCue, warmThinkingCues, networkAlert, warmOfflineAlertCues,
@@ -340,7 +340,7 @@ export function createStackChanGateway(options = {}) {
       return result;
     },
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl, visionWatch,
+    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
       visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) });
@@ -384,6 +384,7 @@ export function createStackChanGateway(options = {}) {
   const closeGateway = (reason) => new Promise((resolve) => {
     const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
     relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
+    asrAudioCapture.close();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }

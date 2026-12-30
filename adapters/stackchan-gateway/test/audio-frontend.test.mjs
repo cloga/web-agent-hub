@@ -56,6 +56,27 @@ test('applyHighpassPcm16 strongly attenuates 30Hz rumble while preserving 1kHz s
   assert.ok(Math.abs(midLossDb) <= 0.5, `expected <= 0.5dB loss at 1kHz, got ${midLossDb.toFixed(2)}dB`);
 });
 
+test('over-attenuated speech uses high-pass PCM for both utterance and streaming ASR', (t) => {
+  const model = makeTempModelFile('gtcrn.onnx');
+  t.after(model.cleanup);
+  const frontend = createAudioFrontend({
+    denoiseModelPath: model.file, sileroVadEnabled: false, logger: { warn() {} },
+    loader: () => ({ OfflineSpeechDenoiser: class {
+      sampleRate = 16000;
+      run({ samples, sampleRate }) { return { samples: new Float32Array(samples.length), sampleRate }; }
+    } }),
+  });
+  const pcm = makeSinePcm16(400, 0.24);
+  const expected = applyHighpassPcm16(pcm);
+  const utterance = frontend.processUtterancePcm16(pcm);
+  assert.deepEqual(utterance.pcm, expected);
+  assert.equal(utterance.denoiseDegraded, 'over_attenuated');
+  const stream = frontend.createStreamingDenoiseSession();
+  assert.deepEqual(stream.process(pcm, { sampleRate: 16000 }), expected);
+  assert.equal(stream.getMetrics().denoiseDegraded, 'over_attenuated');
+  assert.equal(frontend.processUtterancePcm16(Buffer.alloc(pcm.length)).denoised, true);
+});
+
 test('applyHighpassPcm16 with continuous state matches whole-buffer filtering', () => {
   const sig = makeSinePcm16(400, 0.2, { amplitude: 8000 });
   const whole = applyHighpassPcm16(sig, { sampleRate: 16000, cutoffHz: 80 });

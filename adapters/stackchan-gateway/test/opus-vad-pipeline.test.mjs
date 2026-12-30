@@ -367,6 +367,10 @@ test('semantic endpointing protects long utterances, Chinese mid-sentence pauses
   // Real production cut-off regressions: dangling numerals, aspect '了', truncated '的+1字', fillers, stutters -> 2100ms
   assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了十'), 2100);
   assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了'), 2100);
+  assert.equal(computeSemanticSilenceMs('你再给我。'), 2100);
+  assert.equal(computeSemanticSilenceMs('你再给我。', { speechDurationMs: 3500 }), 2500);
+  assert.equal(computeSemanticSilenceMs('帮我查一下。'), 2100);
+  assert.equal(computeSemanticSilenceMs('好。'), 700);
   assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频'), 2100);
   assert.equal(computeSemanticSilenceMs('嗯，怎么说呢'), 2100);
   assert.equal(computeSemanticSilenceMs('其实吧'), 2100);
@@ -1599,13 +1603,21 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
 
 test('playback without negotiated device AEC ignores open-speaker uplink but honors an explicit stop', () => {
   const commands = [];
+  const telemetry = {}, lastDiagnostics = {}, warnings = [];
   const detector = createPlaybackBargeIn({
+    telemetry, lastDiagnostics, logger: { warn: (line) => warnings.push(line) },
     audioFrontend: { createVadSession() { assert.fail('Unverified playback must not initialize a speech detector'); } },
     onSpeech() { assert.fail('Unverified playback must not trigger a voice interruption'); },
   });
   const device = { mode: 'realtime', conn: { readyState: 'open', sendJson: (message) => commands.push(message) } };
   detector.start(device);
   assert.equal(detector.push(device, makePcm16Tone(2000)), true);
+  assert.equal(detector.push(device, makePcm16Tone(2000)), true);
+  assert.equal(telemetry.playbackSuppressedFrames, 2);
+  assert.equal(telemetry.playbackSuppressedEvents, 1);
+  assert.equal(lastDiagnostics.lastPlaybackSuppressedReason, 'device_aec_unavailable');
+  assert.ok(lastDiagnostics.lastPlaybackSuppressedAt);
+  assert.equal(warnings.length, 1);
   detector.interrupt(device, null);
   assert.deepEqual(commands, [{ type: 'tts', state: 'stop' }]);
 });

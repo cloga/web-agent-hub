@@ -6,7 +6,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
-import { computePcm16RmsDb, buildEnrichedTurnTraceFields } from './audioDiagSampler.mjs';
+import { createAsrDecisionTrace, createUtteranceAudioPrep } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
@@ -68,11 +68,13 @@ export function createGatewayAsrTurnHandler({
     }
   };
 
-  async function runUtteranceStt({ device, rawChunks, asrSession, abortController, turnStartedAt, livenessProbePromise = null }) {
+  async function runUtteranceStt({ device, rawChunks, asrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise = null }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
     let wavLen = 0;
-    let denoise = updateLastDenoiseDiagnostics(lastDiagnostics);
+    const prep = createUtteranceAudioPrep({ rawChunks, device, codec: audioCodec, audioFrontend, capture, lastDiagnostics, logger });
+    const ensureUplinkWav = prep.ensure;
+    let denoise = prep.denoise, usingRest = !asrSession;
     const recordedFailureProviders = new Set();
     const recordAsrFailureOnce = (provider, err) => {
       const p = String(provider || '').trim().toLowerCase().replace(/-ws$/, '');
@@ -89,29 +91,6 @@ export function createGatewayAsrTurnHandler({
         return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: Buffer.alloc(0), ensureUplinkWav: null, speakerMatch: null, asrTurnSummary: null };
       }
 
-      let preparedWavResult = null;
-      let wavPromise = null;
-      const audioStats = { preDenoisePcm: null, postDenoisePcm: null, preDenoiseRmsDb: null, postDenoiseRmsDb: null };
-      const runDenoisePcm16 = (pcm, opts) => {
-        audioStats.preDenoisePcm = Buffer.from(pcm);
-        audioStats.preDenoiseRmsDb = computePcm16RmsDb(pcm);
-        const res = audioFrontend.processUtterancePcm16(pcm, opts);
-        audioStats.postDenoisePcm = Buffer.from(res.pcm);
-        audioStats.postDenoiseRmsDb = computePcm16RmsDb(res.pcm);
-        denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: res.latencyMs, denoiseBackend: res.backend, denoiseApplied: Boolean(res.denoised), denoiseChunks: res.denoised ? 1 : 0, denoiseMode: 'utterance' });
-        return res.pcm;
-      };
-      const ensureUplinkWav = () => {
-        if (!wavPromise) {
-          wavPromise = prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16: runDenoisePcm16, logger }).then((built) => {
-            preparedWavResult = built;
-            if (built?.wav?.length) { wavLen = built.wav.length; lastDiagnostics.lastSttBytes = wavLen; }
-            return built;
-          });
-        }
-        return wavPromise;
-      };
-
       const wantVoiceprint = hasEnrolledSpeakerProfiles(speakerProfiles)
         && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off');
       let wav = null;
@@ -119,6 +98,7 @@ export function createGatewayAsrTurnHandler({
       if (!asrSession) {
         const built = await ensureUplinkWav();
         wav = built?.wav || Buffer.alloc(0);
+        wavLen = wav.length;
         contentType = built?.contentType || 'audio/wav';
         if (wav.length === 0) return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
       }
@@ -133,9 +113,9 @@ export function createGatewayAsrTurnHandler({
         const vpBuilt = useCappedVp
           ? await prepareUplinkWav(device?.audioFormat === 'opus' ? rawChunks.slice(0, maxVpChunks) : rawChunks, device, {
             codec: audioCodec, logger,
-            preprocessPcm16: (pcm, opts) => runDenoisePcm16(pcm.length > maxVpBytes ? pcm.subarray(0, maxVpBytes) : pcm, opts),
+            preprocessPcm16: (pcm, opts) => audioFrontend.processUtterancePcm16(pcm.subarray(0, maxVpBytes), opts).pcm,
           })
-          : (preparedWavResult || await ensureUplinkWav());
+          : (prep.built || await ensureUplinkWav());
         const vpWav = vpBuilt?.wav;
         if (!vpWav || vpWav.length === 0) return null;
         if (!wav && !useCappedVp) { wav = vpWav; contentType = vpBuilt?.contentType || 'audio/wav'; }
@@ -158,7 +138,7 @@ export function createGatewayAsrTurnHandler({
         };
       }
       lastStreamRes = streamRes;
-      if (!wav) {
+      if (asrSession) {
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: 0, ...streamRes?.metrics });
         const streamPcmBytes = Number(streamRes?.metrics?.audioBytes ?? streamRes?.audioBytes) || 0;
         wavLen = streamPcmBytes > 0 ? streamPcmBytes + 44 : rawChunkBytes;
@@ -183,9 +163,13 @@ export function createGatewayAsrTurnHandler({
       };
 
       const transcribeWithLazyWav = async (providerOverride = '') => {
-        const built = preparedWavResult || await ensureUplinkWav();
+        usingRest = true;
+        const built = prep.built || await ensureUplinkWav();
         const targetWav = built?.wav || Buffer.alloc(0);
         if (targetWav.length === 0) return { text: '' };
+        wavLen = targetWav.length;
+        prep.recordCapture();
+        denoise = updateLastDenoiseDiagnostics(lastDiagnostics, prep.denoise);
         wav = targetWav;
         contentType = built?.contentType || 'audio/wav';
         return speechProvider.transcribe(targetWav, {
@@ -247,13 +231,16 @@ export function createGatewayAsrTurnHandler({
       const sttMs = Date.now() - sttStart;
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
-        vadMethod: lastDiagnostics.lastVadMethod, denoise, preDenoiseRmsDb: audioStats.preDenoiseRmsDb, postDenoiseRmsDb: audioStats.postDenoiseRmsDb,
+        vadMethod, denoise,
+        preDenoiseRmsDb: denoise?.rawRmsDb ?? null,
+        postDenoiseRmsDb: denoise?.denoisedRmsDb ?? null,
+        audioDurationMs: (usingRest ? prep.durationMs : streamRes?.metrics?.rawAudioDurationMs ?? streamRes?.metrics?.audioDurationMs) ?? priorAudioMs,
       });
       lastDiagnostics.lastSttText = transcript.slice(0, 200);
       lastDiagnostics.lastSttAt = new Date().toISOString();
       lastDiagnostics.lastSttError = null;
       syncDiagnosticsLastError(lastDiagnostics);
-      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary, audioStats };
+      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary };
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
@@ -265,9 +252,9 @@ export function createGatewayAsrTurnHandler({
       const errProvider = String(err?.provider || lastAttemptedAsr || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
       recordAsrFailureOnce(errProvider, err);
       const classified = classifySpeechError(err, { stage: 'stt', provider: errProvider });
-      recordGatewayAsrTurn(asrTelemetry, {
+      const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes: lastStreamRes, sttMs: Date.now() - turnStartedAt, wavLen, speechProvider,
-        vadMethod: lastDiagnostics.lastVadMethod, denoise, error: err,
+        vadMethod, denoise, error: err, audioDurationMs: (usingRest ? prep.durationMs : lastStreamRes?.metrics?.rawAudioDurationMs) ?? priorAudioMs,
       });
       lastDiagnostics.lastSttError = classified;
       lastDiagnostics.lastError = classified.summary;
@@ -279,7 +266,7 @@ export function createGatewayAsrTurnHandler({
         session: sessionRouter.getActiveSession(),
       });
       await speakErrorWithNetworkFallback({ networkAlert, speakToDevice, device, message: classified.userMessage, err, signal: abortController.signal });
-      return { aborted: false, failed: true };
+      return { aborted: false, failed: true, asrTurnSummary };
     }
   }
 
@@ -337,6 +324,8 @@ export function createGatewayAsrTurnHandler({
     }
 
     const rawChunks = device.audioChunks;
+    const capture = device.asrDebugTurn;
+    device.asrDebugTurn = null;
     device.audioChunks = [];
     device.audioBytes = 0;
 
@@ -363,11 +352,20 @@ export function createGatewayAsrTurnHandler({
     const turnStartedAt = Date.now();
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
+    const peakRmsDb = rmsToDbfs(lastDiagnostics?.peakVadRms > 1 ? lastDiagnostics.peakVadRms / 32768 : lastDiagnostics?.peakVadRms);
+    const vadMethod = device.lastVadMethod ?? lastDiagnostics.lastVadMethod ?? '';
+    const trace = createAsrDecisionTrace({ capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, priorAudioMs,
+      playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger });
+    device.playbackSuppressedFrames = 0;
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
-    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioStats = null;
+    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
-    let resolvedTranscript = '';
+    let resolvedTranscript = '', transcript = inlineText, asrFinal = '';
+    const logTrace = (decision, decisionReason, agent) => trace({
+      transcript, asrFinal, summary: asrTurnSummary, sttMs, speakerMatch, savedPrefix,
+      turnId: currentTurnId, sessionId: currentTurnSessionId, decision, decisionReason, agent,
+    });
     let continuationTriggered = false;
     let cueHandle = null;
     let thinkingProgress = null;
@@ -441,14 +439,14 @@ export function createGatewayAsrTurnHandler({
             resumeContinuationListening(device, {
               carriedChunks,
               prefixText: resolvedTranscript,
-              priorAudioMs,
+              priorAudioMs, asrDebugTurn: capture?.fork(),
             });
           } else {
             resumeContinuationListening(device, {
               carriedChunks,
               prefixText: savedPrefix,
               fallbackPrefixText: preSttFallback,
-              priorAudioMs,
+              priorAudioMs, asrDebugTurn: capture?.fork(),
               rawPrefixChunks: rawChunks,
             });
           }
@@ -456,20 +454,21 @@ export function createGatewayAsrTurnHandler({
       });
     }
     try {
-      let transcript = inlineText;
       let sttResult = null;
       let skipIdleDeferredStt = false;
       if (wasAsrDeferred && !effectiveAsrSession && !transcript && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0) {
         if (!vadHadSpeech && idleFramesSinceNoSpeech === 0) {
           skipIdleDeferredStt = true;
         } else if (typeof createDeferredAsrSession === 'function') {
-          effectiveAsrSession = createDeferredAsrSession(device, rawChunks);
+          effectiveAsrSession = createDeferredAsrSession(device, rawChunks, capture);
         }
       }
       if (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession)) {
-        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, abortController, turnStartedAt, livenessProbePromise });
-        if (sttOut.aborted || sttOut.failed || continuationTriggered) return;
-        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary, audioStats } = sttOut);
+        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise });
+        if (sttOut.aborted || continuationTriggered) return;
+        if (sttOut.failed) { asrTurnSummary = sttOut.asrTurnSummary; logTrace('asr_error', 'asr_error'); return; }
+        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary } = sttOut);
+        asrFinal = transcript;
       } else {
         effectiveAsrSession?.abort?.();
       }
@@ -483,35 +482,6 @@ export function createGatewayAsrTurnHandler({
         }
       }
 
-      const peakRmsDb = rmsToDbfs(lastDiagnostics?.peakVadRms);
-      const recordTrace = (baseRecord) => (doaTelemetry ? doaTelemetry.recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze, hardwareCtrl }) : turnTrace?.record?.(baseRecord));
-      const diagChunksSnapshot = (!audioStats?.preDenoisePcm && rawChunks.length > 0) ? rawChunks.slice() : null;
-      const prepareDiagPcm = diagChunksSnapshot
-        ? async () => {
-          let prePcm = null, postPcm = null;
-          const devSnap = { audioFormat: device.audioFormat, audioSampleRate: device.audioSampleRate, audioChannels: device.audioChannels, audioFrameDurationMs: device.audioFrameDurationMs };
-          await prepareUplinkWav(diagChunksSnapshot, devSnap, {
-            codec: audioCodec, logger,
-            preprocessPcm16: (pcm, opts) => { prePcm = Buffer.from(pcm); const res = audioFrontend.processUtterancePcm16(pcm, opts); postPcm = Buffer.from(res.pcm); return res.pcm; },
-          });
-          return { prePcm, postPcm };
-        }
-        : null;
-      const logTrace = (decision, decisionReason = '', agent = null) => {
-        const durMs = asrTurnSummary?.audioDurationMs ?? (wavLen > 0 ? Math.round((wavLen / 32000) * 1000) : 0);
-        const diagAudio = audioDiagSampler?.enqueueCapture?.({
-          decision, reason: decisionReason, durationMs: durMs, transcript,
-          prePcm: audioStats?.preDenoisePcm, postPcm: audioStats?.postDenoisePcm, preparePcm: prepareDiagPcm,
-          sampleRate: device?.audioSampleRate || 16000, channels: device?.audioChannels || 1,
-          meta: { deviceId: device.id, vadMethod: lastDiagnostics?.lastVadMethod || '', asrProvider: asrTurnSummary?.asrProvider || '', lastPartial: asrTurnSummary?.lastPartial || '' },
-        }) || null;
-        return recordTrace({
-          turnId: currentTurnId, sessionId: currentTurnSessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
-          ...buildEnrichedTurnTraceFields({ asrTurnSummary, lastDiagnostics, wavLen, sttMs, peakRmsDb, transcript, savedPrefix, diagAudio, audioStats }),
-          speaker: { name: speakerMatch?.speakerName || '', score: speakerMatch?.score ?? null, minScore: speakerMatch?.minScore ?? null, gatePolicy: speakerProfiles?.getStatus?.()?.gatePolicy || '' },
-          decision, decisionReason, ...(agent ? { agent } : {}),
-        });
-      };
       const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
       if (isNoiseOrEmpty && savedPrefix) {
         transcript = savedPrefix;
@@ -543,6 +513,7 @@ export function createGatewayAsrTurnHandler({
       const effectivePipelineMode = getDevicePipelineMode(device);
       if (effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo') device.pendingReboot = null;
       if (effectivePipelineMode === 'stt_only') {
+        logTrace('stt_only');
         resetIfOwner();
         hardwareCtrl.setFeedbackState(device, 'idle');
         return;
@@ -555,6 +526,7 @@ export function createGatewayAsrTurnHandler({
           stage.updateSubtitle({ author: 'StackChan (Echo)', text: echoText, emotion: 'happy', session: sessionRouter.getActiveSession() });
         }
         await speakToDevice(device, echoText, { emotion: 'happy', signal: abortController.signal });
+        logTrace('echo');
         return;
       }
 
@@ -655,6 +627,7 @@ export function createGatewayAsrTurnHandler({
 
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
+        logTrace('no_target');
         resetIfOwner();
         await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
         return;
@@ -773,9 +746,11 @@ export function createGatewayAsrTurnHandler({
     } catch (err) {
       await stopActiveCue();
       if (!abortController.signal.aborted && !continuationTriggered) {
+        logTrace('turn_error', 'turn_error');
         await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
       }
     } finally {
+      if (asrTurnSummary || (capture && effectiveAsrSession)) logTrace(continuationTriggered ? 'continuation_merged' : 'aborted');
       await stopActiveCue();
       if (!continuationTriggered) {
         disarmOwnWatch();

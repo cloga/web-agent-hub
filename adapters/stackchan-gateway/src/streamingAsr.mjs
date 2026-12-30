@@ -246,7 +246,7 @@ export function createStreamingAsrManager({
     throw err;
   }
 
-  function startSession(device, { onPartial = null } = {}) {
+  function startSession(device, { onPartial = null, capture = null } = {}) {
     const backend = resolveBackend();
     if (!backend) return null;
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000)));
@@ -273,6 +273,7 @@ export function createStreamingAsrManager({
         preprocessPcm16,
         createChunkPreprocessState,
         createStreamingDenoiseSession,
+        capture,
         WebSocketImpl,
         batchFrames: effectiveBatchFrames,
         finishTimeoutMs: defaultFinishTimeoutMs,
@@ -293,7 +294,7 @@ export function createStreamingAsrManager({
     let connectMs = null, firstAudioSentAt = null, firstPartialAt = null, finishCalledAt = null, finalReceivedAt = null;
     let decodeChain = Promise.resolve();
     const pendingRawChunks = [], outboundFrames = [], finalParts = [];
-    const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, logger });
+    const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, capture, logger });
 
     const resolveWaiter = () => {
       if (!finishWaiter) return;

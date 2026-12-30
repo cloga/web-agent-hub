@@ -242,12 +242,13 @@ const sanitizeProfile = ({ id, name, samples, updatedAt, prototypes, autoSamples
 });
 
 export function createSpeakerProfileStore({
-  storePath = '', gatePolicy = undefined, minScore = DEFAULT_VOICEPRINT_MIN_SCORE,
+  storePath = '', gatePolicy = undefined, minScore = DEFAULT_VOICEPRINT_MIN_SCORE, minMargin = 0.05,
   minRms = DEFAULT_VOICEPRINT_MIN_RMS, externalExtractor = null, backend = '', autoAdapt = true, now = () => Date.now(), logger = console,
 } = {}) {
   const safeStorePath = typeof storePath === 'string' ? storePath.trim() : '';
   let activeMinScore = normalizeMinScore(minScore) ?? DEFAULT_VOICEPRINT_MIN_SCORE;
   const safeMinRms = Number.isFinite(Number(minRms)) ? Number(minRms) : DEFAULT_VOICEPRINT_MIN_RMS;
+  const safeMinMargin = Number.isFinite(minMargin) && minMargin >= 0 && minMargin <= 2 ? minMargin : 0.05;
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
   let profiles = [];
@@ -536,7 +537,7 @@ export function createSpeakerProfileStore({
       return { ok: true, count };
     },
 
-    async identify(pcm16Buffer, { sampleRate = 16000, stickyKey = '', autoAdapt: turnAutoAdapt = autoAdapt } = {}) {
+    async identify(pcm16Buffer, { sampleRate = 16000, stickyKey = '', autoAdapt: turnAutoAdapt = autoAdapt, minMargin: turnMinMargin = safeMinMargin } = {}) {
       if (activeGatePolicy === 'off') {
         return {
           enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms: 0,
@@ -572,12 +573,16 @@ export function createSpeakerProfileStore({
         }
       }
       const score = Number.isFinite(bestScore) && bestScore >= 0 ? bestScore : 0;
+      const margin = bestScore - secondBestScore;
+      const requiredMargin = Number.isFinite(turnMinMargin) && turnMinMargin >= 0 && turnMinMargin <= 2 ? turnMinMargin : safeMinMargin;
       const nowMs = now();
-      let matched = score >= effectiveMinScore && rms >= safeMinRms;
-      let reason = matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold');
+      const ambiguous = profiles.length >= 2 && rms >= safeMinRms
+        && score < effectiveMinScore + 0.08 && margin < requiredMargin;
+      let matched = !ambiguous && score >= effectiveMinScore && rms >= safeMinRms;
+      let reason = ambiguous ? 'ambiguous_speaker' : matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold');
       let sticky = false;
       const cleanStickyKey = String(stickyKey || '').trim();
-      if (!matched && cleanStickyKey) {
+      if (!matched && !ambiguous && cleanStickyKey) {
         const stickyRes = evaluateStickyFallback({
           stickyRecord: stickySpeakers.get(cleanStickyKey) || null,
           bestProfile, bestScore: score, secondBestScore, effectiveMinScore,
@@ -609,6 +614,7 @@ export function createSpeakerProfileStore({
         enrolledCount: profiles.length, matched, speakerName: matched ? bestProfile.name : '',
         score: Number(score.toFixed(3)), rms, shouldDrop: !matched && activeGatePolicy === 'enrolled_only',
         reason, gatePolicy: activeGatePolicy, minScore: activeMinScore, effectiveMinScore,
+        ...(profiles.length >= 2 ? { secondBestScore: Number(secondBestScore.toFixed(3)), margin: Number(margin.toFixed(3)) } : {}),
         ...(sticky ? { sticky: true } : {}),
         ...(adapted ? { adapted: true } : {}),
       };

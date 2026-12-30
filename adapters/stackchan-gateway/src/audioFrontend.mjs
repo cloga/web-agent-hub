@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ONNX_MODEL_DIR, pcm16ToFloat32 } from './onnxVoiceprint.mjs';
 import { createOnlineDenoiserPool, createStreamingDenoiseSession as createDenoiseSession, parseStreamingDenoiseEnabled } from './streamingDenoise.mjs';
+import { isOverAttenuated } from './asrAudioMetrics.mjs';
 
 export const DEFAULT_AUDIO_MODEL_DIR = path.join(os.homedir(), '.web-agent-hub', 'audio-models');
 export const DEFAULT_HIGHPASS_HZ = 80;
@@ -578,10 +579,12 @@ export function createAudioFrontend({
       ? applyHighpassPcm16(raw, { sampleRate, cutoffHz: effectiveHighpassHz })
       : raw;
 
+    let denoiseDegraded = '';
     if (denoiser.available && typeof denoiser.denoise === 'function') {
       const res = denoiser.denoise(filtered, { sampleRate });
       if (res?.ok && res.pcm?.length > 0) {
-        return {
+        if (isOverAttenuated(filtered, res.pcm)) denoiseDegraded = 'over_attenuated';
+        else return {
           pcm: res.pcm,
           backend: denoiser.backend,
           highpassApplied: effectiveHighpassHz > 0,
@@ -596,6 +599,7 @@ export function createAudioFrontend({
       backend: effectiveHighpassHz > 0 ? 'highpass' : 'passthrough',
       highpassApplied: effectiveHighpassHz > 0,
       denoised: false,
+      denoiseDegraded,
       latencyMs: Date.now() - t0,
     };
   }

@@ -16,6 +16,7 @@ export function createUplinkListenController({
   audioCodec = null,
   audioFrontend,
   streamingAsr,
+  asrAudioCapture = null,
   vad = null,
   continuationCaptureEnabled = true,
   maxContinuationMerges = 3,
@@ -72,10 +73,11 @@ export function createUplinkListenController({
     }
   }
 
-  function createDeferredAsrSession(device, chunks = []) {
+  function createDeferredAsrSession(device, chunks = [], capture = device?.asrDebugTurn) {
     if (!device || !streamingAsr?.isAvailable?.()) return null;
     const session = streamingAsr.startSession(device, {
-      onPartial: (t) => {
+      capture, onPartial: (t) => {
+        capture?.partial(t);
         const next = String(t || '');
         const full = device.continuationPrefix ? joinContinuationTranscript(device.continuationPrefix, next) : next;
         if (full !== device.lastPartialTranscript) {
@@ -94,13 +96,16 @@ export function createUplinkListenController({
 
   function startDeviceAsr(device, { preservePartial = '' } = {}) {
     abortDeviceAsr(device);
+    if (!device.audioChunks?.length) device.asrDebugTurn = asrAudioCapture?.begin();
+    const capture = device.asrDebugTurn;
     if (preservePartial) {
       device.lastPartialTranscript = String(preservePartial);
       device.lastPartialAt = Date.now();
     }
     if (streamingAsr.isAvailable()) {
       device.asrSession = streamingAsr.startSession(device, {
-        onPartial: (t) => {
+        capture, onPartial: (t) => {
+          capture?.partial(t);
           const next = String(t || '');
           const full = device.continuationPrefix ? joinContinuationTranscript(device.continuationPrefix, next) : next;
           if (full !== device.lastPartialTranscript) {
@@ -133,7 +138,7 @@ export function createUplinkListenController({
       ...(vadOverrides && typeof vadOverrides === 'object' ? vadOverrides : {}),
       logger,
       onWindowMetrics: ({ rms, method }) => {
-        if (method) lastDiagnostics.lastVadMethod = String(method);
+        if (method) device.lastVadMethod = lastDiagnostics.lastVadMethod = String(method);
         if (typeof rms === 'number' && Number.isFinite(rms)) {
           const rounded = Math.round(rms * 10) / 10;
           lastDiagnostics.lastVadRms = rounded;
@@ -155,6 +160,7 @@ export function createUplinkListenController({
         }
       },
       onNoSpeech: () => {
+        device.asrDebugTurn = device.asrDebugTurn?.fork();
         device.lastVadReason = 'no_speech';
         lastDiagnostics.lastVadReason = 'no_speech';
         releaseDialogFocus?.(device, 'no_speech');
@@ -271,6 +277,7 @@ export function createUplinkListenController({
     fallbackPrefixText = '',
     priorAudioMs = 0,
     rawPrefixChunks = null,
+    asrDebugTurn = null,
   } = {}) {
     if (!device || device.sleepTransition || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return false;
     const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
@@ -298,6 +305,7 @@ export function createUplinkListenController({
       : plan.configuredMaxUtteranceMs;
 
     device.audioChunks = initialChunks;
+    device.asrDebugTurn = asrDebugTurn;
     device.audioBytes = totalBytes;
     device.continuationCount = (device.continuationCount || 0) + 1;
     device.continuationMode = true;
@@ -337,10 +345,12 @@ export function createUplinkListenController({
     return true;
   }
 
-  function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening' } = {}) {
+  function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening', asrDebugTurn = null } = {}) {
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
+    device.asrDebugTurn = asrDebugTurn;
+    device.lastVadMethod = '';
     device.audioBytes = 0;
     for (const chunk of carriedChunks) {
       if (device.audioBytes + chunk.length > maxAudioBytesPerUtterance) break;

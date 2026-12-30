@@ -14,23 +14,40 @@ export function isListeningForTurn(device) {
   ));
 }
 
-export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetry, logger, onSpeech }) {
+export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry, lastDiagnostics, logger, onSpeech }) {
   function stop(device) {
     device.playbackWatch?.vad.stop();
     device.playbackWatch = null;
     device.replyPlayback = false;
+    device.playbackCaptureGrant = null;
   }
 
   function start(device) {
     stop(device);
     device.replyPlayback = true;
     device.replyStartedFor = device.activeTurnAbort;
+    device.playbackSuppressionReported = false;
+    if (device.voiceBargeIn && device.mode === 'realtime') device.playbackCaptureGrant = asrAudioCapture?.begin();
   }
 
   function push(device, payload) {
     if (!device.replyPlayback) return false;
     // Energy and VAD cannot tell a speaker from its own TTS without an echo reference.
-    if (!device.voiceBargeIn || device.mode !== 'realtime' || device.sleepTransition) return true;
+    const reason = !device.voiceBargeIn ? 'device_aec_unavailable' : device.mode !== 'realtime' ? 'not_realtime' : device.sleepTransition ? 'sleep_transition' : '';
+    if (reason) {
+      device.playbackSuppressedFrames = (device.playbackSuppressedFrames || 0) + 1;
+      if (telemetry) telemetry.playbackSuppressedFrames = (telemetry.playbackSuppressedFrames || 0) + 1;
+      if (lastDiagnostics && (!device.playbackSuppressionReported || lastDiagnostics.lastPlaybackSuppressedReason !== reason)) {
+        lastDiagnostics.lastPlaybackSuppressedAt = new Date().toISOString();
+        lastDiagnostics.lastPlaybackSuppressedReason = reason;
+      }
+      if (!device.playbackSuppressionReported) {
+        device.playbackSuppressionReported = true;
+        if (telemetry) telemetry.playbackSuppressedEvents = (telemetry.playbackSuppressedEvents || 0) + 1;
+        logger?.warn?.(`[stackchan-gateway] playback uplink suppressed: ${reason}`);
+      }
+      return true;
+    }
     if (!device.playbackWatch) {
       const input = {
         audioFormat: device.audioFormat,
@@ -59,7 +76,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetr
           if (device.playbackWatch !== watch || !device.replyPlayback) return;
           const first = input.audioChunks.indexOf(firstSpeechChunk);
           const carried = input.audioChunks.slice(Math.max(0, first - Math.ceil(120 / frameMs)));
-          onSpeech(device, carried, watch.times.get(firstSpeechChunk) ?? Date.now());
+          onSpeech(device, carried, watch.times.get(firstSpeechChunk) ?? Date.now(), device.playbackCaptureGrant?.fork());
         },
         onSpeechEnd() {},
       });
