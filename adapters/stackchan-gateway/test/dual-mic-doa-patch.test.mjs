@@ -105,6 +105,11 @@ test('patch-firmware-dual-mic-doa patches header, codec, and hal_mcp cleanly and
   assert.match(c1.source, /ESP_CODEC_DEV_MAKE_CHANNEL_MASK\(0\) \| ESP_CODEC_DEV_MAKE_CHANNEL_MASK\(1\)/);
   assert.match(c1.source, /s_last_audio_write_ms\.store/);
   assert.match(c1.source, /kDoaSpeakerTailMs/);
+  assert.match(c1.source, /kDoaHpfAlpha/);
+  assert.match(c1.source, /kDoaMinSpeechRms = 600/);
+  assert.match(c1.source, /kDoaMinSnrRatio = 2\.5/);
+  assert.match(c1.source, /kDoaMinNcc = 0\.45f/);
+  assert.match(c1.source, /kDoaRequiredStreak = 2/);
   assert.match(c1.source, /FeedDualMicDoa/);
   assert.equal(patchCoreS3AudioCodecSource(c1.source).changed, false);
 
@@ -112,6 +117,7 @@ test('patch-firmware-dual-mic-doa patches header, codec, and hal_mcp cleanly and
   assert.equal(m1.changed, true);
   assert.match(m1.source, /if \(yaw != 0\) CoreS3AudioCodec::NotifyManualHeadMove\(\)/);
   assert.match(m1.source, /self\.robot\.get_doa_status/);
+  assert.match(m1.source, /"noise_floor":\{\}/);
   assert.match(m1.source, /"turns":\{\}/);
   assert.match(m1.source, /self\.robot\.set_doa_tracking/);
   assert.match(m1.source, /kDeviceStateListening/);
