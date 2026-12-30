@@ -1,0 +1,326 @@
+'use strict';
+
+const CONNECTOR_COMMAND_ACTIONS = new Set([
+  'smart_home_status',
+  'smart_home_list',
+  'smart_home_control',
+  'music_control',
+  'netease_status',
+  'netease_qr_start',
+  'netease_qr_check',
+  'netease_logout',
+]);
+
+const NETEASE_AUTH_MUTATION_ACTIONS = new Set([
+  'netease_qr_start',
+  'netease_qr_check',
+  'netease_logout',
+]);
+
+const KID_BLOCKED_SMART_HOME_DOMAINS = new Set([
+  'lock',
+  'alarm_control_panel',
+  'siren',
+  'update',
+  'hassio',
+  'homeassistant',
+  'shell_command',
+]);
+
+const ALLOWED_MUSIC_ACTIONS = new Set(['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status']);
+const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
+const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
+const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
+const MAX_CONNECTOR_RESULT_BYTES = 48 * 1024;
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function cleanText(raw, maxLen = 120) {
+  return typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) : '';
+}
+
+function sanitizeIso(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+}
+
+function sanitizeHttpUrl(raw, { maxLen = 1024, stripQuery = false } = {}) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
+    if (stripQuery) {
+      parsed.search = '';
+      parsed.hash = '';
+      const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+      return `${parsed.protocol}//${parsed.host}${pathname}`;
+    }
+    return parsed.href.slice(0, maxLen);
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeSmartHomeDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null;
+  const baseUrl = raw.baseUrl ? sanitizeHttpUrl(raw.baseUrl, { maxLen: 240, stripQuery: true }) : '';
+  const denyCount = Number(raw.denyKeywordsCount);
+  const blockedDomains = Array.isArray(raw.blockedDomains)
+    ? raw.blockedDomains.slice(0, 20).map((d) => cleanText(d, 48).toLowerCase()).filter(Boolean)
+    : [];
+  return {
+    configured: Boolean(raw.configured),
+    enabled: Boolean(raw.enabled),
+    baseUrl: baseUrl || null,
+    denyKeywordsCount: Number.isFinite(denyCount) && denyCount >= 0 ? Math.min(1000, Math.floor(denyCount)) : 0,
+    blockedDomains,
+  };
+}
+
+function sanitizeNeteaseDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    loggedIn: Boolean(raw.loggedIn),
+    nickname: cleanText(raw.nickname, 64),
+    isVip: Boolean(raw.isVip),
+    updatedAt: sanitizeIso(raw.updatedAt) || null,
+    expiresHint: cleanText(raw.expiresHint, 120),
+  };
+}
+
+function sanitizePrimitiveMap(raw, maxKeys = 8) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (Object.keys(out).length >= maxKeys) break;
+    const key = cleanText(k, 48);
+    if (!key || BLOCKED_KEYS.has(key.toLowerCase())) continue;
+    if (typeof v === 'string') out[key] = cleanText(v, 80);
+    else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[key] = v;
+  }
+  return out;
+}
+
+function sanitizeConnectorCommandPayload(action, out, rawPayload) {
+  const src = isPlainObject(rawPayload) ? rawPayload : {};
+  if (action === 'smart_home_status' || action === 'netease_status' || action === 'netease_qr_start' || action === 'netease_logout') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    return { ok: true, payload: clean };
+  }
+  if (action === 'smart_home_list') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    if (src.domain !== undefined) clean.domain = cleanText(src.domain, 48).toLowerCase();
+    if (src.query !== undefined) clean.query = cleanText(src.query, 120);
+    if (typeof src.includeSensors === 'boolean') clean.includeSensors = src.includeSensors;
+    if (src.limit !== undefined && src.limit !== null && src.limit !== '') {
+      const limit = Number(src.limit);
+      if (!Number.isFinite(limit) || limit < 1 || limit > 100) {
+        return { ok: false, error: 'limit must be an integer between 1 and 100.' };
+      }
+      clean.limit = Math.floor(limit);
+    }
+    return { ok: true, payload: clean };
+  }
+  if (action === 'smart_home_control') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const entityId = cleanText(src.entityId, 120).toLowerCase();
+    const query = cleanText(src.query, 120);
+    if (!entityId && !query) return { ok: false, error: 'smart_home_control requires entityId or query.' };
+    const ctrlAction = cleanText(src.action, 48).toLowerCase();
+    if (!ctrlAction || !SAFE_ACTION_RE.test(ctrlAction)) {
+      return { ok: false, error: 'smart_home_control requires a valid action.' };
+    }
+    if (entityId) clean.entityId = entityId;
+    if (query) clean.query = query;
+    if (src.domain !== undefined && src.domain !== '') clean.domain = cleanText(src.domain, 48).toLowerCase();
+    clean.action = ctrlAction;
+    if (src.params !== undefined) {
+      if (!isPlainObject(src.params)) return { ok: false, error: 'params must be an object.' };
+      clean.params = sanitizePrimitiveMap(src.params, 8);
+    }
+    return { ok: true, payload: clean };
+  }
+  if (action === 'music_control') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const musicAction = cleanText(src.action || 'status', 32).toLowerCase();
+    if (!ALLOWED_MUSIC_ACTIONS.has(musicAction)) {
+      return { ok: false, error: 'music_control action must be one of: play, pause, resume, next, prev, stop, status.' };
+    }
+    clean.action = musicAction;
+    if (src.query !== undefined && src.query !== '') clean.query = cleanText(src.query, 120);
+    if (src.track !== undefined && src.track !== '') clean.track = cleanText(src.track, 200);
+    if (src.trackName !== undefined && src.trackName !== '') clean.trackName = cleanText(src.trackName, 120);
+    if (src.songId !== undefined && src.songId !== null && String(src.songId).trim() !== '') {
+      const songId = Number(src.songId);
+      if (!Number.isInteger(songId) || songId <= 0) return { ok: false, error: 'songId must be a positive integer.' };
+      clean.songId = songId;
+    }
+    if (src.url !== undefined && src.url !== '') {
+      const url = sanitizeHttpUrl(src.url, { maxLen: 1024, stripQuery: false });
+      if (!url) return { ok: false, error: 'Invalid url.' };
+      clean.url = url;
+    }
+    if (src.index !== undefined && src.index !== null && String(src.index).trim() !== '') {
+      const idx = Number(src.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 10000) return { ok: false, error: 'index must be a non-negative integer.' };
+      clean.index = idx;
+    }
+    if (src.seekSec !== undefined && src.seekSec !== null && String(src.seekSec).trim() !== '') {
+      const seek = Number(src.seekSec);
+      if (!Number.isFinite(seek) || seek < 0 || seek > 86400) return { ok: false, error: 'seekSec must be between 0 and 86400.' };
+      clean.seekSec = Math.round(seek * 100) / 100;
+    }
+    if (src.deviceId !== undefined && src.deviceId !== '') {
+      const devId = cleanText(src.deviceId, 80);
+      if (!SAFE_DEVICE_ID_RE.test(devId)) return { ok: false, error: 'Invalid deviceId.' };
+      clean.deviceId = devId;
+    }
+    return { ok: true, payload: clean };
+  }
+  if (action === 'netease_qr_check') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const key = cleanText(src.key, 128);
+    if (!key) return { ok: false, error: 'netease_qr_check requires key.' };
+    clean.key = key;
+    return { ok: true, payload: clean };
+  }
+  return { ok: true, payload: out };
+}
+
+function sanitizeSmartHomeDeviceItem(raw) {
+  if (!isPlainObject(raw)) return null;
+  const entityId = cleanText(raw.entityId, 120);
+  if (!entityId) return null;
+  const item = {
+    entityId,
+    domain: cleanText(raw.domain, 48).toLowerCase(),
+    name: cleanText(raw.name, 120) || entityId,
+    state: cleanText(raw.state, 64) || 'unknown',
+    protected: Boolean(raw.protected),
+  };
+  if (typeof raw.unit === 'string' && raw.unit.trim()) item.unit = cleanText(raw.unit, 24);
+  for (const numKey of ['currentTemperature', 'targetTemperature', 'brightnessPct', 'position']) {
+    if (typeof raw[numKey] === 'number' && Number.isFinite(raw[numKey])) item[numKey] = raw[numKey];
+  }
+  return item;
+}
+
+function sanitizeConnectorResultFields(action, inner) {
+  if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !isPlainObject(inner)) return {};
+  let out = {};
+  if (action === 'smart_home_status') {
+    out = sanitizeSmartHomeDiagnostics(inner) || {};
+  } else if (action === 'smart_home_list') {
+    const devices = Array.isArray(inner.devices)
+      ? inner.devices.slice(0, 100).map(sanitizeSmartHomeDeviceItem).filter(Boolean)
+      : [];
+    const count = Number.isInteger(inner.count) && inner.count >= 0 ? inner.count : devices.length;
+    out = { count, devices };
+  } else if (action === 'smart_home_control') {
+    out = {
+      ...(typeof inner.code === 'string' && inner.code ? { code: cleanText(inner.code, 64) } : {}),
+      ...(typeof inner.entityId === 'string' && inner.entityId ? { entityId: cleanText(inner.entityId, 120) } : {}),
+      ...(typeof inner.name === 'string' && inner.name ? { name: cleanText(inner.name, 120) } : {}),
+      ...(typeof inner.domain === 'string' && inner.domain ? { domain: cleanText(inner.domain, 48) } : {}),
+      ...(typeof inner.service === 'string' && inner.service ? { service: cleanText(inner.service, 48) } : {}),
+      ...(isPlainObject(inner.params) ? { params: sanitizePrimitiveMap(inner.params, 8) } : {}),
+    };
+  } else if (action === 'music_control') {
+    const netease = sanitizeNeteaseDiagnostics(inner.netease);
+    const tracks = Array.isArray(inner.tracks)
+      ? inner.tracks.slice(0, 100).filter(isPlainObject).map((t) => ({
+        ...(Number.isInteger(t.index) ? { index: t.index } : {}),
+        name: cleanText(t.name, 120),
+        ...(t.relativePath ? { relativePath: cleanText(t.relativePath, 160) } : {}),
+      })).filter((t) => t.name)
+      : undefined;
+    const track = isPlainObject(inner.track) ? {
+      kind: cleanText(inner.track.kind, 24),
+      name: cleanText(inner.track.name, 160),
+      ...(inner.track.source ? { source: cleanText(inner.track.source, 32) } : {}),
+      ...(Number.isInteger(inner.track.songId) ? { songId: inner.track.songId } : {}),
+      ...(inner.track.relativePath ? { relativePath: cleanText(inner.track.relativePath, 160) } : {}),
+    } : (inner.track === null ? null : undefined);
+    out = {
+      ...(inner.state ? { state: cleanText(inner.state, 32) } : {}),
+      ...(typeof inner.active === 'boolean' ? { active: inner.active } : {}),
+      ...(typeof inner.userPaused === 'boolean' ? { userPaused: inner.userPaused } : {}),
+      ...(typeof inner.positionMs === 'number' && Number.isFinite(inner.positionMs) ? { positionMs: Math.max(0, Math.round(inner.positionMs)) } : {}),
+      ...(typeof inner.packetsSent === 'number' && Number.isFinite(inner.packetsSent) ? { packetsSent: Math.max(0, Math.round(inner.packetsSent)) } : {}),
+      ...(track !== undefined ? { track } : {}),
+      ...(typeof inner.trackIndex === 'number' && Number.isFinite(inner.trackIndex) ? { trackIndex: Math.floor(inner.trackIndex) } : {}),
+      ...(tracks !== undefined ? { tracks } : {}),
+      ...(inner.lastError !== undefined ? { lastError: inner.lastError ? cleanText(inner.lastError, 200) : null } : {}),
+      ...(netease ? { netease } : {}),
+    };
+  } else if (action === 'netease_status' || action === 'netease_logout') {
+    const auth = sanitizeNeteaseDiagnostics(inner.auth);
+    out = auth ? { auth } : {};
+  } else if (action === 'netease_qr_start') {
+    const qrimg = typeof inner.qrimg === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(inner.qrimg)
+      ? inner.qrimg.slice(0, 32768)
+      : '';
+    const qrurl = typeof inner.qrurl === 'string' ? sanitizeHttpUrl(inner.qrurl, { maxLen: 1024, stripQuery: false }) : '';
+    out = {
+      ...(inner.key ? { key: cleanText(inner.key, 128) } : {}),
+      ...(qrimg ? { qrimg } : {}),
+      ...(qrurl ? { qrurl } : {}),
+    };
+  } else if (action === 'netease_qr_check') {
+    const auth = sanitizeNeteaseDiagnostics(inner.auth);
+    out = {
+      ...(typeof inner.code === 'number' && Number.isFinite(inner.code) ? { code: Math.floor(inner.code) } : {}),
+      ...(inner.status ? { status: cleanText(inner.status, 32) } : {}),
+      ...(inner.message ? { message: cleanText(inner.message, 200) } : {}),
+      ...(auth ? { auth } : {}),
+    };
+  }
+  try {
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_CONNECTOR_RESULT_BYTES) {
+      if (Array.isArray(out.devices)) out.devices = out.devices.slice(0, 30);
+      if (Array.isArray(out.tracks)) out.tracks = out.tracks.slice(0, 30);
+      out.truncated = true;
+    }
+  } catch {
+    return {};
+  }
+  return out;
+}
+
+function isKidBlockedSmartHomeControl(payload) {
+  if (!isPlainObject(payload)) return true;
+  const domain = cleanText(payload.domain, 48).toLowerCase();
+  const entityId = cleanText(payload.entityId, 120).toLowerCase();
+  const dot = entityId.indexOf('.');
+  const entityDomain = dot > 0 ? entityId.slice(0, dot) : '';
+  // Fail closed for kid role: must specify either a valid entityId or explicit domain (no unscoped query-only bypass).
+  if (!domain && !entityDomain) return true;
+  if (domain && KID_BLOCKED_SMART_HOME_DOMAINS.has(domain)) return true;
+  if (entityDomain && KID_BLOCKED_SMART_HOME_DOMAINS.has(entityDomain)) return true;
+  return false;
+}
+
+module.exports = {
+  CONNECTOR_COMMAND_ACTIONS,
+  NETEASE_AUTH_MUTATION_ACTIONS,
+  KID_BLOCKED_SMART_HOME_DOMAINS,
+  sanitizeSmartHomeDiagnostics,
+  sanitizeNeteaseDiagnostics,
+  sanitizeConnectorCommandPayload,
+  sanitizeConnectorResultFields,
+  isKidBlockedSmartHomeControl,
+};

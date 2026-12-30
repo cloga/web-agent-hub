@@ -1,6 +1,12 @@
 import os from 'node:os';
 import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
 import { sanitizeUpgradeHealthSnapshot } from './upgradeHealth.mjs';
+import {
+  CONNECTOR_COMMAND_ACTIONS,
+  buildConnectorDiagnosticsSnapshot,
+  executeConnectorCommand,
+  projectConnectorCommandResult,
+} from './hubConnectorCommands.mjs';
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
@@ -278,6 +284,7 @@ export function createHubDeviceSync({
       ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
       ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
       ...(result?.voiceprints && typeof result.voiceprints === 'object' ? { voiceprints: result.voiceprints } : {}),
+      ...projectConnectorCommandResult(action, result),
       completedAt: new Date().toISOString(),
     });
     if (pendingCommandResults.length > 16) {
@@ -506,6 +513,9 @@ export function createHubDeviceSync({
           };
         }
         default:
+          if (CONNECTOR_COMMAND_ACTIONS.has(type)) {
+            return await executeConnectorCommand(type, payload, gateway);
+          }
           logger.warn?.(`[stackchan-device-sync] ignoring unknown remote command: ${type || '(empty)'}`);
           return { ok: false, error: `Unknown command: ${type}` };
       }
@@ -598,6 +608,7 @@ export function createHubDeviceSync({
           ...(lastSpeaker ? { lastSpeaker } : {}),
           ...(status?.asrCircuit ? { asrCircuit: status.asrCircuit } : {}),
           ...(Array.isArray(status?.recentFiltered) ? { recentFiltered: status.recentFiltered.slice(0, 15) } : {}),
+          ...buildConnectorDiagnosticsSnapshot(status),
         },
         cachedFirmware: status?.cachedFirmware ?? null,
         updateStatus,

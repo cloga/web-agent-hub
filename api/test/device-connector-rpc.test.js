@@ -1,0 +1,239 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { signSessionToken } = require('../src/lib/auth');
+const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const {
+  handleGetDevices,
+  handlePostDeviceCommand,
+  handleGetDeviceCommandResult,
+} = require('../src/functions/devices');
+
+function makeRequest({ method = 'GET', url = 'https://hub.example.test/api/devices', headers = {}, params = {}, body = null } = {}) {
+  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return {
+    method,
+    url,
+    params,
+    headers: { get: (name) => map.get(String(name || '').toLowerCase()) || null },
+    async json() { return body; },
+  };
+}
+
+function setupEnv(t) {
+  const prev = { ...process.env };
+  process.env.HUB_SESSION_SECRET = 'test-session-secret-connectors';
+  process.env.HUB_HOST_TOKENS_JSON = JSON.stringify({ 'work-host': 'host-token-connectors', 'stackchan-dell-7400': 'sc-token' });
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner1', displayName: 'Owner', role: 'owner', allowedHosts: ['*'], passcode: '1111' },
+    { memberId: 'family1', displayName: 'Family', role: 'family', allowedHosts: ['stackchan-dell-7400'], passcode: '2222' },
+    { memberId: 'kid1', displayName: 'Kid', role: 'kid', allowedHosts: ['stackchan-dell-7400'], passcode: '3333' },
+    { memberId: 'other1', displayName: 'Other', role: 'family', allowedHosts: ['other-host'], passcode: '4444' },
+  ]);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    for (const k of ['HUB_SESSION_SECRET', 'HUB_HOST_TOKENS_JSON', 'HUB_MEMBERS_JSON']) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  });
+  return store;
+}
+
+function cookieFor(memberId) {
+  return `hub_session=${signSessionToken(memberId, process.env)}`;
+}
+
+test('GET /api/devices preserves diagnostics.smartHome and diagnostics.netease without leaking secrets', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.10:18790',
+      diagnostics: {
+        smartHome: {
+          configured: true,
+          enabled: true,
+          baseUrl: 'http://192.168.1.50:8123',
+          denyKeywordsCount: 1,
+          blockedDomains: ['update', 'hassio'],
+          token: 'SECRET_TOKEN',
+        },
+        netease: {
+          enabled: true,
+          loggedIn: true,
+          nickname: 'MusicFan',
+          isVip: false,
+          updatedAt: '2026-12-31T00:00:00.000Z',
+          expiresHint: '已登录',
+          cookie: 'SECRET_COOKIE',
+        },
+      },
+    },
+  });
+
+  const res = await handleGetDevices(makeRequest({
+    headers: { cookie: cookieFor('owner1', 'owner') },
+  }));
+  assert.equal(res.status, 200);
+  assert.equal(res.jsonBody.devices.length, 1);
+  const diag = res.jsonBody.devices[0].diagnostics;
+  assert.equal(diag.smartHome.enabled, true);
+  assert.equal(diag.smartHome.baseUrl, 'http://192.168.1.50:8123');
+  assert.equal(diag.smartHome.token, undefined);
+  assert.equal(diag.netease.loggedIn, true);
+  assert.equal(diag.netease.nickname, 'MusicFan');
+  assert.equal(diag.netease.cookie, undefined);
+});
+
+test('POST /api/devices/{deviceId}/command supports member & host-token connector RPCs with ACL and result readback', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: { deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', lanUrl: 'http://192.168.1.10:18790' },
+  });
+  await store.createSession({
+    sessionId: 's_connector_test',
+    memberId: 'family1',
+    hostId: 'work-host',
+    title: 'Web Chat',
+  });
+
+  // 1. Member cookie can invoke netease_qr_start and read back sanitized QR result
+  const qrCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('family1', 'family') },
+    body: { action: 'netease_qr_start', payload: {} },
+  }));
+  assert.equal(qrCmd.status, 202);
+  const qrCmdId = qrCmd.jsonBody.command.commandId;
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      commandResults: [{
+        commandId: qrCmdId,
+        action: 'netease_qr_start',
+        ok: true,
+        key: 'qr-k-1',
+        qrimg: 'data:image/png;base64,iVBORw0KGgo=',
+        qrurl: 'https://music.163.com/login?codekey=qr-k-1',
+        cookie: 'SHOULD_DROP',
+      }],
+    },
+  });
+
+  const qrRes = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: qrCmdId },
+    headers: { cookie: cookieFor('family1', 'family') },
+  }));
+  assert.equal(qrRes.status, 200);
+  assert.equal(qrRes.jsonBody.status, 'completed');
+  assert.equal(qrRes.jsonBody.result.key, 'qr-k-1');
+  assert.equal(qrRes.jsonBody.result.qrimg, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.equal(qrRes.jsonBody.result.cookie, undefined);
+
+  // 2. Host-token (Agent bridge) can invoke smart_home_control & music_control with sessionId
+  const shCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: {
+      sessionId: 's_connector_test',
+      action: 'smart_home_control',
+      payload: { entityId: 'light.living_room', action: 'turn_on', params: { brightnessPct: 80, token: 'DROP' } },
+    },
+  }));
+  assert.equal(shCmd.status, 202);
+  assert.deepEqual(shCmd.jsonBody.command.payload.params, { brightnessPct: 80 });
+
+  const musicCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: { sessionId: 's_connector_test', action: 'music_control', payload: { action: 'play', query: '稻香' } },
+  }));
+  assert.equal(musicCmd.status, 202);
+  assert.equal(musicCmd.jsonBody.command.payload.query, '稻香');
+
+  // 3. Host-token is blocked from Netease QR auth mutations
+  const hostQrBlocked = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: { sessionId: 's_connector_test', action: 'netease_qr_start', payload: {} },
+  }));
+  assert.equal(hostQrBlocked.status, 403);
+
+  // 4. Member without host ACL is blocked (403)
+  const aclBlocked = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('other1', 'family') },
+    body: { action: 'smart_home_list', payload: {} },
+  }));
+  assert.equal(aclBlocked.status, 403);
+
+  // 5. Kid role blocked from Netease auth mutations and restricted smart-home domains (lock)
+  const kidLogout = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'netease_logout', payload: {} },
+  }));
+  assert.equal(kidLogout.status, 403);
+
+  const kidLock = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'smart_home_control', payload: { entityId: 'lock.front_door', action: 'unlock' } },
+  }));
+  assert.equal(kidLock.status, 403);
+
+  // Kid query-only payload without explicit safe domain/entityId MUST fail closed (403)
+  const kidQueryBypass = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'smart_home_control', payload: { query: 'lock.front_door', action: 'unlock' } },
+  }));
+  assert.equal(kidQueryBypass.status, 403);
+
+  // 6. Kid role allowed for normal light control
+  const kidLight = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'smart_home_control', payload: { entityId: 'light.bedroom', action: 'turn_on' } },
+  }));
+  assert.equal(kidLight.status, 202);
+
+  // 7. Invalid payloads return 400
+  const badMusic = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'music_control', payload: { action: 'explode' } },
+  }));
+  assert.equal(badMusic.status, 400);
+
+  const badQrCheck = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'netease_qr_check', payload: {} },
+  }));
+  assert.equal(badQrCheck.status, 400);
+});

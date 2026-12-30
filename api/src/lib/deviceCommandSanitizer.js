@@ -1,6 +1,7 @@
 'use strict';
 
 const { MOBILE_ROBOT_COMMAND_ACTIONS, sanitizeMobileRobotCommand } = require('./deviceCapabilities');
+const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorCommandPayload } = require('./deviceConnectorSanitizer');
 
 function sanitizeVolume(raw) {
   if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
@@ -36,6 +37,7 @@ function createCommandPayloadSanitizer({
   return function sanitizeCommandPayload(action, rawPayload) {
     if (rawPayload === undefined || rawPayload === null) rawPayload = {};
     if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
+    if (CONNECTOR_COMMAND_ACTIONS.has(action)) return sanitizeConnectorCommandPayload(action, {}, rawPayload);
     const out = {};
     for (const [key, val] of Object.entries(rawPayload)) {
       if (Object.keys(out).length >= 16) break;

@@ -1,5 +1,11 @@
 import { materializeAttachments } from '../attachments.mjs';
 
+export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
+  'smart_home_list',
+  'smart_home_control',
+  'music_control',
+]);
+
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   'list_devices',
   'device_get_diagnostics',
@@ -10,6 +16,7 @@ export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   'werewolf_start_game',
   'werewolf_get_status',
   'werewolf_stop_game',
+  ...GLOBAL_CONNECTOR_TOOL_NAMES,
 ]);
 
 async function fetchAccessibleDevices(bridge, sessionId) {
@@ -509,6 +516,177 @@ export function buildDeviceSensoryTools(bridge, {
       async execute({ deviceId = '' } = {}) {
         notify('退出 StackChan 狼人杀模式…');
         return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'unbind_werewolf', payload: {} });
+      },
+    },
+    ...buildGlobalConnectorTools(bridge, { sessionId: sid, signal, onTool }),
+  ];
+}
+
+async function dispatchAndWaitConnectorCommand(bridge, {
+  sessionId,
+  deviceId = '',
+  action,
+  payload = {},
+  timeoutMs = 12_000,
+  pollIntervalMs = 250,
+  signal = null,
+  timeoutError = 'Timed out waiting for connector command result.',
+}) {
+  const dispatched = await dispatchDeviceCommand(bridge, { sessionId, deviceId, action, payload });
+  if (!dispatched.ok) return dispatched;
+  if (!dispatched.deviceOnline) {
+    return { ok: false, deviceId: dispatched.deviceId, deviceOnline: false, error: 'Target device is currently offline.' };
+  }
+  if (!dispatched.commandId) return dispatched;
+  const waited = await waitForDeviceCommandResult(bridge, {
+    sessionId,
+    deviceId: dispatched.deviceId,
+    commandId: dispatched.commandId,
+    timeoutMs,
+    pollIntervalMs,
+    signal,
+  });
+  if (!waited.ok) {
+    return {
+      ok: false,
+      deviceId: dispatched.deviceId,
+      commandId: dispatched.commandId,
+      status: waited.status,
+      error: waited.error || timeoutError,
+    };
+  }
+  const cmdRes = waited.result || {};
+  return {
+    ...cmdRes,
+    ok: cmdRes.ok !== false,
+    deviceId: dispatched.deviceId,
+    commandId: dispatched.commandId,
+  };
+}
+
+export function buildGlobalConnectorTools(bridge, {
+  sessionId,
+  signal = null,
+  onTool = null,
+  commandWaitTimeoutMs = 12_000,
+  commandPollIntervalMs = 250,
+} = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return [];
+  const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+
+  return [
+    {
+      name: 'smart_home_list',
+      description: 'List Xiaomi / Home Assistant smart-home devices and sensors via the connected Hub gateway, with optional domain and keyword filters.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          domain: { type: 'string', description: 'Optional Home Assistant domain filter (e.g. light, climate, cover, fan, switch, sensor).' },
+          query: { type: 'string', description: 'Optional keyword filter matching device friendly name or entityId.' },
+          includeSensors: { type: 'boolean', description: 'Include read-only sensor/weather entities (default true).' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum number of devices to return (default 50, max 100).' },
+          deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
+        },
+      },
+      async execute({ domain = '', query = '', includeSensors, limit, deviceId = '' } = {}) {
+        notify('查询 Home Assistant 智能家居设备列表…');
+        const payload = {
+          ...(domain ? { domain: String(domain).trim() } : {}),
+          ...(query ? { query: String(query).trim() } : {}),
+          ...(typeof includeSensors === 'boolean' ? { includeSensors } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        };
+        return dispatchAndWaitConnectorCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'smart_home_list',
+          payload,
+          timeoutMs: commandWaitTimeoutMs,
+          pollIntervalMs: commandPollIntervalMs,
+          signal,
+          timeoutError: 'Timed out waiting for smart_home_list result.',
+        });
+      },
+    },
+    {
+      name: 'smart_home_control',
+      description: 'Control a Xiaomi / Home Assistant smart-home device (lights, climate, covers, fans, switches, scenes, etc.) by entityId or friendly name query.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          entityId: { type: 'string', description: 'Exact Home Assistant entity_id (e.g. light.living_room).' },
+          query: { type: 'string', description: 'Device friendly name query when entityId is omitted (e.g. 客厅灯).' },
+          domain: { type: 'string', description: 'Optional domain hint when resolving query (e.g. light, climate, cover).' },
+          action: { type: 'string', description: 'Home Assistant service action (e.g. turn_on, turn_off, toggle, set_temperature, open_cover, close_cover).' },
+          params: { type: 'object', description: 'Optional service parameters (e.g. brightnessPct, temperature, hvacMode, position, percentage).' },
+          deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
+        },
+      },
+      async execute({ entityId = '', query = '', domain = '', action = '', params, deviceId = '' } = {}) {
+        notify(`控制智能家居设备（${entityId || query || domain} -> ${action}）…`);
+        const payload = {
+          ...(entityId ? { entityId: String(entityId).trim() } : {}),
+          ...(query ? { query: String(query).trim() } : {}),
+          ...(domain ? { domain: String(domain).trim() } : {}),
+          action: String(action || '').trim(),
+          ...(params && typeof params === 'object' && !Array.isArray(params) ? { params } : {}),
+        };
+        return dispatchAndWaitConnectorCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'smart_home_control',
+          payload,
+          timeoutMs: commandWaitTimeoutMs,
+          pollIntervalMs: commandPollIntervalMs,
+          signal,
+          timeoutError: 'Timed out waiting for smart_home_control result.',
+        });
+      },
+    },
+    {
+      name: 'music_control',
+      description: 'Control music playback on the connected StackChan / host gateway, including Netease Cloud Music search queries (play/pause/resume/next/prev/stop/status).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status'], description: 'Playback control action.' },
+          query: { type: 'string', description: 'Song title / artist search query for Netease Cloud Music when action is play.' },
+          songId: { type: 'integer', minimum: 1, description: 'Optional Netease Cloud Music numeric song ID.' },
+          track: { type: 'string', description: 'Optional local audio track filename/relative path.' },
+          url: { type: 'string', description: 'Optional public HTTP(S) audio stream URL.' },
+          index: { type: 'integer', minimum: 0, description: 'Optional local playlist index.' },
+          seekSec: { type: 'number', minimum: 0, description: 'Optional start offset in seconds.' },
+          deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
+        },
+      },
+      async execute({ action = 'status', query = '', songId, track = '', url = '', index, seekSec, deviceId = '' } = {}) {
+        notify(`控制音乐播放（${action}${query ? `: ${query}` : ''}）…`);
+        const payload = {
+          action: String(action || 'status').trim().toLowerCase(),
+          ...(query ? { query: String(query).trim() } : {}),
+          ...(songId !== undefined ? { songId } : {}),
+          ...(track ? { track: String(track).trim() } : {}),
+          ...(url ? { url: String(url).trim() } : {}),
+          ...(index !== undefined ? { index } : {}),
+          ...(seekSec !== undefined ? { seekSec } : {}),
+          ...(deviceId ? { deviceId: String(deviceId).trim() } : {}),
+        };
+        return dispatchAndWaitConnectorCommand(bridge, {
+          sessionId: sid,
+          deviceId,
+          action: 'music_control',
+          payload,
+          timeoutMs: commandWaitTimeoutMs,
+          pollIntervalMs: commandPollIntervalMs,
+          signal,
+          timeoutError: 'Timed out waiting for music_control result.',
+        });
       },
     },
   ];

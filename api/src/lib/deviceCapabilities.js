@@ -8,6 +8,17 @@ const CORE_DEVICE_COMMANDS = Object.freeze([
   'set_relay_mode',
 ]);
 
+const CONNECTOR_DEVICE_COMMANDS = Object.freeze([
+  'smart_home_status',
+  'smart_home_list',
+  'smart_home_control',
+  'music_control',
+  'netease_status',
+  'netease_qr_start',
+  'netease_qr_check',
+  'netease_logout',
+]);
+
 const DEVICE_KIND_CAPABILITIES = Object.freeze({
   stackchan: Object.freeze([
     'bind_werewolf',
@@ -21,6 +32,7 @@ const DEVICE_KIND_CAPABILITIES = Object.freeze({
     'move_head',
     'set_led',
     'manage_voiceprints',
+    ...CONNECTOR_DEVICE_COMMANDS,
   ]),
   camera: Object.freeze([
     'capture_photo',
@@ -150,6 +162,7 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
 
 module.exports = {
   CORE_DEVICE_COMMANDS,
+  CONNECTOR_DEVICE_COMMANDS,
   DEVICE_KIND_CAPABILITIES,
   ALLOWED_DEVICE_COMMANDS,
   ALLOWED_SPEECH_PROVIDERS,
