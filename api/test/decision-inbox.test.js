@@ -1671,3 +1671,86 @@ test('room.work_order Web PubSub broadcasts compact bulky fields while preservin
   assert.equal(deliveredTriage.triageState, 'needs_lead_triage');
   assert.equal(deliveredTriage.triageReason.length, 240, 'triageReason from workOrderInboxState must stay clipped to 240 chars');
 });
+
+test('action=resolve closes non-needs_decision blocked/escalated/waiting orders and L3 pending approvals without merging or reworking (#1357)', async (t) => {
+  const f = await fixture(t);
+
+  // 1. Non-needs_decision blocked Host Ops order (contract conflict, no humanBoundary) can be resolved/ignored, but NOT approved/reworked
+  const blockedOrder = await f.store.createWorkOrder('sm', {
+    workOrderId: 'wo_blocked_host_ops',
+    title: '[Host Ops] 升级 dell-7400 stackchan-gateway 至最新 main',
+    status: 'blocked',
+    blockedReason: '阻塞源于验收合同冲突：原工单禁止改源码但 hub_unified_premerge 要求 pr_ready',
+    targetHostIds: ['worker'],
+    nodes: { worker: { hostId: 'worker', status: 'blocked' } },
+    configSnapshot: f.order.configSnapshot,
+  });
+  assert.equal(classifyWorkOrder(blockedOrder), 'completed_digest');
+  const blockedRework = await f.decide(
+    f.payload('reject_rework', { expectedUpdatedAt: blockedOrder.updatedAt, idempotencyKey: 'blocked_rework_1', note: 'try rework' }),
+    undefined,
+    'wo_blocked_host_ops',
+  );
+  assert.equal(blockedRework.status, 409);
+  assert.equal(blockedRework.jsonBody.code, 'DECISION_NOT_REQUIRED');
+  const blockedRes = await f.decide(
+    f.payload('resolve', { expectedUpdatedAt: blockedOrder.updatedAt, idempotencyKey: 'blocked_resolve_1', note: '' }),
+    undefined,
+    'wo_blocked_host_ops',
+  );
+  assert.equal(blockedRes.status, 200, JSON.stringify(blockedRes.jsonBody));
+  const savedBlocked = await f.store.getWorkOrder('sm', 'wo_blocked_host_ops');
+  assert.ok(savedBlocked.humanResolvedAt);
+  assert.equal(classifyWorkOrder(savedBlocked), 'completed_digest');
+
+  // 2. Non-active waiting/escalated status work orders can be resolved/ignored cleanly
+  for (const st of ['waiting', 'escalated']) {
+    const woId = `wo_${st}_dismiss`;
+    const created = await f.store.createWorkOrder('sm', {
+      workOrderId: woId,
+      title: `Dismiss ${st} order`,
+      status: st,
+      targetHostIds: ['worker'],
+      nodes: { worker: { hostId: 'worker', status: 'completed' } },
+      configSnapshot: f.order.configSnapshot,
+    });
+    const res = await f.decide(
+      f.payload('resolve', { expectedUpdatedAt: created.updatedAt, idempotencyKey: `resolve_${st}_1`, note: '' }),
+      undefined,
+      woId,
+    );
+    assert.equal(res.status, 200, `${st}: ${JSON.stringify(res.jsonBody)}`);
+    assert.ok((await f.store.getWorkOrder('sm', woId)).humanResolvedAt);
+  }
+
+  // 3. L3 awaiting approval order resolved via action=resolve clears pendingHumanApproval/pendingApproval/escalationTier without merging or reworking
+  const l3Order = await f.store.createWorkOrder('sm', {
+    workOrderId: 'wo_l3_dismiss',
+    title: 'L3 Merge PR #1299',
+    status: 'completed',
+    riskTier: 'L3',
+    pendingHumanApproval: true,
+    pendingApproval: true,
+    escalationTier: 'needs_human_decision',
+    headSha: 'a'.repeat(40),
+    mergeState: { status: 'awaiting_l3_approval', headSha: 'a'.repeat(40) },
+    targetHostIds: ['worker'],
+    nodes: { worker: { hostId: 'worker', status: 'completed' } },
+    configSnapshot: f.order.configSnapshot,
+  });
+  const l3Res = await f.decide(
+    f.payload('resolve', { expectedUpdatedAt: l3Order.updatedAt, idempotencyKey: 'resolve_l3_1', note: '' }),
+    undefined,
+    'wo_l3_dismiss',
+  );
+  assert.equal(l3Res.status, 200, JSON.stringify(l3Res.jsonBody));
+  const savedL3 = await f.store.getWorkOrder('sm', 'wo_l3_dismiss');
+  assert.ok(savedL3.humanResolvedAt);
+  assert.equal(savedL3.pendingHumanApproval, false);
+  assert.equal(savedL3.pendingApproval, false);
+  assert.equal(savedL3.escalationTier, '');
+  assert.equal(savedL3.mergeState.status, 'awaiting_l3_approval', 'ignoring an L3 order must never mark it merged');
+  assert.equal(classifyWorkOrder(savedL3), 'completed_digest');
+  assert.equal((await f.store.listPendingTurns('worker')).length, 0, 'resolve must never dispatch merge or rework turns');
+});
+

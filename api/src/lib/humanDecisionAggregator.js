@@ -16,6 +16,7 @@ const {
   createWorkOrderInboxProjector,
   hasLiveWork,
   isInternalWorkOrder,
+  isResolvableAttentionOrder,
   normalizeContextualOrder,
   parseWorkOrderTitlePrefixes,
 } = require('./workOrderInbox');
@@ -104,6 +105,15 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
   const headSha = prMeta?.headSha || '';
   const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion) ? wo.humanDecisionVersion : 0;
   const expectedUpdatedAt = String(wo.updatedAt || createdAt);
+  const woStatus = String(wo.status || '').trim().toLowerCase();
+  const hasLive = hasLiveWork(wo);
+  const canResolveAttention = Boolean(
+    woId
+    && sourceSessionId
+    && !hasLive
+    && (TERMINAL_STATUSES.has(woStatus) || DECISION_WO_STATUSES.has(woStatus))
+    && isResolvableAttentionOrder(wo, wo),
+  );
   if (awaitingL3Merge && category === 'l3_merge') {
     if (FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
       return {
@@ -116,18 +126,32 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
           headSha,
           expectedUpdatedAt,
           expectedDecisionVersion,
+          canResolve: canResolveAttention,
+        },
+      };
+    }
+    if (canResolveAttention) {
+      return {
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_l3',
+          roomId: sourceSessionId,
+          workOrderId: woId,
+          expectedUpdatedAt,
+          expectedDecisionVersion,
+          canResolve: true,
         },
       };
     }
     return { readOnlyActions: true, options: [] };
   }
 
-  const woStatus = String(wo.status || '').trim().toLowerCase();
   const canDecide = Boolean(
     woId
     && sourceSessionId
     && TERMINAL_STATUSES.has(woStatus)
-    && !hasLiveWork(wo)
+    && !hasLive
     && classifyWorkOrder(wo) === 'needs_decision',
   );
   const kind = decisionBrief?.decisionKind || 'manual_review';
@@ -137,17 +161,17 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
     && woId
     && sourceSessionId
     && TERMINAL_STATUSES.has(woStatus)
-    && !hasLiveWork(wo)
+    && !hasLive
     && !awaitingL3Merge
     && isRetryableKind
     && recheckSessionId,
   );
-  if ((canDecide || canContinueOnly) && decisionBrief) {
+  if ((canDecide || canContinueOnly || canResolveAttention) && decisionBrief) {
     const projectRepo = cleanText(wo.projectRepo || wo.configSnapshot?.projectRepo || parentSession?.projectRepo || '', 120);
     const projectId = cleanText(wo.projectId || parentSession?.projectId || '', 80);
     const canRecheck = Boolean(canDecide && kind === 'auth_or_credential' && recheckSessionId);
-    const canContinue = Boolean(isRetryableKind && recheckSessionId);
-    const canChatRetry = Boolean(isRetryableKind && recheckSessionId);
+    const canContinue = Boolean(TERMINAL_STATUSES.has(woStatus) && !hasLive && !awaitingL3Merge && isRetryableKind && recheckSessionId);
+    const canChatRetry = Boolean(TERMINAL_STATUSES.has(woStatus) && !hasLive && !awaitingL3Merge && isRetryableKind && recheckSessionId);
     const canApprove = Boolean(canDecide && kind === 'approval_or_choice' && wo.pendingHumanApproval === true);
     const canRework = Boolean(canDecide && ['circuit_breaker', 'manual_review', 'approval_or_choice'].includes(kind));
     return {
@@ -167,7 +191,7 @@ function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, c
         recommendedAction: decisionBrief.recommendedAction || 'reject_rework',
         canApprove,
         canRework,
-        canResolve: canDecide,
+        canResolve: canDecide || canResolveAttention,
         canRecheck,
         canContinue,
         canChatRetry,
@@ -462,8 +486,10 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
   }
 
   const woStatus = String(wo.status || '').trim().toLowerCase();
+  const hasLive = hasLiveWork(wo);
   const inDecisionBucket = classifyWorkOrder(wo) === 'needs_decision';
-  const needsHuman = pendingApproval || inDecisionBucket || wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
+  const needsHuman = pendingApproval || inDecisionBucket
+    || (!hasLive && (wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus)));
   if (!needsHuman) return [];
 
   const explicitL3Signal = `${woTitle} ${wo.failureReason || ''} ${wo.blockedReason || ''}`;
@@ -522,7 +548,14 @@ function resolveSessionActiveTurnId(session, isApproval) {
   return bestId;
 }
 
-function projectSessionPendingDecision(session, nowIso) {
+function canMemberDismissSessionAttention(member, session) {
+  if (!member || !session) return false;
+  if (member.role === 'owner') return true;
+  if (session.kind === 'room') return true;
+  return Boolean(session.memberId && session.memberId === member.memberId);
+}
+
+function projectSessionPendingDecision(session, nowIso, member = null) {
   if (!session || session.archivedAt || session.hidden) return null;
   if (session.pendingApproval !== true && session.pendingQuestion !== true) return null;
   const sid = cleanText(session.sessionId, 80);
@@ -531,6 +564,7 @@ function projectSessionPendingDecision(session, nowIso) {
   const sessionTitle = cleanText(session.title || session.workspaceTitle || sid, 120);
   const sourceTurnId = resolveSessionActiveTurnId(session, isApproval);
   const createdAt = safeIso(session.updatedAt || session.createdAt, nowIso);
+  const canDismiss = canMemberDismissSessionAttention(member, session);
   return {
     id: `sess_att_${sid}`.slice(0, 120),
     status: 'pending',
@@ -543,8 +577,9 @@ function projectSessionPendingDecision(session, nowIso) {
     sourceSessionTitle: sessionTitle,
     ...(sourceTurnId ? { sourceTurnId } : {}),
     sourceKind: 'session',
-    readOnlyActions: true,
+    readOnlyActions: !canDismiss,
     options: [],
+    ...(canDismiss ? { actionTarget: { kind: 'session_attention', sessionId: sid, canDismiss: true } } : {}),
     createdAt,
     updatedAt: createdAt,
   };
@@ -583,7 +618,7 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
 
   const derived = [];
   for (const s of accessible) {
-    const sessItem = projectSessionPendingDecision(s, nowIso);
+    const sessItem = projectSessionPendingDecision(s, nowIso, member);
     if (sessItem) derived.push(sessItem);
   }
 
@@ -689,6 +724,8 @@ function mergeStandaloneAndDerivedDecisions(standaloneItems, derivedItems, { sta
 }
 
 module.exports = {
+  INTERNAL_SESSION_ROLES,
+  canMemberDismissSessionAttention,
   collectDerivedPendingDecisions,
   mergeStandaloneAndDerivedDecisions,
 };

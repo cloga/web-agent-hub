@@ -314,7 +314,7 @@ test('Aggregator collects WorkOrder pending decisions & Session pendingApproval 
 
   const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
   assert.equal(derived.length, 3);
-  assert.ok(derived.some((d) => d.sourceKind === 'session' && d.sourceSessionId === 's_chat' && d.readOnlyActions === true));
+  assert.ok(derived.some((d) => d.sourceKind === 'session' && d.sourceSessionId === 's_chat' && d.actionTarget?.kind === 'session_attention' && d.actionTarget?.canDismiss === true));
   assert.ok(derived.some((d) => d.sourceKind === 'work_order' && d.workOrderId === 'wo_l3' && d.category === 'l3_merge' && d.prNumber === 42));
   assert.ok(derived.some((d) => d.sourceKind === 'work_order' && d.workOrderId === 'wo_blocked'));
 
@@ -908,6 +908,7 @@ test('Phase 2: Aggregator emits actionable work_order_l3 metadata for awaiting L
     headSha: fullSha,
     expectedUpdatedAt: updatedIso,
     expectedDecisionVersion: 3,
+    canResolve: true,
   });
 
   // pendingHumanApproval + mergeState.awaiting_l3_approval without 'l3'/'merge' in title -> l3_merge, version 0 (not humanDecisions.length)
@@ -921,21 +922,30 @@ test('Phase 2: Aggregator emits actionable work_order_l3 metadata for awaiting L
     headSha: fullSha,
     expectedUpdatedAt: updatedIso,
     expectedDecisionVersion: 0,
+    canResolve: true,
   });
 
+  // Short SHA L3 still forbids approve/rework options (fail-closed) but exposes canResolve so it never deadlocks (#1357)
   const l3Short = derived.find((d) => d.workOrderId === 'wo_l3_short_sha');
-  assert.equal(l3Short.readOnlyActions, true);
+  assert.equal(l3Short.readOnlyActions, false);
   assert.deepEqual(l3Short.options, []);
-  assert.equal(l3Short.actionTarget, undefined);
+  assert.deepEqual(l3Short.actionTarget, {
+    kind: 'work_order_l3',
+    roomId: 's_chief',
+    workOrderId: 'wo_l3_short_sha',
+    expectedUpdatedAt: updatedIso,
+    expectedDecisionVersion: 0,
+    canResolve: true,
+  });
 
-  // Blocked order mentioning 'merge' without pendingHumanApproval must NEVER become work_order_l3 or allow approve; exposes safe one-click continue only
+  // Blocked order mentioning 'merge' without pendingHumanApproval must NEVER become work_order_l3 or allow approve; exposes safe one-click continue + dismiss/resolve
   const blockedMerge = derived.find((d) => d.workOrderId === 'wo_blocked_mentions_merge');
   assert.equal(blockedMerge.readOnlyActions, false);
   assert.deepEqual(blockedMerge.options, []);
   assert.equal(blockedMerge.actionTarget.kind, 'work_order_decision');
   assert.equal(blockedMerge.actionTarget.canApprove, false);
   assert.equal(blockedMerge.actionTarget.canRework, false);
-  assert.equal(blockedMerge.actionTarget.canResolve, false);
+  assert.equal(blockedMerge.actionTarget.canResolve, true);
   assert.equal(blockedMerge.actionTarget.canContinue, true);
 });
 
@@ -2343,7 +2353,7 @@ test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-
   assert.equal(sandbox.actionTarget.canChatRetry, true);
   assert.equal(sandbox.actionTarget.canApprove, false);
   assert.equal(sandbox.actionTarget.canRework, false);
-  assert.equal(sandbox.actionTarget.canResolve, false, 'non-needs_decision blocked order must not expose /decision resolve that would 409');
+  assert.equal(sandbox.actionTarget.canResolve, true, 'blocked order must expose safe resolve/ignore so it never deadlocks (#1357)');
 
   const offline = derived.find((d) => d.workOrderId === 'wo_host_offline_1');
   assert.ok(offline);
@@ -2353,7 +2363,7 @@ test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-
   assert.equal(offline.actionTarget.canResolve, true);
   assert.match(offline.decisionBrief.whatToDo, /一键继续/);
 
-  // Fail closed when no writable coordinator exists for a non-needs_decision blocked order
+  // Without writable coordinator: cannot continue/chat-retry, but STILL exposes canResolve so card is never deadlocked (#1357)
   const noWritableStore = {
     async listSessionsForMember() {
       return [{ sessionId: 's_chief_ro', memberId: 'owner', hostId: 'home-mama-copilot', isSuperMaster: true, nextSessionId: 's_missing', title: 'Old Chief', updatedAt: freshIso }];
@@ -2363,8 +2373,11 @@ test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-
     async listWorkOrders() { return [freshBlockedNotNeedsDecision]; },
   };
   const roDerived = await collectDerivedPendingDecisions(noWritableStore, member, { now });
-  assert.equal(roDerived[0].readOnlyActions, true);
-  assert.equal(roDerived[0].actionTarget, undefined);
+  assert.equal(roDerived[0].readOnlyActions, false);
+  assert.equal(roDerived[0].actionTarget.kind, 'work_order_decision');
+  assert.equal(roDerived[0].actionTarget.canContinue, false);
+  assert.equal(roDerived[0].actionTarget.canChatRetry, false);
+  assert.equal(roDerived[0].actionTarget.canResolve, true);
 });
 
 test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedMergedPr hints, and secret-redacted evidenceLines (#1349)', async () => {
@@ -2528,6 +2541,129 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
   assert.match(joinedEvidence, /doa-telemetry\.test\.mjs exited with code 1/);
   assert.equal(joinedEvidence.includes(syntheticToken), false);
 });
+
+test('POST /api/decisions/sess_att_<sid>/resolve dismisses stuck session pendingApproval/pendingQuestion with ACL checks and aggregator skips live blocked appends (#1357)', async (t) => {
+  const env = {
+    HUB_SESSION_SECRET: 'test-only-sess-att-dismiss-secret',
+    HUB_MEMBERS_JSON: JSON.stringify([
+      { role: 'owner', memberId: 'owner', displayName: 'Owner' },
+      { role: 'family', memberId: 'alice', displayName: 'Alice', allowedHosts: ['host-a'] },
+      { role: 'family', memberId: 'bob', displayName: 'Bob', allowedHosts: ['host-a'] },
+    ]),
+    HUB_HOST_TOKENS_JSON: JSON.stringify({ 'host-a': 'token-a' }),
+  };
+  const prevEnv = {};
+  for (const [k, v] of Object.entries(env)) { prevEnv[k] = process.env[k]; process.env[k] = v; }
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { handleResolveHumanDecision } = require('../src/functions/decisions');
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest();
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  });
+
+  await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner', 'alice', 'bob'] });
+  await store.createSession({
+    sessionId: 's_alice_stuck',
+    memberId: 'alice',
+    hostId: 'host-a',
+    kind: 'direct',
+    title: 'Alice Stuck Approval',
+  });
+  await store.updateSession('s_alice_stuck', {
+    pendingApproval: true,
+    pendingQuestion: true,
+    pendingApprovalTurnId: 't_stuck_1',
+    pendingQuestionTurnId: 't_stuck_2',
+  });
+  await store.createSession({
+    sessionId: 's_chief_live',
+    memberId: 'owner',
+    hostId: 'host-a',
+    isSuperMaster: true,
+    title: 'Chief',
+  });
+  await store.createWorkOrder('s_chief_live', {
+    workOrderId: 'wo_blocked_with_live_append',
+    title: 'Blocked order currently retrying',
+    status: 'blocked',
+    targetHostIds: ['host-a'],
+    appends: [{ appendId: 'app_1', status: 'running' }],
+  });
+
+  // 1. Live append on a blocked order moves it in-flight, not stuck in Decision Inbox
+  const ownerMember = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const ownerDerived = await collectDerivedPendingDecisions(store, ownerMember);
+  assert.equal(ownerDerived.some((d) => d.workOrderId === 'wo_blocked_with_live_append'), false);
+
+  // 2. Non-owner Bob cannot dismiss Alice's direct session attention card (403) and aggregator fails closed even if returned by store
+  const bobMember = { memberId: 'bob', role: 'family', allowedHosts: ['host-a'] };
+  const sharedHostFakeStore = {
+    async listSessionsForMember() { return [await store.getSession('s_alice_stuck')]; },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner', 'alice', 'bob'] }]; },
+  };
+  const bobDerived = await collectDerivedPendingDecisions(sharedHostFakeStore, bobMember);
+  const bobCard = bobDerived.find((d) => d.id === 'sess_att_s_alice_stuck');
+  assert.ok(bobCard);
+  assert.equal(bobCard.readOnlyActions, true);
+  assert.equal(bobCard.actionTarget, undefined);
+
+  const bobCookie = `hub_session=${signSessionToken('bob', process.env)}`;
+  const bobForbidden = await handleResolveHumanDecision({
+    params: { decisionId: 'sess_att_s_alice_stuck' },
+    headers: { cookie: bobCookie },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(bobForbidden.status, 403);
+
+  // 2b. Host-authenticated requests cannot dismiss session attention items (403)
+  const hostForbidden = await handleResolveHumanDecision({
+    params: { decisionId: 'sess_att_s_alice_stuck' },
+    headers: { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'token-a' },
+    json: async () => ({ action: 'dismiss', sessionId: 's_alice_stuck' }),
+  });
+  assert.equal(hostForbidden.status, 403);
+
+  // 3. Non-dismiss action on sess_att_* is rejected (400)
+  const aliceCookie = `hub_session=${signSessionToken('alice', process.env)}`;
+  const badAction = await handleResolveHumanDecision({
+    params: { decisionId: 'sess_att_s_alice_stuck' },
+    headers: { cookie: aliceCookie },
+    json: async () => ({ action: 'resolve', optionId: 'approve' }),
+  });
+  assert.equal(badAction.status, 400);
+
+  // 4. Alice (session owner) can dismiss sess_att_s_alice_stuck -> clears pendingApproval & pendingQuestion durably
+  const aliceOk = await handleResolveHumanDecision({
+    params: { decisionId: 'sess_att_s_alice_stuck' },
+    headers: { cookie: aliceCookie },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(aliceOk.status, 200, JSON.stringify(aliceOk.jsonBody));
+  assert.equal(aliceOk.jsonBody.ok, true);
+  assert.equal(aliceOk.jsonBody.decision.status, 'dismissed');
+  assert.equal(aliceOk.jsonBody.alreadyResolved, false);
+  const updatedSess = await store.getSession('s_alice_stuck');
+  assert.equal(updatedSess.pendingApproval, false);
+  assert.equal(updatedSess.pendingQuestion, false);
+
+  // 5. Idempotent replay reports alreadyResolved: true and aggregator no longer emits the card
+  const replay = await handleResolveHumanDecision({
+    params: { decisionId: 'sess_att_s_alice_stuck' },
+    headers: { cookie: aliceCookie },
+    json: async () => ({ action: 'dismiss' }),
+  });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.jsonBody.alreadyResolved, true);
+  const aliceAfter = await collectDerivedPendingDecisions(store, { memberId: 'alice', role: 'family', allowedHosts: ['host-a'] });
+  assert.equal(aliceAfter.some((d) => d.id === 'sess_att_s_alice_stuck'), false);
+});
+
 
 
 

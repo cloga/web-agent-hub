@@ -615,6 +615,19 @@ function validateHumanDecision(body) {
   return null;
 }
 
+const RESOLVABLE_ATTENTION_STATUSES = new Set(['blocked', 'escalated', 'waiting']);
+
+function isResolvableAttentionOrder(order, projected = order) {
+  if (!order || isInternalWorkOrder(order) || isRetiredWorkOrder(projected)) return false;
+  if (order.humanResolvedAt || isStopped(order) || isCurrentMergedDelivery(order)) return false;
+  if (order.verificationStatus === 'verified' && !hasPendingHumanApproval(order)) return false;
+  const st = String(order.status || '').trim().toLowerCase();
+  return classifyWorkOrder(projected) === 'needs_decision'
+    || RESOLVABLE_ATTENTION_STATUSES.has(st)
+    || order.escalationTier === 'needs_human_decision'
+    || hasPendingHumanApproval(order);
+}
+
 function humanDecisionStateError(order, body, projected = order) {
   if (order.updatedAt !== body.expectedUpdatedAt || (order.humanDecisionVersion || 0) !== body.expectedDecisionVersion) {
     return { status: 409, code: 'STALE_HUMAN_DECISION', error: 'The work order changed. Refresh and review the current delivery before deciding.' };
@@ -628,10 +641,16 @@ function humanDecisionStateError(order, body, projected = order) {
   if (isInternalWorkOrder(order)) {
     return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'Internal verification records are not human work orders.' };
   }
-  if (body.action !== 'ack' && (!TERMINAL_STATUSES.has(order.status) || hasLiveWork(order))) {
+  const orderStatus = String(order.status || '').trim().toLowerCase();
+  const statusStopped = body.action === 'resolve'
+    ? (TERMINAL_STATUSES.has(orderStatus) || RESOLVABLE_ATTENTION_STATUSES.has(orderStatus))
+    : TERMINAL_STATUSES.has(orderStatus);
+  if (body.action !== 'ack' && (!statusStopped || hasLiveWork(order))) {
     return { status: 409, code: 'WORK_ORDER_STILL_ACTIVE', error: 'Wait for execution and verification to stop before resolving, approving or reworking.' };
   }
-  if (classifyWorkOrder(projected) !== 'needs_decision') {
+  if (body.action === 'resolve'
+    ? !isResolvableAttentionOrder(order, projected)
+    : classifyWorkOrder(projected) !== 'needs_decision') {
     return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'This work order is not awaiting a human decision.' };
   }
   if (body.action === 'approve' && !order.pendingHumanApproval) {
@@ -684,6 +703,6 @@ module.exports = {
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, hasConfirmedMerge, normalizeContextualOrder, parseWorkOrderTitlePrefixes, stripWorkOrderTitlePrefixes,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, isResolvableAttentionOrder, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

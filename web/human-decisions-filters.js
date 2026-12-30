@@ -170,7 +170,56 @@
     return { closed, skipped };
   }
 
+  const CATEGORY_LABELS = Object.freeze({
+    l3_merge: 'L3 合并确认',
+    design_choice: '方案确认',
+    host_action: '主机操作审批',
+    chief_handoff: '转交 Chief',
+  });
+
+  const WAKE_CHIP_TABLE = Object.freeze({
+    dispatched: { text: '已唤醒 Agent', tone: 'ok' },
+    queued: { text: '已入队等待执行', tone: 'ok' },
+    approval_dispatched: { text: '已通知继续执行', tone: 'ok' },
+    question_dispatched: { text: '已回复助手', tone: 'ok' },
+    host_synced: { text: '已在原会话处理', tone: 'ok' },
+    write_back_only: { text: '未唤醒 Agent', tone: 'warn' },
+    dispatch_failed: { text: '未送达宿主机', tone: 'error' },
+    forbidden: { text: '无权限唤醒', tone: 'error' },
+  });
+
+  function describeWakeChip(decision) {
+    if (!decision || decision.status !== 'resolved') return null;
+    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
+    if (!ws || (ws === 'host_synced' && decision.category === 'chief_handoff')) return null;
+    if (WAKE_CHIP_TABLE[ws]) return WAKE_CHIP_TABLE[ws];
+    if (ws === 'skipped' && (decision.sourceSessionId || decision.approvalId)) {
+      return { text: '未唤醒 Agent', tone: 'warn' };
+    }
+    return null;
+  }
+
+  function canRetryDecisionWake(decision) {
+    if (!decision || decision.status !== 'resolved') return false;
+    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
+    return (ws === 'write_back_only' || ws === 'dispatch_failed' || ws === 'skipped')
+      && Boolean(decision.sourceSessionId || (decision.approvalId && decision.hostId));
+  }
+
+  function hasActionRowJump(decision) {
+    if (!decision || (decision.status || 'pending') !== 'pending' || !decision.sourceSessionId) return false;
+    const t = decision.actionTarget;
+    const kind = t?.kind || '';
+    if (decision.readOnlyActions === true || kind === 'work_order_l3' || kind === 'session_attention') return true;
+    return kind === 'work_order_decision'
+      && !t.canRecheck && !t.canContinue && !t.canChatRetry && !t.canApprove && !t.canRework;
+  }
+
   root.HumanDecisionsFilters = {
+    CATEGORY_LABELS,
+    describeWakeChip,
+    canRetryDecisionWake,
+    hasActionRowJump,
     isDecisionStale,
     decisionMatchesFilter,
     isBulkClosable,
