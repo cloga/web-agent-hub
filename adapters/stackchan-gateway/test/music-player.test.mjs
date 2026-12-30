@@ -10,10 +10,13 @@ import { packOpusPacketsToOgg } from '../src/audioCodec.mjs';
 import {
   createOggOpusDemuxer,
   createMusicPlayer,
+  buildFfmpegMusicArgs,
+  openValidatedPublicStream,
   resolveSafeMusicTrackPath,
   validatePublicStreamUrl,
   isBlockedIpAddress,
-  FFMPEG_PROTOCOL_WHITELIST,
+  FFMPEG_LOCAL_PROTOCOL_WHITELIST,
+  FFMPEG_PIPE_PROTOCOL_WHITELIST,
 } from '../src/musicPlayer.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
@@ -44,11 +47,13 @@ function makeMockDevice(id = 'dev-music-1') {
 
 function makeFakeChildProcess() {
   const proc = new EventEmitter();
+  proc.stdin = new PassThrough();
   proc.stdout = new PassThrough();
   proc.stderr = new PassThrough();
   proc.killed = false;
   proc.kill = () => {
     proc.killed = true;
+    proc.stdin.destroy();
     proc.stdout.destroy();
     proc.emit('close', 0);
   };
@@ -112,7 +117,7 @@ test('createMusicPlayer streams Opus packets incrementally before EOF with tts:s
     assert.equal(playRes.state, 'playing');
     assert.equal(spawned.length, 1);
     assert.ok(spawned[0].args.includes('-protocol_whitelist'));
-    assert.equal(spawned[0].args[spawned[0].args.indexOf('-protocol_whitelist') + 1], FFMPEG_PROTOCOL_WHITELIST);
+    assert.equal(spawned[0].args[spawned[0].args.indexOf('-protocol_whitelist') + 1], FFMPEG_LOCAL_PROTOCOL_WHITELIST);
 
     const ogg = packOpusPacketsToOgg([Buffer.from([0x78, 0xaa]), Buffer.from([0x78, 0xbb])], { frameDurationMs: 60 });
     // Push first half before EOF and verify packets arrive immediately (streaming, not buffered).
@@ -399,6 +404,225 @@ test('POST /control/music, GET /control/music, getActivityState().musicActive, M
     ws.close();
   } finally {
     await gateway.stop();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('buildFfmpegMusicArgs strictly splits protocol_whitelist between local file and remote pipe:0', () => {
+  const localArgs = buildFfmpegMusicArgs({ input: '/music/song.mp3', kind: 'local', seekSec: 12.5 });
+  const localWlIdx = localArgs.indexOf('-protocol_whitelist');
+  assert.ok(localWlIdx >= 0);
+  assert.equal(localArgs[localWlIdx + 1], FFMPEG_LOCAL_PROTOCOL_WHITELIST);
+  assert.equal(localArgs[localWlIdx + 1], 'file');
+  assert.ok(localArgs.indexOf('-ss') < localArgs.indexOf('-i'), 'local seek should precede -i');
+  assert.equal(localArgs[localArgs.indexOf('-i') + 1], '/music/song.mp3');
+
+  const pipeArgs = buildFfmpegMusicArgs({ input: 'https://radio.example.com/stream.mp3', kind: 'url', seekSec: 4.25 });
+  const pipeWlIdx = pipeArgs.indexOf('-protocol_whitelist');
+  assert.ok(pipeWlIdx >= 0);
+  assert.equal(pipeArgs[pipeWlIdx + 1], FFMPEG_PIPE_PROTOCOL_WHITELIST);
+  assert.equal(pipeArgs[pipeWlIdx + 1], 'pipe');
+  assert.equal(pipeArgs[pipeArgs.indexOf('-i') + 1], 'pipe:0');
+  assert.ok(pipeArgs.indexOf('-ss') > pipeArgs.indexOf('-i'), 'pipe seek must follow -i pipe:0');
+  assert.equal(pipeArgs[pipeArgs.indexOf('-ss') + 1], '4.250');
+});
+
+test('openValidatedPublicStream pins validated IP, follows public 302 redirects, and rejects SSRF redirects', async () => {
+  const seenRequests = [];
+  const lookupMap = {
+    'start.example.com': [{ address: '93.184.216.34', family: 4 }],
+    'cdn.example.com': [{ address: '93.184.216.35', family: 4 }],
+  };
+  const lookupImpl = async (host) => {
+    if (!lookupMap[host]) throw new Error(`unexpected lookup: ${host}`);
+    return lookupMap[host];
+  };
+
+  function makeStubClient(handler) {
+    return {
+      get(opts, cb) {
+        const req = new EventEmitter();
+        req.setTimeout = () => {};
+        req.destroy = () => {};
+        seenRequests.push(opts);
+        queueMicrotask(() => {
+          const res = handler(opts);
+          cb(res);
+        });
+        return req;
+      },
+    };
+  }
+
+  // 1. Valid public 302 redirect + pinned lookup verification + TLS SNI servername
+  const okClient = makeStubClient((opts) => {
+    const res = new PassThrough();
+    if (opts.hostname === 'start.example.com') {
+      res.statusCode = 302;
+      res.headers = { location: 'https://cdn.example.com/audio.mp3' };
+    } else {
+      res.statusCode = 200;
+      res.headers = {};
+      res.end('audio-bytes');
+    }
+    return res;
+  });
+
+  const opened = await openValidatedPublicStream('https://start.example.com/live', {
+    lookupImpl,
+    httpsImpl: okClient,
+  });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.url, 'https://cdn.example.com/audio.mp3');
+  assert.equal(opened.address, '93.184.216.35');
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0].servername, 'start.example.com');
+  assert.equal(seenRequests[1].servername, 'cdn.example.com');
+
+  // Verify pinned lookup returns exact pre-validated IP in both single and { all: true } modes.
+  await new Promise((resolve, reject) => {
+    seenRequests[0].lookup('start.example.com', (err, addr, fam) => {
+      try {
+        assert.equal(err, null);
+        assert.equal(addr, '93.184.216.34');
+        assert.equal(fam, 4);
+        resolve();
+      } catch (e) { reject(e); }
+    });
+  });
+  await new Promise((resolve, reject) => {
+    seenRequests[1].lookup('cdn.example.com', { all: true }, (err, list) => {
+      try {
+        assert.equal(err, null);
+        assert.deepEqual(list, [{ address: '93.184.216.35', family: 4 }]);
+        resolve();
+      } catch (e) { reject(e); }
+    });
+  });
+  opened.stream.destroy();
+
+  // 2. Reject 302 redirect to AWS metadata IP 169.254.169.254
+  let metadataContacted = false;
+  const ssrfMetaClient = makeStubClient((opts) => {
+    if (opts.hostname === '169.254.169.254') metadataContacted = true;
+    const res = new PassThrough();
+    res.statusCode = 302;
+    res.headers = { location: 'http://169.254.169.254/latest/meta-data/' };
+    return res;
+  });
+  const blockedMeta = await openValidatedPublicStream('https://start.example.com/redirect-meta', {
+    lookupImpl,
+    httpImpl: ssrfMetaClient,
+    httpsImpl: ssrfMetaClient,
+  });
+  assert.equal(blockedMeta.ok, false);
+  assert.match(blockedMeta.error, /Blocked/i);
+  assert.equal(metadataContacted, false);
+
+  // 3. Reject 302 redirect to loopback 127.0.0.1
+  let loopbackContacted = false;
+  const ssrfLoopbackClient = makeStubClient((opts) => {
+    if (opts.hostname === '127.0.0.1') loopbackContacted = true;
+    const res = new PassThrough();
+    res.statusCode = 302;
+    res.headers = { location: 'http://127.0.0.1:8080/internal' };
+    return res;
+  });
+  const blockedLoopback = await openValidatedPublicStream('https://start.example.com/redirect-loopback', {
+    lookupImpl,
+    httpImpl: ssrfLoopbackClient,
+    httpsImpl: ssrfLoopbackClient,
+  });
+  assert.equal(blockedLoopback.ok, false);
+  assert.match(blockedLoopback.error, /Blocked/i);
+  assert.equal(loopbackContacted, false);
+});
+
+test('device disconnect mid-stream kills ffmpeg, resets to idle without advancing playlist, and releases AudioFocus', async () => {
+  const { base, musicDir } = makeTempMusicDir();
+  try {
+    // Part A: Direct unit test when device.conn.readyState closes mid-stream on track 1 of 2
+    const device = makeMockDevice('dev-disc-1');
+    const devices = new Map([[device.id, device]]);
+    const audioFocus = createAudioFocusManager();
+    const spawned = [];
+    const player = createMusicPlayer({
+      musicDir,
+      audioFocus,
+      devices,
+      pacing: false,
+      spawnImpl: (_bin, args) => {
+        const child = makeFakeChildProcess();
+        spawned.push({ args, child });
+        return child;
+      },
+    });
+
+    const playRes = await player.play({ track: '01-alpha.mp3' });
+    assert.equal(playRes.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.equal(player.isActive(), true);
+    assert.equal(audioFocus.getForeground()?.owner, 'music');
+
+    const pkt1 = packOpusPacketsToOgg([Buffer.from([0x78, 0x11])], { frameDurationMs: 60 });
+    spawned[0].child.stdout.write(pkt1);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(device.binaryFrames.length, 1);
+
+    // Simulate socket disconnect mid-stream while ffmpeg is still producing chunks
+    device.conn.readyState = 'closed';
+    spawned[0].child.stdout.write(packOpusPacketsToOgg([Buffer.from([0x78, 0x22])], { frameDurationMs: 60 }));
+    await player.waitForIdle();
+
+    assert.equal(spawned[0].child.killed, true, 'ffmpeg child must be killed on disconnect');
+    assert.equal(spawned.length, 1, 'must NOT advance to next track in playlist on disconnect');
+    assert.equal(player.getStatus().state, 'idle');
+    assert.equal(player.isActive(), false);
+    assert.equal(audioFocus.getForeground(), null, 'AudioFocus must be released on disconnect');
+
+    // Part B: End-to-end gateway WebSocket close triggers handleDeviceDisconnect -> kills child & clears musicActive
+    const gwSpawned = [];
+    const gateway = createStackChanGateway({
+      host: '127.0.0.1',
+      port: 0,
+      musicDir,
+      downlinkPacing: false,
+      lanPresenceProbe: false,
+      musicSpawnImpl: () => {
+        const child = makeFakeChildProcess();
+        gwSpawned.push(child);
+        return child;
+      },
+    });
+    const addr = await gateway.start();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws?deviceId=music-disc-ws`);
+      await new Promise((resolve, reject) => {
+        ws.addEventListener('open', resolve, { once: true });
+        ws.addEventListener('error', reject, { once: true });
+      });
+      const startRes = await fetch(`${baseUrl}/control/music`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'play', track: '01-alpha.mp3' }),
+      });
+      assert.equal(startRes.status, 200);
+      assert.equal(gateway.getActivityState().musicActive, true);
+      assert.equal(gwSpawned.length, 1);
+
+      const closedP = new Promise((resolve) => ws.addEventListener('close', resolve, { once: true }));
+      ws.close();
+      await closedP;
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(gwSpawned[0].killed, true, 'gateway WS close must kill ffmpeg child');
+      assert.equal(gateway.getMusicStatus().state, 'idle');
+      assert.equal(gateway.getActivityState().musicActive, false);
+    } finally {
+      await gateway.stop();
+    }
+  } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

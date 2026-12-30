@@ -755,7 +755,7 @@ export function createStackChanGateway(options = {}) {
       telemetry.disconnects += 1;
       healthSampler.clearDevice(device); deviceHealth.recordDisconnect({ deviceId: id, code: ev?.code ?? null, reason: ev?.reason || '', isSleep: Boolean(device.sleepTransition) });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
-      speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect');
+      speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (devices.get(id) === device) { devices.delete(id); stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: lastHardwareSeenAt }); }
