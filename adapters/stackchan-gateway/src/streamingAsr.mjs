@@ -548,7 +548,6 @@ export function createStreamingAsrManager({
             if (!turnEnded && !failedReason) failedReason = 'timeout';
             resolve();
           }, waitMs);
-          timer.unref?.();
           finishWaiter = { resolve, timer };
         });
       }

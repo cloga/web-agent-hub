@@ -423,7 +423,6 @@ function waitSubtitleDelay(ms, signal) {
       signal?.removeEventListener?.('abort', onAbort);
       resolve();
     }, waitMs);
-    timer.unref?.();
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
 }

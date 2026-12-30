@@ -75,7 +75,6 @@ function sleepAbortable(ms, signal) {
       resolve();
     };
     const timerId = setTimeout(done, delay);
-    if (typeof timerId.unref === 'function') timerId.unref();
     signal?.addEventListener?.('abort', done, { once: true });
   });
 }

@@ -612,7 +612,6 @@ export function startVolcengineRealtimeSession({
           if (!sessionClosed && !failedReason) failedReason = 'timeout';
           resolve();
         }, waitMs);
-        timer.unref?.();
         finishWaiter = { resolve, timer };
       });
     }

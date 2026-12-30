@@ -94,7 +94,6 @@ export function decodeJpegToRgb(jpegBuffer, { width = 64, height = 48, ffmpegPat
     const chunks = [];
     const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
     const timer = setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
-    timer.unref?.();
     try {
       child = spawn(ffmpegPath, [
         '-hide_banner', '-loglevel', 'error', '-f', 'mjpeg', '-i', 'pipe:0',

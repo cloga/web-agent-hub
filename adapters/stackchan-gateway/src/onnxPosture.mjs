@@ -282,7 +282,6 @@ export function decodeJpegToRgbWithFfmpeg(jpegBuffer, {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish(new Error(`ffmpeg JPEG decode timed out after ${safeTimeout}ms`));
     }, safeTimeout);
-    timer.unref?.();
 
     child.on('error', (err) => finish(err));
     child.stdout.on('data', (chunk) => {

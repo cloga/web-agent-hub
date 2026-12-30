@@ -107,7 +107,6 @@ export function createDeviceMcpClient({ nextId, defaultTimeoutMs = 4000, logger 
           { method, toolName },
         ));
       }, effectiveTimeoutMs);
-      timer.unref?.();
 
       const entry = {
         resolve: finishResolve,

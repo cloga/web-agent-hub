@@ -203,7 +203,6 @@ export function createVisionRingBuffer({
       };
       waiters.add(onPush);
       const timer = setTimeout(() => done(check()), Math.max(200, Number(timeoutMs) || 12_000));
-      timer.unref?.();
     });
   };
 

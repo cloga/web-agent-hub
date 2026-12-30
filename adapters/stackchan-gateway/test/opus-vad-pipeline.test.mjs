@@ -277,11 +277,16 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   // Case 2: No speech timeout triggers 'no_speech'
   const silentDevice = { audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [] };
   const noSpeechReason = await new Promise((resolve) => {
+    // Keep Node 22's test event loop ref'd while waiting on VAD's intentionally unref'd background timer.
+    const keepAlive = setTimeout(() => {}, 2500);
     const vad = createAutoListenVad({
       device: silentDevice,
       noSpeechTimeoutMs: 500,
       inactivityTimeoutMs: 2000,
-      onSpeechEnd: resolve,
+      onSpeechEnd: (reason) => {
+        clearTimeout(keepAlive);
+        resolve(reason);
+      },
     });
     vad.start();
   });

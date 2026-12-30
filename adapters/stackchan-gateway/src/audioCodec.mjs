@@ -8,8 +8,7 @@ const DEFAULT_PREBUFFER_FRAMES = 5;
 const DEFAULT_DRAIN_TAIL_MARGIN_MS = 120;
 
 const defaultSleep = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, Math.max(0, ms));
-  timer.unref?.();
+  setTimeout(resolve, Math.max(0, ms));
 });
 
 // Precomputed Ogg CRC-32 lookup table (polynomial 0x04C11DB7, MSB-first, no reflection).
@@ -203,7 +202,6 @@ function runFfmpegPipe(args, inputBuffer, {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
     }, Math.max(1000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
-    timer.unref?.();
 
     child.on('error', (err) => finish(err));
     child.stdout.on('data', (chunk) => {
@@ -329,7 +327,6 @@ function abortableSleep(ms, signal, sleepImpl = defaultSleep) {
       signal.removeEventListener('abort', onAbort);
       resolve();
     }, waitMs);
-    timer.unref?.();
     signal.addEventListener('abort', onAbort, { once: true });
   });
 }

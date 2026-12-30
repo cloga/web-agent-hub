@@ -196,6 +196,7 @@ let trackedRootsVersion = 0;
 let lastCleanedVersion = -1;
 let stageExitCode;
 let abortTriggeredByFailure = false;
+let firstFailureMessage = '';
 const controller = new AbortController();
 let signalExitCode = 0;
 let activeCleanupPromise = null;
@@ -516,10 +517,11 @@ async function runNode(args, env = ciEnv, stageNumber) {
       activeChildren.delete(child);
       reject(error);
     });
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (code !== 0 && !signalExitCode && !abortTriggeredByFailure) {
         stageExitCode = code;
         abortTriggeredByFailure = true;
+        firstFailureMessage = `CI command failed (${signal || code}): node ${args.join(' ')}`;
         controller.abort();
         // Descendants may hold the stdio pipes open after the launcher exits.
         void stopTrackedTrees();
@@ -761,7 +763,7 @@ try {
   console.log(`\n[verify-ci-local] ${selection ? 'SELECTED CHECKS PASSED.' : 'ALL 6 CI STAGES PASSED.'}`);
 } catch (error) {
   hadFailure = true;
-  console.error(`[verify-ci-local] ${signalExitCode ? 'Interrupted.' : error.message}`);
+  console.error(`[verify-ci-local] ${signalExitCode ? 'Interrupted.' : (firstFailureMessage || error.message)}`);
   process.exitCode = signalExitCode || (selection && stageExitCode) || 1;
 } finally {
   // Always ensure all stage descendants have exited before deleting temp dirs or releasing locks.

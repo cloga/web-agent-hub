@@ -64,7 +64,6 @@ function drainOtaRequestBody(req, { maxBytes = 64 * 1024, timeoutMs = 2000 } = {
       else finish();
     };
     const timer = setTimeout(finish, timeoutMs);
-    timer.unref?.();
     req.on('data', onData);
     req.once('end', finish);
     req.once('close', finish);
