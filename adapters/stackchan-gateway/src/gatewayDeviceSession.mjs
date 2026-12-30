@@ -1,0 +1,436 @@
+import { STACKCHAN_MSG, encodeStackChanFrame, decodeStackChanFrame, parseXiaozhiJson, buildHelloReply, buildEmotionMessage } from './protocol.mjs';
+import { createWerewolfClient } from './werewolfClient.mjs';
+import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload, resolveWerewolfTtsProvider, canUseDirectWerewolfSpeech } from './werewolfBridge.mjs';
+import { createCameraStreamHub } from './cameraStream.mjs';
+import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
+import { createSpeakerGazeController } from './speakerGaze.mjs';
+import { createDeviceHealthSampler } from './deviceHealth.mjs';
+import { isContinuousListen } from './playbackBargeIn.mjs';
+import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
+import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
+import { createMusicPlayer } from './musicPlayer.mjs';
+import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
+import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
+
+function applyDeviceEmotions(device, rawList) {
+  if (!device || !Array.isArray(rawList)) return;
+  const normalized = new Set();
+  const limit = Math.min(rawList.length, 128);
+  for (let i = 0; i < limit && normalized.size < 32; i += 1) {
+    const item = rawList[i];
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().toLowerCase().slice(0, 32);
+    if (clean) normalized.add(clean);
+  }
+  device.supportedEmotions = normalized;
+}
+
+export function createGatewayDeviceSession({
+  options = {}, env = process.env, devices, stage, visionBuffer, sessionRouter, speechProvider, hubClient,
+  werewolfClient = null, werewolfPollIntervalMs = 2000, hubUrl = '', authHeader = '', cookie = '', hostToken = '',
+  cleanPublicBaseUrl = '', cleanDeviceToken = '', lanUrl = '', externalPort = 0, captureCameraOnListen = true,
+  downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
+  supportsStackChanFrames, selectTargetDevices, forwardDraining, resolveTargetSession,
+  deviceHealth, lanPresence, getLastHardwareSeenAt, setLastHardwareSeenAt, audioRuntime, onCapturePhoto, onListenStop, logger,
+} = {}) {
+  const {
+    audioFocus, acquireDialogFocus, releaseDialogFocus,
+    lastDiagnostics, telemetry, stopVoiceTurn,
+    playback, listenMode, ambientGate,
+    uplink, getTtsProvider, networkAlert, speakDirect,
+  } = audioRuntime;
+  const {
+    stopDeviceVad, stopContinuationWatch, resetContinuationState, abortDeviceAsr,
+    startDeviceAsr, startAutoVad, pushUplinkAudio,
+  } = uplink;
+
+  const visionBase = cleanPublicBaseUrl || lanUrl;
+  const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
+  const persistedVolume = typeof sessionRouter.getVolume === 'function' ? sessionRouter.getVolume() : null;
+  const hardwareCtrl = createHardwareController({
+    initialVolume: persistedVolume !== null ? persistedVolume : (options.initialVolume ?? env.STACKCHAN_SPEAKER_VOLUME),
+    devices, visionUrl, visionToken: cleanDeviceToken,
+  });
+  const healthSampler = createDeviceHealthSampler({
+    deviceHealth, getDeviceStatus: hardwareCtrl.getDeviceStatus, devices,
+    initialDelayMs: options.healthProbeInitialDelayMs, intervalMs: options.healthProbeIntervalMs, logger,
+  });
+  const cameraStream = createCameraStreamHub({
+    visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount,
+    onStateChange: (cs) => stage.updateCameraStatus?.(cs),
+    stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger,
+  });
+  const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : env.STACKCHAN_VISUAL_GAZE === 'true';
+  const speakerGaze = createSpeakerGazeController({
+    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), setCameraStream: hardwareCtrl.setCameraStream,
+    isCameraStreaming: () => cameraStream.getState().streaming, waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
+    enabled: options.autoGaze ?? (env.STACKCHAN_AUTO_GAZE !== 'false'),
+    visualTrackingEnabled: options.visualGazeTracking ?? (env.STACKCHAN_VISUAL_GAZE !== 'false'),
+    defaultPitch: options.gazePitch ?? env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? env.STACKCHAN_GAZE_IDLE_PITCH, logger,
+  });
+  hardwareCtrl.setGazeController(speakerGaze);
+
+  const { getVolume } = hardwareCtrl;
+  const moveHead = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function'
+    ? hardwareCtrl.moveHead(args)
+    : forwardDraining('/control/move-head', args).then((r) => r || hardwareCtrl.moveHead(args)));
+  const setLed = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function'
+    ? hardwareCtrl.setLed(args)
+    : forwardDraining('/control/led', args).then((r) => r || hardwareCtrl.setLed(args)));
+  const setVolume = (rawVolume) => {
+    const res = hardwareCtrl.setVolume(rawVolume);
+    if (res?.ok && typeof sessionRouter.setVolume === 'function') {
+      try { sessionRouter.setVolume(res.volume); } catch (err) { logger.warn?.(`[stackchan-gateway] failed to persist volume: ${err?.message || err}`); }
+    }
+    return res;
+  };
+
+  function emoteMove(args = {}) {
+    const { emotion = '', pan = null, tilt = null, deviceId = '' } = args;
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length === 0) {
+      if (typeof options.forwardToDraining === 'function' && !args.__drainForwarded) {
+        return forwardDraining('/control/emote', args).then((r) => r || { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' });
+      }
+      return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
+    }
+    const hasMotion = (pan !== null && pan !== undefined) || (tilt !== null && tilt !== undefined);
+    for (const dev of targets) {
+      if (emotion) {
+        const resolvedEmotion = resolveFirmwareEmotion(String(emotion), dev);
+        dev.conn.sendJson(buildEmotionMessage(resolvedEmotion));
+        if (supportsStackChanFrames(dev)) {
+          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_AVATAR, { emotion: resolvedEmotion }));
+        }
+      }
+      if (hasMotion) {
+        if (dev.mcpSupported) {
+          speakerGaze.applyStatePosture(dev, 'speaking', { pan, tilt, force: true });
+        } else if (supportsStackChanFrames(dev)) {
+          const motion = {
+            ...(pan !== null && pan !== undefined ? { pan: Number(pan) } : {}),
+            ...(tilt !== null && tilt !== undefined ? { tilt: Number(tilt) } : {}),
+          };
+          dev.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.CONTROL_MOTION, motion));
+        }
+      }
+    }
+    return { ok: true, deviceCount: targets.length, emotion: emotion || null, pan: pan ?? null, tilt: tilt ?? null };
+  }
+
+  const resolvedWerewolfClient = werewolfClient || createWerewolfClient({
+    hubUrl,
+    authHeader: authHeader || options.hubAuthHeader || '',
+    cookie: cookie || options.hubCookie || '',
+    hostToken: hostToken || options.hubHostToken || '',
+  });
+
+  let latestStageWerewolfGame = null;
+  let werewolfFocusHandle = null;
+  const syncWerewolfHud = (game, opts = {}) => hardwareCtrl.setWerewolfHud(buildWerewolfHudPayload(game, opts));
+  const clearWerewolfUi = () => {
+    werewolfFocusHandle?.release('unbind');
+    werewolfFocusHandle = null;
+    latestStageWerewolfGame = null;
+    stage.updateWerewolf(null);
+    syncWerewolfHud(null, { active: false });
+  };
+  const clearStaleWerewolfUi = () => {
+    if (werewolf.isActive() && werewolf.getState()?.phase === 'finished') unbindWerewolf();
+    else if (!werewolf.isActive() && stage.getState().kind === 'werewolf') clearWerewolfUi();
+  };
+  const syncStageWerewolf = (game) => {
+    if (game?.gameId) {
+      latestStageWerewolfGame = game;
+      if (cameraStream.getState().streaming && cameraStream.getState().viewers === 0) cameraStream.setDesiredStreaming(false, { reason: 'werewolf_override' });
+      stage.updateWerewolf(game);
+      syncWerewolfHud(game);
+    }
+    return game;
+  };
+  const stageAwareWerewolfClient = {
+    ...resolvedWerewolfClient,
+    async getGame(gameId, opts) { return syncStageWerewolf(await resolvedWerewolfClient.getGame(gameId, opts)); },
+    async stepGame(gameId, opts) { const res = await resolvedWerewolfClient.stepGame(gameId, opts); syncStageWerewolf(res?.game); return res; },
+    async submitHumanAction(gameId, payload, opts) { const res = await resolvedWerewolfClient.submitHumanAction(gameId, payload, opts); syncStageWerewolf(res?.game); return res; },
+    ...(typeof resolvedWerewolfClient.requestGameReview === 'function' ? { requestGameReview: (gameId, opts) => resolvedWerewolfClient.requestGameReview(gameId, opts) } : {}),
+  };
+
+  const werewolf = createWerewolfController({
+    werewolfClient: stageAwareWerewolfClient,
+    getPreferredTtsProvider: () => resolveWerewolfTtsProvider({ speechProvider, getTtsProvider }),
+    canUseDirectSpeech: () => canUseDirectWerewolfSpeech({ speechProvider, getTtsProvider }),
+    speakItem: ({ text, voice, rate = '', emotion, pan, audio, postState = '', subtitlePrefix = '', item, signal = null }) => {
+      const resolvedPrefix = subtitlePrefix || formatWerewolfSubtitlePrefix(item);
+      const stageAuthor = item?.seatNumber && item?.model ? `${item.seatNumber}号 · ${item.model}` : (item?.author || '裁判');
+      if (text) {
+        if (latestStageWerewolfGame) {
+          stage.updateWerewolf(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speakingAuthor: stageAuthor, subtitle: text, emotion: emotion || 'neutral' });
+          syncWerewolfHud(latestStageWerewolfGame, { speakingSeatNumber: item?.seatNumber || 0, speaker: stageAuthor, subtitle: text });
+        } else {
+          stage.updateSubtitle({ author: stageAuthor, text, emotion: emotion || 'neutral', seatNumber: item?.seatNumber || 0 });
+        }
+      }
+      return speakDirect({ text, voice, rate, emotion, pan, audio, postState, subtitlePrefix: resolvedPrefix, skipStageSubtitle: true, signal });
+    },
+    emoteMove,
+    onStateChange: (state) => { for (const dev of devices.values()) hardwareCtrl.setFeedbackState(dev, state); },
+    getFocusSignal: () => audioFocus.getActiveSignal(AUDIO_CHANNELS.CONTENT),
+    pollIntervalMs: werewolfPollIntervalMs,
+    logger,
+  });
+
+  async function bindWerewolf(gameId, opts = {}) {
+    if (homework.isActive()) void homework.stopHomework({ speakGoodbye: false });
+    for (const dev of devices.values()) {
+      if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Superseded by Werewolf narration')); dev.activeTurnAbort = null; hardwareCtrl.stopPulse(dev); }
+      releaseDialogFocus(dev, 'superseded');
+    }
+    if (speechProvider?.configured && typeof speechProvider.getCapabilities === 'function' && !speechProvider.getCachedCapabilities?.({ allowStale: true })) {
+      await speechProvider.getCapabilities().catch(() => null);
+    }
+    const res = await werewolf.bindGame(gameId, opts);
+    if (!res?.ok) { if (!werewolf.isActive()) clearWerewolfUi(); return res; }
+    if (!res.alreadyBound || !werewolfFocusHandle) {
+      werewolfFocusHandle = audioFocus.acquire(AUDIO_CHANNELS.CONTENT, {
+        owner: 'werewolf',
+        onFocusChange: (focus, meta) => werewolf.setFocusPaused(focus !== 'foreground', { userPaused: Boolean(meta?.userPaused) }),
+        onSkip: () => werewolf.skipCurrent(),
+      });
+      werewolf.setFocusPaused(werewolfFocusHandle.getFocus() !== 'foreground');
+    }
+    return res;
+  }
+
+  function unbindWerewolf() {
+    const res = werewolf.unbindGame();
+    clearWerewolfUi();
+    relayHandoff.schedulePostTurn('werewolf_end');
+    return res;
+  }
+
+  const homework = createGatewayHomeworkIntegration({
+    options, env, devices, visionBuffer, hardwareCtrl, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
+    hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
+  });
+  const musicPlayer = options.musicPlayer || createMusicPlayer({
+    musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
+    ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),
+    ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
+    logger,
+  });
+  hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
+
+  const relayHandoff = createRelayHandoffController({
+    devices, rebootDevice: (d) => hardwareCtrl.rebootDevice(d),
+    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive(),
+    postTurnDelayMs: handoffPostTurnDelayMs, logger,
+  });
+
+  function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
+    const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
+    if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
+    playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
+    device.listening = false; device.suppressAutoListenUntil = 0; device.powerTransitionUntil = 0;
+    device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
+    playback.interrupt(device, onsetAt);
+    void device.activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
+    activeTurnAbort?.abort(new Error('Device barge-in abort'));
+    device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
+    lastDiagnostics.lastAbortReason = reason; lastDiagnostics.lastAbortAt = new Date().toISOString();
+    logger.info?.(`[stackchan-gateway] abortDeviceTurn reason=${reason} session=${activeTurnSessionId || '-'} hadActiveTurn=${Boolean(activeTurnAbort)}`);
+    void stopVoiceTurn(activeTurnSessionId, activeTurnId);
+    if (device.conn.readyState !== 'open') hardwareCtrl.stopPulse(device);
+    else if (setIdle) {
+      hardwareCtrl.setFeedbackState(device, 'idle');
+      relayHandoff.schedulePostTurn('abort');
+    }
+  }
+
+  const stageShow = (opts) => {
+    clearStaleWerewolfUi();
+    const res = stage.show(opts);
+    if (res?.ok && opts?.kind === 'camera') cameraStream.setDesiredStreaming(true, { reason: 'stage_show' });
+    else if (res?.ok && opts?.kind !== 'camera' && cameraStream.getState().streaming) cameraStream.setDesiredStreaming(false, { reason: 'stage_switch' });
+    return res;
+  };
+  const stageControl = (opts) => {
+    if (opts?.action === 'clear') clearStaleWerewolfUi();
+    const res = stage.control(opts);
+    if (res?.ok && opts?.action === 'camera_on') cameraStream.setDesiredStreaming(true, { reason: 'stage_control' });
+    else if (res?.ok && (opts?.action === 'camera_off' || opts?.action === 'clear')) cameraStream.setDesiredStreaming(false, { reason: 'stage_control' });
+    return res;
+  };
+  const stageFacade = { ...stage, show: stageShow, control: stageControl };
+
+  function handleDeviceText(device, rawText) {
+    device.lastSeenAt = new Date().toISOString();
+    setLastHardwareSeenAt(device.lastSeenAt);
+    const msg = parseXiaozhiJson(rawText);
+    if (!msg) return;
+    if (device.sleepTransition && msg.type !== 'mcp') {
+      if (msg.type !== 'abort' || device.sleepTransition.closing) return;
+      device.sleepTransition = null;
+    }
+
+    if (msg.type === 'hello') {
+      const ap = msg.audioParams;
+      device.protocolVersion = msg.version;
+      device.mcpSupported = Boolean(msg.features?.mcp);
+      device.voiceBargeIn = msg.features?.stackchan_barge_in === true;
+      if (Array.isArray(msg.features?.emotions)) applyDeviceEmotions(device, msg.features.emotions);
+      if (msg.version === 1 && device.conn.url?.pathname !== '/stackChan/ws') device.usesStackChanFrames = false;
+      if (ap?.format) device.audioFormat = String(ap.format).trim().toLowerCase();
+      if (Number.isFinite(Number(ap?.sample_rate))) device.audioSampleRate = Number(ap.sample_rate);
+      if (Number.isFinite(Number(ap?.channels))) device.audioChannels = Number(ap.channels);
+      if (Number.isFinite(Number(ap?.frame_duration))) device.audioFrameDurationMs = Number(ap.frame_duration);
+      if (msg.pipelineMode) {
+        const requestedMode = normalizePipelineMode(msg.pipelineMode);
+        if (requestedMode) device.pipelineModeOverride = requestedMode;
+      }
+      device.conn.sendJson(buildHelloReply({
+        sessionId: sessionRouter.getActiveSession().sessionId || 'unbound',
+        version: msg.version,
+        audioParams: {
+          format: device.audioFormat || 'opus',
+          sample_rate: device.audioSampleRate || 16000,
+          channels: device.audioChannels || 1,
+          frame_duration: device.audioFrameDurationMs || 60,
+        },
+      }));
+      if (device.mcpSupported) {
+        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort }));
+        hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device);
+        void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {});
+        cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
+      }
+      if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
+      else hardwareCtrl.setFeedbackState(device, 'idle');
+    } else if (msg.type === 'session' && msg.action === 'bind') {
+      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
+      device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
+    } else if (msg.type === 'listen' && msg.state === 'start') {
+      if (device.activeTurnAbort && (device.capturingPhotoCount || 0) > 0) {
+        logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
+        return;
+      }
+      const mode = msg.mode || device.mode;
+      const continuous = isContinuousListen(mode);
+      if (continuous) {
+        if (device.powerTransitionUntil > Date.now()) return;
+        if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
+        if (device.replyPlayback || device.continuationWatch || (device.listening && device.mode === mode)) return;
+      }
+      const sameReplyEnded = continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort;
+      if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
+      acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
+      device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true;
+      lastDiagnostics.peakVadRms = null;
+      hardwareCtrl.setFeedbackState(device, 'listening');
+      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) void speakerGaze.trackSpeakerVisually(device);
+      if (captureCameraOnListen && supportsStackChanFrames(device)) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
+      startDeviceAsr(device);
+      if (continuous) startAutoVad(device);
+    } else if (msg.type === 'listen' && msg.state === 'stop') {
+      if (device.listening || !device.activeTurnAbort || msg.text) void onListenStop(device, msg);
+    } else if (msg.type === 'mcp' && msg.payload) {
+      const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
+      if (!handled) { const mcpErr = formatUnhandledMcpError(msg.payload); if (mcpErr) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${mcpErr}`); }
+      const result = msg.payload.result;
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        if (typeof result.serverInfo?.version === 'string') {
+          const ver = result.serverInfo.version.trim().slice(0, 64);
+          if (ver) device.firmwareVersion = ver;
+        }
+        if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
+      }
+    } else if (msg.type === 'abort') {
+      device.powerTransitionUntil = 0;
+      releaseDialogAfterAbort(device, msg.reason === 'wake_word_detected', releaseDialogFocus);
+      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) werewolf.interruptNarration();
+      abortDeviceTurn(device, { reason: 'device_abort' });
+    }
+  }
+
+  function handleDeviceBinary(device, buf) {
+    device.lastSeenAt = new Date().toISOString();
+    const decoded = device.usesStackChanFrames === false ? null : decodeStackChanFrame(buf);
+    device.usesStackChanFrames = Boolean(decoded);
+    if (!decoded || decoded.msgType === STACKCHAN_MSG.OPUS) {
+      const audio = decoded ? decoded.payload : buf;
+      if (!playback.push(device, audio)) pushUplinkAudio(device, audio);
+    } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
+      visionBuffer.push(decoded.payload, { deviceId: device.id }); cameraStream.pushFrame(decoded.payload, { deviceId: device.id });
+    } else if (decoded.msgType === STACKCHAN_MSG.PING) {
+      device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.PONG));
+    }
+  }
+
+  function handleWsConnection(conn) {
+    if (conn.url.pathname === '/stage/ws') {
+      stage.attachClient(conn);
+      conn.on('text', (raw) => {
+        const msg = parseXiaozhiJson(raw), payload = msg?.raw || msg;
+        if (msg?.type === 'stage.human_action' && payload?.text && werewolf.isActive()) void werewolf.handleVoiceInput(String(payload.text)).then((res) => { if (res?.unbound) clearWerewolfUi(); });
+        else if (msg?.type === 'stage.camera_control') {
+          if (payload?.action === 'snapshot') void onCapturePhoto({ maxFrames: 1, timeoutMs: 8000 }).catch(() => {});
+          else if (typeof payload?.enabled === 'boolean') stageControl({ action: payload.enabled ? 'camera_on' : 'camera_off' });
+        } else if (msg?.type === 'stage.homework_control' && payload?.action) {
+          void homework.controlHomework(payload).catch(() => {});
+        }
+      });
+      return;
+    }
+    const rawPipelineMode = extractRequestedPipelineMode(conn.url, conn.req);
+    const pipelineModeOverride = rawPipelineMode ? normalizePipelineMode(rawPipelineMode) : null;
+    if (rawPipelineMode && !pipelineModeOverride) { conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`); return; }
+    const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
+    if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
+    const device = {
+      id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
+      onReplyPlayback: (started) => { if (started) { stopContinuationWatch(device); playback.start(device); } else playback.stop(device); },
+      usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
+      firmwareVersion: '', supportedEmotions: null,
+      audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
+      listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
+      lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
+      continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
+      dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', activeTurnId: '', capturingPhotoCount: 0,
+      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
+      lastSeenAt: new Date().toISOString(),
+    };
+    devices.set(id, device);
+    deviceHealth.recordConnect?.({ deviceId: id });
+    setLastHardwareSeenAt(device.lastSeenAt);
+    lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req));
+    deviceHealth.resetLanPing?.();
+    stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: device.lastSeenAt });
+    clearStaleWerewolfUi();
+    conn.on('text', (text) => handleDeviceText(device, text));
+    conn.on('binary', (buf) => handleDeviceBinary(device, buf));
+    conn.on('close', (ev = {}) => {
+      telemetry.disconnects += 1;
+      healthSampler.clearDevice(device);
+      deviceHealth.recordDisconnect({ deviceId: id, code: ev?.code ?? null, reason: ev?.reason || '', isSleep: Boolean(device.sleepTransition) });
+      playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
+      hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
+      speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
+      device.listening = false; device.pipelineModeOverride = null;
+      device.activeTurnAbort?.abort(new Error('Device disconnected'));
+      if (devices.get(id) === device) {
+        devices.delete(id);
+        stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: getLastHardwareSeenAt() });
+      }
+    });
+  }
+
+  return {
+    hardwareCtrl, healthSampler, cameraStream, speakerGaze,
+    getVolume, setVolume, moveHead, setLed, emoteMove,
+    werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
+    homework, musicPlayer,
+    stageShow, stageControl, stageFacade,
+    relayHandoff, abortDeviceTurn,
+    handleDeviceText, handleDeviceBinary, handleWsConnection,
+  };
+}
