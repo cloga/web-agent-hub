@@ -327,6 +327,55 @@ test('Netease QR login validates data:image/, updates on confirmed, and cleans u
   ctrl.destroy();
 });
 
+test('extracts object-shaped music_control track.name cleanly and does not leak qrTimer if modal closes while netease_qr_start is pending', async () => {
+  const { doc, byId } = createMockDom();
+  const activeTimers = new Map();
+  let intervalId = 0;
+  let resolveQrStart;
+  const fetchFn = async (url, init) => {
+    if (url === '/api/devices') {
+      return { ok: true, status: 200, json: async () => ({ devices: [{ deviceId: 'sc-1', kind: 'stackchan', online: true }] }) };
+    }
+    const { action } = JSON.parse(init.body);
+    if (action === 'smart_home_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false }) };
+    if (action === 'netease_status') return { ok: true, status: 200, json: async () => ({ ok: true, auth: { enabled: true, loggedIn: true, nickname: '主人', isVip: true } }) };
+    if (action === 'music_control') {
+      return { ok: true, status: 200, json: async () => ({ ok: true, state: 'playing', track: { kind: 'url', source: 'netease', name: '晴天 - 周杰伦' } }) };
+    }
+    if (action === 'netease_qr_start') {
+      return await new Promise((resolve) => {
+        resolveQrStart = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true, key: 'k_late', qrimg: 'data:image/png;base64,iVBORw0KGgo=' }) });
+      });
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const ctrl = ui.createIntegrationsController({
+    doc,
+    fetchFn,
+    setIntervalFn: (fn) => { const id = ++intervalId; activeTimers.set(id, fn); return id; },
+    clearIntervalFn: (id) => { activeTimers.delete(id); },
+  });
+  ctrl.open();
+  await ctrl.refresh();
+  assert.equal(ctrl.getState().music.track, '晴天 - 周杰伦');
+  assert.ok(byId.get('integrations-modal-body').textContent.includes('晴天 - 周杰伦'));
+  assert.equal(byId.get('integrations-modal-body').textContent.includes('[object Object]'), false);
+
+  await ctrl.runMusicAction('play', '晴天');
+  assert.equal(ctrl.getState().music.track, '晴天 - 周杰伦');
+  assert.equal(byId.get('integrations-modal-body').textContent.includes('[object Object]'), false);
+
+  // Start QR login, close modal BEFORE RPC resolves, then resolve RPC -> zero leaked timer!
+  const pendingQr = ctrl.startQrLogin();
+  ctrl.close();
+  resolveQrStart();
+  await pendingQr;
+  assert.equal(ctrl.hasActiveQrTimer(), false);
+  assert.equal(activeTimers.size, 0);
+  ctrl.destroy();
+});
+
 test('degrades gracefully when no gateway is online or RPC is unsupported', async () => {
   const { doc, byId } = createMockDom();
   const offlineCtrl = ui.createIntegrationsController({

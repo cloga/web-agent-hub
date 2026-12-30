@@ -10,6 +10,9 @@
 
   const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
   const isSafeQrDataUrl = (url) => typeof url === 'string' && SAFE_QR_DATA_URL_RE.test(url.trim());
+  const extractTrackName = (track) => (
+    isPlainObject(track) ? String(track.name || '').trim() : (typeof track === 'string' ? track.trim() : '')
+  );
 
   function selectTargetDevice(devices) {
     const list = Array.isArray(devices) ? devices : [];
@@ -314,7 +317,7 @@
 
       if (musicStatus.ok) {
         state.music.state = String(musicStatus.state || 'idle');
-        state.music.track = String(musicStatus.track || '');
+        state.music.track = extractTrackName(musicStatus.track);
         if (isPlainObject(musicStatus.netease)) applyNeteaseAuth(musicStatus.netease);
       }
 
@@ -385,8 +388,11 @@
       state.netease.busy = true;
       setFeedback('info', '');
       render();
-      const res = await sendConnectorRpc('netease_qr_start', {});
+      if (!activeAbort && typeof AbortController === 'function') activeAbort = new AbortController();
+      const signal = activeAbort ? activeAbort.signal : null;
+      const res = await sendConnectorRpc('netease_qr_start', {}, signal);
       state.netease.busy = false;
+      if (!state.open || signal?.aborted) return;
       if (!res.ok) {
         setFeedback('error', `获取二维码失败：${res.error || '未知错误'}`);
         render();
@@ -445,7 +451,7 @@
       state.music.busy = false;
       if (res.ok) {
         if (res.state !== undefined) state.music.state = String(res.state || 'idle');
-        if (res.track !== undefined) state.music.track = String(res.track || '');
+        if (res.track !== undefined) state.music.track = extractTrackName(res.track);
         if (isPlainObject(res.netease)) applyNeteaseAuth(res.netease);
         if (action === 'play') {
           state.music.query = '';

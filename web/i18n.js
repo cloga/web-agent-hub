@@ -165,6 +165,7 @@
     deleteFailed: ['删除失败：{0}', 'Could not delete the chat: {0}'],
     approval: ['待确认审批', 'Approval needed'], question: ['待回答问题', 'Answer needed'], error: ['执行出错，需关注', 'Execution failed'],
     attention: ['需要关注', 'Needs attention'], running: ['运行中', 'Running'], runningCount: ['运行 {0}', 'Running: {0}'], unread: ['有新消息', 'Unread'], idle: ['空闲', 'Idle'],
+    integrations: ['集成', 'Integrations'], integrationsCenter: ['集成中心', 'Integrations Center'], integrationsCenterTitle: ['集成中心（小米家居 / 网易云音乐）', 'Integrations Center (Xiaomi Home / Netease Music)'],
   };
   const supported = value => value === 'zh-CN' || value === 'en';
   let language;
