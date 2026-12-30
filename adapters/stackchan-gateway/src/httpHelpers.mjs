@@ -670,7 +670,6 @@ export function createGatewayHttpHandler({
     };
     if (neteaseMusic && (pathname.startsWith('/stage/netease') || pathname.startsWith('/control/music/netease')) && await neteaseMusic.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, sendStatic, checkControlAuth, checkStageAuth, issueStageLanCookie })) return;
     if (homeAssistant && pathname.startsWith('/control/smart-home') && await homeAssistant.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
-    if (tvVideoRouter && pathname === '/control/tv/play' && await tvVideoRouter.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
     if (method === 'GET' && pathname === '/stage') {
       const cookie = issueStageLanCookie(req);
       return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml(), cookie ? { 'Set-Cookie': cookie } : null);
@@ -691,7 +690,7 @@ export function createGatewayHttpHandler({
       try {
         if (method === 'POST' && isDraining()) return sendJson(res, 503, { ok: false, error: 'Gateway is draining' });
         const drainForwarded = isDirectLoopbackRequest(req) && req.headers['x-stackchan-drain-forward'] === '1';
-        const deviceStateRoute = DEVICE_STATE_CONTROL_PATHS.has(pathname);
+        const deviceStateRoute = DEVICE_STATE_CONTROL_PATHS.has(pathname) && (pathname !== '/control/tv/play' || method === 'POST');
         const stateBody = deviceStateRoute && method === 'POST' ? await readJsonBody(req) : undefined;
         if (deviceStateRoute && (method === 'GET' || method === 'POST')) {
           const deviceId = String(stateBody?.deviceId || reqUrl.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '').trim();
@@ -699,6 +698,9 @@ export function createGatewayHttpHandler({
           if (deviceId && method === 'GET') reqUrl.searchParams.set('deviceId', deviceId);
           const forwarded = drainForwarded ? null : await forwardDeviceControl?.(pathname, deviceId, stateBody, { method, query: reqUrl.searchParams });
           if (forwarded) return sendJson(res, forwarded.ok === false ? 400 : 200, forwarded);
+        }
+        if (tvVideoRouter && pathname === '/control/tv/play') {
+          return tvVideoRouter.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody: () => stateBody, sendJson });
         }
         if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });

@@ -102,6 +102,7 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         proxyPort: 0,
         idleQuietWindowMs: 20,
         idlePollIntervalMs: 20,
+        idleDrainTimeoutMs: 2000,
         retireTimeoutMs: policy === 'restart' ? 2000 : 350,
         retirePolicy: policy,
         env: {
@@ -118,9 +119,16 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           STACKCHAN_ONNX_DENOISE: 'false',
           STACKCHAN_SILERO_VAD: 'false',
           STACKCHAN_LAN_PROBE: 'false',
+          STACKCHAN_VAD_NO_SPEECH_MS: '500',
         },
         spawnImpl: (exec, args, opts) => {
-          const proc = spawn(exec, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+          const startingBlue = opts.env.STACKCHAN_BUNDLE_SHA === '0'.repeat(64);
+          const env = {
+            ...opts.env,
+            STACKCHAN_HA_URL: startingBlue ? 'http://127.0.0.1:8123' : '',
+            STACKCHAN_HA_TOKEN: startingBlue ? 'test' : '',
+          };
+          const proc = spawn(exec, args, { ...opts, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
           proc.stdout.on('data', (chunk) => logs.push(String(chunk)));
           proc.stderr.on('data', (chunk) => logs.push(String(chunk)));
           const send = proc.send.bind(proc);
@@ -188,14 +196,30 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           });
           blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
           await waitFor(() => blue.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'Blue is in a listening turn');
+        } else {
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+          await waitFor(() => blue.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'Blue holds dialog focus');
+          const blocked = await supervisor.checkForUpdate();
+          assert.equal(blocked.reason, 'deferred_busy', 'cutover without preservation waits for real audio activity');
+          assert.ok(blocked.busyReasons.includes('audio_focus'));
+          assert.equal(supervisor.getState().activeChildPort, oldPort);
+          const beforeStop = blue.messages.length;
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+          await waitFor(() => blue.messages.slice(beforeStop).some((msg) => msg.type === 'stt'), 'Blue finishes its manual turn');
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'realtime' }));
+          await waitFor(() => blue.messages.filter((msg) => msg.type === 'llm' && msg.emotion === 'curious').length >= 2, 'Blue enters continuous listening');
         }
 
         const cutover = await supervisor.checkForUpdate();
-        assert.equal(cutover.updated, true);
+        assert.equal(cutover.updated, true, JSON.stringify(cutover));
         assert.equal(warmupObserved, true);
         const greenPort = supervisor.getState().activeChildPort;
         assert.notEqual(greenPort, oldPort);
         assert.equal(blue.close, null, 'cutover must not send 1001 or terminate hardware');
+        if (policy === 'restart') {
+          const blueStatus = await (await fetch(`http://127.0.0.1:${oldPort}/health`)).json();
+          assert.equal(blueStatus.connectedDevices.find((dev) => dev.deviceId === 'robot-blue')?.listening, true);
+        }
 
         // Zero split-brain BEFORE any device connects to Green:
         // 1. Green /health still projects robot-blue in connectedDevices so Hub hardwareCount never drops to 0
@@ -335,6 +359,21 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           body: JSON.stringify({ deviceId: 'robot-blue', action: 'probe' }),
         })).json();
         assert.ok(doaPost.devices.some((dev) => dev.deviceId === 'robot-blue'), 'body-targeted control POST reaches Blue');
+        if (policy === 'preserve') {
+          // Only Blue has HA enabled; invalid mode returns before any HA request.
+          for (const [headers, target] of [
+            [{ 'Device-Id': 'robot-blue' }, {}],
+            [{}, { deviceId: 'robot-blue' }],
+          ]) {
+            const tv = await fetch(proxyUrl('/control/tv/play'), {
+              method: 'POST',
+              headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json', ...headers },
+              body: JSON.stringify({ ...target, mode: 'routing-test' }),
+            });
+            assert.equal(tv.status, 400);
+            assert.match((await tv.json()).error, /routing-test/, 'TV validation must run on the owning Blue child');
+          }
+        }
 
         await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.filter((dev) => dev.status !== 'reconnecting').length === 2, 'cutover telemetry');
         const stats = supervisor.getState().updateStatus.rollingUpdate;

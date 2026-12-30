@@ -33,6 +33,7 @@ test('final rolling drain refuses new upgrades and finishes in-flight TTS before
   const finishTts = Promise.withResolvers();
   const gateway = createStackChanGateway({
     port: 0, lanPresenceProbe: false, downlinkPacing: false, logger,
+    vad: { noSpeechTimeoutMs: 500 },
     speechProvider: { configured: true, async synthesize() {
       enteredTts.resolve();
       await finishTts.promise;
@@ -46,6 +47,19 @@ test('final rolling drain refuses new upgrades and finishes in-flight TTS before
   t.after(() => ws.close());
   const events = [];
   ws.addEventListener('message', ({ data }) => { if (typeof data === 'string') events.push(JSON.parse(data)); });
+  const standby = await openDevice(port, 'standby');
+  t.after(() => standby.close());
+  const standbyEvents = [];
+  standby.addEventListener('message', ({ data }) => { if (typeof data === 'string') standbyEvents.push(JSON.parse(data)); });
+  standby.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+  const standbyDeadline = performance.now() + 2000;
+  while (performance.now() < standbyDeadline && (
+    !standbyEvents.some((msg) => msg.type === 'llm' && msg.emotion === 'curious') || gateway.getActivityState().busy
+  )) await delay(20);
+  assert.ok(standbyEvents.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'));
+  assert.equal(gateway.getActivityState().busy, false);
+  assert.equal(gateway.getStatus().connectedDevices.find((dev) => dev.deviceId === 'standby')?.listening, true);
+
   const speech = gateway.speak({ text: 'finish this sentence', deviceId: 'blue' });
   await enteredTts.promise;
   assert.ok(gateway.getActivityState().reasons.includes('tts_playback'));
@@ -55,6 +69,7 @@ test('final rolling drain refuses new upgrades and finishes in-flight TTS before
   const stopping = gateway.stop({ reason: 'rolling_drain', drainTimeoutMs: 2000 }).then(() => { stopped = true; });
   assert.equal(await attemptUpgrade(port), 503);
   ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+  standby.send(JSON.stringify({ type: 'listen', state: 'stop', text: 'do not start a new turn' }));
   await delay(120);
   assert.equal(stopped, false);
   assert.equal(gateway.getActivityState().listeningDevices, 0);
@@ -66,6 +81,7 @@ test('final rolling drain refuses new upgrades and finishes in-flight TTS before
   await stopping;
   assert.deepEqual({ code, reason }, { code: 1001, reason: 'Rolling update drain' });
   assert.ok(events.some((msg) => msg.type === 'tts' && msg.state === 'stop'));
+  assert.ok(!standbyEvents.some((msg) => msg.type === 'stt'), 'idle standby cannot start a turn during final drain');
 });
 
 test('expired preserve retirement defers busy Blue instead of terminating it', async (t) => {

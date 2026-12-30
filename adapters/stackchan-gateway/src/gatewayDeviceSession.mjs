@@ -16,7 +16,7 @@ import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './spe
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
 import { createDeviceHealthSampler } from './deviceHealth.mjs';
-import { isContinuousListen } from './playbackBargeIn.mjs';
+import { isContinuousListen, isListeningForTurn } from './playbackBargeIn.mjs';
 import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
@@ -510,7 +510,7 @@ export function createGatewayDeviceSession({
       startDeviceAsr(device);
       if (continuous) startAutoVad(device);
     } else if (msg.type === 'listen' && msg.state === 'stop') {
-      if (device.listening || (!isDraining() && (!device.activeTurnAbort || msg.text))) void onListenStop(device, msg);
+      if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
       const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
       if (!handled) { const mcpErr = formatUnhandledMcpError(msg.payload); if (mcpErr) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${mcpErr}`); }
@@ -541,7 +541,7 @@ export function createGatewayDeviceSession({
     device.usesStackChanFrames = Boolean(decoded);
     if (!decoded || decoded.msgType === STACKCHAN_MSG.OPUS) {
       const audio = decoded ? decoded.payload : buf;
-      if (isDraining() && !device.listening && !device.continuationWatch) return;
+      if (isDraining() && !device.continuationWatch && !isListeningForTurn(device)) return;
       if (!playback.push(device, audio)) pushUplinkAudio(device, audio);
     } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
       visionBuffer.push(decoded.payload, { deviceId: device.id }); cameraStream.pushFrame(decoded.payload, { deviceId: device.id });

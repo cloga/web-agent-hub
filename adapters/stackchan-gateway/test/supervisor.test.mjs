@@ -500,6 +500,29 @@ test('computeGatewayActivity detects active turns, listening, photos, OTA, homew
   assert.equal(cfg.gatewayRole, 'relay');
 });
 
+test('continuous listening without speech is not gateway activity', async () => {
+  const { computeGatewayActivity } = await import('../src/supervisorProxy.mjs');
+  for (const mode of ['auto', 'realtime']) {
+    const standby = { mode, listening: true, vad: { hasSpeech: () => false }, asrDeferred: true };
+    const idle = computeGatewayActivity({ devices: [standby] });
+    assert.equal(idle.busy, false, `${mode} standby must not block cutover`);
+    assert.equal(idle.connectedDevices, 1, 'the proxy must still preserve the connection');
+    for (const [activity, reason] of [
+      [{ vad: { hasSpeech: () => true } }, 'listening'],
+      [{ asrSession: {}, asrDeferred: false }, 'listening'],
+      [{ dialogFocus: { getFocus: () => 'foreground' } }, 'audio_focus'],
+      [{ continuationWatch: {} }, 'listening'],
+      [{ replyPlayback: {} }, 'tts_playback'],
+      [{ activeTurnAbort: {} }, 'active_turn'],
+    ]) {
+      const state = computeGatewayActivity({ devices: [{ ...standby, ...activity }] });
+      assert.equal(state.busy, true, `${mode} must defer unsafe cutover while ${reason}`);
+      assert.ok(state.reasons.includes(reason), JSON.stringify(state));
+    }
+  }
+  assert.equal(computeGatewayActivity({ devices: [{ mode: 'manual', listening: true }] }).busy, true);
+});
+
 test('createSupervisorEdgeProxy forwards HTTP + WebSocket upgrades, strips spoofed proxy headers, and propagates authenticated peer IP (#1242)', async () => {
   const http = await import('node:http');
   const net = await import('node:net');

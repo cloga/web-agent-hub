@@ -9,7 +9,8 @@ import {
   safeTokenEqual,
 } from './httpSecurity.mjs';
 import { attachBidirectionalFlowControl } from './flowControl.mjs';
-import { AUDIO_CHANNELS } from './audioFocus.mjs';
+import { AUDIO_CHANNELS, FOCUS_STATES } from './audioFocus.mjs';
+import { isListeningForTurn } from './playbackBargeIn.mjs';
 import { FORWARDABLE_CONTROL_PATHS } from './supervisorDrain.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
@@ -90,7 +91,7 @@ export function computeGatewayActivity({
 } = {}) {
   let activeTurns = 0;
   let listeningDevices = 0;
-  let activePhotos = 0, ttsPlayback = false, activeConversation = false;
+  let activePhotos = 0, ttsPlayback = false, activeConversation = false, dialogFocused = false;
   let connectedDevices = 0;
   const list = devices && typeof devices.values === 'function'
     ? Array.from(devices.values())
@@ -103,7 +104,8 @@ export function computeGatewayActivity({
     }
     ttsPlayback ||= Boolean(dev.replyPlayback || dev._speakingNow || dev.activeStreamSpeaker);
     activeConversation ||= listenMode?.getState?.(dev.id)?.mode === 'active';
-    if (dev.listening || dev.continuationWatch) {
+    dialogFocused ||= dev.dialogFocus?.getFocus?.() === FOCUS_STATES.FOREGROUND;
+    if (dev.continuationWatch || isListeningForTurn(dev)) {
       listeningDevices += 1;
     }
     if ((Number(dev.capturingPhotoCount) || 0) > 0) {
@@ -118,7 +120,7 @@ export function computeGatewayActivity({
   if (activeTurns > 0) reasons.push('active_turn');
   if (ttsPlayback) reasons.push('tts_playback');
   const foreground = audioFocus?.getForeground?.()?.channel;
-  if (foreground === AUDIO_CHANNELS.DIALOG || foreground === AUDIO_CHANNELS.ALERT) reasons.push('audio_focus');
+  if (dialogFocused || foreground === AUDIO_CHANNELS.DIALOG || foreground === AUDIO_CHANNELS.ALERT) reasons.push('audio_focus');
   if (activeConversation) reasons.push('active_conversation');
   if (listeningDevices > 0) reasons.push('listening');
   if (activePhotos > 0) reasons.push('photo_capture');

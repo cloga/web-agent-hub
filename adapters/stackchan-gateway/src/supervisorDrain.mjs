@@ -115,6 +115,7 @@ export const DEVICE_STATE_CONTROL_PATHS = new Set([
   '/control/vision-watch/start',
   '/control/vision-watch/control',
   '/control/doa',
+  '/control/tv/play',
 ]);
 export const FORWARDABLE_CONTROL_PATHS = new Set([
   '/control/speak',
