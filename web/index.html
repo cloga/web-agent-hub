@@ -44,6 +44,7 @@
     <link rel="stylesheet" href="/document-preview.css" />
     <link rel="stylesheet" href="/capability-vault.css" />
     <link rel="stylesheet" href="/human-decisions-ui.css" />
+    <link rel="stylesheet" href="/integrations-ui.css" />
   </head>
   <body>
     <div id="boot-view" class="boot-view" role="status" aria-live="polite">
@@ -362,6 +363,25 @@
             <option value="tech">极客</option>
             <option value="playful">童趣</option>
           </select>
+        </div>
+        <div id="integrations-sidebar-bar" class="integrations-sidebar-bar">
+          <button
+            id="integrations-entry-btn"
+            type="button"
+            class="integrations-entry-btn"
+            title="集成中心（小米家居 / 网易云音乐）"
+            aria-label="集成中心"
+            aria-haspopup="dialog"
+          >
+            <svg class="integrations-entry-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22v-5" />
+              <path d="M9 8V2" />
+              <path d="M15 8V2" />
+              <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+            </svg>
+            <span class="integrations-entry-label">集成</span>
+            <span id="integrations-entry-dot" class="integrations-entry-dot hidden" aria-hidden="true"></span>
+          </button>
         </div>
         <div class="sidebar-footer">
           <div class="sidebar-footer-row">
@@ -1650,6 +1670,28 @@
         </div>
     </dialog>
 
+    <div id="integrations-modal-backdrop" class="modal-backdrop integrations-modal-backdrop hidden" role="presentation">
+      <section id="integrations-modal" class="modal-card integrations-modal" role="dialog" aria-modal="true" aria-labelledby="integrations-modal-title">
+        <header class="integrations-modal-head">
+          <div class="integrations-modal-title-wrap">
+            <h2 id="integrations-modal-title" class="integrations-modal-title">集成中心</h2>
+            <p id="integrations-modal-subtitle" class="integrations-modal-subtitle">网关：正在检测…</p>
+          </div>
+          <div class="integrations-modal-actions">
+            <button id="integrations-refresh-btn" type="button" class="integrations-icon-btn" title="刷新状态" aria-label="刷新集成状态">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>刷新</span>
+            </button>
+            <button id="integrations-close-btn" type="button" class="integrations-icon-btn" title="关闭" aria-label="关闭集成中心">×</button>
+          </div>
+        </header>
+        <div id="integrations-modal-body" class="integrations-modal-body"></div>
+      </section>
+    </div>
+
     <script src="/dom-helpers.js" defer></script>
     <script src="/qr.js" defer></script>
     <script src="/queue-manager.js" defer></script>
@@ -1722,6 +1764,7 @@
     <script src="/snapshot-delta.js" defer></script>
     <script src="/thread-ledger.js" defer></script>
     <script src="/phone-alert-gate.js" defer></script>
+    <script src="/integrations-ui.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>
