@@ -18,6 +18,11 @@ const dlna = { entityId: 'media_player.xiaomi_tv_dlna', name: '小米电视 DLNA
 const adb = { entityId: 'media_player.android_tv_living', name: '客厅 Android TV', state: 'idle' };
 const miot = { entityId: 'media_player.xiaomi_cn_mitv_living', name: '客厅小米电视', state: 'idle' };
 
+function adbOutput(command, output = 'Starting: Intent {}', exitCode = 0) {
+  const receipt = /wah-tv:[a-f0-9-]+:/.exec(command)?.[0];
+  return receipt ? `${output}\n${receipt}${exitCode}` : output;
+}
+
 function makeMockHa({ devices = [], playMediaOk = true, adbOk = true, adbResponse } = {}) {
   const serviceCalls = [];
   return {
@@ -31,7 +36,7 @@ function makeMockHa({ devices = [], playMediaOk = true, adbOk = true, adbRespons
       }
       if (domain === 'androidtv' && service === 'adb_command') {
         if (!adbOk) return { ok: false, error: 'ADB offline' };
-        const output = adbResponse?.(data.command) ?? 'Starting: Intent {}';
+        const output = adbResponse?.(data.command) ?? adbOutput(data.command);
         return { ok: true, data: { service_response: { [data.entity_id]: { adb_response: output } } } };
       }
       return { ok: true, domain, service };
@@ -133,7 +138,7 @@ test('HA capability discovery finds a renamed ADB TV and an unnamed PLAY_MEDIA r
       const data = JSON.parse(init.body);
       calls.push({ pathname, search, data });
       return { ok: true, text: async () => JSON.stringify({
-        changed_states: [], service_response: { [data.entity_id]: { adb_response: 'Starting: Intent {}' } },
+        changed_states: [], service_response: { [data.entity_id]: { adb_response: adbOutput(data.command) } },
       }) };
     },
   });
@@ -145,29 +150,97 @@ test('HA capability discovery finds a renamed ADB TV and an unnamed PLAY_MEDIA r
   ]);
 });
 
-test('Older HA falls back to changed states only when it rejects response mode before dispatch', async () => {
+test('Legacy HA confirms repeated launches even when the second call returns no changed states', async () => {
   const requests = [];
+  let launches = 0;
+  let published;
   const homeAssistant = createHomeAssistantClient({
     baseUrl: 'http://homeassistant.local:8123', token: 'fixture-only',
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       const { pathname, search } = new URL(url);
+      requests.push(pathname + search);
       if (pathname === '/api/states') {
         return { ok: true, text: async () => JSON.stringify([{ entity_id: adb.entityId, state: 'idle' }]) };
       }
-      requests.push(search);
+      if (pathname === `/api/states/${adb.entityId}`) {
+        return { ok: true, text: async () => JSON.stringify(published) };
+      }
       if (search) return { ok: false, status: 400, text: async () => JSON.stringify({
         message: 'Service does not support responses. Remove return_response from request.',
       }) };
-      return { ok: true, text: async () => JSON.stringify([
-        { entity_id: adb.entityId, attributes: { adb_response: 'Events injected: 1' } },
-      ]) };
+      const output = adbOutput(JSON.parse(init.body).command, 'Events injected: 1');
+      if (++launches === 3) return { ok: true, text: async () => '[]' }; // Action skipped; previous result remains.
+      published = { entity_id: adb.entityId, state: 'idle', attributes: { adb_response: output } };
+      return { ok: true, text: async () => JSON.stringify(launches === 1 ? [published] : []) };
     },
   });
   const router = createTvVideoRouter({ homeAssistant });
-  const res = await router.playVideo({ app: 'mango' });
-  assert.equal(res.route, 'adb');
-  assert.equal(res.searchSupported, false);
-  assert.deepEqual(requests, ['?return_response', '']);
+  for (let i = 0; i < 2; i++) {
+    const res = await router.playVideo({ app: 'mango' });
+    assert.equal(res.route, 'adb');
+    assert.equal(res.searchSupported, false);
+  }
+  const skipped = await router.playVideo({ app: 'mango' });
+  assert.equal(skipped.ok, false);
+  assert.match(skipped.error, /ADB 执行结果/);
+  const action = '/api/services/androidtv/adb_command';
+  const discoveryAndLaunch = ['/api/states', `${action}?return_response`, action];
+  assert.deepEqual(requests, [
+    ...discoveryAndLaunch,
+    ...discoveryAndLaunch, `/api/states/${adb.entityId}`,
+    ...discoveryAndLaunch, `/api/states/${adb.entityId}`,
+  ]);
+});
+
+test('An unavailable ADB target cannot report success from either HA response shape', async () => {
+  for (const legacy of [true, false]) {
+    const homeAssistant = makeMockHa({ devices: [adb, dlna] });
+    const cast = homeAssistant.callService;
+    const calls = [];
+    homeAssistant.callService = async (domain, service, data) => {
+      calls.push(service);
+      if (service === 'play_media') return cast(domain, service, data);
+      const attributes = { adb_response: adbOutput(data.command) };
+      const changed = [
+        { entity_id: adb.entityId, state: 'idle', attributes },
+        { entity_id: adb.entityId, state: 'unavailable', attributes },
+      ];
+      return { ok: true, data: legacy ? changed : {
+        changed_states: changed, service_response: { [adb.entityId]: attributes },
+      } };
+    };
+    const router = createTvVideoRouter({
+      homeAssistant, lookupImpl: publicLookup,
+      ytdlpMedia: { resolveVideo: async () => ({ ok: true, video: { url: 'https://cdn.example.com/public.mp4' } }) },
+    });
+    const res = await router.playVideo({ query: '航拍中国' });
+    assert.equal(res.route, 'dlna', legacy ? 'legacy response' : 'structured response');
+    assert.match(res.fallbackFrom, /ADB.*离线/);
+    assert.deepEqual(calls, ['adb_command', 'play_media']);
+  }
+});
+
+test('An uncorrelated modern ADB response never claims the app opened', async () => {
+  const homeAssistant = makeMockHa({ devices: [adb], adbResponse: () => 'Starting: Intent {}' });
+  const router = createTvVideoRouter({ homeAssistant });
+  const res = await router.playVideo({ app: 'xiaomi' });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /ADB 执行结果/);
+  assert.equal(res.manualStepHint, undefined);
+  assert.equal(homeAssistant.serviceCalls.length, 1);
+});
+
+test('TV target overrides accept only a single media_player entity', async () => {
+  const homeAssistant = makeMockHa({ devices: [adb, dlna] });
+  const router = createTvVideoRouter({ homeAssistant, lookupImpl: publicLookup });
+  for (const key of ['playerEntityId', 'adbEntityId']) {
+    for (const value of ['all', 'light.living', `${adb.entityId},${dlna.entityId}`, [adb.entityId]]) {
+      const res = await router.playVideo({ query: '航拍中国', [key]: value });
+      assert.equal(res.ok, false, `${key}: ${value}`);
+      assert.match(res.error, new RegExp(key));
+    }
+  }
+  assert.deepEqual(homeAssistant.serviceCalls, []);
 });
 
 test('Explicit DLNA mode resolves a public video even when ADB is available', async () => {
@@ -302,8 +375,8 @@ test('HA accepting a command does not hide an Android search rejection', async (
   const ha = makeMockHa({
     devices: [adb],
     adbResponse: (cmd) => cmd.startsWith('am ')
-      ? 'Error: Activity not started, unable to resolve Intent {}'
-      : 'Events injected: 1',
+      ? adbOutput(cmd, 'Error: Activity not started, unable to resolve Intent {}')
+      : adbOutput(cmd, 'Events injected: 1'),
   });
   const router = createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} });
   const res = await router.playVideo({ query: '航拍中国' });
@@ -316,8 +389,8 @@ test('Tencent retries its vendor search action before opening the app home', asy
   const ha = makeMockHa({
     devices: [adb],
     adbResponse: (cmd) => cmd.includes('android.intent.action.VIEW')
-      ? 'Error: Activity not started, unable to resolve Intent {}'
-      : 'Starting: Intent {}',
+      ? adbOutput(cmd, 'No handler returned', 1)
+      : adbOutput(cmd),
   });
   const router = createTvVideoRouter({ homeAssistant: ha });
   const res = await router.playVideo({ query: '腾讯 三体' });

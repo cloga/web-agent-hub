@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 
 export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
@@ -16,6 +17,7 @@ const UNSAFE_QUERY_RE = /[;&|`$<>\\'"]|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
 const DLNA_ENTITY_RE = /dlna|dmr/i;
 const ADB_ENTITY_RE = /android[ _]?tv|(?:^|[\s._-])adb(?:$|[\s._-])/i;
 const MIOT_ENTITY_RE = /^media_player\.xiaomi_(?:[a-z]{2}_)?mitv_/i;
+const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]{1,107}$/;
 const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|Status: timeout\b|No activities found\b)/im;
 const NO_ADB_TARGET = '未在 Home Assistant 中找到在线的 Android TV (ADB) 电视实体。';
 const NO_DLNA_TARGET = '未在 Home Assistant 中找到可用的 DLNA 电视播放器实体。';
@@ -86,21 +88,23 @@ function isUsableEntity(entity) {
   return Boolean(st && st !== 'unavailable' && st !== 'unknown');
 }
 
+function isMediaPlayerId(id) {
+  return typeof id === 'string' && MEDIA_PLAYER_ID_RE.test(id);
+}
+
 function discoverTvEntities(devices, { playerEntityId = '', adbEntityId = '' } = {}) {
   const list = Array.isArray(devices) ? devices : [];
-  const usable = list.filter((d) => d?.entityId && isUsableEntity(d));
+  const usable = list.filter((d) => isMediaPlayerId(d?.entityId) && isUsableEntity(d));
   const hay = (d) => `${d.entityId} ${d.name || ''}`;
   const isMiot = (d) => MIOT_ENTITY_RE.test(d.entityId);
   const isAdb = (d) => d.isAdb || (!DLNA_ENTITY_RE.test(hay(d)) && ADB_ENTITY_RE.test(hay(d)));
-  const explicitPlayer = String(playerEntityId || '').trim().toLowerCase();
-  const explicitAdb = String(adbEntityId || '').trim().toLowerCase();
-  const casting = usable.filter((d) => !isMiot(d) && !isAdb(d) && d.entityId !== explicitAdb);
-  const dlnaTarget = explicitPlayer
+  const casting = usable.filter((d) => !isMiot(d) && !isAdb(d) && d.entityId !== adbEntityId);
+  const dlnaTarget = playerEntityId
     || (casting.find((d) => DLNA_ENTITY_RE.test(hay(d))) || casting.find((d) => d.supportsPlayMedia))?.entityId
     || '';
-  if (explicitAdb) {
-    const known = list.find((d) => d?.entityId === explicitAdb);
-    return { dlnaTarget, adbTarget: !known || isUsableEntity(known) ? explicitAdb : '' };
+  if (adbEntityId) {
+    const known = list.find((d) => d?.entityId === adbEntityId);
+    return { dlnaTarget, adbTarget: !known || isUsableEntity(known) ? adbEntityId : '' };
   }
   const adbTarget = usable.find((d) => !isMiot(d) && d.isAdb)?.entityId
     || usable.find((d) => !isMiot(d) && isAdb(d))?.entityId || '';
@@ -134,17 +138,32 @@ export function createTvVideoRouter({
   const validateUrl = (url) => validatePublicStreamUrl(url, lookupImpl ? { lookupImpl } : {});
 
   async function sendAdbCommand(entityId, command) {
+    // Legacy HA only reports state changes; a per-launch exit receipt cannot be confused with cached output.
+    const receipt = `wah-tv:${randomUUID()}:`;
     const response = await homeAssistant.callService('androidtv', 'adb_command', {
       entity_id: entityId,
-      command,
+      command: `${command}; printf '\\n${receipt}%s\\n' "$?"`,
     }, { returnResponse: true });
     if (!response?.ok) return { error: response?.error || '通过 ADB 控制电视失败。' };
     const data = response.data;
-    const output = Array.isArray(data)
-      ? data.find((state) => state?.entity_id === entityId)?.attributes?.adb_response
-      : data?.service_response?.[entityId]?.adb_response;
-    if (typeof output !== 'string' || !output.trim()) return { error: '电视未返回 ADB 执行结果。' };
-    if (ADB_SHELL_FAILURE_RE.test(output)) return { rejected: true, error: '电视未能打开请求的应用或搜索页面。' };
+    const legacy = Array.isArray(data);
+    const changed = legacy ? data : data?.changed_states;
+    let target = Array.isArray(changed) ? changed.findLast((state) => state?.entity_id === entityId) : undefined;
+    if (legacy && !target) {
+      const current = await homeAssistant.getEntityState(entityId);
+      if (!current.ok) return { error: current.error };
+      if (current.entity?.entity_id === entityId) target = current.entity;
+    }
+    if (target && !isUsableEntity(target)) return { error: '电视 ADB 实体已离线或不可用。' };
+
+    const output = legacy ? target?.attributes?.adb_response : data?.service_response?.[entityId]?.adb_response;
+    const text = typeof output === 'string' ? output.trimEnd() : '';
+    const lastLine = text.slice(text.lastIndexOf('\n') + 1);
+    const status = lastLine.startsWith(receipt) ? lastLine.slice(receipt.length) : '';
+    if (!/^\d{1,3}$/.test(status)) return { error: '电视未返回本次 ADB 执行结果。' };
+    if (status !== '0' || ADB_SHELL_FAILURE_RE.test(text)) {
+      return { rejected: true, error: '电视未能打开请求的应用或搜索页面。' };
+    }
     return { ok: true };
   }
 
@@ -252,6 +271,14 @@ export function createTvVideoRouter({
     if (!cleanQuery && !cleanUrl && !cleanApp) {
       return { ok: false, error: '请提供视频搜索词（query）、视频链接（url）或电视应用（app）。' };
     }
+    const targets = {};
+    for (const [key, value] of Object.entries({ playerEntityId, adbEntityId })) {
+      const id = typeof value === 'string' ? value.trim().toLowerCase() : value;
+      if (id !== '' && !isMediaPlayerId(id)) {
+        return { ok: false, error: `${key} 必须是单个 Home Assistant media_player 实体 ID。` };
+      }
+      targets[key] = id;
+    }
 
     const publicUrl = cleanUrl && cleanMode !== 'adb' ? await validateUrl(cleanUrl) : null;
     if (publicUrl && !publicUrl.ok) return { ok: false, error: publicUrl.error };
@@ -265,7 +292,7 @@ export function createTvVideoRouter({
         hint: '请检查 Home Assistant 服务是否在线及访问令牌是否有效。',
       };
     }
-    const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, { playerEntityId, adbEntityId });
+    const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, targets);
 
     const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp, nativeDefault), query: cleanQuery };
     const dlnaArgs = { dlnaTarget, query: cleanQuery, publicUrl, source: cleanSource };

@@ -338,13 +338,14 @@ export function createHomeAssistantClient({
     return { ok: true, count: items.length, devices: items };
   }
 
+  async function getEntityState(entityId) {
+    const single = await haRequest(`/api/states/${encodeURIComponent(entityId)}`);
+    return single.ok ? { ok: true, entity: single.data } : single;
+  }
+
   async function resolveEntity({ entityId = '', query = '', domain = '' } = {}) {
     const cleanId = String(entityId || '').trim().toLowerCase();
-    if (cleanId) {
-      const single = await haRequest(`/api/states/${encodeURIComponent(cleanId)}`);
-      if (!single.ok) return single;
-      return { ok: true, entity: single.data };
-    }
+    if (cleanId) return getEntityState(cleanId);
     const cleanQuery = String(query || '').trim().toLowerCase();
     if (!cleanQuery) return { ok: false, error: '请提供设备 entityId 或设备名称 query' };
     const res = await haRequest('/api/states');
@@ -467,6 +468,7 @@ export function createHomeAssistantClient({
     isEnabled,
     getStatus,
     listDevices,
+    getEntityState,
     controlDevice,
     callService,
     handleHttpRequest,
