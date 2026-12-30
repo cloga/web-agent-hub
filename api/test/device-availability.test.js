@@ -560,3 +560,109 @@ test('Critic R3 regression: reclaimed Blue with honest older startedAt and fresh
     assert.equal(afterStale.diagnostics.availability.robot.currentState, 'offline');
   }
 });
+
+test('camera and mobile_robot heartbeats populate 24h availability without false program_crash when startedAt is absent and emit kind-scoped crash anomaly on real crash', async () => {
+  for (const { kind, deviceId, hostId } of [
+    { kind: 'camera', deviceId: 'camera-desk-1', hostId: 'home-cam-host' },
+    { kind: 'mobile_robot', deviceId: 'rover-lab-1', hostId: 'home-rover-host' },
+  ]) {
+    const store = new MemoryStore();
+    const recorded = [];
+    store.recordAnomaly = async (entry) => { recorded.push(entry); };
+    const t0 = Date.parse('2026-12-30T04:00:00.000Z');
+
+    // 1. Initial heartbeat WITHOUT startedAt -> healthy 24h snapshot
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0,
+      body: {
+        deviceId,
+        kind,
+        connectedHardware: [{ id: `${kind}-hw-1`, mode: 'uvc', listening: false }],
+      },
+    });
+
+    // 2. 2-minute offline gap WITHOUT startedAt -> defaults to network_or_sleep, zero false program_crash
+    const t1 = t0 + 120_000;
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t1,
+      body: {
+        deviceId,
+        kind,
+        connectedHardware: [{ id: `${kind}-hw-1`, mode: 'uvc', listening: false }],
+      },
+    });
+
+    const afterGap = await getDevice(store, deviceId, { now: t1 + 1_000 });
+    const relAfterGap = afterGap.diagnostics?.availability?.relay;
+    assert.ok(relAfterGap, `${kind} must populate diagnostics.availability.relay`);
+    assert.equal(relAfterGap.lastRecovery?.reason, 'network_or_sleep');
+    assert.equal(relAfterGap.counts24h.networkOrSleep, 1);
+    assert.equal(relAfterGap.counts24h.programCrash, 0);
+    assert.equal(recorded.length, 0, `${kind} offline gap without startedAt must not emit crash anomaly`);
+
+    // 3. Rollout introduces startedAt -> no false restart/crash on first startedAt adoption
+    const start1 = new Date(t1 + 5_000).toISOString();
+    const t2 = t1 + 10_000;
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t2,
+      body: {
+        deviceId,
+        kind,
+        startedAt: start1,
+        bundleSha: 'sha-1',
+        connectedHardware: [{ id: `${kind}-hw-1`, mode: 'uvc', listening: false }],
+      },
+    });
+    const afterStart = await getDevice(store, deviceId, { now: t2 + 1_000 });
+    assert.equal(afterStart.diagnostics.availability.relay.startedAt, start1);
+    assert.equal(afterStart.diagnostics.availability.relay.counts24h.programCrash, 0);
+
+    // 4. Planned hot_update with new startedAt + bundleSha -> hot_update, zero program_crash
+    const t3 = t2 + 15_000;
+    const start2 = new Date(t3).toISOString();
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t3,
+      body: {
+        deviceId,
+        kind,
+        startedAt: start2,
+        bundleSha: 'sha-2',
+        relayLifecycle: { bootReason: 'hot_update', lastExit: null },
+        connectedHardware: [{ id: `${kind}-hw-1`, mode: 'uvc', listening: false }],
+      },
+    });
+    const afterUpdate = await getDevice(store, deviceId, { now: t3 + 1_000 });
+    assert.equal(afterUpdate.diagnostics.availability.relay.counts24h.hotUpdate, 1);
+    assert.equal(afterUpdate.diagnostics.availability.relay.counts24h.programCrash, 0);
+    assert.equal(recorded.length, 0);
+
+    // 5. Unexpected crash restart (startedAt advances + crash_restart) -> program_crash + kind-scoped anomaly
+    const t4 = t3 + 60_000;
+    const start3 = new Date(t4).toISOString();
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t4,
+      body: {
+        deviceId,
+        kind,
+        startedAt: start3,
+        bundleSha: 'sha-2',
+        relayLifecycle: {
+          bootReason: 'crash_restart',
+          lastExit: { at: new Date(t3 + 10_000).toISOString(), code: 1, signal: '', uptimeMs: 10_000 },
+        },
+        connectedHardware: [{ id: `${kind}-hw-1`, mode: 'uvc', listening: false }],
+      },
+    });
+    const afterCrash = await getDevice(store, deviceId, { now: t4 + 1_000 });
+    assert.equal(afterCrash.diagnostics.availability.relay.counts24h.programCrash, 1);
+    assert.equal(afterCrash.diagnostics.availability.relay.lastRecovery?.reason, 'program_crash');
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].source, `${kind}_device_heartbeat`);
+    assert.equal(recorded[0].signalKey, `${kind}_relay_crash:${deviceId}`);
+  }
+});

@@ -432,3 +432,115 @@ test('StackChan heartbeat sanitizers preserve updateStatus.rollingUpdate and har
   assert.equal(persisted.diagnostics?.hardwareHealth?.reconnects24h, 0);
   assert.equal(persisted.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, null);
 });
+
+test('non-StackChan edge devices (camera, mobile_robot) emit and resolve updateStatus anomalies with kind-scoped source/signalKey', async () => {
+  const {
+    emitDeviceHeartbeatAnomalies,
+    emitStackChanHeartbeatAnomalies,
+  } = require('../src/lib/deviceHeartbeatAnomalies');
+  assert.equal(typeof emitDeviceHeartbeatAnomalies, 'function');
+  assert.equal(emitStackChanHeartbeatAnomalies, emitDeviceHeartbeatAnomalies);
+
+  for (const { kind, deviceId, hostId } of [
+    { kind: 'camera', deviceId: 'camera-lab-1', hostId: 'home-cam-host' },
+    { kind: 'mobile_robot', deviceId: 'rover-01', hostId: 'home-rover-host' },
+  ]) {
+    const store = new MemoryStore();
+    const recorded = [];
+    const resolved = [];
+    const origRecord = store.recordAnomaly.bind(store);
+    store.recordAnomaly = async (input, now) => {
+      recorded.push(input);
+      return origRecord(input, now);
+    };
+    store.resolveAnomaly = async (input, now) => {
+      resolved.push({ input, now });
+    };
+
+    const t0 = Date.parse('2026-12-30T10:00:00.000Z');
+    const expectedSource = `${kind}_device_heartbeat`;
+
+    // 1. Update failure with lastError emits kind-scoped anomaly
+    const hbFail = await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0,
+      body: {
+        deviceId,
+        kind,
+        updateStatus: {
+          state: 'error',
+          currentSha: 'a'.repeat(64),
+          failedSha: 'b'.repeat(64),
+          lastError: 'SHA mismatch during OTA',
+        },
+      },
+    });
+    assert.equal(hbFail.ok, true);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].category, 'host_upgrade_issue');
+    assert.equal(recorded[0].source, expectedSource);
+    assert.equal(recorded[0].signalKey, `${kind}_update_failed:${deviceId}`);
+
+    // 2. Identical repeat is deduplicated
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0 + 5_000,
+      body: {
+        deviceId,
+        kind,
+        updateStatus: {
+          state: 'error',
+          currentSha: 'a'.repeat(64),
+          failedSha: 'b'.repeat(64),
+          lastError: 'SHA mismatch during OTA',
+        },
+      },
+    });
+    assert.equal(recorded.length, 1);
+
+    // 3. Recovery resolves the kind-scoped anomaly
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0 + 10_000,
+      body: {
+        deviceId,
+        kind,
+        updateStatus: { state: 'up_to_date', currentSha: 'c'.repeat(64), failedSha: '', lastError: '' },
+      },
+    });
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].input.source, expectedSource);
+    assert.equal(resolved[0].input.signalKey, `${kind}_update_failed:${deviceId}`);
+
+    // 4. Rollback emits rolled_back anomaly and resolves on updated
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0 + 15_000,
+      body: {
+        deviceId,
+        kind,
+        updateStatus: {
+          state: 'rolled_back',
+          currentSha: 'c'.repeat(64),
+          failedSha: 'd'.repeat(64),
+          lastError: 'boot healthcheck failed',
+        },
+      },
+    });
+    assert.equal(recorded.length, 2);
+    assert.equal(recorded[1].source, expectedSource);
+    assert.equal(recorded[1].signalKey, `${kind}_update_rolled_back:${deviceId}`);
+
+    await recordDeviceHeartbeat(store, {
+      hostId,
+      now: t0 + 20_000,
+      body: {
+        deviceId,
+        kind,
+        updateStatus: { state: 'updated', currentSha: 'e'.repeat(64), failedSha: '', lastError: '' },
+      },
+    });
+    assert.equal(resolved.length, 2);
+    assert.equal(resolved[1].input.signalKey, `${kind}_update_rolled_back:${deviceId}`);
+  }
+});

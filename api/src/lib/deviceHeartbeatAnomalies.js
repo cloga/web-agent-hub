@@ -139,16 +139,36 @@ function sanitizeAsrHealth(raw) {
   };
 }
 
+function resolveAnomalyKindMeta(kind) {
+  if (isStackChanKind(kind)) {
+    return {
+      prefix: 'stackchan',
+      source: 'stackchan_device_heartbeat',
+      updateSubject: 'StackChan gateway',
+      asrSubject: 'StackChan ASR',
+      crashSubject: 'StackChan relay',
+    };
+  }
+  const prefix = cleanText(kind, 40).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'device';
+  return {
+    prefix,
+    source: `${prefix}_device_heartbeat`,
+    updateSubject: `Device (${prefix})`,
+    asrSubject: `Device (${prefix}) ASR`,
+    crashSubject: `Device (${prefix})`,
+  };
+}
+
 function getUpdateStatusError(us) {
   if (!isPlainObject(us)) return '';
   return cleanText(us.lastError || us.error, 240);
 }
 
-function getUpdateAnomalyKind(us) {
+function getUpdateAnomalyKind(us, prefix = 'stackchan') {
   if (!isPlainObject(us)) return '';
   const state = cleanText(us.state, 40).toLowerCase();
-  if (state === 'rolled_back') return 'stackchan_update_rolled_back';
-  if (state === 'error' && getUpdateStatusError(us)) return 'stackchan_update_failed';
+  if (state === 'rolled_back') return `${prefix}_update_rolled_back`;
+  if (state === 'error' && getUpdateStatusError(us)) return `${prefix}_update_failed`;
   return '';
 }
 
@@ -158,8 +178,9 @@ function isUpdateStatusHealthy(us) {
   return (state === 'up_to_date' || state === 'updated') && !getUpdateStatusError(us);
 }
 
-async function emitStackChanHeartbeatAnomalies(store, { existing, record, now }) {
-  if (!store || !record || !isStackChanKind(record.kind)) return;
+async function emitDeviceHeartbeatAnomalies(store, { existing, record, now }) {
+  if (!store || !record) return;
+  const meta = resolveAnomalyKindMeta(record.kind);
   const deviceId = record.deviceId;
   const hostId = record.hostId || deviceId;
   const canRecord = typeof store.recordAnomaly === 'function';
@@ -167,8 +188,8 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
 
   const prevUpdate = existing?.updateStatus;
   const nextUpdate = record.updateStatus;
-  const prevUpdateKind = getUpdateAnomalyKind(prevUpdate);
-  const nextUpdateKind = getUpdateAnomalyKind(nextUpdate);
+  const prevUpdateKind = getUpdateAnomalyKind(prevUpdate, meta.prefix);
+  const nextUpdateKind = getUpdateAnomalyKind(nextUpdate, meta.prefix);
 
   if (nextUpdateKind && canRecord) {
     const nextErr = getUpdateStatusError(nextUpdate);
@@ -179,15 +200,15 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
       && prevFailedSha === nextFailedSha
       && prevErr === nextErr;
     if (!unchanged) {
-      const label = nextUpdateKind === 'stackchan_update_rolled_back' ? 'rolled back' : 'failed';
+      const label = nextUpdateKind === `${meta.prefix}_update_rolled_back` ? 'rolled back' : 'failed';
       try {
         await store.recordAnomaly({
           category: 'host_upgrade_issue',
           severity: 'error',
-          source: 'stackchan_device_heartbeat',
+          source: meta.source,
           signalKey: `${nextUpdateKind}:${deviceId}`,
           hostId,
-          message: `StackChan gateway update ${label} (${deviceId})${nextErr ? `: ${nextErr}` : ''}`,
+          message: `${meta.updateSubject} update ${label} (${deviceId})${nextErr ? `: ${nextErr}` : ''}`,
           sample: {
             deviceId,
             kind: nextUpdateKind,
@@ -207,7 +228,7 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
     try {
       await store.resolveAnomaly({
         category: 'host_upgrade_issue',
-        source: 'stackchan_device_heartbeat',
+        source: meta.source,
         signalKey: `${prevUpdateKind}:${deviceId}`,
         hostId,
       }, now);
@@ -231,10 +252,10 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
         await store.recordAnomaly({
           category: 'silent_degradation',
           severity: 'warning',
-          source: 'stackchan_device_heartbeat',
-          signalKey: `stackchan_asr_degraded:${deviceId}`,
+          source: meta.source,
+          signalKey: `${meta.prefix}_asr_degraded:${deviceId}`,
           hostId,
-          message: `StackChan ASR degraded (${deviceId}: ${nextConsec} consecutive failures)`,
+          message: `${meta.asrSubject} degraded (${deviceId}: ${nextConsec} consecutive failures)`,
           sample: {
             deviceId,
             consecutiveFailures: nextConsec,
@@ -254,8 +275,8 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
     try {
       await store.resolveAnomaly({
         category: 'silent_degradation',
-        source: 'stackchan_device_heartbeat',
-        signalKey: `stackchan_asr_degraded:${deviceId}`,
+        source: meta.source,
+        signalKey: `${meta.prefix}_asr_degraded:${deviceId}`,
         hostId,
       }, now);
     } catch {
@@ -272,10 +293,10 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
         await store.recordAnomaly({
           category: 'silent_degradation',
           severity: 'error',
-          source: 'stackchan_device_heartbeat',
-          signalKey: `stackchan_relay_crash:${deviceId}`,
+          source: meta.source,
+          signalKey: `${meta.prefix}_relay_crash:${deviceId}`,
           hostId,
-          message: `StackChan relay crashed and restarted (${deviceId})`,
+          message: `${meta.crashSubject} crashed and restarted (${deviceId})`,
           sample: {
             deviceId,
             reason: 'program_crash',
@@ -291,8 +312,8 @@ async function emitStackChanHeartbeatAnomalies(store, { existing, record, now })
     try {
       await store.resolveAnomaly({
         category: 'silent_degradation',
-        source: 'stackchan_device_heartbeat',
-        signalKey: `stackchan_relay_crash:${deviceId}`,
+        source: meta.source,
+        signalKey: `${meta.prefix}_relay_crash:${deviceId}`,
         hostId,
       }, now);
     } catch {
@@ -305,5 +326,6 @@ module.exports = {
   ASR_DEGRADED_THRESHOLD,
   sanitizeUpdateStatus,
   sanitizeAsrHealth,
-  emitStackChanHeartbeatAnomalies,
+  emitDeviceHeartbeatAnomalies,
+  emitStackChanHeartbeatAnomalies: emitDeviceHeartbeatAnomalies,
 };

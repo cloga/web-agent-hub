@@ -266,4 +266,50 @@ describe('createCameraDeviceClient', () => {
     assert.equal(captureCount, 1);
     assert.equal(calls.some((c) => c.url.includes('/turns')), false, 'must not call /turns without member auth');
   });
+
+  it('includes stable ISO startedAt and lightweight health metadata (uptimeS, freeMemBytes, rssBytes, sourceType) in heartbeats', async () => {
+    const cases = [
+      { source: 'rtsp://cam.local:554/stream1', platform: 'linux', expectedSourceType: 'rtsp' },
+      { source: '/dev/video0', platform: 'linux', expectedSourceType: 'uvc' },
+      { source: 'Integrated Camera', platform: 'win32', expectedSourceType: 'dshow' },
+      { source: '0', platform: 'darwin', expectedSourceType: 'avfoundation' },
+    ];
+
+    for (const { source, platform, expectedSourceType } of cases) {
+      const payloads = [];
+      const client = createCameraDeviceClient({
+        hubUrl: 'https://hub.example.test',
+        hostToken: 'host-cred-placeholder',
+        deviceId: `camera-${expectedSourceType}`,
+        source,
+        platform,
+        fetchImpl: async (_url, init) => {
+          payloads.push(JSON.parse(init.body));
+          return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+        },
+      });
+
+      const r1 = await client.beat();
+      const r2 = await client.beat();
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, true);
+      assert.equal(payloads.length, 2);
+
+      const first = payloads[0];
+      const second = payloads[1];
+      assert.equal(typeof first.startedAt, 'string');
+      assert.ok(Number.isFinite(Date.parse(first.startedAt)), 'startedAt must be a valid ISO timestamp');
+      assert.equal(second.startedAt, first.startedAt, 'startedAt must stay stable across heartbeats');
+
+      assert.equal(typeof first.health, 'object');
+      assert.ok(first.health !== null);
+      assert.equal(typeof first.health.uptimeS, 'number');
+      assert.ok(first.health.uptimeS >= 0);
+      assert.equal(typeof first.health.freeMemBytes, 'number');
+      assert.ok(first.health.freeMemBytes >= 0);
+      assert.equal(typeof first.health.rssBytes, 'number');
+      assert.ok(first.health.rssBytes > 0);
+      assert.equal(first.health.sourceType, expectedSourceType);
+    }
+  });
 });
