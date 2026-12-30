@@ -55,11 +55,19 @@ async function handlePingHost(request) {
 async function handlePingDevice(request, { resolveCaller } = {}) {
   const store = getStore();
   let caller;
-  if (typeof resolveCaller === 'function') {
-    caller = await resolveCaller(request, store);
-  } else {
-    const member = authenticateMemberRequest(request);
-    caller = member ? { member, viaHost: false } : null;
+  try {
+    if (typeof resolveCaller === 'function') {
+      caller = await resolveCaller(request, store);
+    } else {
+      const member = authenticateMemberRequest(request);
+      caller = member ? { member, viaHost: false } : null;
+    }
+  } catch {
+    return {
+      status: 502,
+      headers: NO_STORE_HEADERS,
+      jsonBody: { ok: false, code: 'UPSTREAM_UNAVAILABLE', error: 'Device registry unavailable.' },
+    };
   }
   if (!caller) return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   const deviceId = sanitizeDeviceId(request.params?.deviceId || '');
@@ -67,10 +75,12 @@ async function handlePingDevice(request, { resolveCaller } = {}) {
 
   let device;
   let agentNode = null;
+  let aclHostId = deviceId;
   try {
     device = await getDevice(store, deviceId);
-    if (device && typeof store.getAgentNode === 'function') {
-      agentNode = await store.getAgentNode(device.hostId);
+    aclHostId = device?.hostId || deviceId;
+    if (typeof store.getAgentNode === 'function') {
+      agentNode = await store.getAgentNode(aclHostId);
     }
   } catch {
     return {
@@ -80,7 +90,7 @@ async function handlePingDevice(request, { resolveCaller } = {}) {
     };
   }
 
-  if (device && !canMemberAccessAgentNode(caller.member, device.hostId, agentNode || null)) {
+  if (!canMemberAccessAgentNode(caller.member, aclHostId, agentNode || null)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
   }
   if (device && device.online === true) {

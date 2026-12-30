@@ -106,6 +106,7 @@ test('Minimal binary frame codec [kind:u8][idLen:u8][id:UTF-8][payload] round-tr
   assert.equal(decodeBinaryFrame(Buffer.from([99, 1, 0x61])), null); // unknown kind
   assert.equal(decodeBinaryFrame(Buffer.from([1, 10, 0x61, 0x62])), null); // truncated id
   assert.equal(decodeBinaryFrame(Buffer.from([1, 0, 0x61])), null); // empty id rejected
+  assert.equal(decodeBinaryFrame(Buffer.from([1, 2, 0xff, 0xfe, 0x41])), null); // invalid UTF-8 id rejected
   assert.throws(() => encodeBinaryFrame(9, 'id', payload), /kind/i);
   assert.throws(() => encodeBinaryFrame(1, '', payload), /id/i);
   assert.throws(() => encodeBinaryFrame(1, 'a'.repeat(256), payload), /255/);
@@ -117,6 +118,7 @@ test('Minimal binary frame codec [kind:u8][idLen:u8][id:UTF-8][payload] round-tr
   const esmDecoded = esmMod.decodeBinaryFrame(frame);
   assert.equal(esmDecoded.id, 'att_123');
   assert.equal(Buffer.compare(esmDecoded.payload, payload), 0);
+  assert.equal(esmMod.decodeBinaryFrame(Buffer.from([1, 2, 0xff, 0xfe, 0x41])), null);
 });
 
 test('Sliding-window chunked sender enforces 256 KiB slices, 4 MiB unacked cap, hack pacing, and stall cutoff', async () => {
@@ -143,18 +145,56 @@ test('Sliding-window chunked sender enforces 256 KiB slices, 4 MiB unacked cap, 
   assert.equal(sender.getStats().inFlightBytes, 40);
   assert.equal(completed, false);
 
+  // Partial ack(1) MUST clamp next slice to 1 byte so inFlightBytes never exceeds windowBytes (40)
+  sender.ack(1);
+  assert.equal(sender.getStats().inFlightBytes, 40, 'partial ack must never overflow windowBytes');
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].payload.length, 1);
+
   sender.ack(20);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(sent.length, 3);
+  assert.equal(sender.getStats().inFlightBytes <= 40, true);
 
-  sender.ack(80);
+  sender.ack(100);
   const result = await runPromise;
   assert.equal(result.ok, true);
-  assert.equal(sent.length, 5);
   assert.equal(completed, true);
   assert.equal(sent.reduce((acc, f) => acc + f.payload.length, 0), 100);
 
-  // 2. Stall cutoff: no ack within stallTimeoutMs triggers onStall and rejects/returns stalled
+  // 2. Synchronous re-entrant ack() inside onFrame fires onEnd exactly once
+  let reentrantEnds = 0;
+  let reentrantSender;
+  reentrantSender = createSlidingWindowSender({
+    id: 'req_reentrant',
+    payload: Buffer.alloc(60, 0x11),
+    chunkBytes: 20,
+    windowBytes: 40,
+    onFrame: (_frame, info) => { reentrantSender.ack(info.chunkBytes); },
+    onEnd: () => { reentrantEnds += 1; },
+  });
+  const reRes = await reentrantSender.run();
+  assert.equal(reRes.ok, true);
+  assert.equal(reentrantEnds, 1, 're-entrant ack must trigger onEnd exactly once');
+
+  // 3. Re-entrant abort() inside onFrame halts immediately with no extra frames
+  let abortFrames = 0;
+  let abortSender;
+  abortSender = createSlidingWindowSender({
+    id: 'req_abort',
+    payload: Buffer.alloc(100, 0x22),
+    chunkBytes: 20,
+    windowBytes: 60,
+    onFrame: () => {
+      abortFrames += 1;
+      abortSender.abort('client_cancelled');
+    },
+  });
+  const abortRes = await abortSender.run();
+  assert.equal(abortRes.ok, false);
+  assert.equal(abortRes.reason, 'client_cancelled');
+  assert.equal(abortFrames, 1, 'abort inside onFrame must stop subsequent chunks immediately');
+
+  // 4. Stall cutoff: no ack within stallTimeoutMs triggers onStall and returns stalled
   const stalledEvents = [];
   const stalledSender = createSlidingWindowSender({
     id: 'req_stall',
@@ -381,6 +421,26 @@ test('3-state reachability probes GET /api/hosts/{hostId}/ping & /api/devices/{d
   const devMissing = await handlePingDevice(makeJsonReq({ headers: { cookie: ownerCookie }, params: { deviceId: 'cam-missing' } }));
   assert.equal(devMissing.status, 404);
   assert.equal(devMissing.jsonBody.code, 'DEVICE_OFFLINE');
+
+  // Restricted non-owner member MUST get uniform 403 for both existing private device and nonexistent device (no existence oracle)
+  const devPrivateForKid = await handlePingDevice(makeJsonReq({ headers: { cookie: kidCookie }, params: { deviceId: 'cam-1' } }));
+  const devMissingForKid = await handlePingDevice(makeJsonReq({ headers: { cookie: kidCookie }, params: { deviceId: 'cam-never-existed' } }));
+  assert.equal(devPrivateForKid.status, 403);
+  assert.equal(devMissingForKid.status, 403);
+
+  // Store failure inside resolveCaller / device lookup returns 502 UPSTREAM_UNAVAILABLE
+  resetStoreForTest({
+    async getDeviceRegistry() { throw new Error('storage timeout'); },
+    async getAgentNode() { throw new Error('storage timeout'); },
+    async getSession() { throw new Error('storage timeout'); },
+  });
+  const devStoreErr = await handlePingDevice(makeJsonReq({
+    headers: { 'x-hub-host-token': 'host-tok-ping-test', 'x-hub-host-id': 'h-online' },
+    params: { deviceId: 'cam-1' },
+    query: { sessionId: 's_1' },
+  }));
+  assert.equal(devStoreErr.status, 502);
+  assert.equal(devStoreErr.jsonBody.code, 'UPSTREAM_UNAVAILABLE');
 });
 
 test('Shared uploadDeliverables & camera-device use Protocol 2 zero-Base64 upload with automatic 415 fallback', async (t) => {
@@ -393,6 +453,14 @@ test('Shared uploadDeliverables & camera-device use Protocol 2 zero-Base64 uploa
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const { uploadDeliverables } = await import(pathToFileURL(path.resolve(__dirname, '../../adapters/shared/attachments.mjs')).href);
+  const { applyNegotiatedProtocol } = await import(pathToFileURL(path.resolve(__dirname, '../../adapters/shared/binaryProtocol.mjs')).href);
+
+  // 0. Heartbeat rollback: Hub rolling back from v2 to legacy v1 (omitting protocol) downgrades bridge back to 1
+  const fakeBridge = { negotiatedProtocol: 1 };
+  applyNegotiatedProtocol(fakeBridge, { ok: true, negotiatedProtocol: 2 }, {});
+  assert.equal(fakeBridge.negotiatedProtocol, 2);
+  applyNegotiatedProtocol(fakeBridge, { ok: true, host: { hostId: 'h1' } }, {});
+  assert.equal(fakeBridge.negotiatedProtocol, 1, 'rollback heartbeat omitting protocol must downgrade to 1');
 
   // 1. Protocol 2 binary inline upload succeeds without Base64
   const seenCalls = [];
@@ -417,10 +485,14 @@ test('Shared uploadDeliverables & camera-device use Protocol 2 zero-Base64 uploa
   assert.equal(resV2[0].attachmentId, 'att_v2');
   assert.equal(seenCalls.length, 2);
 
-  // 2. When server returns 415 (HUB_PROTOCOL_VERSION=1), uploadDeliverables falls back seamlessly to Protocol 1 JSON
-  let fallbackUsed = false;
+  // 2. When server returns 415 (HUB_PROTOCOL_VERSION=1) or 400 (rolled-back v1 server), uploadDeliverables falls back and sticks to v1 for remaining files in batch
+  let binaryAttempts = 0;
+  let jsonAttempts = 0;
   const resFallback = await uploadDeliverables({
-    files: [{ localPath: filePath, filename: 'report.png', mime: 'image/png', relativePath: 'out/report.png' }],
+    files: [
+      { localPath: filePath, filename: 'report.png', mime: 'image/png', relativePath: 'out/report.png' },
+      { localPath: filePath, filename: 'report2.png', mime: 'image/png', relativePath: 'out/report2.png' },
+    ],
     memberId: 'owner',
     hubUrl: 'https://hub.example.test',
     authHeaders: { 'X-Hub-Host-Token': 'tok' },
@@ -430,17 +502,20 @@ test('Shared uploadDeliverables & camera-device use Protocol 2 zero-Base64 uploa
         return { ok: true, status: 200, async json() { return { mode: 'inline', maxBytes: 1024 * 1024 }; } };
       }
       if (init.headers['Content-Type'] === 'application/octet-stream') {
-        return { ok: false, status: 415, async json() { return { code: 'PROTOCOL_V2_DISABLED' }; } };
+        binaryAttempts += 1;
+        return { ok: false, status: 400, async json() { return { error: 'Invalid JSON body.' }; } };
       }
       assert.equal(init.headers['Content-Type'], 'application/json');
       const body = JSON.parse(init.body);
       assert.equal(body.dataBase64, payloadBytes.toString('base64'));
-      fallbackUsed = true;
-      return { ok: true, status: 201, async json() { return { attachmentId: 'att_v1_fallback', filename: 'report.png' }; } };
+      jsonAttempts += 1;
+      return { ok: true, status: 201, async json() { return { attachmentId: `att_v1_${jsonAttempts}`, filename: body.filename }; } };
     },
   });
-  assert.equal(fallbackUsed, true);
-  assert.equal(resFallback[0].attachmentId, 'att_v1_fallback');
+  assert.equal(binaryAttempts, 1, 'batch must downgrade to Protocol 1 after first fallback');
+  assert.equal(jsonAttempts, 2);
+  assert.equal(resFallback.length, 2);
+  assert.equal(resFallback[0].attachmentId, 'att_v1_1');
 
   // 3. camera-device negotiates protocol=2 via heartbeat and uploads raw JPEG binary
   const { createCameraDeviceClient } = await import(pathToFileURL(path.resolve(__dirname, '../../adapters/camera-device/src/index.mjs')).href);

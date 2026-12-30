@@ -547,14 +547,16 @@ export function createSupervisorEdgeProxy({
     upstream.on('data', onUpstreamData);
 
     let flowController = null;
-    const cleanup = () => {
-      if (flowController) {
+    let upstreamClosed = false;
+    let clientClosed = false;
+    const cleanup = ({ releaseFlow = true } = {}) => {
+      if (releaseFlow && flowController) {
         flowController.cleanup();
         flowController = null;
       }
       upstream.off('data', onUpstreamData);
-      openTunnelSockets.delete(clientSocket);
-      openTunnelSockets.delete(upstream);
+      if (clientClosed || releaseFlow) openTunnelSockets.delete(clientSocket);
+      if (upstreamClosed || releaseFlow) openTunnelSockets.delete(upstream);
       const hadHardwareTunnel = hardwareTunnels.delete(clientSocket);
       let notified = false;
       if (accepted && deviceId) {
@@ -603,17 +605,33 @@ export function createSupervisorEdgeProxy({
       } else {
         try { clientSocket.destroy(); } catch { /* ignore */ }
       }
-      cleanup();
+      cleanup({ releaseFlow: true });
     });
     upstream.on('close', (hadError) => {
       logTunnelClose('upstream', hadError);
+      upstreamClosed = true;
+      const clientDraining = !hadError && !clientSocket.destroyed
+        && clientSocket.writableLength > 0 && !clientSocket.writableFinished;
+      if (clientDraining) {
+        try { if (!clientSocket.writableEnded) clientSocket.end(); } catch { /* ignore */ }
+        cleanup({ releaseFlow: false });
+        return;
+      }
       try { if (!clientSocket.destroyed) clientSocket.destroy(); } catch { /* ignore */ }
-      cleanup();
+      cleanup({ releaseFlow: true });
     });
     clientSocket.on('close', (hadError) => {
       logTunnelClose('client', hadError);
+      clientClosed = true;
+      const upstreamDraining = !hadError && !upstream.destroyed
+        && upstream.writableLength > 0 && !upstream.writableFinished;
+      if (upstreamDraining) {
+        try { if (!upstream.writableEnded) upstream.end(); } catch { /* ignore */ }
+        cleanup({ releaseFlow: false });
+        return;
+      }
       try { if (!upstream.destroyed) upstream.destroy(); } catch { /* ignore */ }
-      cleanup();
+      cleanup({ releaseFlow: true });
     });
   });
 

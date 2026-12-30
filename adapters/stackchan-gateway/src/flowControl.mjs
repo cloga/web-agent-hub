@@ -169,9 +169,6 @@ export function createSocketBackpressureGuard(socket, options = {}) {
         return false;
       }
     }
-    if (nextBytes > 0 && buffered + nextBytes >= highWaterBytes) {
-      enterBackpressure(buffered + nextBytes);
-    }
     return true;
   }
 
@@ -206,9 +203,10 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
   };
 
   const directions = [
-    { name: 'a->b', src: socketA, dst: socketB, paused: false, stalledSince: 0, lastProgressAt: 0, lastBuffered: 0 },
-    { name: 'b->a', src: socketB, dst: socketA, paused: false, stalledSince: 0, lastProgressAt: 0, lastBuffered: 0 },
+    { name: 'a->b', src: socketA, dst: socketB, paused: false, draining: false, stalledSince: 0, lastProgressAt: 0, lastBuffered: 0 },
+    { name: 'b->a', src: socketB, dst: socketA, paused: false, draining: false, stalledSince: 0, lastProgressAt: 0, lastBuffered: 0 },
   ];
+  const closedSockets = { a: false, b: false };
 
   let timer = null;
   const stopTimer = () => {
@@ -225,9 +223,25 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
     }
   };
 
+  const hasPendingOutbound = (sock) => Boolean(
+    sock && !sock.destroyed && getBufferedBytes(sock) > 0 && sock.writableFinished !== true,
+  );
+
   const destroyBoth = () => {
-    try { if (!socketA.destroyed) socketA.destroy(); } catch {}
-    try { if (!socketB.destroyed) socketB.destroy(); } catch {}
+    const swallow = () => {};
+    const guardA = socketA && typeof socketA.on === 'function';
+    const guardB = socketB && typeof socketB.on === 'function';
+    if (guardA) socketA.on('error', swallow);
+    if (guardB) socketB.on('error', swallow);
+    try {
+      try { if (socketA && !socketA.destroyed) socketA.destroy(); } catch {}
+      try { if (socketB && !socketB.destroyed) socketB.destroy(); } catch {}
+    } finally {
+      queueMicrotask(() => {
+        if (guardA) (socketA.off || socketA.removeListener)?.call(socketA, 'error', swallow);
+        if (guardB) (socketB.off || socketB.removeListener)?.call(socketB, 'error', swallow);
+      });
+    }
   };
 
   const pauseDir = (dir, buffered) => {
@@ -251,7 +265,7 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
     dir.lastBuffered = buffered;
     stats.resumes += 1;
     try { dir.src.resume?.(); } catch {}
-    if (!directions.some((d) => d.paused)) stopTimer();
+    if (!directions.some((d) => d.paused || d.draining)) stopTimer();
     try { onEvent?.({ type: 'resume', direction: dir.name, bufferedBytes: buffered }); } catch {}
   };
 
@@ -259,14 +273,19 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
     if (cleaned) return;
     const now = Date.now();
     for (const dir of directions) {
-      if (!dir.paused) continue;
-      if (dir.dst.destroyed || dir.src.destroyed) {
+      if (!dir.paused && !dir.draining) continue;
+      if (dir.dst.destroyed) {
         cleanup();
         return;
       }
       const buffered = getBufferedBytes(dir.dst);
-      if (buffered <= cfg.lowWaterBytes) {
+      if (dir.paused && buffered <= cfg.lowWaterBytes) {
         resumeDir(dir, buffered);
+        continue;
+      }
+      if (dir.draining && (buffered === 0 || dir.dst.writableFinished === true)) {
+        dir.draining = false;
+        if (!directions.some((d) => d.paused || d.draining)) stopTimer();
         continue;
       }
       if (buffered < dir.lastBuffered) {
@@ -317,27 +336,63 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
     bind(dir.dst, 'drain', () => {
       if (cleaned) return;
       const buffered = getBufferedBytes(dir.dst);
-      if (buffered <= cfg.lowWaterBytes) {
+      if (dir.paused && buffered <= cfg.lowWaterBytes) {
         resumeDir(dir, buffered);
-      } else if (dir.paused) {
+      } else if (dir.paused || dir.draining) {
         dir.lastBuffered = buffered;
         dir.lastProgressAt = Date.now();
       }
     });
 
     bind(dir.src, 'end', () => {
-      try { if (!dir.dst.destroyed) dir.dst.end?.(); } catch {}
+      if (cleaned || dir.dst.destroyed) return;
+      if (hasPendingOutbound(dir.dst)) {
+        const now = Date.now();
+        dir.draining = true;
+        if (!dir.stalledSince) dir.stalledSince = now;
+        dir.lastProgressAt = now;
+        dir.lastBuffered = getBufferedBytes(dir.dst);
+        ensureTimer();
+      }
+      try { if (!dir.dst.writableEnded) dir.dst.end?.(); } catch {}
     });
   }
 
-  const onCloseOrError = () => {
+  const onError = () => {
     cleanup();
     destroyBoth();
   };
-  bind(socketA, 'close', onCloseOrError);
-  bind(socketB, 'close', onCloseOrError);
-  bind(socketA, 'error', onCloseOrError);
-  bind(socketB, 'error', onCloseOrError);
+
+  const handleClose = (which, peer, dirToPeer) => (hadError) => {
+    closedSockets[which] = true;
+    if (cleaned) return;
+    if (hadError) {
+      cleanup();
+      destroyBoth();
+      return;
+    }
+    if (closedSockets.a && closedSockets.b) {
+      cleanup();
+      return;
+    }
+    if (hasPendingOutbound(peer)) {
+      const now = Date.now();
+      dirToPeer.draining = true;
+      if (!dirToPeer.stalledSince) dirToPeer.stalledSince = now;
+      dirToPeer.lastProgressAt = now;
+      dirToPeer.lastBuffered = getBufferedBytes(peer);
+      ensureTimer();
+      try { if (!peer.writableEnded) peer.end?.(); } catch {}
+      return;
+    }
+    cleanup();
+    try { if (peer && !peer.destroyed) peer.end?.(); } catch {}
+  };
+
+  bind(socketA, 'close', handleClose('a', socketB, directions[0]));
+  bind(socketB, 'close', handleClose('b', socketA, directions[1]));
+  bind(socketA, 'error', onError);
+  bind(socketB, 'error', onError);
 
   function cleanup() {
     if (cleaned) return;

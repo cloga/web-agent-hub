@@ -10,6 +10,7 @@ export const BINARY_FRAME_KIND = Object.freeze({
 
 const VALID_FRAME_KINDS = new Set(Object.values(BINARY_FRAME_KIND));
 export const BINARY_FRAME_CONTENT_TYPE = 'application/vnd.wah.frame-v2';
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export const DEFAULT_CHUNK_BYTES = 256 * 1024;
 export const DEFAULT_WINDOW_BYTES = 4 * 1024 * 1024;
@@ -77,7 +78,12 @@ export function decodeBinaryFrame(raw) {
   if (!VALID_FRAME_KINDS.has(kind)) return null;
   const idLen = buf[1];
   if (idLen === 0 || buf.length < 2 + idLen) return null;
-  const id = buf.subarray(2, 2 + idLen).toString('utf8');
+  let id;
+  try {
+    id = UTF8_FATAL_DECODER.decode(buf.subarray(2, 2 + idLen));
+  } catch {
+    return null;
+  }
   if (!id || /[\0\r\n]/.test(id)) return null;
   const payload = buf.subarray(2 + idLen);
   return { kind, id, payload };
@@ -113,13 +119,11 @@ export function buildBinaryAttachmentHeaders({
 }
 
 export function applyNegotiatedProtocol(target, hbData, env = process.env) {
-  if (!target || !hbData) return;
-  if (hbData.negotiatedProtocol !== undefined || hbData.protocol !== undefined) {
-    target.negotiatedProtocol = negotiateProtocol(
-      hbData.negotiatedProtocol ?? hbData.protocol,
-      resolveClientProtocolVersion(env),
-    );
-  }
+  if (!target || !hbData || typeof hbData !== 'object') return;
+  target.negotiatedProtocol = negotiateProtocol(
+    hbData.negotiatedProtocol ?? hbData.protocol,
+    resolveClientProtocolVersion(env),
+  );
 }
 
 export async function postInlineAttachment({
@@ -129,6 +133,7 @@ export async function postInlineAttachment({
   file,
   buffer,
   protocolVersion = 1,
+  onDowngrade = null,
   fetchImpl,
 }) {
   if (Number(protocolVersion) >= 2) {
@@ -144,7 +149,8 @@ export async function postInlineAttachment({
       }),
       body: buffer,
     });
-    if (binRes.status !== 415) return binRes;
+    if (binRes.status !== 415 && binRes.status !== 400) return binRes;
+    try { onDowngrade?.(1); } catch {}
   }
   return fetchImpl(`${baseUrl}/api/attachments`, {
     method: 'POST',

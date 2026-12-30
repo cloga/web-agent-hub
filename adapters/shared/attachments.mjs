@@ -713,6 +713,7 @@ export async function uploadDeliverables({
   if (!Array.isArray(files) || files.length === 0 || !memberId || !hubUrl) return [];
   const base = String(hubUrl).replace(/\/+$/, '');
   const uploaded = [];
+  let effectiveProtocol = Number(protocolVersion) || 1;
 
   for (const file of files) {
     if (!file || !file.localPath || !fs.existsSync(file.localPath)) continue;
@@ -770,7 +771,10 @@ export async function uploadDeliverables({
           continue;
         }
         const uploadRes = await postInlineAttachment({
-          baseUrl: base, authHeaders, memberId, file, buffer, protocolVersion, fetchImpl,
+          baseUrl: base, authHeaders, memberId, file, buffer,
+          protocolVersion: effectiveProtocol,
+          onDowngrade: () => { effectiveProtocol = 1; },
+          fetchImpl,
         });
         if (!uploadRes.ok) {
           logger.warn?.(`[web-agent-hub] deliverable inline upload failed for ${file.filename} (HTTP ${uploadRes.status})`);

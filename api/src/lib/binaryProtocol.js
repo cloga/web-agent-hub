@@ -12,6 +12,7 @@ const BINARY_FRAME_KIND = Object.freeze({
 
 const VALID_FRAME_KINDS = new Set(Object.values(BINARY_FRAME_KIND));
 const BINARY_FRAME_CONTENT_TYPE = 'application/vnd.wah.frame-v2';
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const DEFAULT_CHUNK_BYTES = 256 * 1024;
 const DEFAULT_WINDOW_BYTES = 4 * 1024 * 1024;
@@ -79,7 +80,12 @@ function decodeBinaryFrame(raw) {
   if (!VALID_FRAME_KINDS.has(kind)) return null;
   const idLen = buf[1];
   if (idLen === 0 || buf.length < 2 + idLen) return null;
-  const id = buf.subarray(2, 2 + idLen).toString('utf8');
+  let id;
+  try {
+    id = UTF8_FATAL_DECODER.decode(buf.subarray(2, 2 + idLen));
+  } catch {
+    return null;
+  }
   if (!id || /[\0\r\n]/.test(id)) return null;
   const payload = buf.subarray(2 + idLen);
   return { kind, id, payload };
@@ -110,6 +116,8 @@ function createSlidingWindowSender({
   let ackedBytes = 0;
   let finished = false;
   let aborted = false;
+  let pumping = false;
+  let pumpPending = false;
   let stallTimer = null;
   let resolveRun = null;
 
@@ -152,21 +160,39 @@ function createSlidingWindowSender({
 
   const pump = () => {
     if (finished || aborted) return;
-    while (offset < buf.length && inFlightBytes < maxWindow) {
-      const end = Math.min(buf.length, offset + sliceSize);
-      const chunk = buf.subarray(offset, end);
-      const frame = encodeBinaryFrame(kind, id, chunk);
-      offset = end;
-      inFlightBytes += chunk.length;
-      chunksSent += 1;
-      onFrame(frame, { offset, chunkBytes: chunk.length, totalBytes: buf.length, inFlightBytes });
+    if (pumping) {
+      pumpPending = true;
+      return;
     }
-    if (offset >= buf.length) {
-      clearStallTimer();
-      try { onEnd?.({ id, totalBytes: buf.length, chunksSent }); } catch {}
-      finish({ ok: true, id, totalBytes: buf.length, chunksSent });
-    } else {
-      armStallTimer();
+    pumping = true;
+    try {
+      do {
+        pumpPending = false;
+        while (!finished && !aborted && offset < buf.length && inFlightBytes < maxWindow) {
+          const availableWindow = maxWindow - inFlightBytes;
+          const nextBytes = Math.min(sliceSize, availableWindow, buf.length - offset);
+          if (nextBytes <= 0) break;
+          const end = offset + nextBytes;
+          const chunk = buf.subarray(offset, end);
+          const frame = encodeBinaryFrame(kind, id, chunk);
+          offset = end;
+          inFlightBytes += chunk.length;
+          chunksSent += 1;
+          onFrame(frame, { offset, chunkBytes: chunk.length, totalBytes: buf.length, inFlightBytes });
+        }
+      } while (pumpPending && !finished && !aborted);
+
+      if (!finished && !aborted) {
+        if (offset >= buf.length) {
+          clearStallTimer();
+          finish({ ok: true, id, totalBytes: buf.length, chunksSent });
+          try { onEnd?.({ id, totalBytes: buf.length, chunksSent }); } catch {}
+        } else {
+          armStallTimer();
+        }
+      }
+    } finally {
+      pumping = false;
     }
   };
 

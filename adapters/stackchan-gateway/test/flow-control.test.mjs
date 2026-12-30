@@ -182,3 +182,74 @@ test('supervisorProxy GET /__hub/ping returns 204/404/502 three-state reachabili
   assert.equal(resDevOnline.status, 204);
   upgradedSocket.write(encodeWsFrame(0x8, Buffer.alloc(0), { masked: true }));
 });
+
+test('supervisorProxy WS tunnel preserves full buffered burst on clean backend half-close without truncation', async (t) => {
+  const payloadSize = 512 * 1024;
+  const burstPayload = crypto.randomBytes(payloadSize);
+  const backend = http.createServer();
+  backend.on('upgrade', (req, sock) => {
+    const key = req.headers['sec-websocket-key'];
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    sock.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sock.write(burstPayload);
+    sock.end();
+  });
+  await new Promise((resolve) => backend.listen(0, '127.0.0.1', resolve));
+  const backendPort = backend.address().port;
+  t.after(() => backend.close());
+
+  const proxy = createSupervisorEdgeProxy({
+    host: '127.0.0.1',
+    port: 0,
+    proxySecret: '0123456789abcdef0123456789abcdef',
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const addr = await proxy.start();
+  proxy.setTarget({ host: '127.0.0.1', port: backendPort });
+  t.after(() => proxy.close());
+
+  const received = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: addr.port,
+      path: '/ws?deviceId=half-close-test',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+    req.on('upgrade', (_res, sock, head) => {
+      sock.pause();
+      const chunks = [];
+      if (head && head.length > 0) chunks.push(head);
+      sock.on('data', (c) => chunks.push(c));
+      sock.on('error', reject);
+      sock.on('end', () => resolve(Buffer.concat(chunks)));
+      setTimeout(() => sock.resume(), 150);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  assert.equal(received.length, payloadSize, 'clean half-close must deliver all 512 KiB without truncation');
+  assert.equal(Buffer.compare(received, burstPayload), 0);
+
+  // Also verify attachBidirectionalFlowControl never emits unhandled error during peer teardown
+  const errA = makeFakeSocket();
+  const errB = makeFakeSocket();
+  errB.destroy = () => {
+    if (errB.destroyed) return;
+    errB.destroyed = true;
+    errB.emit('error', new Error('simulated ECONNRESET during teardown'));
+    errB.emit('close', true);
+  };
+  attachBidirectionalFlowControl(errA, errB, { highWaterBytes: 1000, lowWaterBytes: 200, stallTimeoutMs: 500 });
+  assert.doesNotThrow(() => errA.emit('error', new Error('boom')));
+});
