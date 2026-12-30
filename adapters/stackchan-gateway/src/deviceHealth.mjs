@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 const POWER_REBOOT_BURST_WINDOW_MS = 10 * 60 * 1000;
@@ -305,79 +306,10 @@ export function createDeviceHealthStore({
   };
   const events = [];
   const pingHistory = [];
-  const wifiByDevice = new Map();
-  let lastDeviceReboot = null;
-  let rebootEvidenceUntil = 0;
-  let rebootOtaSample = null;
+  const { recordWifiSample, recordDeviceReboot, finishDeviceReboot, recordHello, getLatest: getLastDeviceReboot } = createDeviceRebootHealth(nowImpl);
   let lastPingRttMs = null;
   let diskLineCount = 0;
   let lastPersistedStatus = null;
-
-  function healthDeviceKey(deviceId) {
-    const id = String(deviceId ?? '').trim();
-    return /^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(id) ? id.toLowerCase() : id;
-  }
-
-  function currentRebootFor(deviceId, ts) {
-    return ts <= rebootEvidenceUntil && lastDeviceReboot?.deviceId === healthDeviceKey(deviceId)
-      ? lastDeviceReboot : null;
-  }
-
-  function applyRebootSample(reboot, sample) {
-    if (sample.channel !== null) reboot.afterChannel = sample.channel;
-    if (sample.rssi !== null) reboot.afterRssi = sample.rssi;
-    if (sample.resetReason) reboot.afterResetReason = sample.resetReason;
-  }
-
-  function recordWifiSample(deviceId, entry) {
-    const id = healthDeviceKey(deviceId);
-    if (!id) return;
-    const previous = wifiByDevice.get(id);
-    if (entry.channel !== null || entry.rssi !== null) {
-      wifiByDevice.delete(id);
-      wifiByDevice.set(id, { channel: entry.channel ?? previous?.channel ?? null, rssi: entry.rssi ?? previous?.rssi ?? null });
-      if (wifiByDevice.size > 32) wifiByDevice.delete(wifiByDevice.keys().next().value);
-    }
-    const reboot = currentRebootFor(id, entry.ts);
-    if (!reboot) return;
-    if (reboot.reconnectedAt) applyRebootSample(reboot, entry);
-    else if (entry.kind === 'ota_check') rebootOtaSample = entry;
-  }
-
-  function recordDeviceReboot({ deviceId, source, requestedBy = '', reason = '' }) {
-    const id = healthDeviceKey(deviceId);
-    const wifi = wifiByDevice.get(id);
-    const ts = nowImpl();
-    rebootEvidenceUntil = ts + 60_000;
-    rebootOtaSample = null;
-    lastDeviceReboot = {
-      deviceId: id, requestedAt: new Date(ts).toISOString(), source, requestedBy: cleanStr(requestedBy, 48),
-      ...(reason ? { reason: cleanStr(reason, 120) } : {}),
-      beforeChannel: wifi?.channel ?? null, beforeRssi: wifi?.rssi ?? null,
-      reconnectedAt: null, afterChannel: null, afterRssi: null, afterResetReason: null,
-      delivery: 'pending',
-    };
-    return lastDeviceReboot;
-  }
-
-  function finishDeviceReboot(request, result) {
-    if (request !== lastDeviceReboot) return;
-    request.delivery = result?.ok ? result.delivery : result?.uncertain ? 'uncertain' : 'failed';
-    if (request.delivery === 'failed') {
-      rebootEvidenceUntil = 0;
-      rebootOtaSample = null;
-      Object.assign(request, { reconnectedAt: null, afterChannel: null, afterRssi: null, afterResetReason: null });
-    }
-  }
-
-  function recordHello({ deviceId } = {}) {
-    const ts = nowImpl();
-    const reboot = currentRebootFor(deviceId, ts);
-    if (!reboot || reboot.reconnectedAt) return;
-    reboot.reconnectedAt = new Date(ts).toISOString();
-    if (rebootOtaSample) applyRebootSample(reboot, rebootOtaSample);
-    rebootOtaSample = null;
-  }
 
   function pruneOld(nowMs) {
     const cutoff = nowMs - safeWindowMs;
@@ -481,13 +413,13 @@ export function createDeviceHealthStore({
           if (normalized.kind === 'device_status') {
             latestStatusEvent = normalized;
             applySampleFields(normalized, normalized.at);
-            recordWifiSample(normalized.deviceId, { ...normalized, channel: normalized.channel ?? null, rssi: normalized.rssi ?? null });
+            recordWifiSample(normalized.deviceId, normalized);
             continue;
           }
           events.push(normalized);
           if (normalized.kind === 'ota_check') {
             applySampleFields(normalized, normalized.at);
-            recordWifiSample(normalized.deviceId, { ...normalized, channel: normalized.channel ?? null, rssi: normalized.rssi ?? null });
+            recordWifiSample(normalized.deviceId, normalized);
           } else if (normalized.kind === 'disconnect') {
             const ldInitiator = normalizeDisconnectInitiator(normalized.initiator);
             const ldErrCode = cleanErrorCode(normalized.errorCode);
@@ -750,7 +682,7 @@ export function createDeviceHealthStore({
       reconnects24h: reconnects.length,
       lastDisconnectDurationMs: reconnects.at(-1)?.disconnectedMs ?? null,
       lastDisconnect: state.lastDisconnect ? { ...state.lastDisconnect } : null,
-      lastDeviceReboot: lastDeviceReboot ? { ...lastDeviceReboot } : null,
+      lastDeviceReboot: getLastDeviceReboot(),
       diagnosis,
       recentEvents,
     };

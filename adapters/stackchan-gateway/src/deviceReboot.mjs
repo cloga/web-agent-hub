@@ -93,7 +93,7 @@ export function createDeviceRebootController({ devices, getPreservedDevices, har
         if (!speakingWorked(speech)) return { ...base, ...failure('Device reboot announcement was not played.') };
       }
       if (signal?.aborted || !isOpen(device)) return { ...base, ...failure('Device reboot interrupted before dispatch.') };
-      reboot = deviceHealth.recordDeviceReboot({ deviceId: device.id, source, requestedBy, reason: redactLogText(reason, 120) });
+      reboot = deviceHealth.recordDeviceReboot({ deviceId: device.id, source, requestedBy, reason });
       result = await hardwareCtrl.rebootDevice(device, { signal });
       dispatched = result.ok || result.uncertain === true;
       return { ...receipt(device.id, reboot), ...result };
