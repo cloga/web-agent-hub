@@ -204,6 +204,12 @@ export const VOICE_FRONT_DESK_HINT =
 export const VOICE_FRONT_DESK_COMPACT_HINT =
   '只读语音前台：查询直答，改代码/修Bug/运维任务直接调 handoff_to_chief(scope="action") 零阻塞提交「待你拍板」，告知用户点一下批准即由 Chief 安排。';
 
+export const VOICE_AMBIENT_SILENT_HINT =
+  '开放环境静默协议：你处于持续收音状态，并非每句话都是在和你说话。遇到旁人聊天、家人/夫妻互聊、点菜买单、打电话/语音消息或电视背景声时，请严格只输出 [SILENT]（不要解释也不要寒暄）；当用户明确要求你别插嘴、安静或先吃饭时，请在回复开头加上 [PASSIVE]（如“[PASSIVE] 好，我先不插嘴，叫我再聊。”或仅输出 [PASSIVE]）。只有确认是在向你提问、呼唤你或延续你的话题时才正常回复。';
+
+export const VOICE_AMBIENT_SILENT_COMPACT_HINT =
+  '开放环境监听：旁人聊天/点菜买单/打电话/非对你说话时只输出 [SILENT]；让你别插嘴时开头加 [PASSIVE]；仅对你的提问或呼唤正常简答。';
+
 export function isRealToolExecutionEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
   if (Number(ev.totalCount) > 0 || Number(ev.activeCount) > 0) return true;
@@ -217,7 +223,10 @@ export function isRealToolExecutionEvent(ev) {
 
 export function buildVoiceTurnPrompt(
   transcript,
-  { enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '', compact = false, readonlyFrontDesk = false } = {},
+  {
+    enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '',
+    compact = false, readonlyFrontDesk = false, ambientSilent = false, listenState = '', peakRmsDb = null,
+  } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
@@ -229,7 +238,16 @@ export function buildVoiceTurnPrompt(
   if (!enabled) return isMultiSpeaker ? cleanFormatted : clean;
   const basePrefix = compact ? VOICE_TURN_PROMPT_COMPACT_PREFIX : VOICE_TURN_PROMPT_PREFIX;
   const frontDeskHint = readonlyFrontDesk ? (compact ? VOICE_FRONT_DESK_COMPACT_HINT : VOICE_FRONT_DESK_HINT) : '';
-  const prefix = [basePrefix, frontDeskHint, cleanPresetHint].filter(Boolean).join('\n');
+  const ambientHint = ambientSilent ? (compact ? VOICE_AMBIENT_SILENT_COMPACT_HINT : VOICE_AMBIENT_SILENT_HINT) : '';
+  const contextTags = [];
+  if (ambientSilent && listenState) {
+    contextTags.push(listenState === 'active' ? '当前状态：活跃对话中' : '当前状态：开放环境旁听（非明确对你说话优先输出 [SILENT]）');
+  }
+  if (ambientSilent && typeof peakRmsDb === 'number' && Number.isFinite(peakRmsDb)) {
+    contextTags.push(`音量：${peakRmsDb} dBFS`);
+  }
+  const contextLine = contextTags.length > 0 ? `（${contextTags.join('，')}）` : '';
+  const prefix = [basePrefix, frontDeskHint, ambientHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
   if (isMultiSpeaker) {
     const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
     return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;

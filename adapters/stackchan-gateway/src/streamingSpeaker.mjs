@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { extractSpokenSentences, VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences } from './spokenFilter.mjs';
+import { isPotentialControlPrefix, parseAgentReplyDirective } from './turnTrace.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
@@ -530,9 +531,8 @@ export function createStreamingSpeaker({
     epochRawReceived += delta.length;
     epochFullText += delta;
     pendingRaw += delta;
-    const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, {
-      earlySplit: countAllocatedSentences() === 0,
-    });
+    if (!startedTts && countAllocatedSentences() === 0 && isPotentialControlPrefix(epochFullText)) return;
+    const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, { earlySplit: countAllocatedSentences() === 0 });
     if (readyRaw) {
       pendingRaw = remainder;
       enqueueRawChunk(readyRaw);
@@ -770,28 +770,25 @@ export async function runStreamingTurnReply({
       metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
     };
   }
-  stage.updateSubtitle({
-    author: 'StackChan',
-    text: reply.content,
-    emotion: 'happy',
-    session: sessionRouter.getActiveSession(),
-  });
-  const speakResult = await streamingSpeaker.finish(reply.content, {
+  const directive = parseAgentReplyDirective(reply.content);
+  if (directive.silent) {
+    await streamingSpeaker.abort();
+    return {
+      reply, completed: true, silent: true, enterPassive: directive.enterPassive, spokenText: '',
+      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
+    };
+  }
+  const effectiveReplyText = directive.spokenText || reply.content;
+  stage.updateSubtitle({ author: 'StackChan', text: effectiveReplyText, emotion: 'happy', session: sessionRouter.getActiveSession() });
+  const speakResult = await streamingSpeaker.finish(effectiveReplyText, {
     fallbackSpeak: (text) => speakToDevice(device, text, { emotion: 'happy', signal }),
   });
   return {
-    reply,
-    completed: true,
+    reply, completed: true, silent: false, enterPassive: directive.enterPassive, spokenText: effectiveReplyText,
     metrics: {
-      ...baseAgentMetrics,
-      streamed: Boolean(speakResult?.streamed),
-      spokenSentences: speakResult?.spokenSentences ?? 0,
-      sentPackets: speakResult?.sentPackets ?? 0,
-      ttsFirstMs: speakResult?.ttsFirstMs ?? null,
-      ttsTotalMs: speakResult?.ttsTotalMs ?? null,
-      ttsUnderruns: speakResult?.ttsUnderruns ?? null,
-      ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null,
-      firstAudioAt: speakResult?.firstAudioAt ?? null,
+      ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
+      sentPackets: speakResult?.sentPackets ?? 0, ttsFirstMs: speakResult?.ttsFirstMs ?? null, ttsTotalMs: speakResult?.ttsTotalMs ?? null,
+      ttsUnderruns: speakResult?.ttsUnderruns ?? null, ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null, firstAudioAt: speakResult?.firstAudioAt ?? null,
     },
   };
 }
