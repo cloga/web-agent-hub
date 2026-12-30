@@ -166,7 +166,7 @@ export function createStackChanGateway(options = {}) {
     speakToDevice, speak,
   } = audioRuntime;
   const {
-    hardwareCtrl, healthSampler, cameraStream, speakerGaze, doaTelemetry, doaControl,
+    hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
     homework, musicPlayer, neteaseMusic, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
@@ -311,7 +311,11 @@ export function createStackChanGateway(options = {}) {
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl,
-    onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
+    onVisionUpload: (jpeg, meta = {}) => {
+      if (!silentCamera.routeUpload(jpeg, meta)) return;
+      visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) });
+      cameraStream.pushFrame(jpeg, meta);
+    },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
@@ -341,7 +345,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); cameraStream.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
+    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }

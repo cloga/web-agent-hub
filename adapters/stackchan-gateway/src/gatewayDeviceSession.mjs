@@ -9,6 +9,7 @@ import {
   WEREWOLF_OFFLINE_WAITING_NOTICE,
 } from './werewolfBridge.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
+import { createSilentCamera } from './silentCamera.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
@@ -102,8 +103,9 @@ export function createGatewayDeviceSession({
     initialDelayMs: options.healthProbeInitialDelayMs, intervalMs: options.healthProbeIntervalMs,
     onSample: updateStageHardware, logger,
   });
+  const silentCamera = createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger });
   const cameraStream = createCameraStreamHub({
-    visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount,
+    visionBuffer, onStreamControl: silentCamera.setStageStream,
     onStateChange: (cs) => stage.updateCameraStatus?.(cs),
     stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger,
   });
@@ -117,8 +119,7 @@ export function createGatewayDeviceSession({
     logger,
   });
   const speakerGaze = createSpeakerGazeController({
-    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), setCameraStream: hardwareCtrl.setCameraStream,
-    isCameraStreaming: () => cameraStream.getState().streaming, waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
+    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), captureSilentFrame: silentCamera.captureFrame,
     isDeviceDoaActive: (dev) => doaTelemetry.isDeviceDoaActive(dev),
     syncDoaStatus: (dev) => doaTelemetry.peekTurnDoaForGaze(dev, { hardwareCtrl }),
     enabled: options.autoGaze ?? (env.STACKCHAN_AUTO_GAZE !== 'false'),
@@ -291,7 +292,7 @@ export function createGatewayDeviceSession({
   }
 
   const homework = createGatewayHomeworkIntegration({
-    options, env, devices, visionBuffer, hardwareCtrl, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
+    options, env, devices, visionBuffer, hardwareCtrl, silentCamera, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
     hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
   });
   const neteaseMusic = options.neteaseMusic || createNeteaseMusicClient({
@@ -518,6 +519,7 @@ export function createGatewayDeviceSession({
       lastAssistantReply: '', pendingPowerOff: null, pendingReboot: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };
+    silentCamera.disconnect(devices.get(id));
     devices.set(id, device);
     lastStageDeviceId = id;
     lastStageDisconnect = '';
@@ -571,11 +573,12 @@ export function createGatewayDeviceSession({
         isSleep,
       });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
-      hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
+      hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); silentCamera.disconnect(device);
       speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (current) {
+        visionBuffer.cancelWaiters?.(id);
         devices.delete(id);
         lastStageDeviceId = id;
         lastStageDisconnect = isSleep ? 'offline' : closeCode !== 1000 ? 'reconnecting' : '';
@@ -601,7 +604,7 @@ export function createGatewayDeviceSession({
   }
 
   return {
-    hardwareCtrl, healthSampler, cameraStream, speakerGaze, doaTelemetry, doaControl,
+    hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
     homework, musicPlayer, neteaseMusic,

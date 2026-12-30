@@ -116,7 +116,7 @@ export function createCameraStreamHub({
     try { onStateChange(getState()); } catch { /* ignore listener errors */ }
   }
 
-  function dispatchFirmwareControl(enabled, reason = 'lifecycle') {
+  function dispatchFirmwareControl(enabled, reason = 'lifecycle', deviceId = '') {
     if (typeof onStreamControl !== 'function') return 0;
     try {
       return onStreamControl({
@@ -125,6 +125,7 @@ export function createCameraStreamHub({
         quality,
         maxDurationSec: clampInt(maxDurationSec, DEFAULT_MAX_DURATION_SEC, 10, 3600),
         reason,
+        ...(deviceId ? { deviceId } : {}),
       }) || 0;
     } catch (err) {
       logger?.warn?.(`[stackchan-camera] stream control failed: ${err?.message || err}`);
@@ -187,7 +188,7 @@ export function createCameraStreamHub({
   function syncConnectedDevice(device) {
     if (closed || !desiredStreaming || !device?.mcpSupported) return false;
     if (subscribers.size === 0 && !manualForced) return false;
-    dispatchFirmwareControl(true, 'device_reconnect');
+    dispatchFirmwareControl(true, 'device_reconnect', device.id);
     return true;
   }
 
