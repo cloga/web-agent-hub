@@ -97,59 +97,6 @@ test('homeAssistant.callService allows media_player/play_media and androidtv/adb
     },
   });
 
-  test('HA capability discovery finds a renamed ADB TV and an unnamed PLAY_MEDIA renderer', async () => {
-    const calls = [];
-    const homeAssistant = createHomeAssistantClient({
-      baseUrl: 'http://homeassistant.local:8123', token: 'fixture-only',
-      fetchImpl: async (url, init) => {
-        const { pathname, search } = new URL(url);
-        if (pathname === '/api/states') {
-          return { ok: true, text: async () => JSON.stringify([
-            { entity_id: miot.entityId, state: 'idle', attributes: { supported_features: 512 } },
-            { entity_id: 'media_player.living_room', state: 'idle', attributes: { adb_response: null } },
-            { entity_id: 'media_player.receiver', state: 'idle', attributes: { supported_features: 513 } },
-          ]) };
-        }
-        const data = JSON.parse(init.body);
-        calls.push({ pathname, search, data });
-        return { ok: true, text: async () => JSON.stringify({
-          changed_states: [], service_response: { [data.entity_id]: { adb_response: 'Starting: Intent {}' } },
-        }) };
-      },
-    });
-    const router = createTvVideoRouter({ homeAssistant, lookupImpl: publicLookup, defaultApp: '' });
-    assert.equal((await router.playVideo({ query: '三体' })).entityId, 'media_player.living_room');
-    assert.equal((await router.playVideo({ url: 'https://cdn.example.com/sample.mp4' })).entityId, 'media_player.receiver');
-    assert.deepEqual(calls.map(({ pathname, search }) => pathname + search), [
-      '/api/services/androidtv/adb_command?return_response', '/api/services/media_player/play_media',
-    ]);
-  });
-
-  test('Older HA falls back to changed states only when it rejects response mode before dispatch', async () => {
-    const requests = [];
-    const homeAssistant = createHomeAssistantClient({
-      baseUrl: 'http://homeassistant.local:8123', token: 'fixture-only',
-      fetchImpl: async (url) => {
-        const { pathname, search } = new URL(url);
-        if (pathname === '/api/states') {
-          return { ok: true, text: async () => JSON.stringify([{ entity_id: adb.entityId, state: 'idle' }]) };
-        }
-        requests.push(search);
-        if (search) return { ok: false, status: 400, text: async () => JSON.stringify({
-          message: 'Service does not support responses. Remove return_response from request.',
-        }) };
-        return { ok: true, text: async () => JSON.stringify([
-          { entity_id: adb.entityId, attributes: { adb_response: 'Events injected: 1' } },
-        ]) };
-      },
-    });
-    const router = createTvVideoRouter({ homeAssistant });
-    const res = await router.playVideo({ app: 'mango' });
-    assert.equal(res.route, 'adb');
-    assert.equal(res.searchSupported, false);
-    assert.deepEqual(requests, ['?return_response', '']);
-  });
-
   const dlnaRes = await ha.callService('media_player', 'play_media', {
     entity_id: 'media_player.xiaomi_tv_dlna',
     media_content_id: 'https://cdn.example.com/v.mp4',
@@ -168,6 +115,59 @@ test('homeAssistant.callService allows media_player/play_media and androidtv/adb
   const blocked = await ha.callService('shell_command', 'run_evil', {});
   assert.equal(blocked.ok, false);
   assert.equal(blocked.code, 'BLOCKED_DOMAIN');
+});
+
+test('HA capability discovery finds a renamed ADB TV and an unnamed PLAY_MEDIA renderer', async () => {
+  const calls = [];
+  const homeAssistant = createHomeAssistantClient({
+    baseUrl: 'http://homeassistant.local:8123', token: 'fixture-only',
+    fetchImpl: async (url, init) => {
+      const { pathname, search } = new URL(url);
+      if (pathname === '/api/states') {
+        return { ok: true, text: async () => JSON.stringify([
+          { entity_id: miot.entityId, state: 'idle', attributes: { supported_features: 512 } },
+          { entity_id: 'media_player.living_room', state: 'idle', attributes: { adb_response: null } },
+          { entity_id: 'media_player.receiver', state: 'idle', attributes: { supported_features: 513 } },
+        ]) };
+      }
+      const data = JSON.parse(init.body);
+      calls.push({ pathname, search, data });
+      return { ok: true, text: async () => JSON.stringify({
+        changed_states: [], service_response: { [data.entity_id]: { adb_response: 'Starting: Intent {}' } },
+      }) };
+    },
+  });
+  const router = createTvVideoRouter({ homeAssistant, lookupImpl: publicLookup, defaultApp: '' });
+  assert.equal((await router.playVideo({ query: '三体' })).entityId, 'media_player.living_room');
+  assert.equal((await router.playVideo({ url: 'https://cdn.example.com/sample.mp4' })).entityId, 'media_player.receiver');
+  assert.deepEqual(calls.map(({ pathname, search }) => pathname + search), [
+    '/api/services/androidtv/adb_command?return_response', '/api/services/media_player/play_media',
+  ]);
+});
+
+test('Older HA falls back to changed states only when it rejects response mode before dispatch', async () => {
+  const requests = [];
+  const homeAssistant = createHomeAssistantClient({
+    baseUrl: 'http://homeassistant.local:8123', token: 'fixture-only',
+    fetchImpl: async (url) => {
+      const { pathname, search } = new URL(url);
+      if (pathname === '/api/states') {
+        return { ok: true, text: async () => JSON.stringify([{ entity_id: adb.entityId, state: 'idle' }]) };
+      }
+      requests.push(search);
+      if (search) return { ok: false, status: 400, text: async () => JSON.stringify({
+        message: 'Service does not support responses. Remove return_response from request.',
+      }) };
+      return { ok: true, text: async () => JSON.stringify([
+        { entity_id: adb.entityId, attributes: { adb_response: 'Events injected: 1' } },
+      ]) };
+    },
+  });
+  const router = createTvVideoRouter({ homeAssistant });
+  const res = await router.playVideo({ app: 'mango' });
+  assert.equal(res.route, 'adb');
+  assert.equal(res.searchSupported, false);
+  assert.deepEqual(requests, ['?return_response', '']);
 });
 
 test('Explicit DLNA mode resolves a public video even when ADB is available', async () => {
