@@ -175,6 +175,7 @@ const browserTests = new Set([
   'pr-metrics-browser.test.mjs',
   'tool-telemetry-browser.test.mjs',
   'sandbox-rpg-browser.test.mjs',
+  'web-pwa-ux-browser.test.mjs',
 ]);
 const harnessTests = new Set([
   'agent-risk-tier.test.mjs',

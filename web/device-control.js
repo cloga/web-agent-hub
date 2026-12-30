@@ -577,6 +577,8 @@
       const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({ deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, onCommand: (a, p, m) => sendCommand(device, a, p, m), onRefresh: () => refresh() });
       if (vpSec) card.appendChild(vpSec);
     } else if (activeTab === 'diag') {
+      const routeCard = window.DeviceRouteDiagnosticUi?.buildDiagnosticCard?.(device, { speechCapabilities, onUpdate: () => renderViews() });
+      if (routeCard) card.appendChild(routeCard);
       const diagActions = createEl('div', 'device-actions');
       const asrBtn = makeActionBtn('测试 ASR', Boolean(window.DeviceTelemetryUi?.isAsrTestOpen?.(device.deviceId)), () => { window.DeviceTelemetryUi?.toggleAsrTest?.(device.deviceId); renderViews(); });
       asrBtn.dataset.deviceAsrTestBtn = device.deviceId;
@@ -756,7 +758,7 @@
   }
 
   function close(opts = {}) {
-    window.DeviceTelemetryUi?.stopAll?.();
+    window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';

@@ -139,7 +139,29 @@
           link.className = 'attachment-link';
           link.download = att.filename || 'download';
           link.textContent = `📄 ${att.relativePath || att.filename || '下载文件'}`;
-          wrap.appendChild(link);
+          const previewKind = window.HubDocumentPreview?.detectPreviewKind?.(att);
+          if (previewKind) {
+            const group = document.createElement('span');
+            group.className = 'attachment-item-group';
+            const previewBtn = document.createElement('button');
+            previewBtn.type = 'button';
+            previewBtn.className = 'attachment-preview-btn';
+            previewBtn.dataset.docPreviewBtn = previewKind;
+            previewBtn.textContent = '预览';
+            previewBtn.setAttribute('aria-label', `预览 ${att.filename || '文档'}`);
+            previewBtn.addEventListener('click', () => {
+              void window.HubDocumentPreview.open({
+                url: att.url,
+                filename: att.filename || att.relativePath || '文档',
+                mime: att.mime || '',
+                size: att.size || 0,
+              });
+            });
+            group.append(link, previewBtn);
+            wrap.appendChild(group);
+          } else {
+            wrap.appendChild(link);
+          }
         }
       }
       return wrap;
@@ -206,9 +228,14 @@
     }
 
     async function requestHostFileDownload(localPath, attachments, btn, options = {}) {
+      const wantPreview = Boolean(options?.preview && window.HubDocumentPreview?.detectPreviewKind?.(null, localPath));
       const existing = findPreUploadedAttachment(localPath, attachments, options.hostId || '');
       if (existing && existing.url) {
-        triggerAttachmentDownload(existing.url, existing.filename, existing.size);
+        if (wantPreview) {
+          void window.HubDocumentPreview.open({ url: existing.url, filename: existing.filename || extractPathBasename(localPath), mime: existing.mime || '', size: existing.size || 0 });
+        } else {
+          triggerAttachmentDownload(existing.url, existing.filename, existing.size);
+        }
         return;
       }
       const activeCaps = typeof getActiveCapabilities === 'function' && typeof getHostInfo === 'function'
@@ -228,9 +255,13 @@
 
       try {
         const att = await fetchHostFile(localPath, attachments, options);
-        triggerAttachmentDownload(att.url, att.filename, att.size);
+        if (wantPreview) {
+          void window.HubDocumentPreview.open({ url: att.url, filename: att.filename || extractPathBasename(localPath), mime: att.mime || '', size: att.size || 0 });
+        } else {
+          triggerAttachmentDownload(att.url, att.filename, att.size);
+        }
       } catch (err) {
-        alert(`下载失败：${err.message || err}`);
+        alert(`${wantPreview ? '预览' : '下载'}失败：${err.message || err}`);
       } finally {
         btn.disabled = false;
         btn.textContent = origText;
