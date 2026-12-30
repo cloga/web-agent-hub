@@ -2927,10 +2927,8 @@
     if (!loc) return;
     hubFavorites.clearSelectedKey(); window.DeviceControlUi?.clearSelectedDevice?.();
     if (loc.isRoom) {
-      if (state.roomsCollapsed) {
-        state.roomsCollapsed = false;
-        renderSessions();
-      }
+      state.roomsCollapsed = false;
+      renderSessions();
     } else {
       state.machinesSectionCollapsed = false;
       uncollapseMachineForHost(loc.hostId);
@@ -3120,7 +3118,7 @@
       const matches = (grState && Array.isArray(grState.games) ? grState.games : [])
         .filter((g) => (g.gameType || 'undercover') === gType);
       const isExpanded = Boolean(grState && grState.expandedGameTypes && grState.expandedGameTypes.has(gType));
-      const isLobbyActive = Boolean(grState && grState.active && grState.view === 'lobby' && grState.activeGameType === gType);
+      const isLobbyActive = Boolean(isGameRoomActive && grState.view === 'lobby' && grState.activeGameType === gType);
 
       const group = document.createElement('div');
       group.className = 'game-entity-group';
@@ -3196,7 +3194,7 @@
         });
         for (const m of sortedMatches.slice(0, 10)) {
           const isMatchActive = Boolean(
-            grState.active
+            isGameRoomActive
             && grState.view === 'match'
             && grState.activeGame
             && grState.activeGame.gameId === m.gameId,
@@ -3965,7 +3963,8 @@
         const retainedWsSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(wsSessions, {
           isExempt: (item) => isItemActive(item) || item.busy || hubFavorites.isFavorited(host.hostId, item.dshSessionId, item.hubSessionId),
         });
-        const hasActive = isMachineViewActive && activeSession?.hostId === host.hostId
+        const isComputeActive = isMachineViewActive && !hasActiveFavorite && !hasActiveDevice;
+        const hasActive = isComputeActive && activeSession?.hostId === host.hostId
           && (retainedWsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
         const latestUpdatedAt = retainedWsSessions.reduce((max, item) => Math.max(max, toEpochMs(item.updatedAt)), 0);
         preparedWorkspaces.push({ ws, wsKey, wsSessions: retainedWsSessions, hasActive, latestUpdatedAt });
@@ -3978,7 +3977,7 @@
         { isExempt: (s) => s.sessionId === state.activeSessionId || Boolean(s.busy) || hubFavorites.isFavorited(host.hostId, s.dshSessionId, s.sessionId) },
       );
       const looseWsKey = `${host.hostId}:__web_loose__`;
-      const looseHasActive = isMachineViewActive && looseSessions.some((s) => s.sessionId === state.activeSessionId);
+      const looseHasActive = isMachineViewActive && !hasActiveFavorite && !hasActiveDevice && looseSessions.some((s) => s.sessionId === state.activeSessionId);
       const looseLatestUpdatedAt = looseSessions.reduce((max, s) => Math.max(max, toEpochMs(s.updatedAt || s.createdAt)), 0);
       if (syncedTree.length > 0 && looseSessions.length > 0) foldableWorkspaceKeys.push(looseWsKey);
 
@@ -4019,7 +4018,7 @@
           wsGroup.className = 'workspace-group';
 
           const wsHeader = document.createElement('div');
-          const wsHasCollapsedActive = Boolean(isWsCollapsed && hasActive && isMachineViewActive && !hasActiveFavorite && !hasActiveDevice);
+          const wsHasCollapsedActive = Boolean(isWsCollapsed && hasActive);
           wsHeader.className = `workspace-header${wsHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
           const wsToggle = document.createElement('button');
@@ -4213,7 +4212,7 @@
 
           if (syncedTree.length > 0) {
             const wsHeader = document.createElement('div');
-            const looseHasCollapsedActive = Boolean(!isLooseExpanded && looseHasActive && isMachineViewActive && !hasActiveFavorite && !hasActiveDevice);
+            const looseHasCollapsedActive = Boolean(!isLooseExpanded && looseHasActive);
             wsHeader.className = `workspace-header${looseHasCollapsedActive ? ' has-collapsed-active' : ''}`;
             const wsToggle = document.createElement('button');
             wsToggle.type = 'button';
@@ -4355,7 +4354,7 @@
       machinesSec.appendChild(machinesList);
     }
     const projectSection = window.HubProjects?.section({
-      member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
+      member: embedMode ? null : state.member, activeSession: (isGameRoomActive || hasActiveDevice) ? null : activeSession,
       hasActive: isProjectActive,
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,

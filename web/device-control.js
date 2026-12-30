@@ -301,6 +301,7 @@
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
         if (device.computeBinding) device.computeBinding.sessionId = payload.sessionId;
         draftBindings.delete(device.deviceId);
+        updateSidebarTrigger();
       } else if (res.ok && action === 'bind_compute') {
         device.computeBinding = {
           hostId: String(payload?.hostId || ''), sessionId: String(payload?.sessionId || ''), model: String(payload?.model || ''),
@@ -315,6 +316,7 @@
           device.activeSession = null;
         }
         draftBindings.delete(device.deviceId);
+        updateSidebarTrigger();
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
       return res.ok;
@@ -689,7 +691,7 @@
     if (activeFilterDeviceId || activeFilterKind) {
       const allBtn = createEl('button', 'device-popover-icon-btn', '全部');
       allBtn.type = 'button';
-      allBtn.addEventListener('click', () => { activeFilterDeviceId = ''; activeFilterKind = ''; renderPopover(); });
+      allBtn.addEventListener('click', () => { activeFilterDeviceId = ''; activeFilterKind = ''; renderPopover(); updateSidebarTrigger(); });
       headActions.appendChild(allBtn);
     }
     const refreshBtn = createEl('button', 'device-popover-icon-btn', '刷新');
