@@ -286,3 +286,92 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
   assert.equal(manualRes.feedbackStates[manualRes.feedbackStates.length - 1], 'idle');
   assert.equal(manualRes.recentTrace?.decision, 'silent');
 });
+
+test('createGatewayAsrTurnHandler runs GTCRN denoise + voiceprint in parallel with streaming ASR finish and caps long utterances to 6s', async () => {
+  const events = [];
+  let denoisedBytes = 0;
+  let identifiedBytes = 0;
+  let decodedOpusPackets = 0;
+
+  const handler = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+    resumeAutoListening: () => {}, startContinuationWatch: () => {}, stopContinuationWatch: () => {},
+    resetContinuationState: () => {}, computePreSttMergePlan: () => ({ savedPrefix: '' }),
+    resumeContinuationListening: () => {}, schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { textToSpeech: async () => Buffer.alloc(0) },
+    audioCodec: {
+      decodeOpusToPcm16: async (packets) => {
+        events.push('decode_start');
+        decodedOpusPackets = packets.length;
+        await new Promise((r) => setTimeout(r, 30));
+        events.push('decode_end');
+        return Buffer.alloc(packets.length * 1920);
+      },
+    },
+    audioFrontend: {
+      processUtterancePcm16: (pcm) => {
+        events.push('denoise');
+        denoisedBytes = pcm.length;
+        return { pcm, latencyMs: 12 };
+      },
+    },
+    asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
+    thinkingCue: null, networkAlert: null,
+    speakerProfiles: {
+      getInfo: () => ({ gatePolicy: 'tag', profileCount: 1, minScore: 0.68 }),
+      getGatePolicy: () => 'tag',
+      identify: async (wav) => {
+        events.push('identify');
+        identifiedBytes = wav.length;
+        return { matched: true, shouldDrop: false, speakerName: '主人', score: 0.81, minScore: 0.68, gatePolicy: 'tag' };
+      },
+    },
+    speakerGaze: null, listenMode: createListenModeController(), turnTrace: createTurnTraceStore(),
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }), getComputeBinding: () => ({ hostId: 'h1' }) },
+    hubClient: {
+      sendTurn: async () => ({ turnId: 't-vp' }),
+      subscribeTurnDeltas: async () => ({ close() {} }),
+      waitForTurnReply: async () => ({ status: 'completed', content: '[SILENT]' }),
+    },
+    werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+    clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
+    speakToDevice: async () => ({ sentPackets: 0 }),
+    recordFiltered: () => {}, lastDiagnostics: {},
+    telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  // 250 x 60ms Opus packets = 15s utterance; voiceprint pipeline must cap to 100 packets (6s)
+  const rawChunks = Array.from({ length: 250 }, () => Buffer.from([0x01, 0x02, 0x03]));
+  const device = {
+    id: 'dev-vp', mode: 'auto', listening: true, audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
+    audioChunks: rawChunks, audioBytes: rawChunks.length * 3,
+    asrSession: {
+      backend: 'volcengine',
+      finish: async () => {
+        events.push('asr_finish_start');
+        await new Promise((r) => setTimeout(r, 20));
+        events.push('asr_finish_end');
+        return { ok: true, text: '你好小智', provider: 'volcengine-ws', metrics: { audioBytes: 480000 } };
+      },
+      abort: () => {},
+    },
+    conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
+  };
+
+  await handler(device, { vadReason: 'silence' });
+  assert.equal(decodedOpusPackets, 100, 'long utterance Opus decode for voiceprint must be capped at 6s (100 x 60ms)');
+  assert.equal(denoisedBytes, 100 * 1920, 'GTCRN denoise must receive only the capped 6s PCM');
+  assert.equal(identifiedBytes, 100 * 1920 + 44, 'voiceprint identify must receive the capped 6s WAV');
+  assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/denoise completes');
+});
