@@ -355,7 +355,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     updateStatus: config.updateStatus,
     getUpdateStatus: rollingStatus.getUpdateStatus,
     getPreservedDevices: rollingStatus.getPreservedDevices,
-    forwardToDraining: (controlPath, payload) => forwardControlToDrainingChild({
+    forwardToDraining: (controlPath, payload, request) => forwardControlToDrainingChild({
+      ...request,
       drainingBackend: rollingStatus.getDrainingBackend(),
       controlPath,
       payload,
@@ -425,13 +426,13 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   }
 
   let shuttingDown = false;
-  const shutdown = async (reason = 'signal') => {
+  const shutdown = async (reason = 'signal', drainTimeoutMs = 30_000) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[stackchan-gateway] shutting down (${reason})...`);
     firmwareCache.stop();
     deviceSync.stop();
-    await gateway.stop({ reason });
+    await gateway.stop({ reason, drainTimeoutMs });
     process.exit(0);
   };
 
@@ -451,7 +452,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         activateServices({ startDeviceSync: !msg.deferDeviceSync });
         try { process.send({ type: 'gateway_activated', pid: process.pid, port: bindPort }); } catch { /* ignore */ }
       } else if (msg.type === 'drain_and_shutdown') {
-        void shutdown('rolling_drain');
+        void shutdown('rolling_drain', msg.drainTimeoutMs);
       } else if (msg.type === 'begin_retirement') {
         activated = false;
         try { firmwareCache.stop(); } catch { /* ignore */ }

@@ -67,6 +67,7 @@ export function createGatewayDeviceSession({
   downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
   supportsStackChanFrames, selectTargetDevices, forwardDraining, resolveTargetSession,
   deviceHealth, lanPresence, getLastHardwareSeenAt, setLastHardwareSeenAt, audioRuntime, onCapturePhoto, onListenStop, logger,
+  isDraining = () => false,
 } = {}) {
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
@@ -480,6 +481,7 @@ export function createGatewayDeviceSession({
       const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
       device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
     } else if (msg.type === 'listen' && msg.state === 'start') {
+      if (isDraining()) return;
       if (device.activeTurnAbort && (device.capturingPhotoCount || 0) > 0) {
         logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
         return;
@@ -508,7 +510,7 @@ export function createGatewayDeviceSession({
       startDeviceAsr(device);
       if (continuous) startAutoVad(device);
     } else if (msg.type === 'listen' && msg.state === 'stop') {
-      if (device.listening || !device.activeTurnAbort || msg.text) void onListenStop(device, msg);
+      if (device.listening || (!isDraining() && (!device.activeTurnAbort || msg.text))) void onListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
       const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
       if (!handled) { const mcpErr = formatUnhandledMcpError(msg.payload); if (mcpErr) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${mcpErr}`); }
@@ -539,6 +541,7 @@ export function createGatewayDeviceSession({
     device.usesStackChanFrames = Boolean(decoded);
     if (!decoded || decoded.msgType === STACKCHAN_MSG.OPUS) {
       const audio = decoded ? decoded.payload : buf;
+      if (isDraining() && !device.listening && !device.continuationWatch) return;
       if (!playback.push(device, audio)) pushUplinkAudio(device, audio);
     } else if (decoded.msgType === STACKCHAN_MSG.JPEG) {
       visionBuffer.push(decoded.payload, { deviceId: device.id }); cameraStream.pushFrame(decoded.payload, { deviceId: device.id });
@@ -551,6 +554,7 @@ export function createGatewayDeviceSession({
     if (conn.url.pathname === '/stage/ws') {
       stage.attachClient(conn);
       conn.on('text', (raw) => {
+        if (isDraining()) return;
         const msg = parseXiaozhiJson(raw), payload = msg?.raw || msg;
         if (msg?.type === 'stage.human_action' && payload?.text && werewolf.isActive()) void werewolf.handleVoiceInput(String(payload.text)).then((res) => { if (res?.unbound) clearWerewolfUi(); });
         else if (msg?.type === 'stage.camera_control') {

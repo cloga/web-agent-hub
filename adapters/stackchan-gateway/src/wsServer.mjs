@@ -76,6 +76,7 @@ export function createWebSocketServer({
   httpServer,
   pathMatcher = (pathname) => pathname === '/ws' || pathname === '/stackChan/ws',
   authenticate = null,
+  acceptUpgrade = () => true,
   maxPayloadBytes = 4 * 1024 * 1024,
   pingIntervalMs = DEFAULT_WS_PING_INTERVAL_MS,
   maxMissedPongs = DEFAULT_WS_MAX_MISSED_PONGS,
@@ -120,6 +121,10 @@ export function createWebSocketServer({
         writeHttpError(socket, 404, 'Not Found');
         return;
       }
+      if (!acceptUpgrade(url, req)) {
+        writeHttpError(socket, 503, 'Service Unavailable');
+        return;
+      }
 
       const wsKey = req.headers['sec-websocket-key'];
       const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
@@ -136,6 +141,10 @@ export function createWebSocketServer({
           return;
         }
         if (socket.destroyed) {
+          return;
+        }
+        if (!acceptUpgrade(url, req)) {
+          writeHttpError(socket, 503, 'Service Unavailable');
           return;
         }
       }

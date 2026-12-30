@@ -9,6 +9,8 @@ import {
   safeTokenEqual,
 } from './httpSecurity.mjs';
 import { attachBidirectionalFlowControl } from './flowControl.mjs';
+import { AUDIO_CHANNELS } from './audioFocus.mjs';
+import { FORWARDABLE_CONTROL_PATHS } from './supervisorDrain.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
@@ -29,16 +31,7 @@ function sanitizeProxyDeviceId(raw) {
 const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/vision/explain',
   '/vision/explain/',
-  '/control/speak',
-  '/control/photo',
-  '/control/move-head',
-  '/control/led',
-  '/control/emote',
-  '/control/music',
-  '/control/camera/stream',
-  '/control/vision-watch',
-  '/control/vision-watch/start',
-  '/control/vision-watch/control',
+  ...Array.from(FORWARDABLE_CONTROL_PATHS).filter((route) => route !== '/control/mode'),
   '/stage/camera.mjpeg',
   '/stage/camera/latest.jpg',
 ]);
@@ -86,6 +79,8 @@ export function probeGatewayHealthz(port, timeoutMs = 3000) {
 
 export function computeGatewayActivity({
   devices = null,
+  audioFocus = null,
+  listenMode = null,
   otaDownloads = 0,
   homeworkActive = false,
   werewolfActive = false,
@@ -95,7 +90,7 @@ export function computeGatewayActivity({
 } = {}) {
   let activeTurns = 0;
   let listeningDevices = 0;
-  let activePhotos = 0;
+  let activePhotos = 0, ttsPlayback = false, activeConversation = false;
   let connectedDevices = 0;
   const list = devices && typeof devices.values === 'function'
     ? Array.from(devices.values())
@@ -103,9 +98,11 @@ export function computeGatewayActivity({
   connectedDevices = list.length;
   for (const dev of list) {
     if (!dev || typeof dev !== 'object') continue;
-    if (dev.activeTurnAbort || dev._speakingNow || dev.replyPlayback || dev.sleepTransition || Number(dev.powerTransitionUntil || 0) > nowMs) {
+    if (dev.activeTurnAbort || dev.sleepTransition || Number(dev.powerTransitionUntil || 0) > nowMs) {
       activeTurns += 1;
     }
+    ttsPlayback ||= Boolean(dev.replyPlayback || dev._speakingNow || dev.activeStreamSpeaker);
+    activeConversation ||= listenMode?.getState?.(dev.id)?.mode === 'active';
     if (dev.listening || dev.continuationWatch) {
       listeningDevices += 1;
     }
@@ -119,6 +116,10 @@ export function computeGatewayActivity({
   const music = Boolean(musicActive);
   const reasons = [];
   if (activeTurns > 0) reasons.push('active_turn');
+  if (ttsPlayback) reasons.push('tts_playback');
+  const foreground = audioFocus?.getForeground?.()?.channel;
+  if (foreground === AUDIO_CHANNELS.DIALOG || foreground === AUDIO_CHANNELS.ALERT) reasons.push('audio_focus');
+  if (activeConversation) reasons.push('active_conversation');
   if (listeningDevices > 0) reasons.push('listening');
   if (activePhotos > 0) reasons.push('photo_capture');
   if (safeOta > 0) reasons.push('ota_download');

@@ -475,6 +475,16 @@ test('computeGatewayActivity detects active turns, listening, photos, OTA, homew
   assert.deepEqual(busy.reasons, ['active_turn', 'listening', 'photo_capture', 'ota_download', 'homework', 'werewolf']);
   assert.equal(busy.connectedDevices, 1);
 
+  for (const playback of [{ replyPlayback: true }, { _speakingNow: true }, { activeStreamSpeaker: {} }]) {
+    assert.deepEqual(computeGatewayActivity({ devices: [playback] }).reasons, ['tts_playback']);
+  }
+  for (const channel of ['dialog', 'alert']) {
+    assert.deepEqual(computeGatewayActivity({ audioFocus: { getForeground: () => ({ channel }) } }).reasons, ['audio_focus']);
+  }
+  const activeConversation = computeGatewayActivity({ devices: [{ id: 'blue' }], listenMode: { getState: () => ({ mode: 'active' }) } });
+  assert.equal(activeConversation.busy, true);
+  assert.deepEqual(activeConversation.reasons, ['active_conversation']);
+
   const { loadConfigFromEnv } = await import('../src/index.mjs');
   const cfg = loadConfigFromEnv({
     STACKCHAN_HOST: '127.0.0.1',
