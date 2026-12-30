@@ -6,9 +6,10 @@ const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = requi
 const { handlePingDevice: handlePingDeviceCore } = require('../lib/reachabilityPing');
 const { getStore } = require('../lib/store');
 const {
-  CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
+  CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeDeviceId, sanitizeSafeId, sanitizeCommandPayload, recordDeviceHeartbeat, getDevice,
   getDeviceCommandResult, listDevices, projectLogicalDevices, dispatchDeviceCommand, deleteDevice,
 } = require('../lib/deviceRegistry');
+const { isStackChanKind, isStackChanRelayDevice, selectRelayCommandTargets } = require('../lib/deviceRelayProjection');
 const { validateAndBuildDeviceGrant } = require('../lib/deviceGatewayAuth');
 const {
   safeTokenEqual, normalizeMac, parseAllowedMacSet, extractRequestEgressIp, sanitizeDeviceLanIpv4,
@@ -113,6 +114,27 @@ async function handlePostDeviceHeartbeat(request) {
   };
 }
 
+function withConnectorCapabilities(projection, byId, siblingRelays) {
+  const { supportedCommands: _unrouted, ...view } = projection;
+  const deviceId = view.deviceId || view.relayId;
+  const device = byId.get(deviceId);
+  // All connector RPCs share this route when no explicit payload.relayId is provided.
+  const [targetId] = selectRelayCommandTargets({
+    existing: { ...device, desiredConfig: { relayMode: device.relayMode, preferredRelayHostId: device.preferredRelayHostId } },
+    siblingRelays: isStackChanKind(device.kind) ? siblingRelays.filter((relay) => relay.deviceId !== deviceId) : [],
+    action: 'smart_home_list',
+    isOnline: (record) => record.online,
+    sanitizeDeviceId,
+    sanitizeSafeId,
+  });
+  const target = byId.get(targetId);
+  return {
+    ...view,
+    ...(target.version ? { connectorGatewayVersion: target.version } : {}),
+    ...(target.supportedCommands ? { supportedCommands: target.supportedCommands } : {}),
+  };
+}
+
 async function handleGetDevices(request) {
   const store = getStore();
   const caller = await resolveCallerMemberForDevices(request, store);
@@ -127,10 +149,13 @@ async function handleGetDevices(request) {
   const nodeMap = new Map((Array.isArray(agentNodes) ? agentNodes : []).map((n) => [n.agentId, n]));
   const accessibleRaw = allDevices.filter((d) => canMemberAccessAgentNode(member, d.hostId, nodeMap.get(d.hostId) || null));
   const { devices, relays } = projectLogicalDevices(accessibleRaw);
+  const byId = new Map(accessibleRaw.map((d) => [d.deviceId, d]));
+  const siblingRelays = accessibleRaw.filter(isStackChanRelayDevice);
+  const withCapabilities = (projection) => withConnectorCapabilities(projection, byId, siblingRelays);
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, devices, relays },
+    jsonBody: { ok: true, devices: devices.map(withCapabilities), relays: relays.map(withCapabilities) },
   };
 }
 

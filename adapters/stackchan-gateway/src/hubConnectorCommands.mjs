@@ -1,18 +1,29 @@
-export const CONNECTOR_COMMAND_ACTIONS = Object.freeze(new Set([
-  'smart_home_status',
-  'smart_home_list',
-  'smart_home_control',
-  'music_control',
-  'netease_status',
-  'netease_qr_start',
-  'netease_qr_check',
-  'netease_logout',
-  'music_assistant_status',
-  'music_assistant_players',
-  'music_assistant_play',
-  'music_assistant_control',
-  'tv_play_video',
-]));
+const connectorHandlers = new Map([
+  ['smart_home_status', { method: 'smartHomeStatus', wrapStatus: true }],
+  ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
+  ['smart_home_control', { method: 'smartHomeControl', withPayload: true }],
+  ['music_control', { method: 'musicControl', withPayload: true }],
+  ['netease_status', { method: 'neteaseStatus' }],
+  ['netease_qr_start', { method: 'neteaseQrStart' }],
+  ['netease_qr_check', { method: 'neteaseQrCheck', withPayload: true }],
+  ['netease_logout', { method: 'neteaseLogout' }],
+  ['music_assistant_status', { method: 'musicAssistantStatus', wrapStatus: true }],
+  ['music_assistant_players', { method: 'musicAssistantPlayers' }],
+  ['music_assistant_play', { method: 'musicAssistantPlay', withPayload: true }],
+  ['music_assistant_control', { method: 'musicAssistantControl', withPayload: true }],
+  ['tv_play_video', { method: 'tvPlayVideo', withPayload: true }],
+]);
+
+export const CONNECTOR_COMMAND_ACTIONS = new Set(connectorHandlers.keys());
+export const SENSORY_CONNECTOR_ACTIONS = Object.freeze({
+  device_take_photo: 'capture_photo',
+  device_get_diagnostics: 'get_diagnostics',
+});
+export const SUPPORTED_CONNECTOR_COMMANDS = Object.freeze([
+  ...connectorHandlers.keys(),
+  ...Object.keys(SENSORY_CONNECTOR_ACTIONS),
+  ...Object.values(SENSORY_CONNECTOR_ACTIONS),
+]);
 
 function truncateText(value, maxLen = 200) {
   if (typeof value !== 'string') return '';
@@ -78,62 +89,12 @@ export function buildConnectorDiagnosticsSnapshot(status) {
 }
 
 export async function executeConnectorCommand(type, payload, gateway) {
-  switch (type) {
-    case 'smart_home_status':
-      return typeof gateway.smartHomeStatus === 'function'
-        ? { ok: true, ...gateway.smartHomeStatus() }
-        : { ok: false, error: 'Gateway does not support smartHomeStatus.' };
-    case 'smart_home_list':
-      return typeof gateway.smartHomeList === 'function'
-        ? await gateway.smartHomeList(payload)
-        : { ok: false, error: 'Gateway does not support smartHomeList.' };
-    case 'smart_home_control':
-      return typeof gateway.smartHomeControl === 'function'
-        ? await gateway.smartHomeControl(payload)
-        : { ok: false, error: 'Gateway does not support smartHomeControl.' };
-    case 'music_control':
-      return typeof gateway.musicControl === 'function'
-        ? await gateway.musicControl(payload)
-        : { ok: false, error: 'Gateway does not support musicControl.' };
-    case 'netease_status':
-      return typeof gateway.neteaseStatus === 'function'
-        ? gateway.neteaseStatus()
-        : { ok: false, error: 'Gateway does not support neteaseStatus.' };
-    case 'netease_qr_start':
-      return typeof gateway.neteaseQrStart === 'function'
-        ? await gateway.neteaseQrStart()
-        : { ok: false, error: 'Gateway does not support neteaseQrStart.' };
-    case 'netease_qr_check':
-      return typeof gateway.neteaseQrCheck === 'function'
-        ? await gateway.neteaseQrCheck(payload)
-        : { ok: false, error: 'Gateway does not support neteaseQrCheck.' };
-    case 'netease_logout':
-      return typeof gateway.neteaseLogout === 'function'
-        ? gateway.neteaseLogout()
-        : { ok: false, error: 'Gateway does not support neteaseLogout.' };
-    case 'music_assistant_status':
-      return typeof gateway.musicAssistantStatus === 'function'
-        ? { ok: true, ...gateway.musicAssistantStatus() }
-        : { ok: false, error: 'Gateway does not support musicAssistantStatus.' };
-    case 'music_assistant_players':
-      return typeof gateway.musicAssistantPlayers === 'function'
-        ? await gateway.musicAssistantPlayers()
-        : { ok: false, error: 'Gateway does not support musicAssistantPlayers.' };
-    case 'music_assistant_play':
-      return typeof gateway.musicAssistantPlay === 'function'
-        ? await gateway.musicAssistantPlay(payload)
-        : { ok: false, error: 'Gateway does not support musicAssistantPlay.' };
-    case 'music_assistant_control':
-      return typeof gateway.musicAssistantControl === 'function'
-        ? await gateway.musicAssistantControl(payload)
-        : { ok: false, error: 'Gateway does not support musicAssistantControl.' };
-    case 'tv_play_video':
-      return typeof gateway.tvPlayVideo === 'function'
-        ? await gateway.tvPlayVideo(payload)
-        : { ok: false, error: 'Gateway does not support tvPlayVideo.' };
-    default:
-      return null;
-  }
+  const handler = connectorHandlers.get(type);
+  if (!handler) return null;
+  const { method, withPayload, wrapStatus } = handler;
+  if (typeof gateway[method] !== 'function') return { ok: false, error: `Gateway does not support ${method}.` };
+  const result = withPayload ? gateway[method](payload) : gateway[method]();
+  return wrapStatus ? { ok: true, ...result } : result;
 }
 
 export function projectConnectorCommandResult(action, result) {

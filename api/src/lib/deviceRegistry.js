@@ -8,6 +8,7 @@ const {
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
+const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -331,6 +332,7 @@ function projectDevice(record, now) {
   );
   const availability = projectDeviceAvailability(record.availabilityState, { now, online, hardwareHealth: baseDiag?.hardwareHealth || null });
   const diagnostics = availability ? { ...(baseDiag || {}), availability } : baseDiag;
+  const supportedCommands = sanitizeSupportedCommands(record.supportedCommands);
   const projected = {
     deviceId: record.deviceId,
     hostId: record.hostId || record.deviceId,
@@ -338,6 +340,7 @@ function projectDevice(record, now) {
     kind: record.kind || 'stackchan',
     role: sanitizeDeviceRole(record.role) || (isEdgeRelayDevice(record) ? 'relay' : 'device'),
     ...(Array.isArray(record.supportedKinds) && record.supportedKinds.length > 0 ? { supportedKinds: record.supportedKinds } : {}),
+    ...(supportedCommands ? { supportedCommands } : {}),
     version: record.version || '',
     bundleSha: record.bundleSha || '',
     connectedHardware: Array.isArray(record.connectedHardware) ? record.connectedHardware : [],
@@ -469,6 +472,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const e2eHistory = mergeE2eHistory(existing?.e2eHistory, sanitizedDiagnostics?.e2eTelemetry?.recent);
     const cleanPublicUrl = sanitizePublicUrl(body?.publicUrl);
     const cleanEgressIp = cleanText(egressIp, 64) || cleanText(existing?.egressIp, 64);
+    const supportedCommands = sanitizeSupportedCommands(body?.supportedCommands);
     const record = {
       deviceId,
       hostId: safeHostId || deviceId,
@@ -478,6 +482,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       ...(Array.isArray(body?.supportedKinds)
         ? { supportedKinds: Array.from(new Set(body.supportedKinds.map((k) => cleanText(k, 40).toLowerCase()).filter(Boolean))).slice(0, 8) }
         : (Array.isArray(existing?.supportedKinds) && existing.supportedKinds.length > 0 ? { supportedKinds: existing.supportedKinds } : {})),
+      ...(supportedCommands ? { supportedCommands } : {}),
       version: cleanText(body?.version, 40),
       bundleSha: nextBundleSha,
       ...(nextStartedAt ? { startedAt: nextStartedAt } : {}),
@@ -781,7 +786,7 @@ module.exports = {
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_DEVICE_ROLES, ALLOWED_SPEED_PRESETS,
   normalizeDeviceKind, isCommandAllowedForKind,
-  sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
+  sanitizeDeviceId, sanitizeSafeId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   sanitizeDeviceRole, sanitizeDeviceTelemetry, isEdgeRelayDevice, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,
   recordDeviceHeartbeat, getDevice, getDeviceAuthorizedGrant, getDeviceCommandResult, listDevices, enqueueDeviceCommand, dispatchDeviceCommand,

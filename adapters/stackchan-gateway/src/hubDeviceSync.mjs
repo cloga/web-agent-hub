@@ -3,6 +3,8 @@ import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
 import { sanitizeUpgradeHealthSnapshot } from './upgradeHealth.mjs';
 import {
   CONNECTOR_COMMAND_ACTIONS,
+  SENSORY_CONNECTOR_ACTIONS,
+  SUPPORTED_CONNECTOR_COMMANDS,
   buildConnectorDiagnosticsSnapshot,
   executeConnectorCommand,
   projectConnectorCommandResult,
@@ -417,7 +419,7 @@ export function createHubDeviceSync({
           return gateway.unbindWerewolf();
         case 'speak':
           return await gateway.speak(payload);
-        case 'capture_photo':
+        case SENSORY_CONNECTOR_ACTIONS.device_take_photo:
           return await gateway.capturePhoto(payload);
         case 'stage_show':
           return gateway.stageShow(payload);
@@ -486,7 +488,7 @@ export function createHubDeviceSync({
           }
           return { ok: true, triggered: true };
         }
-        case 'get_diagnostics': {
+        case SENSORY_CONNECTOR_ACTIONS.device_get_diagnostics: {
           if (typeof gateway.getDiagnostics === 'function') {
             return {
               ok: true,
@@ -573,6 +575,7 @@ export function createHubDeviceSync({
         kind: 'stackchan',
         ...(resolvedRole ? { role: resolvedRole } : {}),
         version: String(version || '0.1.0'),
+        supportedCommands: SUPPORTED_CONNECTOR_COMMANDS,
         bundleSha: String(bundleSha || ''),
         startedAt: resolvedStartedAt,
         ...(currentRelayLifecycle ? { relayLifecycle: currentRelayLifecycle } : {}),

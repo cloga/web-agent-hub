@@ -19,6 +19,70 @@ test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and all
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) assert.ok(names.has(name));
 });
 
+test('connector tools preflight both implicit and explicit targets without dispatching unsupported commands', async () => {
+  const calls = [];
+  const bridge = {
+    async _hubApiRequest(method, url) {
+      calls.push([method, url]);
+      assert.equal(method, 'GET');
+      return { ok: true, data: {
+        ok: true,
+        devices: [{ deviceId: 'stackchan', online: true, supportedCommands: ['music_control'], connectorGatewayVersion: '0.3.0' }],
+        relays: [{ relayId: 'relay', online: true, supportedCommands: ['music_control'], connectorGatewayVersion: '0.4.0' }],
+      } };
+    },
+  };
+  const tv = buildGlobalConnectorTools(bridge, { sessionId: 's_chat' }).find((tool) => tool.name === 'tv_play_video');
+  for (const [args, deviceId, version] of [[{}, 'stackchan', '0.3.0'], [{ deviceId: 'relay' }, 'relay', '0.4.0']]) {
+    assert.deepEqual(await tv.execute({ query: 'example', ...args }), {
+      ok: false,
+      code: 'GATEWAY_COMMAND_UNSUPPORTED',
+      error: '目标设备网关暂不支持 tv_play_video 命令（半部署/版本滞后）',
+      hint: '请等待目标设备网关蓝绿热更新完成，或在设备工作台触发在线升级后重试。',
+      deviceId,
+      action: 'tv_play_video',
+      gatewayVersion: version,
+    });
+  }
+  assert.deepEqual(calls, [['GET', '/api/devices?sessionId=s_chat'], ['GET', '/api/devices?sessionId=s_chat']]);
+});
+
+test('legacy and stale advertisements preserve dispatch but explain only Unknown command failures', async () => {
+  for (const [supportedCommands, error] of [
+    [undefined, 'uNkNoWn CoMmAnD: tv_play_video'],
+    [[], 'Unknown command: tv_play_video'],
+    [['tv_play_video'], 'Unknown command: tv_play_video'],
+    [undefined, 'Player is unavailable.'],
+  ]) {
+    const calls = [];
+    const bridge = {
+      async _hubApiRequest(method, url) {
+        calls.push([method, url]);
+        if (url.startsWith('/api/devices?')) {
+          return { ok: true, data: { ok: true, devices: [{ deviceId: 'stackchan', supportedCommands }] } };
+        }
+        if (method === 'POST') {
+          return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd_tv' } } };
+        }
+        return { ok: true, data: { ok: true, status: 'completed', result: { ok: false, error } } };
+      },
+    };
+    const tv = buildGlobalConnectorTools(bridge, { sessionId: 's_chat' }).find((tool) => tool.name === 'tv_play_video');
+    const result = await tv.execute({ query: 'example', deviceId: 'stackchan' });
+    assert.deepEqual(calls.map(([method]) => method), ['GET', 'POST', 'GET']);
+    assert.equal(result.ok, false);
+    assert.equal(result.commandId, 'cmd_tv');
+    if (/^Unknown command:/i.test(error)) {
+      assert.equal(result.code, 'GATEWAY_COMMAND_UNSUPPORTED');
+      assert.match(result.error, /网关暂不支持 tv_play_video/);
+      assert.match(result.hint, /蓝绿热更新.*在线升级/);
+    } else {
+      assert.equal(result.error, error);
+      assert.equal(result.code, undefined);
+    }
+  }
+});
+
 test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, and music_control and polls results', async () => {
   const apiCalls = [];
   const bridge = {
@@ -28,7 +92,10 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
         return {
           ok: true,
           httpStatus: 200,
-          data: { ok: true, devices: [{ deviceId: 'stackchan', kind: 'stackchan', online: true }] },
+          data: { ok: true, devices: [{
+            deviceId: 'stackchan', kind: 'stackchan', online: true,
+            ...(apiCalls.length > 1 ? { supportedCommands: GLOBAL_CONNECTOR_TOOL_NAMES } : {}),
+          }] },
         };
       }
       if (method === 'POST' && url === '/api/devices/stackchan/command') {

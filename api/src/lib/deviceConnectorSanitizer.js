@@ -44,6 +44,17 @@ const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const MAX_CONNECTOR_RESULT_BYTES = 48 * 1024;
 
+function sanitizeSupportedCommands(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const commands = new Set();
+  for (const command of raw) {
+    if (typeof command !== 'string' || !SAFE_ACTION_RE.test(command) || BLOCKED_KEYS.has(command)) continue;
+    commands.add(command);
+    if (commands.size === 64) break;
+  }
+  return commands.size > 0 ? [...commands] : undefined;
+}
+
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -491,6 +502,7 @@ function isKidBlockedSmartHomeControl(payload) {
 }
 
 module.exports = {
+  sanitizeSupportedCommands,
   CONNECTOR_COMMAND_ACTIONS,
   NETEASE_AUTH_MUTATION_ACTIONS,
   KID_BLOCKED_SMART_HOME_DOMAINS,

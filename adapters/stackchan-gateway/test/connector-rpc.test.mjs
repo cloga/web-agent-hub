@@ -2,7 +2,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+import * as connectorCommands from '../src/hubConnectorCommands.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+
+test('gateway advertises all connector RPCs and the two sensory tool aliases', async () => {
+  const advertised = connectorCommands.SUPPORTED_CONNECTOR_COMMANDS;
+  assert.ok(Array.isArray(advertised));
+  const connectorMethods = {
+    smart_home_status: 'smartHomeStatus',
+    smart_home_list: 'smartHomeList',
+    smart_home_control: 'smartHomeControl',
+    music_control: 'musicControl',
+    netease_status: 'neteaseStatus',
+    netease_qr_start: 'neteaseQrStart',
+    netease_qr_check: 'neteaseQrCheck',
+    netease_logout: 'neteaseLogout',
+    music_assistant_status: 'musicAssistantStatus',
+    music_assistant_players: 'musicAssistantPlayers',
+    music_assistant_play: 'musicAssistantPlay',
+    music_assistant_control: 'musicAssistantControl',
+    tv_play_video: 'tvPlayVideo',
+  };
+  const sensoryActions = ['device_take_photo', 'capture_photo', 'device_get_diagnostics', 'get_diagnostics'];
+  assert.deepEqual([...advertised].sort(), [...Object.keys(connectorMethods), ...sensoryActions].sort());
+  for (const [action, method] of Object.entries(connectorMethods)) {
+    const gateway = { [method]: () => ({ ok: true, method }) };
+    assert.deepEqual(await connectorCommands.executeConnectorCommand(action, {}, gateway), { ok: true, method });
+  }
+});
 
 test('createStackChanGateway exposes all global connector methods and bundle includes hubConnectorCommands', () => {
   const gw = createStackChanGateway({ lanPresenceProbe: false });
@@ -140,6 +167,10 @@ test('hubDeviceSync executes all 8 connector actions and projects smartHome & ne
   await new Promise((r) => setTimeout(r, 30));
 
   assert.ok(postedBodies.length >= 2);
+  for (const body of postedBodies) {
+    assert.ok(Array.isArray(body.supportedCommands));
+    assert.deepEqual(body.supportedCommands, connectorCommands.SUPPORTED_CONNECTOR_COMMANDS);
+  }
   const hbDiag = postedBodies[0].diagnostics;
   assert.equal(hbDiag.smartHome.enabled, true);
   assert.equal(hbDiag.smartHome.baseUrl, 'http://192.168.1.50:8123');
