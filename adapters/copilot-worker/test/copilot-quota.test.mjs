@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -312,7 +313,135 @@ test('multi-account quota collector fetches per-account byAccount snapshots with
   const snap = collector.getSnapshot();
   assert.deepEqual(calls, ['cloga', 'lochen_microsoft']);
   assert.equal(snap.quotaSnapshots.premium_interactions.remainingPercentage, 24);
+  assert.equal(snap.account, 'cloga');
   assert.equal(snap.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 24);
   assert.equal(snap.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 49.7);
   await collector.stop();
+});
+
+test('multi-account quota retains cached per-account snapshots across transient failures, prunes removed accounts, and isolates per-account timeouts (#1340)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.UTC(2026, 11, 30, 12, 0, 0) });
+  let accounts = ['cloga', 'lochen_microsoft'];
+  let cycle = 0;
+  const warnings = [];
+  const collector = createCopilotQuotaCollector({
+    logger: { warn: (line) => warnings.push(line) },
+    listAccounts: () => accounts,
+    getActiveAccount: () => 'cloga',
+    createClient: (account) => {
+      if (account === 'cloga') cycle += 1;
+      if (cycle === 2 && account === 'lochen_microsoft') {
+        throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' });
+      }
+      return {
+        async start() {},
+        async forceStop() {},
+        rpc: { account: { getQuota: async () => {
+          if (cycle === 3 && account === 'cloga') return new Promise(() => {}); // stall only primary
+          if (account === 'lochen_microsoft') return rpcResult(cycle === 1 ? 17.7 : 16.5);
+          return rpcResult(cycle === 1 ? 4 : 3.5);
+        } } },
+      };
+    },
+  });
+  t.after(() => collector.stop());
+
+  // Cycle 1: both accounts succeed
+  collector.start();
+  await setImmediate();
+  const c1 = collector.getSnapshot();
+  assert.equal(c1.account, 'cloga');
+  assert.equal(c1.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 4);
+  assert.equal(c1.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 17.7);
+  const lochenFirstFetchedAt = c1.byAccount.lochen_microsoft.fetchedAt;
+
+  // Cycle 2: lochen_microsoft hits EBUSY -> cached 17.7% snapshot is preserved (with original fetchedAt) while cloga updates to 3.5%
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  const c2 = collector.getSnapshot();
+  assert.equal(c2.account, 'cloga');
+  assert.equal(c2.quotaSnapshots.premium_interactions.remainingPercentage, 3.5);
+  assert.equal(c2.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 3.5);
+  assert.equal(c2.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 17.7);
+  assert.equal(c2.byAccount.lochen_microsoft.fetchedAt, lochenFirstFetchedAt);
+  assert.ok(warnings.some((w) => w.includes('@lochen_microsoft') && w.includes('code EBUSY')));
+
+  // Cycle 3: cloga stalls for 25s -> only cloga times out, lochen_microsoft still succeeds with fresh 16.5%, cloga retains cached 3.5%
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  t.mock.timers.tick(25_000);
+  await setImmediate();
+  const c3 = collector.getSnapshot();
+  assert.equal(c3.account, 'cloga');
+  assert.equal(c3.quotaSnapshots.premium_interactions.remainingPercentage, 3.5);
+  assert.equal(c3.byAccount.cloga.quotaSnapshots.premium_interactions.remainingPercentage, 3.5);
+  assert.equal(c3.byAccount.lochen_microsoft.quotaSnapshots.premium_interactions.remainingPercentage, 16.5);
+
+  // Cycle 4: removing lochen_microsoft from logged-in accounts prunes its cached snapshot
+  accounts = ['cloga'];
+  t.mock.timers.tick(275_000);
+  await setImmediate();
+  const c4 = collector.getSnapshot();
+  assert.deepEqual(Object.keys(c4.byAccount), ['cloga']);
+});
+
+test('cold-start failure on active account labels top-level snapshot with the actual succeeding account, never activeAcct (#1340)', async () => {
+  const collector = createCopilotQuotaCollector({
+    logger: { warn() {} },
+    listAccounts: () => ['cloga', 'lochen_microsoft'],
+    getActiveAccount: () => 'cloga',
+    createClient: (account) => ({
+      async start() {
+        if (account === 'cloga') throw Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' });
+      },
+      async forceStop() {},
+      rpc: { account: { getQuota: async () => rpcResult(17.7) } },
+    }),
+  });
+  collector.start();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const snap = collector.getSnapshot();
+  assert.equal(snap.account, 'lochen_microsoft', 'must NOT misattribute lochen_microsoft quota to cloga');
+  assert.equal(snap.quotaSnapshots.premium_interactions.remainingPercentage, 17.7);
+  assert.deepEqual(Object.keys(snap.byAccount), ['lochen_microsoft']);
+  await collector.stop();
+});
+
+test('runner.getCopilotQuota preserves snapshot.account instead of overwriting with lastObservedCliAccount (#1340)', async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-runner-quota-acct-'));
+  const altLogin = `quota-test-alt-${process.pid}`;
+  const altProfileDir = path.join(os.homedir(), '.web-agent-hub', 'copilot-accounts', altLogin);
+  t.after(() => {
+    fs.rmSync(baseDir, { recursive: true, force: true });
+    fs.rmSync(altProfileDir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(baseDir, 'config.json'), JSON.stringify({
+    lastLoggedInUser: { host: 'https://github.com', login: 'primary-acct' },
+    loggedInUsers: [
+      { host: 'https://github.com', login: 'primary-acct' },
+      { host: 'https://github.com', login: altLogin },
+    ],
+  }), 'utf8');
+  const sdk = {
+    CopilotClient: class {
+      constructor(opts) { this.env = opts?.env || {}; }
+      async start() {
+        // Default active account uses baseDir; isolated altLogin uses a separate profile dir
+        if (this.env.COPILOT_HOME === baseDir) throw Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' });
+      }
+      async forceStop() {}
+      rpc = { account: { getQuota: async () => rpcResult(17.7) } };
+    },
+  };
+  const runner = createCopilotRunner({
+    engine: 'sdk', copilotBin: 'fake-copilot', configDir: baseDir,
+    sessionMapPath: '', sdkLoader: async () => sdk,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => runner.stop());
+  runner.startQuotaPolling(sdk);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const snap = runner.getCopilotQuota();
+  assert.equal(snap?.account, altLogin);
+  assert.equal(snap?.quotaSnapshots.premium_interactions.remainingPercentage, 17.7);
 });

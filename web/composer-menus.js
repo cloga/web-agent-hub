@@ -141,6 +141,7 @@
       const accountsSnap = quotaHost?.copilotAccounts;
       const knownAccounts = !isSharedDsh && Array.isArray(accountsSnap?.accounts) ? accountsSnap.accounts : [];
       const hostCliActive = accountsSnap?.activeAccount || quota?.account || '';
+      const quotaOwnerAccount = quota?.account || hostCliActive || '';
       const hostDefaultAccount = quotaHost?.defaultCopilotAccount || hostCliActive || '';
       const sessionAccount = isSharedDsh ? '' : (session?.copilotAccount || '');
       const effectiveAccount = sessionAccount || hostDefaultAccount;
@@ -148,9 +149,9 @@
       const matchedAccountKey = effectiveAccount && byAccount
         ? Object.keys(byAccount).find((k) => k.toLowerCase() === effectiveAccount.toLowerCase()) || ''
         : '';
-      const activeQuota = matchedAccountKey ? byAccount[matchedAccountKey] : quota;
-      const quotaMatchesEffective = !effectiveAccount || Boolean(matchedAccountKey)
-        || (hostCliActive && effectiveAccount.toLowerCase() === hostCliActive.toLowerCase());
+      const quotaMatchesEffective = isSharedDsh || !effectiveAccount || Boolean(matchedAccountKey)
+        || (quotaOwnerAccount && effectiveAccount.toLowerCase() === quotaOwnerAccount.toLowerCase());
+      const activeQuota = matchedAccountKey ? byAccount[matchedAccountKey] : (quotaMatchesEffective ? quota : null);
       if (heading) {
         heading.textContent = isSharedDsh
           ? `Copilot 配额 · 同机共享（${quotaHost.displayName || quotaHost.hostId || '同机节点'}）`
@@ -223,11 +224,12 @@
         });
         row.append(lbl, sel);
         details.appendChild(row);
-        if (!quotaMatchesEffective && hostCliActive) {
-          addLine(`暂未拉取到 @${effectiveAccount} 配额，当前显示 @${hostCliActive} 配额（请升级宿主机至最新版本或等待刷新）`, 'copilot-quota-note');
-        }
       }
-      if (notices[status]) addLine(notices[status], 'copilot-quota-note');
+      if (!quotaMatchesEffective && quota && status === 'unknown') {
+        addLine(`暂未拉取到 @${effectiveAccount} 配额（等待宿主机刷新或升级至最新版本）`, 'copilot-quota-note');
+      } else if (notices[status]) {
+        addLine(notices[status], 'copilot-quota-note');
+      }
       for (const [bucket, name] of Object.entries(labels)) {
         const entry = snapshots[bucket];
         if (!entry || (bucket !== primaryKey && entry.isUnlimitedEntitlement)) continue;
