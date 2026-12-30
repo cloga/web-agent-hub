@@ -10,6 +10,7 @@ import { recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
 import { createLanPresenceProbe } from './lanPresence.mjs';
 import { createDeviceHealthStore, extractOtaSystemInfo } from './deviceHealth.mjs';
+import { createDeviceRebootController } from './deviceReboot.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { createGatewayAudioRuntime } from './gatewayAudioRuntime.mjs';
@@ -174,6 +175,9 @@ export function createStackChanGateway(options = {}) {
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
     homework, musicPlayer, neteaseMusic, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
+  const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
+    devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
+  });
 
   async function capturePhoto(args = {}) {
     const { seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = args;
@@ -245,7 +249,7 @@ export function createStackChanGateway(options = {}) {
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert,
-    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, hardwareCtrl,
+    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, hardwareCtrl, requestDeviceReboot,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
@@ -294,7 +298,7 @@ export function createStackChanGateway(options = {}) {
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
+    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
     onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry: (parsed, meta) => { const info = extractOtaSystemInfo(parsed, meta); if (info) deviceHealth.recordOtaCheck(info); }, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },

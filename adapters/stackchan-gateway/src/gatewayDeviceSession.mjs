@@ -261,7 +261,7 @@ export function createGatewayDeviceSession({
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   const relayHandoff = createRelayHandoffController({
-    devices, rebootDevice: (d) => hardwareCtrl.rebootDevice(d),
+    devices, rebootDevice: hardwareCtrl.dispatchRelayHandoffReboot,
     isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive(),
     postTurnDelayMs: handoffPostTurnDelayMs, logger,
   });
@@ -318,6 +318,7 @@ export function createGatewayDeviceSession({
 
     if (msg.type === 'hello') {
       const ap = msg.audioParams;
+      const firstHello = device.protocolVersion === null;
       device.protocolVersion = msg.version;
       device.mcpSupported = Boolean(msg.features?.mcp);
       device.voiceBargeIn = msg.features?.stackchan_barge_in === true;
@@ -331,7 +332,7 @@ export function createGatewayDeviceSession({
         const requestedMode = normalizePipelineMode(msg.pipelineMode);
         if (requestedMode) device.pipelineModeOverride = requestedMode;
       }
-      device.conn.sendJson(buildHelloReply({
+      const helloSent = device.conn.sendJson(buildHelloReply({
         sessionId: sessionRouter.getActiveSession().sessionId || 'unbound',
         version: msg.version,
         audioParams: {
@@ -341,6 +342,7 @@ export function createGatewayDeviceSession({
           frame_duration: device.audioFrameDurationMs || 60,
         },
       }));
+      if (firstHello && helloSent !== false && devices.get(device.id) === device) deviceHealth.recordHello?.({ deviceId: device.id });
       if (device.mcpSupported) {
         hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort }));
         hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device);
@@ -457,7 +459,7 @@ export function createGatewayDeviceSession({
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
       continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
       dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', activeTurnId: '', capturingPhotoCount: 0,
-      lastAssistantReply: '', pendingPowerOff: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
+      lastAssistantReply: '', pendingPowerOff: null, pendingReboot: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
@@ -479,6 +481,7 @@ export function createGatewayDeviceSession({
     });
     conn.on('close', (ev = {}) => {
       telemetry.disconnects += 1;
+      device.pendingReboot = null;
       healthSampler.clearDevice(device);
       const closeCode = ev?.code ?? null;
       const closeReason = ev?.reason || '';

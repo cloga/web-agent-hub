@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 const POWER_REBOOT_BURST_WINDOW_MS = 10 * 60 * 1000;
@@ -305,6 +306,7 @@ export function createDeviceHealthStore({
   };
   const events = [];
   const pingHistory = [];
+  const { recordWifiSample, recordDeviceReboot, finishDeviceReboot, recordHello, getLatest: getLastDeviceReboot } = createDeviceRebootHealth(nowImpl);
   let lastPingRttMs = null;
   let diskLineCount = 0;
   let lastPersistedStatus = null;
@@ -411,11 +413,13 @@ export function createDeviceHealthStore({
           if (normalized.kind === 'device_status') {
             latestStatusEvent = normalized;
             applySampleFields(normalized, normalized.at);
+            recordWifiSample(normalized.deviceId, normalized);
             continue;
           }
           events.push(normalized);
           if (normalized.kind === 'ota_check') {
             applySampleFields(normalized, normalized.at);
+            recordWifiSample(normalized.deviceId, normalized);
           } else if (normalized.kind === 'disconnect') {
             const ldInitiator = normalizeDisconnectInitiator(normalized.initiator);
             const ldErrCode = cleanErrorCode(normalized.errorCode);
@@ -447,7 +451,7 @@ export function createDeviceHealthStore({
     const at = new Date(ts).toISOString();
     clearOfflinePingHistory();
     applySampleFields(info, at);
-    appendEvent({
+    const entry = {
       ts,
       at,
       kind: 'ota_check',
@@ -461,7 +465,9 @@ export function createDeviceHealthStore({
       uptimeS: toFiniteInt(info.uptimeS, 0, 365 * 86400),
       freeHeap: toFiniteInt(info.freeHeap, 0, 64 * 1024 * 1024),
       minFreeHeap: toFiniteInt(info.minFreeHeap, 0, 64 * 1024 * 1024),
-    });
+    };
+    recordWifiSample(info.deviceId, entry);
+    appendEvent(entry);
     return getSnapshot();
   }
 
@@ -487,6 +493,7 @@ export function createDeviceHealthStore({
       minFreeHeap: toFiniteInt(info.minFreeHeap, 0, 64 * 1024 * 1024),
     };
     const persist = shouldPersistStatus(entry);
+    recordWifiSample(info.deviceId, entry);
     if (persist) lastPersistedStatus = entry;
     appendEvent(entry, persist);
     return getSnapshot();
@@ -675,12 +682,13 @@ export function createDeviceHealthStore({
       reconnects24h: reconnects.length,
       lastDisconnectDurationMs: reconnects.at(-1)?.disconnectedMs ?? null,
       lastDisconnect: state.lastDisconnect ? { ...state.lastDisconnect } : null,
+      lastDeviceReboot: getLastDeviceReboot(),
       diagnosis,
       recentEvents,
     };
   }
 
-  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordConnect, recordLanPing, resetLanPing, getSnapshot };
+  return { recordOtaCheck, recordDeviceStatus, recordDisconnect, recordConnect, recordHello, recordDeviceReboot, finishDeviceReboot, recordLanPing, resetLanPing, getSnapshot };
 }
 
 export function createDeviceHealthSampler({
@@ -712,7 +720,7 @@ export function createDeviceHealthSampler({
     if (!isDeviceIdle(device) || typeof getDeviceStatus !== 'function') return false;
     try {
       const res = await getDeviceStatus(device, { timeoutMs });
-      if (!res?.ok || !res.status) return false;
+      if (!res?.ok || !res.status || devices.get(device.id) !== device) return false;
       const parsed = extractMcpDeviceStatus(res.status, { deviceId: device.id });
       if (parsed) deviceHealth.recordDeviceStatus(parsed);
       return true;

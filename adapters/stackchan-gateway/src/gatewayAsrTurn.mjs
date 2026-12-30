@@ -10,6 +10,7 @@ import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
+import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -79,7 +80,7 @@ export function createGatewayAsrTurnHandler({
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
   speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
-  listenMode = null, ambientGate = null, turnTrace = null, hardwareCtrl, stage, sessionRouter, hubClient,
+  listenMode = null, ambientGate = null, turnTrace = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient,
   werewolf, unbindWerewolf, homework = null, musicPlayer = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
@@ -526,6 +527,7 @@ export function createGatewayAsrTurnHandler({
         if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       } else if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
+        device.pendingReboot = null;
         device.conn.sendJson(buildSttMessage(transcript)); disarmOwnWatch();
         telemetry.noiseFiltered = (telemetry.noiseFiltered || 0) + 1;
         lastDiagnostics.lastNoiseDroppedText = transcript.slice(0, 40);
@@ -542,6 +544,7 @@ export function createGatewayAsrTurnHandler({
       device.conn.sendJson(buildSttMessage(transcript));
 
       const effectivePipelineMode = getDevicePipelineMode(device);
+      if (effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo') device.pendingReboot = null;
       if (effectivePipelineMode === 'stt_only') {
         resetIfOwner();
         hardwareCtrl.setFeedbackState(device, 'idle');
@@ -559,12 +562,12 @@ export function createGatewayAsrTurnHandler({
       }
 
       const pendingPowerOffActive = Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now());
-      const layer1Cmd = parseLayer1VoiceCommand(transcript, {
+      const layer1Cmd = resolveRebootConfirmation(device, (pendingRebootActive) => parseLayer1VoiceCommand(transcript, {
         sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
         homeworkActive: Boolean(homework?.isActive?.()),
         werewolfActive: Boolean(werewolf?.isActive?.()),
-        pendingPowerOffActive,
-      });
+        pendingPowerOffActive, pendingRebootActive,
+      }));
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
@@ -593,7 +596,7 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         applySilentVisualCue(kind, { reason });
       };
-      if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
+      if (speakerMatch?.shouldDrop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
       }
@@ -625,7 +628,7 @@ export function createGatewayAsrTurnHandler({
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
