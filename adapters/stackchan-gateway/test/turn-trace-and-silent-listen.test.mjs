@@ -540,9 +540,10 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
   assert.equal(unbound, 1, 'Layer-1 werewolf stop must unbind even during isHumanTurn');
   assert.equal(wwHandleCalls, 0, 'werewolf.handleVoiceInput must not swallow Layer-1 exit command');
 
-  // 3. werewolfBridge auto-unbinds after 3 consecutive 401/403/404 fatal API errors
+  // 3. werewolfBridge auto-unbinds after 3 consecutive 401/403/404 fatal API errors and invokes onAutoUnbind
   const { createWerewolfController } = await import('../src/werewolfBridge.mjs');
   let getCalls = 0;
+  const autoUnbindReasons = [];
   const ctrl = createWerewolfController({
     werewolfClient: {
       getGame: async () => {
@@ -553,6 +554,7 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
       stepGame: async () => ({ stepped: false }),
     },
     speak: async () => {},
+    onAutoUnbind: (reason) => autoUnbindReasons.push(reason),
     pollIntervalMs: 60_000,
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -563,4 +565,5 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
   assert.equal(ctrl.isActive(), true);
   await ctrl.tick();
   assert.equal(ctrl.isActive(), false, 'must auto-unbind after 3 consecutive 401 errors');
+  assert.deepEqual(autoUnbindReasons, ['fatal_api_error']);
 });
