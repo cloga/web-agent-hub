@@ -8,8 +8,50 @@ const MAX_FIRMWARE_BYTES = 8 * 1024 * 1024;
 const ESP32_IMAGE_MAGIC = 0xe9;
 const VERSION_RE = /^\d+(?:\.\d+){1,4}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
+const PATCH_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const STOPPED_REASON = 'Firmware refresh stopped';
 const RECOVERY_LEASE_MS = 5000;
+
+function sanitizeCommitSha(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  return COMMIT_SHA_RE.test(clean) ? clean : '';
+}
+
+const FORBIDDEN_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+
+function sanitizeEnabledPatches(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 64) break;
+    if (!PATCH_KEY_RE.test(k) || FORBIDDEN_PATCH_KEYS.has(k) || typeof v !== 'boolean') continue;
+    out[k] = v;
+    count += 1;
+  }
+  return count > 0 ? out : null;
+}
+
+function sanitizeBuiltAt(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.length > 40) return '';
+  return Number.isFinite(Date.parse(clean)) ? clean : '';
+}
+
+function extractManifestProvenance(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const sourceCommit = sanitizeCommitSha(raw.sourceCommit);
+  const upstreamSha = sanitizeCommitSha(raw.upstreamSha);
+  const builtAt = sanitizeBuiltAt(raw.builtAt);
+  const enabledPatches = sanitizeEnabledPatches(raw.enabledPatches);
+  return {
+    ...(sourceCommit ? { sourceCommit } : {}),
+    ...(upstreamSha ? { upstreamSha } : {}),
+    ...(builtAt ? { builtAt } : {}),
+    ...(enabledPatches ? { enabledPatches } : {}),
+  };
+}
 
 function isAllowedFirmwareUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -41,6 +83,7 @@ export function sanitizeFirmwareManifest(raw, manifestUrl = '') {
     sha256,
     url: downloadUrl,
     ...(Number.isFinite(sizeNum) && sizeNum > 0 ? { size: Math.round(sizeNum) } : {}),
+    ...extractManifestProvenance(raw),
   };
 }
 
@@ -118,7 +161,13 @@ export function createFirmwareCache({
         checkedAt: String(meta?.checkedAt || meta?.cachedAt || ''),
         manifestUrl: String(meta?.manifestUrl || ''),
       };
-      return { version, sha256, size: buf.length, filePath: binPath };
+      return {
+        version,
+        sha256,
+        size: buf.length,
+        filePath: binPath,
+        ...extractManifestProvenance(meta),
+      };
     } catch {
       cachedMeta = null;
       lastFingerprint = '';
@@ -137,7 +186,9 @@ export function createFirmwareCache({
     if (!cached || fp !== lastFingerprint) {
       cached = loadExistingFromDisk();
     }
-    return cached ? { ...cached } : null;
+    return cached
+      ? { ...cached, ...(cached.enabledPatches ? { enabledPatches: { ...cached.enabledPatches } } : {}) }
+      : null;
   }
 
   cached = loadExistingFromDisk();
@@ -239,7 +290,7 @@ export function createFirmwareCache({
     return false;
   }
 
-  function persistCheckedAt() {
+  function persistCheckedAt(manifest = null) {
     try {
       let meta = {};
       try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); }
@@ -247,9 +298,14 @@ export function createFirmwareCache({
         if (cached) meta = { version: cached.version, sha256: cached.sha256, size: cached.size };
       }
       const checkedAt = new Date().toISOString();
+      const provenance = manifest ? extractManifestProvenance(manifest) : {};
+      const nextMeta = { ...meta, ...provenance, checkedAt, manifestUrl: resolvedUrl };
       const tmpMeta = `${metaPath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmpMeta, JSON.stringify({ ...meta, checkedAt, manifestUrl: resolvedUrl }, null, 2));
+      fs.writeFileSync(tmpMeta, JSON.stringify(nextMeta, null, 2));
       fs.renameSync(tmpMeta, metaPath);
+      if (cached && Object.keys(provenance).length > 0) {
+        cached = { ...cached, ...provenance };
+      }
       lastFingerprint = statFingerprint();
       cachedMeta = { checkedAt, manifestUrl: resolvedUrl };
     } catch (err) {
@@ -293,7 +349,7 @@ export function createFirmwareCache({
       if (!manifest) return { ok: false, error: 'invalid_manifest' };
 
       if (cached && cached.version === manifest.version && cached.sha256 === manifest.sha256 && fs.existsSync(binPath)) {
-        persistCheckedAt();
+        persistCheckedAt(manifest);
         succeeded = true;
         return { ok: true, upToDate: true, cached };
       }
@@ -319,17 +375,19 @@ export function createFirmwareCache({
       const tmpMeta = `${metaPath}.tmp.${process.pid}`;
       fs.writeFileSync(tmpBin, buf);
       fs.renameSync(tmpBin, binPath);
+      const provenance = extractManifestProvenance(manifest);
       fs.writeFileSync(tmpMeta, JSON.stringify({
         version: manifest.version,
         sha256: manifest.sha256,
         size: buf.length,
+        ...provenance,
         cachedAt: nowIso,
         checkedAt: nowIso,
         manifestUrl: resolvedUrl,
       }, null, 2));
       fs.renameSync(tmpMeta, metaPath);
 
-      cached = { version: manifest.version, sha256: manifest.sha256, size: buf.length, filePath: binPath };
+      cached = { version: manifest.version, sha256: manifest.sha256, size: buf.length, filePath: binPath, ...provenance };
       lastFingerprint = statFingerprint();
       cachedMeta = { checkedAt: nowIso, manifestUrl: resolvedUrl };
       succeeded = true;

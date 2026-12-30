@@ -845,6 +845,8 @@ test('Companion Stage: serves strict-CSP /stage assets, syncs WS clients via MCP
 
   const listRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
   assert.deepEqual(listRes.result.tools, MCP_TOOLS);
+  assert.ok(listRes.result.tools.some((tool) => tool.name === 'robot.doa_status'));
+  assert.ok(listRes.result.tools.some((tool) => tool.name === 'robot.doa_control'));
 
   // 4. MCP robot.stage_show -> video state broadcast
   stageClient.textMessages.length = 0;

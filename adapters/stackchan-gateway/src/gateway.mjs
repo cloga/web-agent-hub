@@ -166,7 +166,7 @@ export function createStackChanGateway(options = {}) {
     speakToDevice, speak,
   } = audioRuntime;
   const {
-    hardwareCtrl, healthSampler, cameraStream, speakerGaze,
+    hardwareCtrl, healthSampler, cameraStream, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
     homework, musicPlayer, neteaseMusic, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
@@ -250,7 +250,7 @@ export function createStackChanGateway(options = {}) {
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert,
-    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, hardwareCtrl, requestDeviceReboot,
+    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
@@ -287,7 +287,18 @@ export function createStackChanGateway(options = {}) {
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
       werewolf: werewolf.getState(), homework: homework.getState(), music: musicPlayer.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
-      cachedFirmware: (() => { const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null; return c ? { version: c.version, sha256: c.sha256, size: c.size } : null; })(),
+      doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
+      cachedFirmware: (() => {
+        const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null;
+        if (!c) return null;
+        return {
+          version: c.version, sha256: c.sha256, size: c.size,
+          ...(c.sourceCommit ? { sourceCommit: c.sourceCommit } : {}),
+          ...(c.upstreamSha ? { upstreamSha: c.upstreamSha } : {}),
+          ...(c.builtAt ? { builtAt: c.builtAt } : {}),
+          ...(c.enabledPatches ? { enabledPatches: { ...c.enabledPatches } } : {}),
+        };
+      })(),
       relayRouting: relayHandoff.getState(),
       updateStatus: typeof getUpdateStatus === 'function' ? getUpdateStatus() : updateStatus,
     };
@@ -299,7 +310,7 @@ export function createStackChanGateway(options = {}) {
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
+    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl,
     onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
@@ -353,6 +364,7 @@ export function createStackChanGateway(options = {}) {
       asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) },
       e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) },
       turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
+      doaTelemetry: { arbitrationMode: speakerGaze.getArbitrationMode(), summary: doaTelemetry.getSummary(), recent: doaTelemetry.getRecent({ limit: asrLimit }) },
       cloudConnectivity: networkAlert.getState(), recentLogs: logRing.getRecent(logLimit),
     }),
     manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, warmOfflineAlertCues,
@@ -361,6 +373,7 @@ export function createStackChanGateway(options = {}) {
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     musicControl: musicPlayer.control, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
+    doaStatus: doaControl.handleGet, doaControl: doaControl.handlePost, flushDoaTelemetry: doaTelemetry.flush,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
 }

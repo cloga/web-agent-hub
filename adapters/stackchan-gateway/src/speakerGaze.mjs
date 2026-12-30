@@ -4,9 +4,16 @@
  */
 
 import { spawn } from 'node:child_process';
+import {
+  GAZE_ARBITRATION_MODES,
+  DEFAULT_GAZE_ARBITRATION_MODE,
+  normalizeGazeArbitrationMode,
+} from './doaTelemetry.mjs';
 
+export { GAZE_ARBITRATION_MODES, DEFAULT_GAZE_ARBITRATION_MODE, normalizeGazeArbitrationMode };
 export const DEFAULT_GAZE_PITCH = 22;
 export const DEFAULT_IDLE_PITCH = 8;
+export const DEFAULT_DOA_VISUAL_MIN_DELTA_DEG = 6;
 
 const GRID_COLS = 8;
 const GRID_ROWS = 6;
@@ -125,8 +132,12 @@ export function createSpeakerGazeController({
   isCameraStreaming = null,
   waitForFrame = null,
   decodeJpeg = decodeJpegToRgb,
+  isDeviceDoaActive = null,
+  syncDoaStatus = null,
   enabled = true,
   visualTrackingEnabled = true,
+  arbitrationMode = null,
+  doaVisualMinDeltaDeg = DEFAULT_DOA_VISUAL_MIN_DELTA_DEG,
   defaultPitch = DEFAULT_GAZE_PITCH,
   idlePitch = DEFAULT_IDLE_PITCH,
   scanCooldownMs = 15_000,
@@ -139,32 +150,158 @@ export function createSpeakerGazeController({
   );
   const clampedDefaultPitch = clamp(Math.round(parseFiniteOr(defaultPitch, DEFAULT_GAZE_PITCH)), 8, 45);
   const clampedIdlePitch = clamp(Math.round(parseFiniteOr(idlePitch, DEFAULT_IDLE_PITCH)), 0, 45);
+  const minVisualOverrideDeltaDeg = clamp(Math.round(parseFiniteOr(doaVisualMinDeltaDeg, DEFAULT_DOA_VISUAL_MIN_DELTA_DEG)), 0, 45);
+  const initialExplicitMode = normalizeGazeArbitrationMode(arbitrationMode);
+  let currentArbitrationMode = initialExplicitMode || (visualTrackingEnabled ? DEFAULT_GAZE_ARBITRATION_MODE : 'doa_only');
+  let runtimeArbitrationOverride = Boolean(initialExplicitMode);
   const devices = new Map();
+
+  const makeDefaultState = () => ({
+    yaw: 0, pitch: clampedDefaultPitch, lastSentYaw: null, lastSentPitch: null,
+    lastState: '', thinkingFlip: false, lastVisualScanAt: 0, scanning: false,
+    lastSource: 'state', lastDoaYaw: null, lastDoaAt: 0,
+    lastVisualScan: null, turnVisualScan: null, turnVisualOverrodeDoa: false,
+    turnHead: null, turnYawSynced: false,
+    turnStartedAt: 0, visualOverrideCount: 0, pendingLeadTimer: null,
+  });
 
   const getOrCreate = (deviceId) => {
     const key = String(deviceId || 'default');
     let state = devices.get(key);
     if (!state) {
-      state = {
-        yaw: 0, pitch: clampedDefaultPitch, lastSentYaw: null, lastSentPitch: null,
-        lastState: '', thinkingFlip: false, lastVisualScanAt: 0, scanning: false,
-      };
+      state = makeDefaultState();
       devices.set(key, state);
     }
     return state;
   };
 
-  const getTarget = (deviceId) => {
-    const st = getOrCreate(deviceId);
-    return { yaw: st.yaw, pitch: st.pitch, lastVisualScanAt: st.lastVisualScanAt, enabled: Boolean(enabled) };
+  const peekState = (deviceId) => devices.get(String(deviceId || 'default')) || makeDefaultState();
+
+  const isDoaYawActiveForDevice = (device) => (
+    currentArbitrationMode !== 'visual_only'
+    && typeof isDeviceDoaActive === 'function'
+    && Boolean(isDeviceDoaActive(device))
+  );
+
+  const cancelLeadTimer = (st) => {
+    if (st?.pendingLeadTimer) {
+      clearTimeout(st.pendingLeadTimer);
+      st.pendingLeadTimer = null;
+    }
   };
 
-  const setTarget = (deviceId, { yaw, pitch } = {}) => {
+  const getArbitrationMode = () => currentArbitrationMode;
+
+  const setArbitrationMode = (mode) => {
+    const normalized = normalizeGazeArbitrationMode(mode);
+    if (!normalized) {
+      return { ok: false, error: `Invalid arbitrationMode; expected one of: ${GAZE_ARBITRATION_MODES.join(', ')}` };
+    }
+    currentArbitrationMode = normalized;
+    runtimeArbitrationOverride = true;
+    if (normalized === 'doa_only') {
+      for (const st of devices.values()) cancelLeadTimer(st);
+    }
+    return { ok: true, arbitrationMode: currentArbitrationMode };
+  };
+
+  const recordDoaYaw = (deviceId, rawYaw, { at = Date.now(), turned = true, applyToPose = true } = {}) => {
+    const parsedYaw = parseFiniteOr(rawYaw, null);
+    if (parsedYaw === null) return null;
+    const st = getOrCreate(deviceId);
+    const clampedYaw = clamp(Math.round(parsedYaw), -45, 45);
+    st.lastDoaYaw = clampedYaw;
+    st.lastDoaAt = Number.isFinite(Number(at)) ? Number(at) : Date.now();
+    if (turned && applyToPose && currentArbitrationMode !== 'visual_only') {
+      st.yaw = clampedYaw;
+      st.lastSentYaw = clampedYaw;
+      st.lastSource = 'doa';
+      st.turnYawSynced = true;
+      if (!st.turnHead || (st.turnHead.source !== 'visual' && st.turnHead.source !== 'manual')) {
+        st.turnHead = { yaw: clampedYaw, source: 'doa', visualOverrodeDoa: false };
+      }
+    }
+    return { yaw: st.yaw, lastDoaYaw: st.lastDoaYaw, lastSource: st.lastSource };
+  };
+
+  const beginTurn = (deviceId) => {
+    const st = getOrCreate(deviceId);
+    cancelLeadTimer(st);
+    st.turnStartedAt = Date.now();
+    st.turnVisualScan = null;
+    st.turnVisualOverrodeDoa = false;
+    st.turnHead = null;
+    st.turnYawSynced = false;
+  };
+
+  const getTarget = (deviceId) => {
+    const st = peekState(deviceId);
+    return {
+      yaw: st.yaw,
+      pitch: st.pitch,
+      lastVisualScanAt: st.lastVisualScanAt,
+      enabled: Boolean(enabled),
+      lastSource: st.lastSource,
+      arbitrationMode: currentArbitrationMode,
+      visualOverrideCount: st.visualOverrideCount,
+      lastVisualScan: st.lastVisualScan ? { ...st.lastVisualScan } : null,
+    };
+  };
+
+  const buildSnapshot = (st, visualSlot, overrodeFlag, headOverride = null) => ({
+    arbitrationMode: currentArbitrationMode,
+    visualOverrideCount: st.visualOverrideCount,
+    visual: visualSlot
+      ? {
+        attempted: Boolean(visualSlot.attempted),
+        found: Boolean(visualSlot.found),
+        yaw: visualSlot.yaw ?? null,
+        latencyMs: visualSlot.latencyMs ?? null,
+        reason: visualSlot.reason || '',
+      }
+      : {
+        attempted: false,
+        found: false,
+        yaw: null,
+        latencyMs: null,
+        reason: currentArbitrationMode === 'doa_only' ? 'doa_only' : 'not_run',
+      },
+    finalHead: headOverride
+      ? {
+        yaw: headOverride.yaw,
+        source: headOverride.source,
+        visualOverrodeDoa: Boolean(headOverride.visualOverrodeDoa || overrodeFlag),
+      }
+      : {
+        yaw: st.yaw,
+        source: st.lastSource,
+        visualOverrodeDoa: Boolean(overrodeFlag),
+      },
+  });
+
+  const getDeviceTelemetry = (deviceId) => {
+    const st = peekState(deviceId);
+    return buildSnapshot(st, st.lastVisualScan, st.lastVisualScan?.visualOverrodeDoa);
+  };
+
+  const getTurnSnapshot = (deviceId) => {
+    const st = peekState(deviceId);
+    return buildSnapshot(st, st.turnVisualScan, st.turnVisualOverrodeDoa, st.turnHead);
+  };
+
+  const setTarget = (deviceId, { yaw, pitch, source = '' } = {}) => {
     const st = getOrCreate(deviceId);
     if (yaw !== undefined && yaw !== null && Number.isFinite(Number(yaw))) st.yaw = clamp(Math.round(Number(yaw)), -45, 45);
     if (pitch !== undefined && pitch !== null && Number.isFinite(Number(pitch))) st.pitch = clamp(Math.round(Number(pitch)), 0, 60);
     st.lastSentYaw = st.yaw;
     st.lastSentPitch = st.pitch;
+    if (source && ['doa', 'visual', 'manual', 'state'].includes(source)) {
+      st.lastSource = source;
+      if (source === 'manual') {
+        st.turnYawSynced = true;
+        st.turnHead = { yaw: st.yaw, source: 'manual', visualOverrodeDoa: false };
+      }
+    }
     return { yaw: st.yaw, pitch: st.pitch };
   };
 
@@ -174,6 +311,9 @@ export function createSpeakerGazeController({
     st.pitch = clamp(Math.round(st.pitch + (Number(deltaPitch) || 0)), 8, 45);
     st.lastSentYaw = st.yaw;
     st.lastSentPitch = st.pitch;
+    st.lastSource = 'manual';
+    st.turnYawSynced = true;
+    st.turnHead = { yaw: st.yaw, source: 'manual', visualOverrodeDoa: false };
     moveHead?.({ yaw: st.yaw, pitch: st.pitch, speed: 180, deviceId });
     return { yaw: st.yaw, pitch: st.pitch };
   };
@@ -181,6 +321,9 @@ export function createSpeakerGazeController({
   const resetTarget = (deviceId) => {
     const st = getOrCreate(deviceId);
     st.yaw = 0; st.pitch = clampedDefaultPitch; st.lastSentYaw = 0; st.lastSentPitch = clampedDefaultPitch;
+    st.lastSource = 'manual';
+    st.turnYawSynced = true;
+    st.turnHead = { yaw: 0, source: 'manual', visualOverrodeDoa: false };
     moveHead?.({ yaw: 0, pitch: clampedDefaultPitch, speed: 180, deviceId });
     return { yaw: 0, pitch: clampedDefaultPitch };
   };
@@ -192,6 +335,8 @@ export function createSpeakerGazeController({
     if ((!enabled && !hasExplicitMotion) || !device || device?.conn?.readyState !== 'open') return false;
     const st = getOrCreate(device.id);
     const normState = String(state || '').toLowerCase();
+    const doaControlsYaw = !hasExplicitMotion && isDoaYawActiveForDevice(device);
+    const preserveFirmwareYaw = doaControlsYaw && !st.turnYawSynced && st.lastSource !== 'visual' && st.lastSource !== 'manual';
 
     let desired = null;
     if (hasExplicitMotion) {
@@ -200,89 +345,190 @@ export function createSpeakerGazeController({
         pitch: hasExplicitTilt ? clamp(Math.round(Number(tilt)), 0, 90) : st.pitch,
         speed: 200,
       };
+      st.lastSource = 'manual';
+      st.turnYawSynced = true;
+      st.turnHead = { yaw: desired.yaw, source: 'manual', visualOverrodeDoa: false };
     } else if (normState === 'listening') {
-      desired = { yaw: st.yaw, pitch: st.pitch, speed: 220 };
+      // When firmware DOA controls yaw, send pitch-only (firmware yaw=-9999) so listening
+      // never snaps to a stale yaw or triggers firmware's 1500ms manual-pause blackout.
+      desired = doaControlsYaw
+        ? { pitch: st.pitch, speed: 220 }
+        : { yaw: st.yaw, pitch: st.pitch, speed: 220 };
     } else if (normState === 'thinking') {
       if (st.lastState !== 'thinking') st.thinkingFlip = !st.thinkingFlip;
-      desired = { yaw: clamp(st.yaw + (st.thinkingFlip ? 8 : -8), -45, 45), pitch: clamp(st.pitch + 4, 10, 42), speed: 150 };
+      desired = preserveFirmwareYaw
+        ? { pitch: clamp(st.pitch + 4, 10, 42), speed: 150 }
+        : { yaw: clamp(st.yaw + (st.thinkingFlip ? 8 : -8), -45, 45), pitch: clamp(st.pitch + 4, 10, 42), speed: 150 };
     } else if (normState === 'speaking') {
-      desired = { yaw: st.yaw, pitch: st.pitch, speed: 180 };
+      desired = preserveFirmwareYaw
+        ? { pitch: st.pitch, speed: 180 }
+        : { yaw: st.yaw, pitch: st.pitch, speed: 180 };
     } else if (normState === 'error') {
-      desired = { yaw: st.yaw, pitch: clamp(st.pitch - 4, 8, 42), speed: 160 };
+      desired = preserveFirmwareYaw
+        ? { pitch: clamp(st.pitch - 4, 8, 42), speed: 160 }
+        : { yaw: st.yaw, pitch: clamp(st.pitch - 4, 8, 42), speed: 160 };
     } else if (normState === 'idle' || normState === 'standby') {
       desired = { yaw: 0, pitch: clampedIdlePitch, speed: 120 };
+      st.lastSource = 'state';
     } else {
       return false;
     }
 
-    if (!force && st.lastSentYaw !== null && Math.abs(desired.yaw - st.lastSentYaw) < 2 && Math.abs(desired.pitch - st.lastSentPitch) < 2) {
+    const yawMatches = desired.yaw === undefined || (st.lastSentYaw !== null && Math.abs(desired.yaw - st.lastSentYaw) < 2);
+    const pitchMatches = st.lastSentPitch !== null && Math.abs(desired.pitch - st.lastSentPitch) < 2;
+    if (!force && yawMatches && pitchMatches) {
       st.lastState = normState;
       return false;
     }
 
-    st.lastSentYaw = desired.yaw;
+    if (desired.yaw !== undefined) st.lastSentYaw = desired.yaw;
     st.lastSentPitch = desired.pitch;
     st.lastState = normState;
-    moveHead?.({ yaw: desired.yaw, pitch: desired.pitch, speed: desired.speed, deviceId: device.id });
+    moveHead?.({ ...(desired.yaw !== undefined ? { yaw: desired.yaw } : {}), pitch: desired.pitch, speed: desired.speed, deviceId: device.id });
     return true;
   };
 
-  const trackSpeakerVisually = async (device, { force = false } = {}) => {
+  const trackSpeakerVisually = async (device, { force = false, doaYaw = null, syncDoa = syncDoaStatus } = {}) => {
     const key = String(device?.id || 'default');
     const st = getOrCreate(device?.id);
-    if (!enabled || !visualTrackingEnabled) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'disabled' };
+    const startedAt = Date.now();
+    const recordScan = ({ attempted, found, yaw = null, reason = '', visualOverrodeDoa = false }) => {
+      const entry = {
+        at: Date.now(),
+        attempted: Boolean(attempted),
+        found: Boolean(found),
+        yaw: found && Number.isFinite(Number(yaw)) ? Math.round(Number(yaw)) : null,
+        latencyMs: attempted ? Math.max(0, Date.now() - startedAt) : 0,
+        reason: String(reason || ''),
+        visualOverrodeDoa: Boolean(visualOverrodeDoa),
+      };
+      st.lastVisualScan = entry;
+      st.turnVisualScan = entry;
+      if (visualOverrodeDoa) st.turnVisualOverrodeDoa = true;
+      return entry;
+    };
+
+    if (currentArbitrationMode === 'doa_only') {
+      recordScan({ attempted: false, found: false, reason: 'doa_only' });
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'doa_only' };
+    }
+    const visualAllowed = Boolean(enabled) && (Boolean(visualTrackingEnabled) || runtimeArbitrationOverride);
+    if (!visualAllowed) {
+      recordScan({ attempted: false, found: false, reason: 'disabled' });
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'disabled' };
+    }
     if (!device || device?.conn?.readyState !== 'open' || !device.mcpSupported) {
+      recordScan({ attempted: false, found: false, reason: 'device_unavailable' });
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_unavailable' };
     }
     const hasSilentCapture = typeof setCameraStream === 'function';
     if ((!hasSilentCapture && typeof requestMcpPhoto !== 'function') || typeof waitForFrame !== 'function') {
+      recordScan({ attempted: false, found: false, reason: 'capture_unavailable' });
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_unavailable' };
     }
-    if (st.scanning) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'scan_in_progress' };
+    if (st.scanning) {
+      return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'scan_in_progress' };
+    }
 
     const nowMs = Date.now();
     if (!force && st.lastVisualScanAt > 0 && nowMs - st.lastVisualScanAt < scanCooldownMs) {
+      recordScan({ attempted: false, found: false, reason: 'cooldown' });
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'cooldown' };
     }
 
     st.scanning = true;
     st.lastVisualScanAt = nowMs;
     let startedSilentStream = false;
+    let liveDoaTurnedThisTurn = false;
     try {
+      if (currentArbitrationMode === 'doa_then_visual') {
+        if (doaYaw !== null && doaYaw !== undefined && Number.isFinite(Number(doaYaw))) {
+          recordDoaYaw(key, doaYaw, { at: nowMs, turned: true });
+          liveDoaTurnedThisTurn = true;
+        } else if (typeof syncDoa === 'function') {
+          try {
+            const liveDoa = await syncDoa(device);
+            if (device?.conn?.readyState !== 'open' || devices.get(key) !== st) {
+              return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_disconnected' };
+            }
+            if (liveDoa?.active && liveDoa.yaw !== null && liveDoa.yaw !== undefined && Number.isFinite(Number(liveDoa.yaw))) {
+              const turned = Boolean(liveDoa.turned);
+              if (turned) {
+                recordDoaYaw(key, liveDoa.yaw, { at: Date.now(), turned: true });
+                liveDoaTurnedThisTurn = true;
+              } else {
+                // DOA did not turn on this utterance; align camera base yaw to physical servo pose (e.g. 0 after idle).
+                st.yaw = st.lastSentYaw !== null ? clamp(Math.round(st.lastSentYaw), -45, 45) : 0;
+              }
+            }
+          } catch { /* best-effort live DOA sync */ }
+        }
+      }
+
       if (hasSilentCapture) {
         const alreadyStreaming = Boolean(typeof isCameraStreaming === 'function' && isCameraStreaming());
         if (!alreadyStreaming) {
           const ctrlRes = await setCameraStream({ enabled: true, intervalMs: 300, quality: 30, maxDurationSec: 10, deviceId: device.id });
           if (ctrlRes === false || ctrlRes?.ok === false || ctrlRes?.deviceCount === 0) {
+            recordScan({ attempted: true, found: false, reason: 'capture_rejected' });
             return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
           }
           startedSilentStream = true;
         }
       } else if ((await requestMcpPhoto(device, 'Locate speaker face for gaze alignment.')) === false) {
+        recordScan({ attempted: true, found: false, reason: 'capture_rejected' });
         return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
       }
       const jpeg = extractJpegFromFrameResult(await waitForFrame(nowMs, { seconds: 5, maxFrames: 1, timeoutMs: scanTimeoutMs, deviceId: device?.id || '' }));
-      if (!jpeg) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_frame' };
+      if (!jpeg) {
+        recordScan({ attempted: true, found: false, reason: 'no_frame' });
+        return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_frame' };
+      }
 
       const rgb = await decodeJpeg(jpeg, { width: 64, height: 48 });
-      if (!rgb) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'decode_failed' };
+      if (!rgb) {
+        recordScan({ attempted: true, found: false, reason: 'decode_failed' });
+        return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'decode_failed' };
+      }
 
       if (device?.conn?.readyState !== 'open' || devices.get(key) !== st) {
         return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_disconnected' };
       }
 
       const gaze = estimateSpeakerGazeFromRgb(rgb, 64, 48, { yaw: st.yaw, pitch: st.pitch });
-      if (!gaze.found) return { ok: true, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_face' };
+      if (!gaze.found) {
+        // Never snap back to 0 deg when face is not found — preserve DOA or prior yaw.
+        recordScan({ attempted: true, found: false, reason: 'no_face' });
+        return { ok: true, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_face' };
+      }
+
+      const hadActiveDoa = currentArbitrationMode === 'doa_then_visual'
+        && (liveDoaTurnedThisTurn || st.lastSource === 'doa');
+      const yawDeltaFromCurrent = Math.abs(gaze.yaw - st.yaw);
+      const pitchDeltaFromCurrent = Math.abs(gaze.pitch - st.pitch);
+
+      if (hadActiveDoa && yawDeltaFromCurrent < minVisualOverrideDeltaDeg && pitchDeltaFromCurrent < 4) {
+        recordScan({ attempted: true, found: true, yaw: gaze.yaw, reason: 'within_doa_deadband', visualOverrodeDoa: false });
+        return { ok: true, found: true, yaw: st.yaw, pitch: st.pitch, reason: 'within_doa_deadband', visualOverrodeDoa: false };
+      }
 
       st.yaw = gaze.yaw; st.pitch = gaze.pitch;
       if (!force && (st.lastState === 'idle' || st.lastState === 'standby')) {
+        recordScan({ attempted: true, found: true, yaw: gaze.yaw, reason: 'deferred_idle', visualOverrodeDoa: false });
         return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch, deferred: true };
       }
+      const visualOverrodeDoa = Boolean(hadActiveDoa && yawDeltaFromCurrent >= minVisualOverrideDeltaDeg);
+      if (visualOverrodeDoa) st.visualOverrideCount += 1;
+      st.lastSource = 'visual';
+      st.turnYawSynced = true;
+      st.turnHead = { yaw: gaze.yaw, source: 'visual', visualOverrodeDoa };
       st.lastSentYaw = gaze.yaw; st.lastSentPitch = gaze.pitch;
+      recordScan({ attempted: true, found: true, yaw: gaze.yaw, reason: visualOverrodeDoa ? 'visual_override_doa' : 'ok', visualOverrodeDoa });
       moveHead?.({ yaw: gaze.yaw, pitch: gaze.pitch, speed: 180, deviceId: device.id });
-      return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch };
+      return { ok: true, found: true, yaw: gaze.yaw, pitch: gaze.pitch, source: 'visual', visualOverrodeDoa };
     } catch (err) {
       logger?.warn?.('[speaker-gaze] visual tracking failed:', err?.message || err);
+      recordScan({ attempted: true, found: false, reason: 'error' });
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'error' };
     } finally {
       if (startedSilentStream && typeof setCameraStream === 'function') {
@@ -295,6 +541,26 @@ export function createSpeakerGazeController({
     }
   };
 
+  const scheduleTurnVisualTrack = (device, { delayMs = 0, shouldStillRun = null, syncDoa = syncDoaStatus } = {}) => {
+    if (!device || currentArbitrationMode === 'doa_only') return false;
+    const st = getOrCreate(device.id);
+    cancelLeadTimer(st);
+    const waitMs = currentArbitrationMode === 'doa_then_visual' ? Math.max(0, Math.round(Number(delayMs) || 0)) : 0;
+    const runNow = () => {
+      st.pendingLeadTimer = null;
+      if (device?.conn?.readyState !== 'open' || devices.get(String(device.id || 'default')) !== st) return;
+      if (typeof shouldStillRun === 'function' && !shouldStillRun()) return;
+      void trackSpeakerVisually(device, { syncDoa });
+    };
+    if (waitMs <= 0) {
+      runNow();
+      return true;
+    }
+    st.pendingLeadTimer = setTimeout(runNow, waitMs);
+    st.pendingLeadTimer.unref?.();
+    return true;
+  };
+
   return {
     getTarget,
     setTarget,
@@ -302,6 +568,17 @@ export function createSpeakerGazeController({
     resetTarget,
     applyStatePosture,
     trackSpeakerVisually,
-    clearDevice: (deviceId) => devices.delete(String(deviceId || 'default')),
+    scheduleTurnVisualTrack,
+    getArbitrationMode,
+    setArbitrationMode,
+    recordDoaYaw,
+    beginTurn,
+    getDeviceTelemetry,
+    getTurnSnapshot,
+    clearDevice: (deviceId) => {
+      const key = String(deviceId || 'default');
+      cancelLeadTimer(devices.get(key));
+      devices.delete(key);
+    },
   };
 }

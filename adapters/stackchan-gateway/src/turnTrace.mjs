@@ -261,11 +261,72 @@ export function rmsToDbfs(rms) {
   return Math.round(20 * Math.log10(Math.min(1, n)) * 10) / 10;
 }
 
+const VALID_GROUND_TRUTH = new Set(['left', 'center', 'right', 'tv_noise', 'family_chat']);
+const VALID_GAZE_SOURCES = new Set(['doa', 'visual', 'manual', 'state']);
+const VALID_GAZE_MODES = new Set(['doa_then_visual', 'doa_only', 'visual_only']);
+
+function toNonNegIntOrNull(raw) {
+  const n = toFiniteNumberOrNull(raw);
+  return n === null ? null : Math.max(0, n);
+}
+
+function normalizeCompactDoa(raw, clip) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const available = Boolean(raw.available);
+  if (!available) {
+    const reason = clip(raw.reason, 40);
+    return { available: false, ...(reason ? { reason } : {}) };
+  }
+  const turns = toNonNegIntOrNull(raw.turns);
+  const deltaTurns = toNonNegIntOrNull(raw.deltaTurns);
+  const noiseFloor = toNonNegIntOrNull(raw.noiseFloor ?? raw.noise_floor);
+  return {
+    available: true,
+    enabled: Boolean(raw.enabled),
+    invert: Boolean(raw.invert),
+    cooldownMs: toNonNegIntOrNull(raw.cooldownMs ?? raw.cooldown_ms),
+    yaw: toFiniteNumberOrNull(raw.yaw),
+    lag: toFiniteNumberOrNull(raw.lag, 2),
+    ildDb: toFiniteNumberOrNull(raw.ildDb ?? raw.ild_db, 1),
+    ncc: toFiniteNumberOrNull(raw.ncc, 2),
+    mic1Rms: toNonNegIntOrNull(raw.mic1Rms ?? raw.mic1_rms),
+    mic2Rms: toNonNegIntOrNull(raw.mic2Rms ?? raw.mic2_rms),
+    ...(noiseFloor !== null ? { noiseFloor } : {}),
+    updates: toNonNegIntOrNull(raw.updates),
+    deltaUpdates: toNonNegIntOrNull(raw.deltaUpdates),
+    ...(turns !== null ? { turns } : {}),
+    ...(deltaTurns !== null ? { deltaTurns } : {}),
+    turnTriggered: Boolean(raw.turnTriggered),
+  };
+}
+
+function normalizeCompactGaze(raw, clip) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const visualReason = clip(raw.visualReason, 40);
+  const rawMode = clip(raw.arbitrationMode, 32).toLowerCase();
+  const rawSource = clip(raw.source, 24).toLowerCase();
+  return {
+    arbitrationMode: VALID_GAZE_MODES.has(rawMode) ? rawMode : '',
+    visualAttempted: Boolean(raw.visualAttempted),
+    visualFound: Boolean(raw.visualFound),
+    visualYaw: toFiniteNumberOrNull(raw.visualYaw),
+    visualLatencyMs: toNonNegIntOrNull(raw.visualLatencyMs),
+    ...(visualReason ? { visualReason } : {}),
+    finalYaw: toFiniteNumberOrNull(raw.finalYaw),
+    source: VALID_GAZE_SOURCES.has(rawSource) ? rawSource : 'state',
+    visualOverrodeDoa: Boolean(raw.visualOverrodeDoa),
+  };
+}
+
 export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
   const clip = (s, maxLen = 600) => String(s || '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
   const peakRmsDb = raw.audio?.peakRmsDb !== undefined
     ? toFiniteNumberOrNull(raw.audio.peakRmsDb, 1)
     : rmsToDbfs(raw.audio?.peakRms);
+  const doa = normalizeCompactDoa(raw.doa, clip);
+  const gaze = normalizeCompactGaze(raw.gaze, clip);
+  const rawGt = clip(raw.groundTruth, 24).toLowerCase();
+  const groundTruth = VALID_GROUND_TRUTH.has(rawGt) ? rawGt : '';
   return {
     ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
     turnId: clip(raw.turnId, 80),
@@ -296,6 +357,9 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
       spoken: clip(raw.agent?.spoken, 600),
       toolCalls: toFiniteNumberOrNull(raw.agent?.toolCalls) ?? 0,
     },
+    ...(groundTruth ? { groundTruth } : {}),
+    ...(doa ? { doa } : {}),
+    ...(gaze ? { gaze } : {}),
   };
 }
 

@@ -80,7 +80,7 @@ export function createGatewayAsrTurnHandler({
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
   speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
-  listenMode = null, ambientGate = null, turnTrace = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient,
+  listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient,
   werewolf, unbindWerewolf, homework = null, musicPlayer = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
@@ -507,13 +507,12 @@ export function createGatewayAsrTurnHandler({
       }
 
       const peakRmsDb = rmsToDbfs(lastDiagnostics?.peakVadRms);
-      const logTrace = (decision, decisionReason = '', agent = null) => turnTrace?.record?.({
-        turnId: currentTurnId, sessionId: currentTurnSessionId, deviceId: device.id,
-        listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
+      const recordTrace = (baseRecord) => (doaTelemetry ? doaTelemetry.recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze, hardwareCtrl }) : turnTrace?.record?.(baseRecord));
+      const logTrace = (decision, decisionReason = '', agent = null) => recordTrace({
+        turnId: currentTurnId, sessionId: currentTurnSessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
         audio: { durationMs: asrTurnSummary?.audioDurationMs ?? (wavLen > 0 ? Math.round((wavLen / 32000) * 1000) : null), vadMethod: lastDiagnostics?.lastVadMethod || '', peakRmsDb },
         speaker: { name: speakerMatch?.speakerName || '', score: speakerMatch?.score ?? null, minScore: speakerMatch?.minScore ?? null, gatePolicy: speakerProfiles?.getStatus?.()?.gatePolicy || '' },
-        asr: { transcript, mergedPrefix: savedPrefix, reason: asrTurnSummary?.reason || '' },
-        decision, decisionReason, ...(agent ? { agent } : {}),
+        asr: { transcript, mergedPrefix: savedPrefix, reason: asrTurnSummary?.reason || '' }, decision, decisionReason, ...(agent ? { agent } : {}),
       });
       const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
       if (isNoiseOrEmpty && savedPrefix) {
