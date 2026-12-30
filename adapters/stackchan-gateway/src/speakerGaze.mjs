@@ -132,6 +132,8 @@ export function createSpeakerGazeController({
   isCameraStreaming = null,
   waitForFrame = null,
   decodeJpeg = decodeJpegToRgb,
+  isDeviceDoaActive = null,
+  syncDoaStatus = null,
   enabled = true,
   visualTrackingEnabled = true,
   arbitrationMode = null,
@@ -154,21 +156,32 @@ export function createSpeakerGazeController({
   let runtimeArbitrationOverride = Boolean(initialExplicitMode);
   const devices = new Map();
 
+  const makeDefaultState = () => ({
+    yaw: 0, pitch: clampedDefaultPitch, lastSentYaw: null, lastSentPitch: null,
+    lastState: '', thinkingFlip: false, lastVisualScanAt: 0, scanning: false,
+    lastSource: 'state', lastDoaYaw: null, lastDoaAt: 0,
+    lastVisualScan: null, turnVisualScan: null, turnVisualOverrodeDoa: false,
+    turnHead: null, turnYawSynced: false,
+    turnStartedAt: 0, visualOverrideCount: 0, pendingLeadTimer: null,
+  });
+
   const getOrCreate = (deviceId) => {
     const key = String(deviceId || 'default');
     let state = devices.get(key);
     if (!state) {
-      state = {
-        yaw: 0, pitch: clampedDefaultPitch, lastSentYaw: null, lastSentPitch: null,
-        lastState: '', thinkingFlip: false, lastVisualScanAt: 0, scanning: false,
-        lastSource: 'state', lastDoaYaw: null, lastDoaAt: 0,
-        lastVisualScan: null, turnVisualScan: null, turnVisualOverrodeDoa: false,
-        turnStartedAt: 0, visualOverrideCount: 0, pendingLeadTimer: null,
-      };
+      state = makeDefaultState();
       devices.set(key, state);
     }
     return state;
   };
+
+  const peekState = (deviceId) => devices.get(String(deviceId || 'default')) || makeDefaultState();
+
+  const isDoaYawActiveForDevice = (device) => (
+    currentArbitrationMode !== 'visual_only'
+    && typeof isDeviceDoaActive === 'function'
+    && Boolean(isDeviceDoaActive(device))
+  );
 
   const cancelLeadTimer = (st) => {
     if (st?.pendingLeadTimer) {
@@ -192,17 +205,21 @@ export function createSpeakerGazeController({
     return { ok: true, arbitrationMode: currentArbitrationMode };
   };
 
-  const recordDoaYaw = (deviceId, rawYaw, { at = Date.now(), turned = true } = {}) => {
+  const recordDoaYaw = (deviceId, rawYaw, { at = Date.now(), turned = true, applyToPose = true } = {}) => {
     const parsedYaw = parseFiniteOr(rawYaw, null);
     if (parsedYaw === null) return null;
     const st = getOrCreate(deviceId);
     const clampedYaw = clamp(Math.round(parsedYaw), -45, 45);
     st.lastDoaYaw = clampedYaw;
     st.lastDoaAt = Number.isFinite(Number(at)) ? Number(at) : Date.now();
-    if (turned && currentArbitrationMode !== 'visual_only') {
+    if (turned && applyToPose && currentArbitrationMode !== 'visual_only') {
       st.yaw = clampedYaw;
       st.lastSentYaw = clampedYaw;
       st.lastSource = 'doa';
+      st.turnYawSynced = true;
+      if (!st.turnHead || (st.turnHead.source !== 'visual' && st.turnHead.source !== 'manual')) {
+        st.turnHead = { yaw: clampedYaw, source: 'doa', visualOverrodeDoa: false };
+      }
     }
     return { yaw: st.yaw, lastDoaYaw: st.lastDoaYaw, lastSource: st.lastSource };
   };
@@ -213,10 +230,12 @@ export function createSpeakerGazeController({
     st.turnStartedAt = Date.now();
     st.turnVisualScan = null;
     st.turnVisualOverrodeDoa = false;
+    st.turnHead = null;
+    st.turnYawSynced = false;
   };
 
   const getTarget = (deviceId) => {
-    const st = getOrCreate(deviceId);
+    const st = peekState(deviceId);
     return {
       yaw: st.yaw,
       pitch: st.pitch,
@@ -229,7 +248,7 @@ export function createSpeakerGazeController({
     };
   };
 
-  const buildSnapshot = (st, visualSlot, overrodeFlag) => ({
+  const buildSnapshot = (st, visualSlot, overrodeFlag, headOverride = null) => ({
     arbitrationMode: currentArbitrationMode,
     visualOverrideCount: st.visualOverrideCount,
     visual: visualSlot
@@ -247,21 +266,27 @@ export function createSpeakerGazeController({
         latencyMs: null,
         reason: currentArbitrationMode === 'doa_only' ? 'doa_only' : 'not_run',
       },
-    finalHead: {
-      yaw: st.yaw,
-      source: st.lastSource,
-      visualOverrodeDoa: Boolean(overrodeFlag),
-    },
+    finalHead: headOverride
+      ? {
+        yaw: headOverride.yaw,
+        source: headOverride.source,
+        visualOverrodeDoa: Boolean(headOverride.visualOverrodeDoa || overrodeFlag),
+      }
+      : {
+        yaw: st.yaw,
+        source: st.lastSource,
+        visualOverrodeDoa: Boolean(overrodeFlag),
+      },
   });
 
   const getDeviceTelemetry = (deviceId) => {
-    const st = getOrCreate(deviceId);
+    const st = peekState(deviceId);
     return buildSnapshot(st, st.lastVisualScan, st.lastVisualScan?.visualOverrodeDoa);
   };
 
   const getTurnSnapshot = (deviceId) => {
-    const st = getOrCreate(deviceId);
-    return buildSnapshot(st, st.turnVisualScan, st.turnVisualOverrodeDoa);
+    const st = peekState(deviceId);
+    return buildSnapshot(st, st.turnVisualScan, st.turnVisualOverrodeDoa, st.turnHead);
   };
 
   const setTarget = (deviceId, { yaw, pitch, source = '' } = {}) => {
@@ -270,7 +295,13 @@ export function createSpeakerGazeController({
     if (pitch !== undefined && pitch !== null && Number.isFinite(Number(pitch))) st.pitch = clamp(Math.round(Number(pitch)), 0, 60);
     st.lastSentYaw = st.yaw;
     st.lastSentPitch = st.pitch;
-    if (source && ['doa', 'visual', 'manual', 'state'].includes(source)) st.lastSource = source;
+    if (source && ['doa', 'visual', 'manual', 'state'].includes(source)) {
+      st.lastSource = source;
+      if (source === 'manual') {
+        st.turnYawSynced = true;
+        st.turnHead = { yaw: st.yaw, source: 'manual', visualOverrodeDoa: false };
+      }
+    }
     return { yaw: st.yaw, pitch: st.pitch };
   };
 
@@ -281,6 +312,8 @@ export function createSpeakerGazeController({
     st.lastSentYaw = st.yaw;
     st.lastSentPitch = st.pitch;
     st.lastSource = 'manual';
+    st.turnYawSynced = true;
+    st.turnHead = { yaw: st.yaw, source: 'manual', visualOverrodeDoa: false };
     moveHead?.({ yaw: st.yaw, pitch: st.pitch, speed: 180, deviceId });
     return { yaw: st.yaw, pitch: st.pitch };
   };
@@ -289,6 +322,8 @@ export function createSpeakerGazeController({
     const st = getOrCreate(deviceId);
     st.yaw = 0; st.pitch = clampedDefaultPitch; st.lastSentYaw = 0; st.lastSentPitch = clampedDefaultPitch;
     st.lastSource = 'manual';
+    st.turnYawSynced = true;
+    st.turnHead = { yaw: 0, source: 'manual', visualOverrodeDoa: false };
     moveHead?.({ yaw: 0, pitch: clampedDefaultPitch, speed: 180, deviceId });
     return { yaw: 0, pitch: clampedDefaultPitch };
   };
@@ -300,6 +335,8 @@ export function createSpeakerGazeController({
     if ((!enabled && !hasExplicitMotion) || !device || device?.conn?.readyState !== 'open') return false;
     const st = getOrCreate(device.id);
     const normState = String(state || '').toLowerCase();
+    const doaControlsYaw = !hasExplicitMotion && isDoaYawActiveForDevice(device);
+    const preserveFirmwareYaw = doaControlsYaw && !st.turnYawSynced && st.lastSource !== 'visual' && st.lastSource !== 'manual';
 
     let desired = null;
     if (hasExplicitMotion) {
@@ -309,15 +346,27 @@ export function createSpeakerGazeController({
         speed: 200,
       };
       st.lastSource = 'manual';
+      st.turnYawSynced = true;
+      st.turnHead = { yaw: desired.yaw, source: 'manual', visualOverrodeDoa: false };
     } else if (normState === 'listening') {
-      desired = { yaw: st.yaw, pitch: st.pitch, speed: 220 };
+      // When firmware DOA controls yaw, send pitch-only (firmware yaw=-9999) so listening
+      // never snaps to a stale yaw or triggers firmware's 1500ms manual-pause blackout.
+      desired = doaControlsYaw
+        ? { pitch: st.pitch, speed: 220 }
+        : { yaw: st.yaw, pitch: st.pitch, speed: 220 };
     } else if (normState === 'thinking') {
       if (st.lastState !== 'thinking') st.thinkingFlip = !st.thinkingFlip;
-      desired = { yaw: clamp(st.yaw + (st.thinkingFlip ? 8 : -8), -45, 45), pitch: clamp(st.pitch + 4, 10, 42), speed: 150 };
+      desired = preserveFirmwareYaw
+        ? { pitch: clamp(st.pitch + 4, 10, 42), speed: 150 }
+        : { yaw: clamp(st.yaw + (st.thinkingFlip ? 8 : -8), -45, 45), pitch: clamp(st.pitch + 4, 10, 42), speed: 150 };
     } else if (normState === 'speaking') {
-      desired = { yaw: st.yaw, pitch: st.pitch, speed: 180 };
+      desired = preserveFirmwareYaw
+        ? { pitch: st.pitch, speed: 180 }
+        : { yaw: st.yaw, pitch: st.pitch, speed: 180 };
     } else if (normState === 'error') {
-      desired = { yaw: st.yaw, pitch: clamp(st.pitch - 4, 8, 42), speed: 160 };
+      desired = preserveFirmwareYaw
+        ? { pitch: clamp(st.pitch - 4, 8, 42), speed: 160 }
+        : { yaw: st.yaw, pitch: clamp(st.pitch - 4, 8, 42), speed: 160 };
     } else if (normState === 'idle' || normState === 'standby') {
       desired = { yaw: 0, pitch: clampedIdlePitch, speed: 120 };
       st.lastSource = 'state';
@@ -325,19 +374,21 @@ export function createSpeakerGazeController({
       return false;
     }
 
-    if (!force && st.lastSentYaw !== null && Math.abs(desired.yaw - st.lastSentYaw) < 2 && Math.abs(desired.pitch - st.lastSentPitch) < 2) {
+    const yawMatches = desired.yaw === undefined || (st.lastSentYaw !== null && Math.abs(desired.yaw - st.lastSentYaw) < 2);
+    const pitchMatches = st.lastSentPitch !== null && Math.abs(desired.pitch - st.lastSentPitch) < 2;
+    if (!force && yawMatches && pitchMatches) {
       st.lastState = normState;
       return false;
     }
 
-    st.lastSentYaw = desired.yaw;
+    if (desired.yaw !== undefined) st.lastSentYaw = desired.yaw;
     st.lastSentPitch = desired.pitch;
     st.lastState = normState;
-    moveHead?.({ yaw: desired.yaw, pitch: desired.pitch, speed: desired.speed, deviceId: device.id });
+    moveHead?.({ ...(desired.yaw !== undefined ? { yaw: desired.yaw } : {}), pitch: desired.pitch, speed: desired.speed, deviceId: device.id });
     return true;
   };
 
-  const trackSpeakerVisually = async (device, { force = false, doaYaw = null } = {}) => {
+  const trackSpeakerVisually = async (device, { force = false, doaYaw = null, syncDoa = syncDoaStatus } = {}) => {
     const key = String(device?.id || 'default');
     const st = getOrCreate(device?.id);
     const startedAt = Date.now();
@@ -385,14 +436,35 @@ export function createSpeakerGazeController({
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'cooldown' };
     }
 
-    if (doaYaw !== null && doaYaw !== undefined && Number.isFinite(Number(doaYaw)) && currentArbitrationMode === 'doa_then_visual') {
-      recordDoaYaw(key, doaYaw, { at: nowMs, turned: true });
-    }
-
     st.scanning = true;
     st.lastVisualScanAt = nowMs;
     let startedSilentStream = false;
+    let liveDoaTurnedThisTurn = false;
     try {
+      if (currentArbitrationMode === 'doa_then_visual') {
+        if (doaYaw !== null && doaYaw !== undefined && Number.isFinite(Number(doaYaw))) {
+          recordDoaYaw(key, doaYaw, { at: nowMs, turned: true });
+          liveDoaTurnedThisTurn = true;
+        } else if (typeof syncDoa === 'function') {
+          try {
+            const liveDoa = await syncDoa(device);
+            if (device?.conn?.readyState !== 'open' || devices.get(key) !== st) {
+              return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_disconnected' };
+            }
+            if (liveDoa?.active && liveDoa.yaw !== null && liveDoa.yaw !== undefined && Number.isFinite(Number(liveDoa.yaw))) {
+              const turned = Boolean(liveDoa.turned);
+              if (turned) {
+                recordDoaYaw(key, liveDoa.yaw, { at: Date.now(), turned: true });
+                liveDoaTurnedThisTurn = true;
+              } else {
+                // DOA did not turn on this utterance; align camera base yaw to physical servo pose (e.g. 0 after idle).
+                st.yaw = st.lastSentYaw !== null ? clamp(Math.round(st.lastSentYaw), -45, 45) : 0;
+              }
+            }
+          } catch { /* best-effort live DOA sync */ }
+        }
+      }
+
       if (hasSilentCapture) {
         const alreadyStreaming = Boolean(typeof isCameraStreaming === 'function' && isCameraStreaming());
         if (!alreadyStreaming) {
@@ -431,7 +503,7 @@ export function createSpeakerGazeController({
       }
 
       const hadActiveDoa = currentArbitrationMode === 'doa_then_visual'
-        && (st.lastSource === 'doa' || (st.lastDoaYaw !== null && (Date.now() - st.lastDoaAt) < 30_000));
+        && (liveDoaTurnedThisTurn || st.lastSource === 'doa');
       const yawDeltaFromCurrent = Math.abs(gaze.yaw - st.yaw);
       const pitchDeltaFromCurrent = Math.abs(gaze.pitch - st.pitch);
 
@@ -448,6 +520,8 @@ export function createSpeakerGazeController({
       const visualOverrodeDoa = Boolean(hadActiveDoa && yawDeltaFromCurrent >= minVisualOverrideDeltaDeg);
       if (visualOverrodeDoa) st.visualOverrideCount += 1;
       st.lastSource = 'visual';
+      st.turnYawSynced = true;
+      st.turnHead = { yaw: gaze.yaw, source: 'visual', visualOverrodeDoa };
       st.lastSentYaw = gaze.yaw; st.lastSentPitch = gaze.pitch;
       recordScan({ attempted: true, found: true, yaw: gaze.yaw, reason: visualOverrodeDoa ? 'visual_override_doa' : 'ok', visualOverrodeDoa });
       moveHead?.({ yaw: gaze.yaw, pitch: gaze.pitch, speed: 180, deviceId: device.id });
@@ -467,7 +541,7 @@ export function createSpeakerGazeController({
     }
   };
 
-  const scheduleTurnVisualTrack = (device, { delayMs = 0, shouldStillRun = null } = {}) => {
+  const scheduleTurnVisualTrack = (device, { delayMs = 0, shouldStillRun = null, syncDoa = syncDoaStatus } = {}) => {
     if (!device || currentArbitrationMode === 'doa_only') return false;
     const st = getOrCreate(device.id);
     cancelLeadTimer(st);
@@ -476,7 +550,7 @@ export function createSpeakerGazeController({
       st.pendingLeadTimer = null;
       if (device?.conn?.readyState !== 'open' || devices.get(String(device.id || 'default')) !== st) return;
       if (typeof shouldStillRun === 'function' && !shouldStillRun()) return;
-      void trackSpeakerVisually(device);
+      void trackSpeakerVisually(device, { syncDoa });
     };
     if (waitMs <= 0) {
       runNow();

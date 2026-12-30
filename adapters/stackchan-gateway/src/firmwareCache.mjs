@@ -18,13 +18,15 @@ function sanitizeCommitSha(raw) {
   return COMMIT_SHA_RE.test(clean) ? clean : '';
 }
 
+const FORBIDDEN_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+
 function sanitizeEnabledPatches(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = {};
   let count = 0;
   for (const [k, v] of Object.entries(raw)) {
     if (count >= 64) break;
-    if (!PATCH_KEY_RE.test(k) || typeof v !== 'boolean') continue;
+    if (!PATCH_KEY_RE.test(k) || FORBIDDEN_PATCH_KEYS.has(k) || typeof v !== 'boolean') continue;
     out[k] = v;
     count += 1;
   }

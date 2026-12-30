@@ -79,6 +79,9 @@ export async function applyDeviceDoaTracking({
 } = {}) {
   const parsedEnabled = parseOptionalBool(enabled);
   const parsedInvert = parseOptionalBool(invert);
+  if (cooldownMs !== undefined && cooldown_ms !== undefined && !parseOptionalCooldownMs(cooldown_ms).valid) {
+    return { ok: false, error: 'cooldownMs must be a finite number.' };
+  }
   const parsedCooldown = parseOptionalCooldownMs(cooldownMs !== undefined ? cooldownMs : cooldown_ms);
   if (!parsedEnabled.valid) return { ok: false, error: 'enabled must be a boolean.' };
   if (!parsedInvert.valid) return { ok: false, error: 'invert must be a boolean.' };
@@ -110,13 +113,18 @@ export async function applyDeviceDoaTracking({
       baseEnabled = current.enabled;
       baseInvert = current.invert;
       baseCooldownMs = current.cooldownMs;
-    } else if (current.reason === 'unsupported' || current.reason === 'device_disconnected') {
+    } else if (
+      current.reason === 'unsupported'
+      || current.reason === 'device_disconnected'
+      || current.reason === 'aborted'
+      || !fallbackConfig?.available
+    ) {
       return {
         ok: false,
         available: false,
         unsupported: current.reason === 'unsupported',
         reason: current.reason,
-        error: current.error,
+        error: current.error || 'Unable to read current DOA configuration before partial update.',
       };
     }
   }
@@ -213,27 +221,18 @@ export function createDoaControlHandler({
       }
       const targets = resolveTargets(cleanId);
       const targetDev = targets[0] || null;
-      const sample = targetDev
-        ? await doaTelemetry.probeDevice(targetDev, {
-          hardwareCtrl,
-          speakerGaze,
-          trigger: 'mark',
-          groundTruth,
-          listenState: listenMode?.getState?.(targetDev.id)?.mode || 'ambient',
-          turnTrace,
-          force: true,
-        })
-        : doaTelemetry.record({
-          deviceId: cleanId || 'default',
-          trigger: 'mark',
-          groundTruth,
-          turnDecision: 'doa_mark',
-          listenState: listenMode?.getState?.(cleanId || 'default')?.mode || 'ambient',
-          arbitrationMode: speakerGaze?.getArbitrationMode?.() || DEFAULT_GAZE_ARBITRATION_MODE,
-          doa: { available: false, reason: 'device_disconnected' },
-          visual: { attempted: false, found: false, yaw: null, latencyMs: null, reason: 'device_disconnected' },
-          finalHead: { yaw: speakerGaze?.getTarget?.(cleanId || 'default')?.yaw ?? 0, source: 'state', visualOverrodeDoa: false },
-        });
+      if (!targetDev) {
+        return { ok: false, error: cleanId ? `Device not connected: ${cleanId}` : 'No connected StackChan devices.' };
+      }
+      const sample = await doaTelemetry.probeDevice(targetDev, {
+        hardwareCtrl,
+        speakerGaze,
+        trigger: 'mark',
+        groundTruth,
+        listenState: listenMode?.getState?.(targetDev.id)?.mode || 'ambient',
+        turnTrace,
+        force: true,
+      });
       return { ok: true, action: 'mark', sample, summary: doaTelemetry.getSummary(cleanId) };
     }
 
@@ -248,34 +247,37 @@ export function createDoaControlHandler({
       return { ok: false, error: 'Provide arbitrationMode, enabled/invert/cooldownMs, or action (mark/reset/probe).' };
     }
 
-    let nextMode = speakerGaze?.getArbitrationMode?.() || DEFAULT_GAZE_ARBITRATION_MODE;
+    const prevMode = speakerGaze?.getArbitrationMode?.() || DEFAULT_GAZE_ARBITRATION_MODE;
+    let validatedMode = prevMode;
     if (hasArb) {
       const normalizedMode = normalizeGazeArbitrationMode(body.arbitrationMode);
       if (!normalizedMode) {
         return { ok: false, error: `arbitrationMode must be one of: ${GAZE_ARBITRATION_MODES.join(', ')}` };
       }
-      speakerGaze?.setArbitrationMode?.(normalizedMode);
-      onArbitrationModeChange?.(normalizedMode);
-      nextMode = normalizedMode;
+      validatedMode = normalizedMode;
     }
 
-    const targets = resolveTargets(cleanId);
-    const shouldAutoSyncDoa = hasArb && !hasDoaParams && body.syncDeviceDoa !== false;
-    const effectiveEnabled = body.enabled !== undefined
-      ? body.enabled
-      : (shouldAutoSyncDoa ? (nextMode !== 'visual_only') : undefined);
+    const chkSync = parseOptionalBool(body.syncDeviceDoa);
+    if (!chkSync.valid) return { ok: false, error: 'syncDeviceDoa must be a boolean.' };
 
+    const targets = resolveTargets(cleanId);
     if (hasDoaParams) {
       const chkEnabled = parseOptionalBool(body.enabled);
       const chkInvert = parseOptionalBool(body.invert);
       const chkCd = parseOptionalCooldownMs(body.cooldownMs !== undefined ? body.cooldownMs : body.cooldown_ms);
+      const chkCdAlt = body.cooldownMs !== undefined && body.cooldown_ms !== undefined ? parseOptionalCooldownMs(body.cooldown_ms) : { valid: true };
       if (!chkEnabled.valid) return { ok: false, error: 'enabled must be a boolean.' };
       if (!chkInvert.valid) return { ok: false, error: 'invert must be a boolean.' };
-      if (!chkCd.valid) return { ok: false, error: 'cooldownMs must be a finite number.' };
+      if (!chkCd.valid || !chkCdAlt.valid) return { ok: false, error: 'cooldownMs must be a finite number.' };
       if (targets.length === 0) {
         return { ok: false, error: cleanId ? `Device not connected: ${cleanId}` : 'No connected StackChan devices.' };
       }
     }
+
+    const shouldAutoSyncDoa = hasArb && !hasDoaParams && chkSync.value !== false;
+    const effectiveEnabled = body.enabled !== undefined
+      ? body.enabled
+      : (shouldAutoSyncDoa ? (validatedMode !== 'visual_only') : undefined);
 
     const results = [];
     if (hasDoaParams || (shouldAutoSyncDoa && targets.length > 0)) {
@@ -298,7 +300,7 @@ export function createDoaControlHandler({
       const firstErr = results[0] || { error: 'Failed to update DOA tracking.' };
       return {
         ok: false,
-        arbitrationMode: nextMode,
+        arbitrationMode: prevMode,
         available: Boolean(firstErr.available),
         unsupported: Boolean(firstErr.unsupported),
         reason: firstErr.reason || 'error',
@@ -307,9 +309,14 @@ export function createDoaControlHandler({
       };
     }
 
+    if (hasArb) {
+      speakerGaze?.setArbitrationMode?.(validatedMode);
+      onArbitrationModeChange?.(validatedMode);
+    }
+
     return {
       ok: true,
-      arbitrationMode: nextMode,
+      arbitrationMode: validatedMode,
       arbitrationModes: GAZE_ARBITRATION_MODES,
       syncedDevices: syncedCount,
       results,

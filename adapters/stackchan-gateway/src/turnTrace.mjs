@@ -262,6 +262,13 @@ export function rmsToDbfs(rms) {
 }
 
 const VALID_GROUND_TRUTH = new Set(['left', 'center', 'right', 'tv_noise', 'family_chat']);
+const VALID_GAZE_SOURCES = new Set(['doa', 'visual', 'manual', 'state']);
+const VALID_GAZE_MODES = new Set(['doa_then_visual', 'doa_only', 'visual_only']);
+
+function toNonNegIntOrNull(raw) {
+  const n = toFiniteNumberOrNull(raw);
+  return n === null ? null : Math.max(0, n);
+}
 
 function normalizeCompactDoa(raw, clip) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -270,23 +277,23 @@ function normalizeCompactDoa(raw, clip) {
     const reason = clip(raw.reason, 40);
     return { available: false, ...(reason ? { reason } : {}) };
   }
-  const turns = toFiniteNumberOrNull(raw.turns);
-  const deltaTurns = toFiniteNumberOrNull(raw.deltaTurns);
-  const noiseFloor = toFiniteNumberOrNull(raw.noiseFloor ?? raw.noise_floor);
+  const turns = toNonNegIntOrNull(raw.turns);
+  const deltaTurns = toNonNegIntOrNull(raw.deltaTurns);
+  const noiseFloor = toNonNegIntOrNull(raw.noiseFloor ?? raw.noise_floor);
   return {
     available: true,
     enabled: Boolean(raw.enabled),
     invert: Boolean(raw.invert),
-    cooldownMs: toFiniteNumberOrNull(raw.cooldownMs ?? raw.cooldown_ms),
+    cooldownMs: toNonNegIntOrNull(raw.cooldownMs ?? raw.cooldown_ms),
     yaw: toFiniteNumberOrNull(raw.yaw),
     lag: toFiniteNumberOrNull(raw.lag, 2),
     ildDb: toFiniteNumberOrNull(raw.ildDb ?? raw.ild_db, 1),
     ncc: toFiniteNumberOrNull(raw.ncc, 2),
-    mic1Rms: toFiniteNumberOrNull(raw.mic1Rms ?? raw.mic1_rms),
-    mic2Rms: toFiniteNumberOrNull(raw.mic2Rms ?? raw.mic2_rms),
+    mic1Rms: toNonNegIntOrNull(raw.mic1Rms ?? raw.mic1_rms),
+    mic2Rms: toNonNegIntOrNull(raw.mic2Rms ?? raw.mic2_rms),
     ...(noiseFloor !== null ? { noiseFloor } : {}),
-    updates: toFiniteNumberOrNull(raw.updates),
-    deltaUpdates: toFiniteNumberOrNull(raw.deltaUpdates),
+    updates: toNonNegIntOrNull(raw.updates),
+    deltaUpdates: toNonNegIntOrNull(raw.deltaUpdates),
     ...(turns !== null ? { turns } : {}),
     ...(deltaTurns !== null ? { deltaTurns } : {}),
     turnTriggered: Boolean(raw.turnTriggered),
@@ -296,15 +303,17 @@ function normalizeCompactDoa(raw, clip) {
 function normalizeCompactGaze(raw, clip) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const visualReason = clip(raw.visualReason, 40);
+  const rawMode = clip(raw.arbitrationMode, 32).toLowerCase();
+  const rawSource = clip(raw.source, 24).toLowerCase();
   return {
-    arbitrationMode: clip(raw.arbitrationMode, 32),
+    arbitrationMode: VALID_GAZE_MODES.has(rawMode) ? rawMode : '',
     visualAttempted: Boolean(raw.visualAttempted),
     visualFound: Boolean(raw.visualFound),
     visualYaw: toFiniteNumberOrNull(raw.visualYaw),
-    visualLatencyMs: toFiniteNumberOrNull(raw.visualLatencyMs),
+    visualLatencyMs: toNonNegIntOrNull(raw.visualLatencyMs),
     ...(visualReason ? { visualReason } : {}),
     finalYaw: toFiniteNumberOrNull(raw.finalYaw),
-    source: clip(raw.source, 24) || 'state',
+    source: VALID_GAZE_SOURCES.has(rawSource) ? rawSource : 'state',
     visualOverrodeDoa: Boolean(raw.visualOverrodeDoa),
   };
 }

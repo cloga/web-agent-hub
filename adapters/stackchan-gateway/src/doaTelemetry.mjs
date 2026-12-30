@@ -10,14 +10,14 @@ export const DOA_DIRECTION_LABELS = Object.freeze(['left', 'center', 'right']);
 export const DOA_TRIGGERS = Object.freeze(['turn', 'probe', 'mark', 'periodic']);
 export const DOA_COOLDOWN_MIN_MS = 300;
 export const DOA_COOLDOWN_MAX_MS = 30_000;
-export const DOA_DEFAULT_COOLDOWN_MS = 1500;
+export const DOA_DEFAULT_COOLDOWN_MS = 2000;
 
 const EFFECTIVE_TURN_DECISIONS = new Set(['replied', 'layer1_cmd']);
 const SILENT_TURN_DECISIONS = new Set([
   'silent', 'passive_skip', 'ambient_drop', 'ambient_defer', 'noise_filtered', 'voiceprint_dropped',
 ]);
 const DIRECTION_TARGET_YAW = Object.freeze({ left: -45, center: 0, right: 45 });
-const DIRECTION_DEADZONE_DEG = 8;
+const DIRECTION_DEADZONE_DEG = 12;
 const DEFAULT_MAX_SAMPLES_PER_DEVICE = 200;
 
 export function normalizeGazeArbitrationMode(raw) {
@@ -249,7 +249,7 @@ export function summarizeDoaSamples(samples = []) {
   let doaUpdateTurns = 0, doaTriggeredTurns = 0;
   let effectiveTurns = 0, effectiveTurnTriggerCount = 0;
   let silentTurns = 0, silentFalseTriggerCount = 0;
-  let visualComparedCount = 0, visualAgreeCount = 0, visualDiffSum = 0, visualOverrideCount = 0;
+  let visualComparedCount = 0, visualAgreeCount = 0, visualDiffSum = 0, visualOverrideCount = 0, visualComparedOverrideCount = 0;
 
   const dirStats = {
     left: { total: 0, hits: 0, invertedHits: 0, yawSum: 0, absErrSum: 0 },
@@ -284,6 +284,7 @@ export function summarizeDoaSamples(samples = []) {
       visualComparedCount += 1;
       if (classifyDoaDirection(s.doa.yaw) === classifyDoaDirection(s.visual.yaw)) visualAgreeCount += 1;
       visualDiffSum += Math.abs(s.doa.yaw - s.visual.yaw);
+      if (s.finalHead.visualOverrodeDoa) visualComparedOverrideCount += 1;
     }
 
     if (s.groundTruth && Object.hasOwn(dirStats, s.groundTruth)) {
@@ -296,7 +297,8 @@ export function summarizeDoaSamples(samples = []) {
     } else if (s.groundTruth && Object.hasOwn(ambientStats, s.groundTruth)) {
       const b = ambientStats[s.groundTruth];
       b.total += 1;
-      if (s.doa.turnTriggered || Math.abs(s.doa.yaw) >= DIRECTION_DEADZONE_DEG) b.triggered += 1;
+      // Only count a genuine DOA trigger during this mark window, never stale yaw retained from prior turns.
+      if (s.doa.turnTriggered) b.triggered += 1;
     }
   }
 
@@ -315,7 +317,7 @@ export function summarizeDoaSamples(samples = []) {
   const silentFalseTriggerRate = roundRatio(silentFalseTriggerCount, silentTurns);
   const visualAgreeRate = roundRatio(visualAgreeCount, visualComparedCount);
   const meanAbsDoaVisualDiffDeg = roundMean(visualDiffSum, visualComparedCount, 1);
-  const visualOverrideRate = roundRatio(visualOverrideCount, visualComparedCount);
+  const visualOverrideRate = roundRatio(visualComparedOverrideCount, visualComparedCount);
 
   const fmtDir = (d) => ({ total: d.total, hits: d.hits, accuracy: roundRatio(d.hits, d.total), meanYaw: roundMean(d.yawSum, d.total, 1), meanAbsErrorDeg: roundMean(d.absErrSum, d.total, 1) });
   const fmtAmb = (a) => ({ total: a.total, triggered: a.triggered, falseTriggerRate: roundRatio(a.triggered, a.total) });
@@ -380,7 +382,7 @@ export function createDoaTelemetryStore({
     return runPromise;
   }
 
-  function applyDoaStatusToState(st, statusRes, { trigger = 'turn', speakerGaze = null } = {}) {
+  function applyDoaStatusToState(st, statusRes, { trigger = 'turn', speakerGaze = null, applyToPose = true } = {}) {
     const nowIso = new Date(nowImpl()).toISOString();
     st.probedAt = nowIso;
     if (!statusRes || !statusRes.available) {
@@ -393,21 +395,22 @@ export function createDoaTelemetryStore({
     const curUpdates = Math.max(0, toFiniteNum(statusRes.updates, 0, 0) ?? 0);
     const hasTurns = statusRes.turns !== undefined && statusRes.turns !== null && Number.isFinite(Number(statusRes.turns));
     const curTurns = hasTurns ? Math.max(0, Math.round(Number(statusRes.turns))) : null;
+    const isEvalTrigger = trigger === 'turn' || trigger === 'mark';
 
     let deltaUpdates = 0;
     if (st.lastUpdates !== null) {
-      deltaUpdates = curUpdates >= st.lastUpdates ? (curUpdates - st.lastUpdates) : (trigger === 'turn' ? curUpdates : 0);
+      deltaUpdates = curUpdates >= st.lastUpdates ? (curUpdates - st.lastUpdates) : (isEvalTrigger ? curUpdates : 0);
     }
     let deltaTurns = null;
     if (curTurns !== null) {
-      deltaTurns = st.lastTurns !== null ? (curTurns >= st.lastTurns ? (curTurns - st.lastTurns) : (trigger === 'turn' ? curTurns : 0)) : 0;
+      deltaTurns = st.lastTurns !== null ? (curTurns >= st.lastTurns ? (curTurns - st.lastTurns) : (isEvalTrigger ? curTurns : 0)) : 0;
     }
     st.lastUpdates = curUpdates;
     if (curTurns !== null) st.lastTurns = curTurns;
 
     const turnTriggered = deltaTurns !== null ? deltaTurns > 0 : (deltaUpdates > 0 && Boolean(statusRes.enabled));
     if ((turnTriggered || (trigger === 'probe' && curUpdates > 0)) && statusRes.enabled) {
-      speakerGaze?.recordDoaYaw?.(st.deviceId, statusRes.yaw, { at: nowImpl(), turned: turnTriggered });
+      speakerGaze?.recordDoaYaw?.(st.deviceId, statusRes.yaw, { at: nowImpl(), turned: turnTriggered, applyToPose });
     }
 
     const doaObj = {
@@ -470,18 +473,61 @@ export function createDoaTelemetryStore({
     return true;
   }
 
+  function isDeviceDoaActive(deviceOrId) {
+    const isObj = Boolean(deviceOrId && typeof deviceOrId === 'object');
+    if (isObj && (!deviceOrId.mcpSupported || deviceOrId.conn?.readyState !== 'open')) return false;
+    const id = String(isObj ? (deviceOrId.id || '') : (deviceOrId || '')).trim();
+    if (!id) return false;
+    const st = perDevice.get(id);
+    if (st?.lastStatus) return Boolean(st.lastStatus.available && st.lastStatus.enabled);
+    if (isObj && deviceOrId.mcpTools instanceof Set) {
+      return deviceOrId.mcpTools.has('self.robot.get_doa_status');
+    }
+    return false;
+  }
+
+  async function peekTurnDoaForGaze(device, { hardwareCtrl, timeoutMs = Math.min(probeTimeoutMs, 600) } = {}) {
+    if (!canLiveProbeDevice(device, hardwareCtrl, { force: false })) return { active: false };
+    const statusRes = await hardwareCtrl.getDoaStatus(device, { timeoutMs }).catch(() => null);
+    if (!statusRes || !statusRes.available) return { active: false };
+    const st = getOrCreate(device.id);
+    const curUpdates = Math.max(0, toFiniteNum(statusRes.updates, 0, 0) ?? 0);
+    const hasTurns = statusRes.turns !== undefined && statusRes.turns !== null && Number.isFinite(Number(statusRes.turns));
+    const curTurns = hasTurns ? Math.max(0, Math.round(Number(statusRes.turns))) : null;
+    const deltaUpdates = st.lastUpdates !== null ? (curUpdates >= st.lastUpdates ? curUpdates - st.lastUpdates : curUpdates) : 0;
+    const deltaTurns = curTurns !== null
+      ? (st.lastTurns !== null ? (curTurns >= st.lastTurns ? curTurns - st.lastTurns : curTurns) : 0)
+      : null;
+    const enabled = Boolean(statusRes.enabled);
+    const turned = enabled && (deltaTurns !== null ? deltaTurns > 0 : deltaUpdates > 0);
+    return {
+      active: enabled,
+      available: true,
+      enabled,
+      yaw: toFiniteNum(statusRes.yaw, 0, 0),
+      turned,
+      deltaUpdates,
+      ...(deltaTurns !== null ? { deltaTurns } : {}),
+    };
+  }
+
   async function probeDevice(device, {
     hardwareCtrl, speakerGaze = null, trigger = 'probe', groundTruth = '',
-    listenState = 'ambient', turnDecision = '', turnTrace = null, force = true, timeoutMs = probeTimeoutMs,
+    listenState = 'ambient', turnDecision = '', turnTrace = null, force = true, resetBaseline = false, timeoutMs = probeTimeoutMs,
   } = {}) {
     const deviceId = String(device?.id || 'default');
     return enqueueForDevice(deviceId, async () => {
       const st = getOrCreate(deviceId);
+      if (resetBaseline) {
+        st.lastUpdates = null;
+        st.lastTurns = null;
+        st.knownUnsupported = false;
+      }
       const ts = new Date(nowImpl()).toISOString();
       const statusRes = canLiveProbeDevice(device, hardwareCtrl, { force })
         ? await hardwareCtrl.getDoaStatus(device, { timeoutMs }).catch((err) => ({ ok: false, available: false, reason: 'error', error: err?.message || String(err) }))
         : { ok: false, available: false, reason: !device || device?.conn?.readyState !== 'open' ? 'device_disconnected' : 'unsupported' };
-      const doa = applyDoaStatusToState(st, statusRes, { trigger, speakerGaze });
+      const doa = applyDoaStatusToState(st, statusRes, { trigger, speakerGaze, applyToPose: trigger !== 'probe' });
       const gazeSnap = captureGazeSnapshot(speakerGaze, deviceId, { forTurn: false });
       const sample = pushSample({
         ts, deviceId, trigger, listenState,
@@ -501,11 +547,14 @@ export function createDoaTelemetryStore({
     });
   }
 
-  function probeDeviceOnHello(device, { hardwareCtrl, speakerGaze = null } = {}) {
-    if (!device) return Promise.resolve(null);
-    const st = getOrCreate(device.id);
-    st.lastUpdates = null; st.lastTurns = null; st.knownUnsupported = false;
-    return probeDevice(device, { hardwareCtrl, speakerGaze, trigger: 'probe', force: true });
+  async function probeDeviceOnHello(device, { hardwareCtrl, speakerGaze = null } = {}) {
+    if (!device) return null;
+    const sample = await probeDevice(device, { hardwareCtrl, speakerGaze, trigger: 'probe', force: true, resetBaseline: true });
+    if (sample?.doa?.available && sample.doa.enabled && speakerGaze?.getArbitrationMode?.() === 'visual_only' && typeof hardwareCtrl?.setDoaTracking === 'function') {
+      const res = await hardwareCtrl.setDoaTracking(device, { enabled: false, fallbackConfig: sample.doa }).catch(() => null);
+      if (res?.ok) updateConfigCache(device.id, res);
+    }
+    return sample;
   }
 
   function recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze = null, hardwareCtrl = null, timeoutMs = probeTimeoutMs } = {}) {
@@ -530,9 +579,14 @@ export function createDoaTelemetryStore({
     void enqueueForDevice(deviceId, async () => {
       const st = getOrCreate(deviceId);
       const statusRes = await hardwareCtrl.getDoaStatus(device, { timeoutMs }).catch((err) => ({ ok: false, available: false, reason: 'error', error: err?.message || String(err) }));
-      const doa = applyDoaStatusToState(st, statusRes, { trigger: 'turn', speakerGaze });
+      const headOwnedByNonDoa = Boolean(
+        gazeSnap.finalHead.visualOverrodeDoa
+        || gazeSnap.finalHead.source === 'visual'
+        || gazeSnap.finalHead.source === 'manual',
+      );
+      const doa = applyDoaStatusToState(st, statusRes, { trigger: 'turn', speakerGaze, applyToPose: !headOwnedByNonDoa });
       const finalHead = { ...gazeSnap.finalHead };
-      if (doa.available && doa.turnTriggered && !finalHead.visualOverrodeDoa && finalHead.source !== 'visual' && finalHead.source !== 'manual') {
+      if (doa.available && doa.turnTriggered && !headOwnedByNonDoa) {
         finalHead.yaw = doa.yaw;
         finalHead.source = 'doa';
       }
@@ -583,7 +637,11 @@ export function createDoaTelemetryStore({
 
   function getDeviceStates({ devices = null, speakerGaze = null, deviceId = '' } = {}) {
     const cleanId = String(deviceId || '').trim();
-    const ids = new Set(cleanId ? [cleanId] : [...perDevice.keys(), ...(devices ? Array.from(devices.values(), (d) => String(d.id)) : [])]);
+    const ids = new Set(
+      cleanId
+        ? ((perDevice.has(cleanId) || devices?.has?.(cleanId)) ? [cleanId] : [])
+        : [...perDevice.keys(), ...(devices ? Array.from(devices.values(), (d) => String(d.id)) : [])],
+    );
     const out = [];
     for (const id of ids) {
       const st = perDevice.get(id);
@@ -648,7 +706,8 @@ export function createDoaTelemetryStore({
   }
 
   return {
-    record: pushSample, probeDevice, probeDeviceOnHello, recordTurnTraceAsync, updateConfigCache,
+    record: pushSample, probeDevice, probeDeviceOnHello, peekTurnDoaForGaze, isDeviceDoaActive,
+    recordTurnTraceAsync, updateConfigCache,
     getRecent, getSummary, getDeviceStates, getHealthSnapshot, reset, clearDevice, flush,
   };
 }

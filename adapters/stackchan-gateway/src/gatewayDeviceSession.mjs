@@ -109,11 +109,18 @@ export function createGatewayDeviceSession({
   });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : env.STACKCHAN_VISUAL_GAZE === 'true';
   const explicitGazeArbitration = normalizeGazeArbitrationMode(options.gazeArbitration ?? options.gazeArbitrationMode ?? env.STACKCHAN_GAZE_ARBITRATION);
-  const doaLeadDelayMs = options.doaVisualLeadDelayMs !== undefined ? Math.max(0, Number(options.doaVisualLeadDelayMs) || 0) : 150;
+  const doaLeadDelayMs = options.doaVisualLeadDelayMs !== undefined ? Math.max(0, Number(options.doaVisualLeadDelayMs) || 0) : 260;
   let runtimeArbitrationChanged = false;
+  const doaTelemetry = options.doaTelemetry || createDoaTelemetryStore({
+    ...(options.doaTelemetryMaxSamples !== undefined ? { maxSamplesPerDevice: options.doaTelemetryMaxSamples } : {}),
+    ...(options.doaProbeTimeoutMs !== undefined ? { probeTimeoutMs: options.doaProbeTimeoutMs } : {}),
+    logger,
+  });
   const speakerGaze = createSpeakerGazeController({
     moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), setCameraStream: hardwareCtrl.setCameraStream,
     isCameraStreaming: () => cameraStream.getState().streaming, waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
+    isDeviceDoaActive: (dev) => doaTelemetry.isDeviceDoaActive(dev),
+    syncDoaStatus: (dev) => doaTelemetry.peekTurnDoaForGaze(dev, { hardwareCtrl }),
     enabled: options.autoGaze ?? (env.STACKCHAN_AUTO_GAZE !== 'false'),
     visualTrackingEnabled: options.visualGazeTracking ?? (env.STACKCHAN_VISUAL_GAZE !== 'false'),
     arbitrationMode: explicitGazeArbitration,
@@ -121,11 +128,6 @@ export function createGatewayDeviceSession({
     defaultPitch: options.gazePitch ?? env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? env.STACKCHAN_GAZE_IDLE_PITCH, logger,
   });
   hardwareCtrl.setGazeController(speakerGaze);
-  const doaTelemetry = options.doaTelemetry || createDoaTelemetryStore({
-    ...(options.doaTelemetryMaxSamples !== undefined ? { maxSamplesPerDevice: options.doaTelemetryMaxSamples } : {}),
-    ...(options.doaProbeTimeoutMs !== undefined ? { probeTimeoutMs: options.doaProbeTimeoutMs } : {}),
-    logger,
-  });
   const doaControl = createDoaControlHandler({
     devices,
     hardwareCtrl,

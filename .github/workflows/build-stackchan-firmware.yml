@@ -303,6 +303,7 @@ jobs:
           ENABLE_NETWORK_ALERT: ${{ github.event.inputs.enable_network_alert }}
           ENABLE_WS_RECONNECT: ${{ github.event.inputs.enable_ws_reconnect }}
           ENABLE_WIFI_NO_SLEEP: ${{ github.event.inputs.enable_wifi_no_sleep }}
+          ENABLE_WIFI_BADGE: ${{ github.event.inputs.enable_wifi_badge }}
         run: |
           set -euo pipefail
           . "${IDF_PATH:-/opt/esp/idf}/export.sh"
@@ -370,6 +371,7 @@ jobs:
                   "networkAlert": env_bool("ENABLE_NETWORK_ALERT", True),
                   "wsReconnect": env_bool("ENABLE_WS_RECONNECT", True),
                   "wifiNoSleep": env_bool("ENABLE_WIFI_NO_SLEEP", True),
+                  "wifiBadge": env_bool("ENABLE_WIFI_BADGE", True),
               },
           }
           (dist / "firmware-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

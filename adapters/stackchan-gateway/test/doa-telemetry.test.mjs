@@ -473,10 +473,15 @@ test('gateway loopback: zero-blocking async DOA trace on replied/silent turns, /
   const unauthPost = await fetch(`${baseUrl}/control/doa`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   assert.equal(unauthPost.status, 401);
 
-  // 2. Turn 1 (replied): HOLD get_doa_status response -> voice turn must finish without blocking!
+  // 2. Turn 1 (replied): HOLD get_doa_status response -> voice turn must finish without blocking,
+  // and DOA-active listen:start must send pitch-only (yaw=-9999) so firmware DOA is never paused!
+  dev.textMessages.length = 0;
   mockDoa = { ...mockDoa, yaw: 34, lag: 1.9, ild_db: -3.5, ncc: 0.84, updates: 4, turns: 1 };
   holdNextDoa = true;
   dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+  const listenHead = await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_head_angles');
+  assert.equal(listenHead.payload.params.arguments.yaw, -9999, 'DOA-active listen:start must send pitch-only yaw=-9999');
+  assert.equal(listenHead.payload.params.arguments.pitch, 22);
   dev.sendJson({ type: 'listen', state: 'stop', text: '小智你好' });
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(typeof heldDoaResolver, 'function', 'replied voice turn must finish BEFORE held get_doa_status resolves');
@@ -748,6 +753,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
   assert.equal(manifestDefault.enabledPatches.cameraStream, true);
   assert.equal(manifestDefault.enabledPatches.wsReconnect, true);
   assert.equal(manifestDefault.enabledPatches.wifiNoSleep, true);
+  assert.equal(manifestDefault.enabledPatches.wifiBadge, true);
   assert.equal(manifestDefault.enabledPatches.voiceBargeIn, false);
   const roundTripped = sanitizeFirmwareManifest(manifestDefault, 'https://example.test/firmware-manifest.json');
   assert.equal(roundTripped.sourceCommit, manifestDefault.sourceCommit);
@@ -763,6 +769,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
       ENABLE_DUAL_MIC_DOA: 'false',
       ENABLE_VOICE_BARGE_IN: 'true',
       ENABLE_WIFI_NO_SLEEP: 'false',
+      ENABLE_WIFI_BADGE: 'false',
     },
     encoding: 'utf8',
   });
@@ -771,4 +778,274 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
   assert.equal(manifestOverride.enabledPatches.dualMicDoa, false);
   assert.equal(manifestOverride.enabledPatches.voiceBargeIn, true);
   assert.equal(manifestOverride.enabledPatches.wifiNoSleep, false);
+  assert.equal(manifestOverride.enabledPatches.wifiBadge, false);
+});
+
+test('P1 #1 & #2 regression: doa_then_visual sends pitch-only listening posture, syncs live DOA yaw before visual estimation, and preserves visual/manual finalHead across post-reply idle', async (t) => {
+  const moves = [];
+  let frameMode = 'centered';
+  let liveDoa = { active: true, turned: true, yaw: 30 };
+
+  const gaze = createSpeakerGazeController({
+    moveHead: (cmd) => moves.push(cmd),
+    setCameraStream: () => ({ ok: true, deviceCount: 1 }),
+    isCameraStreaming: () => false,
+    waitForFrame: async () => [{ data: Buffer.from([0xff, 0xd8, 0xff]) }],
+    decodeJpeg: async () => (frameMode === 'centered'
+      ? makeRgbFrame(64, 48, [{ x: 0.42, y: 0.34, w: 0.18, h: 0.2 }])
+      : makeRgbFrame(64, 48, [{ x: 0.76, y: 0.18, w: 0.2, h: 0.22 }])),
+    isDeviceDoaActive: () => true,
+    syncDoaStatus: async () => liveDoa,
+    arbitrationMode: 'doa_then_visual',
+    doaVisualMinDeltaDeg: 6,
+    scanCooldownMs: 0,
+    logger: { warn() {} },
+  });
+  const dev = { id: 'sc-live-arb', mcpSupported: true, conn: { readyState: 'open' } };
+
+  // Turn 1: DOA active -> listening sends pitch-only (yaw omitted -> firmware -9999, no stale yaw / no 1500ms DOA pause)
+  gaze.setTarget(dev.id, { yaw: -35, pitch: 22 }); // simulate stale yaw from prior turn
+  gaze.applyStatePosture(dev, 'idle'); // relaxes to yaw=0, pitch=8
+  moves.length = 0;
+  gaze.beginTurn(dev.id);
+  assert.equal(gaze.applyStatePosture(dev, 'listening'), true);
+  assert.equal('yaw' in moves.at(-1), false, 'DOA-active listening posture must omit yaw (pitch-only)');
+  assert.equal(moves.at(-1).pitch, 22);
+
+  // Visual scan syncs live DOA yaw (+30°); centered face stays in deadband -> no moveHead, source='doa'
+  moves.length = 0;
+  frameMode = 'centered';
+  liveDoa = { active: true, turned: true, yaw: 30 };
+  const centeredRes = await gaze.trackSpeakerVisually(dev);
+  assert.equal(centeredRes.ok, true);
+  assert.equal(centeredRes.reason, 'within_doa_deadband');
+  assert.equal(centeredRes.yaw, 30);
+  assert.equal(moves.length, 0);
+  assert.equal(gaze.getTarget(dev.id).visualOverrideCount, 0);
+
+  // Turn 2: Off-center face overrides live DOA (+30° -> >+36°), THEN post-reply idle runs BEFORE getTurnSnapshot
+  gaze.beginTurn(dev.id);
+  gaze.applyStatePosture(dev, 'listening');
+  moves.length = 0;
+  frameMode = 'right_far';
+  liveDoa = { active: true, turned: true, yaw: 30 };
+  const overrideRes = await gaze.trackSpeakerVisually(dev);
+  assert.equal(overrideRes.ok, true);
+  assert.equal(overrideRes.visualOverrodeDoa, true);
+  assert.equal(overrideRes.source, 'visual');
+  assert.ok(overrideRes.yaw >= 36);
+  assert.equal(gaze.getTarget(dev.id).visualOverrideCount, 1);
+
+  // Post-reply idle resets live lastSource='state', but turn snapshot MUST preserve visual source & yaw!
+  gaze.applyStatePosture(dev, 'idle');
+  assert.equal(gaze.getTarget(dev.id).lastSource, 'state');
+  const snapAfterIdle = gaze.getTurnSnapshot(dev.id);
+  assert.equal(snapAfterIdle.finalHead.source, 'visual');
+  assert.equal(snapAfterIdle.finalHead.yaw, overrideRes.yaw);
+  assert.equal(snapAfterIdle.finalHead.visualOverrodeDoa, true);
+
+  // Turn 3: DOA did NOT turn after idle (speaker at 0°); camera base yaw must align to physical 0°, not stale Turn-2 yaw!
+  gaze.beginTurn(dev.id);
+  gaze.applyStatePosture(dev, 'listening');
+  moves.length = 0;
+  frameMode = 'centered';
+  liveDoa = { active: true, turned: false, yaw: 30 };
+  const centerZeroRes = await gaze.trackSpeakerVisually(dev);
+  assert.equal(centerZeroRes.ok, true);
+  assert.ok(Math.abs(centerZeroRes.yaw) <= 3, `expected physical 0° base yaw after idle, got ${centerZeroRes.yaw}`);
+
+  // Layer-1 manual nudge followed by post-speech idle -> turn snapshot MUST preserve source='manual' and NOT be clobbered by async DOA probe!
+  const store = createDoaTelemetryStore();
+  const trace = createTurnTraceStore();
+  gaze.beginTurn(dev.id);
+  gaze.nudgeTarget(dev.id, { deltaYaw: -20 });
+  const manualYaw = gaze.getTarget(dev.id).yaw;
+  gaze.applyStatePosture(dev, 'idle');
+  store.recordTurnTraceAsync({
+    device: dev,
+    turnTrace: trace,
+    baseRecord: { deviceId: dev.id, decision: 'layer1_cmd', listenState: 'active' },
+    speakerGaze: gaze,
+    hardwareCtrl: {
+      getDoaStatus: async () => ({ ok: true, available: true, enabled: true, invert: false, cooldownMs: 2000, yaw: 35, lag: 1.5, ildDb: -3, ncc: 0.8, mic1Rms: 800, mic2Rms: 600, updates: 9, turns: 4 }),
+    },
+  });
+  await store.flush();
+  const latestTrace = trace.getRecent(1)[0];
+  assert.equal(latestTrace.gaze.source, 'manual');
+  assert.equal(latestTrace.gaze.finalYaw, manualYaw);
+  assert.equal(gaze.getTarget(dev.id).lastSource, 'state', 'late async DOA probe must not overwrite live pose after manual turn');
+
+  // Peek read-only live DOA sync must NOT consume turn-end deltaUpdates / deltaTurns
+  const peekStore = createDoaTelemetryStore();
+  let fwUpdates = 2;
+  let fwTurns = 1;
+  const mockHw = {
+    getDoaStatus: async () => ({ ok: true, available: true, enabled: true, invert: false, cooldownMs: 2000, yaw: -32, lag: -1.8, ildDb: 3.1, ncc: 0.78, mic1Rms: 900, mic2Rms: 620, updates: fwUpdates, turns: fwTurns }),
+  };
+  await peekStore.probeDeviceOnHello(dev, { hardwareCtrl: mockHw, speakerGaze: gaze });
+  fwUpdates = 4;
+  fwTurns = 2;
+  const peeked = await peekStore.peekTurnDoaForGaze(dev, { hardwareCtrl: mockHw });
+  assert.equal(peeked.active, true);
+  assert.equal(peeked.turned, true);
+  assert.equal(peeked.yaw, -32);
+  assert.equal(peeked.deltaTurns, 1);
+  // Turn-end record STILL observes full deltaUpdates=2 and deltaTurns=1!
+  const endTrace = createTurnTraceStore();
+  peekStore.recordTurnTraceAsync({
+    device: dev, turnTrace: endTrace, baseRecord: { deviceId: dev.id, decision: 'replied', listenState: 'active' },
+    speakerGaze: gaze, hardwareCtrl: mockHw,
+  });
+  await peekStore.flush();
+  assert.equal(endTrace.getRecent(1)[0].doa.deltaUpdates, 2);
+  assert.equal(endTrace.getRecent(1)[0].doa.deltaTurns, 1);
+  assert.equal(endTrace.getRecent(1)[0].doa.turnTriggered, true);
+});
+
+test('P1 #3 regression: tv_noise/family_chat marks with stale non-zero yaw and deltaUpdates=0 are NOT counted as false triggers, and visualOverrideRate never exceeds 1', () => {
+  const summary = summarizeDoaSamples([
+    {
+      trigger: 'mark', groundTruth: 'left', turnDecision: 'doa_mark',
+      doa: { available: true, enabled: true, yaw: -38, updates: 5, deltaUpdates: 2, turns: 2, deltaTurns: 1, turnTriggered: true },
+      visual: { attempted: true, found: true, yaw: -35, latencyMs: 100 },
+      finalHead: { yaw: -35, source: 'doa', visualOverrodeDoa: false },
+    },
+    {
+      trigger: 'mark', groundTruth: 'center', turnDecision: 'doa_mark',
+      doa: { available: true, enabled: true, yaw: 0, updates: 6, deltaUpdates: 1, turns: 2, deltaTurns: 0, turnTriggered: false },
+      visual: { attempted: true, found: true, yaw: 2, latencyMs: 100 },
+      finalHead: { yaw: 0, source: 'doa', visualOverrodeDoa: false },
+    },
+    {
+      trigger: 'mark', groundTruth: 'right', turnDecision: 'doa_mark',
+      doa: { available: true, enabled: true, yaw: 36, updates: 8, deltaUpdates: 2, turns: 3, deltaTurns: 1, turnTriggered: true },
+      visual: { attempted: true, found: true, yaw: 34, latencyMs: 100 },
+      finalHead: { yaw: 34, source: 'doa', visualOverrodeDoa: false },
+    },
+    // Stale firmware yaw=-38 retained when TV noise & family chat were properly ignored (deltaUpdates=0, turnTriggered=false)
+    {
+      trigger: 'mark', groundTruth: 'tv_noise', turnDecision: 'doa_mark',
+      doa: { available: true, enabled: true, yaw: -38, updates: 8, deltaUpdates: 0, turns: 3, deltaTurns: 0, turnTriggered: false },
+      visual: { attempted: false, found: false, yaw: null },
+      finalHead: { yaw: 0, source: 'state', visualOverrodeDoa: false },
+    },
+    {
+      trigger: 'mark', groundTruth: 'family_chat', turnDecision: 'doa_mark',
+      doa: { available: true, enabled: true, yaw: 36, updates: 8, deltaUpdates: 0, turns: 3, deltaTurns: 0, turnTriggered: false },
+      visual: { attempted: false, found: false, yaw: null },
+      finalHead: { yaw: 0, source: 'state', visualOverrodeDoa: false },
+    },
+    // Turn where turn-end DOA timed out after a visual override -> visualOverrideRate must stay <= 1.0
+    {
+      trigger: 'turn', turnDecision: 'replied',
+      doa: { available: false, reason: 'timeout' },
+      visual: { attempted: true, found: true, yaw: 25, latencyMs: 90 },
+      finalHead: { yaw: 25, source: 'visual', visualOverrodeDoa: true },
+    },
+  ]);
+
+  assert.equal(summary.groundTruth.byLabel.tv_noise.triggered, 0);
+  assert.equal(summary.groundTruth.byLabel.family_chat.triggered, 0);
+  assert.equal(summary.groundTruth.ambientLabelFalseTriggerRate, 0);
+  assert.notEqual(summary.recommendation.verdict, 'prefer_visual');
+  assert.equal(summary.visualOverrideCount, 1);
+  assert.ok(summary.visualOverrideRate !== null && summary.visualOverrideRate <= 1);
+});
+
+test('P1 #4 & boundary regressions: atomic POST /control/doa rollback, fail-closed partial write on timeout, single-line JSONL eval, CLI validation, and prototype-key sanitization', async (t) => {
+  // 1. Atomic POST /control/doa: invalid param or missing/unsupported device must NOT mutate arbitrationMode or runtimeArbitrationChanged
+  const gw = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-atom-tok',
+    controlToken: 'ctrl-atom-tok',
+    lanPresenceProbe: false,
+    visualGazeTracking: false,
+    gazeArbitration: 'doa_then_visual',
+    speechProvider: createSpeechProvider({ provider: 'mock' }),
+  });
+  const addr = await gw.start();
+  t.after(() => gw.stop());
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const postDoa = (body) => fetch(`${baseUrl}/control/doa`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ctrl-atom-tok', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  const badType = await postDoa({ arbitrationMode: 'visual_only', enabled: 'not-bool' });
+  assert.equal(badType.status, 400);
+  assert.equal(gw.getStatus().doa.arbitrationMode, 'doa_then_visual');
+
+  const noDev = await postDoa({ arbitrationMode: 'visual_only', enabled: false });
+  assert.equal(noDev.status, 400);
+  assert.equal(gw.getStatus().doa.arbitrationMode, 'doa_then_visual');
+
+  // Disconnected mark must fail cleanly with 400 instead of writing fake disconnected mark
+  const badMark = await postDoa({ action: 'mark', groundTruth: 'left', deviceId: 'missing-dev' });
+  assert.equal(badMark.status, 400);
+
+  // Unknown deviceId query must return empty devices array (no phantom entry)
+  const unknownGet = await (await fetch(`${baseUrl}/control/doa?deviceId=ghost-device`, {
+    headers: { Authorization: 'Bearer ctrl-atom-tok' },
+  })).json();
+  assert.equal(unknownGet.ok, true);
+  assert.deepEqual(unknownGet.devices, []);
+
+  // Legacy device without set_doa_tracking + combined arbitrationMode + enabled -> 400 AND arbitrationMode unchanged
+  const legacyDev = await connectMockDevice({ port: addr.port, token: 'dev-atom-tok', deviceId: 'sc-legacy-atom' });
+  t.after(() => legacyDev.close());
+  legacyDev.onJson((msg) => {
+    if (msg.type === 'mcp' && msg.payload?.method === 'tools/list') {
+      legacyDev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: msg.payload.id, result: { tools: [{ name: 'self.robot.set_head_angles' }] } } });
+    }
+  });
+  legacyDev.sendJson({ type: 'hello', version: 2, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000 } });
+  await legacyDev.waitForJson((m) => m.type === 'hello');
+  await new Promise((r) => setTimeout(r, 40));
+
+  const legacyCombined = await postDoa({ arbitrationMode: 'visual_only', enabled: false });
+  assert.equal(legacyCombined.status, 400);
+  assert.equal(gw.getStatus().doa.arbitrationMode, 'doa_then_visual');
+
+  // 2. Partial setDoaTracking must fail closed when get_doa_status times out without verified fallbackConfig
+  const hwDevices = new Map();
+  const hw = createHardwareController({ devices: hwDevices, logger: { debug() {}, warn() {} } });
+  const silentDev = {
+    id: 'dev-timeout',
+    mcpSupported: true,
+    mcpTools: new Set(['self.robot.get_doa_status', 'self.robot.set_doa_tracking']),
+    conn: { readyState: 'open', sendJson: () => {} },
+  };
+  hwDevices.set(silentDev.id, silentDev);
+  const partialTimeout = await hw.setDoaTracking(silentDev, { invert: true, timeoutMs: 25 });
+  assert.equal(partialTimeout.ok, false);
+  assert.equal(partialTimeout.reason, 'timeout');
+
+  // 3. eval-doa.mjs parses single-line JSONL record & rejects bad CLI flags cleanly
+  const singleLine = JSON.stringify(normalizeTurnTraceRecord({
+    ts: '2026-12-30T11:00:00Z', deviceId: 'sc-one', decision: 'replied',
+    doa: { available: true, enabled: true, yaw: -25, updates: 2, deltaUpdates: 1, turns: 1, deltaTurns: 1, turnTriggered: true },
+    gaze: { arbitrationMode: 'doa_then_visual', visualAttempted: false, visualFound: false, finalYaw: -25, source: 'doa', visualOverrodeDoa: false },
+  }));
+  const parsedSingle = parseDoaEvaluationInput(singleLine);
+  assert.equal(parsedSingle.samples.length, 1);
+  assert.equal(parsedSingle.samples[0].doa.yaw, -25);
+
+  let errOut = '';
+  assert.equal(runEvalDoaCli(['--input'], { stdout: { write() {} }, stderr: { write: (s) => { errOut += s; } } }), 1);
+  assert.match(errOut, /requires a value/);
+  errOut = '';
+  assert.equal(runEvalDoaCli(['--bogus'], { stdout: { write() {} }, stderr: { write: (s) => { errOut += s; } } }), 1);
+  assert.match(errOut, /Unknown option/);
+
+  // 4. firmwareCache strips prototype-pollution keys from enabledPatches
+  const cleanManifest = sanitizeFirmwareManifest({
+    version: '1.6.2.28',
+    sha256: 'b'.repeat(64),
+    appFile: 'stackchan-app.bin',
+    enabledPatches: { dualMicDoa: true, constructor: true, toString: false, prototype: true },
+  }, 'https://fw.example.test/firmware-manifest.json');
+  assert.deepEqual(cleanManifest.enabledPatches, { dualMicDoa: true });
 });

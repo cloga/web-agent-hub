@@ -49,9 +49,9 @@ export function parseDoaEvaluationInput(rawText, { deviceId = '' } = {}) {
 
   if (!trimmed) return { samples, meta };
 
-  // Try whole-document JSON first (GET /control/doa snapshot, GET /health snapshot, or array).
+  // Try whole-document JSON first (GET /control/doa snapshot, GET /health snapshot, array, or single-line JSONL record).
   let parsedDoc = null;
-  if (trimmed.startsWith('[') || (trimmed.startsWith('{') && !trimmed.includes('\n{'))) {
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
     try {
       parsedDoc = JSON.parse(trimmed);
     } catch {
@@ -76,14 +76,26 @@ export function parseDoaEvaluationInput(rawText, { deviceId = '' } = {}) {
       const devList = Array.isArray(parsedDoc.devices)
         ? parsedDoc.devices
         : (Array.isArray(parsedDoc.connectedDevices) ? parsedDoc.connectedDevices : []);
+      const preferredDev = cleanDev ? devList.find((d) => String(d?.deviceId || '') === cleanDev) : null;
+      if (preferredDev?.firmwareVersion && !meta.firmwareVersion) {
+        meta.firmwareVersion = String(preferredDev.firmwareVersion);
+      }
       for (const d of devList) {
         if (d?.firmwareVersion && !meta.firmwareVersion) meta.firmwareVersion = String(d.firmwareVersion);
       }
       const rawArr = Array.isArray(parsedDoc.recent)
         ? parsedDoc.recent
-        : (Array.isArray(parsedDoc.samples) ? parsedDoc.samples : (Array.isArray(parsedDoc.doaTelemetry?.recent) ? parsedDoc.doaTelemetry.recent : []));
-      meta.totalInputRecords = rawArr.length;
-      samples = rawArr.map(toSampleFromTraceLine).filter(Boolean);
+        : (Array.isArray(parsedDoc.samples) ? parsedDoc.samples : (Array.isArray(parsedDoc.doaTelemetry?.recent) ? parsedDoc.doaTelemetry.recent : null));
+      if (rawArr) {
+        meta.totalInputRecords = rawArr.length;
+        samples = rawArr.map(toSampleFromTraceLine).filter(Boolean);
+      } else {
+        const single = toSampleFromTraceLine(parsedDoc);
+        if (single) {
+          meta.totalInputRecords = 1;
+          samples = [single];
+        }
+      }
     }
   } else {
     const lines = trimmed.split(/\r?\n/);
@@ -190,21 +202,35 @@ export function evaluateDoaFile(filePath, { deviceId = '' } = {}) {
 }
 
 function parseCliArgs(argv = []) {
-  const opts = { input: '', deviceId: '', json: false, out: '', help: false };
+  const opts = { input: '', deviceId: '', json: false, out: '', help: false, error: '' };
+  const takeValue = (flag, idx) => {
+    const next = argv[idx + 1];
+    if (next === undefined || next === '' || next.startsWith('-')) {
+      opts.error = `Option ${flag} requires a value.`;
+      return '';
+    }
+    return next;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--json') opts.json = true;
-    else if ((a === '--input' || a === '-i') && argv[i + 1]) opts.input = argv[++i];
-    else if ((a === '--device' || a === '-d') && argv[i + 1]) opts.deviceId = argv[++i];
-    else if ((a === '--out' || a === '-o') && argv[i + 1]) opts.out = argv[++i];
-    else if (!a.startsWith('-') && !opts.input) opts.input = a;
+    else if (a === '--input' || a === '-i') { opts.input = takeValue(a, i); if (opts.error) break; i += 1; }
+    else if (a === '--device' || a === '-d') { opts.deviceId = takeValue(a, i); if (opts.error) break; i += 1; }
+    else if (a === '--out' || a === '-o') { opts.out = takeValue(a, i); if (opts.error) break; i += 1; }
+    else if (a.startsWith('-')) { opts.error = `Unknown option: ${a}`; break; }
+    else if (!opts.input) opts.input = a;
+    else { opts.error = `Unexpected positional argument: ${a}`; break; }
   }
   return opts;
 }
 
 export function runEvalDoaCli(argv = process.argv.slice(2), { stdout = process.stdout, stderr = process.stderr } = {}) {
   const opts = parseCliArgs(argv);
+  if (opts.error) {
+    stderr.write(`[eval-doa] ${opts.error}\n`);
+    return 1;
+  }
   if (opts.help) {
     stdout.write('Usage: node scripts/eval-doa.mjs [--input <path>] [--device <id>] [--json] [--out <path>]\n');
     return 0;
@@ -214,7 +240,13 @@ export function runEvalDoaCli(argv = process.argv.slice(2), { stdout = process.s
     stderr.write(`[eval-doa] Input file not found: ${targetPath}\n`);
     return 1;
   }
-  const report = evaluateDoaFile(targetPath, { deviceId: opts.deviceId });
+  let report;
+  try {
+    report = evaluateDoaFile(targetPath, { deviceId: opts.deviceId });
+  } catch (err) {
+    stderr.write(`[eval-doa] Failed to read input (${targetPath}): ${err?.message || err}\n`);
+    return 1;
+  }
   const output = opts.json
     ? `${JSON.stringify({ filePath: report.filePath, meta: report.meta, summary: report.summary }, null, 2)}\n`
     : report.markdown;
