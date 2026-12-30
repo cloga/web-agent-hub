@@ -1965,8 +1965,8 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
   assert.match(dRawBlocked.summary, /需要人工完成宿主机二次验证/);
   assert.doesNotMatch(dRawBlocked.summary, /\[WORK_ORDER_BLOCKED\]|工单状态：blocked/);
 
-  // Round 1 Critic regressions:
-  // 1. Markdown-wrapped credentials must be redacted in both promptPreview and derived summary
+  // Round 1 & Round 2 Critic regressions:
+  // 1. Markdown-wrapped credentials (including colon/equals INSIDE markers and cross-line key/value) must be redacted
   const mdSecretOrder = buildWorkOrderListSummary({
     workOrderId: 'wo_md_secret',
     roomId: 's_chief',
@@ -1974,11 +1974,67 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
     targetHostId: 'host-a',
     title: 'Configure auth probe',
     status: 'blocked',
-    prompt: '- **password**: s3cr3tPass!\n- `api_key`: my_custom_secret_key\n- **Bearer** custom_bearer_xyz',
+    prompt: [
+      '- **password**: s3cr3tPass!',
+      '- **password:** insideBoldSecret99',
+      '- `password:` insideCodeSecret88',
+      '- __secret:__ insideUnderSecret77',
+      '- `api_key`: my_custom_secret_key',
+      '- **Bearer** custom_bearer_xyz',
+      'token:',
+      'nextLineSecret66',
+    ].join('\n'),
     updatedAt: new Date(now - 5000).toISOString(),
   });
-  assert.doesNotMatch(mdSecretOrder.promptPreview, /s3cr3tPass|my_custom_secret_key|custom_bearer_xyz/);
+  assert.doesNotMatch(
+    mdSecretOrder.promptPreview,
+    /s3cr3tPass|insideBoldSecret99|insideCodeSecret88|insideUnderSecret77|my_custom_secret_key|custom_bearer_xyz|nextLineSecret66/,
+  );
   assert.match(mdSecretOrder.promptPreview, /\[redacted\]/);
+
+  // 1b. Multi-line <task_instruction> blocks starting with title heading, blank line, lead-in colon, or unclosed EOF must retain body
+  const multilinePrompts = [
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_ml_heading',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Fix Wi-Fi badge',
+      status: 'blocked',
+      prompt: '<task_instruction>\n## Fix Wi-Fi badge\nRender RSSI badge cleanly on home screen.\n</task_instruction>',
+      updatedAt: new Date(now - 5100).toISOString(),
+    }),
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_ml_blank',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Blank lead',
+      status: 'blocked',
+      prompt: '<task_instruction>\n\nImplement Wi-Fi RSSI badge cleanly.\n</task_instruction>',
+      updatedAt: new Date(now - 5200).toISOString(),
+    }),
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_ml_leadin',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Lead-in task',
+      status: 'blocked',
+      prompt: '<task_instruction>\n任务目标：\n在 cloga/web-agent-hub 中实现低侵入 Wi-Fi 信号角标。\n</task_instruction>',
+      updatedAt: new Date(now - 5300).toISOString(),
+    }),
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_ml_unclosed',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Truncated task',
+      status: 'blocked',
+      prompt: '<task_instruction>\nFirst line summary.\nSecond line with important details.',
+      updatedAt: new Date(now - 5400).toISOString(),
+    }),
+  ];
+  assert.equal(multilinePrompts[0].promptPreview, 'Render RSSI badge cleanly on home screen.');
+  assert.equal(multilinePrompts[1].promptPreview, 'Implement Wi-Fi RSSI badge cleanly.');
+  assert.equal(multilinePrompts[2].promptPreview, '在 cloga/web-agent-hub 中实现低侵入 Wi-Fi 信号角标。');
+  assert.equal(multilinePrompts[3].promptPreview, 'First line summary. Second line with important details.');
 
   // 2. Inline prose mentioning XML wrapper tag names must NOT be corrupted or truncated
   const inlineTagOrders = [
@@ -2051,7 +2107,10 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
   const regDerived = await collectDerivedPendingDecisions(regressionStore, member, { now });
 
   const dMdSecret = regDerived.find((d) => d.workOrderId === 'wo_md_secret');
-  assert.doesNotMatch(dMdSecret.summary, /s3cr3tPass|my_custom_secret_key|custom_bearer_xyz/);
+  assert.doesNotMatch(
+    dMdSecret.summary,
+    /s3cr3tPass|insideBoldSecret99|insideCodeSecret88|insideUnderSecret77|my_custom_secret_key|custom_bearer_xyz|nextLineSecret66/,
+  );
 
   const dInlineTi = regDerived.find((d) => d.workOrderId === 'wo_inline_ti');
   assert.match(dInlineTi.summary, /Fix how extractWorkOrderPromptPreview parses <task_instruction> and <work_order_context> tags/);

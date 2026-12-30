@@ -33,8 +33,10 @@ function ledgerExcerpt(value, limit = 240) {
 
 const PROMPT_WRAPPER_TAGS = 'work_order_context|permission_boundary|delivery_baseline|execution_guidance|acceptance_criteria';
 const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>(?:[ \\t]*\\r?\\n[\\s\\S]*?^[ \\t]*|[^\\r\\n]*)<\\/\\1>[ \\t]*(?:\\r?\\n|$)`, 'gim');
-const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*$`, 'gim');
-const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|$)|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
+const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*(?![\\s\\S])`, 'gim');
+const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|(?![\s\S]))|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
+const SENSITIVE_KEY_LEADIN_RE = /\b[\w.-]*(?:token|password|secret|api[_-]?key|authorization|cookie|credential|signature|accountkey|sig)\s*[:=]\s*$/i;
 
 function normalizeCompareText(value) {
   return String(value || '')
@@ -59,9 +61,10 @@ function clipReadableText(text, maxLen = 200) {
 
 function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
-  const safe = redactLedgerText(raw)
+  const safe = raw
     .replace(/\r\n?/g, '\n')
     .replace(/```[\s\S]*?```/g, ' ')
+    .replace(PEM_PRIVATE_KEY_RE, '[redacted]')
     .replace(/^\[WORK_ORDER_BLOCKED\]\s*/gim, '')
     .replace(/\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]+/gi, '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ' ');
@@ -81,11 +84,13 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
       .replace(/\*\*([^*]+)\*\*/g, '$1')
       .replace(/__([^_]+)__/g, '$1')
       .replace(/~~([^~]+)~~/g, '$1')
-      .replace(/\s+/g, ' ')
-      .trim();
+      .replace(/(^|[\s(])\*([^*\n]+)\*(?=$|[\s),.;:!?])/g, '$1$2')
+      .replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s),.;:!?])/g, '$1$2');
+    line = redactLedgerText(line).replace(/\s+/g, ' ').trim();
     if (!line) continue;
     if (normalizedTitle && normalizeCompareText(line) === normalizedTitle) continue;
-    lines.push({ line, isLeadIn: isHeading || (/[:：]$/.test(line) && line.length <= 48) });
+    const isSensitiveLead = SENSITIVE_KEY_LEADIN_RE.test(line);
+    lines.push({ line, isLeadIn: !isSensitiveLead && (isHeading || (/[:：]$/.test(line) && line.length <= 48)) });
   }
   const substantive = lines.filter((item) => !item.isLeadIn).map((item) => item.line);
   const chosen = substantive.length > 0 ? substantive : lines.map((item) => item.line);
