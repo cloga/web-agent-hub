@@ -4,7 +4,7 @@ const { projectLiveRelease } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
-  isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
+  isHumanBoundaryClosed, isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
 const { ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 const { PR_PHASES, derivePrPhase, isPrPhaseNeedsYou } = require('./prPhaseTracker');
@@ -615,17 +615,27 @@ function validateHumanDecision(body) {
   return null;
 }
 
-const RESOLVABLE_ATTENTION_STATUSES = new Set(['blocked', 'escalated', 'waiting']);
+const RESOLVABLE_ATTENTION_STATUSES = new Set(['blocked', 'escalated', 'waiting', 'needs_human_decision']);
+const RESOLVABLE_STOPPED_STATUSES = new Set([
+  ...TERMINAL_STATUSES,
+  ...RESOLVABLE_ATTENTION_STATUSES,
+  LEAD_TRIAGE_INCOMPLETE,
+  'interrupted',
+]);
+
+function isResolvableWorkOrderStatus(status) {
+  return RESOLVABLE_STOPPED_STATUSES.has(String(status || '').trim().toLowerCase());
+}
 
 function isResolvableAttentionOrder(order, projected = order) {
   if (!order || isInternalWorkOrder(order) || isRetiredWorkOrder(projected)) return false;
-  if (order.humanResolvedAt || isStopped(order) || isCurrentMergedDelivery(order)) return false;
-  if (order.verificationStatus === 'verified' && !hasPendingHumanApproval(order)) return false;
+  if (order.humanResolvedAt || isStopped(order)) return false;
+  if (classifyWorkOrder(projected) === 'needs_decision') return true;
+  if (isHumanBoundaryClosed(projected)) return false;
+  if (hasPendingHumanApproval(order)) return true;
+  if ([order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) return false;
   const st = String(order.status || '').trim().toLowerCase();
-  return classifyWorkOrder(projected) === 'needs_decision'
-    || RESOLVABLE_ATTENTION_STATUSES.has(st)
-    || order.escalationTier === 'needs_human_decision'
-    || hasPendingHumanApproval(order);
+  return RESOLVABLE_ATTENTION_STATUSES.has(st) || order.escalationTier === 'needs_human_decision';
 }
 
 function humanDecisionStateError(order, body, projected = order) {
@@ -643,7 +653,7 @@ function humanDecisionStateError(order, body, projected = order) {
   }
   const orderStatus = String(order.status || '').trim().toLowerCase();
   const statusStopped = body.action === 'resolve'
-    ? (TERMINAL_STATUSES.has(orderStatus) || RESOLVABLE_ATTENTION_STATUSES.has(orderStatus))
+    ? isResolvableWorkOrderStatus(orderStatus)
     : TERMINAL_STATUSES.has(orderStatus);
   if (body.action !== 'ack' && (!statusStopped || hasLiveWork(order))) {
     return { status: 409, code: 'WORK_ORDER_STILL_ACTIVE', error: 'Wait for execution and verification to stop before resolving, approving or reworking.' };
@@ -703,6 +713,7 @@ module.exports = {
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, hasConfirmedMerge, normalizeContextualOrder, parseWorkOrderTitlePrefixes, stripWorkOrderTitlePrefixes,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, isResolvableAttentionOrder, TERMINAL_STATUSES,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision,
+  isResolvableAttentionOrder, isResolvableWorkOrderStatus, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

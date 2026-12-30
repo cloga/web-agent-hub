@@ -1752,5 +1752,77 @@ test('action=resolve closes non-needs_decision blocked/escalated/waiting orders 
   assert.equal(savedL3.mergeState.status, 'awaiting_l3_approval', 'ignoring an L3 order must never mark it merged');
   assert.equal(classifyWorkOrder(savedL3), 'completed_digest');
   assert.equal((await f.store.listPendingTurns('worker')).length, 0, 'resolve must never dispatch merge or rework turns');
+
+  // 4. status=needs_human_decision, exhausted lead_triage_incomplete, and interrupted+boundary are resolvable without 409 WORK_ORDER_STILL_ACTIVE
+  for (const [woId, patch] of [
+    ['wo_status_nhd', { status: 'needs_human_decision' }],
+    ['wo_exhausted_lti', { status: 'lead_triage_incomplete', verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2 }],
+    ['wo_interrupted_hb', { status: 'interrupted', escalationTier: 'needs_human_decision' }],
+  ]) {
+    const created = await f.store.createWorkOrder('sm', {
+      workOrderId: woId,
+      title: `Resolvable ${woId}`,
+      targetHostIds: ['worker'],
+      nodes: { worker: { hostId: 'worker', status: 'completed' } },
+      configSnapshot: f.order.configSnapshot,
+      ...patch,
+    });
+    assert.equal(classifyWorkOrder(created), 'needs_decision', `${woId} must classify as needs_decision`);
+    const res = await f.decide(
+      f.payload('resolve', { expectedUpdatedAt: created.updatedAt, idempotencyKey: `resolve_${woId}_1`, note: '' }),
+      undefined,
+      woId,
+    );
+    assert.equal(res.status, 200, `${woId}: ${JSON.stringify(res.jsonBody)}`);
+    assert.ok((await f.store.getWorkOrder('sm', woId)).humanResolvedAt);
+  }
+
+  // 5. Active in-flight Lead Triage orders (triageState/verificationStatus=needs_lead_triage) must NOT be closed prematurely by action=resolve
+  for (const st of ['blocked', 'escalated', 'waiting']) {
+    const woId = `wo_inflight_triage_${st}`;
+    const created = await f.store.createWorkOrder('sm', {
+      workOrderId: woId,
+      title: `In-flight triage ${st}`,
+      status: st,
+      triageState: 'needs_lead_triage',
+      verificationStatus: 'needs_lead_triage',
+      targetHostIds: ['worker'],
+      nodes: { worker: { hostId: 'worker', status: 'completed' } },
+      configSnapshot: f.order.configSnapshot,
+    });
+    assert.equal(classifyWorkOrder(created), 'in_flight');
+    const res = await f.decide(
+      f.payload('resolve', { expectedUpdatedAt: created.updatedAt, idempotencyKey: `reject_triage_${st}_1`, note: '' }),
+      undefined,
+      woId,
+    );
+    assert.equal(res.status, 409, `${woId} must stay protected while triaging`);
+    assert.equal(res.jsonBody.code, 'DECISION_NOT_REQUIRED');
+    assert.equal((await f.store.getWorkOrder('sm', woId)).humanResolvedAt, undefined);
+  }
+
+  // 6. Already-approved L3 order (even with residual awaiting_l3_approval / escalationTier) must reject resolve as DECISION_NOT_REQUIRED
+  const approvedL3 = await f.store.createWorkOrder('sm', {
+    workOrderId: 'wo_l3_already_approved',
+    title: 'Already approved L3',
+    status: 'completed',
+    headSha: 'a'.repeat(40),
+    approvedHeadSha: 'a'.repeat(40),
+    humanApprovedAt: new Date().toISOString(),
+    pendingHumanApproval: false,
+    pendingApproval: false,
+    escalationTier: 'needs_human_decision',
+    mergeState: { status: 'awaiting_l3_approval', headSha: 'a'.repeat(40) },
+    targetHostIds: ['worker'],
+    nodes: { worker: { hostId: 'worker', status: 'completed' } },
+    configSnapshot: f.order.configSnapshot,
+  });
+  const approvedRes = await f.decide(
+    f.payload('resolve', { expectedUpdatedAt: approvedL3.updatedAt, idempotencyKey: 'reject_approved_l3_1', note: '' }),
+    undefined,
+    'wo_l3_already_approved',
+  );
+  assert.equal(approvedRes.status, 409);
+  assert.equal(approvedRes.jsonBody.code, 'DECISION_NOT_REQUIRED');
 });
 
