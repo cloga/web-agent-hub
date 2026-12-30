@@ -255,7 +255,7 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'smart_home_control',
-    description: 'Control safe Home Assistant / Xiaomi smart-home devices (lights, climate, covers, fans, scenes, or explicitly whitelisted switches). High-risk domains (lock, alarm_control_panel, camera) and protected devices (router, modem, dell-7400, fridge) are strictly blocked.',
+    description: 'Control Home Assistant / Xiaomi smart-home devices (lights, climate, covers, fans, switches, TV/media players, scenes, etc.). Blocks only HA host-system domains (shell_command, hassio, homeassistant, update) and any user-configured STACKCHAN_HA_DENY_KEYWORDS.',
     inputSchema: {
       type: 'object',
       properties: {
