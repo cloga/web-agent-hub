@@ -124,11 +124,50 @@ function sanitizeStage(raw) {
   return { kind: cleanText(raw.kind, 40), connectedClients: Number.isFinite(clients) ? Math.max(0, Math.floor(clients)) : 0 };
 }
 
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FIRMWARE_VERSION_RE = /^\d+(?:\.\d+){1,4}$/;
+const FIRMWARE_SHA256_RE = /^[0-9a-f]{64}$/;
+const FIRMWARE_CLASS_RE = /^[a-z][a-z0-9_-]{0,39}$/;
+const FIRMWARE_BOARD_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const FIRMWARE_TARGET_KEY_RE = /^[a-z][a-z0-9_-]{0,39}(?:[/:][a-z0-9][a-z0-9._-]{0,63}(?:\/(?:stable|canary))?)?$/;
+
+function sanitizeFirmwareLeaf(entry) {
+  if (!isPlainObject(entry)) return null;
+  const version = cleanText(entry.version, 40), sha256 = cleanText(entry.sha256, 64).toLowerCase(), size = Number(entry.size);
+  if (!FIRMWARE_VERSION_RE.test(version) || !FIRMWARE_SHA256_RE.test(sha256)) return null;
+  return { version, sha256, ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}) };
+}
+
 function sanitizeCachedFirmware(raw) {
   if (!isPlainObject(raw)) return null;
-  const version = cleanText(raw.version, 40), sha256 = cleanText(raw.sha256, 64).toLowerCase(), size = Number(raw.size);
-  if (!/^\d+(?:\.\d+){1,4}$/.test(version) || !/^[0-9a-f]{64}$/.test(sha256)) return null;
-  return { version, sha256, ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}) };
+  const top = sanitizeFirmwareLeaf(raw);
+  const rawClass = cleanText(raw.deviceClass, 40).toLowerCase();
+  const deviceClass = FIRMWARE_CLASS_RE.test(rawClass) && !FORBIDDEN_MAP_KEYS.has(rawClass) ? rawClass : '';
+  const rawBoard = cleanText(raw.board, 64).toLowerCase();
+  const board = FIRMWARE_BOARD_RE.test(rawBoard) && !FORBIDDEN_MAP_KEYS.has(rawBoard) ? rawBoard : '';
+  let byTarget = null;
+  if (isPlainObject(raw.byTarget)) {
+    const cleanTargets = {};
+    let count = 0;
+    for (const [rawKey, val] of Object.entries(raw.byTarget)) {
+      if (count >= 16) break;
+      const key = cleanText(rawKey, 120).toLowerCase();
+      if (!key || FORBIDDEN_MAP_KEYS.has(key) || !FIRMWARE_TARGET_KEY_RE.test(key)) continue;
+      if (key.split(/[/:]/).some((seg) => FORBIDDEN_MAP_KEYS.has(seg))) continue;
+      const leaf = sanitizeFirmwareLeaf(val);
+      if (!leaf) continue;
+      cleanTargets[key] = leaf;
+      count += 1;
+    }
+    if (count > 0) byTarget = cleanTargets;
+  }
+  if (!top && !byTarget) return null;
+  return {
+    ...(top || {}),
+    ...(top && deviceClass ? { deviceClass } : {}),
+    ...(top && board ? { board } : {}),
+    ...(byTarget ? { byTarget } : {}),
+  };
 }
 
 const sanitizeSpeechProvider = (raw) => { const v = cleanText(raw, 40).toLowerCase(); return ALLOWED_SPEECH_PROVIDERS.includes(v) ? v : ''; };

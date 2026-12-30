@@ -16,6 +16,8 @@ const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const IPV6_RE = /^[0-9a-f:]{2,45}$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const BOARD_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (obj, key) => Boolean(obj && typeof obj === 'object' && !FORBIDDEN_MAP_KEYS.has(String(key)) && Object.prototype.hasOwnProperty.call(obj, key));
 
 function parseIpv4Octets(raw) {
   const m = IPV4_RE.exec(String(raw || '').trim());
@@ -493,7 +495,7 @@ function selectStackChanRelayTarget(opts = {}) {
 
 function normalizeBoardId(raw) {
   const s = String(raw || '').trim().toLowerCase();
-  return BOARD_ID_RE.test(s) ? s : '';
+  return BOARD_ID_RE.test(s) && !FORBIDDEN_MAP_KEYS.has(s) ? s : '';
 }
 
 function normalizeOtaChannel(raw) {
@@ -522,31 +524,36 @@ function isPlainRecord(val) {
 }
 
 function pickManifestEntryFromNode(node, channel) {
-  if (!isPlainRecord(node)) return null;
-  if (typeof node.version === 'string' || typeof node.url === 'string' || typeof node.sha256 === 'string') {
-    const entryChannel = node.channel ? normalizeOtaChannel(node.channel) : 'stable';
+  if (!isPlainRecord(node) || FORBIDDEN_MAP_KEYS.has(String(channel || ''))) return null;
+  if ((hasOwn(node, 'version') && typeof node.version === 'string')
+    || (hasOwn(node, 'url') && typeof node.url === 'string')
+    || (hasOwn(node, 'sha256') && typeof node.sha256 === 'string')) {
+    const entryChannel = hasOwn(node, 'channel') && node.channel ? normalizeOtaChannel(node.channel) : 'stable';
     if (entryChannel === 'canary' && channel !== 'canary') return null;
     return node;
   }
-  if (channel === 'canary' && isPlainRecord(node.canary)) return node.canary;
-  if (isPlainRecord(node.stable)) return node.stable;
+  if (channel === 'canary' && hasOwn(node, 'canary') && isPlainRecord(node.canary)) return node.canary;
+  if (hasOwn(node, 'stable') && isPlainRecord(node.stable)) return node.stable;
   return null;
 }
 
 function lookupEdgeManifestEntry(manifests, { deviceClass, board, channel }) {
+  if (!deviceClass || FORBIDDEN_MAP_KEYS.has(deviceClass) || FORBIDDEN_MAP_KEYS.has(board) || FORBIDDEN_MAP_KEYS.has(channel)) return null;
   if (Array.isArray(manifests)) {
     const matches = manifests.filter((item) => {
       if (!isPlainRecord(item)) return false;
-      const itemClass = normalizeDeviceKind(item.deviceClass || item.device_class || '');
+      const rawClass = hasOwn(item, 'deviceClass') ? item.deviceClass : (hasOwn(item, 'device_class') ? item.device_class : '');
+      const itemClass = normalizeDeviceKind(rawClass);
       if (itemClass !== deviceClass) return false;
-      const itemBoard = normalizeBoardId(item.board);
+      const itemBoard = hasOwn(item, 'board') ? normalizeBoardId(item.board) : '';
       if (board && itemBoard && itemBoard !== board) return false;
       if (!board && itemBoard) return false;
-      const itemChannel = item.channel ? normalizeOtaChannel(item.channel) : 'stable';
+      const itemChannel = hasOwn(item, 'channel') && item.channel ? normalizeOtaChannel(item.channel) : 'stable';
       return itemChannel === channel || (channel === 'canary' && itemChannel === 'stable');
     });
     matches.sort((a, b) => {
-      const score = (m) => (normalizeBoardId(m.board) === board ? 2 : 0) + ((m.channel ? normalizeOtaChannel(m.channel) : 'stable') === channel ? 1 : 0);
+      const score = (m) => ((hasOwn(m, 'board') ? normalizeBoardId(m.board) : '') === board ? 2 : 0)
+        + ((hasOwn(m, 'channel') && m.channel ? normalizeOtaChannel(m.channel) : 'stable') === channel ? 1 : 0);
       return score(b) - score(a);
     });
     return matches[0] || null;
@@ -554,13 +561,15 @@ function lookupEdgeManifestEntry(manifests, { deviceClass, board, channel }) {
   if (!isPlainRecord(manifests)) return null;
   if (board) {
     for (const key of [`${deviceClass}/${board}/${channel}`, `${deviceClass}/${board}`, `${deviceClass}:${board}`]) {
-      const hit = pickManifestEntryFromNode(manifests[key], channel);
-      if (hit) return hit;
+      if (!FORBIDDEN_MAP_KEYS.has(key) && hasOwn(manifests, key)) {
+        const hit = pickManifestEntryFromNode(manifests[key], channel);
+        if (hit) return hit;
+      }
     }
   }
-  const classNode = manifests[deviceClass];
+  const classNode = hasOwn(manifests, deviceClass) ? manifests[deviceClass] : null;
   if (isPlainRecord(classNode)) {
-    if (board && isPlainRecord(classNode[board])) {
+    if (board && hasOwn(classNode, board) && isPlainRecord(classNode[board])) {
       const boardHit = pickManifestEntryFromNode(classNode[board], channel);
       if (boardHit) return boardHit;
     }
@@ -586,21 +595,24 @@ function validateEdgeFirmwareEntry(entry, { fallbackUrl = '' } = {}) {
 }
 
 function lookupCachedEdgeFirmware(cachedFirmware, { deviceClass, board, channel }) {
-  if (!isPlainRecord(cachedFirmware)) return null;
-  if (isPlainRecord(cachedFirmware.byTarget)) {
+  if (!isPlainRecord(cachedFirmware) || !deviceClass || FORBIDDEN_MAP_KEYS.has(deviceClass) || FORBIDDEN_MAP_KEYS.has(board) || FORBIDDEN_MAP_KEYS.has(channel)) return null;
+  if (hasOwn(cachedFirmware, 'byTarget') && isPlainRecord(cachedFirmware.byTarget)) {
     const hit = lookupEdgeManifestEntry(cachedFirmware.byTarget, { deviceClass, board, channel });
     if (hit) return hit;
   }
   const nestedHit = lookupEdgeManifestEntry(cachedFirmware, { deviceClass, board, channel });
   if (nestedHit) return nestedHit;
-  if (cachedFirmware.deviceClass && normalizeDeviceKind(cachedFirmware.deviceClass) === deviceClass) {
-    const cachedBoard = normalizeBoardId(cachedFirmware.board);
+  if (hasOwn(cachedFirmware, 'deviceClass') && cachedFirmware.deviceClass && normalizeDeviceKind(cachedFirmware.deviceClass) === deviceClass) {
+    const cachedBoard = hasOwn(cachedFirmware, 'board') ? normalizeBoardId(cachedFirmware.board) : '';
     if (!board || !cachedBoard || cachedBoard === board) return cachedFirmware;
   }
   return null;
 }
 
-function resolveEdgeFirmware({ target, env, deviceClass, board, channel, isLan, lanOtaUrl }) {
+function resolveEdgeFirmware({ target, env, deviceClass, board, rawBoard = '', channel, isLan, lanOtaUrl }) {
+  if (!deviceClass || FORBIDDEN_MAP_KEYS.has(deviceClass) || FORBIDDEN_MAP_KEYS.has(board) || FORBIDDEN_MAP_KEYS.has(rawBoard)) {
+    return { version: '0.0.0', url: '' };
+  }
   const rawJson = String(env?.HUB_EDGE_OTA_MANIFESTS_JSON || '').trim();
   if (rawJson) {
     try {
@@ -640,6 +652,7 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now(), devi
   const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
 
   if (normalizedClass !== 'stackchan') {
+    const rawBoard = String(board || '').trim().toLowerCase();
     const cleanBoard = normalizeBoardId(board);
     const cleanChannel = normalizeOtaChannel(channel);
     const classPrefix = `HUB_${normalizedClass.toUpperCase()}`;
@@ -652,7 +665,7 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now(), devi
       || env?.HUB_STACKCHAN_DEVICE_TOKEN
       || '',
     ).trim();
-    const firmware = resolveEdgeFirmware({ target, env, deviceClass: normalizedClass, board: cleanBoard, channel: cleanChannel, isLan, lanOtaUrl });
+    const firmware = resolveEdgeFirmware({ target, env, deviceClass: normalizedClass, board: cleanBoard, rawBoard, channel: cleanChannel, isLan, lanOtaUrl });
     return {
       websocket: { url: target.wsUrl, token },
       lan_ota_url: lanOtaUrl,
