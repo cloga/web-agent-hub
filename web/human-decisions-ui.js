@@ -237,8 +237,8 @@
 
   function bindAppNavigation(deps = {}) {
     const {
-      state: appState, els, embedMode = false, loadSessions, selectSession, toggleSidebar,
-      closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, showTurnRailPreview, formatSyncNetworkError,
+      state: appState, els, embedMode = false, loadSessions, selectSession, toggleSidebar, closeAdminModal,
+      closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError,
     } = deps;
     if (!appState || typeof selectSession !== 'function') return () => {};
     let jumpSeq = 0;
@@ -248,23 +248,35 @@
       const seq = ++jumpSeq;
       const targetTurnId = String(turnId || '').trim();
       const prevSessionId = appState.activeSessionId || '';
+      const prevMessages = Array.isArray(appState.messages) ? appState.messages.slice() : [];
       const wasSameSession = prevSessionId === sid;
-      const hadOverlay = Boolean(appState.gameRoom?.active
+      const deviceWs = document.getElementById('device-workspace-view');
+      const hadOverlay = Boolean(appState.gameRoom?.active || (wasSameSession && appState.roomActiveTab === 'workorders')
+        || (deviceWs && !deviceWs.classList.contains('hidden'))
         || (els?.smLedgerModal && !els.smLedgerModal.classList.contains('hidden'))
         || (els?.adminModal && !els.adminModal.classList.contains('hidden')));
       toggleSidebar?.(false);
       closeSuperMasterLedgerModal?.({ restoreFocus: false });
-      if (els?.adminModal && !els.adminModal.classList.contains('hidden')) els.adminModal.classList.add('hidden');
+      if (els?.adminModal && !els.adminModal.classList.contains('hidden')) {
+        if (typeof closeAdminModal === 'function') closeAdminModal();
+        else els.adminModal.classList.add('hidden');
+      }
+      if (wasSameSession && appState.roomActiveTab === 'workorders') {
+        appState.roomActiveTab = 'discussion';
+        appState.activeWorkOrderId = '';
+      }
       try {
         if (!embedMode && typeof loadSessions === 'function' && !appState.sessions?.some((s) => s.sessionId === sid)) {
           await loadSessions('', { skipAutoSelect: true }).catch(() => {});
           if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
         }
         appState.pendingScrollMessageId = '';
-        appState.pendingScrollTurnId = targetTurnId;
+        appState.pendingScrollTurnId = '';
         await selectSession(sid);
-        if (seq !== jumpSeq) return;
-        const scrolledToTurn = Boolean(targetTurnId && (appState.pendingScrollTurnId !== targetTurnId || maybeScrollToPendingTurn?.()));
+        if (seq !== jumpSeq || (appState.activeSessionId || '') !== sid) return;
+        appState.pendingScrollMessageId = '';
+        appState.pendingScrollTurnId = targetTurnId;
+        const scrolledToTurn = Boolean(targetTurnId && maybeScrollToPendingTurn?.());
         if (wasSameSession && !hadOverlay && !scrolledToTurn) {
           const current = appState.sessions?.find((s) => s.sessionId === sid);
           showTurnRailPreview?.('已在原会话', current?.title || '当前已处于该会话', 2500);
@@ -272,9 +284,24 @@
       } catch (err) {
         if (targetTurnId && appState.pendingScrollTurnId === targetTurnId) appState.pendingScrollTurnId = '';
         if (seq !== jumpSeq) return;
+        const activeNow = appState.activeSessionId || '';
+        if (activeNow && activeNow !== sid && activeNow !== prevSessionId) return;
         setSessionLoading?.(false);
-        if (appState.activeSessionId === sid && prevSessionId && prevSessionId !== sid) {
-          await selectSession(prevSessionId).catch(() => { setSessionLoading?.(false); });
+        const restorePrev = () => {
+          if (prevMessages.length && (!appState.messages || appState.messages.length === 0)) appState.messages = prevMessages;
+          setSessionLoading?.(false);
+          renderMessages?.();
+        };
+        if (activeNow === sid) {
+          if (prevSessionId && prevSessionId !== sid) {
+            await selectSession(prevSessionId).catch(() => {
+              if ((appState.activeSessionId || '') === prevSessionId) restorePrev();
+            });
+            if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
+          } else {
+            if (!prevSessionId) { appState.activeSessionId = null; globalThis.__hubActiveSessionId = ''; }
+            restorePrev();
+          }
         }
         const msg = typeof formatSyncNetworkError === 'function'
           ? formatSyncNetworkError(err, '原会话可能已删除或无权访问。')
@@ -328,54 +355,26 @@
 
   function renderCard(decision) {
     const decisionId = getDecisionId(decision);
-    const card = document.createElement('article');
     const status = decision.status || 'pending';
-    card.className = `hd-card is-${status}`;
+    const card = makeNode('article', `hd-card is-${status}`);
     card.setAttribute('data-decision-id', decisionId);
-
-    const title = document.createElement('h3');
-    title.className = 'hd-card-title';
-    title.textContent = decision.title || '待确认事项';
-    card.appendChild(title);
-
-    if (decision.summary) {
-      const summary = document.createElement('p');
-      summary.className = 'hd-card-summary';
-      summary.textContent = String(decision.summary);
-      card.appendChild(summary);
-    }
-
-    const meta = document.createElement('div');
-    meta.className = 'hd-card-meta';
-
-    if (decision.category) {
-      const catChip = document.createElement('span');
-      catChip.className = 'hd-chip';
-      catChip.textContent = String(decision.category);
-      meta.appendChild(catChip);
-    }
-
+    card.appendChild(makeNode('h3', 'hd-card-title', decision.title || '待确认事项'));
+    if (decision.summary) card.appendChild(makeNode('p', 'hd-card-summary', String(decision.summary)));
+    const meta = makeNode('div', 'hd-card-meta');
+    if (decision.category) meta.appendChild(makeNode('span', 'hd-chip', String(decision.category)));
     if (isSafeHttpsUrl(decision.prUrl)) {
-      const prLink = document.createElement('a');
-      prLink.className = 'hd-chip hd-chip-link';
+      const prLink = makeNode('a', 'hd-chip hd-chip-link', decision.prNumber ? `PR #${decision.prNumber}` : '查看 PR');
       prLink.setAttribute('href', decision.prUrl.trim());
       prLink.setAttribute('target', '_blank');
       prLink.setAttribute('rel', 'noopener noreferrer');
-      prLink.textContent = decision.prNumber ? `PR #${decision.prNumber}` : '查看 PR';
       meta.appendChild(prLink);
     }
-
     if (decision.headSha && typeof decision.headSha === 'string' && decision.headSha.trim()) {
-      const shaChip = document.createElement('span');
-      shaChip.className = 'hd-chip hd-chip-sha';
-      shaChip.textContent = decision.headSha.trim().slice(0, 8);
-      meta.appendChild(shaChip);
+      meta.appendChild(makeNode('span', 'hd-chip hd-chip-sha', decision.headSha.trim().slice(0, 8)));
     }
-
     if (decision.sourceSessionId) {
       meta.appendChild(createBtn({
-        text: '跳回原会话',
-        className: 'hd-chip hd-chip-btn',
+        text: '跳回原会话', className: 'hd-chip hd-chip-btn',
         attrs: decision.sourceSessionTitle ? { title: decision.sourceSessionTitle } : null,
         onClick: () => jumpToSourceSession(decision.sourceSessionId, { turnId: decision.sourceTurnId }),
       }));

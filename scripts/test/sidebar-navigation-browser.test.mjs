@@ -103,15 +103,19 @@ for (const width of [360, 1280]) {
     const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: width === 360 });
     const errors = [];
     let allowDeleted404 = false;
+    let allowNetworkFailure = false;
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
     page.on('console', (msg) => {
       if (msg.type() !== 'error') return;
       const text = msg.text();
       if (allowDeleted404 && text.includes('404 (Not Found)')) return;
+      if (allowNetworkFailure && text.includes('Failed to load resource: net::ERR_FAILED')) return;
       errors.push(`console.error: ${text}`);
     });
     page.on('requestfailed', (req) => {
-      if (req.failure()?.errorText !== 'net::ERR_ABORTED') errors.push(`requestfailed: ${req.failure()?.errorText} ${req.url()}`);
+      if (req.failure()?.errorText === 'net::ERR_ABORTED') return;
+      if (allowNetworkFailure && req.url().includes('/messages') && req.failure()?.errorText === 'net::ERR_FAILED') return;
+      errors.push(`requestfailed: ${req.failure()?.errorText} ${req.url()}`);
     });
     page.on('response', (res) => {
       const url = new URL(res.url());
@@ -179,9 +183,14 @@ for (const width of [360, 1280]) {
         },
       });
     });
+    let failNetworkAll = false;
     await page.route('**/api/sessions/*/messages**', async (route) => {
       const sid = new URL(route.request().url()).pathname.split('/')[3];
       messageFetches.push(sid);
+      if (failNetworkAll) {
+        await route.abort('failed');
+        return;
+      }
       if (sid === 's_deleted_origin') {
         await route.fulfill({ status: 404, json: { error: 'Session not found' } });
         return;
@@ -233,6 +242,16 @@ for (const width of [360, 1280]) {
     await page.locator('.msg-row[data-turn-id="t_target_chat"].turn-jump-flash').waitFor({ timeout: 2500 });
     assert.equal(messageFetches.filter((id) => id === 'chat').length, 1, 'should navigate to source session exactly once');
 
+    // 1b. Same-session jump with sourceTurnId retains .turn-jump-flash after post-loadMessages render
+    await page.evaluate(() => {
+      document.querySelectorAll('.turn-jump-flash').forEach((n) => n.classList.remove('turn-jump-flash'));
+    });
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_known"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('.msg-row[data-turn-id="t_target_chat"].turn-jump-flash').waitFor({ timeout: 2500 });
+    assert.equal(messageFetches.filter((id) => id === 'chat').length, 2, 'same-session jump refreshes and re-highlights target turn');
+
     // 2. Direct wah:select-session custom event also switches sessions without double-fetching
     await page.evaluate(() => {
       window.dispatchEvent(new CustomEvent('wah:select-session', { detail: { sessionId: 'watch' } }));
@@ -260,11 +279,25 @@ for (const width of [360, 1280]) {
       && !window.uxFixture.state.loadingSession);
     allowDeleted404 = false;
 
-    // 5. Jump when already on the target session shows confirmation instead of silent no-op
+    // 5. Jump when already on the target session (no sourceTurnId) shows confirmation instead of silent no-op
     await openResolvedTab();
     await drawer.locator('[data-decision-id="dec_jump_unloaded"]').getByRole('button', { name: '跳回原会话' }).click();
     await drawer.waitFor({ state: 'hidden', timeout: 2500 });
     await page.locator('#turn-rail-preview').getByText('已在原会话').waitFor({ timeout: 2500 });
+
+    // 6. Dual network failure (target + fallback both fail) restores previous messages and clears loading spinner
+    allowNetworkFailure = true;
+    failNetworkAll = true;
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_known"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('#turn-rail-preview').getByText('无法跳回原会话').waitFor({ timeout: 2500 });
+    await page.locator('#messages').getByText('Loaded remote origin').waitFor({ timeout: 2500 });
+    assert.equal(await page.locator('.session-loading-state').count(), 0, 'loading spinner must not stay stuck after dual network failure');
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_remote_origin'
+      && !window.uxFixture.state.loadingSession);
+    failNetworkAll = false;
+    allowNetworkFailure = false;
     assert.deepEqual(errors, [], 'Decision Inbox jump flows must produce zero unexpected browser errors');
   });
 }

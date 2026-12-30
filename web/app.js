@@ -13457,7 +13457,7 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
-  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, selectSession, toggleSidebar, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, showTurnRailPreview, formatSyncNetworkError });
+  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError });
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));
