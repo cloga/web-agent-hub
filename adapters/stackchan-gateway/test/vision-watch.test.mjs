@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
-import { createSharedCameraLeases, createCameraStreamHub } from '../src/cameraStream.mjs';
+import { createCameraStreamHub } from '../src/cameraStream.mjs';
+import { createSilentCamera } from '../src/silentCamera.mjs';
+import { createVisionRingBuffer } from '../src/visionBuffer.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createHttpControlClient, createStackChanMcpServer } from '../src/mcpServer.mjs';
 import { parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
@@ -290,8 +292,12 @@ test('private leases do not leak to Stage or interfere with either direction of 
   const camera = { id: 'one', conn: { readyState: 'open' }, mcpSupported: true, mcpTools: new Set(['self.camera.set_stream']) };
   const legacy = { ...camera, id: 'two', mcpTools: new Set() };
   const controls = [];
-  const shared = createSharedCameraLeases({ devices: new Map([[camera.id, camera], [legacy.id, legacy]]),
-    setCameraStream: (opts) => { controls.push(opts); return { deviceCount: 1 }; }, logger: log,
+  const visionBuffer = createVisionRingBuffer();
+  const shared = createSilentCamera({
+    devices: new Map([[camera.id, camera], [legacy.id, legacy]]),
+    visionBuffer,
+    hardwareCtrl: { setCameraStream: (opts) => { controls.push(opts); return { deviceCount: 1 }; } },
+    logger: log,
   });
   const stage = createCameraStreamHub({ onStreamControl: shared.setStageStream, logger: log });
   assert.equal(shared.acquire(legacy).reason, 'silent_capture_unsupported');
