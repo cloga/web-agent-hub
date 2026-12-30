@@ -40,17 +40,16 @@ test('speakerProfile supports gatePolicy "off" and setMinScore validation/clampi
   assert.equal(store.setMinScore(null).ok, false);
   assert.equal(store.setMinScore(true).ok, false);
 
-  // Clamps to 0.35..0.98 and rounds to 2 decimals
-  assert.deepEqual(store.setMinScore(0.1), { ok: true, minScore: 0.35 });
-  assert.deepEqual(store.setMinScore(1.5), { ok: true, minScore: 0.98 });
-  assert.deepEqual(store.setMinScore(0.556), { ok: true, minScore: 0.56 });
-  assert.equal(store.getInfo().minScore, 0.56);
+  assert.equal(store.setMinScore(0.1).ok, false);
+  assert.equal(store.setMinScore(1.5).ok, false);
+  assert.deepEqual(store.setMinScore(0.556), { ok: true, minScore: 0.556 });
+  assert.equal(store.getInfo().minScore, 0.556);
 
-  // Score 0.60 >= 0.56 -> matched
+  // Score 0.60 >= 0.556 -> matched
   const matched = await store.identify(Buffer.from([2]));
   assert.equal(matched.matched, true);
   assert.equal(matched.speakerName, 'Owner');
-  assert.equal(matched.minScore, 0.56);
+  assert.equal(matched.minScore, 0.556);
   assert.equal(matched.gatePolicy, 'tag');
 
   // Raise minScore above 0.60 -> unmatched

@@ -49,6 +49,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/smartSpeakerCommands.mjs',
   'src/speakerGaze.mjs',
   'src/speakerProfile.mjs',
+  'src/speakerVolume.mjs',
   'src/speech.mjs',
   'src/speechErrors.mjs',
   'src/speechTokenManager.mjs',

@@ -4,6 +4,7 @@ import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from '
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
+import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 export { formatUnhandledMcpError };
 
 const LED_STATES = Object.freeze({
@@ -44,9 +45,7 @@ export function resolveFirmwareEmotion(emotion, device = null) {
 }
 
 export function createHardwareController({ initialVolume = 70, devices, visionUrl = '', visionToken = '', thinkingPulseMs = 500, gazeCtrl: initialGazeCtrl = null, isGazeSuppressed: initialGazeSuppressed = null, logger = console } = {}) {
-  const hasExplicit = initialVolume !== '' && initialVolume !== null && initialVolume !== undefined && typeof initialVolume !== 'boolean';
-  const parsed = hasExplicit ? Number(initialVolume) : NaN;
-  let volume = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.round(parsed))) : 70;
+  let volume = normalizeSpeakerVolume(initialVolume) ?? 70;
   let gazeCtrl = initialGazeCtrl;
   let isGazeSuppressed = typeof initialGazeSuppressed === 'function' ? initialGazeSuppressed : null;
   let seq = 1;
@@ -314,11 +313,9 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       return { ok: true, deviceCount: syncedDevices, ...args };
     },
     setVolume(rawVolume) {
-      const num = Number(rawVolume);
-      if (rawVolume === '' || rawVolume === null || rawVolume === undefined || typeof rawVolume === 'boolean' || !Number.isFinite(num)) {
-        return { ok: false, error: 'volume must be a number between 0 and 100.' };
-      }
-      volume = Math.max(0, Math.min(100, Math.round(num)));
+      const next = normalizeSpeakerVolume(rawVolume);
+      if (next === null) return { ok: false, error: 'volume must be 0 (mute) or a percentage that rounds to 1–100.' };
+      volume = next;
       let syncedDevices = 0;
       if (devices) { for (const dev of devices.values()) { if (syncDevice(dev, volume)) syncedDevices += 1; } }
       return { ok: true, volume, syncedDevices };
@@ -729,6 +726,7 @@ export async function speakToDevice(
       if (lastDiagnostics) {
         lastDiagnostics.lastTtsPackets = sentPackets;
         lastDiagnostics.lastTtsAt = new Date().toISOString();
+        lastDiagnostics.lastTtsMuted = volume === 0;
         if (ttsErrors === 0) {
           lastDiagnostics.lastTtsError = null;
           syncDiagnosticsLastError(lastDiagnostics);
@@ -768,6 +766,7 @@ export async function speakToDevice(
     sentPackets,
     ttsFirstMs,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
+    ttsMuted: sentPackets > 0 && volume === 0,
     ttsUnderruns: pacerStats.underruns ?? 0,
     ttsMaxGapMs: pacerStats.maxGapMs ?? 0,
     firstAudioAt,

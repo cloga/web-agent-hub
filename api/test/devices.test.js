@@ -2,6 +2,9 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
 const {
@@ -33,6 +36,69 @@ function azureFixture() {
   });
   return { store: makeStore(), peer: makeStore(), metrics };
 }
+
+test('StackChan keeps saved audio preferences over stale Hub restore and reports local changes', async (t) => {
+  const { createStackChanGateway } = await import('../../adapters/stackchan-gateway/src/gateway.mjs');
+  const { createHubDeviceSync } = await import('../../adapters/stackchan-gateway/src/hubDeviceSync.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'wah-stackchan-audio-'));
+  const deviceId = 'stackchan';
+  const stateFile = join(dir, 'session.json');
+  const voiceprintFile = join(dir, 'voiceprints.json');
+  writeFileSync(stateFile, JSON.stringify({ volume: 85 }));
+  writeFileSync(voiceprintFile, JSON.stringify({ gatePolicy: 'enrolled_only', minScore: 0.55123, profiles: [] }));
+  const store = new MemoryStore();
+  const gatewayOptions = {
+    host: '127.0.0.1', port: 0, controlToken: 'fixture-control', lanPresenceProbe: false, onnxVoiceprint: false,
+    sessionStateFile: stateFile, voiceprintStorePath: voiceprintFile,
+  };
+  let gateway, local, sync;
+  t.after(async () => { await gateway?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  async function boot() {
+    gateway = createStackChanGateway(gatewayOptions);
+    const addr = await gateway.start();
+    local = `http://127.0.0.1:${addr.port}`;
+    sync = createHubDeviceSync({
+      deviceId, gateway, hubUrl: 'https://hub.example.test', hostToken: 'fixture-host',
+      fetchImpl: async (_url, init) => {
+        const data = await recordDeviceHeartbeat(store, { hostId: deviceId, body: JSON.parse(init.body) });
+        return { ok: data.ok, json: async () => data };
+      },
+    });
+  }
+  await recordDeviceHeartbeat(store, { hostId: deviceId, body: { volume: 85 } });
+  for (const [action, payload] of [
+    ['set_volume', { volume: 0 }],
+    ['manage_voiceprints', { action: 'set_policy', gatePolicy: 'off' }],
+    ['manage_voiceprints', { action: 'set_min_score', minScore: 0.88 }],
+  ]) {
+    assert.equal((await dispatchDeviceCommand(store, { deviceId, action, payload })).ok, true);
+  }
+  await recordDeviceHeartbeat(store, { hostId: deviceId, body: { volume: 0 } });
+  await boot();
+  const assertState = async (volume, gatePolicy, minScore) => {
+    assert.equal((await sync.beat()).ok, true);
+    const health = await (await fetch(`${local}/health`)).json();
+    const [listed] = await listDevices(store);
+    for (const snapshot of [health, { volume: listed.volume, voiceprints: listed.diagnostics.voiceprints }]) {
+      assert.equal(snapshot.volume, volume);
+      assert.equal(snapshot.voiceprints.gatePolicy, gatePolicy);
+      assert.equal(snapshot.voiceprints.minScore, minScore);
+    }
+  };
+  await assertState(85, 'enrolled_only', 0.55123);
+  for (const volume of [' ', [], -1, 0.1]) assert.equal(gateway.setVolume(volume).ok, false);
+  assert.equal((await dispatchDeviceCommand(store, { deviceId, action: 'set_volume', payload: { volume: 0.1 } })).status, 400);
+  const localSet = await fetch(`${local}/control/voiceprints`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture-control' },
+    body: JSON.stringify({ action: 'set_min_score', minScore: 0.45 }),
+  });
+  assert.equal(localSet.status, 200);
+  assert.equal(gateway.setVolume(0).ok, true);
+  await assertState(0, 'enrolled_only', 0.45);
+  await gateway.stop();
+  await boot();
+  await assertState(0, 'enrolled_only', 0.45);
+});
 
 test('sanitizeDeviceId and sanitizeLanUrl enforce strict validation and strip secrets', () => {
   assert.equal(sanitizeDeviceId('stackchan-01.living_room:1'), 'stackchan-01.living_room:1');
@@ -1880,7 +1946,7 @@ test('Hub persists bounded E2E telemetry across gateway restarts and merges acro
 
   // 1. LAN relay (dell-7400) records 2 turns via heartbeat
   const rec1 = makeRec(10, { ttfaMs: 900, totalMs: 2000 });
-  const rec2 = makeRec(20, { ttfaMs: 1100, totalMs: 2400 });
+  const rec2 = makeRec(20, { ttfaMs: 1100, totalMs: 2400, ttsMuted: true });
   const hbDell1 = await recordDeviceHeartbeat(store, {
     hostId: 'home-dell-7400-copilot',
     now: baseMs + 25_000,
@@ -1923,6 +1989,9 @@ test('Hub persists bounded E2E telemetry across gateway restarts and merges acro
   assert.equal(hbDellRestart.device.diagnostics.e2eTelemetry.byPreset.fast.total, 2);
   assert.equal(hbDellRestart.device.telemetry.turns, 2);
   assert.equal(hbDellRestart.device.telemetry.lastTurn.ttfaMs, 1100);
+  assert.equal(hbDellRestart.device.telemetry.lastTurn.ttsMuted, true);
+  assert.equal(hbDellRestart.device.diagnostics.e2eTelemetry.recent[0].ttsMuted, true);
+  assert.equal('ttsMuted' in hbDellRestart.device.diagnostics.e2eTelemetry.recent[1], false);
   assert.equal('rawTranscript' in hbDellRestart.device.diagnostics.e2eTelemetry.recent[0], false);
   assert.equal(Object.keys(hbDellRestart.device).includes('_e2eHistory'), false);
   assert.equal(JSON.stringify(hbDellRestart.device).includes('_e2eHistory'), false);
@@ -2291,7 +2360,7 @@ test('manage_voiceprints command validation and heartbeat diagnostics projection
     [{ action: 'set_policy', gatePolicy: 'off' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'off' })],
     [{ action: 'set_policy', gatePolicy: 'TAG' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'tag' })],
     [{ action: 'set_policy', gatePolicy: 'enrolled_only' }, (p) => assert.deepEqual(p, { action: 'set_policy', gatePolicy: 'enrolled_only' })],
-    [{ action: 'set_min_score', minScore: 0.726 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.73 })],
+    [{ action: 'set_min_score', minScore: 0.726 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.726 })],
     [{ action: 'set_min_score', minScore: 0.35 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.35 })],
     [{ action: 'set_min_score', minScore: 0.98 }, (p) => assert.deepEqual(p, { action: 'set_min_score', minScore: 0.98 })],
     [{ action: 'delete', name: '  Alice  ' }, (p) => assert.deepEqual(p, { action: 'delete', name: 'Alice' })],

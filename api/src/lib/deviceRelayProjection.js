@@ -3,6 +3,7 @@
 const { sanitizeLatencySeries, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
+const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -140,6 +141,7 @@ function sanitizeDeviceTelemetry(raw) {
         ...(agentTotalMs !== null ? { agentTotalMs } : {}),
         ...(ttsFirstMs !== null ? { ttsFirstMs } : {}),
         ...(ttsTotalMs !== null ? { ttsTotalMs } : {}),
+        ...(lt.ttsMuted === true ? { ttsMuted: true } : {}),
         ...(ttsUnderruns !== null ? { ttsUnderruns } : {}),
         ...(ttsMaxGapMs !== null ? { ttsMaxGapMs } : {}),
         ...(toolCalls !== null ? { toolCalls } : {}),
@@ -205,7 +207,7 @@ function sanitizeVoiceprintPolicy(raw) {
 function sanitizeVoiceprints(raw) {
   if (!isPlainObjectLocal(raw)) return null;
   const backend = cleanText(raw.backend, 64);
-  const minScore = sanitizeScore(raw.minScore);
+  const minScore = sanitizeVoiceprintMinScore(raw.minScore);
   const gatePolicy = sanitizeVoiceprintPolicy(raw.gatePolicy);
   const profiles = (Array.isArray(raw.profiles) ? raw.profiles.slice(0, 20) : [])
     .filter((p) => isPlainObjectLocal(p))
@@ -341,6 +343,7 @@ function sanitizeDeviceDiagnostics(raw) {
       ...(lastSttError !== null ? { lastSttError } : {}),
       ...(lastTtsError !== null ? { lastTtsError } : {}),
       ...(lastTurnError !== null ? { lastTurnError } : {}),
+      ...(ld.lastTtsMuted === true ? { lastTtsMuted: true } : {}),
       ...(lastSpeaker !== null ? { lastSpeaker } : {}),
     };
   }

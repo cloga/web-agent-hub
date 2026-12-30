@@ -656,6 +656,7 @@
         lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
+        lt.ttsMuted === true ? '播报音量 0% · 无声' : '',
         typeof lt.toolCalls === 'number' && lt.toolCalls > 0 ? `工具 ${lt.toolCalls}` : '',
         lt.updatedAt ? formatShortTime(lt.updatedAt) : '',
       ].filter(Boolean);

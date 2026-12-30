@@ -125,6 +125,23 @@ test('executeLayer1VoiceCommand routes media pause/resume/skip commands to audio
   assert.match(spoken[2], /没有可跳过/);
 });
 
+test('quieting an audible StackChan stops above zero; explicit mute can set zero', async () => {
+  let volume = 8;
+  const writes = [];
+  const deps = {
+    device: { conn: { sendJson() {} } },
+    getVolume: () => volume,
+    setVolume: (next) => { writes.push(next); volume = next; return { ok: true, volume }; },
+    speakToDevice: async () => {},
+    buildEmotionMessage: (emotion) => ({ emotion }),
+  };
+  for (const text of ['小声点', '小声点', '静音', '小声点', '大声点']) {
+    await executeLayer1VoiceCommand(parseLayer1VoiceCommand(text), deps);
+  }
+  assert.deepEqual(writes, [1, 0, 15]);
+  assert.equal(parseLayer1VoiceCommand('音量调到最小').volume, 1);
+});
+
 test('pickNextVoice rotates voices by gender/next and executeLayer1VoiceCommand handles new_phase rollover and switch_voice', async () => {
   const firstMale = pickNextVoice('azure', '', 'male');
   assert.equal(firstMale.provider, 'azure');
@@ -464,13 +481,17 @@ test('coalesceSpokenSentences merges short fragments and speakToDevice pipelines
     },
   };
 
+  const lastDiagnostics = {};
+
   const res = await speakToDevice(
     device,
     '这是第一段足够长的话，用来测试第一句正在流式发送的过程中是否提前预合成下一句。这是第二段同样足够长的话，用来确认流水线已经把它的语音提前准备好了。',
-    { speechProvider, audioCodec, downlinkPacing: true, downlinkPrebufferFrames: 5 },
+    { speechProvider, audioCodec, downlinkPacing: true, downlinkPrebufferFrames: 5, volume: 0, lastDiagnostics },
   );
   assert.equal(res.spokenSentences, 2);
   assert.equal(res.sentPackets, 14);
+  assert.equal(res.ttsMuted, true);
+  assert.equal(lastDiagnostics.lastTtsMuted, true);
   // Sentence 2 synthesis must start BEFORE sentence 1 finishes (pipelined overlap)
   const synth2Idx = events.findIndex((e) => e.startsWith('synth:2:'));
   const firstEndIdx = events.indexOf('tts:sentence_end');
