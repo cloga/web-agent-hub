@@ -624,7 +624,7 @@ export function createGatewayHttpHandler({
   bindWerewolf,
   unbindWerewolf,
   homework = null,
-  musicPlayer = null,
+  musicPlayer = null, neteaseMusic = null,
   stage,
   speak,
   setSpeechProvider,
@@ -694,32 +694,24 @@ export function createGatewayHttpHandler({
       }
     }
 
+    const issueStageLanCookie = (r) => {
+      const s = String(stageAuthOpts?.controlToken || stageAuthOpts?.deviceToken || '').trim();
+      const pub = String(stageAuthOpts?.publicBaseUrl || otaConfig?.publicBaseUrl || '').trim();
+      return s && isDirectPrivateLanAppBinRequest(r, { publicBaseUrl: pub }) ? createStageSessionCookie(s, { secure: Boolean(r.socket?.encrypted) }) : '';
+    };
+    if (neteaseMusic && (pathname.startsWith('/stage/netease') || pathname.startsWith('/control/music/netease')) && await neteaseMusic.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, sendStatic, checkControlAuth, checkStageAuth, issueStageLanCookie })) return;
     if (method === 'GET' && pathname === '/stage') {
-      const sSecret = String(stageAuthOpts?.controlToken || stageAuthOpts?.deviceToken || '').trim();
-      const pubBase = String(stageAuthOpts?.publicBaseUrl || otaConfig?.publicBaseUrl || '').trim();
-      const cookie = sSecret && isDirectPrivateLanAppBinRequest(req, { publicBaseUrl: pubBase })
-        ? createStageSessionCookie(sSecret, { secure: Boolean(req.socket?.encrypted) })
-        : '';
+      const cookie = issueStageLanCookie(req);
       return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml(), cookie ? { 'Set-Cookie': cookie } : null);
     }
     if (method === 'GET' && pathname === '/stage/styles.css') return sendStatic(res, 'text/css; charset=utf-8', renderStageCss());
     if (method === 'GET' && pathname === '/stage/app.js') return sendStatic(res, 'application/javascript; charset=utf-8', renderStageJs());
-    if (method === 'GET' && pathname === '/stage/camera.mjpeg' && cameraStream) {
-      return checkStageAuth(req, reqUrl) ? cameraStream.attachMjpegResponse(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
-    }
-    if ((method === 'GET' || method === 'HEAD') && pathname === '/stage/camera/latest.jpg' && cameraStream) {
-      return checkStageAuth(req, reqUrl) ? cameraStream.serveLatestSnapshot(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
-    }
+    if (method === 'GET' && pathname === '/stage/camera.mjpeg' && cameraStream) return checkStageAuth(req, reqUrl) ? cameraStream.attachMjpegResponse(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/stage/camera/latest.jpg' && cameraStream) return checkStageAuth(req, reqUrl) ? cameraStream.serveLatestSnapshot(req, res) : sendJson(res, 401, { ok: false, error: 'Unauthorized stage camera request' });
     if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/stage/media/')) {
-      if (!checkStageAuth(req, reqUrl)) {
-        return sendJson(res, 401, { ok: false, error: 'Unauthorized stage media request' });
-      }
+      if (!checkStageAuth(req, reqUrl)) return sendJson(res, 401, { ok: false, error: 'Unauthorized stage media request' });
       let filename;
-      try {
-        filename = decodeURIComponent(pathname.slice('/stage/media/'.length));
-      } catch {
-        return sendJson(res, 400, { ok: false, error: 'Invalid media filename' });
-      }
+      try { filename = decodeURIComponent(pathname.slice('/stage/media/'.length)); } catch { return sendJson(res, 400, { ok: false, error: 'Invalid media filename' }); }
       return stage.serveMediaFile(filename, req, res);
     }
 

@@ -143,11 +143,13 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'music_control',
-    description: 'Control host streaming Opus music playback on StackChan (play, pause, resume, next, prev, stop, status). Supports local STACKCHAN_MUSIC_DIR tracks and validated public HTTP(S) audio streams.',
+    description: 'Control host streaming Opus music playback on StackChan (play, pause, resume, next, prev, stop, status). Supports local STACKCHAN_MUSIC_DIR tracks, validated public HTTP(S) audio streams, and Netease Cloud Music search queries when enabled.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', description: 'Action: play, pause, resume, next, prev, stop, or status.' },
+        query: { type: 'string', description: 'Optional song/artist search query for online Netease Cloud Music playback.' },
+        songId: { type: 'number', description: 'Optional Netease Cloud Music numeric song ID.' },
         track: { type: 'string', description: 'Optional local track filename or relative path inside STACKCHAN_MUSIC_DIR.' },
         url: { type: 'string', description: 'Optional public HTTP(S) audio stream URL.' },
         index: { type: 'number', description: 'Optional 0-based playlist index.' },
