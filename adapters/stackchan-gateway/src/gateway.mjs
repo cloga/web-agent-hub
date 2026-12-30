@@ -533,21 +533,14 @@ export function createStackChanGateway(options = {}) {
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
-    playback.stop(device);
-    stopDeviceVad(device);
-    resetContinuationState(device);
-    abortDeviceAsr(device);
-    device.listening = false;
-    device.suppressAutoListenUntil = 0;
-    device.powerTransitionUntil = 0;
+    playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
+    device.listening = false; device.suppressAutoListenUntil = 0; device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     playback.interrupt(device, onsetAt);
     void device.activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
     activeTurnAbort?.abort(new Error('Device barge-in abort'));
-    device.activeTurnAbort = null;
-    device.activeTurnSessionId = ''; device.activeTurnId = '';
-    lastDiagnostics.lastAbortReason = reason;
-    lastDiagnostics.lastAbortAt = new Date().toISOString();
+    device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
+    lastDiagnostics.lastAbortReason = reason; lastDiagnostics.lastAbortAt = new Date().toISOString();
     logger.info?.(`[stackchan-gateway] abortDeviceTurn reason=${reason} session=${activeTurnSessionId || '-'} hadActiveTurn=${Boolean(activeTurnAbort)}`);
     void stopVoiceTurn(activeTurnSessionId, activeTurnId);
     if (device.conn.readyState !== 'open') hardwareCtrl.stopPulse(device);
@@ -616,17 +609,8 @@ export function createStackChanGateway(options = {}) {
       if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
       else hardwareCtrl.setFeedbackState(device, 'idle');
     } else if (msg.type === 'session' && msg.action === 'bind') {
-      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', {
-        alias: msg.sessionId && msg.alias ? msg.alias : '',
-        reason: 'device',
-      });
-      device.conn.sendJson({
-        type: 'session',
-        ok: bound.ok,
-        sessionId: bound.sessionId || '',
-        alias: bound.alias || '',
-        ...(bound.error ? { error: bound.error } : {}),
-      });
+      const bound = sessionRouter.bindSession(msg.sessionId || msg.alias || '', { alias: msg.sessionId && msg.alias ? msg.alias : '', reason: 'device' });
+      device.conn.sendJson({ type: 'session', ok: bound.ok, sessionId: bound.sessionId || '', alias: bound.alias || '', ...(bound.error ? { error: bound.error } : {}) });
     } else if (msg.type === 'listen' && msg.state === 'start') {
       if (device.activeTurnAbort && (device.capturingPhotoCount || 0) > 0) {
         logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
