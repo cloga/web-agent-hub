@@ -37,6 +37,7 @@ test('GATEWAY_BUNDLE_FILES and buildGatewayBundle auto-discover every src/**/*.m
   assert.ok(GATEWAY_BUNDLE_FILES.every((p) => !p.includes('\\')));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/gatewayAudioRuntime.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/gatewayDeviceSession.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/visionWatch.mjs'));
 
   const bundle = buildGatewayBundle(REPO_ROOT);
   const payload = JSON.parse(zlib.gunzipSync(bundle.buffer).toString('utf8'));

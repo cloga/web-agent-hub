@@ -10,6 +10,15 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
 
   const isOnline = (device) => Boolean(device?.conn?.readyState === 'open' && devices.get(device.id) === device);
   const supportsStream = (device) => device.mcpSupported && (!(device.mcpTools instanceof Set) || device.mcpTools.has(STREAM_TOOL));
+  const check = (device) => {
+    if (closed || !isOnline(device)) return 'device_unavailable';
+    if (!supportsStream(device)) return 'silent_capture_unsupported';
+    return null;
+  };
+  const selectDevice = () => {
+    const connected = Array.from(devices.values()).filter(isOnline);
+    return connected.find((dev) => !check(dev)) || connected[0];
+  };
 
   function dispatch(device, enabled, settings = {}) {
     if (!isOnline(device)) return false;
@@ -58,24 +67,46 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
     return deviceCount;
   }
 
-  async function captureFrame(device, { signal, timeoutMs = 5000 } = {}) {
-    if (closed || signal?.aborted) return { reason: 'capture_cancelled' };
-    if (!isOnline(device)) return { reason: 'device_unavailable' };
-    if (!supportsStream(device)) return { reason: 'silent_capture_unsupported' };
-    const startedAt = Date.now();
-    if (!streams.has(device) && !dispatch(device, true, { intervalMs: 300, quality: 45, maxDurationSec: 10 })) {
-      return { reason: 'silent_capture_rejected' };
+  function acquire(device, { quality = 45 } = {}) {
+    const reason = check(device);
+    if (reason) return { ok: false, reason };
+    if (!streams.has(device) && !dispatch(device, true, { intervalMs: 300, quality, maxDurationSec: 10 })) {
+      return { ok: false, reason: 'silent_capture_rejected' };
     }
     const stream = streamFor(device);
+    const lease = new AbortController();
     stream.captures += 1;
-    const captureSignal = signal ? AbortSignal.any([signal, stream.disconnect.signal]) : stream.disconnect.signal;
+    let released = false;
+    return {
+      ok: true,
+      async capture({ signal, timeoutMs = 5000 } = {}) {
+        const captureSignal = signal
+          ? AbortSignal.any([signal, lease.signal, stream.disconnect.signal])
+          : AbortSignal.any([lease.signal, stream.disconnect.signal]);
+        if (captureSignal.aborted) return { reason: 'capture_cancelled' };
+        const startedAt = Date.now();
+        const [frame] = await visionBuffer.waitForFrame(startedAt, { timeoutMs, deviceId: device.id, signal: captureSignal, transientKey: STREAM_KEY });
+        if (captureSignal.aborted) return { reason: 'capture_cancelled' };
+        return frame ? { jpeg: frame.data } : { reason: 'silent_capture_timeout' };
+      },
+      release() {
+        if (released) return;
+        released = true;
+        lease.abort();
+        stream.captures -= 1;
+        stopIfUnused(device, stream);
+      },
+    };
+  }
+
+  async function captureFrame(device, { signal, timeoutMs = 5000 } = {}) {
+    if (closed || signal?.aborted) return { reason: 'capture_cancelled' };
+    const lease = acquire(device);
+    if (!lease.ok) return { reason: lease.reason };
     try {
-      const [frame] = await visionBuffer.waitForFrame(startedAt, { timeoutMs, deviceId: device.id, signal: captureSignal, transientKey: STREAM_KEY });
-      if (captureSignal.aborted) return { reason: 'capture_cancelled' };
-      return frame ? { jpeg: frame.data } : { reason: 'silent_capture_timeout' };
+      return await lease.capture({ signal, timeoutMs });
     } finally {
-      stream.captures -= 1;
-      stopIfUnused(device, stream);
+      lease.release();
     }
   }
 
@@ -115,5 +146,5 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
     for (const device of streams.keys()) disconnect(device);
   }
 
-  return { setStageStream, captureFrame, captureLegacyHomeworkFrame, routeUpload, disconnect, close };
+  return { acquire, check, selectDevice, setStageStream, captureFrame, captureLegacyHomeworkFrame, routeUpload, disconnect, close };
 }

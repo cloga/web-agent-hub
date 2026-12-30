@@ -80,7 +80,7 @@ export function createGatewayAsrTurnHandler({
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
   speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
-  listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient,
+  listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch,
   werewolf, unbindWerewolf, homework = null, musicPlayer = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
@@ -595,7 +595,8 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         applySilentVisualCue(kind, { reason });
       };
-      if (speakerMatch?.shouldDrop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
+      const privacyStop = layer1Cmd.command === 'vision_watch' && ['pause', 'stop'].includes(layer1Cmd.action);
+      if (speakerMatch?.shouldDrop && !privacyStop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
       }
@@ -603,6 +604,7 @@ export function createGatewayAsrTurnHandler({
       const isPreemptingLayer1 = Boolean(
         layer1Cmd.matched && (
           (layer1Cmd.command === 'werewolf_control' && layer1Cmd.action === 'stop')
+          || layer1Cmd.command === 'vision_watch'
           || layer1Cmd.command === 'stop_speaking'
           || (layer1Cmd.command === 'media' && (layer1Cmd.action === 'pause' || layer1Cmd.action === 'skip'))
           || (layer1Cmd.command === 'listen_mode' && (layer1Cmd.action === 'quiet_lock' || layer1Cmd.action === 'passive'))
@@ -627,7 +629,7 @@ export function createGatewayAsrTurnHandler({
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, visionWatch, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });

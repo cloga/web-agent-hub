@@ -203,6 +203,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
     werewolf: null,
     homework: null,
+    visionWatch: null,
     session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
     camera: { streaming: false, active: false, viewers: 0, fps: 0, lastFrameAt: '' },
@@ -223,6 +224,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
       hardware: { ...state.hardware },
       camera: { ...state.camera },
+      visionWatch: state.visionWatch ? { ...state.visionWatch } : null,
       connectedClients: clients.size,
     };
   }
@@ -482,5 +484,12 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     clients.clear();
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateHardwareStatus, updateCameraStatus, serveMediaFile, close };
+  function updateVisionWatch({ phase, endAt } = {}) {
+    const watch = phase && phase !== 'idle' ? { phase, endAt } : null;
+    if (state.visionWatch?.phase === watch?.phase && state.visionWatch?.endAt === watch?.endAt) return;
+    state.visionWatch = watch;
+    broadcast({ type: 'stage.vision_watch', visionWatch: watch });
+  }
+
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateHardwareStatus, updateCameraStatus, updateVisionWatch, serveMediaFile, close };
 }

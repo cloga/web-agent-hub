@@ -30,6 +30,9 @@ const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/control/emote',
   '/control/music',
   '/control/camera/stream',
+  '/control/vision-watch',
+  '/control/vision-watch/start',
+  '/control/vision-watch/control',
   '/stage/camera.mjpeg',
   '/stage/camera/latest.jpg',
 ]);
@@ -81,6 +84,7 @@ export function computeGatewayActivity({
   homeworkActive = false,
   werewolfActive = false,
   musicActive = false,
+  visionWatchActive = false,
   nowMs = Date.now(),
 } = {}) {
   let activeTurns = 0;
@@ -115,6 +119,7 @@ export function computeGatewayActivity({
   if (hw) reasons.push('homework');
   if (ww) reasons.push('werewolf');
   if (music) reasons.push('music');
+  if (visionWatchActive) reasons.push('vision_watch');
   return {
     busy: reasons.length > 0,
     reasons,
@@ -125,6 +130,7 @@ export function computeGatewayActivity({
     homeworkActive: hw,
     werewolfActive: ww,
     musicActive: music,
+    visionWatchActive: Boolean(visionWatchActive),
     connectedDevices,
   };
 }

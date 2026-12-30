@@ -165,6 +165,20 @@ const SHORT_CMD_RULES = [
   [/^(?:有|还有|查(?:一下|看)?|看看)(?:哪些|什么|几个)?(?:提醒|闹钟|倒计时)[呀啊吗呢]*$/u, { command: 'reminder', type: 'reminder', action: 'list' }],
 ];
 
+function parseVisionWatchCommand(text) {
+  const command = { command: 'vision_watch', type: 'vision_watch', matched: true };
+  if (/^(?:请)?(?:开始(?:定时)?观察|定时观察)[吧。]*$/u.test(text)) return { ...command, action: 'start' };
+  if (/^(?:请)?(?:停止|结束)观察[吧。]*$/u.test(text)) return { ...command, action: 'stop' };
+  if (/^(?:请)?暂停观察[吧。]*$/u.test(text)) return { ...command, action: 'pause' };
+  if (/^(?:请)?(?:继续|恢复)观察[吧。]*$/u.test(text)) return { ...command, action: 'resume' };
+  if (/^(?:请)?汇报观察结果[吧。]*$/u.test(text)) return { ...command, action: 'report' };
+  const m = text.match(/^(?:请)?(?:每\s*(.+?)\s*)?(?:开始)?观察\s*(.+?)\s*吧?$/u);
+  if (!m) return null;
+  const durationSec = parseDurationSeconds(m[2]);
+  const intervalSec = m[1] ? parseDurationSeconds(m[1]) : undefined;
+  return durationSec && (!m[1] || intervalSec) ? { ...command, action: 'start', durationSec, intervalSec } : null;
+}
+
 export function parseSmartSpeakerCommand(cleaned, { homeworkActive = false, pendingPowerOffActive = false, pendingRebootActive = false } = {}) {
   void homeworkActive;
   if (typeof cleaned !== 'string') return { matched: false };
@@ -191,6 +205,9 @@ export function parseSmartSpeakerCommand(cleaned, { homeworkActive = false, pend
       return { matched: true, command: 'power', type: 'power', action: 'power_off_cancel' };
     }
   }
+
+  const visionWatch = parseVisionWatchCommand(text);
+  if (visionWatch) return visionWatch;
 
   // Priority 2: short-sentence commands (<= 16 chars)
   if (text.length <= SHORT_CMD_MAX_CHARS) {

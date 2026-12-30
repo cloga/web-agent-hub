@@ -1,3 +1,9 @@
+const visionWatchInput = {
+  quality: { type: 'integer', minimum: 15, maximum: 60, default: 45 },
+  mode: { type: 'string', enum: ['local_only', 'hybrid', 'vlm'], default: 'hybrid' },
+  goal: { type: 'string', maxLength: 200 },
+};
+
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'robot.get_status',
@@ -156,6 +162,33 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: 'robot.vision_watch_start',
+    description: 'Explicitly start a bounded, visibly indicated silent camera watch. Hybrid and VLM modes can send individual frames for vision analysis; local_only does not.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      ...visionWatchInput,
+      intervalSec: { type: 'integer', minimum: 5, maximum: 300, default: 10 },
+      durationSec: { type: 'integer', minimum: 30, maximum: 1800, default: 600 },
+      maxFrames: { type: 'integer', minimum: 1, maximum: 120, default: 60 },
+      maxVlmCalls: { type: 'integer', minimum: 0, maximum: 60, default: 30 },
+      minChangeScore: { type: 'number', minimum: 0, maximum: 1, default: 0.06 },
+      vlmHeartbeatEvery: { type: 'integer', minimum: 1, maximum: 120, default: 6 },
+      speakSummary: { type: 'boolean', default: true },
+      postTextSummary: { type: 'boolean', default: false },
+    } },
+  },
+  {
+    name: 'robot.vision_watch_status',
+    description: 'Read Vision Watch status, metrics and the latest text timeline.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'robot.vision_watch_control',
+    description: 'Pause, resume, stop, read a report, or explicitly probe one frame. Set mode local_only for a probe without image transmission.',
+    inputSchema: { type: 'object', required: ['action'], additionalProperties: false, properties: {
+      ...visionWatchInput, action: { type: 'string', enum: ['pause', 'resume', 'stop', 'report', 'probe'] },
+    } },
+  },
+  {
     name: 'music_control',
     description: 'Control host streaming Opus music playback on StackChan (play, pause, resume, next, prev, stop, status). Supports local STACKCHAN_MUSIC_DIR tracks, validated public HTTP(S) audio streams, and Netease Cloud Music search queries when enabled.',
     inputSchema: {
@@ -269,6 +302,9 @@ export function createHttpControlClient({
     homeworkStatus: () => request('GET', '/control/homework'),
     homeworkControl: ({ action } = {}) =>
       request('POST', '/control/homework/control', { action }),
+    visionWatchStart: (args = {}) => request('POST', '/control/vision-watch/start', args),
+    visionWatchStatus: () => request('GET', '/control/vision-watch'),
+    visionWatchControl: (args = {}) => request('POST', '/control/vision-watch/control', args),
     musicControl: (args = {}) => (
       String(args?.action || '').trim().toLowerCase() === 'status'
         ? request('GET', '/control/music')
@@ -331,6 +367,12 @@ export function createStackChanMcpServer({
         return client.homeworkStatus();
       case 'robot.homework_control':
         return client.homeworkControl(args);
+      case 'robot.vision_watch_start':
+        return client.visionWatchStart(args);
+      case 'robot.vision_watch_status':
+        return client.visionWatchStatus();
+      case 'robot.vision_watch_control':
+        return client.visionWatchControl(args);
       case 'music_control':
         return client.musicControl(args);
       case 'robot.doa_status':

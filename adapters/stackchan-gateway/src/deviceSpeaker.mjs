@@ -61,8 +61,12 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
   const pulseTimers = new Map();
   const canApplyGaze = (device, skipGaze) => !skipGaze && Boolean(device?.mcpSupported) && !(isGazeSuppressed && isGazeSuppressed());
 
-  const sendMcpToolCall = (device, name, args = {}) => {
+  const sendMcpToolCall = (device, name, args = {}, override = false) => {
     if (!device?.mcpSupported || device?.conn?.readyState !== 'open') return false;
+    if (name === 'self.robot.set_led_color' && !override) {
+      device.requestedLed = args;
+      if (device.visionWatchIndicator) return true;
+    }
     device.conn.sendJson(buildMcpRequest(nextId(), 'tools/call', { name, arguments: args }));
     return true;
   };
@@ -295,6 +299,17 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     initMcp,
     syncDevice,
     setFeedbackState,
+    async setVisionWatchIndicator(device, enabled, text = '', signal) {
+      if (enabled && !device.mcpTools?.has('self.robot.set_led_color')) return false;
+      device.visionWatchIndicator = enabled;
+      const color = enabled ? { red: 168, green: 40, blue: 96 } : (device.requestedLed || { red: 0, green: 0, blue: 0 });
+      if (enabled) {
+        const result = await mcpClient.callTool(device, 'self.robot.set_led_color', color, { signal, timeoutMs: 1200 }).catch(() => null);
+        if (!result || extractMcpToolText(result).trim() === 'false' || signal?.aborted) return false;
+      } else if (!sendMcpToolCall(device, 'self.robot.set_led_color', color, true)) return false;
+      device.conn.sendJson(buildTtsState('sentence_start', enabled ? text : ' '));
+      return true;
+    },
     showScreenBubble(device, text) {
       const clean = String(text || '').trim().slice(0, 80);
       if (!clean || !device || device?.conn?.readyState !== 'open') return false;
@@ -719,10 +734,7 @@ export async function speakToDevice(
           recordSpeakTtsFailure(prepared.error);
         } else if (prepared.audio?.length > 0) {
           if (firstAudioAt === null) firstAudioAt = Date.now();
-          sentPackets += await sendDownlinkAudio(device, prepared.audio, {
-            ...downlinkOpts,
-            preparedPackets: prepared.preparedPackets,
-          });
+          sentPackets += await sendDownlinkAudio(device, prepared.audio, { ...downlinkOpts, preparedPackets: prepared.preparedPackets });
         } else if (!canSynth && firstAudioAt === null) {
           firstAudioAt = Date.now();
         }
@@ -739,10 +751,7 @@ export async function speakToDevice(
         lastDiagnostics.lastTtsPackets = sentPackets;
         lastDiagnostics.lastTtsAt = new Date().toISOString();
         lastDiagnostics.lastTtsMuted = volume === 0;
-        if (ttsErrors === 0) {
-          lastDiagnostics.lastTtsError = null;
-          syncDiagnosticsLastError(lastDiagnostics);
-        }
+        if (ttsErrors === 0) { lastDiagnostics.lastTtsError = null; syncDiagnosticsLastError(lastDiagnostics); }
       }
     }
     if (device.conn.readyState === 'open') {
@@ -750,9 +759,7 @@ export async function speakToDevice(
         await pacer.drain(signal);
         clearSubtitleTimers();
         if (!isAborted() && device.conn.readyState === 'open') {
-          if (hasPreAudio && spokenSentences > 0) {
-            device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
-          }
+          if (hasPreAudio && spokenSentences > 0) device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
           // Closing the audio channel ends the farewell in idle; tts:stop would restart the firmware mic.
           if (!device.sleepTransition) {
             device.conn.sendJson(buildTtsState('stop'));
@@ -761,27 +768,18 @@ export async function speakToDevice(
             else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
           }
         }
-      } else {
-        clearSubtitleTimers();
-      }
-    } else {
-      clearSubtitleTimers();
-      hardwareCtrl?.stopPulse?.(device);
-    }
+      } else clearSubtitleTimers();
+    } else { clearSubtitleTimers(); hardwareCtrl?.stopPulse?.(device); }
     startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
     if (device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
   }
   const pacerStats = pacer.getStats?.() || {};
   return {
-    spokenSentences,
-    sentPackets,
-    ttsFirstMs,
+    spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, ttsErrors,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
     ttsMuted: sentPackets > 0 && volume === 0,
     ttsUnderruns: pacerStats.underruns ?? 0,
     ttsMaxGapMs: pacerStats.maxGapMs ?? 0,
-    firstAudioAt,
-    ttsErrors,
   };
 }
