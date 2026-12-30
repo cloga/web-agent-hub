@@ -13,7 +13,7 @@ import { resolveGatewayLivenessOptions } from './wsLiveness.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function readPackageVersion(fallback = '0.1.0') {
+function readPackageVersion(fallback = '0.1.1') {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
     return String(pkg.version || fallback).trim() || fallback;
