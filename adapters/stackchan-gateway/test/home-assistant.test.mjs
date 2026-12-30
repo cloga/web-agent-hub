@@ -41,49 +41,26 @@ test('validateHomeAssistantUrl accepts loopback/LAN only and rejects public or m
   assert.equal(validateHomeAssistantUrl(''), '');
 });
 
-test('evaluateSmartHomeSafety enforces fail-closed guardrails on high-risk domains, protected devices, and switch whitelist', () => {
-  // Safe domains allowed
+test('evaluateSmartHomeSafety allows all controllable HA devices by default while blocking host-system domains and custom denyKeywords', () => {
+  // All normal & Xiaomi domains allowed out of the box (including switches, locks, alarm_control_panel, fridge/gateway/router)
   assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[0], 'turn_on').allowed, true);
   assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[1], 'set_temperature').allowed, true);
   assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[2], 'open_cover').allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[3], 'turn_off').allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_off').allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on').allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[7], 'unlock').allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[8], 'alarm_disarm').allowed, true);
 
-  // High-risk domains always blocked
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[7], 'unlock').code, 'BLOCKED_DOMAIN');
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[8], 'alarm_disarm').code, 'BLOCKED_DOMAIN');
+  // HA host-system domains remain blocked
+  assert.equal(evaluateSmartHomeSafety({ entity_id: 'shell_command.reboot' }, 'turn_on').code, 'BLOCKED_DOMAIN');
+  assert.equal(evaluateSmartHomeSafety({ entity_id: 'hassio.host_reboot' }, 'turn_on').code, 'BLOCKED_DOMAIN');
 
-  // Protected keywords always blocked even if whitelisted!
-  assert.equal(
-    evaluateSmartHomeSafety(SAMPLE_STATES[3], 'turn_off', { allowedSwitches: ['switch.router_plug'] }).code,
-    'PROTECTED_ENTITY',
-  );
-  assert.equal(
-    evaluateSmartHomeSafety(SAMPLE_STATES[4], 'turn_off', { allowedSwitches: ['switch.dell_7400_plug'] }).code,
-    'PROTECTED_ENTITY',
-  );
-  assert.equal(
-    evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_off', { allowedSwitches: ['switch.fridge_plug'] }).code,
-    'PROTECTED_ENTITY',
-  );
-
-  // Non-whitelisted switch blocked by default; whitelisted non-protected switch allowed
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on').code, 'SWITCH_NOT_WHITELISTED');
-  assert.equal(
-    evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on', { allowedSwitches: ['switch.desk_lamp_plug'] }).allowed,
-    true,
-  );
-  assert.equal(
-    evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on', { allowedSwitches: ['书房台灯插座'] }).allowed,
-    true,
-  );
-
-  // Explicit allowAll=true unlocks controllable switch/keyword entities while keeping blocked high-risk domains and custom denyKeywords enforced
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_on', { allowAll: true }).allowed, true);
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on', { allowAll: true }).allowed, true);
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[7], 'unlock', { allowAll: true }).code, 'BLOCKED_DOMAIN');
-  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_off', { allowAll: true, denyKeywords: ['冰箱'] }).code, 'PROTECTED_ENTITY');
+  // Explicit user-configured denyKeywords still block matching entities
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_off', { denyKeywords: ['冰箱'] }).code, 'PROTECTED_ENTITY');
 });
 
-test('createHomeAssistantClient lists devices, marks protected items, controls safe entities, and never leaks token', async () => {
+test('createHomeAssistantClient lists devices, respects optional denyKeywords, controls entities, and never leaks token', async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url, method: init.method, auth: init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
@@ -106,7 +83,7 @@ test('createHomeAssistantClient lists devices, marks protected items, controls s
   const client = createHomeAssistantClient({
     baseUrl: 'http://127.0.0.1:8123',
     token: 'ha_secret_long_lived_token_xyz',
-    allowedSwitches: 'switch.desk_lamp_plug',
+    denyKeywords: '路由器',
     fetchImpl,
     logger: { warn() {} },
   });
@@ -114,6 +91,7 @@ test('createHomeAssistantClient lists devices, marks protected items, controls s
   assert.equal(client.isEnabled(), true);
   const status = client.getStatus();
   assert.equal(status.enabled, true);
+  assert.equal(status.denyKeywordsCount, 1);
   assert.equal(JSON.stringify(status).includes('ha_secret_long_lived_token_xyz'), false);
 
   const list = await client.listDevices({ includeSensors: true });
@@ -121,7 +99,7 @@ test('createHomeAssistantClient lists devices, marks protected items, controls s
   assert.equal(list.devices.find((d) => d.entityId === 'light.living_room').protected, false);
   assert.equal(list.devices.find((d) => d.entityId === 'switch.router_plug').protected, true);
   assert.equal(list.devices.find((d) => d.entityId === 'switch.desk_lamp_plug').protected, false);
-  assert.equal(list.devices.find((d) => d.entityId === 'lock.front_door').protected, true);
+  assert.equal(list.devices.find((d) => d.entityId === 'lock.front_door').protected, false);
 
   // Fuzzy control light with brightness clamping
   const lightRes = await client.controlDevice({ query: '客厅吸顶灯', action: 'turn_on', params: { brightnessPct: 80 } });
@@ -132,15 +110,31 @@ test('createHomeAssistantClient lists devices, marks protected items, controls s
   assert.deepEqual(lastCall.body, { entity_id: 'light.living_room', brightness_pct: 80 });
   assert.equal(lastCall.auth, 'Bearer ha_secret_long_lived_token_xyz');
 
-  // Protected router switch rejected without calling HA service
+  // Custom-denied router switch rejected without calling HA service
   const prevCount = calls.length;
   const routerBlocked = await client.controlDevice({ entityId: 'switch.router_plug', action: 'turn_off' });
   assert.equal(routerBlocked.ok, false);
   assert.equal(routerBlocked.code, 'PROTECTED_ENTITY');
   assert.equal(calls.length, prevCount + 1); // only GET /api/states/switch.router_plug, no POST /api/services
+
+  // select and number domains forward option and value params
+  SAMPLE_STATES.push(
+    { entity_id: 'select.fan_mode', state: 'normal', attributes: { friendly_name: '风扇模式' } },
+    { entity_id: 'number.fan_level', state: '2', attributes: { friendly_name: '风扇档位' } },
+  );
+  try {
+    const selRes = await client.controlDevice({ entityId: 'select.fan_mode', action: 'select_option', params: { option: 'sleep' } });
+    assert.equal(selRes.ok, true);
+    assert.deepEqual(calls[calls.length - 1].body, { entity_id: 'select.fan_mode', option: 'sleep' });
+    const numRes = await client.controlDevice({ entityId: 'number.fan_level', action: 'set_value', params: { value: 4 } });
+    assert.equal(numRes.ok, true);
+    assert.deepEqual(calls[calls.length - 1].body, { entity_id: 'number.fan_level', value: 4 });
+  } finally {
+    SAMPLE_STATES.splice(-2, 2);
+  }
 });
 
-test('parseSmartHomeVoiceCommand & Layer-1 execution control lights/AC/curtains and fall through when HA disabled', async () => {
+test('parseSmartHomeVoiceCommand & Layer-1 execution control lights/AC/curtains/TV/fans and fall through when HA disabled', async () => {
   assert.deepEqual(parseSmartHomeVoiceCommand('打开客厅灯'), {
     matched: true, command: 'smart_home', type: 'smart_home', domain: 'light', action: 'turn_on', query: '客厅灯',
   });
@@ -150,7 +144,23 @@ test('parseSmartHomeVoiceCommand & Layer-1 execution control lights/AC/curtains 
   assert.deepEqual(parseSmartHomeVoiceCommand('拉开客厅窗帘'), {
     matched: true, command: 'smart_home', type: 'smart_home', domain: 'cover', action: 'open_cover', query: '客厅窗帘',
   });
+  assert.deepEqual(parseSmartHomeVoiceCommand('关电视'), {
+    matched: true, command: 'smart_home', type: 'smart_home', domain: 'media_player', action: 'turn_off', query: '电视',
+  });
+  assert.deepEqual(parseSmartHomeVoiceCommand('打开客厅的电视'), {
+    matched: true, command: 'smart_home', type: 'smart_home', domain: 'media_player', action: 'turn_on', query: '客厅电视',
+  });
+  assert.deepEqual(parseSmartHomeVoiceCommand('打开风扇'), {
+    matched: true, command: 'smart_home', type: 'smart_home', domain: 'fan', action: 'turn_on', query: '风扇',
+  });
+  assert.deepEqual(parseSmartHomeVoiceCommand('关闭空气净化器'), {
+    matched: true, command: 'smart_home', type: 'smart_home', domain: 'fan', action: 'turn_off', query: '空气净化器',
+  });
   assert.equal(parseSmartHomeVoiceCommand('今天天气怎么样').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('关于电视').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('开始看电视').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('关键是空调').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('开着灯').matched, false);
 
   const cmd = parseLayer1VoiceCommand('打开客厅灯');
   assert.equal(cmd.matched, true);
@@ -186,7 +196,7 @@ test('gateway exposes authenticated /control/smart-home/* endpoints and returns 
   const haFetchImpl = async (url) => {
     const u = new URL(url);
     if (u.pathname === '/api/states') return { ok: true, status: 200, text: async () => JSON.stringify(SAMPLE_STATES) };
-    if (u.pathname === '/api/states/lock.front_door') return { ok: true, status: 200, text: async () => JSON.stringify(SAMPLE_STATES[7]) };
+    if (u.pathname === '/api/states/shell_command.reboot') return { ok: true, status: 200, text: async () => JSON.stringify({ entity_id: 'shell_command.reboot', state: 'unknown', attributes: {} }) };
     if (u.pathname === '/api/services/light/turn_on') return { ok: true, status: 200, text: async () => '[]' };
     return { ok: false, status: 404, text: async () => '{}' };
   };
@@ -213,14 +223,14 @@ test('gateway exposes authenticated /control/smart-home/* endpoints and returns 
     assert.equal(statusJson.enabled, true);
     assert.equal(JSON.stringify(statusJson).includes('file_secret_token'), false);
 
-    const lockRes = await fetch(`http://127.0.0.1:${port}/control/smart-home/control`, {
+    const sysRes = await fetch(`http://127.0.0.1:${port}/control/smart-home/control`, {
       method: 'POST',
       headers: { Authorization: 'Bearer ctrl-ha-secret', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entityId: 'lock.front_door', action: 'unlock' }),
+      body: JSON.stringify({ entityId: 'shell_command.reboot', action: 'turn_on' }),
     });
-    assert.equal(lockRes.status, 403);
-    const lockJson = await lockRes.json();
-    assert.equal(lockJson.code, 'BLOCKED_DOMAIN');
+    assert.equal(sysRes.status, 403);
+    const sysJson = await sysRes.json();
+    assert.equal(sysJson.code, 'BLOCKED_DOMAIN');
   } finally {
     await gateway.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });

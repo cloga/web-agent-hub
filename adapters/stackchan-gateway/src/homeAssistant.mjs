@@ -6,26 +6,21 @@ import path from 'node:path';
 export const DEFAULT_HA_AUTH_FILE = path.join(os.homedir(), '.web-agent-hub', 'home-assistant-auth.json');
 
 export const BLOCKED_DOMAINS = Object.freeze(
-  new Set(['lock', 'alarm_control_panel', 'siren', 'camera', 'update', 'hassio', 'homeassistant', 'shell_command']),
+  new Set(['update', 'hassio', 'homeassistant', 'shell_command']),
 );
 
 export const ALLOWED_CONTROL_DOMAINS = Object.freeze(
-  new Set(['light', 'climate', 'cover', 'fan', 'scene', 'switch', 'media_player', 'humidifier', 'vacuum']),
+  new Set([
+    'light', 'climate', 'cover', 'fan', 'scene', 'switch', 'media_player', 'humidifier', 'vacuum',
+    'alarm_control_panel', 'lock', 'siren', 'button', 'select', 'number', 'script',
+  ]),
 );
 
 export const READONLY_DOMAINS = Object.freeze(
-  new Set(['sensor', 'binary_sensor', 'weather', 'person']),
+  new Set(['sensor', 'binary_sensor', 'weather', 'person', 'camera']),
 );
 
-const DEFAULT_PROTECTED_KEYWORDS = Object.freeze([
-  '路由器', '光猫', '网关', '网络', '服务器', '主机', '电脑', '冰箱', '冰柜', '冷柜', '鱼缸', '监控', '门锁', '安防', '报警',
-  'router', 'modem', 'gateway', 'dell', '7400', 'server', 'nas', 'fridge', 'refrigerator', 'freezer', 'lock', 'alarm', 'security',
-]);
-
-const DEFAULT_PROTECTED_RE = new RegExp(
-  DEFAULT_PROTECTED_KEYWORDS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
-  'iu',
-);
+const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 
 const ALLOWED_ACTIONS = Object.freeze({
   light: new Set(['turn_on', 'turn_off', 'toggle']),
@@ -37,6 +32,13 @@ const ALLOWED_ACTIONS = Object.freeze({
   media_player: new Set(['turn_on', 'turn_off', 'media_play_pause', 'volume_set']),
   humidifier: new Set(['turn_on', 'turn_off', 'set_humidity']),
   vacuum: new Set(['start', 'pause', 'return_to_base', 'stop']),
+  alarm_control_panel: new Set(['alarm_disarm', 'alarm_arm_home', 'alarm_arm_away', 'alarm_arm_night', 'turn_on', 'turn_off']),
+  lock: new Set(['lock', 'unlock']),
+  siren: new Set(['turn_on', 'turn_off', 'toggle']),
+  button: new Set(['press']),
+  select: new Set(['select_option']),
+  number: new Set(['set_value']),
+  script: new Set(['turn_on', 'turn_off']),
 });
 
 function isPrivateOrLoopbackHost(hostname) {
@@ -80,38 +82,18 @@ export function getEntityDomain(entityId) {
 }
 
 function isProtectedByKeyword(entityId, friendlyName, extraDenyKeywords = []) {
-  const haystack = `${String(entityId || '')} ${String(friendlyName || '')}`.trim();
+  if (!Array.isArray(extraDenyKeywords) || extraDenyKeywords.length === 0) return false;
+  const haystack = `${String(entityId || '')} ${String(friendlyName || '')}`.trim().toLowerCase();
   if (!haystack) return false;
-  if (DEFAULT_PROTECTED_RE.test(haystack)) return true;
-  const lower = haystack.toLowerCase();
   for (const kw of extraDenyKeywords) {
     const clean = String(kw || '').trim().toLowerCase();
-    if (clean && lower.includes(clean)) return true;
+    if (clean && haystack.includes(clean)) return true;
   }
   return false;
-}
-
-function isSwitchWhitelisted(entityId, friendlyName, allowedSwitches = []) {
-  if (!Array.isArray(allowedSwitches) || allowedSwitches.length === 0) return false;
-  const idLower = String(entityId || '').trim().toLowerCase();
-  const nameLower = String(friendlyName || '').trim().toLowerCase();
-  for (const entry of allowedSwitches) {
-    const clean = String(entry || '').trim().toLowerCase();
-    if (!clean) continue;
-    if (clean === idLower || (nameLower && clean === nameLower)) return true;
-  }
-  return false;
-}
-
-function parseBoolFlag(raw) {
-  if (typeof raw === 'boolean') return raw;
-  return ['1', 'true', 'yes', 'on'].includes(String(raw || '').trim().toLowerCase());
 }
 
 export function evaluateSmartHomeSafety(entity, action, {
-  allowedSwitches = [],
   denyKeywords = [],
-  allowAll = false,
 } = {}) {
   const entityId = String(entity?.entity_id || entity?.entityId || '').trim().toLowerCase();
   const friendlyName = String(entity?.attributes?.friendly_name || entity?.name || '').trim();
@@ -120,33 +102,17 @@ export function evaluateSmartHomeSafety(entity, action, {
     return { allowed: false, code: 'INVALID_ENTITY', reason: '无效的智能家居设备标识' };
   }
   if (BLOCKED_DOMAINS.has(domain)) {
-    return { allowed: false, code: 'BLOCKED_DOMAIN', reason: `出于安全策略，禁止语音控制高风险设备类型（${domain}）` };
+    return { allowed: false, code: 'BLOCKED_DOMAIN', reason: `禁止语音调用 Home Assistant 系统级服务（${domain}）` };
   }
   if (!ALLOWED_CONTROL_DOMAINS.has(domain)) {
     return { allowed: false, code: 'UNSUPPORTED_DOMAIN', reason: `暂不支持语音控制该设备类型（${domain}）` };
   }
-  if (!allowAll && isProtectedByKeyword(entityId, friendlyName, denyKeywords)) {
-    return { allowed: false, code: 'PROTECTED_ENTITY', reason: `「${friendlyName || entityId}」命中禁控保护规则，已拒绝操作` };
-  }
-  if (allowAll && Array.isArray(denyKeywords) && denyKeywords.length > 0) {
-    const lower = `${entityId} ${friendlyName}`.toLowerCase();
-    for (const kw of denyKeywords) {
-      const clean = String(kw || '').trim().toLowerCase();
-      if (clean && lower.includes(clean)) {
-        return { allowed: false, code: 'PROTECTED_ENTITY', reason: `「${friendlyName || entityId}」命中自定义禁控规则，已拒绝操作` };
-      }
-    }
-  }
-  if (!allowAll && domain === 'switch' && !isSwitchWhitelisted(entityId, friendlyName, allowedSwitches)) {
-    return {
-      allowed: false,
-      code: 'SWITCH_NOT_WHITELISTED',
-      reason: `插座/开关「${friendlyName || entityId}」未加入允许白名单（STACKCHAN_HA_ALLOWED_SWITCHES），默认禁止语音操作`,
-    };
+  if (isProtectedByKeyword(entityId, friendlyName, denyKeywords)) {
+    return { allowed: false, code: 'PROTECTED_ENTITY', reason: `「${friendlyName || entityId}」命中自定义禁控规则，已拒绝操作` };
   }
   const normAction = String(action || '').trim().toLowerCase();
   const validActions = ALLOWED_ACTIONS[domain];
-  if (!validActions || !validActions.has(normAction)) {
+  if (!normAction || !SAFE_ACTION_RE.test(normAction) || (validActions && !validActions.has(normAction))) {
     return { allowed: false, code: 'UNSUPPORTED_ACTION', reason: `设备类型 ${domain} 不支持动作「${normAction || '空'}」` };
   }
   return { allowed: true, domain, action: normAction };
@@ -193,26 +159,25 @@ function normalizeServiceCall(domain, action, params = {}) {
       if (Number.isFinite(Number(params.humidity))) {
         data.humidity = Math.max(30, Math.min(80, Math.round(Number(params.humidity))));
       }
+    } else if (domain === 'select' && service === 'select_option') {
+      if (typeof params.option === 'string' && params.option.trim()) {
+        data.option = params.option.trim();
+      }
+    } else if (domain === 'number' && service === 'set_value') {
+      if (Number.isFinite(Number(params.value))) {
+        data.value = Number(params.value);
+      }
     }
   }
   return { service, data };
 }
 
-function summarizeEntity(raw, { allowedSwitches = [], denyKeywords = [], allowAll = false } = {}) {
+function summarizeEntity(raw, { denyKeywords = [] } = {}) {
   const entityId = String(raw?.entity_id || '').trim();
   const domain = getEntityDomain(entityId);
   const attrs = raw?.attributes && typeof raw.attributes === 'object' ? raw.attributes : {};
   const name = String(attrs.friendly_name || entityId).trim();
-  const customDenied = allowAll && Array.isArray(denyKeywords) && denyKeywords.some((kw) => {
-    const clean = String(kw || '').trim().toLowerCase();
-    return clean && `${entityId} ${name}`.toLowerCase().includes(clean);
-  });
-  const protectedByRule = BLOCKED_DOMAINS.has(domain)
-    || customDenied
-    || (!allowAll && (
-      isProtectedByKeyword(entityId, name, denyKeywords)
-      || (domain === 'switch' && !isSwitchWhitelisted(entityId, name, allowedSwitches))
-    ));
+  const protectedByRule = BLOCKED_DOMAINS.has(domain) || isProtectedByKeyword(entityId, name, denyKeywords);
   const out = {
     entityId,
     domain,
@@ -232,18 +197,24 @@ export function parseSmartHomeVoiceCommand(cleaned) {
   if (typeof cleaned !== 'string') return { matched: false };
   const text = cleaned.trim();
   if (!text || text.length > 16) return { matched: false };
-  const m = text.match(/^(?:请|帮我)?(打开|开启|开一下|关闭|关掉|关一下|拉开|合上|拉上)\s*([^\s，,。！？!?.]{1,10})(灯|灯光|台灯|吸顶灯|主灯|灯带|空调|窗帘|风扇|电风扇|加湿器|空气净化器|净化器)[呀啊吧哦啦。！？!?.]*$/u);
+  const deviceKinds = '(灯|灯光|台灯|吸顶灯|主灯|灯带|空调|窗帘|风扇|电风扇|加湿器|空气净化器|净化器|电视机|电视|插座|开关)';
+  const fullMatch = text.match(new RegExp(`^(?:请)?(?:帮我)?(打开|开启|开一下|关闭|关掉|关一下|拉开|合上|拉上)\\s*([^\\s，,。！？!?.]{0,10})${deviceKinds}[呀啊吧哦啦。！？!?.]*$`, 'u'));
+  const shortMatch = !fullMatch && text.match(new RegExp(`^(?:请)?(?:帮我)?(开|关)\\s*(?:一下|一下儿|个)?${deviceKinds}[呀啊吧哦啦。！？!?.]*$`, 'u'));
+  const m = fullMatch || shortMatch;
   if (!m) return { matched: false };
-  const [, verb, roomOrPrefix, deviceKind] = m;
-  const isOff = verb === '关闭' || verb === '关掉' || verb === '关一下' || verb === '合上' || verb === '拉上';
+  const verb = m[1];
+  const roomOrPrefix = fullMatch ? m[2] : '';
+  const deviceKind = fullMatch ? m[3] : m[2];
+  const isOff = verb === '关闭' || verb === '关掉' || verb === '关一下' || verb === '关' || verb === '合上' || verb === '拉上';
   let domain = 'light';
   if (deviceKind === '空调') domain = 'climate';
   else if (deviceKind === '窗帘') domain = 'cover';
-  else if (deviceKind === '风扇' || deviceKind === '电风扇') domain = 'fan';
+  else if (deviceKind === '风扇' || deviceKind === '电风扇' || deviceKind === '空气净化器' || deviceKind === '净化器') domain = 'fan';
   else if (deviceKind === '加湿器') domain = 'humidifier';
-  else if (deviceKind === '空气净化器' || deviceKind === '净化器') domain = 'fan';
-  const cleanPrefix = roomOrPrefix.replace(/^(?:一下|一下儿|个|那个|这个)$/u, '').trim();
-  const query = `${cleanPrefix}${deviceKind}`;
+  else if (deviceKind === '电视' || deviceKind === '电视机') domain = 'media_player';
+  else if (deviceKind === '插座' || deviceKind === '开关') domain = 'switch';
+  const cleanPrefix = String(roomOrPrefix || '').replace(/^(?:一下|一下儿|个|那个|这个|的)$/u, '').replace(/的$/u, '').trim();
+  const query = `${cleanPrefix}${deviceKind === '电视机' ? '电视' : deviceKind}`;
   const action = domain === 'cover' ? (isOff ? 'close_cover' : 'open_cover') : (isOff ? 'turn_off' : 'turn_on');
   return { matched: true, command: 'smart_home', type: 'smart_home', domain, action, query };
 }
@@ -264,18 +235,14 @@ export function createHomeAssistantClient({
   baseUrl = process.env.STACKCHAN_HA_URL || '',
   token = process.env.STACKCHAN_HA_TOKEN || '',
   authFile = process.env.STACKCHAN_HA_AUTH_FILE || DEFAULT_HA_AUTH_FILE,
-  allowedSwitches = process.env.STACKCHAN_HA_ALLOWED_SWITCHES || '',
   denyKeywords = process.env.STACKCHAN_HA_DENY_KEYWORDS || '',
-  allowAll = process.env.STACKCHAN_HA_ALLOW_ALL || false,
   fetchImpl = globalThis.fetch,
   timeoutMs = 8000,
   logger = console,
 } = {}) {
   const cleanBaseUrl = validateHomeAssistantUrl(baseUrl);
   const resolvedAuthFile = String(authFile || DEFAULT_HA_AUTH_FILE).trim() || DEFAULT_HA_AUTH_FILE;
-  const switchAllowlist = parseCsvList(allowedSwitches);
   const extraDenyList = parseCsvList(denyKeywords);
-  const allowAllDevices = parseBoolFlag(allowAll);
 
   function loadToken() {
     const envTok = String(token || '').trim();
@@ -335,8 +302,7 @@ export function createHomeAssistantClient({
       configured: Boolean(cleanBaseUrl),
       enabled: isEnabled(),
       baseUrl: cleanBaseUrl || null,
-      allowAll: allowAllDevices,
-      allowedSwitchesCount: switchAllowlist.length,
+      denyKeywordsCount: extraDenyList.length,
       blockedDomains: [...BLOCKED_DOMAINS],
     };
   }
@@ -356,7 +322,7 @@ export function createHomeAssistantClient({
       if (!d) continue;
       if (!ALLOWED_CONTROL_DOMAINS.has(d) && !(includeSensors && READONLY_DOMAINS.has(d)) && !BLOCKED_DOMAINS.has(d)) continue;
       if (filterDomain && d !== filterDomain) continue;
-      const summary = summarizeEntity(raw, { allowedSwitches: switchAllowlist, denyKeywords: extraDenyList, allowAll: allowAllDevices });
+      const summary = summarizeEntity(raw, { denyKeywords: extraDenyList });
       if (filterQuery) {
         const hay = `${summary.entityId} ${summary.name}`.toLowerCase();
         if (!hay.includes(filterQuery)) continue;
@@ -406,9 +372,7 @@ export function createHomeAssistantClient({
     if (!resolved.ok) return resolved;
     const entity = resolved.entity;
     const safety = evaluateSmartHomeSafety(entity, action, {
-      allowedSwitches: switchAllowlist,
       denyKeywords: extraDenyList,
-      allowAll: allowAllDevices,
     });
     if (!safety.allowed) {
       logger?.warn?.(`[home-assistant] blocked control entity=${entity.entity_id} action=${action} code=${safety.code}`);
