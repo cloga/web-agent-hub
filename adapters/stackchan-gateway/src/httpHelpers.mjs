@@ -477,7 +477,7 @@ export async function handleXiaozhiOtaRequest(req, res, reqUrl, {
   logger?.log?.(`[stackchan-ota] check ${method} /xiaozhi/ota/ from=${client}${deviceId ? ` device=${deviceId}` : ''}${curTag}${bodyTag} -> fw=${firmware.version}${loggedUrl ? ` url=${loggedUrl}` : ''}`);
   return sendJson(res, 200, {
     websocket: { url: wsUrl, token: deviceToken },
-    server_time: { timestamp: Date.now(), timezone_offset: -new Date().getTimezoneOffset() },
+    server_time: { timestamp: Date.now(), timezone_offset: ((raw) => (/^-?\d+$/.test(raw) && Number(raw) >= -720 && Number(raw) <= 840 ? Number(raw) : 480))(String(process.env.STACKCHAN_TIMEZONE_OFFSET_MINUTES ?? process.env.HUB_DEVICE_TIMEZONE_OFFSET_MINUTES ?? '').trim()) },
     firmware,
   }, { 'Cache-Control': 'no-store', Connection: 'close' });
 }

@@ -645,11 +645,13 @@ function deriveLanOtaUrl(wsUrl) {
 }
 
 const LAN_TIERS = new Set(['auto_lan', 'preferred_lan', 'bound_host_lan', 'sibling_lan']);
+const resolveOtaTimezoneOffsetMinutes = (env = process.env) => { const r = String(env?.HUB_DEVICE_TIMEZONE_OFFSET_MINUTES ?? '').trim(); return /^-?\d+$/.test(r) && Number(r) >= -720 && Number(r) <= 840 ? Number(r) : 480; };
 
 function buildHubOtaResponse({ target, env = process.env, now = Date.now(), deviceClass = 'stackchan', board = '', channel = 'stable' }) {
   const isLan = LAN_TIERS.has(target.tier);
   const normalizedClass = normalizeDeviceKind(deviceClass);
   const lanOtaUrl = isLan ? deriveLanOtaUrl(target.wsUrl) : '';
+  const timezoneOffset = resolveOtaTimezoneOffsetMinutes(env);
 
   if (normalizedClass !== 'stackchan') {
     const rawBoard = String(board || '').trim().toLowerCase();
@@ -669,7 +671,7 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now(), devi
     return {
       websocket: { url: target.wsUrl, token },
       lan_ota_url: lanOtaUrl,
-      server_time: { timestamp: now, timezone_offset: 0 },
+      server_time: { timestamp: now, timezone_offset: timezoneOffset },
       firmware,
       routing: {
         tier: target.tier,
@@ -704,7 +706,7 @@ function buildHubOtaResponse({ target, env = process.env, now = Date.now(), devi
   return {
     websocket: { url: target.wsUrl, token },
     lan_ota_url: lanOtaUrl,
-    server_time: { timestamp: now, timezone_offset: 0 },
+    server_time: { timestamp: now, timezone_offset: timezoneOffset },
     firmware: {
       version: fwVersion,
       url: fwUrl,
