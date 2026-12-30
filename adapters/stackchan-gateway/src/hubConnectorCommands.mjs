@@ -7,6 +7,10 @@ export const CONNECTOR_COMMAND_ACTIONS = Object.freeze(new Set([
   'netease_qr_start',
   'netease_qr_check',
   'netease_logout',
+  'music_assistant_status',
+  'music_assistant_players',
+  'music_assistant_play',
+  'music_assistant_control',
 ]));
 
 function truncateText(value, maxLen = 200) {
@@ -41,12 +45,34 @@ function sanitizeNeteaseAuthSummary(raw) {
   };
 }
 
+function sanitizeMusicAssistantSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    configured: Boolean(raw.configured),
+    enabled: Boolean(raw.enabled),
+    baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? truncateText(raw.baseUrl, 240) : null,
+  };
+}
+
+function sanitizeYtdlpSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    available: typeof raw.available === 'boolean' ? raw.available : null,
+    bin: truncateText(String(raw.bin || ''), 120),
+  };
+}
+
 export function buildConnectorDiagnosticsSnapshot(status) {
   const smartHome = sanitizeSmartHomeSummary(status?.smartHome);
   const netease = sanitizeNeteaseAuthSummary(status?.music?.netease);
+  const musicAssistant = sanitizeMusicAssistantSummary(status?.musicAssistant);
+  const ytdlp = sanitizeYtdlpSummary(status?.ytdlp || status?.music?.ytdlp);
   return {
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),
+    ...(musicAssistant ? { musicAssistant } : {}),
+    ...(ytdlp ? { ytdlp } : {}),
   };
 }
 
@@ -84,6 +110,22 @@ export async function executeConnectorCommand(type, payload, gateway) {
       return typeof gateway.neteaseLogout === 'function'
         ? gateway.neteaseLogout()
         : { ok: false, error: 'Gateway does not support neteaseLogout.' };
+    case 'music_assistant_status':
+      return typeof gateway.musicAssistantStatus === 'function'
+        ? { ok: true, ...gateway.musicAssistantStatus() }
+        : { ok: false, error: 'Gateway does not support musicAssistantStatus.' };
+    case 'music_assistant_players':
+      return typeof gateway.musicAssistantPlayers === 'function'
+        ? await gateway.musicAssistantPlayers()
+        : { ok: false, error: 'Gateway does not support musicAssistantPlayers.' };
+    case 'music_assistant_play':
+      return typeof gateway.musicAssistantPlay === 'function'
+        ? await gateway.musicAssistantPlay(payload)
+        : { ok: false, error: 'Gateway does not support musicAssistantPlay.' };
+    case 'music_assistant_control':
+      return typeof gateway.musicAssistantControl === 'function'
+        ? await gateway.musicAssistantControl(payload)
+        : { ok: false, error: 'Gateway does not support musicAssistantControl.' };
     default:
       return null;
   }
@@ -114,6 +156,7 @@ export function projectConnectorCommandResult(action, result) {
   }
   if (action === 'music_control') {
     const netease = sanitizeNeteaseAuthSummary(result.netease);
+    const ytdlp = sanitizeYtdlpSummary(result.ytdlp);
     return {
       ...(result.state ? { state: String(result.state).slice(0, 32) } : {}),
       ...(typeof result.active === 'boolean' ? { active: result.active } : {}),
@@ -125,6 +168,28 @@ export function projectConnectorCommandResult(action, result) {
       ...(Array.isArray(result.tracks) ? { tracks: result.tracks.slice(0, 100) } : {}),
       ...(result.lastError !== undefined ? { lastError: result.lastError ? String(result.lastError).slice(0, 200) : null } : {}),
       ...(netease ? { netease } : {}),
+      ...(ytdlp ? { ytdlp } : {}),
+    };
+  }
+  if (action === 'music_assistant_status') {
+    return sanitizeMusicAssistantSummary(result) || {};
+  }
+  if (action === 'music_assistant_players') {
+    const players = Array.isArray(result.players) ? result.players.slice(0, 30) : [];
+    return { players };
+  }
+  if (action === 'music_assistant_play') {
+    return {
+      ...(result.playerId ? { playerId: truncateText(String(result.playerId), 120) } : {}),
+      ...(result.playerName ? { playerName: truncateText(String(result.playerName), 120) } : {}),
+      ...(result.trackName ? { trackName: truncateText(String(result.trackName), 160) } : {}),
+      ...(result.uri ? { uri: truncateText(String(result.uri), 240) } : {}),
+    };
+  }
+  if (action === 'music_assistant_control') {
+    return {
+      ...(result.playerId ? { playerId: truncateText(String(result.playerId), 120) } : {}),
+      ...(result.action ? { action: truncateText(String(result.action), 32) } : {}),
     };
   }
   if (action === 'netease_status' || action === 'netease_logout') {

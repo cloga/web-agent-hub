@@ -5,7 +5,7 @@ const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./devi
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
-const { CONNECTOR_COMMAND_ACTIONS, sanitizeSmartHomeDiagnostics, sanitizeNeteaseDiagnostics } = require('./deviceConnectorSanitizer');
+const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorDiagnostics } = require('./deviceConnectorSanitizer');
 
 const FORBIDDEN_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const BLOCKED_DIAG_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
@@ -382,14 +382,14 @@ function sanitizeDeviceDiagnostics(raw) {
   }
   const e2eTelemetry = sanitizeE2eTelemetry(raw.e2eTelemetry), voiceprints = sanitizeVoiceprints(raw.voiceprints);
   const asrCircuit = sanitizeAsrCircuit(raw.asrCircuit), recentFiltered = sanitizeRecentFiltered(raw.recentFiltered);
-  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth), smartHome = sanitizeSmartHomeDiagnostics(raw.smartHome), netease = sanitizeNeteaseDiagnostics(raw.netease);
-  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth && !smartHome && !netease) return null;
+  const hardwareHealth = sanitizeHardwareHealth(raw.hardwareHealth), connectorDiag = sanitizeConnectorDiagnostics(raw);
+  if (!audioFrontend && !lastDiagnostics && !asrTelemetry && !e2eTelemetry && !voiceprints && !asrCircuit && !recentFiltered && !hardwareHealth && Object.keys(connectorDiag).length === 0) return null;
   return {
     ...(audioFrontend ? { audioFrontend } : {}), ...(lastDiagnostics ? { lastDiagnostics } : {}),
     ...(asrTelemetry ? { asrTelemetry } : {}), ...(e2eTelemetry ? { e2eTelemetry } : {}),
     ...(voiceprints ? { voiceprints } : {}), ...(asrCircuit ? { asrCircuit } : {}),
     ...(recentFiltered ? { recentFiltered } : {}), ...(hardwareHealth ? { hardwareHealth } : {}),
-    ...(smartHome ? { smartHome } : {}), ...(netease ? { netease } : {}),
+    ...connectorDiag,
   };
 }
 

@@ -21,6 +21,8 @@ import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
 import { createNeteaseMusicClient } from './neteaseMusic.mjs';
+import { createYtdlpMediaClient } from './ytdlpMedia.mjs';
+import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
@@ -336,8 +338,22 @@ export function createGatewayDeviceSession({
       if (results.some((r) => r?.ok === false)) throw new Error('Vision Watch summary delivery failed');
     },
   });
+  const ytdlpMedia = options.ytdlpMedia || createYtdlpMediaClient({
+    bin: options.ytdlpBin !== undefined ? options.ytdlpBin : env.STACKCHAN_YTDLP_BIN,
+    enabled: options.ytdlpEnabled !== undefined ? options.ytdlpEnabled : env.STACKCHAN_YTDLP_ENABLED,
+    ...(options.ytdlpExecFileImpl ? { execFileImpl: options.ytdlpExecFileImpl } : {}),
+    ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
+    logger,
+  });
+  const musicAssistant = options.musicAssistant || createMusicAssistantClient({
+    baseUrl: options.maUrl !== undefined ? options.maUrl : env.STACKCHAN_MA_URL,
+    token: options.maToken !== undefined ? options.maToken : env.STACKCHAN_MA_TOKEN,
+    ...(options.maAuthFile || env.STACKCHAN_MA_AUTH_FILE ? { authFile: options.maAuthFile || env.STACKCHAN_MA_AUTH_FILE } : {}),
+    ...(options.maFetchImpl ? { fetchImpl: options.maFetchImpl } : {}),
+    logger,
+  });
   const musicPlayer = options.musicPlayer || createMusicPlayer({
-    musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
+    musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, ytdlpMedia, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
     ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
@@ -647,7 +663,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, homeAssistant, visionWatch,
+    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

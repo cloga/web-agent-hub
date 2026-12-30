@@ -9,6 +9,10 @@ const CONNECTOR_COMMAND_ACTIONS = new Set([
   'netease_qr_start',
   'netease_qr_check',
   'netease_logout',
+  'music_assistant_status',
+  'music_assistant_players',
+  'music_assistant_play',
+  'music_assistant_control',
 ]);
 
 const NETEASE_AUTH_MUTATION_ACTIONS = new Set([
@@ -28,6 +32,8 @@ const KID_BLOCKED_SMART_HOME_DOMAINS = new Set([
 ]);
 
 const ALLOWED_MUSIC_ACTIONS = new Set(['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status']);
+const ALLOWED_MUSIC_SOURCES = new Set(['auto', 'netease', 'ytdlp', 'bilibili', 'youtube']);
+const ALLOWED_MA_CONTROL_ACTIONS = new Set(['play', 'pause', 'stop', 'next', 'previous']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
@@ -97,6 +103,39 @@ function sanitizeNeteaseDiagnostics(raw) {
   };
 }
 
+function sanitizeMusicAssistantDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null;
+  const baseUrl = raw.baseUrl ? sanitizeHttpUrl(raw.baseUrl, { maxLen: 240, stripQuery: true }) : '';
+  return {
+    configured: Boolean(raw.configured),
+    enabled: Boolean(raw.enabled),
+    baseUrl: baseUrl || null,
+  };
+}
+
+function sanitizeYtdlpDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    available: typeof raw.available === 'boolean' ? raw.available : null,
+    bin: cleanText(raw.bin, 120),
+  };
+}
+
+function sanitizeConnectorDiagnostics(raw) {
+  if (!isPlainObject(raw)) return {};
+  const smartHome = sanitizeSmartHomeDiagnostics(raw.smartHome);
+  const netease = sanitizeNeteaseDiagnostics(raw.netease);
+  const musicAssistant = sanitizeMusicAssistantDiagnostics(raw.musicAssistant);
+  const ytdlp = sanitizeYtdlpDiagnostics(raw.ytdlp);
+  return {
+    ...(smartHome ? { smartHome } : {}),
+    ...(netease ? { netease } : {}),
+    ...(musicAssistant ? { musicAssistant } : {}),
+    ...(ytdlp ? { ytdlp } : {}),
+  };
+}
+
 function sanitizePrimitiveMap(raw, maxKeys = 8) {
   if (!isPlainObject(raw)) return {};
   const out = {};
@@ -112,7 +151,14 @@ function sanitizePrimitiveMap(raw, maxKeys = 8) {
 
 function sanitizeConnectorCommandPayload(action, out, rawPayload) {
   const src = isPlainObject(rawPayload) ? rawPayload : {};
-  if (action === 'smart_home_status' || action === 'netease_status' || action === 'netease_qr_start' || action === 'netease_logout') {
+  if (
+    action === 'smart_home_status'
+    || action === 'netease_status'
+    || action === 'netease_qr_start'
+    || action === 'netease_logout'
+    || action === 'music_assistant_status'
+    || action === 'music_assistant_players'
+  ) {
     const clean = {};
     if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
     return { ok: true, payload: clean };
@@ -160,7 +206,14 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
       return { ok: false, error: 'music_control action must be one of: play, pause, resume, next, prev, stop, status.' };
     }
     clean.action = musicAction;
-    if (src.query !== undefined && src.query !== '') clean.query = cleanText(src.query, 120);
+    if (src.query !== undefined && src.query !== '') clean.query = cleanText(src.query, 512);
+    if (src.source !== undefined && src.source !== '') {
+      const musicSource = cleanText(src.source, 32).toLowerCase();
+      if (!ALLOWED_MUSIC_SOURCES.has(musicSource)) {
+        return { ok: false, error: 'music_control source must be one of: auto, netease, ytdlp, bilibili, youtube.' };
+      }
+      clean.source = musicSource;
+    }
     if (src.track !== undefined && src.track !== '') clean.track = cleanText(src.track, 200);
     if (src.trackName !== undefined && src.trackName !== '') clean.trackName = cleanText(src.trackName, 120);
     if (src.songId !== undefined && src.songId !== null && String(src.songId).trim() !== '') {
@@ -196,6 +249,33 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     const key = cleanText(src.key, 128);
     if (!key) return { ok: false, error: 'netease_qr_check requires key.' };
     clean.key = key;
+    return { ok: true, payload: clean };
+  }
+  if (action === 'music_assistant_play') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const query = cleanText(src.query, 160);
+    const uri = cleanText(src.uri, 240);
+    if (!query && !uri) return { ok: false, error: 'music_assistant_play requires query or uri.' };
+    if (query) clean.query = query;
+    if (uri) clean.uri = uri;
+    if (src.playerId !== undefined && src.playerId !== '') {
+      const playerId = cleanText(src.playerId, 120);
+      if (playerId) clean.playerId = playerId;
+    }
+    return { ok: true, payload: clean };
+  }
+  if (action === 'music_assistant_control') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    const playerId = cleanText(src.playerId, 120);
+    if (!playerId) return { ok: false, error: 'music_assistant_control requires playerId.' };
+    const maAction = cleanText(src.action, 32).toLowerCase();
+    if (!ALLOWED_MA_CONTROL_ACTIONS.has(maAction)) {
+      return { ok: false, error: 'music_assistant_control action must be one of: play, pause, stop, next, previous.' };
+    }
+    clean.playerId = playerId;
+    clean.action = maAction;
     return { ok: true, payload: clean };
   }
   return { ok: true, payload: out };
@@ -241,6 +321,7 @@ function sanitizeConnectorResultFields(action, inner) {
     };
   } else if (action === 'music_control') {
     const netease = sanitizeNeteaseDiagnostics(inner.netease);
+    const ytdlp = sanitizeYtdlpDiagnostics(inner.ytdlp);
     const tracks = Array.isArray(inner.tracks)
       ? inner.tracks.slice(0, 100).filter(isPlainObject).map((t) => ({
         ...(Number.isInteger(t.index) ? { index: t.index } : {}),
@@ -266,6 +347,40 @@ function sanitizeConnectorResultFields(action, inner) {
       ...(tracks !== undefined ? { tracks } : {}),
       ...(inner.lastError !== undefined ? { lastError: inner.lastError ? cleanText(inner.lastError, 200) : null } : {}),
       ...(netease ? { netease } : {}),
+      ...(ytdlp ? { ytdlp } : {}),
+    };
+  } else if (action === 'music_assistant_status') {
+    out = sanitizeMusicAssistantDiagnostics(inner) || {};
+  } else if (action === 'music_assistant_players') {
+    const players = Array.isArray(inner.players)
+      ? inner.players.slice(0, 30).filter(isPlainObject).map((p) => {
+        const playerId = cleanText(p.playerId, 120);
+        if (!playerId) return null;
+        const vol = typeof p.volume === 'number' && Number.isFinite(p.volume)
+          ? Math.max(0, Math.min(100, Math.round(p.volume)))
+          : null;
+        return {
+          playerId,
+          name: cleanText(p.name, 120) || playerId,
+          state: cleanText(p.state, 32).toLowerCase() || 'idle',
+          available: Boolean(p.available),
+          volume: vol,
+        };
+      }).filter(Boolean)
+      : [];
+    out = { players };
+  } else if (action === 'music_assistant_play') {
+    out = {
+      ...(inner.playerId ? { playerId: cleanText(inner.playerId, 120) } : {}),
+      ...(inner.playerName ? { playerName: cleanText(inner.playerName, 120) } : {}),
+      ...(inner.trackName ? { trackName: cleanText(inner.trackName, 160) } : {}),
+      ...(inner.uri ? { uri: cleanText(inner.uri, 240) } : {}),
+    };
+  } else if (action === 'music_assistant_control') {
+    const maAction = cleanText(inner.action, 32).toLowerCase();
+    out = {
+      ...(inner.playerId ? { playerId: cleanText(inner.playerId, 120) } : {}),
+      ...(ALLOWED_MA_CONTROL_ACTIONS.has(maAction) ? { action: maAction } : {}),
     };
   } else if (action === 'netease_status' || action === 'netease_logout') {
     const auth = sanitizeNeteaseDiagnostics(inner.auth);
@@ -320,6 +435,9 @@ module.exports = {
   KID_BLOCKED_SMART_HOME_DOMAINS,
   sanitizeSmartHomeDiagnostics,
   sanitizeNeteaseDiagnostics,
+  sanitizeMusicAssistantDiagnostics,
+  sanitizeYtdlpDiagnostics,
+  sanitizeConnectorDiagnostics,
   sanitizeConnectorCommandPayload,
   sanitizeConnectorResultFields,
   isKidBlockedSmartHomeControl,

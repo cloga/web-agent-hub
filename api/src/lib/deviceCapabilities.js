@@ -17,6 +17,10 @@ const CONNECTOR_DEVICE_COMMANDS = Object.freeze([
   'netease_qr_start',
   'netease_qr_check',
   'netease_logout',
+  'music_assistant_status',
+  'music_assistant_players',
+  'music_assistant_play',
+  'music_assistant_control',
 ]);
 
 const DEVICE_KIND_CAPABILITIES = Object.freeze({

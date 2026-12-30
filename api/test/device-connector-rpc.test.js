@@ -237,3 +237,158 @@ test('POST /api/devices/{deviceId}/command supports member & host-token connecto
   }));
   assert.equal(badQrCheck.status, 400);
 });
+
+test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp and supports music_assistant_* RPCs + music_control.source', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      displayName: 'StackChan (dell-7400 LAN)',
+      kind: 'stackchan',
+      role: 'relay',
+      lanUrl: 'http://192.168.1.10:18790',
+      diagnostics: {
+        musicAssistant: {
+          configured: true,
+          enabled: true,
+          baseUrl: 'http://127.0.0.1:8095',
+          token: 'SECRET_MA_TOKEN',
+        },
+        ytdlp: {
+          enabled: true,
+          available: true,
+          bin: 'yt-dlp',
+        },
+      },
+    },
+  });
+  await store.createSession({
+    sessionId: 's_ma_test',
+    memberId: 'family1',
+    hostId: 'work-host',
+    title: 'Web Chat',
+  });
+
+  const devRes = await handleGetDevices(makeRequest({
+    headers: { cookie: cookieFor('owner1', 'owner') },
+  }));
+  assert.equal(devRes.status, 200);
+  const diag = devRes.jsonBody.devices[0].diagnostics;
+  assert.equal(diag.musicAssistant.enabled, true);
+  assert.equal(diag.musicAssistant.baseUrl, 'http://127.0.0.1:8095');
+  assert.equal(diag.musicAssistant.token, undefined);
+  assert.equal(diag.ytdlp.enabled, true);
+  assert.equal(diag.ytdlp.available, true);
+
+  // music_control accepts source='bilibili' and rejects invalid source
+  const biliCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: { sessionId: 's_ma_test', action: 'music_control', payload: { action: 'play', query: '稻香', source: 'bilibili' } },
+  }));
+  assert.equal(biliCmd.status, 202);
+  assert.equal(biliCmd.jsonBody.command.payload.source, 'bilibili');
+
+  const badSource = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'music_control', payload: { action: 'play', query: '稻香', source: 'pirate' } },
+  }));
+  assert.equal(badSource.status, 400);
+
+  // All 4 music_assistant_* RPCs + result sanitization
+  const maStatusCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('family1', 'family') },
+    body: { action: 'music_assistant_status', payload: {} },
+  }));
+  assert.equal(maStatusCmd.status, 202);
+
+  const maPlayersCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('family1', 'family') },
+    body: { action: 'music_assistant_players', payload: {} },
+  }));
+  assert.equal(maPlayersCmd.status, 202);
+
+  const maPlayCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' },
+    body: { sessionId: 's_ma_test', action: 'music_assistant_play', payload: { query: '晴天', playerId: 'ma_living' } },
+  }));
+  assert.equal(maPlayCmd.status, 202);
+
+  const maCtrlCmd = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('family1', 'family') },
+    body: { action: 'music_assistant_control', payload: { playerId: 'ma_living', action: 'pause' } },
+  }));
+  assert.equal(maCtrlCmd.status, 202);
+
+  // Validation failures return 400
+  const badMaPlay = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'music_assistant_play', payload: {} },
+  }));
+  assert.equal(badMaPlay.status, 400);
+
+  const badMaCtrl = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'music_assistant_control', payload: { playerId: 'ma_living', action: 'explode' } },
+  }));
+  assert.equal(badMaCtrl.status, 400);
+
+  // Result readback sanitization
+  const playersCmdId = maPlayersCmd.jsonBody.command.commandId;
+  const playCmdId = maPlayCmd.jsonBody.command.commandId;
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      commandResults: [
+        {
+          commandId: playersCmdId,
+          action: 'music_assistant_players',
+          ok: true,
+          players: [{ playerId: 'ma_living', name: '客厅音箱', state: 'idle', available: true, volume: 45, token: 'DROP' }],
+        },
+        {
+          commandId: playCmdId,
+          action: 'music_assistant_play',
+          ok: true,
+          playerId: 'ma_living',
+          playerName: '客厅音箱',
+          trackName: '晴天 - 周杰伦',
+          uri: 'spotify://track/123',
+        },
+      ],
+    },
+  });
+
+  const playersRes = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: playersCmdId },
+    headers: { cookie: cookieFor('family1', 'family') },
+  }));
+  assert.equal(playersRes.status, 200);
+  assert.equal(playersRes.jsonBody.result.players[0].playerId, 'ma_living');
+  assert.equal(playersRes.jsonBody.result.players[0].token, undefined);
+
+  const playRes = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: playCmdId },
+    headers: { cookie: cookieFor('family1', 'family') },
+  }));
+  assert.equal(playRes.status, 200);
+  assert.equal(playRes.jsonBody.result.uri, 'spotify://track/123');
+});
