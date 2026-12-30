@@ -518,3 +518,100 @@ test('mutateRuntimePointer reclaims an orphaned current.json.lock left by a dead
   assert.equal(fs.existsSync(lockPath), false, 'lock file must be cleaned up after write');
 });
 
+test('HTTP updater enforces Ed25519 signature, monotonic seq anti-rollback, ETag/304, and crash-rollback recovery (#1293)', async (t) => {
+  const { generateEd25519Keypair, signManifestBytes } = await import('../../shared/releaseSignature.mjs');
+  const kp = generateEd25519Keypair();
+  const makeBundle = (ver, body) => {
+    const files = { [workerEntry]: body, [supervisorEntry]: supported(`sup-${ver}`) };
+    const buf = zlib.gzipSync(Buffer.from(JSON.stringify({ entry: workerEntry, supervisorEntry, files })));
+    return { buf, sha256: hash(buf) };
+  };
+  const b1 = makeBundle('2.0.0', 'worker-v1');
+  const b2 = makeBundle('2.0.1', 'worker-v2');
+  const b3 = makeBundle('2.0.2', 'worker-v3');
+  const makeSigned = (version, seq, b, etag) => {
+    const raw = Buffer.from(`${JSON.stringify({ version, seq, sha256: b.sha256, bundlePath: 'bundle.bin' }, null, 2)}\n`, 'utf8');
+    return { raw, sig: signManifestBytes(raw, kp.privateKeyPem).sigText, buf: b.buf, etag };
+  };
+
+  const rel1 = makeSigned('2.0.0', 100, b1, '"etag-100"');
+  const rel2 = makeSigned('2.0.1', 200, b2, '"etag-200"');
+  const relOld = makeSigned('1.9.0', 150, b3, '"etag-150"');
+  const relHotfix = makeSigned('2.0.2', 201, b3, '"etag-201"');
+
+  let activeRel = rel1;
+  let corruptSig = false;
+  let sigDownloads = 0;
+  let bundleDownloads = 0;
+  const f = fixture(t, {
+    updateMode: 'http',
+    manifestUrl: 'https://example.test/releases/copilot-worker/manifest.json',
+    releasePublicKeys: [kp.publicKeyBase64],
+    pruneDelayMs: 0,
+    env: {},
+  });
+  f.supervisor.fetchImpl = async (url, init = {}) => {
+    const s = String(url);
+    if (s.includes('manifest.json')) {
+      if (init.headers?.['If-None-Match'] === activeRel.etag) {
+        return { ok: false, status: 304, headers: { get: (k) => (k.toLowerCase() === 'etag' ? activeRel.etag : null) } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'etag' ? activeRel.etag : null) },
+        arrayBuffer: async () => activeRel.raw,
+      };
+    }
+    if (s.includes('manifest.sig')) {
+      sigDownloads += 1;
+      return { ok: true, status: 200, text: async () => (corruptSig ? 'AAAA' : activeRel.sig) };
+    }
+    bundleDownloads += 1;
+    return { ok: true, status: 200, arrayBuffer: async () => activeRel.buf };
+  };
+
+  // 1. Corrupt signature is rejected fail-closed
+  corruptSig = true;
+  const badRes = await f.supervisor.checkForUpdate();
+  assert.equal(badRes.status, 'error');
+  assert.equal(badRes.reason, 'signature-invalid');
+  assert.equal(bundleDownloads, 0);
+
+  // 2. Valid signed rel1 (seq=100) applies and caches ETag
+  corruptSig = false;
+  const r1 = await f.supervisor.checkForUpdate();
+  assert.equal(r1.status, 'updated');
+  assert.equal(f.supervisor._readRuntimePointer().acceptedSeq, 100);
+  assert.equal(f.supervisor.updateStatus.signatureStatus, 'verified');
+  assert.equal(bundleDownloads, 1);
+
+  // 3. Conditional ETag poll returns 304 without fetching manifest.sig or bundle
+  const sigBefore304 = sigDownloads;
+  const r304 = await f.supervisor.checkForUpdate();
+  assert.equal(r304.status, 'up-to-date');
+  assert.equal(r304.notModified, true);
+  assert.equal(sigDownloads, sigBefore304);
+  assert.equal(bundleDownloads, 1);
+
+  // 4. Upgrade to rel2 (seq=200), then validly signed replay relOld (seq=150) is blocked as rollback-detected
+  activeRel = rel2;
+  assert.equal((await f.supervisor.checkForUpdate()).status, 'updated');
+  assert.equal(f.supervisor._readRuntimePointer().acceptedSeq, 200);
+  activeRel = relOld;
+  const rb = await f.supervisor.checkForUpdate();
+  assert.equal(rb.status, 'error');
+  assert.equal(rb.reason, 'rollback-detected');
+
+  // 5. Crash rollback restores acceptedSeq=100 and skips crashed rel2 via failedShas, while hotfix seq=201 applies cleanly
+  assert.equal(f.supervisor._rollbackRuntimeRelease(), true);
+  const rolledPtr = f.supervisor._readRuntimePointer();
+  assert.equal(rolledPtr.acceptedSeq, 100);
+  assert.ok(rolledPtr.failedShas.includes(b2.sha256));
+  activeRel = rel2;
+  assert.equal((await f.supervisor.checkForUpdate()).reason, 'previously-failed');
+  activeRel = relHotfix;
+  assert.equal((await f.supervisor.checkForUpdate()).status, 'updated');
+  assert.equal(f.supervisor._readRuntimePointer().acceptedSeq, 201);
+});
+

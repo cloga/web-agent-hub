@@ -6,6 +6,7 @@ const __filename = fileURLToPath(import.meta.url);
 export const DEFAULT_REPO_ROOT = path.resolve(path.dirname(__filename), '..', '..');
 
 export const SUPPORTED_ADAPTERS = Object.freeze(['copilot-worker', 'dsh-plugin']);
+export const ALL_SUPPORTED_ADAPTERS = Object.freeze(['copilot-worker', 'dsh-plugin', 'stackchan-gateway']);
 export const MANIFEST_FORMATS = Object.freeze({
   'copilot-worker': 'web-agent-hub-copilot-worker-manifest-v1',
   'dsh-plugin': 'web-agent-hub-dsh-plugin-manifest-v1',
@@ -103,6 +104,16 @@ export function readRepoExpectedVersions(repoRoot = DEFAULT_REPO_ROOT, { adapter
       minShellVersion: dshPkg?.dsh?.minShellVersion ?? null,
       packageFile: dshPkgRel,
       recommendedFile: recommendedSource,
+    };
+  }
+  if (requested.has('stackchan-gateway')) {
+    const gwPkgRel = 'adapters/stackchan-gateway/package.json';
+    const gwPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, gwPkgRel), 'utf8'));
+    expected['stackchan-gateway'] = {
+      packageVersion: gwPkg?.version ?? null,
+      recommendedVersion: gwPkg?.version ?? null,
+      packageFile: gwPkgRel,
+      recommendedFile: gwPkgRel,
     };
   }
   return expected;
@@ -336,4 +347,40 @@ export function readLocalBytes(filePath, realLocalDir) {
     throw new Error(`Path escapes local directory: ${filePath}`);
   }
   return fs.readFileSync(filePath);
+}
+
+export async function verifyManifestSeqAndSig({
+  adapter, mode, manifest, manifestBytes, manifestTarget, localDir, realLocalDir,
+  trustedKeys = [], requireSignature = false, minSeq = 0, fetchImpl, timeoutMs, maxRedirects,
+  normalizeReleaseSeq, resolveSignatureUrl, verifyManifestSignature,
+}) {
+  const errors = [];
+  const parsedSeq = normalizeReleaseSeq(manifest.seq);
+  const seq = { actual: parsedSeq || null, minExpected: minSeq > 0 ? minSeq : null, ok: true };
+  if (parsedSeq === null) {
+    seq.ok = false;
+    errors.push(`Invalid manifest seq: expected positive safe integer, got ${JSON.stringify(manifest.seq)}`);
+  } else if (minSeq > 0 && (!parsedSeq || parsedSeq < minSeq)) {
+    seq.ok = false;
+    errors.push(`Manifest seq rollback/missing: expected >= ${minSeq}, got ${JSON.stringify(manifest.seq)}`);
+  }
+  let signature = { ok: true, verified: false, status: 'unpinned', keyId: '' };
+  if (requireSignature && trustedKeys.length === 0) {
+    signature = { ok: false, verified: false, status: 'unpinned', keyId: '' };
+    errors.push('Signature verification required (--require-signature) but no trusted Ed25519 public key was provided.');
+  } else if (trustedKeys.length > 0) {
+    const sigTarget = mode === 'remote' ? resolveSignatureUrl(manifestTarget) : path.join(localDir, adapter, 'manifest.sig');
+    try {
+      const sigBytes = mode === 'remote'
+        ? (await fetchRemoteBytes(sigTarget, { fetchImpl, timeoutMs, maxRedirects })).bytes
+        : readLocalBytes(sigTarget, realLocalDir);
+      const sigRes = verifyManifestSignature(manifestBytes, sigBytes.toString('utf8'), trustedKeys);
+      signature = { ok: sigRes.ok, verified: sigRes.verified, status: sigRes.status, keyId: sigRes.keyId || '' };
+      if (!sigRes.ok) errors.push(`Manifest signature verification failed (${sigRes.reason}): ${sigRes.error}`);
+    } catch (error) {
+      signature = { ok: false, verified: false, status: 'signature-missing', keyId: '' };
+      errors.push(`Manifest signature load failed (${sigTarget}): ${error.message}`);
+    }
+  }
+  return { seq, signature, errors };
 }

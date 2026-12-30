@@ -84,9 +84,28 @@ export function loadPersistedActiveRelease(resolvedStateDir) {
     const rawSha = String(raw.activeSha || '').trim().toLowerCase();
     const activeSha = SHA256_RE.test(rawSha) ? rawSha : '';
     const activeVersion = String(raw.activeVersion || readPackageVersion(candidateDir)).trim();
-    return { activeDir: candidateDir, activeSha, activeVersion };
+    const activeSeq = Number.isSafeInteger(raw.activeSeq) && raw.activeSeq > 0 ? raw.activeSeq : 0;
+    const acceptedSeq = Number.isSafeInteger(raw.acceptedSeq) && raw.acceptedSeq > 0 ? raw.acceptedSeq : activeSeq;
+    return { activeDir: candidateDir, activeSha, activeVersion, activeSeq, acceptedSeq };
   } catch {
     return null;
+  }
+}
+
+export function persistActiveReleaseFile(resolvedStateDir, activeStateFile, { activeDir, activeSha, activeVersion, activeSeq, acceptedSeq }, logger = console) {
+  let tmpFile = '';
+  try {
+    fs.mkdirSync(resolvedStateDir, { recursive: true });
+    const payload = JSON.stringify({
+      activeDir, activeSha, activeVersion, activeSeq, acceptedSeq,
+      updatedAt: new Date().toISOString(),
+    }, null, 2);
+    tmpFile = `${activeStateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpFile, payload, 'utf8');
+    fs.renameSync(tmpFile, activeStateFile);
+  } catch (err) {
+    if (tmpFile) { try { fs.rmSync(tmpFile, { force: true }); } catch {} }
+    logger.warn?.(`[stackchan-supervisor] failed to persist active.json: ${err?.message || err}`);
   }
 }
 
@@ -591,7 +610,41 @@ export function createGatewayRetirement({
     reclaimIfMatches,
     hasChild: () => Boolean(child),
     getPort: () => childPort,
+    getReleaseDir: () => childMeta?.releaseDir || '',
     isExpired: () => Boolean(child && deadlineMs > 0 && Date.now() >= deadlineMs),
     getState: () => (state ? { ...state } : null),
   };
+}
+
+export function activateStandbyChildIpc(proc, { activateTimeoutMs = 3000, extraPayload = {} } = {}) {
+  if (!proc || typeof proc.send !== 'function') return Promise.resolve({ ok: true });
+  if (proc.exitCode != null || proc.signalCode != null) {
+    return Promise.resolve({ ok: false, error: 'Standby exited before activate' });
+  }
+  const waitMs = Math.max(100, Number(activateTimeoutMs) || 3000);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      proc.off?.('message', onMsg);
+      proc.off?.('exit', onExit);
+      resolve(res);
+    };
+    const onMsg = (msg) => {
+      if (msg && typeof msg === 'object' && msg.type === 'gateway_activated') finish({ ok: true });
+    };
+    const onExit = (code, signal) => finish({ ok: false, error: `Standby exited during activate (code=${code}, signal=${signal || 'none'})` });
+    proc.on?.('message', onMsg);
+    proc.once?.('exit', onExit);
+    const timer = setTimeout(() => finish({ ok: false, error: `Standby activate timed out after ${waitMs}ms` }), waitMs);
+    timer.unref?.();
+    if (proc.connected === false) { finish({ ok: false, error: 'activate_ipc_closed' }); return; }
+    try {
+      proc.send({ type: 'activate', ...extraPayload }, (err) => {
+        if (err) finish({ ok: false, error: err?.message || 'activate_ipc_failed' });
+      });
+    } catch (err) { finish({ ok: false, error: err?.message || 'activate_ipc_failed' }); }
+  });
 }

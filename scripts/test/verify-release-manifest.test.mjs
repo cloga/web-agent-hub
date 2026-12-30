@@ -674,3 +674,83 @@ test('CLI supports --json output, human output, HUB_URL env, and returns exact e
   assert.equal(badJson.ok, false);
   assert.match(badJson.error, /--hub.*--local-dir/);
 });
+
+test('verifies Ed25519 manifest.sig and monotonic seq across copilot-worker, dsh-plugin, and stackchan-gateway (#1293)', async (t) => {
+  const { generateEd25519Keypair } = await import('../../adapters/shared/releaseSignature.mjs');
+  const { buildDshPluginRelease } = await import('../../adapters/dsh-plugin/scripts/build-release.mjs');
+  const { buildGatewayRelease } = await import('../../adapters/stackchan-gateway/scripts/build-release.mjs');
+  const stageDir = makeTempDir(t, 'wah-signed-all-');
+  const kp = generateEd25519Keypair();
+
+  buildCopilotWorkerRelease({
+    repoRoot: REPO_ROOT,
+    outDir: path.join(stageDir, 'copilot-worker'),
+    seq: 500,
+    signingKeyPem: kp.privateKeyPem,
+    requireSignature: true,
+  });
+  buildDshPluginRelease({
+    repoRoot: REPO_ROOT,
+    outDir: path.join(stageDir, 'dsh-plugin'),
+    seq: 500,
+    signingKeyPem: kp.privateKeyPem,
+    requireSignature: true,
+  });
+  buildGatewayRelease({
+    repoRoot: REPO_ROOT,
+    outDir: path.join(stageDir, 'stackchan-gateway'),
+    seq: 500,
+    signingKeyPem: kp.privateKeyPem,
+    requireSignature: true,
+  });
+
+  // Pass all 3 signed adapters with matching public key and minSeq=500
+  const passReport = await verifyReleaseManifests({
+    localDir: stageDir,
+    adapters: ['copilot-worker', 'dsh-plugin', 'stackchan-gateway'],
+    publicKeys: [kp.publicKeyBase64],
+    requireSignature: true,
+    minSeq: 500,
+    repoRoot: REPO_ROOT,
+  });
+  assert.equal(passReport.ok, true, JSON.stringify(passReport.adapters, null, 2));
+  for (const a of passReport.adapters) {
+    assert.equal(a.signature.verified, true);
+    assert.equal(a.seq.actual, 500);
+  }
+
+  // Fails closed on minSeq > manifest.seq
+  const seqFail = await verifyReleaseManifests({
+    localDir: stageDir,
+    adapters: ['copilot-worker'],
+    publicKeys: [kp.publicKeyBase64],
+    minSeq: 501,
+    repoRoot: REPO_ROOT,
+  });
+  assert.equal(seqFail.ok, false);
+  assert.match(seqFail.adapters[0].errors[0], /rollback/i);
+
+  // Fails closed on --require-signature without public key
+  const unpinnedFail = await verifyReleaseManifests({
+    localDir: stageDir,
+    adapters: ['copilot-worker'],
+    requireSignature: true,
+    env: {},
+    repoRoot: REPO_ROOT,
+  });
+  assert.equal(unpinnedFail.ok, false);
+  assert.match(unpinnedFail.adapters[0].errors[0], /no trusted Ed25519 public key/i);
+
+  // Fails closed when manifest.json is tampered after signing
+  const mPath = path.join(stageDir, 'stackchan-gateway', 'manifest.json');
+  fs.writeFileSync(mPath, fs.readFileSync(mPath, 'utf8').replace('"seq": 500', '"seq": 501'));
+  const sigFail = await verifyReleaseManifests({
+    localDir: stageDir,
+    adapters: ['stackchan-gateway'],
+    publicKeys: [kp.publicKeyBase64],
+    requireSignature: true,
+    repoRoot: REPO_ROOT,
+  });
+  assert.equal(sigFail.ok, false);
+  assert.match(sigFail.adapters[0].errors[0], /signature-invalid/);
+});

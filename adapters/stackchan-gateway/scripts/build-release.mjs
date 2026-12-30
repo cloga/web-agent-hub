@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { nextMonotonicSeq, normalizeReleaseSeq, writeSignedReleaseManifest } from '../src/releaseSignature.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GATEWAY_DIR = path.resolve(__dirname, '..');
@@ -86,10 +87,36 @@ function parseOutDir(argv) {
   return path.join(DEFAULT_GATEWAY_DIR, 'dist-release');
 }
 
-function main(argv = process.argv.slice(2)) {
-  const outDir = parseOutDir(argv);
-  const bundle = buildGatewayBundle(DEFAULT_REPO_ROOT);
+function resolveBuildSeq(seqOverride, outDir, env = process.env) {
+  const explicit = seqOverride !== undefined && seqOverride !== ''
+    ? Number(seqOverride)
+    : (env?.RELEASE_MANIFEST_SEQ ? Number(env.RELEASE_MANIFEST_SEQ) : undefined);
+  if (explicit !== undefined) {
+    const parsed = normalizeReleaseSeq(explicit);
+    if (!parsed) throw new Error(`Invalid release seq: ${JSON.stringify(seqOverride ?? env?.RELEASE_MANIFEST_SEQ)}`);
+    return parsed;
+  }
+  let prevSeq = 0;
+  try {
+    const existing = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+    prevSeq = normalizeReleaseSeq(existing?.seq) || 0;
+  } catch {}
+  return nextMonotonicSeq(prevSeq);
+}
+
+export function buildGatewayRelease({
+  repoRoot = DEFAULT_REPO_ROOT,
+  outDir = path.join(DEFAULT_GATEWAY_DIR, 'dist-release'),
+  seq: seqOverride,
+  signingKeyPem = '',
+  signingKeyFile = '',
+  requireSignature = false,
+  env = process.env,
+} = {}) {
+  const bundle = buildGatewayBundle(repoRoot);
+  const seq = resolveBuildSeq(seqOverride, outDir, env);
   const manifest = {
+    seq,
     version: bundle.version,
     sha256: bundle.sha256,
     bytes: bundle.bytes,
@@ -99,8 +126,19 @@ function main(argv = process.argv.slice(2)) {
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'bundle.bin'), bundle.buffer);
-  fs.writeFileSync(path.join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  console.log(`[stackchan-gateway] built release v${bundle.version} (${bundle.bytes} bytes, sha256=${bundle.sha256.slice(0, 12)}) -> ${outDir}`);
+  writeSignedReleaseManifest({ outDir, manifest, signingKeyPem, signingKeyFile, requireSignature, env });
+  return manifest;
+}
+
+function main(argv = process.argv.slice(2)) {
+  const outDir = parseOutDir(argv);
+  const seqIdx = argv.indexOf('--seq');
+  const seq = seqIdx >= 0 && argv[seqIdx + 1] ? argv[seqIdx + 1] : undefined;
+  const keyIdx = argv.indexOf('--signing-key-file');
+  const signingKeyFile = keyIdx >= 0 && argv[keyIdx + 1] ? path.resolve(argv[keyIdx + 1]) : '';
+  const requireSignature = argv.includes('--require-signature');
+  const manifest = buildGatewayRelease({ outDir, seq, signingKeyFile, requireSignature });
+  console.log(`[stackchan-gateway] built release v${manifest.version} (seq=${manifest.seq}, ${manifest.bytes} bytes, sha256=${manifest.sha256.slice(0, 12)}) -> ${outDir}`);
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

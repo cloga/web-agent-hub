@@ -7,10 +7,17 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
+import {
+  normalizeReleaseSeq,
+  pollReleaseManifest,
+  resolveTrustedPublicKeys,
+  scheduleDelayedReleasePrune,
+} from '../../shared/releaseSignature.mjs';
 import { fetchWithRetry, http1Fetch } from '../../shared/http1Fetch.mjs';
 import { createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 import { createSupervisorMemoryWatchdog } from './memoryWatchdog.mjs';
 import { buildCopilotWorkerBundle } from './releaseBundle.mjs';
+import { isSafeRelativePath, mutateRuntimePointer } from './runtimePointer.mjs';
 
 const execFileAsync = promisify(execFileCb);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,98 +29,6 @@ export const SUPERVISOR_DELEGATION_PROTOCOL_VERSION = 1;
 function supportsSupervisorDelegation(entry) {
   const source = fs.readFileSync(entry, 'utf8');
   return /^export const SUPERVISOR_DELEGATION_PROTOCOL_VERSION = 1;\r?$/m.test(source);
-}
-
-const RUNTIME_POINTER_LOCK_STALE_MS = 60 * 1000;
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error && error.code === 'EPERM';
-  }
-}
-
-function tryReclaimStaleLock(lockPath, staleMs = RUNTIME_POINTER_LOCK_STALE_MS) {
-  let stat;
-  try {
-    stat = fs.statSync(lockPath);
-  } catch (error) {
-    return error?.code === 'ENOENT';
-  }
-  let pid = NaN;
-  try {
-    const raw = fs.readFileSync(lockPath, 'utf8').trim();
-    if (raw.startsWith('{')) {
-      const obj = JSON.parse(raw);
-      const parsed = Number(obj?.pid);
-      if (Number.isInteger(parsed) && parsed > 0) pid = parsed;
-    } else {
-      const parsed = Number.parseInt(raw.split(/\s+/)[0], 10);
-      if (Number.isInteger(parsed) && parsed > 0) pid = parsed;
-    }
-  } catch {
-    // Fall back to mtime age when the lock file cannot be read.
-  }
-  const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
-  const deadPid = Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid);
-  if (!deadPid && ageMs < staleMs) return false;
-  try {
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch (error) {
-    return error?.code === 'ENOENT';
-  }
-}
-
-function mutateRuntimePointer(runtimeDir, update, { staleLockMs = RUNTIME_POINTER_LOCK_STALE_MS } = {}) {
-  fs.mkdirSync(runtimeDir, { recursive: true });
-  const pointerPath = path.join(runtimeDir, 'current.json');
-  const lockPath = `${pointerPath}.lock`;
-  let lock = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      lock = fs.openSync(lockPath, 'wx');
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST' || attempt >= 2 || !tryReclaimStaleLock(lockPath, staleLockMs)) {
-        throw error;
-      }
-    }
-  }
-  const pending = `${pointerPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  try {
-    fs.writeFileSync(lock, `${process.pid}\n`, 'utf8');
-    let pointer = null;
-    try {
-      pointer = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
-      if (!pointer || typeof pointer !== 'object' || Array.isArray(pointer)) throw new Error('Invalid runtime pointer');
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    const next = update(pointer);
-    if (!next) return null;
-    fs.writeFileSync(pending, `${JSON.stringify(next, null, 2)}\n`, { flag: 'wx' });
-    fs.renameSync(pending, pointerPath);
-    return next;
-  } finally {
-    try {
-      fs.unlinkSync(pending);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    } finally {
-      if (lock !== null) {
-        try { fs.closeSync(lock); } catch {}
-      }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-    }
-  }
 }
 
 async function defaultExecGit(args, cwd) {
@@ -133,14 +48,6 @@ function readLocalPackageVersion(repoRoot) {
   } catch {
     return '';
   }
-}
-
-function isSafeRelativePath(rel) {
-  if (!rel || typeof rel !== 'string') return false;
-  if (rel.startsWith('/') || rel.startsWith('\\') || rel.includes('\0')) return false;
-  if (/^[a-zA-Z]:/.test(rel)) return false;
-  const parts = rel.split(/[\\/]+/);
-  return parts.every((p) => p !== '' && p !== '.' && p !== '..');
 }
 
 function resolveManifestUrl({ manifestUrl = '', hubUrl = '' } = {}) {
@@ -191,6 +98,8 @@ export class CopilotWorkerSupervisor {
     spawnImpl = spawnCb,
     execGit = null,
     fetchImpl = null,
+    releasePublicKeys = null,
+    pruneDelayMs = 60_000,
     memoryWatchdogIntervalMs,
     memoryWatchdogLimitMb,
     memoryWatchdogStrikes,
@@ -230,6 +139,10 @@ export class CopilotWorkerSupervisor {
     this.spawnImpl = spawnImpl;
     this.execGit = execGit || defaultExecGit;
     this.fetchImpl = fetchImpl || http1Fetch;
+    this.trustedReleaseKeys = resolveTrustedPublicKeys({ extraKeys: releasePublicKeys, env });
+    this.pruneDelayMs = Math.max(0, Number(pruneDelayMs) || 0);
+    this.manifestEtag = '';
+    this.pruneHandle = null;
     this.logger = logger;
     this.memoryWatchdog = createSupervisorMemoryWatchdog(this, {
       intervalMs: memoryWatchdogIntervalMs,
@@ -290,7 +203,10 @@ export class CopilotWorkerSupervisor {
       latestVersion: '', lastCheckedAt: '', lastResult: 'idle', lastError: '',
       supervisorVersion: this.supervisorVersion, supervisorSha: this.selfSha256.slice(0, 12),
       supervisorAutoUpdateCapable: Boolean(env && env.COPILOT_SUPERVISOR_TRAMPOLINE_VERSION),
-      pendingSupervisorUpgrade: false, upgradeHealth: this.upgradeHealth.getSnapshot(),
+      pendingSupervisorUpgrade: false,
+      signatureStatus: this.trustedReleaseKeys.length > 0 ? 'pinned' : 'unpinned',
+      currentSeq: normalizeReleaseSeq(ptr?.acceptedSeq || ptr?.seq) || 0,
+      upgradeHealth: this.upgradeHealth.getSnapshot(),
     };
   }
 
@@ -392,6 +308,10 @@ export class CopilotWorkerSupervisor {
     if (this.supervisorUpgradeTimer) {
       clearInterval(this.supervisorUpgradeTimer);
       this.supervisorUpgradeTimer = null;
+    }
+    if (this.pruneHandle) {
+      this.pruneHandle.cancel();
+      this.pruneHandle = null;
     }
     if (this.child) {
       await this._stopChildGracefully(this.child, { drain: drainCurrent });
@@ -498,10 +418,19 @@ export class CopilotWorkerSupervisor {
           || !ptr.previousReleaseDir || !isSafeRelativePath(ptr.previousEntry)) return null;
         const prevCandidate = path.join(ptr.previousReleaseDir, ptr.previousEntry);
         if (!fs.existsSync(prevCandidate)) return null;
+        const failedShas = [...new Set([
+          ...(Array.isArray(ptr.failedShas) ? ptr.failedShas : []),
+          String(ptr.sha256 || '').trim().toLowerCase(),
+        ].filter(Boolean))].slice(-20);
+        const restoredSeq = normalizeReleaseSeq(ptr.previousSeq) || 0;
+        const restoredAcceptedSeq = normalizeReleaseSeq(ptr.previousAcceptedSeq || ptr.previousSeq) || 0;
         return {
           activeReleaseDir: ptr.previousReleaseDir,
           version: ptr.previousVersion || '',
           sha256: ptr.previousSha256 || '',
+          seq: restoredSeq,
+          acceptedSeq: restoredAcceptedSeq,
+          failedShas,
           entry: ptr.previousEntry,
           supervisorEntry: ptr.previousSupervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs',
           previousSupervisorEntry: ptr.supervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs',
@@ -515,8 +444,10 @@ export class CopilotWorkerSupervisor {
       return false;
     }
     if (!next) return false;
+    this.manifestEtag = '';
     this.updateStatus.currentVersion = next.version || this.updateStatus.currentVersion;
     this.updateStatus.currentSha = next.sha256 ? String(next.sha256).slice(0, 12) : '';
+    this.updateStatus.currentSeq = next.acceptedSeq || 0;
     this.updateStatus.lastResult = 'rolled-back';
     this.updateStatus.lastError = `新版本 v${next.rolledBackFrom || '?'} 连续启动失败，已自动回滚到 v${next.version || '上一版本'}`;
     this.upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: next.version || '' });
@@ -562,6 +493,7 @@ export class CopilotWorkerSupervisor {
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
       windowsHide: true,
     });
+    if (child && target.isRuntimeRelease) child.__releaseDir = target.cwd;
     this.child = child;
     this.activeSessionsSnapshot = null;
     const spawnedAt = Date.now();
@@ -824,25 +756,60 @@ export class CopilotWorkerSupervisor {
     if (!this.manifestUrl || typeof this.fetchImpl !== 'function') {
       return { status: 'error', reason: 'manifest-url-missing' };
     }
-    const cacheBustSep = this.manifestUrl.includes('?') ? '&' : '?';
-    const manifestRes = await fetchWithRetry(this.fetchImpl, `${this.manifestUrl}${cacheBustSep}_t=${Date.now()}`);
-    const manifest = await manifestRes.json();
+    const ptr = this._readRuntimePointer();
+    const currentSha = String((ptr && ptr.sha256) || '').trim().toLowerCase();
+    const currentVer = String((ptr && ptr.version) || this.updateStatus.currentVersion || '').trim();
+    const acceptedSeq = normalizeReleaseSeq(ptr?.acceptedSeq || ptr?.seq) || 0;
+    const failedShas = new Set(Array.isArray(ptr?.failedShas) ? ptr.failedShas.map((s) => String(s || '').toLowerCase()).filter(Boolean) : []);
+
+    const fetched = await pollReleaseManifest({
+      fetchImpl: this.fetchImpl,
+      manifestUrl: this.manifestUrl,
+      etag: this.manifestEtag,
+      trustedKeys: this.trustedReleaseKeys,
+      acceptedSeq,
+      resolveActiveSha: (m, rSha) => currentSha || (!ptr?.activeReleaseDir && currentVer === String(m?.version || '').trim() && matchesBaselineBundle(this.baselineBundle, { ...m, sha256: rSha }) ? rSha : ''),
+    });
+    if (!fetched.ok) {
+      this.manifestEtag = '';
+      if (fetched.status === 'signature-missing' || fetched.status === 'signature-invalid' || fetched.status === 'unknown-key') {
+        this.updateStatus.signatureStatus = fetched.status;
+      }
+      if (fetched.reason === 'rollback-detected' || fetched.reason === 'invalid-seq') {
+        this.logger.warn(`[copilot-supervisor] rejected manifest: ${fetched.error}`);
+      }
+      return { status: 'error', reason: fetched.reason || 'manifest-fetch-failed', error: fetched.error };
+    }
+    if (fetched.notModified) {
+      this.manifestEtag = fetched.etag || this.manifestEtag;
+      return { status: 'up-to-date', notModified: true, version: currentVer, sha256: currentSha };
+    }
+    const { manifest, remoteSha, seqCheck } = fetched;
+    this.updateStatus.signatureStatus = fetched.signature?.status || (this.trustedReleaseKeys.length > 0 ? 'verified' : 'unpinned');
     const remoteVersion = String((manifest && manifest.version) || '').trim();
-    const remoteSha = String((manifest && manifest.sha256) || '').trim().toLowerCase();
     if (!remoteVersion || !/^[0-9a-f]{64}$/.test(remoteSha)) {
+      this.manifestEtag = '';
       return { status: 'error', reason: 'invalid-manifest' };
     }
     this.updateStatus.latestVersion = remoteVersion;
 
-    const ptr = this._readRuntimePointer();
-    const currentSha = String((ptr && ptr.sha256) || '').trim().toLowerCase();
-    const currentVer = String((ptr && ptr.version) || this.updateStatus.currentVersion || '').trim();
+    if (failedShas.has(remoteSha)) {
+      this.manifestEtag = fetched.etag || '';
+      return { status: 'skipped', reason: 'previously-failed', version: remoteVersion, sha256: remoteSha };
+    }
+
     const baselineMatches = !currentSha && !ptr?.activeReleaseDir && currentVer === remoteVersion
       && matchesBaselineBundle(this.baselineBundle, { ...manifest, sha256: remoteSha });
     if (currentSha === remoteSha || baselineMatches) {
       if (baselineMatches) this.updateStatus.currentSha = remoteSha.slice(0, 12);
+      if (seqCheck.seq > acceptedSeq && ptr?.activeReleaseDir) {
+        this._writeRuntimePointer((prevPtr) => (prevPtr?.sha256 === currentSha ? { ...prevPtr, seq: seqCheck.seq, acceptedSeq: seqCheck.seq } : null));
+        this.updateStatus.currentSeq = seqCheck.seq;
+      }
+      this.manifestEtag = fetched.etag || '';
       return { status: 'up-to-date', version: currentVer || remoteVersion, sha256: remoteSha };
     }
+    this.manifestEtag = '';
     this._attemptStartedInCheck = true;
     this.upgradeHealth.beginAttempt({ fromVersion: currentVer, toVersion: remoteVersion, fromSha: currentSha, toSha: remoteSha, stage: 'download' });
     this._activeUpgradeStage = 'download';
@@ -950,12 +917,16 @@ export class CopilotWorkerSupervisor {
         statusFromCache = true;
       }
     }
+    const nextSeq = seqCheck.seq || acceptedSeq;
     const nextPtr = this._writeRuntimePointer((prevPtr) => {
       if (JSON.stringify(prevPtr) !== JSON.stringify(ptr)) return null;
       return {
         activeReleaseDir: releaseDir,
         version: remoteVersion,
         sha256: remoteSha,
+        seq: nextSeq,
+        acceptedSeq: nextSeq,
+        ...(Array.isArray(prevPtr?.failedShas) && prevPtr.failedShas.length ? { failedShas: prevPtr.failedShas.slice(-20) } : {}),
         entry: bundle.entry,
         supervisorEntry,
         ...(prevPtr && prevPtr.failedSupervisorReleaseDir ? { failedSupervisorReleaseDir: prevPtr.failedSupervisorReleaseDir } : {}),
@@ -964,6 +935,8 @@ export class CopilotWorkerSupervisor {
               previousReleaseDir: prevPtr.activeReleaseDir,
               previousVersion: prevPtr.version || '',
               previousSha256: prevPtr.sha256 || '',
+              previousSeq: normalizeReleaseSeq(prevPtr.seq) || 0,
+              previousAcceptedSeq: normalizeReleaseSeq(prevPtr.acceptedSeq || prevPtr.seq) || 0,
               previousEntry: prevPtr.entry || '',
               previousSupervisorEntry: prevPtr.supervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs',
             }
@@ -975,6 +948,19 @@ export class CopilotWorkerSupervisor {
       this.upgradeHealth.recordStage('apply', 'deferred', { errorCode: 'BUSY_DEFERRED' });
       return { status: 'deferred', reason: 'runtime-pointer-changed', from: currentVer, to: remoteVersion };
     }
+    this.manifestEtag = fetched.etag || '';
+    this.updateStatus.currentSeq = nextSeq;
+    if (this.pruneHandle) this.pruneHandle.cancel();
+    this.pruneHandle = scheduleDelayedReleasePrune({
+      releasesDir: releasesRoot,
+      keepDirs: [releaseDir, nextPtr.previousReleaseDir],
+      getKeepDirs: () => {
+        const livePtr = this._readRuntimePointer();
+        return [releaseDir, livePtr?.activeReleaseDir || '', livePtr?.previousReleaseDir || '', ...Array.from(this.drainingChildren.keys()).map((c) => c?.__releaseDir || '')];
+      },
+      delayMs: this.pruneDelayMs,
+      logger: this.logger,
+    });
     this.upgradeHealth.recordStage('apply', 'succeeded');
     this._activeUpgradeStage = 'handoff';
     this.logger.info(`[copilot-supervisor] applying HTTP release v${remoteVersion} (${remoteSha.slice(0, 8)}) -> ${releaseDir}`);
@@ -1297,14 +1283,21 @@ export class SupervisorTrampoline {
         const previousWorker = this._releaseEntry(pointer.previousReleaseDir, pointer.previousEntry || '');
         const usable = pointer.previousReleaseDir !== failedReleaseDir && previousSupervisor && previousWorker
           && supportsSupervisorDelegation(previousSupervisor);
+        const failedShas = [...new Set([
+          ...(Array.isArray(pointer.failedShas) ? pointer.failedShas : []),
+          String(pointer.sha256 || '').trim().toLowerCase(),
+        ].filter(Boolean))].slice(-20);
         return {
           ...pointer,
+          ...(failedShas.length ? { failedShas } : {}),
           ...(usable ? {
             activeReleaseDir: pointer.previousReleaseDir,
             supervisorEntry: pointer.previousSupervisorEntry || 'adapters/copilot-worker/src/supervisor.mjs',
             entry: pointer.previousEntry,
             version: pointer.previousVersion || '',
             sha256: pointer.previousSha256 || '',
+            seq: normalizeReleaseSeq(pointer.previousSeq) || 0,
+            acceptedSeq: normalizeReleaseSeq(pointer.previousAcceptedSeq || pointer.previousSeq) || 0,
             rolledBackFrom: pointer.version || '',
           } : {}),
           failedSupervisorReleaseDir: failedReleaseDir,

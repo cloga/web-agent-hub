@@ -1014,5 +1014,177 @@ test('createHubToolRegistry + createCordisRunner: Cordis v4 traceable Proxy Weak
   }
 });
 
+test('DshHotUpdater enforces Ed25519 signature, monotonic seq anti-rollback, ETag/304, and deferred retry without ETag poisoning (#1293)', async () => {
+  const { generateEd25519Keypair, signManifestBytes } = await import('../../shared/releaseSignature.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-signed-'));
+  const ctx = createTrackingCtx();
+  const kp = generateEd25519Keypair();
+  let baselineBusy = true;
+  const startBaselineRuntime = (_c, opts) => ({
+    version: opts.version,
+    isBusy: () => baselineBusy,
+    getBusyDiagnostics: () => ({ activeTurns: baselineBusy ? 1 : 0 }),
+    async stop() {},
+  });
+  const mkRel = (version, seq, etag) => {
+    const built = makeSignedRelease({
+      version,
+      minShellVersion: '0.2.24',
+      entryCode: `export const RUNTIME_VERSION = ${JSON.stringify(version)}; export function startRuntime() { return { version: ${JSON.stringify(version)}, isBusy: () => false, getBusyDiagnostics: () => ({ activeTurns: 0 }), async stop() {} }; }`,
+    });
+    const manifest = { ...built.manifest, seq };
+    const raw = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    return { manifest, raw, sig: signManifestBytes(raw, kp.privateKeyPem).sigText, gzBuf: built.gzBuf, etag };
+  };
+  const r1 = mkRel('0.2.25', 100, '"dsh-100"');
+  const rOld = mkRel('0.2.24', 90, '"dsh-90"');
+  let active = r1;
+  let badSig = false;
+  let sigHits = 0;
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    byTurnDrain: false,
+    releasePublicKeys: [kp.publicKeyBase64],
+    pruneDelayMs: 0,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    idlePollIntervalMs: 60000,
+    fetchImpl: async (url, init = {}) => {
+      const p = new URL(String(url)).pathname;
+      if (p.endsWith('/manifest.json')) {
+        if (init.headers?.['If-None-Match'] === active.etag) {
+          return { ok: false, status: 304, headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) },
+          arrayBuffer: async () => active.raw,
+        };
+      }
+      if (p.endsWith('/manifest.sig')) {
+        sigHits += 1;
+        return { ok: true, status: 200, text: async () => (badSig ? 'invalid' : active.sig) };
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => active.gzBuf };
+    },
+  });
+
+  try {
+    updater.start();
+    // 1. Invalid signature rejected fail-closed
+    badSig = true;
+    const resBad = await updater.checkForUpdate();
+    assert.equal(resBad.updated, false);
+    assert.equal(resBad.reason, 'signature-invalid');
+
+    // 2. Busy deferral must NOT poison manifestEtag; once idle, subsequent check applies cleanly
+    badSig = false;
+    const resBusy = await updater.checkForUpdate();
+    assert.equal(resBusy.deferred, true);
+    assert.equal(updater.manifestEtag, '');
+    baselineBusy = false;
+    const resApplied = await updater.checkForUpdate();
+    assert.equal(resApplied.updated, true);
+    assert.equal(updater.acceptedSeq, 100);
+    assert.equal(updater.updateStatus.signatureStatus, 'verified');
+
+    // 3. Conditional ETag returns 304 without refetching manifest.sig
+    const sigBefore = sigHits;
+    const res304 = await updater.checkForUpdate();
+    assert.equal(res304.notModified, true);
+    assert.equal(sigHits, sigBefore);
+
+    // 4. Lower seq with valid signature is blocked as rollback-detected
+    active = rOld;
+    const resRb = await updater.checkForUpdate();
+    assert.equal(resRb.updated, false);
+    assert.equal(resRb.reason, 'rollback-detected');
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('DshHotUpdater: boot crash restores previousAcceptedSeq and cross-zlib baseline uncompressedSha256 does not trigger false rollback (#1293)', async () => {
+  // 1. Cached release boot failure restores acceptedSeq/currentSeq/current.json from previousAcceptedSeq
+  const tmpBoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-boot-seq-'));
+  const brokenDir = path.join(tmpBoot, 'releases', 'v0.2.26-broken');
+  fs.mkdirSync(brokenDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenDir, 'entry.mjs'), 'export function startRuntime() { throw new Error("boot boom"); }\n');
+  fs.writeFileSync(path.join(tmpBoot, 'current.json'), JSON.stringify({
+    version: '0.2.26',
+    sha256: 'b'.repeat(64),
+    seq: 200,
+    acceptedSeq: 200,
+    previousVersion: '0.2.25',
+    previousSha256: 'a'.repeat(64),
+    previousSeq: 100,
+    previousAcceptedSeq: 100,
+    activeReleaseDir: brokenDir,
+    entry: 'entry.mjs',
+  }));
+  const updaterBoot = new DshHotUpdater({
+    ctx: createTrackingCtx(),
+    shellVersion: '0.2.24',
+    startBaselineRuntime: () => ({ version: '0.2.24', isBusy: () => false, async stop() {} }),
+    hubUrl: '',
+    runtimeDir: tmpBoot,
+    autoUpdate: false,
+  });
+  try {
+    updaterBoot.start();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(updaterBoot.acceptedSeq, 100);
+    assert.equal(updaterBoot.updateStatus.currentSeq, 100);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpBoot, 'current.json'), 'utf8'));
+    assert.equal(persisted.acceptedSeq, 100);
+    assert.ok(persisted.failedShas.includes('b'.repeat(64)));
+  } finally {
+    await updaterBoot.stop().catch(() => {});
+    fs.rmSync(tmpBoot, { recursive: true, force: true });
+  }
+
+  // 2. Cross-zlib baseline match via uncompressedSha256 stays up-to-date across repeated non-304 polls
+  const tmpZlib = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zlib-seq-'));
+  const manifest = {
+    format: DSH_PLUGIN_MANIFEST_FORMAT,
+    version: '0.2.24',
+    minShellVersion: '0.2.24',
+    seq: 100,
+    sha256: '2'.repeat(64), // differs from baseline gzip sha256
+    uncompressedSha256: '9'.repeat(64), // matches baseline uncompressedSha256
+    bundlePath: '/releases/dsh-plugin/bundle.bin',
+  };
+  const updaterZlib = new DshHotUpdater({
+    ctx: createTrackingCtx(),
+    shellVersion: '0.2.24',
+    startBaselineRuntime: () => ({ version: '0.2.24', isBusy: () => false, async stop() {} }),
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpZlib,
+    baselineBundle: { sha256: '1'.repeat(64), uncompressedSha256: '9'.repeat(64) },
+    autoUpdate: true,
+    initialCheckDelayMs: 0,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(manifest) }),
+  });
+  try {
+    updaterZlib.start();
+    const p1 = await updaterZlib.checkForUpdate({ force: true });
+    assert.equal(p1.reason, 'up-to-date');
+    assert.equal(updaterZlib.acceptedSeq, 100);
+    const p2 = await updaterZlib.checkForUpdate({ force: true });
+    assert.equal(p2.reason, 'up-to-date', 'repeated poll on cross-zlib baseline must not false-trigger rollback-detected');
+  } finally {
+    await updaterZlib.stop().catch(() => {});
+    fs.rmSync(tmpZlib, { recursive: true, force: true });
+  }
+});
+
 
 

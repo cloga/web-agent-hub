@@ -1,9 +1,17 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDshPluginBundle } from '../adapters/dsh-plugin/scripts/build-release.mjs';
+import {
+  nextMonotonicSeq,
+  normalizeReleaseSeq,
+  readSigningPrivateKey,
+  resolveTrustedPublicKeys,
+  verifyManifestSignature,
+  writeSignedReleaseManifest,
+} from '../adapters/shared/releaseSignature.mjs';
 
 const directory = '/releases/dsh-plugin/';
 const versionPattern = /^\d+\.\d+\.\d+$/;
@@ -19,6 +27,7 @@ function newerVersion(candidate, existing) {
 
 export async function stageDeployedDshRelease({
   origin, version, minShellVersion, sha256, commit, outDir, fetchImpl = fetch, maxAttempts = 3, retryDelayMs = 1500,
+  signingKeyPem = '', signingKeyFile = '', requireSignature = false, trustedPublicKeys = null, env = process.env,
 }) {
   if (!versionPattern.test(version) || !versionPattern.test(minShellVersion) || !digestPattern.test(sha256)) {
     throw new Error('Invalid local DSH bundle identity.');
@@ -66,6 +75,21 @@ export async function stageDeployedDshRelease({
     || !versionPattern.test(manifest.minShellVersion) || !digestPattern.test(manifest.sha256)) {
     throw new Error('Invalid deployed DSH manifest.');
   }
+  const existingSeq = normalizeReleaseSeq(manifest.seq);
+  if (existingSeq === null) throw new Error('Invalid deployed DSH manifest seq.');
+  const trustedKeys = resolveTrustedPublicKeys({ extraKeys: trustedPublicKeys, env });
+  let liveSigBytes = null;
+  if (trustedKeys.length > 0) {
+    liveSigBytes = await download('manifest.sig');
+    const sigCheck = verifyManifestSignature(manifestBytes, liveSigBytes.toString('utf8'), trustedKeys);
+    if (!sigCheck.ok) throw new Error(`Deployed DSH manifest signature invalid: ${sigCheck.error || sigCheck.reason}`);
+  } else {
+    try {
+      liveSigBytes = await download('manifest.sig');
+    } catch {
+      liveSigBytes = null;
+    }
+  }
   if (newerVersion(version, manifest.version)) return false;
   if (manifest.version !== version) throw new Error('Refusing to publish an older DSH package version.');
   if (manifest.minShellVersion !== minShellVersion || manifest.sha256 !== sha256) return false;
@@ -91,13 +115,36 @@ export async function stageDeployedDshRelease({
     verified(latest, manifest.shellTarballSizeBytes, manifest.shellTarballSha256),
   ]);
   await mkdir(outDir, { recursive: true });
+  const pem = readSigningPrivateKey({ signingKeyPem, signingKeyFile, env });
+  const requireFlag = Boolean(requireSignature || /^(?:1|true|yes)$/i.test(String(env?.RELEASE_REQUIRE_SIGNATURE || '').trim()));
+  if (requireFlag && !pem && !(liveSigBytes && (!commit || commit === manifest.commit))) {
+    throw new Error('DSH release staging requires an Ed25519 signing key to sign the updated manifest.');
+  }
   await Promise.all([
-    // The bundle and shell are reused byte for byte; this checkout proves the same bundle content.
-    writeFile(join(outDir, 'manifest.json'), commit ? `${JSON.stringify({ ...manifest, commit }, null, 2)}\n` : manifestBytes),
     writeFile(join(outDir, bundle), bundleBytes),
     writeFile(join(outDir, tgz), shellBytes),
     writeFile(join(outDir, latest), latestBytes),
   ]);
+  if (pem) {
+    const nextManifest = {
+      ...manifest,
+      seq: nextMonotonicSeq(existingSeq),
+      ...(commit ? { commit } : {}),
+    };
+    writeSignedReleaseManifest({ outDir, manifest: nextManifest, signingKeyPem: pem, requireSignature: requireFlag, env });
+  } else if (commit && commit !== manifest.commit) {
+    const nextManifest = {
+      ...manifest,
+      ...(existingSeq > 0 ? { seq: nextMonotonicSeq(existingSeq) } : {}),
+      commit,
+    };
+    await writeFile(join(outDir, 'manifest.json'), `${JSON.stringify(nextManifest, null, 2)}\n`);
+    await rm(join(outDir, 'manifest.sig'), { force: true }).catch(() => {});
+  } else {
+    await writeFile(join(outDir, 'manifest.json'), manifestBytes);
+    if (liveSigBytes) await writeFile(join(outDir, 'manifest.sig'), liveSigBytes);
+    else await rm(join(outDir, 'manifest.sig'), { force: true }).catch(() => {});
+  }
   return true;
 }
 
