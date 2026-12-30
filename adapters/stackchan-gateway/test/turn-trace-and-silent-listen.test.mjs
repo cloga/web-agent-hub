@@ -16,6 +16,7 @@ import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voice
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
+import { createHardwareController } from '../src/deviceSpeaker.mjs';
 
 test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PASSIVE], and normal replies', () => {
   assert.equal(isPotentialControlPrefix(''), true);
@@ -391,4 +392,52 @@ test('createGatewayAsrTurnHandler runs GTCRN denoise + voiceprint in parallel wi
   assert.equal(denoisedBytes, 100 * 1920, 'GTCRN denoise must receive only the capped 6s PCM');
   assert.equal(identifiedBytes, 100 * 1920 + 44, 'voiceprint identify must receive the capped 6s WAV');
   assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/denoise completes');
+});
+
+test('silent & passive visual cues show distinct LED states, zero-audio screen bubble, and stage subtitle', async () => {
+  const sent = [];
+  const dev = {
+    id: 'dev-cue',
+    mode: 'auto',
+    mcpSupported: true,
+    conn: { readyState: 'open', sendJson: (msg) => sent.push(msg), sendBinary() {} },
+  };
+  const hw = createHardwareController({ devices: new Map([['dev-cue', dev]]) });
+
+  assert.equal(hw.setFeedbackState(dev, 'silent'), true);
+  assert.equal(hw.showScreenBubble(dev, '旁听中 · 未插嘴'), true);
+  const ledCall = sent.find((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color');
+  assert.deepEqual(ledCall?.payload?.params?.arguments, { red: 28, green: 52, blue: 92 });
+  const bubbleMsg = sent.find((m) => m.type === 'tts' && m.state === 'sentence_start');
+  assert.equal(bubbleMsg?.text, '旁听中 · 未插嘴');
+  assert.equal(sent.some((m) => m.type === 'tts' && (m.state === 'start' || m.state === 'stop')), false);
+
+  sent.length = 0;
+  assert.equal(hw.setFeedbackState(dev, 'passive'), true);
+  const passiveLed = sent.find((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.robot.set_led_color');
+  assert.deepEqual(passiveLed?.payload?.params?.arguments, { red: 56, green: 28, blue: 92 });
+
+  // Verify quiet_lock command emits passive LED state, screen bubble, and stage subtitle with zero TTS
+  const resumedOpts = [];
+  const bubbles = [];
+  const subtitles = [];
+  const listenMode = createListenModeController();
+  const quietCmd = parseLayer1VoiceCommand('闭嘴');
+  assert.equal(quietCmd.action, 'quiet_lock');
+  await executeLayer1VoiceCommand(quietCmd, {
+    device: dev,
+    listenMode,
+    hardwareCtrl: {
+      stopPulse() {},
+      showScreenBubble: (_d, text) => bubbles.push(text),
+      setFeedbackState() {},
+    },
+    resumeAutoListening: (_d, opts) => resumedOpts.push(opts),
+    stage: { updateSubtitle: (ev) => subtitles.push(ev) },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }) },
+    speakToDevice: async () => { throw new Error('quiet_lock must never speak TTS'); },
+  });
+  assert.deepEqual(resumedOpts, [{ feedbackState: 'passive' }]);
+  assert.match(bubbles[0], /已静音旁听/);
+  assert.match(subtitles[0]?.text || '', /已静音旁听/);
 });

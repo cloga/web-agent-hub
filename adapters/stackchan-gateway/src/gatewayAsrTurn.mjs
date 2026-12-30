@@ -567,12 +567,25 @@ export function createGatewayAsrTurnHandler({
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
+      const applySilentVisualCue = (kind, { isPassive = false } = {}) => {
+        const passiveActive = isPassive || kind === 'passive_skip' || listenMode?.getState?.(device.id)?.mode === 'passive';
+        const fbState = passiveActive ? 'passive' : 'silent';
+        const bubble = passiveActive
+          ? '已静音旁听 · 叫小智再聊'
+          : (kind === 'voiceprint_drop' ? '非已录声纹 · 已忽略' : '旁听中 · 未插嘴');
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
+          resumeAutoListening(device, { feedbackState: fbState });
+        } else {
+          hardwareCtrl.setFeedbackState(device, passiveActive ? 'passive' : 'idle');
+        }
+        hardwareCtrl.showScreenBubble?.(device, bubble);
+        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: bubble, emotion: 'neutral', session: sessionRouter.getActiveSession() });
+      };
       const finishFiltered = (kind, traceDecision, reason, sp = {}) => {
         recordFiltered?.({ at: new Date().toISOString(), kind, speakerName: sp.name ?? (speakerMatch?.speakerName || ''), score: sp.score ?? (Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null), minScore: sp.minScore ?? null, reason, transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace(traceDecision, reason);
         resetIfOwner();
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
-        else hardwareCtrl.setFeedbackState(device, 'idle');
+        applySilentVisualCue(kind);
       };
       if (speakerMatch?.shouldDrop && !(layer1Cmd.matched && layer1Cmd.type === 'voiceprint')) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
@@ -703,8 +716,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('silent', enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
-        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
-        else hardwareCtrl.setFeedbackState(device, 'idle');
+        applySilentVisualCue('agent_silent', { isPassive: enterPassive });
         return;
       }
       if (completed && !enterPassive) listenMode?.markReplied?.(device.id);

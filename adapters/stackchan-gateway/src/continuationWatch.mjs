@@ -337,7 +337,7 @@ export function createUplinkListenController({
     return true;
   }
 
-  function resumeAutoListening(device, { carriedChunks = [] } = {}) {
+  function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening' } = {}) {
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
@@ -352,7 +352,7 @@ export function createUplinkListenController({
     const carried = device.audioChunks.length;
     if (carried) acquireDialogFocus?.(device);
     else releaseDialogFocus?.(device, 'awaiting_speech');
-    getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
+    getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
