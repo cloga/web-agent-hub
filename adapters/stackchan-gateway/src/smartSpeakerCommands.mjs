@@ -1,3 +1,5 @@
+import { executeDeviceRebootVoice, isRebootVoiceCommand } from './deviceReboot.mjs';
+
 export const POWER_OFF_CONFIRM_TTL_MS = 20_000;
 
 const SHORT_CMD_MAX_CHARS = 16;
@@ -6,7 +8,7 @@ const MAX_DURATION_SECONDS = 86_400;
 const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 
 export const SMART_SPEAKER_CATALOG_ENTRIES = Object.freeze([
-  Object.freeze({ id: 'power', title: '休眠 / 息屏 / 重启 / 关机', examples: Object.freeze(['你休息', '退下', '休眠', '晚安', '息屏', '重启机器人', '彻底关机']) }),
+  Object.freeze({ id: 'power', title: '休眠 / 息屏 / 设备重启（二次确认） / 关机', examples: Object.freeze(['你休息', '退下', '休眠', '晚安', '息屏', '重启机器人 → 确认重启', '彻底关机']) }),
   Object.freeze({ id: 'reminder', title: '倒计时与提醒', examples: Object.freeze(['5分钟后提醒我关火', '定个10分钟倒计时', '有哪些提醒', '取消提醒']) }),
   Object.freeze({ id: 'screen', title: '屏幕亮度与主题', examples: Object.freeze(['亮一点', '暗一点', '亮度调到30', '深色模式', '浅色模式']) }),
   Object.freeze({ id: 'local_time', title: '报时与日期', examples: Object.freeze(['现在几点了', '今天几号星期几']) }),
@@ -147,7 +149,7 @@ function cleanReminderMessage(raw) {
 const SHORT_CMD_RULES = [
   [/^(?:晚安|息屏|熄屏|关屏|关屏休息|关屏休眠|息屏休眠|熄屏休眠|睡觉吧|去睡觉|晚安啦)[呀啊吧啦]*$/u, { command: 'power', type: 'power', action: 'sleep', screenOff: true }],
   [/^(?:退下|(?:去)?休眠|(?:你(?:先|去)?|先|去)?休息|待机|进入待机|没事了|先这样|拜拜|再见)(?:吧|啦|呀|啊)?$/u, { command: 'power', type: 'power', action: 'sleep', screenOff: false }],
-  [/^(?:请|帮我)?(?:重启|重新启动)(?:一下)?(?:小智|机器人|设备|自己|系统)[呀啊吧啦]*$|^reboot$/iu, { command: 'power', type: 'power', action: 'reboot' }],
+  [/^(?:(?:请|帮我)?(?:重启|重新启动)(?:(?:一下)?(?:小智|机器人|设备|自己|系统)|一下)[呀啊吧啦]*|reboot)$/iu, { command: 'power', type: 'power', action: 'reboot_request' }],
   [/^(?:请|帮我)?(?:彻底关机|关机吧|关闭电源|断电关机|把(?:机器人|小智|设备)?关机|给(?:机器人|小智|设备)?关机|立即关机|power\s*off|shut\s*down)$/iu, { command: 'power', type: 'power', action: 'power_off_request' }],
   [/^(?:请|帮我)?(?:把)?(?:(?:屏幕)?(?:调到|设为|调成)?最亮|(?:屏幕)?亮度(?:调到|设为|调成|调至)?(?:最高|最大|最亮))[呀啊吧啦]*$/u, { command: 'screen', type: 'screen', action: 'brightness', brightness: 100 }],
   [/^(?:请|帮我)?(?:把)?(?:(?:屏幕)?(?:调到|设为|调成)?最暗|(?:屏幕)?亮度(?:调到|设为|调成|调至)?(?:最低|最小|最暗))[呀啊吧啦]*$/u, { command: 'screen', type: 'screen', action: 'brightness', brightness: 10 }],
@@ -163,11 +165,18 @@ const SHORT_CMD_RULES = [
   [/^(?:有|还有|查(?:一下|看)?|看看)(?:哪些|什么|几个)?(?:提醒|闹钟|倒计时)[呀啊吗呢]*$/u, { command: 'reminder', type: 'reminder', action: 'list' }],
 ];
 
-export function parseSmartSpeakerCommand(cleaned, { homeworkActive = false, pendingPowerOffActive = false } = {}) {
+export function parseSmartSpeakerCommand(cleaned, { homeworkActive = false, pendingPowerOffActive = false, pendingRebootActive = false } = {}) {
   void homeworkActive;
   if (typeof cleaned !== 'string') return { matched: false };
   const text = cleaned.trim().replace(/[。！？!?.，,；;\s]+$/u, '');
   if (!text) return { matched: false };
+
+  if (/^(?:确认重启|确定重启|重启吧)$/u.test(text) || (pendingRebootActive && /^(?:确定|确认|好的|是的|yes|confirm)$/iu.test(text))) {
+    return { matched: true, command: 'power', type: 'power', action: 'reboot_confirm' };
+  }
+  if (/^(?:取消重启|不重启|别重启)$/u.test(text) || (pendingRebootActive && /^(?:取消|算了|不用|cancel|no)$/iu.test(text))) {
+    return { matched: true, command: 'power', type: 'power', action: 'reboot_cancel' };
+  }
 
   // Priority 1: pending 2-step power-off confirmation
   if (pendingPowerOffActive && text.length <= SHORT_CMD_MAX_CHARS) {
@@ -302,16 +311,7 @@ export async function executeSmartSpeakerCommand(cmd, ctx = {}) {
         }
         return { handled: true, closedDevice: true };
       }
-      if (cmd.action === 'reboot') {
-        if (!device?.mcpSupported) { await say('当前设备暂不支持远程重启。'); return true; }
-        armPowerTransition(30_000);
-        await say('好的，马上重启，稍等十几秒再叫我。');
-        if (isOpen()) {
-          armPowerTransition(5000);
-          await safeHw(() => hardwareCtrl?.rebootDevice?.(device), null);
-        }
-        return { handled: true, closedDevice: true };
-      }
+      if (isRebootVoiceCommand({ type, action: cmd.action })) return executeDeviceRebootVoice(cmd.action, ctx, say, getNow);
       if (cmd.action === 'power_off_request') {
         if (device?.mcpSupported && !(device.mcpTools instanceof Set) && typeof hardwareCtrl?.discoverMcpTools === 'function') {
           await safeHw(() => hardwareCtrl.discoverMcpTools(device, { timeoutMs: 1500, ...sigOpt }), null);

@@ -134,6 +134,7 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 | Tool | Description |
 | --- | --- |
 | `robot.get_status` | Connected devices, active session, aliases, vision buffer stats, speech status, werewolf & stage state |
+| `robot.reboot_device` | Reboot one StackChan ESP32 only (`deviceId`, optional `announce` and `reason`). Never restarts the gateway or relay. |
 | `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
 | `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
 | `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
@@ -145,6 +146,14 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 | `robot.homework_start` | Start Homework Companion Mode (`focusMinutes`, `breakMinutes`, `strictness`, `subject`) |
 | `robot.homework_status` | Read live Homework Companion state (phase, timer, stars, posture trend, reminders) |
 | `robot.homework_control` | Control active Homework Companion (`action`: `pause`, `resume`, `break`, `calibrate`, `stop`) |
+
+## Device-only reboot
+
+- **Voice:** Say `重启自己`, `重启设备`, `重启机器人`, `重启小智`, `重启一下`, `重新启动机器人`, or `reboot`. After the prompt, say `确认重启` (or `确定`, `确认`, `确定重启`, `重启吧`, `好的`, `是的`, `yes`, `confirm`) within 20 seconds. Say `取消`, `算了`, `不用`, `不重启`, `别重启`, `cancel`, or `no` to cancel. An unrelated utterance or a disconnect also clears confirmation.
+- **Voiceprint:** With an enrolled profile and `tag` or `enrolled_only`, both the request and confirmation need a fresh positive match; a sticky match or missing biometric result is insufficient. With no profiles or policy `off`, confirmation is still required. The device must be able to play the prompt and the pre-reboot announcement.
+- **HTTP/MCP:** Authenticated `POST /control/reboot` and `robot.reboot_device` accept optional `deviceId`, `announce` (default `true`), and `reason`. The control token is required when configured; without it only direct loopback is accepted. Omit `deviceId` only for a single connected device. The control route does not forward to a draining gateway; retry after handoff. An authorized caller can explicitly use `announce: false` to skip speech. On success, the response includes `scope: "device"`, `deviceId`, `previousWifi: { channel, rssi }`, and whether the command was acknowledged or the device disconnected while it was in flight. A timeout without either event is uncertain; check diagnostics before retrying.
+- **Firmware:** StackChan's [dependency pin](https://github.com/m5stack/StackChan/blob/main/firmware/repos.json) uses [xiaozhi-esp32 v2.5.2](https://github.com/78/xiaozhi-esp32/blob/v2.5.2/main/mcp_server.cc), where `self.reboot` is user-only for listing, not calling. The gateway requests `tools/list` with `withUserTools: true` before calling it. This requires no new OTA patch for firmware exposing the tool. A firmware version string (including `1.6.2.25`) alone does not prove support; if the tool is absent, the gateway does not send the reboot.
+- **Verify:** Read `hardwareHealth.lastDeviceReboot` in authenticated `/health` or gateway diagnostics. It records the request, `source`, `requestedBy`, delivery result, and before/after Wi-Fi channel and RSSI. `reconnectedAt` requires a fresh `hello` from the same device within 60 seconds; subsequent OTA/status telemetry supplies the after values and reset reason when available. On a spare device, compare voice, HTTP, and MCP requests against these fields and check that the gateway process stays up. An acknowledged request alone does not verify a reboot or a channel change.
 
 ## Homework Companion Mode (Plan A + Plan B Hybrid)
 

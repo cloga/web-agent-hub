@@ -137,7 +137,9 @@ export function createDeviceMcpClient({ nextId, defaultTimeoutMs = 4000, logger 
       }
 
       try {
-        device.conn.sendJson(buildMcpRequest(id, method, params));
+        if (device.conn.sendJson(buildMcpRequest(id, method, params)) === false) {
+          finishReject(makeMcpError('Device is not connected', 'DEVICE_NOT_CONNECTED', { method, toolName }));
+        }
       } catch (sendErr) {
         finishReject(sendErr);
       }
@@ -148,7 +150,7 @@ export function createDeviceMcpClient({ nextId, defaultTimeoutMs = 4000, logger 
     sendRequest(device, 'tools/call', { name, arguments: args }, opts)
   );
 
-  const listTools = async (device, { withUserTools = false, timeoutMs = defaultTimeoutMs, maxPages = 10, signal = null } = {}) => {
+  const listTools = async (device, { withUserTools = false, cacheTools = true, timeoutMs = defaultTimeoutMs, maxPages = 10, signal = null } = {}) => {
     const toolSet = new Set();
     const seenCursors = new Set();
     const pageLimit = Math.max(1, Number(maxPages) || 10);
@@ -174,7 +176,7 @@ export function createDeviceMcpClient({ nextId, defaultTimeoutMs = 4000, logger 
       cursor = nextCursor;
     }
 
-    if (device && typeof device === 'object') {
+    if (cacheTools && device && typeof device === 'object') {
       device.mcpTools = toolSet;
     }
     return Array.from(toolSet);

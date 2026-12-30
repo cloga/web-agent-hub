@@ -631,7 +631,7 @@ export function createGatewayHttpHandler({
   capturePhoto,
   emoteMove,
   moveHead,
-  setLed,
+  setLed, controlDeviceReboot,
   speakerProfiles = null,
   asrTelemetry = null,
   e2eTelemetry = null,
@@ -758,6 +758,7 @@ export function createGatewayHttpHandler({
                 : setPipelineMode(body.mode, body)
             ),
             '/control/speak': () => speak(body),
+            '/control/reboot': () => controlDeviceReboot(body, req.headers['x-stackchan-control-source'] === 'mcp' ? 'mcp' : 'http'),
             '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),
             '/control/led': () => (typeof setLed === 'function' ? setLed(body) : { ok: false, error: 'Unsupported' }),
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),

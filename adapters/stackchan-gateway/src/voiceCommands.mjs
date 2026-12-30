@@ -101,13 +101,14 @@ export function parseLayer1VoiceCommand(transcript, {
   homeworkActive = false,
   werewolfActive = false,
   pendingPowerOffActive = false,
+  pendingRebootActive = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
   const cleaned = stripWakeWordPrefix(transcript);
   if (!cleaned) return { matched: false };
 
-  if (pendingPowerOffActive) {
-    const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive: true });
+  if (pendingPowerOffActive || pendingRebootActive) {
+    const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive, pendingRebootActive });
     if (confirmCmd.matched) return confirmCmd;
   }
 
@@ -284,6 +285,8 @@ export async function executeLayer1VoiceCommand(cmd, {
   hubClient,
   speakerGaze,
   speakerProfiles,
+  speakerMatch,
+  requestDeviceReboot,
   listenMode = null,
   ambientGate = null,
   hardwareCtrl,
@@ -319,6 +322,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         device,
         signal,
         hardwareCtrl,
+        speakerProfiles, speakerMatch, requestDeviceReboot,
         speakToDevice,
         resumeAutoListening,
         buildEmotionMessage,
@@ -592,7 +596,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、重启机器人、彻底关机」；生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、暂停、新开对话、玩狼人杀」。';
+        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；只重启设备说「重启机器人」，再说「确认重启」或「取消」。开启声纹并登记后，只有已登记的家人才能语音重启。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、暂停、新开对话、玩狼人杀」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }

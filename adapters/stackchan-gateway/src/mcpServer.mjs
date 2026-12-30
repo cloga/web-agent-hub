@@ -5,6 +5,20 @@ export const MCP_TOOLS = Object.freeze([
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'robot.reboot_device',
+    description: 'Reboot only the StackChan ESP32 device to reconnect Wi-Fi or recover device state. Does not restart the host gateway or relay. Call only when the user explicitly requests a device reboot.',
+    annotations: { destructiveHint: true, idempotentHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', description: 'Required when more than one device is connected.' },
+        announce: { type: 'boolean', default: true, description: 'Play a spoken announcement before rebooting.' },
+        reason: { type: 'string', description: 'Optional reason to record in diagnostics.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'robot.bind_session',
     description: 'Dynamically bind or switch the StackChan gateway target Web Agent Hub session at any time.',
     inputSchema: {
@@ -170,8 +184,8 @@ export function createHttpControlClient({
   const base = String(baseUrl || 'http://127.0.0.1:18790').replace(/\/+$/, '');
   const token = String(controlToken || '').trim();
 
-  async function request(method, pathname, body) {
-    const headers = { Accept: 'application/json' };
+  async function request(method, pathname, body, extraHeaders) {
+    const headers = { Accept: 'application/json', ...extraHeaders };
     if (token) headers.Authorization = `Bearer ${token}`;
     const init = { method, headers };
     if (body !== undefined) {
@@ -198,6 +212,8 @@ export function createHttpControlClient({
   return {
     getStatus: () => request('GET', '/health'),
     getSession: () => request('GET', '/control/session'),
+    rebootDevice: ({ deviceId, announce, reason } = {}) =>
+      request('POST', '/control/reboot', { deviceId, announce, reason }, { 'X-StackChan-Control-Source': 'mcp' }),
     bindSession: ({ sessionId, alias = '', reason = 'mcp' } = {}) =>
       request('POST', '/control/session', { sessionId, alias, reason }),
     setAlias: ({ alias, sessionId } = {}) =>
@@ -250,6 +266,8 @@ export function createStackChanMcpServer({
     switch (name) {
       case 'robot.get_status':
         return client.getStatus();
+      case 'robot.reboot_device':
+        return client.rebootDevice(args);
       case 'robot.bind_session':
         return client.bindSession({ sessionId: args.sessionId, alias: args.alias || '', reason: 'mcp' });
       case 'robot.speak':

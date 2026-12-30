@@ -148,10 +148,10 @@ test('parseSmartSpeakerCommand parses all 6 groups, preserves 休息一下 compa
   assert.equal(parseSmartSpeakerCommand('休息一下', { homeworkActive: false }).matched, false);
   assert.equal(parseSmartSpeakerCommand('休息一下', { homeworkActive: true }).matched, false);
 
-  // Power: reboot & power_off_request
-  assert.deepEqual(parseSmartSpeakerCommand('重启机器人'), { matched: true, command: 'power', type: 'power', action: 'reboot' });
-  assert.deepEqual(parseSmartSpeakerCommand('重新启动一下小智'), { matched: true, command: 'power', type: 'power', action: 'reboot' });
-  assert.deepEqual(parseSmartSpeakerCommand('reboot'), { matched: true, command: 'power', type: 'power', action: 'reboot' });
+  // Power: reboot_request & power_off_request
+  assert.deepEqual(parseSmartSpeakerCommand('重启机器人'), { matched: true, command: 'power', type: 'power', action: 'reboot_request' });
+  assert.deepEqual(parseSmartSpeakerCommand('重新启动一下小智'), { matched: true, command: 'power', type: 'power', action: 'reboot_request' });
+  assert.deepEqual(parseSmartSpeakerCommand('reboot'), { matched: true, command: 'power', type: 'power', action: 'reboot_request' });
   assert.equal(parseSmartSpeakerCommand('重启').matched, false);
   assert.equal(parseSmartSpeakerCommand('重启电脑').matched, false);
 
@@ -235,7 +235,7 @@ test('parseSmartSpeakerCommand parses all 6 groups, preserves 休息一下 compa
   assert.equal(parseSmartSpeakerCommand('吃完晚饭后提醒我出去散步').matched, false);
 });
 
-test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, and 2-step power-off flows', async () => {
+test('executeSmartSpeakerCommand handles power sleep (light & night) and 2-step power-off flows', async () => {
   const makeCtx = (deviceOverrides = {}, hwOverrides = {}) => {
     const spoken = [];
     const closed = [];
@@ -254,7 +254,6 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
     };
     const hardwareCtrl = {
       sleepDevice: async (_d, opts) => { calls.push(['sleep', opts]); },
-      rebootDevice: async () => { calls.push(['reboot']); },
       deviceHasMcpTool: (_d, tool) => tool === 'self.system.power_off',
       powerOffDevice: async (_d, opts) => { calls.push(['powerOff', opts]); return { ok: true }; },
       ...hwOverrides,
@@ -293,17 +292,6 @@ test('executeSmartSpeakerCommand handles power sleep (light & night), reboot, an
   assert.notEqual(s2.spoken[0].emotion, 'sleepy');
   assert.deepEqual(s2.calls, [['sleep', { screenOff: true }], ['json', { type: 'goodbye', reason: 'night_sleep' }]]);
   assert.deepEqual(s2.closed, [{ code: 1000, reason: 'night_sleep' }]);
-
-  // Reboot supported vs unsupported
-  const s3 = makeCtx();
-  assert.deepEqual(await executeSmartSpeakerCommand({ command: 'power', action: 'reboot' }, s3.ctx), { handled: true, closedDevice: true });
-  assert.deepEqual(s3.calls, [['reboot']]);
-  assert.match(s3.spoken[0].text, /马上重启/);
-
-  const s3u = makeCtx({ mcpSupported: false });
-  assert.equal(await executeSmartSpeakerCommand({ command: 'power', action: 'reboot' }, s3u.ctx), true);
-  assert.equal(s3u.calls.length, 0);
-  assert.match(s3u.spoken[0].text, /暂不支持远程重启/);
 
   // Power-off request unsupported (firmware lacks tool)
   const s4u = makeCtx({}, { deviceHasMcpTool: () => false });

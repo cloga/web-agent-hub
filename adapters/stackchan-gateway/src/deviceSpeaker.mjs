@@ -5,6 +5,7 @@ import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTt
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
+import { createDeviceRebootHardware, DEVICE_REBOOT_TOOL } from './deviceReboot.mjs';
 export { formatUnhandledMcpError };
 
 const LED_STATES = Object.freeze({
@@ -379,9 +380,8 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       }
       return { ok: true, deviceCount: syncedDevices };
     },
-    rebootDevice(device) {
-      return sendMcpToolCall(device, 'self.reboot', {});
-    },
+    ...createDeviceRebootHardware({ mcpClient, stopPulse, logger }),
+    dispatchRelayHandoffReboot: (device) => sendMcpToolCall(device, DEVICE_REBOOT_TOOL, {}),
     handleMcpResponse(device, payload) {
       return mcpClient.handleMessage(device, payload);
     },
