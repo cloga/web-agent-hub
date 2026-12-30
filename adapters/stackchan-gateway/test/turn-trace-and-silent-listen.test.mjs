@@ -241,6 +241,7 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
       resumeAutoListening: () => { resumedAuto += 1; },
       startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
       computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+      schedulePostTurn: () => {},
       getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
       getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
       getVolume: () => 80, setVolume: () => {},
@@ -269,7 +270,10 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
       logger: { info() {}, warn() {}, error() {} },
     });
     const device = { id: 'dev-1', mode, listening: true, audioChunks: [], audioBytes: 0, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
-    await handler(device, { type: 'listen', state: 'stop', text: '回头得跟王雨辰妈妈聊聊' });
+    const stopMsg = mode === 'auto'
+      ? { vadReason: 'silence', text: '回头得跟王雨辰妈妈聊聊' }
+      : { type: 'listen', state: 'stop', text: '回头得跟王雨辰妈妈聊聊' };
+    await handler(device, stopMsg);
     return { feedbackStates, resumedAuto, recentTrace: turnTrace.getRecent(1)[0] };
   };
 
