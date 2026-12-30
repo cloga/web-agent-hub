@@ -75,6 +75,16 @@ on:
         required: false
         default: true
         type: boolean
+      enable_ws_reconnect:
+        description: "Enable silent background WebSocket auto-reconnect with bounded backoff after 1006/1001 drops"
+        required: false
+        default: true
+        type: boolean
+      enable_wifi_no_sleep:
+        description: "Keep ESP32-S3 Wi-Fi in PERFORMANCE (WIFI_PS_NONE) to prevent LAN RTT spikes and 1006 drops"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -211,6 +221,24 @@ jobs:
           set -euo pipefail
           if [ "${ENABLE_NETWORK_ALERT:-true}" = "true" ]; then
             node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-network-alert.mjs" /tmp/stackchan/firmware
+          fi
+
+      - name: Apply optional WebSocket auto-reconnect patch
+        env:
+          ENABLE_WS_RECONNECT: ${{ github.event.inputs.enable_ws_reconnect }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_WS_RECONNECT:-true}" = "true" ]; then
+            node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-ws-reconnect.mjs" /tmp/stackchan/firmware
+          fi
+
+      - name: Apply optional Wi-Fi no-sleep (PERFORMANCE) patch
+        env:
+          ENABLE_WIFI_NO_SLEEP: ${{ github.event.inputs.enable_wifi_no_sleep }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_WIFI_NO_SLEEP:-true}" = "true" ]; then
+            node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-wifi-ps.mjs" /tmp/stackchan/firmware
           fi
 
       - name: Write sdkconfig.defaults.local
