@@ -75,6 +75,12 @@ test('evaluateSmartHomeSafety enforces fail-closed guardrails on high-risk domai
     evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on', { allowedSwitches: ['书房台灯插座'] }).allowed,
     true,
   );
+
+  // Explicit allowAll=true unlocks controllable switch/keyword entities while keeping blocked high-risk domains and custom denyKeywords enforced
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_on', { allowAll: true }).allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[6], 'turn_on', { allowAll: true }).allowed, true);
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[7], 'unlock', { allowAll: true }).code, 'BLOCKED_DOMAIN');
+  assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[5], 'turn_off', { allowAll: true, denyKeywords: ['冰箱'] }).code, 'PROTECTED_ENTITY');
 });
 
 test('createHomeAssistantClient lists devices, marks protected items, controls safe entities, and never leaks token', async () => {
