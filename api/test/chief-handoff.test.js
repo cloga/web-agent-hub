@@ -715,3 +715,132 @@ test('Critic R1 regressions: AzureStorageStore mutateSuperMasterRun parity, cros
   assert.equal(lateInboxApprove.status, 200);
   assert.equal(lateInboxApprove.jsonBody.sessionWakeStatus, 'host_synced');
 });
+
+test('approved action Chief handoff registers callback, pushes completion/failure card, wakes writable source session once, and skips wake for readonly source', async (t) => {
+  const store = await setupFixture(t);
+  const { publishChiefHandoffCallbacksIfNeeded } = require('../src/lib/chiefHandoffCallback');
+
+  // 1. Readonly handoff does NOT register an async callback
+  const roRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_ro_cb',
+    summary: '只读查询不注册异步回调',
+    prompt: '查询状态',
+    scope: 'readonly',
+  }));
+  assert.equal(roRes.status, 202);
+  const chiefAfterRo = await store.getSession('s_chief');
+  assert.equal(chiefAfterRo.chiefHandoffCallbacks?.[roRes.jsonBody.turnId], undefined);
+
+  // 2. Approved action handoff registers callback on Chief session
+  const actRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_act_cb_ok',
+    summary: '清理 3 张排队工单',
+    prompt: '请核销已合入的排队工单',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(actRes.status, 202);
+  const handoffTurnId = actRes.jsonBody.turnId;
+  assert.ok(handoffTurnId);
+  const chiefAfterAct = await store.getSession('s_chief');
+  assert.equal(chiefAfterAct.chiefHandoffCallbacks?.[handoffTurnId]?.sourceSessionId, 's_ordinary');
+
+  const sentGroups = [];
+  const wakes = [];
+  const sendToGroup = async (args) => { sentGroups.push(args); return { sent: true }; };
+  const enqueueSessionTurnImpl = async (req, body) => {
+    wakes.push({ sessionId: req.params.sessionId, prompt: body.prompt, clientItemId: body.clientItemId });
+    return { status: 202, jsonBody: { ok: true, queued: false } };
+  };
+
+  // Chief finishes turn -> pushes ✅ card & wakes s_ordinary once
+  const cbOk = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: chiefAfterAct,
+    turnIds: [handoffTurnId],
+    message: { role: 'assistant', content: '已完成核销，3 张排队单均已关闭。' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbOk.length, 1);
+  assert.equal(cbOk[0].posted, true);
+  assert.equal(cbOk[0].wakeStatus, 'dispatched');
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].sessionId, 's_ordinary');
+  assert.match(wakes[0].prompt, /Chief 交接完成回调/);
+  assert.match(wakes[0].prompt, /3 张排队单均已关闭/);
+  const ordMsgs = (await store.listMessages('s_ordinary')).filter((m) => m.role === 'assistant');
+  assert.equal(ordMsgs.length, 1);
+  assert.match(ordMsgs[0].content, /✅ Chief 交接已完成/);
+  assert.ok(sentGroups.some((g) => g.group === 'session:s_ordinary'));
+
+  // Duplicate callback call is a strict no-op (atomically claimed/removed)
+  const cbDup = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: await store.getSession('s_chief'),
+    turnIds: [handoffTurnId],
+    message: { role: 'assistant', content: 'duplicate' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbDup.length, 0);
+  assert.equal(wakes.length, 1);
+
+  // 3. Failure callback pushes ⚠️ card & wakes writable source session
+  const actFailRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_act_cb_fail',
+    summary: '派发跨机任务',
+    prompt: '请执行跨机任务',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(actFailRes.status, 202);
+  const cbFail = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: await store.getSession('s_chief'),
+    turnIds: [actFailRes.jsonBody.turnId],
+    message: { role: 'system', status: 'failed', content: '目标宿主机离线，派发失败。' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbFail.length, 1);
+  assert.equal(cbFail[0].posted, true);
+  assert.equal(cbFail[0].wakeStatus, 'dispatched');
+  assert.equal(wakes.length, 2);
+  assert.match(wakes[1].prompt, /Chief 交接失败回调/);
+  const ordMsgs2 = (await store.listMessages('s_ordinary')).filter((m) => m.role === 'assistant');
+  assert.match(ordMsgs2[1].content, /⚠️ Chief 交接执行失败/);
+
+  // 4. Readonly source session receives card in stream but skips enqueueSessionTurn wake
+  await store.createSession({
+    sessionId: 's_ro_frontdesk',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    title: 'StackChan Frontdesk',
+    chatPreferences: { executionMode: 'readonly' },
+  });
+  const roActRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ro_frontdesk',
+    sourceTurnId: 't_ro_frontdesk_cb',
+    summary: '后台代改代码',
+    prompt: '请派单修改配置',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(roActRes.status, 202);
+  const cbRo = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: await store.getSession('s_chief'),
+    turnIds: [roActRes.jsonBody.turnId],
+    message: { role: 'assistant', content: 'PR 已合入。' },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbRo.length, 1);
+  assert.equal(cbRo[0].posted, true);
+  assert.equal(cbRo[0].wakeStatus, 'skipped');
+  assert.equal(wakes.length, 2);
+  const roMsgs = (await store.listMessages('s_ro_frontdesk')).filter((m) => m.role === 'assistant');
+  assert.equal(roMsgs.length, 1);
+  assert.match(roMsgs[0].content, /✅ Chief 交接已完成/);
+});
+
