@@ -313,12 +313,12 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     app.renderSuperMasterTopbarBadges();
     app.renderSuperMasterLedgerList();
     const badge = document.getElementById('sm-ledger-badge');
-    check(badge.textContent === '1' && !badge.classList.contains('hidden'), 'real topbar counts decisions only');
+    check(badge.classList.contains('hidden'), 'sm-ledger-badge stays hidden because global #human-decisions-badge owns topbar red dot');
     app.handleHubEvent({ type: 'room.work_order', sessionId: 'sm', payload: { workOrder: {
       ...orders.find((order) => order.workOrderId === 'new'), humanResolvedAt: '9999-01-01T00:00:00Z',
       updatedAt: '9999-01-01T00:00:00Z', bucket: 'completed_digest',
     } } });
-    check(badge.classList.contains('hidden'), 'real WebPubSub path immediately clears decision badge');
+    check(badge.classList.contains('hidden'), 'sm-ledger-badge remains hidden after WebPubSub resolution');
     check(app.smPanelState.inbox.orders.find((order) => order.workOrderId === 'new').bucket === 'completed_digest', 'real inbox wiring receives updated group');
     const previous = { sessionId: app.state.activeSessionId, sessions: app.state.sessions, messages: app.state.messages };
     const clickOrders = [

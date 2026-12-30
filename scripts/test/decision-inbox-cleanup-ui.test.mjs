@@ -523,7 +523,7 @@ test('confirmed decision abandonment selects exact IDs and reconciles badges at 
           const badge = page.locator('#sm-ledger-badge');
           const count = (value) => needs.getByText(String(value), { exact: true }).waitFor();
           await count(initialCount);
-          assert.equal(await badge.textContent(), String(initialCount));
+          assert.equal(await badge.isVisible(), false, 'sm-ledger-badge stays hidden to avoid duplicate topbar red dot');
           assert.equal(await list.getByRole('checkbox').count(), initialCount);
           assert.doesNotMatch(await list.textContent(), /可清理 0 条/);
           const row = list.getByRole('group', { name: '待拍板批量操作' });
@@ -555,7 +555,7 @@ test('confirmed decision abandonment selects exact IDs and reconciles badges at 
           assert.match(await selected.textContent(), /已选 1 条/);
           await clickWithConfirmation(selected, 1, true);
           await count(initialCount - 2);
-          assert.equal(await badge.textContent(), String(initialCount - 2), 'POST updates the badges while GET reconciliation is held');
+          assert.equal(await badge.isVisible(), false, 'sm-ledger-badge stays hidden while ledger tab count updates');
           assert.equal(await list.locator('[data-ledger-wo-id="decision-0"]').count(), 0);
           allowLedger();
           const next = row.getByRole('button', { name: '批量关闭全部历史待拍板' });
@@ -567,7 +567,7 @@ test('confirmed decision abandonment selects exact IDs and reconciles badges at 
             await clickWithConfirmation(next, remaining - 100, true);
           }
           await count(0);
-          assert.equal(await badge.textContent(), '0');
+          assert.equal(await badge.isVisible(), false);
           assert.equal(await list.getByRole('checkbox').count(), 0);
           await page.locator('#inbox-tab-in_flight').click();
           assert.equal(await list.locator('[data-ledger-wo-id="decision-1"]').isVisible(), true);

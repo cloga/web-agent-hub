@@ -5401,12 +5401,11 @@
   }
 
   function renderSuperMasterTopbarBadges() {
-    const list = getGlobalLedgerWorkOrders();
-    const attentionCount = window.DecisionInboxCounts(list).needsDecision;
-
+    // Global Decision Inbox (#human-decisions-badge) is the single topbar red badge for human decisions;
+    // keep #sm-ledger-badge hidden to avoid duplicate red dots on Chief topbar.
     if (els.smLedgerBadge) {
-      els.smLedgerBadge.textContent = String(attentionCount);
-      els.smLedgerBadge.classList.toggle('hidden', attentionCount <= 0);
+      els.smLedgerBadge.textContent = '0';
+      els.smLedgerBadge.classList.add('hidden');
     }
     if (els.smPolicyBadge) {
       const guards = Number(smPanelState.activeGuardCount || 0);
@@ -10255,6 +10254,7 @@
           upsertSuperMasterWorkOrder(targetSid, p.workOrder);
           scheduleSuperMasterLedgerRefresh();
         }
+        if (!embedMode) globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
         if (changed && isActive) {
           syncRoomSubviewUI();
           refreshRenderedWorkOrderCards();
@@ -13449,7 +13449,7 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
-  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError });
+  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

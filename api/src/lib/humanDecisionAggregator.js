@@ -9,7 +9,14 @@ const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { isInternalWorkOrder } = require('./workOrderInbox');
+const {
+  TERMINAL_STATUSES,
+  buildDecisionBrief,
+  classifyWorkOrder,
+  hasLiveWork,
+  isInternalWorkOrder,
+} = require('./workOrderInbox');
+const { cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
 const { canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
 
 const MAX_WO_CONTAINERS = 30;
@@ -26,20 +33,104 @@ function isAwaitingL3Approval(wo) {
   return Boolean(wo?.pendingHumanApproval === true || wo?.mergeState?.status === 'awaiting_l3_approval');
 }
 
-function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt) {
+function isWritableCoordinatorSession(session) {
+  return Boolean(
+    session
+    && !session.archivedAt
+    && !session.rolloverTargetId
+    && !session.hidden
+    && !INTERNAL_SESSION_ROLES.has(session.sessionRole)
+    && (session.isSuperMaster || session.sessionRole === PROJECT_COORDINATOR_ROLE || session.kind === 'room'),
+  );
+}
+
+function resolveRecheckSessionId(wo, parentSession, accessibleSessions = []) {
+  const list = Array.isArray(accessibleSessions) ? accessibleSessions : [];
+  const byId = new Map(list.map((s) => [s.sessionId, s]));
+  const preferredIds = [wo?.dispatchedBySuperMasterSessionId, wo?.roomId, parentSession?.sessionId].filter(Boolean);
+  for (const sid of preferredIds) {
+    const found = byId.get(sid);
+    if (isWritableCoordinatorSession(found)) return found.sessionId;
+  }
+  const projectId = String(wo?.projectId || parentSession?.projectId || '').trim();
+  if (projectId) {
+    const activeProject = list
+      .filter((s) => s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId === projectId && isWritableCoordinatorSession(s))
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
+    if (activeProject) return activeProject.sessionId;
+  }
+  if (parentSession?.isSuperMaster || wo?.ownerKind === 'super_master' || wo?.dispatchedBySuperMasterSessionId) {
+    const activeSm = list
+      .filter((s) => s.isSuperMaster && isWritableCoordinatorSession(s))
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0];
+    if (activeSm) return activeSm.sessionId;
+  }
+  return cleanText(wo?.dispatchedBySuperMasterSessionId || wo?.roomId || parentSession?.sessionId || '', 80);
+}
+
+function buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt, {
+  decisionBrief = null,
+  recheckSessionId = '',
+  woTitle = '',
+  parentSession = null,
+} = {}) {
   const headSha = prMeta?.headSha || '';
-  if (isAwaitingL3Approval(wo) && category === 'l3_merge' && FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
-    const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion) ? wo.humanDecisionVersion : 0;
+  const expectedDecisionVersion = Number.isInteger(wo.humanDecisionVersion) ? wo.humanDecisionVersion : 0;
+  const expectedUpdatedAt = String(wo.updatedAt || createdAt);
+  if (isAwaitingL3Approval(wo) && category === 'l3_merge') {
+    if (FULL_SHA_RE.test(headSha) && woId && sourceSessionId) {
+      return {
+        readOnlyActions: false,
+        options: WORK_ORDER_L3_OPTIONS.map((o) => ({ ...o })),
+        actionTarget: {
+          kind: 'work_order_l3',
+          roomId: sourceSessionId,
+          workOrderId: woId,
+          headSha,
+          expectedUpdatedAt,
+          expectedDecisionVersion,
+        },
+      };
+    }
+    return { readOnlyActions: true, options: [] };
+  }
+
+  const woStatus = String(wo.status || '').trim().toLowerCase();
+  const canDecide = Boolean(
+    woId
+    && sourceSessionId
+    && TERMINAL_STATUSES.has(woStatus)
+    && !hasLiveWork(wo)
+    && classifyWorkOrder(wo) === 'needs_decision',
+  );
+  if (canDecide && decisionBrief) {
+    const kind = decisionBrief.decisionKind || 'manual_review';
+    const projectRepo = cleanText(wo.projectRepo || wo.configSnapshot?.projectRepo || parentSession?.projectRepo || '', 120);
+    const projectId = cleanText(wo.projectId || parentSession?.projectId || '', 80);
+    const canRecheck = Boolean(kind === 'auth_or_credential' && recheckSessionId);
+    const canChatRetry = Boolean(['timeout_retry', 'host_offline'].includes(kind) && recheckSessionId);
+    const canApprove = Boolean(kind === 'approval_or_choice' && wo.pendingHumanApproval === true);
+    const canRework = Boolean(['circuit_breaker', 'manual_review', 'approval_or_choice'].includes(kind));
     return {
       readOnlyActions: false,
-      options: WORK_ORDER_L3_OPTIONS.map((o) => ({ ...o })),
+      options: [],
       actionTarget: {
-        kind: 'work_order_l3',
+        kind: 'work_order_decision',
         roomId: sourceSessionId,
         workOrderId: woId,
-        headSha,
-        expectedUpdatedAt: String(wo.updatedAt || createdAt),
+        ...(recheckSessionId ? { recheckSessionId } : {}),
+        ...(projectId ? { projectId } : {}),
+        ...(projectRepo ? { projectRepo } : {}),
+        title: woTitle || woId,
+        expectedUpdatedAt,
         expectedDecisionVersion,
+        decisionKind: kind,
+        recommendedAction: decisionBrief.recommendedAction || 'reject_rework',
+        canApprove,
+        canRework,
+        canResolve: true,
+        canRecheck,
+        canChatRetry,
       },
     };
   }
@@ -136,7 +227,120 @@ function isInactiveWorkOrder(wo) {
   return ['stopped', 'cancelled', 'canceled', 'archived', 'superseded', 'closed'].includes(st);
 }
 
-function projectWorkOrderDecisions(wo, parentSession, nowIso) {
+function orderedWorkOrderNodes(wo) {
+  const nodes = wo?.nodes && typeof wo.nodes === 'object' ? wo.nodes : {};
+  const targets = Array.isArray(wo?.targets) ? wo.targets : [];
+  const targetHostIds = Array.isArray(wo?.targetHostIds) ? wo.targetHostIds : [];
+  const preferredIds = [targets[0]?.hostId, wo?.targetHostId, targetHostIds[0]].filter(Boolean);
+  const seen = new Set();
+  const ordered = [];
+  for (const id of [...preferredIds, ...Object.keys(nodes)]) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (nodes[id] && typeof nodes[id] === 'object') ordered.push(nodes[id]);
+  }
+  return ordered;
+}
+
+function extractCriteriaOverview(wo, skipTitle = '', maxLen = 180) {
+  const rawList = Array.isArray(wo?.acceptanceCriteria) ? wo.acceptanceCriteria : [];
+  const functional = [];
+  const fallback = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed || /^deliveryContract\s*:/i.test(trimmed)) continue;
+    const cleaned = cleanReadableSummaryText(trimmed, { skipTitle, maxLen: 140 });
+    if (!cleaned) continue;
+    if (/^(?:遵循\s*AGENTS\.md|follow\s+AGENTS\.md)/i.test(cleaned)) fallback.push(cleaned);
+    else functional.push(cleaned);
+  }
+  const chosen = functional.length > 0 ? functional : fallback;
+  if (chosen.length === 0) return '';
+  return cleanReadableSummaryText(chosen.slice(0, 2).join('；'), { skipTitle, maxLen });
+}
+
+function extractWorkOrderNodePreview(wo, skipTitle = '', maxLen = 180) {
+  const directCandidates = [
+    wo?.resultSummary,
+    wo?.resultPreview,
+    typeof wo?.summary === 'string' ? wo.summary : wo?.summary?.text,
+    ...(Array.isArray(wo?.targets) ? wo.targets.map((t) => t?.summary) : []),
+  ];
+  for (const raw of directCandidates) {
+    if (typeof raw !== 'string' || !raw.trim() || /^\s*\[WORK_ORDER_BLOCKED\]/i.test(raw)) continue;
+    const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+    if (cleaned) return cleaned;
+  }
+  for (const node of orderedWorkOrderNodes(wo)) {
+    for (const raw of [node.latestAppendPreview, node.resultPreview]) {
+      if (typeof raw !== 'string' || !raw.trim() || /^\s*\[WORK_ORDER_BLOCKED\]/i.test(raw)) continue;
+      const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function buildAggregatedDecisionBrief(wo, pendingDecision = null) {
+  const awaitingL3 = isAwaitingL3Approval(wo);
+  const briefInput = awaitingL3
+    ? {
+      ...wo,
+      pendingHumanApproval: true,
+      error: '',
+      triageReason: '',
+      nodes: {},
+      ...((wo?.riskTier === 'L3' || wo?.mergeState?.status === 'awaiting_l3_approval') && !wo?.escalationMeta?.blockerCategory
+        ? { escalationMeta: { ...(wo?.escalationMeta || {}), blockerCategory: 'l3_human_approval' } }
+        : {}),
+    }
+    : wo;
+  const raw = buildDecisionBrief(briefInput);
+  const nodes = orderedWorkOrderNodes(wo);
+  const blockedPreview = [wo?.resultPreview, ...nodes.flatMap((n) => [n?.latestAppendPreview, n?.resultPreview])]
+    .find((entry) => typeof entry === 'string' && /^\s*\[WORK_ORDER_BLOCKED\]/i.test(entry));
+  const fallbackReason = cleanReadableSummaryText(
+    pendingDecision?.reason || wo?.failureReason || wo?.blockedReason || blockedPreview || '',
+    { skipTitle: wo?.title || '', maxLen: 260 },
+  );
+  const hasExplicitOrderReason = Boolean(
+    wo?.escalationMeta?.whyNotSelfHealable || wo?.triageReason || wo?.error
+    || nodes.some((n) => n?.error),
+  );
+  const whyNeedYou = cleanReadableSummaryText(
+    (!awaitingL3 && !hasExplicitOrderReason && fallbackReason)
+      ? fallbackReason
+      : (awaitingL3 && pendingDecision?.reason ? pendingDecision.reason : raw.whyNeedYou),
+    { maxLen: 260 },
+  );
+  return {
+    decisionKind: raw.decisionKind,
+    badgeLabel: raw.badgeLabel,
+    whatHappened: cleanReadableSummaryText(raw.whatHappened, { maxLen: 200 }),
+    whyNeedYou,
+    whatToDo: cleanReadableSummaryText(raw.whatToDo, { maxLen: 200 }),
+    recommendedAction: raw.recommendedAction,
+  };
+}
+
+function buildWorkOrderTaskOverview(wo, woTitle, pendingDecision = null, decisionBrief = null) {
+  const explicitDesc = cleanReadableSummaryText(
+    pendingDecision?.summary || pendingDecision?.prompt || '',
+    { skipTitle: woTitle, maxLen: 200 },
+  );
+  const promptDesc = wo?.promptPreview
+    ? cleanReadableSummaryText(wo.promptPreview, { skipTitle: woTitle, maxLen: 200 })
+    : extractWorkOrderPromptPreview(wo?.prompt || '', woTitle, 200);
+  const nodeDesc = extractWorkOrderNodePreview(wo, woTitle, 200);
+  const criteriaDesc = extractCriteriaOverview(wo, woTitle, 200);
+  const whatItDoes = explicitDesc || promptDesc || nodeDesc || criteriaDesc;
+  if (whatItDoes) return whatItDoes;
+  if (decisionBrief?.whatHappened) return decisionBrief.whatHappened;
+  return pendingDecision ? '工单等待你拍板确认' : '工单等待你确认下一步操作。';
+}
+
+function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions = []) {
   if (isInactiveWorkOrder(wo)) return [];
   const woId = cleanText(wo.workOrderId || wo.id || '', 80);
   if (!woId) return [];
@@ -144,9 +348,12 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   const sourceSessionTitle = cleanText(parentSession?.title || wo.workspaceTitle || 'Chief / 工单会话', 120);
   const woTitle = cleanText(wo.title || wo.workspaceTitle || woId, 120);
   const createdAt = safeIso(wo.updatedAt || wo.createdAt, nowIso);
+  const recheckSessionId = resolveRecheckSessionId(wo, parentSession, accessibleSessions);
   const out = [];
 
   const awaitingL3 = isAwaitingL3Approval(wo);
+  if (!awaitingL3 && wo.triageState === 'needs_lead_triage') return [];
+
   const pendingEmbedded = Array.isArray(wo.humanDecisions)
     ? wo.humanDecisions.filter((d) => d && d.status === 'pending')
     : [];
@@ -157,10 +364,8 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
       const hint = `${d.type || ''} ${d.category || ''} ${d.reason || ''} ${d.title || ''}`;
       const category = (awaitingL3 || /l3|merge/i.test(hint)) ? 'l3_merge' : 'other';
       const title = cleanText(d.title || woTitle, 120) || woTitle;
-      const summary = cleanText(
-        d.summary || d.reason || d.prompt || wo.resultSummary || wo.resultPreview || '工单等待你拍板确认',
-        400,
-      );
+      const decisionBrief = buildAggregatedDecisionBrief(wo, d);
+      const summary = buildWorkOrderTaskOverview(wo, title, d, decisionBrief);
       const prMeta = extractPrMeta(wo, d);
       out.push({
         id: `wo_dec_${woId}_${dId}`.slice(0, 120),
@@ -168,11 +373,14 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
         category,
         title,
         summary,
+        decisionBrief,
         sourceSessionId,
         sourceSessionTitle,
         sourceKind: 'work_order',
         workOrderId: woId,
-        ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt),
+        ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt, {
+          decisionBrief, recheckSessionId, woTitle: title, parentSession,
+        }),
         ...prMeta,
         createdAt: safeIso(d.createdAt || wo.updatedAt, createdAt),
         updatedAt: createdAt,
@@ -182,14 +390,20 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
   }
 
   const woStatus = String(wo.status || '').trim().toLowerCase();
-  const needsHuman = awaitingL3 || wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
+  const inDecisionBucket = classifyWorkOrder(wo) === 'needs_decision';
+  const needsHuman = awaitingL3 || inDecisionBucket || wo.escalationTier === 'needs_human_decision' || DECISION_WO_STATUSES.has(woStatus);
   if (!needsHuman) return [];
 
-  const summary = cleanText(
-    wo.failureReason || wo.blockedReason || wo.resultSummary || wo.resultPreview || `工单状态：${woStatus || '待人工决策'}`,
-    400,
+  const decisionBrief = buildAggregatedDecisionBrief(wo, null);
+  const summary = buildWorkOrderTaskOverview(wo, woTitle, null, decisionBrief);
+  const explicitL3Signal = `${woTitle} ${wo.failureReason || ''} ${wo.blockedReason || ''}`;
+  const isL3 = Boolean(
+    awaitingL3
+    || wo.riskTier === 'L3'
+    || wo.deliveryEvidence?.riskTier === 'L3'
+    || wo.escalationMeta?.blockerCategory === 'l3_human_approval'
+    || /l3|merge/i.test(explicitL3Signal),
   );
-  const isL3 = Boolean(awaitingL3 || wo.riskTier === 'L3' || /l3|merge/i.test(`${woTitle} ${summary}`));
   const category = isL3 ? 'l3_merge' : 'other';
   const prMeta = extractPrMeta(wo);
   out.push({
@@ -198,11 +412,14 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso) {
     category,
     title: woTitle,
     summary,
+    decisionBrief,
     sourceSessionId,
     sourceSessionTitle,
     sourceKind: 'work_order',
     workOrderId: woId,
-    ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt),
+    ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt, {
+      decisionBrief, recheckSessionId, woTitle, parentSession,
+    }),
     ...prMeta,
     createdAt,
     updatedAt: createdAt,
@@ -292,7 +509,7 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
         const parent = batch[j];
         for (const wo of (Array.isArray(lists[j]) ? lists[j] : [])) {
           if (!canSeeWorkOrder(member, wo, nodeMap)) continue;
-          derived.push(...projectWorkOrderDecisions(wo, parent, nowIso));
+          derived.push(...projectWorkOrderDecisions(wo, parent, nowIso, accessible));
         }
       }
     }
