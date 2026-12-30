@@ -13,23 +13,18 @@ const { sanitizeUpdateStatus, sanitizeAsrHealth, emitStackChanHeartbeatAnomalies
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
 const { mergeHardwareHealth } = require('./deviceHealthProjection');
 const { updateRecordAvailability, projectDeviceAvailability } = require('./deviceAvailability');
+const {
+  CORE_DEVICE_COMMANDS, DEVICE_KIND_CAPABILITIES, ALLOWED_DEVICE_COMMANDS,
+  ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
+  ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
+  normalizeDeviceKind, isCommandAllowedForKind,
+} = require('./deviceCapabilities');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
 const MAX_PENDING_COMMANDS_PER_DEVICE = 20;
 const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
-const ALLOWED_DEVICE_COMMANDS = Object.freeze([
-  'bind_session', 'bind_compute', 'bind_werewolf', 'unbind_werewolf', 'speak',
-  'capture_photo', 'get_diagnostics', 'stage_show', 'stage_control', 'trigger_update', 'set_speech_provider', 'set_volume',
-  'set_relay_mode', 'move_head', 'set_led', 'manage_voiceprints',
-]);
-const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
-const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
-const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
-const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
-const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly']);
-const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.:-]{1,120}$/;
@@ -120,13 +115,7 @@ function sanitizeComputeBinding(raw) {
 function sanitizeWerewolf(raw) {
   if (!isPlainObject(raw)) return null;
   const round = Number(raw.round);
-  return {
-    active: Boolean(raw.active),
-    gameId: sanitizeSafeId(raw.gameId),
-    phase: cleanText(raw.phase, 40),
-    round: Number.isFinite(round) ? Math.max(0, Math.floor(round)) : 0,
-    isHumanTurn: Boolean(raw.isHumanTurn),
-  };
+  return { active: Boolean(raw.active), gameId: sanitizeSafeId(raw.gameId), phase: cleanText(raw.phase, 40), round: Number.isFinite(round) ? Math.max(0, Math.floor(round)) : 0, isHumanTurn: Boolean(raw.isHumanTurn) };
 }
 
 function sanitizeStage(raw) {
@@ -137,26 +126,14 @@ function sanitizeStage(raw) {
 
 function sanitizeCachedFirmware(raw) {
   if (!isPlainObject(raw)) return null;
-  const version = cleanText(raw.version, 40);
-  const sha256 = cleanText(raw.sha256, 64).toLowerCase();
+  const version = cleanText(raw.version, 40), sha256 = cleanText(raw.sha256, 64).toLowerCase(), size = Number(raw.size);
   if (!/^\d+(?:\.\d+){1,4}$/.test(version) || !/^[0-9a-f]{64}$/.test(sha256)) return null;
-  const size = Number(raw.size);
   return { version, sha256, ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}) };
 }
 
-function sanitizeSpeechProvider(raw) {
-  const val = cleanText(raw, 40).toLowerCase();
-  return ALLOWED_SPEECH_PROVIDERS.includes(val) ? val : '';
-}
-
-function sanitizeRelayMode(raw) {
-  const val = cleanText(raw, 20).toLowerCase();
-  return ALLOWED_RELAY_MODES.includes(val) ? val : '';
-}
-
-function sanitizeSpeechVoice(raw) {
-  return sanitizeSafeId(raw);
-}
+const sanitizeSpeechProvider = (raw) => { const v = cleanText(raw, 40).toLowerCase(); return ALLOWED_SPEECH_PROVIDERS.includes(v) ? v : ''; };
+const sanitizeRelayMode = (raw) => { const v = cleanText(raw, 20).toLowerCase(); return ALLOWED_RELAY_MODES.includes(v) ? v : ''; };
+const sanitizeSpeechVoice = (raw) => sanitizeSafeId(raw);
 
 function sanitizeVoiceCommands(raw) {
   if (!isPlainObject(raw)) return null;
@@ -165,46 +142,25 @@ function sanitizeVoiceCommands(raw) {
     .map((item) => ({
       id: sanitizeSafeId(item.id) || cleanText(item.id, 40),
       title: cleanText(item.title, 40),
-      examples: (Array.isArray(item.examples) ? item.examples.slice(0, 6) : [])
-        .map((ex) => cleanText(ex, 40))
-        .filter(Boolean),
+      examples: (Array.isArray(item.examples) ? item.examples.slice(0, 6) : []).map((ex) => cleanText(ex, 40)).filter(Boolean),
     }))
     .filter((item) => item.title && item.examples.length > 0);
-  const layer1 = cleanGroup(raw.layer1);
-  const layer2 = cleanGroup(raw.layer2);
-  if (layer1.length === 0 && layer2.length === 0) return null;
-  return { layer1, layer2 };
+  const layer1 = cleanGroup(raw.layer1), layer2 = cleanGroup(raw.layer2);
+  return layer1.length === 0 && layer2.length === 0 ? null : { layer1, layer2 };
 }
 
 function sanitizeAuthorizedGrant(raw) {
   if (!isPlainObject(raw)) return null;
   const memberId = sanitizeSafeId(raw.memberId);
-  if (!memberId) return null;
-  const allowedHostId = sanitizeSafeId(raw.allowedHostId);
-  const allowedSessionId = sanitizeSafeId(raw.allowedSessionId);
-  const createdSessionId = sanitizeSafeId(raw.createdSessionId);
-  if (!allowedHostId && !allowedSessionId && !createdSessionId) return null;
-  const toolPolicy = 'safe_readonly';
-  return {
-    memberId,
-    allowedHostId,
-    allowedSessionId,
-    createdSessionId,
-    toolPolicy,
-    updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
-  };
+  const allowedHostId = sanitizeSafeId(raw.allowedHostId), allowedSessionId = sanitizeSafeId(raw.allowedSessionId), createdSessionId = sanitizeSafeId(raw.createdSessionId);
+  if (!memberId || (!allowedHostId && !allowedSessionId && !createdSessionId)) return null;
+  return { memberId, allowedHostId, allowedSessionId, createdSessionId, toolPolicy: 'safe_readonly', updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString() };
 }
 
 function sanitizeAuthorizedGame(raw) {
   if (!isPlainObject(raw)) return null;
-  const memberId = sanitizeSafeId(raw.memberId);
-  const gameId = sanitizeSafeId(raw.gameId);
-  if (!memberId || !gameId) return null;
-  return {
-    memberId,
-    gameId,
-    updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString(),
-  };
+  const memberId = sanitizeSafeId(raw.memberId), gameId = sanitizeSafeId(raw.gameId);
+  return memberId && gameId ? { memberId, gameId, updatedAt: sanitizeIso(raw.updatedAt) || new Date().toISOString() } : null;
 }
 
 function sanitizeDesiredConfig(raw) {
@@ -566,6 +522,9 @@ async function dispatchDeviceCommand(store, {
     const registry = normalizeRegistry(current?.value);
     const existing = registry.devices[safeDeviceId];
     if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+    if (!isCommandAllowedForKind(existing.kind, action)) {
+      return { ok: false, status: 400, error: `Action "${action}" is not allowed for device kind "${normalizeDeviceKind(existing.kind)}".` };
+    }
 
     const siblingRelays = isStackChanKind(existing.kind)
       ? Object.values(registry.devices).filter((r) => r
@@ -681,45 +640,43 @@ async function recordDeviceCreatedSession(store, { hostId, deviceId, sessionId, 
   return { ok: false };
 }
 
-async function recordDeviceRolloverSession(store, { hostId, deviceId, previousSessionId, nextSessionId, now = Date.now() }) {
-  const safeHostId = sanitizeDeviceId(hostId);
-  const safeDeviceId = sanitizeDeviceId(deviceId);
-  const safePrev = sanitizeSafeId(previousSessionId);
-  const safeNext = sanitizeSafeId(nextSessionId);
-  if (!safeHostId || !safeDeviceId || !safePrev || !safeNext) return { ok: false };
+function applyRolloverToRecord(existing, grant, safePrev, safeNext, now) {
+  const matchesAllowed = grant.allowedSessionId === safePrev;
+  const matchesCreated = grant.createdSessionId === safePrev;
+  if (!matchesAllowed && !matchesCreated) return null;
+  return {
+    ...existing,
+    authorizedGrant: {
+      ...grant,
+      ...(matchesAllowed ? { allowedSessionId: safeNext } : {}),
+      ...(matchesCreated ? { createdSessionId: safeNext } : {}),
+      updatedAt: new Date(now).toISOString(),
+    },
+    desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { previousSessionId: safePrev, nextSessionId: safeNext }),
+  };
+}
 
+async function recordDeviceRolloverSession(store, { hostId, deviceId, previousSessionId, nextSessionId, now = Date.now() }) {
+  const safeHostId = sanitizeDeviceId(hostId), safeDeviceId = sanitizeDeviceId(deviceId);
+  const safePrev = sanitizeSafeId(previousSessionId), safeNext = sanitizeSafeId(nextSessionId);
+  if (!safeHostId || !safeDeviceId || !safePrev || !safeNext) return { ok: false };
   for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
     const current = await store.getDeviceRegistry();
     const registry = normalizeRegistry(current?.value);
     const existing = registry.devices[safeDeviceId];
     const grant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
     if (!existing || existing.hostId !== safeHostId || !grant) return { ok: false };
-    const matchesAllowed = grant.allowedSessionId === safePrev;
-    const matchesCreated = grant.createdSessionId === safePrev;
-    if (!matchesAllowed && !matchesCreated) return { ok: false };
-    registry.devices[safeDeviceId] = {
-      ...existing,
-      authorizedGrant: {
-        ...grant,
-        ...(matchesAllowed ? { allowedSessionId: safeNext } : {}),
-        ...(matchesCreated ? { createdSessionId: safeNext } : {}),
-        updatedAt: new Date(now).toISOString(),
-      },
-      desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { previousSessionId: safePrev, nextSessionId: safeNext }),
-    };
-    if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      return { ok: true, sessionId: safeNext };
-    }
+    const updated = applyRolloverToRecord(existing, grant, safePrev, safeNext, now);
+    if (!updated) return { ok: false };
+    registry.devices[safeDeviceId] = updated;
+    if (await store.saveDeviceRegistry(current?.etag, registry)) return { ok: true, sessionId: safeNext };
   }
   return { ok: false };
 }
 
 async function migrateMemberDeviceRolloverGrants(store, { memberId, previousSessionId, nextSessionId, now = Date.now() }) {
-  const safeMemberId = sanitizeSafeId(memberId);
-  const safePrev = sanitizeSafeId(previousSessionId);
-  const safeNext = sanitizeSafeId(nextSessionId);
+  const safeMemberId = sanitizeSafeId(memberId), safePrev = sanitizeSafeId(previousSessionId), safeNext = sanitizeSafeId(nextSessionId);
   if (!safeMemberId || !safePrev || !safeNext) return { ok: false, migrated: 0 };
-
   for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
     const current = await store.getDeviceRegistry();
     const registry = normalizeRegistry(current?.value);
@@ -727,25 +684,13 @@ async function migrateMemberDeviceRolloverGrants(store, { memberId, previousSess
     for (const [id, existing] of Object.entries(registry.devices)) {
       const grant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
       if (!grant || grant.memberId !== safeMemberId) continue;
-      const matchesAllowed = grant.allowedSessionId === safePrev;
-      const matchesCreated = grant.createdSessionId === safePrev;
-      if (!matchesAllowed && !matchesCreated) continue;
-      registry.devices[id] = {
-        ...existing,
-        authorizedGrant: {
-          ...grant,
-          ...(matchesAllowed ? { allowedSessionId: safeNext } : {}),
-          ...(matchesCreated ? { createdSessionId: safeNext } : {}),
-          updatedAt: new Date(now).toISOString(),
-        },
-        desiredConfig: updateDesiredConfigSession(existing.desiredConfig, { previousSessionId: safePrev, nextSessionId: safeNext }),
-      };
+      const updated = applyRolloverToRecord(existing, grant, safePrev, safeNext, now);
+      if (!updated) continue;
+      registry.devices[id] = updated;
       migrated += 1;
     }
     if (migrated === 0) return { ok: true, migrated: 0 };
-    if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      return { ok: true, migrated, sessionId: safeNext };
-    }
+    if (await store.saveDeviceRegistry(current?.etag, registry)) return { ok: true, migrated, sessionId: safeNext };
   }
   return { ok: false, migrated: 0 };
 }
@@ -789,7 +734,10 @@ async function getDeviceAuthorizedGrant(store, deviceId) {
 
 module.exports = {
   DEVICE_ONLINE_WINDOW_MS, MAX_DEVICES, MAX_PENDING_COMMANDS_PER_DEVICE,
-  ALLOWED_DEVICE_COMMANDS, ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_DEVICE_ROLES, ALLOWED_SPEED_PRESETS,
+  CORE_DEVICE_COMMANDS, DEVICE_KIND_CAPABILITIES, ALLOWED_DEVICE_COMMANDS,
+  ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
+  ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_DEVICE_ROLES, ALLOWED_SPEED_PRESETS,
+  normalizeDeviceKind, isCommandAllowedForKind,
   sanitizeDeviceId, sanitizeLanUrl, isLoopbackOrUnspecifiedHostname, isPrivateLanHostname, isPrivateLanUrl,
   sanitizeDeviceRole, sanitizeDeviceTelemetry, isStackChanRelayDevice, cleanRelayDisplayName, projectLogicalDevices,
   sanitizeCommandPayload,

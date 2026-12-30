@@ -1,0 +1,165 @@
+'use strict';
+
+const CORE_DEVICE_COMMANDS = Object.freeze([
+  'bind_session',
+  'bind_compute',
+  'get_diagnostics',
+  'trigger_update',
+  'set_relay_mode',
+]);
+
+const DEVICE_KIND_CAPABILITIES = Object.freeze({
+  stackchan: Object.freeze([
+    'bind_werewolf',
+    'unbind_werewolf',
+    'speak',
+    'capture_photo',
+    'stage_show',
+    'stage_control',
+    'set_speech_provider',
+    'set_volume',
+    'move_head',
+    'set_led',
+    'manage_voiceprints',
+  ]),
+  camera: Object.freeze([
+    'capture_photo',
+    'stream_control',
+    'privacy_mode',
+  ]),
+  mobile_robot: Object.freeze([
+    'drive',
+    'stop',
+    'patrol',
+    'dock',
+    'capture_photo',
+    'set_led',
+  ]),
+});
+
+const ALLOWED_DEVICE_COMMANDS = Object.freeze(Array.from(new Set([
+  ...CORE_DEVICE_COMMANDS,
+  ...Object.values(DEVICE_KIND_CAPABILITIES).flat(),
+])));
+
+const ALLOWED_SPEECH_PROVIDERS = Object.freeze(['auto', 'azure', 'volcengine']);
+const ALLOWED_RELAY_MODES = Object.freeze(['auto', 'lan', 'cloud']);
+const ALLOWED_REASONING_EFFORTS = Object.freeze(['', 'none', 'low', 'medium', 'high', 'xhigh', 'max']);
+const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
+const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly']);
+const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
+
+const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock']);
+
+const DRIVE_BOUNDS = Object.freeze({
+  velocity: Object.freeze({ min: -1.0, max: 1.0 }),
+  durationMs: Object.freeze({ min: 50, max: 5000 }),
+  watchdogTimeoutMs: Object.freeze({ min: 50, max: 500 }),
+  angularVelocity: Object.freeze({ min: -2.0, max: 2.0 }),
+  minBatteryPct: Object.freeze({ min: 10, max: 100, defaultValue: 15 }),
+});
+
+const PATROL_BOUNDS = Object.freeze({
+  maxVelocity: Object.freeze({ min: 0.05, max: 1.0 }),
+  maxDurationMs: Object.freeze({ min: 1000, max: 600000 }),
+  watchdogTimeoutMs: Object.freeze({ min: 50, max: 500 }),
+  minBatteryPct: Object.freeze({ min: 10, max: 100 }),
+});
+
+function normalizeDeviceKind(kind) {
+  if (typeof kind !== 'string') return 'stackchan';
+  const normalized = kind.trim().toLowerCase();
+  return normalized || 'stackchan';
+}
+
+function isCommandAllowedForKind(kind, action) {
+  if (typeof action !== 'string' || !action) return false;
+  if (CORE_DEVICE_COMMANDS.includes(action)) return true;
+  const normalizedKind = normalizeDeviceKind(kind);
+  const kindCapabilities = DEVICE_KIND_CAPABILITIES[normalizedKind];
+  return Array.isArray(kindCapabilities) ? kindCapabilities.includes(action) : false;
+}
+
+function parseFiniteBoundNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
+function readBoundedNumber(src, key, { min, max, integer = false, required = true, defaultValue = undefined }) {
+  const hasKey = src && Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined;
+  if (!hasKey) {
+    if (required) return { ok: false, error: `${key} is required and must be between ${min} and ${max}.` };
+    return defaultValue !== undefined ? { ok: true, provided: true, value: defaultValue } : { ok: true, provided: false };
+  }
+  const num = parseFiniteBoundNumber(src[key]);
+  if (!Number.isFinite(num) || num < min || num > max) {
+    return { ok: false, error: `${key} must be a finite number between ${min} and ${max}.` };
+  }
+  const value = integer ? Math.round(num) : Math.round(num * 1000) / 1000;
+  return { ok: true, provided: true, value };
+}
+
+function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
+  const src = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload : out;
+  if (action === 'stop' || action === 'dock') {
+    return { ok: true, payload: out };
+  }
+  if (action === 'drive') {
+    const velocity = readBoundedNumber(src, 'velocity', DRIVE_BOUNDS.velocity);
+    if (!velocity.ok) return velocity;
+    const durationMs = readBoundedNumber(src, 'durationMs', { ...DRIVE_BOUNDS.durationMs, integer: true });
+    if (!durationMs.ok) return durationMs;
+    const watchdog = readBoundedNumber(src, 'watchdogTimeoutMs', { ...DRIVE_BOUNDS.watchdogTimeoutMs, integer: true });
+    if (!watchdog.ok) return watchdog;
+    const angular = readBoundedNumber(src, 'angularVelocity', { ...DRIVE_BOUNDS.angularVelocity, required: false });
+    if (!angular.ok) return angular;
+    const minBattery = readBoundedNumber(src, 'minBatteryPct', {
+      ...DRIVE_BOUNDS.minBatteryPct,
+      integer: true,
+      required: false,
+    });
+    if (!minBattery.ok) return minBattery;
+    out.velocity = velocity.value;
+    out.durationMs = durationMs.value;
+    out.watchdogTimeoutMs = watchdog.value;
+    if (angular.provided) out.angularVelocity = angular.value;
+    out.minBatteryPct = minBattery.value;
+    return { ok: true, payload: out };
+  }
+  if (action === 'patrol') {
+    const maxVelocity = readBoundedNumber(src, 'maxVelocity', PATROL_BOUNDS.maxVelocity);
+    if (!maxVelocity.ok) return maxVelocity;
+    const maxDurationMs = readBoundedNumber(src, 'maxDurationMs', { ...PATROL_BOUNDS.maxDurationMs, integer: true });
+    if (!maxDurationMs.ok) return maxDurationMs;
+    const watchdog = readBoundedNumber(src, 'watchdogTimeoutMs', { ...PATROL_BOUNDS.watchdogTimeoutMs, integer: true });
+    if (!watchdog.ok) return watchdog;
+    const minBattery = readBoundedNumber(src, 'minBatteryPct', { ...PATROL_BOUNDS.minBatteryPct, integer: true });
+    if (!minBattery.ok) return minBattery;
+    out.maxVelocity = maxVelocity.value;
+    out.maxDurationMs = maxDurationMs.value;
+    out.watchdogTimeoutMs = watchdog.value;
+    out.minBatteryPct = minBattery.value;
+    return { ok: true, payload: out };
+  }
+  return { ok: false, error: `Unsupported mobile_robot command: ${action}.` };
+}
+
+module.exports = {
+  CORE_DEVICE_COMMANDS,
+  DEVICE_KIND_CAPABILITIES,
+  ALLOWED_DEVICE_COMMANDS,
+  ALLOWED_SPEECH_PROVIDERS,
+  ALLOWED_RELAY_MODES,
+  ALLOWED_REASONING_EFFORTS,
+  ALLOWED_CONTEXT_TIERS,
+  ALLOWED_TOOL_POLICIES,
+  ALLOWED_SPEED_PRESETS,
+  MOBILE_ROBOT_COMMAND_ACTIONS,
+  normalizeDeviceKind,
+  isCommandAllowedForKind,
+  sanitizeMobileRobotCommand,
+};

@@ -2774,5 +2774,229 @@ test('device heartbeat sanitizes, retains, and projects diagnostics.hardwareHeal
   assert.equal(listed3.jsonBody.devices[0].diagnostics?.hardwareHealth?.diagnosis?.code, 'healthy');
 });
 
+test('Slice 3A: deviceCapabilities registry enforces kind-scoped commands for camera, mobile_robot, and stackchan', async () => {
+  const {
+    CORE_DEVICE_COMMANDS,
+    DEVICE_KIND_CAPABILITIES,
+    ALLOWED_DEVICE_COMMANDS,
+    normalizeDeviceKind,
+    isCommandAllowedForKind,
+    sanitizeMobileRobotCommand,
+  } = require('../src/lib/deviceCapabilities');
+
+  assert.ok(CORE_DEVICE_COMMANDS.includes('bind_session'));
+  assert.ok(CORE_DEVICE_COMMANDS.includes('get_diagnostics'));
+  assert.ok(DEVICE_KIND_CAPABILITIES.stackchan.includes('move_head'));
+  assert.ok(DEVICE_KIND_CAPABILITIES.camera.includes('capture_photo'));
+  assert.ok(DEVICE_KIND_CAPABILITIES.mobile_robot.includes('drive'));
+  assert.ok(ALLOWED_DEVICE_COMMANDS.includes('drive'));
+  assert.ok(ALLOWED_DEVICE_COMMANDS.includes('move_head'));
+
+  assert.equal(normalizeDeviceKind(''), 'stackchan');
+  assert.equal(normalizeDeviceKind(null), 'stackchan');
+  assert.equal(normalizeDeviceKind('Camera'), 'camera');
+  assert.equal(normalizeDeviceKind('MOBILE_ROBOT'), 'mobile_robot');
+
+  assert.equal(isCommandAllowedForKind('camera', 'move_head'), false);
+  assert.equal(isCommandAllowedForKind('camera', 'capture_photo'), true);
+  assert.equal(isCommandAllowedForKind('camera', 'bind_session'), true);
+  assert.equal(isCommandAllowedForKind('mobile_robot', 'drive'), true);
+  assert.equal(isCommandAllowedForKind('mobile_robot', 'speak'), false);
+  assert.equal(isCommandAllowedForKind('stackchan', 'move_head'), true);
+  assert.equal(isCommandAllowedForKind('', 'move_head'), true);
+  assert.equal(isCommandAllowedForKind('stackchan', 'drive'), false);
+  assert.equal(typeof sanitizeMobileRobotCommand, 'function');
+
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-30T08:00:00.000Z');
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'cam-host',
+    now,
+    body: { deviceId: 'front-cam', displayName: 'Front Cam', kind: 'camera' },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'car-host',
+    now,
+    body: { deviceId: 'rover-01', displayName: 'Rover 01', kind: 'mobile_robot' },
+  });
+  await recordDeviceHeartbeat(store, {
+    hostId: 'bot-host',
+    now,
+    body: { deviceId: 'desk-stackchan', displayName: 'Desk StackChan', kind: 'stackchan' },
+  });
+
+  // Camera rejects StackChan-only move_head, accepts capture_photo & bind_session
+  const camMove = await enqueueDeviceCommand(store, {
+    deviceId: 'front-cam',
+    action: 'move_head',
+    payload: { yaw: 10, pitch: 20 },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(camMove.ok, false);
+  assert.equal(camMove.status, 400);
+  assert.match(camMove.error, /not allowed|not supported/i);
+
+  const camPhoto = await enqueueDeviceCommand(store, {
+    deviceId: 'front-cam',
+    action: 'capture_photo',
+    payload: {},
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(camPhoto.ok, true);
+
+  const camBind = await enqueueDeviceCommand(store, {
+    deviceId: 'front-cam',
+    action: 'bind_session',
+    payload: { sessionId: 'sess_cam_1' },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(camBind.ok, true);
+
+  // Existing StackChan commands remain 100% backward-compatible
+  for (const [action, payload] of [
+    ['move_head', { yaw: 15, pitch: 10, speed: 200 }],
+    ['speak', { text: 'hello world' }],
+    ['set_led', { red: 10, green: 20, blue: 30 }],
+    ['set_volume', { volume: 65 }],
+    ['bind_werewolf', { gameId: 'ww_1' }],
+  ]) {
+    const res = await enqueueDeviceCommand(store, {
+      deviceId: 'desk-stackchan',
+      action,
+      payload,
+      requestedBy: 'owner',
+      now,
+    });
+    assert.equal(res.ok, true, `stackchan should allow ${action}`);
+  }
+  const scDrive = await enqueueDeviceCommand(store, {
+    deviceId: 'desk-stackchan',
+    action: 'drive',
+    payload: { velocity: 0.3, durationMs: 500, watchdogTimeoutMs: 200 },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(scDrive.ok, false);
+  assert.equal(scDrive.status, 400);
+});
+
+test('Slice 3A: mobile_robot sanitizer enforces hard safety bounds for drive, patrol, stop, and dock', async () => {
+  const store = new MemoryStore();
+  const now = Date.parse('2026-12-30T08:05:00.000Z');
+  await recordDeviceHeartbeat(store, {
+    hostId: 'car-host',
+    now,
+    body: { deviceId: 'rover-01', displayName: 'Rover 01', kind: 'mobile_robot' },
+  });
+
+  // Invalid drive payloads must be rejected with 400
+  const badDrives = [
+    { velocity: 0.5, durationMs: 500 }, // missing watchdogTimeoutMs
+    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 501 }, // watchdogTimeoutMs > 500
+    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 40 }, // watchdogTimeoutMs < 50
+    { velocity: 1.5, durationMs: 500, watchdogTimeoutMs: 200 }, // velocity > 1.0
+    { velocity: -1.1, durationMs: 500, watchdogTimeoutMs: 200 }, // velocity < -1.0
+    { durationMs: 500, watchdogTimeoutMs: 200 }, // missing velocity
+    { velocity: 0.5, durationMs: 6000, watchdogTimeoutMs: 200 }, // durationMs > 5000
+    { velocity: 0.5, durationMs: 10, watchdogTimeoutMs: 200 }, // durationMs < 50
+    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 200, angularVelocity: 2.5 }, // angularVelocity > 2.0
+    { velocity: 0.5, durationMs: 500, watchdogTimeoutMs: 200, minBatteryPct: 5 }, // minBatteryPct < 10
+  ];
+  for (const payload of badDrives) {
+    const res = await enqueueDeviceCommand(store, {
+      deviceId: 'rover-01',
+      action: 'drive',
+      payload,
+      requestedBy: 'owner',
+      now,
+    });
+    assert.equal(res.ok, false, `expected drive rejection for ${JSON.stringify(payload)}`);
+    assert.equal(res.status, 400);
+  }
+
+  // Invalid patrol payloads must be rejected with 400
+  const badPatrols = [
+    { maxVelocity: 0.01, maxDurationMs: 5000, watchdogTimeoutMs: 200, minBatteryPct: 20 }, // maxVelocity < 0.05
+    { maxVelocity: 1.2, maxDurationMs: 5000, watchdogTimeoutMs: 200, minBatteryPct: 20 }, // maxVelocity > 1.0
+    { maxVelocity: 0.5, maxDurationMs: 500, watchdogTimeoutMs: 200, minBatteryPct: 20 }, // maxDurationMs < 1000
+    { maxVelocity: 0.5, maxDurationMs: 700000, watchdogTimeoutMs: 200, minBatteryPct: 20 }, // maxDurationMs > 600000
+    { maxVelocity: 0.5, maxDurationMs: 5000, watchdogTimeoutMs: 600, minBatteryPct: 20 }, // watchdogTimeoutMs > 500
+    { maxVelocity: 0.5, maxDurationMs: 5000, watchdogTimeoutMs: 200 }, // missing minBatteryPct
+    { maxVelocity: 0.5, maxDurationMs: 5000, watchdogTimeoutMs: 200, minBatteryPct: 5 }, // minBatteryPct < 10
+  ];
+  for (const payload of badPatrols) {
+    const res = await enqueueDeviceCommand(store, {
+      deviceId: 'rover-01',
+      action: 'patrol',
+      payload,
+      requestedBy: 'owner',
+      now,
+    });
+    assert.equal(res.ok, false, `expected patrol rejection for ${JSON.stringify(payload)}`);
+    assert.equal(res.status, 400);
+  }
+
+  // Valid drive (default minBatteryPct=15)
+  const goodDriveDefault = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'drive',
+    payload: { velocity: 0.4, durationMs: 1000, watchdogTimeoutMs: 250 },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodDriveDefault.ok, true);
+  assert.equal(goodDriveDefault.command.payload.velocity, 0.4);
+  assert.equal(goodDriveDefault.command.payload.durationMs, 1000);
+  assert.equal(goodDriveDefault.command.payload.watchdogTimeoutMs, 250);
+  assert.equal(goodDriveDefault.command.payload.minBatteryPct, 15);
+
+  // Valid drive with angularVelocity and custom minBatteryPct
+  const goodDriveFull = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'drive',
+    payload: { velocity: -0.5, durationMs: 800, watchdogTimeoutMs: 300, angularVelocity: 1.2, minBatteryPct: 25 },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodDriveFull.ok, true);
+  assert.equal(goodDriveFull.command.payload.angularVelocity, 1.2);
+  assert.equal(goodDriveFull.command.payload.minBatteryPct, 25);
+
+  // Valid patrol, stop, dock
+  const goodPatrol = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'patrol',
+    payload: { maxVelocity: 0.6, maxDurationMs: 60000, watchdogTimeoutMs: 200, minBatteryPct: 20 },
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodPatrol.ok, true);
+  assert.equal(goodPatrol.command.payload.maxVelocity, 0.6);
+  assert.equal(goodPatrol.command.payload.minBatteryPct, 20);
+
+  const goodStop = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'stop',
+    payload: {},
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodStop.ok, true);
+
+  const goodDock = await enqueueDeviceCommand(store, {
+    deviceId: 'rover-01',
+    action: 'dock',
+    payload: {},
+    requestedBy: 'owner',
+    now,
+  });
+  assert.equal(goodDock.ok, true);
+});
+
+
 
 
