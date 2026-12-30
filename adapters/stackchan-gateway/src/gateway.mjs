@@ -384,7 +384,6 @@ export function createStackChanGateway(options = {}) {
   const closeGateway = (reason) => new Promise((resolve) => {
     const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
     relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
-    asrAudioCapture.close();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
@@ -397,6 +396,7 @@ export function createStackChanGateway(options = {}) {
   });
   const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
     draining = true;
+    asrAudioCapture.close();
     if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
       const deadline = performance.now() + drainTimeoutMs;
       while (getActivityState().busy) {
@@ -409,10 +409,12 @@ export function createStackChanGateway(options = {}) {
       }
     }
     await closeGateway(reason);
+    await Promise.all([asrTelemetry.flush?.(), asrAudioCapture.flush()]);
   })());
 
   return {
     start, stop, getStatus,
+    closeAsrAudioCapture: asrAudioCapture.close,
     getLocalAudioSettings: () => ({ ...speakerProfiles.getPersistedSettings(), volume: sessionRouter.getVolume?.() != null }),
     getActivityState,
     getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({

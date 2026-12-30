@@ -584,8 +584,8 @@ export function createGatewayAsrTurnHandler({
       );
       if (werewolf.isActive() && !isPreemptingLayer1 && (werewolf.getState().isHumanTurn || /^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
         device.pendingPowerOff = null; resetIfOwner();
-        logTrace('werewolf_turn', 'werewolf_active');
         const wwRes = await werewolf.handleVoiceInput(transcript);
+        logTrace('werewolf_turn', 'werewolf_active');
         if (wwRes?.unbound) clearWerewolfUi();
         return;
       }
@@ -627,9 +627,9 @@ export function createGatewayAsrTurnHandler({
 
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
-        logTrace('no_target');
         resetIfOwner();
         await speakToDevice(device, '请先绑定目标会话或算力节点', { emotion: 'neutral', signal: abortController.signal });
+        logTrace('no_target');
         return;
       }
 
@@ -746,8 +746,8 @@ export function createGatewayAsrTurnHandler({
     } catch (err) {
       await stopActiveCue();
       if (!abortController.signal.aborted && !continuationTriggered) {
-        logTrace('turn_error', 'turn_error');
         await reportTurnError({ err, device, sessionId: currentTurnSessionId, hostId: currentTurnHostId });
+        logTrace('turn_error', 'turn_error');
       }
     } finally {
       if (asrTurnSummary || (capture && effectiveAsrSession)) logTrace(continuationTriggered ? 'continuation_merged' : 'aborted');

@@ -481,6 +481,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         void shutdown('rolling_drain', msg.drainTimeoutMs);
       } else if (msg.type === 'begin_retirement') {
         activated = false;
+        gateway.closeAsrAudioCapture();
         try { firmwareCache.stop(); } catch { /* ignore */ }
         try { deviceSync.stop(); } catch { /* ignore */ }
       } else if (msg.type === 'rolling_state') {

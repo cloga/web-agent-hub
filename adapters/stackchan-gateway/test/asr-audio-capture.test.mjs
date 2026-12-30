@@ -44,6 +44,8 @@ test('capture is off by default and control is gated by the bearer token', async
   assert.equal(status.enabled, false);
   assert.equal(Object.hasOwn(status, 'directory'), false);
   assert.doesNotMatch(JSON.stringify(gateway.getStatus()), /asrDebug|asrAudioCapture/);
+  gateway.closeAsrAudioCapture();
+  assert.equal((await post({ enabled: true }, headers)).status, 503);
   assert.deepEqual(await readdir(base), []);
 });
 

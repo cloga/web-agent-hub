@@ -144,6 +144,7 @@ export function createAsrAudioCapture({
   if (maintain || enabled) startMaintenance();
 
   async function control(body) {
+    if (closed) return { ok: false, error: 'Capture is closed', statusCode: 503 };
     if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'Expected a JSON object' };
     if (body.action === 'purge' && Object.keys(body).length === 1) {
       commandVersion += 1;
