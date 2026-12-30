@@ -1,6 +1,14 @@
 'use strict';
 
-const { QueueError } = require('./sessionQueue');
+const { QueueError } = require('./sessionQueueState');
+
+async function readQueueBody(request, optional = false) {
+  try {
+    const body = await request.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid object');
+    return body;
+  } catch { if (optional && !request.body) return {}; throw new QueueError(400, 'Invalid JSON body.'); }
+}
 
 function isQueueCollapseToggle(method, itemId, body) {
   return method === 'PATCH' && !itemId && typeof body?.queueCollapsed === 'boolean';
@@ -38,4 +46,5 @@ function queueErrorResponse(error, { method = '', isCollapseToggle = false } = {
 module.exports = {
   isQueueCollapseToggle,
   queueErrorResponse,
+  readQueueBody,
 };

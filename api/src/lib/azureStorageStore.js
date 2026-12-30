@@ -2162,7 +2162,7 @@ class AzureStorageStore {
       turnId: message.turnId || '',
       role: message.role || 'user',
       content: contentText,
-      ...messageExecutionMeta(message),
+      ...messageExecutionMeta(message), ...messageIndex.queuedMessageFields(message),
       attachments: Array.isArray(message.attachments) ? message.attachments : [],
       ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}), ...messageRichFields(message),
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
@@ -2208,8 +2208,9 @@ class AzureStorageStore {
       createdAt,
     });
     const written = await messageIndex.appendIndexedMessage(
-      this.messagesTable, partitionKey, messageId, explicitSeq, insertOnly, session.messageSeq || 0, async (seq) => {
+      this.messagesTable, partitionKey, messageId, explicitSeq, insertOnly, session.messageSeq || 0, async (seq, { preceding, existing }) => {
         const entry = buildEntry(seq);
+        if (message.enqueuedAt) entry.createdAt = existing?.createdAt || messageIndex.queuedMessageCreatedAt(createdAt, preceding?.createdAt);
         const serialized = JSON.stringify(entry);
         const packed = packMessagePayloadForTable(serialized);
         let discard;
@@ -2225,7 +2226,7 @@ class AzureStorageStore {
         }
         const toolTelemetry = toolTelemetryProjection(entry, !message.workOrderWait && message.senderHostId);
         return { message: entry, fields: { ...packed.fields, ...toolTelemetry }, discard };
-      },
+      }, Boolean(message.enqueuedAt),
     );
     if (written.existing) return this._decodeMessage(written.existing);
     const entry = written.message;

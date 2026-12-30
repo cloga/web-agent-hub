@@ -187,7 +187,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     }, { insertOnly: Boolean(inputOutboxId) });
     if (inputOutboxId) options.onInputSaved?.(userMessage);
 
-    if (!session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
+    if (!options.internalCallback && !session.isSuperMaster && !session.titleCustom && session.title === '新对话' && prompt) {
       const nextTitle = prompt.replace(/\s+/g, ' ').slice(0, 28);
       await store.updateSession(sessionId, {
         title: nextTitle,
@@ -227,7 +227,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         deliveryMode,
         ...((body.fleetMode === true || /^\/(?:fleet|team)(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),
         ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && (!session.sessionRole || isProjectLeadTurn)
-          && deliveryMode === 'normal' && !pageContext && !attachments.length && !replyToMessageId
+          && deliveryMode === 'normal' && !options.internalCallback && !pageContext && !attachments.length && !replyToMessageId
           ? { restartReplayEligible: true } : {}),
         reportFailureToHub: true,
         autoApprove: effectiveExecutionMode === 'autopilot',

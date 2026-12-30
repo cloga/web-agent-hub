@@ -15,7 +15,7 @@ const {
 } = require('./protocol');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { mergeAgentWithHeartbeat } = require('../functions/hosts');
-const { isSessionBoundToStackChan, normalizeDirectPhaseProfile } = require('./directPhase');
+const { callbackClientItemId, callbackMessageId, isVoiceCallbackSession, callbackWakeStatus } = require('./callbackReceipts');
 
 const MAX_TASK_CHARS = 6000;
 const HOST_ACTION_OK_RE = /\[HOST_ACTION_OK\]/gi;
@@ -88,7 +88,7 @@ function buildDirectHostActionPrompt({ sourceSession, sourceHostId, targetHostId
   ].join('\n');
 }
 
-function formatHostActionCallbackCard(run, { status, answer, error }) {
+function formatHostActionCallbackCard(run, { status, answer, error, maxBodyChars = 6000 }) {
   const targetLabel = cleanSingleLine(run?.targetDisplayName || run?.targetHostId || '远端宿主机', 80);
   const summary = cleanSingleLine(run?.summary || '跨机执行任务', 200);
   const ok = status === 'completed';
@@ -97,60 +97,49 @@ function formatHostActionCallbackCard(run, { status, answer, error }) {
     `**${badge}** · \`${targetLabel}\`（\`${run?.runId || ''}\`）`,
     `- **任务**：${summary}`,
   ];
-  const body = cleanMultiline(stripHostActionMarkers(ok ? answer : (error || answer)), 6000);
+  const body = cleanMultiline(stripHostActionMarkers(ok ? answer : (error || answer)), maxBodyChars);
   if (body) lines.push('', body);
   return lines.join('\n');
 }
 
-function buildHostActionWakePrompt(run, { status, answer, error }) {
+function buildHostActionWakePrompt(run, { status, answer, error, cardId }) {
   const targetLabel = cleanSingleLine(run?.targetDisplayName || run?.targetHostId || '远端宿主机', 80);
   const summary = cleanSingleLine(run?.summary || '跨机执行任务', 200);
   const runId = cleanSingleLine(run?.runId || '', 64);
-  const body = cleanMultiline(stripHostActionMarkers(status === 'completed' ? answer : (error || answer)), 3000);
-  if (status === 'completed') {
-    return [
-      `[跨机执行完成回调 · runId=${runId}] 目标宿主机 ${targetLabel} 已完成「${summary}」。`,
-      '请立即根据以下执行结果继续后续步骤、执行必要验证或向用户汇报（无需重复执行已完成操作）：',
-      body || '（远端未返回额外正文）',
-    ].join('\n');
-  }
-  const label = status === 'timeout' ? '超时' : '失败';
+  const body = cleanSingleLine(stripHostActionMarkers(status === 'completed' ? answer : (error || answer)), 160);
+  const label = status === 'completed' ? '完成' : status === 'timeout' ? '超时' : '失败';
   return [
-    `[跨机执行${label}回调 · runId=${runId}] 目标宿主机 ${targetLabel} 执行「${summary}」${label}。`,
-    '请立即分析报错原因并主动采取补救措施（如需重新发起跨机审批请先修正根因，严禁原样死循环重试），然后向用户汇报：',
-    body || '（远端未返回具体错误信息）',
-  ].join('\n');
+    `[跨机执行${label}回调 · runId=${runId} · callbackMessageId=${cardId}] ${targetLabel}：${summary}`,
+    body,
+    '仅在需要后续编排或补救时回复。结果卡已完整交代时不要回复或复述，不要重复执行。',
+  ].filter(Boolean).join('\n');
 }
 
 async function wakeSourceSessionForHostAction(
   store,
   run,
   session,
-  { status, answer, error, enqueueSessionTurnImpl = null } = {},
+  { status, answer, error, cardId, isVoiceSession, enqueueSessionTurnImpl = null } = {},
 ) {
   if (!run?.runId || !run?.sourceSessionId || !session || session.archivedAt) return 'skipped';
-  if (session.kind === 'room' || session.chatPreferences?.executionMode === 'readonly') return 'skipped';
-  if (
-    normalizeDirectPhaseProfile(session.phaseProfile) === 'stackchan'
-    || await isSessionBoundToStackChan(store, session.sessionId)
-  ) {
-    return 'skipped';
-  }
+  if (!isVoiceSession && (session.kind === 'room' || session.chatPreferences?.executionMode === 'readonly')) return 'skipped';
   const requester = findMemberById(run.memberId);
-  if (!requester) return 'skipped';
+  if (!isVoiceSession && !requester) return 'skipped';
 
   const wakeClaimId = `wk_${crypto.randomBytes(6).toString('hex')}`;
   const claimed = await store.mutateSuperMasterRun(run.runId, (latest) => {
-    if (!latest || latest.callbackWakeStatus || latest.callbackWakeClaimId) return null;
+    if (!latest || latest.consumedInline || latest.callbackWakeStatus || latest.callbackWakeClaimId) return null;
+    if (isVoiceSession) return { ...latest, callbackWakeStatus: 'skipped_voice_session' };
     return { ...latest, callbackWakeClaimId: wakeClaimId };
-  }).catch(() => null);
+  });
+  if (isVoiceSession) return claimed?.callbackWakeStatus || 'skipped_voice_session';
   if (!claimed || claimed.callbackWakeClaimId !== wakeClaimId || claimed.callbackWakeStatus) return 'skipped';
 
   const wakeFn = typeof enqueueSessionTurnImpl === 'function'
     ? enqueueSessionTurnImpl
     : require('../functions/sessionQueue').enqueueSessionTurn;
-  const clientItemId = `hac_cb_${String(run.runId).replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
-  const prompt = buildHostActionWakePrompt(claimed, { status, answer, error });
+  const clientItemId = callbackClientItemId('host', run.runId);
+  const prompt = buildHostActionWakePrompt(claimed, { status, answer, error, cardId });
   let wakeStatus = 'wake_failed';
   try {
     const token = signSessionToken(requester.memberId);
@@ -161,16 +150,15 @@ async function wakeSourceSessionForHostAction(
         params: { sessionId: run.sourceSessionId },
       },
       { prompt, clientItemId },
+      { internalCallback: { kind: 'host', refId: run.runId, callbackMessageId: cardId } },
     );
-    if (res && res.status >= 200 && res.status < 300) {
-      wakeStatus = res.jsonBody?.queued ? 'queued' : 'dispatched';
-    }
-  } catch {
-    wakeStatus = 'wake_failed';
+    wakeStatus = callbackWakeStatus(res);
+  } catch (error) {
+    console.warn('[host.action] Callback wake failed:', error.message);
   }
   await store.mutateSuperMasterRun(run.runId, (latest) => (
     latest ? { ...latest, callbackWakeStatus: wakeStatus } : null
-  )).catch(() => {});
+  ));
   return wakeStatus;
 }
 
@@ -187,35 +175,36 @@ async function publishCallbackCardIfNeeded(
   const claimId = `cb_${crypto.randomBytes(6).toString('hex')}`;
   const claimed = await store.mutateSuperMasterRun(run.runId, (latest) => {
     if (!latest || latest.callbackMessageId || latest.callbackClaimId) return null;
-    if (latest.consumedInline === true && latest.notifySessionOnComplete !== true) return null;
+    if (latest.consumedInline === true) return null;
     return { ...latest, callbackClaimId: claimId };
   });
   if (!claimed || claimed.callbackClaimId !== claimId || claimed.callbackMessageId) return null;
 
   try {
-    const session = typeof store.getSession === 'function'
-      ? await store.getSession(run.sourceSessionId).catch(() => null)
-      : null;
-    if (!session || session.archivedAt || typeof store.appendMessage !== 'function') return null;
+    const session = await store.getSession(run.sourceSessionId);
+    if (!session || session.archivedAt) return null;
+    const isVoiceSession = await isVoiceCallbackSession(store, session);
     const answerText = String(entry?.answer || '');
     const errorText = String(entry?.error || '');
     const content = formatHostActionCallbackCard(claimed, {
       status: finalStatus,
       answer: answerText,
       error: errorText,
+      ...(isVoiceSession ? { maxBodyChars: 1200 } : {}),
     });
     const senderName = cleanSingleLine(claimed.targetDisplayName || claimed.targetHostId || 'Remote Host', 80);
+    const cardId = callbackMessageId('host', run.runId);
     const saved = await store.appendMessage(run.sourceSessionId, {
+      messageId: cardId,
       role: 'assistant',
       content,
       senderId: claimed.targetHostId,
       senderName,
       hostId: claimed.targetHostId,
-    });
-    const messageId = saved?.messageId || '';
+    }, { insertOnly: true });
     await store.mutateSuperMasterRun(run.runId, (latest) => (
-      latest ? { ...latest, callbackMessageId: messageId || `cb_${Date.now()}` } : null
-    )).catch(() => {});
+      latest ? { ...latest, callbackMessageId: saved.messageId } : null
+    ));
     if (saved) {
       await sendToGroup({
         group: sessionGroup(run.sourceSessionId),
@@ -228,14 +217,17 @@ async function publishCallbackCardIfNeeded(
         status: finalStatus,
         answer: answerText,
         error: errorText,
+        cardId,
+        isVoiceSession,
         enqueueSessionTurnImpl,
-      }).catch(() => {});
+      }).catch((error) => console.warn('[host.action] Callback wake failed:', error.message));
     }
     return saved;
-  } catch {
+  } catch (error) {
+    console.warn('[host.action] Callback publication failed:', error.message);
     await store.mutateSuperMasterRun(run.runId, (latest) => (
       latest && latest.callbackClaimId === claimId && !latest.callbackMessageId ? { ...latest, callbackClaimId: '' } : null
-    )).catch(() => {});
+    )).catch((releaseError) => console.warn('[host.action] Callback claim release failed:', releaseError.message));
     return null;
   }
 }

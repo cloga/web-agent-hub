@@ -20,6 +20,7 @@ const { rolloverCoordinatorAfterTurn } = require('../lib/coordinatorPhase');
 const { handleSubmitTurn, projectLocalEditForbidden } = require('./sessionTurnIngress');
 const { coordinatorContextSwitchReason } = require('../lib/coordinatorContext');
 const { normalizeNativeCompaction } = require('../lib/storeShared');
+const { queuedInputFields } = require('../lib/callbackReceipts');
 const { isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR, messageRichFields, sanitizeTurnOptions } = require('../lib/cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
@@ -1306,7 +1307,7 @@ async function handleAppendMessage(request, {
     await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
-  if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch(() => {});
+  if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch((error) => console.warn('[chief.handoff] Callback claim failed:', error.message));
 
   const phaseChange = body.turnId && await rolloverCoordinatorAfterTurn(store, session);
 
@@ -1351,8 +1352,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   const clientMessageId = require('../lib/cloudAgentSanitizers').sanitizeClientMessageId(body.clientMessageId || body.optimisticId);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
-    ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
-    ...(previousQueuedMessage?.seq ? { seq: previousQueuedMessage.seq } : {}),
+    ...queuedInputFields(options, previousQueuedMessage),
     ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
   };
   if (session.isSuperMaster && session.memberId !== member.memberId) {

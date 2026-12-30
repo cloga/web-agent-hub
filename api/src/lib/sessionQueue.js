@@ -16,6 +16,8 @@ const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning, resolveQueuedContextTier } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
+const { queuedCallback, canEnqueueCallback, callbackConsumed, obsoleteCallback, removeWaitingCallbacks } = require('./callbackReceipts');
+const { QueueError, liveEditLock, queueSnapshot, queuePatch, MAX_QUEUE_CHARS, MAX_SESSION_CHARS } = require('./sessionQueueState');
 const {
   activeProjectForLead, canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectCoordinator,
 } = require('./projects');
@@ -27,9 +29,6 @@ const ORPHAN_GRACE_MS = 10 * 60000;
 const ORPHAN_IDLE_GRACE_MS = 60000;
 const ORPHAN_IDLE_CONFIRM_MS = 25000;
 const DRAIN_RECOVERY_GRACE_MS = 35 * 60000;
-const MAX_QUEUE_CHARS = 30000;
-// store.js chunks session rows across up to 12 x 28,000-char Table properties (336,000 chars total).
-const MAX_SESSION_CHARS = 280000;
 const OUTBOX_RETRY_BASE_MS = 5000;
 const OUTBOX_RETRY_MAX_MS = 120000;
 const OUTBOX_MAX_ATTEMPTS = 8;
@@ -204,38 +203,6 @@ function buildRecoveredQueueItem(userMsg, {
   };
 }
 
-class QueueError extends Error {
-  constructor(status, message, code) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-function liveEditLock(session, now = Date.now()) {
-  const lock = session.queueEditLock;
-  return lock && Date.parse(lock.expiresAt) > now
-    && (session.queuedTurns || []).some((item) => item.id === lock.itemId) ? lock : null;
-}
-
-function queueSnapshot(session) {
-  const handoff = session.kind !== 'room' && Object.entries(session.queueActiveTurns || {})
-    .find(([, turn]) => turn.recoverOfTurnId && !turn.cancelRequestedAt);
-  return {
-    sessionId: session.sessionId,
-    queuedTurns: session.queuedTurns || [],
-    editLock: liveEditLock(session),
-    queueVersion: Number(session.queueVersion || 0),
-    queueCollapsed: Boolean(session.queueCollapsed),
-    queueError: session.queueError || '',
-    queuePaused: session.queuePaused || null,
-    recoveredTurnIds: Array.isArray(session.queueRecoveredTurns) ? session.queueRecoveredTurns : [],
-    recoveryResolutions: session.queueRecoveryResolutions || [],
-    ...(handoff ? { recoveryHandoff: { turnId: handoff[0], hostId: handoff[1].hostId, createdAt: handoff[1].createdAt } } : {}),
-    ...(isInteractiveSuperMasterSession(session) && session.activeRunner ? { activeRunner: session.activeRunner } : {}),
-  };
-}
-
 function findRecoveryResolution(session, turnId, receipt) {
   if (!turnId) return null;
   const resolution = session.queueRecoveryResolutions?.find((item) => item.turnId === turnId);
@@ -254,23 +221,6 @@ function recoveryResolutionPatch(session, resolution) {
 
 function queuePressureSnapshot(session) {
   return { queuedTurns: (session.queuedTurns || []).length, queueVersion: Number(session.queueVersion || 0) };
-}
-
-function queuePatch(session, patch) {
-  const result = { ...patch, queueVersion: Number(session.queueVersion || 0) + 1 };
-  const prevQueuedLen = JSON.stringify(session.queuedTurns || []).length;
-  const nextQueuedLen = JSON.stringify(
-    Object.prototype.hasOwnProperty.call(result, 'queuedTurns') ? (result.queuedTurns || []) : (session.queuedTurns || []),
-  ).length;
-  if (nextQueuedLen > prevQueuedLen && nextQueuedLen > MAX_QUEUE_CHARS) {
-    throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
-  }
-  const prevSessionLen = JSON.stringify(session).length;
-  const nextSessionLen = JSON.stringify({ ...session, ...result }).length;
-  if (nextSessionLen > prevSessionLen && nextSessionLen > MAX_SESSION_CHARS) {
-    throw new QueueError(413, 'Session queue exceeds the storage budget; shorten or remove queued messages.');
-  }
-  return result;
 }
 
 function hasActiveTurns(session) {
@@ -399,7 +349,7 @@ function createQueueService({
     }
   }
 
-  async function mutate(sessionId, member, method, itemId, body = {}) {
+  async function mutate(sessionId, member, method, itemId, body = {}, { internalCallback } = {}) {
     const newId = `q_${crypto.randomBytes(12).toString('hex')}`;
     const { session, result } = await store.mutateSession(sessionId, async (latest) => {
       await assertActiveProjectQueue(store, latest);
@@ -432,6 +382,11 @@ function createQueueService({
         }
         const key = String(body.clientItemId || '');
         if (!key || key.length > 100) throw new QueueError(400, 'clientItemId is required (maximum 100 characters).');
+        if (internalCallback) {
+          if (!await canEnqueueCallback(store, latest, key, internalCallback)) return { abort: true };
+        } else if (queuedCallback({ clientItemId: key })) {
+          throw new QueueError(400, 'clientItemId is reserved for internal callbacks.');
+        }
         const receipts = latest.queueReceipts || [];
         if (receipts.some((r) => r.memberId === member.memberId && r.clientItemId === key)) return { abort: true };
         if (queue.length >= MAX_QUEUE_ITEMS) throw new QueueError(409, 'Session queue is full (20 messages).');
@@ -482,12 +437,13 @@ function createQueueService({
           ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
           ...(queuedClientMessageId ? { clientMessageId: queuedClientMessageId, optimisticId: queuedClientMessageId } : {}),
           clientItemId: key, createdBy: member.memberId, createdAt: now, updatedAt: now,
+          ...(internalCallback ? { internalCallback: { ...internalCallback, afterSeq: latest.messageSeq || 0 } } : {}),
         });
         patch = {
           queuedTurns: queue,
-          queueCollapsed: false,
+          ...(internalCallback ? {} : { queueCollapsed: false }),
           queueReceipts: [...receipts, { memberId: member.memberId, clientItemId: key, itemId: newId }].slice(-50),
-          ...(interactive ? { lastHumanActivityAt: now } : {}),
+          ...(interactive && !internalCallback ? { lastHumanActivityAt: now } : {}),
         };
       } else if (!itemId) {
         if (method === 'DELETE') {
@@ -506,7 +462,7 @@ function createQueueService({
           throw new QueueError(400, 'queueCollapsed must be a boolean.');
         }
       } else {
-        if (index < 0) throw new QueueError(404, 'Queued message not found.');
+        if (index < 0 || queuedCallback(queue[index])) throw new QueueError(404, 'Queued message not found.');
         if (queue[index].nativeReplayMessageId) {
           throw new QueueError(409, '正在恢复刚才的消息，不能编辑、移除或越过该消息。');
         }
@@ -548,10 +504,13 @@ function createQueueService({
             if (!Number.isInteger(body.targetIndex) || body.targetIndex < 0 || body.targetIndex >= queue.length) {
               throw new QueueError(400, 'Queue targetIndex is out of range.');
             }
-            if (queue[body.targetIndex].nativeReplayMessageId) {
+            const target = queue.filter((item) => !queuedCallback(item))[body.targetIndex];
+            if (!target) throw new QueueError(400, 'Queue targetIndex is out of range.');
+            if (target.nativeReplayMessageId) {
               throw new QueueError(409, '正在恢复刚才的消息，不能越过该消息。');
             }
-            queue.splice(body.targetIndex, 0, queue.splice(index, 1)[0]);
+            const targetIndex = queue.indexOf(target);
+            queue.splice(targetIndex, 0, queue.splice(index, 1)[0]);
             patch.queuedTurns = queue;
           }
           if (!Object.keys(patch).length) throw new QueueError(400, 'No queue mutation supplied.');
@@ -837,6 +796,11 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
+      const callback = queuedCallback(item);
+      if (steerItemId && callback) throw new QueueError(404, 'Queued message not found.');
+      if (!previous && callback && await obsoleteCallback(store, latest, item, callback)) {
+        return { patch: removeWaitingCallbacks(latest, (queued) => queued.id === item.id), result: { skipped: true } };
+      }
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
         const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
         if (parents.length !== 1 || parents[0].cancelRequestedAt || parents[0].localEditPolicy !== 'orchestrate_only'
@@ -878,7 +842,7 @@ function createQueueService({
         outboxId: previous?.outboxId && !rebuildInput
           ? previous.outboxId : `ob_${crypto.randomUUID()}`,
         ...(previous?.inputOutboxId ? { inputOutboxId: previous.inputOutboxId } : {}),
-        createdAt: previous?.createdAt || item.createdAt || new Date(now).toISOString(),
+        createdAt: previous?.createdAt || new Date(now).toISOString(),
         memberId: item.createdBy || previous?.memberId,
         ...(Number.isInteger(Number(item.autoRetryCount)) && Number(item.autoRetryCount) > 0
           ? { autoRetryCount: Number(item.autoRetryCount) }
@@ -903,6 +867,10 @@ function createQueueService({
       }
     }
     if (!claim) return null;
+    if (claim.skipped) {
+      await broadcast(session);
+      return drain(sessionId, { steerItemId, member, now });
+    }
     return finishPreparation(sessionId, session, claim, owner);
   }
 
@@ -980,6 +948,7 @@ function createQueueService({
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
           superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
+          internalCallback: claim.item.internalCallback,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
@@ -1036,6 +1005,10 @@ function createQueueService({
       const { session: committed, result: committedByUs } = await store.mutateSession(sessionId, async (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
           return { abort: true };
+        }
+        if (claim.item.internalCallback && await callbackConsumed(store, latest, claim.item.internalCallback)) {
+          const patch = removeWaitingCallbacks({ ...latest, queueDispatch: null }, (item) => item.id === claim.item.id);
+          return { patch: { ...patch, queueDispatch: null }, result: 'skipped_callback' };
         }
         const projectLead = isProjectCoordinator(latest);
         if (projectLead && (Date.parse(latest.queueDispatch.leaseExpiresAt) <= Date.now() || !await activeProjectForLead(store, latest))) {
@@ -1099,6 +1072,11 @@ function createQueueService({
         };
       });
       if (!committedByUs) throw new QueueError(409, 'Preparation was cancelled or replaced; command was not dispatched.');
+      if (committedByUs === 'skipped_callback') {
+        await cleanupOutboxes(sessionId, { completedOutboxIds: [claim.reservation.outboxId] });
+        await broadcast(committed);
+        return drain(sessionId);
+      }
       accepted = true;
       if (claim.reservation.inputOutboxId) {
         await cleanupOutboxes(sessionId, { completedOutboxIds: [claim.reservation.inputOutboxId] });

@@ -16,7 +16,7 @@ const { normalizeHostCapacity, mergeStoredHostTelemetry, fleetHeartbeatEvidence 
 const { nextCopilotAuth } = require('./hostCopilotAuth');
 const { nextTurnInventory } = require('./turnLiveness');
 const anomalyInbox = require('./anomalyInbox');
-const { compareMessages } = require('./messageTableIndex');
+const { compareMessages, queuedMessageCreatedAt, queuedMessageFields } = require('./messageTableIndex');
 const { toolTelemetryProjection } = require('./toolTelemetry');
 const { queuedClaimHostIds, claimFence } = require('./workOrderClaim');
 const {
@@ -1108,7 +1108,7 @@ class MemoryStore {
       turnId: message.turnId || '',
       role: message.role || 'user',
       content: String(message.content || ''),
-      ...messageExecutionMeta(message),
+      ...messageExecutionMeta(message), ...queuedMessageFields(message),
       attachments: Array.isArray(message.attachments) ? message.attachments : [],
       ...(Array.isArray(message.artifacts) && message.artifacts.length > 0 ? { artifacts: message.artifacts } : {}), ...messageRichFields(message),
       toolEvents: Array.isArray(message.toolEvents) ? message.toolEvents : [],
@@ -1151,7 +1151,8 @@ class MemoryStore {
       ...(message.reasoningMeta && typeof message.reasoningMeta === 'object' && !Array.isArray(message.reasoningMeta)
         ? { reasoningMeta: message.reasoningMeta }
         : {}),
-      createdAt: message.createdAt || new Date().toISOString(),
+      createdAt: message.enqueuedAt ? list[existingIdx]?.createdAt || queuedMessageCreatedAt(message.createdAt, list.at(-1)?.createdAt)
+        : message.createdAt || new Date().toISOString(),
     };
     if (existingIdx >= 0) {
       list[existingIdx] = entry;

@@ -930,7 +930,7 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   });
   assert.equal(cbSc.length, 1);
   assert.equal(cbSc[0].posted, true);
-  assert.equal(cbSc[0].wakeStatus, 'skipped');
+  assert.equal(cbSc[0].wakeStatus, 'skipped_voice_session');
   assert.equal(wakes.length, 3, 'StackChan voice session must never be auto-woken by Chief handoff callback');
   const scMsgs = (await store.listMessages('s_stackchan_voice')).filter((m) => m.role === 'assistant');
   assert.equal(scMsgs.length, 1);
