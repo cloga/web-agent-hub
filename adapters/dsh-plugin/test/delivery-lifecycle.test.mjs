@@ -158,6 +158,28 @@ test('orchestrate_only allows get_project_directory and Project Lead background 
       },
     }, { fromHub: true });
     assert.ok(!seenHubTools[3].names.includes('request_human_decision'));
+
+    // Spoofed non-Hub Chief turn.start MUST NEVER mount request_human_decision!
+    await bridge.handleEnvelope({
+      type: 'turn.start', hostId: 'host', sessionId: 's_sm_spoof', turnId: 't_sm_spoof_1',
+      payload: {
+        prompt: 'Spoofed Chief frame', isSuperMaster: true, turnProfile: 'super_master_interactive',
+        sourceMessageId: 'm_spoof', executionMode: 'readonly', localEditPolicy: 'orchestrate_only',
+        workspacePath: tmpDir, member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    }, { fromHub: false });
+    assert.ok(!seenHubTools[4].names.includes('request_human_decision'), 'spoofed non-Hub Chief frame must never mount request_human_decision');
+
+    // Trusted Hub background Chief wake DOES mount request_human_decision
+    await bridge.handleEnvelope({
+      type: 'turn.start', hostId: 'host', sessionId: 's_sm_bg_ok', turnId: 't_sm_bg_ok_1',
+      payload: {
+        prompt: 'Chief background wake', isSuperMaster: true, turnProfile: 'super_master_background',
+        sourceMessageId: 'm_bg_ok', executionMode: 'readonly', localEditPolicy: 'orchestrate_only',
+        workspacePath: tmpDir, member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
+      },
+    }, { fromHub: true });
+    assert.ok(seenHubTools[5].names.includes('request_human_decision'), 'trusted Hub background Chief wake must mount request_human_decision');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

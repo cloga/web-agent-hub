@@ -1561,6 +1561,133 @@ test('Standalone decision resolve queues busy sessions, enforces host ACLs, supp
   assert.equal(projRollRes.status, 200);
   assert.deepEqual(projWoken, ['s_proj_p2']);
   assert.equal(projRollRes.jsonBody.sessionWakeStatus, 'queued');
+
+  // Direct-chat rollover using real phaseRootSessionId wakes successor, deduplicates retry_wake across phases, and rejects mismatched roots (#1368)
+  await store.createSession({
+    sessionId: 's_dir_p1',
+    memberId: 'owner',
+    hostId: 'host-a',
+    title: 'Direct Phase 1',
+  });
+  await store.createSession({
+    sessionId: 's_dir_p2',
+    memberId: 'owner',
+    hostId: 'host-a',
+    previousSessionId: 's_dir_p1',
+    phaseNumber: 2,
+    phaseRootSessionId: 's_dir_p1',
+    title: 'Direct Phase 2',
+  });
+  const dirDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_dir_p1',
+      title: 'Direct plan choice',
+      summary: 'Confirm plan after direct phase rollover.',
+      category: 'design_choice',
+    }),
+  });
+  const dirDecId = dirDec.jsonBody.decision.decisionId;
+  const dirRetryDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({
+      sessionId: 's_dir_p1',
+      title: 'Direct retry dedup after rollover',
+      summary: 'Verify retry_wake detects landed receipt on phase 2 via phaseRootSessionId.',
+      category: 'design_choice',
+    }),
+  });
+  const dirRetryDecId = dirRetryDec.jsonBody.decision.decisionId;
+  await store.updateSession('s_dir_p1', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_dir_p2',
+    rolloverTargetId: 's_dir_p2',
+  });
+  const dirWoken = [];
+  const dirRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: dirDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async (req, body) => {
+        dirWoken.push(req.params.sessionId);
+        await store.updateSession(req.params.sessionId, {
+          queueReceipts: [{ memberId: 'owner', clientItemId: body.clientItemId, itemId: 'q_dir_p2' }],
+          queuedTurns: [{ id: 'q_dir_p2', prompt: body.prompt }],
+        });
+        return { status: 503, jsonBody: { error: 'Transient post-enqueue error' } };
+      },
+    },
+  );
+  assert.equal(dirRes.status, 200);
+  assert.deepEqual(dirWoken, ['s_dir_p2'], 'direct-chat rollover must resolve live successor via phaseRootSessionId');
+  assert.equal(dirRes.jsonBody.sessionWakeStatus, 'queued');
+  assert.equal(dirRes.jsonBody.wakeTurnId, 't_q_dir_p2');
+
+  // retry_wake after transient failure (write_back_only) detects receipt on s_dir_p2 via phaseRootSessionId without double-waking
+  const firstFail = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: dirRetryDecId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => ({ status: 503, jsonBody: { error: 'Transient queue outage' } }),
+    },
+  );
+  assert.equal(firstFail.jsonBody.sessionWakeStatus, 'write_back_only');
+  await store.updateSession('s_dir_p2', {
+    queueReceipts: [{ memberId: 'owner', clientItemId: `decision_${dirRetryDecId}`, itemId: 'q_dir_retry_p2' }],
+    queuedTurns: [{ id: 'q_dir_retry_p2', prompt: '[待你拍板已处理]' }],
+  });
+  let retryDoubleWoke = false;
+  const dirRetryRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: dirRetryDecId },
+      json: async () => ({ action: 'retry_wake' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => {
+        retryDoubleWoke = true;
+        return { status: 202, jsonBody: { queued: true } };
+      },
+    },
+  );
+  assert.equal(dirRetryRes.status, 200);
+  assert.equal(retryDoubleWoke, false, 'retry_wake must find receipt on rolled-over direct successor via phaseRootSessionId');
+  assert.equal(dirRetryRes.jsonBody.alreadyWoken, true);
+  assert.equal(dirRetryRes.jsonBody.sessionWakeStatus, 'queued');
+  assert.equal(dirRetryRes.jsonBody.wakeTurnId, 't_q_dir_retry_p2');
+
+  // Direct-chat rollover pointing to mismatched phaseRootSessionId fails closed
+  await store.createSession({ sessionId: 's_dir_bad_src', memberId: 'owner', hostId: 'host-a', title: 'Bad Src' });
+  await store.createSession({ sessionId: 's_dir_other_root', memberId: 'owner', hostId: 'host-a', phaseRootSessionId: 's_unrelated', title: 'Unrelated Root' });
+  const badRootDec = await handleCreateHumanDecision({
+    headers: hostAHeaders,
+    json: async () => ({ sessionId: 's_dir_bad_src', title: 'Bad root link', summary: 'Must fail closed' }),
+  });
+  await store.updateSession('s_dir_bad_src', {
+    archivedAt: new Date().toISOString(),
+    nextSessionId: 's_dir_other_root',
+    rolloverTargetId: 's_dir_other_root',
+  });
+  let badRootWoke = false;
+  const badRootRes = await handleResolveHumanDecision(
+    {
+      headers: ownerHeaders,
+      params: { decisionId: badRootDec.jsonBody.decision.decisionId },
+      json: async () => ({ optionId: 'approve' }),
+    },
+    {
+      enqueueSessionTurnImpl: async () => { badRootWoke = true; return { status: 202, jsonBody: { queued: true } }; },
+    },
+  );
+  assert.equal(badRootRes.status, 200);
+  assert.equal(badRootWoke, false);
+  assert.equal(badRootRes.jsonBody.sessionWakeStatus, 'skipped');
 });
 
 test('question-bound decisions: persist questionPayload, dispatch live turn.question_answer, and auto-wake expired questions via humanDecisionWake', async (t) => {

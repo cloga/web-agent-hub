@@ -169,8 +169,8 @@ function matchesRolloverLineage(origin, candidate) {
   if (originRole !== candidateRole || READONLY_INTERNAL_ROLES.has(originRole)) return false;
   if ((origin.projectId || '') !== (candidate.projectId || '')) return false;
   if (!origin.isSuperMaster && originRole !== PROJECT_COORDINATOR_ROLE) {
-    const originRoot = origin.phaseRootId || origin.sessionId;
-    const candidateRoot = candidate.phaseRootId || candidate.sessionId;
+    const originRoot = origin.phaseRootSessionId || origin.sessionId;
+    const candidateRoot = candidate.phaseRootSessionId || candidate.sessionId;
     if (!originRoot || originRoot !== candidateRoot) return false;
   }
   return true;

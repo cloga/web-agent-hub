@@ -2902,7 +2902,8 @@ export class WebAgentHubBridge {
         && isSuperMasterTurn && !isLeadTriageTurn && !scopedFollowupRunner) {
         hubTools.push(buildGetHostTelemetryTool(this, { sessionId, onTool: emitTool }));
         hubTools.push(...buildGlobalConnectorTools(this, { sessionId, signal: abortController.signal, onTool: emitTool }));
-        if (!isRelayOnly && (!payload.sessionRole || payload.sessionRole === 'super_master')
+        if (env[TRUSTED_SUPER_MASTER_START] === true && !isRelayOnly
+          && (!payload.sessionRole || payload.sessionRole === 'super_master')
           && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
           hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'chief' }));
         }

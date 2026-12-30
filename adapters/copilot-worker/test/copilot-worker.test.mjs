@@ -3900,18 +3900,20 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
     await bridge.handleEnvelope({
       v: '1.0',
       type: 'turn.start',
+      hostId: 'copilot-sm',
       sessionId: 's_cp_super_master_1',
       turnId: 't_cp_sm_1',
       payload: {
         prompt: '现在 Agent Hub 的整体开发进度？',
         isSuperMaster: true,
+        turnProfile: 'super_master_interactive',
         executionMode: 'readonly',
         localEditPolicy: 'orchestrate_only',
         sourceMessageId: 'msg_cp_sm_human_1',
         superMasterSystemPrompt: '你是 Super Master。',
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
       },
-    });
+    }, { fromHub: true });
 
     assert.ok(capturedSessionOpts && Array.isArray(capturedSessionOpts.tools));
     assert.equal(capturedSessionOpts.systemMessage.mode, 'append');

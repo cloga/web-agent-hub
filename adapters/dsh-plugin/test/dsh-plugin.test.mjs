@@ -4774,8 +4774,16 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
     assert.equal(hbCall.body.mcpServers[0].status, 'auth_required');
 
     // 2. Super Master turn registers get_global_directory, ask_agents, and Phase 1 tools on DSH registry
+    const cordisListeners = new Map();
+    const emitCordis = (event, ...args) => {
+      for (const fn of (cordisListeners.get(event) || [])) fn(...args);
+    };
     const fakeCordisCtx = {
-      on() { return () => {}; },
+      on(event, fn) {
+        if (!cordisListeners.has(event)) cordisListeners.set(event, new Set());
+        cordisListeners.get(event).add(fn);
+        return () => cordisListeners.get(event)?.delete(fn);
+      },
       agents: {
         async create(opts) {
           const tools = {
@@ -4790,12 +4798,17 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
             await opts.setup({ tools });
           }
           let pendingWork = Promise.resolve();
+          const sessionObj = { id: opts.sessionId };
           return {
             agent: {
               tools,
-              session: { id: opts.sessionId },
-              send() {
+              session: sessionObj,
+              inbox: { remove() { return false; } },
+              cancel() {},
+              send(message) {
                 pendingWork = (async () => {
+                  emitCordis('session/event', sessionObj, { type: 'turn/start', data: { turn: 1 } });
+                  emitCordis('session/event', sessionObj, { type: 'user/message', data: message });
                   const dirTool = registeredTools.get('get_global_directory');
                   const askTool = registeredTools.get('ask_agents');
                   const dispatchTool = registeredTools.get('dispatch_task');
@@ -4830,6 +4843,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
                   await appendTool.execute({ workOrderId: 'wo_direct_1', content: '补充单测' });
                   await stopTool.execute({ workOrderId: 'wo_direct_1' });
                   await verifyTool.execute({ workOrderId: 'wo_direct_1', verdict: 'verified', evidence: 'commit abc123' });
+                  emitCordis('session/event', sessionObj, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
                 })();
               },
               async whenIdle() { await pendingWork; },
@@ -4844,18 +4858,20 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
     await bridge.handleEnvelope({
       v: '1.0',
       type: 'turn.start',
+      hostId: 'dsh-sm',
       sessionId: 's_super_master_1',
       turnId: 't_sm_1',
       payload: {
         prompt: '我今天有什么紧急工作？',
         isSuperMaster: true,
+        turnProfile: 'super_master_interactive',
         executionMode: 'readonly',
         localEditPolicy: 'orchestrate_only',
         sourceMessageId: 'msg_sm_human_1',
         superMasterSystemPrompt: '你是 Super Master。',
         member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner' },
       },
-    });
+    }, { fromHub: true });
 
     assert.deepEqual(
       Array.from(registeredTools.keys()).sort(),
