@@ -70,10 +70,9 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
         entry.abortController = new AbortController();
         safeInvoke(onPreempt, 'onPreempt', { preemptedChannel: entry.channel, byChannel: winner?.channel ?? null });
         if (channels[entry.channel] === entry && entry.focus === FOCUS_STATES.BACKGROUND) {
-          safeInvoke(entry.onFocusChange, `${entry.channel}.onFocusChange`, FOCUS_STATES.BACKGROUND, {
-            reason: winner ? 'preempted' : reason,
-            byChannel: winner?.channel ?? null,
-          });
+          const focusMeta = { reason: winner ? 'preempted' : reason, byChannel: winner?.channel ?? null };
+          safeInvoke(entry.onPreempt, `${entry.channel}.onPreempt`, { ...focusMeta, userPaused: false });
+          safeInvoke(entry.onFocusChange, `${entry.channel}.onFocusChange`, FOCUS_STATES.BACKGROUND, focusMeta);
         }
       } else if (entry.focus === FOCUS_STATES.NONE) {
         entry.focus = FOCUS_STATES.BACKGROUND;
@@ -86,8 +85,10 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
 
     const currentWinner = findNextForeground();
     if (currentWinner && channels[currentWinner.channel] === currentWinner && !currentWinner.userPaused && currentWinner.focus !== FOCUS_STATES.FOREGROUND) {
+      const wasBackground = currentWinner.focus === FOCUS_STATES.BACKGROUND;
       if (currentWinner.abortController.signal.aborted) currentWinner.abortController = new AbortController();
       currentWinner.focus = FOCUS_STATES.FOREGROUND;
+      if (wasBackground) safeInvoke(currentWinner.onResume, `${currentWinner.channel}.onResume`, { reason });
       safeInvoke(currentWinner.onFocusChange, `${currentWinner.channel}.onFocusChange`, FOCUS_STATES.FOREGROUND, { reason });
     }
   }
@@ -107,7 +108,7 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
     return true;
   }
 
-  function acquire(channel, { owner = '', onFocusChange = null, onSkip = null } = {}) {
+  function acquire(channel, { owner = '', onFocusChange = null, onPreempt: onEntryPreempt = null, onResume = null, onSkip = null } = {}) {
     assertValidChannel(channel);
     const existing = channels[channel];
     if (existing) {
@@ -129,6 +130,8 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
       userPaused: false,
       abortController: new AbortController(),
       onFocusChange: typeof onFocusChange === 'function' ? onFocusChange : null,
+      onPreempt: typeof onEntryPreempt === 'function' ? onEntryPreempt : null,
+      onResume: typeof onResume === 'function' ? onResume : null,
       onSkip: typeof onSkip === 'function' ? onSkip : null,
     };
     channels[channel] = entry;
@@ -175,6 +178,7 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
     entry.abortController = new AbortController();
     entry.focus = FOCUS_STATES.BACKGROUND;
     safeInvoke(onPreempt, 'onPreempt', { preemptedChannel: AUDIO_CHANNELS.CONTENT, byChannel: null });
+    safeInvoke(entry.onPreempt, 'content.onPreempt', { reason, byChannel: null, userPaused: true });
     safeInvoke(entry.onFocusChange, 'content.onFocusChange', FOCUS_STATES.BACKGROUND, { reason, userPaused: true });
     return { ok: true, owner: entry.owner };
   }

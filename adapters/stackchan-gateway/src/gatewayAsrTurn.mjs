@@ -80,7 +80,7 @@ export function createGatewayAsrTurnHandler({
   speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, hardwareCtrl, stage, sessionRouter, hubClient,
-  werewolf, unbindWerewolf, homework = null, clearWerewolfUi, clearStaleWerewolfUi,
+  werewolf, unbindWerewolf, homework = null, musicPlayer = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
 }) {
@@ -596,7 +596,7 @@ export function createGatewayAsrTurnHandler({
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
