@@ -861,7 +861,7 @@ function buildWorkOrderListSummary(record) {
   const summary = {
     workOrderId: record.workOrderId,
     roomId: record.roomId,
-    ...(record.projectId ? { projectId: record.projectId } : {}),
+    ...(record.projectId ? { projectId: record.projectId } : {}), ...(record.sourceMessageId ? { sourceMessageId: record.sourceMessageId } : {}), ...(record.sourceTurnId ? { sourceTurnId: record.sourceTurnId } : {}),
     inboxPrIdentityVersion: WORK_ORDER_INBOX_PR_IDENTITY_VERSION,
     ledgerEvidence: ledgerEvidenceFor(record),
     ...(record.dependencyState ? { dependencyState: {

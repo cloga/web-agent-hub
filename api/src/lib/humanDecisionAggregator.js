@@ -5,7 +5,7 @@ const {
   canMemberAccessSession,
 } = require('./auth');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { isRetiredWorkOrder } = require('./humanBoundaryGate');
+const { hasHumanBoundary, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
@@ -241,6 +241,7 @@ function canSeeWorkOrder(member, wo, nodeMap) {
 function isInactiveWorkOrder(wo) {
   if (!wo || typeof wo !== 'object') return true;
   if (isRetiredWorkOrder(wo)) return true;
+  if (wo.autoArchivedReason === 'stale' && !hasPendingWorkOrderApproval(wo) && !hasHumanBoundary(wo)) return true;
   if (wo.supersededBy || wo.stoppedAt || wo.cancelledAt || wo.revokedAt || wo.closed || wo.closedAt || wo.humanResolvedAt) {
     return true;
   }
@@ -324,7 +325,9 @@ function buildAggregatedDecisionBrief(wo, pendingDecision = null, { awaitingL3Me
     { skipTitle: wo?.title || '', maxLen: 260 },
   );
   const hasExplicitOrderReason = Boolean(
-    wo?.escalationMeta?.whyNotSelfHealable || wo?.triageReason || wo?.error
+    wo?.escalationMeta?.whyNotSelfHealable
+    || (wo?.triageReason && !/^已达到自治分诊轮次上限/.test(String(wo.triageReason).trim()))
+    || wo?.error
     || nodes.some((n) => n?.error),
   );
   const whyNeedYou = cleanReadableSummaryText(
@@ -365,6 +368,26 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
   if (!woId) return [];
   const sourceSessionId = cleanText(wo.roomId || parentSession?.sessionId || '', 80);
   const sourceSessionTitle = cleanText(parentSession?.title || wo.workspaceTitle || 'Chief / 工单会话', 120);
+  const sourceMessageId = cleanText(wo.sourceMessageId || '', 80);
+  const sourceTurnId = cleanText(wo.sourceTurnId || '', 80);
+  const rawRepo = typeof wo.projectRepo === 'string'
+    ? wo.projectRepo
+    : (wo.projectRepo?.repo || wo.configSnapshot?.projectRepo?.repo || wo.configSnapshot?.projectRepo || parentSession?.projectRepo || '');
+  const projectRepo = cleanText(rawRepo, 120);
+  const targetHostLabel = cleanText(
+    wo.targetDisplayName
+    || orderedWorkOrderNodes(wo).find((n) => n?.displayName)?.displayName
+    || wo.targetHostId
+    || wo.hostId
+    || '',
+    60,
+  );
+  const contextFields = {
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(sourceTurnId ? { sourceTurnId } : {}),
+    ...(projectRepo ? { projectRepo } : {}),
+    ...(targetHostLabel ? { targetHostLabel } : {}),
+  };
   const woTitle = cleanText(wo.title || wo.workspaceTitle || woId, 120);
   const createdAt = safeIso(wo.updatedAt || wo.createdAt, nowIso);
   const recheckSessionId = resolveRecheckSessionId(wo, parentSession, accessibleSessions);
@@ -396,6 +419,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
         decisionBrief,
         sourceSessionId,
         sourceSessionTitle,
+        ...contextFields,
         sourceKind: 'work_order',
         workOrderId: woId,
         ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt, {
@@ -430,6 +454,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
     decisionBrief,
     sourceSessionId,
     sourceSessionTitle,
+    ...contextFields,
     sourceKind: 'work_order',
     workOrderId: woId,
     ...buildWorkOrderActionMeta(category, prMeta, wo, woId, sourceSessionId, createdAt, {
