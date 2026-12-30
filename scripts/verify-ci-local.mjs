@@ -490,7 +490,8 @@ function emitStageLog(stageNumber, message) {
 
 async function runNode(args, env = ciEnv, stageNumber) {
   controller.signal.throwIfAborted();
-  const buffered = Boolean(activeCoordinator && stageNumber !== undefined);
+  const coordinator = stageNumber !== undefined ? activeCoordinator : null;
+  const buffered = Boolean(coordinator);
   await new Promise((resolve, reject) => {
     const startedAtMs = Date.now();
     const child = spawn(process.execPath, args, {
@@ -505,8 +506,8 @@ async function runNode(args, env = ciEnv, stageNumber) {
       trackedRootsVersion += 1;
     }
     if (buffered) {
-      child.stdout.on('data', (data) => activeCoordinator.emit(stageNumber, 'stdout', data));
-      child.stderr.on('data', (data) => activeCoordinator.emit(stageNumber, 'stderr', data));
+      child.stdout.on('data', (data) => coordinator.emit(stageNumber, 'stdout', data));
+      child.stderr.on('data', (data) => coordinator.emit(stageNumber, 'stderr', data));
     }
     if (controller.signal.aborted) {
       void stopTrackedTrees(signalExitCode === 130 ? 'SIGINT' : 'SIGTERM');
@@ -670,8 +671,18 @@ try {
       const deviceEnv = { ...ciEnv, HOME: stackchanTestHome, USERPROFILE: stackchanTestHome };
       for (const k of Object.keys(deviceEnv)) if (k.toUpperCase().startsWith('STACKCHAN_')) delete deviceEnv[k];
       const runDevice = () => runNode([...testArgs, ...deviceTests], deviceEnv, 4);
-      if (runParallel) await Promise.all([runCopilot(), runDevice()]);
-      else { await runCopilot(); await runDevice(); }
+      if (runParallel) {
+        let firstErr = null;
+        await Promise.all([runCopilot, runDevice].map(async (run) => {
+          try { await run(); } catch (err) {
+            if (!firstErr) {
+              firstErr = err;
+              if (!signalExitCode) { abortTriggeredByFailure = true; controller.abort(); void stopTrackedTrees('SIGTERM'); }
+            }
+          }
+        }));
+        if (firstErr) throw firstErr;
+      } else { await runCopilot(); await runDevice(); }
     });
   };
 
