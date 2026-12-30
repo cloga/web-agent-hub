@@ -2925,12 +2925,10 @@
   function revealActiveSession({ openMobileSidebar = false, flash = true } = {}) {
     const loc = findActiveSessionLocation();
     if (!loc) return;
-    hubFavorites.clearSelectedKey();
+    hubFavorites.clearSelectedKey(); window.DeviceControlUi?.clearSelectedDevice?.();
     if (loc.isRoom) {
-      if (state.roomsCollapsed) {
-        state.roomsCollapsed = false;
-        renderSessions();
-      }
+      state.roomsCollapsed = false;
+      renderSessions();
     } else {
       state.machinesSectionCollapsed = false;
       uncollapseMachineForHost(loc.hostId);
@@ -3031,15 +3029,17 @@
     }
 
     const activeSession = state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
-    const isGameRoomActive = Boolean(state.gameRoom && state.gameRoom.active);
-    const isRoomActive = !isGameRoomActive && Boolean(activeSession && activeSession.kind === 'room');
-    const isSuperMasterActive = !isGameRoomActive && Boolean(activeSession && activeSession.isSuperMaster);
-    const isProjectActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive
-      && (activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession));
-    const isMachineViewActive = !isGameRoomActive && !isRoomActive && !isSuperMasterActive && !isProjectActive;
+    const isDeviceWorkspaceOpen = Boolean(window.DeviceControlUi?.isWorkspaceOpen?.());
+    const isGameRoomActive = !isDeviceWorkspaceOpen && Boolean(state.gameRoom && state.gameRoom.active);
+    const isChatViewActive = !isGameRoomActive && !isDeviceWorkspaceOpen;
+    const hasActiveDevice = isDeviceWorkspaceOpen || Boolean(window.DeviceControlUi?.hasActiveDevice?.(isChatViewActive, activeSession));
+    const isRoomActive = isChatViewActive && !hasActiveDevice && Boolean(activeSession && activeSession.kind === 'room');
+    const isSuperMasterActive = isChatViewActive && !hasActiveDevice && Boolean(activeSession && activeSession.isSuperMaster);
+    const isProjectActive = isChatViewActive && !hasActiveDevice && !isRoomActive && !isSuperMasterActive && (activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession));
+    const isMachineViewActive = isChatViewActive && !isRoomActive && !isSuperMasterActive && !isProjectActive;
     const favoriteSelected = hubFavorites.isFavoriteSelected(isMachineViewActive, activeSession);
     const hasActiveFavorite = hubFavorites.hasActiveFavorite(isMachineViewActive, activeSession);
-    const activeLoc = (isMachineViewActive && !hasActiveFavorite) ? findActiveSessionLocation() : null;
+    const activeLoc = (isMachineViewActive && !hasActiveFavorite && !hasActiveDevice) ? findActiveSessionLocation() : null;
     const expandedWorkspaceKeys = [];
 
     // Single Super Master entry with no child rows.
@@ -3118,7 +3118,7 @@
       const matches = (grState && Array.isArray(grState.games) ? grState.games : [])
         .filter((g) => (g.gameType || 'undercover') === gType);
       const isExpanded = Boolean(grState && grState.expandedGameTypes && grState.expandedGameTypes.has(gType));
-      const isLobbyActive = Boolean(grState && grState.active && grState.view === 'lobby' && grState.activeGameType === gType);
+      const isLobbyActive = Boolean(isGameRoomActive && grState.view === 'lobby' && grState.activeGameType === gType);
 
       const group = document.createElement('div');
       group.className = 'game-entity-group';
@@ -3194,7 +3194,7 @@
         });
         for (const m of sortedMatches.slice(0, 10)) {
           const isMatchActive = Boolean(
-            grState.active
+            isGameRoomActive
             && grState.view === 'match'
             && grState.activeGame
             && grState.activeGame.gameId === m.gameId,
@@ -3528,7 +3528,7 @@
     const { section: machinesSec, header: machinesHead } = createSidebarSection({
       key: 'machines', className: 'machines-section', icon: createSidebarSectionIcon('server'),
       collapsed: state.machinesSectionCollapsed, count: showMachineHeaders ? orderedMachineGroups.length : groupedHosts.length,
-      setCollapsed: (value) => { state.machinesSectionCollapsed = value; }, hasActive: Boolean(isMachineViewActive && !hasActiveFavorite && activeLoc && activeLoc.hostId),
+      setCollapsed: (value) => { state.machinesSectionCollapsed = value; }, hasActive: Boolean(isMachineViewActive && !hasActiveFavorite && !hasActiveDevice && activeLoc && activeLoc.hostId),
     });
     if (!embedMode && state.member?.role === 'owner') machinesHead.appendChild(createSidebarAddButton(nav('manageCompute'), () => openAdminModal({ tab: 'agents' })));
 
@@ -3537,7 +3537,7 @@
     // A native session can be mirrored in multiple workspaces. Mark only one visible destination.
     let machineDestinationMarked = false;
     const markMachineDestination = (row, isActive) => {
-      if (!isActive || favoriteSelected || machineDestinationMarked) return;
+      if (!isActive || favoriteSelected || hasActiveDevice || machineDestinationMarked) return;
       machineDestinationMarked = true;
       row.classList.add('active');
       row.setAttribute('aria-current', 'true');
@@ -3809,7 +3809,6 @@
       toggleBtn.appendChild(avatar);
       toggleBtn.appendChild(meta);
       toggleBtn.addEventListener('click', () => {
-        const activeLoc = findActiveSessionLocation();
         const ownsActive = Boolean(activeLoc && activeLoc.hostId === host.hostId);
         if (ownsActive) {
           const wsCurrentlyCollapsed = activeLoc.wsKey
@@ -3964,7 +3963,8 @@
         const retainedWsSessions = window.HubSidebarCollapse.retainRecentWorkspaceSessions(wsSessions, {
           isExempt: (item) => isItemActive(item) || item.busy || hubFavorites.isFavorited(host.hostId, item.dshSessionId, item.hubSessionId),
         });
-        const hasActive = isMachineViewActive && activeSession?.hostId === host.hostId
+        const isComputeActive = isMachineViewActive && !hasActiveFavorite && !hasActiveDevice;
+        const hasActive = isComputeActive && activeSession?.hostId === host.hostId
           && (retainedWsSessions.some(isItemActive) || activeSession.workspaceId === ws.workspaceId);
         const latestUpdatedAt = retainedWsSessions.reduce((max, item) => Math.max(max, toEpochMs(item.updatedAt)), 0);
         preparedWorkspaces.push({ ws, wsKey, wsSessions: retainedWsSessions, hasActive, latestUpdatedAt });
@@ -3977,7 +3977,7 @@
         { isExempt: (s) => s.sessionId === state.activeSessionId || Boolean(s.busy) || hubFavorites.isFavorited(host.hostId, s.dshSessionId, s.sessionId) },
       );
       const looseWsKey = `${host.hostId}:__web_loose__`;
-      const looseHasActive = isMachineViewActive && looseSessions.some((s) => s.sessionId === state.activeSessionId);
+      const looseHasActive = isMachineViewActive && !hasActiveFavorite && !hasActiveDevice && looseSessions.some((s) => s.sessionId === state.activeSessionId);
       const looseLatestUpdatedAt = looseSessions.reduce((max, s) => Math.max(max, toEpochMs(s.updatedAt || s.createdAt)), 0);
       if (syncedTree.length > 0 && looseSessions.length > 0) foldableWorkspaceKeys.push(looseWsKey);
 
@@ -4018,7 +4018,7 @@
           wsGroup.className = 'workspace-group';
 
           const wsHeader = document.createElement('div');
-          const wsHasCollapsedActive = Boolean(isWsCollapsed && hasActive && isMachineViewActive && !hasActiveFavorite);
+          const wsHasCollapsedActive = Boolean(isWsCollapsed && hasActive);
           wsHeader.className = `workspace-header${wsHasCollapsedActive ? ' has-collapsed-active' : ''}`;
 
           const wsToggle = document.createElement('button');
@@ -4212,7 +4212,7 @@
 
           if (syncedTree.length > 0) {
             const wsHeader = document.createElement('div');
-            const looseHasCollapsedActive = Boolean(!isLooseExpanded && looseHasActive && isMachineViewActive && !hasActiveFavorite);
+            const looseHasCollapsedActive = Boolean(!isLooseExpanded && looseHasActive);
             wsHeader.className = `workspace-header${looseHasCollapsedActive ? ' has-collapsed-active' : ''}`;
             const wsToggle = document.createElement('button');
             wsToggle.type = 'button';
@@ -4354,7 +4354,7 @@
       machinesSec.appendChild(machinesList);
     }
     const projectSection = window.HubProjects?.section({
-      member: embedMode ? null : state.member, activeSession: isGameRoomActive ? null : activeSession,
+      member: embedMode ? null : state.member, activeSession: (isGameRoomActive || hasActiveDevice) ? null : activeSession,
       hasActive: isProjectActive,
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
@@ -4374,7 +4374,7 @@
       favorites: hubFavorites.renderSection(isMachineViewActive ? activeSession : null, hasActiveFavorite),
       'game-room': gameNavSec,
       rooms: roomSec,
-      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions }),
+      machines: machinesSec, devices: window.DeviceControlUi?.renderSection?.({ createSidebarSection, createSidebarAddButton, renderSessions, activeSession: isMachineViewActive ? activeSession : null }),
     }, sectionOrderFocus);
 
     if (unlinkedOfflineHosts.length > 0) {
@@ -4395,22 +4395,14 @@
     const activeMachineGroup = (activeLoc && activeLoc.hostId && showMachineHeaders)
       ? orderedMachineGroups.find((g) => g.hosts.some((h) => h.hostId === activeLoc.hostId))
       : null;
-    state.activeSidebarPath = isGameRoomActive
-      ? { section: 'game-room' }
-      : isRoomActive
-        ? { section: 'rooms' }
-        : isProjectActive
-          ? { section: 'projects' }
-          : hasActiveFavorite
-            ? { section: 'favorites' }
-            : (isMachineViewActive && activeLoc && activeLoc.hostId)
-              ? {
-                section: 'machines',
-                machineKey: activeMachineGroup ? activeMachineGroup.key : '',
-                agentId: activeLoc.hostId,
-                wsKey: activeLoc.wsKey || '',
-              }
-              : null;
+    state.activeSidebarPath = isGameRoomActive ? { section: 'game-room' }
+      : isRoomActive ? { section: 'rooms' }
+      : isProjectActive ? { section: 'projects' }
+      : hasActiveFavorite ? { section: 'favorites' }
+      : hasActiveDevice ? { section: 'devices' }
+      : (isMachineViewActive && activeLoc && activeLoc.hostId)
+        ? { section: 'machines', machineKey: activeMachineGroup ? activeMachineGroup.key : '', agentId: activeLoc.hostId, wsKey: activeLoc.wsKey || '' }
+        : null;
     state.expandedWorkspaceKeys = expandedWorkspaceKeys;
     state.foldableWorkspaceKeys = foldableWorkspaceKeys;
     state.foldableMachineKeys = foldableMachineKeys;
@@ -11003,14 +10995,14 @@
     } catch {}
   }
 
-  async function selectSession(sessionId, { expandTree = true, favoriteSource = '' } = {}) {
+  async function selectSession(sessionId, { expandTree = true, favoriteSource = '', deviceSource = '' } = {}) {
     hubFavorites.onSelectSession(favoriteSource);
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
-    exitGameRoomView(); window.DeviceControlUi?.close?.(); window.DeviceControlUi?.syncActiveSession?.(sessionId);
+    exitGameRoomView(); window.DeviceControlUi?.close?.({ skipSidebar: true }); window.DeviceControlUi?.syncActiveSession?.(sessionId, { deviceSource });
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
     if (changed) {

@@ -102,6 +102,7 @@
 }
 
 .sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header,
+.sidebar-device-type-row.has-collapsed-active,
 .machine-group-header.has-collapsed-active,
 .agent-header.has-collapsed-active,
 .workspace-header.has-collapsed-active {
@@ -111,6 +112,7 @@
 }
 
 .sidebar-section.collapsed.has-collapsed-active > .sidebar-section-header :is(.sidebar-section-title, .sidebar-section-icon, .sidebar-section-chev),
+.sidebar-device-type-row.has-collapsed-active :is(.sidebar-device-type-name, .sidebar-device-type-icon, .sidebar-device-type-chev),
 .machine-group-header.has-collapsed-active :is(.machine-group-name, .machine-chevron),
 .agent-header.has-collapsed-active :is(.agent-name, .tree-chevron),
 .workspace-header.has-collapsed-active :is(.workspace-title, .tree-chevron) {

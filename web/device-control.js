@@ -7,7 +7,7 @@
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
-  let activeChatSessionId = null, sessionDrawerDeviceId = '';
+  let activeChatSessionId = null, selectedDeviceId = '', sessionDrawerDeviceId = '';
   const collapsedTypes = new Set(), draftBindings = new Map(), activeDeviceTabs = new Map();
   const STACKCHAN_TABS = Object.freeze([{ id: 'quick', label: '常用' }, { id: 'config', label: '大脑与语音' }, { id: 'voiceprint', label: '声纹' }, { id: 'diag', label: '诊断' }]);
   const getDeviceTab = (deviceId) => activeDeviceTabs.get(deviceId) || 'quick';
@@ -64,101 +64,71 @@
     return [...map.entries()].map(([kind, items]) => ({ kind, items }));
   }
 
-  function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession } = {}) {
+  function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession, activeSession } = {}) {
     if (typeof createSidebarSection !== 'function') return null;
     if (typeof renderSessions === 'function') sidebarRenderFn = renderSessions;
     if (typeof selectSession === 'function') selectSessionFn = selectSession;
+    const activeDevice = getSelectedDevice(Boolean(activeSession), activeSession);
     const { section, header } = createSidebarSection({
-      key: 'devices',
-      className: 'devices-section',
-      icon: createDeviceIcon(),
-      collapsed: sectionCollapsed,
-      count: devices.length,
+      key: 'devices', className: 'devices-section', icon: createDeviceIcon(),
+      collapsed: sectionCollapsed, count: devices.length, hasActive: isOpen || Boolean(activeDevice),
       setCollapsed: (value) => { sectionCollapsed = Boolean(value); },
     });
     if (typeof createSidebarAddButton === 'function') {
       header.appendChild(createSidebarAddButton(tNav('addDevice', '接入新外设', 'Add device'), (e) => {
-        e.stopPropagation();
-        closeMobileSidebarIfOpen();
-        open({ focusSetup: true });
+        e.stopPropagation(); closeMobileSidebarIfOpen(); open({ focusSetup: true });
       }));
     }
     if (!sectionCollapsed) {
-      const list = createEl('div', 'sidebar-device-list');
-      const en = isEnglish();
+      const list = createEl('div', 'sidebar-device-list'), en = isEnglish();
       for (const { kind, items } of groupDevicesByType(devices)) {
         const onlineCount = items.filter((d) => getDevicePresence(d) === 'online').length;
         const expanded = items.length > 0 && !collapsedTypes.has(kind);
         const typeLabel = getDeviceTypeLabel(kind);
-
         const group = createEl('div', `sidebar-device-type-group${expanded ? ' is-expanded' : ''}`);
         group.dataset.deviceType = kind;
-
-        const row = createEl('div', 'sidebar-device-type-row');
+        const typeHasCollapsedActive = Boolean(!expanded && activeDevice && normalizeKind(activeDevice) === kind);
+        const row = createEl('div', `sidebar-device-type-row${typeHasCollapsedActive ? ' has-collapsed-active' : ''}`);
         const chevBtn = createEl('button', 'sidebar-device-type-chev');
-        chevBtn.type = 'button';
-        chevBtn.disabled = items.length === 0;
-        chevBtn.setAttribute('aria-expanded', String(expanded));
+        chevBtn.type = 'button'; chevBtn.disabled = items.length === 0; chevBtn.setAttribute('aria-expanded', String(expanded));
         const chevTitle = tNav(expanded ? 'collapse' : 'expand', expanded ? '收起{0}' : '展开{0}', expanded ? 'Collapse {0}' : 'Expand {0}', typeLabel);
-        chevBtn.title = chevTitle;
-        chevBtn.setAttribute('aria-label', chevTitle);
-        chevBtn.appendChild(createChevronIcon());
+        chevBtn.title = chevTitle; chevBtn.setAttribute('aria-label', chevTitle); chevBtn.appendChild(createChevronIcon());
         const toggleTypeCollapse = () => {
           if (collapsedTypes.has(kind)) collapsedTypes.delete(kind);
           else collapsedTypes.add(kind);
           updateSidebarTrigger();
         };
-        chevBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (items.length === 0) return;
-          toggleTypeCollapse();
-        });
-
+        chevBtn.addEventListener('click', (e) => { e.stopPropagation(); if (items.length > 0) toggleTypeCollapse(); });
         const typeBtn = createEl('button', 'sidebar-device-type-btn');
-        typeBtn.type = 'button';
-        typeBtn.dataset.deviceTypeTrigger = kind;
+        typeBtn.type = 'button'; typeBtn.dataset.deviceTypeTrigger = kind;
         if (items.length > 0) typeBtn.setAttribute('aria-expanded', String(expanded));
         const iconEl = kind === 'camera' ? createCameraIcon() : createDeviceIcon();
         iconEl.classList.add('sidebar-device-type-icon');
         const countEl = createEl('span', `sidebar-device-type-count${onlineCount > 0 ? ' is-online' : ''}`, String(items.length));
         if (onlineCount > 0) {
-          const onlineDot = createEl('span', 'sidebar-device-type-dot');
-          onlineDot.setAttribute('aria-hidden', 'true');
+          const onlineDot = createEl('span', 'sidebar-device-type-dot'); onlineDot.setAttribute('aria-hidden', 'true');
           typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), onlineDot, countEl);
-        } else {
-          typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), countEl);
-        }
+        } else typeBtn.append(iconEl, createEl('span', 'sidebar-device-type-name', typeLabel), countEl);
         typeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           if (items.length > 0) { toggleTypeCollapse(); return; }
-          closeMobileSidebarIfOpen();
-          open({ kind, focusSetup: true });
+          closeMobileSidebarIfOpen(); open({ kind, focusSetup: true });
         });
-
-        row.append(chevBtn, typeBtn);
-        group.appendChild(row);
-
+        row.append(chevBtn, typeBtn); group.appendChild(row);
         if (expanded) {
           const instances = createEl('div', 'sidebar-device-instances');
           for (const device of items) {
             const { presence, sidebar: metaLabel, title: presenceTitle } = window.DeviceWorkspaceUi.getPresenceLabels(device, en);
             const itemRow = createEl('button', `sidebar-device-row is-${presence}`);
-            itemRow.type = 'button';
-            itemRow.dataset.deviceId = String(device.deviceId || '');
+            itemRow.type = 'button'; itemRow.dataset.deviceId = String(device.deviceId || '');
             if (presenceTitle) itemRow.title = presenceTitle;
-            const dot = createEl('span', 'sidebar-device-dot');
-            dot.setAttribute('aria-hidden', 'true');
-            const name = createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId);
-            const meta = createEl('span', 'sidebar-device-meta', metaLabel);
-            itemRow.append(dot, name, meta);
+            if (activeDevice && activeDevice.deviceId === device.deviceId) itemRow.setAttribute('aria-current', 'true');
+            const dot = createEl('span', 'sidebar-device-dot'); dot.setAttribute('aria-hidden', 'true');
+            itemRow.append(dot, createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId), createEl('span', 'sidebar-device-meta', metaLabel));
             itemRow.addEventListener('click', (e) => {
-              e.stopPropagation();
-              closeMobileSidebarIfOpen();
+              e.stopPropagation(); closeMobileSidebarIfOpen();
               const boundSid = getBoundSessionId(device);
-              if (boundSid && canSelectBoundSession(boundSid)) {
-                openBoundSession(boundSid);
-                return;
-              }
+              if (boundSid && canSelectBoundSession(boundSid)) { openBoundSession(boundSid, device.deviceId); return; }
               open({ kind, deviceId: device.deviceId });
             });
             instances.appendChild(itemRow);
@@ -249,12 +219,21 @@
     if (!hasHandler) return false;
     return sessions.some((s) => s.sessionId === sid);
   }
-  function openBoundSession(sessionId) {
+  function getSelectedDevice(isMachineViewActive, activeSession) {
+    if (isOpen) return activeFilterDeviceId ? (devices.find((d) => d.deviceId === activeFilterDeviceId) || null) : null;
+    const sid = isMachineViewActive ? String(activeSession?.sessionId || '').trim() : '';
+    if (!sid || !selectedDeviceId) return null;
+    return devices.find((d) => d.deviceId === selectedDeviceId && getBoundSessionId(d) === sid) || null;
+  }
+  const hasActiveDevice = (isMachineViewActive, activeSession) => isOpen || Boolean(getSelectedDevice(isMachineViewActive, activeSession));
+  const clearSelectedDevice = () => { selectedDeviceId = ''; };
+  function openBoundSession(sessionId, deviceId = '') {
     const sid = String(sessionId || '').trim();
     if (!sid) return false;
-    close();
-    if (typeof selectSessionFn === 'function') { void selectSessionFn(sid); return true; }
-    if (typeof window.uxFixture?.selectSession === 'function') { window.uxFixture.selectSession(sid); return true; }
+    const navOpts = { expandTree: false, deviceSource: String(deviceId || '').trim() };
+    close({ skipSidebar: true });
+    if (typeof selectSessionFn === 'function') { void selectSessionFn(sid, navOpts); return true; }
+    if (typeof window.uxFixture?.selectSession === 'function') { window.uxFixture.selectSession(sid, navOpts); return true; }
     const row = document.querySelector(`.session-item[data-session-id="${CSS.escape(sid)}"]`);
     if (row) { row.click(); return true; }
     return false;
@@ -322,6 +301,7 @@
         device.activeSession = { sessionId: payload.sessionId, alias: matched?.title || payload.sessionId };
         if (device.computeBinding) device.computeBinding.sessionId = payload.sessionId;
         draftBindings.delete(device.deviceId);
+        updateSidebarTrigger();
       } else if (res.ok && action === 'bind_compute') {
         device.computeBinding = {
           hostId: String(payload?.hostId || ''), sessionId: String(payload?.sessionId || ''), model: String(payload?.model || ''),
@@ -336,6 +316,7 @@
           device.activeSession = null;
         }
         draftBindings.delete(device.deviceId);
+        updateSidebarTrigger();
       }
       setFeedback(res.ok ? successLabel : (data?.error || `指令失败 (${res.status})`), res.ok ? 'ok' : 'error');
       return res.ok;
@@ -357,6 +338,7 @@
         draftBindings.delete(device.deviceId);
         window.DeviceTelemetryUi?.stopDevice?.(device.deviceId, { dispose: true });
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
+        if (selectedDeviceId === device.deviceId) selectedDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
         updateTriggerButton();
         setFeedback(`已删除外设「${device.displayName || device.deviceId}」`, 'ok');
@@ -557,7 +539,7 @@
     const buildQuickActions = () => {
       const actions = createEl('div', 'device-actions');
       const boundSid = getBoundSessionId(device);
-      if (boundSid && !opts?.embedded) actions.appendChild(makeActionBtn('打开对话', true, () => { if (!openBoundSession(boundSid)) setFeedback('未找到该绑定会话，请刷新后重试', 'error'); }));
+      if (boundSid && !opts?.embedded) actions.appendChild(makeActionBtn('打开对话', true, () => { if (!openBoundSession(boundSid, device.deviceId)) setFeedback('未找到该绑定会话，请刷新后重试', 'error'); }));
       actions.appendChild(makeActionBtn('绑定当前会话', !boundSid || Boolean(opts?.embedded), () => { const s = getActiveSessionId(); if (!s) { setFeedback('未检测到当前会话', 'error'); return; } sendCommand(device, 'bind_session', { sessionId: s }, '已发送绑定指令'); }));
       actions.appendChild(makeActionBtn('拍照', false, () => { const s = getActiveSessionId(); sendCommand(device, 'capture_photo', s ? { sessionId: s, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令'); }));
       if (!isCamera) actions.appendChild(makeActionBtn('测试播报', false, () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令')));
@@ -672,8 +654,9 @@
     if (nextDrawer && prevDrawerScroll > 0) nextDrawer.scrollTop = prevDrawerScroll;
   }
 
-  function syncActiveSession(sessionId) {
+  function syncActiveSession(sessionId, opts = {}) {
     const next = String(sessionId || '').trim();
+    selectedDeviceId = String(opts?.deviceSource || '').trim();
     if (next !== activeChatSessionId) {
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
@@ -708,7 +691,7 @@
     if (activeFilterDeviceId || activeFilterKind) {
       const allBtn = createEl('button', 'device-popover-icon-btn', '全部');
       allBtn.type = 'button';
-      allBtn.addEventListener('click', () => { activeFilterDeviceId = ''; activeFilterKind = ''; renderPopover(); });
+      allBtn.addEventListener('click', () => { activeFilterDeviceId = ''; activeFilterKind = ''; renderPopover(); updateSidebarTrigger(); });
       headActions.appendChild(allBtn);
     }
     const refreshBtn = createEl('button', 'device-popover-icon-btn', '刷新');
@@ -717,7 +700,7 @@
     const closeBtn = createEl('button', 'device-popover-icon-btn', '返回聊天');
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', '关闭外设工作台');
-    closeBtn.addEventListener('click', close);
+    closeBtn.addEventListener('click', () => close({ preserveSelection: true }));
     headActions.append(refreshBtn, closeBtn);
     header.appendChild(headActions);
     frag.appendChild(header);
@@ -769,27 +752,29 @@
     isOpen = true; focusSetupOnOpen = Boolean(opts?.focusSetup);
     activeFilterKind = typeof opts?.kind === 'string' ? opts.kind.trim().toLowerCase() : '';
     activeFilterDeviceId = typeof opts?.deviceId === 'string' ? opts.deviceId.trim() : '';
-    renderViews(); refresh();
+    renderViews(); updateSidebarTrigger(); refresh();
   }
 
-  function close() {
+  function close(opts = {}) {
     window.DeviceTelemetryUi?.stopAll?.();
+    if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
     renderViews();
+    if (!opts?.skipSidebar) updateSidebarTrigger();
   }
 
   const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
 
   function init() {
     document.getElementById('session-list')?.addEventListener('click', (e) => { if (isOpen && e.target && !e.target.closest?.('.devices-section')) close(); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close({ preserveSelection: true }); });
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, getDevices: () => devices.slice(),
+    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, hasActiveDevice, clearSelectedDevice, isWorkspaceOpen: () => isOpen, getDevices: () => devices.slice(),
     buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '',
     buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
   };
