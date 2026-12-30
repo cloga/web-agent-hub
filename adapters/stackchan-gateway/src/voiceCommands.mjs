@@ -1,6 +1,7 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
+import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
   stripWakeWordPrefix,
@@ -252,6 +253,8 @@ export function parseLayer1VoiceCommand(transcript, {
 
   const musicQueryCmd = parseMusicQueryVoiceCommand(cleaned);
   if (musicQueryCmd.matched) return musicQueryCmd;
+  const smartHomeCmd = parseSmartHomeVoiceCommand(cleaned);
+  if (smartHomeCmd.matched) return smartHomeCmd;
 
   const smartCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive: false });
   if (smartCmd.matched) return smartCmd;
@@ -280,7 +283,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   werewolf,
   unbindWerewolf,
   homework, visionWatch,
-  musicPlayer = null,
+  musicPlayer = null, homeAssistant = null,
   audioFocus,
   sessionRouter,
   hubClient,
@@ -313,6 +316,8 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'smart_home':
+      return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });
     case 'vision_watch': {
       if (!visionWatch) return false;
       const { action, durationSec, intervalSec } = cmd;

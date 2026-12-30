@@ -587,7 +587,7 @@ export function createGatewayHttpHandler({
   bindWerewolf,
   unbindWerewolf,
   homework = null,
-  musicPlayer = null, neteaseMusic = null,
+  musicPlayer = null, neteaseMusic = null, homeAssistant = null,
   stage,
   speak,
   setSpeechProvider,
@@ -665,6 +665,7 @@ export function createGatewayHttpHandler({
       return s && isDirectPrivateLanAppBinRequest(r, { publicBaseUrl: pub }) ? createStageSessionCookie(s, { secure: Boolean(r.socket?.encrypted) }) : '';
     };
     if (neteaseMusic && (pathname.startsWith('/stage/netease') || pathname.startsWith('/control/music/netease')) && await neteaseMusic.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, sendStatic, checkControlAuth, checkStageAuth, issueStageLanCookie })) return;
+    if (homeAssistant && pathname.startsWith('/control/smart-home') && await homeAssistant.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
     if (method === 'GET' && pathname === '/stage') {
       const cookie = issueStageLanCookie(req);
       return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml(), cookie ? { 'Set-Cookie': cookie } : null);

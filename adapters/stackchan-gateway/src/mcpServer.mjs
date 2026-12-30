@@ -239,6 +239,36 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'smart_home_list',
+    description: 'List Xiaomi / Home Assistant smart-home devices and sensors (lights, climate, covers, fans, sensors). Marks protected/blocked devices so the agent knows which entities are restricted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        domain: { type: 'string', description: 'Optional HA domain filter (light, climate, cover, fan, switch, sensor, etc.).' },
+        query: { type: 'string', description: 'Optional room or device name substring filter.' },
+        includeSensors: { type: 'boolean', description: 'Include read-only sensors (default true).' },
+        limit: { type: 'number', description: 'Max entities to return (default 50, max 100).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'smart_home_control',
+    description: 'Control safe Home Assistant / Xiaomi smart-home devices (lights, climate, covers, fans, scenes, or explicitly whitelisted switches). High-risk domains (lock, alarm_control_panel, camera) and protected devices (router, modem, dell-7400, fridge) are strictly blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        entityId: { type: 'string', description: 'Exact Home Assistant entity_id (e.g. light.living_room).' },
+        query: { type: 'string', description: 'Fuzzy device name query when entityId is omitted (e.g. 客厅灯).' },
+        domain: { type: 'string', description: 'Optional domain disambiguation when using query.' },
+        action: { type: 'string', description: 'Service action (turn_on, turn_off, toggle, set_temperature, set_hvac_mode, open_cover, close_cover, set_cover_position, set_percentage, etc.).' },
+        params: { type: 'object', description: 'Optional service parameters (brightnessPct, colorTempKelvin, temperature, hvacMode, position, percentage, humidity).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -319,6 +349,16 @@ export function createHttpControlClient({
       return request('GET', `/control/doa${qs ? `?${qs}` : ''}`);
     },
     doaControl: (args = {}) => request('POST', '/control/doa', args),
+    smartHomeList: ({ domain = '', query = '', includeSensors = true, limit } = {}) => {
+      const params = new URLSearchParams();
+      if (domain) params.set('domain', String(domain));
+      if (query) params.set('query', String(query));
+      if (includeSensors === false) params.set('includeSensors', '0');
+      if (limit !== undefined && Number.isFinite(Number(limit))) params.set('limit', String(Math.floor(Number(limit))));
+      const qs = params.toString();
+      return request('GET', `/control/smart-home/devices${qs ? `?${qs}` : ''}`);
+    },
+    smartHomeControl: (args = {}) => request('POST', '/control/smart-home/control', args),
   };
 }
 
@@ -379,6 +419,10 @@ export function createStackChanMcpServer({
         return client.doaStatus(args);
       case 'robot.doa_control':
         return client.doaControl(args);
+      case 'smart_home_list':
+        return client.smartHomeList(args);
+      case 'smart_home_control':
+        return client.smartHomeControl(args);
       default:
         return null;
     }
