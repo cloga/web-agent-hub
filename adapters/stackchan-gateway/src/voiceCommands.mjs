@@ -98,6 +98,7 @@ export function parseLayer1VoiceCommand(transcript, {
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
   homeworkActive = false,
+  werewolfActive = false,
   pendingPowerOffActive = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
@@ -167,7 +168,8 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:请|帮我)?(?:换(?:一个|个)?(?:音色|声音)|下一个音色|切(?:换)?音色|next\s+voice)$/iu.test(cleaned)) {
       return { matched: true, command: 'switch_voice', preference: 'next' };
     }
-    if (/^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)$/iu.test(cleaned)) {
+    if (/^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩|不想玩)\s*(?:狼人杀|游戏|播报|模式)(?:了)?[呀啊吧哦啦。！？!?.]*$/iu.test(cleaned)
+      || (werewolfActive && /^(?:请|帮我)?(?:退出|不玩了|别玩了|不想玩了|结束吧|停了吧)[呀啊吧哦啦。！？!?.]*$/iu.test(cleaned))) {
       return { matched: true, command: 'werewolf_control', action: 'stop' };
     }
     if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {

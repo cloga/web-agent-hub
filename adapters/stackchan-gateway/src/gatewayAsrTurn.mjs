@@ -562,6 +562,7 @@ export function createGatewayAsrTurnHandler({
       const layer1Cmd = parseLayer1VoiceCommand(transcript, {
         sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
         homeworkActive: Boolean(homework?.isActive?.()),
+        werewolfActive: Boolean(werewolf?.isActive?.()),
         pendingPowerOffActive,
       });
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
@@ -597,7 +598,17 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      if (werewolf.isActive() && (werewolf.getState().isHumanTurn || /^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+      const isPreemptingLayer1 = Boolean(
+        layer1Cmd.matched && (
+          (layer1Cmd.command === 'werewolf_control' && layer1Cmd.action === 'stop')
+          || layer1Cmd.command === 'stop_speaking'
+          || (layer1Cmd.command === 'media' && (layer1Cmd.action === 'pause' || layer1Cmd.action === 'skip'))
+          || (layer1Cmd.command === 'listen_mode' && (layer1Cmd.action === 'quiet_lock' || layer1Cmd.action === 'passive'))
+          || layer1Cmd.command === 'set_volume'
+          || layer1Cmd.type === 'power'
+        ),
+      );
+      if (werewolf.isActive() && !isPreemptingLayer1 && (werewolf.getState().isHumanTurn || /^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
         device.pendingPowerOff = null; resetIfOwner();
         logTrace('werewolf_turn', 'werewolf_active');
         const wwRes = await werewolf.handleVoiceInput(transcript);
