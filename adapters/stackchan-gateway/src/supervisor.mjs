@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSupervisorEdgeProxy, probeGatewayHealthz, supportsRollingProxyRelease } from './supervisorProxy.mjs';
-import { buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, persistActiveReleaseFile, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
+import { activateStandbyChildIpc, buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, persistActiveReleaseFile, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
 import { createUpgradeHealthTracker } from './upgradeHealth.mjs';
 import { pollReleaseManifest, resolveTrustedPublicKeys, scheduleDelayedReleasePrune } from './releaseSignature.mjs';
 
@@ -451,38 +451,7 @@ export function createGatewaySupervisor({
     return { ok: true, proc, port: readyRes.port };
   }
 
-  function activateStandbyChild(proc, extraPayload = {}) {
-    if (!proc || typeof proc.send !== 'function') return Promise.resolve({ ok: true });
-    if (proc.exitCode != null || proc.signalCode != null) {
-      return Promise.resolve({ ok: false, error: 'Standby exited before activate' });
-    }
-    const waitMs = Math.max(100, Number(activateTimeoutMs) || 3000);
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (res) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        proc.off?.('message', onMsg);
-        proc.off?.('exit', onExit);
-        resolve(res);
-      };
-      const onMsg = (msg) => {
-        if (msg && typeof msg === 'object' && msg.type === 'gateway_activated') finish({ ok: true });
-      };
-      const onExit = (code, signal) => finish({ ok: false, error: `Standby exited during activate (code=${code}, signal=${signal || 'none'})` });
-      proc.on?.('message', onMsg);
-      proc.once?.('exit', onExit);
-      const timer = setTimeout(() => finish({ ok: false, error: `Standby activate timed out after ${waitMs}ms` }), waitMs);
-      timer.unref?.();
-      if (proc.connected === false) { finish({ ok: false, error: 'activate_ipc_closed' }); return; }
-      try {
-        proc.send({ type: 'activate', ...extraPayload }, (err) => {
-          if (err) finish({ ok: false, error: err?.message || 'activate_ipc_failed' });
-        });
-      } catch (err) { finish({ ok: false, error: err?.message || 'activate_ipc_failed' }); }
-    });
-  }
+  const activateStandbyChild = (proc, extraPayload = {}) => activateStandbyChildIpc(proc, { activateTimeoutMs, extraPayload });
 
   async function checkForUpdate() {
     if (!resolvedManifestUrl) return { ok: false, skipped: true, reason: 'no_manifest_url' };

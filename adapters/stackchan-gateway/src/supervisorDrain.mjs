@@ -615,3 +615,36 @@ export function createGatewayRetirement({
     getState: () => (state ? { ...state } : null),
   };
 }
+
+export function activateStandbyChildIpc(proc, { activateTimeoutMs = 3000, extraPayload = {} } = {}) {
+  if (!proc || typeof proc.send !== 'function') return Promise.resolve({ ok: true });
+  if (proc.exitCode != null || proc.signalCode != null) {
+    return Promise.resolve({ ok: false, error: 'Standby exited before activate' });
+  }
+  const waitMs = Math.max(100, Number(activateTimeoutMs) || 3000);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      proc.off?.('message', onMsg);
+      proc.off?.('exit', onExit);
+      resolve(res);
+    };
+    const onMsg = (msg) => {
+      if (msg && typeof msg === 'object' && msg.type === 'gateway_activated') finish({ ok: true });
+    };
+    const onExit = (code, signal) => finish({ ok: false, error: `Standby exited during activate (code=${code}, signal=${signal || 'none'})` });
+    proc.on?.('message', onMsg);
+    proc.once?.('exit', onExit);
+    const timer = setTimeout(() => finish({ ok: false, error: `Standby activate timed out after ${waitMs}ms` }), waitMs);
+    timer.unref?.();
+    if (proc.connected === false) { finish({ ok: false, error: 'activate_ipc_closed' }); return; }
+    try {
+      proc.send({ type: 'activate', ...extraPayload }, (err) => {
+        if (err) finish({ ok: false, error: err?.message || 'activate_ipc_failed' });
+      });
+    } catch (err) { finish({ ok: false, error: err?.message || 'activate_ipc_failed' }); }
+  });
+}
