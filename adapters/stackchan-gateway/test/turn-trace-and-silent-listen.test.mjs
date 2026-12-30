@@ -67,11 +67,11 @@ test('createListenModeController manages ambient, active window, passive skip, a
   assert.equal(ctrl.getState('dev-1').mode, 'active');
 });
 
-test('createTurnTraceStore persists local 0600 JSONL, compacts beyond cap, and summarizes by decision', async (t) => {
+test('createTurnTraceStore persists local 0600 JSONL with unlimited retention by default and summarizes by decision', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-turn-trace-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const logFile = path.join(tmpDir, 'stackchan-turn-trace.jsonl');
-  const store = createTurnTraceStore({ logFile, maxEntries: 50 });
+  const store = createTurnTraceStore({ logFile });
 
   store.record({
     turnId: 't-1',

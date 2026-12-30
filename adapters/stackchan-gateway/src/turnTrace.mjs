@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_ACTIVE_WINDOW_MS = 60_000;
-export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 5000;
+export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 0; // 0 = unlimited append-only retention (no time or line cap)
 
 const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
 const SILENT_ONLY_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\][\s.。!！?？]*$/iu;
@@ -196,7 +196,8 @@ export function createTurnTraceStore({
   nowImpl = Date.now,
 } = {}) {
   const resolvedLogFile = String(logFile || '').trim();
-  const maxFileEntries = Math.max(50, Math.min(50_000, Math.floor(Number(maxEntries) || DEFAULT_TURN_TRACE_MAX_ENTRIES)));
+  const parsedMax = Number(maxEntries);
+  const maxFileEntries = Number.isFinite(parsedMax) && parsedMax > 0 ? Math.max(50, Math.floor(parsedMax)) : 0;
   const memCap = Math.max(10, Math.min(500, Math.floor(Number(memoryCap) || 100)));
   const recent = [];
   const counts = Object.create(null);
@@ -216,7 +217,7 @@ export function createTurnTraceStore({
       await fs.promises.appendFile(resolvedLogFile, line, { encoding: 'utf8', mode: 0o600 });
       try { await fs.promises.chmod(resolvedLogFile, 0o600); } catch { /* ignore on Windows */ }
       persistedCount += 1;
-      if (persistedCount >= Math.floor(maxFileEntries * 1.25)) {
+      if (maxFileEntries > 0 && persistedCount >= Math.floor(maxFileEntries * 1.25)) {
         const text = await fs.promises.readFile(resolvedLogFile, 'utf8');
         const lines = text.split('\n').filter(Boolean);
         if (lines.length > maxFileEntries) {
