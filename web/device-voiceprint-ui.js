@@ -250,7 +250,9 @@
     return { isOnnx, engineLabel, gatePolicy, minScore, profiles, recentFiltered };
   }
 
-  function renderVoiceprintSection({ diagnostics = null, onCommand = null, onRefresh = null, isBusy = false } = {}) {
+  const voiceprintOpenState = new Map();
+
+  function renderVoiceprintSection({ diagnostics = null, deviceId = '', defaultOpen = false, onCommand = null, onRefresh = null, isBusy = false } = {}) {
     const vp = resolveVoiceprintData(diagnostics);
     const validProfiles = vp.profiles
       .map((p) => ({
@@ -262,6 +264,10 @@
     const policyLabel = POLICY_SPECS.find((p) => p.id === vp.gatePolicy)?.label || '仅标注';
     const section = el('details', 'dt-telemetry dvp-details');
     section.dataset.voiceprintSection = '1';
+    const stateKey = String(deviceId || 'default');
+    const savedOpen = voiceprintOpenState.get(stateKey);
+    section.open = savedOpen !== undefined ? savedOpen : Boolean(defaultOpen);
+    section.addEventListener('toggle', () => { voiceprintOpenState.set(stateKey, section.open); });
 
     const summary = el('summary', 'dt-telemetry-summary', `声纹管理 · ${policyLabel} · ${validProfiles.length} 人`);
     section.appendChild(summary);

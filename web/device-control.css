@@ -728,6 +728,41 @@
 .dvp-filtered-score { font-family: var(--font-mono); font-size: 11px; color: var(--text); font-variant-numeric: tabular-nums; }
 .dvp-filtered-preview { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
 
+.dc-tab-bar {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+  padding: 3px; border-radius: var(--radius-sm); background: var(--surface-muted);
+  border: 1px solid var(--border); min-width: 0; max-width: 100%; box-sizing: border-box;
+}
+.dc-tab-btn {
+  min-height: 32px; min-width: 0; padding: 4px 4px; border: 0; border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent; color: var(--text-muted); font-family: var(--font-sans);
+  font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; box-sizing: border-box;
+}
+.dc-tab-btn:hover { color: var(--text); }
+.dc-tab-btn.is-active {
+  background: var(--surface); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.dc-vol-group {
+  display: flex; flex: 1 1 180px; align-items: center; gap: 6px; min-width: 0; max-width: 100%; flex-wrap: wrap;
+}
+.dc-vol-btn {
+  min-width: 34px; min-height: 32px; padding: 3px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-family: var(--font-sans); font-size: 13px; font-weight: 600; cursor: pointer;
+  flex-shrink: 0; box-sizing: border-box;
+}
+.dc-vol-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.dc-vol-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.dc-vol-mute { margin-left: auto; font-size: 12px; font-weight: 500; }
+.dc-vol-mute.is-active { border-color: var(--danger); color: var(--danger); }
+.dc-vol-val {
+  min-width: 44px; text-align: center; font-family: var(--font-mono); font-size: 12.5px;
+  font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums;
+}
+.dc-vol-val.is-muted { color: var(--danger); }
+
 @media (max-width: 768px) {
   .device-workspace-view { padding: 8px 10px 20px; }
   .device-session-bar { padding: 8px 10px; }
