@@ -2678,8 +2678,15 @@ test('POST /api/decisions/sess_att_<sid>/resolve dismisses stuck session pending
         { workOrderId: 'wo_nhd', roomId: 's_chief_sm', hostId: 'host-a', title: 'Status NHD', status: 'needs_human_decision', updatedAt: nowIso },
         { workOrderId: 'wo_lti_done', roomId: 's_chief_sm', hostId: 'host-a', title: 'Exhausted LTI', status: 'lead_triage_incomplete', verificationStatus: 'lead_triage_incomplete', triageAttempts: 2, maxTriageAttempts: 2, updatedAt: nowIso },
         { workOrderId: 'wo_int_hb', roomId: 's_chief_sm', hostId: 'host-a', title: 'Interrupted HB', status: 'interrupted', escalationTier: 'needs_human_decision', updatedAt: nowIso },
-        // Closed/settled orders that must NOT resurface as deadlocked pending cards
+        // verificationStatus=stopped WITH pendingHumanApproval must remain dismissable (never deadlocked)
+        { workOrderId: 'wo_vstopped_l3_full', roomId: 's_chief_sm', hostId: 'host-a', title: 'L3 Merge PR #801', status: 'completed', verificationStatus: 'stopped', pendingHumanApproval: true, riskTier: 'L3', headSha: fullSha, updatedAt: nowIso },
+        { workOrderId: 'wo_vstopped_l3_short', roomId: 's_chief_sm', hostId: 'host-a', title: 'L3 Merge PR #802', status: 'completed', verificationStatus: 'stopped', pendingHumanApproval: true, riskTier: 'L3', headSha: 'abcdef12', updatedAt: nowIso },
+        { workOrderId: 'wo_vstopped_non_l3', roomId: 's_chief_sm', hostId: 'host-a', title: 'Budget approval', status: 'completed', verificationStatus: 'stopped', pendingHumanApproval: true, escalationMeta: { blockerCategory: 'cost_or_cloud_resource' }, updatedAt: nowIso },
+        // Closed/settled or active in-flight orders that must NOT resurface as deadlocked pending cards
         { workOrderId: 'wo_approved_l3_residual', roomId: 's_chief_sm', hostId: 'host-a', title: 'Approved L3', status: 'completed', headSha: fullSha, approvedHeadSha: fullSha, humanApprovedAt: nowIso, pendingHumanApproval: false, pendingApproval: false, escalationTier: 'needs_human_decision', mergeState: { status: 'awaiting_l3_approval', headSha: fullSha }, updatedAt: nowIso },
+        { workOrderId: 'wo_merged_stale_l3_flag', roomId: 's_chief_sm', hostId: 'host-a', title: 'Merged with stale L3 flag', status: 'completed', verificationStatus: 'verified', pendingHumanApproval: true, riskTier: 'L3', headSha: fullSha, mergeState: { status: 'merged', headSha: fullSha, deliveryKey: '1:0' }, updatedAt: nowIso },
+        { workOrderId: 'wo_merged_stale_nonl3_flag', roomId: 's_chief_sm', hostId: 'host-a', title: 'Merged with stale approval flag', status: 'completed', verificationStatus: 'verified', pendingHumanApproval: true, headSha: fullSha, mergeState: { status: 'merged', headSha: fullSha, deliveryKey: '1:0' }, updatedAt: nowIso },
+        { workOrderId: 'wo_running_rework_l3_residual', roomId: 's_chief_sm', hostId: 'host-a', title: 'Reworking L3 PR #803', status: 'running', headSha: fullSha, mergeState: { status: 'awaiting_l3_approval', headSha: fullSha }, appends: [{ appendId: 'app_rwk', status: 'running' }], updatedAt: nowIso },
         { workOrderId: 'wo_verified_residual_tier', roomId: 's_chief_sm', hostId: 'host-a', title: 'Verified residual tier', status: 'completed', verificationStatus: 'verified', escalationTier: 'needs_human_decision', updatedAt: nowIso },
         { workOrderId: 'wo_blocked_but_verified', roomId: 's_chief_sm', hostId: 'host-a', title: 'Blocked but verified', status: 'blocked', verificationStatus: 'verified', updatedAt: nowIso },
         { workOrderId: 'wo_blocked_but_merged', roomId: 's_chief_sm', hostId: 'host-a', title: 'Blocked but merged', status: 'blocked', verificationStatus: 'merged_externally', headSha: fullSha, mergeState: { status: 'merged', headSha: fullSha, deliveryKey: '1:0' }, updatedAt: nowIso },
@@ -2690,14 +2697,17 @@ test('POST /api/decisions/sess_att_<sid>/resolve dismisses stuck session pending
   const smDerived = await collectDerivedPendingDecisions(stateMachineStore, ownerMember);
   assert.deepEqual(
     smDerived.map((d) => d.workOrderId).sort(),
-    ['wo_int_hb', 'wo_lti_done', 'wo_nhd'],
-    'only genuinely open human-attention orders should surface; closed/approved/verified/merged/triaging orders must not deadlock',
+    ['wo_int_hb', 'wo_lti_done', 'wo_nhd', 'wo_vstopped_l3_full', 'wo_vstopped_l3_short', 'wo_vstopped_non_l3'],
+    'only genuinely open human-attention orders should surface; closed/approved/verified/merged/triaging/running-rework orders must not deadlock',
   );
   for (const d of smDerived) {
     assert.equal(d.readOnlyActions, false, `${d.workOrderId} must not be readOnlyActions`);
-    assert.equal(d.actionTarget?.kind, 'work_order_decision');
     assert.equal(d.actionTarget?.canResolve, true, `${d.workOrderId} must expose canResolve=true`);
   }
+  assert.equal(smDerived.find((d) => d.workOrderId === 'wo_vstopped_l3_full').actionTarget.kind, 'work_order_l3');
+  assert.equal(smDerived.find((d) => d.workOrderId === 'wo_vstopped_l3_short').actionTarget.kind, 'work_order_l3');
+  assert.deepEqual(smDerived.find((d) => d.workOrderId === 'wo_vstopped_l3_short').options, []);
+  assert.equal(smDerived.find((d) => d.workOrderId === 'wo_vstopped_non_l3').actionTarget.kind, 'work_order_decision');
 });
 
 

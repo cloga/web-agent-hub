@@ -629,9 +629,9 @@ function isResolvableWorkOrderStatus(status) {
 
 function isResolvableAttentionOrder(order, projected = order) {
   if (!order || isInternalWorkOrder(order) || isRetiredWorkOrder(projected)) return false;
-  if (order.humanResolvedAt || isStopped(order)) return false;
+  if (order.humanResolvedAt) return false;
   if (classifyWorkOrder(projected) === 'needs_decision') return true;
-  if (isHumanBoundaryClosed(projected)) return false;
+  if (isStopped(order) || isHumanBoundaryClosed(projected)) return false;
   if (hasPendingHumanApproval(order)) return true;
   if ([order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) return false;
   const st = String(order.status || '').trim().toLowerCase();

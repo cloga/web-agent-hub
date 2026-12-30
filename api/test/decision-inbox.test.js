@@ -1824,5 +1824,49 @@ test('action=resolve closes non-needs_decision blocked/escalated/waiting orders 
   );
   assert.equal(approvedRes.status, 409);
   assert.equal(approvedRes.jsonBody.code, 'DECISION_NOT_REQUIRED');
+
+  // 7. Stopped orders WITH pendingHumanApproval (emergency stop / verificationStatus=stopped) remain resolvable (200) and clear approval flags;
+  //    stopped orders WITHOUT pending approval stay rejected (409 DECISION_NOT_REQUIRED)
+  for (const [woId, patch] of [
+    ['wo_stopped_with_approval', { status: 'stopped', stoppedAt: new Date().toISOString(), verificationStatus: 'stopped', pendingHumanApproval: true }],
+    ['wo_verif_stopped_with_approval', { status: 'completed', verificationStatus: 'stopped', pendingHumanApproval: true }],
+  ]) {
+    const created = await f.store.createWorkOrder('sm', {
+      workOrderId: woId,
+      title: `Stopped approval ${woId}`,
+      targetHostIds: ['worker'],
+      nodes: { worker: { hostId: 'worker', status: 'completed' } },
+      configSnapshot: f.order.configSnapshot,
+      ...patch,
+    });
+    assert.equal(classifyWorkOrder(created), 'needs_decision');
+    const res = await f.decide(
+      f.payload('resolve', { expectedUpdatedAt: created.updatedAt, idempotencyKey: `resolve_${woId}_1`, note: '' }),
+      undefined,
+      woId,
+    );
+    assert.equal(res.status, 200, `${woId}: ${JSON.stringify(res.jsonBody)}`);
+    const saved = await f.store.getWorkOrder('sm', woId);
+    assert.ok(saved.humanResolvedAt);
+    assert.equal(saved.pendingHumanApproval, false);
+    assert.equal(classifyWorkOrder(saved), 'completed_digest');
+  }
+  const stoppedPlain = await f.store.createWorkOrder('sm', {
+    workOrderId: 'wo_stopped_plain',
+    title: 'Stopped without pending approval',
+    status: 'stopped',
+    stoppedAt: new Date().toISOString(),
+    verificationStatus: 'stopped',
+    targetHostIds: ['worker'],
+    nodes: { worker: { hostId: 'worker', status: 'completed' } },
+    configSnapshot: f.order.configSnapshot,
+  });
+  const stoppedPlainRes = await f.decide(
+    f.payload('resolve', { expectedUpdatedAt: stoppedPlain.updatedAt, idempotencyKey: 'reject_stopped_plain_1', note: '' }),
+    undefined,
+    'wo_stopped_plain',
+  );
+  assert.equal(stoppedPlainRes.status, 409);
+  assert.equal(stoppedPlainRes.jsonBody.code, 'DECISION_NOT_REQUIRED');
 });
 

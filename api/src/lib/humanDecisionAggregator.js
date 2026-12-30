@@ -5,7 +5,7 @@ const {
   canMemberAccessSession,
 } = require('./auth');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
-const { hasHumanBoundary, hasPendingHumanApproval, isRetiredWorkOrder } = require('./humanBoundaryGate');
+const { hasHumanBoundary, hasPendingHumanApproval, isHumanBoundaryClosed, isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { PROJECT_COORDINATOR_ROLE, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
@@ -40,7 +40,7 @@ const WORK_ORDER_L3_OPTIONS = Object.freeze([
 ]);
 
 function hasPendingWorkOrderApproval(wo) {
-  return hasPendingHumanApproval(wo);
+  return Boolean(wo && !isHumanBoundaryClosed(wo) && hasPendingHumanApproval(wo));
 }
 
 function hasExplicitL3Signal(wo, signalText = '') {
@@ -53,7 +53,7 @@ function hasExplicitL3Signal(wo, signalText = '') {
 }
 
 function isAwaitingL3MergeApproval(wo, signalText = '') {
-  if (!hasPendingHumanApproval(wo)) return false;
+  if (!hasPendingWorkOrderApproval(wo)) return false;
   return Boolean(
     wo?.mergeState?.status === 'awaiting_l3_approval'
     || hasExplicitL3Signal(wo, signalText),
@@ -488,7 +488,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
 
   const hasLive = hasLiveWork(wo);
   const inDecisionBucket = classifyWorkOrder(wo) === 'needs_decision';
-  const needsHuman = pendingApproval || inDecisionBucket || (!hasLive && isResolvableAttentionOrder(wo, wo));
+  const needsHuman = !hasLive && (pendingApproval || inDecisionBucket || isResolvableAttentionOrder(wo, wo));
   if (!needsHuman) return [];
 
   const explicitL3Signal = `${woTitle} ${wo.failureReason || ''} ${wo.blockedReason || ''}`;
