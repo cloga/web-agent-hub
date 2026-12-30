@@ -467,11 +467,16 @@ export async function executeLayer1VoiceCommand(cmd, {
         if (typeof listenMode?.enterQuietLock === 'function') listenMode.enterQuietLock(device?.id, 'quiet_lock');
         else listenMode?.enterPassive?.(device?.id, 'quiet_lock', { quietUntilWake: true });
         ambientGate?.recordQuietLock?.(device?.id);
+        const quietBubble = '已静音旁听 · 叫小智唤醒';
         if (isContinuousListen(device?.mode) && device?.conn?.readyState === 'open' && typeof resumeAutoListening === 'function') {
-          resumeAutoListening(device);
+          resumeAutoListening(device, { feedbackState: 'passive' });
+        } else if (typeof hardwareCtrl?.setFeedbackState === 'function') {
+          hardwareCtrl.setFeedbackState(device, 'passive');
         } else {
           toIdle();
         }
+        hardwareCtrl?.showScreenBubble?.(device, quietBubble);
+        stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: quietBubble, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
         return true;
       }
       if (cmd.action === 'passive') {

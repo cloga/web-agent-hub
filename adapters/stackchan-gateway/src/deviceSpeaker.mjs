@@ -11,6 +11,8 @@ const LED_STATES = Object.freeze({
   idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
   standby: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
   listening: Object.freeze({ red: 0, green: 110, blue: 168, emotion: 'curious' }),
+  silent: Object.freeze({ red: 28, green: 52, blue: 92, emotion: 'neutral' }),
+  passive: Object.freeze({ red: 56, green: 28, blue: 92, emotion: 'neutral' }),
   speaking: Object.freeze({ red: 0, green: 155, blue: 56, emotion: 'happy' }),
   error: Object.freeze({ red: 168, green: 16, blue: 16, emotion: 'sad' }),
 });
@@ -291,6 +293,12 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     initMcp,
     syncDevice,
     setFeedbackState,
+    showScreenBubble(device, text) {
+      const clean = String(text || '').trim().slice(0, 80);
+      if (!clean || !device || device?.conn?.readyState !== 'open') return false;
+      device.conn.sendJson(buildTtsState('sentence_start', clean));
+      return true;
+    },
     stopPulse,
     stopAllPulses,
     requestMcpPhoto(device, question = '') {
