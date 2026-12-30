@@ -1,5 +1,7 @@
 'use strict';
 
+const { MOBILE_ROBOT_COMMAND_ACTIONS, sanitizeMobileRobotCommand } = require('./deviceCapabilities');
+
 function sanitizeVolume(raw) {
   if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
   const value = Number(raw);
@@ -311,6 +313,9 @@ function createCommandPayloadSanitizer({
         out.target = effectiveTarget;
         if (effectiveNewName) out.newName = effectiveNewName;
       }
+    }
+    if (MOBILE_ROBOT_COMMAND_ACTIONS.includes(action)) {
+      return sanitizeMobileRobotCommand(action, out, rawPayload);
     }
     return { ok: true, payload: out };
   };
