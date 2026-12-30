@@ -1,5 +1,6 @@
 import os from 'node:os';
 import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
+import { sanitizeUpgradeHealthSnapshot } from './upgradeHealth.mjs';
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
@@ -59,6 +60,8 @@ export function buildUpdateStatusSnapshot(raw) {
     const cleanRolling = sanitizeRollingUpdateSnapshot(raw.rollingUpdate);
     if (cleanRolling) out.rollingUpdate = cleanRolling;
   }
+  const cleanUpgradeHealth = sanitizeUpgradeHealthSnapshot(raw.upgradeHealth);
+  if (cleanUpgradeHealth) out.upgradeHealth = cleanUpgradeHealth;
   return Object.keys(out).length > 0 ? out : null;
 }
 

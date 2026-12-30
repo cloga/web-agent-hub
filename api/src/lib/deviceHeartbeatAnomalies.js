@@ -1,6 +1,7 @@
 'use strict';
 
 const { isStackChanKind } = require('./deviceRelayProjection');
+const { sanitizeUpgradeHealth } = require('./upgradeHealth');
 
 const ASR_DEGRADED_THRESHOLD = 3;
 
@@ -113,6 +114,8 @@ function sanitizeUpdateStatus(raw) {
   if (raw.lastUpdatedAt !== undefined && raw.lastUpdatedAt !== null) out.lastUpdatedAt = sanitizeIso(String(raw.lastUpdatedAt));
   const rollingUpdate = sanitizeRollingUpdate(raw.rollingUpdate);
   if (rollingUpdate) out.rollingUpdate = rollingUpdate;
+  const upgradeHealth = sanitizeUpgradeHealth(raw.upgradeHealth);
+  if (upgradeHealth) out.upgradeHealth = upgradeHealth;
   return Object.keys(out).length ? out : null;
 }
 

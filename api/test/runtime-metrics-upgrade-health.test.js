@@ -434,6 +434,50 @@ test('End-to-end Hub heartbeat -> /api/hosts/telemetry -> /api/fleet/health -> O
   assert.equal(ringAfterDelta.histograms.wopened.count, 2);
   assert.equal(ringAfterDelta.histograms.firstDown.count, 2);
   assert.equal(ringAfterDelta.totals.wsReconnects, 1);
+
+  // 6. Regression (P1 #5): repeated identical heartbeats WITHOUT bootId MUST NOT double-count histograms or wsReconnects
+  const noBootRing = createRuntimeMetricsRing();
+  const noBootSnap = {
+    wopened: { buckets: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0], count: 1, sumMs: 25 },
+    firstDown: { buckets: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0], count: 1, sumMs: 80 },
+    wsOpenedCount: 1,
+    wsReconnectCount: 1,
+  };
+  for (let i = 0; i < 3; i += 1) {
+    noBootRing.recordHeartbeat({ hostId: 'h-noboot', adapterType: 'stackchan-gateway', transportMetrics: noBootSnap });
+  }
+  const nbSummary = noBootRing.snapshot();
+  assert.equal(nbSummary.histograms.wopened.count, 1, 'omitted bootId must not double-count wopened');
+  assert.equal(nbSummary.histograms.firstDown.count, 1, 'omitted bootId must not double-count firstDown');
+  assert.equal(nbSummary.totals.wsReconnects, 1, 'omitted bootId must not double-count wsReconnects');
+
+  // 7. Regression (P1 #3): StackChan device heartbeat preserves updateStatus.upgradeHealth & feeds ring under adapter="stackchan"
+  const { handlePostDeviceHeartbeat } = require('../src/functions/devices');
+  const devHbRes = await handlePostDeviceHeartbeat(makeReq({
+    headers: { 'x-hub-host-token': 'tok-cop', 'x-hub-host-id': 'h-cop' },
+    body: {
+      deviceId: 'sc-gw-1',
+      displayName: 'StackChan GW',
+      kind: 'stackchan',
+      updateStatus: {
+        state: 'updated',
+        currentSha: 'c'.repeat(64),
+        upgradeHealth: {
+          attemptId: 'upg_sc_1',
+          fromVersion: '0.3.1',
+          toVersion: '0.3.2',
+          stage: 'commit',
+          outcome: 'committed',
+          committedAt: new Date().toISOString(),
+        },
+      },
+    },
+  }));
+  assert.equal(devHbRes.status, 200);
+  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.stage, 'commit');
+  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.outcome, 'committed');
+  const promAfterSc = formatPrometheusMetrics({ ringSnapshot: getHubRuntimeMetricsRing().snapshot() });
+  assert.match(promAfterSc, /wah_upgrade_stage_transitions_total\{adapter="stackchan",stage="commit",outcome="committed",error_code="NONE"\} 1/);
 });
 
 test('WebAgentHubBridge captures wopened/firstDown histograms on WS lifecycle and emits transportMetrics in heartbeat', async (t) => {
@@ -571,13 +615,93 @@ test('DshHotUpdater emits staged upgradeHealth transitions (blocked, restored, a
   assert.equal(updater.upgradeHealth.getSnapshot().outcome, 'blocked');
   assert.equal(updater.upgradeHealth.getSnapshot().errorCode, 'INCOMPATIBLE_SHELL');
 
-  // 3. Broken import triggers rollback -> outcome=restored (not committed)
+  // 3. Broken import with EACCES triggers rollback -> preserves attemptId, versions, history, and exact stage=apply + errorCode=EACCES (P1 #2)
   currentRel = makeRelease('0.2.151');
   failImport = true;
   const rbRes = await updater.checkForUpdate({ force: true });
   assert.equal(rbRes.rolledBack, true);
   const restored = updater.upgradeHealth.getSnapshot();
   assert.equal(restored.outcome, 'restored');
+  assert.equal(restored.stage, 'apply');
+  assert.equal(restored.errorCode, 'EACCES');
+  assert.equal(restored.toVersion, '0.2.151');
   assert.equal(restored.committedAt, null);
   assert.ok(restored.restoredAt);
+  assert.ok(restored.history.some((h) => h.stage === 'apply' && h.outcome === 'blocked' && h.errorCode === 'EACCES'));
+
+  // 4. Regression (P1 #4): After a committed upgrade, transient HTTP 503 manifest fetch error MUST NOT clobber committed state
+  failImport = false;
+  currentRel = makeRelease('0.2.152');
+  const okRes2 = await updater.checkForUpdate({ force: true });
+  assert.equal(okRes2.updated, true);
+  await new Promise((r) => setTimeout(r, 170));
+  assert.equal(updater.upgradeHealth.getSnapshot().outcome, 'committed');
+  const prevAttemptId = updater.upgradeHealth.getSnapshot().attemptId;
+  updater.fetchImpl = async () => ({ ok: false, status: 503, async json() { return {}; } });
+  const errPoll = await updater.checkForUpdate({ force: true });
+  assert.equal(errPoll.reason, 'error');
+  assert.equal(updater.upgradeHealth.getSnapshot().outcome, 'committed', 'manifest poll 503 must not clobber prior committed upgrade');
+  assert.equal(updater.upgradeHealth.getSnapshot().attemptId, prevAttemptId);
+});
+
+test('CopilotWorkerSupervisor does not falsely commit deferred old release on respawn (P1 #1)', async (t) => {
+  const EventEmitter = require('node:events');
+  const { CopilotWorkerSupervisor } = await import(
+    pathToFileURL(path.resolve(__dirname, '../../adapters/copilot-worker/src/supervisor.mjs')).href
+  );
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-cop-uh-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const oldReleaseDir = path.join(tmpDir, 'releases', 'v0.2.150-aaaaaaaa');
+  fs.mkdirSync(oldReleaseDir, { recursive: true });
+  fs.writeFileSync(path.join(oldReleaseDir, 'worker.mjs'), '// stub', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'current.json'), JSON.stringify({
+    activeReleaseDir: oldReleaseDir,
+    version: '0.2.150',
+    sha256: 'a'.repeat(64),
+    entry: 'worker.mjs',
+  }), 'utf8');
+
+  const spawned = [];
+  const sup = new CopilotWorkerSupervisor({
+    updateMode: 'http',
+    runtimeDir: tmpDir,
+    manifestUrl: 'https://hub.example.test/releases/copilot-worker/manifest.json',
+    autoUpdate: true,
+    byTurnDrain: false,
+    rollbackWindowMs: 50,
+    restartBaseDelayMs: 10,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() { return { version: '0.2.155', sha256: 'b'.repeat(64), bundleUrl: 'bundle.bin' }; },
+    }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.connected = true;
+      child.send = (msg) => {
+        if (msg?.type === 'status') {
+          queueMicrotask(() => child.emit('message', { type: 'status', activeTurns: 1, queuedTurns: 0, sessionIds: ['s_1'], turns: [{ sessionId: 's_1', idleMs: 0 }] }));
+        }
+      };
+      child.kill = () => { child.connected = false; child.emit('exit', 0, null); };
+      spawned.push(child);
+      return child;
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  t.after(() => sup.stop());
+
+  sup.restartBaseDelayMs = 15;
+  sup._spawnWorker();
+  const deferred = await sup.checkForUpdate();
+  assert.equal(deferred.status, 'deferred');
+  assert.equal(sup.upgradeHealth.getSnapshot().outcome, 'deferred');
+
+  // Old worker exits and respawns -> MUST NOT commit old release as v0.2.155 or v0.2.150
+  spawned[0].emit('exit', 1, null);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(spawned.length >= 2, 'old worker should have respawned');
+  assert.equal(sup.upgradeHealth.getSnapshot().outcome, 'deferred', 'respawning old release must never mark deferred upgrade committed');
+  assert.equal(sup.upgradeHealth.getSnapshot().committedAt, null);
 });

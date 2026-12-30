@@ -70,6 +70,50 @@ function cleanErrorCode(value) {
   return ERROR_CODE_SET.has(upper) && upper !== 'NONE' ? upper : null;
 }
 
+function cleanIso(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export function sanitizeUpgradeHealthSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const stage = STAGE_SET.has(raw.stage) ? raw.stage : null;
+  const outcome = OUTCOME_SET.has(raw.outcome) ? raw.outcome : null;
+  if (!stage || !outcome) return null;
+  const attemptId = typeof raw.attemptId === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(raw.attemptId.trim()) ? raw.attemptId.trim() : '';
+  const errorCode = cleanErrorCode(raw.errorCode);
+  const updatedAt = cleanIso(raw.updatedAt);
+  const history = Array.isArray(raw.history)
+    ? raw.history.filter((e) => e && STAGE_SET.has(e.stage) && OUTCOME_SET.has(e.outcome)).slice(-MAX_HISTORY_ITEMS).map((e) => ({
+      stage: e.stage,
+      outcome: e.outcome,
+      ...(typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? { durationMs: Math.round(e.durationMs) } : {}),
+      ...(cleanErrorCode(e.errorCode) ? { errorCode: cleanErrorCode(e.errorCode) } : {}),
+      ...(cleanIso(e.at) ? { at: cleanIso(e.at) } : {}),
+    }))
+    : [];
+  return {
+    ...(attemptId ? { attemptId } : {}),
+    trigger: raw.trigger === 'manual' ? 'manual' : 'automatic',
+    ...(cleanVersion(raw.fromVersion) ? { fromVersion: cleanVersion(raw.fromVersion) } : {}),
+    ...(cleanVersion(raw.toVersion) ? { toVersion: cleanVersion(raw.toVersion) } : {}),
+    ...(cleanSha(raw.fromSha) ? { fromSha: cleanSha(raw.fromSha) } : {}),
+    ...(cleanSha(raw.toSha) ? { toSha: cleanSha(raw.toSha) } : {}),
+    stage,
+    outcome,
+    ...(errorCode ? { errorCode } : {}),
+    ...(cleanIso(raw.startedAt) ? { startedAt: cleanIso(raw.startedAt) } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    ...(cleanIso(raw.stageStartedAt) ? { stageStartedAt: cleanIso(raw.stageStartedAt) } : {}),
+    ...(typeof raw.stageDurationMs === 'number' && Number.isFinite(raw.stageDurationMs) && raw.stageDurationMs >= 0 ? { stageDurationMs: Math.round(raw.stageDurationMs) } : {}),
+    ...(typeof raw.totalDurationMs === 'number' && Number.isFinite(raw.totalDurationMs) && raw.totalDurationMs >= 0 ? { totalDurationMs: Math.round(raw.totalDurationMs) } : {}),
+    committedAt: stage === 'commit' && outcome === 'committed' ? (cleanIso(raw.committedAt) || updatedAt) : null,
+    restoredAt: outcome === 'restored' ? (cleanIso(raw.restoredAt) || updatedAt) : null,
+    ...(history.length ? { history } : {}),
+  };
+}
+
 export function classifyUpgradeError(err) {
   const rawCode = String(err?.code || '').trim().toUpperCase();
   if (rawCode === 'EACCES' || rawCode === 'EPERM') return { outcome: 'blocked', errorCode: rawCode };
@@ -85,10 +129,10 @@ export function classifyUpgradeError(err) {
   if (/healthz?|warmup timed out/i.test(msg)) return { outcome: 'failed', errorCode: 'HEALTH_TIMEOUT' };
   if (/exited|crash/i.test(msg)) return { outcome: 'failed', errorCode: 'EARLY_EXIT' };
   if (/shell|minShellVersion/i.test(msg)) return { outcome: 'blocked', errorCode: 'INCOMPATIBLE_SHELL' };
-  if (/manifest/i.test(msg)) return { outcome: 'failed', errorCode: 'MANIFEST_INVALID' };
   if (/http\s+\d{3}/i.test(msg)) return { outcome: 'failed', errorCode: 'HTTP_ERROR' };
-  if (/ipc|activate_ipc/i.test(msg)) return { outcome: 'failed', errorCode: 'IPC_FAILED' };
   if (/timed?\s*out|timeout|aborted/i.test(msg)) return { outcome: 'failed', errorCode: 'ETIMEDOUT' };
+  if (/manifest/i.test(msg)) return { outcome: 'failed', errorCode: 'MANIFEST_INVALID' };
+  if (/ipc|activate_ipc/i.test(msg)) return { outcome: 'failed', errorCode: 'IPC_FAILED' };
   return { outcome: 'failed', errorCode: 'UNKNOWN' };
 }
 
@@ -175,9 +219,11 @@ export function createUpgradeHealthTracker({ statePath = '', now = Date.now } = 
     return state.attemptId;
   }
 
-  function recordStage(stage, outcome = 'in_progress', { errorCode = null, toVersion = '', toSha = '' } = {}) {
+  function recordStage(stage, outcome = 'in_progress', { errorCode = null, toVersion = '', toSha = '', allowTerminalTransition = false } = {}) {
     if (!STAGE_SET.has(stage) || !OUTCOME_SET.has(outcome)) return null;
-    ensureAttempt({ toVersion, toSha, stage });
+    if (!allowTerminalTransition || !state || state.outcome === 'committed') {
+      ensureAttempt({ toVersion, toSha, stage });
+    }
     const ts = Number(now());
     const iso = new Date(ts).toISOString();
     const prevStageStartMs = Date.parse(state.stageStartedAt || state.startedAt);
@@ -226,14 +272,48 @@ export function createUpgradeHealthTracker({ statePath = '', now = Date.now } = 
   function recordRollback({ stage = 'health', errorCode = 'EARLY_EXIT', restoredVersion = '' } = {}) {
     const validStage = STAGE_SET.has(stage) ? stage : 'health';
     const cleanCode = cleanErrorCode(errorCode) || 'UNKNOWN';
-    if (!state) {
+    if (!state || state.outcome === 'committed') {
       beginAttempt({ fromVersion: restoredVersion, stage: validStage });
     }
-    return recordStage(validStage, 'restored', { errorCode: cleanCode });
+    return recordStage(validStage, 'restored', { errorCode: cleanCode, allowTerminalTransition: true });
   }
 
   function hasPendingAttempt() {
     return Boolean(state && !TERMINAL_OUTCOMES.has(state.outcome));
+  }
+
+  const ACTIVATION_STAGES = new Set(['apply', 'handoff', 'activate', 'health']);
+  function isReadyForActivation(targetSha = '') {
+    if (!hasPendingAttempt() || !ACTIVATION_STAGES.has(state.stage)) return false;
+    const targetPrefix = cleanSha(targetSha);
+    if (state.toSha && targetPrefix && state.toSha !== targetPrefix) return false;
+    return true;
+  }
+
+  let commitTimer = null;
+
+  function clearCommitWindow() {
+    if (commitTimer) {
+      clearTimeout(commitTimer);
+      commitTimer = null;
+    }
+  }
+
+  function armCommitWindow({ delayMs, targetVersion = '', targetSha = '', isStillActive, onCommitted } = {}) {
+    clearCommitWindow();
+    if (!isReadyForActivation(targetSha)) return false;
+    recordStage('activate', 'succeeded', { toVersion: targetVersion, toSha: targetSha });
+    recordStage('health', 'in_progress');
+    commitTimer = setTimeout(() => {
+      commitTimer = null;
+      if (typeof isStillActive === 'function' && !isStillActive()) return;
+      recordStage('health', 'succeeded');
+      recordStage('register', 'succeeded');
+      recordStage('commit', 'committed');
+      try { onCommitted?.(getSnapshot()); } catch {}
+    }, Math.max(0, Number(delayMs) || 0));
+    commitTimer.unref?.();
+    return true;
   }
 
   function getSnapshot() {
@@ -251,6 +331,9 @@ export function createUpgradeHealthTracker({ statePath = '', now = Date.now } = 
     recordError,
     recordRollback,
     hasPendingAttempt,
+    isReadyForActivation,
+    armCommitWindow,
+    clearCommitWindow,
     getSnapshot,
   };
 }

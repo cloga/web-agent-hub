@@ -123,7 +123,7 @@ function sanitizeUpgradeHealth(raw) {
   const stageStartedAt = sanitizeIso(raw.stageStartedAt);
   const stageDurationMs = sanitizeDurationMs(raw.stageDurationMs);
   const totalDurationMs = sanitizeDurationMs(raw.totalDurationMs);
-  const committedAt = outcome === 'committed' ? (sanitizeIso(raw.committedAt) || updatedAt) : null;
+  const committedAt = stage === 'commit' && outcome === 'committed' ? (sanitizeIso(raw.committedAt) || updatedAt) : null;
   const restoredAt = outcome === 'restored' ? (sanitizeIso(raw.restoredAt) || updatedAt) : null;
   const history = Array.isArray(raw.history)
     ? raw.history.map(sanitizeHistoryEntry).filter(Boolean).slice(-MAX_HISTORY_ITEMS)

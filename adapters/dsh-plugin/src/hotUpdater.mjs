@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
-import { createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
+import { classifyUpgradeError, createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 export const DEFAULT_RUNTIME_DIR = path.join(os.homedir(), '.dsh', 'web-agent-hub-runtime');
 export const DSH_PLUGIN_MANIFEST_FORMAT = 'web-agent-hub-dsh-plugin-manifest-v1';
 export const DSH_PLUGIN_BUNDLE_FORMAT = 'web-agent-hub-dsh-plugin-bundle-v1';
@@ -512,26 +512,34 @@ export class DshHotUpdater {
     }
   }
 
+  _armUpgradeCommitTimer(runtime) {
+    if (this._upgradeCommitTimer) clearTimeout(this._upgradeCommitTimer);
+    this._upgradeCommitTimer = setTimeout(() => {
+      this._upgradeCommitTimer = null;
+      if (this.stopped || this.currentRuntime !== runtime) return;
+      this.upgradeHealth.recordStage('health', 'succeeded');
+      this.upgradeHealth.recordStage('register', 'succeeded');
+      this.upgradeHealth.recordStage('commit', 'committed');
+    }, this.rollbackWindowMs);
+    this._upgradeCommitTimer.unref?.();
+  }
+
   async _bootExternalOrFallback(ptr) {
     if (this.stopped) return;
     try {
-      await this._startExternalRelease({
-        releaseDir: ptr.activeReleaseDir,
-        entryRel: ptr.entry,
-        version: ptr.version,
-        sha256: ptr.sha256,
-      });
+      await this._startExternalRelease({ releaseDir: ptr.activeReleaseDir, entryRel: ptr.entry, version: ptr.version, sha256: ptr.sha256 });
+      if (this.upgradeHealth.isReadyForActivation(ptr.sha256)) {
+        this.upgradeHealth.recordStage('activate', 'succeeded', { toVersion: ptr.version, toSha: ptr.sha256 });
+        this.upgradeHealth.recordStage('health', 'in_progress');
+        this._armUpgradeCommitTimer(this.currentRuntime);
+      }
     } catch (err) {
-      this.logger.error?.(
-        `[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`,
-        err?.message || err,
-      );
+      this.logger.error?.(`[dsh-hot-updater] failed to load cached release v${ptr.version || '?'}; falling back to built-in baseline:`, err?.message || err);
       this._recordFailedSha(ptr.sha256);
+      this.upgradeHealth.recordRollback({ stage: 'activate', errorCode: classifyUpgradeError(err).errorCode, restoredVersion: this.shellVersion });
       this.updateStatus.lastResult = 'rolled-back';
       this.updateStatus.lastError = `启动缓存版本 v${ptr.version || '?'} 失败，已回退到内置基线 v${this.shellVersion}`;
-      if (!this.stopped) {
-        this._startBaselineSync();
-      }
+      if (!this.stopped) this._startBaselineSync();
     }
   }
 
@@ -565,6 +573,7 @@ export class DshHotUpdater {
     }
     if (this.checkingUpdate) return { updated: false, reason: 'already-checking' };
     this.checkingUpdate = true;
+    this._activeUpgradeStage = 'check'; this._attemptStartedInCheck = false;
 
     try {
       this.updateStatus.lastCheckedAt = new Date().toISOString();
@@ -614,6 +623,7 @@ export class DshHotUpdater {
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
       }
 
+      this._attemptStartedInCheck = true;
       this.upgradeHealth.beginAttempt({ fromVersion: this.activeVersion, toVersion: remoteVersion, fromSha: this.activeSha256, toSha: remoteSha, trigger: force ? 'manual' : 'automatic', stage: 'download' });
       this._activeUpgradeStage = 'download';
       const bundleUrl = resolveBundleUrl(this.manifestUrl, manifest.bundlePath || manifest.bundleUrl);
@@ -637,7 +647,7 @@ export class DshHotUpdater {
       }
       return await this.applyPendingUpdate();
     } catch (err) {
-      this.upgradeHealth.recordError(this._activeUpgradeStage || 'check', err);
+      if (this._attemptStartedInCheck) this.upgradeHealth.recordError(this._activeUpgradeStage || 'check', err);
       this.updateStatus.lastResult = 'error';
       this.updateStatus.lastError = String(err && err.message ? err.message : err).slice(0, 240);
       this.logger.warn?.('[dsh-hot-updater] update check failed:', this.updateStatus.lastError);
@@ -752,16 +762,7 @@ export class DshHotUpdater {
       this.upgradeHealth.recordStage('apply', 'succeeded');
       this.upgradeHealth.recordStage('activate', 'succeeded');
       this.upgradeHealth.recordStage('health', 'in_progress');
-      const appliedRt = this.currentRuntime;
-      if (this._upgradeCommitTimer) clearTimeout(this._upgradeCommitTimer);
-      this._upgradeCommitTimer = setTimeout(() => {
-        this._upgradeCommitTimer = null;
-        if (this.stopped || this.currentRuntime !== appliedRt) return;
-        this.upgradeHealth.recordStage('health', 'succeeded');
-        this.upgradeHealth.recordStage('register', 'succeeded');
-        this.upgradeHealth.recordStage('commit', 'committed');
-      }, this.rollbackWindowMs);
-      this._upgradeCommitTimer.unref?.();
+      this._armUpgradeCommitTimer(this.currentRuntime);
 
       this.updateStatus.lastResult = drained ? 'updated-draining' : 'updated';
       this.updateStatus.lastError = '';
@@ -770,9 +771,10 @@ export class DshHotUpdater {
     } catch (err) {
       this.pendingUpdate = null; this._clearIdlePoll(); this._recordFailedSha(candidate.sha256);
       const errMsg = String(err && err.message ? err.message : err);
+      const classified = classifyUpgradeError(err);
       this.upgradeHealth.recordError('apply', err);
       this.logger.error?.(`[dsh-hot-updater] hot-swap to v${candidate.version} failed; rolling back:`, errMsg);
-      await this._restorePreviousOrBaseline(prevState, candidate.version, errMsg);
+      await this._restorePreviousOrBaseline(prevState, candidate.version, errMsg, { stage: 'apply', errorCode: classified.errorCode });
       return { updated: false, rolledBack: true, reason: 'rollback', error: errMsg };
     } finally {
       this.swapping = false;
@@ -802,7 +804,7 @@ export class DshHotUpdater {
     }
   }
 
-  async _restorePreviousOrBaseline(prevState, failedVersion, reason) {
+  async _restorePreviousOrBaseline(prevState, failedVersion, reason, { stage = 'health', errorCode = 'EARLY_EXIT' } = {}) {
     if (this.stopped) return;
     if (
       prevState &&
@@ -826,7 +828,7 @@ export class DshHotUpdater {
           entry: prevState.entryRel,
           rolledBackFrom: failedVersion || '',
         });
-        this.upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: prevState.version });
+        this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: prevState.version });
         this.updateStatus.lastResult = 'rolled-back';
         this.updateStatus.lastError = `新版本 v${failedVersion || '?'} 启动失败（${String(reason || '').slice(0, 80)}），已回滚到 v${prevState.version}`;
         return;
@@ -834,7 +836,7 @@ export class DshHotUpdater {
     }
     if (!this.currentRuntime || (this.currentRuntime.bridge && this.currentRuntime.bridge.stopped)) this._startBaselineSync();
     try { this._writePointer({ version: this.shellVersion, sha256: '', activeReleaseDir: '', entry: '', rolledBackFrom: failedVersion || '' }); } catch {}
-    this.upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: this.activeVersion });
+    this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: this.activeVersion });
     this.updateStatus.lastResult = 'rolled-back';
     this.updateStatus.lastError = `新版本 v${failedVersion || '?'} 加载失败，已回滚到 v${this.activeVersion}`;
   }

@@ -19,6 +19,7 @@ const ERROR_CODE_SET = new Set(UPGRADE_ERROR_CODES);
 
 function normalizeAdapterLabel(raw) {
   const s = String(raw || '').trim().toLowerCase();
+  if (s === 'stackchan-gateway') return 'stackchan';
   return ALLOWED_ADAPTERS.has(s) ? s : 'unknown';
 }
 
@@ -268,7 +269,7 @@ function createRuntimeMetricsRing({ startedAtMs = Date.now() } = {}) {
 
     const cleanTransport = sanitizeTransportMetrics(transportMetrics);
     if (cleanTransport) {
-      const sameBoot = Boolean(prevHost?.bootId && cleanTransport.bootId && prevHost.bootId === cleanTransport.bootId);
+      const sameBoot = Boolean(prevHost) && (prevHost.bootId || '') === (cleanTransport.bootId || '');
       const prevW = sameBoot ? prevHost.wopened : null;
       const prevF = sameBoot ? prevHost.firstDown : null;
       const wDelta = diffHistogram(cleanTransport.wopened, prevW);
@@ -305,7 +306,10 @@ function createRuntimeMetricsRing({ startedAtMs = Date.now() } = {}) {
       }
     }
 
-    if (hostKey) hostStateByHash.set(hostKey, nextHost);
+    if (hostKey) {
+      hostStateByHash.delete(hostKey);
+      hostStateByHash.set(hostKey, nextHost);
+    }
   }
 
   function snapshot(nowMs = Date.now()) {

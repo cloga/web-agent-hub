@@ -15,6 +15,7 @@ const {
 } = require('../lib/deviceOtaRouter');
 const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
+const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
 
 const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 
@@ -65,6 +66,14 @@ async function handlePostDeviceHeartbeat(request) {
   const result = await recordDeviceHeartbeat(store, { hostId: hostAuth.hostId, body, egressIp });
   if (!result.ok) {
     return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+  }
+  const deviceUpgradeHealth = result.device?.updateStatus?.upgradeHealth;
+  if (deviceUpgradeHealth) {
+    getHubRuntimeMetricsRing().recordHeartbeat({
+      hostId: `device:${result.device.deviceId || hostAuth.hostId}`,
+      adapterType: result.device?.kind === 'camera' ? 'camera' : 'stackchan-gateway',
+      upgradeHealth: deviceUpgradeHealth,
+    });
   }
   if (Array.isArray(body.capabilityUsageDelta) && body.capabilityUsageDelta.length > 0) {
     const gatewayConsumer = `gateway:${hostAuth.hostId}`;
