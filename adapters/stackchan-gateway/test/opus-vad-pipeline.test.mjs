@@ -112,7 +112,7 @@ function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-0
           sendBinary(buf) {
             socket.write(encodeWsFrame(0x2, buf, { masked: true }));
           },
-          waitForJson(pred, timeoutMs = 3000) {
+          waitForJson(pred, timeoutMs = 10_000) {
             const hit = textMessages.find(pred);
             if (hit) return Promise.resolve(hit);
             return new Promise((res, rej) => {
@@ -1016,9 +1016,17 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   // Premature TTS must NOT have started yet
   assert.equal(dev.textMessages.some((m) => m.type === 'tts' && m.state === 'start'), false);
 
+  const waitForContinuations = async (expected, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && (gateway.getStatus().telemetry.continuations || 0) < expected) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok((gateway.getStatus().telemetry.continuations || 0) >= expected, `expected >=${expected} continuations`);
+  };
+
   // User continues speaking Part 2 (4 speech frames >= minSpeechFrames=3 in continuationWatch)
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForContinuations(1);
   // Now user finishes Part 2 with silence (>= longUtterance threshold ~254ms -> 6 frames = 360ms)
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
@@ -1051,7 +1059,7 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   await turn3Started.promise;
   // False-positive sound triggers continuation watch, followed by silence -> STT returns ''
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForContinuations(2);
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('十个球我记住了'));

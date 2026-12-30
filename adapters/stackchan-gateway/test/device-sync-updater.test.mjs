@@ -953,7 +953,10 @@ test('createFirmwareCache verifies ESP32 magic + SHA-256 and gateway serves /xia
       assert.equal(Number(binRes.headers.get('content-length')), fakeApp.length);
       const downloaded = Buffer.from(await binRes.arrayBuffer());
       assert.equal(downloaded.equals(fakeApp), true);
-      await new Promise((r) => setTimeout(r, 25));
+      const logDeadline = Date.now() + 2000;
+      while (Date.now() < logDeadline && !otaLogs.some((line) => line.includes('[stackchan-ota] download complete /xiaozhi/ota/app.bin'))) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download start /xiaozhi/ota/app.bin') && line.includes('v=1.6.2.99')));
       assert.ok(otaLogs.some((line) => line.includes('[stackchan-ota] download complete /xiaozhi/ota/app.bin') && line.includes(`bytes=${fakeApp.length}/${fakeApp.length}`)));
       assert.ok(otaLogs.every((line) => !line.includes('strict-ota-tok')));
