@@ -319,6 +319,7 @@ export const workspaceMethods = {
           'X-Hub-Host-Token': this.hostToken,
           'X-Hub-Host-Id': this.hostId,
         },
+        protocolVersion: this.negotiatedProtocol,
         fetchImpl: this.fetchImpl,
         logger: this.logger,
       });

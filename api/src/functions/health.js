@@ -5,6 +5,7 @@ const { getAuthConfig } = require('../lib/auth');
 const { isDeployed, allowDevDefaults } = require('../lib/deploymentEnvironment');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { hubPremergeReadiness } = require('../lib/githubAuth');
+const { resolveServerProtocolCap } = require('../lib/binaryProtocol');
 const pkg = require('../../package.json');
 
 async function handleHealth(request, context) {
@@ -36,6 +37,7 @@ async function handleHealth(request, context) {
       ok,
       service: 'web-agent-hub-api',
       version: String(pkg.version || '0.1.0'),
+      protocol: resolveServerProtocolCap(process.env),
       storageConfigured,
       pubsubConfigured,
       sessionSecretConfigured: sessionSecretConfigured || dev,

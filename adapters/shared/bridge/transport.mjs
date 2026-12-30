@@ -7,6 +7,7 @@ import { UNIFIED_PREMERGE_CONTRACT_VERSION } from '../premerge.mjs';
 import { createWsLivenessController } from './wsLiveness.mjs';
 import { sanitizeBroadcastTurnTelemetry } from './relayHistory.mjs';
 import { detectHostOsInfo } from './host-telemetry.mjs';
+import { applyNegotiatedProtocol, resolveClientProtocolVersion } from '../binaryProtocol.mjs';
 
 export const DEFERRED_DRAINING_STEER_GRACE_MS = 8000;
 
@@ -253,7 +254,7 @@ export const transportMethods = {
         azureAuth: this.azureAuth.getCached(),
         ...(githubAuthPayload ? { githubAuth: githubAuthPayload } : {}),
         displayName: this.displayName,
-        adapterType: this.adapterType,
+        adapterType: this.adapterType, protocol: resolveClientProtocolVersion(process.env),
         ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotQuota === 'function'
           ? { copilotQuota: this.runner.getCopilotQuota() } : {}),
         ...(this.adapterType === 'copilot-cli' && typeof this.runner?.getCopilotAccounts === 'function'
@@ -376,9 +377,8 @@ export const transportMethods = {
         if (!this.draining && typeof res.json === 'function') {
           try {
             const hbData = await res.json();
-            if (hbData && Number(hbData.pendingTurnCount) > 0) {
-              this.pullPendingTurns().catch(() => {});
-            }
+            applyNegotiatedProtocol(this, hbData, process.env);
+            if (hbData && Number(hbData.pendingTurnCount) > 0) this.pullPendingTurns().catch(() => {});
             if (hbData?.verificationBaseRetryPending === true) this._nudgeVerificationBaseRetry();
           } catch {}
         }

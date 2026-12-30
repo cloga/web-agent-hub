@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { createSocketBackpressureGuard } from './flowControl.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const OP = { CONT: 0x0, TEXT: 0x1, BINARY: 0x2, CLOSE: 0x8, PING: 0x9, PONG: 0xa };
@@ -214,6 +215,13 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   let closed = false;
   const livenessWaiters = new Set();
 
+  const backpressureGuard = createSocketBackpressureGuard(socket, {
+    onStall: () => {
+      if (!closed) conn.close(1008, 'Write buffer stalled');
+      try { socket.destroy(); } catch { /* ignore */ }
+    },
+  });
+
   const notifyLivenessWaiters = (alive) => {
     if (livenessWaiters.size === 0) return;
     const list = Array.from(livenessWaiters);
@@ -235,6 +243,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     }
     closed = true;
     conn.readyState = 'closed';
+    backpressureGuard.cleanup();
     const closedAtMs = Date.now();
     const resolvedInitiator = String(initiator || '').trim() || 'local_close';
     const resolvedErrorCode = String(errorCode || conn.socketErrorCode || '').trim();
@@ -256,12 +265,16 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     });
   };
 
-  const safeWrite = (frame) => {
+  const safeWrite = (frame, { critical = false } = {}) => {
     if (conn.readyState !== 'open' || socket.destroyed || !socket.writable) {
+      return false;
+    }
+    if (!critical && !backpressureGuard.canWrite(frame.length)) {
       return false;
     }
     try {
       socket.write(frame);
+      backpressureGuard.noteWrite();
       return true;
     } catch (err) {
       const errorCode = sanitizeSocketErrorCode(err);
@@ -271,11 +284,12 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     }
   };
 
+  conn.getFlowControlStats = () => backpressureGuard.getStats();
   conn.sendText = (str) => safeWrite(encodeWsFrame(OP.TEXT, Buffer.from(String(str), 'utf8')));
   conn.sendJson = (obj) => conn.sendText(JSON.stringify(obj));
   conn.sendBinary = (buf) => safeWrite(encodeWsFrame(OP.BINARY, Buffer.isBuffer(buf) ? buf : Buffer.from(buf)));
   conn.ping = (payload = Buffer.alloc(0)) => {
-    const ok = safeWrite(encodeWsFrame(OP.PING, payload));
+    const ok = safeWrite(encodeWsFrame(OP.PING, payload), { critical: true });
     if (ok) conn.lastPingAtMs = Date.now();
     return ok;
   };
@@ -383,7 +397,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
 
       if (opcode === OP.PING) {
         markAlive();
-        safeWrite(encodeWsFrame(OP.PONG, payload));
+        safeWrite(encodeWsFrame(OP.PONG, payload), { critical: true });
         continue;
       }
       if (opcode === OP.PONG) {

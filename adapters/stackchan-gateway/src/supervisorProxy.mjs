@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER } from './httpSecurity.mjs';
+import {
+  PROXY_AUTH_HEADER,
+  PROXY_CLIENT_IP_HEADER,
+  isDirectLoopbackRequest,
+  safeTokenEqual,
+} from './httpSecurity.mjs';
+import { attachBidirectionalFlowControl } from './flowControl.mjs';
 
 const STRIPPED_HEADERS = new Set([PROXY_AUTH_HEADER, PROXY_CLIENT_IP_HEADER]);
 const UNSAFE_HEADER_RE = /[\r\n\0]/;
@@ -178,6 +184,8 @@ export function createSupervisorEdgeProxy({
   host = '127.0.0.1',
   port = 18790,
   proxySecret = '',
+  controlToken = '',
+  flowControlOptions = {},
   targetWaitTimeoutMs = 5000,
   onStatsChange = null,
   logger = console,
@@ -191,8 +199,54 @@ export function createSupervisorEdgeProxy({
   const hardwareTunnels = new Map();
   const targetWaiters = new Set();
   const deviceConnections = new Map();
+  const flowControlStats = { pauses: 0, resumes: 0, stallCutoffs: 0 };
   let cutovers = 0;
   let lastCutoverAt = '';
+
+  function canInspectPingDevice(req) {
+    if (isDirectLoopbackRequest(req)) return true;
+    const secret = String(proxySecret || '').trim();
+    const providedProxyAuth = String(req.headers?.[PROXY_AUTH_HEADER] || '').trim();
+    if (secret.length >= 16 && providedProxyAuth && safeTokenEqual(providedProxyAuth, secret)) return true;
+    const expectedControl = String(controlToken || process.env.STACKCHAN_CONTROL_TOKEN || '').trim();
+    const authHdr = String(req.headers?.authorization || '').trim();
+    if (expectedControl && authHdr.toLowerCase().startsWith('bearer ')) {
+      return safeTokenEqual(authHdr.slice(7).trim(), expectedControl);
+    }
+    return false;
+  }
+
+  function handleHubPingRequest(req, res) {
+    if (req.method !== 'GET') return false;
+    let parsed;
+    try { parsed = new URL(req.url || '/', 'http://localhost'); }
+    catch { return false; }
+    if (parsed.pathname !== '/__hub/ping') return false;
+
+    const noStore = { 'Cache-Control': 'no-store' };
+    if (!target || closing) {
+      res.writeHead(502, { ...noStore, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, code: 'GATEWAY_UNAVAILABLE', error: 'Gateway backend unavailable.' }));
+      return true;
+    }
+
+    const rawDeviceId = String(parsed.searchParams.get('deviceId') || '')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim()
+      .slice(0, 64);
+    if (rawDeviceId && canInspectPingDevice(req)) {
+      const info = deviceConnections.get(rawDeviceId);
+      if (!info || !info.connected) {
+        res.writeHead(404, { ...noStore, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, code: 'DEVICE_OFFLINE', deviceId: rawDeviceId }));
+        return true;
+      }
+    }
+
+    res.writeHead(204, noStore);
+    res.end();
+    return true;
+  }
 
   function countHardwareOnPort(portNum) {
     if (!portNum) return 0;
@@ -297,6 +351,7 @@ export function createSupervisorEdgeProxy({
   }
 
   const server = http.createServer(async (req, res) => {
+    if (handleHubPingRequest(req, res)) return;
     const clientIp = String(req.socket?.remoteAddress || '').trim();
     const activeTarget = target || await waitForTarget();
     if (req.destroyed || res.destroyed || res.writableEnded || !clientIp) {
@@ -491,7 +546,12 @@ export function createSupervisorEdgeProxy({
     };
     upstream.on('data', onUpstreamData);
 
+    let flowController = null;
     const cleanup = () => {
+      if (flowController) {
+        flowController.cleanup();
+        flowController = null;
+      }
       upstream.off('data', onUpstreamData);
       openTunnelSockets.delete(clientSocket);
       openTunnelSockets.delete(upstream);
@@ -523,8 +583,17 @@ export function createSupervisorEdgeProxy({
       }
       upstream.write(rawHead);
       if (head && head.length > 0) upstream.write(head);
-      clientSocket.pipe(upstream);
-      upstream.pipe(clientSocket);
+      flowController = attachBidirectionalFlowControl(clientSocket, upstream, {
+        ...flowControlOptions,
+        onEvent: (ev) => {
+          if (ev?.type === 'pause') flowControlStats.pauses += 1;
+          else if (ev?.type === 'resume') flowControlStats.resumes += 1;
+          else if (ev?.type === 'stall_cutoff') {
+            flowControlStats.stallCutoffs += 1;
+            logger?.warn?.(`[stackchan-supervisor] WS tunnel stalled (${ev.direction}, ${ev.bufferedBytes}B); cutting off`);
+          }
+        },
+      });
     });
 
     upstream.on('error', (err) => {
@@ -594,6 +663,7 @@ export function createSupervisorEdgeProxy({
       hardwareTunnelPorts: Array.from(hardwareTunnels.values()),
       cutovers,
       lastCutoverAt,
+      flowControl: { ...flowControlStats },
       devices: connectionStats(),
     }),
   };
