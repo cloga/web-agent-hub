@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 const root = path.resolve(import.meta.dirname, '..', '..');
 const html = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
+const filterJsSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-filters.js'), 'utf8');
 const woJsSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-workorders.js'), 'utf8');
 const jsSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-ui.js'), 'utf8');
 const cssSrc = fs.readFileSync(path.join(root, 'web', 'human-decisions-ui.css'), 'utf8');
@@ -213,12 +214,14 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
     encodeURIComponent,
   });
 
+  vm.runInContext(filterJsSrc, context, { filename: 'web/human-decisions-filters.js' });
   vm.runInContext(woJsSrc, context, { filename: 'web/human-decisions-workorders.js' });
   vm.runInContext(jsSrc, context, { filename: 'web/human-decisions-ui.js' });
 
   return {
     api: context.window.HumanDecisionsUi,
     woApi: context.window.HumanDecisionsWorkOrders,
+    filterApi: context.window.HumanDecisionsFilters,
     btn,
     badge,
     body,
@@ -232,7 +235,8 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
 test('web/index.html loads human-decisions-ui assets cleanly without ?v=, removes Today Digest trigger, and includes topbar elements', () => {
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/human-decisions-ui\.css"\s*\/>/);
   assert.match(html, /<script\s+src="\/human-decisions-workorders\.js"\s+defer><\/script>\s*<script\s+src="\/human-decisions-ui\.js"\s+defer><\/script>/);
-  assert.doesNotMatch(html, /human-decisions-(?:ui|workorders)\.(?:css|js)\?v=/);
+  assert.doesNotMatch(html, /human-decisions-(?:ui|workorders|filters)\.(?:css|js)\?v=/);
+  assert.match(html, /<script\s+src="\/human-decisions-filters\.js"\s+defer><\/script>/);
   assert.match(html, /id="human-decisions-btn"/);
   assert.match(html, /id="human-decisions-badge"/);
   assert.doesNotMatch(html, /id="today-digest-open"/);
@@ -240,7 +244,7 @@ test('web/index.html loads human-decisions-ui assets cleanly without ?v=, remove
 });
 
 test('web/human-decisions-ui.js has zero HTML sinks and CSS tokens are all defined in :root', () => {
-  for (const src of [jsSrc, woJsSrc]) {
+  for (const src of [jsSrc, woJsSrc, filterJsSrc]) {
     assert.doesNotMatch(src, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/);
     assert.doesNotMatch(src, /\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i);
   }
@@ -1776,6 +1780,210 @@ test('HumanDecisionsUi renders primary 一键继续 button that queues backgroun
   assert.match(continueCalls[1].prompt, /核查原执行节点及同类在线节点状态/);
   assert.equal(chatRetryCalls.length, 0);
 });
+
+test('HumanDecisionsUi renders titleTags, relatedMergedPr hint, collapsible evidence, dynamic filter pills, and safe two-step bulk cleanup (#1349)', async () => {
+  const now = Date.now();
+  const staleIso = new Date(now - 3 * 86_400_000).toISOString();
+  const freshIso = new Date(now - 10 * 60_000).toISOString();
+  const fullSha = 'abcdef1234567890abcdef1234567890abcdef12';
+  const requests = [];
+
+  let decisions = [
+    {
+      decisionId: 'wo_att_merged_hint',
+      workOrderId: 'wo_merged_hint',
+      status: 'pending',
+      category: 'other',
+      title: 'feat(stackchan): add dual-mic DOA telemetry (#1319)',
+      titleTags: ['自治改派'],
+      summary: '双麦 DOA 遥测与视线仲裁。',
+      sourceSessionId: 's_chief',
+      createdAt: freshIso,
+      updatedAt: freshIso,
+      relatedMergedPr: { issueNumber: 1319, prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', workOrderId: 'wo_m_1334' },
+      evidenceLines: ['[P0] Missing auth check on /control/doa', '节点 desktop-corp：doa-telemetry.test.mjs exited 1'],
+      decisionBrief: {
+        decisionKind: 'circuit_breaker',
+        badgeLabel: '自动恢复已暂停',
+        whatHappened: '审校拦下 1 个 P0。',
+        whyNeedYou: '连续两轮复核未通过。',
+        whatToDo: '查看证据后决定修改或关闭。',
+        recommendedAction: 'reject_rework',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief',
+        workOrderId: 'wo_merged_hint',
+        recheckSessionId: 's_chief',
+        expectedUpdatedAt: freshIso,
+        expectedDecisionVersion: 0,
+        decisionKind: 'circuit_breaker',
+        canRework: true,
+        canResolve: true,
+      },
+    },
+    {
+      decisionId: 'dec_stale_design',
+      status: 'pending',
+      category: 'design_choice',
+      title: 'Old design choice',
+      summary: '3 天前的方案选择。',
+      sourceSessionId: 's_chat',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'a', label: '方案 A', style: 'primary' }],
+    },
+    {
+      decisionId: 'dec_stale_host_action',
+      status: 'pending',
+      category: 'host_action',
+      title: 'Stale standalone host_action approval',
+      summary: 'Standalone approval without approvalId must NEVER be bulk-dismissed.',
+      sourceSessionId: 's_chat',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'go', label: '批准执行', style: 'primary' }],
+    },
+    {
+      decisionId: 'dec_stale_chief_handoff',
+      status: 'pending',
+      category: 'chief_handoff',
+      title: 'Stale chief handoff approval',
+      summary: 'Standalone chief_handoff must NEVER be bulk-dismissed.',
+      sourceSessionId: 's_chat',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'allowed-once', label: '批准转交', style: 'primary' }],
+    },
+    {
+      decisionId: 'wo_l3_protected',
+      workOrderId: 'wo_l3_prot',
+      status: 'pending',
+      category: 'l3_merge',
+      title: 'Old L3 Merge PR #1299',
+      summary: 'Protected L3 approval must NEVER be included in bulk cleanup.',
+      sourceSessionId: 's_chief',
+      prNumber: 1299,
+      prUrl: 'https://github.com/cloga/web-agent-hub/pull/1299',
+      headSha: fullSha,
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [{ id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' }],
+      actionTarget: {
+        kind: 'work_order_l3',
+        roomId: 's_chief',
+        workOrderId: 'wo_l3_prot',
+        headSha: fullSha,
+        expectedUpdatedAt: staleIso,
+        expectedDecisionVersion: 0,
+      },
+    },
+  ];
+
+  const h = createHarness(async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, method: init.method || 'GET', body });
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: decisions.filter((d) => d.status === 'pending').length, decisions }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_merged_hint/decision') {
+      decisions = decisions.filter((d) => d.workOrderId !== 'wo_merged_hint');
+      return { ok: true, status: 200, async json() { return { ok: true, workOrder: { roomId: 's_chief', workOrderId: 'wo_merged_hint', humanResolvedAt: freshIso } }; } };
+    }
+    if (url === '/api/decisions/dec_stale_design/resolve') {
+      decisions = decisions.map((d) => (d.decisionId === 'dec_stale_design' ? { ...d, status: 'dismissed' } : d));
+      return { ok: true, status: 200, async json() { return { ok: true, decision: decisions.find((d) => d.decisionId === 'dec_stale_design') }; } };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. Renders titleTags, relatedMergedPr banner, and collapsible <details class="hd-evidence">
+  const mergedCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_merged_hint')[0];
+  assert.ok(mergedCard.findAll((n) => n.classList.contains('hd-chip-tag') && n.textContent === '自治改派').length === 1);
+  const mergedHint = mergedCard.findAll((n) => n.classList.contains('hd-merged-hint'))[0];
+  assert.ok(mergedHint, 'relatedMergedPr banner must render');
+  assert.match(mergedHint.findAll(() => true).map((n) => n.textContent).join(' '), /#1319.*PR #1334/);
+  const evidenceEl = mergedCard.findAll((n) => n.classList.contains('hd-evidence'))[0];
+  assert.ok(evidenceEl && evidenceEl.tagName === 'DETAILS', 'evidence must render inside native <details>');
+  const evidenceItems = evidenceEl.findAll((n) => n.tagName === 'LI').map((n) => n.textContent);
+  assert.equal(evidenceItems.length, 2);
+  assert.match(evidenceItems[0], /Missing auth check/);
+
+  // 2. Quick filter pills filter pending list cleanly
+  const filters = backdrop.findAll((n) => n.classList.contains('hd-filter-pill'));
+  assert.ok(filters.length >= 3, 'filter bar renders dynamic non-empty filter pills');
+  const mergedFilter = filters.find((n) => n.getAttribute('data-hd-filter') === 'merged');
+  assert.ok(mergedFilter);
+  mergedFilter.click();
+  assert.deepEqual(
+    backdrop.findAll((n) => n.classList.contains('hd-card')).map((n) => n.getAttribute('data-decision-id')),
+    ['wo_att_merged_hint'],
+  );
+  backdrop.findAll((n) => n.getAttribute('data-hd-filter') === 'all')[0].click();
+
+  // 3. Two-step bulk cleanup targets ONLY stale/merged non-approval candidates (2 items) and strictly protects L3 approval
+  const bulkBtn = backdrop.findAll((n) => n.getAttribute('data-action') === 'hd-bulk-cleanup')[0];
+  assert.ok(bulkBtn, 'bulk cleanup button renders when closable stale/merged candidates exist');
+  assert.match(bulkBtn.textContent, /2/);
+  bulkBtn.click();
+  const confirmBtn = backdrop.findAll((n) => n.getAttribute('data-action') === 'hd-bulk-cleanup-confirm')[0];
+  assert.ok(confirmBtn, 'two-step inline confirmation appears before any write');
+  confirmBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(requests.some((r) => r.url === '/api/super-master/work-orders/wo_merged_hint/decision' && r.body.action === 'resolve'));
+  assert.ok(requests.some((r) => r.url === '/api/decisions/dec_stale_design/resolve' && r.body.action === 'dismiss'));
+  assert.equal(requests.some((r) => r.url.includes('wo_l3_prot')), false, 'L3 merge approval MUST NEVER be touched by bulk cleanup');
+  assert.equal(requests.some((r) => r.url.includes('dec_stale_host_action')), false, 'standalone host_action approval MUST NEVER be bulk-dismissed');
+  assert.equal(requests.some((r) => r.url.includes('dec_stale_chief_handoff')), false, 'standalone chief_handoff approval MUST NEVER be bulk-dismissed');
+  assert.equal(h.api.getState().pendingCount, 3);
+  assert.match(h.api.getState().feedback?.text || '', /已关闭 2/);
+
+  // 4. executeBulkCleanup locks submittingIds during in-flight writes, rejects unfiltered non-closable items, skips already-submitting IDs, and counts alreadyResolved: true as skipped
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const inFlightSubmittingSnapshots = [];
+  const bulkCtxSubmitting = new Set(['dec_already_in_flight']);
+  const feedbacks = [];
+  const bulkPromise = h.filterApi.executeBulkCleanup([
+    { decisionId: 'dec_stale_1', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_stale_already_done', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_already_in_flight', status: 'pending', category: 'design_choice', createdAt: staleIso, updatedAt: staleIso },
+    { decisionId: 'dec_unfiltered_host_action', status: 'pending', category: 'host_action', createdAt: staleIso, updatedAt: staleIso },
+  ], {
+    submittingIds: bulkCtxSubmitting,
+    renderDrawer: () => {},
+    postJson: async (url) => {
+      inFlightSubmittingSnapshots.push([...bulkCtxSubmitting]);
+      if (url.includes('dec_stale_1')) {
+        await firstGate;
+        return { res: { ok: true }, data: { ok: true, decision: { decisionId: 'dec_stale_1', status: 'dismissed' } } };
+      }
+      if (url.includes('dec_stale_already_done')) {
+        return { res: { ok: true }, data: { ok: true, alreadyResolved: true } };
+      }
+      throw new Error(`Must not post protected/busy item: ${url}`);
+    },
+    setFeedback: (type, text) => feedbacks.push({ type, text }),
+    refresh: async () => {},
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(inFlightSubmittingSnapshots[0].includes('dec_stale_1') && inFlightSubmittingSnapshots[0].includes('dec_stale_already_done'),
+    'all eligible candidate IDs must be locked in submittingIds while batch is running');
+  releaseFirst();
+  const bulkRes = await bulkPromise;
+  assert.deepEqual({ ...bulkRes }, { closed: 1, skipped: 3 }, 'alreadyResolved, in-flight, and protected items must all count as skipped');
+  assert.equal(bulkCtxSubmitting.has('dec_stale_1'), false, 'batch locks must clear on completion');
+  assert.equal(bulkCtxSubmitting.has('dec_already_in_flight'), true, 'pre-existing external lock must not be clobbered');
+  assert.equal(feedbacks.at(-1)?.type, 'warning');
+  assert.match(feedbacks.at(-1)?.text || '', /已关闭 1 条.*3 条/);
+});
+
 
 
 

@@ -10,6 +10,9 @@
     pendingCount: 0,
     open: false,
     activeTab: 'pending',
+    activeFilter: 'all',
+    bulkConfirmOpen: false,
+    bulkRunning: false,
     loading: false,
     submittingIds: new Set(),
     feedback: null,
@@ -209,22 +212,24 @@
     head.appendChild(headActions);
     const tabs = makeNode('div', 'hd-tabs');
     tabs.setAttribute('role', 'tablist');
-    const pendingTab = createBtn({ text: '待处理 (0)', className: 'hd-tab is-active', attrs: { role: 'tab', 'aria-selected': 'true' }, onClick: () => { state.activeTab = 'pending'; renderDrawer(); } });
-    const resolvedTab = createBtn({ text: '已处理', className: 'hd-tab', attrs: { role: 'tab', 'aria-selected': 'false' }, onClick: () => { state.activeTab = 'resolved'; renderDrawer(); } });
+    const pendingTab = createBtn({ text: '待处理 (0)', className: 'hd-tab is-active', attrs: { role: 'tab', 'aria-selected': 'true' }, onClick: () => { state.activeTab = 'pending'; state.bulkConfirmOpen = false; renderDrawer(); } });
+    const resolvedTab = createBtn({ text: '已处理', className: 'hd-tab', attrs: { role: 'tab', 'aria-selected': 'false' }, onClick: () => { state.activeTab = 'resolved'; state.bulkConfirmOpen = false; renderDrawer(); } });
     tabs.appendChild(pendingTab);
     tabs.appendChild(resolvedTab);
+    const filterBar = makeNode('div', 'hd-filter-bar hidden');
     const feedback = makeNode('div', 'hd-feedback hidden');
     feedback.setAttribute('role', 'status');
     feedback.setAttribute('aria-live', 'polite');
     const list = makeNode('div', 'hd-list');
     drawer.appendChild(head);
     drawer.appendChild(tabs);
+    drawer.appendChild(filterBar);
     drawer.appendChild(feedback);
     drawer.appendChild(list);
     backdrop.appendChild(drawer);
     backdrop.addEventListener('click', (event) => { if (event.target === backdrop) close(); });
     if (document.body) document.body.appendChild(backdrop);
-    drawerRefs = { backdrop, drawer, count, pendingTab, resolvedTab, feedback, list };
+    drawerRefs = { backdrop, drawer, count, pendingTab, resolvedTab, filterBar, feedback, list };
     return drawerRefs;
   }
 
@@ -347,6 +352,11 @@
       }
     }
     const meta = makeNode('div', 'hd-card-meta');
+    if (Array.isArray(decision.titleTags)) {
+      for (const tag of decision.titleTags.slice(0, 2)) {
+        if (tag) meta.appendChild(makeNode('span', 'hd-chip hd-chip-tag', String(tag)));
+      }
+    }
     if (decision.decisionBrief?.badgeLabel && status === 'pending') {
       meta.appendChild(makeNode('span', 'hd-chip hd-chip-kind', String(decision.decisionBrief.badgeLabel)));
     }
@@ -511,7 +521,27 @@
     updateBadge();
     renderFeedback();
     clearNode(drawerRefs.list);
-    const items = pendingActive ? pendingItems : resolvedItems;
+    let items = pendingActive ? pendingItems : resolvedItems;
+    const filterUi = root.HumanDecisionsFilters;
+    if (pendingActive && filterUi?.renderFilterAndCleanupBar) {
+      const res = filterUi.renderFilterAndCleanupBar({
+        container: drawerRefs.filterBar, pendingItems, activeFilter: state.activeFilter,
+        bulkConfirmOpen: state.bulkConfirmOpen, bulkRunning: state.bulkRunning, makeNode, createBtn,
+        onSelectFilter: (key) => { if (state.bulkRunning) return; state.activeFilter = key; state.bulkConfirmOpen = false; renderDrawer(); },
+        onToggleBulkConfirm: (openFlag) => { if (state.bulkRunning) return; state.bulkConfirmOpen = Boolean(openFlag); renderDrawer(); },
+        onRunBulkCleanup: async (candidates) => {
+          if (state.bulkRunning) return;
+          state.bulkRunning = true; renderDrawer();
+          try { await filterUi.executeBulkCleanup(candidates, workOrderContext()); }
+          finally { state.bulkRunning = false; state.bulkConfirmOpen = false; renderDrawer(); }
+        },
+      });
+      state.activeFilter = res.effectiveFilter;
+      items = res.filteredItems;
+    } else if (drawerRefs.filterBar) {
+      clearNode(drawerRefs.filterBar);
+      drawerRefs.filterBar.classList.add('hidden');
+    }
     if (items.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'hd-empty';
@@ -698,7 +728,7 @@
   function reset() {
     refreshSeq += 1;
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
-    Object.assign(state, { decisions: [], pendingCount: 0, loading: false, feedback: null });
+    Object.assign(state, { decisions: [], pendingCount: 0, activeFilter: 'all', bulkConfirmOpen: false, bulkRunning: false, loading: false, feedback: null });
     state.submittingIds.clear();
     root.HumanDecisionsWorkOrders?.reset?.();
     close();

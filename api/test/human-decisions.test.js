@@ -2367,4 +2367,167 @@ test('Aggregator emits canContinue for timeout_retry/host_offline and fresh non-
   assert.equal(roDerived[0].actionTarget, undefined);
 });
 
+test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedMergedPr hints, and secret-redacted evidenceLines (#1349)', async () => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const now = Date.parse('2026-12-31T04:10:00.000Z');
+  const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+
+  const syntheticToken = ['ghp', 'SyntheticRedactionTest12345'].join('_');
+  const failedWithIssueAndEvidence = buildWorkOrderListSummary({
+    workOrderId: 'wo_doa_issue_1319',
+    roomId: 's_chief',
+    hostId: 'desktop-corp',
+    targetHostId: 'desktop-corp',
+    projectRepo: 'cloga/web-agent-hub',
+    title: '[自治改派] [Host Ops] feat(stackchan): add dual-mic DOA telemetry (#1319)',
+    status: 'failed',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'autonomy_budget_exhausted', whyNotSelfHealable: '连续两轮复核未通过。' },
+    verificationStatus: 'escalated',
+    verificationAttempts: 2,
+    verificationHistory: [{
+      verdict: 'rejected',
+      blockingFindings: [
+        { severity: 'P1', category: 'regression', message: `HPF cutoff mismatch; token=${syntheticToken}` },
+        { severity: 'P0', category: 'security', message: 'Missing auth check on /control/doa' },
+      ],
+    }],
+    nodes: {
+      'desktop-corp': { hostId: 'desktop-corp', status: 'failed', error: 'doa-telemetry.test.mjs exited with code 1' },
+    },
+    createdAt: new Date(now - 3600_000).toISOString(),
+    updatedAt: new Date(now - 3000_000).toISOString(),
+  });
+
+  // Confirmed merged delivery in REAL production shape (mergeState + releaseStatus.merged only, NO top-level prNumber/prUrl)
+  const mergedForIssue1319 = buildWorkOrderListSummary({
+    workOrderId: 'wo_merged_1334',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Ship DOA gaze arbitration & offline eval (#1319)',
+    status: 'completed',
+    verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', repo: 'cloga/web-agent-hub' },
+    releaseStatus: { merged: { status: 'confirmed', prNumber: 1334 } },
+    createdAt: new Date(now - 1200_000).toISOString(),
+    updatedAt: new Date(now - 600_000).toISOString(),
+  });
+
+  // Rework-append confirmed merge: initial deliveryEvidence was PR #100 (unmerged), later append merged PR #101 for Issue #1400 (title also mentions #101 as its own PR)
+  const failedForIssue1400 = buildWorkOrderListSummary({
+    workOrderId: 'wo_fail_1400',
+    roomId: 's_chief',
+    hostId: 'desktop-corp',
+    targetHostId: 'desktop-corp',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Early failed attempt (#1400)',
+    status: 'failed',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'self_heal_exhausted', whyNotSelfHealable: 'Timed out' },
+    createdAt: new Date(now - 5000_000).toISOString(),
+    updatedAt: new Date(now - 4500_000).toISOString(),
+  });
+  const mergedRework1400 = buildWorkOrderListSummary({
+    workOrderId: 'wo_rework_merged_101',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'cloga/web-agent-hub',
+    title: 'Rework delivery (#1400) replaces #100 via #101',
+    status: 'completed',
+    verificationStatus: 'verified',
+    deliveryEvidence: { prNumber: 100, prUrl: 'https://github.com/cloga/web-agent-hub/pull/100', repo: 'cloga/web-agent-hub' },
+    appends: [{
+      appendId: 'ap_2',
+      status: 'completed',
+      deliveryEvidence: { prNumber: 101, prUrl: 'https://github.com/cloga/web-agent-hub/pull/101', repo: 'cloga/web-agent-hub' },
+    }],
+    mergeState: { status: 'merged', deliveryKey: '1:1', prNumber: 101, prUrl: 'https://github.com/cloga/web-agent-hub/pull/101', repo: 'cloga/web-agent-hub' },
+    createdAt: new Date(now - 1000_000).toISOString(),
+    updatedAt: new Date(now - 500_000).toISOString(),
+  });
+
+  // A different repo referencing #1319 must NOT cross-contaminate
+  const mergedOtherRepo = buildWorkOrderListSummary({
+    workOrderId: 'wo_other_repo',
+    roomId: 's_chief',
+    hostId: 'home-copilot',
+    targetHostId: 'home-copilot',
+    projectRepo: 'other/repo',
+    title: 'Unrelated #1319',
+    status: 'completed',
+    verificationStatus: 'verified',
+    mergeState: { status: 'merged', prNumber: 999, repo: 'other/repo' },
+    createdAt: new Date(now - 500_000).toISOString(),
+    updatedAt: new Date(now - 500_000).toISOString(),
+  });
+
+  const fakeStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+        {
+          sessionId: 's_sess_approval',
+          memberId: 'owner',
+          hostId: 'home-copilot',
+          kind: 'direct',
+          title: 'Local Shell Approval',
+          pendingApproval: true,
+          queueActiveTurns: {
+            t_older: { startedAt: new Date(now - 5000).toISOString() },
+            t_active_appr: { startedAt: new Date(now - 1000).toISOString() },
+          },
+          updatedAt: new Date(now - 1000).toISOString(),
+        },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() {
+      return [
+        { agentId: 'home-copilot', allowedMembers: ['owner'] },
+        { agentId: 'desktop-corp', allowedMembers: ['owner'] },
+      ];
+    },
+    async listWorkOrders(roomId) {
+      return roomId === 's_chief' ? [failedWithIssueAndEvidence, mergedForIssue1319, failedForIssue1400, mergedRework1400, mergedOtherRepo] : [];
+    },
+  };
+
+  const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
+
+  // 1. Session pending card exposes active sourceTurnId
+  const sessCard = derived.find((d) => d.sourceKind === 'session' && d.sourceSessionId === 's_sess_approval');
+  assert.ok(sessCard);
+  assert.equal(sessCard.sourceTurnId, 't_active_appr');
+
+  // 2. Work-order card extracts clean title + titleTags, detects same-repo relatedMergedPr (including mergeState-only & rework-append), and redacts evidenceLines
+  const doaCard = derived.find((d) => d.workOrderId === 'wo_doa_issue_1319');
+  assert.ok(doaCard);
+  assert.deepEqual(doaCard.titleTags, ['自治改派', 'Host Ops']);
+  assert.equal(doaCard.title, 'feat(stackchan): add dual-mic DOA telemetry (#1319)');
+  assert.deepEqual(doaCard.relatedMergedPr, {
+    issueNumber: 1319,
+    prNumber: 1334,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334',
+    workOrderId: 'wo_merged_1334',
+  });
+  const card1400 = derived.find((d) => d.workOrderId === 'wo_fail_1400');
+  assert.ok(card1400);
+  assert.deepEqual(card1400.relatedMergedPr, {
+    issueNumber: 1400,
+    prNumber: 101,
+    prUrl: 'https://github.com/cloga/web-agent-hub/pull/101',
+    workOrderId: 'wo_rework_merged_101',
+  }, 'rework-append merge must index confirmed-merged PR #101, never stale initial deliveryEvidence PR #100');
+  assert.ok(Array.isArray(doaCard.evidenceLines) && doaCard.evidenceLines.length >= 2);
+  const joinedEvidence = doaCard.evidenceLines.join('\n');
+  assert.match(joinedEvidence, /Missing auth check on \/control\/doa/);
+  assert.match(joinedEvidence, /doa-telemetry\.test\.mjs exited with code 1/);
+  assert.equal(joinedEvidence.includes(syntheticToken), false);
+});
+
+
 

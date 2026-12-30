@@ -17,8 +17,14 @@ const {
   hasLiveWork,
   isInternalWorkOrder,
   normalizeContextualOrder,
+  parseWorkOrderTitlePrefixes,
 } = require('./workOrderInbox');
 const { cleanReadableSummaryText, extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
+const {
+  buildMergedIssueIndex,
+  buildWorkOrderEvidenceLines,
+  resolveRelatedMergedPr,
+} = require('./humanDecisionEvidence');
 const { canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
 
 const MAX_WO_CONTAINERS = 30;
@@ -375,7 +381,7 @@ function buildWorkOrderTaskOverview(wo, woTitle, pendingDecision = null, decisio
   return pendingDecision ? '工单等待你拍板确认' : '工单等待你确认下一步操作。';
 }
 
-function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions = []) {
+function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions = [], mergedByIssue = null) {
   if (isInactiveWorkOrder(wo)) return [];
   const woId = cleanText(wo.workOrderId || wo.id || '', 80);
   if (!woId) return [];
@@ -387,6 +393,7 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
     ? wo.projectRepo
     : (wo.projectRepo?.repo || wo.configSnapshot?.projectRepo?.repo || wo.configSnapshot?.projectRepo || parentSession?.projectRepo || '');
   const projectRepo = cleanText(rawRepo, 120);
+  const repoKey = projectRepo.toLowerCase();
   const targetHostLabel = cleanText(
     wo.targetDisplayName
     || orderedWorkOrderNodes(wo).find((n) => n?.displayName)?.displayName
@@ -401,7 +408,8 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
     ...(projectRepo ? { projectRepo } : {}),
     ...(targetHostLabel ? { targetHostLabel } : {}),
   };
-  const woTitle = cleanText(wo.title || wo.workspaceTitle || woId, 120);
+  const parsedWoTitle = parseWorkOrderTitlePrefixes(cleanText(wo.title || wo.workspaceTitle || woId, 120));
+  const woTitle = parsedWoTitle.title || woId;
   const createdAt = safeIso(wo.updatedAt || wo.createdAt, nowIso);
   const recheckSessionId = resolveRecheckSessionId(wo, parentSession, accessibleSessions);
   const out = [];
@@ -419,17 +427,24 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
       const hint = `${d.type || ''} ${d.category || ''} ${d.reason || ''} ${d.title || ''}`;
       const awaitingL3Merge = isAwaitingL3MergeApproval(wo, `${woTitle} ${hint}`);
       const category = (awaitingL3Merge || /l3|merge/i.test(hint)) ? 'l3_merge' : 'other';
-      const title = cleanText(d.title || woTitle, 120) || woTitle;
+      const parsedDTitle = parseWorkOrderTitlePrefixes(cleanText(d.title || wo.title || woTitle, 120));
+      const title = parsedDTitle.title || woTitle;
+      const titleTags = parsedDTitle.tags.length ? parsedDTitle.tags : parsedWoTitle.tags;
       const decisionBrief = buildAggregatedDecisionBrief(wo, d, { awaitingL3Merge });
       const summary = buildWorkOrderTaskOverview(wo, title, d, decisionBrief);
       const prMeta = extractPrMeta(wo, d);
+      const evidenceLines = buildWorkOrderEvidenceLines(wo, orderedWorkOrderNodes(wo), decisionBrief);
+      const relatedMergedPr = !awaitingL3Merge ? resolveRelatedMergedPr(wo, woId, repoKey, prMeta.prNumber, mergedByIssue) : null;
       out.push({
         id: `wo_dec_${woId}_${dId}`.slice(0, 120),
         status: 'pending',
         category,
         title,
+        ...(titleTags.length ? { titleTags } : {}),
         summary,
         decisionBrief,
+        ...(evidenceLines.length ? { evidenceLines } : {}),
+        ...(relatedMergedPr ? { relatedMergedPr } : {}),
         sourceSessionId,
         sourceSessionTitle,
         ...contextFields,
@@ -458,13 +473,18 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
   const decisionBrief = buildAggregatedDecisionBrief(wo, null, { awaitingL3Merge });
   const summary = buildWorkOrderTaskOverview(wo, woTitle, null, decisionBrief);
   const prMeta = extractPrMeta(wo);
+  const evidenceLines = buildWorkOrderEvidenceLines(wo, orderedWorkOrderNodes(wo), decisionBrief);
+  const relatedMergedPr = !awaitingL3Merge ? resolveRelatedMergedPr(wo, woId, repoKey, prMeta.prNumber, mergedByIssue) : null;
   out.push({
     id: `wo_att_${woId}`.slice(0, 120),
     status: 'pending',
     category,
     title: woTitle,
+    ...(parsedWoTitle.tags.length ? { titleTags: parsedWoTitle.tags } : {}),
     summary,
     decisionBrief,
+    ...(evidenceLines.length ? { evidenceLines } : {}),
+    ...(relatedMergedPr ? { relatedMergedPr } : {}),
     sourceSessionId,
     sourceSessionTitle,
     ...contextFields,
@@ -480,6 +500,28 @@ function projectWorkOrderDecisions(wo, parentSession, nowIso, accessibleSessions
   return out;
 }
 
+function resolveSessionActiveTurnId(session, isApproval) {
+  const direct = cleanText(
+    (isApproval ? session?.pendingApprovalTurnId : session?.pendingQuestionTurnId)
+    || session?.pendingTurnId
+    || session?.activeTurnId
+    || '',
+    80,
+  );
+  if (direct) return direct;
+  const active = session?.queueActiveTurns;
+  if (!active || typeof active !== 'object') return '';
+  let bestId = '';
+  let bestMs = -Infinity;
+  for (const [tid, meta] of Object.entries(active)) {
+    const cleanTid = cleanText(tid, 80);
+    if (!cleanTid) continue;
+    const ms = Date.parse(meta?.startedAt || meta?.createdAt || '') || 0;
+    if (!bestId || ms >= bestMs) { bestId = cleanTid; bestMs = ms; }
+  }
+  return bestId;
+}
+
 function projectSessionPendingDecision(session, nowIso) {
   if (!session || session.archivedAt || session.hidden) return null;
   if (session.pendingApproval !== true && session.pendingQuestion !== true) return null;
@@ -487,6 +529,7 @@ function projectSessionPendingDecision(session, nowIso) {
   if (!sid) return null;
   const isApproval = session.pendingApproval === true;
   const sessionTitle = cleanText(session.title || session.workspaceTitle || sid, 120);
+  const sourceTurnId = resolveSessionActiveTurnId(session, isApproval);
   const createdAt = safeIso(session.updatedAt || session.createdAt, nowIso);
   return {
     id: `sess_att_${sid}`.slice(0, 120),
@@ -498,6 +541,7 @@ function projectSessionPendingDecision(session, nowIso) {
       : '该会话有等待你回答的交互问题，请前往原会话回复。',
     sourceSessionId: sid,
     sourceSessionTitle: sessionTitle,
+    ...(sourceTurnId ? { sourceTurnId } : {}),
     sourceKind: 'session',
     readOnlyActions: true,
     options: [],
@@ -589,8 +633,9 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
         visibleRecords.map((entry) => entry.order),
         { includeBrief: false },
       ).projectAll(now);
+      const mergedByIssue = buildMergedIssueIndex(projected, extractPrMeta);
       for (let i = 0; i < visibleRecords.length; i += 1) {
-        derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, accessible));
+        derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, accessible, mergedByIssue));
       }
     }
   }

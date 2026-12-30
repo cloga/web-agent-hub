@@ -141,9 +141,27 @@ function repository(order) {
 const TITLE_CJK_RE = /[\u3400-\u9fff]/u;
 const TITLE_WORD_RE = /[a-z]{3,}/gi;
 const TITLE_NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+const TITLE_PREFIX_ONE_RE = /^\[(自治改派|故障改派|超时续跑|接力合入|Host Ops|派单|重试|续跑)\]\s*/i;
+
+function parseWorkOrderTitlePrefixes(value) {
+  let rest = String(value || '').trim();
+  const tags = [];
+  for (let i = 0; i < 4; i += 1) {
+    const m = TITLE_PREFIX_ONE_RE.exec(rest);
+    if (!m) break;
+    const tag = m[1].trim();
+    if (tag && !tags.includes(tag) && tags.length < 2) tags.push(tag);
+    rest = rest.slice(m[0].length).trim();
+  }
+  return { title: rest || String(value || '').trim(), tags };
+}
+
+function stripWorkOrderTitlePrefixes(value) {
+  return parseWorkOrderTitlePrefixes(value).title;
+}
 
 function buildTitleMeta(value) {
-  const text = String(value || '');
+  const text = stripWorkOrderTitlePrefixes(value);
   const substantive = TITLE_CJK_RE.test(text) || (text.match(TITLE_WORD_RE) || []).length >= 4;
   if (!substantive) return { substantive: false, norm: '', grams: null };
   const norm = text.toLowerCase().replace(TITLE_NON_ALNUM_RE, '');
@@ -665,7 +683,7 @@ module.exports = {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets,
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
-  isFailedHistory, normalizeContextualOrder,
+  isFailedHistory, hasConfirmedMerge, normalizeContextualOrder, parseWorkOrderTitlePrefixes, stripWorkOrderTitlePrefixes,
   hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

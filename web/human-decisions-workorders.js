@@ -254,8 +254,30 @@
     return head;
   }
 
+  function isSafeHttpsUrl(url) {
+    return typeof url === 'string' && /^https:\/\/[^\s]+$/i.test(url.trim());
+  }
+
   function renderWorkOrderCardBody(decision, { makeNode, isSubmitting }) {
     const nodes = [];
+    const merged = decision?.relatedMergedPr;
+    if (merged && Number.isSafeInteger(Number(merged.prNumber)) && Number(merged.prNumber) > 0) {
+      const hint = makeNode('div', 'hd-merged-hint');
+      const issuePart = Number.isSafeInteger(Number(merged.issueNumber)) && Number(merged.issueNumber) > 0
+        ? `同 Issue #${merged.issueNumber} ` : '同任务 ';
+      hint.appendChild(makeNode('span', '', `${issuePart}已有已合入交付 `));
+      if (isSafeHttpsUrl(merged.prUrl)) {
+        const link = makeNode('a', 'hd-merged-hint-link', `PR #${merged.prNumber}`);
+        link.setAttribute('href', merged.prUrl.trim());
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        hint.appendChild(link);
+      } else {
+        hint.appendChild(makeNode('strong', '', `PR #${merged.prNumber}`));
+      }
+      hint.appendChild(makeNode('span', '', '，可能已完结，建议核对后直接关闭。'));
+      nodes.push(hint);
+    }
     const brief = decision?.decisionBrief;
     if (brief && typeof brief === 'object') {
       const box = makeNode('div', 'hd-brief');
@@ -272,6 +294,16 @@
       addLine('卡在哪里：', brief.whyNeedYou);
       addLine('需要你做什么：', brief.whatToDo);
       if (box.childNodes.length > 0) nodes.push(box);
+    }
+
+    const evLines = Array.isArray(decision?.evidenceLines) ? decision.evidenceLines.filter((s) => typeof s === 'string' && s.trim()).slice(0, 4) : [];
+    if (evLines.length > 0) {
+      const details = makeNode('details', 'hd-evidence');
+      details.appendChild(makeNode('summary', 'hd-evidence-summary', `查看完整报错与验收证据（${evLines.length}）`));
+      const ul = makeNode('ul', 'hd-evidence-list');
+      for (const line of evLines) ul.appendChild(makeNode('li', '', line));
+      details.appendChild(ul);
+      nodes.push(details);
     }
 
     const decisionId = getDecisionId(decision);
