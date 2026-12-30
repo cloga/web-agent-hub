@@ -461,11 +461,13 @@ test('silent & passive visual cues show distinct LED states, zero-audio screen b
 
   const gateSummary = formatSilentStatusSummary({
     kind: 'ambient_drop',
-    reason: 'restaurant_or_checkout',
+    reason: 'restaurant_commerce',
     listenState: 'ambient',
     speakerName: '主人',
   });
   assert.equal(gateSummary.bubble, '本地跳过 · 点菜/买单');
   assert.match(gateSummary.detail, /声纹:主人/);
   assert.match(gateSummary.detail, /本地门控/);
+  assert.equal(formatSilentStatusSummary({ kind: 'ambient_drop', reason: 'family_third_person', listenState: 'ambient' }).bubble, '本地跳过 · 家人/旁人闲聊');
+  assert.equal(formatSilentStatusSummary({ kind: 'ambient_drop', reason: 'filler_interjection', listenState: 'ambient' }).bubble, '本地跳过 · 短语气词');
 });

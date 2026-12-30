@@ -18,11 +18,11 @@ function cleanSilentReason(raw) {
 }
 
 const GATE_REASON_LABELS = Object.freeze({
-  restaurant_or_checkout: '点菜/买单',
+  restaurant_commerce: '点菜/买单',
   phone_call: '打电话/语音消息',
-  family_side_chatter: '家人/旁人闲聊',
-  short_filler: '短语气词',
-  ambient_defer: '短句等待续说',
+  family_third_person: '家人/旁人闲聊',
+  filler_interjection: '短语气词',
+  short_incomplete_fragment: '短句等待续说',
   passive_listen_mode: '旁听锁已开启',
   unmatched_speaker: '非已录声纹',
 });
