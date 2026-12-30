@@ -105,7 +105,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
   t.after(() => site.close());
   const browser = await launchBrowser();
   t.after(() => browser.close());
-  for (const [scenario, width] of [['send', 1280], ['queue', 375], ['fail', 375], ['unavailable', 375], ['chat', 375], ['continuation', 375]]) {
+  for (const [scenario, width] of [['send', 1280], ['queue', 375], ['continue', 375], ['fail', 375], ['unavailable', 375], ['chat', 375], ['continuation', 375]]) {
     await t.test(scenario, async (caseTest) => {
       const context = await browser.newContext({
         viewport: { width, height: 900 }, isMobile: width < 768, hasTouch: width < 768, serviceWorkers: 'block',
@@ -113,6 +113,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       caseTest.after(() => context.close());
       const page = await context.newPage();
       const busy = scenario === 'queue';
+      const continueRetry = scenario === 'continue';
       const continuation = scenario === 'continuation';
       const chat = scenario === 'chat' || continuation;
       const start = chat ? 'archived' : busy ? 'selected-sm' : 'chat';
@@ -120,10 +121,10 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       const savedDraft = '  Existing Super Master draft.\n';
       const reworkNote = '保留公开 API，只重做存储层。';
       const order = {
-        roomId: chat ? 'archived' : 'room', workOrderId: 'original', title: 'Resume original delivery',
+        roomId: (chat || continueRetry) ? 'archived' : 'room', workOrderId: 'original', title: 'Resume original delivery',
         ...(chat ? {} : { dispatchedBySuperMasterSessionId: 'archived' }),
         ownerKind: 'super_master', status: 'failed', bucket: 'needs_decision',
-        escalationMeta: { blockerCategory: continuation ? 'self_heal_exhausted' : chat ? 'host_offline_unreachable' : 'interactive_auth' },
+        escalationMeta: { blockerCategory: continuation ? 'self_heal_exhausted' : (chat || continueRetry) ? 'host_offline_unreachable' : 'interactive_auth' },
       };
       const waitForReply = Promise.withResolvers();
       let snapshot = { sessionId: target, queuedTurns: [], queueVersion: 0 };
@@ -182,7 +183,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       await page.locator('#sm-ledger-btn').click();
       const modal = page.locator('#sm-ledger-modal');
       const card = modal.locator('[data-ledger-wo-id="original"]');
-      const action = card.locator(`[data-decision-action="${chat ? 'chat_retry' : 'recheck'}"]`);
+      const action = card.locator(`[data-decision-action="${continueRetry ? 'continue_retry' : (chat ? 'chat_retry' : 'recheck')}"]`);
       const composer = page.locator('#prompt-input');
       if (continuation) {
         await card.getByRole('button', { name: '写一句方向重做' }).click({ timeout: 4000 });
@@ -201,7 +202,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
       }
       if (!chat) {
         try {
-          await card.getByRole('status').filter({ hasText: '正在提交重检' }).waitFor({ timeout: 4000 });
+          await card.getByRole('status').filter({ hasText: continueRetry ? '正在提交继续执行' : '正在提交重检' }).waitFor({ timeout: 4000 });
           assert.equal(await action.isDisabled(), true);
           await action.dispatchEvent('click');
         } finally { waitForReply.resolve(); }
@@ -214,7 +215,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
         assert.equal(posts.length, 1, 'one submission despite the second click');
         assert.equal(posts[0].path, `/api/sessions/${target}/turns`);
         assert.equal(posts[0].body.deliveryMode, 'queue');
-        assert.match(posts[0].body.prompt, /我已在执行节点完成登录/);
+        assert.match(posts[0].body.prompt, continueRetry ? /核查原执行节点及同类在线节点状态/ : /我已在执行节点完成登录/);
         assert.ok(posts[0].body.prompt.includes(`continuationOf: ${order.roomId}/original`));
         assert.ok(!posts[0].body.prompt.includes('draft'));
         if (scenario === 'fail') return;
@@ -237,7 +238,7 @@ test('Decision Inbox recheck and chat retry only use a writable Super Master', a
         assert.deepEqual(posts, [], 'chat retry only drafts');
       } else {
         if (busy) await page.locator('#queue-banner').waitFor({ timeout: 4000 });
-        else await page.locator('#messages').getByText(/我已在执行节点完成登录/).waitFor({ timeout: 4000 });
+        else await page.locator('#messages').getByText(continueRetry ? /核查原执行节点及同类在线节点状态/ : /我已在执行节点完成登录/).waitFor({ timeout: 4000 });
         assert.equal(await composer.inputValue(), savedDraft);
         assert.equal(await page.evaluate((key) => localStorage.getItem(key), draftKey), savedDraft);
         if (!busy) assert.equal(await page.evaluate(() => localStorage.getItem('web_agent_hub_draft:probe:chat')),

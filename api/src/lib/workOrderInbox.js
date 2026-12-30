@@ -483,7 +483,7 @@ function buildDecisionBrief(order) {
     || prPhase === 'ci_failed') decisionKind = 'circuit_breaker';
   else if (FAILURE_STATUSES.has(order.status) && category !== 'self_heal_exhausted') decisionKind = 'timeout_retry';
   const templates = {
-    timeout_retry: ['执行中断', '执行在完成前中断，需要检查当前进度。', '系统无法确认本次执行是否可以安全继续，需要你决定是否重试。', '请先查看执行详情，再到会话中说明是否继续或重试。', 'chat_retry'],
+    timeout_retry: ['执行中断', '执行在完成前中断，需要检查当前进度。', '系统无法确认本次执行是否可以安全继续，需要你决定是否重试。', '点击「一键继续」直接核对已有交付并续跑；如需拆单可去聊天重派，不再需要则关闭。', 'chat_retry'],
     auth_or_credential: ['需要认证', '执行遇到了需要人工完成的登录或凭据验证。', '登录、双重验证或新凭据只能由有权限的人提供，系统不能代为完成。', '请在可信的宿主机界面完成认证，再检查任务状态。', 'recheck'],
     approval_or_choice: ['等待批准', '任务到达了需要人工批准或选择的边界。', '这项决定超出了自动执行的授权范围，需要你明确确认。',
       order.pendingHumanApproval
@@ -491,7 +491,7 @@ function buildDecisionBrief(order) {
         : '请查看交付详情并确认授权范围，再填写下一步执行方向；如不再继续，可关闭这条记录。',
       order.pendingHumanApproval ? 'approve' : 'reject_rework'],
     circuit_breaker: ['自动恢复已暂停', '任务经过多次验收或返工后仍未通过，自动恢复已经暂停。', '继续重复尝试可能无效，需要你确认下一步的调整方向。', '请查看完整验收证据，再说明下一轮应该怎样修改。', 'reject_rework'],
-    host_offline: ['宿主机不可达', '执行所需的宿主机当前无法连接。', '系统无法自行恢复不可达的宿主机，需要你检查设备和网络。', '请确认宿主机已启动并联网，再回到会话中重试。', 'chat_retry'],
+    host_offline: ['宿主机不可达', '执行所需的宿主机当前无法连接。', '系统无法自行恢复不可达的宿主机，需要你检查设备和网络。', '确认宿主机在线后点「一键继续」自动重检续跑；不再需要则关闭。', 'chat_retry'],
     manual_review: ['需要人工复核', '任务在现有自动恢复范围内未能完成，需要人工复核。', '系统无法在当前授权和恢复限制内继续，需要你确认下一步。', '请查看完整详情，再说明继续执行所需的调整。', 'reject_rework'],
   };
   const [badgeLabel, happened, defaultReason, defaultAction, recommendedAction] = templates[decisionKind];
@@ -527,7 +527,7 @@ function buildDecisionBrief(order) {
   } else if (decisionKind === 'auth_or_credential') {
     whatToDo = '在可信的宿主机界面完成认证，再提交重检；不要在聊天中发送凭据。';
   } else if (decisionKind === 'timeout_retry') {
-    whatToDo = '回到会话核对现有交付，再决定重派、拆单或关闭。';
+    whatToDo = '点击「一键继续」直接核对已有交付并续跑；如需拆单可点「去聊天重派/拆单」，不再需要则关闭。';
   }
   const timeoutMs = Number(order.timeoutMs || order.configSnapshot?.timeoutMs);
   const duration = Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 7 * DAY_MS

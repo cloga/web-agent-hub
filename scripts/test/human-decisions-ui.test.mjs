@@ -1641,5 +1641,142 @@ test('HumanDecisionsUi renders relative/stale timestamps, context header, exact 
   assert.match(previews[0].text, /未在最近.*找到/);
 });
 
+test('HumanDecisionsUi renders primary 一键继续 button that queues background continuation in place without leaving chat, while preserving 去聊天重派/拆单 (#1346)', async () => {
+  const continueCalls = [];
+  const chatRetryCalls = [];
+  const selectedSessions = [];
+  const decisions = [
+    {
+      decisionId: 'wo_att_cont_1',
+      workOrderId: 'wo_cont_1',
+      status: 'pending',
+      category: 'other',
+      title: '开放式角色扮演沙盒方案 A (MVP)',
+      summary: '基于已推送分支收尾上线并核对生产部署证据。',
+      sourceSessionId: 's_chief_old',
+      sourceSessionTitle: 'Chief',
+      createdAt: '2026-12-31T02:00:00.000Z',
+      updatedAt: '2026-12-31T02:00:00.000Z',
+      decisionBrief: {
+        decisionKind: 'timeout_retry',
+        badgeLabel: '执行中断 · 待重派',
+        whatHappened: '执行在完成前中断，需要检查当前进度。',
+        whyNeedYou: '原交接提交来源及生产部署证据缺失。',
+        whatToDo: '点击「一键继续」直接核对已有交付并续跑。',
+        recommendedAction: 'chat_retry',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_old',
+        workOrderId: 'wo_cont_1',
+        recheckSessionId: 's_chief_live',
+        projectRepo: 'cloga/web-agent-hub',
+        title: '开放式角色扮演沙盒方案 A (MVP)',
+        expectedUpdatedAt: '2026-12-31T02:00:00.000Z',
+        expectedDecisionVersion: 0,
+        decisionKind: 'timeout_retry',
+        recommendedAction: 'chat_retry',
+        canContinue: true,
+        canChatRetry: true,
+        canResolve: false,
+      },
+    },
+    {
+      decisionId: 'wo_att_offline_1',
+      workOrderId: 'wo_offline_1',
+      status: 'pending',
+      category: 'other',
+      title: 'Host offline retry',
+      summary: '恢复宿主机后继续构建。',
+      sourceSessionId: 's_chief_live',
+      sourceSessionTitle: 'Chief',
+      createdAt: '2026-12-31T02:05:00.000Z',
+      updatedAt: '2026-12-31T02:05:00.000Z',
+      decisionBrief: {
+        decisionKind: 'host_offline',
+        badgeLabel: '宿主机不可达',
+        whatHappened: '执行所需的宿主机当前无法连接。',
+        whyNeedYou: '节点离线。',
+        whatToDo: '确认宿主机在线后点「一键继续」自动重检续跑。',
+        recommendedAction: 'chat_retry',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_live',
+        workOrderId: 'wo_offline_1',
+        recheckSessionId: 's_chief_live',
+        title: 'Host offline retry',
+        expectedUpdatedAt: '2026-12-31T02:05:00.000Z',
+        expectedDecisionVersion: 0,
+        decisionKind: 'host_offline',
+        recommendedAction: 'chat_retry',
+        canContinue: true,
+        canChatRetry: true,
+        canResolve: true,
+      },
+    },
+  ];
+
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: 2, decisions }; } };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  h.api.bindAppNavigation({
+    state: { activeSessionId: 's_user_chat', sessions: [{ sessionId: 's_user_chat' }] },
+    selectSession: async (sid) => { selectedSessions.push(sid); },
+    continueWorkOrder: async (target, prompt) => {
+      continueCalls.push({ target, prompt });
+      return { sessionId: target.recheckSessionId, sessionTitle: 'Chief' };
+    },
+    chatRetryWorkOrder: async (target, prompt) => {
+      chatRetryCalls.push({ target, prompt });
+    },
+  });
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const card1 = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_cont_1')[0];
+  const contBtn = card1.findAll((n) => n.getAttribute('data-action') === 'wo-continue')[0];
+  assert.ok(contBtn, 'primary 一键继续 button must render');
+  assert.equal(contBtn.textContent, '一键继续');
+  assert.equal(contBtn.classList.contains('hd-btn-primary'), true);
+
+  const secondaryChatBtn = card1.findAll((n) => n.getAttribute('data-action') === 'wo-chat-retry')[0];
+  assert.ok(secondaryChatBtn, 'secondary 去聊天重派/拆单 button stays available');
+  assert.equal(secondaryChatBtn.classList.contains('hd-btn-primary'), false, 'secondary draft button must not compete with primary 一键继续');
+  assert.equal(card1.findAll((n) => n.getAttribute('data-action') === 'wo-resolve').length, 0, 'canResolve: false omits close button');
+
+  // Click 一键继续 -> submits in place without switching sessions or closing drawer, then locks button
+  contBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(continueCalls.length, 1);
+  assert.equal(continueCalls[0].target.recheckSessionId, 's_chief_live');
+  assert.match(continueCalls[0].prompt, /continuationOf: s_chief_old\/wo_cont_1/);
+  assert.deepEqual(selectedSessions, [], 'one-click continue must NOT leave current chat');
+  assert.equal(h.api.getState().open, true, 'drawer stays open showing inline confirmation feedback');
+  assert.match(h.api.getState().feedback?.text || '', /已提交继续.*Chief/);
+  const contBtnAfter = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_cont_1')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'wo-continue')[0];
+  assert.equal(contBtnAfter.disabled, true);
+  assert.equal(contBtnAfter.textContent, '已提交继续（后台推进中）');
+
+  // Host offline card uses host-check continuation wording
+  const card2 = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_offline_1')[0];
+  card2.findAll((n) => n.getAttribute('data-action') === 'wo-continue')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(continueCalls.length, 2);
+  assert.match(continueCalls[1].prompt, /核查原执行节点及同类在线节点状态/);
+  assert.equal(chatRetryCalls.length, 0);
+});
+
+
 
 

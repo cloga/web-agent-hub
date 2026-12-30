@@ -206,7 +206,8 @@ export async function verifyDecisionInboxUi(evaluate, viewport, controls) {
     orders.push(incoming); inbox.render(orders);
     check(inbox.selected === 'needs_decision', 'new decision automatically surfaces when none was pending');
     atAGlance('new', ['Timed out after 2400s', '只填入草稿']);
-    check(list.querySelector('[data-decision-action="chat_retry"]').textContent === '去聊天重派/拆单', 'timeout retry is explicit');
+    check(list.querySelector('[data-decision-action="continue_retry"]').textContent === '一键继续', 'one-click continue is primary action for timeout retry');
+    check(list.querySelector('[data-decision-action="chat_retry"]').textContent === '去聊天重派/拆单', 'timeout retry draft fallback remains explicit');
     await inbox.prepareRetry(incoming);
     check(retryPrompts.at(-1).prompt.includes('拆小') && retryPrompts.at(-1).prompt.includes('continuationOf: sm/new'), 'timeout carries original lineage into draft');
     const circuit = { ...base, workOrderId: 'circuit', escalationMeta: null, error: '', verificationStatus: 'escalated',

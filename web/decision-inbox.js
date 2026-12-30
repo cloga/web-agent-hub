@@ -55,11 +55,11 @@
     });
   }
   const BRIEFS = {
-    timeout_retry: ['执行中断 · 待重派', '执行已中断，交付情况仍需重新核对。', '这次执行无法直接自动续跑，需要你决定拆小重派还是取消。', '建议：去聊天带上原任务重派或拆单；不再需要则关闭。', 'chat_retry'],
+    timeout_retry: ['执行中断 · 待重派', '执行已中断，交付情况仍需重新核对。', '这次执行无法直接自动续跑，需要你决定一键继续、拆小重派还是取消。', '建议：点「一键继续」直接续跑，或去聊天拆单；不再需要则关闭。', 'chat_retry'],
     auth_or_credential: ['需你登录/给凭据', '执行遇到了登录或凭据门槛，暂时无法继续。', '登录、双重验证或提供新凭据必须由你本人完成。', '建议：在对应节点完成登录或安全配置后点「我已完成登录，重检」；不要在聊天中发送凭据。', 'recheck'],
     approval_or_choice: ['需你选方案/审批', '任务已停在需要你确认的审批或方案选择处。', '这一步涉及你的授权或方向选择，不能由执行者代你决定。', '建议：确认授权范围后批准，或写一句意见调整；不再需要则关闭。', 'approve'],
     circuit_breaker: ['2次验收未过', '任务已连续两次未通过验收，自动返工已暂停。', '继续原样重试可能反复失败，需要你给出新的方向或决定放弃。', '建议：写一句具体方向重做，或放弃并关闭。', 'reject_rework'],
-    host_offline: ['节点失联', '执行节点暂时无法连接，任务无法继续。', '平台无法代你恢复这台设备的网络或运行状态。', '建议：恢复节点在线后去聊天重检续跑；不再需要则关闭。', 'chat_retry'],
+    host_offline: ['节点失联', '执行节点暂时无法连接，任务无法继续。', '平台无法代你恢复这台设备的网络或运行状态。', '建议：恢复节点在线后点「一键继续」自动重检续跑；不再需要则关闭。', 'chat_retry'],
     manual_review: ['自愈已尽 · 待定方向', '任务在现有权限内尝试恢复后仍未完成。', '自动恢复路径已用尽，需要你决定下一步方向。', '建议：写一句具体方向重做，或放弃并关闭。', 'reject_rework'],
   };
 
@@ -884,7 +884,7 @@
         const mergeApproval = order.pendingHumanApproval && order.approvalStartsMerge === true
           && Number.isSafeInteger(order.deliverySummary?.prNumber) && order.deliverySummary.prNumber > 0;
         const consequence = brief.decisionKind === 'auth_or_credential' ? '重检会提交一次状态检查。'
-          : ['timeout_retry', 'host_offline'].includes(brief.decisionKind) ? '去聊天只填入草稿，不会自动发送或重跑。'
+          : ['timeout_retry', 'host_offline'].includes(brief.decisionKind) ? '一键继续会直接排队交由负责人核查并续跑；去聊天只填入草稿，不会自动发送或重跑。'
             : mergeApproval ? '批准将请求合入当前提交，是否合入以结果为准。提交意见会启动返工。'
               : order.pendingHumanApproval && azurePrLink(order.deliverySummary) ? '批准只记录授权，仍需在 Azure DevOps 完成合并。提交意见会启动返工。'
               : order.pendingHumanApproval ? '批准会记录授权，不表示已合入。提交意见会启动返工。' : '填写意见后，提交才会启动返工。';
@@ -923,12 +923,16 @@
           actions.append(button);
         };
         if (['timeout_retry', 'host_offline'].includes(brief.decisionKind)) {
-          const button = element('button', 'btn-primary', brief.decisionKind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑');
-          button.type = 'button'; button.dataset.decisionAction = 'chat_retry';
-          button.dataset.inboxFocus = JSON.stringify([key, 'chat_retry']);
-          button.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
-          button.addEventListener('click', () => this.prepareRetry(order));
-          actions.append(button);
+          for (const [act, cls, lbl, mode] of [
+            ['continue_retry', 'btn-primary', '一键继续', 'continue'],
+            ['chat_retry', 'btn-ghost-sm', brief.decisionKind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑', false],
+          ]) {
+            const btn = element('button', cls, lbl);
+            btn.type = 'button'; btn.dataset.decisionAction = act; btn.dataset.inboxFocus = JSON.stringify([key, act]);
+            btn.disabled = this.pending.has(key) || Boolean(order.pendingHumanDecision);
+            btn.addEventListener('click', () => this.prepareRetry(order, mode));
+            actions.append(btn);
+          }
         } else if (brief.decisionKind === 'auth_or_credential') {
           const button = element('button', 'btn-primary', '我已完成登录，重检');
           button.type = 'button'; button.dataset.decisionAction = 'recheck';
@@ -994,32 +998,28 @@
       return card;
     }
 
-    async prepareRetry(order, recheck = false, continuation = null) {
+    async prepareRetry(order, mode = false, continuation = null) {
       const key = `${order.roomId}:${order.workOrderId}`;
       if (this.pending.has(key)) return;
+      const isRecheck = mode === true || mode === 'recheck', isContinue = mode === 'continue';
       this.pending.add(key);
-      this.messages.set(key, { text: recheck ? '正在提交重检…' : '正在打开 Super Master…', continuation });
+      this.messages.set(key, { text: isRecheck ? '正在提交重检…' : (isContinue ? '正在提交继续执行…' : '正在打开 Super Master…'), continuation });
       this.render(this.orders);
       try {
         const title = String(order.title || '原任务').replace(/\s+/g, ' ');
-        const prompt = [
-          recheck ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
-            : continuation ? '请核对原任务的已有交付与中断原因，保留已有成果，并按以下返工意见新建续跑工单。'
-              : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。',
-          `原任务：${title}`,
-          order.projectRepo && `仓库：${order.projectRepo}`,
-          `continuationOf: ${order.roomId}/${order.workOrderId}`,
-          continuation && `返工意见：${continuation.note}`,
-          '沿用原任务验收标准与权限边界；先检查节点及当前状态，避免重复执行。',
-        ].filter(Boolean).join('\n');
-        if (recheck) await this.recheck(order, prompt);
+        const leadIn = isRecheck ? '我已在执行节点完成登录或配置，请安全重检并继续原任务，不要索取或输出凭据。'
+          : continuation ? '请核对原任务的已有交付与中断原因，保留已有成果，并按以下返工意见新建续跑工单。'
+            : (briefFor(order).decisionKind === 'host_offline' ? '请先核查原执行节点及同类在线节点状态，保留已有成果，安全续跑未完成部分。'
+              : '请核对原任务的已有交付与中断原因，保留已有成果，将剩余任务拆小后安全续跑。');
+        const prompt = [leadIn, `原任务：${title}`, order.projectRepo && `仓库：${order.projectRepo}`,
+          `continuationOf: ${order.roomId}/${order.workOrderId}`, continuation && `返工意见：${continuation.note}`,
+          '沿用原任务验收标准与权限边界；先检查节点及当前状态，避免重复执行。'].filter(Boolean).join('\n');
+        if ((isRecheck || isContinue) && typeof this.recheck === 'function') await this.recheck(order, prompt);
         else await this.chatRetry(order, prompt);
         this.messages.delete(key);
       } catch (error) {
-        this.messages.set(key, {
-          text: `${recheck ? '重检提交失败' : '打开聊天失败'}：${error.message || '请重试。'}`,
-          error: true, continuation,
-        });
+        const prefix = isRecheck ? '重检提交失败' : (isContinue ? '继续提交失败' : '打开聊天失败');
+        this.messages.set(key, { text: `${prefix}：${error.message || '请重试。'}`, error: true, continuation });
       } finally {
         this.pending.delete(key); this.render(this.orders);
       }
