@@ -169,7 +169,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, homeAssistant, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -290,6 +290,8 @@ export function createStackChanGateway(options = {}) {
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),
+      musicAssistant: musicAssistant.getStatus(),
+      ytdlp: ytdlpMedia.getStatus(),
       cachedFirmware: (() => {
         const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null;
         if (!c) return null;
@@ -380,6 +382,8 @@ export function createStackChanGateway(options = {}) {
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     musicControl: musicPlayer.control, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
+    musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,
+    musicAssistantPlay: musicAssistant.playMedia, musicAssistantControl: musicAssistant.controlPlayer,
     neteaseStatus: () => ({ ok: true, auth: neteaseMusic.getAuthStatus() }),
     neteaseQrStart: neteaseMusic.startQrLogin,
     neteaseQrCheck: (args = {}) => neteaseMusic.checkQrLogin(args.key),

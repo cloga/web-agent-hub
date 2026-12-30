@@ -319,6 +319,7 @@ function killChild(child) {
 export function createMusicPlayer({
   musicDir = process.env.STACKCHAN_MUSIC_DIR || DEFAULT_MUSIC_DIR,
   neteaseMusic = null,
+  ytdlpMedia = null,
   audioFocus = null,
   devices = null,
   getTargetDevice = null,
@@ -535,26 +536,61 @@ export function createMusicPlayer({
     return { ok: true };
   }
 
-  async function play({ track = '', url = '', query = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}) {
+  async function play({ track = '', url = '', query = '', source = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}) {
     if (deviceId) targetDeviceId = String(deviceId).trim();
     const device = resolveDevice(targetDeviceId);
     if (!device) return { ok: false, error: 'No connected StackChan device' };
 
     const cleanQuery = String(query || '').trim();
+    const cleanSource = String(source || '').trim().toLowerCase();
     const numericSongId = songId !== null && songId !== undefined && String(songId).trim() !== '' ? Number(songId) : null;
 
     if (cleanQuery || (Number.isInteger(numericSongId) && numericSongId > 0)) {
-      if (!neteaseMusic || typeof neteaseMusic.isEnabled !== 'function' || !neteaseMusic.isEnabled()) {
-        return { ok: false, error: '网易云在线音乐服务未启用' };
-      }
       let resolvedTrack;
       if (cleanQuery) {
-        const res = await neteaseMusic.searchAndResolve(cleanQuery);
-        if (!res.ok) return { ok: false, error: res.error || '未找到可播放的网易云歌曲' };
-        resolvedTrack = res.track;
-        remotePlaylist = Array.isArray(res.candidates) ? res.candidates : [];
-        remoteIndex = Number.isInteger(res.candidateIndex) ? res.candidateIndex : 0;
+        const directYtdlp = cleanSource === 'ytdlp' || cleanSource === 'bilibili' || cleanSource === 'youtube';
+        if (directYtdlp) {
+          if (!ytdlpMedia || typeof ytdlpMedia.isEnabled !== 'function' || !ytdlpMedia.isEnabled()) {
+            return { ok: false, error: 'yt-dlp 通用音频解析服务未启用' };
+          }
+          const res = await ytdlpMedia.searchAndResolve(cleanQuery, { source: cleanSource });
+          if (!res.ok) return { ok: false, error: res.error || 'yt-dlp 未找到可播放音频' };
+          resolvedTrack = res.track;
+          remotePlaylist = [];
+          remoteIndex = -1;
+        } else {
+          let neteaseError = '';
+          if (neteaseMusic && typeof neteaseMusic.isEnabled === 'function' && neteaseMusic.isEnabled()) {
+            const res = await neteaseMusic.searchAndResolve(cleanQuery);
+            if (res.ok) {
+              resolvedTrack = res.track;
+              remotePlaylist = Array.isArray(res.candidates) ? res.candidates : [];
+              remoteIndex = Number.isInteger(res.candidateIndex) ? res.candidateIndex : 0;
+            } else {
+              neteaseError = res.error || '未找到可播放的网易云歌曲';
+            }
+          } else {
+            neteaseError = '网易云在线音乐服务未启用';
+          }
+          if (!resolvedTrack) {
+            if (cleanSource !== 'netease' && ytdlpMedia && typeof ytdlpMedia.isEnabled === 'function' && ytdlpMedia.isEnabled()) {
+              const fallback = await ytdlpMedia.searchAndResolve(cleanQuery, { source: 'auto' });
+              if (fallback.ok) {
+                resolvedTrack = fallback.track;
+                remotePlaylist = [];
+                remoteIndex = -1;
+              } else {
+                return { ok: false, error: fallback.error || neteaseError };
+              }
+            } else {
+              return { ok: false, error: neteaseError };
+            }
+          }
+        }
       } else {
+        if (!neteaseMusic || typeof neteaseMusic.isEnabled !== 'function' || !neteaseMusic.isEnabled()) {
+          return { ok: false, error: '网易云在线音乐服务未启用' };
+        }
         const res = await neteaseMusic.resolveSongUrl(numericSongId);
         if (!res.ok) return { ok: false, error: res.error || '获取网易云歌曲播放链接失败' };
         resolvedTrack = {
@@ -700,6 +736,7 @@ export function createMusicPlayer({
       } : null,
       trackIndex: currentIndex, tracks, lastError: lastError || null,
       netease: neteaseMusic && typeof neteaseMusic.getAuthStatus === 'function' ? neteaseMusic.getAuthStatus() : { enabled: false },
+      ytdlp: ytdlpMedia && typeof ytdlpMedia.getStatus === 'function' ? ytdlpMedia.getStatus() : { enabled: false },
     };
   }
 
