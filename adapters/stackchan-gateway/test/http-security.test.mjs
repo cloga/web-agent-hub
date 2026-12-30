@@ -697,5 +697,152 @@ test('resolveDeviceVisionUrl preserves non-80 LAN port for portless ESP32 Host h
   });
   const logs = gateway.getDiagnostics({ logLimit: 20 }).recentLogs.map((l) => l.message).join('\n');
   assert.match(logs, /\/vision\/explain.*401/);
+
+  // 7. Unhandled device MCP payload.error and fire-and-forget result.isError replies are logged AND redacted in both base logs and diagnostics
+  const baseWarns = [];
+  const gwRedacted = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-cam-red',
+    lanPresenceProbe: false,
+    logger: { log() {}, info() {}, warn: (...a) => baseWarns.push(a.join(' ')), error() {}, debug() {} },
+  });
+  const redAddr = await gwRedacted.start();
+  t.after(() => gwRedacted.stop());
+  const redSock = await new Promise((resolve, reject) => {
+    const s = net.connect(redAddr.port, '127.0.0.1');
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    s.on('connect', () => {
+      s.write([
+        'GET /ws HTTP/1.1', `Host: 127.0.0.1:${redAddr.port}`, 'Upgrade: websocket', 'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`, 'Sec-WebSocket-Version: 13', 'Authorization: Bearer dev-cam-red', 'Device-Id: red-cam', '', '',
+      ].join('\r\n'));
+    });
+    s.on('data', (chunk) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        upgraded = true;
+        buf = buf.subarray(idx + 4);
+        s.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({ type: 'hello', version: 2, features: { mcp: true } }), 'utf8'), { masked: true }));
+        resolve(s);
+      }
+    });
+    s.on('error', reject);
+  });
+  t.after(() => redSock.destroy());
+  await new Promise((r) => setTimeout(r, 30));
+  // Fire-and-forget camera error via JSON-RPC error AND via result.isError carrying bearer/query tokens
+  redSock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({
+    type: 'mcp',
+    payload: { jsonrpc: '2.0', id: 9101, error: { code: -32000, message: 'POST http://192.168.31.150/vision/explain?token=SECRET_Q1 failed Authorization: Bearer SECRET_B1' } },
+  }), 'utf8'), { masked: true }));
+  redSock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({
+    type: 'mcp',
+    payload: { jsonrpc: '2.0', id: 9102, result: { isError: true, content: [{ type: 'text', text: 'Camera upload failed Bearer SECRET_B2 ?token=SECRET_Q2' }] } },
+  }), 'utf8'), { masked: true }));
+  await new Promise((r) => setTimeout(r, 40));
+  const allBaseLogs = baseWarns.join('\n');
+  const allDiagLogs = gwRedacted.getDiagnostics({ logLimit: 30 }).recentLogs.map((l) => l.message).join('\n');
+  assert.match(allBaseLogs, /device MCP error \(red-cam\)/);
+  assert.match(allBaseLogs, /Camera upload failed/);
+  assert.match(allDiagLogs, /Camera upload failed/);
+  for (const leaked of ['SECRET_Q1', 'SECRET_B1', 'SECRET_B2', 'SECRET_Q2']) {
+    assert.equal(allBaseLogs.includes(leaked), false, `base logger must redact ${leaked}`);
+    assert.equal(allDiagLogs.includes(leaked), false, `diagnostics recentLogs must redact ${leaked}`);
+  }
+
+  // 8. /vision/explain 400 catch path redacts token-bearing error messages in both base logs and HTTP response
+  const fakeReq = new (await import('node:events')).EventEmitter();
+  fakeReq.method = 'POST';
+  fakeReq.url = '/vision/explain';
+  fakeReq.headers = { host: `127.0.0.1:${redAddr.port}`, authorization: 'Bearer dev-cam-red' };
+  fakeReq.socket = { remoteAddress: '127.0.0.1', localPort: redAddr.port };
+  const fakeResChunks = [];
+  let fakeStatus = 0;
+  const fakeRes = {
+    writeHead(code) { fakeStatus = code; },
+    end(b) { if (b) fakeResChunks.push(Buffer.from(b)); },
+  };
+  const handleErrPromise = gwRedacted.handleHttpRequest(fakeReq, fakeRes);
+  queueMicrotask(() => fakeReq.emit('error', new Error('stream failed Bearer SECRET_ERR_TOK ?token=SECRET_ERR_Q')));
+  await handleErrPromise;
+  assert.equal(fakeStatus, 400);
+  const fakeResBody = Buffer.concat(fakeResChunks).toString('utf8');
+  const postErrBase = baseWarns.join('\n');
+  for (const leaked of ['SECRET_ERR_TOK', 'SECRET_ERR_Q']) {
+    assert.equal(fakeResBody.includes(leaked), false, `400 body must redact ${leaked}`);
+    assert.equal(postErrBase.includes(leaked), false, `400 base log must redact ${leaked}`);
+  }
+
+  // 9. In-flight capturePhoto waiter cancels immediately on device disconnect and gateway.stop() without dangling ref'd timer
+  const t0 = Date.now();
+  const pendingCap = gwRedacted.capturePhoto({ deviceId: 'red-cam', question: 'wait forever', timeoutMs: 10_000 });
+  await new Promise((r) => setTimeout(r, 25));
+  redSock.destroy();
+  const capAfterDisconnect = await pendingCap;
+  assert.equal(capAfterDisconnect.frameCount, 0);
+  assert.ok(Date.now() - t0 < 2000, 'capturePhoto waiter must cancel immediately on disconnect');
+
+  const gwStop = createStackChanGateway({
+    host: '127.0.0.1',
+    port: 0,
+    deviceToken: 'dev-cam-stop',
+    lanPresenceProbe: false,
+    logger: { log() {}, info() {}, warn() {}, error() {}, debug() {} },
+  });
+  const stopAddr = await gwStop.start();
+  const stopSock = await new Promise((resolve, reject) => {
+    const s = net.connect(stopAddr.port, '127.0.0.1');
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    s.on('connect', () => {
+      s.write([
+        'GET /ws HTTP/1.1', `Host: 127.0.0.1:${stopAddr.port}`, 'Upgrade: websocket', 'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`, 'Sec-WebSocket-Version: 13', 'Authorization: Bearer dev-cam-stop', 'Device-Id: stop-cam', '', '',
+      ].join('\r\n'));
+    });
+    s.on('data', (chunk) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      if (!upgraded && buf.includes('\r\n\r\n')) {
+        upgraded = true;
+        s.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({ type: 'hello', version: 2, features: { mcp: true } }), 'utf8'), { masked: true }));
+        resolve(s);
+      }
+    });
+    s.on('error', reject);
+  });
+  t.after(() => stopSock.destroy());
+  await new Promise((r) => setTimeout(r, 30));
+  const tStop = Date.now();
+  const pendingStopCap = gwStop.capturePhoto({ deviceId: 'stop-cam', question: 'shutdown test', timeoutMs: 10_000 });
+  await new Promise((r) => setTimeout(r, 25));
+  await gwStop.stop();
+  const capAfterStop = await pendingStopCap;
+  assert.equal(capAfterStop.frameCount, 0);
+  assert.ok(Date.now() - tStop < 2000, 'capturePhoto waiter must cancel immediately on gateway.stop()');
+
+  // 10. speakToDevice synchronous send failure cleans up its ref'd subtitle-delay timer immediately
+  const { speakToDevice } = await import('../src/deviceSpeaker.mjs');
+  let sendCalls = 0;
+  const failingDev = {
+    id: 'fail-sync',
+    conn: {
+      readyState: 'open',
+      sendJson() {
+        sendCalls += 1;
+        if (sendCalls === 2) throw new Error('socket write failed synchronously');
+      },
+      sendBinary() {},
+    },
+  };
+  await assert.rejects(
+    () => speakToDevice(failingDev, '你好', { ttsStartSubtitleDelayMs: 10_000 }),
+    /socket write failed synchronously/,
+  );
 });
 

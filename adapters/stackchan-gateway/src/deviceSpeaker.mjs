@@ -3,7 +3,8 @@ import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError } from './speechErrors.mjs';
-import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult } from './deviceMcpClient.mjs';
+import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
+export { formatUnhandledMcpError };
 
 const LED_STATES = Object.freeze({
   idle: Object.freeze({ red: 0, green: 0, blue: 0, emotion: 'neutral' }),
@@ -414,17 +415,24 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
 
 export const createVolumeController = createHardwareController;
 
-function waitSubtitleDelay(ms, signal) {
+function createSubtitleDelay(ms, signal) {
   const waitMs = Math.max(0, Number(ms) || 0);
-  if (waitMs <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => { clearTimeout(timer); resolve(); };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.('abort', onAbort);
+  if (waitMs <= 0 || signal?.aborted) return { promise: Promise.resolve(), cancel() {} };
+  let settled = false;
+  let timer = null;
+  let finish = () => {};
+  const promise = new Promise((resolve) => {
+    finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      signal?.removeEventListener?.('abort', finish);
       resolve();
-    }, waitMs);
-    signal?.addEventListener?.('abort', onAbort, { once: true });
+    };
+    timer = setTimeout(finish, waitMs);
+    signal?.addEventListener?.('abort', finish, { once: true });
   });
+  return { promise, cancel: finish };
 }
 
 export async function speakToDevice(
@@ -490,10 +498,16 @@ export async function speakToDevice(
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   // Send tts:start FIRST so firmware enters Speaking + ResetDecoder() before LVGL lock contention.
   device.conn.sendJson(buildTtsState('start'));
-  const startDelayPromise = waitSubtitleDelay(ttsStartSubtitleDelayMs, signal);
-  device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
-  if (!skipFeedbackState) {
-    hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
+  const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
+  const startDelayPromise = startDelay.promise;
+  try {
+    device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
+    if (!skipFeedbackState) {
+      hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
+    }
+  } catch (err) {
+    startDelay.cancel();
+    throw err;
   }
 
   const speakStartAt = Date.now();
@@ -743,6 +757,7 @@ export async function speakToDevice(
       clearSubtitleTimers();
       hardwareCtrl?.stopPulse?.(device);
     }
+    startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
   }
   const pacerStats = pacer.getStats?.() || {};

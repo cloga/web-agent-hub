@@ -1,4 +1,5 @@
 import { buildMcpRequest } from './protocol.mjs';
+import { redactLogText } from './logRing.mjs';
 
 function makeMcpError(message, code, extra = null) {
   const err = new Error(message);
@@ -16,6 +17,20 @@ export function extractMcpToolText(result) {
   }
   if (typeof result === 'string') return result;
   if (result !== null && result !== undefined) return String(result);
+  return '';
+}
+
+export function formatUnhandledMcpError(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (payload.error) {
+    const raw = typeof payload.error === 'string'
+      ? payload.error
+      : (payload.error?.message || JSON.stringify(payload.error));
+    return redactLogText(raw, 200);
+  }
+  if (payload.result && typeof payload.result === 'object' && payload.result.isError === true) {
+    return redactLogText(extractMcpToolText(payload.result) || 'Tool returned isError=true', 200);
+  }
   return '';
 }
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { STAGE_CSP, renderStageHtml, renderStageCss, renderStageJs } from './stagePage.mjs';
 import fs from 'node:fs';
 import { buildOtaFirmwarePayload } from './audioCodec.mjs';
+import { redactLogText } from './logRing.mjs';
 import { handleControlVoiceprints } from './speakerProfile.mjs';
 import {
   LOOPBACK_ADDRS, isPrivateOrLoopbackAddress, isPrivateOrLoopbackHostname, parseHostHeader,
@@ -685,8 +686,9 @@ export function createGatewayHttpHandler({
         if (typeof onVisionUpload === 'function') onVisionUpload(jpeg, { isStreamFrame: String(req.headers['x-stream-frame'] || '') === '1', deviceId: sanitizeLogField(req.headers['device-id'] || 'mcp-camera', 64) });
         return sendJson(res, 200, { success: true, text: '已捕获实时画面并同步。', bytes: jpeg.length });
       } catch (err) {
-        logger?.warn?.(`[stackchan-vision] /vision/explain failed 400 from=${formatClientAddr(req)}: ${err?.message || err}`);
-        return sendJson(res, 400, { success: false, message: err?.message || 'Upload failed' });
+        const safeErr = redactLogText(err?.message || 'Upload failed', 200);
+        logger?.warn?.(`[stackchan-vision] /vision/explain failed 400 from=${formatClientAddr(req)}: ${safeErr}`);
+        return sendJson(res, 400, { success: false, message: safeErr });
       }
     }
 

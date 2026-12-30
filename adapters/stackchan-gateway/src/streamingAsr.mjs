@@ -532,24 +532,31 @@ export function createStreamingAsrManager({
         textChars: text.length,
       };
     };
-    const finish = async ({ timeoutMs = defaultFinishTimeoutMs } = {}) => {
+    const finish = async ({ timeoutMs = defaultFinishTimeoutMs, signal = null } = {}) => {
       finishCalledAt = nowImpl();
+      if (signal?.aborted) abort();
       if (aborted) return { ok: false, text: '', provider: 'azure-ws', partialsCount, usedStreaming: true, reason: 'aborted', metrics: buildAzureMetrics({ ok: false, text: '', reason: 'aborted' }) };
-      await flush();
-      if (!aborted && !eofSent) {
-        eofSent = true;
-        sendFrame(buildAzureWsBinaryAudioFrame(requestId, Buffer.alloc(0)));
-      }
-      if (!turnEnded && !aborted && !closed && !failedReason) {
-        const waitMs = Math.max(10, Math.floor(Number(timeoutMs) || defaultFinishTimeoutMs));
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            finishWaiter = null;
-            if (!turnEnded && !failedReason) failedReason = 'timeout';
-            resolve();
-          }, waitMs);
-          finishWaiter = { resolve, timer };
-        });
+      const onAbort = () => abort();
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      try {
+        await flush();
+        if (!aborted && !eofSent) {
+          eofSent = true;
+          sendFrame(buildAzureWsBinaryAudioFrame(requestId, Buffer.alloc(0)));
+        }
+        if (!turnEnded && !aborted && !closed && !failedReason) {
+          const waitMs = Math.max(10, Math.floor(Number(timeoutMs) || defaultFinishTimeoutMs));
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              finishWaiter = null;
+              if (!turnEnded && !failedReason) failedReason = 'timeout';
+              resolve();
+            }, waitMs);
+            finishWaiter = { resolve, timer };
+          });
+        }
+      } finally {
+        signal?.removeEventListener?.('abort', onAbort);
       }
       closeWsSafely();
       if (aborted) return { ok: false, text: '', provider: 'azure-ws', partialsCount, usedStreaming: true, reason: 'aborted', metrics: buildAzureMetrics({ ok: false, text: '', reason: 'aborted' }) };

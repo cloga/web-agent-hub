@@ -55,7 +55,7 @@ export function createGatewayHomeworkIntegration({
     try {
       const triggered = hardwareCtrl?.requestMcpPhoto?.(dev, 'Homework posture check');
       if (!triggered) return null;
-      const frames = await visionBuffer.waitForFrame(startedAt, { seconds: 6, maxFrames: 1, timeoutMs: 5000 });
+      const frames = await visionBuffer.waitForFrame(startedAt, { seconds: 6, maxFrames: 1, timeoutMs: 5000, deviceId: dev.id });
       return frames[0]?.data || null;
     } catch {
       return null;

@@ -179,30 +179,49 @@ export function createVisionRingBuffer({
     };
   };
 
+  const waiterCancels = new Set();
+
+  const cancelWaiters = (targetDeviceId = '') => {
+    const cleanTarget = String(targetDeviceId || '').trim();
+    for (const entry of Array.from(waiterCancels)) {
+      if (!cleanTarget || !entry.deviceId || entry.deviceId === cleanTarget) {
+        entry.cancel();
+      }
+    }
+  };
+
   const clear = () => {
     frames.length = 0;
     totalBytes = 0;
   };
 
-  const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000 } = {}) => {
+  const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000, deviceId = '', signal = null } = {}) => {
     const check = () => sampleFrames({ seconds, maxFrames: limit }).filter((f) => f.ts >= sinceTs);
     const immediate = check();
     if (immediate.length > 0) return Promise.resolve(immediate);
+    if (signal?.aborted) return Promise.resolve([]);
     return new Promise((resolve) => {
       let settled = false;
+      let timer = null;
       const done = (found) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) { clearTimeout(timer); timer = null; }
         waiters.delete(onPush);
+        waiterCancels.delete(cancelEntry);
+        signal?.removeEventListener?.('abort', onAbort);
         resolve(found);
       };
       const onPush = () => {
         const fresh = check();
         if (fresh.length > 0) done(fresh);
       };
+      const onAbort = () => done([]);
+      const cancelEntry = { deviceId: String(deviceId || '').trim(), cancel: onAbort };
       waiters.add(onPush);
-      const timer = setTimeout(() => done(check()), Math.max(200, Number(timeoutMs) || 12_000));
+      waiterCancels.add(cancelEntry);
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      timer = setTimeout(() => done(check()), Math.max(200, Number(timeoutMs) || 12_000));
     });
   };
 
@@ -210,6 +229,7 @@ export function createVisionRingBuffer({
     push,
     sampleFrames,
     waitForFrame,
+    cancelWaiters,
     latest,
     stats,
     clear,
