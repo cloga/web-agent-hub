@@ -155,7 +155,6 @@ function createSlidingWindowSender({
       try { onStall?.(info); } catch {}
       finish({ ok: false, ...info });
     }, stallMs);
-    stallTimer.unref?.();
   };
 
   const pump = () => {
