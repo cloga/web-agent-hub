@@ -646,7 +646,7 @@
       onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
       onToggleSettings: () => {
         pendingDeleteDeviceId = '';
-        if (drawerOpen) window.DeviceTelemetryUi?.stopDevice?.(device.deviceId);
+        if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); }
         sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
         renderSessionBar();
       },
@@ -663,7 +663,7 @@
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
       pendingDeleteDeviceId = '';
-      window.DeviceTelemetryUi?.stopAll?.();
+      window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
     }
     renderSessionBar();
   }

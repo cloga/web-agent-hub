@@ -293,6 +293,9 @@
 }
 
 @media (max-width: 768px) {
+  .doc-preview-backdrop {
+    padding: 0;
+  }
   .doc-preview-dialog {
     width: 100vw;
     height: 100dvh;

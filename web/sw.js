@@ -34,6 +34,7 @@ function shouldHandleRequest(request, scopeOrigin) {
   if (BYPASS_EXACT.has(url.pathname)) return false;
   if (BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) return false;
   return request.mode === 'navigate'
+    || url.pathname === '/theme-init.js'
     || url.pathname === '/manifest.webmanifest'
     || url.pathname.startsWith('/icons/');
 }
@@ -95,13 +96,63 @@ async function handleNavigationRequest(request, {
       // Ignore cache read error.
     }
   }
-  try {
-    const lateRes = await networkPromise;
-    if (lateRes) return lateRes;
-  } catch {
-    // Offline fallback below.
-  }
   return createOfflineResponse();
+}
+
+async function handleShellAssetRequest(request, {
+  fetchImpl = (req) => fetch(req),
+  cachesApi = typeof caches !== 'undefined' ? caches : null,
+  timeoutMs = NAV_TIMEOUT_MS,
+} = {}) {
+  let cache = null;
+  let canonicalKey = '';
+  try {
+    canonicalKey = new URL(request.url).pathname;
+  } catch {
+    canonicalKey = '';
+  }
+  try {
+    if (cachesApi && typeof cachesApi.open === 'function') {
+      cache = await cachesApi.open(CACHE_NAME);
+    }
+  } catch {
+    cache = null;
+  }
+
+  let timer = null;
+  const networkPromise = Promise.resolve()
+    .then(() => fetchImpl(request))
+    .then((res) => {
+      if (res && res.ok && res.type === 'basic' && cache) {
+        cache.put(canonicalKey || request, res.clone()).catch(() => {});
+      }
+      return res;
+    });
+  networkPromise.catch(() => {});
+
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(1, Number(timeoutMs) || NAV_TIMEOUT_MS));
+  });
+
+  try {
+    const raced = await Promise.race([networkPromise, timeoutPromise]);
+    if (raced) return raced;
+  } catch {
+    // Fall through to cached copy.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+
+  if (cache && typeof cache.match === 'function') {
+    try {
+      const hit = (canonicalKey ? await cache.match(canonicalKey) : null)
+        || await cache.match(request, { ignoreSearch: true });
+      if (hit) return hit;
+    } catch {
+      // Ignore cache read error.
+    }
+  }
+  return Response.error();
 }
 
 function parsePushPayload(data) {
@@ -264,6 +315,13 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
       return;
     }
 
+    let reqPath = '';
+    try { reqPath = new URL(event.request.url).pathname; } catch { reqPath = ''; }
+    if (reqPath === '/theme-init.js') {
+      event.respondWith(handleShellAssetRequest(event.request));
+      return;
+    }
+
     event.respondWith((async () => {
       try {
         const response = await fetch(event.request);
@@ -303,6 +361,7 @@ if (typeof globalThis !== 'undefined') {
     shouldHandleRequest,
     createOfflineResponse,
     handleNavigationRequest,
+    handleShellAssetRequest,
     parsePushPayload,
     sanitizeNotificationUrl,
     buildPushNotification,

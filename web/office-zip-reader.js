@@ -40,7 +40,7 @@
     }
     const ds = new DecompressionStream('deflate-raw');
     const writer = ds.writable.getWriter();
-    const writePromise = writer.write(compressedBytes).then(() => writer.close());
+    const writePromise = writer.write(compressedBytes).then(() => writer.close()).catch(() => {});
     const reader = ds.readable.getReader();
     const chunks = [];
     let total = 0;
@@ -52,14 +52,16 @@
           total += value.byteLength;
           if (total > maxBytes) {
             try { await reader.cancel(); } catch {}
+            try { await writer.abort(); } catch {}
             throw new Error('压缩包解压体积超过安全上限。');
           }
           chunks.push(value);
         }
       }
-      await writePromise.catch(() => {});
+      await writePromise;
     } finally {
       try { reader.releaseLock(); } catch {}
+      try { writer.releaseLock(); } catch {}
     }
     const out = new Uint8Array(total);
     let offset = 0;

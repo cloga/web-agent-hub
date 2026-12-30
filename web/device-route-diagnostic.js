@@ -39,24 +39,47 @@
     return null;
   }
 
+  function formatDiagnosticError(err) {
+    if (!err) return '';
+    if (typeof err === 'string') return err.trim();
+    if (typeof err === 'object') {
+      const msg = String(err.userMessage || err.summary || err.message || err.code || '').trim();
+      const status = typeof err.status === 'number' && Number.isFinite(err.status) ? `HTTP ${err.status}` : '';
+      if (msg && status && !msg.includes(String(err.status))) return `${msg} (${status})`;
+      return msg || status;
+    }
+    return String(err).trim();
+  }
+
+  function normalizeTelemetrySummary(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (raw.summary && typeof raw.summary === 'object') return raw.summary;
+    return raw;
+  }
+
   function evaluateRouteDiagnostic({ health, device, liveProbe, speechCapabilities, checkedAt = new Date().toISOString() } = {}) {
     const steps = [];
-    const diag = liveProbe?.diagnostics || device?.diagnostics || {};
-    const af = diag.audioFrontend || null;
-    const asrCircuit = device?.asrCircuit || diag.asrCircuit || null;
-    const asrTel = diag.asrTelemetry || null;
-    const e2e = diag.e2eTelemetry || null;
-    const lastDiag = diag.lastDiagnostics || {};
+    const baseDiag = device?.diagnostics && typeof device.diagnostics === 'object' ? device.diagnostics : {};
+    const liveDiag = liveProbe?.diagnostics && typeof liveProbe.diagnostics === 'object' ? liveProbe.diagnostics : null;
+    const af = liveDiag?.audioFrontend || baseDiag.audioFrontend || null;
+    const asrCircuit = device?.asrCircuit || liveDiag?.asrCircuit || baseDiag.asrCircuit || null;
+    const asrTel = normalizeTelemetrySummary(liveDiag?.asrTelemetry) || normalizeTelemetrySummary(baseDiag.asrTelemetry) || null;
+    const e2e = normalizeTelemetrySummary(liveDiag?.e2eTelemetry) || normalizeTelemetrySummary(baseDiag.e2eTelemetry) || null;
+    const lastDiag = { ...(baseDiag.lastDiagnostics || {}), ...(liveDiag?.lastDiagnostics || {}) };
+    const sttErrText = formatDiagnosticError(lastDiag.lastSttError);
+    const ttsErrText = formatDiagnosticError(lastDiag.lastTtsError);
 
     // 1. Hub API reachability
     if (health?.ok) {
-      const proto = health.protocol ? ` · Proto v${health.protocol}` : '';
+      const extraMeta = health.protocol
+        ? ` · Proto v${health.protocol}`
+        : (health.version ? ` · v${health.version}` : '');
       steps.push({
         id: 'hub',
         label: 'Hub 控制面',
         status: health.rttMs > 1500 ? 'warn' : 'ok',
         metric: formatMs(health.rttMs),
-        detail: `API 就绪 (HTTP ${health.status || 200}${proto})`,
+        detail: `API 就绪 (HTTP ${health.status || 200}${extraMeta})`,
         hint: health.rttMs > 1500 ? '当前网络延迟偏高，可能影响指令下发与语音首音速度。' : '',
       });
     } else {
@@ -147,16 +170,16 @@
         label: 'ASR 语音识别',
         status: 'error',
         metric: '已熔断',
-        detail: lastDiag.lastSttError ? `熔断中：${lastDiag.lastSttError}` : `连续失败 ${asrCircuit.consecutiveFailures || 0} 次，ASR 熔断保护已触发`,
+        detail: sttErrText ? `熔断中：${sttErrText}` : `连续失败 ${asrCircuit.consecutiveFailures || 0} 次，ASR 熔断保护已触发`,
         hint: '请前往「设置 → 云能力密钥」核查语音密钥额度，或在「大脑与语音」切换备用 ASR 引擎。',
       });
-    } else if (lastDiag.lastSttError) {
+    } else if (sttErrText) {
       steps.push({
         id: 'asr',
         label: 'ASR 语音识别',
         status: 'error',
         metric: asrProvider,
-        detail: `最近识别错误：${lastDiag.lastSttError}`,
+        detail: `最近识别错误：${sttErrText}`,
         hint: '可使用上方「测试 ASR」环回测试定位密钥或网络故障。',
       });
     } else if (speechCapabilities && !anyAsrReady) {
@@ -192,13 +215,13 @@
     const vol = typeof device?.volume === 'number' ? device.volume : null;
     const ttfa = e2e?.series?.ttfaMs?.count ? e2e.series.ttfaMs : null;
     const ttsProvider = String(device?.ttsProvider || device?.speechProvider || 'auto').toLowerCase();
-    if (lastDiag.lastTtsError) {
+    if (ttsErrText) {
       steps.push({
         id: 'tts',
         label: 'TTS 播报 & 首音',
         status: 'error',
         metric: ttsProvider,
-        detail: `最近播报错误：${lastDiag.lastTtsError}`,
+        detail: `最近播报错误：${ttsErrText}`,
         hint: '检查 TTS 密钥权限与音色配置，可点「测试播报」复测。',
       });
     } else if (vol === 0) {
@@ -268,14 +291,21 @@
         });
         const pollData = await pollRes.json().catch(() => null);
         if (pollRes.ok && pollData?.status === 'completed') {
+          const cmdRes = pollData.result && typeof pollData.result === 'object' ? pollData.result : null;
+          if (cmdRes && cmdRes.ok === false) {
+            return { ok: false, error: formatDiagnosticError(cmdRes.error) || '网关执行自检失败' };
+          }
+          const unwrappedDiag = cmdRes && cmdRes.diagnostics && typeof cmdRes.diagnostics === 'object'
+            ? cmdRes.diagnostics
+            : (cmdRes && (cmdRes.audioFrontend || cmdRes.lastDiagnostics || cmdRes.asrTelemetry || cmdRes.e2eTelemetry) ? cmdRes : null);
           return {
             ok: true,
             rttMs: Math.max(1, Math.round(performance.now() - started)),
-            diagnostics: pollData.result || null,
+            diagnostics: unwrappedDiag,
           };
         }
         if (pollRes.ok && pollData?.status === 'failed') {
-          return { ok: false, error: pollData.error || '网关执行自检失败' };
+          return { ok: false, error: formatDiagnosticError(pollData.error) || '网关执行自检失败' };
         }
       }
       return { ok: false, error: '网关回执超时 (6s)' };
@@ -304,6 +334,7 @@
           ok: Boolean(hRes.ok && hData?.ok !== false),
           status: hRes.status,
           protocol: hData?.protocol || null,
+          version: hData?.version || '',
           rttMs: Math.max(1, Math.round(performance.now() - healthStart)),
         };
       } catch (err) {
@@ -410,6 +441,7 @@
 
   if (typeof window !== 'undefined') {
     window.DeviceRouteDiagnosticUi = {
+      formatDiagnosticError,
       evaluateRouteDiagnostic,
       formatDiagnosticReportText,
       runDiagnostic,

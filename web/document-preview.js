@@ -471,8 +471,12 @@
       });
       download?.addEventListener('click', () => {
         if (!activeItem?.url) return;
+        const useRedirect = Number(activeItem.size) > 15 * 1024 * 1024;
+        const href = useRedirect
+          ? (activeItem.url.includes('?') ? `${activeItem.url}&redirect=1` : `${activeItem.url}?redirect=1`)
+          : activeItem.url;
         const a = document.createElement('a');
-        a.href = activeItem.url;
+        a.href = href;
         a.download = activeItem.filename || 'download';
         a.rel = 'noopener noreferrer';
         document.body.appendChild(a);
@@ -510,30 +514,50 @@
       stage.append(notice, iframe);
     }
 
+    function resolveSafeSameOriginUrl(rawUrl) {
+      try {
+        const base = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://hub.invalid';
+        const parsed = new URL(String(rawUrl || '').trim(), base);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        if (parsed.origin !== base) return '';
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      } catch {
+        return '';
+      }
+    }
+
     async function open({ url, filename = '文档预览', mime = '', size = 0 } = {}) {
       const kind = detectPreviewKind({ filename, mime }, filename);
-      if (!url || !kind) return false;
+      const safeUrl = resolveSafeSameOriginUrl(url);
+      if (!safeUrl || !kind) return false;
       ensureBound();
       const { modal, name, badge, stage } = getModalEls();
       if (!modal || !stage) return false;
 
       cleanupActive();
-      activeItem = { url, filename, mime, size, kind };
+      activeItem = { url: safeUrl, filename, mime, size, kind };
       if (name) name.textContent = filename;
       if (badge) badge.textContent = KIND_LABELS[kind] || kind.toUpperCase();
       stage.textContent = '';
+
+      const maxAllowed = kind === 'html' ? MAX_HTML_PREVIEW_BYTES : MAX_PREVIEW_BYTES;
+      if (Number(size) > maxAllowed) {
+        stage.appendChild(el('div', 'dp-error', `文件体积过大（${(Number(size) / (1024 * 1024)).toFixed(1)} MB），请点击「下载」查看原文件。`));
+        modal.classList.remove('hidden');
+        return false;
+      }
+
       stage.appendChild(el('div', 'dp-loading', '正在加载并解析预览内容…'));
       modal.classList.remove('hidden');
 
       const ctrl = new AbortController();
       activeAbort = ctrl;
       try {
-        const res = await fetch(url, { credentials: 'same-origin', signal: ctrl.signal });
+        const res = await fetch(safeUrl, { credentials: 'same-origin', signal: ctrl.signal });
         if (!res.ok) throw new Error(`拉取文件失败（HTTP ${res.status}）。`);
         const buf = await res.arrayBuffer();
         if (activeAbort !== ctrl) return false;
 
-        const maxAllowed = kind === 'html' ? MAX_HTML_PREVIEW_BYTES : MAX_PREVIEW_BYTES;
         if (buf.byteLength > maxAllowed) {
           throw new Error(`文件体积过大（${(buf.byteLength / (1024 * 1024)).toFixed(1)} MB），请点击「下载」查看原文件。`);
         }

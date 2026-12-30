@@ -178,6 +178,40 @@ test('sw.js races navigation fetch against 4000ms timeout and falls back to cach
   });
   assert.equal(res3.status, 503);
   assert.match(await res3.text(), /当前网络已断开/);
+
+  // 4. Regression (P1 #2): Stalled network + empty cache MUST return 503 immediately at timeout (never hang)
+  const stalledStart = Date.now();
+  const res4 = await handleNavigationRequest({ url: 'https://manifest.example/', mode: 'navigate' }, {
+    fetchImpl: () => new Promise(() => {}),
+    cachesApi: emptyCaches,
+    timeoutMs: 35,
+  });
+  const stalledElapsed = Date.now() - stalledStart;
+  assert.equal(res4.status, 503);
+  assert.ok(stalledElapsed < 400, `stalled navigation with empty cache must not hang (took ${stalledElapsed}ms)`);
+
+  // 5. Regression (P1 #3): /theme-init.js?v=<hash> is handled by SW and falls back to cached /theme-init.js on stall
+  const { shouldHandleRequest, handleShellAssetRequest } = sandbox.__HubPwaSw;
+  assert.equal(shouldHandleRequest({ method: 'GET', url: 'https://manifest.example/theme-init.js?v=0123456789ab', mode: 'no-cors' }, 'https://manifest.example'), true);
+  const assetStore = new Map([['/theme-init.js', new Response('/* cached theme-init */', { status: 200, headers: { 'Content-Type': 'text/javascript' } })]]);
+  const assetCaches = {
+    async open() {
+      return {
+        async put(k, v) { assetStore.set(typeof k === 'string' ? k : k.url, v); },
+        async match(k) {
+          const hit = assetStore.get(typeof k === 'string' ? k : k.url);
+          return hit ? hit.clone() : undefined;
+        },
+      };
+    },
+  };
+  const assetRes = await handleShellAssetRequest({ url: 'https://manifest.example/theme-init.js?v=0123456789ab' }, {
+    fetchImpl: () => new Promise(() => {}),
+    cachesApi: assetCaches,
+    timeoutMs: 30,
+  });
+  assert.equal(assetRes.status, 200);
+  assert.match(await assetRes.text(), /cached theme-init/);
 });
 
 test('theme-init.js synchronously applies saved dark/light theme and meta theme-color before first paint', () => {

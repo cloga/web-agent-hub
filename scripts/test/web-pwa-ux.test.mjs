@@ -127,12 +127,34 @@ test('document-preview.js unzips deflate & stored archives safely and rejects tr
     /路径|path|unsafe/i,
   );
 
-  // Reject oversized zip-bomb via maxTotalBytes option
-  const bigZip = buildZip({ 'a.txt': 'x'.repeat(2048) }, { compress: true });
-  await assert.rejects(
-    api.unzipArchive(bigZip.buffer.slice(bigZip.byteOffset, bigZip.byteOffset + bigZip.byteLength), { maxTotalBytes: 512 }),
-    /上限|size|limit/i,
-  );
+  // Reject oversized zip-bomb via maxTotalBytes option (including spoofed uncompSize=0 header) and corrupt deflate with ZERO unhandledRejection (P1 #4)
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const bigZip = buildZip({ 'a.txt': 'x'.repeat(4096) }, { compress: true });
+    // Spoof declared uncompressed size to 0 in both local header and central directory so inflateRawBytes catches it dynamically
+    const spoofed = Buffer.from(bigZip);
+    spoofed.writeUInt32LE(0, 22);
+    const cdSigPos = spoofed.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    spoofed.writeUInt32LE(0, cdSigPos + 24);
+    await assert.rejects(
+      api.unzipArchive(spoofed.buffer.slice(spoofed.byteOffset, spoofed.byteOffset + spoofed.byteLength), { maxTotalBytes: 512 }),
+      /上限|size|limit/i,
+    );
+
+    // Corrupt deflate payload must reject cleanly without unhandledRejection
+    const corrupt = Buffer.from(validZip);
+    corrupt[30 + 'word/document.xml'.length] ^= 0xff;
+    corrupt[30 + 'word/document.xml'.length + 1] ^= 0xff;
+    await assert.rejects(
+      api.unzipArchive(corrupt.buffer.slice(corrupt.byteOffset, corrupt.byteOffset + corrupt.byteLength)),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0, `expected 0 unhandledRejection events, got ${unhandled.length}`);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 test('preview-sandbox.js accepts only one matching nonce postMessage from window.parent and removes listener immediately', () => {
@@ -178,14 +200,14 @@ test('preview-sandbox.js accepts only one matching nonce postMessage from window
   assert.equal(writeCount, 1);
 });
 
-test('device-route-diagnostic.js evaluates 5-stage CallRouteDiagnostic checks (healthy, degraded/muted, and error)', () => {
+test('device-route-diagnostic.js handles real wrapped get_diagnostics command results, nested .summary, failed result.ok=false, and object speech errors (P1 #1)', async () => {
   const { window: win } = loadWebScript('device-route-diagnostic.js');
   const api = win.DeviceRouteDiagnosticUi;
   assert.ok(api, 'window.DeviceRouteDiagnosticUi must be exported');
 
-  // 1. Healthy device route
+  // 1. Real liveProbe with nested asrTelemetry.summary + e2eTelemetry.summary + device.diagnostics.asrCircuit
   const healthy = api.evaluateRouteDiagnostic({
-    health: { ok: true, status: 200, rttMs: 38, protocol: 2 },
+    health: { ok: true, status: 200, rttMs: 38, version: '0.1.0' },
     device: {
       deviceId: 'sc-1',
       online: true,
@@ -194,22 +216,28 @@ test('device-route-diagnostic.js evaluates 5-stage CallRouteDiagnostic checks (h
       connectedHardware: [{ id: 'hw-1', listening: true }],
       asrProvider: 'volcengine',
       ttsProvider: 'volcengine',
+      diagnostics: { asrCircuit: { state: 'healthy' } },
+    },
+    liveProbe: {
+      ok: true,
+      rttMs: 145,
       diagnostics: {
         audioFrontend: { denoiseAvailable: true, denoiseBackend: 'gtcrn-onnx', vadAvailable: true, vadBackend: 'silero-onnx', highpassHz: 80 },
-        asrCircuit: { state: 'healthy' },
-        asrTelemetry: { total: 10, fallbacks: 0, byProvider: { volcengine: { ok: 10, total: 10, e2fMs: { p50: 280, p90: 420, count: 10 } } } },
-        e2eTelemetry: { total: 10, ok: 10, series: { ttfaMs: { p50: 1150, p90: 1680, count: 10 } } },
+        asrTelemetry: { summary: { total: 10, fallbacks: 0, byProvider: { volcengine: { ok: 10, total: 10, e2fMs: { p50: 280, p90: 420, count: 10 } } } }, recent: [] },
+        e2eTelemetry: { summary: { total: 10, ok: 10, series: { ttfaMs: { p50: 1150, p90: 1680, count: 10 } } }, recent: [] },
         lastDiagnostics: { lastError: null, lastSttError: null, lastTtsError: null },
       },
     },
-    liveProbe: { ok: true, rttMs: 145 },
     speechCapabilities: { providers: { volcengine: { configured: true }, azure: { configured: true } } },
   });
   assert.equal(healthy.overall, 'ok');
   assert.equal(healthy.steps.length, 5);
   assert.ok(healthy.steps.every((s) => s.status === 'ok'));
+  assert.match(healthy.steps.find((s) => s.id === 'hub').detail, /v0\.1\.0/);
+  assert.match(healthy.steps.find((s) => s.id === 'asr').detail, /280ms/);
+  assert.match(healthy.steps.find((s) => s.id === 'tts').detail, /1\.15s/);
 
-  // 2. Muted speaker + tripped ASR circuit + gateway STT error -> error/warn surfaced with actionable hints
+  // 2. Object-shaped speech errors (classifySpeechError) MUST NOT render [object Object] and preserve device.diagnostics.asrCircuit
   const broken = api.evaluateRouteDiagnostic({
     health: { ok: true, status: 200, rttMs: 42, protocol: 2 },
     device: {
@@ -223,19 +251,49 @@ test('device-route-diagnostic.js evaluates 5-stage CallRouteDiagnostic checks (h
       diagnostics: {
         audioFrontend: { denoiseAvailable: false, vadAvailable: false, highpassHz: 80 },
         asrCircuit: { state: 'tripped', consecutiveFailures: 4 },
-        lastDiagnostics: { lastSttError: 'Azure 401 unauthorized', lastTtsError: null },
+        lastDiagnostics: {
+          lastSttError: { stage: 'stt', provider: 'azure', status: 401, code: 'AUTH_401', userMessage: 'Azure 语音鉴权失败' },
+          lastTtsError: { stage: 'tts', provider: 'azure', status: 403, code: 'QUOTA_403', userMessage: 'TTS 额度耗尽' },
+        },
       },
     },
-    liveProbe: { ok: false, error: 'command timeout' },
+    liveProbe: { ok: true, rttMs: 120, diagnostics: { audioFrontend: { denoiseAvailable: false, vadAvailable: false, highpassHz: 80 } } },
     speechCapabilities: { providers: { azure: { configured: true } } },
   });
   assert.equal(broken.overall, 'error');
   const asrStep = broken.steps.find((s) => s.id === 'asr');
   const ttsStep = broken.steps.find((s) => s.id === 'tts');
   assert.equal(asrStep.status, 'error');
-  assert.match(asrStep.detail, /401|熔断/);
-  assert.equal(ttsStep.status, 'warn');
-  assert.match(ttsStep.detail, /静音|0%/);
+  assert.match(asrStep.detail, /Azure 语音鉴权失败/);
+  assert.equal(asrStep.detail.includes('[object Object]'), false);
+  assert.equal(ttsStep.status, 'error');
+  assert.match(ttsStep.detail, /TTS 额度耗尽/);
+  assert.equal(ttsStep.detail.includes('[object Object]'), false);
+
+  // 3. runDiagnostic unwraps real { status: 'completed', result: { ok: false, error } } as ws warn (never falsely ok)
+  const { window: winRun } = loadWebScript('device-route-diagnostic.js', {
+    fetch: async (url) => {
+      if (url === '/api/health') return new Response(JSON.stringify({ ok: true, version: '0.1.0' }), { status: 200 });
+      if (url.endsWith('/command')) return new Response(JSON.stringify({ ok: true, command: { commandId: 'cmd_fail' } }), { status: 200 });
+      if (url.endsWith('/commands/cmd_fail')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          status: 'completed',
+          result: { commandId: 'cmd_fail', action: 'get_diagnostics', ok: false, error: 'gateway_busy' },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ providers: { azure: { configured: true } } }), { status: 200 });
+    },
+  });
+  const failReport = await winRun.DeviceRouteDiagnosticUi.runDiagnostic({
+    deviceId: 'sc-fail',
+    online: true,
+    connectedHardware: [{ id: 'hw-1' }],
+    volume: 50,
+  }, {});
+  const wsStep = failReport.steps.find((s) => s.id === 'ws');
+  assert.equal(wsStep.status, 'warn', 'result.ok === false must not report ws step as ok');
+  assert.match(wsStep.detail, /gateway_busy/);
 
   const summaryText = api.formatDiagnosticReportText(broken, '客厅小机器人');
   assert.match(summaryText, /客厅小机器人/);

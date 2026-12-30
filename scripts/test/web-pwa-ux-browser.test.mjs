@@ -177,7 +177,7 @@ async function serveSiteWithSwaCsp(fixtures) {
     }
     if (pathname === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, protocol: 2 }));
+      res.end(JSON.stringify({ ok: true, version: '0.1.0' }));
       return;
     }
     if (pathname === '/api/speech/capabilities') {
@@ -219,13 +219,20 @@ async function serveSiteWithSwaCsp(fixtures) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ok: true,
+        commandId: 'cmd_diag_1',
         status: 'completed',
+        deviceId: 'sc-1',
         result: {
-          audioFrontend: { denoiseAvailable: true, denoiseBackend: 'gtcrn-onnx', vadAvailable: true, vadBackend: 'silero-onnx', highpassHz: 80 },
-          asrCircuit: { state: 'healthy' },
-          asrTelemetry: { total: 6, fallbacks: 0, byProvider: { volcengine: { ok: 6, total: 6, e2fMs: { p50: 260, p90: 380, count: 6 } } } },
-          e2eTelemetry: { total: 6, ok: 6, series: { ttfaMs: { p50: 1120, p90: 1580, count: 6 } } },
-          lastDiagnostics: { lastError: null, lastSttError: null, lastTtsError: null },
+          commandId: 'cmd_diag_1',
+          action: 'get_diagnostics',
+          ok: true,
+          diagnostics: {
+            audioFrontend: { denoiseAvailable: true, denoiseBackend: 'gtcrn-onnx', vadAvailable: true, vadBackend: 'silero-onnx', highpassHz: 80 },
+            asrTelemetry: { summary: { total: 6, fallbacks: 0, byProvider: { volcengine: { ok: 6, total: 6, e2fMs: { p50: 260, p90: 380, count: 6 } } } }, recent: [] },
+            e2eTelemetry: { summary: { total: 6, ok: 6, series: { ttfaMs: { p50: 1120, p90: 1580, count: 6 } } }, recent: [] },
+            lastDiagnostics: { lastError: null, lastSttError: null, lastTtsError: null },
+          },
+          completedAt: '2026-12-30T10:00:01.000Z',
         },
       }));
       return;
@@ -337,6 +344,10 @@ test('real browser: theme-init anti-FOUC, Office/HTML sandbox preview, and Stack
     assert.equal(await page.locator('.dp-docx a[href^="javascript:"]').count(), 0, 'javascript: links must be stripped');
     assert.ok((await page.locator('.dp-docx .dp-table').textContent()).includes('Office 预览'));
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `docx no overflow at ${viewport.label}px`);
+    if (viewport.width <= 768) {
+      const box = await page.locator('.doc-preview-dialog').boundingBox();
+      assert.ok(box && Math.round(box.width) === viewport.width, `mobile doc preview must be flush ${viewport.width}px wide (got ${box?.width})`);
+    }
     if (captureDir) await page.screenshot({ path: path.join(captureDir, `docx-${viewport.label}.png`) });
     await page.locator('#doc-preview-close').click();
 
