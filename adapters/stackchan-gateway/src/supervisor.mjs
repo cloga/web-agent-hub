@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSupervisorEdgeProxy, probeGatewayHealthz, supportsRollingProxyRelease } from './supervisorProxy.mjs';
 import { buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
+import { createUpgradeHealthTracker } from './upgradeHealth.mjs';
 
 export { unpackGatewayBundle };
 
@@ -111,15 +112,20 @@ export function createGatewaySupervisor({
     }
   }
 
+  const upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(resolvedStateDir, 'upgrade-health.json') });
+  let activeUpgradeStage = 'check';
   const updateStatus = {
     state: 'idle', currentVersion: activeVersion, currentSha: activeSha,
     lastCheckedAt: null, lastUpdatedAt: null, lastError: null, failedSha: '',
-    rollingProxy: useRollingProxy,
+    rollingProxy: useRollingProxy, upgradeHealth: upgradeHealth.getSnapshot(),
   };
   let nextBootReason = 'cold_start'; let lastChildExit = null;
   let rollingStateSeq = 0; let lastActivatedAtMs = 0; let activeRelayLifecycle = null;
   const nextMonotonicActivatedAt = () => { lastActivatedAtMs = Math.max(Date.now(), lastActivatedAtMs + 1); return new Date(lastActivatedAtMs).toISOString(); };
-  const syncStatus = (patch = {}) => Object.assign(updateStatus, { currentVersion: activeVersion, currentSha: activeSha, failedSha, ...patch });
+  const syncStatus = (patch = {}) => Object.assign(updateStatus, {
+    currentVersion: activeVersion, currentSha: activeSha, failedSha,
+    upgradeHealth: upgradeHealth.getSnapshot(), ...patch,
+  });
   const getPortHardwareCount = (port) => (edgeProxy?.getStats().hardwareTunnelPorts || []).filter((v) => v === port).length;
   retirement = createGatewayRetirement({
     timeoutMs: retireTimeoutMs, policy: resolvedRetirePolicy, pollIntervalMs: idlePollIntervalMs, busyGraceMs: retireBusyGraceMs,
@@ -172,6 +178,11 @@ export function createGatewaySupervisor({
         pendingUpgrade = false;
         previousDir = ''; previousSha = ''; previousVersion = '';
         persistActiveRelease();
+        upgradeHealth.recordStage('health', 'succeeded');
+        upgradeHealth.recordStage('register', 'succeeded');
+        upgradeHealth.recordStage('commit', 'committed');
+        syncStatus({});
+        if (useRollingProxy && child && !stopping) publishRollingState();
       }
     }, stableWindowMs);
     healthyTimer.unref?.();
@@ -210,6 +221,7 @@ export function createGatewaySupervisor({
         activeDir = rollbackDir; activeSha = rollbackSha; activeVersion = rollbackVersion;
         previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false; consecutiveRapidCrashes = 0;
         persistActiveRelease();
+        upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: rollbackVersion });
         syncStatus({ state: 'rolled_back', lastError: `New release crashed (code=${code}, signal=${signal || 'none'}) within ${crashWindowMs}ms; rolled back` });
         logger.warn?.(`[stackchan-supervisor] ${updateStatus.lastError}`);
         const reclaimed = useRollingProxy ? retirement.reclaimIfMatches({ releaseDir: rollbackDir, sha: rollbackSha }) : null;
@@ -493,18 +505,23 @@ export function createGatewaySupervisor({
       if (failedSha && remoteSha === failedSha) return { ok: true, updated: false, reason: 'skipped_failed_sha', sha256: remoteSha };
 
       const bundleUrl = new URL(String(manifest.bundleUrl || 'bundle.bin'), resolvedManifestUrl).toString();
+      const nextVersion = String(manifest.version || activeVersion).trim();
+      upgradeHealth.beginAttempt({ fromVersion: activeVersion, toVersion: nextVersion, fromSha: activeSha, toSha: remoteSha, stage: 'download' });
+      activeUpgradeStage = 'download';
       const bundleRes = await fetchImpl(bundleUrl);
       if (!bundleRes.ok) throw new Error(`Bundle fetch failed with HTTP ${bundleRes.status}`);
       const bundleBuf = Buffer.from(await bundleRes.arrayBuffer());
+      upgradeHealth.recordStage('download', 'succeeded'); activeUpgradeStage = 'verify';
       const actualSha = crypto.createHash('sha256').update(bundleBuf).digest('hex');
       if (actualSha !== remoteSha) {
+        upgradeHealth.recordStage('verify', 'failed', { errorCode: 'SHA_MISMATCH' });
         syncStatus({ state: 'error', lastError: 'Bundle SHA-256 mismatch' });
         return { ok: false, updated: false, error: 'Bundle SHA-256 mismatch', expected: remoteSha, actual: actualSha };
       }
-
+      upgradeHealth.recordStage('verify', 'succeeded'); activeUpgradeStage = 'stage';
       const releaseDir = path.join(resolvedStateDir, 'releases', remoteSha.slice(0, 12));
-      const nextVersion = String(manifest.version || activeVersion).trim();
       unpackGatewayBundle(bundleBuf, releaseDir);
+      upgradeHealth.recordStage('stage', 'succeeded'); activeUpgradeStage = 'apply';
       if (stopping) return { ok: false, updated: false, reason: 'stopping' };
       if (useRollingProxy && !supportsRollingProxyRelease(releaseDir)) {
         failedSha = remoteSha;
@@ -520,6 +537,7 @@ export function createGatewaySupervisor({
         if (stopping) return { ok: false, updated: false, reason: 'stopping' };
         if (!warm.ok) {
           failedSha = remoteSha;
+          upgradeHealth.recordRollback({ stage: 'health', errorCode: 'HEALTH_TIMEOUT', restoredVersion: activeVersion });
           syncStatus({ state: 'rolled_back', lastError: warm.error });
           logger.warn?.(`[stackchan-supervisor] pre-warm failed for ${remoteSha.slice(0, 12)}, keeping active release untouched: ${warm.error}`);
           return { ok: false, updated: false, rolledBack: true, failedSha: remoteSha, error: warm.error };
@@ -549,6 +567,7 @@ export function createGatewaySupervisor({
           greenProc.off?.('exit', onGreenEarlyExit);
           if (standbyChild === greenProc) standbyChild = null;
           await stopProcGracefully(greenProc);
+          upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
           syncStatus({ state: 'deferred', lastError: null, deferredReasons: drain.reasons });
           logger.log?.(`[stackchan-supervisor] deferred rolling upgrade while busy (${drain.reasons.join(', ')})`);
           return { ok: true, updated: false, deferred: true, reason: 'deferred_busy', busyReasons: drain.reasons };
@@ -615,6 +634,7 @@ export function createGatewaySupervisor({
         previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
         activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; failedSha = ''; pendingUpgrade = true;
         activeRelayLifecycle = { bootReason: 'hot_update', lastExit: null, activatedAt: nextMonotonicActivatedAt() };
+        upgradeHealth.recordStage('activate', 'succeeded'); upgradeHealth.recordStage('handoff', 'in_progress');
         syncStatus({ state: 'updated', lastUpdatedAt: activeRelayLifecycle.activatedAt, lastError: null, deferredReasons: [] });
         child = greenProc; activeChildPort = warm.port; spawnedAt = Date.now();
         edgeProxy?.setTarget({ host: '127.0.0.1', port: warm.port });
@@ -634,6 +654,7 @@ export function createGatewaySupervisor({
       previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
       activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion;
       pendingUpgrade = true; nextBootReason = 'hot_update'; lastChildExit = null;
+      upgradeHealth.recordStage('apply', 'succeeded'); upgradeHealth.recordStage('handoff', 'in_progress');
       syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null });
 
       await stopProcGracefully(child);
@@ -641,6 +662,7 @@ export function createGatewaySupervisor({
       return { ok: true, updated: true, version: activeVersion, sha256: activeSha, activeDir };
     } catch (err) {
       const message = err?.message || String(err);
+      upgradeHealth.recordError(activeUpgradeStage || 'check', err);
       syncStatus({ state: 'error', lastError: message });
       logger.warn?.(`[stackchan-supervisor] update check failed: ${message}`);
       return { ok: false, updated: false, error: message };

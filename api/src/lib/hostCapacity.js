@@ -1,6 +1,7 @@
 'use strict';
 
 const { copilotAuthStatus } = require('./hostCopilotAuth');
+const { sanitizeTransportMetrics } = require('./runtimeMetricsRing');
 
 const HOST_ONLINE_TTL_MS = 90_000;
 const HOST_LOAD_TTL_MS = 60_000;
@@ -101,17 +102,21 @@ function classifyDisconnectReason({ processRestarted, lastLoadBeforeOffline, rec
 
 function normalizeHostHeartbeatTelemetry(body, receivedAtMs) {
   const { ageMs, freshness } = body.loadSummary || {};
+  const transportMetrics = Object.hasOwn(body, 'transportMetrics') ? sanitizeTransportMetrics(body.transportMetrics) : null;
   return {
     machineGroupId: opaqueMachineGroupId(body.machineGroupId),
     loadSummary: freshness === 'fresh' && Number.isSafeInteger(ageMs) && ageMs >= 0 && ageMs <= HOST_LOAD_TTL_MS
       ? measuredLoad(body.loadSummary, receivedAtMs - ageMs) : null,
+    ...(transportMetrics ? { transportMetrics } : {}),
   };
 }
 
 function normalizeStoredHostTelemetry(host) {
+  const transportMetrics = Object.hasOwn(host, 'transportMetrics') ? sanitizeTransportMetrics(host.transportMetrics) : null;
   return {
     ...(Object.hasOwn(host, 'machineGroupId') ? { machineGroupId: opaqueMachineGroupId(host.machineGroupId) } : {}),
     ...(Object.hasOwn(host, 'loadSummary') ? { loadSummary: measuredLoad(host.loadSummary, host.loadSummary?.sampledAtMs) } : {}),
+    ...(transportMetrics ? { transportMetrics } : {}),
   };
 }
 

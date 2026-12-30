@@ -264,6 +264,7 @@ export const transportMethods = {
         // Session ordering alone does not signal host-wide congestion to Hub routing.
         queuedTurnsCount: this.maxConcurrentTurns === Infinity ? 0 : diag.queuedTurns,
         ...this.hostTelemetry.snapshot(),
+        ...(this.runtimeMetrics ? { transportMetrics: this.runtimeMetrics.snapshot() } : {}),
         activeSessionIds,
         drainingSessionIds,
         ...(this.draining ? { draining: true } : {}),
@@ -594,15 +595,12 @@ export const transportMethods = {
 
   async _connect() {
     if (this.stopped) return;
+    const wsConnectStartMs = Date.now();
     try {
       const res = await this._fetchWithTimeout(`${this.hubUrl}/api/pubsub/negotiate`, {
-        method: 'POST',
-        headers: this._authHeaders(),
-        body: JSON.stringify({}),
+        method: 'POST', headers: this._authHeaders(), body: JSON.stringify({}),
       }, this.heartbeatTimeoutMs);
-      if (!res.ok) {
-        throw new Error(`Negotiate HTTP ${res.status}`);
-      }
+      if (!res.ok) throw new Error(`Negotiate HTTP ${res.status}`);
       const data = await res.json();
       if (data.mode !== 'webpubsub' || !data.url) {
         this.logger.warn('[web-agent-hub] Web PubSub not configured on server; using HTTP fallback polling and retrying in 15s.');
@@ -613,10 +611,7 @@ export const transportMethods = {
 
       const ws = new this.WebSocketImpl(data.url, 'json.webpubsub.azure.v1');
       this.ws = ws;
-      let wsOpenedAt = 0;
-      let sawQuotaDisconnect = false;
-      let joinAckId = null;
-      let liveness = null;
+      let wsOpenedAt = 0; let recordedFirstDown = false; let sawQuotaDisconnect = false; let joinAckId = null; let liveness = null;
 
       const clearWsLiveness = () => {
         if (liveness) liveness.clear();
@@ -645,10 +640,12 @@ export const transportMethods = {
 
       ws.addEventListener('open', () => {
         if (this.ws !== ws) return;
+        const hadOpenedBefore = Boolean(this._wsOpenedAt);
         wsOpenedAt = Date.now();
         this._wsOpenedAt = wsOpenedAt;
         this._wsLastMessageAt = wsOpenedAt;
         this.wsConnected = true;
+        this.runtimeMetrics?.recordWsOpen(wsOpenedAt - wsConnectStartMs, { reconnect: hadOpenedBefore });
         if (!this.wsQuotaDegraded) {
           this.logger.info(`[web-agent-hub] connected to Web PubSub as host:${this.hostId}`);
         }
@@ -684,7 +681,9 @@ export const transportMethods = {
 
       ws.addEventListener('message', (event) => {
         if (this.ws !== ws) return;
-        this._wsLastMessageAt = Date.now();
+        const nowMsgMs = Date.now();
+        this._wsLastMessageAt = nowMsgMs;
+        if (!recordedFirstDown && wsOpenedAt > 0) { recordedFirstDown = true; this.runtimeMetrics?.recordFirstDown(nowMsgMs - wsOpenedAt); }
         let frame;
         try { frame = JSON.parse(event.data); } catch { return; }
         if (frame.type === 'system' && frame.event === 'disconnected') {

@@ -35,6 +35,8 @@ const { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAva
   dispatchHostUpdate } = require('../lib/hostUpdates');
 const { buildOneLineInstallCommands, createNodePairingBundle } = require('../lib/installerCommands');
 const { validAgentOperations } = require('../lib/agentOperations');
+const { sanitizeUpgradeHealth } = require('../lib/upgradeHealth');
+const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
 const prGovernance = require('../lib/prGovernancePatrol');
 const factoryMetamonitor = require('../lib/factoryMetamonitorTick');
 const { isScheduledPatrolsEnabled } = require('../lib/scheduledPatrols');
@@ -342,6 +344,7 @@ function sanitizeUpdateStatus(raw) {
     lastCheckedAt: sanitizeIsoTimestamp(raw.lastCheckedAt),
     lastResult: String(raw.lastResult || '').trim().slice(0, 30),
     lastError: String(raw.lastError || '').trim().slice(0, 200),
+    ...((raw.upgradeHealth && sanitizeUpgradeHealth(raw.upgradeHealth)) ? { upgradeHealth: sanitizeUpgradeHealth(raw.upgradeHealth) } : {}),
     ...supervisor,
   };
 }
@@ -683,9 +686,8 @@ async function handleHostHeartbeat(request) {
     onCommitted: (prior) => { previous = prior; },
     isUpdateAvailable: (host) => isHostUpdateAvailable(node?.adapterType || host.adapterType, host),
   });
-  if (!record) {
-    return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
-  }
+  if (!record) return { status: 409, jsonBody: { code: 'HOST_RUNTIME_SUPERSEDED', error: 'A newer host runtime is already active.' } };
+  getHubRuntimeMetricsRing().recordHeartbeat({ hostId: record.hostId, adapterType: record.adapterType, nowMs: requestStartedAtMs, transportMetrics: record.transportMetrics, upgradeHealth: record.updateStatus?.upgradeHealth });
   const transition = heartbeatClaimTransition(previous, record);
   if (transition) {
     void scheduleWorkOrderClaim(store, record.hostId, transition.trigger, `heartbeat:${record.lastSeenAt}`, transition);
@@ -1225,11 +1227,7 @@ module.exports = {
   handleListPendingTurns,
   handleAckPendingTurn,
   handleTriggerHostUpdate,
-  handleAdminListAgents,
-  handleAdminCreateAgent,
-  handleAdminUpdateAgent,
-  handleAdminRotateAgentToken,
-  handleAdminDeleteAgent,
-  handleAdminCreateHostPairingCode,
-  handleHostPair,
+  handleAdminListAgents, handleAdminCreateAgent, handleAdminUpdateAgent,
+  handleAdminRotateAgentToken, handleAdminDeleteAgent,
+  handleAdminCreateHostPairingCode, handleHostPair,
 };
