@@ -83,7 +83,7 @@ const {
 } = require('../lib/superMasterCadence');
 const { CATEGORIES, summarizeAnomalies, recordAnomaly } = require('../lib/anomalyInbox');
 const { PRESETS, BOUNDARY, buildReflection } = require('../lib/autonomousPatrol');
-const { isCurrentMergedDelivery } = require('../lib/humanBoundaryGate');
+const { closedHumanBoundaryPatch, isCurrentMergedDelivery } = require('../lib/humanBoundaryGate');
 const {
   BUCKETS, classifyWorkOrder, countProjectedWorkOrderBuckets, countWorkOrderBuckets, summarizeStaleCleanupCandidates,
   workOrderInboxState, validateHumanDecision, humanDecisionStateError,
@@ -879,7 +879,12 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
         status: body.action === 'reject_rework' ? 'pending' : 'applied',
       };
       const fields = body.action === 'ack' ? { humanAckAt: now, humanAckNote: decision.note }
-        : body.action === 'resolve' ? { humanResolvedAt: now, resolutionNote: decision.note, verificationAlertPending: false }
+        : body.action === 'resolve' ? {
+          humanResolvedAt: now,
+          resolutionNote: decision.note,
+          verificationAlertPending: false,
+          ...(closedHumanBoundaryPatch({ ...latest, humanResolvedAt: now }) || {}),
+        }
           : body.action === 'approve' ? {
             humanApprovedAt: now, approvalNote: decision.note, approvedHeadSha: latest.headSha || '',
             pendingHumanApproval: false, pendingApproval: false,

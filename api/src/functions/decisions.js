@@ -20,9 +20,12 @@ const {
   resolveHumanDecision,
 } = require('../lib/humanDecisions');
 const {
+  INTERNAL_SESSION_ROLES,
+  canMemberDismissSessionAttention,
   collectDerivedPendingDecisions,
   mergeStandaloneAndDerivedDecisions,
 } = require('../lib/humanDecisionAggregator');
+const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
 const {
   buildDecisionClientItemId,
   detectAcrossSourceAndSuccessor,
@@ -311,6 +314,70 @@ async function handleResolveHumanDecision(
 
   const decisionId = request.params?.decisionId || '';
   const requestedAction = String(body.action || 'resolve').trim().toLowerCase();
+
+  if (typeof decisionId === 'string' && decisionId.startsWith('sess_att_')) {
+    if (viaHost) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only signed-in members may dismiss session attention items.' } };
+    }
+    if (requestedAction !== 'dismiss') {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Session attention items only support action=dismiss.' } };
+    }
+    const rawSid = decisionId.slice('sess_att_'.length);
+    const targetSid = sanitizeId(rawSid);
+    if (!targetSid || targetSid !== rawSid) {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid session attention decisionId.' } };
+    }
+    const [session, maps] = await Promise.all([
+      typeof store.getSession === 'function' ? store.getSession(targetSid) : null,
+      typeof loadNodeAndHostMaps === 'function' ? loadNodeAndHostMaps(store) : { nodeMap: new Map() },
+    ]);
+    const nodeMap = maps?.nodeMap || new Map();
+    if (!session || session.archivedAt || session.hidden || INTERNAL_SESSION_ROLES.has(session.sessionRole)) {
+      return { status: 404, headers: NO_STORE_HEADERS, jsonBody: { error: 'Session not found.' } };
+    }
+    const canRead = (!session.isSuperMaster || session.memberId === member.memberId || member.role === ROLES.OWNER)
+      && canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap);
+    if (!canRead || !canMemberDismissSessionAttention(member, session)) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
+    }
+    const wasApproval = session.pendingApproval === true;
+    const wasQuestion = session.pendingQuestion === true;
+    const wasPending = wasApproval || wasQuestion;
+    if (wasPending && typeof store.updateSession === 'function') {
+      await store.updateSession(targetSid, {
+        pendingApproval: false,
+        pendingQuestion: false,
+        pendingApprovalTurnId: '',
+        pendingQuestionTurnId: '',
+      });
+    }
+    const nowIso = new Date().toISOString();
+    return {
+      status: 200,
+      headers: NO_STORE_HEADERS,
+      jsonBody: {
+        ok: true,
+        decision: {
+          id: decisionId,
+          decisionId,
+          status: 'dismissed',
+          sourceKind: 'session',
+          sourceSessionId: targetSid,
+          sourceSessionTitle: session.title || session.workspaceTitle || targetSid,
+          category: wasApproval ? 'host_action' : 'other',
+          resolvedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        alreadyResolved: !wasPending,
+        writeBackOk: false,
+        approvalDispatched: false,
+        questionDispatched: false,
+        turnDispatched: false,
+        turnQueued: false,
+        sessionWakeStatus: 'dismissed',
+      },
+    };
+  }
 
   if (requestedAction === 'retry_wake') {
     if (viaHost) {

@@ -88,41 +88,10 @@
     else if (state.feedback.type === 'error') el.classList.add('is-error');
   }
 
-  const CATEGORY_LABELS = Object.freeze({
-    l3_merge: 'L3 合并确认',
-    design_choice: '方案确认',
-    host_action: '主机操作审批',
-    chief_handoff: '转交 Chief',
-  });
-
-  const WAKE_CHIP_TABLE = Object.freeze({
-    dispatched: { text: '已唤醒 Agent', tone: 'ok' },
-    queued: { text: '已入队等待执行', tone: 'ok' },
-    approval_dispatched: { text: '已通知继续执行', tone: 'ok' },
-    question_dispatched: { text: '已回复助手', tone: 'ok' },
-    host_synced: { text: '已在原会话处理', tone: 'ok' },
-    write_back_only: { text: '未唤醒 Agent', tone: 'warn' },
-    dispatch_failed: { text: '未送达宿主机', tone: 'error' },
-    forbidden: { text: '无权限唤醒', tone: 'error' },
-  });
-
-  function describeWakeChip(decision) {
-    if (!decision || decision.status !== 'resolved') return null;
-    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
-    if (!ws || (ws === 'host_synced' && decision.category === 'chief_handoff')) return null;
-    if (WAKE_CHIP_TABLE[ws]) return WAKE_CHIP_TABLE[ws];
-    if (ws === 'skipped' && (decision.sourceSessionId || decision.approvalId)) {
-      return { text: '未唤醒 Agent', tone: 'warn' };
-    }
-    return null;
-  }
-
-  function canRetryDecisionWake(decision) {
-    if (!decision || decision.status !== 'resolved') return false;
-    const ws = String(decision.wakeStatus || '').trim().toLowerCase();
-    return (ws === 'write_back_only' || ws === 'dispatch_failed' || ws === 'skipped')
-      && Boolean(decision.sourceSessionId || (decision.approvalId && decision.hostId));
-  }
+  const categoryLabel = (key) => root.HumanDecisionsFilters?.CATEGORY_LABELS?.[key] || key;
+  const describeWakeChip = (decision) => root.HumanDecisionsFilters?.describeWakeChip?.(decision) || null;
+  const canRetryDecisionWake = (decision) => Boolean(root.HumanDecisionsFilters?.canRetryDecisionWake?.(decision));
+  const cardHasActionRowJump = (decision) => Boolean(root.HumanDecisionsFilters?.hasActionRowJump?.(decision));
 
   function createBtn({ text = '', className = 'hd-btn', disabled = false, attrs = null, onClick = null } = {}) {
     const btn = document.createElement('button');
@@ -362,7 +331,7 @@
     }
     if (decision.category && !(decision.decisionBrief?.badgeLabel && decision.category === 'other')) {
       const catKey = String(decision.category);
-      meta.appendChild(makeNode('span', 'hd-chip', CATEGORY_LABELS[catKey] || catKey));
+      meta.appendChild(makeNode('span', 'hd-chip', categoryLabel(catKey)));
     }
     const hasPrLink = isSafeHttpsUrl(decision.prUrl);
     if (hasPrLink) {
@@ -390,9 +359,8 @@
       messageId: decision.sourceMessageId,
       workOrderId: decision.workOrderId,
     };
-    const hasActionRowJump = status === 'pending' && Boolean(decision.sourceSessionId)
-      && (decision.readOnlyActions === true || decision.actionTarget?.kind === 'work_order_l3');
-    if (decision.sourceSessionId && !hasActionRowJump) {
+    const targetKind = decision.actionTarget?.kind || '';
+    if (decision.sourceSessionId && !cardHasActionRowJump(decision)) {
       meta.appendChild(createBtn({
         text: '跳回原会话', className: 'hd-chip hd-chip-btn',
         attrs: decision.sourceSessionTitle ? { title: decision.sourceSessionTitle } : null,
@@ -453,7 +421,6 @@
     }
 
     if (status === 'pending') {
-      const targetKind = decision.actionTarget?.kind || '';
       if (decision.readOnlyActions === true) {
         const actions = document.createElement('div');
         actions.className = 'hd-actions';
@@ -463,6 +430,28 @@
             className: 'hd-btn hd-btn-primary',
             attrs: { 'data-action': 'jump-session' },
             onClick: () => jumpToSourceSession(decision.sourceSessionId, jumpOpts),
+          }));
+        }
+        if (actions.childNodes.length > 0) card.appendChild(actions);
+      } else if (targetKind === 'session_attention') {
+        const actions = document.createElement('div');
+        actions.className = 'hd-actions';
+        if (decision.sourceSessionId) {
+          actions.appendChild(createBtn({
+            text: '前往会话处理',
+            className: 'hd-btn hd-btn-primary',
+            disabled: isSubmitting,
+            attrs: { 'data-action': 'jump-session' },
+            onClick: () => jumpToSourceSession(decision.sourceSessionId, jumpOpts),
+          }));
+        }
+        if (decision.actionTarget?.canDismiss) {
+          actions.appendChild(createBtn({
+            text: '忽略',
+            className: 'hd-btn hd-btn-ghost',
+            disabled: isSubmitting,
+            attrs: { 'data-action': 'dismiss' },
+            onClick: () => resolveDecision(decisionId, { optionId: null, note: '', action: 'dismiss', label: '忽略' }),
           }));
         }
         if (actions.childNodes.length > 0) card.appendChild(actions);

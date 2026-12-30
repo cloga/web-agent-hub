@@ -4,7 +4,7 @@ const { projectLiveRelease } = require('./liveE2e');
 const { normalizeRepo } = require('./githubAuth');
 
 const { hasHumanBoundary, hasPendingHumanApproval, hasBlockedHumanDecision,
-  isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
+  isHumanBoundaryClosed, isRetiredWorkOrder, isCurrentMergedDelivery } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, hasExhaustedLeadTriage } = require('./leadTriage');
 const { ledgerEvidenceFor, ledgerExcerpt } = require('./workOrderLedgerEvidence');
 const { PR_PHASES, derivePrPhase, isPrPhaseNeedsYou } = require('./prPhaseTracker');
@@ -615,6 +615,29 @@ function validateHumanDecision(body) {
   return null;
 }
 
+const RESOLVABLE_ATTENTION_STATUSES = new Set(['blocked', 'escalated', 'waiting', 'needs_human_decision']);
+const RESOLVABLE_STOPPED_STATUSES = new Set([
+  ...TERMINAL_STATUSES,
+  ...RESOLVABLE_ATTENTION_STATUSES,
+  LEAD_TRIAGE_INCOMPLETE,
+  'interrupted',
+]);
+
+function isResolvableWorkOrderStatus(status) {
+  return RESOLVABLE_STOPPED_STATUSES.has(String(status || '').trim().toLowerCase());
+}
+
+function isResolvableAttentionOrder(order, projected = order) {
+  if (!order || isInternalWorkOrder(order) || isRetiredWorkOrder(projected)) return false;
+  if (order.humanResolvedAt) return false;
+  if (classifyWorkOrder(projected) === 'needs_decision') return true;
+  if (isStopped(order) || isHumanBoundaryClosed(projected)) return false;
+  if (hasPendingHumanApproval(order)) return true;
+  if ([order.triageState, order.verificationStatus, order.status].includes(LEAD_TRIAGE)) return false;
+  const st = String(order.status || '').trim().toLowerCase();
+  return RESOLVABLE_ATTENTION_STATUSES.has(st) || order.escalationTier === 'needs_human_decision';
+}
+
 function humanDecisionStateError(order, body, projected = order) {
   if (order.updatedAt !== body.expectedUpdatedAt || (order.humanDecisionVersion || 0) !== body.expectedDecisionVersion) {
     return { status: 409, code: 'STALE_HUMAN_DECISION', error: 'The work order changed. Refresh and review the current delivery before deciding.' };
@@ -628,10 +651,16 @@ function humanDecisionStateError(order, body, projected = order) {
   if (isInternalWorkOrder(order)) {
     return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'Internal verification records are not human work orders.' };
   }
-  if (body.action !== 'ack' && (!TERMINAL_STATUSES.has(order.status) || hasLiveWork(order))) {
+  const orderStatus = String(order.status || '').trim().toLowerCase();
+  const statusStopped = body.action === 'resolve'
+    ? isResolvableWorkOrderStatus(orderStatus)
+    : TERMINAL_STATUSES.has(orderStatus);
+  if (body.action !== 'ack' && (!statusStopped || hasLiveWork(order))) {
     return { status: 409, code: 'WORK_ORDER_STILL_ACTIVE', error: 'Wait for execution and verification to stop before resolving, approving or reworking.' };
   }
-  if (classifyWorkOrder(projected) !== 'needs_decision') {
+  if (body.action === 'resolve'
+    ? !isResolvableAttentionOrder(order, projected)
+    : classifyWorkOrder(projected) !== 'needs_decision') {
     return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'This work order is not awaiting a human decision.' };
   }
   if (body.action === 'approve' && !order.pendingHumanApproval) {
@@ -684,6 +713,7 @@ module.exports = {
   summarizeStaleCleanupCandidates, workOrderInboxState, validateHumanDecision,
   humanDecisionStateError, isInternalWorkOrder, createWorkOrderInboxProjector, projectWorkOrderInbox, buildDecisionBrief,
   isFailedHistory, hasConfirmedMerge, normalizeContextualOrder, parseWorkOrderTitlePrefixes, stripWorkOrderTitlePrefixes,
-  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision, TERMINAL_STATUSES,
+  hasLiveWork, hasPendingMergeReceipt, hasHumanBoundary, isActiveWorkOrder, needsHumanDecision,
+  isResolvableAttentionOrder, isResolvableWorkOrderStatus, TERMINAL_STATUSES,
   failureReferenceTime, workOrderStaleAfter, normalizeReleaseStatus, resolveWorkOrderPrPhase,
 };

@@ -350,8 +350,10 @@
         }));
       }
       if (decision.sourceSessionId) {
+        const hasOpts = actions.childNodes.length > 0;
         actions.appendChild(ctx.createBtn({
-          text: '前往会话',
+          text: hasOpts ? '前往会话' : '前往会话处理',
+          className: hasOpts ? 'hd-btn' : 'hd-btn hd-btn-primary',
           disabled: isSubmitting,
           attrs: { 'data-action': 'jump-session' },
           onClick: () => ctx.jumpToSourceSession(decision.sourceSessionId, {
@@ -359,6 +361,15 @@
             messageId: decision.sourceMessageId,
             workOrderId: decision.workOrderId,
           }),
+        }));
+      }
+      if (target.canResolve) {
+        actions.appendChild(ctx.createBtn({
+          text: '忽略',
+          className: 'hd-btn hd-btn-ghost',
+          disabled: isSubmitting,
+          attrs: { 'data-action': 'wo-resolve' },
+          onClick: () => resolveWorkOrderDecision(decision, 'resolve', { note: '', isL3: true }, ctx),
         }));
       }
       return actions.childNodes.length > 0 ? actions : null;
@@ -466,10 +477,22 @@
       }));
     }
 
+    if (actions.childNodes.length === 0 && decision.sourceSessionId) {
+      actions.appendChild(ctx.createBtn({
+        text: '前往会话处理',
+        className: 'hd-btn hd-btn-primary',
+        disabled: isSubmitting,
+        attrs: { 'data-action': 'jump-session' },
+        onClick: () => ctx.jumpToSourceSession(decision.sourceSessionId, {
+          turnId: decision.sourceTurnId,
+          messageId: decision.sourceMessageId,
+          workOrderId: decision.workOrderId,
+        }),
+      }));
+    }
+
     if (target.canResolve) {
-      const resolveLabel = kind === 'auth_or_credential'
-        ? '暂不配置，忽略'
-        : (['timeout_retry', 'approval_or_choice', 'host_offline'].includes(kind) ? '不再需要，关闭' : '放弃并关闭');
+      const resolveLabel = kind === 'auth_or_credential' ? '暂不配置，忽略' : '忽略并关闭';
       actions.appendChild(ctx.createBtn({
         text: resolveLabel,
         className: 'hd-btn hd-btn-ghost',

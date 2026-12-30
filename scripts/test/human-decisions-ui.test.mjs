@@ -1984,6 +1984,191 @@ test('HumanDecisionsUi renders titleTags, relatedMergedPr hint, collapsible evid
   assert.match(feedbacks.at(-1)?.text || '', /已关闭 1 条.*3 条/);
 });
 
+test('HumanDecisionsUi renders durable ignore/close button on every pending card type (blocked without coordinator, L3 with/without SHA, session_attention) and keeps L3/session out of bulk cleanup (#1357)', async () => {
+  const requests = [];
+  const fullSha = 'abcdef1234567890abcdef1234567890abcdef12';
+  const staleIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+  let decisions = [
+    {
+      decisionId: 'wo_att_blocked_ops',
+      workOrderId: 'wo_blocked_ops',
+      status: 'pending',
+      category: 'other',
+      title: '升级 dell-7400 stackchan-gateway 至最新 main',
+      titleTags: ['Host Ops'],
+      summary: '请在当前 Ubuntu 主机 dell-7400 上升级常驻服务。',
+      sourceSessionId: 's_chief_old',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      decisionBrief: {
+        decisionKind: 'timeout_retry',
+        badgeLabel: '执行中断 · 待重派',
+        whatHappened: '执行在完成前中断，需要检查当前进度。',
+        whyNeedYou: '阻塞源于验收合同冲突。',
+        whatToDo: '回到会话核对现有交付，再决定重派、拆单或关闭。',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief_old',
+        workOrderId: 'wo_blocked_ops',
+        expectedUpdatedAt: staleIso,
+        expectedDecisionVersion: 0,
+        decisionKind: 'timeout_retry',
+        canApprove: false,
+        canRework: false,
+        canResolve: true,
+        canRecheck: false,
+        canContinue: false,
+        canChatRetry: false,
+      },
+    },
+    {
+      decisionId: 'wo_att_l3_full',
+      workOrderId: 'wo_l3_full',
+      status: 'pending',
+      category: 'l3_merge',
+      title: 'L3 Merge PR #1299',
+      summary: 'Requires SHA-bound approval',
+      sourceSessionId: 's_chief',
+      prNumber: 1299,
+      headSha: fullSha,
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [
+        { id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' },
+        { id: 'rework', label: '退回修改', style: 'danger' },
+      ],
+      actionTarget: {
+        kind: 'work_order_l3',
+        roomId: 's_chief',
+        workOrderId: 'wo_l3_full',
+        headSha: fullSha,
+        expectedUpdatedAt: staleIso,
+        expectedDecisionVersion: 1,
+        canResolve: true,
+      },
+    },
+    {
+      decisionId: 'wo_att_l3_short',
+      workOrderId: 'wo_l3_short',
+      status: 'pending',
+      category: 'l3_merge',
+      title: 'L3 Merge PR #1300 (short SHA)',
+      summary: 'Missing full SHA',
+      sourceSessionId: 's_chief',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_l3',
+        roomId: 's_chief',
+        workOrderId: 'wo_l3_short',
+        expectedUpdatedAt: staleIso,
+        expectedDecisionVersion: 0,
+        canResolve: true,
+      },
+    },
+    {
+      decisionId: 'sess_att_s_live',
+      id: 'sess_att_s_live',
+      status: 'pending',
+      category: 'host_action',
+      title: '待审批：Local Shell',
+      summary: '该会话有待确认的工具/操作审批，请前往原会话处理。',
+      sourceSessionId: 's_live',
+      sourceTurnId: 't_live_1',
+      sourceKind: 'session',
+      createdAt: staleIso,
+      updatedAt: staleIso,
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'session_attention',
+        sessionId: 's_live',
+        canDismiss: true,
+      },
+    },
+  ];
+
+  const h = createHarness(async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    requests.push({ url, method: init.method || 'GET', body });
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: decisions.filter((d) => d.status === 'pending').length, decisions }; } };
+    }
+    if (url.startsWith('/api/super-master/work-orders/') && url.endsWith('/decision')) {
+      const woId = url.split('/')[4];
+      decisions = decisions.filter((d) => d.workOrderId !== woId);
+      return { ok: true, status: 200, async json() { return { ok: true, workOrder: { roomId: 's_chief', workOrderId: woId, humanResolvedAt: new Date().toISOString() } }; } };
+    }
+    if (url === '/api/decisions/sess_att_s_live/resolve') {
+      decisions = decisions.map((d) => (d.decisionId === 'sess_att_s_live' ? { ...d, status: 'dismissed' } : d));
+      return { ok: true, status: 200, async json() { return { ok: true, decision: decisions.find((d) => d.decisionId === 'sess_att_s_live'), sessionWakeStatus: 'dismissed' }; } };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  // Bulk cleanup includes stale non-approval blocked order ONLY — strictly excludes L3 (full/short) and session_attention
+  assert.equal(h.filterApi.isBulkClosable(decisions[0]), true);
+  assert.equal(h.filterApi.isBulkClosable(decisions[1]), false);
+  assert.equal(h.filterApi.isBulkClosable(decisions[2]), false);
+  assert.equal(h.filterApi.isBulkClosable(decisions[3]), false);
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. Blocked order without writable coordinator renders 前往会话处理 + ignore/close button (and no duplicate 跳回原会话 chip)
+  const blockedCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_blocked_ops')[0];
+  assert.equal(blockedCard.findAll((n) => n.classList.contains('hd-chip-btn')).length, 0, 'must not duplicate jump chip when action row has 前往会话处理');
+  assert.equal(blockedCard.findAll((n) => n.getAttribute('data-action') === 'jump-session').length, 1);
+  const blockedResolveBtn = blockedCard.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.ok(blockedResolveBtn, 'blocked order must render wo-resolve ignore/close button');
+  assert.match(blockedResolveBtn.textContent, /忽略/);
+
+  // 2. work_order_l3 (with 40-char SHA) renders 忽略 via wo-resolve (never standalone dismiss)
+  const l3FullCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_l3_full')[0];
+  assert.equal(l3FullCard.findAll((n) => n.getAttribute('data-action') === 'dismiss').length, 0);
+  const l3FullResolveBtn = l3FullCard.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.ok(l3FullResolveBtn, 'work_order_l3 with canResolve must render wo-resolve ignore button');
+  assert.equal(l3FullResolveBtn.textContent, '忽略');
+
+  // 3. work_order_l3 (without 40-char SHA) renders 前往会话处理 + 忽略 (no approve/rework)
+  const l3ShortCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_l3_short')[0];
+  assert.equal(l3ShortCard.findAll((n) => n.getAttribute('data-option-id')).length, 0);
+  assert.equal(l3ShortCard.findAll((n) => n.getAttribute('data-action') === 'jump-session')[0]?.textContent, '前往会话处理');
+  const l3ShortResolveBtn = l3ShortCard.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.ok(l3ShortResolveBtn);
+  assert.equal(l3ShortResolveBtn.textContent, '忽略');
+
+  // 4. session_attention renders 前往会话处理 + 忽略 (and no duplicate 跳回原会话 chip)
+  const sessCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'sess_att_s_live')[0];
+  assert.equal(sessCard.findAll((n) => n.classList.contains('hd-chip-btn')).length, 0);
+  assert.equal(sessCard.findAll((n) => n.getAttribute('data-action') === 'jump-session')[0]?.textContent, '前往会话处理');
+  const sessDismissBtn = sessCard.findAll((n) => n.getAttribute('data-action') === 'dismiss')[0];
+  assert.ok(sessDismissBtn);
+  assert.equal(sessDismissBtn.textContent, '忽略');
+
+  // Clicking ignore on each card executes durable resolve/dismiss
+  blockedResolveBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(requests.some((r) => r.url === '/api/super-master/work-orders/wo_blocked_ops/decision' && r.body.action === 'resolve'));
+
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_l3_full')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(requests.some((r) => r.url === '/api/super-master/work-orders/wo_l3_full/decision' && r.body.action === 'resolve'));
+
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'sess_att_s_live')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'dismiss')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.ok(requests.some((r) => r.url === '/api/decisions/sess_att_s_live/resolve' && r.body.action === 'dismiss'));
+  assert.equal(h.api.getState().pendingCount, 1);
+});
+
+
 
 
 
