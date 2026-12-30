@@ -67,7 +67,17 @@ test('GET/POST /xiaozhi/ota/ returns valid config on loopback/LAN and 403 on pub
   assert.equal(res1.json.websocket.url, 'ws://192.168.1.50:18790/ws');
   assert.equal(res1.json.websocket.token, 'local-device-pass');
   assert.equal(typeof res1.json.server_time.timestamp, 'number');
-  assert.equal(typeof res1.json.server_time.timezone_offset, 'number');
+  assert.equal(res1.json.server_time.timezone_offset, 480);
+  const prevTz = process.env.STACKCHAN_TIMEZONE_OFFSET_MINUTES;
+  try {
+    process.env.STACKCHAN_TIMEZONE_OFFSET_MINUTES = '-300';
+    const tzCall = createMockReqRes({ method: 'GET', url: '/xiaozhi/ota/', headers: { host: '192.168.1.50:18790' }, remoteAddress: '127.0.0.1' });
+    await gateway.handleHttpRequest(tzCall.req, tzCall.res);
+    assert.equal(tzCall.result().json.server_time.timezone_offset, -300);
+  } finally {
+    if (prevTz === undefined) delete process.env.STACKCHAN_TIMEZONE_OFFSET_MINUTES;
+    else process.env.STACKCHAN_TIMEZONE_OFFSET_MINUTES = prevTz;
+  }
   assert.equal(res1.json.firmware.version, '0.1.0');
   assert.equal(res1.json.firmware.url, '');
 

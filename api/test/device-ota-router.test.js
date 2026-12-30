@@ -779,7 +779,7 @@ test('Slice 3B golden compatibility: legacy StackChan OTA call (no device_class)
       token: 'golden-lan-tok',
     },
     lan_ota_url: 'http://192.168.31.150:18790/xiaozhi/ota/',
-    server_time: { timestamp: now, timezone_offset: 0 },
+    server_time: { timestamp: now, timezone_offset: 480 },
     firmware: {
       version: '1.2.3',
       url: 'https://fw.example.com/stackchan-1.2.3.bin',
@@ -1111,6 +1111,14 @@ test('Slice 3B end-to-end: recordDeviceHeartbeat preserves byTarget cachedFirmwa
   assert.equal(res.jsonBody.firmware.version, '2.0.5');
   assert.equal(res.jsonBody.firmware.url, 'http://192.168.31.170:18810/xiaozhi/ota/app.bin');
   assert.equal(res.jsonBody.firmware.sha256, cachedSha);
+  assert.equal(res.jsonBody.server_time.timezone_offset, 480);
+
+  // Explicit HUB_DEVICE_TIMEZONE_OFFSET_MINUTES override & out-of-range fallback
+  const target = { ok: true, tier: 'bound_host_lan', relayMode: 'lan', wsUrl: 'ws://192.168.31.150:18790/ws', relayDeviceId: 'sc-1', relayHostId: 'h1', targetHostId: 'h1' };
+  assert.equal(buildHubOtaResponse({ target, env: { HUB_DEVICE_TIMEZONE_OFFSET_MINUTES: '-300' }, now }).server_time.timezone_offset, -300);
+  assert.equal(buildHubOtaResponse({ target, env: { HUB_DEVICE_TIMEZONE_OFFSET_MINUTES: '0' }, now }).server_time.timezone_offset, 0);
+  assert.equal(buildHubOtaResponse({ target, env: { HUB_DEVICE_TIMEZONE_OFFSET_MINUTES: '9999' }, now }).server_time.timezone_offset, 480);
+  assert.equal(buildHubOtaResponse({ target, env: { HUB_DEVICE_TIMEZONE_OFFSET_MINUTES: 'abc' }, now }).server_time.timezone_offset, 480);
 });
 
 
