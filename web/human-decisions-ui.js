@@ -85,6 +85,13 @@
     else if (state.feedback.type === 'error') el.classList.add('is-error');
   }
 
+  const CATEGORY_LABELS = Object.freeze({
+    l3_merge: 'L3 合并确认',
+    design_choice: '方案确认',
+    host_action: '主机操作审批',
+    chief_handoff: '转交 Chief',
+  });
+
   const WAKE_CHIP_TABLE = Object.freeze({
     dispatched: { text: '已唤醒 Agent', tone: 'ok' },
     queued: { text: '已入队等待执行', tone: 'ok' },
@@ -237,83 +244,13 @@
   }
 
   function bindAppNavigation(deps = {}) {
-    const {
-      state: appState, els, embedMode = false, loadSessions, selectSession, toggleSidebar, closeAdminModal,
-      closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError,
-      recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated,
-    } = deps;
-    if (typeof recheckWorkOrder === 'function' || typeof chatRetryWorkOrder === 'function' || typeof onWorkOrderUpdated === 'function') {
-      workOrderActions = { recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated };
+    const { recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail } = deps;
+    if (typeof recheckWorkOrder === 'function' || typeof chatRetryWorkOrder === 'function'
+      || typeof onWorkOrderUpdated === 'function' || typeof openWorkOrderDetail === 'function') {
+      workOrderActions = { recheckWorkOrder, chatRetryWorkOrder, onWorkOrderUpdated, openWorkOrderDetail };
     }
-    if (!appState || typeof selectSession !== 'function') return () => {};
-    let jumpSeq = 0;
-    const navigate = async (sessionId, { turnId = '' } = {}) => {
-      const sid = String(sessionId || '').trim();
-      if (!sid) return;
-      const seq = ++jumpSeq;
-      const targetTurnId = String(turnId || '').trim();
-      const prevSessionId = appState.activeSessionId || '';
-      const prevMessages = Array.isArray(appState.messages) ? appState.messages.slice() : [];
-      const wasSameSession = prevSessionId === sid;
-      const deviceWs = document.getElementById('device-workspace-view');
-      const hadOverlay = Boolean(appState.gameRoom?.active || (wasSameSession && appState.roomActiveTab === 'workorders')
-        || (deviceWs && !deviceWs.classList.contains('hidden'))
-        || (els?.smLedgerModal && !els.smLedgerModal.classList.contains('hidden'))
-        || (els?.adminModal && !els.adminModal.classList.contains('hidden')));
-      toggleSidebar?.(false);
-      closeSuperMasterLedgerModal?.({ restoreFocus: false });
-      if (els?.adminModal && !els.adminModal.classList.contains('hidden')) {
-        if (typeof closeAdminModal === 'function') closeAdminModal();
-        else els.adminModal.classList.add('hidden');
-      }
-      if (wasSameSession && appState.roomActiveTab === 'workorders') {
-        appState.roomActiveTab = 'discussion';
-        appState.activeWorkOrderId = '';
-      }
-      try {
-        if (!embedMode && typeof loadSessions === 'function' && !appState.sessions?.some((s) => s.sessionId === sid)) {
-          await loadSessions('', { skipAutoSelect: true }).catch(() => {});
-          if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
-        }
-        appState.pendingScrollMessageId = '';
-        appState.pendingScrollTurnId = '';
-        await selectSession(sid);
-        if (seq !== jumpSeq || (appState.activeSessionId || '') !== sid) return;
-        appState.pendingScrollMessageId = '';
-        appState.pendingScrollTurnId = targetTurnId;
-        const scrolledToTurn = Boolean(targetTurnId && maybeScrollToPendingTurn?.());
-        if (wasSameSession && !hadOverlay && !scrolledToTurn) {
-          const current = appState.sessions?.find((s) => s.sessionId === sid);
-          showTurnRailPreview?.('已在原会话', current?.title || '当前已处于该会话', 2500);
-        }
-      } catch (err) {
-        if (targetTurnId && appState.pendingScrollTurnId === targetTurnId) appState.pendingScrollTurnId = '';
-        if (seq !== jumpSeq) return;
-        const activeNow = appState.activeSessionId || '';
-        if (activeNow && activeNow !== sid && activeNow !== prevSessionId) return;
-        setSessionLoading?.(false);
-        const restorePrev = () => {
-          if (prevMessages.length && (!appState.messages || appState.messages.length === 0)) appState.messages = prevMessages;
-          setSessionLoading?.(false);
-          renderMessages?.();
-        };
-        if (activeNow === sid) {
-          if (prevSessionId && prevSessionId !== sid) {
-            await selectSession(prevSessionId).catch(() => {
-              if ((appState.activeSessionId || '') === prevSessionId) restorePrev();
-            });
-            if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
-          } else {
-            if (!prevSessionId) { appState.activeSessionId = null; globalThis.__hubActiveSessionId = ''; }
-            restorePrev();
-          }
-        }
-        const msg = typeof formatSyncNetworkError === 'function'
-          ? formatSyncNetworkError(err, '原会话可能已删除或无权访问。')
-          : (err?.message || '原会话可能已删除或无权访问。');
-        showTurnRailPreview?.('无法跳回原会话', msg, 5000, { tone: 'error' });
-      }
-    };
+    if (!deps.state || typeof deps.selectSession !== 'function') return () => {};
+    const navigate = root.HumanDecisionsWorkOrders?.createAppNavigator?.(deps) || (() => {});
     setSessionHandler(navigate);
     if (typeof root.addEventListener === 'function') {
       if (selectEventListener && typeof root.removeEventListener === 'function') {
@@ -324,24 +261,31 @@
         const sid = String(event?.detail?.sessionId || '').trim();
         if (!sid) return;
         event.preventDefault?.();
-        void navigate(sid, { turnId: String(event?.detail?.turnId || '').trim() });
+        void navigate(sid, {
+          turnId: String(event?.detail?.turnId || '').trim(),
+          messageId: String(event?.detail?.messageId || '').trim(),
+          workOrderId: String(event?.detail?.workOrderId || '').trim(),
+        });
       };
       root.addEventListener('wah:select-session', selectEventListener);
     }
     return navigate;
   }
 
-  function jumpToSourceSession(sessionId, { turnId = '' } = {}) {
+  function jumpToSourceSession(sessionId, { turnId = '', messageId = '', workOrderId = '' } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return;
     const tid = String(turnId || '').trim();
+    const mid = String(messageId || '').trim();
+    const wid = String(workOrderId || '').trim();
+    const navOpts = { ...(tid ? { turnId: tid } : {}), ...(mid ? { messageId: mid } : {}), ...(wid ? { workOrderId: wid } : {}) };
     let handled = false;
     if (typeof sessionHandler === 'function') {
       handled = true;
-      try { Promise.resolve(sessionHandler(sid, { turnId: tid })).catch(() => {}); } catch {}
+      try { Promise.resolve(sessionHandler(sid, { turnId: tid, messageId: mid, workOrderId: wid })).catch(() => {}); } catch {}
     }
     if (typeof root.dispatchEvent === 'function' && typeof root.CustomEvent === 'function') {
-      const detail = { sessionId: sid, ...(tid ? { turnId: tid } : {}), ...(handled ? { handled: true } : {}) };
+      const detail = { sessionId: sid, ...navOpts, ...(handled ? { handled: true } : {}) };
       const event = new root.CustomEvent('wah:select-session', { detail, cancelable: true });
       root.dispatchEvent(event);
       if (event.defaultPrevented) handled = true;
@@ -386,6 +330,9 @@
     const isSubmitting = state.submittingIds.has(decisionId);
     const card = makeNode('article', `hd-card is-${status}`);
     card.setAttribute('data-decision-id', decisionId);
+    const woUi = root.HumanDecisionsWorkOrders;
+    const cardHead = woUi?.renderCardHeader?.(decision, { makeNode });
+    if (cardHead) card.appendChild(cardHead);
     card.appendChild(makeNode('h3', 'hd-card-title', decision.title || '待确认事项'));
     if (decision.summary) {
       const summaryText = String(decision.summary);
@@ -393,7 +340,6 @@
       if (summaryText.length > 120) summaryEl.setAttribute('title', summaryText);
       card.appendChild(summaryEl);
     }
-    const woUi = root.HumanDecisionsWorkOrders;
     if (woUi && typeof woUi.renderWorkOrderCardBody === 'function') {
       for (const extraNode of woUi.renderWorkOrderCardBody(decision, { makeNode, isSubmitting })) {
         card.appendChild(extraNode);
@@ -404,23 +350,42 @@
       meta.appendChild(makeNode('span', 'hd-chip hd-chip-kind', String(decision.decisionBrief.badgeLabel)));
     }
     if (decision.category && !(decision.decisionBrief?.badgeLabel && decision.category === 'other')) {
-      meta.appendChild(makeNode('span', 'hd-chip', String(decision.category)));
+      const catKey = String(decision.category);
+      meta.appendChild(makeNode('span', 'hd-chip', CATEGORY_LABELS[catKey] || catKey));
     }
-    if (isSafeHttpsUrl(decision.prUrl)) {
+    const hasPrLink = isSafeHttpsUrl(decision.prUrl);
+    if (hasPrLink) {
       const prLink = makeNode('a', 'hd-chip hd-chip-link', decision.prNumber ? `PR #${decision.prNumber}` : '查看 PR');
       prLink.setAttribute('href', decision.prUrl.trim());
       prLink.setAttribute('target', '_blank');
       prLink.setAttribute('rel', 'noopener noreferrer');
       meta.appendChild(prLink);
     }
-    if (decision.headSha && typeof decision.headSha === 'string' && decision.headSha.trim()) {
+    if ((decision.category === 'l3_merge' || hasPrLink) && decision.headSha && typeof decision.headSha === 'string' && decision.headSha.trim()) {
       meta.appendChild(makeNode('span', 'hd-chip hd-chip-sha', decision.headSha.trim().slice(0, 8)));
     }
-    if (decision.sourceSessionId) {
+    if (decision.workOrderId && typeof workOrderActions?.openWorkOrderDetail === 'function') {
+      meta.appendChild(createBtn({
+        text: '工单详情', className: 'hd-chip hd-chip-detail',
+        attrs: { 'data-action': 'open-work-order-detail', title: '查看工单完整执行记录与验收详情' },
+        onClick: () => {
+          close();
+          try { Promise.resolve(workOrderActions.openWorkOrderDetail(decision.workOrderId, decision)).catch(() => {}); } catch {}
+        },
+      }));
+    }
+    const jumpOpts = {
+      turnId: decision.sourceTurnId,
+      messageId: decision.sourceMessageId,
+      workOrderId: decision.workOrderId,
+    };
+    const hasActionRowJump = status === 'pending' && Boolean(decision.sourceSessionId)
+      && (decision.readOnlyActions === true || decision.actionTarget?.kind === 'work_order_l3');
+    if (decision.sourceSessionId && !hasActionRowJump) {
       meta.appendChild(createBtn({
         text: '跳回原会话', className: 'hd-chip hd-chip-btn',
         attrs: decision.sourceSessionTitle ? { title: decision.sourceSessionTitle } : null,
-        onClick: () => jumpToSourceSession(decision.sourceSessionId, { turnId: decision.sourceTurnId }),
+        onClick: () => jumpToSourceSession(decision.sourceSessionId, jumpOpts),
       }));
     }
 
@@ -486,7 +451,7 @@
             text: '前往会话处理',
             className: 'hd-btn hd-btn-primary',
             attrs: { 'data-action': 'jump-session' },
-            onClick: () => jumpToSourceSession(decision.sourceSessionId, { turnId: decision.sourceTurnId }),
+            onClick: () => jumpToSourceSession(decision.sourceSessionId, jumpOpts),
           }));
         }
         if (actions.childNodes.length > 0) card.appendChild(actions);

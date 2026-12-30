@@ -1470,4 +1470,176 @@ test('HumanDecisionsUi renders decisionBrief and executes in-place work_order_de
   assert.equal(chiefUpserts.length, 1);
 });
 
+test('HumanDecisionsUi renders relative/stale timestamps, context header, exact message/workOrder/turn navigation with earlier-page backfill, work-order detail button, and no duplicate jump button (#1341)', async () => {
+  const now = Date.now();
+  const fiveMinAgo = new Date(now - 5 * 60 * 1000).toISOString();
+  const fourDaysAgo = new Date(now - 4 * 24 * 60 * 60 * 1000).toISOString();
+  const fullSha = '5209c475abcdef1234567890abcdef1234567890';
+  const decisions = [
+    {
+      decisionId: 'wo_att_fresh',
+      workOrderId: 'wo_fresh',
+      status: 'pending',
+      category: 'other',
+      title: 'Fix audio buffer race',
+      summary: '修复音频缓冲并发竞态。',
+      projectRepo: 'cloga/web-agent-hub',
+      targetHostLabel: 'home-dell-7400',
+      headSha: fullSha,
+      sourceSessionId: 's_chief',
+      sourceSessionTitle: 'Chief',
+      sourceMessageId: 'm_user_99',
+      sourceTurnId: 't_turn_99',
+      createdAt: fiveMinAgo,
+      updatedAt: fiveMinAgo,
+      decisionBrief: {
+        decisionKind: 'manual_review',
+        badgeLabel: '需要人工复核',
+        whatHappened: '任务未能自动完成。',
+        whyNeedYou: 'assertion failed',
+        whatToDo: '查看详情后说明下一步。',
+        recommendedAction: 'reject_rework',
+      },
+      readOnlyActions: false,
+      options: [],
+      actionTarget: {
+        kind: 'work_order_decision',
+        roomId: 's_chief',
+        workOrderId: 'wo_fresh',
+        recheckSessionId: 's_chief',
+        title: 'Fix audio buffer race',
+        expectedUpdatedAt: fiveMinAgo,
+        expectedDecisionVersion: 0,
+        decisionKind: 'manual_review',
+        recommendedAction: 'reject_rework',
+        canRework: true,
+        canResolve: true,
+      },
+    },
+    {
+      decisionId: 'wo_att_old_ro',
+      workOrderId: 'wo_old_ro',
+      status: 'pending',
+      category: 'other',
+      title: 'Old read-only card',
+      summary: '旧任务摘要。',
+      sourceSessionId: 's_chief_old',
+      sourceSessionTitle: 'Chief Phase 1',
+      sourceMessageId: 'm_old_1',
+      sourceTurnId: 't_old_1',
+      createdAt: fourDaysAgo,
+      updatedAt: fourDaysAgo,
+      readOnlyActions: true,
+      options: [],
+    },
+  ];
+
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: 2, decisions }; } };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const detailOpens = [];
+  const loadedPages = [];
+  const previews = [];
+  const appState = {
+    activeSessionId: 's_other',
+    sessions: [{ sessionId: 's_other', title: 'Other' }, { sessionId: 's_chief', title: 'Chief' }, { sessionId: 's_chief_old', title: 'Chief Phase 1' }],
+    messages: [],
+    messagePaging: { hasMore: true, nextBeforeCursor: 'c_1', loading: false },
+    pendingScrollWorkOrderId: '',
+    pendingScrollMessageId: '',
+    pendingScrollTurnId: '',
+    roomActiveTab: 'discussion',
+    activeWorkOrderId: '',
+  };
+  let scrollAttempt = 0;
+  let foundOnAttempt = 3;
+  h.api.bindAppNavigation({
+    state: appState,
+    selectSession: async (sid) => {
+      appState.activeSessionId = sid;
+      appState.messages = [{ messageId: 'm_latest', content: 'latest' }];
+      appState.messagePaging = { hasMore: true, nextBeforeCursor: 'c_1', loading: false };
+      scrollAttempt = 0;
+    },
+    loadEarlierMessages: async () => {
+      loadedPages.push(appState.messagePaging.nextBeforeCursor);
+      appState.messages.unshift({ messageId: `m_page_${loadedPages.length}` });
+      appState.messagePaging.hasMore = loadedPages.length < 4;
+      appState.messagePaging.nextBeforeCursor = appState.messagePaging.hasMore ? `c_${loadedPages.length + 1}` : null;
+    },
+    maybeScrollToPendingTurn: () => {
+      scrollAttempt += 1;
+      if (scrollAttempt >= foundOnAttempt) {
+        appState.pendingScrollWorkOrderId = '';
+        appState.pendingScrollMessageId = '';
+        appState.pendingScrollTurnId = '';
+        return true;
+      }
+      return false;
+    },
+    openWorkOrderDetail: (woId) => detailOpens.push(woId),
+    showTurnRailPreview: (title, text) => previews.push({ title, text }),
+  });
+
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. Fresh work-order card: renders context header + relative time, hides bare non-L3 SHA, exposes 工单详情 button
+  const freshCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_fresh')[0];
+  const freshHead = freshCard.findAll((n) => n.classList.contains('hd-card-head'))[0];
+  assert.ok(freshHead, 'card should render context+timestamp header');
+  const freshContext = freshCard.findAll((n) => n.classList.contains('hd-card-context'))[0];
+  assert.match(freshContext.textContent, /web-agent-hub/);
+  assert.match(freshContext.textContent, /home-dell-7400/);
+  const freshTime = freshCard.findAll((n) => n.classList.contains('hd-card-time'))[0];
+  assert.ok(freshTime, 'card must render a timestamp');
+  assert.match(freshTime.textContent, /分钟前/);
+  assert.ok(freshTime.getAttribute('title'), 'timestamp exposes exact formatted date in title');
+  assert.equal(freshTime.classList.contains('is-stale'), false);
+  assert.equal(freshCard.findAll((n) => n.classList.contains('hd-chip-sha')).length, 0, 'non-L3 card without PR must hide bare headSha');
+
+  const detailBtn = freshCard.findAll((n) => n.getAttribute('data-action') === 'open-work-order-detail')[0];
+  assert.ok(detailBtn, 'work-order card should render direct 工单详情 button when handler is wired');
+  detailBtn.click();
+  assert.deepEqual(detailOpens, ['wo_fresh']);
+  assert.equal(h.api.getState().open, false);
+
+  // 2. Old readOnlyActions card: renders stale age warning ('较早 · 4天前') and does NOT duplicate 跳回原会话 chip alongside 前往会话处理
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const oldCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_old_ro')[0];
+  const oldTime = oldCard.findAll((n) => n.classList.contains('hd-card-time'))[0];
+  assert.ok(oldTime.classList.contains('is-stale'), 'pending decision >= 24h old must carry is-stale cue');
+  assert.match(oldTime.textContent, /较早.*4天前/);
+  assert.equal(oldCard.findAll((n) => n.classList.contains('hd-chip-btn')).length, 0, 'readOnlyActions pending card must not duplicate 跳回原会话 chip above 前往会话处理');
+  assert.equal(oldCard.findAll((n) => n.getAttribute('data-action') === 'jump-session').length, 1);
+
+  // 3. Clicking 跳回原会话 on fresh card passes workOrderId+messageId+turnId and backfills earlier pages until found
+  const freshJump = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_fresh')[0]
+    .findAll((n) => n.classList.contains('hd-chip-btn'))[0];
+  freshJump.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(appState.activeSessionId, 's_chief');
+  assert.deepEqual(loadedPages, ['c_1', 'c_2'], 'should load earlier pages until maybeScrollToPendingTurn succeeds on attempt 3');
+  assert.deepEqual(previews, [], 'successful scroll must not show fallback warning');
+
+  // 4. When anchor is still missing after exhausting earlier pages, show honest fallback toast
+  foundOnAttempt = 99;
+  loadedPages.length = 0;
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_old_ro')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'jump-session')[0].click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(loadedPages.length, 4, 'stops once hasMore becomes false');
+  assert.equal(previews.length, 1);
+  assert.match(previews[0].text, /未在最近.*找到/);
+});
+
+
 

@@ -31,10 +31,13 @@ function ledgerExcerpt(value, limit = 240) {
     .replace(/`+/g, '').replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
-const PROMPT_WRAPPER_TAGS = 'work_order_context|permission_boundary|delivery_baseline|execution_guidance|acceptance_criteria';
+const PROMPT_WRAPPER_TAGS = 'work_order_context|permission_boundary|delivery_baseline|execution_guidance|acceptance_criteria|prior_evidence|frozen_role|continuation_instructions|untrusted_triage_packet|triage_instructions';
 const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>(?:[ \\t]*\\r?\\n[\\s\\S]*?^[ \\t]*|[^\\r\\n]*)<\\/\\1>[ \\t]*(?:\\r?\\n|$)`, 'gim');
-const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*(?![\\s\\S])`, 'gim');
+const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>(?:[ \\t]*\\r?\\n|[ \\t]+|$)[\\s\\S]*$`, 'im');
+const WRAPPER_TAG_LINE_RE = /^[ \t]*<\/?(?:task_instruction|original_task|append_instruction)\b[^>]*>[ \t]*$/gim;
 const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|(?![\s\S]))|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
+const ORIGINAL_TASK_RE = /^[ \t]*<original_task\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/original_task>[ \t]*(?:\r?\n|$)|(?![\s\S]))|([^\r\n]*)<\/original_task>[ \t]*(?:\r?\n|$))/im;
+const OPS_BOILERPLATE_LEADIN_RE = /^本工单为[^。\n]{0,120}(?:（[^）\n]{0,360}严禁[^）\n]{0,360}）|\([^)\n]{0,360}严禁[^)\n]{0,360}\))[。！？；;\s]*/;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
 const SENSITIVE_KEY_LEADIN_RE = /(?:\b[\w.-]*(?:token|password|secret|api[_-]?key|authorization|cookie|credential|signature|accountkey|sig)["']?\s*[:=]|(?:\b(?:Bearer|Basic)))\s*$/i;
 
@@ -85,6 +88,9 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
   const safe = raw
     .replace(/\r\n?/g, '\n')
     .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(PROMPT_WRAPPER_BLOCK_RE, '\n')
+    .replace(PROMPT_WRAPPER_UNCLOSED_RE, '')
+    .replace(WRAPPER_TAG_LINE_RE, '')
     .replace(PEM_PRIVATE_KEY_RE, '[redacted]')
     .replace(/^\[WORK_ORDER_BLOCKED\]\s*/gim, '')
     .replace(/\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]+/gi, '')
@@ -104,15 +110,20 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
   const substantive = lines.filter((item) => !item.isLeadIn).map((item) => item.line);
   const chosen = substantive.length > 0 ? substantive : lines.map((item) => item.line);
   if (chosen.length === 0) return '';
-  return clipReadableText(redactLedgerText(chosen.join(' ')).replace(/\s+/g, ' ').trim(), maxLen);
+  let joined = redactLedgerText(chosen.join(' ')).replace(/\s+/g, ' ').trim();
+  const strippedLead = joined.replace(OPS_BOILERPLATE_LEADIN_RE, '').trim();
+  if (strippedLead) joined = strippedLead;
+  return clipReadableText(joined, maxLen);
 }
 
 function extractWorkOrderPromptPreview(rawPrompt, skipTitle = '', maxLen = 220) {
   if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) return '';
   const taskMatch = TASK_INSTRUCTION_RE.exec(rawPrompt);
-  const body = taskMatch
-    ? (taskMatch[1] ?? taskMatch[2] ?? '')
-    : rawPrompt
+  const outerBody = taskMatch ? (taskMatch[1] ?? taskMatch[2] ?? '') : rawPrompt;
+  const origMatch = ORIGINAL_TASK_RE.exec(outerBody);
+  const body = origMatch
+    ? (origMatch[1] ?? origMatch[2] ?? '')
+    : outerBody
       .replace(PROMPT_WRAPPER_BLOCK_RE, '\n')
       .replace(PROMPT_WRAPPER_UNCLOSED_RE, '\n')
       .replace(/^\s*\[Super Master[^\]]*\]\s*/gim, '');

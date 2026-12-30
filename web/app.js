@@ -444,6 +444,7 @@
     syncingSessionState: false,
     syncingSessionLabel: '',
     syncingSessionTimer: null,
+    pendingScrollWorkOrderId: '',
     pendingScrollMessageId: '',
     pendingScrollTurnId: '',
     messages: [],
@@ -7263,6 +7264,7 @@
         noticeRow.className = 'dispatch-notice-row';
         noticeRow._dispatchPresentation = presentation;
         if (m.messageId) noticeRow.dataset.messageId = m.messageId;
+        if (m.turnId) noticeRow.dataset.turnId = m.turnId;
         const card = document.createElement('div');
         card.className = 'dispatch-notice-card';
 
@@ -8774,38 +8776,17 @@
   }
 
   function maybeScrollToPendingTurn() {
-    const targetMsgId = state.pendingScrollMessageId;
-    const targetTurnId = state.pendingScrollTurnId;
-    if ((!targetMsgId && !targetTurnId) || !els.messages) return false;
-    let targetEl = null;
-    if (targetMsgId) {
-      const rows = els.messages.querySelectorAll('.msg-row[data-message-id]');
-      for (const r of rows) {
-        if (r.dataset.messageId === targetMsgId) {
-          targetEl = r;
-          break;
-        }
-      }
-    }
-    if (!targetEl && targetTurnId) {
-      const assistantRows = els.messages.querySelectorAll('.msg-row.assistant[data-turn-id]');
-      for (const r of assistantRows) {
-        if (r.dataset.turnId === targetTurnId) {
-          targetEl = r;
-          break;
-        }
-      }
-      if (!targetEl) {
-        const rows = els.messages.querySelectorAll('.msg-row[data-turn-id]');
-        for (const r of rows) {
-          if (r.dataset.turnId === targetTurnId) {
-            targetEl = r;
-            break;
-          }
-        }
-      }
-    }
+    const workOrderId = state.pendingScrollWorkOrderId;
+    const messageId = state.pendingScrollMessageId;
+    const turnId = state.pendingScrollTurnId;
+    if ((!workOrderId && !messageId && !turnId) || !els.messages) return false;
+    const targetEl = window.HumanDecisionsWorkOrders?.findPendingScrollTarget?.(els.messages, { workOrderId, messageId, turnId })
+      || (messageId && Array.from(els.messages.querySelectorAll('.msg-row[data-message-id], .dispatch-notice-row[data-message-id]')).find((r) => r.dataset.messageId === messageId))
+      || (turnId && Array.from(els.messages.querySelectorAll('.msg-row[data-turn-id], .dispatch-notice-row[data-turn-id]')).find((r) => r.dataset.turnId === turnId));
     if (!targetEl) return false;
+    const activity = targetEl.closest('.dispatch-activity');
+    if (activity) activity.open = true;
+    state.pendingScrollWorkOrderId = '';
     state.pendingScrollMessageId = '';
     state.pendingScrollTurnId = '';
     state.autoScrollPinned = false;
@@ -13449,7 +13430,7 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
-  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });
+  window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, loadEarlierMessages, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, openSuperMasterLedgerModal, openWorkOrderDetail, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();
   bootstrap().catch((err) => showBootError(err && err.message));

@@ -238,6 +238,37 @@
   opacity: 0.85;
 }
 
+.hd-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.hd-card-context {
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+.hd-card-time {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.hd-card-time.is-stale {
+  color: var(--attention);
+  font-weight: 500;
+}
+
 .hd-card-title {
   margin: 0;
   font-size: 14px;
@@ -361,13 +392,15 @@
   font-size: 11px;
 }
 
-.hd-chip-btn {
+.hd-chip-btn,
+.hd-chip-detail {
   cursor: pointer;
   color: var(--text);
   font-family: inherit;
 }
 
-.hd-chip-btn:hover {
+.hd-chip-btn:hover,
+.hd-chip-detail:hover {
   background: var(--surface-muted);
 }
 
@@ -529,7 +562,8 @@
 
   .hd-tab,
   .hd-btn,
-  .hd-chip-btn {
+  .hd-chip-btn,
+  .hd-chip-detail {
     min-height: 36px;
   }
 

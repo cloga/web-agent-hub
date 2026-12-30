@@ -188,6 +188,58 @@
     }
   }
 
+  function formatDecisionTimestamp(isoString, { status = 'pending', nowMs = Date.now() } = {}) {
+    const raw = String(isoString || '').trim();
+    if (!raw) return null;
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) return null;
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    const shortDate = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const fullDate = `${d.getFullYear()}-${shortDate}`;
+    const diffMs = Math.max(0, Number(nowMs) - ms);
+    const mins = Math.floor(diffMs / 60_000);
+    const hours = Math.floor(diffMs / 3_600_000);
+    const days = Math.floor(diffMs / 86_400_000);
+    const isStale = status === 'pending' && diffMs >= 86_400_000;
+    let text;
+    if (mins < 1) text = '刚刚';
+    else if (mins < 60) text = `${mins}分钟前`;
+    else if (hours < 24) text = `${hours}小时前`;
+    else text = isStale ? `较早 · ${days}天前 · ${shortDate}` : `${days}天前 · ${shortDate}`;
+    return { text, title: fullDate, isStale };
+  }
+
+  function renderCardHeader(decision, { makeNode, nowMs = Date.now() } = {}) {
+    if (!decision || typeof makeNode !== 'function') return null;
+    const status = decision.status || 'pending';
+    const rawRepo = String(decision.projectRepo || decision.actionTarget?.projectRepo || '').trim();
+    const shortRepo = rawRepo ? rawRepo.replace(/^dev\.azure\.com\//i, '').replace(/%20/g, ' ') : '';
+    const hostLabel = String(decision.targetHostLabel || '').trim();
+    const sessionTitle = String(decision.sourceSessionTitle || '').trim();
+    const parts = [];
+    if (shortRepo) parts.push(shortRepo);
+    if (hostLabel && hostLabel !== shortRepo) parts.push(hostLabel);
+    if (parts.length === 0 && sessionTitle) parts.push(sessionTitle);
+    const tsIso = status !== 'pending'
+      ? (decision.resolvedAt || decision.updatedAt || decision.createdAt)
+      : (decision.updatedAt || decision.createdAt);
+    const ts = formatDecisionTimestamp(tsIso, { status, nowMs });
+    if (parts.length === 0 && !ts) return null;
+    const head = makeNode('div', 'hd-card-head');
+    if (parts.length > 0) {
+      const ctxEl = makeNode('span', 'hd-card-context', parts.join(' · '));
+      ctxEl.setAttribute('title', parts.join(' · '));
+      head.appendChild(ctxEl);
+    }
+    if (ts) {
+      const timeEl = makeNode('span', ts.isStale ? 'hd-card-time is-stale' : 'hd-card-time', ts.text);
+      timeEl.setAttribute('title', ts.title);
+      head.appendChild(timeEl);
+    }
+    return head;
+  }
+
   function renderWorkOrderCardBody(decision, { makeNode, isSubmitting }) {
     const nodes = [];
     const brief = decision?.decisionBrief;
@@ -256,7 +308,11 @@
           text: '前往会话',
           disabled: isSubmitting,
           attrs: { 'data-action': 'jump-session' },
-          onClick: () => ctx.jumpToSourceSession(decision.sourceSessionId, { turnId: decision.sourceTurnId }),
+          onClick: () => ctx.jumpToSourceSession(decision.sourceSessionId, {
+            turnId: decision.sourceTurnId,
+            messageId: decision.sourceMessageId,
+            workOrderId: decision.workOrderId,
+          }),
         }));
       }
       return actions.childNodes.length > 0 ? actions : null;
@@ -370,8 +426,8 @@
     const {
       state: appState, els, api, serverQueue, isQueueSnapshot, isWritableSuperMasterSession,
       getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession,
-      closeSuperMasterLedgerModal, saveDraft, autoResizePrompt, syncComposerActionButtons,
-      upsertSuperMasterWorkOrder, refreshProjectLedger,
+      closeSuperMasterLedgerModal, openSuperMasterLedgerModal, openWorkOrderDetail, saveDraft,
+      autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger,
     } = deps;
     const findWritable = (target) => {
       const sessions = Array.isArray(appState?.sessions) ? appState.sessions : [];
@@ -430,6 +486,160 @@
         if (workOrder.projectId) refreshProjectLedger?.();
         else upsertSuperMasterWorkOrder?.(workOrder.roomId, workOrder);
       },
+      openWorkOrderDetail: async (workOrderId, decision = null) => {
+        const wid = String(workOrderId || '').trim();
+        if (!wid) return;
+        const srcSid = String(decision?.sourceSessionId || decision?.actionTarget?.roomId || '').trim();
+        const sessions = Array.isArray(appState?.sessions) ? appState.sessions : [];
+        const srcSession = srcSid ? sessions.find((s) => s && s.sessionId === srcSid) : null;
+        if (srcSession && isRoomSession?.(srcSession) && typeof openWorkOrderDetail === 'function') {
+          if (appState?.activeSessionId !== srcSid && typeof selectSession === 'function') {
+            await selectSession(srcSid);
+          }
+          openWorkOrderDetail(wid);
+          return;
+        }
+        if (typeof openSuperMasterLedgerModal === 'function') {
+          openSuperMasterLedgerModal(wid);
+        } else if (typeof openWorkOrderDetail === 'function') {
+          openWorkOrderDetail(wid);
+        }
+      },
+    };
+  }
+
+  function findPendingScrollTarget(container, { workOrderId = '', messageId = '', turnId = '' } = {}) {
+    if (!container || typeof container.querySelectorAll !== 'function') return null;
+    if (workOrderId) {
+      for (const r of container.querySelectorAll('.dispatch-notice-row[data-work-order-id]')) {
+        if (r.dataset?.workOrderId === workOrderId) return r;
+      }
+    }
+    if (messageId) {
+      for (const r of container.querySelectorAll('.msg-row[data-message-id], .dispatch-notice-row[data-message-id]')) {
+        if (r.dataset?.messageId === messageId) return r;
+      }
+    }
+    if (turnId) {
+      for (const r of container.querySelectorAll('.msg-row.assistant[data-turn-id]')) {
+        if (r.dataset?.turnId === turnId) return r;
+      }
+      for (const r of container.querySelectorAll('.msg-row[data-turn-id], .dispatch-notice-row[data-turn-id]')) {
+        if (r.dataset?.turnId === turnId) return r;
+      }
+    }
+    return null;
+  }
+
+  function createAppNavigator(deps = {}) {
+    const {
+      state: appState, els, embedMode = false, loadSessions, loadEarlierMessages, selectSession, toggleSidebar,
+      closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages,
+      showTurnRailPreview, formatSyncNetworkError,
+    } = deps;
+    if (!appState || typeof selectSession !== 'function') return () => {};
+    let jumpSeq = 0;
+    return async (sessionId, { turnId = '', messageId = '', workOrderId = '' } = {}) => {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return;
+      const seq = ++jumpSeq;
+      const targetTurnId = String(turnId || '').trim();
+      const targetMsgId = String(messageId || '').trim();
+      const targetWoId = String(workOrderId || '').trim();
+      const hasAnchor = Boolean(targetWoId || targetMsgId || targetTurnId);
+      const prevSessionId = appState.activeSessionId || '';
+      const prevMessages = Array.isArray(appState.messages) ? appState.messages.slice() : [];
+      const wasSameSession = prevSessionId === sid;
+      const deviceWs = typeof document !== 'undefined' ? document.getElementById('device-workspace-view') : null;
+      const hadOverlay = Boolean(appState.gameRoom?.active || (wasSameSession && appState.roomActiveTab === 'workorders')
+        || (deviceWs && !deviceWs.classList.contains('hidden'))
+        || (els?.smLedgerModal && !els.smLedgerModal.classList.contains('hidden'))
+        || (els?.adminModal && !els.adminModal.classList.contains('hidden')));
+      toggleSidebar?.(false);
+      closeSuperMasterLedgerModal?.({ restoreFocus: false });
+      if (els?.adminModal && !els.adminModal.classList.contains('hidden')) {
+        if (typeof closeAdminModal === 'function') closeAdminModal();
+        else els.adminModal.classList.add('hidden');
+      }
+      if (wasSameSession && appState.roomActiveTab === 'workorders') {
+        appState.roomActiveTab = 'discussion';
+        appState.activeWorkOrderId = '';
+      }
+      try {
+        if (!embedMode && typeof loadSessions === 'function' && !appState.sessions?.some((s) => s.sessionId === sid)) {
+          await loadSessions('', { skipAutoSelect: true }).catch(() => {});
+          if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
+        }
+        appState.pendingScrollWorkOrderId = '';
+        appState.pendingScrollMessageId = '';
+        appState.pendingScrollTurnId = '';
+        await selectSession(sid);
+        if (seq !== jumpSeq || (appState.activeSessionId || '') !== sid) return;
+        appState.pendingScrollWorkOrderId = targetWoId;
+        appState.pendingScrollMessageId = targetMsgId;
+        appState.pendingScrollTurnId = targetTurnId;
+        let scrolledToTarget = Boolean(hasAnchor && maybeScrollToPendingTurn?.());
+        if (hasAnchor && !scrolledToTarget && typeof loadEarlierMessages === 'function') {
+          for (let pageStep = 0; pageStep < 5 && !scrolledToTarget; pageStep += 1) {
+            const paging = appState.messagePaging;
+            const beforeLen = Array.isArray(appState.messages) ? appState.messages.length : 0;
+            const beforeCursor = paging?.nextBeforeCursor || null;
+            const beforeHasMore = Boolean(paging?.hasMore);
+            if (paging && !beforeHasMore && !beforeCursor && !paging.earlierPhaseId) break;
+            appState.pendingScrollWorkOrderId = '';
+            appState.pendingScrollMessageId = '';
+            appState.pendingScrollTurnId = '';
+            await loadEarlierMessages();
+            if (seq !== jumpSeq || (appState.activeSessionId || '') !== sid) return;
+            appState.pendingScrollWorkOrderId = targetWoId;
+            appState.pendingScrollMessageId = targetMsgId;
+            appState.pendingScrollTurnId = targetTurnId;
+            scrolledToTarget = Boolean(maybeScrollToPendingTurn?.());
+            if (scrolledToTarget) break;
+            const afterLen = Array.isArray(appState.messages) ? appState.messages.length : 0;
+            const afterCursor = appState.messagePaging?.nextBeforeCursor || null;
+            const afterHasMore = Boolean(appState.messagePaging?.hasMore);
+            if (afterLen === beforeLen && afterCursor === beforeCursor && afterHasMore === beforeHasMore) break;
+          }
+        }
+        if (hasAnchor && !scrolledToTarget) {
+          appState.pendingScrollWorkOrderId = '';
+          appState.pendingScrollMessageId = '';
+          appState.pendingScrollTurnId = '';
+          showTurnRailPreview?.('已进入原会话', '未在最近历史中找到该消息，可向上翻阅更早记录', 3500);
+        } else if (wasSameSession && !hadOverlay && !scrolledToTarget) {
+          const current = appState.sessions?.find((s) => s.sessionId === sid);
+          showTurnRailPreview?.('已在原会话', current?.title || '当前已处于该会话', 2500);
+        }
+      } catch (err) {
+        if (targetWoId && appState.pendingScrollWorkOrderId === targetWoId) appState.pendingScrollWorkOrderId = '';
+        if (targetMsgId && appState.pendingScrollMessageId === targetMsgId) appState.pendingScrollMessageId = '';
+        if (targetTurnId && appState.pendingScrollTurnId === targetTurnId) appState.pendingScrollTurnId = '';
+        if (seq !== jumpSeq) return;
+        const activeNow = appState.activeSessionId || '';
+        if (activeNow && activeNow !== sid && activeNow !== prevSessionId) return;
+        setSessionLoading?.(false);
+        const restorePrev = () => {
+          if (prevMessages.length && (!appState.messages || appState.messages.length === 0)) appState.messages = prevMessages;
+          setSessionLoading?.(false);
+          renderMessages?.();
+        };
+        if (activeNow === sid) {
+          if (prevSessionId && prevSessionId !== sid) {
+            await selectSession(prevSessionId).catch(() => {
+              if ((appState.activeSessionId || '') === prevSessionId) restorePrev();
+            });
+            if (seq !== jumpSeq || (appState.activeSessionId || '') !== prevSessionId) return;
+          } else {
+            if (!prevSessionId) { appState.activeSessionId = null; globalThis.__hubActiveSessionId = ''; }
+            restorePrev();
+          }
+        }
+        const msg = typeof formatSyncNetworkError === 'function'
+          ? formatSyncNetworkError(err, '原会话可能已删除或无权访问。')
+          : (err?.message || '原会话可能已删除或无权访问。');
+        showTurnRailPreview?.('无法跳回原会话', msg, 5000, { tone: 'error' });
+      }
     };
   }
 
@@ -441,6 +651,10 @@
 
   root.HumanDecisionsWorkOrders = {
     reset,
+    formatDecisionTimestamp,
+    renderCardHeader,
+    findPendingScrollTarget,
+    createAppNavigator,
     createAppWorkOrderActions,
     buildWorkOrderPrompt,
     renderWorkOrderCardBody,

@@ -264,6 +264,182 @@ for (const width of [360, 1280]) {
 }
 
 for (const width of [360, 1280]) {
+  test(`real browser: Decision Inbox timestamps, earlier-page work-order jump with collapsed activity expansion, and work-order detail at ${width}px (#1341)`, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 844 }, hasTouch: width === 360 });
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => { if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`); });
+    page.on('requestfailed', (req) => { if (req.failure()?.errorText !== 'net::ERR_ABORTED') errors.push(`requestfailed: ${req.url()}`); });
+    page.on('response', (res) => { if (res.status() >= 400) errors.push(`http ${res.status()}: ${res.url()}`); });
+
+    const nowMs = Date.now();
+    const recentIso = new Date(nowMs - 8 * 60_000).toISOString();
+    const staleIso = new Date(nowMs - 4 * 86_400_000).toISOString();
+    const decisions = [
+      {
+        decisionId: 'wo_att_jump_1341',
+        workOrderId: 'wo_jump_1341',
+        status: 'pending',
+        category: 'other',
+        title: '双麦 DOA 遥测与视线仲裁',
+        summary: '新增双麦 DOA 遥测与语音/视觉转头仲裁能力，并把固件清单溯源写入缓存。',
+        projectRepo: 'cloga/web-agent-hub',
+        targetHostLabel: 'desktop-corp',
+        sourceSessionId: 'chief',
+        sourceSessionTitle: 'Chief',
+        sourceMessageId: 'm_user_old_doa',
+        sourceTurnId: 't_old_doa',
+        createdAt: recentIso,
+        updatedAt: recentIso,
+        decisionBrief: {
+          decisionKind: 'manual_review',
+          badgeLabel: '需要人工复核',
+          whatHappened: '任务在现有自动恢复范围内未能完成，需要人工复核。',
+          whyNeedYou: 'doa-telemetry.test.mjs 断言失败：期望 HPF 截止频率 300Hz。',
+          whatToDo: '查看工单详情后说明下一轮修改方向，或直接关闭。',
+          recommendedAction: 'reject_rework',
+        },
+        readOnlyActions: false,
+        options: [],
+        actionTarget: {
+          kind: 'work_order_decision',
+          roomId: 'chief',
+          workOrderId: 'wo_jump_1341',
+          recheckSessionId: 'chief',
+          projectRepo: 'cloga/web-agent-hub',
+          title: '双麦 DOA 遥测与视线仲裁',
+          expectedUpdatedAt: recentIso,
+          expectedDecisionVersion: 0,
+          decisionKind: 'manual_review',
+          recommendedAction: 'reject_rework',
+          canRework: true,
+          canResolve: true,
+        },
+      },
+      {
+        decisionId: 'dec_stale_1341',
+        status: 'pending',
+        category: 'design_choice',
+        title: '确认离线签名公钥轮换策略',
+        summary: '请确认是否同时内置新旧两把 Ed25519 公钥用于平滑过渡。',
+        sourceSessionId: 'chat',
+        sourceSessionTitle: '架构讨论',
+        createdAt: staleIso,
+        updatedAt: staleIso,
+        options: [{ id: 'dual', label: '双公钥过渡', style: 'primary' }],
+      },
+    ];
+
+    const pageRequests = [];
+    const chiefSession = { sessionId: 'chief', hostId: 'host-0', isSuperMaster: true, title: 'Chief', updatedAt: recentIso };
+    const workOrderRecord = {
+      workOrderId: 'wo_jump_1341',
+      roomId: 'chief',
+      ownerKind: 'super_master',
+      title: '双麦 DOA 遥测与视线仲裁',
+      status: 'failed',
+      bucket: 'needs_decision',
+      createdAt: recentIso,
+      updatedAt: recentIso,
+    };
+
+    await page.route('**/api/decisions?status=all', (route) => route.fulfill({
+      json: { ok: true, pendingCount: decisions.length, decisions },
+    }));
+    await page.route('**/api/sessions/chief/messages**', (route) => {
+      const url = new URL(route.request().url());
+      const before = url.searchParams.get('before') || '';
+      pageRequests.push(before || 'latest');
+      if (!before) {
+        return route.fulfill({
+          json: {
+            session: chiefSession,
+            messages: [
+              { messageId: 'm_latest_u', turnId: 't_latest', role: 'user', content: '最新一轮对话', createdAt: recentIso },
+              { messageId: 'm_latest_a', turnId: 't_latest', role: 'assistant', content: '最新回复内容', createdAt: recentIso },
+            ],
+            hasMore: true,
+            nextBeforeCursor: 'cursor_page_1',
+          },
+        });
+      }
+      return route.fulfill({
+        json: {
+          session: chiefSession,
+          messages: [
+            { messageId: 'm_user_old_doa', turnId: 't_old_doa', role: 'user', content: '帮我派单做 DOA 遥测', createdAt: staleIso },
+            { messageId: 'm_wo_other', turnId: 't_old_doa', role: 'system', content: '前置工单', createdAt: staleIso, workOrderMeta: { workOrderId: 'wo_sibling_1', title: '前置工单', status: 'completed' } },
+            { messageId: 'm_wo_target', turnId: 't_old_doa', role: 'system', content: '双麦 DOA 遥测与视线仲裁', createdAt: staleIso, workOrderMeta: { workOrderId: 'wo_jump_1341', title: '双麦 DOA 遥测与视线仲裁', status: 'failed' } },
+          ],
+          hasMore: false,
+          nextBeforeCursor: null,
+        },
+      });
+    });
+    await page.route('**/api/sessions/chief/queue', (route) => route.fulfill({
+      json: { sessionId: 'chief', queuedTurns: [], queueVersion: 1 },
+    }));
+    await page.route('**/api/super-master/work-orders**', (route) => route.fulfill({
+      json: { workOrders: [workOrderRecord], offset: 0, total: 1, hasMore: false },
+    }));
+    await page.route('**/api/pubsub/negotiate', (route) => route.fulfill({ json: { mode: 'polling' } }));
+    await page.route('**/api/super-master/pr-metrics**', (route) => route.fulfill({ json: { ok: true, windowHours: 24, summary: {} } }));
+    await page.route('**/api/super-master/policy', (route) => route.fulfill({
+      json: { policy: { delegationMode: 'prefer_delegate', verificationMode: 'light', actionRules: {}, customGuards: [] }, actions: [] },
+    }));
+
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'idle');
+    await page.evaluate((chief) => { window.uxFixture.state.sessions.push(chief); }, chiefSession);
+    await page.evaluate(() => window.HumanDecisionsUi.refresh());
+    await page.locator('#human-decisions-badge').getByText('2', { exact: true }).waitFor();
+
+    await page.locator('#human-decisions-btn').click();
+    const drawer = page.locator('#human-decisions-drawer-backdrop');
+    const woCard = drawer.locator('[data-decision-id="wo_att_jump_1341"]');
+    const staleCard = drawer.locator('[data-decision-id="dec_stale_1341"]');
+    await woCard.locator('.hd-card-context').getByText(/cloga\/web-agent-hub.*desktop-corp/).waitFor();
+    await woCard.locator('.hd-card-time').getByText(/分钟前/).waitFor();
+    await staleCard.locator('.hd-card-time.is-stale').getByText(/较早.*4天前/).waitFor();
+
+    const layoutOk = await page.evaluate(() => {
+      const box = document.querySelector('#human-decisions-drawer-backdrop .hd-drawer');
+      return document.documentElement.scrollWidth <= window.innerWidth + 1 && box.scrollWidth <= box.clientWidth + 1;
+    });
+    assert.equal(layoutOk, true, `${width}px Decision Inbox drawer with timestamps must not overflow`);
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await mkdir(process.env.DECISION_SCREENSHOT_DIR, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `decision-inbox-${width}.png`) });
+    }
+
+    // 1. Click 跳回原会话 -> switches to chief, auto-loads earlier page, expands collapsed .dispatch-activity, and flashes target dispatch-notice-row
+    await woCard.getByRole('button', { name: '跳回原会话' }).click();
+    const targetNotice = page.locator('.dispatch-notice-row[data-work-order-id="wo_jump_1341"]');
+    await targetNotice.waitFor({ state: 'visible', timeout: 6000 });
+    assert.deepEqual(pageRequests, ['latest', 'cursor_page_1'], 'must automatically backfill earlier message page to reach target work-order notice');
+    const jumpedState = await targetNotice.evaluate((el) => ({
+      flashed: el.classList.contains('turn-jump-flash'),
+      groupOpen: el.closest('.dispatch-activity') ? el.closest('.dispatch-activity').open : true,
+    }));
+    assert.equal(jumpedState.groupOpen, true, 'collapsed dispatch-activity group must open automatically');
+    assert.equal(jumpedState.flashed, true, 'target work-order notice must receive turn-jump-flash highlight');
+    assert.equal(await page.locator('#turn-rail-preview').getByText(/未在最近历史中找到/).count(), 0, 'successful earlier-page jump must not show missing-anchor toast');
+    if (process.env.DECISION_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.DECISION_SCREENSHOT_DIR, `decision-jumped-${width}.png`) });
+    }
+
+    // 2. Reopen drawer and click 工单详情 -> opens Super Master ledger modal focused on wo_jump_1341
+    await page.locator('#human-decisions-btn').click();
+    await woCard.locator('[data-action="open-work-order-detail"]').click();
+    await page.locator('#sm-ledger-modal:not(.hidden)').waitFor({ timeout: 5000 });
+    await page.locator('#sm-ledger-modal [data-ledger-wo-id="wo_jump_1341"]').waitFor({ timeout: 5000 });
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: Decision Inbox jump-to-source-session switches sessions and recovers on missing session at ${width}px (#1290)`, async (t) => {
     const site = await serveLocalSite(); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());

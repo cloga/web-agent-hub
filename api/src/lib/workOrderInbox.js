@@ -497,8 +497,13 @@ function buildDecisionBrief(order) {
   const [badgeLabel, happened, defaultReason, defaultAction, recommendedAction] = templates[decisionKind];
   const { deliverySummary, latestReview, detectedHighRiskActions } = ledgerEvidenceFor(order);
   const nodeError = order.nodes?.[order.targetHostId]?.error || Object.values(order.nodes || {}).find((node) => node?.error)?.error;
-  const reason = ledgerExcerpt(order.escalationMeta?.whyNotSelfHealable)
-    || ledgerExcerpt(order.triageReason) || ledgerExcerpt(order.error || nodeError);
+  const explicitWhy = ledgerExcerpt(order.escalationMeta?.whyNotSelfHealable);
+  const triageReason = ledgerExcerpt(order.triageReason);
+  const directError = ledgerExcerpt(order.error || nodeError);
+  const genericTriage = /^已达到自治分诊轮次上限/.test(triageReason);
+  const reason = explicitWhy
+    || (triageReason && (!genericTriage || !directError) ? triageReason : directError)
+    || directError;
   const blockers = ['P0', 'P1'].filter((sev) => latestReview?.findingCounts?.[sev] > 0)
     .map((sev) => `${latestReview.findingCounts[sev]} 个 ${sev}`).join('、');
   const topBlocker = latestReview?.blockingFindings[0]?.message;
