@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createSocketBackpressureGuard } from './flowControl.mjs';
+import { DEFAULT_WS_PING_INTERVAL_MS, DEFAULT_WS_MAX_MISSED_PONGS, normalizeLivenessProbe } from './wsLiveness.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const OP = { CONT: 0x0, TEXT: 0x1, BINARY: 0x2, CLOSE: 0x8, PING: 0x9, PONG: 0xa };
@@ -76,8 +77,8 @@ export function createWebSocketServer({
   pathMatcher = (pathname) => pathname === '/ws' || pathname === '/stackChan/ws',
   authenticate = null,
   maxPayloadBytes = 4 * 1024 * 1024,
-  pingIntervalMs = 8_000,
-  maxMissedPongs = 2,
+  pingIntervalMs = DEFAULT_WS_PING_INTERVAL_MS,
+  maxMissedPongs = DEFAULT_WS_MAX_MISSED_PONGS,
 } = {}) {
   if (!httpServer || typeof httpServer.on !== 'function') {
     throw new TypeError('createWebSocketServer requires an httpServer');
@@ -85,7 +86,7 @@ export function createWebSocketServer({
 
   const wss = new EventEmitter();
   wss.clients = new Set();
-  const safeMaxMissed = Math.max(1, Math.min(10, Math.floor(Number(maxMissedPongs) || 2)));
+  const safeMaxMissed = Math.max(1, Math.min(10, Math.floor(Number(maxMissedPongs) || DEFAULT_WS_MAX_MISSED_PONGS)));
 
   let pingTimer = null;
   if (pingIntervalMs > 0) {
@@ -174,14 +175,14 @@ export function createWebSocketServer({
 
   httpServer.on('upgrade', onUpgrade);
 
-  wss.close = () => {
+  wss.close = ({ reason = 'Server shutting down' } = {}) => {
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
     }
     httpServer.off('upgrade', onUpgrade);
     for (const conn of Array.from(wss.clients)) {
-      conn.close(1001, 'Server shutting down', { initiator: 'local_shutdown' });
+      conn.close(1001, reason, { initiator: 'local_shutdown' });
     }
     wss.clients.clear();
   };
@@ -232,12 +233,13 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
   };
 
   const markAlive = () => {
+    conn.lastRxAtMs = Date.now();
     conn.isAlive = true;
     conn.missedPongs = 0;
     notifyLivenessWaiters(true);
   };
 
-  const finalizeClose = (code, reason, { initiator = 'local_close', errorCode = '' } = {}) => {
+  const finalizeClose = (code, reason, { initiator = 'local_close', errorCode = '', probeAttempts, probeTimeoutMs } = {}) => {
     if (closed) {
       return;
     }
@@ -262,6 +264,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       lastRxAgeMs,
       lastPongAgeMs,
       errorCode: resolvedErrorCode,
+      ...(probeAttempts !== undefined ? { probeAttempts, probeTimeoutMs } : {}),
     });
   };
 
@@ -294,20 +297,19 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     return ok;
   };
 
-  conn.probeAlive = ({ timeoutMs = 1500, signal = null } = {}) => {
+  conn.probeAlive = ({ timeoutMs, attempts, closeOnFail = true, signal = null } = {}) => {
     if (closed || conn.readyState !== 'open' || socket.destroyed || !socket.writable || signal?.aborted) {
       return Promise.resolve(false);
     }
-    const safeTimeout = Math.max(50, Math.min(10_000, Math.floor(Number(timeoutMs) || 1500)));
+    const { timeoutMs: budget, attempts: maxAttempts } = normalizeLivenessProbe(timeoutMs, attempts);
+    const startedAt = performance.now();
     const tag = Buffer.from(`probe-${crypto.randomBytes(4).toString('hex')}`, 'utf8');
-    if (!conn.ping(tag)) {
-      return Promise.resolve(false);
-    }
     return new Promise((resolve) => {
       let settled = false;
+      let timer, sent = 0;
       const cleanup = () => {
         clearTimeout(timer);
-        livenessWaiters.delete(onActivity);
+        livenessWaiters.delete(finish);
         signal?.removeEventListener?.('abort', onAbort);
       };
       const finish = (ok) => {
@@ -316,17 +318,27 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         cleanup();
         resolve(ok);
       };
-      const onActivity = (ok) => finish(ok);
       const onAbort = () => finish(false);
-      const timer = setTimeout(() => {
+      const sendProbe = () => {
         if (settled) return;
-        settled = true;
-        cleanup();
-        if (!closed) conn.close(1001, 'Ping timeout', { initiator: 'local_ping_timeout' });
-        resolve(false);
-      }, safeTimeout);
-      livenessWaiters.add(onActivity);
+        if (!conn.ping(tag)) { finish(false); return; }
+        sent += 1;
+        const windowEnd = startedAt + budget * sent / maxAttempts;
+        timer = setTimeout(() => {
+          if (settled) return;
+          if (sent < maxAttempts && performance.now() < startedAt + budget) {
+            sendProbe();
+            return;
+          }
+          finish(false);
+          if (!closed && closeOnFail !== false && sent === maxAttempts) {
+            conn.close(1001, 'Liveness probe timeout', { initiator: 'local_ping_timeout', probeAttempts: sent, probeTimeoutMs: budget });
+          }
+        }, Math.max(0, Math.ceil(windowEnd - performance.now())));
+      };
+      livenessWaiters.add(finish);
       signal?.addEventListener?.('abort', onAbort, { once: true });
+      sendProbe();
     });
   };
 
@@ -341,7 +353,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         socket.end();
       } catch { /* ignore */ }
     }
-    finalizeClose(code, reason, { initiator });
+    finalizeClose(code, reason, { initiator, probeAttempts: opts?.probeAttempts, probeTimeoutMs: opts?.probeTimeoutMs });
   };
 
   const processBuffer = () => {
@@ -406,6 +418,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         continue;
       }
       if (opcode === OP.CLOSE) {
+        conn.lastRxAtMs = Date.now();
         const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
         const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
         if (!socket.destroyed && socket.writable) {
@@ -469,7 +482,6 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     if (conn.readyState !== 'open' || !chunk || chunk.length === 0) {
       return;
     }
-    conn.lastRxAtMs = Date.now();
     buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
     processBuffer();
   };

@@ -1484,6 +1484,7 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   let failStt = false;
   const hubTurns = [];
   const ttsCalls = [];
+  const probeWarnings = [];
 
   const audioCodec = {
     async decodeOpusToPcm16(chunks) {
@@ -1528,7 +1529,8 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
     lanPresenceProbe: false,
     downlinkPacing: false,
     inactivityProbeTimeoutMs: 120,
-    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 2000, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 180 },
+    logger: { info() {}, log() {}, warn(msg) { probeWarnings.push(msg); } },
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 2000, noSpeechTimeoutMs: 5000, inactivityTimeoutMs: 1300 },
   });
   const addr = await gateway.start();
   t.after(() => gateway.stop());
@@ -1548,10 +1550,13 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(gateway.getStatus().connectedDevices.length, 0, 'dead half-open socket must be closed by liveness probe');
-  assert.ok(deadDev.pingPayloads.length >= 1, 'gateway must send WS PING probe on inactivity');
+  assert.equal(deadDev.pingPayloads.length, 2, 'the dead link must exhaust both attempts');
+  assert.equal(gateway.getDiagnostics().hardwareHealth.lastDisconnect.reason, 'Liveness probe timeout');
   assert.equal(hubTurns.length, 0, 'dead socket must NOT dispatch Hub turn');
   assert.equal(ttsCalls.length, 0, 'dead socket must NOT blind-synthesize TTS');
   assert.equal(gateway.getStatus().telemetry.sttErrors, 0);
+  assert.match(probeWarnings.find((msg) => msg.includes('Aborting inactivity turn')) ?? '',
+    /lastRxAgeMs=\d+ lastPongAgeMs=- probeTimeoutMs=120 probeAttempts=2/);
 
   // Case B: Dead half-open socket when STT throws -> must still await probe and skip error TTS / sttErrors
   failStt = true;

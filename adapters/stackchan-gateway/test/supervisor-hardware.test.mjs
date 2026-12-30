@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { createGatewaySupervisor } from '../src/supervisor.mjs';
 import { createGatewayRetirement, createRollingStatusController, forwardControlToDrainingChild, normalizeRetirePolicy } from '../src/supervisorDrain.mjs';
-import { createSupervisorEdgeProxy, probeGatewayHealthz } from '../src/supervisorProxy.mjs';
+import { computeGatewayActivity, createSupervisorEdgeProxy, probeGatewayHealthz } from '../src/supervisorProxy.mjs';
 import { buildGatewayBundle } from '../scripts/build-release.mjs';
 
 const gatewayDir = fileURLToPath(new URL('..', import.meta.url));
@@ -296,18 +296,18 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
 
         if (policy === 'preserve') {
           // Now BOTH retained expired Blue (v1) and active Green (v3) hold live hardware;
-          // a subsequent release v4 gracefully retires expired Blue with 1012 and preserves v3 instead of wedging forever!
+          // A subsequent release v4 retires expired Blue and preserves v3 instead of wedging.
           currentBundle = makeDistinctBundle('0.4.0');
           const v4Upgrade = await supervisor.checkForUpdate();
           assert.equal(v4Upgrade.updated, true, 'expired retained Blue must retire cleanly when active Green also holds hardware and v4 arrives');
-          await waitFor(() => blue.close !== null, 'expired Blue retired cleanly with 1012');
-          assert.deepEqual(blue.close, { code: 1012, reason: 'Gateway restarting' });
+          await waitFor(() => blue.close !== null, 'expired Blue retired cleanly');
+          assert.deepEqual(blue.close, { code: 1001, reason: 'Rolling update drain' });
           assert.equal(green.ws.readyState, WebSocket.OPEN, 'v3 hardware robot-green is now preserved without disconnect');
           green.ws.close(1000, 'done');
           await waitFor(() => supervisor.getState().retirement?.state === 'retired', 'safe retirement on device disconnect');
         } else {
           await waitFor(() => blue.close !== null, 'bounded service restart');
-          assert.deepEqual(blue.close, { code: 1012, reason: 'Gateway restarting' });
+          assert.deepEqual(blue.close, { code: 1001, reason: 'Rolling update drain' });
           const disconnectedAt = Date.now();
           await delay(400);
           const reconnected = await connect('robot-blue');
@@ -319,7 +319,8 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           assert.ok(info.lastDisconnectDurationMs >= 350 && info.lastDisconnectDurationMs < 3000);
           const restored = await health();
           assert.equal(restored.hardwareHealth.reconnects24h, 1, 'shared device-health log records cross-child reconnect');
-          assert.equal(restored.hardwareHealth.counts24h.relayShutdowns, 1, '1012 close classifies as relay_shutdown');
+          assert.equal(restored.hardwareHealth.lastDisconnect.bucket, 'rolling_update');
+          assert.equal(restored.hardwareHealth.counts24h.relayShutdowns, 0, 'planned drains do not count as unexpected shutdowns');
           assert.ok(restored.hardwareHealth.lastDisconnectDurationMs >= 350);
           assert.equal(restored.updateStatus.rollingUpdate.devices.find((item) => item.deviceId === 'robot-blue').reconnectCount, 1);
           assert.equal(green.ws.readyState, WebSocket.OPEN, 'retiring Blue never closes Green');
@@ -857,15 +858,14 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   assert.ok(changes <= 4, `onChange should fire only on real state transitions, got ${changes}`);
 
   // Restart policy waits briefly for an active turn past deadline before closing
-  let busy = true;
+  const activeDevice = { activeTurnAbort: {} };
   let restartStoppedAt = 0;
-  const startedAt = Date.now();
   const rBusy = createGatewayRetirement({
-    timeoutMs: 100,
+    timeoutMs: 250,
     busyGraceMs: 400,
     policy: 'restart',
     pollIntervalMs: 20,
-    queryActivity: async () => ({ supported: true, busy, reasons: busy ? ['active_turn'] : [], connectedDevices: 1 }),
+    queryActivity: async () => ({ supported: true, ...computeGatewayActivity({ devices: [activeDevice] }) }),
     getConnectedCount: () => 1,
     stopProc: async () => { restartStoppedAt = Date.now(); },
     onChange: () => {},
@@ -873,10 +873,15 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   });
   const busyProc = { send() {}, once() {}, off() {} };
   rBusy.start(busyProc, 34887);
-  await delay(150);
+  await delay(300);
   assert.equal(restartStoppedAt, 0, 'restart policy must not chop active turn immediately at deadline');
-  busy = false;
+  delete activeDevice.activeTurnAbort;
+  activeDevice._speakingNow = true;
+  await delay(60);
+  assert.equal(restartStoppedAt, 0, 'standalone TTS must also get the bounded grace period');
+  const playbackFinishedAt = Date.now();
+  activeDevice._speakingNow = false;
   for (let i = 0; i < 40 && rBusy.hasChild(); i += 1) await delay(20);
-  assert.ok(restartStoppedAt >= startedAt + 150, 'retires promptly once busy turn finishes');
+  assert.ok(restartStoppedAt >= playbackFinishedAt, 'retires promptly once playback finishes');
   assert.equal(rBusy.getState().state, 'retired');
 });

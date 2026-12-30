@@ -189,6 +189,33 @@ test('classifyHardwareHealthDiagnosis distinguishes power_brownout, firmware_cra
   assert.equal(healthy.status, 'ok');
 });
 
+test('planned rolling drains retain disconnect/reconnect evidence without inflating unexpected relay failures', () => {
+  const deviceId = 'stackchan-test';
+  let now = Date.parse('2026-12-30T00:00:00Z');
+  const store = createDeviceHealthStore({ nowImpl: () => now });
+  for (const reason of ['Rolling update drain', 'rolling_drain', 'Rolling update drain', 'Rolling update drain']) {
+    store.recordDisconnect({ deviceId, code: 1001, reason, initiator: 'local_shutdown' });
+    now += 1_000;
+    store.recordConnect({ deviceId });
+    now += 60_000;
+  }
+  const planned = store.getSnapshot();
+  assert.equal(planned.lastDisconnect.bucket, 'rolling_update');
+  assert.ok(planned.recentEvents.some((event) => event.bucket === 'rolling_update'));
+  assert.equal(planned.reconnects24h, 4);
+  assert.equal(planned.counts24h.relayShutdowns, 0);
+  assert.notEqual(planned.diagnosis.code, 'relay_unstable');
+  for (const relayUpdateState of ['rolled_back', 'failed']) {
+    assert.equal(store.getSnapshot({ relayUpdateState }).diagnosis.code, 'relay_unstable');
+  }
+  for (let i = 0; i < 3; i += 1) {
+    store.recordDisconnect({ deviceId, code: 1001, reason: 'Server shutting down', initiator: 'local_shutdown' });
+  }
+  const unexpected = store.getSnapshot();
+  assert.equal(unexpected.counts24h.relayShutdowns, 3);
+  assert.equal(unexpected.diagnosis.code, 'relay_unstable');
+});
+
 test('createDeviceHealthStore persists OTA, MCP status, and WS disconnects across restarts and computes 24h counters', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-health-store-'));
   const logFile = path.join(tmpDir, 'stackchan-device-health.jsonl');

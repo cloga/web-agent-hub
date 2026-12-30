@@ -9,6 +9,7 @@ import { createHubClient } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
+import { resolveGatewayLivenessOptions } from './wsLiveness.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -180,6 +181,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     haDenyKeywords: env.STACKCHAN_HA_DENY_KEYWORDS || '',
     haAllowAll: ['1', 'true', 'yes', 'on'].includes(String(env.STACKCHAN_HA_ALLOW_ALL || '').trim().toLowerCase()),
     pipelineMode: env.STACKCHAN_PIPELINE_MODE || 'agent',
+    ...resolveGatewayLivenessOptions({}, env),
     voicePromptHint: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_VOICE_PROMPT_HINT ?? 'true').trim().toLowerCase()),
     deepModel: String(env.STACKCHAN_DEEP_MODEL || '').trim(),
     thinkingCue: ['1', 'true', 'on', 'yes'].includes(String(env.STACKCHAN_THINKING_CUE ?? 'false').trim().toLowerCase()),
@@ -325,6 +327,10 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     ...(config.haDenyKeywords ? { haDenyKeywords: config.haDenyKeywords } : {}),
     ...(config.haAllowAll ? { haAllowAll: true } : {}),
     pipelineMode: config.pipelineMode,
+    wsPingIntervalMs: config.wsPingIntervalMs,
+    wsMaxMissedPongs: config.wsMaxMissedPongs,
+    inactivityProbeTimeoutMs: config.inactivityProbeTimeoutMs,
+    inactivityProbeAttempts: config.inactivityProbeAttempts,
     voicePromptHint: config.voicePromptHint,
     ...(config.deepModel ? { deepModel: config.deepModel } : {}),
     thinkingCue: config.thinkingCue,
@@ -425,7 +431,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     console.log(`[stackchan-gateway] shutting down (${reason})...`);
     firmwareCache.stop();
     deviceSync.stop();
-    await gateway.stop();
+    await gateway.stop({ reason });
     process.exit(0);
   };
 

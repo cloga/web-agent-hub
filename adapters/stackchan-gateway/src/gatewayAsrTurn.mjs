@@ -10,6 +10,7 @@ import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
+import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import {
   parseLayer1VoiceCommand,
@@ -70,7 +71,7 @@ function hasEnrolledSpeakerProfiles(speakerProfiles) {
 
 export function createGatewayAsrTurnHandler({
   captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel = '',
-  inactivityProbeTimeoutMs = 1500, sleepDelayMs = 150, timezone = '',
+  inactivityProbeTimeoutMs, inactivityProbeAttempts, sleepDelayMs = 150, timezone = '',
   downlinkPacing, downlinkPrebufferFrames, supportsStackChanFrames,
   stopDeviceVad, abortDeviceAsr, createDeferredAsrSession = null,
   acquireDialogFocus = null, releaseDialogFocus, resumeAutoListening,
@@ -387,9 +388,8 @@ export function createGatewayAsrTurnHandler({
     const turnStartedAt = Date.now();
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
-    const livenessProbePromise = vadReason === 'inactivity' && typeof device?.conn?.probeAlive === 'function'
-      ? device.conn.probeAlive({ timeoutMs: inactivityProbeTimeoutMs, signal: abortController.signal }).catch(() => false)
-      : null;
+    const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
+      attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
     let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
     let resolvedTranscript = '';
@@ -498,9 +498,6 @@ export function createGatewayAsrTurnHandler({
       if (livenessProbePromise) {
         const alive = await livenessProbePromise;
         if (!alive || abortController.signal.aborted || continuationTriggered || device.conn.readyState !== 'open') {
-          if (!continuationTriggered && (device.conn.readyState !== 'open' || (!alive && !abortController.signal.aborted))) {
-            logger?.warn?.(`[stackchan-gateway] Aborting inactivity turn: device ${device.id} failed liveness probe (half-open disconnect)`);
-          }
           resetIfOwner();
           return;
         }

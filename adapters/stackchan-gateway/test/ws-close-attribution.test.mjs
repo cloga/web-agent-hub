@@ -178,6 +178,31 @@ test('wsServer attributes local_ping_timeout, local_shutdown, local_close, remot
   }
 });
 
+test('exhausted WS probe has a separate reason and reports its retry budget', async (t) => {
+  const httpServer = http.createServer();
+  const wss = createWebSocketServer({ httpServer, pingIntervalMs: 0 });
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const connection = waitForEvent(wss, 'connection');
+  const client = await connectRawWs({ port: httpServer.address().port });
+  t.after(() => { client.socket.destroy(); wss.close(); httpServer.close(); });
+  const conn = await connection;
+  const cancel = new AbortController();
+  const cancelled = conn.probeAlive({ timeoutMs: 40, signal: cancel.signal });
+  cancel.abort();
+  assert.equal(await cancelled, false);
+  assert.equal(await conn.probeAlive({ timeoutMs: 40, closeOnFail: false }), false);
+  assert.equal(conn.readyState, 'open');
+
+  const closed = waitForEvent(conn, 'close');
+  assert.equal(await conn.probeAlive({ timeoutMs: 120 }), false);
+  const ev = await closed;
+  assert.equal(ev.code, 1001);
+  assert.equal(ev.reason, 'Liveness probe timeout');
+  assert.equal(ev.initiator, 'local_ping_timeout');
+  assert.equal(ev.probeAttempts, 2);
+  assert.equal(ev.probeTimeoutMs, 120);
+});
+
 test('gatewayDeviceSession logs redacted WS close/error attribution and persists initiator in deviceHealth', async () => {
   const logs = [];
   const capture = (level) => (...args) => logs.push({ level, text: args.map(String).join(' ') });

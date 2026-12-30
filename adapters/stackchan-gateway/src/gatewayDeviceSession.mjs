@@ -623,6 +623,7 @@ export function createGatewayDeviceSession({
         + ` durationMs=${formatAgeMs(ev?.durationMs)}`
         + ` lastRxAgeMs=${formatAgeMs(ev?.lastRxAgeMs)}`
         + ` lastPongAgeMs=${formatAgeMs(ev?.lastPongAgeMs)}`
+        + (ev.probeAttempts === undefined ? '' : ` probeAttempts=${ev.probeAttempts} probeTimeoutMs=${ev.probeTimeoutMs}`)
         + ` errorCode=${closeErrorCode || '-'}`;
       const isAbnormalClose = closeCode === 1006
         || closeInitiator === 'local_ping_timeout'

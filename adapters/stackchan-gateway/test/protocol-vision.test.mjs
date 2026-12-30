@@ -299,7 +299,7 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     assert.equal(connA.readyState, 'open');
     resA.socket.destroy();
 
-    // 5d: Half-open silent socket (no PONG / no data) times out -> false + closes 1001 Ping timeout
+    // 5d: Half-open silent socket exhausts the probe budget and closes with distinct attribution.
     const connPromiseD = new Promise((resolve) => wss.once('connection', resolve));
     const resD = await connectRawWs(port, '/ws?token=secret-token');
     const connD = await connPromiseD;
@@ -309,7 +309,7 @@ test('wsServer: RFC 6455 handshake, auth/path guards, text/binary/fragmented fra
     assert.equal(connD.readyState, 'closed');
     const closeEvtD = await closePromiseD;
     assert.equal(closeEvtD.code, 1001);
-    assert.equal(closeEvtD.reason, 'Ping timeout');
+    assert.equal(closeEvtD.reason, 'Liveness probe timeout');
     assert.equal(closeEvtD.initiator, 'local_ping_timeout');
     assert.equal(typeof closeEvtD.durationMs, 'number');
     resD.socket.destroy();

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { createWebSocketServer } from './wsServer.mjs';
+import { resolveGatewayLivenessOptions, ROLLING_DRAIN_CLOSE_REASON } from './wsLiveness.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
@@ -23,6 +24,7 @@ import { PIPELINE_MODES, createPipelineModeController } from './pipelineMode.mjs
 export { PIPELINE_MODES };
 
 export function createStackChanGateway(options = {}) {
+  const { wsPingIntervalMs, wsMaxMissedPongs, inactivityProbeTimeoutMs, inactivityProbeAttempts } = resolveGatewayLivenessOptions(options);
   const {
     host = '127.0.0.1',
     port = 18790,
@@ -238,7 +240,7 @@ export function createStackChanGateway(options = {}) {
 
   handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
-    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}),
+    inactivityProbeTimeoutMs, inactivityProbeAttempts,
     ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}),
     ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames,
@@ -327,6 +329,8 @@ export function createStackChanGateway(options = {}) {
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
   const wss = createWebSocketServer({
     httpServer,
+    pingIntervalMs: wsPingIntervalMs,
+    maxMissedPongs: wsMaxMissedPongs,
     pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws',
     authenticate: (req, url) => (
       url.pathname === '/stage/ws'
@@ -348,15 +352,16 @@ export function createStackChanGateway(options = {}) {
     });
   });
 
-  const stop = () => new Promise((resolve) => {
+  const stop = ({ reason } = {}) => new Promise((resolve) => {
+    const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
     relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
-      try { dev.conn?.close?.(1012, 'Gateway restarting', { initiator: 'local_shutdown' }); } catch { /* ignore */ }
     }
-    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.(); wss.close();
+    wss.close({ reason: closeReason });
+    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });

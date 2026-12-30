@@ -103,7 +103,7 @@ export function computeGatewayActivity({
   connectedDevices = list.length;
   for (const dev of list) {
     if (!dev || typeof dev !== 'object') continue;
-    if (dev.activeTurnAbort || dev.sleepTransition || Number(dev.powerTransitionUntil || 0) > nowMs) {
+    if (dev.activeTurnAbort || dev._speakingNow || dev.replyPlayback || dev.sleepTransition || Number(dev.powerTransitionUntil || 0) > nowMs) {
       activeTurns += 1;
     }
     if (dev.listening || dev.continuationWatch) {

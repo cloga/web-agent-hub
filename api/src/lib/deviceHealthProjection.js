@@ -14,7 +14,7 @@ const ALLOWED_RESET_REASONS = new Set([
   'deepsleep', 'brownout', 'sdio', 'usb', 'jtag', 'efuse', 'pwr_glitch', 'cpu_lockup',
 ]);
 const ALLOWED_EVENT_KINDS = new Set(['ota_check', 'device_status', 'disconnect']);
-const ALLOWED_BUCKETS = new Set(['sleep_normal', 'relay_shutdown', 'ping_timeout', 'tcp_abnormal']);
+const ALLOWED_BUCKETS = new Set(['sleep_normal', 'relay_shutdown', 'rolling_update', 'ping_timeout', 'tcp_abnormal']);
 
 function isPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
