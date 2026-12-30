@@ -38,7 +38,8 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
     Object.freeze({ id: 'listen_mode', title: '旁听/对话切换', examples: Object.freeze(['先别插嘴', '旁听模式', '继续聊']) }),
-    Object.freeze({ id: 'media', title: '播放控制', examples: Object.freeze(['放首歌', '播放音乐', '暂停', '暂停音乐', '继续播放', '跳过', '下一首', '停止播放']) }),
+    Object.freeze({ id: 'media', title: '播放与点歌', examples: Object.freeze(['放首歌', '放一首周杰伦的晴天', '播放稻香', '暂停', '继续播放', '下一首', '停止播放']) }),
+    Object.freeze({ id: 'smart_home', title: '智能家居控制', examples: Object.freeze(['关电视', '打开客厅的电视', '打开风扇', '关闭空气净化器', '打开客厅灯', '关闭卧室空调', '拉开客厅窗帘']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
@@ -614,7 +615,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；只重启设备说「重启机器人」，再说「确认重启」或「取消」。开启声纹并登记后，只有已登记的家人才能语音重启。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、暂停、新开对话、玩狼人杀」。';
+        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；只重启设备说「重启机器人」，再说「确认重启」或「取消」。开启声纹并登记后，只有已登记的家人才能语音重启。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }
