@@ -112,7 +112,7 @@ function connectWsClient({ port, path = '/ws', token = '', deviceId = 'xiaozhi-0
           sendBinary(buf) {
             socket.write(encodeWsFrame(0x2, buf, { masked: true }));
           },
-          waitForJson(pred, timeoutMs = 3000) {
+          waitForJson(pred, timeoutMs = 10_000) {
             const hit = textMessages.find(pred);
             if (hit) return Promise.resolve(hit);
             return new Promise((res, rej) => {
@@ -277,11 +277,16 @@ test('createAutoListenVad detects speech->silence via PCM RMS, skips ffmpeg on D
   // Case 2: No speech timeout triggers 'no_speech'
   const silentDevice = { audioFormat: 'opus', audioFrameDurationMs: 60, audioChunks: [] };
   const noSpeechReason = await new Promise((resolve) => {
+    // Keep Node 22's test event loop ref'd while waiting on VAD's intentionally unref'd background timer.
+    const keepAlive = setTimeout(() => {}, 2500);
     const vad = createAutoListenVad({
       device: silentDevice,
       noSpeechTimeoutMs: 500,
       inactivityTimeoutMs: 2000,
-      onSpeechEnd: resolve,
+      onSpeechEnd: (reason) => {
+        clearTimeout(keepAlive);
+        resolve(reason);
+      },
     });
     vad.start();
   });
@@ -1011,9 +1016,17 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   // Premature TTS must NOT have started yet
   assert.equal(dev.textMessages.some((m) => m.type === 'tts' && m.state === 'start'), false);
 
+  const waitForContinuations = async (expected, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && (gateway.getStatus().telemetry.continuations || 0) < expected) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok((gateway.getStatus().telemetry.continuations || 0) >= expected, `expected >=${expected} continuations`);
+  };
+
   // User continues speaking Part 2 (4 speech frames >= minSpeechFrames=3 in continuationWatch)
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForContinuations(1);
   // Now user finishes Part 2 with silence (>= longUtterance threshold ~254ms -> 6 frames = 360ms)
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
@@ -1046,7 +1059,7 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   await turn3Started.promise;
   // False-positive sound triggers continuation watch, followed by silence -> STT returns ''
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForContinuations(2);
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('十个球我记住了'));
@@ -1135,7 +1148,11 @@ test('pre-TTS continuation capture during in-flight STT merges raw audio into a 
 
   // User resumes speaking WHILE STT #1 is still in flight
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x66));
-  await new Promise((r) => setTimeout(r, 40));
+  const contDeadline = Date.now() + 3000;
+  while (Date.now() < contDeadline && (gateway.getStatus().telemetry.continuations || 0) < 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok((gateway.getStatus().telemetry.continuations || 0) >= 1, 'expected continuation watch to trigger while STT #1 is in flight');
   releaseFirstStt.resolve();
   for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
@@ -1349,7 +1366,11 @@ test('continuation regression guards: initialSpeechDetected preserves raw prefix
 
   // Trigger continuation #1 -> enters listening for Segment 2
   for (let i = 0; i < 4; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
-  await new Promise((r) => setTimeout(r, 35));
+  const chainContDeadline = Date.now() + 3000;
+  while (Date.now() < chainContDeadline && (chainGateway.getStatus().telemetry.continuations || 0) < 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok((chainGateway.getStatus().telemetry.continuations || 0) >= 1, 'expected continuation #1 to trigger');
   // Send 14 speech frames + 6 silence frames (total 24 frames x 60ms = 1440ms > 1000ms maxUtteranceMs) -> enters slow STT #2
   for (let i = 0; i < 14; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
   await new Promise((r) => setTimeout(r, 25));
@@ -1521,7 +1542,7 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   deadDev.sendBinary(Buffer.alloc(32, 0x66));
   deadDev.sendBinary(Buffer.alloc(32, 0x66));
 
-  const deadDeadline = Date.now() + 2000;
+  const deadDeadline = Date.now() + 5000;
   while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < deadDeadline) {
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -1542,7 +1563,7 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
   deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
   deadSttErrDev.sendBinary(Buffer.alloc(32, 0x66));
 
-  const dead2Deadline = Date.now() + 2000;
+  const dead2Deadline = Date.now() + 5000;
   while (gateway.getStatus().connectedDevices.length > 0 && Date.now() < dead2Deadline) {
     await new Promise((r) => setTimeout(r, 20));
   }

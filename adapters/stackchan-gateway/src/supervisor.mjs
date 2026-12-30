@@ -138,7 +138,7 @@ export function createGatewaySupervisor({
           type: 'rolling_state', seq: rollingStateSeq, updateStatus: snapshot, rollingUpdate,
           ...(activeRelayLifecycle ? { relayLifecycle: activeRelayLifecycle } : {}),
           ...(startDeviceSync ? { startDeviceSync: true } : {}),
-        });
+        }, (err) => { if (err) logger.warn?.(`[stackchan-supervisor] rolling telemetry IPC failed: ${err?.message || err}`); });
       } catch (err) { logger.warn?.(`[stackchan-supervisor] rolling telemetry IPC failed: ${err?.message || err}`); }
     }
     return snapshot;
@@ -219,12 +219,14 @@ export function createGatewaySupervisor({
           edgeProxy?.setDrainingTarget?.(null); edgeProxy?.setTarget({ host: '127.0.0.1', port: reclaimed.port });
           armHealthyTimer(child); attachActiveChildHandlers(child);
           const rollbackStatus = publishRollingState();
-          try {
-            child.send?.({
-              type: 'activate', seq: rollingStateSeq, updateStatus: rollbackStatus,
-              rollingUpdate: rollbackStatus?.rollingUpdate || null, relayLifecycle: activeRelayLifecycle,
-            });
-          } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
+          if (typeof child.send === 'function' && child.connected !== false) {
+            try {
+              child.send({
+                type: 'activate', seq: rollingStateSeq, updateStatus: rollbackStatus,
+                rollingUpdate: rollbackStatus?.rollingUpdate || null, relayLifecycle: activeRelayLifecycle,
+              }, (err) => { if (err) logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); });
+            } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
+          }
           return;
         }
         spawnChild();
@@ -318,8 +320,13 @@ export function createGatewaySupervisor({
         killTimer = setTimeout(() => { killTimer = null; finish(); }, killMs);
       }, termMs);
       let drainSent = false;
-      if (sendDrainFirst && typeof proc.send === 'function') {
-        try { proc.send({ type: 'drain_and_shutdown' }); drainSent = true; } catch { /* fall through to SIGTERM */ }
+      if (sendDrainFirst && typeof proc.send === 'function' && proc.connected !== false) {
+        try {
+          proc.send({ type: 'drain_and_shutdown' }, (err) => {
+            if (err && !done) { try { proc.kill?.('SIGTERM'); } catch { finish(); } }
+          });
+          drainSent = true;
+        } catch { /* fall through to SIGTERM */ }
       }
       if (!drainSent) {
         try { proc.kill?.('SIGTERM'); } catch { finish(); }
@@ -456,7 +463,12 @@ export function createGatewaySupervisor({
       proc.once?.('exit', onExit);
       const timer = setTimeout(() => finish({ ok: false, error: `Standby activate timed out after ${waitMs}ms` }), waitMs);
       timer.unref?.();
-      try { proc.send({ type: 'activate', ...extraPayload }); } catch (err) { finish({ ok: false, error: err?.message || 'activate_ipc_failed' }); }
+      if (proc.connected === false) { finish({ ok: false, error: 'activate_ipc_closed' }); return; }
+      try {
+        proc.send({ type: 'activate', ...extraPayload }, (err) => {
+          if (err) finish({ ok: false, error: err?.message || 'activate_ipc_failed' });
+        });
+      } catch (err) { finish({ ok: false, error: err?.message || 'activate_ipc_failed' }); }
     });
   }
 

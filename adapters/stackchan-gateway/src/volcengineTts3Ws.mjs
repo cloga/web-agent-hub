@@ -160,7 +160,6 @@ export function openVolcengineTts3BidirectionalSession({
     inactivityTimer = setTimeout(() => {
       fail(makeWsError(`Volcengine 3.0 bidirectional TTS timed out after ${safeInactivityMs}ms`, { code: 'ETIMEDOUT' }));
     }, safeInactivityMs);
-    inactivityTimer.unref?.();
   };
 
   const closeSocketSafely = () => {
@@ -241,7 +240,6 @@ export function openVolcengineTts3BidirectionalSession({
   connectTimer = setTimeout(() => {
     fail(makeWsError(`Volcengine 3.0 bidirectional TTS handshake timed out after ${safeConnectMs}ms`, { code: 'ETIMEDOUT' }));
   }, safeConnectMs);
-  connectTimer.unref?.();
 
   try {
     ws = new wsImpl(wsUrl, {

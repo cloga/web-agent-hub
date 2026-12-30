@@ -355,3 +355,65 @@ test('orphaned grandchild whose launcher already exited is still terminated befo
     assert.deepEqual(fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : [], [], `${signal}: lock must be empty after exit`);
   }
 });
+
+test('Stage 4 parallel copilot + stackchan failure settles sibling, terminates grandchildren, cleans temp homes, and never throws TypeError (#1260)', (t) => {
+  const { cwd, home, eventsDir, baseEnv, trackPid } = createFixtureWorkspace(t);
+  fs.mkdirSync(path.join(cwd, 'adapters/stackchan-gateway/test'), { recursive: true });
+  const lockDir = path.join(home, '.web-agent-hub', 'locks', 'verify-ci-local-fast.lock');
+  const dshReadyFile = path.join(eventsDir, 'stage3-dsh.ready');
+  const gcPidFile = path.join(eventsDir, 'stage4-sibling-gc.pid');
+  const homesFile = path.join(eventsDir, 'stage4-homes.jsonl');
+
+  fs.writeFileSync(path.join(cwd, 'adapters/dsh-plugin/scripts/build.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(cwd, 'adapters/dsh-plugin/scripts/verify-dsh-contract.mjs'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(cwd, 'adapters/dsh-plugin/test/dsh.test.mjs'), `
+    import fs from 'node:fs';
+    fs.appendFileSync(${JSON.stringify(homesFile)}, JSON.stringify(process.env.HOME) + '\\n');
+    fs.writeFileSync(${JSON.stringify(dshReadyFile)}, 'ok');
+    process.exit(0);
+  `);
+  fs.writeFileSync(path.join(cwd, 'adapters/copilot-worker/test/fail.test.mjs'), `
+    import fs from 'node:fs';
+    fs.appendFileSync(${JSON.stringify(homesFile)}, JSON.stringify(process.env.HOME) + '\\n');
+    const deadline = Date.now() + 10_000;
+    const tick = () => {
+      if ((fs.existsSync(${JSON.stringify(dshReadyFile)}) && fs.existsSync(${JSON.stringify(gcPidFile)})) || Date.now() >= deadline) {
+        setTimeout(() => process.exit(23), 30);
+        return;
+      }
+      setTimeout(tick, 15);
+    };
+    tick();
+  `);
+  fs.writeFileSync(path.join(cwd, 'adapters/stackchan-gateway/test/chatty.test.mjs'), `
+    import { spawn } from 'node:child_process';
+    import fs from 'node:fs';
+    fs.appendFileSync(${JSON.stringify(homesFile)}, JSON.stringify(process.env.HOME) + '\\n');
+    const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore', detached: true });
+    gc.unref();
+    console.log('chatty-stackchan-ready');
+    fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
+    setInterval(() => console.log('chatty-stackchan-tick'), 15);
+  `);
+
+  const res = spawnSync(
+    process.execPath,
+    [path.join(cwd, 'scripts/verify-ci-local.mjs'), '--fast-stages=adapters'],
+    { cwd, env: baseEnv, encoding: 'utf8', timeout: 30000 },
+  );
+  const gcPid = Number(fs.existsSync(gcPidFile) ? fs.readFileSync(gcPidFile, 'utf8').trim() : '0');
+  trackPid(gcPid);
+  assert.notEqual(res.status, 0, `Expected non-zero exit, got ${res.status}`);
+  assert.doesNotMatch(res.stderr || '', /TypeError|Cannot read properties of null/, `Must not crash with null coordinator TypeError:\n${res.stderr}`);
+  assert.ok(gcPid > 0, 'Sibling stackchan grandchild PID must be recorded');
+  assert.equal(isPidAlive(gcPid), false, `Sibling stackchan grandchild ${gcPid} must be terminated before exit`);
+  assert.equal(fs.existsSync(lockDir), true, `Expected real fast lock dir to exist: ${lockDir}`);
+  assert.deepEqual(fs.readdirSync(lockDir), [], 'Fast lock dir must have zero remaining slot entries');
+  const recordedHomes = fs.existsSync(homesFile)
+    ? fs.readFileSync(homesFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+    : [];
+  assert.equal(recordedHomes.length, 3, `Expected 3 isolated temp homes, got ${recordedHomes.length}`);
+  for (const dir of recordedHomes) {
+    assert.equal(fs.existsSync(dir), false, `Temp home must be cleaned up: ${dir}`);
+  }
+});

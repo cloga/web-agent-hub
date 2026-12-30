@@ -721,6 +721,7 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
 
 test('gateway integration: streaming delta mid-cue and Hub turn error both drain cue tts:stop before subsequent speech, and cache-miss warmup errors never pollute diagnostics', async (t) => {
   let failTurn = false;
+  let holdTurn = false;
   let onDeltaCb = null;
   const hubClient = {
     async sendTurn() {
@@ -732,8 +733,8 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
     },
     async waitForTurnReply(_sid, _tid, { signal } = {}) {
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, failTurn ? 90 : 120);
-        signal?.addEventListener?.('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
+        const timer = holdTurn ? null : setTimeout(resolve, failTurn ? 90 : 120);
+        signal?.addEventListener?.('abort', () => { if (timer) clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
       });
       if (failTurn) throw new Error('Hub backend 502');
       onDeltaCb?.({ delta: '流式第一句到了。', textEpoch: 0, textEnd: 8 });
@@ -826,6 +827,7 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
 
   // 4. Mid-cue turn supersession by inline Layer-1 voice command -> cue synchronously emits tts:stop strictly before superseding turn tts:start
   failTurn = false;
+  holdTurn = true;
   dev.reset();
   dev.sendJson({ type: 'listen', state: 'start' });
   dev.sendBinary(Buffer.from([0xf8, 0x04]));

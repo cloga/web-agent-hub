@@ -94,7 +94,6 @@ export function decodeJpegToRgb(jpegBuffer, { width = 64, height = 48, ffmpegPat
     const chunks = [];
     const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
     const timer = setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
-    timer.unref?.();
     try {
       child = spawn(ffmpegPath, [
         '-hide_banner', '-loglevel', 'error', '-f', 'mjpeg', '-i', 'pipe:0',
@@ -249,7 +248,7 @@ export function createSpeakerGazeController({
       if ((await requestMcpPhoto(device, 'Locate speaker face for gaze alignment.')) === false) {
         return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
       }
-      const jpeg = extractJpegFromFrameResult(await waitForFrame(nowMs, { seconds: 5, maxFrames: 1, timeoutMs: scanTimeoutMs }));
+      const jpeg = extractJpegFromFrameResult(await waitForFrame(nowMs, { seconds: 5, maxFrames: 1, timeoutMs: scanTimeoutMs, deviceId: device?.id || '' }));
       if (!jpeg) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'no_frame' };
 
       const rgb = await decodeJpeg(jpeg, { width: 64, height: 48 });

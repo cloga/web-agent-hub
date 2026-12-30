@@ -144,12 +144,55 @@ function isLoopbackOrUnspecifiedHostname(hostname) {
   return !clean || clean === 'localhost' || clean === '::1' || clean === '0.0.0.0' || clean === '::' || clean.startsWith('127.');
 }
 
-export function resolveDeviceVisionUrl(req, fallbackVisionUrl = '') {
+function resolveValidPort(raw) {
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 1 && num <= 65535 ? String(num) : '';
+}
+
+function resolveLanFallbackPort({ req, fallback = '', lanUrl = '', externalPort = 0, hostname = '' } = {}) {
+  if (lanUrl) {
+    try {
+      const p = resolveValidPort(new URL(lanUrl).port);
+      if (p) return p;
+    } catch { /* ignore malformed lanUrl */ }
+  }
+  const ext = resolveValidPort(externalPort);
+  if (ext) return ext;
+  if (fallback) {
+    try {
+      const fbUrl = new URL(fallback);
+      if (fbUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '') === hostname) {
+        const p = resolveValidPort(fbUrl.port);
+        if (p) return p;
+      }
+    } catch { /* ignore malformed fallback */ }
+  }
+  const viaEdgeProxy = Boolean(String(req?.headers?.[PROXY_AUTH_HEADER] || '').trim());
+  if (!viaEdgeProxy) {
+    const localPort = resolveValidPort(req?.socket?.localPort);
+    if (localPort) return localPort;
+  }
+  return '';
+}
+
+function hasExplicitHostPort(rawHost) {
+  const clean = String(rawHost || '').trim();
+  if (!clean) return false;
+  if (clean.startsWith('[')) return /\]:\d+$/.test(clean);
+  return /:\d+$/.test(clean);
+}
+
+export function resolveDeviceVisionUrl(req, fallbackVisionUrl = '', { lanUrl = '', externalPort = 0 } = {}) {
   const fallback = String(fallbackVisionUrl || '').trim();
   const parsedHost = parseHostHeader(req?.headers?.host);
   if (parsedHost && !isLoopbackOrUnspecifiedHostname(parsedHost.hostname)) {
     const proto = isRequestHttps(req) ? 'https' : 'http';
-    const effectiveHost = new URL(`${proto}://${parsedHost.host}`).host;
+    let effectiveHost = new URL(`${proto}://${parsedHost.host}`).host;
+    // Some ESP32 WebSocket clients (e.g. 78/esp-ml307 web_socket.cc) omit non-80 :port in Host header on direct LAN connections.
+    if (!hasExplicitHostPort(req?.headers?.host) && proto === 'http' && isDirectPrivateLanRequest(req)) {
+      const lanPort = resolveLanFallbackPort({ req, fallback, lanUrl, externalPort, hostname: parsedHost.hostname });
+      if (lanPort && lanPort !== '80') effectiveHost = `${effectiveHost}:${lanPort}`;
+    }
     if (fallback) {
       try {
         const fbUrl = new URL(fallback);

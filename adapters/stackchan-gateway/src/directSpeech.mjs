@@ -333,7 +333,6 @@ export function createDirectSpeechClient({
           }
           if (!reqCtrl.signal.aborted) reqCtrl.abort(timeoutErr || new Error(`Volcengine direct streaming TTS timed out after ${safeTimeout}ms`));
         }, safeTimeout);
-        timer.unref?.();
       };
       const disarm = () => {
         if (timer) { clearTimeout(timer); timer = null; }

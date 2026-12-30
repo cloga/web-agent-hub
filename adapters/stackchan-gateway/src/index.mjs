@@ -279,6 +279,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const gateway = createStackChanGateway({
     host: config.host,
     port: config.port,
+    externalPort: config.externalPort,
     deviceToken: config.deviceToken,
     controlToken: config.controlToken,
     otaToken: config.otaToken,

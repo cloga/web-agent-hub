@@ -262,7 +262,6 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         if (!closed) conn.close(1001, 'Ping timeout');
         resolve(false);
       }, safeTimeout);
-      timer.unref?.();
       livenessWaiters.add(onActivity);
       signal?.addEventListener?.('abort', onAbort, { once: true });
     });

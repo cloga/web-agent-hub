@@ -777,7 +777,14 @@ test('noise_suppression self-healing retry on session.failed preserves buffered 
   await flushMicrotasks();
   non25Instances[0].open();
   assert.equal('noise_suppression' in non25Instances[0].sent[0].extension.request, false, 'default config must omit noise_suppression when runtime auth.model is non-2.5');
-  sNon25.abort();
+  const sigCtrl = new AbortController();
+  const pendingVolcFinish = sNon25.finish({ timeoutMs: 10_000, signal: sigCtrl.signal });
+  await flushMicrotasks();
+  sigCtrl.abort();
+  const volcAbortRes = await pendingVolcFinish;
+  assert.equal(volcAbortRes.ok, false);
+  assert.equal(volcAbortRes.reason, 'aborted');
+  assert.equal(non25Instances[0].closed, true);
 });
 
 test('volcengineStreamingAsr clears lastPartial on empty completed and preserves lastPartial on clean no_final_phrase', async () => {

@@ -9,7 +9,7 @@ import { createWerewolfClient } from './werewolfClient.mjs';
 import { createWerewolfController, formatWerewolfSubtitlePrefix, buildWerewolfHudPayload, resolveWerewolfTtsProvider, canUseDirectWerewolfSpeech } from './werewolfBridge.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
-import { speakToDevice as deliverSpeechToDevice, createHardwareController, resolveFirmwareEmotion } from './deviceSpeaker.mjs';
+import { speakToDevice as deliverSpeechToDevice, createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController } from './speakerGaze.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
@@ -75,7 +75,7 @@ export function createStackChanGateway(options = {}) {
     captureCameraOnListen = true,
     maxKeyframesPerTurn = 4,
     maxAudioBytesPerUtterance = 4 * 1024 * 1024,
-    lanUrl = '',
+    lanUrl = '', externalPort = Number(process.env.STACKCHAN_EXTERNAL_PORT) || 0,
     version = '0.1.0', firmwareVersion = '', firmwareUrl = '', firmwareForce = false, getCachedFirmware = null, audioCodec = null,
     voicePromptHint = true,
     deepModel = String(process.env.STACKCHAN_DEEP_MODEL || '').trim(),
@@ -465,7 +465,7 @@ export function createStackChanGateway(options = {}) {
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
-        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs });
+        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs, deviceId: targets[0].id });
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
       }
@@ -477,7 +477,7 @@ export function createStackChanGateway(options = {}) {
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-        frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000) });
+        frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000), deviceId: targets[0].id });
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
       }
@@ -607,7 +607,7 @@ export function createStackChanGateway(options = {}) {
         },
       }));
       if (device.mcpSupported) {
-        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl)); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
+        hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort })); hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device); void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {}); cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
       }
       if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
       else hardwareCtrl.setFeedbackState(device, 'idle');
@@ -654,7 +654,8 @@ export function createStackChanGateway(options = {}) {
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       void handleListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
-      hardwareCtrl.handleMcpResponse?.(device, msg.payload);
+      const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
+      if (!handled) { const mcpErr = formatUnhandledMcpError(msg.payload); if (mcpErr) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${mcpErr}`); }
       const result = msg.payload.result;
       if (result && typeof result === 'object' && !Array.isArray(result)) {
         if (typeof result.serverInfo?.version === 'string') {
@@ -756,7 +757,7 @@ export function createStackChanGateway(options = {}) {
     conn.on('close', (ev = {}) => {
       telemetry.disconnects += 1;
       healthSampler.clearDevice(device); deviceHealth.recordDisconnect({ deviceId: id, code: ev?.code ?? null, reason: ev?.reason || '', isSleep: Boolean(device.sleepTransition) });
-      stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected');
+      stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device); hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
       speakerGaze.clearDevice(id); listenMode.clearDevice(id); releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
@@ -777,7 +778,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   const stop = () => new Promise((resolve) => {
-    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); cameraStream.close(); homework.destroy();
+    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); cameraStream.close(); visionBuffer.cancelWaiters?.(); homework.destroy();
     for (const dev of Array.from(devices.values())) {
       stopDeviceVad(dev); resetContinuationState(dev); abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }

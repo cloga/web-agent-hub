@@ -373,7 +373,7 @@ describe('createStreamingAsrManager', () => {
     assert.equal(partialRes.text, '');
     assert.equal(partialRes.partialsCount, 1);
 
-    // 4. abort() resolves pending finish() immediately and closes WS safely
+    // 4. abort() and external AbortSignal both resolve pending finish() immediately and clear timer
     const sAbort = manager.startSession({ audioFormat: 'pcm' });
     await flushMicrotasks();
     instances[3].open();
@@ -385,6 +385,18 @@ describe('createStreamingAsrManager', () => {
     assert.equal(abortRes.text, '');
     assert.equal(abortRes.reason, 'aborted');
     assert.equal(instances[3].closed, true);
+
+    const sSigAbort = manager.startSession({ audioFormat: 'pcm' });
+    await flushMicrotasks();
+    instances[4].open();
+    const sigCtrl = new AbortController();
+    const pendingSigFinish = sSigAbort.finish({ timeoutMs: 10_000, signal: sigCtrl.signal });
+    await flushMicrotasks();
+    sigCtrl.abort();
+    const sigAbortRes = await pendingSigFinish;
+    assert.equal(sigAbortRes.ok, false);
+    assert.equal(sigAbortRes.reason, 'aborted');
+    assert.equal(instances[4].closed, true);
   });
 
   it('prefers Hub Vault over stray local Volcengine config, honors cached realtimeAsr capabilities, invalidates token cache on 401/403, and preserves structured token errors', async () => {

@@ -101,7 +101,7 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         proxyPort: 0,
         idleQuietWindowMs: 20,
         idlePollIntervalMs: 20,
-        retireTimeoutMs: 350,
+        retireTimeoutMs: policy === 'restart' ? 2000 : 350,
         retirePolicy: policy,
         env: {
           HOME: root,
@@ -164,7 +164,7 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
 
       try {
         supervisor.start();
-        assert.equal(await supervisor.waitForReady(5000), true);
+        assert.equal(await supervisor.waitForReady(15_000), true);
         blue = await connect('robot-blue');
         const oldPort = supervisor.getState().activeChildPort;
         const before = await health();
@@ -413,7 +413,7 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
 
   try {
     supervisor.start();
-    assert.equal(await supervisor.waitForReady(5000), true);
+    assert.equal(await supervisor.waitForReady(15_000), true);
     assert.equal(spawnCount, 1);
 
     const ws = new WebSocket(`ws://127.0.0.1:${supervisor.getProxyAddress().port}/ws?token=device-test&deviceId=robot-reclaim`);
@@ -455,11 +455,15 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
     assert.equal(h.hardwareHealth?.diagnosis?.code, 'relay_unstable', 'deviceHealth must diagnose relay_unstable on rolled_back');
 
     // 2. The VERY FIRST Hub heartbeat emitted by reclaimed Blue after rollback carries rolled_back + fresh rollback lifecycle (honest T0 startedAt!)
-    await waitFor(() => heartbeats.slice(hbCountBeforeCutover).some((hb) => hb.bundleSha === '1'.repeat(64)), 'post-rollback Blue heartbeat');
+    await waitFor(() => {
+      const idx = heartbeats.findIndex((hb, i) => i >= hbCountBeforeCutover && hb.bundleSha === badBundle.sha256);
+      return idx >= 0 && heartbeats.slice(idx + 1).some((hb) => hb.bundleSha === '1'.repeat(64));
+    }, 'post-rollback Blue heartbeat');
     const initialBlueHb = heartbeats[0];
-    const greenHb = heartbeats.slice(hbCountBeforeCutover).find((hb) => hb.bundleSha === badBundle.sha256);
-    assert.ok(greenHb, 'Green must have emitted its heartbeat before crashing');
-    const postRollbackBlueHbs = heartbeats.slice(hbCountBeforeCutover).filter((hb) => hb.bundleSha === '1'.repeat(64));
+    const greenIdx = heartbeats.findIndex((hb, i) => i >= hbCountBeforeCutover && hb.bundleSha === badBundle.sha256);
+    assert.ok(greenIdx >= 0, 'Green must have emitted its heartbeat before crashing');
+    const greenHb = heartbeats[greenIdx];
+    const postRollbackBlueHbs = heartbeats.slice(greenIdx + 1).filter((hb) => hb.bundleSha === '1'.repeat(64));
     assert.equal(postRollbackBlueHbs[0].startedAt, initialBlueHb.startedAt, 'reclaimed Blue must keep honest original startedAt T0');
     assert.equal(postRollbackBlueHbs[0].updateStatus?.state, 'rolled_back', 'first post-rollback heartbeat must carry rolled_back, not stale idle/updated');
     assert.equal(postRollbackBlueHbs[0].updateStatus?.failedSha, badBundle.sha256);
@@ -598,7 +602,7 @@ test('regular non-reclaim rollback (no active hardware on Blue) spawns replaceme
   };
   try {
     supervisor.start();
-    assert.equal(await supervisor.waitForReady(5000), true);
+    assert.equal(await supervisor.waitForReady(15_000), true);
     const initialPort = supervisor.getState().activeChildPort;
     const cutover = await supervisor.checkForUpdate();
     assert.equal(cutover.updated, true);
@@ -708,7 +712,7 @@ test('Critic R3 regression: Green first Hub heartbeat includes preserved Blue ha
 
   try {
     supervisor.start();
-    assert.equal(await supervisor.waitForReady(5000), true);
+    assert.equal(await supervisor.waitForReady(15_000), true);
     await connect('robot-blue-r3');
     await waitFor(() => heartbeats.length >= 1, 'Blue initial beat');
 

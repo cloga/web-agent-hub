@@ -167,7 +167,6 @@ function sleepAbortable(ms, signal) {
     let settled = false;
     const done = () => { if (!settled) { settled = true; clearTimeout(id); signal?.removeEventListener?.('abort', done); resolve(); } };
     const id = setTimeout(done, delay);
-    id.unref?.();
     signal?.addEventListener?.('abort', done, { once: true });
   });
 }

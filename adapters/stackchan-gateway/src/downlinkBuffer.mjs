@@ -115,7 +115,6 @@ export async function streamPrebufferedOpusPackets({
       signal?.addEventListener?.('abort', onAbort, { once: true });
       if (remainingMs !== null) {
         timer = setTimeout(() => finish({ kind: 'timeout' }), remainingMs);
-        timer.unref?.();
       }
       p.then(
         (r) => {

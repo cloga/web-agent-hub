@@ -196,6 +196,7 @@ let trackedRootsVersion = 0;
 let lastCleanedVersion = -1;
 let stageExitCode;
 let abortTriggeredByFailure = false;
+let firstFailureMessage = '';
 const controller = new AbortController();
 let signalExitCode = 0;
 let activeCleanupPromise = null;
@@ -490,7 +491,8 @@ function emitStageLog(stageNumber, message) {
 
 async function runNode(args, env = ciEnv, stageNumber) {
   controller.signal.throwIfAborted();
-  const buffered = Boolean(activeCoordinator && stageNumber !== undefined);
+  const coordinator = stageNumber !== undefined ? activeCoordinator : null;
+  const buffered = Boolean(coordinator);
   await new Promise((resolve, reject) => {
     const startedAtMs = Date.now();
     const child = spawn(process.execPath, args, {
@@ -505,8 +507,8 @@ async function runNode(args, env = ciEnv, stageNumber) {
       trackedRootsVersion += 1;
     }
     if (buffered) {
-      child.stdout.on('data', (data) => activeCoordinator.emit(stageNumber, 'stdout', data));
-      child.stderr.on('data', (data) => activeCoordinator.emit(stageNumber, 'stderr', data));
+      child.stdout.on('data', (data) => coordinator.emit(stageNumber, 'stdout', data));
+      child.stderr.on('data', (data) => coordinator.emit(stageNumber, 'stderr', data));
     }
     if (controller.signal.aborted) {
       void stopTrackedTrees(signalExitCode === 130 ? 'SIGINT' : 'SIGTERM');
@@ -515,10 +517,11 @@ async function runNode(args, env = ciEnv, stageNumber) {
       activeChildren.delete(child);
       reject(error);
     });
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (code !== 0 && !signalExitCode && !abortTriggeredByFailure) {
         stageExitCode = code;
         abortTriggeredByFailure = true;
+        firstFailureMessage = `CI command failed (${signal || code}): node ${args.join(' ')}`;
         controller.abort();
         // Descendants may hold the stdio pipes open after the launcher exits.
         void stopTrackedTrees();
@@ -548,6 +551,7 @@ async function stage(number, label, check) {
 let stubRoot = '';
 let dshTestHome = '';
 let workerTestHome = '';
+let stackchanTestHome = '';
 let lock;
 let hadFailure = false;
 try {
@@ -651,15 +655,39 @@ try {
   };
 
   const runStage4 = async () => {
-    await stage(4, 'Copilot worker unit tests', async () => {
+    await stage(4, 'Copilot worker, StackChan & camera unit tests', async () => {
       workerTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-worker-test-home-'));
-      await runNode([...testArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
+      const deviceTests = [
+        ...(fs.existsSync(path.join(root, 'adapters/stackchan-gateway/test')) ? listTests('adapters/stackchan-gateway/test', '.test.mjs') : []),
+        ...(fs.existsSync(path.join(root, 'adapters/camera-device/test')) ? listTests('adapters/camera-device/test', '.test.mjs') : []),
+      ];
+      const stage4TestArgs = runParallel && deviceTests.length
+        ? ['--test', `--test-concurrency=${Math.max(1, Math.floor(testConcurrency / 2))}`]
+        : testArgs;
+      const runCopilot = () => runNode([...stage4TestArgs, ...listTests('adapters/copilot-worker/test', '.test.mjs')], {
         ...ciEnv,
         HOME: workerTestHome,
         USERPROFILE: workerTestHome,
         COPILOT_WORKER_REPO_ROOT: '',
         COPILOT_WORKER_RUNTIME_DIR: path.join(workerTestHome, 'runtime'),
       }, 4);
+      if (!deviceTests.length) { await runCopilot(); return; }
+      stackchanTestHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-stackchan-test-home-'));
+      const deviceEnv = { ...ciEnv, HOME: stackchanTestHome, USERPROFILE: stackchanTestHome };
+      for (const k of Object.keys(deviceEnv)) if (k.toUpperCase().startsWith('STACKCHAN_')) delete deviceEnv[k];
+      const runDevice = () => runNode([...stage4TestArgs, ...deviceTests], deviceEnv, 4);
+      if (runParallel) {
+        let firstErr = null;
+        await Promise.all([runCopilot, runDevice].map(async (run) => {
+          try { await run(); } catch (err) {
+            if (!firstErr) {
+              firstErr = err;
+              if (!signalExitCode) { abortTriggeredByFailure = true; controller.abort(); void stopTrackedTrees('SIGTERM'); }
+            }
+          }
+        }));
+        if (firstErr) throw firstErr;
+      } else { await runCopilot(); await runDevice(); }
     });
   };
 
@@ -738,7 +766,7 @@ try {
   console.log(`\n[verify-ci-local] ${selection ? 'SELECTED CHECKS PASSED.' : 'ALL 6 CI STAGES PASSED.'}`);
 } catch (error) {
   hadFailure = true;
-  console.error(`[verify-ci-local] ${signalExitCode ? 'Interrupted.' : error.message}`);
+  console.error(`[verify-ci-local] ${signalExitCode ? 'Interrupted.' : (firstFailureMessage || error.message)}`);
   process.exitCode = signalExitCode || (selection && stageExitCode) || 1;
 } finally {
   // Always ensure all stage descendants have exited before deleting temp dirs or releasing locks.
@@ -757,6 +785,7 @@ try {
   try {
     if (stubRoot) fs.rmSync(stubRoot, { recursive: true, force: true });
     if (workerTestHome) fs.rmSync(workerTestHome, { recursive: true, force: true });
+    if (stackchanTestHome) fs.rmSync(stackchanTestHome, { recursive: true, force: true });
   } finally {
     lock?.release();
     process.removeListener('SIGINT', onSigint);

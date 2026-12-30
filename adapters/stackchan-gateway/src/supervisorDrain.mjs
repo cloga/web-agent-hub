@@ -279,7 +279,8 @@ export function queryGatewayActivity(proc, { timeoutMs = 600, otaDownloads = 0 }
     proc.once?.('exit', onExit);
     const timer = setTimeout(() => finish(fallback()), Math.max(50, Number(timeoutMs) || 600));
     timer.unref?.();
-    try { proc.send({ type: 'query_activity', requestId }); }
+    if (proc.connected === false) { finish(fallback()); return; }
+    try { proc.send({ type: 'query_activity', requestId }, (err) => { if (err) finish(fallback()); }); }
     catch { finish(fallback()); }
   });
 }
@@ -467,8 +468,13 @@ export function createGatewayRetirement({
       policy,
       connectedDevices: initialConnected,
     };
-    try { proc.send?.({ type: 'begin_retirement' }); }
-    catch (err) { logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`); }
+    if (typeof proc.send === 'function' && proc.connected !== false) {
+      try {
+        proc.send({ type: 'begin_retirement' }, (err) => {
+          if (err) logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`);
+        });
+      } catch (err) { logger?.warn?.(`[stackchan-supervisor] retirement IPC failed: ${err?.message || err}`); }
+    }
     onChange?.();
 
     exitListener = () => finishProc(proc, 'retired');
