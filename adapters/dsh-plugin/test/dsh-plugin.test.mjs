@@ -5546,6 +5546,122 @@ test('WebAgentHubBridge.sendHeartbeat reports activeSessionIds (including extern
   assert.equal(payloads[2].busy, false);
 });
 
+test('WebAgentHubBridge.sendHeartbeat discovers live externally locked sessions (in-process and file lock) and fails closed on fresh truncated lock refresh', async () => {
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-hb-lock-'));
+  try {
+    const payloads = [];
+    const ownerBridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example',
+      hostId: 'hb-lock-host',
+      hostToken: 'tok',
+      sessionLockDir: lockDir,
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    const peerBridge = new WebAgentHubBridge({
+      hubUrl: 'https://hub.example',
+      hostId: 'hb-lock-host',
+      hostToken: 'tok',
+      sessionLockDir: lockDir,
+      runner: { runTurn: async () => ({ text: 'ok' }) },
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/api/hosts/heartbeat')) {
+          payloads.push(JSON.parse(init.body));
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    // 1) In-process owner (DSH parity): peerBridge has empty externalDrainingSessions yet discovers the lock.
+    ownerBridge._acquireSessionLock('s_inproc_drain', 't_inproc_1');
+    // 2) Cross-process file lock (Copilot parity): another live PID holds a fresh lock file.
+    const crossLockPath = path.join(lockDir, 'hb-lock-host__s_file_drain.lock.json');
+    fs.writeFileSync(crossLockPath, JSON.stringify({
+      bridgeId: 'other-worker-bridge',
+      pid: process.ppid || process.pid + 1,
+      hostId: 'hb-lock-host',
+      sessionId: 's_file_drain',
+      turnId: 't_file_1',
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    }), 'utf8');
+    // Mock _isPidAlive for the synthetic external PID so the test is deterministic across platforms.
+    const origIsPidAlive = peerBridge._isPidAlive.bind(peerBridge);
+    peerBridge._isPidAlive = (pid) => pid === (process.ppid || process.pid + 1) || origIsPidAlive(pid);
+
+    await peerBridge.sendHeartbeat();
+    assert.equal(payloads.length, 1);
+    assert.deepEqual([...payloads[0].drainingSessionIds].sort(), ['s_file_drain', 's_inproc_drain']);
+    assert.deepEqual([...payloads[0].activeSessionIds].sort(), ['s_file_drain', 's_inproc_drain']);
+    assert.equal(payloads[0].busy, true);
+    assert.equal(payloads[0].turnInventoryComplete, false);
+
+    // 3) Simulate Windows non-atomic lock refresh truncation (empty/partial file with fresh mtime): must fail closed.
+    fs.writeFileSync(crossLockPath, '', 'utf8');
+    assert.equal(peerBridge._isExternallyLocked('s_file_drain'), true, 'fresh truncated lock file must fail closed during refresh contention');
+    await peerBridge.sendHeartbeat();
+    assert.ok(payloads[1].drainingSessionIds.includes('s_file_drain'), 'heartbeat must keep s_file_drain during transient lock truncation');
+
+    // 4) Once stale, a corrupt lock file is cleaned up and unlocked.
+    const staleDate = new Date(Date.now() - peerBridge.sessionLockStaleMs - 5000);
+    fs.utimesSync(crossLockPath, staleDate, staleDate);
+    assert.equal(peerBridge._isExternallyLocked('s_file_drain'), false, 'stale corrupt lock file must be reaped');
+    assert.equal(fs.existsSync(crossLockPath), false);
+
+    ownerBridge._releaseSessionLock('s_inproc_drain', 't_inproc_1');
+    ownerBridge.stop();
+    peerBridge.stop();
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('WebAgentHubBridge shares in-process _localSessionOwners across distinct ESM release URLs (DSH hot-swap parity)', async () => {
+  const bridgeUrl = new URL('../../shared/bridge.mjs', import.meta.url).href;
+  const modA = await import(`${bridgeUrl}?release=v0.2.142`);
+  const modB = await import(`${bridgeUrl}?release=v0.2.143`);
+  assert.notEqual(modA.WebAgentHubBridge, modB.WebAgentHubBridge, 'distinct release URLs must instantiate distinct ESM module graphs');
+  assert.equal(modA.WebAgentHubBridge._localSessionOwners, modB.WebAgentHubBridge._localSessionOwners);
+
+  const payloads = [];
+  const bridgeA = new modA.WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'dsh-hotswap-host',
+    hostToken: 'tok',
+    sessionLockDir: '',
+    runner: { runTurn: async () => ({ text: 'ok' }) },
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const bridgeB = new modB.WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'dsh-hotswap-host',
+    hostToken: 'tok',
+    sessionLockDir: '',
+    runner: { runTurn: async () => ({ text: 'ok' }) },
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('/api/hosts/heartbeat')) payloads.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  try {
+    bridgeA._acquireSessionLock('s_dsh_hotswap', 't_dsh_1');
+    assert.equal(bridgeB._isExternallyLocked('s_dsh_hotswap'), true);
+    await bridgeB.sendHeartbeat();
+    assert.deepEqual(payloads[0].drainingSessionIds, ['s_dsh_hotswap']);
+    assert.deepEqual(payloads[0].activeSessionIds, ['s_dsh_hotswap']);
+    assert.equal(payloads[0].turnInventoryComplete, false);
+    bridgeA._releaseSessionLock('s_dsh_hotswap', 't_dsh_1');
+    assert.equal(bridgeB._isExternallyLocked('s_dsh_hotswap'), false);
+  } finally {
+    bridgeA.stop();
+    bridgeB.stop();
+  }
+});
+
 test('WebAgentHubBridge session lease lock prevents concurrent dual-bridge execution even when externalDrainingSessions is missing, and drains once released', async () => {
   const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-lease-lock-'));
   const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-lease-ws-'));

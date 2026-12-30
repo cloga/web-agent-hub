@@ -2,6 +2,7 @@
 
 const {
   isStalledTurnActivity, reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
+  normalizeDrainingSessions, evaluateDrainRecoveryState,
 } = require('../lib/turnLiveness');
 
 const { isDeepStrictEqual } = require('node:util');
@@ -962,6 +963,8 @@ async function recoverHostQueues(store, hostId, {
   activeTurnIds = null,
   turnActivity = null,
   drainingSessionIds = [],
+  hostDraining = false,
+  turnInventoryComplete = undefined,
   heartbeatSeenAt = '',
   incompleteActivity = false,
   hostStartedAt = '',
@@ -981,7 +984,8 @@ async function recoverHostQueues(store, hostId, {
   const stalledTurns = new Set((turnActivity || [])
     .filter((sample) => activeTurnSet?.has(sample.turnId) && isStalledTurnActivity(sample, now))
     .map((sample) => sample.turnId));
-  const drainingSessions = new Set(drainingSessionIds);
+  const drainingSessions = normalizeDrainingSessions(drainingSessionIds, sanitizeId);
+  const hostIsDraining = Boolean(hostDraining || drainingSessions.size > 0);
   const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
@@ -1056,12 +1060,10 @@ async function recoverHostQueues(store, hostId, {
             }
           }
         }
-        const sessionListedActive = activeSessionSet !== null && activeSessionSet.has(session.sessionId);
-        const unknownActivity = interactive && incompleteActivity;
-        const sessionIdle = !unknownActivity && (activeSessionSet !== null ? !sessionListedActive : Boolean(idle));
-        const canConfirmAbsence = sessionIdle || (turnActivity !== null && activeTurnSet && !drainingSessions.has(session.sessionId));
-        const turnUnavailable = (id) => !incompleteActivity && (stalledTurns.has(id)
-          || (canConfirmAbsence && !activeTurnSet?.has(id)));
+        const { sessionListedActive, canConfirmIdle, inventoryIncomplete, turnUnavailable } = evaluateDrainRecoveryState({
+          sessionId: session.sessionId, idle, activeSessionSet, activeTurnSet, turnActivity,
+          drainingSessions, hostIsDraining, incompleteActivity, turnInventoryComplete, interactive, stalledTurns,
+        });
         const activeForHost = Object.entries(session.queueActiveTurns || {}).filter(([, turn]) => turn.hostId === hostId);
         for (const [turnId, turn] of activeForHost) {
           if (turn.idleObservedAt && !turnUnavailable(turnId)) {
@@ -1111,7 +1113,7 @@ async function recoverHostQueues(store, hostId, {
             if (canonical) receipts.set(turnId, canonical);
           }
         }
-        if (sessionIdle) {
+        if (canConfirmIdle) {
           for (const [turnId, turn] of activeForHost) {
             if (activeTurnSet && activeTurnSet.has(turnId)) continue;
             if (turn.cancelRequestedAt && !receipts.has(turnId) && !await store.getPendingTurn(hostId, turnId)) {
@@ -1137,7 +1139,7 @@ async function recoverHostQueues(store, hostId, {
             if (result.status >= 400) throw new QueueError(result.status, result.jsonBody.error);
           }
         }
-        if (sessionIdle && !interactive && !isProjectCoordinator(session)) {
+        if (canConfirmIdle && !interactive && !isProjectCoordinator(session)) {
           const candidates = Object.entries(session.queueActiveTurns || {}).filter(([turnId, turn]) =>
             turn.hostId === hostId && turn.parentTurnIds?.length && !(activeTurnSet && activeTurnSet.has(turnId)));
           if (candidates.length) {
@@ -1169,7 +1171,7 @@ async function recoverHostQueues(store, hostId, {
         for (const turnId of wakes) {
           if (receipts.has(turnId)) continue;
           await reconcileBackgroundWake(store, session, turnId, {
-            idle: sessionIdle && !activeTurnSet?.has(turnId),
+            idle: canConfirmIdle && !activeTurnSet?.has(turnId),
             now, graceMs: orphanIdleGraceMs, confirmMs: orphanIdleConfirmMs, hostStartedMs, heartbeatSeenAt,
           });
         }
@@ -1178,12 +1180,12 @@ async function recoverHostQueues(store, hostId, {
           const stalled = stalledTurns.has(turnId);
           const turnTs = resolveActiveTurnTimestampMs(turnId, turn);
           // A complete restart heartbeat includes draining workers. Still require the second idle observation.
-          const restartObservedIdle = sessionIdle && !turn.followupWakeTurnId && activeSessionSet !== null && activeTurnSet !== null
+          const restartObservedIdle = canConfirmIdle && !turn.followupWakeTurnId && activeSessionSet !== null && activeTurnSet !== null
             && hostStartedMs > turnTs && hostStartedMs <= now;
           const idleConfirmed = stalled || (
             restartObservedIdle || !Number.isFinite(turnTs) || (now - turnTs) >= orphanIdleGraceMs
           );
-          const hostRestartedPastDrain = !incompleteActivity && !activeTurnSet?.has(turnId)
+          const hostRestartedPastDrain = !incompleteActivity && !hostIsDraining && !inventoryIncomplete && !activeTurnSet?.has(turnId)
             && !(turn.followupWakeTurnId && turn.idleObservedAt)
             && Number.isFinite(hostStartedMs)
             && Number.isFinite(turnTs)
@@ -1295,7 +1297,7 @@ async function recoverHostQueues(store, hostId, {
         }
         if (interactive && (steers || activeForHost.some(([, turn]) => turn.parentTurnIds?.length))) {
           await serviceFor(store).reconcileSuperMasterSteers(session, hostId, {
-            idle: sessionIdle, activeTurnIds: activeTurnSet, now, confirmMs: orphanIdleConfirmMs,
+            idle: canConfirmIdle, activeTurnIds: activeTurnSet, now, confirmMs: orphanIdleConfirmMs,
           });
         }
         const pendingConfirmItems = (session.queuedTurns || []).filter(

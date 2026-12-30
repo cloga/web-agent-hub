@@ -537,7 +537,7 @@ function createRoomBatchReconciler({
     const turnStillRunning = (hosts, hostId, turnId) => {
       const host = hosts.get(hostId);
       const state = reportedTurnState(host, turnId, nowMs);
-      return state === 'active' || (state === 'unknown' && host?.draining && isHostOnline(host, nowMs));
+      return state === 'active' || (state === 'unknown' && (host?.draining || host?.turnInventoryComplete === false) && isHostOnline(host, nowMs));
     };
     const dispatchPendingSummary = async (target) => {
       roomSweepSignal()?.throwIfAborted();

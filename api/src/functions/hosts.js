@@ -615,6 +615,9 @@ async function handleHostHeartbeat(request) {
   const activeTurnIds = Array.isArray(reportedTurnIds)
     ? new Set(reportedTurnIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean))
     : null;
+  const drainingSessionIds = Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds.slice(0, 200).map((id) => sanitizeId(id)).filter(Boolean) : [];
+  const hostDraining = Boolean(body.draining === true || capacity.draining === true || drainingSessionIds.length > 0);
+  const turnInventoryComplete = typeof body.turnInventoryComplete === 'boolean' ? body.turnInventoryComplete : null;
   // An omitted draining session is not an idle session.
   const reportedTurns = (capacity.activeTurnsCount || 0) + (capacity.queuedTurnsCount || 0);
   const incompleteActivity = !activeSessionIds || !activeTurnIds
@@ -647,9 +650,8 @@ async function handleHostHeartbeat(request) {
     ...capacity,
     activeTurnsReported: Number.isSafeInteger(body.activeTurnsCount) && body.activeTurnsCount >= 0,
     ...normalizeHostHeartbeatTelemetry(body, requestStartedAtMs),
-    activeSessionIds: activeSessionIds ? [...activeSessionIds] : null,
-    activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
-    turnActivity,
+    activeSessionIds: activeSessionIds ? [...activeSessionIds] : null, activeTurnIds: incompleteActivity ? null : [...activeTurnIds],
+    turnInventoryComplete, turnActivity,
     models: sanitizeHostModels(body.models),
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
@@ -701,7 +703,9 @@ async function handleHostHeartbeat(request) {
         activeSessionIds,
         activeTurnIds,
         turnActivity,
-        drainingSessionIds: Array.isArray(body.drainingSessionIds) ? body.drainingSessionIds : [],
+        drainingSessionIds,
+        hostDraining,
+        turnInventoryComplete: turnInventoryComplete ?? undefined,
         heartbeatSeenAt: record.lastSeenAt,
         incompleteActivity,
         hostStartedAt: record.startedAt || '',

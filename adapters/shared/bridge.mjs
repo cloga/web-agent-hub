@@ -6,6 +6,9 @@ import { stripVTControlCharacters } from 'node:util';
 import { boundArchivedText, DeltaBatcher } from './deltaBatcher.mjs';
 import { annotateAzurePrompt, createAzureAuthController, resolveAzureProfile, validateAzureProfileId } from './azureAuth.mjs';
 import { handleHostPruneSessionsEnvelope } from './bridge/session-prune.mjs';
+import {
+  inspectSessionLockFile, isPidAlive, listExternallyLockedSessions, sessionLockPath, writeSessionLockFile,
+} from './bridge/session-locks.mjs';
 import { createGitHubAuthController } from './githubAuth.mjs';
 import { formatCapabilityPackSyncError, formatCapabilityPacksPromptAppendix, syncCapabilityPacks } from './capabilityPacks.mjs';
 import { cloneManagedRepo, defaultManagedReposRoot, inspectGitWorkspace, normalizeGitRepoInput } from './gitRepo.mjs';
@@ -160,8 +163,11 @@ function turnLimit(value, name, min, max) {
   return parsed;
 }
 
+const LOCAL_SESSION_OWNERS_KEY = Symbol.for('web-agent-hub.bridge.localSessionOwners');
+
 export class WebAgentHubBridge {
-  static _localSessionOwners = new Map();
+  static _localSessionOwners = globalThis[LOCAL_SESSION_OWNERS_KEY]
+    || (globalThis[LOCAL_SESSION_OWNERS_KEY] = new Map());
 
   constructor({
     hubUrl,
@@ -174,7 +180,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.142',
+    version = '0.2.143',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -653,7 +659,7 @@ export class WebAgentHubBridge {
     }
     this._drainingOwnedSessions.delete(sid);
     this._drainingReleasedSessions.add(sid);
-    this._publishHostGroup('host.drain.released', sid, {});
+    if (!this._isExternallyLocked(sid)) this._publishHostGroup('host.drain.released', sid, {});
   }
 
   _probeExternalDrainingSessions({ force = false } = {}) {
@@ -691,14 +697,16 @@ export class WebAgentHubBridge {
   }
 
   setExternalDrainingSessions(sessionIds = []) {
-    const next = new Set(
-      Array.isArray(sessionIds)
-        ? sessionIds
-            .filter(Boolean)
-            .map(String)
-            .filter((sid) => !this._releasedExternalDrainingSessions.has(sid))
-        : [],
-    );
+    const rawIds = Array.isArray(sessionIds) ? sessionIds.filter(Boolean).map(String) : [];
+    const next = new Set();
+    for (const sid of rawIds) {
+      if (this._isExternallyLocked(sid)) {
+        this._releasedExternalDrainingSessions.delete(sid);
+        next.add(sid);
+      } else if (!this._releasedExternalDrainingSessions.has(sid)) {
+        next.add(sid);
+      }
+    }
     const cleared = [];
     for (const sid of this.externalDrainingSessions) {
       if (!next.has(sid)) cleared.push(sid);
@@ -775,81 +783,46 @@ export class WebAgentHubBridge {
   }
 
   _sessionLockPath(sessionId) {
-    if (!this.sessionLockDir || !sessionId) return '';
-    const safeHost = String(this.hostId || 'host').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const safeSid = String(sessionId).replace(/[^a-zA-Z0-9._-]/g, '_');
-    return path.join(this.sessionLockDir, `${safeHost}__${safeSid}.lock.json`);
+    return sessionLockPath(this.sessionLockDir, this.hostId, sessionId);
   }
 
   _isPidAlive(pid) {
-    const num = Number(pid);
-    if (!Number.isInteger(num) || num <= 0) return false;
-    try {
-      process.kill(num, 0);
-      return true;
-    } catch (err) {
-      return Boolean(err && err.code === 'EPERM');
-    }
+    return isPidAlive(pid);
+  }
+
+  _listExternallyLockedSessions() {
+    return listExternallyLockedSessions({
+      sessionLockDir: this.sessionLockDir,
+      hostId: this.hostId,
+      bridgeInstanceId: this._bridgeInstanceId,
+      localSessionOwners: WebAgentHubBridge._localSessionOwners,
+      ownedSessionLocks: this._ownedSessionLocks,
+      sessionLockStaleMs: this.sessionLockStaleMs,
+      isPidAliveFn: (pid) => this._isPidAlive(pid),
+    });
   }
 
   _isExternallyLocked(sessionId) {
     const sid = String(sessionId || '');
     if (!sid) return false;
-    const ownerKey = this._sessionOwnerKey(sid);
-    const localOwner = WebAgentHubBridge._localSessionOwners.get(ownerKey);
-    if (localOwner && localOwner !== this._bridgeInstanceId) {
-      return true;
-    }
-    if (!this.sessionLockDir) return false;
-    const lockPath = this._sessionLockPath(sid);
-    if (!lockPath) return false;
-    try {
-      if (!fs.existsSync(lockPath)) return false;
-      const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      if (!raw || typeof raw !== 'object') return false;
-      if (raw.bridgeId && String(raw.bridgeId) === this._bridgeInstanceId) return false;
-      const lockPid = Number(raw.pid);
-      if (lockPid === process.pid) {
-        if (localOwner && raw.bridgeId && localOwner === String(raw.bridgeId)) return true;
-        try { fs.unlinkSync(lockPath); } catch {}
-        return false;
-      }
-      const updatedAt = Number(raw.updatedAt || raw.startedAt || 0);
-      const isFresh = updatedAt > 0 && (Date.now() - updatedAt) < this.sessionLockStaleMs;
-      if (isFresh && this._isPidAlive(lockPid)) {
-        return true;
-      }
-      try { fs.unlinkSync(lockPath); } catch {}
-      return false;
-    } catch {
-      return false;
-    }
+    const localOwner = WebAgentHubBridge._localSessionOwners.get(this._sessionOwnerKey(sid));
+    if (localOwner && localOwner !== this._bridgeInstanceId) return true;
+    if (this._ownedSessionLocks.has(sid) || !this.sessionLockDir) return false;
+    return inspectSessionLockFile(this._sessionLockPath(sid), {
+      hostId: this.hostId,
+      bridgeInstanceId: this._bridgeInstanceId,
+      localSessionOwners: WebAgentHubBridge._localSessionOwners,
+      sessionLockStaleMs: this.sessionLockStaleMs,
+      isPidAliveFn: (pid) => this._isPidAlive(pid),
+      expectedSessionId: sid,
+    }).locked;
   }
 
   _writeSessionLockFile(sessionId, entry) {
     if (!this.sessionLockDir || !sessionId) return;
-    const lockPath = this._sessionLockPath(sessionId);
-    if (!lockPath) return;
-    try {
-      fs.mkdirSync(this.sessionLockDir, { recursive: true });
-      const payload = JSON.stringify({
-        bridgeId: this._bridgeInstanceId,
-        pid: process.pid,
-        hostId: this.hostId,
-        sessionId: String(sessionId),
-        turnId: String((entry && entry.turnId) || ''),
-        startedAt: Number((entry && entry.startedAt) || Date.now()),
-        updatedAt: Date.now(),
-      });
-      const tmpPath = `${lockPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      fs.writeFileSync(tmpPath, payload, 'utf8');
-      try {
-        fs.renameSync(tmpPath, lockPath);
-      } catch {
-        fs.writeFileSync(lockPath, payload, 'utf8');
-        try { fs.unlinkSync(tmpPath); } catch {}
-      }
-    } catch {}
+    writeSessionLockFile(this._sessionLockPath(sessionId), {
+      bridgeId: this._bridgeInstanceId, hostId: this.hostId, sessionId, entry,
+    });
   }
 
   _acquireSessionLock(sessionId, turnId = '') {
@@ -1922,8 +1895,14 @@ export class WebAgentHubBridge {
       if (env.hostId && env.hostId !== this.hostId) return;
       const releasedSid = String(env.sessionId || (env.payload && env.payload.sessionId) || '');
       if (!this.draining && releasedSid) {
-        this._releasedExternalDrainingSessions.add(releasedSid);
-        this.clearExternalDrainingSession(releasedSid);
+        if (this._isExternallyLocked(releasedSid)) {
+          this.externalDrainingSessions.add(releasedSid);
+          this._lockWaitingSessions.add(releasedSid);
+          this._ensureExternalLockPoll();
+        } else {
+          this._releasedExternalDrainingSessions.add(releasedSid);
+          this.clearExternalDrainingSession(releasedSid);
+        }
       }
       return;
     }
@@ -1937,7 +1916,7 @@ export class WebAgentHubBridge {
           ? env.payload.sessionIds.filter(Boolean).map(String)
           : [];
         for (const sid of requested) {
-          if (this._drainingReleasedSessions.has(sid) && !this._hasSessionWork(sid)) {
+          if (this._drainingReleasedSessions.has(sid) && !this._hasSessionWork(sid) && !this._isExternallyLocked(sid)) {
             this._publishHostGroup('host.drain.released', sid, {});
           }
         }
@@ -2126,7 +2105,7 @@ export class WebAgentHubBridge {
             }
           }
           const sid = String(env.sessionId);
-          if (!accepted && env.turnId && (
+          if (!accepted && env.turnId && !this._isExternallyLocked(sid) && (
             this._drainingOwnedSessions.has(sid)
             || this._drainingReleasedSessions.has(sid)
             || this._hasSessionWork(sid)

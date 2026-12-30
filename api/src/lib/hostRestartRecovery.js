@@ -27,7 +27,7 @@ const APPEND_ORPHAN_GRACE_MS = 90_000;
 const MAX_APPEND_ORPHAN_RECOVERIES = 2;
 
 function appendOrphanReason(append, host, nowMs) {
-  if (!append?.turnId || append.backgroundWait || host?.draining
+  if (!append?.turnId || append.backgroundWait || host?.draining || host?.turnInventoryComplete === false
     || !Array.isArray(host?.activeTurnIds) || host.activeTurnIds.includes(append.turnId)) return '';
   const startedMs = Date.parse(append.startedAt || append.createdAt || '');
   const observedMs = Date.parse(host.lastSeenAt || '');

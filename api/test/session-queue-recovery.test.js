@@ -563,6 +563,42 @@ test('active or unobservable draining sessions are not orphaned after 12 hours',
   }
 }));
 
+test('drainingSessionIds and hostDraining exempt absent turns while still reclaiming listed stalled turns on the new worker', withTestMembers(async () => {
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  const { sessionId, hostId, turnId, now } = await setupInteractiveSessionForSettle(store);
+  const later = now + 125 * 60_000;
+
+  // 1) Session listed in drainingSessionIds is protected even if omitted from activeSessionIds and past drain grace.
+  await recoverHostQueues(store, hostId, {
+    idle: false,
+    activeSessionIds: ['other_session'],
+    activeTurnIds: ['other_turn'],
+    drainingSessionIds: [sessionId],
+    turnActivity: [{ turnId: 'other_turn', lastActivityAt: later }],
+    hostStartedAt: new Date(now + 50 * 60_000).toISOString(),
+    now: later,
+  });
+  assert.ok((await store.getSession(sessionId)).queueActiveTurns[turnId]);
+  assert.equal(await store.getMessage(sessionId, `m_orphan_${turnId}`), null);
+
+  // 2) A turn listed on the NEW worker that genuinely stalls still reclaims even while another session is draining.
+  const beatStalled = (at) => recoverHostQueues(store, hostId, {
+    idle: false,
+    activeSessionIds: [sessionId, 'other_draining'],
+    activeTurnIds: [turnId],
+    drainingSessionIds: ['other_draining'],
+    hostDraining: true,
+    turnInventoryComplete: false,
+    turnActivity: [{ turnId, lastActivityAt: now }],
+    now: at,
+  });
+  await beatStalled(later + 1_000);
+  await beatStalled(later + 27_000);
+  assert.equal((await store.getSession(sessionId)).queueActiveTurns[turnId], undefined);
+  assert.equal((await store.getMessage(sessionId, `m_orphan_${turnId}`)).failurePhase, 'orphan');
+}));
+
 test('a listed turn survives hours of progress but is recovered when reported progress stops', withTestMembers(async () => {
   const store = new MemoryStore();
   resetStoreForTest(store);

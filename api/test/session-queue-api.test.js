@@ -2362,6 +2362,110 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal(active.idleObservedAt, undefined);
     assert.equal((await store.listMessages('s', 500)).length, 0);
   });
+
+  test(`${adapterType}: active host drain or turnInventoryComplete=false exempts pre-restart turns from orphan reclamation until drain finishes`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    const now = Date.now();
+    const createdAt = new Date(now - 50 * 60000).toISOString();
+    await store.updateSession('s', {
+      queueActiveTurns: {
+        t_draining_old: { hostId: 'home-pc', createdAt, idleObservedAt: new Date(now - 60000).toISOString() },
+      },
+    });
+
+    // New worker is busy running another session while an older worker drains (turnInventoryComplete=false).
+    for (const body of [
+      {
+        busy: true,
+        activeTurnsCount: 1,
+        queuedTurnsCount: 0,
+        activeSessionIds: ['s_other', 's_draining_peer'],
+        drainingSessionIds: ['s_draining_peer'],
+        activeTurnIds: ['t_new_other'],
+        turnInventoryComplete: false,
+        turnActivity: [{ turnId: 't_new_other', lastActivityAt: now }],
+        startedAt: new Date(now - 5 * 60000).toISOString(),
+        adapterType,
+      },
+      {
+        busy: true,
+        activeTurnsCount: 1,
+        queuedTurnsCount: 0,
+        activeSessionIds: ['s_other'],
+        drainingSessionIds: [],
+        activeTurnIds: ['t_new_other'],
+        turnInventoryComplete: false,
+        turnActivity: [{ turnId: 't_new_other', lastActivityAt: now }],
+        startedAt: new Date(now - 5 * 60000).toISOString(),
+        adapterType,
+      },
+    ]) {
+      const response = await handleHostHeartbeat(request({ host: 'home-pc', body }));
+      assert.equal(response.status, 200);
+      const active = (await store.getSession('s')).queueActiveTurns.t_draining_old;
+      assert.ok(active, 'turn must survive while host reports active draining or incomplete turn inventory');
+      assert.equal(active.idleObservedAt, undefined, 'stale idle observation must clear while draining');
+      assert.equal((await store.listMessages('s', 500)).length, 0);
+    }
+
+    // Stored host record must also preserve turnInventoryComplete=false so turnLiveness & appendOrphanReason stay fail-closed.
+    const { reportedTurnState, isWorkOrderTurnOrphaned } = require('../src/lib/turnLiveness');
+    const { appendOrphanReason } = require('../src/lib/hostRestartRecovery');
+    for (let i = 0; i < 3; i += 1) {
+      await handleHostHeartbeat(request({ host: 'home-pc', body: {
+        busy: true,
+        activeTurnsCount: 1,
+        queuedTurnsCount: 0,
+        activeSessionIds: ['s_other'],
+        drainingSessionIds: [],
+        activeTurnIds: ['t_new_other'],
+        turnInventoryComplete: false,
+        turnActivity: [{ turnId: 't_new_other', lastActivityAt: Date.now() }],
+        startedAt: new Date(now - 5 * 60000).toISOString(),
+        adapterType,
+      } }));
+    }
+    const storedIncomplete = await store.getHost('home-pc');
+    assert.equal(storedIncomplete.turnInventoryComplete, false);
+    assert.equal(storedIncomplete.turnInventory, null);
+    assert.equal(reportedTurnState(storedIncomplete, 't_draining_old', Date.now()), 'unknown');
+    assert.equal(reportedTurnState(storedIncomplete, 't_new_other', Date.now()), 'active');
+    assert.equal(
+      isWorkOrderTurnOrphaned(storedIncomplete, { turnId: 't_draining_old', status: 'running', startedAt: createdAt }, Date.now()),
+      false,
+    );
+    assert.equal(
+      appendOrphanReason({ turnId: 't_draining_old', startedAt: createdAt }, storedIncomplete, Date.now()),
+      '',
+    );
+
+    // Once draining completes with turnInventoryComplete=true, stored flag updates and genuine orphans reclaim.
+    const completeResp = await handleHostHeartbeat(request({ host: 'home-pc', body: {
+      busy: true,
+      activeTurnsCount: 1,
+      queuedTurnsCount: 0,
+      activeSessionIds: ['s_other'],
+      drainingSessionIds: [],
+      activeTurnIds: ['t_new_other'],
+      turnInventoryComplete: true,
+      turnActivity: [{ turnId: 't_new_other', lastActivityAt: Date.now() }],
+      startedAt: new Date(now - 5 * 60000).toISOString(),
+      adapterType,
+    } }));
+    assert.equal(completeResp.status, 200);
+    assert.equal((await store.getHost('home-pc')).turnInventoryComplete, true);
+    const messages = await store.listMessages('s', 500);
+    assert.equal(messages.length, 1, 'post-drain complete heartbeat past restart drain grace must still reclaim genuine orphan');
+    assert.equal(messages[0].failurePhase, 'orphan');
+
+    // Subsequent legacy heartbeat omitting turnInventoryComplete clears the stored boolean to null.
+    await handleHostHeartbeat(request({ host: 'home-pc', body: {
+      busy: false, activeTurnsCount: 0, queuedTurnsCount: 0,
+      activeSessionIds: [], drainingSessionIds: [], activeTurnIds: [],
+      startedAt: new Date(now - 5 * 60000).toISOString(), adapterType,
+    } }));
+    assert.equal((await store.getHost('home-pc')).turnInventoryComplete, null);
+  });
 }
 
 test('incomplete or unidentified drain activity is not idle proof for any Super Master turn', async (t) => {

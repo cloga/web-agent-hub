@@ -3584,6 +3584,134 @@ test('WebAgentHubBridge: worker-to-worker drain handoff releases finished sessio
   }
 });
 
+test('double-drain handoff: older draining worker must not release a session actively locked by a sibling draining worker', async () => {
+  const waitFor = async (ready, message) => {
+    const deadline = performance.now() + 5000;
+    while (!ready() && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(ready(), message);
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-double-drain-'));
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-double-drain-locks-'));
+  const hostFrames = [];
+  let releaseWorker1Slow;
+  let releaseWorker2Handoff;
+  let worker1SlowStarted = false;
+  let worker2HandoffStarted = false;
+
+  const makeBridge = (extra = {}) => createCopilotHubBridge({
+    COPILOT_HUB_URL: 'https://example.test',
+    COPILOT_HUB_HOST_ID: 'double-drain-host',
+    COPILOT_HUB_HOST_TOKEN: 'test',
+    COPILOT_HUB_WORKSPACES_ROOT: dir,
+    COPILOT_WORKER_SESSION_LOCK_DIR: lockDir,
+  }, {
+    getWorkspaceTree: async () => [],
+    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
+    ...extra,
+  });
+
+  const worker1 = makeBridge({
+    runner: {
+      runTurn: async ({ sessionId }) => {
+        if (sessionId === 'sess_slow') {
+          worker1SlowStarted = true;
+          await new Promise((r) => { releaseWorker1Slow = r; });
+        }
+        return { text: 'w1 done' };
+      },
+    },
+  });
+  const worker2 = makeBridge({
+    runner: {
+      runTurn: async () => {
+        worker2HandoffStarted = true;
+        await new Promise((r) => { releaseWorker2Handoff = r; });
+        return { text: 'w2 done' };
+      },
+    },
+  });
+  const worker3 = makeBridge({
+    externalDrainingSessions: new Set(['sess_slow', 'sess_handoff']),
+    runner: { runTurn: async () => ({ text: 'w3 done' }) },
+  });
+
+  const bus = (frame) => {
+    if (frame && frame.type === 'sendToGroup' && frame.group === 'host:double-drain-host' && frame.data) {
+      hostFrames.push(frame.data);
+      for (const b of [worker1, worker2, worker3]) b.handleEnvelope(frame.data).catch(() => {});
+    }
+    return true;
+  };
+  worker1._sendWs = bus;
+  worker2._sendWs = bus;
+  worker3._sendWs = bus;
+
+  try {
+    // Worker #1 runs sess_handoff (completes) and sess_slow (stays active), then enters drain.
+    await worker1._runTurn({
+      sessionId: 'sess_handoff', turnId: 't_w1_done',
+      payload: { prompt: 'first', workspacePath: dir, member: { role: 'owner' } },
+    });
+    const w1Slow = worker1._runTurn({
+      sessionId: 'sess_slow', turnId: 't_w1_slow',
+      payload: { prompt: 'slow', workspacePath: dir, member: { role: 'owner' } },
+    });
+    await waitFor(() => worker1SlowStarted, 'worker1 slow turn started');
+    worker1.startDraining();
+    assert.equal(worker1._drainingReleasedSessions.has('sess_handoff'), true);
+
+    // Worker #2 takes over sess_handoff and ALSO enters drain while Worker #3 spawns.
+    const w2Handoff = worker2._runTurn({
+      sessionId: 'sess_handoff', turnId: 't_w2_active',
+      payload: { prompt: 'second', workspacePath: dir, member: { role: 'owner' } },
+    });
+    await waitFor(() => worker2HandoffStarted, 'worker2 handoff turn started');
+    worker2.startDraining();
+
+    // Worker #3 probes draining workers: Worker #1 must NOT emit host.drain.released for sess_handoff while Worker #2 holds the lock.
+    worker3._probeExternalDrainingSessions({ force: true });
+    await new Promise((r) => setTimeout(r, 40));
+    const falseReleases = hostFrames.filter((f) => f.type === 'host.drain.released' && f.sessionId === 'sess_handoff');
+    assert.equal(falseReleases.length, 0, 'older draining worker must not release a session locked by sibling draining worker');
+
+    // A steer turn arriving while Worker #2 holds sess_handoff must NOT make Worker #1 emit steer_declined or host.drain.released.
+    await worker1.handleEnvelope({
+      v: '1.0', type: 'turn.start', hostId: 'double-drain-host', sessionId: 'sess_handoff', turnId: 't_steer_handoff',
+      payload: { prompt: 'steer', deliveryMode: 'steer', workspacePath: dir, member: { role: 'owner' } },
+    });
+    assert.equal(
+      hostFrames.filter((f) => (f.type === 'host.drain.steer_declined' || f.type === 'host.drain.released') && f.sessionId === 'sess_handoff').length,
+      0,
+      'older draining worker must stay silent on steer while sibling draining worker owns the lock',
+    );
+
+    // Even if a legacy older worker DOES emit host.drain.released for sess_handoff, Worker #3 must NOT poison _releasedExternalDrainingSessions.
+    await worker3.handleEnvelope({
+      v: '1.0', type: 'host.drain.released', hostId: 'double-drain-host', sessionId: 'sess_handoff',
+      payload: { bridgeId: worker1._bridgeInstanceId },
+    });
+    assert.equal(worker3.externalDrainingSessions.has('sess_handoff'), true);
+    assert.equal(worker3._releasedExternalDrainingSessions.has('sess_handoff'), false, 'must not poison _releasedExternalDrainingSessions while externally locked');
+
+    // Subsequent supervisor IPC updating draining sessions (after Worker #1 exits) must keep sess_handoff draining.
+    worker3.setExternalDrainingSessions(['sess_handoff']);
+    assert.equal(worker3.externalDrainingSessions.has('sess_handoff'), true);
+
+    releaseWorker1Slow();
+    releaseWorker2Handoff();
+    await Promise.all([w1Slow, w2Handoff]);
+    await waitFor(() => !worker3.externalDrainingSessions.has('sess_handoff'), 'sess_handoff releases once worker2 finishes');
+  } finally {
+    worker1.stop();
+    worker2.stop();
+    worker3.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
 test('supervisor retries timed-out IPC and removes per-attempt listeners', async () => {
   const child = createFakeWorkerChild();
   let attempts = 0;
