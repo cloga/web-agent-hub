@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const mediaCard = require('./integrations-media-card.js');
 const ui = require('./integrations-ui.js');
 
 function createMockDom() {
@@ -127,11 +128,21 @@ function createMockDom() {
   return { doc, byId, findAll };
 }
 
-test('web/integrations-ui.js has zero forbidden HTML/inline-style sinks', () => {
-  const src = fs.readFileSync(path.join(__dirname, 'integrations-ui.js'), 'utf8');
-  assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false);
-  assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false);
-  assert.ok(src.split(/\r?\n/).length <= 800, 'integrations-ui.js must stay within 800-line ratchet');
+test('web/integrations-ui.js and web/integrations-media-card.js have zero forbidden HTML/inline-style sinks', () => {
+  for (const file of ['integrations-ui.js', 'integrations-media-card.js']) {
+    const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
+    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${file} must not use HTML sinks`);
+    assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false, `${file} must not set inline style/event attributes`);
+    assert.ok(src.split(/\r?\n/).length <= 800, `${file} must stay within 800-line ratchet`);
+  }
+});
+
+test('isSafeHttpUrl accepts only http(s) URLs and rejects javascript/data schemes', () => {
+  assert.equal(mediaCard.isSafeHttpUrl('http://192.168.1.20:8095'), true);
+  assert.equal(mediaCard.isSafeHttpUrl('https://ma.home.local:8095/'), true);
+  assert.equal(mediaCard.isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(mediaCard.isSafeHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(mediaCard.isSafeHttpUrl(''), false);
 });
 
 test('isSafeQrDataUrl accepts only base64 raster data:image/ URLs', () => {
@@ -204,6 +215,8 @@ test('renders Xiaomi Home devices, toggles via async command polling, and disabl
         commands.set(id, { status: 'completed', result: { ok: true, auth: { enabled: true, loggedIn: false } } });
       } else if (body.action === 'music_control') {
         commands.set(id, { status: 'completed', result: { ok: true, state: 'idle', track: '' } });
+      } else if (body.action === 'music_assistant_status') {
+        commands.set(id, { status: 'completed', result: { ok: true, configured: false, enabled: false } });
       }
       return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: id } }) };
     }
@@ -404,4 +417,178 @@ test('degrades gracefully when no gateway is online or RPC is unsupported', asyn
   await unsupportedCtrl.refresh();
   assert.ok(byId.get('integrations-modal-body').textContent.includes('暂不支持'));
   unsupportedCtrl.destroy();
+});
+
+test('renders Music Assistant status, player selector, play/control RPCs, and yt-dlp fallback pill', async () => {
+  const { doc, byId, findAll } = createMockDom();
+  const rpcCalls = [];
+
+  const fetchFn = async (url, init = {}) => {
+    if (url === '/api/devices') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          devices: [{
+            deviceId: 'sc-1',
+            kind: 'stackchan',
+            displayName: '客厅小栈',
+            online: true,
+            diagnostics: {
+              musicAssistant: { configured: true, enabled: true, baseUrl: 'http://192.168.1.50:8095' },
+              ytdlp: { enabled: true, available: true },
+            },
+          }],
+        }),
+      };
+    }
+    if (url === '/api/devices/sc-1/command') {
+      const { action, payload } = JSON.parse(init.body);
+      rpcCalls.push({ action, payload });
+      if (action === 'smart_home_status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false }) };
+      }
+      if (action === 'netease_status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, auth: { enabled: true, loggedIn: true, nickname: '主人', isVip: false } }) };
+      }
+      if (action === 'music_control') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, state: 'idle', track: '', ytdlp: { enabled: true, available: true } }) };
+      }
+      if (action === 'music_assistant_status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, enabled: true, baseUrl: 'http://192.168.1.50:8095' }) };
+      }
+      if (action === 'music_assistant_players') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            players: [
+              { playerId: 'player_tv', name: '客厅小米电视', state: 'idle', available: true, volume: 40 },
+              { playerId: 'player_sc', name: 'StackChan', state: 'playing', available: true, volume: 60 },
+            ],
+          }),
+        };
+      }
+      if (action === 'music_assistant_play') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            playerId: payload.playerId || 'player_tv',
+            playerName: payload.playerId === 'player_sc' ? 'StackChan' : '客厅小米电视',
+            trackName: '夜曲 - 周杰伦',
+            uri: 'spotify://track/123',
+          }),
+        };
+      }
+      if (action === 'music_assistant_control') {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+
+  const ctrl = ui.createIntegrationsController({
+    doc,
+    fetchFn,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  ctrl.open();
+  await ctrl.refresh();
+
+  const body = byId.get('integrations-modal-body');
+  const maCard = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
+  assert.ok(maCard, 'Music Assistant card should render');
+  assert.ok(maCard.textContent.includes('已连接'));
+  assert.ok(maCard.textContent.includes('http://192.168.1.50:8095'));
+
+  const links = findAll(maCard, (n) => n.tagName === 'A');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].getAttribute('href'), 'http://192.168.1.50:8095');
+
+  const select = findAll(maCard, (n) => n.tagName === 'SELECT' && n.classList.contains('integration-select'))[0];
+  assert.ok(select, 'player selector should render');
+  const options = findAll(select, (n) => n.tagName === 'OPTION');
+  assert.equal(options.length, 2);
+  assert.equal(options[0].value, 'player_tv');
+  assert.equal(options[0].textContent, '客厅小米电视');
+  assert.equal(options[1].value, 'player_sc');
+  assert.equal(options[1].textContent, 'StackChan');
+
+  // Verify yt-dlp fallback pill on Netease card
+  const neCard = findAll(body, (n) => n.getAttribute('data-connector') === 'netease-music')[0];
+  const ytBadge = findAll(neCard, (n) => n.getAttribute('data-badge') === 'ytdlp-fallback')[0];
+  assert.ok(ytBadge, 'yt-dlp fallback pill should render on Netease card');
+  assert.equal(ytBadge.textContent, 'yt-dlp 兜底已就绪');
+
+  // Switch player via select change and trigger music_assistant_play + music_assistant_control
+  select.value = 'player_sc';
+  select.dispatchEvent('change');
+  await ctrl.playMusicAssistant('夜曲');
+  const playCall = rpcCalls.find((c) => c.action === 'music_assistant_play');
+  assert.deepEqual(playCall, { action: 'music_assistant_play', payload: { query: '夜曲', playerId: 'player_sc' } });
+  assert.ok(byId.get('integrations-modal-body').textContent.includes('已聚合播放：夜曲 - 周杰伦（StackChan）'));
+
+  await ctrl.controlMusicAssistant('pause');
+  await ctrl.controlMusicAssistant('next');
+  await ctrl.controlMusicAssistant('stop');
+  const ctrlActions = rpcCalls.filter((c) => c.action === 'music_assistant_control');
+  assert.deepEqual(ctrlActions, [
+    { action: 'music_assistant_control', payload: { playerId: 'player_sc', action: 'pause' } },
+    { action: 'music_assistant_control', payload: { playerId: 'player_sc', action: 'next' } },
+    { action: 'music_assistant_control', payload: { playerId: 'player_sc', action: 'stop' } },
+  ]);
+  ctrl.destroy();
+});
+
+test('Music Assistant card degrades gracefully when unconfigured or unsupported and rejects unsafe baseUrl', async () => {
+  const { doc, byId, findAll } = createMockDom();
+  let mode = 'unconfigured';
+
+  const fetchFn = async (url, init = {}) => {
+    if (url === '/api/devices') {
+      return { ok: true, status: 200, json: async () => ({ devices: [{ deviceId: 'sc-1', kind: 'stackchan', online: true }] }) };
+    }
+    const { action } = JSON.parse(init.body);
+    if (action === 'smart_home_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false }) };
+    if (action === 'netease_status') return { ok: true, status: 200, json: async () => ({ ok: true, auth: { enabled: true, loggedIn: false } }) };
+    if (action === 'music_control') return { ok: true, status: 200, json: async () => ({ ok: true, state: 'idle', track: '', ytdlp: { enabled: false, available: false } }) };
+    if (action === 'music_assistant_status') {
+      if (mode === 'unconfigured') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false, baseUrl: 'javascript:alert(1)' }) };
+      }
+      return { ok: false, status: 400, json: async () => ({ error: 'Invalid action' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+
+  const ctrl = ui.createIntegrationsController({
+    doc,
+    fetchFn,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  ctrl.open();
+  await ctrl.refresh();
+
+  const body = byId.get('integrations-modal-body');
+  const maCardUnconf = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
+  assert.ok(maCardUnconf.textContent.includes('未配置'));
+  assert.ok(maCardUnconf.textContent.includes(':8095'));
+  assert.equal(findAll(maCardUnconf, (n) => n.tagName === 'A').length, 0, 'unsafe javascript: URL must not render as link');
+  assert.equal(findAll(maCardUnconf, (n) => n.tagName === 'SELECT').length, 0);
+
+  // yt-dlp disabled -> pill must not render
+  const neCard = findAll(body, (n) => n.getAttribute('data-connector') === 'netease-music')[0];
+  assert.equal(findAll(neCard, (n) => n.getAttribute('data-badge') === 'ytdlp-fallback').length, 0);
+
+  // Unsupported music_assistant_status -> graceful message without breaking other cards
+  mode = 'unsupported';
+  await ctrl.refresh();
+  const maCardUnsup = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
+  assert.ok(maCardUnsup.textContent.includes('暂不支持 Music Assistant'));
+  ctrl.destroy();
 });

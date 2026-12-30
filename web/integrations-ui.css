@@ -170,7 +170,8 @@ body.embed-mode .integrations-sidebar-bar {
 
 .integrations-icon-btn:focus-visible,
 .integration-btn:focus-visible,
-.integration-music-input:focus-visible {
+.integration-music-input:focus-visible,
+.integration-select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -286,6 +287,12 @@ body.embed-mode .integrations-sidebar-bar {
 
 .integration-badge.is-offline {
   color: var(--offline);
+}
+
+.integration-badge-subtle {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .integration-empty {
@@ -530,6 +537,57 @@ body.embed-mode .integrations-sidebar-bar {
   min-width: 0;
 }
 
+/* Music Assistant Card */
+.integration-ma-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.integration-ma-link {
+  color: var(--accent);
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.integration-ma-link:hover {
+  color: var(--accent-hover);
+}
+
+.integration-ma-player-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.integration-ma-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.integration-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: 400 13px/1.3 var(--font-sans);
+  box-sizing: border-box;
+}
+
+.integration-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 @media (max-width: 768px) {
   .integrations-modal-backdrop {
     padding: 8px;
@@ -552,7 +610,8 @@ body.embed-mode .integrations-sidebar-bar {
     min-height: 36px;
   }
 
-  .integration-music-input {
+  .integration-music-input,
+  .integration-select {
     min-height: 36px;
     font-size: 16px;
   }
