@@ -533,11 +533,9 @@ describe('stagePage CSP and static guarantees', () => {
     await inFlight;
     assert.deepEqual(presenceEvents, [true, false, true, false]);
 
-    // Stage frontend includes honest offline/standby/connected labels, CSS offline dot, and LAN cookie refresh on reconnect
+    // Stage differentiates the device and gateway connections and refreshes the LAN cookie on reconnect.
     const js = renderStageJs();
-    assert.equal(js.includes('小机器人已关机'), true);
-    assert.equal(js.includes('小机器人待机'), true);
-    assert.equal(js.includes('小机器人已连接'), true);
+    assert.equal(js.includes('网关重连中'), true);
     assert.equal(js.includes('stage.hardware'), true);
     assert.equal(js.includes("fetch('/stage', { credentials: 'same-origin', cache: 'no-store' })"), true);
     assert.equal(renderStageCss().includes('.conn-dot.offline'), true);
@@ -693,7 +691,7 @@ describe('stagePage CSP and static guarantees', () => {
         this.title = '';
         this.type = '';
         this.children = [];
-        this.attrs = {};
+        this.attrs = {}; this.dataset = {};
         this.listeners = {};
         this.classList = new MockClassList(this);
       }
@@ -707,7 +705,7 @@ describe('stagePage CSP and static guarantees', () => {
     }
     const byId = {};
     for (const id of [
-      'conn-dot', 'conn-label', 'session-badge', 'camera-btn', 'mode-badge',
+      'conn-dot', 'conn-label', 'wifi-bars', 'wifi-rssi', 'session-badge', 'camera-btn', 'mode-badge',
       'stage-main', 'subtitle-bar', 'subtitle-author', 'subtitle-text', 'unlock-overlay', 'unlock-btn',
     ]) {
       byId[id] = new MockNode('div');
@@ -742,7 +740,7 @@ describe('stagePage CSP and static guarantees', () => {
       mockWindow, mockDocument, MockWebSocket, URLSearchParams,
     );
     await new Promise((r) => setImmediate(r));
-    assert.ok(wsInstance, 'WebSocket client should connect');
+    assert.ok(wsInstance, 'WebSocket client should connect'); wsInstance.emit('open');
 
     const findNodes = (root, pred, out = []) => {
       if (pred(root)) out.push(root);
@@ -782,6 +780,8 @@ describe('stagePage CSP and static guarantees', () => {
     assert.equal(byId['mode-badge'].textContent, '陪写作业');
     assert.equal(byId['subtitle-bar'].className.includes('hidden'), false);
     assert.equal(byId['subtitle-text'].textContent, '试试先画线段图');
+    wsInstance.emit('message', { data: JSON.stringify({ type: 'stage.hardware', hardware: { connected: true, wifiRssi: -65, wifiUpdatedAt: new Date().toISOString() } }) });
+    assert.deepEqual([byId['wifi-rssi'].textContent, byId['wifi-bars'].dataset.bars, byId['subtitle-text'].textContent], ['−65 dBm', '3', '试试先画线段图']);
 
     const dots = findNodes(byId['stage-main'], (n) => n.className.split(/\s+/).includes('hw-trend-dot'));
     assert.equal(dots.length, 12);

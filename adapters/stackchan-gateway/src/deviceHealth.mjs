@@ -84,7 +84,7 @@ export function normalizeResetReason(rawName = '', rawCode = null) {
 }
 
 export function deriveWifiSignal(rssi, explicitSignal = '') {
-  const r = toFiniteInt(rssi, -120, 0);
+  const r = toFiniteInt(rssi, -127, -1);
   if (r !== null) return r >= -60 ? 'strong' : (r >= -70 ? 'medium' : 'weak');
   const sig = cleanStr(explicitSignal, 16).toLowerCase();
   return sig === 'strong' || sig === 'medium' || sig === 'weak' ? sig : '';
@@ -95,7 +95,7 @@ export function extractOtaSystemInfo(parsed, { deviceId = '', ip = '' } = {}) {
   const board = parsed.board && typeof parsed.board === 'object' ? parsed.board : {};
   const sys = parsed.system && typeof parsed.system === 'object' ? parsed.system : {};
   const bat = parsed.battery && typeof parsed.battery === 'object' ? parsed.battery : null;
-  const rssi = toFiniteInt(board.rssi, -120, 0);
+  const rssi = toFiniteInt(board.rssi, -127, -1);
   const channel = toFiniteInt(board.channel, 1, 200);
   const resetReasonCode = toFiniteInt(sys.reset_reason_code ?? sys.resetReasonCode, 0, 32);
   const resetReason = normalizeResetReason(sys.reset_reason ?? sys.resetReason ?? '', resetReasonCode);
@@ -133,7 +133,7 @@ export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
   const net = status.network && typeof status.network === 'object' ? status.network : {};
   const sys = status.system && typeof status.system === 'object' ? status.system : {};
   const bat = status.battery && typeof status.battery === 'object' ? status.battery : null;
-  const rssi = toFiniteInt(net.rssi, -120, 0);
+  const rssi = toFiniteInt(net.rssi, -127, -1);
   const channel = toFiniteInt(net.channel, 1, 200);
   const resetReasonCode = toFiniteInt(sys.reset_reason_code ?? sys.resetReasonCode, 0, 32);
   const resetReason = normalizeResetReason(sys.reset_reason ?? sys.resetReason ?? '', resetReasonCode);
@@ -291,6 +291,8 @@ export function createDeviceHealthStore({
     firmwareVersion: '',
     wifiRssi: null,
     wifiSignal: '',
+    wifiUpdatedAt: '',
+    wifiDeviceId: '',
     wifiChannel: null,
     wifiSsid: '',
     deviceIp: '',
@@ -345,10 +347,14 @@ export function createDeviceHealthStore({
     state.updatedAt = isoAt;
     if (sample.deviceId) state.deviceId = cleanStr(sample.deviceId, 48);
     if (sample.firmwareVersion) state.firmwareVersion = cleanStr(sample.firmwareVersion, 40);
-    const rssi = toFiniteInt(sample.rssi, -120, 0);
-    if (rssi !== null) state.wifiRssi = rssi;
+    const rssi = toFiniteInt(sample.rssi, -127, -1);
     const sig = deriveWifiSignal(rssi, sample.signal);
-    if (sig) state.wifiSignal = sig;
+    if ((rssi !== null || sig) && isoAt >= state.wifiUpdatedAt) {
+      state.wifiRssi = rssi;
+      state.wifiSignal = sig;
+      state.wifiUpdatedAt = isoAt;
+      state.wifiDeviceId = cleanStr(sample.deviceId, 48);
+    }
     const ch = toFiniteInt(sample.channel, 1, 200);
     if (ch !== null) state.wifiChannel = ch;
     if (sample.ssid) state.wifiSsid = cleanStr(sample.ssid, 48);
@@ -457,7 +463,8 @@ export function createDeviceHealthStore({
       kind: 'ota_check',
       deviceId: state.deviceId,
       firmwareVersion: state.firmwareVersion,
-      rssi: toFiniteInt(info.rssi, -120, 0),
+      rssi: toFiniteInt(info.rssi, -127, -1),
+      signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
       battery: info.battery || null,
       resetReason: normalizeResetReason(info.resetReason, info.resetReasonCode),
@@ -482,7 +489,7 @@ export function createDeviceHealthStore({
       at,
       kind: 'device_status',
       deviceId: state.deviceId,
-      rssi: toFiniteInt(info.rssi, -120, 0),
+      rssi: toFiniteInt(info.rssi, -127, -1),
       signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
       battery: info.battery || null,
@@ -664,6 +671,8 @@ export function createDeviceHealthStore({
       firmwareVersion: state.firmwareVersion,
       wifiRssi: state.wifiRssi,
       wifiSignal: state.wifiSignal,
+      wifiUpdatedAt: state.wifiUpdatedAt,
+      wifiDeviceId: state.wifiDeviceId,
       wifiChannel: state.wifiChannel,
       wifiSsid: state.wifiSsid,
       deviceIp: state.deviceIp,
@@ -698,6 +707,7 @@ export function createDeviceHealthSampler({
   initialDelayMs = 5000,
   intervalMs = 60_000,
   timeoutMs = 4000,
+  onSample,
   logger = console,
 } = {}) {
   const safeDelayMs = Math.max(10, Math.floor(Number(initialDelayMs) || 5000));
@@ -720,9 +730,12 @@ export function createDeviceHealthSampler({
     if (!isDeviceIdle(device) || typeof getDeviceStatus !== 'function') return false;
     try {
       const res = await getDeviceStatus(device, { timeoutMs });
-      if (!res?.ok || !res.status || devices.get(device.id) !== device) return false;
+      if (!res?.ok || !res.status || devices.get(device.id) !== device || device.conn?.readyState !== 'open') return false;
       const parsed = extractMcpDeviceStatus(res.status, { deviceId: device.id });
-      if (parsed) deviceHealth.recordDeviceStatus(parsed);
+      if (parsed) {
+        const snapshot = deviceHealth.recordDeviceStatus(parsed);
+        onSample?.(snapshot);
+      }
       return true;
     } catch (err) {
       logger?.debug?.(`[device-health] get_device_status failed: ${err?.message || err}`);

@@ -94,11 +94,7 @@ export function createStackChanGateway(options = {}) {
   });
   const lanPresence = createLanPresenceProbe({
     getConnectedCount: () => devices.size + (typeof options.getPreservedDevices === 'function' ? (options.getPreservedDevices()?.length || 0) : 0),
-    onChange: (st) => stage.updateHardwareStatus?.({
-      connected: devices.size > 0 || (typeof options.getPreservedDevices === 'function' && (options.getPreservedDevices()?.length || 0) > 0),
-      reachable: st.hardwareReachable,
-      lastSeenAt: lastHardwareSeenAt,
-    }),
+    onChange: (st) => deviceSession?.updateStageHardware(undefined, { reachable: st.hardwareReachable }),
     onProbeResult: (r) => deviceHealth.recordLanPing(r),
     enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'),
     logger,
@@ -178,6 +174,11 @@ export function createStackChanGateway(options = {}) {
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
   });
+
+  function onOtaTelemetry(parsed, meta) {
+    const info = extractOtaSystemInfo(parsed, meta);
+    if (info) deviceSession.updateStageHardware(deviceHealth.recordOtaCheck(info));
+  }
 
   async function capturePhoto(args = {}) {
     const { seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = args;
@@ -301,7 +302,7 @@ export function createStackChanGateway(options = {}) {
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream,
     onVisionUpload: (jpeg, meta = {}) => { visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) }); cameraStream.pushFrame(jpeg, meta); },
     checkStageAuth, checkControlAuth, stageAuthOpts: { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl },
-    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry: (parsed, meta) => { const info = extractOtaSystemInfo(parsed, meta); if (info) deviceHealth.recordOtaCheck(info); }, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
+    otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });

@@ -426,7 +426,10 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     return isHead ? res.end() : streamFile();
   }
 
-  function updateHardwareStatus({ connected = false, reachable = null, lastSeenAt = '' } = {}) {
+  function updateHardwareStatus({ connected = false, reachable = null, lastSeenAt = '', connectionState,
+    wifiRssi = state.hardware.wifiRssi ?? null, wifiSignal = state.hardware.wifiSignal ?? '',
+    wifiUpdatedAt = state.hardware.wifiUpdatedAt ?? '',
+  } = {}) {
     const nextConnected = Boolean(connected);
     const nextReachable = nextConnected ? true : (typeof reachable === 'boolean' ? reachable : null);
     const nextSeen = String(lastSeenAt || state.hardware.lastSeenAt || '');
@@ -438,8 +441,18 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
         werewolfNoticeChanged = true;
       }
     }
-    const changed = nextConnected !== state.hardware.connected || nextReachable !== state.hardware.reachable || werewolfNoticeChanged;
-    state.hardware = { connected: nextConnected, reachable: nextReachable, lastSeenAt: nextSeen };
+    const nextState = nextConnected ? 'online'
+      : nextReachable === false || connectionState === 'offline' ? 'offline'
+        : nextReachable === true || connectionState === 'reconnecting' ? 'reconnecting' : 'offline';
+    const nextWifi = nextState !== 'offline' && typeof wifiUpdatedAt === 'string' && Number.isFinite(Date.parse(wifiUpdatedAt));
+    const next = {
+      connected: nextConnected, reachable: nextReachable, lastSeenAt: nextSeen, connectionState: nextState,
+      wifiRssi: nextWifi && Number.isInteger(wifiRssi) && wifiRssi < 0 && wifiRssi >= -127 ? wifiRssi : null,
+      wifiSignal: nextWifi && ['strong', 'medium', 'weak'].includes(wifiSignal) ? wifiSignal : '',
+      wifiUpdatedAt: nextWifi ? wifiUpdatedAt : '',
+    };
+    const changed = werewolfNoticeChanged || Object.keys(next).some((key) => key !== 'lastSeenAt' && next[key] !== state.hardware[key]);
+    state.hardware = next;
     if (!changed) return { ok: true, changed: false, state: getState() };
     state.updatedAt = now();
     const snapshot = getState();

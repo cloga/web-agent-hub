@@ -85,6 +85,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_wifi_badge:
+        description: "Show local Wi-Fi signal and audio connection state on the StackChan screen"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -239,6 +244,15 @@ jobs:
           set -euo pipefail
           if [ "${ENABLE_WIFI_NO_SLEEP:-true}" = "true" ]; then
             node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-wifi-ps.mjs" /tmp/stackchan/firmware
+          fi
+
+      - name: Apply optional Wi-Fi signal badge patch
+        env:
+          ENABLE_WIFI_BADGE: ${{ github.event.inputs.enable_wifi_badge }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_WIFI_BADGE:-true}" = "true" ]; then
+            node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-wifi-badge.mjs" /tmp/stackchan/firmware
           fi
 
       - name: Write sdkconfig.defaults.local
