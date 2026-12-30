@@ -82,8 +82,6 @@
     else if (state.feedback.type === 'error') el.classList.add('is-error');
   }
 
-  const isChiefHandoff = (decision) => decision?.category === 'chief_handoff';
-
   const WAKE_CHIP_TABLE = Object.freeze({
     dispatched: { text: '已唤醒 Agent', tone: 'ok' },
     queued: { text: '已入队等待执行', tone: 'ok' },
@@ -98,8 +96,7 @@
   function describeWakeChip(decision) {
     if (!decision || decision.status !== 'resolved') return null;
     const ws = String(decision.wakeStatus || '').trim().toLowerCase();
-    if (!ws) return null;
-    if (ws === 'host_synced' && isChiefHandoff(decision)) return null;
+    if (!ws || (ws === 'host_synced' && decision.category === 'chief_handoff')) return null;
     if (WAKE_CHIP_TABLE[ws]) return WAKE_CHIP_TABLE[ws];
     if (ws === 'skipped' && (decision.sourceSessionId || decision.approvalId)) {
       return { text: '未唤醒 Agent', tone: 'warn' };
@@ -378,7 +375,7 @@
         const retryActions = document.createElement('div');
         retryActions.className = 'hd-actions';
         retryActions.appendChild(createBtn({
-          text: isChiefHandoff(decision) ? '重试派发 Chief' : (decision.approvalId ? '重新发送审批' : '重新唤醒 Agent'),
+          text: decision.category === 'chief_handoff' ? '重试派发 Chief' : (decision.approvalId ? '重新发送审批' : '重新唤醒 Agent'),
           className: 'hd-btn hd-btn-primary',
           disabled: state.submittingIds.has(decisionId),
           attrs: { 'data-action': 'retry-wake' },
@@ -640,9 +637,7 @@
       state.pendingCount = countPending(state.decisions);
       updateBadge();
       const decisionLabel = label || optionId || '已确认';
-      const chiefHandoff = isChiefHandoff(updated || existingBefore);
-      const wakeTarget = chiefHandoff ? ' Chief' : '原会话 Agent';
-      const wakeQueue = chiefHandoff ? ' Chief 队列等待执行' : '原会话队列等待 Agent 处理';
+      const chiefHandoff = (updated || existingBefore)?.category === 'chief_handoff';
       const hasWakeTarget = Boolean(
         updated?.sourceSessionId || updated?.approvalId || existingBefore?.sourceSessionId || existingBefore?.approvalId,
       );
@@ -652,9 +647,9 @@
         if (effectiveWakeStatus === 'host_synced') {
           if (!chiefHandoff) feedbackMsg = '该事项已在原会话处理';
         } else if (effectiveWakeStatus === 'dispatched' || data.turnDispatched) {
-          feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒${wakeTarget}`;
+          feedbackMsg = `已提交决策：${decisionLabel}，已自动唤醒${chiefHandoff ? ' Chief' : '原会话 Agent'}`;
         } else if (effectiveWakeStatus === 'queued' || data.turnQueued) {
-          feedbackMsg = `已提交决策：${decisionLabel}，已排入${wakeQueue}`;
+          feedbackMsg = `已提交决策：${decisionLabel}，已排入${chiefHandoff ? ' Chief 队列等待执行' : '原会话队列等待 Agent 处理'}`;
         } else if (effectiveWakeStatus === 'question_dispatched' || data.questionDispatched) {
           feedbackMsg = `已将回答发送给助手：${decisionLabel}`;
         } else if (effectiveWakeStatus === 'approval_dispatched' || data.approvalDispatched) {
@@ -705,15 +700,13 @@
         if (!item || getDecisionId(item) !== id) return item;
         return updated ? { ...item, ...updated } : { ...item, ...(effectiveWakeStatus ? { wakeStatus: effectiveWakeStatus } : {}), wakeError: effectiveWakeError };
       });
-      const chiefHandoff = isChiefHandoff(decision);
+      const chiefHandoff = decision.category === 'chief_handoff';
       if (effectiveWakeStatus === 'dispatched' || data.turnDispatched) setFeedback('success', chiefHandoff ? '已重新唤醒 Chief' : '已重新唤醒原会话 Agent');
       else if (effectiveWakeStatus === 'queued' || data.turnQueued) setFeedback('success', chiefHandoff ? '已排入 Chief 队列等待执行' : '已排入原会话队列等待 Agent 处理');
       else if (effectiveWakeStatus === 'approval_dispatched' || data.approvalDispatched) setFeedback('success', '已重新发送审批指令至宿主机');
       else if (effectiveWakeStatus === 'question_dispatched' || data.questionDispatched) setFeedback('success', '已回复助手继续执行');
-      else {
-        const failure = chiefHandoff ? '重试派发 Chief 失败' : (decision.approvalId ? '重新发送审批失败' : '重新唤醒原会话失败');
-        setFeedback('error', `${failure}${effectiveWakeError ? `：${effectiveWakeError}` : (chiefHandoff ? '，请稍后重试' : '，请前往原会话处理')}`);
-      }
+      else if (chiefHandoff) setFeedback('error', `重试派发 Chief 失败${effectiveWakeError ? `：${effectiveWakeError}` : '，请稍后重试'}`);
+      else setFeedback('error', `${decision.approvalId ? '重新发送审批失败' : '重新唤醒原会话失败'}${effectiveWakeError ? `：${effectiveWakeError}` : '，请前往原会话处理'}`);
       if (state.open) renderDrawer();
       return data;
     } catch {

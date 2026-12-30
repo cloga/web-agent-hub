@@ -9231,8 +9231,7 @@
               }
             }
             if (matchedMember) {
-              memberJoinAckId = null;
-              globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
+              memberJoinAckId = null; globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
             }
             if (joinAckId === null && memberJoinAckId === null && !sawQuotaDisconnect && !sawJoinFailure) {
               if (state.wsStableTimer) {
@@ -10195,12 +10194,9 @@
 
   function handleHubEvent(env) {
     if (!env || typeof env !== 'object') return;
-    if (env.type === 'decision.inbox.changed'
-      || ((env.type === 'turn.approval_request' || env.type === 'turn.approval_decision')
-        && String(env.payload?.approvalId || '').startsWith('apr_chh_'))) {
-      if (!embedMode) globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
-      return;
-    }
+    const inboxChanged = env.type === 'decision.inbox.changed'
+      || (['turn.approval_request', 'turn.approval_decision'].includes(env.type) && String(env.payload?.approvalId || '').startsWith('apr_chh_'));
+    if (inboxChanged) return !embedMode && globalThis.HumanDecisionsUi?.refresh?.({ silent: true });
     if (env.type === 'game.changed') {
       if (!embedMode) queueGameViewRefresh(env.payload);
       return;
