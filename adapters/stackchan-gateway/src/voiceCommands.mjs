@@ -36,7 +36,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'switch_session', title: '切换会话', examples: Object.freeze(['切到总管', '切回默认', '切换到会话…']) }),
     Object.freeze({ id: 'stop_speaking', title: '立即打断', examples: Object.freeze(['闭嘴', '停一下', '别说了']) }),
     Object.freeze({ id: 'listen_mode', title: '旁听/对话切换', examples: Object.freeze(['先别插嘴', '旁听模式', '继续聊']) }),
-    Object.freeze({ id: 'media', title: '播放控制', examples: Object.freeze(['暂停', '继续播放', '跳过', '下一位']) }),
+    Object.freeze({ id: 'media', title: '播放控制', examples: Object.freeze(['放首歌', '播放音乐', '暂停', '暂停音乐', '继续播放', '跳过', '下一首', '停止播放']) }),
     Object.freeze({ id: 'switch_speech_provider', title: '切换语音引擎', examples: Object.freeze(['切换语音到火山', '切换语音到Azure', '切换语音到自动']) }),
     Object.freeze({ id: 'switch_voice', title: '切换音色', examples: Object.freeze(['换个音色', '换男声', '换女声']) }),
     Object.freeze({ id: 'set_volume', title: '调节音量', examples: Object.freeze(['大声点', '小声点', '音量调到50', '静音']) }),
@@ -111,8 +111,17 @@ export function parseLayer1VoiceCommand(transcript, {
 
   // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
   if (cleaned.length <= LAYER1_MAX_CHARS) {
-    if (/^(?:暂停|暂停播放|暂停播报|停一下|先停一下)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+    if (/^(?:暂停|暂停播放|暂停播报|暂停音乐|停一下|先停一下)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'pause' };
+    }
+    if (/^(?:请|帮我)?(?:放首歌|放一首歌|来首歌|来一首歌|播放音乐|放音乐|听音乐|听首歌|听一首歌|play\s+music)[呀啊吧吗。！？!?.]*$/iu.test(cleaned)) {
+      return { matched: true, command: 'music', type: 'music', action: 'play' };
+    }
+    if (/^(?:停止播放|停止音乐|关闭音乐|关掉音乐|别放歌了?|stop\s+music)[呀啊吧吗。！？!?.]*$/iu.test(cleaned)) {
+      return { matched: true, command: 'music', type: 'music', action: 'stop' };
+    }
+    if (/^(?:上一首|上一曲)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+      return { matched: true, command: 'music', type: 'music', action: 'prev' };
     }
     if (/^(?:闭嘴|别说话了?|先别说话|不要说话|别出声|安静(?:点|一点|一下)?|先别说了|别讲话了?)[呀啊吧哦啦。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'listen_mode', type: 'listen_mode', action: 'quiet_lock' };
@@ -263,6 +272,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   werewolf,
   unbindWerewolf,
   homework,
+  musicPlayer = null,
   audioFocus,
   sessionRouter,
   hubClient,
@@ -326,6 +336,41 @@ export async function executeLayer1VoiceCommand(cmd, {
       if (cmd.action === 'skip') {
         const res = audioFocus?.skipContent?.();
         await speakToDevice(device, res?.ok ? '好的，跳过当前内容。' : '当前没有可跳过的内容。', { emotion: res?.ok ? 'happy' : 'neutral', signal });
+        return true;
+      }
+      return false;
+    }
+    case 'music': {
+      if (!musicPlayer) {
+        await speakToDevice(device, '当前网关未启用本地音乐播放功能。', { emotion: 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'play') {
+        const res = await musicPlayer.play({ deviceId: device?.id || '' });
+        const msg = res?.ok
+          ? (res.track?.name ? `好的，为你播放 ${res.track.name}。` : '好的，开始播放音乐。')
+          : `暂时无法播放音乐：${res?.error || '未找到可播放文件'}`;
+        await speakToDevice(device, msg, { emotion: res?.ok ? 'happy' : 'neutral', signal });
+        return true;
+      }
+      if (cmd.action === 'stop') {
+        if (musicPlayer.isActive?.()) {
+          musicPlayer.stop();
+          await speakToDevice(device, '好的，已停止播放音乐。', { emotion: 'neutral', signal });
+        } else if (audioFocus?.getState?.()?.content) {
+          audioFocus.pauseContent();
+          await speakToDevice(device, '好的，已停止播放。', { emotion: 'neutral', signal });
+        } else {
+          await speakToDevice(device, '当前没有正在播放的音乐。', { emotion: 'neutral', signal });
+        }
+        return true;
+      }
+      if (cmd.action === 'prev') {
+        const res = await musicPlayer.prev({ deviceId: device?.id || '' });
+        const msg = res?.ok
+          ? (res.track?.name ? `好的，切换到上一首 ${res.track.name}。` : '好的，切换到上一首。')
+          : '当前没有可切换的上一首音乐。';
+        await speakToDevice(device, msg, { emotion: res?.ok ? 'happy' : 'neutral', signal });
         return true;
       }
       return false;

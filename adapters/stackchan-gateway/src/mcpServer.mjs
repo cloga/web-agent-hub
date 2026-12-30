@@ -141,6 +141,23 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'music_control',
+    description: 'Control host streaming Opus music playback on StackChan (play, pause, resume, next, prev, stop, status). Supports local STACKCHAN_MUSIC_DIR tracks and validated public HTTP(S) audio streams.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'Action: play, pause, resume, next, prev, stop, or status.' },
+        track: { type: 'string', description: 'Optional local track filename or relative path inside STACKCHAN_MUSIC_DIR.' },
+        url: { type: 'string', description: 'Optional public HTTP(S) audio stream URL.' },
+        index: { type: 'number', description: 'Optional 0-based playlist index.' },
+        seekSec: { type: 'number', description: 'Optional starting position in seconds.' },
+        deviceId: { type: 'string', description: 'Optional target StackChan deviceId.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -202,6 +219,11 @@ export function createHttpControlClient({
     homeworkStatus: () => request('GET', '/control/homework'),
     homeworkControl: ({ action } = {}) =>
       request('POST', '/control/homework/control', { action }),
+    musicControl: (args = {}) => (
+      String(args?.action || '').trim().toLowerCase() === 'status'
+        ? request('GET', '/control/music')
+        : request('POST', '/control/music', args)
+    ),
   };
 }
 
@@ -248,6 +270,8 @@ export function createStackChanMcpServer({
         return client.homeworkStatus();
       case 'robot.homework_control':
         return client.homeworkControl(args);
+      case 'music_control':
+        return client.musicControl(args);
       default:
         return null;
     }

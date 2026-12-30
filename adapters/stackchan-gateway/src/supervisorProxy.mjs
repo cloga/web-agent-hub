@@ -14,6 +14,7 @@ const DRAIN_HARDWARE_HTTP_PATHS = new Set([
   '/control/move-head',
   '/control/led',
   '/control/emote',
+  '/control/music',
   '/control/camera/stream',
   '/stage/camera.mjpeg',
   '/stage/camera/latest.jpg',
@@ -65,6 +66,7 @@ export function computeGatewayActivity({
   otaDownloads = 0,
   homeworkActive = false,
   werewolfActive = false,
+  musicActive = false,
   nowMs = Date.now(),
 } = {}) {
   let activeTurns = 0;
@@ -90,6 +92,7 @@ export function computeGatewayActivity({
   const safeOta = Math.max(0, Math.floor(Number(otaDownloads) || 0));
   const hw = Boolean(homeworkActive);
   const ww = Boolean(werewolfActive);
+  const music = Boolean(musicActive);
   const reasons = [];
   if (activeTurns > 0) reasons.push('active_turn');
   if (listeningDevices > 0) reasons.push('listening');
@@ -97,6 +100,7 @@ export function computeGatewayActivity({
   if (safeOta > 0) reasons.push('ota_download');
   if (hw) reasons.push('homework');
   if (ww) reasons.push('werewolf');
+  if (music) reasons.push('music');
   return {
     busy: reasons.length > 0,
     reasons,
@@ -106,6 +110,7 @@ export function computeGatewayActivity({
     otaDownloads: safeOta,
     homeworkActive: hw,
     werewolfActive: ww,
+    musicActive: music,
     connectedDevices,
   };
 }
