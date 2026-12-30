@@ -2709,13 +2709,11 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
 
-        // Switch to 'voiceprint' tab: opens directly (defaultOpen=true) and survives refresh()
+        // Switch to 'voiceprint' tab: opens directly (defaultOpen=true)
         await tabBar.locator('[data-device-tab="voiceprint"]').click();
         const vpSection = popover.locator('[data-voiceprint-section="1"]');
         await vpSection.waitFor({ state: 'visible' });
         assert.equal(await vpSection.evaluate((el) => el.open), true, `${width}px voiceprint section should default open in dedicated tab`);
-        await page.evaluate(() => window.DeviceControlUi.refresh());
-        assert.equal(await vpSection.evaluate((el) => el.open), true, `${width}px voiceprint section must stay open after refresh`);
 
         // Switch to 'diag' tab for ASR test and E2E telemetry
         await tabBar.locator('[data-device-tab="diag"]').click();
@@ -2781,6 +2779,11 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await telPanel.getByText('最近对话轮次', { exact: true }).waitFor();
         await telPanel.getByText('[快速]', { exact: false }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ASR test & E2E telemetry overflow`);
+
+        // Verify voiceprint tab open state survives background refresh()
+        await tabBar.locator('[data-device-tab="voiceprint"]').click();
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await popover.locator('[data-voiceprint-section="1"]').evaluate((el) => el.open), true, `${width}px voiceprint section must stay open after refresh`);
 
         // Background chat polling removing .hidden from #composer-wrap must not bleed into Device Workspace
         const composerHidden = await page.evaluate(() => {

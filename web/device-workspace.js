@@ -434,11 +434,9 @@
     acts.appendChild(cfgBtn);
     head.append(info, acts);
     frag.appendChild(head);
-    if (feedbackText) {
-      const fb = el('div', `device-feedback ${feedbackKind === 'error' ? 'is-error' : 'is-ok'}`, feedbackText);
-      fb.setAttribute('role', 'status');
-      frag.appendChild(fb);
-    }
+    const fb = el('div', feedbackText ? `device-feedback ${feedbackKind === 'error' ? 'is-error' : 'is-ok'}` : 'device-feedback hidden', feedbackText || '');
+    fb.setAttribute('role', 'status');
+    frag.appendChild(fb);
     if (drawerOpen && typeof renderDrawerCard === 'function') {
       const drawer = el('div', 'device-session-drawer');
       drawer.dataset.deviceSessionDrawer = device.deviceId;
