@@ -40,13 +40,14 @@ export function patchCoreS3AudioCodecHeaderSource(source) {
 struct CoreS3DoaStatus {
     bool enabled = true;
     bool invert = false;
-    int cooldown_ms = 1500;
+    int cooldown_ms = 2000;
     int yaw_deg = 0;
     float lag_samples = 0.0f;
     float ild_db = 0.0f;
     float ncc = 0.0f;
     int mic1_rms = 0;
     int mic2_rms = 0;
+    int noise_floor = 0;
     uint32_t updates = 0;
     uint32_t turns = 0;
 };
@@ -105,11 +106,15 @@ namespace {
 constexpr int kDoaMaxLag = 3;
 constexpr int kDoaLagCount = kDoaMaxLag * 2 + 1;
 constexpr int kDoaWindowFrames = 2880; // ~120 ms at 24 kHz
-constexpr int kDoaMinSpeechRms = 180;
+constexpr float kDoaHpfAlpha = 0.925f; // ~309 Hz phase-matched 1st-order HPF at 24 kHz
+constexpr int kDoaMinSpeechRms = 600;
+constexpr double kDoaMinSnrRatio = 2.5; // ~8 dB above adaptive noise floor
 constexpr int kDoaMaxRefPeak = 2500;
-constexpr float kDoaMinNcc = 0.25f;
-constexpr int kDoaDeadzoneDeg = 8;
-constexpr int kDoaMinDeltaDeg = 10;
+constexpr float kDoaMinNcc = 0.45f;
+constexpr int kDoaDeadzoneDeg = 12;
+constexpr int kDoaMinDeltaDeg = 14;
+constexpr int kDoaRequiredStreak = 2; // 2 consecutive ~120 ms windows (~240 ms)
+constexpr int kDoaMaxStreakSpreadDeg = 18;
 constexpr int64_t kDoaManualPauseMs = 1500;
 constexpr int64_t kDoaSpeakerTailMs = 250;
 
@@ -122,12 +127,19 @@ struct DualMicDoaState {
     int64_t last_turn_ms = 0;
     int64_t manual_pause_until_ms = 0;
     int last_turned_yaw = 0;
+    int streak_count = 0;
+    int streak_yaw = 0;
+    double noise_floor_rms = 200.0;
+    float hpf_prev_x_l = 0.0f;
+    float hpf_prev_y_l = 0.0f;
+    float hpf_prev_x_r = 0.0f;
+    float hpf_prev_y_r = 0.0f;
     int win_frames = 0;
     double sum_l2 = 0.0;
     double sum_r2 = 0.0;
     double corr[kDoaLagCount] = {0.0};
-    int16_t hist_l[kDoaLagCount] = {0};
-    int16_t hist_r[kDoaLagCount] = {0};
+    float hist_l[kDoaLagCount] = {0.0f};
+    float hist_r[kDoaLagCount] = {0.0f};
     int hist_pos = 0;
     int hist_filled = 0;
 };
@@ -137,11 +149,15 @@ DualMicDoaState& GetDoaState() {
     return state;
 }
 
-void ResetDoaWindow(DualMicDoaState& st) {
+void ResetDoaWindow(DualMicDoaState& st, bool reset_streak = false) {
     st.win_frames = 0;
     st.sum_l2 = 0.0;
     st.sum_r2 = 0.0;
     for (int i = 0; i < kDoaLagCount; ++i) st.corr[i] = 0.0;
+    if (reset_streak) {
+        st.streak_count = 0;
+        st.hist_filled = 0;
+    }
 }
 
 void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_ref, bool speaker_active) {
@@ -154,7 +170,7 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
     }
     if (!enabled) return;
     if (speaker_active) {
-        ResetDoaWindow(st);
+        ResetDoaWindow(st, true);
         return;
     }
 
@@ -162,12 +178,20 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
     int ref_peak = 0;
     for (int i = 0; i < frames; ++i) {
         const int base = i * hw_channels;
-        const int16_t l = raw[base];
-        const int16_t r = raw[base + mic2_offset];
+        const float raw_l = static_cast<float>(raw[base]);
+        const float raw_r = static_cast<float>(raw[base + mic2_offset]);
         if (has_ref) {
             const int av = raw[base + 1] < 0 ? -static_cast<int>(raw[base + 1]) : static_cast<int>(raw[base + 1]);
             if (av > ref_peak) ref_peak = av;
         }
+        // Identical linear HPF on both mics removes DC/fan/AC low-frequency rumble without distorting TDOA phase.
+        const float l = kDoaHpfAlpha * (st.hpf_prev_y_l + raw_l - st.hpf_prev_x_l);
+        const float r = kDoaHpfAlpha * (st.hpf_prev_y_r + raw_r - st.hpf_prev_x_r);
+        st.hpf_prev_x_l = raw_l;
+        st.hpf_prev_y_l = l;
+        st.hpf_prev_x_r = raw_r;
+        st.hpf_prev_y_r = r;
+
         st.hist_l[st.hist_pos] = l;
         st.hist_r[st.hist_pos] = r;
         st.hist_pos = (st.hist_pos + 1) % kDoaLagCount;
@@ -188,7 +212,7 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
     }
 
     if (has_ref && ref_peak > kDoaMaxRefPeak) {
-        ResetDoaWindow(st);
+        ResetDoaWindow(st, true);
         return;
     }
     if (st.win_frames < kDoaWindowFrames) return;
@@ -196,6 +220,7 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
     const double inv_n = 1.0 / static_cast<double>(st.win_frames);
     const double rms_l = std::sqrt(st.sum_l2 * inv_n);
     const double rms_r = std::sqrt(st.sum_r2 * inv_n);
+    const double avg_rms = 0.5 * (rms_l + rms_r);
     const double denom = std::sqrt(st.sum_l2 * st.sum_r2) + 1e-6;
     int best_idx = kDoaMaxLag;
     double best_val = st.corr[kDoaMaxLag];
@@ -218,9 +243,21 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
         }
     }
     const float ild_db = static_cast<float>(10.0 * std::log10((st.sum_l2 + 1.0) / (st.sum_r2 + 1.0)));
-    ResetDoaWindow(st);
+    ResetDoaWindow(st, false);
 
-    if (rms_l < kDoaMinSpeechRms || rms_r < kDoaMinSpeechRms || ncc < kDoaMinNcc) {
+    // Track ambient noise floor slowly upward, faster downward, so steady TV/AC noise raises the gate.
+    const double dynamic_min_rms = std::max(static_cast<double>(kDoaMinSpeechRms), st.noise_floor_rms * kDoaMinSnrRatio);
+    if (avg_rms < st.noise_floor_rms) {
+        st.noise_floor_rms = 0.85 * st.noise_floor_rms + 0.15 * avg_rms;
+    } else if (avg_rms < dynamic_min_rms) {
+        st.noise_floor_rms = 0.97 * st.noise_floor_rms + 0.03 * avg_rms;
+    }
+    st.noise_floor_rms = std::max(80.0, std::min(2000.0, st.noise_floor_rms));
+
+    if (rms_l < dynamic_min_rms || rms_r < dynamic_min_rms || ncc < kDoaMinNcc) {
+        st.streak_count = 0;
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.status.noise_floor = static_cast<int>(st.noise_floor_rms);
         return;
     }
 
@@ -244,16 +281,29 @@ void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_re
         st.status.ncc = ncc;
         st.status.mic1_rms = static_cast<int>(rms_l);
         st.status.mic2_rms = static_cast<int>(rms_r);
+        st.status.noise_floor = static_cast<int>(st.noise_floor_rms);
         st.status.updates += 1;
 
+        if (st.streak_count > 0 && std::abs(target_yaw - st.streak_yaw) <= kDoaMaxStreakSpreadDeg) {
+            st.streak_count += 1;
+            st.streak_yaw = (st.streak_yaw + target_yaw) / 2;
+        } else {
+            st.streak_count = 1;
+            st.streak_yaw = target_yaw;
+        }
+        int smooth_yaw = st.streak_yaw;
+        if (smooth_yaw > -kDoaDeadzoneDeg && smooth_yaw < kDoaDeadzoneDeg) smooth_yaw = 0;
+
         if (st.status.enabled && st.turn_cb
+            && st.streak_count >= kDoaRequiredStreak
             && now_ms >= st.manual_pause_until_ms
             && (now_ms - st.last_turn_ms) >= st.status.cooldown_ms
-            && std::abs(target_yaw - st.last_turned_yaw) >= kDoaMinDeltaDeg) {
+            && std::abs(smooth_yaw - st.last_turned_yaw) >= kDoaMinDeltaDeg) {
             st.last_turn_ms = now_ms;
-            st.last_turned_yaw = target_yaw;
+            st.last_turned_yaw = smooth_yaw;
+            st.streak_count = 0;
             st.status.turns += 1;
-            emit_yaw = target_yaw;
+            emit_yaw = smooth_yaw;
             cb_copy = st.turn_cb;
             should_turn = true;
         }
@@ -433,9 +483,9 @@ export function patchHalMcpDualMicDoaSource(source) {
                            (void)properties;
                            const auto st = CoreS3AudioCodec::GetDoaStatus();
                            return fmt::format(
-                               R"({{"enabled":{},"invert":{},"cooldown_ms":{},"yaw":{},"lag":{:.2f},"ild_db":{:.1f},"ncc":{:.2f},"mic1_rms":{},"mic2_rms":{},"updates":{},"turns":{}}})",
+                               R"({{"enabled":{},"invert":{},"cooldown_ms":{},"yaw":{},"lag":{:.2f},"ild_db":{:.1f},"ncc":{:.2f},"mic1_rms":{},"mic2_rms":{},"noise_floor":{},"updates":{},"turns":{}}})",
                                st.enabled ? "true" : "false", st.invert ? "true" : "false", st.cooldown_ms,
-                               st.yaw_deg, st.lag_samples, st.ild_db, st.ncc, st.mic1_rms, st.mic2_rms, st.updates, st.turns);
+                               st.yaw_deg, st.lag_samples, st.ild_db, st.ncc, st.mic1_rms, st.mic2_rms, st.noise_floor, st.updates, st.turns);
                        });
 
     mclog::tagInfo(_tag, "add robot.set_doa_tracking tool");
@@ -443,7 +493,7 @@ export function patchHalMcpDualMicDoaSource(source) {
                        "Enable/disable or calibrate dual-mic coarse sound-direction head tracking.",
                        PropertyList({Property("enabled", kPropertyTypeBoolean, true),
                                      Property("invert", kPropertyTypeBoolean, false),
-                                     Property("cooldown_ms", kPropertyTypeInteger, 1500, 300, 30000)}),
+                                     Property("cooldown_ms", kPropertyTypeInteger, 2000, 300, 30000)}),
                        [](const PropertyList& properties) -> ReturnValue {
                            const bool enabled = properties["enabled"].value<bool>();
                            const bool invert = properties["invert"].value<bool>();
