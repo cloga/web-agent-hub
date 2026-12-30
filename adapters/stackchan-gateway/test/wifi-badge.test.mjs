@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { Script } from 'node:vm';
 import { patchNetworkAlertApplicationSource, patchNetworkAlertDisplaySource } from '../scripts/patch-firmware-network-alert.mjs';
 import { patchStackChanDisplayHeader, patchStackChanDisplaySource } from '../scripts/patch-firmware-werewolf-hud.mjs';
 import { createDeviceHealthStore, createDeviceHealthSampler } from '../src/deviceHealth.mjs';
@@ -115,7 +116,6 @@ test('firmware badge stacks with network alert and the optional HUD and is idemp
     assert.match(patched.source, /lv_obj_get_style_text_font\(wifi_badge_label_, LV_PART_MAIN\)/);
     assert.match(patched.source, /lv_obj_del\(wifi_badge_\)/);
     assert.match(patched.source, /is_sleeping_.*preview_image_/s);
-    assert.match(patched.source, /wifi_badge_active_ \|\| \(bubble && bubble->getVisible\(\)\)/);
     assert.equal(patched.source.includes('covered = covered || werewolf_hud_active_'), withHud);
     assert.deepEqual(patchWifiBadgeDisplaySource(patched.source), { changed: false, source: patched.source });
     const patchedHeader = patchWifiBadgeDisplayHeader(withHud ? patchStackChanDisplayHeader(header).source : header);
@@ -128,6 +128,44 @@ test('firmware badge stacks with network alert and the optional HUD and is idemp
   assert.match(app.source, /OnAudioChannelClosed[\s\S]*?SetDeviceState\(kDeviceStateIdle\);\s+display->UpdateStatusBar\(true\);/);
   assert.equal(patchWifiBadgeApplicationSource(app.source).changed, false);
   assert.throws(() => patchWifiBadgeDisplaySource(display.replace('UpdateStatusBar', 'ChangedUpstream')), /UpdateStatusBar/);
+});
+
+test('firmware lays out RSSI, CJK statuses and ASCII fallbacks at their actual font size', async () => {
+  const { patchWifiBadgeDisplaySource } = await patch();
+  const { source } = patchWifiBadgeDisplaySource(display);
+  const setup = source.split('void StackChanAvatarDisplay::CreateWifiBadge()')[1].split('void StackChanAvatarDisplay::RenderWifiBadge()')[0];
+  assert.match(source, /lv_obj_set_style_text_font\(wifi_badge_label_, text_font, 0\)/, 'the 20px CJK theme must survive SetTheme');
+  assert.match(setup, /wifi_badge_ = rect\(lv_screen_active\(\), LV_SIZE_CONTENT, LV_SIZE_CONTENT,/);
+  assert.match(setup, /lv_obj_set_flex_flow\(wifi_badge_, LV_FLEX_FLOW_ROW\)/);
+  assert.match(setup, /lv_obj_set_style_pad_hor\(wifi_badge_, [1-9]\d*, 0\)/);
+  assert.match(setup, /lv_obj_set_style_pad_ver\(wifi_badge_, [1-9]\d*, 0\)/);
+  assert.match(setup, /lv_obj_set_size\(wifi_badge_label_, LV_SIZE_CONTENT, LV_SIZE_CONTENT\)/);
+  assert.doesNotMatch(source, /lv_obj_set_(?:size|width|height)\(wifi_badge_,/);
+});
+
+test('idle disconnect and reconnect labels survive the default alert bubble without blocking other overlays', async () => {
+  const { patchWifiBadgeDisplaySource, patchWifiBadgeApplicationSource } = await patch();
+  const app = patchWifiBadgeApplicationSource(patchNetworkAlertApplicationSource(application).source).source;
+  assert.match(app, /HandleNetworkDisconnectedEvent\(\)[\s\S]*?UpdateStatusBar\(true\);[\s\S]*?Alert\(Lang::Strings::ERROR,/);
+  for (const withAlert of [true, false]) {
+    const displayWithHud = patchStackChanDisplaySource(display).source;
+    const { source } = patchWifiBadgeDisplaySource(withAlert ? patchNetworkAlertDisplaySource(displayWithHud).source : displayWithHud);
+    const compactWhen = source.match(/const bool compact = ([\s\S]+?);/)[1];
+    const policy = new Script(compactWhen.replace('bubble->getVisible()', 'bubble.visible'));
+    for (const link of ['online', 'unknown', 'offline', 'reconnecting']) {
+      for (const active of [false, true]) {
+        for (const bubble of [null, { visible: false }, { visible: true }]) {
+          const expected = active || (['online', 'unknown'].includes(link) && Boolean(bubble?.visible));
+          assert.equal(Boolean(policy.runInNewContext({
+            wifi_badge_active_: active, wifi_badge_link_: link, bubble,
+            WifiOnline: 'online', WifiUnknown: 'unknown', WifiOffline: 'offline', WifiReconnecting: 'reconnecting',
+          })), expected, `${link} active=${active} bubble=${Boolean(bubble?.visible)} alert=${withAlert}`);
+        }
+      }
+    }
+    assert.match(source, /if \(!visible\) \{\s*lv_obj_add_flag\(wifi_badge_, LV_OBJ_FLAG_HIDDEN\);\s*return;/);
+    assert.match(source, /StackChanAvatarDisplay::SetChatMessage\([\s\S]*?RenderWifiBadge\(\);\s*\}\s*void StackChanAvatarDisplay::ClearChatMessages/);
+  }
 });
 
 test('firmware uses the same RSSI thresholds as Stage and throttles only routine samples', async () => {

@@ -54,18 +54,26 @@ void StackChanAvatarDisplay::CreateWifiBadge()
         lv_obj_set_style_bg_opa(obj, opacity, 0);
         return obj;
     };
-    wifi_badge_ = rect(lv_screen_active(), 96, 22, LV_RADIUS_CIRCLE, 0x15202B, LV_OPA_80);
+    wifi_badge_ = rect(lv_screen_active(), LV_SIZE_CONTENT, LV_SIZE_CONTENT, 7, 0x15202B, LV_OPA_80);
     lv_obj_align(wifi_badge_, LV_ALIGN_TOP_RIGHT, -6, 6);
-    wifi_badge_dot_ = rect(wifi_badge_, 5, 5, LV_RADIUS_CIRCLE, 0xE2B357, LV_OPA_COVER);
-    lv_obj_align(wifi_badge_dot_, LV_ALIGN_LEFT_MID, 5, 0);
+    lv_obj_set_style_pad_hor(wifi_badge_, 7, 0);
+    lv_obj_set_style_pad_ver(wifi_badge_, 3, 0);
+    lv_obj_set_style_pad_column(wifi_badge_, 5, 0);
+    lv_obj_set_flex_flow(wifi_badge_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wifi_badge_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    auto* indicators = rect(wifi_badge_, 26, 14, 0, 0, LV_OPA_TRANSP);
+    wifi_badge_dot_ = rect(indicators, 5, 5, LV_RADIUS_CIRCLE, 0xE2B357, LV_OPA_COVER);
+    lv_obj_align(wifi_badge_dot_, LV_ALIGN_LEFT_MID, 0, 0);
     for (int i = 0; i < 4; ++i) {
-        wifi_badge_bars_[i] = rect(wifi_badge_, 3, 4 + i * 2, 1, 0xECF5FB, LV_OPA_30);
-        lv_obj_align(wifi_badge_bars_[i], LV_ALIGN_BOTTOM_LEFT, 13 + i * 5, -6);
+        wifi_badge_bars_[i] = rect(indicators, 3, 4 + i * 2, 1, 0xECF5FB, LV_OPA_30);
+        lv_obj_align(wifi_badge_bars_[i], LV_ALIGN_BOTTOM_LEFT, 8 + i * 5, -2);
     }
     wifi_badge_label_ = lv_label_create(wifi_badge_);
+    lv_obj_remove_style_all(wifi_badge_label_);
+    lv_obj_set_size(wifi_badge_label_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(wifi_badge_label_, LV_LABEL_LONG_MODE_CLIP);
     lv_obj_set_style_text_font(wifi_badge_label_, &BUILTIN_TEXT_FONT, 0);
     lv_obj_set_style_text_color(wifi_badge_label_, lv_color_hex(0xECF5FB), 0);
-    lv_obj_align(wifi_badge_label_, LV_ALIGN_LEFT_MID, 36, 0);
     RenderWifiBadge();
 }
 
@@ -77,7 +85,9 @@ void StackChanAvatarDisplay::RenderWifiBadge()
     const bool visible = !covered;
     auto& robot = GetStackChan();
     auto* bubble = robot.hasAvatar() ? robot.avatar().getKeyElements().speechBubble.get() : nullptr;
-    const bool compact = wifi_badge_active_ || (bubble && bubble->getVisible());
+    // The persistent network alert is itself a bubble; keep the idle link status readable.
+    const bool compact = wifi_badge_active_ ||
+        ((wifi_badge_link_ == WifiOnline || wifi_badge_link_ == WifiUnknown) && bubble && bubble->getVisible());
     const int rssi = wifi_badge_rssi_;
     const int bars = rssi == 0 ? 0 : rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : rssi >= -85 ? 1 : 0;
     const int bucket = (!compact && wifi_badge_link_ == WifiOnline) ? rssi / 3 : 0;
@@ -100,7 +110,6 @@ void StackChanAvatarDisplay::RenderWifiBadge()
     for (int i = 0; i < 4; ++i) {
         lv_obj_set_style_bg_opa(wifi_badge_bars_[i], i < bars ? LV_OPA_COVER : LV_OPA_30, 0);
     }
-    lv_obj_set_width(wifi_badge_, compact ? 37 : 96);
     if (compact) {
         lv_obj_add_flag(wifi_badge_label_, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -197,7 +206,7 @@ ${anchor}`, 'display destructor preview cleanup');
       (anchor) => `\n    RenderWifiBadge();${anchor}`, 'SetStatus epilogue');
     updated = replaceOnce(updated, '    auto text_font  = lvgl_theme->text_font()->font();', (line) => `${line}
     if (wifi_badge_label_) {
-        lv_obj_set_style_text_font(wifi_badge_label_, lv_font_get_line_height(text_font) <= 18 ? text_font : &BUILTIN_TEXT_FONT, 0);
+        lv_obj_set_style_text_font(wifi_badge_label_, text_font, 0);
         wifi_badge_drawn_link_ = -1;
         RenderWifiBadge();
     }`, 'display theme font');
