@@ -102,9 +102,10 @@ test('parseLayer1VoiceCommand handles homework commands without false-triggering
   assert.deepEqual(parseLayer1VoiceCommand('写完了', { homeworkActive: true }), { matched: true, command: 'homework', type: 'homework', action: 'stop' });
 });
 
-test('gateway end-to-end: homework voice lifecycle, Socratic Q&A prompt hint, /stage WS controls, HTTP & MCP, and parent summary', async (t) => {
+test('gateway end-to-end: homework voice lifecycle, Socratic Q&A prompt hint, /stage WS controls, HTTP & MCP, and parent summary', { timeout: 12_000 }, async (t) => {
   const sentTurns = [];
   const postedSummaries = [];
+  const summaryPosted = Promise.withResolvers();
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
 
   const mockPostureDetector = {
@@ -132,7 +133,7 @@ test('gateway end-to-end: homework voice lifecycle, Socratic Q&A prompt hint, /s
     onnxPosture: true,
     postureDetector: mockPostureDetector,
     captureHomeworkFrame: async () => fakeJpeg,
-    postHomeworkSummary: async (summary) => { postedSummaries.push(summary); },
+    postHomeworkSummary: async (summary) => { postedSummaries.push(summary); summaryPosted.resolve(); },
     homework: { calibrationDelayMs: 20, calibrationFrames: 1, localCheckIntervalMs: 60_000, tickIntervalMs: 100 },
     hubClient: {
       async sendTurn(sessionId, opts) {
@@ -242,9 +243,8 @@ test('gateway end-to-end: homework voice lifecycle, Socratic Q&A prompt hint, /s
   assert.equal(parsedStatus.focusMinutes, 20);
 
   // 5. Voice "写完了" stops mode, resets /stage to idle, and posts plain-text parent summary with recorded question
-  dev.clear();
   dev.sendJson({ type: 'listen', state: 'stop', text: '写完了' });
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  await summaryPosted.promise;
   assert.equal(gateway.getHomeworkState().active, false);
   assert.equal(gateway.getStageState().kind, 'idle');
   assert.equal(postedSummaries.length, 1);
@@ -346,6 +346,8 @@ test('Homework Mode silently captures fresh calibration frames, preserves LEDs a
 
   dev.sendJson({ type: 'hello', version: 2, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
   await dev.waitForJson((m) => m.type === 'hello');
+  const cameraTools = await dev.waitForJson((m) => m.type === 'mcp' && m.payload?.method === 'tools/list');
+  dev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: cameraTools.payload.id, result: { tools: [{ name: 'self.camera.set_stream' }] } } });
 
   // A recent public frame may be reused by the monitor, but never by calibration.
   await fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
@@ -372,7 +374,9 @@ test('Homework Mode silently captures fresh calibration frames, preserves LEDs a
   dev.clear();
   await gateway.startHomework({ focusMinutes: 20, breakMinutes: 5 });
 
-  // Wait for calibration + opening speech + 1 local->VLM escalation check to run
+  const calibrationCaptures = captureRequests;
+  assert.equal(calibrationCaptures, 2, '2-frame calibration must bypass the recent cache and acquire 2 silent frames');
+  // Wait for opening speech and a local-to-VLM escalation check.
   await new Promise((r) => setTimeout(r, 120));
   const mcpCallsAfterStart = dev.messages.filter((m) => m.type === 'mcp' && m.payload?.method === 'tools/call');
   assert.equal(mcpCallsAfterStart.some((m) => m.payload.params.name === 'self.camera.take_photo'), false, 'calibration must not trigger the shutter');
@@ -559,30 +563,44 @@ test('hubClient.analyzeVision posts base64 JSON to /api/capabilities/vision/anal
   const okFalse200Res = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check' });
   assert.equal(okFalse200Res.ok, false);
   assert.equal(okFalse200Res.code, 'UPSTREAM_GATEWAY_ERR');
+});
 
-  // 9. Stalled HTTP 200 body timeout returns VISION_TIMEOUT (never silent empty ok: true)
-  nextResp = {
-    ok: true,
-    status: 200,
-    text() { return new Promise(() => {}); },
-  };
-  const stallTimeoutRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 100 });
-  assert.equal(stallTimeoutRes.ok, false);
-  assert.equal(stallTimeoutRes.code, 'VISION_TIMEOUT');
+test('hubClient.analyzeVision honors its per-call deadline on successful and failed HTTP responses', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [status, callTimeout, deadline] of [[200, 12_000, 12_000], [429, 12_000, 12_000], [200, undefined, 15_000]]) {
+    let requestSignal;
+    const client = createHubClient({
+      hubUrl: 'https://hub.example.test',
+      timeoutMs: 30_000,
+      fetchImpl: async (_, { signal }) => {
+        requestSignal = signal;
+        return { status, ok: status === 200, text: () => new Promise(() => {}) };
+      },
+    });
+    const pending = client.analyzeVision({ imageBuffer: Buffer.of(1), prompt: 'check', timeoutMs: callTimeout });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(deadline - 1);
+    assert.equal(requestSignal.aborted, false, `HTTP ${status} should still be active before ${deadline}ms`);
+    t.mock.timers.tick(1);
+    assert.equal(requestSignal.aborted, true, `HTTP ${status} should abort at ${deadline}ms`);
+    const result = await pending;
+    assert.equal(result.code, 'VISION_TIMEOUT');
+    assert.match(result.error, new RegExp(`${deadline}ms`));
+  }
+});
 
-  // 10. External AbortSignal aborting during body read returns VISION_ABORTED (not VISION_TIMEOUT)
-  const extCtrl = new AbortController();
-  nextResp = {
-    ok: true,
-    status: 200,
-    text() {
-      setTimeout(() => extCtrl.abort(new Error('caller cancelled')), 20);
-      return new Promise(() => {});
-    },
-  };
-  const extAbortRes = await client.analyzeVision({ imageBuffer: fakeJpeg, prompt: 'check', timeoutMs: 5000, signal: extCtrl.signal });
-  assert.equal(extAbortRes.ok, false);
-  assert.equal(extAbortRes.code, 'VISION_ABORTED');
+test('hubClient.analyzeVision preserves caller abort while reading a response body', async () => {
+  for (const status of [200, 503]) {
+    const caller = new AbortController();
+    const client = createHubClient({ hubUrl: 'https://hub.example.test',
+      fetchImpl: async () => ({ status, ok: status === 200, text() {
+        caller.abort(new Error('caller cancelled'));
+        return new Promise(() => {});
+      } }),
+    });
+    const result = await client.analyzeVision({ imageBuffer: Buffer.of(1), prompt: 'check', signal: caller.signal });
+    assert.deepEqual(result, { ok: false, status: 0, code: 'VISION_ABORTED', error: 'caller cancelled' });
+  }
 });
 
 test('homeworkWiring uses stateless hubClient.analyzeVision with zero uploadAttachment/sendTurn calls when vision is configured', async (t) => {

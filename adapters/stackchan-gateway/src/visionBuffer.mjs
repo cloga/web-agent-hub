@@ -6,7 +6,7 @@
 const FINGERPRINT_BUCKETS = 64;
 const SAMPLES_PER_BUCKET = 8;
 
-function computeFingerprint(buf) {
+export function computeFingerprint(buf) {
   const vec = new Float32Array(FINGERPRINT_BUCKETS);
   const len = buf.length;
   if (len === 0) {
@@ -28,7 +28,7 @@ function computeFingerprint(buf) {
   return vec;
 }
 
-function computeL1Distance(a, b) {
+export function computeL1Distance(a, b) {
   let diff = 0;
   for (let i = 0; i < FINGERPRINT_BUCKETS; i += 1) {
     diff += Math.abs(a[i] - b[i]);

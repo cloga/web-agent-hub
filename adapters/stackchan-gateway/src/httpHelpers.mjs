@@ -600,6 +600,7 @@ export function createGatewayHttpHandler({
   e2eTelemetry = null,
   cameraStream = null,
   doaControl = null,
+  visionWatch = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -687,10 +688,11 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
         if (method === 'GET' && pathname === '/control/music') return sendJson(res, 200, musicPlayer ? musicPlayer.getStatus() : { ok: true, state: 'idle', tracks: [] });
-        if (pathname.startsWith('/control/homework') && homework?.handleHttpControl) {
+        const isWatchRoute = /^\/control\/vision-watch(?:\/(?:start|control))?$/.test(pathname);
+        if (isWatchRoute ? visionWatch : pathname.startsWith('/control/homework') && homework?.handleHttpControl) {
           const body = method === 'POST' ? await readJsonBody(req) : undefined;
-          const hw = await homework.handleHttpControl(method, pathname, body);
-          if (hw?.handled) return sendJson(res, hw.result?.ok === false ? 400 : 200, hw.result);
+          const result = isWatchRoute ? await visionWatch.handleHttpControl(method, pathname, body) : (await homework.handleHttpControl(method, pathname, body))?.result;
+          if (result) return sendJson(res, result.ok === false ? 400 : 200, result);
         }
         if (pathname === '/control/doa' && doaControl?.handleHttpControl) {
           const doaRes = await doaControl.handleHttpControl(method, reqUrl, method === 'POST' ? await readJsonBody(req) : undefined);

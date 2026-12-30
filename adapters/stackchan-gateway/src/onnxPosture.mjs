@@ -248,7 +248,9 @@ export function decodeJpegToRgbWithFfmpeg(jpegBuffer, {
   ffmpegPath = 'ffmpeg',
   timeoutMs = 4000,
   spawnImpl = spawn,
+  signal,
 } = {}) {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   if (!jpegBuffer || (!Buffer.isBuffer(jpegBuffer) && !(jpegBuffer instanceof Uint8Array)) || jpegBuffer.length === 0) {
     return Promise.reject(new Error('Empty JPEG buffer'));
   }
@@ -263,7 +265,7 @@ export function decodeJpegToRgbWithFfmpeg(jpegBuffer, {
   ];
 
   return new Promise((resolve, reject) => {
-    const child = spawnImpl(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawnImpl(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(signal ? { signal } : {}) });
     const stdoutChunks = [];
     const stderrChunks = [];
     let stdoutBytes = 0;
@@ -420,16 +422,19 @@ export function createOnnxPostureDetector({
     return sessionPromise;
   }
 
-  async function analyzeFrame(jpegBuffer, { baseline = null, strictness = 'balanced', timeoutMs = 4000 } = {}) {
+  async function analyzeFrame(jpegBuffer, { baseline = null, strictness = 'balanced', timeoutMs = 4000, signal } = {}) {
     const t0 = Date.now();
     try {
       const session = await getSession();
+      signal?.throwIfAborted();
       const spec = resolveInputSpec(session, activeInputSize);
       activeInputSize = spec.inputSize;
       const expectedBytes = spec.inputSize * spec.inputSize * 3;
       const rgbBuf = typeof decodeJpeg === 'function'
-        ? await decodeJpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize })
-        : await decodeJpegToRgbWithFfmpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize });
+        ? await decodeJpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize, signal })
+        : await decodeJpegToRgbWithFfmpeg(jpegBuffer, { ffmpegPath, timeoutMs, inputSize: spec.inputSize, signal });
+      jpegBuffer = null;
+      signal?.throwIfAborted();
       if (!rgbBuf || rgbBuf.length !== expectedBytes) {
         throw new Error(`Invalid decoded RGB24 buffer length: ${rgbBuf?.length ?? 0} (expected ${expectedBytes})`);
       }
@@ -449,7 +454,7 @@ export function createOnnxPostureDetector({
         inputSize: spec.inputSize,
       };
     } catch (err) {
-      logger?.warn?.(`[onnx-posture] frame analysis error: ${err?.message || err}`);
+      if (!signal?.aborted) logger?.warn?.(`[onnx-posture] frame analysis error: ${err?.message || err}`);
       return {
         ok: false, status: 'unknown', needsVlmVerify: true, confidence: 0,
         metrics: null, reason: 'inference_error', latencyMs: Date.now() - t0,

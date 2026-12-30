@@ -706,6 +706,7 @@ describe('stagePage CSP and static guarantees', () => {
     for (const id of [
       'conn-dot', 'conn-label', 'wifi-bars', 'wifi-rssi', 'session-badge', 'camera-btn', 'mode-badge',
       'stage-main', 'subtitle-bar', 'subtitle-author', 'subtitle-text', 'unlock-overlay', 'unlock-btn',
+      'vision-watch-bar', 'vision-watch-status', 'vision-watch-stop',
     ]) {
       byId[id] = new MockNode('div');
     }
@@ -739,7 +740,16 @@ describe('stagePage CSP and static guarantees', () => {
       mockWindow, mockDocument, MockWebSocket, URLSearchParams,
     );
     await new Promise((r) => setImmediate(r));
-    assert.ok(wsInstance, 'WebSocket client should connect'); wsInstance.emit('open');
+    assert.ok(wsInstance, 'WebSocket client should connect');
+    wsInstance.emit('open');
+    const watchUpdate = (visionWatch) => wsInstance.emit('message', { data: JSON.stringify({ type: 'stage.vision_watch', visionWatch }) });
+    watchUpdate({ phase: 'running', endAt: new Date(Date.now() + 120_000).toISOString() });
+    assert.match(byId['vision-watch-status'].textContent, /视觉观察中.*停止观察/);
+    assert.doesNotMatch(byId['vision-watch-bar'].className, /hidden/);
+    byId['vision-watch-stop'].click();
+    assert.deepEqual(wsSent.pop(), { type: 'stage.vision_watch_stop' });
+    watchUpdate(null);
+    assert.match(byId['vision-watch-bar'].className, /hidden/);
 
     const findNodes = (root, pred, out = []) => {
       if (pred(root)) out.push(root);

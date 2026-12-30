@@ -46,6 +46,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
+    Object.freeze({ id: 'vision_watch', title: '定时视觉观察', examples: Object.freeze(['开始定时观察', '观察10分钟', '每10秒观察5分钟', '暂停观察', '继续观察', '停止观察', '汇报观察结果']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
     ...SMART_SPEAKER_CATALOG_ENTRIES,
   ]),
@@ -278,7 +279,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   stage,
   werewolf,
   unbindWerewolf,
-  homework,
+  homework, visionWatch,
   musicPlayer = null,
   audioFocus,
   sessionRouter,
@@ -312,6 +313,18 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'vision_watch': {
+      if (!visionWatch) return false;
+      const { action, durationSec, intervalSec } = cmd;
+      const result = action === 'start'
+        ? await visionWatch.start({ durationSec, intervalSec }, device)
+        : await visionWatch.control({ action });
+      if (action === 'report' || !result.ok) {
+        const reply = result.ok ? (result.report?.spokenSummary || '目前没有观察报告。') : '暂时无法执行观察指令，请确认机器人支持静默拍摄和观察提示。';
+        await speakToDevice(device, reply, { emotion: 'neutral', signal });
+      } else toIdle();
+      return true;
+    }
     case 'power':
     case 'screen':
     case 'local_time':

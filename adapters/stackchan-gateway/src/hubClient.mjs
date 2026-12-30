@@ -369,6 +369,7 @@ export function createHubClient({
       const rawText = res.ok
         ? await readBodyWithAbort(res)
         : await readBodyWithAbort(res).catch(() => '');
+      controller.signal.throwIfAborted();
       let data = null;
       if (rawText) {
         try {

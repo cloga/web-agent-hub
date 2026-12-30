@@ -10,6 +10,7 @@ import {
 } from './werewolfBridge.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
 import { createSilentCamera } from './silentCamera.mjs';
+import { createVisionWatch } from './visionWatch.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
@@ -67,7 +68,7 @@ export function createGatewayDeviceSession({
     audioFocus, acquireDialogFocus, releaseDialogFocus,
     lastDiagnostics, telemetry, stopVoiceTurn,
     playback, listenMode, ambientGate, turnTrace,
-    uplink, getTtsProvider, networkAlert, speakDirect,
+    uplink, getTtsProvider, networkAlert, speakDirect, speak,
   } = audioRuntime;
   const {
     stopDeviceVad, stopContinuationWatch, resetContinuationState, abortDeviceAsr,
@@ -301,6 +302,29 @@ export function createGatewayDeviceSession({
     ...(options.neteaseFetchImpl ? { fetchImpl: options.neteaseFetchImpl } : {}),
     logger,
   });
+  const detector = homework.postureDetector;
+  const visionWatch = createVisionWatch({
+    camera: silentCamera, logger, analyzeVision: hubClient?.analyzeVision?.bind(hubClient),
+    detectPosture: detector?.available && typeof detector.analyzeFrame === 'function' ? async (jpeg, signal) => {
+      const { status, ok } = await detector.analyzeFrame(jpeg, { signal });
+      if (status === 'away') return 'away';
+      return ok && ['focused', 'slouching'].includes(status) ? 'present' : null;
+    } : null,
+    indicate: (device, enabled, remaining, probe, signal) => hardwareCtrl.setVisionWatchIndicator(device, enabled,
+      probe ? '视觉观察 · 清晰度测试' : `视觉观察中 · 剩余 ${Math.ceil(remaining / 60)} 分 · 可说停止观察`, signal),
+    onState: (state) => stage.updateVisionWatch?.(state),
+    getBoundSession: () => sessionRouter.getActiveSession().sessionId,
+    onSummary: async (report, opts, device, boundSession) => {
+      const jobs = [];
+      if (opts.speakSummary) jobs.push(speak({ text: report.spokenSummary, deviceId: device.id, skipStageSubtitle: true }));
+      if (opts.postTextSummary) {
+        if (typeof hubClient?.sendTurn !== 'function') throw new Error('Hub text summary unavailable');
+        jobs.push(hubClient.sendTurn(boundSession, { prompt: report.reportMarkdown, executionMode: 'no_tools' }));
+      }
+      const results = await Promise.all(jobs);
+      if (results.some((r) => r?.ok === false)) throw new Error('Vision Watch summary delivery failed');
+    },
+  });
   const musicPlayer = options.musicPlayer || createMusicPlayer({
     musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
     ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),
@@ -311,7 +335,7 @@ export function createGatewayDeviceSession({
 
   const relayHandoff = createRelayHandoffController({
     devices, rebootDevice: hardwareCtrl.dispatchRelayHandoffReboot,
-    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive(),
+    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive(),
     postTurnDelayMs: handoffPostTurnDelayMs, logger,
   });
 
@@ -497,6 +521,8 @@ export function createGatewayDeviceSession({
           else if (typeof payload?.enabled === 'boolean') stageControl({ action: payload.enabled ? 'camera_on' : 'camera_off' });
         } else if (msg?.type === 'stage.homework_control' && payload?.action) {
           void homework.controlHomework(payload).catch(() => {});
+        } else if (msg?.type === 'stage.vision_watch_stop') {
+          void visionWatch.control({ action: 'stop' });
         }
       });
       return;
@@ -506,6 +532,8 @@ export function createGatewayDeviceSession({
     if (rawPipelineMode && !pipelineModeOverride) { conn.close(1008, `Invalid pipelineMode; expected one of: ${PIPELINE_MODES.join(', ')}`); return; }
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
+    const replaced = devices.get(id);
+    if (replaced) { visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
       onReplyPlayback: (started) => { if (started) { stopContinuationWatch(device); playback.start(device); } else playback.stop(device); },
@@ -540,6 +568,7 @@ export function createGatewayDeviceSession({
       );
     });
     conn.on('close', (ev = {}) => {
+      visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;
       device.pendingReboot = null;
       const current = devices.get(id) === device;
@@ -607,7 +636,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic,
+    homework, musicPlayer, neteaseMusic, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

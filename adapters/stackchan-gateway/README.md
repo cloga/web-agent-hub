@@ -154,6 +154,25 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.homework_start` | Start Homework Companion Mode (`focusMinutes`, `breakMinutes`, `strictness`, `subject`) |
 | `robot.homework_status` | Read live Homework Companion state (phase, timer, stars, posture trend, reminders) |
 | `robot.homework_control` | Control active Homework Companion (`action`: `pause`, `resume`, `break`, `calibrate`, `stop`) |
+| `robot.vision_watch_start` | Explicitly start a bounded silent Vision Watch |
+| `robot.vision_watch_status` | Read progress, metrics, and the text timeline |
+| `robot.vision_watch_control` | `pause`, `resume`, `stop`, `report`, or a one-frame `probe` |
+
+## Scheduled Vision Watch
+
+Vision Watch never starts on boot or when someone opens Stage. Start it with `开始定时观察`, `观察10分钟`, or `每10秒观察5分钟`, the MCP `robot.vision_watch_start` tool, or `POST /control/vision-watch/start`. Use `暂停观察`, `继续观察`, `停止观察`, or `汇报观察结果` without waiting for an Agent. `/stage` shows a persistent status bar with a Stop button; the robot lights its magenta LED and shows a notice while sampling is enabled. Get status with `GET /control/vision-watch` and control it with `POST /control/vision-watch/control` and `{"action":"pause|resume|stop|report|probe"}` (choose one action). All HTTP control routes require control authorization.
+
+| Start option | Default and limit |
+| --- | --- |
+| `intervalSec`, `durationSec` | `10` (5–300 seconds), `600` (30–1800 seconds, including pauses) |
+| `quality`, `maxFrames` | `45` (15–60), `60` (up to 120 capture attempts) |
+| `maxVlmCalls`, `minChangeScore`, `vlmHeartbeatEvery` | `30` (0–60 attempts), `0.06` (0–1), `6` (1–120 frames) |
+| `goal`, `speakSummary`, `postTextSummary` | Empty (up to 200 characters), `true`, `false` |
+
+- `hybrid` (default) checks local JPEG fingerprints and can use the installed ONNX posture model. It sends the first frame, changed frames, and periodic confirmations to the configured Hub vision service, subject to the budget. `vlm` requests analysis of each sampled frame within the same bounds. `local_only` sends no frames to Hub and disallows posting a text report; voice output can still use the configured speech provider. Missing vision configuration or an exhausted Hub budget falls back to local recording.
+- Before starting, make sure everyone in view knows about the watch and agrees to it. Vision Watch uses only the firmware's silent camera stream; if it is unsupported it refuses to start instead of taking an audible photo. Frames are sampled in memory, never saved by Vision Watch or uploaded as chat attachments. Stage's independently enabled live camera can still display its own stream. Pausing, stopping, or disconnecting cancels capture and analysis and releases Vision Watch's interest without stopping other consumers.
+- The gateway keeps the latest text report in memory for 15 minutes. Opting in to `postTextSummary` writes only that text to the Hub session bound at start, where normal conversation retention applies. Use `speakSummary: false` to suppress the automatic spoken report. `/health` exposes counters and phase, not the timeline or goal.
+- A 0.3 MP camera at 1–2 metres generally cannot read small phone text. The report flags limited readability when most frames show an unreadable screen, including unchanged frames assigned to that segment. Local-only or failed analysis is not evidence that a screen was unreadable, and unreadable screens reveal nothing about the app or video. Use `{"action":"probe","mode":"local_only"}` to get JPEG dimensions, byte count and a coarse sharpness score when FFmpeg is installed; omit `mode` only if a single-frame Hub readability check is appropriate. For device-use information prefer built-in screen-time tools or intentional screen mirroring. For a wider scene needing more optical detail, use a separately managed high-resolution RTSP camera with visible monitoring and consent; this gateway does not ingest RTSP for Vision Watch.
 
 ## Device-only reboot
 

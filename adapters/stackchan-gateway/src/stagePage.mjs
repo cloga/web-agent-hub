@@ -30,6 +30,10 @@ export function renderStageHtml() {
       </div>
       <div class="topbar-right"><button id="camera-btn" class="topbar-btn" type="button">摄像头</button><span id="session-badge" class="pill-badge hidden"></span><span id="mode-badge" class="pill-badge">待机</span></div>
     </header>
+    <aside id="vision-watch-bar" class="vision-watch-bar hidden" aria-label="视觉观察">
+      <span id="vision-watch-status" role="status"></span>
+      <button id="vision-watch-stop" type="button" class="topbar-btn">停止观察</button>
+    </aside>
     <main id="stage-main" class="stage-main"></main>
     <footer id="subtitle-bar" class="stage-subtitle-bar hidden">
       <span id="subtitle-author" class="subtitle-author"></span>
@@ -94,6 +98,12 @@ html, body {
 }
 .topbar-btn:hover { border-color: var(--accent); color: var(--accent); }
 .topbar-btn.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: var(--accent); }
+.vision-watch-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
+  border: 1px solid var(--warn); border-radius: var(--radius); padding: 6px 12px;
+  background: var(--surface-strong); min-width: 0;
+}
+.vision-watch-bar span { min-width: 0; overflow-wrap: anywhere; }
 .conn-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
 .conn-dot.connected { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
 .conn-dot.offline { background: var(--muted); }
@@ -253,6 +263,7 @@ export function renderStageJs() {
   const cameraBtn = $('camera-btn'), modeBadge = $('mode-badge'), stageMain = $('stage-main'), subtitleBar = $('subtitle-bar');
   const subtitleAuthor = $('subtitle-author'), subtitleText = $('subtitle-text');
   const unlockOverlay = $('unlock-overlay'), unlockBtn = $('unlock-btn');
+  const watchBar = $('vision-watch-bar'), watchStatus = $('vision-watch-status'), watchStop = $('vision-watch-stop');
   const KIND_LABELS = {
     idle: '待机', subtitle: '实时字幕', video: '视频播放',
     image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌', camera: '实时摄像头', homework: '陪写作业',
@@ -295,6 +306,7 @@ export function renderStageJs() {
 
   function renderConnStatus() {
     const badge = renderStageWifiBadge(wifiBars, wifiRssi, wsConnected ? currentState.hardware : undefined);
+    renderVisionWatch();
     if (!wsConnected) {
       if (everOpened) setConnState('disconnected', '网关重连中...');
       else if (connectFailed) setConnState('disconnected', '网关未连接（需鉴权或离线）');
@@ -315,6 +327,7 @@ export function renderStageJs() {
 
   function updateClock() {
     if (wsConnected) renderConnStatus();
+    renderVisionWatch();
     if (hwTimerEl && currentState.kind === 'homework' && currentState.homework) {
       hwTimerEl.textContent = formatHomeworkClock(currentState.homework);
     }
@@ -323,6 +336,19 @@ export function renderStageJs() {
     const pad = (n) => String(n).padStart(2, '0');
     clockEl.textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
     dateEl.textContent = now.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+  }
+
+  function renderVisionWatch() {
+    const watch = currentState.visionWatch;
+    watchBar.classList.toggle('hidden', !watch);
+    if (!watch) return;
+    const minutes = Math.max(0, Math.ceil((Date.parse(watch.endAt) - Date.now()) / 60000));
+    const label = watch.phase === 'starting' ? '正在启用视觉观察'
+      : watch.phase === 'probing' ? '视觉观察 · 清晰度测试'
+      : watch.phase === 'paused' ? '视觉观察已暂停' : '视觉观察中 · 剩余约 ' + minutes + ' 分钟';
+    const text = label + ' · 随时可说停止观察';
+    if (watchStatus.textContent !== text) watchStatus.textContent = text;
+    watchStop.disabled = !wsConnected;
   }
 
   function sendHumanAction(text) {
@@ -640,6 +666,9 @@ ${renderStageHomeworkJs()}
       renderConnStatus();
       if (sameCamera) { renderTopbar(); updateCameraHud(); renderSubtitleBar(); }
       else renderMain();
+    } else if (msg.type === 'stage.vision_watch') {
+      currentState.visionWatch = msg.visionWatch;
+      renderVisionWatch();
     } else if (msg.type === 'stage.hardware') {
       const offlineNotice = getWerewolfOfflineNotice();
       if (msg.state) currentState = msg.state;
@@ -728,6 +757,9 @@ ${renderStageHomeworkJs()}
       }
     });
   }
+  watchStop.addEventListener('click', () => {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stage.vision_watch_stop' }));
+  });
 
   window.addEventListener('pagehide', teardownCameraFeed);
   window.setInterval(updateClock, 1000);
