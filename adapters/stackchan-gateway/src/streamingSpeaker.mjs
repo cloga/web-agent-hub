@@ -197,6 +197,7 @@ export function createStreamingSpeaker({
     startedTts = true;
     if (ttsStartAt === null) ttsStartAt = Date.now();
     // Send tts:start FIRST so firmware schedules SetDeviceState(Speaking) + ResetDecoder() before LVGL lock work.
+    device.onReplyPlayback?.(true);
     device.conn.sendJson(buildTtsState('start'));
     const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
     device.conn.sendJson(buildEmotionMessage(spokenEmotion));
@@ -210,6 +211,7 @@ export function createStreamingSpeaker({
     if (!startedTts || stoppedTts) return;
     stoppedTts = true;
     if (!isStaleEpoch() && device?.conn?.readyState === 'open') {
+      device.onReplyPlayback?.(false);
       device.conn.sendJson(buildTtsState('stop'));
     }
   }
@@ -704,7 +706,7 @@ export async function runStreamingTurnReply({
         streamingSpeaker.pushDelta(ev);
       },
       onTool: (ev) => {
-        if (isRealToolExecutionEvent(ev)) {
+        if (!signal?.aborted && isRealToolExecutionEvent(ev)) {
           const tc = finiteNonNeg(ev?.totalCount);
           if (tc !== null) observedToolCount = Math.max(observedToolCount, tc);
           else if (String(ev?.phase || '').trim().toLowerCase() === 'start') observedToolCount += 1;

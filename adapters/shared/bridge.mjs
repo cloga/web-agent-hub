@@ -2009,6 +2009,7 @@ export class WebAgentHubBridge {
       const isContinuationSuperseded = Boolean(fromHub && env.payload?.reason === 'continuation_merge');
       const active = env.turnId ? this.activeTurns.get(env.turnId) || this._preparingTurns.get(env.turnId) : null;
       if (active && typeof active.cancel === 'function') {
+        if ((isContinuationSuperseded || env.payload?.reason === 'voice_barge_in') && active.sessionId !== env.sessionId) return;
         const targetState = active.activityState || active;
         if (isContinuationSuperseded && targetState && !targetState.workOrderId) {
           targetState.steeredOut = true;

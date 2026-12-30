@@ -156,6 +156,16 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
   bash adapters/stackchan-gateway/scripts/install-posture-onnx.sh
   ```
 
+## Thinking continuation and voice interruption
+
+Before reply audio starts, sustained speech continues the current utterance. A firmware `listen:start` reassertion does not reset an open microphone. Only an audible cue can arm the cue-tail control-message guard, for at most 120 ms; it does not discard audio frames. During VAD-ended thinking on half-duplex firmware, use the existing visual thinking feedback rather than a cue that would mute the input.
+
+Speech alone can interrupt playback only on firmware that both advertises `features.stackchan_barge_in` and opens `listen` in `realtime` mode. For a test device, run **Build StackChan Firmware** with `enable_voice_barge_in=true` and `publish_release=false`. The opt-in enables device-side AEC on the StackChan speaker-reference channel and flushes the firmware decode/playback queues on `tts:stop` with `interrupt: true`. Existing firmware and unverified/no-AEC paths keep the wake-word/button or explicit `listen:start` fallback; RMS or packet length alone cannot safely identify playback echo on an open speaker.
+
+With device AEC, the gateway requires 360 ms of sustained decoded audio above its playback energy floor and also requires Silero agreement when configured. Failed decoding never falls back to packet sizes for interruption. The gateway stops old audio immediately, replays the new speech onset into a fresh utterance, and requests cancellation of the exact Hub turn in the same conversation. `/control/diagnostics` reports `bargeIns`, `lastBargeInStopMs` (receipt of first qualifying frame to stop command, not acoustic silence), `stopTurnRequests`, `stopTurnErrors`, `stopTurnFailureRate`, and `postCueSuppressed`.
+
+Before promoting this firmware, verify on an authorized test device: speak a continuation during thinking; interrupt a running DSH and Copilot response without a wake word; measure acoustic silence from speech onset (<1 s); confirm both exact-turn cancellations and preservation of the first word; run uninterrupted replies at typical and maximum volume to check for self-interrupts. Simulator evidence does not replace this test.
+
 ## Xiaozhi OTA Handshake (`GET`/`POST /xiaozhi/ota/`)
 
 Point `xiaozhi-esp32` / `m5stack/StackChan` firmware OTA config URL at `http://<lan-ip>:18790/xiaozhi/ota/`:

@@ -3,7 +3,7 @@ import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
-export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 4000;
+export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 120;
 const MAX_CACHE_ENTRIES = 12;
 
 export const THINKING_CUE_PHRASES = Object.freeze({
@@ -63,7 +63,7 @@ export function createThinkingCueController({
   const effectiveDelayMs = resolveDelayMs(delayMs);
   const parsedSuppress = Number(autoListenSuppressMs);
   const safeSuppressMs = Number.isFinite(parsedSuppress) && parsedSuppress >= 0
-    ? Math.round(parsedSuppress)
+    ? Math.min(DEFAULT_AUTO_LISTEN_SUPPRESS_MS, Math.round(parsedSuppress))
     : DEFAULT_AUTO_LISTEN_SUPPRESS_MS;
   const normalPhrases = normalizePhraseList(phrases?.normal, THINKING_CUE_PHRASES.normal);
   const toolPhrases = normalizePhraseList(phrases?.tool, THINKING_CUE_PHRASES.tool);
@@ -194,9 +194,10 @@ export function createThinkingCueController({
     isDeepOrTool = false,
     shouldCancel = null,
     onBeforeSpeak = null,
+    allowPlayback = true,
   } = {}) {
     const timerActive = isEnabled && effectiveDelayMs > 0;
-    if ((!timerActive && !isToolCueEnabled) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
+    if (!allowPlayback || (!timerActive && !isToolCueEnabled) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
       return {
         cancel() {},
         triggerToolCue() { return false; },
@@ -262,10 +263,6 @@ export function createThinkingCueController({
               sentStart = true;
               cueEpoch = (Number(device.audioEpoch) || 0) + 1;
               device.audioEpoch = cueEpoch;
-              if (safeSuppressMs > 0) {
-                const frameMs = Math.max(20, Number(device?.audioFrameDurationMs) || 60);
-                markPostCueAutoListenSuppress(safeSuppressMs + packets.length * frameMs + 500);
-              }
               device.conn.sendJson(buildTtsState('start'));
               device.conn.sendJson(buildTtsState('sentence_start', phrase));
               await sendDownlinkAudio(device, Buffer.alloc(0), {
@@ -291,7 +288,6 @@ export function createThinkingCueController({
             try { onBeforeSpeak?.(); } catch { /* ignore */ }
             device.conn.sendJson(buildTtsState('start'));
             device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
-            markPostCueAutoListenSuppress();
             device.conn.sendJson(buildTtsState('stop'));
             void warmPhrase(phrase, { device, volume });
           }

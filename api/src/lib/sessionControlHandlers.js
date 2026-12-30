@@ -44,44 +44,53 @@ const { sendToGroup } = require('./webPubSub');
 const { isPrimaryPhase } = require('./superMasterHandover');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 
-async function handleStopSession(request, { superMasterLease = false } = {}) {
+async function handleStopSession(request, { superMasterLease = false, stopBody } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
   const store = getStore();
   let member = authenticateMemberRequest(request);
-  const hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
+  let hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
   if (!member && !hostAuth) return { status: 401, jsonBody: { error: 'Unauthorized' } };
 
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
 
+  let body = stopBody;
+  if (!body) {
+    try { body = await request.json(); } catch { body = null; }
+    body ||= {};
+  }
+  const voiceStop = body.reason === 'voice_barge_in';
+  const cancelReason = body.reason === 'continuation_merge' ? 'continuation_merge' : '';
+  const requestedTurnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+  const scopedTurnId = voiceStop || cancelReason ? sanitizeId(requestedTurnId) : '';
+  const validScope = scopedTurnId && scopedTurnId === requestedTurnId;
+
   const { nodeMap } = await loadNodeAndHostMaps(store);
+  const memberAllowed = member && canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap);
+  if (!memberAllowed && !hostAuth && validScope) {
+    hostAuth = await authenticateHostRequestAsync(request, store);
+  }
   if (hostAuth) {
     const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
     if (!deviceAuth) {
       return { status: 403, jsonBody: { error: 'Forbidden' } };
     }
     member = deviceAuth.member;
-  } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  } else if (!memberAllowed) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
+  }
+  if ((voiceStop || cancelReason) && !validScope) {
+    return { status: 400, jsonBody: { error: 'Voice stop requires a valid turnId.' } };
   }
   const projectLead = isProjectCoordinator(session);
   if (projectLead && !await activeProjectForLead(store, session)) {
     return { status: 409, jsonBody: { error: 'This Project Lead phase is read-only.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
   }
   if ((projectLead || (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE)) && !superMasterLease) {
-    return withSuperMasterLease(store, sessionId, () => handleStopSession(request, { superMasterLease: true }));
+    return withSuperMasterLease(store, sessionId, () => handleStopSession(request, { superMasterLease: true, stopBody: body }));
   }
-
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
-  const cancelReason = body && body.reason === 'continuation_merge' ? 'continuation_merge' : '';
-  const scopedTurnId = cancelReason === 'continuation_merge' ? sanitizeId(body && body.turnId) : '';
 
   const { result: queueTurns } = await store.mutateSession(sessionId, (latest) => {
     const active = latest.queueActiveTurns || {};
@@ -217,7 +226,7 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   if (scopedTurnId) {
     if (typeof store.ackPendingTurn === 'function') {
       for (const { hostId, turnId } of pairs.values()) {
-        if (hostId && turnId) await store.ackPendingTurn(hostId, turnId).catch(() => {});
+        if (hostId && turnId && (!voiceStop || queueTurns?.[turnId])) await store.ackPendingTurn(hostId, turnId).catch(() => {});
       }
     }
   } else if (typeof store.deletePendingTurnsForSession === 'function') {
@@ -243,13 +252,16 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     }
   }
 
-  const cancelPayload = cancelReason ? { reason: cancelReason } : {};
+  const cancelPayload = voiceStop ? { reason: 'voice_barge_in' } : (cancelReason ? { reason: cancelReason } : {});
   for (const { hostId, turnId } of pairs.values()) {
     if (!hostId || !turnId) continue;
-    await sendToGroup({
+    const delivery = await sendToGroup({
       group: hostGroup(hostId),
       message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, { sessionId, turnId, hostId }),
-    }).catch(() => {});
+    }).catch(() => null);
+    if (voiceStop && !delivery?.sent) {
+      return { status: 503, jsonBody: { error: 'Voice stop could not reach the host.', code: 'VOICE_STOP_UNDELIVERED' } };
+    }
     cancelled.push({ hostId, turnId });
   }
 

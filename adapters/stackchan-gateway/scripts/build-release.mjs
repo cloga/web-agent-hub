@@ -43,6 +43,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/onnxPosture.mjs',
   'src/onnxVoiceprint.mjs',
   'src/pipelineMode.mjs',
+  'src/playbackBargeIn.mjs',
   'src/protocol.mjs',
   'src/sessionRouter.mjs',
   'src/smartSpeakerCommands.mjs',

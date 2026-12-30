@@ -238,6 +238,21 @@ test('WebAgentHubBridge treats trusted continuation_merge turn.cancel as steered
       payload: { prompt: '排队半句', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'owner', role: 'owner' } },
     }, { fromHub: true });
 
+    const active = bridge.activeTurns.get('t-run-1');
+    assert.ok(active, `${adapterType}: the running fixture must be live`);
+    const originalCancel = active.cancel;
+    let cancelCalls = 0;
+    active.cancel = () => { cancelCalls += 1; return originalCancel(); };
+    await bridge.handleEnvelope({
+      v: '1.0',
+      type: 'turn.cancel',
+      sessionId: 's-unrelated',
+      turnId: 't-run-1',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'voice_barge_in' },
+    }, { fromHub: true });
+    assert.equal(cancelCalls, 0, `${adapterType}: a voice stop cannot cancel a turn in another session`);
+
     await bridge.handleEnvelope({
       v: '1.0',
       type: 'turn.cancel',

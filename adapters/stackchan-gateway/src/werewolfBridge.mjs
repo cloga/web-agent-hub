@@ -373,9 +373,6 @@ export function createWerewolfController({
     for (let i = 0; i < queue.length; i += 1) {
       const item = queue[i];
       if (epoch !== bindEpoch || signal?.aborted) break;
-      for (const k of (Array.isArray(item.keys) ? item.keys : [item.key])) {
-        spokenKeys.add(k);
-      }
       const tts = prefetched && prefetched.index === i
         ? await prefetched.promise
         : await fetchItemTts(item, epoch, signal);
@@ -391,8 +388,9 @@ export function createWerewolfController({
       }
       if (typeof emoteMove === 'function') await Promise.resolve(emoteMove({ emotion: item.emotion, pan: item.pan, item })).catch(() => {});
       if (epoch !== bindEpoch || signal?.aborted) break;
+      let playback;
       if (typeof speakItem === 'function') {
-        await speakItem({
+        playback = await speakItem({
           text: item.text,
           voice: resolveNarrationVoice(item.voice),
           ...(effectiveTtsRate ? { rate: effectiveTtsRate } : {}),
@@ -404,6 +402,10 @@ export function createWerewolfController({
           postState,
           signal,
         });
+      }
+      if (epoch !== bindEpoch || (focusPaused && signal?.aborted && playback?.sentPackets === 0 && playback.spokenSentences === 0)) break;
+      for (const k of (Array.isArray(item.keys) ? item.keys : [item.key])) spokenKeys.add(k);
+      if (typeof speakItem === 'function') {
         spokeAny = true;
         if (i < queue.length - 1) await waitInterItemGap(epoch, signal);
       }

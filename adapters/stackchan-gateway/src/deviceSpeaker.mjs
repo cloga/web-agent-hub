@@ -497,6 +497,7 @@ export async function speakToDevice(
 
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   // Send tts:start FIRST so firmware enters Speaking + ResetDecoder() before LVGL lock contention.
+  device.onReplyPlayback?.(true);
   device.conn.sendJson(buildTtsState('start'));
   const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
   const startDelayPromise = startDelay.promise;
@@ -759,6 +760,7 @@ export async function speakToDevice(
     }
     startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
+    if (device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
   }
   const pacerStats = pacer.getStats?.() || {};
   return {
