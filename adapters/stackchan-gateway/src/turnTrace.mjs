@@ -116,10 +116,38 @@ export function isExplicitWakeOrDirectCall(transcript) {
  */
 export function createListenModeController({
   activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
+  onActiveExpire = null,
   nowImpl = Date.now,
 } = {}) {
-  const windowMs = Math.max(5_000, Math.min(600_000, Math.floor(Number(activeWindowMs) || DEFAULT_ACTIVE_WINDOW_MS)));
+  const windowMs = Math.max(50, Math.min(600_000, Math.floor(Number(activeWindowMs) || DEFAULT_ACTIVE_WINDOW_MS)));
   const states = new Map();
+  const expireTimers = new Map();
+
+  const clearExpireTimer = (key) => {
+    const t = expireTimers.get(key);
+    if (t) { clearTimeout(t); expireTimers.delete(key); }
+  };
+
+  const scheduleExpireTimer = (key, deviceId) => {
+    clearExpireTimer(key);
+    if (typeof onActiveExpire !== 'function') return;
+    const t = setTimeout(() => {
+      expireTimers.delete(key);
+      const st = states.get(key);
+      if (!st || st.mode !== 'active') return;
+      if (st.activeUntilMs > nowImpl()) {
+        scheduleExpireTimer(key, deviceId);
+        return;
+      }
+      st.mode = 'ambient';
+      st.activeUntilMs = 0;
+      st.quietUntilWake = false;
+      st.updatedAt = nowImpl();
+      try { onActiveExpire(deviceId); } catch { /* ignore */ }
+    }, windowMs);
+    t.unref?.();
+    expireTimers.set(key, t);
+  };
 
   const getOrCreate = (deviceId) => {
     const key = String(deviceId || 'default');
@@ -147,6 +175,7 @@ export function createListenModeController({
   }
 
   function enterActive(deviceId) {
+    const key = String(deviceId || 'default');
     const st = getOrCreate(deviceId);
     const now = nowImpl();
     st.mode = 'active';
@@ -154,10 +183,13 @@ export function createListenModeController({
     st.passiveReason = '';
     st.quietUntilWake = false;
     st.updatedAt = now;
+    scheduleExpireTimer(key, deviceId);
     return getState(deviceId);
   }
 
   function exitActive(deviceId) {
+    const key = String(deviceId || 'default');
+    clearExpireTimer(key);
     const st = getOrCreate(deviceId);
     if (st.mode === 'active') {
       st.mode = 'ambient';
@@ -170,6 +202,8 @@ export function createListenModeController({
   }
 
   function enterPassive(deviceId, reason = 'user_request', { quietUntilWake = false } = {}) {
+    const key = String(deviceId || 'default');
+    clearExpireTimer(key);
     const st = getOrCreate(deviceId);
     const now = nowImpl();
     st.mode = 'passive';
@@ -202,7 +236,11 @@ export function createListenModeController({
     enterQuietLock,
     markReplied: enterActive,
     shouldSkipAgentInPassive,
-    clearDevice: (deviceId) => states.delete(String(deviceId || 'default')),
+    clearDevice: (deviceId) => {
+      const key = String(deviceId || 'default');
+      clearExpireTimer(key);
+      states.delete(key);
+    },
   };
 }
 

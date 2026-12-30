@@ -471,3 +471,96 @@ test('silent & passive visual cues show distinct LED states, zero-audio screen b
   assert.equal(formatSilentStatusSummary({ kind: 'ambient_drop', reason: 'family_third_person', listenState: 'ambient' }).bubble, '本地跳过 · 家人/旁人闲聊');
   assert.equal(formatSilentStatusSummary({ kind: 'ambient_drop', reason: 'filler_interjection', listenState: 'ambient' }).bubble, '本地跳过 · 短语气词');
 });
+
+test('createListenModeController fires onActiveExpire timer when active window elapses and cancels on clear/passive', async () => {
+  const expired = [];
+  const ctrl = createListenModeController({
+    activeWindowMs: 60,
+    onActiveExpire: (devId) => expired.push(devId),
+  });
+  ctrl.enterActive('dev-exp');
+  assert.equal(ctrl.getState('dev-exp').mode, 'active');
+  await new Promise((r) => setTimeout(r, 110));
+  assert.deepEqual(expired, ['dev-exp']);
+  assert.equal(ctrl.getState('dev-exp').mode, 'ambient');
+
+  // Entering passive before expiry cancels pending timer
+  ctrl.enterActive('dev-cancel');
+  ctrl.enterPassive('dev-cancel', 'quiet_lock');
+  await new Promise((r) => setTimeout(r, 110));
+  assert.deepEqual(expired, ['dev-exp']);
+});
+
+test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbind on repeated 401/403/404', async () => {
+  // 1. Natural & wake-word prefixed exit commands match Layer-1 stop
+  assert.equal(parseLayer1VoiceCommand('小智，退出狼人杀', { werewolfActive: true }).action, 'stop');
+  assert.equal(parseLayer1VoiceCommand('不玩狼人杀', { werewolfActive: true }).action, 'stop');
+  assert.equal(parseLayer1VoiceCommand('不玩了', { werewolfActive: true }).action, 'stop');
+  assert.equal(parseLayer1VoiceCommand('别玩了', { werewolfActive: true }).action, 'stop');
+  assert.equal(parseLayer1VoiceCommand('不玩了', { werewolfActive: false }).matched, false);
+
+  // 2. gatewayAsrTurnHandler lets Layer-1 exit preempt werewolf.handleVoiceInput even when isHumanTurn=true
+  let unbound = 0;
+  let wwHandleCalls = 0;
+  const handler = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+    resumeAutoListening: () => {}, startContinuationWatch: () => {}, stopContinuationWatch: () => {},
+    resetContinuationState: () => {}, computePreSttMergePlan: () => ({ savedPrefix: '' }),
+    resumeContinuationListening: () => {}, schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { textToSpeech: async () => Buffer.alloc(0) },
+    audioCodec: {}, audioFrontend: {}, asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
+    thinkingCue: null, networkAlert: null, speakerProfiles: null, speakerGaze: null,
+    listenMode: createListenModeController(), turnTrace: createTurnTraceStore(),
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }), getComputeBinding: () => ({ hostId: 'h1' }) },
+    hubClient: {},
+    werewolf: {
+      isActive: () => true,
+      getState: () => ({ active: true, isHumanTurn: true }),
+      handleVoiceInput: async () => { wwHandleCalls += 1; return { ok: true }; },
+    },
+    unbindWerewolf: () => { unbound += 1; },
+    homework: null, clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
+    speakToDevice: async () => ({ sentPackets: 1 }),
+    recordFiltered: () => {}, lastDiagnostics: {},
+    telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const dev = { id: 'dev-ww', mode: 'auto', listening: true, audioChunks: [], audioBytes: 0, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
+  await handler(dev, { vadReason: 'silence', text: '小智，不玩狼人杀' });
+  assert.equal(unbound, 1, 'Layer-1 werewolf stop must unbind even during isHumanTurn');
+  assert.equal(wwHandleCalls, 0, 'werewolf.handleVoiceInput must not swallow Layer-1 exit command');
+
+  // 3. werewolfBridge auto-unbinds after 3 consecutive 401/403/404 fatal API errors
+  const { createWerewolfController } = await import('../src/werewolfBridge.mjs');
+  let getCalls = 0;
+  const ctrl = createWerewolfController({
+    werewolfClient: {
+      getGame: async () => {
+        getCalls += 1;
+        if (getCalls === 1) return { id: 'gm_test_1', phase: 'day_discussion', round: 1, isHumanTurn: false, players: [], messages: [] };
+        throw new Error('Werewolf API GET /api/games/gm_test_1 failed (401): Unauthorized');
+      },
+      stepGame: async () => ({ stepped: false }),
+    },
+    speak: async () => {},
+    pollIntervalMs: 60_000,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  await ctrl.bindGame('gm_test_1', { autoStep: false, seedExisting: true });
+  assert.equal(ctrl.isActive(), true);
+  await ctrl.tick();
+  await ctrl.tick();
+  assert.equal(ctrl.isActive(), true);
+  await ctrl.tick();
+  assert.equal(ctrl.isActive(), false, 'must auto-unbind after 3 consecutive 401 errors');
+});

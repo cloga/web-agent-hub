@@ -224,7 +224,9 @@ export function createWerewolfController({
   let focusPaused = false;
   let userPaused = false;
   let pendingTick = false;
+  let consecutiveFatalTicks = 0;
   let opChain = Promise.resolve();
+  const isFatalGameErr = (err) => /\b(?:401|403|404)\b/.test(String(err?.message || err || ''));
   const gapMs = Math.max(0, Number(interItemGapMs) || 0);
   const effectiveTtsRate = String(ttsRate || '').trim();
 
@@ -528,7 +530,7 @@ export function createWerewolfController({
     if (narrationAbort) { narrationAbort.abort(); narrationAbort = null; }
     if (bindAbort) { bindAbort.abort(); bindAbort = null; }
     boundGameId = ''; latestGame = null; spokenKeys = new Set(); promptedTurnKey = ''; hubTtsDisabled = false; ticking = false;
-    focusPaused = false; userPaused = false;
+    focusPaused = false; userPaused = false; consecutiveFatalTicks = 0;
     if (previousGameId) notifyState('idle');
     return { ok: true, previousGameId };
   }
@@ -545,6 +547,7 @@ export function createWerewolfController({
       const gameSignal = bindAbort?.signal || null;
       try {
         const game = await werewolfClient.getGame(boundGameId, { signal: gameSignal });
+        consecutiveFatalTicks = 0;
         if (epoch !== bindEpoch || gameSignal?.aborted) return;
         const firstUpdate = await applyGameUpdate(game, epoch);
         if (epoch !== bindEpoch || gameSignal?.aborted || userPaused || (!focusPaused && firstUpdate?.aborted)) return;
@@ -555,7 +558,17 @@ export function createWerewolfController({
           await applyGameUpdate(stepRes?.game, epoch);
         }
       } catch (err) {
-        if (epoch === bindEpoch && !gameSignal?.aborted) logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
+        if (epoch === bindEpoch && !gameSignal?.aborted) {
+          logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
+          if (isFatalGameErr(err)) {
+            consecutiveFatalTicks += 1;
+            if (consecutiveFatalTicks >= 3) {
+              logger?.warn?.(`[werewolfBridge] auto-unbinding ${boundGameId} after ${consecutiveFatalTicks} fatal API errors`);
+              unbindGame();
+              return;
+            }
+          }
+        }
       } finally {
         if (epoch === bindEpoch) {
           ticking = false;
@@ -614,8 +627,8 @@ export function createWerewolfController({
 
   async function handleVoiceInput(transcript) {
     if (!boundGameId) return { ok: false, handled: false, error: 'No werewolf game is bound.' };
-    const clean = String(transcript || '').trim();
-    if (/^(?:退出|结束|停止|关闭)\s*(?:狼人杀|游戏|播报)/i.test(clean)) {
+    const clean = String(transcript || '').trim().replace(/^(?:小智|栈酱|stack\s*chan|小机器人|机器人)[，,。！？!\s]*/iu, '').trim();
+    if (/^(?:请|帮我)?(?:(?:退出|结束|停止|关闭|不玩|别玩|不想玩)\s*(?:狼人杀|游戏|播报|模式)(?:了)?|退出|不玩了|别玩了|不想玩了)[呀啊吧哦啦。！？!?.]*$/iu.test(clean)) {
       unbindGame();
       await emitCue('已退出狼人杀模式。', 'neutral', 0);
       return { ok: true, handled: true, unbound: true };
