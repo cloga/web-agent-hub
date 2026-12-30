@@ -65,6 +65,15 @@ test('stackchan standalone upgradeHealth tracker supports full staged lifecycle,
   assert.equal(rbSnap.committedAt, null);
   assert.ok(rbSnap.restoredAt);
 
+  // Regression (Round 2 Blocker 3): isReadyForActivation rejects apply/deferred and empty targetSha when toSha is set
+  const guardTracker = createUpgradeHealthTracker({ statePath: path.join(tmpDir, 'guard.json') });
+  guardTracker.beginAttempt({ fromVersion: '0.3.1', toVersion: '0.3.2', toSha: 'd'.repeat(64), stage: 'apply' });
+  assert.equal(guardTracker.isReadyForActivation(''), false, 'empty targetSha must never bypass non-empty toSha');
+  assert.equal(guardTracker.isReadyForActivation('d'.repeat(64)), true);
+  guardTracker.recordStage('apply', 'deferred', { errorCode: 'BUSY_DEFERRED' });
+  assert.equal(guardTracker.isReadyForActivation('d'.repeat(64)), false, 'deferred apply must not be ready for activation');
+  assert.equal(guardTracker.isReadyForActivation(''), false);
+
   // hubDeviceSync.buildUpdateStatusSnapshot preserves sanitized upgradeHealth (P1 #3)
   const synced = buildUpdateStatusSnapshot({
     state: 'updated',
@@ -74,4 +83,47 @@ test('stackchan standalone upgradeHealth tracker supports full staged lifecycle,
   assert.equal(synced.upgradeHealth.stage, 'commit');
   assert.equal(synced.upgradeHealth.outcome, 'committed');
   assert.equal(synced.upgradeHealth.secretField, undefined);
+});
+
+test('non-rolling StackChan supervisor pushes pre-swap verify/stage failures over IPC to live child (Round 2 Blocker 1)', async (t) => {
+  const { EventEmitter } = await import('node:events');
+  const { createGatewaySupervisor } = await import('../src/supervisor.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-sc-nonrolling-ipc-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const ipcMessages = [];
+  const fakeChild = new EventEmitter();
+  fakeChild.connected = true;
+  fakeChild.exitCode = null;
+  fakeChild.signalCode = null;
+  fakeChild.send = (msg, cb) => { ipcMessages.push(msg); cb?.(null); };
+  fakeChild.kill = () => { fakeChild.connected = false; fakeChild.exitCode = 0; fakeChild.emit('exit', 0, null); };
+
+  const sup = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: tmpDir,
+    stateDir: path.join(tmpDir, 'state'),
+    currentVersion: '0.3.1',
+    currentSha: 'a'.repeat(64),
+    pollIntervalMs: 0,
+    initialCheckDelayMs: 0,
+    rollingProxy: false,
+    spawnImpl: () => fakeChild,
+    fetchImpl: async (url) => {
+      if (url.includes('manifest.json')) {
+        return { ok: true, status: 200, async json() { return { version: '0.3.2', sha256: 'b'.repeat(64), bundleUrl: 'bundle.bin' }; } };
+      }
+      return { ok: true, status: 200, async arrayBuffer() { return Buffer.from('corrupt-bundle-bytes'); } };
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  t.after(() => sup.stop());
+
+  sup.start();
+  const res = await sup.checkForUpdate();
+  assert.equal(res.ok, false);
+  const pushed = ipcMessages.find((m) => m?.type === 'rolling_state' && m?.updateStatus?.upgradeHealth?.errorCode === 'SHA_MISMATCH');
+  assert.ok(pushed, 'non-rolling pre-swap SHA_MISMATCH failure must be pushed over IPC to live child');
+  assert.equal(pushed.updateStatus.upgradeHealth.stage, 'verify');
+  assert.equal(pushed.updateStatus.upgradeHealth.outcome, 'failed');
 });

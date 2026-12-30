@@ -363,7 +363,7 @@ function emitPrometheusHistogram(lines, metricName, help, hist) {
   lines.push(`${metricName}_count ${cumulative}`);
 }
 
-function formatPrometheusMetrics({ ringSnapshot, hosts = [] } = {}) {
+function formatPrometheusMetrics({ ringSnapshot, hosts = [], devices = [] } = {}) {
   const lines = [];
   const snap = ringSnapshot || createRuntimeMetricsRing().snapshot();
 
@@ -418,6 +418,13 @@ function formatPrometheusMetrics({ ringSnapshot, hosts = [] } = {}) {
       const k = `${adapter}|${uh.stage}|${uh.outcome}`;
       upgradeStageCounts.set(k, (upgradeStageCounts.get(k) || 0) + 1);
     }
+  }
+  for (const device of Array.isArray(devices) ? devices : []) {
+    const uh = sanitizeUpgradeHealth(device?.upgradeHealth || device?.updateStatus?.upgradeHealth);
+    if (!uh) continue;
+    const adapter = normalizeAdapterLabel(device?.adapterType);
+    const k = `${adapter}|${uh.stage}|${uh.outcome}`;
+    upgradeStageCounts.set(k, (upgradeStageCounts.get(k) || 0) + 1);
   }
 
   lines.push('# HELP wah_hosts_total Registered hosts by adapter type.');

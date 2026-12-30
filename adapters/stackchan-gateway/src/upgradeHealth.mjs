@@ -285,8 +285,9 @@ export function createUpgradeHealthTracker({ statePath = '', now = Date.now } = 
   const ACTIVATION_STAGES = new Set(['apply', 'handoff', 'activate', 'health']);
   function isReadyForActivation(targetSha = '') {
     if (!hasPendingAttempt() || !ACTIVATION_STAGES.has(state.stage)) return false;
+    if (state.outcome !== 'in_progress' && state.outcome !== 'succeeded') return false;
     const targetPrefix = cleanSha(targetSha);
-    if (state.toSha && targetPrefix && state.toSha !== targetPrefix) return false;
+    if (state.toSha && state.toSha !== targetPrefix) return false;
     return true;
   }
 

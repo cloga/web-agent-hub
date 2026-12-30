@@ -586,7 +586,7 @@ export function createGatewaySupervisor({
         }
         if (retirement.hasChild() && oldHasHw) {
           if (!retirement.isExpired()) {
-            await abortStandby();
+            await abortStandby(); upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' }); syncStatus({});
             return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
           }
           await retirement.retireNow();
@@ -616,7 +616,7 @@ export function createGatewaySupervisor({
           return { ok: true, updated: false, deferred: true, reason: 'deferred_busy', busyReasons: ['ota_download'] };
         }
         if (retirement.hasChild() && !retirement.isExpired() && getPortHardwareCount(oldPort) > 0) {
-          await abortStandby();
+          await abortStandby(); upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' }); syncStatus({});
           return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
         }
 
@@ -662,7 +662,7 @@ export function createGatewaySupervisor({
       return { ok: false, updated: false, error: message };
     } finally {
       checking = false;
-      if (useRollingProxy && child && !stopping) publishRollingState();
+      if (child && !stopping) { if (useRollingProxy) publishRollingState(); else pushStatusToChild(); }
     }
   }
 

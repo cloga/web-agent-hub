@@ -451,7 +451,8 @@ test('End-to-end Hub heartbeat -> /api/hosts/telemetry -> /api/fleet/health -> O
   assert.equal(nbSummary.histograms.firstDown.count, 1, 'omitted bootId must not double-count firstDown');
   assert.equal(nbSummary.totals.wsReconnects, 1, 'omitted bootId must not double-count wsReconnects');
 
-  // 7. Regression (P1 #3): StackChan device heartbeat preserves updateStatus.upgradeHealth & feeds ring under adapter="stackchan"
+  // 7. Regression (P1 #3 + Round 2 Blocker 2): StackChan device heartbeat preserves updateStatus.upgradeHealth,
+  // feeds ring under adapter="stackchan", AND appears in /api/fleet/metrics JSON rollup + Prometheus live gauge
   const { handlePostDeviceHeartbeat } = require('../src/functions/devices');
   const devHbRes = await handlePostDeviceHeartbeat(makeReq({
     headers: { 'x-hub-host-token': 'tok-cop', 'x-hub-host-id': 'h-cop' },
@@ -460,24 +461,40 @@ test('End-to-end Hub heartbeat -> /api/hosts/telemetry -> /api/fleet/health -> O
       displayName: 'StackChan GW',
       kind: 'stackchan',
       updateStatus: {
-        state: 'updated',
+        state: 'error',
         currentSha: 'c'.repeat(64),
         upgradeHealth: {
           attemptId: 'upg_sc_1',
           fromVersion: '0.3.1',
           toVersion: '0.3.2',
-          stage: 'commit',
-          outcome: 'committed',
-          committedAt: new Date().toISOString(),
+          stage: 'stage',
+          outcome: 'blocked',
+          errorCode: 'EACCES',
         },
       },
     },
   }));
   assert.equal(devHbRes.status, 200);
-  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.stage, 'commit');
-  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.outcome, 'committed');
-  const promAfterSc = formatPrometheusMetrics({ ringSnapshot: getHubRuntimeMetricsRing().snapshot() });
-  assert.match(promAfterSc, /wah_upgrade_stage_transitions_total\{adapter="stackchan",stage="commit",outcome="committed",error_code="NONE"\} 1/);
+  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.stage, 'stage');
+  assert.equal(devHbRes.jsonBody.device.updateStatus.upgradeHealth.outcome, 'blocked');
+
+  const fleetJsonWithSc = await handleFleetMetrics(makeReq({
+    headers: { cookie: ownerCookie },
+    url: 'https://hub.example.test/api/fleet/metrics',
+  }));
+  assert.equal(fleetJsonWithSc.status, 200);
+  assert.equal(fleetJsonWithSc.jsonBody.upgradeHealth.blocked, 2, 'must include both DSH host and StackChan device blocked states');
+  assert.equal(fleetJsonWithSc.jsonBody.upgradeHealth.byStage.stage, 1);
+
+  const fleetPromWithSc = await handleFleetMetrics(makeReq({
+    headers: { cookie: ownerCookie },
+    query: { format: 'prometheus' },
+    url: 'https://hub.example.test/api/fleet/metrics',
+  }));
+  assert.equal(fleetPromWithSc.status, 200);
+  assert.match(fleetPromWithSc.body, /wah_upgrade_stage_transitions_total\{adapter="stackchan",stage="stage",outcome="blocked",error_code="EACCES"\} 1/);
+  assert.match(fleetPromWithSc.body, /wah_hosts_upgrade_in_stage\{adapter="stackchan",stage="stage",outcome="blocked"\} 1/);
+  assert.equal(fleetPromWithSc.body.includes('sc-gw-1'), false, 'deviceId must never leak into Prometheus text');
 });
 
 test('WebAgentHubBridge captures wopened/firstDown histograms on WS lifecycle and emits transportMetrics in heartbeat', async (t) => {

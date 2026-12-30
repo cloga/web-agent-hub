@@ -6,6 +6,7 @@ const { ROLES } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { sanitizeAdapterType } = require('../lib/cloudAgentSanitizers');
 const { isHostOnline } = require('../lib/hostCapacity');
+const { listDevices } = require('../lib/deviceRegistry');
 const { sanitizeUpgradeHealth, summarizeFleetUpgradeHealth } = require('../lib/upgradeHealth');
 const { getHubRuntimeMetricsRing, formatPrometheusMetrics } = require('../lib/runtimeMetricsRing');
 
@@ -42,10 +43,12 @@ async function handleFleetMetrics(request, _context, { env = process.env, store,
   const resolvedStore = store || getStore(env);
   let heartbeats = [];
   let agentNodes = [];
+  let rawDevices = [];
   try {
-    [heartbeats, agentNodes] = await Promise.all([
+    [heartbeats, agentNodes, rawDevices] = await Promise.all([
       resolvedStore.listHosts(),
       typeof resolvedStore.listAgentNodes === 'function' ? resolvedStore.listAgentNodes() : [],
+      typeof resolvedStore.getDeviceRegistry === 'function' ? listDevices(resolvedStore, { now: nowMs }) : [],
     ]);
   } catch {
     return {
@@ -69,6 +72,17 @@ async function handleFleetMetrics(request, _context, { env = process.env, store,
     };
   });
 
+  const hostsWithUpgrade = new Set(liveHosts.filter((h) => h.upgradeHealth).map((h) => `${h.adapterType}|${h.hostId}`));
+  const liveUpgradeDevices = (Array.isArray(rawDevices) ? rawDevices : [])
+    .map((d) => ({
+      hostId: d?.hostId || '',
+      adapterType: d?.kind === 'camera' ? 'camera' : 'stackchan-gateway',
+      online: Boolean(d?.online),
+      upgradeHealth: sanitizeUpgradeHealth(d?.updateStatus?.upgradeHealth),
+    }))
+    .filter((d) => d.upgradeHealth && !hostsWithUpgrade.has(`${d.adapterType}|${d.hostId}`))
+    .map(({ adapterType, online, upgradeHealth }) => ({ adapterType, online, upgradeHealth }));
+
   const ringSnapshot = getHubRuntimeMetricsRing().snapshot(nowMs);
   if (wantsPrometheus(request)) {
     return {
@@ -77,15 +91,14 @@ async function handleFleetMetrics(request, _context, { env = process.env, store,
         ...NO_STORE_HEADERS,
         'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
       },
-      body: formatPrometheusMetrics({ ringSnapshot, hosts: liveHosts }),
+      body: formatPrometheusMetrics({ ringSnapshot, hosts: liveHosts, devices: liveUpgradeDevices }),
     };
   }
 
-  const upgradeHealth = summarizeFleetUpgradeHealth(liveHosts.map(({ adapterType, online, upgradeHealth: uh }) => ({
-    adapterType,
-    online,
-    upgradeHealth: uh,
-  })));
+  const upgradeHealth = summarizeFleetUpgradeHealth([
+    ...liveHosts.map(({ adapterType, online, upgradeHealth: uh }) => ({ adapterType, online, upgradeHealth: uh })),
+    ...liveUpgradeDevices,
+  ]);
 
   return {
     status: 200,
