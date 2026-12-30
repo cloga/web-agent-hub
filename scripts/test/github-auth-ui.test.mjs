@@ -2540,7 +2540,52 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
         await popover.getByText('狼人杀第 3 轮', { exact: true }).waitFor();
         await popover.getByText('语音口令清单（7 项本地快指令 + 自然语言）', { exact: true }).waitFor();
+        await popover.getByText('语音链路：ASR Azure（待对话） · TTS Azure（待对话）', { exact: true }).waitFor();
 
+        // Non-clobbering diagnostic error banner renders both ASR and TTS errors cleanly
+        const diagAlert = popover.locator('.dc-diag-alert[data-device-diagnostics="dell-7400"]');
+        await diagAlert.waitFor({ state: 'visible' });
+        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('ASR 识别', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('火山豆包实时语音识别鉴权未通过', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('请前往「设置 → 云能力密钥」检查火山豆包 API Key', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('TTS 播报', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('Azure 语音合成密钥已失效', { exact: true }).waitFor();
+        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('请前往「设置 → 云能力密钥」重新配置', { exact: true }).waitFor();
+
+        // 4-tab bar renders on StackChan card; default 'quick' tab has speed preset, safe volume stepper, quick actions, and cheat sheet
+        const tabBar = popover.locator('[data-device-tab-bar="dell-7400"]');
+        await tabBar.waitFor({ state: 'visible' });
+        const stageLink = popover.getByRole('link', { name: '副屏', exact: true });
+        assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
+        assert.equal(await stageLink.getAttribute('rel'), 'noopener noreferrer');
+
+        const fastPresetBtn = popover.locator('[data-device-speed-preset-btn="fast"]');
+        const balancedPresetBtn = popover.locator('[data-device-speed-preset-btn="balanced"]');
+        const deepPresetBtn = popover.locator('[data-device-speed-preset-btn="deep"]');
+        await fastPresetBtn.waitFor({ state: 'visible' });
+        await balancedPresetBtn.waitFor({ state: 'visible' });
+        await deepPresetBtn.waitFor({ state: 'visible' });
+        assert.equal(await fastPresetBtn.textContent(), '⚡ 快速');
+        assert.equal(await balancedPresetBtn.textContent(), '⚖️ 均衡');
+        assert.equal(await deepPresetBtn.textContent(), '🧠 深入思考');
+
+        // Touch-safe volume stepper: no accidental range slider, explicit -/+/静音 controls
+        assert.equal(await popover.locator('[data-device-volume-slider]').count(), 0);
+        await popover.locator('[data-device-volume-control]').waitFor({ state: 'visible' });
+        await popover.locator('[data-device-volume-dec]').click();
+        await popover.getByText('已下发音量调整 (65%)', { exact: true }).waitFor();
+
+        // Expand voice command cheat sheet and verify its open state survives background refresh()
+        const cheat = popover.locator('[data-voice-command-cheat-sheet]');
+        assert.equal(await cheat.count(), 1);
+        await cheat.locator('summary').click();
+        await cheat.getByText('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', { exact: true }).waitFor();
+        await cheat.getByText('新开对话', { exact: true }).waitFor();
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await cheat.evaluate((el) => el.open), true, `${width}px cheat sheet open state must survive refresh`);
+
+        // Switch to 'config' (大脑与语音) tab
+        await tabBar.locator('[data-device-tab="config"]').click();
         const asrSelect = popover.locator('[data-device-asr-select]');
         await asrSelect.waitFor({ state: 'visible' });
         const relayHostOptionTexts = await popover.locator('[data-device-relay-host-select]').evaluate((el) => [...el.options].map((opt) => ({ value: opt.value, text: opt.textContent })));
@@ -2559,17 +2604,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(asrOptMeta.find((o) => o.value === 'azure')?.text, 'Azure 语音识别');
         const initialVoiceTexts = await popover.locator('[data-device-voice-select]').evaluate((el) => [...el.options].map((opt) => opt.textContent));
         assert.equal(initialVoiceTexts.some((t) => t.includes('自动容灾')), false);
-        await popover.getByText('语音链路：ASR Azure（待对话） · TTS Azure（待对话）', { exact: true }).waitFor();
-
-        // Non-clobbering diagnostic error banner renders both ASR and TTS errors cleanly
-        const diagAlert = popover.locator('.dc-diag-alert[data-device-diagnostics="dell-7400"]');
-        await diagAlert.waitFor({ state: 'visible' });
-        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('ASR 识别', { exact: true }).waitFor();
-        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('火山豆包实时语音识别鉴权未通过', { exact: true }).waitFor();
-        await diagAlert.locator('[data-diag-stage="lastSttError"]').getByText('请前往「设置 → 云能力密钥」检查火山豆包 API Key', { exact: true }).waitFor();
-        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('TTS 播报', { exact: true }).waitFor();
-        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('Azure 语音合成密钥已失效', { exact: true }).waitFor();
-        await diagAlert.locator('[data-diag-stage="lastTtsError"]').getByText('请前往「设置 → 云能力密钥」重新配置', { exact: true }).waitFor();
 
         const sessionSelect = popover.locator('[data-device-session-select]');
         await sessionSelect.waitFor({ state: 'visible' });
@@ -2578,29 +2612,15 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.ok(sessionValues.includes('s_chief_1'));
         assert.equal(sessionValues.includes('wo_noise'), false);
 
-        const stageLink = popover.getByRole('link', { name: '副屏', exact: true });
-        assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
-        assert.equal(await stageLink.getAttribute('rel'), 'noopener noreferrer');
-
-        const fastPresetBtn = popover.locator('[data-device-speed-preset-btn="fast"]');
-        const balancedPresetBtn = popover.locator('[data-device-speed-preset-btn="balanced"]');
-        const deepPresetBtn = popover.locator('[data-device-speed-preset-btn="deep"]');
-        await fastPresetBtn.waitFor({ state: 'visible' });
-        await balancedPresetBtn.waitFor({ state: 'visible' });
-        await deepPresetBtn.waitFor({ state: 'visible' });
-        assert.equal(await fastPresetBtn.textContent(), '⚡ 快速');
-        assert.equal(await balancedPresetBtn.textContent(), '⚖️ 均衡');
-        assert.equal(await deepPresetBtn.textContent(), '🧠 深入思考');
-
         const layoutOk = await popover.evaluate((el) => {
           const rect = el.getBoundingClientRect();
-          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select, .dc-preset-btn')].every((ctrl) => {
+          const controlsOk = [...el.querySelectorAll('.device-action-btn, .device-select, .dc-preset-btn, .dc-tab-btn')].every((ctrl) => {
             const r = ctrl.getBoundingClientRect();
             return r.height >= 30 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
           });
           const labelsOk = [...el.querySelectorAll('.device-config-row')].every((row) => {
             const lbl = row.querySelector('.device-config-label');
-            const ctrl = row.querySelector('.device-select, .device-volume-slider, .dc-preset-group');
+            const ctrl = row.querySelector('.device-select, .device-volume-slider, .dc-preset-group, .dc-vol-group');
             if (!lbl || !ctrl) return true;
             return lbl.scrollWidth <= lbl.clientWidth + 1 && lbl.getBoundingClientRect().right <= ctrl.getBoundingClientRect().left + 0.5;
           });
@@ -2645,13 +2665,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已下发音调调整 (+3st)', { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px speed/pitch sliders overflow`);
 
-        await popover.locator('[data-device-volume-slider]').evaluate((el) => {
-          el.value = '45';
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        });
-        await popover.getByText('已下发音量调整 (45%)', { exact: true }).waitFor();
-
         const computeOptionLabels = await popover.locator('[data-device-compute-select]').evaluate((el) => [...el.options].map((opt) => opt.textContent));
         assert.ok(computeOptionLabels.some((t) => t.includes('Home DSH (DSH · Linux · 在线)')));
         assert.ok(computeOptionLabels.some((t) => t.includes('Work Copilot (Copilot · Windows · 在线)')));
@@ -2659,22 +2672,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const applyFooterPos = await popover.evaluate((el) => {
           const sessionSelect = el.querySelector('[data-device-session-select]');
           const sessionRow = sessionSelect?.closest('.device-config-row');
-          const volSlider = el.querySelector('[data-device-volume-slider]');
+          const pitchSlider = el.querySelector('[data-device-pitch-slider]');
           const footer = el.querySelector('[data-device-config-footer]');
           const applyBtn = footer?.querySelector('[data-device-apply-config-btn]');
-          const actions = el.querySelector('.device-actions');
-          if (!sessionRow || !volSlider || !footer || !applyBtn || !actions) return null;
+          if (!sessionRow || !pitchSlider || !footer || !applyBtn) return null;
           return {
             applyInsideSessionRow: Boolean(sessionRow.querySelector('[data-device-apply-config-btn]')),
-            footerBelowVolume: footer.getBoundingClientRect().top >= volSlider.getBoundingClientRect().bottom - 1,
-            footerAboveActions: footer.getBoundingClientRect().bottom <= actions.getBoundingClientRect().top + 1,
+            footerBelowPitch: footer.getBoundingClientRect().top >= pitchSlider.getBoundingClientRect().bottom - 1,
           };
         });
         assert.deepEqual(applyFooterPos, {
           applyInsideSessionRow: false,
-          footerBelowVolume: true,
-          footerAboveActions: true,
-        }, `应用配置 must sit in the full-form footer below volume and above actions at ${width}px`);
+          footerBelowPitch: true,
+        }, `应用配置 must sit in the full-form footer below pitch in config tab at ${width}px`);
 
         await popover.locator('[data-device-compute-select]').selectOption('home-dsh');
         await popover.locator('[data-device-config-footer-hint].is-dirty').getByText('有未应用的算力配置更改', { exact: true }).waitFor();
@@ -2688,16 +2698,27 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
         assert.equal(await popover.locator('[data-device-config-footer-hint].is-dirty').count(), 0);
 
+        // Switch back to 'quick' tab for speed preset + bind_session
+        await tabBar.locator('[data-device-tab="quick"]').click();
         await popover.locator('[data-device-speed-preset-btn="fast"]').click();
         await popover.getByText('已切换为⚡ 快速模式', { exact: true }).waitFor();
         assert.equal(await popover.locator('[data-device-speed-preset-btn="fast"]').getAttribute('aria-pressed'), 'true');
-        assert.equal(await popover.locator('[data-device-reasoning-select]').inputValue(), 'none');
         await popover.locator('.device-badges .device-pill.is-preset').getByText('⚡ 快速', { exact: true }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px speed preset active overflow`);
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
 
+        // Switch to 'voiceprint' tab: opens directly (defaultOpen=true) and survives refresh()
+        await tabBar.locator('[data-device-tab="voiceprint"]').click();
+        const vpSection = popover.locator('[data-voiceprint-section="1"]');
+        await vpSection.waitFor({ state: 'visible' });
+        assert.equal(await vpSection.evaluate((el) => el.open), true, `${width}px voiceprint section should default open in dedicated tab`);
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        assert.equal(await vpSection.evaluate((el) => el.open), true, `${width}px voiceprint section must stay open after refresh`);
+
+        // Switch to 'diag' tab for ASR test and E2E telemetry
+        await tabBar.locator('[data-device-tab="diag"]').click();
         // Inline ASR test panel honors real PR #1091 contract: Volcengine is Realtime-WS only (no REST /api/speech/stt)
         await popover.locator('[data-device-asr-test-btn="dell-7400"]').click();
         const asrPanel = popover.locator('[data-device-asr-test-panel="dell-7400"]');
@@ -2761,11 +2782,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await telPanel.getByText('[快速]', { exact: false }).waitFor();
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px ASR test & E2E telemetry overflow`);
 
-        const cheat = popover.locator('[data-voice-command-cheat-sheet]');
-        assert.equal(await cheat.count(), 1);
-        await cheat.locator('summary').click();
-        await cheat.getByText('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', { exact: true }).waitFor();
-        await cheat.getByText('新开对话', { exact: true }).waitFor();
         // Background chat polling removing .hidden from #composer-wrap must not bleed into Device Workspace
         const composerHidden = await page.evaluate(() => {
           const wrap = document.getElementById('composer-wrap');
@@ -2773,14 +2789,13 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           return wrap ? getComputedStyle(wrap).display === 'none' : true;
         });
         assert.equal(composerHidden, true, `${width}px composer-wrap stayed hidden inside Device Workspace`);
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px cheat sheet overflow`);
 
         assert.deepEqual(postedCommands, [
+          { action: 'set_volume', payload: { volume: 65 } },
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure' } },
           { action: 'set_speech_provider', payload: { asrProvider: 'volcengine', ttsProvider: 'azure', voice: 'zh-CN-YunxiNeural' } },
           { action: 'set_speech_provider', payload: { speed: 1.25 } },
           { action: 'set_speech_provider', payload: { pitch: 3 } },
-          { action: 'set_volume', payload: { volume: 45 } },
           {
             action: 'bind_compute',
             payload: {

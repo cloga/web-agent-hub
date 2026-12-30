@@ -123,25 +123,23 @@
     ],
   };
 
+  const cheatOpenState = new Map();
   function buildVoiceCommandCheatSheet(device) {
-    const raw = device?.voiceCommands;
+    const raw = device?.voiceCommands, devKey = String(device?.deviceId || 'default');
     const layer1 = Array.isArray(raw?.layer1) && raw.layer1.length > 0 ? raw.layer1 : FALLBACK_VOICE_COMMANDS.layer1;
     const layer2 = Array.isArray(raw?.layer2) && raw.layer2.length > 0 ? raw.layer2 : FALLBACK_VOICE_COMMANDS.layer2;
-    const box = el('details', 'dw-voice-cheat');
-    box.dataset.voiceCommandCheatSheet = '1';
+    const box = el('details', 'dw-voice-cheat'); box.dataset.voiceCommandCheatSheet = '1';
+    if (cheatOpenState.get(devKey) === true) box.open = true;
+    box.addEventListener('toggle', () => { cheatOpenState.set(devKey, box.open); });
     box.appendChild(el('summary', 'dw-voice-cheat-summary', `语音口令清单（${layer1.length} 项本地快指令 + 自然语言）`));
     const body = el('div', 'dw-voice-cheat-body');
     const appendGroup = (heading, items) => {
       body.appendChild(el('div', 'dw-voice-cheat-group', heading));
       for (const item of items) {
-        const row = el('div', 'dw-voice-cheat-row');
+        const row = el('div', 'dw-voice-cheat-row'), chips = el('div', 'dw-voice-cheat-chips');
         row.appendChild(el('span', 'dw-voice-cheat-title', item.title || item.id));
-        const chips = el('div', 'dw-voice-cheat-chips');
-        for (const ex of (Array.isArray(item.examples) ? item.examples : [])) {
-          chips.appendChild(el('span', 'dw-voice-cheat-chip', ex));
-        }
-        row.appendChild(chips);
-        body.appendChild(row);
+        for (const ex of (Array.isArray(item.examples) ? item.examples : [])) chips.appendChild(el('span', 'dw-voice-cheat-chip', ex));
+        row.appendChild(chips); body.appendChild(row);
       }
     };
     appendGroup('第一层 · 本地快指令（短句 ≤16 字，毫秒响应）', layer1);
@@ -330,10 +328,19 @@
     return row;
   }
 
+  const lastNonZeroVolume = new Map();
   function buildVolumeRow(device, { isBusy = false, onChange = null } = {}) {
-    const rawVol = device?.volume;
+    const devKey = String(device?.deviceId || 'default'), rawVol = device?.volume;
     const curVol = (typeof rawVol === 'number' && Number.isFinite(rawVol)) ? Math.max(0, Math.min(100, Math.round(rawVol))) : 70;
-    return buildRangeSliderRow({ label: '音量', attr: 'data-device-volume-slider', ariaLabel: '扬声器音量', min: 0, max: 100, step: 5, value: curVol, formatValue: (v) => `${v}%`, parseValue: (raw) => Math.max(0, Math.min(100, Math.round(Number(raw) || 0))), isBusy, onChange: (nextVol) => { device.volume = nextVol; onChange?.(nextVol); } });
+    if (curVol > 0) lastNonZeroVolume.set(devKey, curVol);
+    const row = el('div', 'device-config-row'), group = el('div', 'dc-vol-group');
+    group.setAttribute('data-device-volume-control', '');
+    const mkBtn = (cls, txt, attr, aria, dis, fn) => { const b = el('button', cls, txt); b.type = 'button'; b.disabled = Boolean(isBusy || dis); b.setAttribute(attr, ''); if (aria) b.setAttribute('aria-label', aria); b.addEventListener('click', fn); return b; };
+    const apply = (next) => { const v = Math.max(0, Math.min(100, Math.round(next))); if (v > 0) lastNonZeroVolume.set(devKey, v); device.volume = v; onChange?.(v); };
+    const val = el('span', `dc-vol-val${curVol === 0 ? ' is-muted' : ''}`, curVol === 0 ? '已静音' : `${curVol}%`); val.setAttribute('data-device-volume-value', '');
+    const muteBtn = mkBtn(`dc-vol-btn dc-vol-mute${curVol === 0 ? ' is-active' : ''}`, curVol === 0 ? '取消静音' : '静音', 'data-device-volume-mute', '', false, () => apply(curVol === 0 ? (lastNonZeroVolume.get(devKey) || 70) : 0)); muteBtn.setAttribute('aria-pressed', curVol === 0 ? 'true' : 'false');
+    group.append(mkBtn('dc-vol-btn', '−', 'data-device-volume-dec', '降低音量', curVol <= 5, () => apply(Math.max(5, curVol - 5))), val, mkBtn('dc-vol-btn', '+', 'data-device-volume-inc', '提高音量', curVol >= 100, () => apply(Math.min(100, curVol === 0 ? 5 : curVol + 5))), muteBtn);
+    row.append(el('span', 'device-config-label', '音量'), group); return row;
   }
 
   const READY_HARDWARE_WINDOW_MS = 24 * 60 * 60 * 1000;

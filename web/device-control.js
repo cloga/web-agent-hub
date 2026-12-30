@@ -8,8 +8,9 @@
   let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
   let activeChatSessionId = null, sessionDrawerDeviceId = '';
-  const collapsedTypes = new Set();
-  const draftBindings = new Map();
+  const collapsedTypes = new Set(), draftBindings = new Map(), activeDeviceTabs = new Map();
+  const STACKCHAN_TABS = Object.freeze([{ id: 'quick', label: '常用' }, { id: 'config', label: '大脑与语音' }, { id: 'voiceprint', label: '声纹' }, { id: 'diag', label: '诊断' }]);
+  const getDeviceTab = (deviceId) => activeDeviceTabs.get(deviceId) || 'quick';
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
   let sidebarRenderFn = null;
   let selectSessionFn = null;
@@ -265,17 +266,14 @@
   const getHardwareCount = (d) => window.DeviceWorkspaceUi?.getHardwareCount?.(d) ?? 0;
   function getWerewolfRound(d) { const r = Number(d?.werewolf?.active ? (d.werewolf.round || 1) : d?.werewolfRound); return Number.isFinite(r) && r > 0 ? r : 0; }
   const renderViews = () => { renderPopover(); renderSessionBar(); };
+  function syncFeedbackNodes() {
+    document.querySelectorAll('.device-feedback').forEach((el) => { el.textContent = feedbackText; el.className = feedbackText ? `device-feedback ${feedbackKind === 'error' ? 'is-error' : 'is-ok'}` : 'device-feedback hidden'; });
+  }
   function setFeedback(text, kind) {
     feedbackText = text || ''; feedbackKind = kind || '';
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
-    renderViews();
-    if (feedbackText) {
-      feedbackTimer = setTimeout(() => {
-        feedbackText = ''; feedbackKind = ''; feedbackTimer = null;
-        if (window.DeviceTelemetryUi?.isInteractiveBusy?.()) document.querySelectorAll('.device-feedback').forEach((el) => { el.textContent = ''; el.className = 'device-feedback hidden'; });
-        else renderViews();
-      }, 4000);
-    }
+    syncFeedbackNodes();
+    if (feedbackText) feedbackTimer = setTimeout(() => { feedbackText = ''; feedbackKind = ''; feedbackTimer = null; syncFeedbackNodes(); }, 4000);
   }
 
   function updateTriggerButton() {
@@ -451,16 +449,6 @@
     grid.appendChild(modelRow);
 
     const sendCompute = (cur, msg) => sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy, speedPreset: cur.speedPreset }, msg);
-    const presetRow = window.DeviceWorkspaceUi?.buildSpeedPresetRow?.(device, {
-      activePreset: binding.speedPreset, isBusy,
-      onSelect: (preset, spec) => {
-        const hadDraft = draftBindings.has(device.deviceId), nextEffort = preset === 'deep' ? 'high' : 'none';
-        const cur = { ...getComputeBinding(device), speedPreset: preset, reasoningEffort: nextEffort };
-        if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, `已切换为${spec.label}模式`);
-        else { updateDraft({ speedPreset: preset, reasoningEffort: nextEffort }); renderViews(); }
-      },
-    });
-    if (presetRow) grid.appendChild(presetRow);
 
     const reasonWrap = createEl('div', 'device-config-half');
     reasonWrap.append(createEl('span', 'device-config-label', '推理'), makeSelect('data-device-reasoning-select', '推理深度', [['', '默认'], ['none', '关闭 (None)'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']], binding.reasoningEffort, (val) => {
@@ -498,14 +486,24 @@
     });
     if (speechRows) grid.appendChild(speechRows);
 
-    const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, `已下发音量调整 (${v}%)`) });
-    if (volRow) grid.appendChild(volRow);
-
     applyFooter = window.DeviceWorkspaceUi?.buildConfigApplyFooter?.({
       isDirty: draftBindings.has(device.deviceId), isBusy,
       onApply: () => { const cur = getComputeBinding(device); if (!cur.hostId && !cur.sessionId) { setFeedback('请先选择算力节点或会话', 'error'); return; } sendCompute(cur, '已下发算力大脑配置'); },
     });
     if (applyFooter) grid.appendChild(applyFooter);
+    return grid;
+  }
+
+  function buildQuickControlSection(device) {
+    const grid = createEl('div', 'device-config-grid'), binding = getComputeBinding(device);
+    const sendCompute = (cur, msg) => sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy, speedPreset: cur.speedPreset }, msg);
+    const presetRow = window.DeviceWorkspaceUi?.buildSpeedPresetRow?.(device, { activePreset: binding.speedPreset, isBusy, onSelect: (preset, spec) => {
+      const hadDraft = draftBindings.has(device.deviceId), nextEffort = preset === 'deep' ? 'high' : 'none', cur = { ...getComputeBinding(device), speedPreset: preset, reasoningEffort: nextEffort };
+      if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, `已切换为${spec.label}模式`); else { draftBindings.set(device.deviceId, cur); renderViews(); }
+    } });
+    if (presetRow) grid.appendChild(presetRow);
+    const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, v === 0 ? '已静音 (0%)' : `已下发音量调整 (${v}%)`) });
+    if (volRow) grid.appendChild(volRow);
     return grid;
   }
 
@@ -548,60 +546,64 @@
     const diagBanner = window.DeviceWorkspaceUi?.buildDiagnosticsBanner?.(device, { formatEngineLabel });
     if (diagBanner) card.appendChild(diagBanner);
 
-    card.appendChild(buildConfigSection(device));
+    const makeDeleteBtn = () => {
+      const delBtn = makeActionBtn(pendingDeleteDeviceId === device.deviceId ? '确认删除' : '删除', false, () => {
+        if (pendingDeleteDeviceId !== device.deviceId) { pendingDeleteDeviceId = device.deviceId; renderViews(); return; }
+        deleteDeviceById(device);
+      });
+      delBtn.classList.add('is-danger'); delBtn.dataset.deviceDelete = device.deviceId;
+      return delBtn;
+    };
+    const buildQuickActions = () => {
+      const actions = createEl('div', 'device-actions');
+      const boundSid = getBoundSessionId(device);
+      if (boundSid && !opts?.embedded) actions.appendChild(makeActionBtn('打开对话', true, () => { if (!openBoundSession(boundSid)) setFeedback('未找到该绑定会话，请刷新后重试', 'error'); }));
+      actions.appendChild(makeActionBtn('绑定当前会话', !boundSid || Boolean(opts?.embedded), () => { const s = getActiveSessionId(); if (!s) { setFeedback('未检测到当前会话', 'error'); return; } sendCommand(device, 'bind_session', { sessionId: s }, '已发送绑定指令'); }));
+      actions.appendChild(makeActionBtn('拍照', false, () => { const s = getActiveSessionId(); sendCommand(device, 'capture_photo', s ? { sessionId: s, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令'); }));
+      if (!isCamera) actions.appendChild(makeActionBtn('测试播报', false, () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令')));
+      const stageUrl = buildSafeStageUrl(device.lanUrl);
+      if (stageUrl) { const a = createEl('a', 'device-action-btn', '副屏'); a.href = stageUrl; a.target = '_blank'; a.rel = 'noopener noreferrer'; actions.appendChild(a); }
+      return actions;
+    };
 
-    const actions = createEl('div', 'device-actions');
-    const boundSid = getBoundSessionId(device);
-    if (boundSid && !opts?.embedded) {
-      actions.appendChild(makeActionBtn('打开对话', true, () => {
-        if (!openBoundSession(boundSid)) setFeedback('未找到该绑定会话，请刷新后重试', 'error');
-      }));
+    if (isCamera) {
+      card.appendChild(buildConfigSection(device));
+      const actions = buildQuickActions();
+      actions.append(makeActionBtn('在线升级', false, () => sendCommand(device, 'trigger_update', {}, '已发送升级指令')), makeDeleteBtn());
+      card.appendChild(actions);
+      return card;
     }
-    actions.appendChild(makeActionBtn('绑定当前会话', !boundSid || Boolean(opts?.embedded), () => {
-      const sessionId = getActiveSessionId();
-      if (!sessionId) { setFeedback('未检测到当前会话', 'error'); return; }
-      sendCommand(device, 'bind_session', { sessionId }, '已发送绑定指令');
-    }));
-    actions.appendChild(makeActionBtn('拍照', false, () => {
-      const sid = getActiveSessionId();
-      sendCommand(device, 'capture_photo', sid ? { sessionId: sid, uploadToHub: true } : { uploadToHub: true }, '已发送拍照指令');
-    }));
-    if (!isCamera) {
-      actions.appendChild(makeActionBtn('测试播报', false, () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令')));
+
+    const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
+    tabBar.setAttribute('role', 'tablist'); tabBar.dataset.deviceTabBar = device.deviceId;
+    for (const tab of STACKCHAN_TABS) {
+      const btn = createEl('button', `dc-tab-btn${activeTab === tab.id ? ' is-active' : ''}`, tab.label);
+      btn.type = 'button'; btn.setAttribute('role', 'tab'); btn.setAttribute('aria-selected', activeTab === tab.id ? 'true' : 'false'); btn.dataset.deviceTab = tab.id;
+      btn.addEventListener('click', () => { activeDeviceTabs.set(device.deviceId, tab.id); pendingDeleteDeviceId = ''; renderViews(); });
+      tabBar.appendChild(btn);
+    }
+    card.appendChild(tabBar);
+
+    if (activeTab === 'quick') {
+      card.appendChild(buildQuickControlSection(device));
+      card.appendChild(buildQuickActions());
+      const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
+      card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
+    } else if (activeTab === 'config') {
+      card.appendChild(buildConfigSection(device));
+    } else if (activeTab === 'voiceprint') {
+      const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({ deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, onCommand: (a, p, m) => sendCommand(device, a, p, m), onRefresh: () => refresh() });
+      if (vpSec) card.appendChild(vpSec);
+    } else if (activeTab === 'diag') {
+      const diagActions = createEl('div', 'device-actions');
       const asrBtn = makeActionBtn('测试 ASR', Boolean(window.DeviceTelemetryUi?.isAsrTestOpen?.(device.deviceId)), () => { window.DeviceTelemetryUi?.toggleAsrTest?.(device.deviceId); renderViews(); });
       asrBtn.dataset.deviceAsrTestBtn = device.deviceId;
-      actions.appendChild(asrBtn);
-    }
-    const stageUrl = buildSafeStageUrl(device.lanUrl);
-    if (stageUrl) {
-      const stageLink = createEl('a', 'device-action-btn', '副屏');
-      stageLink.href = stageUrl;
-      stageLink.target = '_blank';
-      stageLink.rel = 'noopener noreferrer';
-      actions.appendChild(stageLink);
-    }
-    actions.appendChild(makeActionBtn('在线升级', false, () => {
-      sendCommand(device, 'trigger_update', {}, '已发送升级指令');
-    }));
-    const isConfirmingDel = pendingDeleteDeviceId === device.deviceId;
-    const delBtn = makeActionBtn(isConfirmingDel ? '确认删除' : '删除', false, () => {
-      if (pendingDeleteDeviceId !== device.deviceId) { pendingDeleteDeviceId = device.deviceId; renderViews(); return; }
-      deleteDeviceById(device);
-    });
-    delBtn.classList.add('is-danger');
-    delBtn.dataset.deviceDelete = device.deviceId;
-    actions.appendChild(delBtn);
-
-    card.appendChild(actions);
-    if (!isCamera) {
+      diagActions.append(asrBtn, makeActionBtn('在线升级', false, () => sendCommand(device, 'trigger_update', {}, '已发送升级指令')), makeDeleteBtn());
+      card.appendChild(diagActions);
       const asrPanel = window.DeviceTelemetryUi?.buildAsrTestPanel?.(device, { speechCapabilities, onToggle: () => renderViews() });
       if (asrPanel) card.appendChild(asrPanel);
       const telSection = window.DeviceTelemetryUi?.buildTelemetrySection?.(device, { onRefresh: () => refresh() });
       if (telSection) card.appendChild(telSection);
-      const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({ diagnostics: device.diagnostics || device, isBusy, onCommand: (a, p, m) => sendCommand(device, a, p, m), onRefresh: () => refresh() });
-      if (vpSec) card.appendChild(vpSec);
-      const cheat = window.DeviceWorkspaceUi?.buildVoiceCommandCheatSheet?.(device);
-      card.appendChild(cheat || createEl('div', 'device-voice-hint', '语音口令：「新开对话」「切到总管」「换个音色」「切换语音到火山 / Azure / 自动」'));
     }
     return card;
   }
@@ -647,6 +649,7 @@
     sessionBar.classList.remove('hidden');
     const isCamera = isCameraDevice(device);
     const drawerOpen = sessionDrawerDeviceId === device.deviceId;
+    const prevDrawerScroll = sessionBar.querySelector('.device-session-drawer')?.scrollTop || 0;
     sessionBar.replaceChildren(window.DeviceWorkspaceUi.buildSessionBarFragment(device, {
       isCamera,
       drawerOpen,
@@ -665,6 +668,8 @@
       },
       renderDrawerCard: () => renderDeviceCard(device, { embedded: true }),
     }));
+    const nextDrawer = sessionBar.querySelector('.device-session-drawer');
+    if (nextDrawer && prevDrawerScroll > 0) nextDrawer.scrollTop = prevDrawerScroll;
   }
 
   function syncActiveSession(sessionId) {
@@ -733,7 +738,9 @@
     }
     list.appendChild(buildOnboardingSection(onboardingKind));
     frag.appendChild(list);
+    const prevScroll = workspace.scrollTop || 0;
     popover.replaceChildren(frag);
+    if (prevScroll > 0) workspace.scrollTop = prevScroll;
   }
 
   async function fetchJsonSilent(url) {
@@ -772,13 +779,13 @@
     renderViews();
   }
 
+  const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
+
   function init() {
-    document.getElementById('session-list')?.addEventListener('click', (e) => {
-      if (isOpen && e.target && !e.target.closest?.('.devices-section')) close();
-    });
+    document.getElementById('session-list')?.addEventListener('click', (e) => { if (isOpen && e.target && !e.target.closest?.('.devices-section')) close(); });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close(); });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.()) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {
