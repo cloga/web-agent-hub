@@ -375,16 +375,18 @@
     } = deps;
     const findWritable = (target) => {
       const sessions = Array.isArray(appState?.sessions) ? appState.sessions : [];
+      const isLive = (item) => Boolean(item && !item.archivedAt && !item.nextSessionId && !item.rolloverTargetId && !item.hidden && !isReadonlyWatchSession?.(item));
       for (const sid of [target?.recheckSessionId, target?.roomId].filter(Boolean)) {
-        const s = sessions.find((item) => item && item.sessionId === sid && !item.archivedAt
-          && !item.rolloverTargetId && !item.hidden && !isReadonlyWatchSession?.(item));
-        if (s && (isWritableSuperMasterSession?.(s) || s.sessionRole === 'project_coordinator' || isRoomSession?.(s))) return s;
+        const s = sessions.find((item) => item && item.sessionId === sid);
+        if (s && isLive(s) && (isWritableSuperMasterSession?.(s) || s.sessionRole === 'project_coordinator' || isRoomSession?.(s))) return s;
       }
       if (target?.projectId) {
-        const coord = sessions.find((item) => item?.sessionRole === 'project_coordinator'
-          && item.projectId === target.projectId && !item.archivedAt && !item.rolloverTargetId
-          && !item.hidden && !isReadonlyWatchSession?.(item));
-        if (coord) return coord;
+        return sessions.find((item) => item?.sessionRole === 'project_coordinator'
+          && item.projectId === target.projectId && isLive(item)) || null;
+      }
+      if (target?.recheckSessionId) {
+        const knownRecheck = sessions.find((item) => item && item.sessionId === target.recheckSessionId);
+        if (!knownRecheck) return null;
       }
       return getCurrentSuperMasterSession?.() || null;
     };
@@ -399,13 +401,15 @@
           const result = await api(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, {
             method: 'POST', body: JSON.stringify(payload),
           });
-          if (result?.queued !== true || (typeof isQueueSnapshot === 'function' && !isQueueSnapshot(result, sessionId))) {
+          const acceptedSid = result?.phaseChange?.sessionId || sessionId;
+          if (result?.queued !== true || (typeof isQueueSnapshot === 'function' && !isQueueSnapshot(result, acceptedSid))) {
             throw new Error('未收到有效的重检提交回执，请重试。');
           }
           return result;
         });
-        serverQueue.accept(snapshot, sessionId);
-        return { sessionId, sessionTitle: session?.title || (session?.isSuperMaster ? 'Chief' : '原会话') };
+        const acceptedSid = snapshot?.phaseChange?.sessionId || sessionId;
+        serverQueue.accept(snapshot, acceptedSid);
+        return { sessionId: acceptedSid, sessionTitle: session?.title || (session?.isSuperMaster ? 'Chief' : '原会话') };
       },
       chatRetryWorkOrder: async (target, prompt) => {
         const session = findWritable(target);
@@ -423,8 +427,8 @@
       },
       onWorkOrderUpdated: (workOrder) => {
         if (!workOrder?.roomId || !workOrder?.workOrderId) return;
-        upsertSuperMasterWorkOrder?.(workOrder.roomId, workOrder);
         if (workOrder.projectId) refreshProjectLedger?.();
+        else upsertSuperMasterWorkOrder?.(workOrder.roomId, workOrder);
       },
     };
   }

@@ -1840,6 +1840,7 @@ test('Aggregator emits 1-2 sentence redacted task summaries, structured decision
     ['"password":\n"quotedNextLineSecret67"', 'quotedNextLineSecret67'],
     ['Bearer\ncrossLineBearer99', 'crossLineBearer99'],
     ['token:\nnextLineSecret66', 'nextLineSecret66'],
+    ['token:\n```\nunclosedFenceSecret54', 'unclosedFenceSecret54'],
   ];
   for (const [sample, secretLiteral] of secretSamples) {
     const summarized = buildWorkOrderListSummary({
@@ -1849,9 +1850,20 @@ test('Aggregator emits 1-2 sentence redacted task summaries, structured decision
       status: 'blocked',
       prompt: sample,
     });
-    assert.ok(summarized.promptPreview.includes('[redacted]'), `Expected [redacted] for ${JSON.stringify(sample)}, got ${JSON.stringify(summarized.promptPreview)}`);
     assert.equal(summarized.promptPreview.includes(secretLiteral), false, `Secret leaked for ${JSON.stringify(sample)}: ${summarized.promptPreview}`);
+    if (!sample.includes('```')) {
+      assert.ok(summarized.promptPreview.includes('[redacted]'), `Expected [redacted] for ${JSON.stringify(sample)}, got ${JSON.stringify(summarized.promptPreview)}`);
+    }
   }
+  const titleMatchedSecret = buildWorkOrderListSummary({
+    workOrderId: 'wo_sec_title',
+    roomId: 's_chief',
+    title: 'API Key',
+    status: 'blocked',
+    prompt: 'api_key:\nmyTitleMatchedSecret42',
+  });
+  assert.doesNotMatch(titleMatchedSecret.promptPreview, /myTitleMatchedSecret42/);
+  assert.match(titleMatchedSecret.promptPreview, /\[redacted\]/);
   assert.equal(cleanReadableSummaryText('Normal snake_case_name stays intact.'), 'Normal snake_case_name stays intact.');
 
   // 2. Multi-line <task_instruction> blocks and inline XML wrapper tags in prose preserve task body without truncation
@@ -1962,8 +1974,10 @@ test('Aggregator emits 1-2 sentence redacted task summaries, structured decision
   const fakeStore = {
     async listSessionsForMember() {
       return [
-        { sessionId: 's_chief_old', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, rolloverTargetId: 's_chief_live', title: 'Chief Phase 1', updatedAt: new Date(now - 10000).toISOString() },
+        { sessionId: 's_chief_old', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, archivedAt: new Date(now - 9000).toISOString(), nextSessionId: 's_chief_live', title: 'Chief Phase 1', updatedAt: new Date(now - 10000).toISOString() },
         { sessionId: 's_chief_live', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+        { sessionId: 's_proj_old', memberId: 'owner', hostId: 'host-a', sessionRole: 'project_coordinator', projectId: 'proj_alpha', archivedAt: new Date(now - 8000).toISOString(), nextSessionId: 's_proj_live', title: 'Alpha Phase 1', updatedAt: new Date(now - 8000).toISOString() },
+        { sessionId: 's_proj_live', memberId: 'owner', hostId: 'host-a', sessionRole: 'project_coordinator', projectId: 'proj_alpha', title: 'Alpha', updatedAt: new Date(now - 500).toISOString() },
       ];
     },
     async listHosts() { return []; },
@@ -1971,12 +1985,105 @@ test('Aggregator emits 1-2 sentence redacted task summaries, structured decision
     async listWorkOrders(roomId) {
       if (roomId === 's_chief_old') return [l3Recovered, authBlocked];
       if (roomId === 's_chief_live') return [circuitBreaker, timeoutOrder, activeTriageOrder];
+      if (roomId === 's_proj_old') {
+        return [
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_proj_cost',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Provision new Azure GPU pool',
+            status: 'completed',
+            pendingHumanApproval: true,
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'cost_or_cloud_resource', whyNotSelfHealable: '新增云端 GPU 节点会产生额外费用，需确认预算。' },
+            prompt: '在 Azure 东亚区新建按需 GPU 计算池。',
+            updatedAt: new Date(now - 2500).toISOString(),
+          }),
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_proj_policy_sha',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Enable public guest sharing toggle',
+            status: 'completed',
+            headSha: fullSha,
+            pendingHumanApproval: true,
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'product_or_safety_policy', whyNotSelfHealable: '开启游客公开分享涉及产品安全边界，需明确授权。' },
+            prompt: '为演示站点打开只读游客访问开关。',
+            updatedAt: new Date(now - 2600).toISOString(),
+          }),
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_superseded_old',
+            roomId: 's_proj_old',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Blocked order superseded by recheck',
+            status: 'blocked',
+            escalationTier: 'needs_human_decision',
+            escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '等待登录授权。' },
+            createdAt: new Date(now - 6500).toISOString(),
+            updatedAt: new Date(now - 6000).toISOString(),
+          }),
+        ];
+      }
+      if (roomId === 's_proj_live') {
+        return [
+          buildWorkOrderListSummary({
+            workOrderId: 'wo_superseded_new',
+            roomId: 's_proj_live',
+            projectId: 'proj_alpha',
+            hostId: 'host-a',
+            targetHostId: 'host-a',
+            title: 'Blocked order superseded by recheck',
+            status: 'completed',
+            verificationStatus: 'verified',
+            continuationOf: { roomId: 's_proj_old', workOrderId: 'wo_superseded_old' },
+            createdAt: new Date(now - 2000).toISOString(),
+            updatedAt: new Date(now - 1500).toISOString(),
+          }),
+        ];
+      }
       return [];
     },
   };
 
   const derived = await collectDerivedPendingDecisions(fakeStore, member, { now });
-  assert.equal(derived.length, 4, 'in-progress Lead Triage order must be excluded');
+  assert.equal(derived.length, 6, 'in-progress Lead Triage and continuation-superseded orders must be excluded while rolled-over archived phases remain visible');
+  assert.equal(derived.some((d) => d.workOrderId === 'wo_superseded_old'), false, 'blocked order superseded by continuationOf must not produce a phantom badge');
+
+  // Non-L3 approval_or_choice orders (with and without 40-char SHA) reach work_order_decision with canApprove: true
+  for (const id of ['wo_proj_cost', 'wo_proj_policy_sha']) {
+    const item = derived.find((d) => d.workOrderId === id);
+    assert.ok(item, `Expected rolled-over project approval ${id} to be surfaced`);
+    assert.equal(item.category, 'other');
+    assert.equal(item.readOnlyActions, false);
+    assert.equal(item.actionTarget.kind, 'work_order_decision');
+    assert.equal(item.actionTarget.projectId, 'proj_alpha');
+    assert.equal(item.actionTarget.recheckSessionId, 's_proj_live');
+    assert.equal(item.actionTarget.canApprove, true);
+    assert.equal(item.actionTarget.canRework, true);
+    assert.equal(item.actionTarget.canResolve, true);
+  }
+
+  // When a room/container has no live writable coordinator, recheckSessionId stays empty (canRecheck: false)
+  const unwritableStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief_readonly', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, nextSessionId: 's_missing', title: 'Rolled-over Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders() { return [authBlocked]; },
+  };
+  const noWritableDerived = await collectDerivedPendingDecisions(unwritableStore, member, { now });
+  assert.equal(noWritableDerived[0].actionTarget.recheckSessionId, undefined);
+  assert.equal(noWritableDerived[0].actionTarget.canRecheck, false);
 
   const dL3 = derived.find((d) => d.workOrderId === 'wo_l3_recovered');
   assert.equal(dL3.category, 'l3_merge');

@@ -1414,37 +1414,60 @@ test('HumanDecisionsUi renders decisionBrief and executes in-place work_order_de
   assert.match(chatRetryCalls[0].prompt, /continuationOf: s_chief_live\/wo_timeout/);
   assert.equal(h.api.getState().open, false);
 
-  // 4. createAppWorkOrderActions resolves rolled-over Super Master session and appends durably without switching activeSessionId
+  // 4. createAppWorkOrderActions resolves rolled-over Super Master session, respects project isolation, handles automatic phaseChange, and keeps project updates out of Chief cache
   const appended = [];
   const accepted = [];
+  const chiefUpserts = [];
+  let projectRefreshes = 0;
   const appState = {
     activeSessionId: 's_normal_chat',
     executionMode: 'autopilot',
     sessions: [
       { sessionId: 's_chief_old', isSuperMaster: true, rolloverTargetId: 's_chief_live', title: 'Old Chief' },
       { sessionId: 's_chief_live', isSuperMaster: true, title: 'Chief' },
+      { sessionId: 's_proj_old', sessionRole: 'project_coordinator', projectId: 'proj_alpha', archivedAt: '2026-12-30T11:00:00Z', nextSessionId: 's_proj_phase2', title: 'Alpha Old' },
     ],
   };
+  let nextTurnResponse = { queued: true, sessionId: 's_chief_live', queuedTurns: [], queueVersion: 2 };
   const actions = h.woApi.createAppWorkOrderActions({
     state: appState,
     els: { promptInput: { value: '', focus() {} } },
-    api: async (url, opts) => { appended.push({ url, body: JSON.parse(opts.body) }); return { queued: true, sessionId: 's_chief_live', queuedTurns: [], queueVersion: 2 }; },
+    api: async (url, opts) => { appended.push({ url, body: JSON.parse(opts.body) }); return nextTurnResponse; },
     serverQueue: {
       append: async (sid, payload, post) => post({ ...payload, clientItemId: 'c_1' }),
       accept: (snap, sid) => accepted.push({ snap, sid }),
     },
-    isQueueSnapshot: () => true,
-    isWritableSuperMasterSession: (s) => Boolean(s?.isSuperMaster && !s.rolloverTargetId),
+    isQueueSnapshot: (snap, sid) => Boolean(snap && snap.sessionId === sid),
+    isWritableSuperMasterSession: (s) => Boolean(s?.isSuperMaster && !s.rolloverTargetId && !s.nextSessionId && !s.archivedAt),
     getCurrentSuperMasterSession: () => appState.sessions[1],
     isRoomSession: () => false,
     isReadonlyWatchSession: () => false,
     selectSession: async () => { throw new Error('recheckWorkOrder must not call selectSession'); },
+    upsertSuperMasterWorkOrder: (rid, wo) => chiefUpserts.push({ rid, wo }),
+    refreshProjectLedger: () => { projectRefreshes += 1; },
   });
   const info = await actions.recheckWorkOrder({ roomId: 's_chief_old', recheckSessionId: 's_chief_old' }, 'recheck prompt');
   assert.equal(info.sessionId, 's_chief_live');
   assert.equal(appState.activeSessionId, 's_normal_chat');
   assert.equal(appended[0].url, '/api/sessions/s_chief_live/turns');
   assert.equal(accepted[0].sid, 's_chief_live');
+
+  // 4b. Project Lead work order with server-resolved recheckSessionId not yet cached in appState.sessions must NOT fall back to Chief
+  nextTurnResponse = { queued: true, sessionId: 's_proj_phase3', phaseChange: { sessionId: 's_proj_phase3' }, queuedTurns: [], queueVersion: 1 };
+  const projInfo = await actions.recheckWorkOrder(
+    { roomId: 's_proj_old', projectId: 'proj_alpha', recheckSessionId: 's_proj_phase2' },
+    'project recheck prompt',
+  );
+  assert.equal(appended[1].url, '/api/sessions/s_proj_phase2/turns', 'must target Project Lead recheckSessionId, never Chief');
+  assert.equal(projInfo.sessionId, 's_proj_phase3', 'must honor automatic phaseChange.sessionId');
+  assert.equal(accepted[1].sid, 's_proj_phase3', 'serverQueue.accept must bind to phaseChange.sessionId');
+
+  // 4c. Project workOrder update refreshes project ledger without polluting Chief cache
+  actions.onWorkOrderUpdated({ roomId: 's_proj_old', workOrderId: 'wo_p1', projectId: 'proj_alpha' });
+  assert.equal(projectRefreshes, 1);
+  assert.equal(chiefUpserts.length, 0);
+  actions.onWorkOrderUpdated({ roomId: 's_chief_live', workOrderId: 'wo_c1' });
+  assert.equal(chiefUpserts.length, 1);
 });
 
 

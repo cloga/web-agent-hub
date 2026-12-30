@@ -84,7 +84,7 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   const safe = raw
     .replace(/\r\n?/g, '\n')
-    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
     .replace(PEM_PRIVATE_KEY_RE, '[redacted]')
     .replace(/^\[WORK_ORDER_BLOCKED\]\s*/gim, '')
     .replace(/\b(?:legacy_sm_verify_|sm_verify_|wo_)[\w-]+/gi, '')
@@ -97,8 +97,8 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
     const isHeading = /^#{1,6}\s+/.test(line);
     line = redactLedgerText(unwrapInlineMarkdown(line)).replace(/\s+/g, ' ').trim();
     if (!line) continue;
-    if (normalizedTitle && normalizeCompareText(line) === normalizedTitle) continue;
     const isSensitiveLead = SENSITIVE_KEY_LEADIN_RE.test(line);
+    if (!isSensitiveLead && normalizedTitle && normalizeCompareText(line) === normalizedTitle) continue;
     lines.push({ line, isLeadIn: !isSensitiveLead && (isHeading || (/[:：]$/.test(line) && line.length <= 48)) });
   }
   const substantive = lines.filter((item) => !item.isLeadIn).map((item) => item.line);
