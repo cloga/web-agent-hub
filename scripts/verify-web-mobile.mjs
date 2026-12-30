@@ -155,6 +155,7 @@ for (const [name, src] of [
   ['web/device-route-diagnostic.js', fs.readFileSync(path.join(root, 'web', 'device-route-diagnostic.js'), 'utf8')],
   ['web/thread-ledger.js', fs.readFileSync(path.join(root, 'web', 'thread-ledger.js'), 'utf8')],
   ['web/phone-alert-gate.js', fs.readFileSync(path.join(root, 'web', 'phone-alert-gate.js'), 'utf8')],
+  ['web/integrations-ui.js', fs.readFileSync(path.join(root, 'web', 'integrations-ui.js'), 'utf8')],
   ['web/today-view.js', fs.readFileSync(path.join(root, 'web', 'today-view.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),
   ...(mcpSettingsJs !== null ? [['web/mcp-settings.js', mcpSettingsJs]] : []),
@@ -279,7 +280,8 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   }
   const documentPreviewCss = fs.readFileSync(path.join(root, 'web', 'document-preview.css'), 'utf8');
   const routeDiagnosticCss = fs.readFileSync(path.join(root, 'web', 'device-route-diagnostic.css'), 'utf8');
-  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss], ['web/document-preview.css', documentPreviewCss], ['web/device-route-diagnostic.css', routeDiagnosticCss]]) {
+  const integrationsUiCss = fs.readFileSync(path.join(root, 'web', 'integrations-ui.css'), 'utf8');
+  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss], ['web/document-preview.css', documentPreviewCss], ['web/device-route-diagnostic.css', routeDiagnosticCss], ['web/integrations-ui.css', integrationsUiCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);

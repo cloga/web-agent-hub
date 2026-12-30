@@ -1490,6 +1490,13 @@
       control.title = nav(key);
       control.setAttribute('aria-label', control.title);
     }
+    const integrationsBtn = document.getElementById('integrations-entry-btn');
+    if (integrationsBtn) {
+      integrationsBtn.title = nav('integrationsCenterTitle');
+      integrationsBtn.setAttribute('aria-label', nav('integrationsCenter'));
+      const label = integrationsBtn.querySelector('.integrations-entry-label');
+      if (label) label.textContent = nav('integrations');
+    }
     updateDesktopSidebarButtons();
     els.sidebar.setAttribute('aria-label', nav('history'));
     els.sidebarResizer.title = nav('dragResize');
