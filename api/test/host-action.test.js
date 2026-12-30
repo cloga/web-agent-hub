@@ -445,3 +445,113 @@ test('host action prevents Owner-approval privilege escalation, blocks kid/deny_
   assert.equal(decisionStatusAtBroadcast, 'resolved:host_synced', 'Decision Inbox must be resolved BEFORE turn.approval_decision broadcast');
 });
 
+test('host action prompt enforces local no-SSH execution, classifies explicit/unmarked failures, and auto-wakes source session on both success and failure', async (t) => {
+  setupEnv(t);
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+  const now = Date.now();
+  const { ownerSess } = await seedFixture(store, now);
+  const hostAHeaders = { 'x-hub-host-id': 'host-a', 'x-hub-host-token': 'tok-a' };
+  const hostBHeaders = { 'x-hub-host-id': 'host-b', 'x-hub-host-token': 'tok-b' };
+  const ownerCookie = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const sendToGroup = async () => ({ sent: true });
+  const sentUser = [];
+  const sendToUser = async (args) => { sentUser.push(args); return { sent: true }; };
+  const wakes = [];
+  const enqueueSessionTurnImpl = async (req, body) => {
+    wakes.push({ sessionId: req.params.sessionId, cookie: req.headers.cookie, prompt: body.prompt, clientItemId: body.clientItemId });
+    return { status: 202, jsonBody: { ok: true, queued: false } };
+  };
+
+  // Case 1: Unmarked SSH failure ("执行受阻... 退出码 255") is classified as failed, posts ⚠️ card, and wakes source session
+  const c1 = await handleHostActionCreate({
+    headers: hostAHeaders,
+    params: { hostId: 'host-b' },
+    json: async () => ({
+      sourceSessionId: ownerSess.sessionId,
+      summary: '重启 homeassistant.service',
+      task: 'systemctl --user restart homeassistant.service',
+      waitSeconds: 0,
+      hopCount: 0,
+    }),
+  }, { store, sendToGroup, nowImpl: () => now });
+  assert.equal(c1.status, 202);
+  await handleHostActionDetach({
+    headers: hostAHeaders,
+    params: { runId: c1.jsonBody.runId },
+    json: async () => ({ sourceSessionId: ownerSess.sessionId }),
+  }, { store, sendToGroup, enqueueSessionTurnImpl });
+  await handleResolveHumanDecision({
+    headers: ownerCookie,
+    params: { decisionId: c1.jsonBody.decisionId },
+    json: async () => ({ optionId: 'allowed-once' }),
+  }, { sendToGroupImpl: sendToGroup, sendToUserImpl: sendToUser });
+
+  // Verify dispatched prompt explicitly forbids self-SSH and requires status marker
+  assert.match(sentUser[0].message.payload.prompt, /严禁对本机或目标主机名执行 ssh 跳转/);
+  assert.match(sentUser[0].message.payload.prompt, /\[HOST_ACTION_OK\]/);
+  assert.match(sentUser[0].message.payload.prompt, /\[HOST_ACTION_FAILED\]/);
+
+  const failReply = await handleHostActionReply({
+    headers: hostBHeaders,
+    params: { runId: c1.jsonBody.runId },
+    json: async () => ({
+      status: 'completed',
+      answer: '执行受阻：SSH 连接 dell-7400 时出现 Host key verification failed，退出码 **255**。',
+    }),
+  }, { store, sendToGroup, enqueueSessionTurnImpl, nowImpl: () => now + 2000 });
+  assert.equal(failReply.status, 200);
+  assert.equal(failReply.jsonBody.status, 'failed');
+  assert.equal(failReply.jsonBody.callbackPosted, true);
+  assert.equal(failReply.jsonBody.callbackWakeStatus, 'dispatched');
+  assert.equal(wakes.length, 1);
+  assert.equal(wakes[0].sessionId, ownerSess.sessionId);
+  assert.match(wakes[0].prompt, /跨机执行失败回调/);
+  assert.match(wakes[0].prompt, /Host key verification failed/);
+  const failMsgs = (await store.listMessages(ownerSess.sessionId)).filter((m) => m.role === 'assistant');
+  assert.match(failMsgs[0].content, /⚠️ 跨机执行失败/);
+  assert.doesNotMatch(failMsgs[0].content, /✅/);
+
+  // Case 2: Explicit [HOST_ACTION_OK] reply posts ✅ card (marker stripped) and ALSO wakes source session
+  const c2 = await handleHostActionCreate({
+    headers: hostAHeaders,
+    params: { hostId: 'host-b' },
+    json: async () => ({
+      sourceSessionId: ownerSess.sessionId,
+      summary: '本地重启 homeassistant.service',
+      task: 'systemctl --user restart homeassistant.service',
+      waitSeconds: 0,
+      hopCount: 0,
+    }),
+  }, { store, sendToGroup, nowImpl: () => now + 5000 });
+  await handleHostActionDetach({
+    headers: hostAHeaders,
+    params: { runId: c2.jsonBody.runId },
+    json: async () => ({ sourceSessionId: ownerSess.sessionId }),
+  }, { store, sendToGroup, enqueueSessionTurnImpl });
+  await handleResolveHumanDecision({
+    headers: ownerCookie,
+    params: { decisionId: c2.jsonBody.decisionId },
+    json: async () => ({ optionId: 'allowed-once' }),
+  }, { sendToGroupImpl: sendToGroup, sendToUserImpl: sendToUser });
+
+  const okReply = await handleHostActionReply({
+    headers: hostBHeaders,
+    params: { runId: c2.jsonBody.runId },
+    json: async () => ({
+      status: 'completed',
+      answer: '已在本机重启 homeassistant.service，HTTP 200，退出码 0。\n[HOST_ACTION_OK]',
+    }),
+  }, { store, sendToGroup, enqueueSessionTurnImpl, nowImpl: () => now + 8000 });
+  assert.equal(okReply.status, 200);
+  assert.equal(okReply.jsonBody.status, 'completed');
+  assert.equal(okReply.jsonBody.callbackWakeStatus, 'dispatched');
+  assert.equal(wakes.length, 2);
+  assert.match(wakes[1].prompt, /跨机执行完成回调/);
+  const okMsgs = (await store.listMessages(ownerSess.sessionId)).filter((m) => m.role === 'assistant');
+  assert.match(okMsgs[1].content, /✅ 跨机执行完成/);
+  assert.doesNotMatch(okMsgs[1].content, /\[HOST_ACTION_OK\]/);
+});
+
+
