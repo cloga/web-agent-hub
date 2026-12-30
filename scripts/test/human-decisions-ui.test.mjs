@@ -970,3 +970,206 @@ test('HumanDecisionsUi.applyApprovalDecision clears matching active/inactive app
   assert.ok(refreshes > before, 'inbox should refresh on approval decision');
 });
 
+test('HumanDecisionsUi.setSessionHandler invokes registered navigator once with sourceTurnId and survives reset (#1290)', async () => {
+  const decisions = [
+    {
+      decisionId: 'dec_resolved_host_action',
+      title: '跨机执行 · home-dell-7400-copilot',
+      category: 'host_action',
+      sourceSessionId: 's_host_action_src',
+      sourceTurnId: 't_host_action_1',
+      status: 'resolved',
+      chosenOption: { id: 'allowed-once', label: '批准执行' },
+    },
+    {
+      decisionId: 'dec_ro_pending',
+      title: 'Read-only jump',
+      sourceSessionId: 's_ro_src',
+      sourceTurnId: 't_ro_2',
+      status: 'pending',
+      readOnlyActions: true,
+    },
+    {
+      decisionId: 'dec_wo_l3',
+      title: 'L3 merge',
+      sourceSessionId: 's_l3_src',
+      sourceTurnId: 't_l3_3',
+      status: 'pending',
+      options: [{ id: 'approve', label: '批准合并', style: 'primary' }],
+      actionTarget: { kind: 'work_order_l3', workOrderId: 'wo_1', roomId: 's_l3_src' },
+    },
+  ];
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, pendingCount: 2, decisions };
+        },
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const handledCalls = [];
+  h.api.setSessionHandler((sessionId, opts) => {
+    handledCalls.push({ sessionId, turnId: opts?.turnId || '' });
+  });
+
+  // Handler must survive logout/login reset()
+  h.api.reset();
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. Resolved tab: 跳回原会话
+  backdrop.findAll((n) => n.getAttribute('role') === 'tab')[1].click();
+  const resolvedCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_resolved_host_action')[0];
+  resolvedCard.findAll((n) => n.classList.contains('hd-chip-btn'))[0].click();
+  assert.deepEqual(handledCalls, [{ sessionId: 's_host_action_src', turnId: 't_host_action_1' }]);
+  assert.deepEqual(h.sidebarSessionClicks, [], 'DOM fallback must not fire when sessionHandler handled navigation');
+  assert.equal(h.dispatchedWindowEvents.at(-1).type, 'wah:select-session');
+  assert.deepEqual({ ...h.dispatchedWindowEvents.at(-1).detail }, {
+    sessionId: 's_host_action_src',
+    turnId: 't_host_action_1',
+    handled: true,
+  });
+  assert.equal(h.api.getState().open, false);
+
+  // 2. Pending tab: 前往会话处理 (readOnlyActions) & 前往会话 (work_order_l3)
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  backdrop.findAll((n) => n.getAttribute('role') === 'tab')[0].click();
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_ro_pending')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'jump-session')[0].click();
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'dec_wo_l3')[0]
+    .findAll((n) => n.getAttribute('data-action') === 'jump-session')[0].click();
+
+  assert.deepEqual(handledCalls, [
+    { sessionId: 's_host_action_src', turnId: 't_host_action_1' },
+    { sessionId: 's_ro_src', turnId: 't_ro_2' },
+    { sessionId: 's_l3_src', turnId: 't_l3_3' },
+  ]);
+  assert.deepEqual(h.sidebarSessionClicks, []);
+
+  // 3. web/app.js wires HumanDecisionsUi.bindAppNavigation
+  const appSrc = fs.readFileSync(path.join(root, 'web', 'app.js'), 'utf8');
+  assert.match(appSrc, /window\.HumanDecisionsUi\?\.bindAppNavigation\?\.\(/);
+});
+
+test('HumanDecisionsUi.bindAppNavigation recovers cleanly on dual network failure, sessionless error, mid-flight manual switch, and room workorders tab (#1290)', async () => {
+  const h = createHarness(async () => ({ ok: true, status: 200, async json() { return { ok: true, pendingCount: 0, decisions: [] }; } }));
+  const events = [];
+  const makeState = (extra = {}) => ({
+    activeSessionId: 's_prev',
+    sessions: [{ sessionId: 's_prev', title: 'Prev' }, { sessionId: 's_target', title: 'Target' }],
+    messages: [{ messageId: 'm_prev_1', content: 'Previous message' }],
+    loadingSession: false,
+    pendingScrollMessageId: '',
+    pendingScrollTurnId: '',
+    roomActiveTab: 'discussion',
+    activeWorkOrderId: '',
+    ...extra,
+  });
+
+  // Case A: Dual network failure (both target and fallback selectSession reject) restores prevMessages, clears loading, and calls renderMessages
+  {
+    const appState = makeState();
+    let renderCount = 0;
+    let loading = false;
+    const previews = [];
+    const nav = h.api.bindAppNavigation({
+      state: appState,
+      selectSession: async (sid) => {
+        appState.activeSessionId = sid;
+        appState.messages = [];
+        loading = true;
+        throw new Error('Failed to fetch');
+      },
+      setSessionLoading: (v) => { loading = v; },
+      renderMessages: () => { renderCount += 1; },
+      showTurnRailPreview: (title, text, _ms, opts) => { previews.push({ title, text, tone: opts?.tone }); },
+    });
+    await nav('s_target');
+    assert.equal(appState.activeSessionId, 's_prev');
+    assert.equal(loading, false, 'loading must clear even when recovery selectSession rejects');
+    assert.equal(renderCount, 1, 'renderMessages must clear stuck loading DOM');
+    assert.equal(appState.messages.length, 1);
+    assert.equal(appState.messages[0].messageId, 'm_prev_1');
+    assert.equal(previews[0]?.title, '无法跳回原会话');
+    assert.equal(previews[0]?.tone, 'error');
+  }
+
+  // Case B: Sessionless failure (prevSessionId === '') resets activeSessionId to null and clears loading
+  {
+    const appState = makeState({ activeSessionId: '', messages: [] });
+    let renderCount = 0;
+    let loading = false;
+    const nav = h.api.bindAppNavigation({
+      state: appState,
+      selectSession: async (sid) => {
+        appState.activeSessionId = sid;
+        loading = true;
+        throw new Error('404');
+      },
+      setSessionLoading: (v) => { loading = v; },
+      renderMessages: () => { renderCount += 1; },
+      showTurnRailPreview: () => {},
+    });
+    await nav('s_missing');
+    assert.equal(appState.activeSessionId, null);
+    assert.equal(loading, false);
+    assert.equal(renderCount, 1);
+  }
+
+  // Case C: Manual session switch to s_manual while failing jump is in flight is not clobbered by catch
+  {
+    const appState = makeState();
+    let rejectTarget;
+    let loadingCalls = 0;
+    const previews = [];
+    const nav = h.api.bindAppNavigation({
+      state: appState,
+      selectSession: (sid) => new Promise((_res, rej) => {
+        appState.activeSessionId = sid;
+        rejectTarget = rej;
+      }),
+      setSessionLoading: () => { loadingCalls += 1; },
+      renderMessages: () => {},
+      showTurnRailPreview: (title) => { previews.push(title); },
+    });
+    const p = nav('s_target');
+    appState.activeSessionId = 's_manual';
+    rejectTarget(new Error('network'));
+    await p;
+    assert.equal(appState.activeSessionId, 's_manual');
+    assert.equal(loadingCalls, 0);
+    assert.deepEqual(previews, []);
+  }
+
+  // Case D: Same-session jump from Group Chat room workorders sub-tab resets to discussion without redundant toast, and calls closeAdminModal
+  {
+    const appState = makeState({ roomActiveTab: 'workorders', activeWorkOrderId: 'wo_1' });
+    const adminModal = h.documentObj.createElement('div');
+    let adminClosed = 0;
+    const previews = [];
+    const nav = h.api.bindAppNavigation({
+      state: appState,
+      els: { adminModal },
+      closeAdminModal: () => { adminClosed += 1; adminModal.classList.add('hidden'); },
+      selectSession: async () => { events.push(appState.roomActiveTab); },
+      showTurnRailPreview: (title) => { previews.push(title); },
+    });
+    await nav('s_prev');
+    assert.equal(appState.roomActiveTab, 'discussion');
+    assert.equal(appState.activeWorkOrderId, '');
+    assert.equal(events[0], 'discussion', 'roomActiveTab must reset before selectSession runs syncRoomSubviewUI');
+    assert.equal(adminClosed, 1);
+    assert.deepEqual(previews, [], 'dismissing workorders/admin overlay should not emit redundant 已在原会话 toast');
+  }
+});
+
+

@@ -97,6 +97,212 @@ for (const width of [360, 1280]) {
 }
 
 for (const width of [360, 1280]) {
+  test(`real browser: Decision Inbox jump-to-source-session switches sessions and recovers on missing session at ${width}px (#1290)`, async (t) => {
+    const site = await serveLocalSite(); t.after(() => site.close());
+    const browser = await launchBrowser(); t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: width === 360 });
+    const errors = [];
+    let allowDeleted404 = false;
+    let allowNetworkFailure = false;
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text();
+      if (allowDeleted404 && text.includes('404 (Not Found)')) return;
+      if (allowNetworkFailure && text.includes('Failed to load resource: net::ERR_FAILED')) return;
+      errors.push(`console.error: ${text}`);
+    });
+    page.on('requestfailed', (req) => {
+      if (req.failure()?.errorText === 'net::ERR_ABORTED') return;
+      if (allowNetworkFailure && req.url().includes('/messages') && req.failure()?.errorText === 'net::ERR_FAILED') return;
+      errors.push(`requestfailed: ${req.failure()?.errorText} ${req.url()}`);
+    });
+    page.on('response', (res) => {
+      const url = new URL(res.url());
+      const isAllowlistedDeletedSession = allowDeleted404 && res.status() === 404 && url.pathname === '/api/sessions/s_deleted_origin/messages';
+      if (res.status() >= 400 && !isAllowlistedDeletedSession) errors.push(`http ${res.status()}: ${res.url()}`);
+    });
+    const messageFetches = [];
+    const decisions = [
+      {
+        decisionId: 'dec_jump_known',
+        category: 'host_action',
+        status: 'resolved',
+        title: '跨机执行 · home-dell-7400-copilot',
+        summary: 'Known source session jump',
+        sourceSessionId: 'chat',
+        sourceTurnId: 't_target_chat',
+        sourceSessionTitle: 'UX probe chat',
+        chosenOption: { id: 'allowed-once', label: '批准执行' },
+        wakeStatus: 'approval_dispatched',
+      },
+      {
+        decisionId: 'dec_jump_unloaded',
+        category: 'host_action',
+        status: 'resolved',
+        title: '跨机执行 · remote unloaded session',
+        summary: 'Unloaded source session jump',
+        sourceSessionId: 's_remote_origin',
+        sourceSessionTitle: 'Remote Origin',
+        chosenOption: { id: 'allowed-once', label: '批准执行' },
+        wakeStatus: 'approval_dispatched',
+      },
+      {
+        decisionId: 'dec_jump_missing',
+        category: 'host_action',
+        status: 'resolved',
+        title: '跨机执行 · deleted session',
+        summary: 'Deleted source session jump',
+        sourceSessionId: 's_deleted_origin',
+        sourceSessionTitle: 'Deleted Origin',
+        chosenOption: { id: 'allowed-once', label: '批准执行' },
+        wakeStatus: 'approval_dispatched',
+      },
+    ];
+    await page.route('**/api/decisions?status=all', async (route) => {
+      await route.fulfill({ json: { ok: true, decisions, pendingCount: 0 } });
+    });
+    await page.route('**/api/pubsub/negotiate**', async (route) => {
+      await route.fulfill({ json: { mode: 'polling' } });
+    });
+    await page.route('**/api/games**', async (route) => {
+      await route.fulfill({ json: { games: [] } });
+    });
+    await page.route('**/api/sessions/*/queue**', async (route) => {
+      const sid = new URL(route.request().url()).pathname.split('/')[3];
+      await route.fulfill({ json: { sessionId: sid, queuedTurns: [], queueVersion: 1 } });
+    });
+    await page.route('**/api/sessions', async (route) => {
+      await route.fulfill({
+        json: {
+          sessions: [
+            { sessionId: 'chat', hostId: 'host-0', workspaceId: 'repo', title: 'UX probe chat', updatedAt: '2026-12-01T00:00:00Z' },
+            { sessionId: 'watch', hostId: 'host-1', dshSessionId: 'native', title: 'Readonly chat', updatedAt: '2026-12-01T00:00:00Z' },
+          ],
+          favorites: { memberId: 'probe', revision: 0, items: [] },
+        },
+      });
+    });
+    let failNetworkAll = false;
+    await page.route('**/api/sessions/*/messages**', async (route) => {
+      const sid = new URL(route.request().url()).pathname.split('/')[3];
+      messageFetches.push(sid);
+      if (failNetworkAll) {
+        await route.abort('failed');
+        return;
+      }
+      if (sid === 's_deleted_origin') {
+        await route.fulfill({ status: 404, json: { error: 'Session not found' } });
+        return;
+      }
+      if (sid === 's_remote_origin') {
+        await route.fulfill({
+          json: {
+            session: { sessionId: 's_remote_origin', hostId: 'host-0', workspaceId: 'repo', title: 'Remote Origin', updatedAt: '2026-12-02T00:00:00Z' },
+            messages: [{ messageId: 'm_rem', role: 'assistant', content: 'Loaded remote origin', createdAt: '2026-12-02T00:00:00Z' }],
+            hasMore: false,
+          },
+        });
+        return;
+      }
+      const title = sid === 'watch' ? 'Readonly chat' : 'UX probe chat';
+      await route.fulfill({
+        json: {
+          session: { sessionId: sid, hostId: sid === 'watch' ? 'host-1' : 'host-0', workspaceId: 'repo', title, updatedAt: '2026-12-01T00:00:00Z' },
+          messages: [{ messageId: `m_${sid}`, role: 'assistant', turnId: sid === 'chat' ? 't_target_chat' : 't_watch', content: `Hello from ${sid}`, createdAt: '2026-12-01T00:00:00Z' }],
+          hasMore: false,
+        },
+      });
+    });
+
+    await page.goto(site.url);
+    await page.evaluate(renderLocalState, 'readonly');
+    assert.equal(await page.evaluate(() => window.uxFixture.state.activeSessionId), 'watch');
+
+    const drawer = page.locator('#human-decisions-drawer-backdrop');
+    const openResolvedTab = async () => {
+      await page.locator('#human-decisions-btn').click();
+      await drawer.getByRole('tab', { name: /已处理/ }).click();
+    };
+
+    // 1. Jump from 'watch' to known session 'chat' via 跳回原会话 (also closes mobile sidebar and highlights sourceTurnId)
+    if (width === 360) {
+      await page.locator('#menu-btn').click();
+      await page.waitForFunction(() => document.querySelector('.sidebar')?.classList.contains('open'));
+      await page.evaluate(() => window.HumanDecisionsUi.open());
+      await drawer.getByRole('tab', { name: /已处理/ }).click();
+    } else {
+      await openResolvedTab();
+    }
+    await drawer.locator('[data-decision-id="dec_jump_known"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'chat'
+      && document.getElementById('chat-title')?.textContent === 'UX probe chat'
+      && !document.querySelector('.sidebar')?.classList.contains('open'));
+    await page.locator('.msg-row[data-turn-id="t_target_chat"].turn-jump-flash').waitFor({ timeout: 2500 });
+    assert.equal(messageFetches.filter((id) => id === 'chat').length, 1, 'should navigate to source session exactly once');
+
+    // 1b. Same-session jump with sourceTurnId retains .turn-jump-flash after post-loadMessages render
+    await page.evaluate(() => {
+      document.querySelectorAll('.turn-jump-flash').forEach((n) => n.classList.remove('turn-jump-flash'));
+    });
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_known"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('.msg-row[data-turn-id="t_target_chat"].turn-jump-flash').waitFor({ timeout: 2500 });
+    assert.equal(messageFetches.filter((id) => id === 'chat').length, 2, 'same-session jump refreshes and re-highlights target turn');
+
+    // 2. Direct wah:select-session custom event also switches sessions without double-fetching
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('wah:select-session', { detail: { sessionId: 'watch' } }));
+    });
+    await page.locator('#messages').getByText('Hello from watch').waitFor({ timeout: 2500 });
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'watch'
+      && document.getElementById('chat-title')?.textContent === 'Readonly chat');
+    assert.equal(messageFetches.filter((id) => id === 'watch').length, 1, 'wah:select-session should switch once');
+
+    // 3. Jump to a session not yet present in state.sessions ('s_remote_origin')
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_unloaded"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_remote_origin'
+      && document.getElementById('chat-title')?.textContent === 'Remote Origin');
+
+    // 4. Jump to a deleted/404 session recovers cleanly back to 's_remote_origin' with error notice
+    assert.deepEqual(errors, [], 'happy-path jumps must produce zero browser errors');
+    allowDeleted404 = true;
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_missing"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('#turn-rail-preview').getByText('无法跳回原会话').waitFor({ timeout: 2500 });
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_remote_origin'
+      && !window.uxFixture.state.loadingSession);
+    allowDeleted404 = false;
+
+    // 5. Jump when already on the target session (no sourceTurnId) shows confirmation instead of silent no-op
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_unloaded"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('#turn-rail-preview').getByText('已在原会话').waitFor({ timeout: 2500 });
+
+    // 6. Dual network failure (target + fallback both fail) restores previous messages and clears loading spinner
+    allowNetworkFailure = true;
+    failNetworkAll = true;
+    await openResolvedTab();
+    await drawer.locator('[data-decision-id="dec_jump_known"]').getByRole('button', { name: '跳回原会话' }).click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('#turn-rail-preview').getByText('无法跳回原会话').waitFor({ timeout: 2500 });
+    await page.locator('#messages').getByText('Loaded remote origin').waitFor({ timeout: 2500 });
+    assert.equal(await page.locator('.session-loading-state').count(), 0, 'loading spinner must not stay stuck after dual network failure');
+    await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 's_remote_origin'
+      && !window.uxFixture.state.loadingSession);
+    failNetworkAll = false;
+    allowNetworkFailure = false;
+    assert.deepEqual(errors, [], 'Decision Inbox jump flows must produce zero unexpected browser errors');
+  });
+}
+
+for (const width of [360, 1280]) {
   test(`real browser: reorder top-level sidebar sections at ${width}px`, async (t) => {
     const site = await serveLocalSite({ bootstrap: true }); t.after(() => site.close());
     const browser = await launchBrowser(); t.after(() => browser.close());
