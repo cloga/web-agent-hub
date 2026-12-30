@@ -74,7 +74,7 @@ test('firmware reconnect patch is idempotent, documents exact backoff progressio
   }
 });
 
-test('patched C++ callbacks silently retry with bounded backoff, guard stale sockets, dismiss alerts on recovery, and respect goodbye/local close', () => {
+test('patched C++ callbacks silently retry with bounded backoff, guard stale sockets, dismiss alerts on recovery, and respect goodbye/local close', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-reconnect-cpp-'));
   const protocol = patchWsReconnectSource(fixtures.protocol, 'protocol').source;
   const header = patchWsReconnectSource(fixtures.header, 'header').source
@@ -186,6 +186,10 @@ int main() {
   try {
     fs.writeFileSync(path.join(root, 'test.cc'), source);
     const compiled = spawnSync('g++', ['-std=c++17', '-Wall', '-Wextra', '-Werror', path.join(root, 'test.cc'), '-o', path.join(root, 'test')], { encoding: 'utf8' });
+    if (compiled.error?.code === 'ENOENT' && !process.env.CI) {
+      t.skip('g++ not installed locally');
+      return;
+    }
     assert.equal(compiled.status, 0, compiled.error?.message || compiled.stderr);
     const executed = spawnSync(path.join(root, 'test'), [], { encoding: 'utf8' });
     assert.equal(executed.status, 0, executed.error?.message || executed.stderr);
