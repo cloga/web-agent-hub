@@ -3370,7 +3370,7 @@ export function createCopilotRunner({
       syncHostCliAccountChange();
       const snap = quota.getSnapshot();
       if (!snap) return null;
-      return lastObservedCliAccount ? { ...snap, account: lastObservedCliAccount } : snap;
+      return snap.account ? snap : (lastObservedCliAccount ? { ...snap, account: lastObservedCliAccount } : snap);
     },
     getCopilotAccounts: () => syncHostCliAccountChange(),
     getSkillBudgetInfo() {

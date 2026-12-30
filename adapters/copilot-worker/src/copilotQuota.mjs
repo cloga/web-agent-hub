@@ -13,7 +13,7 @@ function sdkFailureReason(error) {
   const status = message.match(/(?:^|\b(?:HTTP|status(?: code)?)[: ]+)([45]\d\d)\b/i)?.[1];
   const code = error?.code;
   const knownCode = (Number.isInteger(code) && code >= -32768 && code <= -32000)
-    || (typeof code === 'string' && /^(?:EACCES|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|ENOTFOUND|ENOENT|EPIPE|ETIMEDOUT)$/.test(code));
+    || (typeof code === 'string' && /^(?:EACCES|EAI_AGAIN|EBUSY|ECONNREFUSED|ECONNRESET|ENETUNREACH|ENOTFOUND|ENOENT|EPERM|EPIPE|ETIMEDOUT)$/.test(code));
   return [reason, status && `HTTP ${status}`, knownCode && `code ${code}`].filter(Boolean).join(', ') || 'unclassified SDK error';
 }
 
@@ -74,7 +74,14 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
   let retryAfterAuth = false;
   let lastAttemptAt = -Infinity;
 
-  async function fetchAccountSnapshot(account, signal, warnUnavailable) {
+  async function fetchAccountSnapshot(account, parentSignal, warnUnavailable) {
+    const acctController = new AbortController();
+    const onParentAbort = () => acctController.abort(parentSignal.reason);
+    if (parentSignal.aborted) acctController.abort(parentSignal.reason);
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    const acctTimeout = setTimeout(() => acctController.abort('timeout'), FETCH_TIMEOUT_MS);
+    acctTimeout.unref?.();
+    const { signal } = acctController;
     let client;
     let phase = 'create client';
     try {
@@ -104,6 +111,8 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       else if (signal.reason === 'timeout') warnUnavailable(phase, `timed out after ${FETCH_TIMEOUT_MS}ms`);
       return null;
     } finally {
+      clearTimeout(acctTimeout);
+      parentSignal.removeEventListener('abort', onParentAbort);
       // This disposable client owns no turn sessions. Close its connection even if the RPC never replied.
       try {
         if (typeof client?.forceStop === 'function') await client.forceStop();
@@ -130,38 +139,71 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       ? [...deduped.filter((a) => a.toLowerCase() === activeAcct.toLowerCase()),
         ...deduped.filter((a) => a.toLowerCase() !== activeAcct.toLowerCase())]
       : deduped;
-    const timeoutMs = FETCH_TIMEOUT_MS * Math.max(1, accounts.length);
-    const timeout = setTimeout(() => controller.abort('timeout'), timeoutMs);
-    timeout.unref?.();
     const warnUnavailable = (phase, reason) => logger.warn(`[copilot-worker] Copilot account quota unavailable (${phase}): ${reason}.`);
     inFlight = (async () => {
       const byAccount = {};
       let primary = null;
+      let primaryAccount = '';
+      let triedPrimary = false;
+      let fetchedAny = false;
       if (accounts.length > 0) {
         for (const acct of accounts) {
           if (signal.aborted) break;
-          const isPrimary = !primary && (!activeAcct || acct.toLowerCase() === activeAcct.toLowerCase());
+          const isPrimary = !triedPrimary && (!activeAcct || acct.toLowerCase() === activeAcct.toLowerCase());
+          if (isPrimary) triedPrimary = true;
           const snap = await fetchAccountSnapshot(acct, signal, isPrimary
             ? warnUnavailable
             : (phase, reason) => logger.warn(`[copilot-worker] Copilot quota for @${acct} unavailable (${phase}): ${reason}.`));
           if (snap) {
+            fetchedAny = true;
             byAccount[acct] = snap;
-            if (isPrimary) primary = snap;
+            if (isPrimary) {
+              primary = snap;
+              primaryAccount = acct;
+            }
           }
         }
       }
-      if (!primary && !signal.aborted) {
+      if (!primary && !triedPrimary && !signal.aborted) {
         primary = await fetchAccountSnapshot('', signal, warnUnavailable);
-        if (primary && activeAcct && !Object.keys(byAccount).some((k) => k.toLowerCase() === activeAcct.toLowerCase())) {
-          byAccount[activeAcct] = primary;
+        if (primary) {
+          fetchedAny = true;
+          if (activeAcct) {
+            primaryAccount = activeAcct;
+            if (!Object.keys(byAccount).some((k) => k.toLowerCase() === activeAcct.toLowerCase())) {
+              byAccount[activeAcct] = primary;
+            }
+          }
         }
       }
       if (signal.aborted) return;
-      const fallbackPrimary = primary || Object.values(byAccount)[0] || null;
+      const prevByAccount = latest?.byAccount && typeof latest.byAccount === 'object' ? latest.byAccount : null;
+      if (prevByAccount && accounts.length > 0) {
+        for (const acct of accounts) {
+          if (Object.keys(byAccount).some((k) => k.toLowerCase() === acct.toLowerCase())) continue;
+          const prevKey = Object.keys(prevByAccount).find((k) => k.toLowerCase() === acct.toLowerCase());
+          if (prevKey && prevByAccount[prevKey]) byAccount[acct] = prevByAccount[prevKey];
+        }
+      }
+      if (!primary && activeAcct) {
+        const cachedPrimaryKey = Object.keys(byAccount).find((k) => k.toLowerCase() === activeAcct.toLowerCase());
+        if (cachedPrimaryKey) {
+          primary = byAccount[cachedPrimaryKey];
+          primaryAccount = cachedPrimaryKey;
+        }
+      }
+      const firstEntry = Object.entries(byAccount)[0] || null;
+      const fallbackPrimary = primary || firstEntry?.[1] || null;
+      const fallbackAccount = primary ? primaryAccount : (firstEntry?.[0] || '');
       if (!fallbackPrimary) return;
+      if (!fetchedAny && latest) {
+        const prevKeys = prevByAccount ? Object.keys(prevByAccount).map((k) => k.toLowerCase()).sort().join('\0') : '';
+        const nextKeys = Object.keys(byAccount).map((k) => k.toLowerCase()).sort().join('\0');
+        if (prevKeys === nextKeys && (latest.account || '') === fallbackAccount) return;
+      }
       const merged = Object.keys(byAccount).length > 0
-        ? { ...fallbackPrimary, byAccount }
-        : fallbackPrimary;
+        ? { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}), byAccount }
+        : { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}) };
       const becameAvailable = latest === null;
       latest = merged;
       if (becameAvailable && onAvailable) {
@@ -172,7 +214,6 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         });
       }
     })().finally(() => {
-      clearTimeout(timeout);
       inFlight = undefined;
       controller = undefined;
       if (retryAfterAuth) {

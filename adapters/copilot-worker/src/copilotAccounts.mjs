@@ -64,10 +64,12 @@ function normalizeHostUrl(raw) {
   }
 }
 
-function readRawCopilotConfig(baseDir) {
+const TRANSIENT_LOCK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function readRawCopilotConfig(baseDir, fsImpl = fs) {
   const configPath = path.join(baseDir, 'config.json');
   try {
-    const raw = fs.readFileSync(configPath, 'utf8');
+    const raw = fsImpl.readFileSync(configPath, 'utf8');
     const parsed = JSON.parse(stripJsonComments(raw));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
@@ -75,13 +77,61 @@ function readRawCopilotConfig(baseDir) {
   }
 }
 
+function isolatedConfigMatchesTarget(parsed, target) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const rawLast = parsed.lastLoggedInUser ?? parsed.last_logged_in_user ?? null;
+  const login = sanitizeCopilotAccountLogin(typeof rawLast === 'string' ? rawLast : rawLast?.login);
+  const host = normalizeHostUrl(typeof rawLast === 'object' ? rawLast?.host : '');
+  if (!login || login.toLowerCase() !== target.login.toLowerCase() || host !== target.host) return false;
+  if (parsed.lastLoggedInUser && parsed.last_logged_in_user) {
+    const alt = parsed.last_logged_in_user;
+    const altLogin = sanitizeCopilotAccountLogin(typeof alt === 'string' ? alt : alt?.login);
+    const altHost = normalizeHostUrl(typeof alt === 'object' ? alt?.host : '');
+    if (!altLogin || altLogin.toLowerCase() !== target.login.toLowerCase() || altHost !== target.host) return false;
+  }
+  const rawList = Array.isArray(parsed.loggedInUsers)
+    ? parsed.loggedInUsers
+    : (Array.isArray(parsed.logged_in_users) ? parsed.logged_in_users : []);
+  return rawList.some((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const itemLogin = sanitizeCopilotAccountLogin(item.login);
+    return Boolean(itemLogin)
+      && itemLogin.toLowerCase() === target.login.toLowerCase()
+      && normalizeHostUrl(item.host) === target.host;
+  });
+}
+
+function writeConfigAtomically(cfgPath, nextJson, { fsImpl = fs, verifyExisting } = {}) {
+  const uniqueSuffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const tmpPath = `${cfgPath}.${uniqueSuffix}.tmp`;
+  let renamed = false;
+  try {
+    fsImpl.writeFileSync(tmpPath, nextJson, 'utf8');
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fsImpl.renameSync(tmpPath, cfgPath);
+        renamed = true;
+        return;
+      } catch (err) {
+        if (!TRANSIENT_LOCK_CODES.has(err?.code)) throw err;
+        if (typeof verifyExisting === 'function' && verifyExisting()) return;
+        if (attempt === 2) throw err;
+      }
+    }
+  } finally {
+    if (!renamed) {
+      try { fsImpl.unlinkSync(tmpPath); } catch {}
+    }
+  }
+}
+
 /**
  * Read non-secret Copilot CLI account metadata from `~/.copilot/config.json`.
  * Never reads or returns OAuth tokens (those remain in the OS credential store).
  */
-export function readCopilotAccountsSnapshot({ configDir = '', homeDir = os.homedir() } = {}) {
+export function readCopilotAccountsSnapshot({ configDir = '', homeDir = os.homedir(), fsImpl = fs } = {}) {
   const baseDir = configDir ? path.resolve(String(configDir)) : path.join(homeDir, '.copilot');
-  const parsed = readRawCopilotConfig(baseDir);
+  const parsed = readRawCopilotConfig(baseDir, fsImpl);
   if (!parsed) {
     return { activeAccount: '', accounts: [] };
   }
@@ -113,18 +163,18 @@ export function readCopilotAccountsSnapshot({ configDir = '', homeDir = os.homed
   };
 }
 
-function ensureLink(linkPath, targetPath, isDir) {
+function ensureLink(linkPath, targetPath, isDir, fsImpl = fs) {
   try {
-    if (!fs.existsSync(targetPath)) return;
+    if (!fsImpl.existsSync(targetPath)) return;
     try {
-      const st = fs.lstatSync(linkPath);
+      const st = fsImpl.lstatSync(linkPath);
       if (st.isSymbolicLink()) return;
       return;
     } catch {
       // link does not exist yet
     }
     const type = isDir ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file';
-    fs.symlinkSync(targetPath, linkPath, type);
+    fsImpl.symlinkSync(targetPath, linkPath, type);
   } catch {
     // Non-fatal fallback: Copilot runtime can still operate with profileDir's own files
   }
@@ -141,9 +191,10 @@ export function resolveCopilotAccountContext({
   configDir = '',
   homeDir = os.homedir(),
   profileRoot = '',
+  fsImpl = fs,
 } = {}) {
   const baseDir = configDir ? path.resolve(String(configDir)) : path.join(homeDir, '.copilot');
-  const snapshot = readCopilotAccountsSnapshot({ configDir: baseDir, homeDir });
+  const snapshot = readCopilotAccountsSnapshot({ configDir: baseDir, homeDir, fsImpl });
   const wanted = sanitizeCopilotAccountLogin(requestedAccount);
 
   if (!wanted || !snapshot.accounts.length) {
@@ -180,32 +231,36 @@ export function resolveCopilotAccountContext({
   if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Refusing unsafe Copilot account profile path for ${target.login}`);
   }
-  fs.mkdirSync(profileDir, { recursive: true });
+  fsImpl.mkdirSync(profileDir, { recursive: true });
 
   for (const dirName of SHARED_COPILOT_DIRS) {
-    ensureLink(path.join(profileDir, dirName), path.join(baseDir, dirName), true);
+    ensureLink(path.join(profileDir, dirName), path.join(baseDir, dirName), true, fsImpl);
   }
   for (const fileName of SHARED_COPILOT_FILES) {
-    ensureLink(path.join(profileDir, fileName), path.join(baseDir, fileName), false);
+    ensureLink(path.join(profileDir, fileName), path.join(baseDir, fileName), false, fsImpl);
   }
 
-  const baseParsed = readRawCopilotConfig(baseDir) || {};
-  const overrideCfg = {
-    ...baseParsed,
-    lastLoggedInUser: { host: target.host, login: target.login },
-  };
-  const cfgPath = path.join(profileDir, 'config.json');
-  const nextJson = JSON.stringify(overrideCfg, null, 2);
-  let prevJson = '';
-  try {
-    prevJson = fs.readFileSync(cfgPath, 'utf8');
-  } catch {
-    // first creation
-  }
-  if (prevJson !== nextJson) {
-    const tmpPath = `${cfgPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, nextJson, 'utf8');
-    fs.renameSync(tmpPath, cfgPath);
+  const existingParsed = readRawCopilotConfig(profileDir, fsImpl);
+  if (!isolatedConfigMatchesTarget(existingParsed, target)) {
+    const baseParsed = readRawCopilotConfig(baseDir, fsImpl) || {};
+    const { last_logged_in_user: _dropSnakeLast, ...baseRest } = baseParsed;
+    const existingUsers = Array.isArray(baseRest.loggedInUsers)
+      ? baseRest.loggedInUsers
+      : (Array.isArray(baseRest.logged_in_users) ? baseRest.logged_in_users : []);
+    const hasTargetInUsers = existingUsers.some((item) => item && typeof item === 'object'
+      && sanitizeCopilotAccountLogin(item.login).toLowerCase() === target.login.toLowerCase()
+      && normalizeHostUrl(item.host) === target.host);
+    const overrideCfg = {
+      ...baseRest,
+      lastLoggedInUser: { host: target.host, login: target.login },
+      ...(hasTargetInUsers ? {} : { loggedInUsers: [...existingUsers, { host: target.host, login: target.login }] }),
+    };
+    const cfgPath = path.join(profileDir, 'config.json');
+    const nextJson = JSON.stringify(overrideCfg, null, 2);
+    writeConfigAtomically(cfgPath, nextJson, {
+      fsImpl,
+      verifyExisting: () => isolatedConfigMatchesTarget(readRawCopilotConfig(profileDir, fsImpl), target),
+    });
   }
 
   return {

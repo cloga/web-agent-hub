@@ -490,3 +490,101 @@ test('DSH sessions reuse same-machine Copilot subscription quota for github-copi
   assert.ok(cpTexts.some((t) => t.includes('Premium requests') && t.includes('288 / 300 次')), `expected quota line for copilot-cli: ${JSON.stringify(cpTexts)}`);
   assert.ok(cpTexts.some((t) => t.includes('当前会话上下文') && t.includes('12,000 / 128,000 tokens')), `copilot-cli keeps session usage lines: ${JSON.stringify(cpTexts)}`);
 });
+
+test('Composer quota section never borrows another account quota or red alert when effective account snapshot is missing (#1340)', () => {
+  const { document } = createFakeDom();
+  const { createCopilotQuotaSection } = loadComposerMenus(document);
+  const group = document.createElement('div');
+  const arc = document.createElement('circle'); arc.className = 'copilot-quota-arc';
+  const heading = document.createElement('span'); heading.id = 'copilot-quota-heading';
+  const details = document.createElement('div'); details.className = 'copilot-quota-details';
+  group.append(arc, heading, details);
+  const menu = document.createElement('div');
+  const button = document.createElement('button');
+  const section = createCopilotQuotaSection({
+    group, menu, button, isOwner: () => true, onSelectAccount: async () => {}, onManageAccounts: () => {},
+  });
+
+  const nowIso = new Date().toISOString();
+  const multiHostMissingSecondary = {
+    hostId: 'home-copilot',
+    adapterType: 'copilot-cli',
+    online: true,
+    copilotAccounts: {
+      activeAccount: 'cloga',
+      accounts: [{ login: 'cloga' }, { login: 'lochen_microsoft' }],
+    },
+    copilotQuota: {
+      fetchedAt: nowIso,
+      account: 'cloga',
+      quotaSnapshots: {
+        premium_interactions: { remainingPercentage: 4, usedRequests: 960000, entitlementRequests: 1000000 },
+      },
+      byAccount: {
+        cloga: {
+          fetchedAt: nowIso,
+          quotaSnapshots: {
+            premium_interactions: { remainingPercentage: 4, usedRequests: 960000, entitlementRequests: 1000000 },
+          },
+        },
+      },
+    },
+  };
+
+  // 1. Session pinned to @lochen_microsoft while only @cloga (4% critical) is fetched -> unknown state, NO critical red alert, NO 960,000 number
+  section.render({
+    host: multiHostMissingSecondary,
+    session: { sessionId: 's-ms', copilotAccount: 'lochen_microsoft' },
+    key: 'k-ms',
+    adapterType: 'copilot-cli',
+  }, '执行模式：Autopilot');
+  assert.equal(heading.textContent, 'Copilot 配额 · @lochen_microsoft');
+  assert.equal(group.dataset.quotaState, 'unknown');
+  assert.equal(button.dataset.quotaState, undefined, 'must not show critical red alert from @cloga on @lochen_microsoft session');
+  assert.equal(arc.getAttribute('stroke-dasharray'), '0 100');
+  const missingTexts = details.children.map((el) => el.textContent);
+  assert.ok(missingTexts.some((t) => t.includes('暂未拉取到 @lochen_microsoft 配额')));
+  assert.ok(!missingTexts.some((t) => t.includes('960,000') || t.includes('剩余 4%')), `must not borrow @cloga quota numbers: ${JSON.stringify(missingTexts)}`);
+
+  // 2. When only @lochen_microsoft succeeded (quota.account === 'lochen_microsoft'), default @cloga session must NOT show @lochen_microsoft's 17.7%
+  const coldStartHost = {
+    ...multiHostMissingSecondary,
+    copilotQuota: {
+      fetchedAt: nowIso,
+      account: 'lochen_microsoft',
+      quotaSnapshots: {
+        premium_interactions: { remainingPercentage: 17.7, usedRequests: 823000, entitlementRequests: 1000000 },
+      },
+      byAccount: {
+        lochen_microsoft: {
+          fetchedAt: nowIso,
+          quotaSnapshots: {
+            premium_interactions: { remainingPercentage: 17.7, usedRequests: 823000, entitlementRequests: 1000000 },
+          },
+        },
+      },
+    },
+  };
+  section.render({
+    host: coldStartHost,
+    session: { sessionId: 's-cloga' },
+    key: 'k-cloga',
+    adapterType: 'copilot-cli',
+  }, '执行模式：Autopilot');
+  assert.equal(heading.textContent, 'Copilot 配额 · @cloga');
+  assert.equal(group.dataset.quotaState, 'unknown');
+  const clogaTexts = details.children.map((el) => el.textContent);
+  assert.ok(clogaTexts.some((t) => t.includes('暂未拉取到 @cloga 配额')));
+  assert.ok(!clogaTexts.some((t) => t.includes('823,000') || t.includes('17.7%')));
+
+  // 3. Same host on @lochen_microsoft session renders @lochen_microsoft's real 17.7% quota
+  section.render({
+    host: coldStartHost,
+    session: { sessionId: 's-ms', copilotAccount: 'lochen_microsoft' },
+    key: 'k-ms',
+    adapterType: 'copilot-cli',
+  }, '执行模式：Autopilot');
+  assert.equal(group.dataset.quotaState, 'warning');
+  const msTexts = details.children.map((el) => el.textContent);
+  assert.ok(msTexts.some((t) => t.includes('剩余 17.7%') && t.includes('823,000 / 1,000,000 次')));
+});
