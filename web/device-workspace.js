@@ -690,9 +690,9 @@
   }
 
   const SPEED_PRESET_SPECS = [
-    { id: 'fast', label: '⚡ 快速', title: '闲聊极速秒回（关闭思考 + 默认免工具，拍照/查资料自动放行）', reasoningEffort: 'none' },
-    { id: 'balanced', label: '⚖️ 均衡', title: '日常问答兼顾速度与工具能力（关闭思考 + 安全只读工具）', reasoningEffort: 'none' },
-    { id: 'deep', label: '🧠 深入思考', title: '复杂问题深度推理（高推理深度 + 完整工具能力）', reasoningEffort: 'high' },
+    { id: 'fast', label: '⚡ 快速', title: '极速口语（关闭思考 + 安全只读工具 + 不加载技能）', reasoningEffort: 'none' },
+    { id: 'balanced', label: '⚖️ 均衡', title: '日常问答（关闭思考 + 安全只读工具 + 加载技能）', reasoningEffort: 'none' },
+    { id: 'deep', label: '🧠 深入思考', title: '复杂问题深度推理（高推理深度 + 升杯强模型 + 完整只读工具与技能）', reasoningEffort: 'high' },
   ];
 
   function normalizeSpeedPreset(raw) {

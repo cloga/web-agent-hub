@@ -210,18 +210,36 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   assert.equal(hasDeepThinkIntent('这个问题你仔细想想再回答我'), true);
   assert.equal(hasDeepThinkIntent('讲个笑话'), false);
 
-  // Fast mode casual chat -> no_tools + none + fast promptHint
+  // Fast mode casual chat -> readonly + disableSkills=true + none + fast promptHint (never no_tools)
   const fastChat = resolveTurnExecutionOptions({
     computeBinding: { speedPreset: 'fast', toolPolicy: 'safe_readonly' },
     transcript: '讲个笑话',
   });
-  assert.equal(fastChat.executionMode, 'no_tools');
+  assert.equal(fastChat.executionMode, 'readonly');
+  assert.equal(fastChat.disableSkills, true);
   assert.equal(fastChat.reasoningEffort, 'none');
   assert.equal(fastChat.presetId, 'fast');
   assert.equal(fastChat.effectivePreset, 'fast');
   assert.equal(fastChat.toolEscaped, false);
   assert.equal(fastChat.deepEscalated, false);
   assert.equal(fastChat.promptHint, SPEED_PRESETS.fast.promptHint);
+
+  // Balanced & deep presets load skills (disableSkills=false) and stay readonly
+  const balancedChat = resolveTurnExecutionOptions({
+    computeBinding: { speedPreset: 'balanced', toolPolicy: 'safe_readonly' },
+    transcript: '讲个笑话',
+  });
+  assert.equal(balancedChat.executionMode, 'readonly');
+  assert.equal(balancedChat.disableSkills, false);
+  assert.equal(balancedChat.reasoningEffort, 'none');
+
+  const deepChat = resolveTurnExecutionOptions({
+    computeBinding: { speedPreset: 'deep', toolPolicy: 'safe_readonly' },
+    transcript: '讲个笑话',
+  });
+  assert.equal(deepChat.executionMode, 'readonly');
+  assert.equal(deepChat.disableSkills, false);
+  assert.equal(deepChat.reasoningEffort, 'high');
 
   // Fast mode Tool-Intent Escape Valve -> readonly or hitl for single turn
   const fastCamera = resolveTurnExecutionOptions({
@@ -569,12 +587,12 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   let synthLog = [];
   const speechProvider = {
     configured: true,
-    getProvider: () => 'volcengine',
-    getAsrProvider: () => 'volcengine',
+    getProvider: () => 'azure',
+    getAsrProvider: () => 'azure',
     getTtsProvider: () => 'volcengine',
     getVoice: () => 'zh_female_test',
     async transcribe() {
-      return { text: asrText, provider: 'volcengine' };
+      return { text: asrText, provider: 'azure' };
     },
     async synthesize(text) {
       synthLog.push(text);
@@ -621,7 +639,7 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   assert.ok(synthLog.includes('嗯，我想想。'));
   assert.ok(synthLog.includes('好，我查一下。'));
 
-  // Case 1: Fast Agent reply (< 60ms delayMs) -> cue NEVER fires; fast mode sends no_tools + none
+  // Case 1: Fast Agent reply (< 60ms delayMs) -> cue NEVER fires; fast mode sends readonly + disableSkills + none
   dev.reset();
   synthLog = [];
   replyDelayMs = 10;
@@ -633,7 +651,8 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
 
   const fastSentences = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'sentence_start').map((m) => m.text);
   assert.deepEqual(fastSentences, ['这是来自助手的真实回复。']);
-  assert.equal(sentTurns[0].executionMode, 'no_tools');
+  assert.equal(sentTurns[0].executionMode, 'readonly');
+  assert.equal(sentTurns[0].disableSkills, true);
   assert.equal(sentTurns[0].reasoningEffort, 'none');
   assert.match(sentTurns[0].prompt, /极简自然口语/);
 

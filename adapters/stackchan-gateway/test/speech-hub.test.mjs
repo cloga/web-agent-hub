@@ -827,15 +827,20 @@ describe('hubClient.mjs', () => {
       attachments: [att],
       model: 'gpt-5',
       reasoningEffort: 'medium',
+      disableSkills: true,
     });
     assert.equal(turn.turnId, 't_100');
     assert.equal(calls[1].url, 'https://hub.example.test/api/sessions/s_1/turns');
     assert.equal(calls[1].body.prompt, '描述画面');
     assert.equal(calls[1].body.model, 'gpt-5');
+    assert.equal(calls[1].body.disableSkills, true);
+
+    await client.sendTurn('s_1', { prompt: '正常对话', disableSkills: false });
+    assert.equal(Object.hasOwn(calls[2].body, 'disableSkills'), false);
 
     const stopped = await client.stopTurn('s_1');
     assert.equal(stopped.ok, true);
-    assert.equal(calls[2].url, 'https://hub.example.test/api/sessions/s_1/stop');
+    assert.equal(calls[3].url, 'https://hub.example.test/api/sessions/s_1/stop');
   });
 
   it('polls waitForTurnReply until completion, failure, timeout, or abort', async () => {

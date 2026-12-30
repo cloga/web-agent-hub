@@ -100,6 +100,7 @@ export function extractBridgeTurnOptions(payload) {
     const contextTier = payload.contextTier.trim().toLowerCase();
     if (contextTier === 'default' || contextTier === 'long_context') out.contextTier = contextTier;
   }
+  if (payload.disableSkills === true) out.disableSkills = true;
   return out;
 }
 
@@ -321,6 +322,7 @@ export const relayMethods = {
         ...(Array.isArray(item.contextFileUrls) && item.contextFileUrls.length > 0 ? { contextFileUrls: item.contextFileUrls } : {}),
         ...(item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {}),
         ...(item.contextTier ? { contextTier: item.contextTier } : {}),
+        ...(item.disableSkills === true ? { disableSkills: true } : {}),
         ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
         ...(item.replyTo ? { replyTo: item.replyTo } : {}),
         workspacePath: item.workspacePath || '',
@@ -423,6 +425,7 @@ export const relayMethods = {
         contextFileUrls: Array.isArray(p.contextFileUrls) ? p.contextFileUrls.slice(0, 10) : [],
         reasoningEffort: typeof p.reasoningEffort === 'string' ? p.reasoningEffort.trim().slice(0, 32) : '',
         contextTier: p.contextTier === 'default' || p.contextTier === 'long_context' ? p.contextTier : '',
+        disableSkills: p.disableSkills === true,
         externalSessionId: typeof p.externalSessionId === 'string' ? p.externalSessionId.trim().slice(0, 128) : '',
         replyTo: p.replyTo && typeof p.replyTo === 'object' ? p.replyTo : null,
         workspacePath: typeof p.workspacePath === 'string' ? p.workspacePath : '',

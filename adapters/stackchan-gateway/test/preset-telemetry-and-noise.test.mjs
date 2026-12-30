@@ -244,7 +244,7 @@ test('bench-speed-presets --self-test executes full fast/balanced/deep loopback 
   assert.equal(result.mode, 'self-test');
   assert.equal(result.rows.length, 3);
   assert.equal(result.rows[0].preset, 'fast');
-  assert.equal(result.rows[0].executionMode, 'no_tools');
+  assert.equal(result.rows[0].executionMode, 'readonly');
   assert.equal(result.rows[0].reasoningEffort, 'none');
   assert.equal(result.rows[1].preset, 'balanced');
   assert.equal(result.rows[1].executionMode, 'readonly');
@@ -252,7 +252,7 @@ test('bench-speed-presets --self-test executes full fast/balanced/deep loopback 
   assert.equal(result.rows[2].preset, 'deep');
   assert.equal(result.rows[2].executionMode, 'readonly');
   assert.equal(result.rows[2].reasoningEffort, 'high');
-  assert.ok(result.markdown.includes('| fast | no_tools | none |'));
+  assert.ok(result.markdown.includes('| fast | readonly | none |'));
   assert.ok(result.markdown.includes('| deep | readonly | high |'));
 });
 

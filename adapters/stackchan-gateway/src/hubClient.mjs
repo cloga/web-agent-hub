@@ -173,7 +173,7 @@ export function createHubClient({
     };
   }
 
-  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '' } = {}) {
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -183,6 +183,7 @@ export function createHubClient({
     if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
     if (contextTier) payload.contextTier = contextTier;
     if (executionMode) payload.executionMode = executionMode;
+    if (disableSkills === true) payload.disableSkills = true;
 
     const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/turns`, {
       method: 'POST',

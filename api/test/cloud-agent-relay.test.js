@@ -195,6 +195,9 @@ test('storeShared sanitizers validate custom adapterType, adapterLabel, grouped 
       'http://files.example.test/b.md',
     ],
   });
+  assert.deepEqual(sanitizeTurnOptions({ disableSkills: true }), { disableSkills: true });
+  assert.deepEqual(sanitizeTurnOptions({ disableSkills: false }), {});
+  assert.deepEqual(sanitizeTurnOptions({ disableSkills: 'true' }), {});
 });
 
 test('MemoryStore persists citations, externalArtifacts, relayOnly, adapterLabel, and custom adapterType', async () => {
