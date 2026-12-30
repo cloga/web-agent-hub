@@ -605,6 +605,7 @@ export function createHubDeviceSync({
         logger.warn?.(
           `[stackchan-device-sync] heartbeat rejected with HTTP ${res.status}${snippet ? `: ${snippet}` : ''}`,
         );
+        try { gateway.recordHubHeartbeatResult?.({ ok: false, status: res.status, error: snippet || `HTTP ${res.status}` }); } catch { /* ignore */ }
         return { ok: false, status: res.status, ...(snippet ? { error: snippet } : {}) };
       }
 
@@ -666,9 +667,11 @@ export function createHubDeviceSync({
           shouldAckFollowup = true;
         }
       }
+      try { gateway.recordHubHeartbeatResult?.({ ok: true, status: res.status }); } catch { /* ignore */ }
       return { ok: true, executedCount: results.length, results };
     } catch (err) {
       logger.warn?.(`[stackchan-device-sync] heartbeat error: ${err?.message || err}`);
+      try { gateway.recordHubHeartbeatResult?.({ ok: false, error: err }); } catch { /* ignore */ }
       return { ok: false, error: err?.message || String(err) };
     } finally {
       clearTimeout(abortTimer);

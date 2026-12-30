@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { parseSpeechVoiceCommand } from './speech.mjs';
 import { classifySpeechError, formatTurnError, syncDiagnosticsLastError } from './speechErrors.mjs';
+import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { recordGatewayAsrTurn } from './asrTelemetry.mjs';
@@ -102,6 +103,7 @@ export function createGatewayAsrTurnHandler({
   e2eTelemetry = null,
   recordGatewayE2eTurn = null,
   thinkingCue = null,
+  networkAlert = null,
   speakerProfiles,
   speakerGaze,
   hardwareCtrl,
@@ -336,11 +338,7 @@ export function createGatewayAsrTurnHandler({
         emotion: 'sad',
         session: sessionRouter.getActiveSession(),
       });
-      await speakToDevice(device, classified.userMessage, {
-        emotion: 'sad',
-        signal: abortController.signal,
-        preservePrimaryError: true,
-      });
+      await speakErrorWithNetworkFallback({ networkAlert, speakToDevice, device, message: classified.userMessage, err, signal: abortController.signal });
       return { aborted: false, failed: true };
     }
   }
@@ -361,10 +359,7 @@ export function createGatewayAsrTurnHandler({
       emotion: 'sad',
       session: sessionRouter.getActiveSession(),
     });
-    await speakToDevice(device, turnErr.userMessage, {
-      emotion: 'sad',
-      preservePrimaryError: true,
-    });
+    await speakErrorWithNetworkFallback({ networkAlert, speakToDevice, device, message: turnErr.userMessage, err });
   }
 
   return async function handleListenStop(device, msg) {
