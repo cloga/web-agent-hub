@@ -3030,6 +3030,137 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
     }
   });
 
+  test('Clicking a bound StackChan device keeps sidebar focus in Devices without expanding or highlighting Compute (#1296)', async () => {
+    for (const width of [360, 1280]) {
+      const f = await fixture(width), { page } = f;
+      try {
+        await page.route('**/api/devices', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            devices: [{
+              deviceId: 'stackchan-dell-7400',
+              kind: 'stackchan',
+              displayName: 'StackChan',
+              online: true,
+              hardwareConnected: true,
+              version: '0.1.0',
+              activeSession: { sessionId: 'chat', alias: 'StackChan' },
+            }],
+          }),
+        }));
+        await page.route('**/api/speech/capabilities', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, defaultProvider: 'auto', providers: { azure: { configured: false }, volcengine: { configured: false } } }),
+        }));
+        await page.route('**/api/sessions', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessions: [
+              { sessionId: 'chat', hostId: 'host-0', workspaceId: 'repo', title: 'StackChan' },
+              { sessionId: 'watch', hostId: 'host-1', title: 'Readonly chat' },
+            ],
+          }),
+        }));
+        await page.route('**/api/sessions/*/messages*', (route) => route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ messages: [] }),
+        }));
+
+        // Start on a different session ('watch') with host-0's machine/agent/workspace collapsed under Compute
+        await page.evaluate(async () => {
+          const { state, selectSession, renderSessions } = window.uxFixture;
+          await selectSession('watch', { expandTree: false });
+          state.collapsedMachines.add('machine-0');
+          state.collapsedAgents.add('host-0');
+          state.workspaceExpandPref['host-0:repo'] = false;
+          renderSessions();
+        });
+        await page.evaluate(() => window.DeviceControlUi.refresh());
+        const openSidebarIfMobile = async () => {
+          if (width <= 768) {
+            await page.locator('#menu-btn').click();
+            await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+          }
+        };
+        await openSidebarIfMobile();
+
+        const stackchanRow = page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-dell-7400"]');
+        await stackchanRow.waitFor({ state: 'visible' });
+        await stackchanRow.click();
+
+        // Main pane opens the bound session with #device-session-bar
+        await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'chat');
+        await page.locator('#device-session-bar').waitFor({ state: 'visible' });
+        assert.equal(await page.locator('#device-workspace-view').isVisible(), false);
+
+        // Compute tree remains collapsed and unhighlighted; Devices row owns the single aria-current mark
+        await openSidebarIfMobile();
+        const afterDeviceClick = await page.evaluate(() => ({
+          machineCollapsed: window.uxFixture.state.collapsedMachines.has('machine-0'),
+          agentCollapsed: window.uxFixture.state.collapsedAgents.has('host-0'),
+          wsExpanded: Boolean(window.uxFixture.state.workspaceExpandPref['host-0:repo']),
+          activeSidebarPath: window.uxFixture.state.activeSidebarPath,
+          totalCurrent: document.querySelectorAll('.session-list [aria-current="true"]').length,
+          deviceCurrent: document.querySelector('.devices-section .sidebar-device-row[data-device-id="stackchan-dell-7400"]')?.getAttribute('aria-current'),
+          computeCurrent: document.querySelectorAll('.machines-section .tree-session-row.active, .machines-section [aria-current="true"]').length,
+          computeCollapsedActive: document.querySelectorAll('.machines-section .has-collapsed-active').length,
+        }));
+        assert.equal(afterDeviceClick.machineCollapsed, true, `${width}px machine under Compute must stay collapsed`);
+        assert.equal(afterDeviceClick.agentCollapsed, true, `${width}px host under Compute must stay collapsed`);
+        assert.equal(afterDeviceClick.wsExpanded, false, `${width}px workspace under Compute must stay collapsed`);
+        assert.deepEqual(afterDeviceClick.activeSidebarPath, { section: 'devices' });
+        assert.equal(afterDeviceClick.totalCurrent, 1);
+        assert.equal(afterDeviceClick.deviceCurrent, 'true');
+        assert.equal(afterDeviceClick.computeCurrent, 0);
+        assert.equal(afterDeviceClick.computeCollapsedActive, 0);
+
+        // Even when Compute is manually expanded, Compute does not highlight the bound session while Devices owns focus
+        await page.evaluate(() => {
+          const { state, renderSessions } = window.uxFixture;
+          state.collapsedMachines.delete('machine-0');
+          state.collapsedAgents.delete('host-0');
+          state.workspaceExpandPref['host-0:repo'] = true;
+          renderSessions();
+        });
+        assert.equal(await page.locator('.machines-section .tree-session-row.active').count(), 0);
+        assert.equal(await page.locator('.machines-section [aria-current="true"]').count(), 0);
+        assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
+        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
+
+        // Collapsing the StackChan type group marks its type row with has-collapsed-active without leaking to Compute
+        const stackchanTypeTrigger = page.locator('.devices-section [data-device-type-trigger="stackchan"]');
+        await stackchanTypeTrigger.click();
+        assert.equal(await page.locator('.devices-section .sidebar-device-type-group[data-device-type="stackchan"] .sidebar-device-type-row.has-collapsed-active').count(), 1);
+        assert.equal(await page.locator('.machines-section .tree-session-row.active').count(), 0);
+        await stackchanTypeTrigger.click();
+        assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
+
+        // Selecting the concrete session row under Compute transfers selection ownership cleanly to Compute
+        const computeChatRow = page.locator('.machines-section .tree-session-row').filter({ hasText: 'UX probe chat' }).first();
+        await computeChatRow.click();
+        await openSidebarIfMobile();
+        assert.equal(await page.locator('.machines-section .tree-session-row[aria-current="true"]').count(), 1);
+        assert.equal(await page.locator('.devices-section [aria-current="true"]').count(), 0);
+        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
+        assert.equal(await page.locator('#device-session-bar').isVisible(), true);
+
+        // Clicking StackChan in Devices again while already on 'chat' reclaims focus in Devices
+        await stackchanRow.click();
+        await openSidebarIfMobile();
+        assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
+        assert.equal(await page.locator('.machines-section .tree-session-row.active').count(), 0);
+        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
+
+        assert.deepEqual(f.errors, []);
+        assert.deepEqual(f.browserErrors.console, []);
+      } finally { await f.close(); }
+    }
+  });
+
   test('Capability Vault UI renders masked Owner keys, capability checks, and 422 validation errors without overflow at 360px and 1280px', async () => {
     for (const width of [360, 1280]) {
       const f = await fixture(width), { page } = f;
