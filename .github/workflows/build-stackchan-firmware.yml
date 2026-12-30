@@ -59,6 +59,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_dual_mic_doa:
+        description: "Enable CoreS3 ES7210 dual-mic coarse sound-direction (DOA) yaw turn + MCP calibration tools (Issue #931)"
+        required: false
+        default: true
+        type: boolean
       publish_release:
         description: "Publish built artifacts to stackchan-firmware-latest rolling OTA release (main branch only, requires empty ota_url)"
         required: false
@@ -1621,6 +1626,399 @@ jobs:
               wifi = replace_once(wifi, print_anchor, sys_block, "wifi_board.cc cJSON_PrintUnformatted anchor")
               wifi_path.write_text(wifi, encoding="utf-8")
               print("Patched wifi_board.cc with numeric rssi, channel, discharging, and system health.")
+          PY
+          fi
+
+      - name: Apply optional dual-mic coarse DOA head tracking patch
+        env:
+          ENABLE_DUAL_MIC_DOA: ${{ github.event.inputs.enable_dual_mic_doa }}
+        run: |
+          set -euo pipefail
+          if [ "${ENABLE_DUAL_MIC_DOA:-true}" = "true" ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          fw = Path("/tmp/stackchan/firmware")
+          MARKER = "STACKCHAN_DUAL_MIC_DOA_PATCHED"
+
+          def replace_once(src: str, needle: str, repl: str, label: str) -> str:
+              if needle not in src:
+                  raise SystemExit(f"Expected anchor not found ({label}): {needle}")
+              return src.replace(needle, repl, 1)
+
+          def ensure_includes(src: str, anchor: str, includes: list[str], label: str) -> str:
+              missing = [inc for inc in includes if inc not in src]
+              if not missing:
+                  return src
+              return replace_once(src, anchor, anchor + "\n" + "\n".join(missing), label)
+
+          # 1. cores3_audio_codec.h
+          hdr_path = fw / "xiaozhi-esp32/main/boards/m5stack/core-s3/cores3_audio_codec.h"
+          hdr = hdr_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          if MARKER not in hdr:
+              hdr = ensure_includes(
+                  hdr,
+                  '#include "audio_codec.h"',
+                  ["#include <cstdint>", "#include <functional>", "#include <vector>"],
+                  "cores3_audio_codec.h includes",
+              )
+              hdr = replace_once(
+                  hdr,
+                  "class CoreS3AudioCodec : public AudioCodec {",
+                  f"""/* {MARKER} */
+          struct CoreS3DoaStatus {{
+              bool enabled = true;
+              bool invert = false;
+              int cooldown_ms = 1500;
+              int yaw_deg = 0;
+              float lag_samples = 0.0f;
+              float ild_db = 0.0f;
+              float ncc = 0.0f;
+              int mic1_rms = 0;
+              int mic2_rms = 0;
+              uint32_t updates = 0;
+          }};
+
+          class CoreS3AudioCodec : public AudioCodec {{""",
+                  "CoreS3AudioCodec class decl",
+              )
+              hdr = replace_once(
+                  hdr,
+                  "    esp_codec_dev_handle_t input_dev_ = nullptr;",
+                  """    esp_codec_dev_handle_t input_dev_ = nullptr;
+              std::vector<int16_t> tdm_scratch_;
+              bool dual_mic_doa_hw_ = false;""",
+                  "input_dev_ member",
+              )
+              hdr = replace_once(
+                  hdr,
+                  "    virtual void EnableOutput(bool enable) override;",
+                  """    virtual void EnableOutput(bool enable) override;
+
+              static CoreS3DoaStatus GetDoaStatus();
+              static void SetDoaConfig(bool enabled, bool invert, int cooldown_ms);
+              static void NotifyManualHeadMove();
+              static void SetDoaTurnCallback(std::function<void(int)> callback);""",
+                  "EnableOutput decl",
+              )
+              hdr_path.write_text(hdr, encoding="utf-8")
+              print("Patched cores3_audio_codec.h with dual-mic DOA declarations.")
+
+          # 2. cores3_audio_codec.cc
+          cc_path = fw / "xiaozhi-esp32/main/boards/m5stack/core-s3/cores3_audio_codec.cc"
+          cc = cc_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          if MARKER not in cc:
+              cc = ensure_includes(
+                  cc,
+                  '#include "cores3_audio_codec.h"',
+                  ["#include <cmath>", "#include <esp_timer.h>", "#include <mutex>"],
+                  "cores3_audio_codec.cc includes",
+              )
+              doa_block = '''
+          /* STACKCHAN_DUAL_MIC_DOA_PATCHED */
+          namespace {
+
+          constexpr int kDoaMaxLag = 3;
+          constexpr int kDoaLagCount = kDoaMaxLag * 2 + 1;
+          constexpr int kDoaWindowFrames = 2880;
+          constexpr int kDoaMinSpeechRms = 260;
+          constexpr int kDoaMaxRefPeak = 650;
+          constexpr float kDoaMinNcc = 0.35f;
+          constexpr int kDoaDeadzoneDeg = 12;
+          constexpr int kDoaMinDeltaDeg = 12;
+          constexpr int64_t kDoaManualPauseMs = 5000;
+
+          struct DualMicDoaState {
+              std::mutex mutex;
+              CoreS3DoaStatus status;
+              std::function<void(int)> turn_cb;
+              int64_t last_turn_ms = 0;
+              int64_t manual_pause_until_ms = 0;
+              int last_turned_yaw = 0;
+              int win_frames = 0;
+              double sum_l2 = 0.0;
+              double sum_r2 = 0.0;
+              double corr[kDoaLagCount] = {0.0};
+              int16_t hist_l[kDoaLagCount] = {0};
+              int16_t hist_r[kDoaLagCount] = {0};
+              int hist_pos = 0;
+              int hist_filled = 0;
+          };
+
+          DualMicDoaState& GetDoaState() {
+              static DualMicDoaState state;
+              return state;
+          }
+
+          void ResetDoaWindow(DualMicDoaState& st) {
+              st.win_frames = 0;
+              st.sum_l2 = 0.0;
+              st.sum_r2 = 0.0;
+              for (int i = 0; i < kDoaLagCount; ++i) st.corr[i] = 0.0;
+          }
+
+          void FeedDualMicDoa(const int16_t* raw, int frames, int hw_channels, bool has_ref, bool speaker_active) {
+              if (!raw || frames <= 0 || hw_channels < 2) return;
+              auto& st = GetDoaState();
+              bool enabled = true;
+              {
+                  std::lock_guard<std::mutex> lock(st.mutex);
+                  enabled = st.status.enabled;
+              }
+              if (!enabled) return;
+              if (speaker_active) {
+                  ResetDoaWindow(st);
+                  return;
+              }
+
+              const int mic2_offset = has_ref ? 2 : 1;
+              int ref_peak = 0;
+              for (int i = 0; i < frames; ++i) {
+                  const int base = i * hw_channels;
+                  const int16_t l = raw[base];
+                  const int16_t r = raw[base + mic2_offset];
+                  if (has_ref) {
+                      const int av = raw[base + 1] < 0 ? -static_cast<int>(raw[base + 1]) : static_cast<int>(raw[base + 1]);
+                      if (av > ref_peak) ref_peak = av;
+                  }
+                  st.hist_l[st.hist_pos] = l;
+                  st.hist_r[st.hist_pos] = r;
+                  st.hist_pos = (st.hist_pos + 1) % kDoaLagCount;
+                  if (st.hist_filled < kDoaLagCount) {
+                      st.hist_filled += 1;
+                      continue;
+                  }
+                  const int center_idx = (st.hist_pos + kDoaMaxLag) % kDoaLagCount;
+                  const double lc = static_cast<double>(st.hist_l[center_idx]);
+                  const double rc = static_cast<double>(st.hist_r[center_idx]);
+                  st.sum_l2 += lc * lc;
+                  st.sum_r2 += rc * rc;
+                  for (int lag = -kDoaMaxLag; lag <= kDoaMaxLag; ++lag) {
+                      const int r_idx = (center_idx + lag + kDoaLagCount) % kDoaLagCount;
+                      st.corr[lag + kDoaMaxLag] += lc * static_cast<double>(st.hist_r[r_idx]);
+                  }
+                  st.win_frames += 1;
+              }
+
+              if (has_ref && ref_peak > kDoaMaxRefPeak) {
+                  ResetDoaWindow(st);
+                  return;
+              }
+              if (st.win_frames < kDoaWindowFrames) return;
+
+              const double inv_n = 1.0 / static_cast<double>(st.win_frames);
+              const double rms_l = std::sqrt(st.sum_l2 * inv_n);
+              const double rms_r = std::sqrt(st.sum_r2 * inv_n);
+              const double denom = std::sqrt(st.sum_l2 * st.sum_r2) + 1e-6;
+              int best_idx = kDoaMaxLag;
+              double best_val = st.corr[kDoaMaxLag];
+              for (int i = 0; i < kDoaLagCount; ++i) {
+                  if (st.corr[i] > best_val) {
+                      best_val = st.corr[i];
+                      best_idx = i;
+                  }
+              }
+              const float ncc = static_cast<float>(best_val / denom);
+              float tau_hat = static_cast<float>(best_idx - kDoaMaxLag);
+              if (best_idx > 0 && best_idx < kDoaLagCount - 1) {
+                  const double y0 = st.corr[best_idx - 1];
+                  const double y1 = st.corr[best_idx];
+                  const double y2 = st.corr[best_idx + 1];
+                  const double d = (y0 - 2.0 * y1 + y2);
+                  if (std::fabs(d) > 1e-6) {
+                      const double delta = std::max(-0.5, std::min(0.5, 0.5 * (y0 - y2) / d));
+                      tau_hat += static_cast<float>(delta);
+                  }
+              }
+              const float ild_db = static_cast<float>(10.0 * std::log10((st.sum_l2 + 1.0) / (st.sum_r2 + 1.0)));
+              ResetDoaWindow(st);
+
+              if (rms_l < kDoaMinSpeechRms || rms_r < kDoaMinSpeechRms || ncc < kDoaMinNcc) {
+                  return;
+              }
+
+              const float tdoa_deg = (tau_hat / 2.66f) * 45.0f;
+              const float ild_deg = std::max(-45.0f, std::min(45.0f, -ild_db * 4.0f));
+              float fused = 0.7f * tdoa_deg + 0.3f * ild_deg;
+
+              std::function<void(int)> cb_copy;
+              int emit_yaw = 0;
+              bool should_turn = false;
+              const int64_t now_ms = esp_timer_get_time() / 1000;
+              {
+                  std::lock_guard<std::mutex> lock(st.mutex);
+                  if (st.status.invert) fused = -fused;
+                  int target_yaw = static_cast<int>(std::lround(std::max(-45.0f, std::min(45.0f, fused))));
+                  if (target_yaw > -kDoaDeadzoneDeg && target_yaw < kDoaDeadzoneDeg) target_yaw = 0;
+                  st.status.yaw_deg = target_yaw;
+                  st.status.lag_samples = tau_hat;
+                  st.status.ild_db = ild_db;
+                  st.status.ncc = ncc;
+                  st.status.mic1_rms = static_cast<int>(rms_l);
+                  st.status.mic2_rms = static_cast<int>(rms_r);
+                  st.status.updates += 1;
+
+                  if (st.status.enabled && st.turn_cb
+                      && now_ms >= st.manual_pause_until_ms
+                      && (now_ms - st.last_turn_ms) >= st.status.cooldown_ms
+                      && std::abs(target_yaw - st.last_turned_yaw) >= kDoaMinDeltaDeg) {
+                      st.last_turn_ms = now_ms;
+                      st.last_turned_yaw = target_yaw;
+                      emit_yaw = target_yaw;
+                      cb_copy = st.turn_cb;
+                      should_turn = true;
+                  }
+              }
+              if (should_turn && cb_copy) {
+                  cb_copy(emit_yaw);
+              }
+          }
+
+          }  // namespace
+
+          CoreS3DoaStatus CoreS3AudioCodec::GetDoaStatus() {
+              auto& st = GetDoaState();
+              std::lock_guard<std::mutex> lock(st.mutex);
+              return st.status;
+          }
+
+          void CoreS3AudioCodec::SetDoaConfig(bool enabled, bool invert, int cooldown_ms) {
+              auto& st = GetDoaState();
+              std::lock_guard<std::mutex> lock(st.mutex);
+              st.status.enabled = enabled;
+              st.status.invert = invert;
+              if (cooldown_ms >= 300 && cooldown_ms <= 30000) {
+                  st.status.cooldown_ms = cooldown_ms;
+              }
+          }
+
+          void CoreS3AudioCodec::NotifyManualHeadMove() {
+              auto& st = GetDoaState();
+              std::lock_guard<std::mutex> lock(st.mutex);
+              st.manual_pause_until_ms = (esp_timer_get_time() / 1000) + kDoaManualPauseMs;
+          }
+
+          void CoreS3AudioCodec::SetDoaTurnCallback(std::function<void(int)> callback) {
+              auto& st = GetDoaState();
+              std::lock_guard<std::mutex> lock(st.mutex);
+              st.turn_cb = std::move(callback);
+          }
+          '''
+              cc = replace_once(cc, '#define TAG "CoreS3AudioCodec"', '#define TAG "CoreS3AudioCodec"\n' + doa_block, "TAG macro")
+              cc = replace_once(
+                  cc,
+                  '        if (input_reference_) {\n            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);\n        }\n        ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));\n        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));',
+                  '        if (input_reference_) {\n            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);\n        }\n        fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2);\n        dual_mic_doa_hw_ = true;\n        ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));\n        ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(\n            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1), input_gain_));',
+                  "CoreS3AudioCodec::EnableInput",
+              )
+              cc = replace_once(
+                  cc,
+                  'int CoreS3AudioCodec::Read(int16_t* dest, int samples) {\n    if (!input_enabled_ || samples <= 0) {\n        return 0;\n    }\n    const int result = esp_codec_dev_read(input_dev_, dest, samples * sizeof(*dest));\n    if (result != ESP_CODEC_DEV_OK) {\n        ESP_ERROR_CHECK_WITHOUT_ABORT(result);\n        return 0;\n    }\n    return samples;\n}',
+                  '''int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
+              if (!input_enabled_ || samples <= 0) {
+                  return 0;
+              }
+              if (dual_mic_doa_hw_ && input_channels_ > 0 && (samples % input_channels_) == 0) {
+                  const int frames = samples / input_channels_;
+                  const int hw_channels = input_reference_ ? 3 : 2;
+                  const size_t needed = static_cast<size_t>(frames) * static_cast<size_t>(hw_channels);
+                  if (tdm_scratch_.size() < needed) {
+                      tdm_scratch_.resize(needed);
+                  }
+                  const int result = esp_codec_dev_read(input_dev_, tdm_scratch_.data(), needed * sizeof(int16_t));
+                  if (result != ESP_CODEC_DEV_OK) {
+                      ESP_ERROR_CHECK_WITHOUT_ABORT(result);
+                      return 0;
+                  }
+                  if (input_reference_) {
+                      for (int i = 0; i < frames; ++i) {
+                          dest[i * 2] = tdm_scratch_[i * 3];
+                          dest[i * 2 + 1] = tdm_scratch_[i * 3 + 1];
+                      }
+                  } else {
+                      for (int i = 0; i < frames; ++i) {
+                          dest[i] = tdm_scratch_[i * 2];
+                      }
+                  }
+                  FeedDualMicDoa(tdm_scratch_.data(), frames, hw_channels, input_reference_, output_enabled_);
+                  return samples;
+              }
+              const int result = esp_codec_dev_read(input_dev_, dest, samples * sizeof(*dest));
+              if (result != ESP_CODEC_DEV_OK) {
+                  ESP_ERROR_CHECK_WITHOUT_ABORT(result);
+                  return 0;
+              }
+              return samples;
+          }''',
+                  "CoreS3AudioCodec::Read",
+              )
+              cc_path.write_text(cc, encoding="utf-8")
+              print("Patched cores3_audio_codec.cc with ES7210 3-channel TDM read and dual-mic DOA.")
+
+          # 3. hal_mcp.cpp
+          mcp_path = fw / "main/hal/hal_mcp.cpp"
+          mcp = mcp_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          if MARKER not in mcp:
+              mcp = ensure_includes(
+                  mcp,
+                  "#include <mcp_server.h>",
+                  ['#include "application.h"', '#include "cores3_audio_codec.h"'],
+                  "hal_mcp.cpp includes",
+              )
+              mcp = replace_once(
+                  mcp,
+                  "                           if (yaw != -9999) {\n                               motion.yawServo().moveWithSpeed(yaw * 10, speed);\n                           }",
+                  "                           if (yaw != -9999) {\n                               CoreS3AudioCodec::NotifyManualHeadMove();\n                               motion.yawServo().moveWithSpeed(yaw * 10, speed);\n                           }",
+                  "set_head_angles manual yaw guard",
+              )
+              mcp = replace_once(
+                  mcp,
+                  '                           return true;\n                       });\n\n    mclog::tagInfo(_tag, "add robot.set_led_color tool");',
+                  '''                           return true;
+                       });
+
+              /* STACKCHAN_DUAL_MIC_DOA_PATCHED */
+              CoreS3AudioCodec::SetDoaTurnCallback([this](int target_yaw) {
+                  Application::GetInstance().Schedule([this, target_yaw]() {
+                      if (Application::GetInstance().GetDeviceState() != kDeviceStateListening) {
+                          return;
+                      }
+                      LvglLockGuard lock;
+                      GetStackChan().motion().yawServo().moveWithSpeed(target_yaw * 10, 180);
+                  });
+              });
+
+              mclog::tagInfo(_tag, "add robot.get_doa_status tool");
+              mcp_server.AddTool("self.robot.get_doa_status",
+                                 "Returns live dual-mic DOA telemetry (enabled, invert, yaw, lag, ild_db, ncc, mic1_rms, mic2_rms, updates).",
+                                 std::vector<Property>{}, [](const PropertyList& properties) -> ReturnValue {
+                                     (void)properties;
+                                     const auto st = CoreS3AudioCodec::GetDoaStatus();
+                                     return fmt::format(
+                                         R"({{"enabled":{},"invert":{},"cooldown_ms":{},"yaw":{},"lag":{:.2f},"ild_db":{:.1f},"ncc":{:.2f},"mic1_rms":{},"mic2_rms":{},"updates":{}}})",
+                                         st.enabled ? "true" : "false", st.invert ? "true" : "false", st.cooldown_ms,
+                                         st.yaw_deg, st.lag_samples, st.ild_db, st.ncc, st.mic1_rms, st.mic2_rms, st.updates);
+                                 });
+
+              mclog::tagInfo(_tag, "add robot.set_doa_tracking tool");
+              mcp_server.AddTool("self.robot.set_doa_tracking",
+                                 "Enable/disable or calibrate dual-mic coarse sound-direction head tracking.",
+                                 PropertyList({Property("enabled", kPropertyTypeBoolean, true),
+                                               Property("invert", kPropertyTypeBoolean, false),
+                                               Property("cooldown_ms", kPropertyTypeInteger, 1500, 300, 30000)}),
+                                 [](const PropertyList& properties) -> ReturnValue {
+                                     const bool enabled = properties["enabled"].value<bool>();
+                                     const bool invert = properties["invert"].value<bool>();
+                                     const int cooldown_ms = properties["cooldown_ms"].value<int>();
+                                     CoreS3AudioCodec::SetDoaConfig(enabled, invert, cooldown_ms);
+                                     return true;
+                                 });
+
+              mclog::tagInfo(_tag, "add robot.set_led_color tool");''',
+                  "hal_mcp.cpp DOA tools injection",
+              )
+              mcp_path.write_text(mcp, encoding="utf-8")
+              print("Patched hal_mcp.cpp with dual-mic DOA callback and MCP calibration tools.")
           PY
           fi
 
