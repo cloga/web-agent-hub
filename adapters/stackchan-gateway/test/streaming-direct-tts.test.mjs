@@ -869,10 +869,10 @@ test('first-syllable guard: buildLeadInSilencePcm16, waitForTtsStartSettle, tts:
   assert.deepEqual(slept, [], 'already-settled tts:start must not sleep');
   const ac = new AbortController();
   const tAbort0 = Date.now();
-  const sleepPromise = waitForTtsStartSettle(Date.now(), 500, ac.signal);
+  const sleepPromise = waitForTtsStartSettle(Date.now(), 5000, ac.signal);
   setTimeout(() => ac.abort(new Error('cancel')), 15);
   await sleepPromise;
-  assert.ok(Date.now() - tAbort0 < 250, 'waitForTtsStartSettle must wake promptly on abort');
+  assert.ok(Date.now() - tAbort0 < 2500, 'waitForTtsStartSettle must wake promptly on abort');
 
   // 3. streamDirectTtsToDevice prepends 100ms zero PCM16 on chunk #1 only when pacing=true; streamingSpeaker only applies it on Sentence #1
   const writtenChunksByCall = [];

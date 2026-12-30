@@ -740,11 +740,15 @@ test('resolveDeviceVisionUrl preserves non-80 LAN port for portless ESP32 Host h
     type: 'mcp',
     payload: { jsonrpc: '2.0', id: 9101, error: { code: -32000, message: 'POST http://192.168.31.150/vision/explain?token=SECRET_Q1 failed Authorization: Bearer SECRET_B1' } },
   }), 'utf8'), { masked: true }));
+  await new Promise((r) => setTimeout(r, 20));
   redSock.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify({
     type: 'mcp',
     payload: { jsonrpc: '2.0', id: 9102, result: { isError: true, content: [{ type: 'text', text: 'Camera upload failed Bearer SECRET_B2 ?token=SECRET_Q2' }] } },
   }), 'utf8'), { masked: true }));
-  await new Promise((r) => setTimeout(r, 40));
+  const mcpLogDeadline = Date.now() + 2000;
+  while (Date.now() < mcpLogDeadline && (!baseWarns.some((l) => l.includes('device MCP error (red-cam)')) || !baseWarns.some((l) => l.includes('Camera upload failed')))) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
   const allBaseLogs = baseWarns.join('\n');
   const allDiagLogs = gwRedacted.getDiagnostics({ logLimit: 30 }).recentLogs.map((l) => l.message).join('\n');
   assert.match(allBaseLogs, /device MCP error \(red-cam\)/);
