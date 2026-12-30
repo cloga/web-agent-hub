@@ -162,51 +162,54 @@ export function createGatewayAsrTurnHandler({
 
       let preparedWavResult = null;
       let wavPromise = null;
+      const runDenoisePcm16 = (pcm, opts) => {
+        const res = audioFrontend.processUtterancePcm16(pcm, opts);
+        denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: res.latencyMs, denoiseBackend: res.backend, denoiseApplied: Boolean(res.denoised), denoiseChunks: res.denoised ? 1 : 0, denoiseMode: 'utterance' });
+        return res.pcm;
+      };
       const ensureUplinkWav = () => {
         if (!wavPromise) {
-          const preprocessPcm16 = (pcm, opts) => {
-            const res = audioFrontend.processUtterancePcm16(pcm, opts);
-            denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: res.latencyMs, denoiseBackend: res.backend, denoiseApplied: Boolean(res.denoised), denoiseChunks: res.denoised ? 1 : 0, denoiseMode: 'utterance' });
-            return res.pcm;
-          };
-          wavPromise = prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16, logger })
-            .then((built) => {
-              preparedWavResult = built;
-              if (built?.wav?.length) {
-                wavLen = built.wav.length;
-                lastDiagnostics.lastSttBytes = wavLen;
-              }
-              return built;
-            });
+          wavPromise = prepareUplinkWav(rawChunks, device, { codec: audioCodec, preprocessPcm16: runDenoisePcm16, logger }).then((built) => {
+            preparedWavResult = built;
+            if (built?.wav?.length) { wavLen = built.wav.length; lastDiagnostics.lastSttBytes = wavLen; }
+            return built;
+          });
         }
         return wavPromise;
       };
 
-      // #1162: Streaming uplink denoises batches during capture. Skip the duplicate
-      // synchronous utterance pass unless REST or voiceprints need their own WAV.
-      const needUpfrontWav = !asrSession || hasEnrolledSpeakerProfiles(speakerProfiles);
+      const wantVoiceprint = hasEnrolledSpeakerProfiles(speakerProfiles)
+        && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off');
       let wav = null;
       let contentType = 'audio/wav';
-      if (needUpfrontWav) {
+      if (!asrSession) {
         const built = await ensureUplinkWav();
         wav = built?.wav || Buffer.alloc(0);
         contentType = built?.contentType || 'audio/wav';
-        if (wav.length === 0) {
-          asrSession?.abort?.();
-          return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
-        }
+        if (wav.length === 0) return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
       }
 
       const sttStart = Date.now();
       let streamErr = null;
-      const shouldIdentifySpeaker = Boolean(
-        wav
-        && hasEnrolledSpeakerProfiles(speakerProfiles)
-        && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off'),
-      );
+      const runVoiceprintPipeline = async () => {
+        if (!wantVoiceprint) return null;
+        const maxVpChunks = Math.max(1, Math.ceil(6000 / Math.max(10, Number(device?.audioFrameDurationMs) || 60)));
+        const maxVpBytes = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000))) * Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1))) * 12;
+        const useCappedVp = Boolean(asrSession) && ((device?.audioFormat === 'opus' && rawChunks.length > maxVpChunks) || (device?.audioFormat !== 'opus' && rawChunkBytes > maxVpBytes));
+        const vpBuilt = useCappedVp
+          ? await prepareUplinkWav(device?.audioFormat === 'opus' ? rawChunks.slice(0, maxVpChunks) : rawChunks, device, {
+            codec: audioCodec, logger,
+            preprocessPcm16: (pcm, opts) => runDenoisePcm16(pcm.length > maxVpBytes ? pcm.subarray(0, maxVpBytes) : pcm, opts),
+          })
+          : (preparedWavResult || await ensureUplinkWav());
+        const vpWav = vpBuilt?.wav;
+        if (!vpWav || vpWav.length === 0) return null;
+        if (!wav && !useCappedVp) { wav = vpWav; contentType = vpBuilt?.contentType || 'audio/wav'; }
+        return speakerProfiles.identify(vpWav, { stickyKey: device?.id || '' });
+      };
       const [streamRes, idRes] = await Promise.all([
         asrSession ? asrSession.finish({ signal: abortController.signal }).catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
-        shouldIdentifySpeaker ? speakerProfiles.identify(wav, { stickyKey: device?.id || '' }).catch(() => null) : Promise.resolve(null),
+        runVoiceprintPipeline().catch(() => null),
       ]);
       if (idRes && typeof idRes === 'object' && idRes.reason !== 'gate_off' && idRes.reason !== 'no_profiles') {
         const vpInfo = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : null;
