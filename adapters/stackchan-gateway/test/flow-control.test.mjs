@@ -252,4 +252,30 @@ test('supervisorProxy WS tunnel preserves full buffered burst on clean backend h
   };
   attachBidirectionalFlowControl(errA, errB, { highWaterBytes: 1000, lowWaterBytes: 200, stallTimeoutMs: 500 });
   assert.doesNotThrow(() => errA.emit('error', new Error('boom')));
+
+  // Regression: paused + draining direction draining into 0 < writableLength <= lowWaterBytes
+  // must NOT trigger premature stall_cutoff while stallTimeoutMs has not elapsed
+  const pdSrc = makeFakeSocket();
+  const pdDst = makeFakeSocket();
+  pdDst.writableEnded = false;
+  pdDst.end = () => { pdDst.writableEnded = true; };
+  const pdEvents = [];
+  const pdFc = attachBidirectionalFlowControl(pdSrc, pdDst, {
+    highWaterBytes: 1000,
+    lowWaterBytes: 200,
+    stallTimeoutMs: 60_000,
+    tickMs: 10,
+    onEvent: (ev) => pdEvents.push(ev),
+  });
+  pdSrc.emit('data', Buffer.alloc(1200));
+  assert.equal(pdSrc.paused, true);
+  pdSrc.emit('end');
+  pdDst.drainTo(150); // drops below lowWaterBytes (200) while still > 0 and draining
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(pdDst.destroyed, false, 'draining below lowWater must not prematurely destroy dst');
+  assert.equal(pdFc.getStats().stallCutoffs, 0);
+  assert.equal(pdEvents.some((e) => e.type === 'stall_cutoff'), false);
+  pdDst.drainTo(0);
+  await new Promise((r) => setTimeout(r, 25));
+  pdFc.cleanup();
 });

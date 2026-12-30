@@ -259,12 +259,21 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
 
   const resumeDir = (dir, buffered) => {
     if (!dir.paused || cleaned) return;
+    const now = Date.now();
     dir.paused = false;
-    dir.stalledSince = 0;
-    dir.lastProgressAt = 0;
     dir.lastBuffered = buffered;
+    if (dir.draining && (buffered === 0 || dir.dst.writableFinished === true)) {
+      dir.draining = false;
+    }
+    if (dir.draining) {
+      if (!dir.stalledSince) dir.stalledSince = now;
+      dir.lastProgressAt = now;
+    } else {
+      dir.stalledSince = 0;
+      dir.lastProgressAt = 0;
+    }
     stats.resumes += 1;
-    try { dir.src.resume?.(); } catch {}
+    try { if (!dir.src.destroyed) dir.src.resume?.(); } catch {}
     if (!directions.some((d) => d.paused || d.draining)) stopTimer();
     try { onEvent?.({ type: 'resume', direction: dir.name, bufferedBytes: buffered }); } catch {}
   };
@@ -285,6 +294,8 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
       }
       if (dir.draining && (buffered === 0 || dir.dst.writableFinished === true)) {
         dir.draining = false;
+        dir.stalledSince = 0;
+        dir.lastProgressAt = 0;
         if (!directions.some((d) => d.paused || d.draining)) stopTimer();
         continue;
       }
@@ -294,7 +305,7 @@ export function attachBidirectionalFlowControl(socketA, socketB, options = {}) {
         continue;
       }
       dir.lastBuffered = buffered;
-      if (now - dir.lastProgressAt >= cfg.stallTimeoutMs) {
+      if (dir.lastProgressAt > 0 && now - dir.lastProgressAt >= cfg.stallTimeoutMs) {
         stats.stallCutoffs += 1;
         const stalledMs = now - (dir.stalledSince || dir.lastProgressAt);
         const info = { type: 'stall_cutoff', direction: dir.name, bufferedBytes: buffered, stalledMs };
