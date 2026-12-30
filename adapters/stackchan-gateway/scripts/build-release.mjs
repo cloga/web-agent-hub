@@ -65,6 +65,7 @@ export const GATEWAY_BUNDLE_FILES = Object.freeze([
   'src/vad.mjs',
   'src/visionBuffer.mjs',
   'src/voiceCommands.mjs',
+  'src/voiceprintAdaptive.mjs',
   'src/volcengineEndpoints.mjs',
   'src/volcengineStreamingAsr.mjs',
   'src/volcengineTts3Ws.mjs',

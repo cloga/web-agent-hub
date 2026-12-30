@@ -15,7 +15,14 @@
     { id: 'enrolled_only', label: '严格过滤' },
   ]);
 
-  const THRESHOLD_SPECS = Object.freeze([
+  const ONNX_THRESHOLD_SPECS = Object.freeze([
+    { value: 0.40, label: '0.40 宽松' },
+    { value: 0.48, label: '0.48 标准' },
+    { value: 0.56, label: '0.56 严格' },
+    { value: 0.65, label: '0.65 极严' },
+  ]);
+
+  const SPECTRAL_THRESHOLD_SPECS = Object.freeze([
     { value: 0.68, label: '0.68 宽松' },
     { value: 0.75, label: '0.75 标准' },
     { value: 0.82, label: '0.82 严格' },
@@ -259,6 +266,8 @@
         id: String(p?.id || '').trim(),
         name: String(p?.name || p?.id || '').trim(),
         samples: Math.max(1, Number(p?.sampleCount ?? p?.samples) || 1),
+        prototypeCount: Math.max(1, Number(p?.prototypeCount) || 1),
+        autoSamples: Math.max(0, Number(p?.autoSamples) || 0),
       }))
       .filter((p) => p.name);
     const policyLabel = POLICY_SPECS.find((p) => p.id === vp.gatePolicy)?.label || '仅标注';
@@ -315,7 +324,8 @@
     const threshGroup = el('div', 'dvp-seg-group');
     threshGroup.setAttribute('role', 'group');
     threshGroup.setAttribute('aria-label', '声纹相似度阈值');
-    for (const spec of THRESHOLD_SPECS) {
+    const thresholdSpecs = vp.isOnnx ? ONNX_THRESHOLD_SPECS : SPECTRAL_THRESHOLD_SPECS;
+    for (const spec of thresholdSpecs) {
       const active = vp.minScore !== null && Math.abs(vp.minScore - spec.value) < 0.015;
       const btn = el('button', `dvp-seg-btn${active ? ' is-active' : ''}`, spec.label);
       btn.type = 'button';
@@ -329,6 +339,9 @@
     }
     threshRow.appendChild(threshGroup);
     body.appendChild(threshRow);
+    if (vp.isOnnx && vp.minScore !== null && vp.minScore >= 0.65) {
+      body.appendChild(el('div', 'dvp-inline-hint is-error', `当前 ONNX 阈值 ${formatScore(vp.minScore)} 偏高，远场/短句容易误拒，建议切换为 0.48 标准。`));
+    }
 
     const profBlock = el('div', 'dt-section');
     const profHead = el('div', 'dt-section-head');
@@ -337,13 +350,16 @@
     if (validProfiles.length > 0) {
       const list = el('div', 'dvp-profile-list');
       for (const p of validProfiles) {
-        const { id, name, samples } = p;
+        const { id, name, samples, prototypeCount, autoSamples } = p;
         const sourceRef = id || name;
         const otherProfiles = validProfiles.filter((other) => other !== p);
         const item = el('div', 'dvp-profile-item');
         const row = el('div', 'dvp-profile-row');
         const info = el('div', 'dvp-profile-info');
-        info.append(el('span', 'dvp-profile-name', name), el('span', 'dvp-profile-meta', `${samples} 条样本`));
+        const metaParts = [`${samples} 条样本`];
+        if (prototypeCount > 1) metaParts.push(`${prototypeCount} 簇`);
+        if (autoSamples > 0) metaParts.push(`自学习 +${autoSamples}`);
+        info.append(el('span', 'dvp-profile-name', name), el('span', 'dvp-profile-meta', metaParts.join(' · ')));
         const actions = el('div', 'dvp-profile-actions');
 
         const renameBtn = el('button', 'dvp-act-btn', '改名');

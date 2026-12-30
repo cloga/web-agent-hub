@@ -204,7 +204,7 @@ export function createGatewayAsrTurnHandler({
       );
       const [streamRes, idRes] = await Promise.all([
         asrSession ? asrSession.finish().catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
-        shouldIdentifySpeaker ? speakerProfiles.identify(wav).catch(() => null) : Promise.resolve(null),
+        shouldIdentifySpeaker ? speakerProfiles.identify(wav, { stickyKey: device?.id || '' }).catch(() => null) : Promise.resolve(null),
       ]);
       if (idRes && typeof idRes === 'object' && idRes.reason !== 'gate_off' && idRes.reason !== 'no_profiles') {
         const vpInfo = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : null;

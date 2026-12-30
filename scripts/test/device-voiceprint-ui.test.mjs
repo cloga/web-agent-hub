@@ -303,3 +303,32 @@ test('device-voiceprint-ui renders 24h availability section distinguishing relay
   assert.match(crashText, /程序问题/);
   assert.match(crashText, /崩溃 2/);
 });
+
+test('device-voiceprint-ui uses calibrated ONNX thresholds (0.40/0.48/0.56/0.65), warns on high ONNX minScore, and shows prototype/autoSamples metadata', () => {
+  const ui = loadVoiceprintUi();
+  const onnxEl = ui.renderVoiceprintSection({
+    diagnostics: {
+      voiceprints: {
+        backend: 'sherpa-onnx',
+        gatePolicy: 'enrolled_only',
+        minScore: 0.68,
+        profiles: [
+          { id: 'vp_1', name: '转咪的爸爸', sampleCount: 3, prototypeCount: 2, autoSamples: 4 },
+        ],
+      },
+    },
+  });
+  const threshBtns = onnxEl.findAll((n) => Boolean(n.dataset.vpThresholdBtn)).map((n) => n.dataset.vpThresholdBtn);
+  assert.deepEqual(threshBtns, ['0.4', '0.48', '0.56', '0.65']);
+  const allText = onnxEl.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.match(allText, /当前 ONNX 阈值 0\.68 偏高/);
+  assert.match(allText, /3 条样本 · 2 簇 · 自学习 \+4/);
+
+  const spectralEl = ui.renderVoiceprintSection({
+    diagnostics: {
+      voiceprints: { backend: 'spectral', gatePolicy: 'tag', minScore: 0.75, profiles: [] },
+    },
+  });
+  const specBtns = spectralEl.findAll((n) => Boolean(n.dataset.vpThresholdBtn)).map((n) => n.dataset.vpThresholdBtn);
+  assert.deepEqual(specBtns, ['0.68', '0.75', '0.82', '0.88']);
+});
