@@ -197,9 +197,12 @@ export function createHubClient({
     const safeId = assertSafeSessionId(sessionId);
     const body = {};
     const cleanReason = String(reason || '').trim().slice(0, 64);
-    const cleanTurnId = String(turnId || '').trim().slice(0, 128);
+    const cleanTurnId = String(turnId || '').trim();
+    if ((cleanReason === 'voice_barge_in' || cleanReason === 'continuation_merge') && !/^[a-zA-Z0-9._-]{1,64}$/.test(cleanTurnId)) {
+      throw new Error('Voice stop requires a valid turnId.');
+    }
     if (cleanReason) body.reason = cleanReason;
-    if (cleanTurnId) body.turnId = cleanTurnId;
+    if (cleanTurnId) body.turnId = cleanTurnId.slice(0, 128);
     return requestJson(`/api/sessions/${encodeURIComponent(safeId)}/stop`, {
       method: 'POST',
       body,

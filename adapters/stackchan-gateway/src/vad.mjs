@@ -186,6 +186,7 @@ export function createAutoListenVad({
   preprocessPcm16 = null,
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
   enforceMinRmsWithNeuralVad = false,
+  strictSpeech = false,
   preRollFrames = DEFAULT_PRE_ROLL_FRAMES,
   keepListeningOnNoSpeech = false,
   dtxMaxBytes = 8,
@@ -241,6 +242,7 @@ export function createAutoListenVad({
   let ended = false;
   let speechDetected = false;
   let speechFrames = 0;
+  let firstSpeechChunk = null;
   let speechAudioMs = safeInitialSpeechMs;
   let silenceMs = 0;
   let lastResolvedSilenceMs = safeSilenceMs;
@@ -416,8 +418,9 @@ export function createAutoListenVad({
           };
         }
       } catch (err) {
-        logger?.warn?.(`[stackchan-gateway] neural VAD failed, falling back to RMS: ${err?.message || err}`);
+        logger?.warn?.(`[stackchan-gateway] neural VAD failed: ${err?.message || err}`);
       }
+      if (strictSpeech) return { isSpeech: false, anySpeech: false, rms, method: 'neural_unavailable' };
     }
     const speech = rms >= safeRmsThreshold;
     return { isSpeech: speech, anySpeech: speech, trailingSilenceMs: null, rms, method: fallbackMethod };
@@ -438,7 +441,8 @@ export function createAutoListenVad({
         });
         return classifyPcm16(pcm, 'rms');
       } catch (err) {
-        logger?.warn?.(`[stackchan-gateway] VAD Opus decode failed, using packet-size fallback: ${err?.message || err}`);
+        logger?.warn?.(`[stackchan-gateway] VAD Opus decode failed: ${err?.message || err}`);
+        if (strictSpeech) return { isSpeech: false, anySpeech: false, rms: null, method: 'decode_failed' };
         const totalBytes = windowChunks.reduce((sum, pkt) => sum + pkt.length, 0);
         const avgBytes = totalBytes / windowChunks.length;
         const speech = avgBytes >= safeFallbackSpeechBytes;
@@ -461,14 +465,15 @@ export function createAutoListenVad({
 
     evaluating = true;
     pendingEval = false;
-    const windowChunks = chunks.slice(checkedIndex, chunks.length);
-    checkedIndex = chunks.length;
+    const windowEnd = strictSpeech ? checkedIndex + safeWindowFrames : chunks.length;
+    const windowChunks = chunks.slice(checkedIndex, windowEnd);
+    checkedIndex = windowEnd;
 
     try {
       const { isSpeech, anySpeech, trailingSilenceMs, rms, method } = await classifyWindow(windowChunks);
       if (!active || ended) return;
 
-      const hasWindowSpeech = typeof anySpeech === 'boolean' ? anySpeech : isSpeech;
+      const hasWindowSpeech = strictSpeech ? isSpeech : (typeof anySpeech === 'boolean' ? anySpeech : isSpeech);
       if (typeof onWindowMetrics === 'function') {
         onWindowMetrics({ rms, isSpeech: hasWindowSpeech, method, threshold: safeRmsThreshold });
       }
@@ -477,6 +482,7 @@ export function createAutoListenVad({
       const windowMs = windowChunks.length * frameMs;
 
       if (hasWindowSpeech) {
+        if (!speechFrames) firstSpeechChunk = windowChunks[0];
         speechFrames += windowChunks.length;
         speechAudioMs += windowMs;
         if (!speechDetected && speechFrames >= safeMinSpeechFrames) {
@@ -487,7 +493,9 @@ export function createAutoListenVad({
           }
           scheduleMaxUtteranceTimer();
           if (typeof onSpeechStart === 'function') {
-            try { onSpeechStart({ speechFrames, speechDurationMs: speechAudioMs }); } catch { /* ignore */ }
+            try { onSpeechStart({ speechFrames, speechDurationMs: speechAudioMs, firstSpeechChunk }); } catch (err) {
+              logger?.warn?.(`[stackchan-gateway] VAD speech-start handler failed: ${err?.message || err}`);
+            }
           }
         }
         if (isSpeech) {
@@ -519,7 +527,7 @@ export function createAutoListenVad({
       if (active && !ended && !speechDetected && keepAliveOnNoSpeech) {
         trimPreRoll();
       }
-      if (active && !ended && pendingEval) {
+      if (active && !ended && (pendingEval || strictSpeech)) {
         pendingEval = false;
         const nextChunks = Array.isArray(device?.audioChunks) ? device.audioChunks : [];
         if (nextChunks.length - checkedIndex >= safeWindowFrames) {
@@ -538,6 +546,7 @@ export function createAutoListenVad({
     ended = false;
     speechDetected = Boolean(initialSpeechDetected);
     speechFrames = speechDetected ? safeMinSpeechFrames : 0;
+    firstSpeechChunk = null;
     speechAudioMs = safeInitialSpeechMs;
     silenceMs = 0;
     lastResolvedSilenceMs = safeSilenceMs;

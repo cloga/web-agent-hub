@@ -4,6 +4,7 @@ import { classifySpeechError, formatTurnError, syncDiagnosticsLastError } from '
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
+import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
@@ -80,6 +81,7 @@ export function createGatewayAsrTurnHandler({
   stopDeviceVad,
   abortDeviceAsr,
   createDeferredAsrSession = null,
+  acquireDialogFocus = null,
   releaseDialogFocus,
   resumeAutoListening,
   startContinuationWatch = null,
@@ -122,6 +124,7 @@ export function createGatewayAsrTurnHandler({
   visionBuffer,
   resolveTargetSession,
   speakToDevice,
+  stopVoiceTurn,
   recordFiltered = null,
   lastDiagnostics,
   telemetry,
@@ -408,7 +411,7 @@ export function createGatewayAsrTurnHandler({
 
     if (vadReason === 'no_speech' && !inlineText && !savedPrefix) {
       asrSession?.abort?.();
-      if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') {
+      if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') {
         resumeAutoListening(device);
         return;
       }
@@ -418,14 +421,12 @@ export function createGatewayAsrTurnHandler({
       return;
     }
 
+    acquireDialogFocus?.(device);
     device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
     const abortController = new AbortController();
     device.activeTurnAbort = abortController;
     device.activeTurnSessionId = '';
     device.activeTurnId = '';
-    if (!explicitStop && device.mode === 'auto' && (vadReason === 'silence' || vadReason === 'inactivity')) {
-      device.suppressAutoListenUntil = Math.max(Number(device.suppressAutoListenUntil) || 0, Date.now() + 1200);
-    }
     hardwareCtrl.setFeedbackState(device, 'thinking');
 
     const turnStartedAt = Date.now();
@@ -449,7 +450,7 @@ export function createGatewayAsrTurnHandler({
     };
     const canWatchContinuation = !explicitStop
       && !(vadReason === 'no_speech' && savedPrefix)
-      && device.mode === 'auto'
+      && isContinuousListen(device.mode)
       && (vadReason === 'silence' || vadReason === 'inactivity')
       && getDevicePipelineMode(device) === 'agent'
       && !werewolf.isActive()
@@ -500,11 +501,7 @@ export function createGatewayAsrTurnHandler({
           device.activeTurnSessionId = ''; device.activeTurnId = '';
           abortController.abort(new Error('User continued speaking'));
           effectiveAsrSession?.abort?.();
-          if (sessionToStop && turnIdToStop && typeof hubClient?.stopTurn === 'function') {
-            void hubClient.stopTurn(sessionToStop, { reason: 'continuation_merge', turnId: turnIdToStop }).catch((err) => {
-              logger?.warn?.(`[stackchan-gateway] stopTurn on continuation failed: ${err?.message || err}`);
-            });
-          }
+          void stopVoiceTurn(sessionToStop, turnIdToStop, 'continuation_merge');
           if (resolvedTranscript) {
             resumeContinuationListening(device, {
               carriedChunks,
@@ -572,7 +569,7 @@ export function createGatewayAsrTurnHandler({
       } else if (!transcript) {
         device.conn.sendJson(buildSttMessage('')); disarmOwnWatch();
         logTrace('empty_asr', asrTurnSummary?.reason || 'empty_transcript');
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       } else if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
         device.conn.sendJson(buildSttMessage(transcript)); disarmOwnWatch();
@@ -582,7 +579,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: lastDiagnostics.lastNoiseDroppedAt, kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'background_noise', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('noise_filtered', 'background_noise');
         logger?.info?.(`[stackchan-gateway] Filtered ASR noise transcript: "${transcript.slice(0, 40)}"`);
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       }
 
@@ -620,7 +617,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: new Date().toISOString(), kind: 'voiceprint_drop', speakerName: speakerMatch.speakerName || '', score: Number.isFinite(speakerMatch.score) ? speakerMatch.score : null, minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null, reason: speakerMatch.reason || 'unmatched_speaker', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker');
         resetIfOwner();
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
@@ -652,7 +649,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: new Date().toISOString(), kind: 'passive_skip', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: 'passive_listen_mode', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('passive_skip', 'passive_listen_mode');
         resetIfOwner();
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
@@ -681,7 +678,7 @@ export function createGatewayAsrTurnHandler({
         signal: abortController.signal,
         volume: hardwareCtrl.getVolume(),
         isDeepOrTool: turnExec.effectivePreset === 'deep' || turnExec.toolEscaped,
-        onBeforeSpeak: resetIfOwner,
+        allowPlayback: !canWatchContinuation || (device.voiceBargeIn && device.mode === 'realtime'),
       }) || null;
       const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
       if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
@@ -710,9 +707,7 @@ export function createGatewayAsrTurnHandler({
         signal: abortController.signal,
       });
       if (!dispatched || abortController.signal.aborted || continuationTriggered) {
-        if (continuationTriggered && dispatched?.sessionId && dispatched?.turnId && typeof hubClient?.stopTurn === 'function') {
-          void hubClient.stopTurn(dispatched.sessionId, { reason: 'continuation_merge', turnId: dispatched.turnId }).catch(() => {});
-        }
+        if (dispatched) void stopVoiceTurn(dispatched.sessionId, dispatched.turnId, continuationTriggered ? 'continuation_merge' : 'voice_barge_in');
         return;
       }
       currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
@@ -722,9 +717,8 @@ export function createGatewayAsrTurnHandler({
         hubClient, sessionId: dispatched.sessionId, turnId: dispatched.turnId, device, signal: abortController.signal,
         stage, sessionRouter, speakToDevice, speechProvider, audioCodec, volume: hardwareCtrl.getVolume(),
         downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, telemetry,
-        onBeforeFirstSpeech: async () => { resetIfOwner(); if (cueHandle) await stopActiveCue(); },
+        onBeforeFirstSpeech: async () => { if (cueHandle) await stopActiveCue(); },
         onToolEvent: (ev) => {
-          if (cueHandle) resetIfOwner();
           cueHandle?.triggerToolCue?.(ev);
           const label = String(ev?.label || '').trim();
           if (label) stage.updateSubtitle({ author: 'StackChan', text: label, emotion: 'thinking', session: sessionRouter.getActiveSession() });
@@ -739,7 +733,7 @@ export function createGatewayAsrTurnHandler({
         recordFiltered?.({ at: new Date().toISOString(), kind: 'agent_silent', speakerName: speakerMatch?.speakerName || '', score: Number.isFinite(speakerMatch?.score) ? speakerMatch.score : null, minScore: null, reason: enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', transcriptPreview: String(transcript || '').slice(0, 60) });
         logTrace('silent', enterPassive ? 'agent_passive_silent' : 'agent_silent_tag', { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
-        if (device.mode === 'auto' && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
+        if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') resumeAutoListening(device);
         else hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
@@ -791,6 +785,7 @@ export function createGatewayAsrTurnHandler({
           if (!device.listening) {
             releaseDialogFocus(device, 'turn_end');
             schedulePostTurn('post_turn');
+            if (device.mode === 'realtime') resumeAutoListening(device);
           }
         }
       }

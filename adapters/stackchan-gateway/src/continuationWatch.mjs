@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
+import { isContinuousListen } from './playbackBargeIn.mjs';
 import {
   createAutoListenVad,
   DEFAULT_MAX_UTTERANCE_MS,
@@ -21,6 +22,8 @@ export function createUplinkListenController({
   maxAudioBytesPerUtterance = 4 * 1024 * 1024,
   captureCameraOnListen = true,
   supportsStackChanFrames,
+  acquireDialogFocus,
+  releaseDialogFocus,
   getHardwareCtrl,
   stage,
   sessionRouter,
@@ -140,7 +143,9 @@ export function createUplinkListenController({
         }
       },
       onSpeechStart: () => {
-        if (device.listening && !device.asrSession && device.asrDeferred) {
+        if (!device.listening) return;
+        acquireDialogFocus?.(device);
+        if (!device.asrSession && device.asrDeferred) {
           device.asrDeferred = false;
           device.idleFramesSinceNoSpeech = 0;
           startDeviceAsr(device, { preservePartial: device.continuationPrefix || '' });
@@ -152,6 +157,7 @@ export function createUplinkListenController({
       onNoSpeech: () => {
         device.lastVadReason = 'no_speech';
         lastDiagnostics.lastVadReason = 'no_speech';
+        releaseDialogFocus?.(device, 'no_speech');
         if (device.asrSession) {
           abortDeviceAsr(device);
           device.asrDeferred = true;
@@ -171,7 +177,7 @@ export function createUplinkListenController({
   function startContinuationWatch(device, { onContinued } = {}) {
     stopContinuationWatch(device);
     if (!continuationCaptureEnabled || safeMaxMerges <= 0) return null;
-    if (!device || device.mode !== 'auto' || device.conn?.readyState !== 'open') return null;
+    if (!device || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return null;
     if ((device.continuationCount || 0) >= safeMaxMerges) return null;
 
     const watchDevice = {
@@ -202,7 +208,7 @@ export function createUplinkListenController({
         : 7);
     const contIgnoreFrames = Number.isFinite(explicitContIgnore) && explicitContIgnore >= 0
       ? Math.floor(explicitContIgnore)
-      : (Number.isFinite(configuredMinSpeech) && configuredMinSpeech >= 1 ? 0 : 3);
+      : 0;
     const watch = { active: true, device: watchDevice, vad: null, ignoreFramesRemaining: contIgnoreFrames };
     watch.vad = createAutoListenVad({
       ...(vad && typeof vad === 'object' ? vad : {}),
@@ -266,7 +272,7 @@ export function createUplinkListenController({
     priorAudioMs = 0,
     rawPrefixChunks = null,
   } = {}) {
-    if (!device || device.sleepTransition || device.mode !== 'auto' || device.conn?.readyState !== 'open') return false;
+    if (!device || device.sleepTransition || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return false;
     const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
     if (!plan.canProceed) return false;
 
@@ -302,6 +308,7 @@ export function createUplinkListenController({
     device.activeTurnSessionId = '';
     device.activeTurnId = '';
     device.suppressAutoListenUntil = 0;
+    acquireDialogFocus?.(device);
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
@@ -330,19 +337,32 @@ export function createUplinkListenController({
     return true;
   }
 
-  function resumeAutoListening(device) {
-    if (device.sleepTransition || device.mode !== 'auto' || device.conn.readyState !== 'open' || device.listening) return;
+  function resumeAutoListening(device, { carriedChunks = [] } = {}) {
+    if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
     device.audioBytes = 0;
+    for (const chunk of carriedChunks) {
+      if (device.audioBytes + chunk.length > maxAudioBytesPerUtterance) break;
+      device.audioChunks.push(chunk);
+      device.audioBytes += chunk.length;
+    }
     device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
+    const carried = device.audioChunks.length;
+    if (carried) acquireDialogFocus?.(device);
+    else releaseDialogFocus?.(device, 'awaiting_speech');
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
     startDeviceAsr(device);
-    startAutoVad(device);
+    for (const chunk of device.audioChunks) device.asrSession?.pushChunk(chunk);
+    startAutoVad(device, carried ? {
+      initialSpeechDetected: true,
+      initialCheckedIndex: carried,
+      initialSpeechDurationMs: carried * device.audioFrameDurationMs,
+    } : null);
   }
 
   function pushUplinkAudio(device, payload) {

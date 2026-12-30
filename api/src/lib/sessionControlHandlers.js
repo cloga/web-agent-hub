@@ -15,6 +15,7 @@ const {
   canMemberAccessSession,
 } = require('./auth');
 const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
+const { isRelayOnlySnapshot } = require('./cloudAgentSanitizers');
 const { deriveWebAuthnContext } = require('./webauthn');
 const {
   EVENT_TYPES,
@@ -40,48 +41,58 @@ const {
   summarizeBatchState,
 } = require('./groupChat');
 const { getStore } = require('./store');
-const { sendToGroup } = require('./webPubSub');
+const { pendingTurnDigest } = require('./storeShared');
+const { sendToGroup, sendToUser } = require('./webPubSub');
 const { isPrimaryPhase } = require('./superMasterHandover');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 
-async function handleStopSession(request, { superMasterLease = false } = {}) {
+async function handleStopSession(request, { superMasterLease = false, stopBody } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
 
   const store = getStore();
   let member = authenticateMemberRequest(request);
-  const hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
+  let hostAuth = member ? null : await authenticateHostRequestAsync(request, store);
   if (!member && !hostAuth) return { status: 401, jsonBody: { error: 'Unauthorized' } };
 
   const session = await store.getSession(sessionId);
   if (!session || session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
 
-  const { nodeMap } = await loadNodeAndHostMaps(store);
+  let body = stopBody;
+  if (!body) {
+    try { body = await request.json(); } catch { body = null; }
+    body ||= {};
+  }
+  const voiceStop = body.reason === 'voice_barge_in';
+  const cancelReason = body.reason === 'continuation_merge' ? 'continuation_merge' : '';
+  const requestedTurnId = typeof body.turnId === 'string' ? body.turnId.trim() : '';
+  const scopedTurnId = voiceStop || cancelReason ? sanitizeId(requestedTurnId) : '';
+  const validScope = scopedTurnId && scopedTurnId === requestedTurnId;
+
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
+  const memberAllowed = member && canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap);
+  if (!memberAllowed && !hostAuth && validScope) {
+    hostAuth = await authenticateHostRequestAsync(request, store);
+  }
   if (hostAuth) {
     const deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
     if (!deviceAuth) {
       return { status: 403, jsonBody: { error: 'Forbidden' } };
     }
     member = deviceAuth.member;
-  } else if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
+  } else if (!memberAllowed) {
     return { status: 403, jsonBody: { error: 'Forbidden' } };
+  }
+  if ((voiceStop || cancelReason) && !validScope) {
+    return { status: 400, jsonBody: { error: 'Voice stop requires a valid turnId.' } };
   }
   const projectLead = isProjectCoordinator(session);
   if (projectLead && !await activeProjectForLead(store, session)) {
     return { status: 409, jsonBody: { error: 'This Project Lead phase is read-only.', code: 'PROJECT_SESSION_UNAVAILABLE' } };
   }
   if ((projectLead || (session.isSuperMaster && session.sessionRole !== VERIFIER_ROLE)) && !superMasterLease) {
-    return withSuperMasterLease(store, sessionId, () => handleStopSession(request, { superMasterLease: true }));
+    return withSuperMasterLease(store, sessionId, () => handleStopSession(request, { superMasterLease: true, stopBody: body }));
   }
-
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
-  const cancelReason = body && body.reason === 'continuation_merge' ? 'continuation_merge' : '';
-  const scopedTurnId = cancelReason === 'continuation_merge' ? sanitizeId(body && body.turnId) : '';
 
   const { result: queueTurns } = await store.mutateSession(sessionId, (latest) => {
     const active = latest.queueActiveTurns || {};
@@ -89,14 +100,14 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     if (!Object.keys(active).length && !preparing) return { abort: true, result: {} };
     const cancelRequestedAt = new Date().toISOString();
     const isForeign = (entryHostId) => latest.kind !== 'room' && Boolean(latest.hostId) && entryHostId !== latest.hostId;
-    const nextQueueActiveTurns = {};
-    const matchedTurns = {};
+    const nextQueueActiveTurns = Object.create(null);
+    const matchedTurns = Object.create(null);
     for (const [id, turn] of Object.entries(active)) {
-      if (isForeign(turn?.hostId)) continue;
-      if (scopedTurnId && id !== scopedTurnId) {
+      if (scopedTurnId && (id !== scopedTurnId || isForeign(turn?.hostId))) {
         nextQueueActiveTurns[id] = turn;
         continue;
       }
+      if (isForeign(turn?.hostId)) continue;
       const nextTurn = {
         ...turn,
         cancelRequestedAt: turn.cancelRequestedAt || cancelRequestedAt,
@@ -107,8 +118,11 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     }
     const cancelPreparing = Boolean(preparing && (!scopedTurnId || preparing.turnId === scopedTurnId));
     const nextQueueOutbox = (latest.queueOutbox || [])
-      .filter((entry) => !isForeign(entry?.hostId))
-      .map((entry) => matchedTurns[entry.turnId] ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry);
+      .filter((entry) => scopedTurnId || !isForeign(entry?.hostId))
+      .map((entry) => {
+        const match = matchedTurns[entry.turnId];
+        return match && match.hostId === entry.hostId ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry;
+      });
     if (scopedTurnId && !Object.keys(matchedTurns).length && !cancelPreparing) {
       return { abort: true, result: {} };
     }
@@ -191,9 +205,10 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
   for (const [turnId, turn] of Object.entries(queueTurns || {})) {
     pairs.set(`${turn.hostId}:${turnId}`, { hostId: turn.hostId, turnId });
   }
-  if (scopedTurnId && pairs.size === 0 && session.kind !== 'room' && session.hostId) {
+  if (scopedTurnId && pairs.size === 0 && session.kind !== 'room'
+    && isRelayOnlySnapshot(session, hostMap.get(session.hostId), nodeMap.get(session.hostId))) {
     const directHostId = sanitizeId(session.hostId);
-    if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId });
+    if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId, relayScoped: true });
   }
   for (const [tId, pid] of Object.entries(activeMap)) {
     const hId = session.kind === 'room'
@@ -216,8 +231,17 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
 
   if (scopedTurnId) {
     if (typeof store.ackPendingTurn === 'function') {
-      for (const { hostId, turnId } of pairs.values()) {
-        if (hostId && turnId) await store.ackPendingTurn(hostId, turnId).catch(() => {});
+      // A relay-only fallback is a signal to the runner, not proof of pending delivery ownership.
+      for (const [turnId, { hostId }] of Object.entries(queueTurns || {})) {
+        if (!hostId || !turnId) continue;
+        try {
+          const pending = await store.getPendingTurn(hostId, turnId);
+          if (pending?.sessionId === sessionId) {
+            await store.ackPendingTurn(hostId, turnId, { expectedDigest: pendingTurnDigest(pending) });
+          }
+        } catch (error) {
+          console.warn('[sessions] Scoped stop pending cleanup deferred.', sessionId, hostId, error.message);
+        }
       }
     }
   } else if (typeof store.deletePendingTurnsForSession === 'function') {
@@ -243,13 +267,17 @@ async function handleStopSession(request, { superMasterLease = false } = {}) {
     }
   }
 
-  const cancelPayload = cancelReason ? { reason: cancelReason } : {};
-  for (const { hostId, turnId } of pairs.values()) {
+  const cancelPayload = voiceStop ? { reason: 'voice_barge_in' } : (cancelReason ? { reason: cancelReason } : {});
+  for (const { hostId, turnId, relayScoped } of pairs.values()) {
     if (!hostId || !turnId) continue;
-    await sendToGroup({
-      group: hostGroup(hostId),
-      message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, { sessionId, turnId, hostId }),
-    }).catch(() => {});
+    const target = { sessionId, turnId, hostId };
+    const delivery = await (relayScoped
+      ? sendToUser({ userId: hostGroup(hostId), message: buildEnvelope(EVENT_TYPES.TURN_CANCEL_SCOPED, cancelPayload, target) })
+      : sendToGroup({ group: hostGroup(hostId), message: buildEnvelope(EVENT_TYPES.TURN_CANCEL, cancelPayload, target) })
+    ).catch(() => null);
+    if (voiceStop && !delivery?.sent) {
+      return { status: 503, jsonBody: { error: 'Voice stop could not reach the host.', code: 'VOICE_STOP_UNDELIVERED' } };
+    }
     cancelled.push({ hostId, turnId });
   }
 

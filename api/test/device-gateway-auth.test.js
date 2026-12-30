@@ -67,6 +67,7 @@ test('device gateway cannot self-authorize via heartbeat, then works end-to-end 
     title: 'Existing Owner Session',
     workspaceKey: 'owner',
   });
+
   await store.appendMessage(existingSession.sessionId, {
     role: 'assistant',
     content: 'Visible reply',
@@ -268,6 +269,94 @@ test('device gateway cannot self-authorize via heartbeat, then works end-to-end 
     params: { sessionId: existingSession.sessionId },
     url: `http://localhost/api/sessions/${existingSession.sessionId}/messages`,
   })).status, 403);
+});
+
+test('voice stop honors an independently authorized gateway grant without letting a denied member or unrelated gateway stop other turns', async (t) => {
+  const store = setupEnv(t);
+  const priorPubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-only';
+  t.after(() => {
+    if (priorPubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = priorPubSub;
+  });
+  const cancellations = [];
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    const message = JSON.parse(body);
+    if (message.type === 'turn.cancel' || message.type === 'turn.cancel.scoped') cancellations.push(message);
+    return new Response(null, { status: 202 });
+  });
+  const owner = { cookie: `hub_session=${signSessionToken('owner')}` };
+  const gateway = { 'x-hub-host-token': 'gw-token-1' };
+  const deniedMember = { cookie: `hub_session=${signSessionToken('kid')}` };
+  const session = await store.createSession({ memberId: 'owner', hostId: 'compute-host', kind: 'direct', relayOnly: true });
+  const other = await store.createSession({ memberId: 'owner', hostId: 'compute-host', kind: 'direct' });
+  await handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({ deviceId: 'stackchan-gw' }) });
+  const binding = await handlePostDeviceCommand({
+    headers: owner, params: { deviceId: 'stackchan-gw' },
+    json: async () => ({ action: 'bind_session', payload: { sessionId: session.sessionId } }),
+  });
+  assert.equal(binding.status, 202);
+  const otherOutbox = { hostId: 'other-host', turnId: 't_legacy_outbox' };
+  await store.updateSession(session.sessionId, {
+    queueActiveTurns: { t_voice: { hostId: 'compute-host' }, t_next: { hostId: 'compute-host' } },
+    queueOutbox: [
+      { hostId: 'compute-host', turnId: 't_voice' },
+      { hostId: 'compute-host', turnId: 't_next' },
+      otherOutbox,
+    ],
+  });
+  for (const turnId of ['t_voice', 't_next']) {
+    await store.enqueuePendingTurn('compute-host', turnId, { type: 'turn.start', sessionId: session.sessionId, turnId });
+  }
+  const stop = (sessionId, headers, turnId = 't_voice') => handleStopSession({
+    headers, params: { sessionId },
+    json: async () => ({ reason: 'voice_barge_in', turnId }),
+  });
+
+  assert.equal((await stop(session.sessionId, deniedMember)).status, 403);
+  assert.equal((await stop(session.sessionId, { ...deniedMember, 'x-hub-host-token': 'other-token-1' })).status, 403);
+  assert.equal((await stop(other.sessionId, gateway)).status, 403);
+  const { createHubClient } = await import('../../adapters/stackchan-gateway/src/hubClient.mjs');
+  const client = createHubClient({
+    hubUrl: 'https://hub.example.test', cookie: deniedMember.cookie, hostToken: gateway['x-hub-host-token'],
+    fetchImpl: async (url, init) => {
+      assert.equal(url, `https://hub.example.test/api/sessions/${session.sessionId}/stop`);
+      assert.equal(init.method, 'POST');
+      const result = await handleStopSession({
+        headers: new Headers(init.headers), params: { sessionId: session.sessionId }, json: async () => JSON.parse(init.body),
+      });
+      return Response.json(result.jsonBody, { status: result.status });
+    },
+  });
+  const result = await client.stopTurn(session.sessionId, { reason: 'voice_barge_in', turnId: 't_voice' });
+  assert.deepEqual(result.cancelled, [{ hostId: 'compute-host', turnId: 't_voice' }]);
+  assert.equal(cancellations[0].type, 'turn.cancel');
+  assert.equal(cancellations[0].sessionId, session.sessionId);
+  assert.equal(cancellations[0].payload.reason, 'voice_barge_in');
+  const after = await store.getSession(session.sessionId);
+  assert.ok(after.queueActiveTurns.t_voice.cancelRequestedAt);
+  assert.equal(after.queueActiveTurns.t_next.cancelRequestedAt, undefined);
+  assert.ok(after.queueOutbox[0].deniedAt);
+  assert.equal(after.queueOutbox[1].deniedAt, undefined);
+  assert.deepEqual(after.queueOutbox[2], otherOutbox);
+  assert.equal(await store.getPendingTurn('compute-host', 't_voice'), null);
+  assert.ok(await store.getPendingTurn('compute-host', 't_next'));
+  assert.equal((await stop(session.sessionId, gateway, '')).status, 400);
+
+  // Relay-only dispatch does not create a durable queue row to locate the running turn.
+  await store.updateSession(session.sessionId, { queueActiveTurns: {} });
+  const ack = t.mock.method(store, 'ackPendingTurn', async () => assert.fail('Relay-only cancellation must not acknowledge durable deliveries'));
+  for (const reason of ['voice_barge_in', 'continuation_merge']) {
+    const relayStop = await client.stopTurn(session.sessionId, { reason, turnId: 't_relay' });
+    assert.deepEqual(relayStop.cancelled, [{ hostId: 'compute-host', turnId: 't_relay' }]);
+    assert.equal(cancellations.at(-1).type, 'turn.cancel.scoped', 'legacy runners must not receive unverified turn IDs as ordinary cancels');
+    assert.equal(cancellations.at(-1).turnId, 't_relay');
+    assert.equal(cancellations.at(-1).sessionId, session.sessionId);
+    assert.equal(cancellations.at(-1).payload.reason, reason);
+  }
+  assert.equal(ack.mock.callCount(), 0, 'Neither scoped reason should attempt durable ack on the relay-only fallback');
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  await assert.rejects(client.stopTurn(session.sessionId, { reason: 'voice_barge_in', turnId: 't_relay' }), { code: 'VOICE_STOP_UNDELIVERED' });
 });
 
 test('device gateway enforces member isolation, rejects non-direct sessions, and honors host revocation', async (t) => {
@@ -568,6 +657,9 @@ test('continuation_merge stopTurn scopes cancellation to target turnId, sets can
       t_merged_2: { hostId: 'compute-host', createdAt: new Date().toISOString() },
     },
   });
+  await store.enqueuePendingTurn('compute-host', 't_premature_1', {
+    type: 'turn.start', sessionId: session.sessionId, turnId: 't_premature_1',
+  });
 
   // Scoped continuation_merge stop cancels ONLY t_premature_1, leaving t_merged_2 untouched
   const stopRes = await handleStopSession({
@@ -583,6 +675,7 @@ test('continuation_merge stopTurn scopes cancellation to target turnId, sets can
   assert.ok(afterStop.queueActiveTurns.t_premature_1.cancelRequestedAt);
   assert.equal(afterStop.queueActiveTurns.t_merged_2.cancelRequestedAt, undefined, 'newer turn T2 must not be cancelled');
   assert.equal(afterStop.queueActiveTurns.t_merged_2.cancelReason, undefined);
+  assert.equal(await store.getPendingTurn('compute-host', 't_premature_1'), null);
 
   // Even if an un-updated host adapter still posts a failed system error for t_premature_1,
   // handleAppendMessage settles it via settleSteeredOutTurn (zero ⚠️ DSH turn cancelled message persisted)

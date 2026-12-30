@@ -968,6 +968,7 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(stopTurnCalls.length, 0, 'post-cue auto listen:start bounce-back must not abort active tool turn');
+  assert.equal(gateway.getStatus().telemetry.postCueSuppressed, 1);
 
   // Second tool call in the same turn must NOT repeat the voice cue
   const ttsStartsBeforeSecondTool = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length;
@@ -993,13 +994,16 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(stopTurnCalls.length, 1, 'explicit abort must still cancel turn immediately');
 
-  // After abort/turn-end cleared suppressAutoListenUntil, a fresh turn within 2s can be barged in via auto listen:start
+  // A genuine start shortly after an audible cue is no longer swallowed by a multi-second suppression window.
   releaseTurn = Promise.withResolvers();
   turnStarted = Promise.withResolvers();
   dev.textMessages.length = 0;
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   dev.sendJson({ type: 'listen', state: 'stop', text: '第三轮普通提问' });
   await turnStarted.promise;
+  emitTool({ phase: 'start', name: 'web_search', label: '正在调用 web_search…', totalCount: 1, activeCount: 1 });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
+  await new Promise((r) => setTimeout(r, 150));
   dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(stopTurnCalls.length, 2, 'stale suppressAutoListenUntil must not leak into subsequent turns');

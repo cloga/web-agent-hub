@@ -238,23 +238,45 @@ test('WebAgentHubBridge treats trusted continuation_merge turn.cancel as steered
       payload: { prompt: '排队半句', reportFailureToHub: true, workspacePath: process.cwd(), member: { memberId: 'owner', role: 'owner' } },
     }, { fromHub: true });
 
+    const active = bridge.activeTurns.get('t-run-1');
+    assert.ok(active, `${adapterType}: the running fixture must be live`);
+    const originalCancel = active.cancel;
+    let cancelCalls = 0;
+    active.cancel = () => { cancelCalls += 1; return originalCancel(); };
     await bridge.handleEnvelope({
       v: '1.0',
       type: 'turn.cancel',
-      sessionId: 's-cont-1',
-      turnId: 't-queued-2',
+      sessionId: 's-unrelated',
+      turnId: 't-run-1',
       hostId: `${adapterType}-host-cont`,
-      payload: { reason: 'continuation_merge' },
+      payload: { reason: 'voice_barge_in' },
     }, { fromHub: true });
+    assert.equal(cancelCalls, 0, `${adapterType}: a voice stop cannot cancel a turn in another session`);
 
-    await bridge.handleEnvelope({
+    const scopedCancel = {
       v: '1.0',
-      type: 'turn.cancel',
+      type: 'turn.cancel.scoped',
       sessionId: 's-cont-1',
       turnId: 't-run-1',
       hostId: `${adapterType}-host-cont`,
       payload: { reason: 'continuation_merge' },
-    }, { fromHub: true });
+    };
+    const receiveRelayCancel = (data, from = 'server') => bridge._handlePubSubMessage({ type: 'message', from, dataType: 'json', data });
+    await receiveRelayCancel(scopedCancel, 'group');
+    await receiveRelayCancel({ ...scopedCancel, sessionId: '' });
+    assert.equal(cancelCalls, 0, `${adapterType}: relay cancel requires trusted routing and a session binding`);
+
+    await receiveRelayCancel({
+      v: '1.0',
+      type: 'turn.cancel.scoped',
+      sessionId: 's-cont-1',
+      turnId: 't-queued-2',
+      hostId: `${adapterType}-host-cont`,
+      payload: { reason: 'continuation_merge' },
+    });
+
+    await receiveRelayCancel(scopedCancel);
+    assert.equal(cancelCalls, 1, `${adapterType}: trusted relay cancellation must stop the bound active turn`);
 
     await runningTurn;
     await new Promise((r) => setTimeout(r, 20));

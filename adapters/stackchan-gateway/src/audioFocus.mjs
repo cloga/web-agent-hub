@@ -7,6 +7,15 @@ export const AUDIO_CHANNELS = Object.freeze({ DIALOG: 'dialog', ALERT: 'alert', 
 export const CHANNEL_PRIORITY = Object.freeze({ dialog: 100, alert: 200, content: 300 });
 export const FOCUS_STATES = Object.freeze({ FOREGROUND: 'foreground', BACKGROUND: 'background', NONE: 'none' });
 
+export function releaseDialogAfterAbort(device, wakeWord, release) {
+  const focus = device.dialogFocus;
+  if (!wakeWord || !focus) return release(device, 'abort');
+  // Wake-word firmware sends abort before the new listen:start; keep content paused across that gap.
+  setTimeout(() => {
+    if (device.dialogFocus === focus && !device.listening && !device.activeTurnAbort) release(device, 'abort');
+  }, 150).unref();
+}
+
 const ORDERED_CHANNELS = Object.freeze(
   Object.keys(CHANNEL_PRIORITY).sort((a, b) => CHANNEL_PRIORITY[a] - CHANNEL_PRIORITY[b]),
 );

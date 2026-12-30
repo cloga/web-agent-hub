@@ -363,7 +363,11 @@ test('StackChan gateway + MCP end-to-end: WS auth, dynamic session switching, vo
   dev.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.OPUS, Buffer.from('long-task-audio')));
   dev.sendJson({ type: 'listen', state: 'stop' });
 
-  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'doubtful');
+  const dispatchDeadline = Date.now() + 2000;
+  while (!mockHub.turns.some((turn) => turn.sessionId === 's_new_99') && Date.now() < dispatchDeadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(mockHub.turns.some((turn) => turn.sessionId === 's_new_99'), 'the original turn must actually have been sent');
   // Switch active session while turn on s_new_99 is still in flight
   gateway.bindSession('s_other_88', { reason: 'test_mid_turn_switch' });
   dev.sendJson({ type: 'abort', reason: 'wake_word_detected' });
@@ -1194,6 +1198,7 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
   assert.equal(gateway.getWerewolfState().userPaused, false, 'hardware abort must NOT set permanent userPaused');
 
   // Complete in-flight stepGame -> Werewolf immediately narrates day_discuss announcement
+  dev.textMessages.length = 0;
   releaseStep.resolve();
   await stepPromise;
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('天亮了'));
@@ -1228,9 +1233,11 @@ test('Werewolf barge-in abort + voice dialog does NOT permanently pause Werewolf
 
   dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
   dev.sendJson({ type: 'listen', state: 'stop', text: '再问一句' });
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('我在呢'));
+  const expectSpeech = (text) => dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes(text))
+    .catch((error) => assert.fail(`${error.message}: expected ${text}; werewolf=${JSON.stringify(gateway.getWerewolfState())}; received ${JSON.stringify(dev.textMessages.filter((m) => m.type === 'tts' || m.type === 'stt'))}`));
+  await expectSpeech('我在呢');
   // After dialog #2 finishes, the queued Werewolf narration plays completely intact
-  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('排队播报不能丢'));
+  await expectSpeech('排队播报不能丢');
 });
 
 test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored during capturePhoto, explicit abort and normal listen:start still abort', async (t) => {
@@ -1266,8 +1273,8 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
         if (signal?.aborted) throw new Error('aborted');
         return { status: 'completed', content: '拍好了。' };
       },
-      async stopTurn(sessionId) {
-        stopTurnCalls.push(sessionId);
+      async stopTurn(sessionId, options) {
+        stopTurnCalls.push({ sessionId, ...options });
         return { ok: true };
       },
     },
@@ -1324,6 +1331,7 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
   dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(stopTurnCalls.length, 1);
+  assert.deepEqual(stopTurnCalls[0], { sessionId: 's_photo_guard', reason: 'voice_barge_in', turnId: 't_photo_1' });
   assert.equal(lastTurnAborted, true);
   const diagAfterListenStart = gateway.getDiagnostics().lastDiagnostics;
   assert.equal(diagAfterListenStart.lastAbortReason, 'listen_start');

@@ -289,6 +289,7 @@ test('buildGatewayBundle is deterministic and unpackGatewayBundle rejects path t
   assert.equal(b1.bytes, b2.bytes);
   assert.equal(Buffer.compare(b1.buffer, b2.buffer), 0);
   assert.equal(b1.fileCount, GATEWAY_BUNDLE_FILES.length);
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/playbackBargeIn.mjs'));
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-unpack-'));
   try {
@@ -705,6 +706,9 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(wfText, /enable_ota_auto_retry:/);
   const buildJobOnly = wfText.split(/\r?\n  publish-release:/)[0];
   assert.equal(buildJobOnly.includes('secrets.'), false);
+  assert.match(wfText, /enable_voice_barge_in:[\s\S]*?default: false/);
+  assert.match(wfText, /patch-firmware-voice-barge-in\.py" \./);
+  assert.match(wfText, /grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig/);
 
   const { patchIdleMotionHeaderSource } = await import('../scripts/patch-firmware-idle-motion.mjs');
   const sampleHeader = 'namespace stackchan { class IdleMotionModifier : public Modifier { public: void _update(Modifiable& stackchan) override { perform_idle_motion(stackchan); } }; }';
@@ -871,6 +875,12 @@ test('createHubDeviceSync forwards gateway telemetry in heartbeat payload', asyn
     noiseFiltered: 0,
     continuations: 0,
     lastTurn: null,
+    bargeIns: 0,
+    lastBargeInStopMs: null,
+    stopTurnRequests: 0,
+    stopTurnErrors: 0,
+    stopTurnFailureRate: 0,
+    postCueSuppressed: 0,
   });
 });
 
