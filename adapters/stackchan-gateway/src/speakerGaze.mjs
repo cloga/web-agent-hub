@@ -121,6 +121,8 @@ function extractJpegFromFrameResult(raw) {
 export function createSpeakerGazeController({
   moveHead,
   requestMcpPhoto = null,
+  setCameraStream = null,
+  isCameraStreaming = null,
   waitForFrame = null,
   decodeJpeg = decodeJpegToRgb,
   enabled = true,
@@ -232,7 +234,8 @@ export function createSpeakerGazeController({
     if (!device || device?.conn?.readyState !== 'open' || !device.mcpSupported) {
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'device_unavailable' };
     }
-    if (typeof requestMcpPhoto !== 'function' || typeof waitForFrame !== 'function') {
+    const hasSilentCapture = typeof setCameraStream === 'function';
+    if ((!hasSilentCapture && typeof requestMcpPhoto !== 'function') || typeof waitForFrame !== 'function') {
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_unavailable' };
     }
     if (st.scanning) return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'scan_in_progress' };
@@ -244,8 +247,18 @@ export function createSpeakerGazeController({
 
     st.scanning = true;
     st.lastVisualScanAt = nowMs;
+    let startedSilentStream = false;
     try {
-      if ((await requestMcpPhoto(device, 'Locate speaker face for gaze alignment.')) === false) {
+      if (hasSilentCapture) {
+        const alreadyStreaming = Boolean(typeof isCameraStreaming === 'function' && isCameraStreaming());
+        if (!alreadyStreaming) {
+          const ctrlRes = await setCameraStream({ enabled: true, intervalMs: 300, quality: 30, maxDurationSec: 10, deviceId: device.id });
+          if (ctrlRes === false || ctrlRes?.ok === false || ctrlRes?.deviceCount === 0) {
+            return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
+          }
+          startedSilentStream = true;
+        }
+      } else if ((await requestMcpPhoto(device, 'Locate speaker face for gaze alignment.')) === false) {
         return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_rejected' };
       }
       const jpeg = extractJpegFromFrameResult(await waitForFrame(nowMs, { seconds: 5, maxFrames: 1, timeoutMs: scanTimeoutMs, deviceId: device?.id || '' }));
@@ -272,6 +285,12 @@ export function createSpeakerGazeController({
       logger?.warn?.('[speaker-gaze] visual tracking failed:', err?.message || err);
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'error' };
     } finally {
+      if (startedSilentStream && typeof setCameraStream === 'function') {
+        const stillStreamingForViewers = Boolean(typeof isCameraStreaming === 'function' && isCameraStreaming());
+        if (!stillStreamingForViewers && device?.conn?.readyState === 'open') {
+          try { await setCameraStream({ enabled: false, deviceId: device.id }); } catch { /* ignore */ }
+        }
+      }
       st.scanning = false;
     }
   };

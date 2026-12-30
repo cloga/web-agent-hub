@@ -302,3 +302,54 @@ test('createSpeakerGazeController: idlePitch=0, explicit pan/tilt when disabled,
   assert.equal(discRes.reason, 'device_disconnected');
   assert.equal(zeroMoves.length, 1);
 });
+
+test('createSpeakerGazeController: silent camera stream capture avoids take_photo preview, always stops on exit, and preserves active viewer stream', async () => {
+  const moves = [];
+  const streamCalls = [];
+  let photoCalls = 0;
+  let viewerStreaming = false;
+  let returnEmpty = false;
+
+  const ctrl = createSpeakerGazeController({
+    moveHead: (cmd) => moves.push(cmd),
+    requestMcpPhoto: () => { photoCalls += 1; return true; },
+    setCameraStream: (args) => { streamCalls.push(args); return { ok: true, deviceCount: 1 }; },
+    isCameraStreaming: () => viewerStreaming,
+    waitForFrame: async () => (returnEmpty ? [] : [{ data: Buffer.from([0xff, 0xd8, 0xff]) }]),
+    decodeJpeg: async () => makeRgbFrame(64, 48, [{ x: 0.72, y: 0.1, w: 0.2, h: 0.22 }]),
+    scanCooldownMs: 0,
+  });
+
+  const dev = { id: 'dev-silent', mcpSupported: true, conn: { readyState: 'open' } };
+
+  // 1. When no viewer stream is active: starts silent stream, grabs 1 frame, stops stream, never calls take_photo
+  const res1 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.found, true);
+  assert.equal(photoCalls, 0);
+  assert.equal(streamCalls.length, 2);
+  assert.equal(streamCalls[0].enabled, true);
+  assert.equal(streamCalls[0].deviceId, 'dev-silent');
+  assert.equal(streamCalls[1].enabled, false);
+  assert.equal(streamCalls[1].deviceId, 'dev-silent');
+
+  // 2. When no frame arrives (timeout/empty): still stops the silent stream cleanly
+  streamCalls.length = 0;
+  returnEmpty = true;
+  const res2 = await ctrl.trackSpeakerVisually(dev, { force: true });
+  assert.equal(res2.ok, false);
+  assert.equal(res2.reason, 'no_frame');
+  assert.equal(streamCalls.length, 2);
+  assert.equal(streamCalls[0].enabled, true);
+  assert.equal(streamCalls[1].enabled, false);
+
+  // 3. When a live viewer stream is already active: reuses incoming frames without toggling firmware stream
+  streamCalls.length = 0;
+  returnEmpty = false;
+  viewerStreaming = true;
+  const res3 = await ctrl.trackSpeakerVisually(dev, { force: true });
+  assert.equal(res3.ok, true);
+  assert.equal(res3.found, true);
+  assert.equal(streamCalls.length, 0);
+  assert.equal(photoCalls, 0);
+});
