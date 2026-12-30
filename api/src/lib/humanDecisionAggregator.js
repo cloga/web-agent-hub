@@ -200,6 +200,25 @@ function extractWorkOrderNodePreview(wo, skipTitle = '', maxLen = 180) {
 }
 
 function extractWorkOrderDecisionReason(wo, pendingDecision, skipTitle = '', maxLen = 135) {
+  if (isAwaitingL3Approval(wo)) {
+    for (const raw of [pendingDecision?.reason, wo?.escalationMeta?.whyNotSelfHealable]) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const cleaned = cleanReadableSummaryText(raw, { skipTitle, maxLen });
+      if (cleaned) return cleaned;
+    }
+    const briefInput = {
+      ...wo,
+      pendingHumanApproval: true,
+      ...((wo?.riskTier === 'L3' || wo?.mergeState?.status === 'awaiting_l3_approval') && !wo?.escalationMeta?.blockerCategory
+        ? { escalationMeta: { ...(wo?.escalationMeta || {}), blockerCategory: 'l3_human_approval' } }
+        : {}),
+    };
+    const l3Brief = buildDecisionBrief(briefInput);
+    if (l3Brief?.whatHappened) {
+      const cleaned = cleanReadableSummaryText(l3Brief.whatHappened, { skipTitle, maxLen });
+      if (cleaned) return cleaned;
+    }
+  }
   const nodes = orderedWorkOrderNodes(wo);
   const blockedPreviews = [];
   for (const raw of [wo?.resultPreview, ...nodes.flatMap((n) => [n?.latestAppendPreview, n?.resultPreview])]) {
@@ -245,7 +264,9 @@ function buildWorkOrderDecisionSummary(wo, woTitle, pendingDecision = null) {
     pendingDecision?.summary || pendingDecision?.prompt || '',
     { skipTitle: woTitle, maxLen: 170 },
   );
-  const promptDesc = extractWorkOrderPromptPreview(wo?.promptPreview || wo?.prompt || '', woTitle, 170);
+  const promptDesc = wo?.promptPreview
+    ? cleanReadableSummaryText(wo.promptPreview, { skipTitle: woTitle, maxLen: 170 })
+    : extractWorkOrderPromptPreview(wo?.prompt || '', woTitle, 170);
   const nodeDesc = extractWorkOrderNodePreview(wo, woTitle, 170);
   const criteriaDesc = extractCriteriaOverview(wo, woTitle, 170);
   const whatItDoes = explicitDesc || promptDesc || nodeDesc || criteriaDesc;

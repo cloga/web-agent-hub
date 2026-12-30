@@ -32,9 +32,9 @@ function ledgerExcerpt(value, limit = 240) {
 }
 
 const PROMPT_WRAPPER_TAGS = 'work_order_context|permission_boundary|delivery_baseline|execution_guidance|acceptance_criteria';
-const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi');
-const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[\\s\\S]*$`, 'gi');
-const TASK_INSTRUCTION_RE = /<task_instruction\b[^>]*>([\s\S]*?)(?:<\/task_instruction>|$)/i;
+const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>(?:[ \\t]*\\r?\\n[\\s\\S]*?^[ \\t]*|[^\\r\\n]*)<\\/\\1>[ \\t]*(?:\\r?\\n|$)`, 'gim');
+const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*$`, 'gim');
+const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|$)|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
 
 function normalizeCompareText(value) {
   return String(value || '')
@@ -90,14 +90,14 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
   const substantive = lines.filter((item) => !item.isLeadIn).map((item) => item.line);
   const chosen = substantive.length > 0 ? substantive : lines.map((item) => item.line);
   if (chosen.length === 0) return '';
-  return clipReadableText(chosen.join(' ').replace(/\s+/g, ' ').trim(), maxLen);
+  return clipReadableText(redactLedgerText(chosen.join(' ')).replace(/\s+/g, ' ').trim(), maxLen);
 }
 
 function extractWorkOrderPromptPreview(rawPrompt, skipTitle = '', maxLen = 220) {
   if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) return '';
   const taskMatch = TASK_INSTRUCTION_RE.exec(rawPrompt);
   const body = taskMatch
-    ? taskMatch[1]
+    ? (taskMatch[1] ?? taskMatch[2] ?? '')
     : rawPrompt
       .replace(PROMPT_WRAPPER_BLOCK_RE, '\n')
       .replace(PROMPT_WRAPPER_UNCLOSED_RE, '\n')

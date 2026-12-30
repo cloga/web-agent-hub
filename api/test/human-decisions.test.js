@@ -1964,4 +1964,102 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
   assert.match(dRawBlocked.summary, /为副屏增加离线兜底提示/);
   assert.match(dRawBlocked.summary, /需要人工完成宿主机二次验证/);
   assert.doesNotMatch(dRawBlocked.summary, /\[WORK_ORDER_BLOCKED\]|工单状态：blocked/);
+
+  // Round 1 Critic regressions:
+  // 1. Markdown-wrapped credentials must be redacted in both promptPreview and derived summary
+  const mdSecretOrder = buildWorkOrderListSummary({
+    workOrderId: 'wo_md_secret',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'Configure auth probe',
+    status: 'blocked',
+    prompt: '- **password**: s3cr3tPass!\n- `api_key`: my_custom_secret_key\n- **Bearer** custom_bearer_xyz',
+    updatedAt: new Date(now - 5000).toISOString(),
+  });
+  assert.doesNotMatch(mdSecretOrder.promptPreview, /s3cr3tPass|my_custom_secret_key|custom_bearer_xyz/);
+  assert.match(mdSecretOrder.promptPreview, /\[redacted\]/);
+
+  // 2. Inline prose mentioning XML wrapper tag names must NOT be corrupted or truncated
+  const inlineTagOrders = [
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_inline_ac',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Render criteria',
+      status: 'blocked',
+      prompt: 'Update `<acceptance_criteria>` rendering in workOrders.js to include PR links.',
+      updatedAt: new Date(now - 6000).toISOString(),
+    }),
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_inline_pb',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Enforce boundary',
+      status: 'blocked',
+      prompt: 'Enforce <permission_boundary> for readonly work orders across all hosts.',
+      updatedAt: new Date(now - 7000).toISOString(),
+    }),
+    buildWorkOrderListSummary({
+      workOrderId: 'wo_inline_ti',
+      roomId: 's_chief',
+      hostId: 'host-a',
+      title: 'Fix parser',
+      status: 'blocked',
+      prompt: 'Fix how `extractWorkOrderPromptPreview` parses `<task_instruction>` and `<work_order_context>` tags in `workOrderLedgerEvidence.js`.',
+      updatedAt: new Date(now - 8000).toISOString(),
+    }),
+  ];
+  assert.match(inlineTagOrders[0].promptPreview, /^Update <acceptance_criteria> rendering in workOrders\.js to include PR links\.$/);
+  assert.match(inlineTagOrders[1].promptPreview, /^Enforce <permission_boundary> for readonly work orders across all hosts\.$/);
+  assert.match(inlineTagOrders[2].promptPreview, /^Fix how extractWorkOrderPromptPreview parses <task_instruction> and <work_order_context> tags in workOrderLedgerEvidence\.js\.$/);
+
+  // 3. L3 approval cards must surface L3 reason (even when only mergeState.awaiting_l3_approval is set and stale node errors/blocks remain)
+  const l3AfterRecovery = buildWorkOrderListSummary({
+    workOrderId: 'wo_l3_recovered',
+    roomId: 's_chief',
+    hostId: 'host-a',
+    targetHostId: 'host-a',
+    title: 'Recovered L3 PR #1400',
+    status: 'completed',
+    prNumber: 1400,
+    headSha: fullSha,
+    mergeState: { status: 'awaiting_l3_approval', headSha: fullSha, prNumber: 1400 },
+    prompt: '为固件发布流水线增加签名校验并更新发布清单。',
+    nodes: {
+      'host-a': {
+        hostId: 'host-a',
+        status: 'completed',
+        error: 'stale attempt 1 network timeout',
+        resultPreview: '[WORK_ORDER_BLOCKED]\n\n旧尝试曾因网络中断阻塞。',
+        latestAppendPreview: '已通过全部 CI 与审校，等待 L3 合入审批。',
+      },
+    },
+    updatedAt: new Date(now - 9000).toISOString(),
+  });
+
+  const regressionStore = {
+    async listSessionsForMember() {
+      return [
+        { sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: new Date(now).toISOString() },
+      ];
+    },
+    async listHosts() { return []; },
+    async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+    async listWorkOrders() { return [mdSecretOrder, ...inlineTagOrders, l3AfterRecovery]; },
+  };
+  const regDerived = await collectDerivedPendingDecisions(regressionStore, member, { now });
+
+  const dMdSecret = regDerived.find((d) => d.workOrderId === 'wo_md_secret');
+  assert.doesNotMatch(dMdSecret.summary, /s3cr3tPass|my_custom_secret_key|custom_bearer_xyz/);
+
+  const dInlineTi = regDerived.find((d) => d.workOrderId === 'wo_inline_ti');
+  assert.match(dInlineTi.summary, /Fix how extractWorkOrderPromptPreview parses <task_instruction> and <work_order_context> tags/);
+
+  const dL3Recovered = regDerived.find((d) => d.workOrderId === 'wo_l3_recovered');
+  assert.equal(dL3Recovered.category, 'l3_merge');
+  assert.equal(dL3Recovered.readOnlyActions, false);
+  assert.match(dL3Recovered.summary, /为固件发布流水线增加签名校验/);
+  assert.match(dL3Recovered.summary, /PR #1400 命中 L3 风险，等待人工批准/);
+  assert.doesNotMatch(dL3Recovered.summary, /stale attempt 1|旧尝试曾因网络中断阻塞|需要人工复核/);
 });
