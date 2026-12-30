@@ -1,7 +1,6 @@
 (function (root) {
   'use strict';
 
-  const SVG_NS = 'http://www.w3.org/2000/svg';
   const QR_POLL_INTERVAL_MS = 2000;
   const CMD_POLL_INTERVAL_MS = 350;
   const CMD_TIMEOUT_MS = 10000;
@@ -13,6 +12,8 @@
   const extractTrackName = (track) => (
     isPlainObject(track) ? String(track.name || '').trim() : (typeof track === 'string' ? track.trim() : '')
   );
+  const mediaCardApi = (root && root.IntegrationsMediaCard)
+    || (typeof require === 'function' ? require('./integrations-media-card.js') : null);
 
   function selectTargetDevice(devices) {
     const list = Array.isArray(devices) ? devices : [];
@@ -41,30 +42,13 @@
     if (!device?.online) return 'hidden';
     const sh = device.diagnostics?.smartHome;
     const ne = device.diagnostics?.netease;
+    const ma = device.diagnostics?.musicAssistant;
     if (ne?.enabled && !ne?.loggedIn) return 'attention';
-    return (sh?.configured || ne?.loggedIn) ? 'connected' : 'hidden';
+    return (sh?.configured || ne?.loggedIn || (ma?.configured && ma?.enabled)) ? 'connected' : 'hidden';
   }
 
-  function makeEl(doc, tag, className, text) {
-    const el = doc.createElement(tag);
-    if (className) el.className = className;
-    if (text !== undefined && text !== null) el.textContent = String(text);
-    return el;
-  }
-
-  function makeSvg(doc, paths, className) {
-    const svg = doc.createElementNS(SVG_NS, 'svg');
-    for (const [k, v] of [['width', '16'], ['height', '16'], ['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.9'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) {
-      svg.setAttribute(k, v);
-    }
-    if (className) svg.setAttribute('class', className);
-    for (const d of paths) {
-      const p = doc.createElementNS(SVG_NS, 'path');
-      p.setAttribute('d', d);
-      svg.appendChild(p);
-    }
-    return svg;
-  }
+  const makeEl = mediaCardApi.makeEl;
+  const makeSvg = mediaCardApi.makeSvg;
 
   function formatSmartHomeState(state) {
     const s = String(state || '').trim().toLowerCase();
@@ -89,8 +73,10 @@
       open: false, loading: false, devices: [], targetDevice: null, rpcUnsupported: false, feedback: null,
       smartHome: { configured: false, enabled: false, devices: [], pendingEntityIds: new Set() },
       netease: { enabled: false, loggedIn: false, nickname: '', isVip: false, expiresHint: '', busy: false },
+      ytdlp: { enabled: false, available: true },
       qr: { active: false, key: '', qrimg: '', status: '', message: '' },
       music: { state: 'idle', track: '', query: '', busy: false },
+      musicAssistant: null,
     };
 
     let qrTimer = null;
@@ -135,12 +121,20 @@
       let dotState = computeSidebarDotState(state.targetDevice);
       if (state.targetDevice?.online) {
         if (state.netease.enabled && !state.netease.loggedIn) dotState = 'attention';
-        else if (state.smartHome.configured || state.netease.loggedIn) dotState = 'connected';
+        else if (state.smartHome.configured || state.netease.loggedIn || (state.musicAssistant?.configured && state.musicAssistant?.enabled)) {
+          dotState = 'connected';
+        }
       }
       entryDot.classList.remove('is-connected', 'is-attention', 'hidden');
       if (dotState === 'connected') entryDot.classList.add('is-connected');
       else if (dotState === 'attention') entryDot.classList.add('is-attention');
       else entryDot.classList.add('hidden');
+    }
+
+    function applyYtdlpStatus(yt) {
+      if (!isPlainObject(yt)) return;
+      state.ytdlp.enabled = Boolean(yt.enabled);
+      state.ytdlp.available = yt.available === undefined ? true : Boolean(yt.available);
     }
 
     function closeMobileSidebarIfOpen() {
@@ -193,6 +187,8 @@
             state.netease.nickname = String(ne.nickname || '');
             state.netease.isVip = Boolean(ne.isVip);
           }
+          applyYtdlpStatus(state.targetDevice.diagnostics.ytdlp);
+          if (musicAssistantCtrl) musicAssistantCtrl.applyDiagnostics(state.targetDevice.diagnostics);
         }
         updateSidebarDot();
         return list;
@@ -287,6 +283,7 @@
         sendConnectorRpc('smart_home_status', {}, signal),
         sendConnectorRpc('netease_status', {}, signal),
         sendConnectorRpc('music_control', { action: 'status' }, signal),
+        musicAssistantCtrl ? musicAssistantCtrl.refresh(signal) : Promise.resolve(),
       ]);
       if (signal?.aborted) return;
 
@@ -319,6 +316,7 @@
         state.music.state = String(musicStatus.state || 'idle');
         state.music.track = extractTrackName(musicStatus.track);
         if (isPlainObject(musicStatus.netease)) applyNeteaseAuth(musicStatus.netease);
+        applyYtdlpStatus(musicStatus.ytdlp);
       }
 
       updateSidebarDot();
@@ -570,7 +568,14 @@
           badgeCls = '';
         }
       }
-      head.append(titleGroup, makeEl(doc, 'span', `integration-badge ${badgeCls}`.trim(), badgeText));
+      const meta = makeEl(doc, 'div', 'integration-card-meta');
+      meta.appendChild(makeEl(doc, 'span', `integration-badge ${badgeCls}`.trim(), badgeText));
+      if (state.targetDevice?.online && !state.rpcUnsupported && state.ytdlp.enabled && state.ytdlp.available) {
+        const ytBadge = makeEl(doc, 'span', 'integration-badge integration-badge-subtle', 'yt-dlp 兜底已就绪');
+        ytBadge.setAttribute('data-badge', 'ytdlp-fallback');
+        meta.appendChild(ytBadge);
+      }
+      head.append(titleGroup, meta);
       card.appendChild(head);
 
       if (!state.targetDevice?.online) {
@@ -627,51 +632,11 @@
         card.appendChild(qrPanel);
       }
 
-      const musicBox = makeEl(doc, 'div', 'integration-music-box');
-      const trackRow = makeEl(doc, 'div', 'integration-track-row');
-      const isPlaying = state.music.state === 'playing';
-      const trackLabel = state.music.track
-        ? `${isPlaying ? '正在播放' : '当前曲目'}：${state.music.track}`
-        : '当前未播放音乐';
-      trackRow.append(
-        makeEl(doc, 'span', 'integration-track-text', trackLabel),
-        makeEl(doc, 'span', `integration-state-pill${isPlaying ? ' is-on' : ''}`, isPlaying ? '播放中' : (state.music.state === 'paused' ? '已暂停' : '空闲')),
-      );
-      musicBox.appendChild(trackRow);
-
-      const form = makeEl(doc, 'form', 'integration-music-form');
-      const input = makeEl(doc, 'input', 'integration-music-input');
-      input.type = 'search';
-      input.placeholder = '输入歌名或歌手…';
-      input.value = state.music.query;
-      input.setAttribute('aria-label', '搜索歌曲');
-      input.addEventListener('input', () => { state.music.query = input.value; });
-      const playBtn = makeEl(doc, 'button', 'integration-btn is-primary', '点歌');
-      playBtn.type = 'submit';
-      playBtn.disabled = state.music.busy;
-      form.addEventListener('submit', (e) => {
-        e.preventDefault();
-        void runMusicAction('play', input.value);
-      });
-      form.append(input, playBtn);
-      musicBox.appendChild(form);
-
-      const transport = makeEl(doc, 'div', 'integration-transport-row');
-      const buttons = [
-        { label: '上一首', action: 'prev' },
-        { label: isPlaying ? '暂停' : '继续', action: isPlaying ? 'pause' : 'resume' },
-        { label: '下一首', action: 'next' },
-        { label: '停止', action: 'stop' },
-      ];
-      for (const item of buttons) {
-        const btn = makeEl(doc, 'button', 'integration-btn', item.label);
-        btn.type = 'button';
-        btn.disabled = state.music.busy;
-        btn.addEventListener('click', () => { void runMusicAction(item.action); });
-        transport.appendChild(btn);
-      }
-      musicBox.appendChild(transport);
-      card.appendChild(musicBox);
+      card.appendChild(mediaCardApi.renderNeteaseMusicBox({
+        doc,
+        musicState: state.music,
+        onRunAction: runMusicAction,
+      }));
       return card;
     }
 
@@ -698,6 +663,7 @@
         nodes.push(fb);
       }
       nodes.push(renderSmartHomeCard(), renderNeteaseCard());
+      if (musicAssistantCtrl) nodes.push(musicAssistantCtrl.renderCard());
       body.replaceChildren(...nodes);
     }
 
@@ -765,9 +731,25 @@
       if (statusTimer !== null) { clearIntervalFn(statusTimer); statusTimer = null; }
     }
 
+    const musicAssistantCtrl = mediaCardApi && typeof mediaCardApi.createMusicAssistantController === 'function'
+      ? mediaCardApi.createMusicAssistantController({
+        doc,
+        sendConnectorRpc,
+        setFeedback,
+        render,
+        getTargetDevice: () => state.targetDevice,
+        isRpcUnsupported: () => state.rpcUnsupported,
+        isLoading: () => state.loading,
+        onStatusChange: updateSidebarDot,
+      })
+      : null;
+    if (musicAssistantCtrl) state.musicAssistant = musicAssistantCtrl.state;
+
     return {
       open, close, refresh, init, destroy, fetchDevices, startQrLogin, pollQrOnce,
       logoutNetease, toggleSmartHomeDevice, runMusicAction,
+      playMusicAssistant: (query, playerId) => (musicAssistantCtrl ? musicAssistantCtrl.play(query, playerId) : Promise.resolve()),
+      controlMusicAssistant: (action, playerId) => (musicAssistantCtrl ? musicAssistantCtrl.control(action, playerId) : Promise.resolve()),
       getState: () => state,
       hasActiveQrTimer: () => qrTimer !== null,
     };
