@@ -442,6 +442,7 @@ export function createDeviceHealthStore({
   function recordConnect({ deviceId = '' } = {}) {
     const ts = nowImpl();
     const id = cleanStr(deviceId, 48);
+    if (!id) return getSnapshot();
     let previous = events.findLast((ev) => ev.deviceId === id && (ev.kind === 'disconnect' || ev.kind === 'connect'));
     let fromDisk = false;
     if (logFile && fs.existsSync(logFile)) {
@@ -478,7 +479,8 @@ export function createDeviceHealthStore({
         }
       }
     }
-    const disconnectedMs = previous?.kind === 'disconnect' ? Math.max(0, ts - previous.ts) : null;
+    const rawDisconnectedMs = previous?.kind === 'disconnect' ? Math.max(0, ts - previous.ts) : null;
+    const disconnectedMs = rawDisconnectedMs !== null ? Math.min(365 * 86400 * 1000, rawDisconnectedMs) : null;
     appendEvent({ ts, at: new Date(ts).toISOString(), kind: 'connect', deviceId: id, disconnectedMs });
     return getSnapshot();
   }

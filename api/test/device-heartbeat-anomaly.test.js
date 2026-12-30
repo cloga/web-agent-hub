@@ -245,3 +245,96 @@ test('device heartbeat succeeds even if anomaly persistence throws', async () =>
   assert.equal(hb.ok, true);
   assert.equal(hb.device.deviceId, 'stackchan-dell-7400');
 });
+
+test('StackChan heartbeat sanitizers preserve updateStatus.rollingUpdate and hardwareHealth reconnect telemetry with strict bounds', async () => {
+  const store = new MemoryStore();
+  const t0 = Date.parse('2026-12-30T01:00:00.000Z');
+  const hb1 = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t0,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      connectedHardware: [{ deviceId: 'dc:b4:d9:77:28:7c', mode: 'auto', listening: false, lastSeenAt: '2026-12-30T00:59:58.000Z' }],
+      updateStatus: {
+        state: 'updated',
+        currentSha: 'a'.repeat(64),
+        lastUpdatedAt: '2026-12-30T00:59:50.000Z',
+        rollingUpdate: {
+          cutovers: 2,
+          lastCutoverAt: '2026-12-30T00:59:50.000Z',
+          drainingBackend: { host: '127.0.0.1', port: 34886 }, // internal field must be stripped
+          retirement: {
+            state: 'draining',
+            port: 34886,
+            startedAt: '2026-12-30T00:59:50.000Z',
+            deadlineAt: '2026-12-30T01:29:50.000Z',
+            policy: 'preserve',
+            connectedDevices: 1,
+            extraSecret: 'drop-me',
+          },
+          devices: [
+            {
+              deviceId: 'dc:b4:d9:77:28:7c',
+              connected: true,
+              status: 'preserved',
+              port: 34886,
+              reconnectCount: 1,
+              disconnectedMs: 0,
+              lastDisconnectDurationMs: 1450,
+              disconnectedAtMs: 999999, // internal field must be stripped
+              secretField: 'drop-me',
+            },
+          ],
+        },
+      },
+      diagnostics: {
+        hardwareHealth: {
+          updatedAt: '2026-12-30T00:59:59.000Z',
+          deviceId: 'dc:b4:d9:77:28:7c',
+          counts24h: { otaChecks: 1, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 1, normalDisconnects: 0 },
+          reconnects24h: 1,
+          lastDisconnectDurationMs: 1450,
+          lastDisconnect: { at: '2026-12-30T00:59:57.000Z', code: 1012, reason: 'Gateway restarting', bucket: 'relay_shutdown' },
+        },
+      },
+    },
+  });
+  assert.equal(hb1.ok, true);
+  const ru = hb1.device.updateStatus?.rollingUpdate;
+  assert.ok(ru, 'updateStatus.rollingUpdate must be preserved through Hub API sanitizer');
+  assert.equal(ru.cutovers, 2);
+  assert.equal(ru.lastCutoverAt, '2026-12-30T00:59:50.000Z');
+  assert.equal('drainingBackend' in ru, false, 'internal drainingBackend must be stripped');
+  assert.equal(ru.retirement.state, 'draining');
+  assert.equal(ru.retirement.policy, 'preserve');
+  assert.equal(ru.retirement.connectedDevices, 1);
+  assert.equal('extraSecret' in ru.retirement, false);
+  assert.equal(ru.devices.length, 1);
+  assert.equal(ru.devices[0].deviceId, 'dc:b4:d9:77:28:7c');
+  assert.equal(ru.devices[0].status, 'preserved');
+  assert.equal(ru.devices[0].reconnectCount, 1);
+  assert.equal(ru.devices[0].lastDisconnectDurationMs, 1450);
+  assert.equal('disconnectedAtMs' in ru.devices[0], false);
+  assert.equal('secretField' in ru.devices[0], false);
+
+  const hh = hb1.device.diagnostics?.hardwareHealth;
+  assert.ok(hh, 'hardwareHealth must be preserved');
+  assert.equal(hh.reconnects24h, 1);
+  assert.equal(hh.lastDisconnectDurationMs, 1450);
+  assert.equal(hh.counts24h.relayShutdowns, 1);
+  assert.equal(hh.lastDisconnect.code, 1012);
+
+  // Subsequent heartbeat without hardwareHealth observations preserves existing reconnect telemetry
+  const hb2 = await recordDeviceHeartbeat(store, {
+    hostId: 'home-dell-7400',
+    now: t0 + 5000,
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      diagnostics: { hardwareHealth: { relayStartedAt: '2026-12-30T01:00:02.000Z' } },
+    },
+  });
+  assert.equal(hb2.device.diagnostics?.hardwareHealth?.reconnects24h, 1);
+  assert.equal(hb2.device.diagnostics?.hardwareHealth?.lastDisconnectDurationMs, 1450);
+});

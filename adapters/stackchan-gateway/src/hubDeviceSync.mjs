@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
@@ -55,7 +56,8 @@ export function buildUpdateStatusSnapshot(raw) {
     out.lastUpdatedAt = truncateText(String(rawUpdatedAt), 40);
   }
   if (raw.rollingUpdate && typeof raw.rollingUpdate === 'object' && !Array.isArray(raw.rollingUpdate)) {
-    out.rollingUpdate = raw.rollingUpdate;
+    const cleanRolling = sanitizeRollingUpdateSnapshot(raw.rollingUpdate);
+    if (cleanRolling) out.rollingUpdate = cleanRolling;
   }
   return Object.keys(out).length > 0 ? out : null;
 }

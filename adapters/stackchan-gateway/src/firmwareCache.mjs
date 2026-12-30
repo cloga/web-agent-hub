@@ -72,6 +72,7 @@ export function createFirmwareCache({
   let retryTimer = null;
   let started = false;
   let inFlight = false;
+  let stopEpoch = 0;
   const controllers = new Set();
 
   function statFingerprint() {
@@ -170,7 +171,12 @@ export function createFirmwareCache({
       try {
         const fd = fs.openSync(lockPath, 'wx');
         try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); }
-        finally { fs.closeSync(fd); }
+        catch (writeErr) {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+          try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+          throw writeErr;
+        }
+        fs.closeSync(fd);
         return true;
       } catch (err) {
         if (err.code !== 'EEXIST') throw err;
@@ -272,13 +278,16 @@ export function createFirmwareCache({
     if (disabled || typeof fetchImpl !== 'function') return { ok: false, skipped: true };
     if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
     inFlight = true;
+    const myEpoch = stopEpoch;
     let succeeded = false;
     let locked = false;
     try {
       locked = acquireRefreshLock();
       if (!locked) return { ok: false, skipped: true, reason: 'refresh_locked' };
+      if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
       cached = loadExistingFromDisk();
       const { res: mRes, body: rawManifest } = await fetchWithTimeout(resolvedUrl, timeoutMs, (res) => res.json());
+      if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
       if (!mRes.ok) return { ok: false, status: mRes.status };
       const manifest = sanitizeFirmwareManifest(rawManifest, resolvedUrl);
       if (!manifest) return { ok: false, error: 'invalid_manifest' };
@@ -290,6 +299,7 @@ export function createFirmwareCache({
       }
 
       const { res: bRes, body: bin } = await fetchWithTimeout(manifest.url, downloadTimeoutMs, (res) => res.arrayBuffer());
+      if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
       if (!bRes.ok) return { ok: false, status: bRes.status, stage: 'download' };
       const buf = Buffer.from(bin);
       if (buf.length < 32 || buf.length > MAX_FIRMWARE_BYTES) {
@@ -359,6 +369,7 @@ export function createFirmwareCache({
 
   function stop() {
     started = false;
+    stopEpoch += 1;
     for (const controller of controllers) controller.abort(new Error(STOPPED_REASON));
     clearRetryTimer();
     if (timer) {

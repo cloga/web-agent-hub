@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { createSupervisorEdgeProxy, probeGatewayHealthz, supportsRollingProxyRelease } from './supervisorProxy.mjs';
-import { createGatewayRetirement, queryGatewayActivity } from './supervisorDrain.mjs';
+import { buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, queryGatewayActivity, readPackageVersion } from './supervisorDrain.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GATEWAY_DIR = path.resolve(__dirname, '..');
@@ -19,46 +19,6 @@ function isSafeRelativePath(rel) {
   if (/^[a-zA-Z]:/.test(rel)) return false;
   const parts = rel.split(/[\\/]+/);
   return parts.length > 0 && parts.every((p) => p !== '' && p !== '.' && p !== '..');
-}
-
-function readPackageVersion(dir, fallback = '0.1.0') {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    return String(pkg.version || fallback).trim() || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function isPathInside(parentDir, childPath) {
-  const rel = path.relative(parentDir, childPath);
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function loadPersistedActiveRelease(resolvedStateDir) {
-  const activeStateFile = path.join(resolvedStateDir, 'active.json');
-  try {
-    if (!fs.existsSync(activeStateFile)) return null;
-    const raw = JSON.parse(fs.readFileSync(activeStateFile, 'utf8'));
-    if (!raw || typeof raw !== 'object' || typeof raw.activeDir !== 'string' || !raw.activeDir.trim()) {
-      return null;
-    }
-    const candidateDir = path.resolve(raw.activeDir);
-    if (!isPathInside(resolvedStateDir, candidateDir)) return null;
-    const entryPath = path.join(candidateDir, 'src', 'index.mjs');
-    if (!fs.existsSync(entryPath) || !fs.statSync(entryPath).isFile()) return null;
-    const realStateDir = fs.realpathSync(resolvedStateDir);
-    const realCandidateDir = fs.realpathSync(candidateDir);
-    const realEntryPath = fs.realpathSync(entryPath);
-    if (!isPathInside(realStateDir, realCandidateDir)) return null;
-    if (!isPathInside(realCandidateDir, realEntryPath)) return null;
-    const rawSha = String(raw.activeSha || '').trim().toLowerCase();
-    const activeSha = SHA256_RE.test(rawSha) ? rawSha : '';
-    const activeVersion = String(raw.activeVersion || readPackageVersion(candidateDir)).trim();
-    return { activeDir: candidateDir, activeSha, activeVersion };
-  } catch {
-    return null;
-  }
 }
 
 export function unpackGatewayBundle(bundleBuffer, targetDir) {
@@ -117,9 +77,7 @@ export function createGatewaySupervisor({
   fetchImpl = globalThis.fetch, spawnImpl = null, env = process.env, logger = console,
 } = {}) {
   const spawnFn = spawnImpl || nodeSpawn;
-  if (!['preserve', 'restart'].includes(retirePolicy)) {
-    throw new Error('retirePolicy must be preserve or restart');
-  }
+  const resolvedRetirePolicy = normalizeRetirePolicy(retirePolicy);
   const resolvedManifestUrl = String(manifestUrl || '').trim();
   const resolvedStateDir = path.resolve(stateDir);
   const activeStateFile = path.join(resolvedStateDir, 'active.json');
@@ -207,27 +165,15 @@ export function createGatewaySupervisor({
   };
   let nextBootReason = 'cold_start'; let lastChildExit = null;
   const syncStatus = (patch = {}) => Object.assign(updateStatus, { currentVersion: activeVersion, currentSha: activeSha, failedSha, ...patch });
+  const getPortHardwareCount = (port) => (edgeProxy?.getStats().hardwareTunnelPorts || []).filter((v) => v === port).length;
   retirement = createGatewayRetirement({
-    timeoutMs: retireTimeoutMs,
-    policy: retirePolicy,
-    pollIntervalMs: idlePollIntervalMs,
-    busyGraceMs: retireBusyGraceMs,
-    queryActivity: queryChildActivity,
-    stopProc: stopProcGracefully,
-    onChange: publishRollingState,
-    logger,
-    getConnectedCount: (port) => (edgeProxy?.getStats().hardwareTunnelPorts || []).filter((value) => value === port).length,
+    timeoutMs: retireTimeoutMs, policy: resolvedRetirePolicy, pollIntervalMs: idlePollIntervalMs, busyGraceMs: retireBusyGraceMs,
+    queryActivity: queryChildActivity, stopProc: stopProcGracefully, onChange: publishRollingState, logger, getConnectedCount: getPortHardwareCount,
   });
 
   function publishRollingState() {
     if (!useRollingProxy || !edgeProxy || !retirement) return;
-    const stats = edgeProxy.getStats();
-    const rollingUpdate = {
-      cutovers: stats.cutovers,
-      lastCutoverAt: stats.lastCutoverAt,
-      devices: stats.devices,
-      retirement: retirement.getState(),
-    };
+    const rollingUpdate = buildRollingUpdatePayload(edgeProxy, retirement);
     updateStatus.rollingUpdate = rollingUpdate;
     if (!child || typeof child.send !== 'function' || !child.connected) return;
     try { child.send({ type: 'rolling_state', rollingUpdate }); }
@@ -266,6 +212,8 @@ export function createGatewaySupervisor({
   }
 
   function attachActiveChildHandlers(proc) {
+    if (proc.__activeHandlersAttached) return;
+    proc.__activeHandlersAttached = true;
     proc.on?.('message', (msg) => {
       if (proc !== child || !msg || typeof msg !== 'object') return;
       if (msg.type === 'trigger_update') void checkForUpdate();
@@ -292,12 +240,21 @@ export function createGatewaySupervisor({
       lastChildExit = { at: new Date().toISOString(), code: Number.isInteger(code) ? code : null, signal: signal ? String(signal) : '', uptimeMs: Math.max(0, Math.round(uptimeMs)) };
       if (pendingUpgrade && code !== 0 && uptimeMs < crashWindowMs && previousDir) {
         failedSha = activeSha; nextBootReason = 'rollback_restart';
-        activeDir = previousDir; activeSha = previousSha; activeVersion = previousVersion;
-        previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false;
-        consecutiveRapidCrashes = 0;
+        const rollbackDir = previousDir, rollbackSha = previousSha, rollbackVersion = previousVersion;
+        activeDir = rollbackDir; activeSha = rollbackSha; activeVersion = rollbackVersion;
+        previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false; consecutiveRapidCrashes = 0;
         persistActiveRelease();
         syncStatus({ state: 'rolled_back', lastError: `New release crashed (code=${code}, signal=${signal || 'none'}) within ${crashWindowMs}ms; rolled back` });
         logger.warn?.(`[stackchan-supervisor] ${updateStatus.lastError}`);
+        const reclaimed = useRollingProxy ? retirement.reclaimIfMatches({ releaseDir: rollbackDir, sha: rollbackSha }) : null;
+        if (reclaimed) {
+          child = reclaimed.proc; child.__retired = false; activeChildPort = reclaimed.port; spawnedAt = Date.now();
+          edgeProxy?.setDrainingTarget?.(null); edgeProxy?.setTarget({ host: '127.0.0.1', port: reclaimed.port });
+          armHealthyTimer(child); attachActiveChildHandlers(child);
+          try { child.send?.({ type: 'activate' }); } catch (err) { logger.warn?.(`[stackchan-supervisor] rollback reactivate IPC failed: ${err?.message || err}`); }
+          publishRollingState();
+          return;
+        }
         spawnChild();
         return;
       }
@@ -533,7 +490,9 @@ export function createGatewaySupervisor({
   async function checkForUpdate() {
     if (!resolvedManifestUrl) return { ok: false, skipped: true, reason: 'no_manifest_url' };
     if (checking) return { ok: false, skipped: true, reason: 'in_flight' };
-    if (retirement.hasChild()) return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
+    if (retirement.hasChild() && getPortHardwareCount(activeChildPort) > 0 && !retirement.isExpired()) {
+      return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
+    }
     checking = true;
     syncStatus({ lastCheckedAt: new Date().toISOString() });
     try {
@@ -636,6 +595,27 @@ export function createGatewaySupervisor({
 
         const oldChild = child;
         const oldPort = activeChildPort;
+        let oldHasHw = getPortHardwareCount(oldPort) > 0;
+        if (!oldHasHw && retirement.hasChild()) {
+          oldHasHw = ((await queryChildActivity(oldChild)).connectedDevices || 0) > 0;
+        }
+        if (retirement.hasChild() && oldHasHw) {
+          if (!retirement.isExpired()) {
+            greenProc.off?.('exit', onGreenEarlyExit);
+            if (standbyChild === greenProc) standbyChild = null;
+            await stopProcGracefully(greenProc);
+            return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
+          }
+          await retirement.retireNow();
+          if (stopping || greenDead || greenProc.exitCode != null || greenProc.signalCode != null) {
+            greenProc.off?.('exit', onGreenEarlyExit);
+            if (standbyChild === greenProc) standbyChild = null;
+            await stopProcGracefully(greenProc);
+            if (stopping) return { ok: false, updated: false, reason: 'stopping' };
+            failedSha = remoteSha; syncStatus({ state: 'rolled_back', lastError: 'Standby exited while retiring expired previous child' });
+            return { ok: false, updated: false, rolledBack: true, failedSha: remoteSha, error: updateStatus.lastError };
+          }
+        }
         standbyChild = null;
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
         activeOtaDownloads = 0; resolveOtaDrainWaiters();
@@ -646,7 +626,8 @@ export function createGatewaySupervisor({
         armHealthyTimer(greenProc); attachActiveChildHandlers(greenProc); greenProc.off?.('exit', onGreenEarlyExit);
         syncStatus({ state: 'updated', lastUpdatedAt: new Date().toISOString(), lastError: null, deferredReasons: [] });
         logger.log?.(`[stackchan-supervisor] blue-green cutover -> ${activeSha.slice(0, 12)} (127.0.0.1:${warm.port}); draining previous child`);
-        retirement.start(oldChild, oldPort);
+        if (retirement.hasChild()) await stopProcGracefully(oldChild, { sendDrainFirst: true });
+        else retirement.start(oldChild, oldPort, { releaseDir: previousDir, sha: previousSha, version: previousVersion });
         publishRollingState();
         return { ok: true, updated: true, rolling: true, version: activeVersion, sha256: activeSha, activeDir, port: warm.port };
       }

@@ -53,6 +53,8 @@ function sanitizeHardwareHealth(raw) {
   const minFreeHeap = sanitizeBoundedInt(raw.minFreeHeap, 0, 64 * 1024 * 1024);
   const lanPingRttMs = sanitizeBoundedInt(raw.lanPingRttMs, 0, 10_000);
   const lanPingLossPct = sanitizeBoundedInt(raw.lanPingLossPct, 0, 100);
+  const reconnects24h = sanitizeBoundedInt(raw.reconnects24h, 0, 100_000) ?? 0;
+  const lastDisconnectDurationMs = sanitizeBoundedInt(raw.lastDisconnectDurationMs, 0, 365 * 86400 * 1000);
 
   const c = isPlainObject(raw.counts24h) ? raw.counts24h : {};
   const counts24h = {
@@ -118,7 +120,9 @@ function sanitizeHardwareHealth(raw) {
   const hasAny = Boolean(
     updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || batteryLevel !== null
     || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
-    || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0,
+    || reconnects24h > 0 || lastDisconnectDurationMs !== null
+    || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0
+    || counts24h.relayShutdowns > 0 || counts24h.normalDisconnects > 0,
   );
   if (!hasAny) return null;
 
@@ -143,6 +147,8 @@ function sanitizeHardwareHealth(raw) {
     lanPingLossPct,
     relayStartedAt,
     counts24h,
+    reconnects24h,
+    lastDisconnectDurationMs,
     lastDisconnect,
     diagnosis,
     recentEvents,
@@ -154,7 +160,8 @@ function hasHardwareHealthObservation(hw) {
   return Boolean(
     hw.wifiRssi !== null || hw.wifiSignal || hw.batteryLevel !== null || hw.resetReason
     || hw.lanPingRttMs !== null || hw.lastDisconnect
-    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0)),
+    || hw.reconnects24h > 0 || hw.lastDisconnectDurationMs !== null
+    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0 || hw.counts24h.relayShutdowns > 0 || hw.counts24h.normalDisconnects > 0)),
   );
 }
 
@@ -191,6 +198,8 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
     lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
     lanPingLossPct: incoming.lanPingLossPct,
     relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
+    reconnects24h: incoming.reconnects24h > 0 ? incoming.reconnects24h : existing.reconnects24h,
+    lastDisconnectDurationMs: incoming.lastDisconnectDurationMs !== null ? incoming.lastDisconnectDurationMs : existing.lastDisconnectDurationMs,
     lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
     diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (existing.diagnosis || incoming.diagnosis),
     recentEvents: incoming.recentEvents.length > 0 ? incoming.recentEvents : existing.recentEvents,

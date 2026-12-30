@@ -8,6 +8,7 @@ import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
+import { forwardControlToDrainingChild } from './supervisorDrain.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -141,7 +142,10 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
     firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
     firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
-    firmwareTimeoutMs: Number(env.STACKCHAN_FIRMWARE_TIMEOUT_MS || 60_000),
+    firmwareTimeoutMs: (() => {
+      const n = Number(env.STACKCHAN_FIRMWARE_TIMEOUT_MS);
+      return Number.isFinite(n) && n >= 1000 ? n : 60_000;
+    })(),
     controlUrl: env.STACKCHAN_CONTROL_URL || `http://127.0.0.1:${externalPort}`,
     deviceId: env.STACKCHAN_DEVICE_ID || '',
     displayName: env.STACKCHAN_DISPLAY_NAME || '',
@@ -316,6 +320,16 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
           : [],
       },
     } : config.updateStatus),
+    getPreservedDevices: () => (Array.isArray(rollingUpdate?.devices)
+      ? rollingUpdate.devices.filter((info) => info && info.connected && info.status === 'preserved')
+      : []),
+    forwardToDraining: (controlPath, payload) => forwardControlToDrainingChild({
+      drainingBackend: rollingUpdate?.drainingBackend || null,
+      controlPath,
+      payload,
+      controlToken: config.controlToken,
+      timeoutMs: controlPath === '/control/photo' ? 15_000 : 25_000,
+    }),
     speechProvider,
     hubClient,
   });
@@ -404,8 +418,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       } else if (msg.type === 'drain_and_shutdown') {
         void shutdown('rolling_drain');
       } else if (msg.type === 'begin_retirement') {
-        firmwareCache.stop();
-        deviceSync.stop();
+        activated = false;
+        try { firmwareCache.stop(); } catch { /* ignore */ }
+        try { deviceSync.stop(); } catch { /* ignore */ }
       } else if (msg.type === 'rolling_state') {
         rollingUpdate = msg.rollingUpdate && typeof msg.rollingUpdate === 'object' ? msg.rollingUpdate : null;
       }

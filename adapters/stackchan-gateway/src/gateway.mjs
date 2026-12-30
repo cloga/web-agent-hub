@@ -29,6 +29,7 @@ import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest, getActiveOtaDownloads } from './httpHelpers.mjs';
 import { computeGatewayActivity } from './supervisorProxy.mjs';
+import { mergePreservedConnectedDevices } from './supervisorDrain.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode, createPipelineModeController } from './pipelineMode.mjs';
 
 export { PIPELINE_MODES };
@@ -144,7 +145,7 @@ export function createStackChanGateway(options = {}) {
     enabled: options.streamingAsr ?? (process.env.STACKCHAN_STREAMING_ASR !== 'false'),
     logger,
   });
-  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size, onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), onProbeResult: (r) => deviceHealth.recordLanPing(r), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
+  const lanPresence = createLanPresenceProbe({ getConnectedCount: () => devices.size + (typeof options.getPreservedDevices === 'function' ? (options.getPreservedDevices()?.length || 0) : 0), onChange: (st) => stage.updateHardwareStatus?.({ connected: devices.size > 0 || (typeof options.getPreservedDevices === 'function' && (options.getPreservedDevices()?.length || 0) > 0), reachable: st.hardwareReachable, lastSeenAt: lastHardwareSeenAt }), onProbeResult: (r) => deviceHealth.recordLanPing(r), enabled: options.lanPresenceProbe ?? (process.env.STACKCHAN_LAN_PROBE !== 'false'), logger });
   const onnxVp = createOnnxVoiceprintExtractor({ modelPath: options.voiceprintModelPath ?? process.env.STACKCHAN_VOICEPRINT_MODEL, enabled: options.onnxVoiceprint ?? (process.env.STACKCHAN_ONNX_VOICEPRINT !== 'false'), logger });
   const speakerProfiles = createSpeakerProfileStore({ storePath: options.voiceprintStorePath ?? process.env.STACKCHAN_VOICEPRINT_PATH ?? '', gatePolicy: options.speakerGate ?? process.env.STACKCHAN_SPEAKER_GATE, minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE, externalExtractor: onnxVp.available ? onnxVp.extract : null, backend: onnxVp.backend, logger });
   const {
@@ -230,18 +231,17 @@ export function createStackChanGateway(options = {}) {
   const getAsrCircuit = () => (typeof speechProvider?.getAsrCircuitState === 'function' ? speechProvider.getAsrCircuitState() : (typeof speechProvider?.getAsrCircuitStatus === 'function' ? speechProvider.getAsrCircuitStatus() : null));
   const manageVoiceprints = (payload = {}) => runManageVoiceprints(speakerProfiles, payload);
   function getStatus() {
+    const localDevices = Array.from(devices.values()).map((d) => ({
+      deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
+      listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
+      firmwareVersion: d.firmwareVersion || '', supportedEmotions: d.supportedEmotions ? Array.from(d.supportedEmotions) : [],
+      audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
+      transportRoute: d.transportRoute || 'lan', uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
+    }));
+    const connectedDevices = mergePreservedConnectedDevices(localDevices, typeof options.getPreservedDevices === 'function' ? options.getPreservedDevices() : [], { defaultPipelineMode: getPipelineMode() });
     return {
-      ok: true,
-      pipelineMode: getPipelineMode(),
-      connectedDevices: Array.from(devices.values()).map((d) => ({
-        deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
-        listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
-        firmwareVersion: d.firmwareVersion || '', supportedEmotions: d.supportedEmotions ? Array.from(d.supportedEmotions) : [],
-        audioFormat: d.audioFormat || '', audioSampleRate: d.audioSampleRate || 16000, audioFrameDurationMs: d.audioFrameDurationMs || 60,
-        transportRoute: d.transportRoute || 'lan', uplinkFrames: d.uplinkFrames || 0, downlinkPackets: d.downlinkPackets || 0, lastVadReason: d.lastVadReason || '', lastSeenAt: d.lastSeenAt,
-      })),
-      lastHardwareSeenAt: lastHardwareSeenAt || '',
-      ...lanPresence.getState(),
+      ok: true, pipelineMode: getPipelineMode(), connectedDevices,
+      lastHardwareSeenAt: lastHardwareSeenAt || connectedDevices[0]?.lastSeenAt || '', ...lanPresence.getState(),
       activeSession: sessionRouter.getActiveSession(),
       computeBinding: typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null,
       speedPreset: getSpeedPreset(),
@@ -298,7 +298,10 @@ export function createStackChanGateway(options = {}) {
     defaultPitch: options.gazePitch ?? process.env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? process.env.STACKCHAN_GAZE_IDLE_PITCH, logger,
   });
   hardwareCtrl.setGazeController(speakerGaze);
-  const { getVolume, moveHead, setLed } = hardwareCtrl;
+  const forwardDraining = (p, payload) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload) : Promise.resolve(null));
+  const { getVolume } = hardwareCtrl;
+  const moveHead = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function' ? hardwareCtrl.moveHead(args) : forwardDraining('/control/move-head', args).then((r) => r || hardwareCtrl.moveHead(args)));
+  const setLed = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function' ? hardwareCtrl.setLed(args) : forwardDraining('/control/led', args).then((r) => r || hardwareCtrl.setLed(args)));
   const setVolume = (rawVolume) => {
     const res = hardwareCtrl.setVolume(rawVolume);
     if (res?.ok && typeof sessionRouter.setVolume === 'function') {
@@ -330,28 +333,23 @@ export function createStackChanGateway(options = {}) {
     return next;
   }
 
-  async function speak({ text = '', emotion = 'neutral', style = '', voice = '', rate = '', pitch = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = {}) {
+  async function speak(args = {}) {
+    const { text = '', emotion = 'neutral', style = '', voice = '', rate = '', pitch = '', audio = null, pan = null, postState = '', subtitlePrefix = '', deviceId = '', skipStageSubtitle = false, skipFeedbackState = false, signal = null } = args;
     const cleanText = String(text || '').trim();
     const hasPreAudio = Boolean((Buffer.isBuffer(audio) || audio instanceof Uint8Array) && audio.length > 0);
     if (!cleanText && !hasPreAudio) return { ok: false, error: 'text is required' };
     const targets = selectTargetDevices(deviceId);
-    if (targets.length === 0) return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
-    if (!skipStageSubtitle && cleanText) {
-      clearStaleWerewolfUi();
-      stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() });
-    }
+    if (targets.length === 0) { const fwd = await forwardDraining('/control/speak', args); return fwd || { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' }; }
+    if (!skipStageSubtitle && cleanText) { clearStaleWerewolfUi(); stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: emotion || 'neutral', session: sessionRouter.getActiveSession() }); }
     const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { emotion, style, voice, rate, pitch, audio, pan, postState, subtitlePrefix, skipFeedbackState, signal })));
-    return {
-      ok: true,
-      deviceCount: targets.length,
-      spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0),
-      sentPackets: results.reduce((a, r) => a + r.sentPackets, 0),
-    };
+    return { ok: true, deviceCount: targets.length, spokenSentences: results.reduce((a, r) => a + r.spokenSentences, 0), sentPackets: results.reduce((a, r) => a + r.sentPackets, 0) };
   }
 
-  function emoteMove({ emotion = '', pan = null, tilt = null, deviceId = '' } = {}) {
+  function emoteMove(args = {}) {
+    const { emotion = '', pan = null, tilt = null, deviceId = '' } = args;
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0) {
+      if (typeof options.forwardToDraining === 'function' && !args.__drainForwarded) return forwardDraining('/control/emote', args).then((r) => r || { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' });
       return { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
     }
     const hasMotion = (pan !== null && pan !== undefined) || (tilt !== null && tilt !== undefined);
@@ -457,9 +455,11 @@ export function createStackChanGateway(options = {}) {
   });
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
-  async function capturePhoto({ seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = {}) {
+  async function capturePhoto(args = {}) {
+    const { seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = args;
     let frames = [], triggeredDeviceCapture = false;
     const targets = selectTargetDevices(deviceId);
+    if (targets.length === 0 && typeof options.forwardToDraining === 'function' && !args.__drainForwarded) { const fwd = await forwardDraining('/control/photo', args); if (fwd) return fwd; }
     if (targets.length > 0 && targets[0].mcpSupported) {
       const startedAt = Date.now();
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;

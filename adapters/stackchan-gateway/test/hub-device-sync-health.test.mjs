@@ -104,6 +104,19 @@ test('createHubDeviceSync attaches bounded updateStatus, audioFrontend, and asrH
 
 test('health snapshot helpers safely handle older gateways with absent fields and getDiagnostics fallback', async () => {
   assert.equal(buildUpdateStatusSnapshot(null), null);
+  const cleanRolling = buildUpdateStatusSnapshot({
+    state: 'updated',
+    rollingUpdate: {
+      cutovers: 1,
+      lastCutoverAt: '2026-12-30T01:00:00.000Z',
+      drainingBackend: { host: '127.0.0.1', port: 34886 },
+      retirement: { state: 'draining', port: 34886, policy: 'preserve', connectedDevices: 1 },
+      devices: [{ deviceId: 'robot-1', connected: true, status: 'preserved', port: 34886, reconnectCount: 0, disconnectedMs: 0, disconnectedAtMs: 0, lastDisconnectDurationMs: null }],
+    },
+  });
+  assert.equal(cleanRolling.rollingUpdate.cutovers, 1);
+  assert.equal('drainingBackend' in cleanRolling.rollingUpdate, false);
+  assert.equal('disconnectedAtMs' in cleanRolling.rollingUpdate.devices[0], false);
   assert.equal(buildAudioFrontendSnapshot(undefined), null);
   assert.equal(buildAsrHealthSnapshot({}, {}), null);
 
