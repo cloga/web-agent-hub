@@ -22,6 +22,8 @@ export function createUplinkListenController({
   maxAudioBytesPerUtterance = 4 * 1024 * 1024,
   captureCameraOnListen = true,
   supportsStackChanFrames,
+  acquireDialogFocus,
+  releaseDialogFocus,
   getHardwareCtrl,
   stage,
   sessionRouter,
@@ -141,7 +143,9 @@ export function createUplinkListenController({
         }
       },
       onSpeechStart: () => {
-        if (device.listening && !device.asrSession && device.asrDeferred) {
+        if (!device.listening) return;
+        acquireDialogFocus?.(device);
+        if (!device.asrSession && device.asrDeferred) {
           device.asrDeferred = false;
           device.idleFramesSinceNoSpeech = 0;
           startDeviceAsr(device, { preservePartial: device.continuationPrefix || '' });
@@ -153,6 +157,7 @@ export function createUplinkListenController({
       onNoSpeech: () => {
         device.lastVadReason = 'no_speech';
         lastDiagnostics.lastVadReason = 'no_speech';
+        releaseDialogFocus?.(device, 'no_speech');
         if (device.asrSession) {
           abortDeviceAsr(device);
           device.asrDeferred = true;
@@ -303,6 +308,7 @@ export function createUplinkListenController({
     device.activeTurnSessionId = '';
     device.activeTurnId = '';
     device.suppressAutoListenUntil = 0;
+    acquireDialogFocus?.(device);
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
@@ -343,13 +349,15 @@ export function createUplinkListenController({
     }
     device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
+    const carried = device.audioChunks.length;
+    if (carried) acquireDialogFocus?.(device);
+    else releaseDialogFocus?.(device, 'awaiting_speech');
     getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
     startDeviceAsr(device);
     for (const chunk of device.audioChunks) device.asrSession?.pushChunk(chunk);
-    const carried = device.audioChunks.length;
     startAutoVad(device, carried ? {
       initialSpeechDetected: true,
       initialCheckedIndex: carried,

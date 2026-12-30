@@ -96,6 +96,9 @@ export function createStackChanGateway(options = {}) {
     onPreempt: () => { for (const dev of devices.values()) if (!dev.sleepTransition && dev.conn?.readyState === 'open') dev.conn.sendJson(buildTtsState('stop')); },
     logger,
   });
+  const acquireDialogFocus = (device) => {
+    if (!device.dialogFocus || device.dialogFocus.getFocus() === 'none') device.dialogFocus = audioFocus.acquire(AUDIO_CHANNELS.DIALOG, { owner: device.id });
+  };
   const releaseDialogFocus = (device, reason = 'done') => { device?.dialogFocus?.release(reason); if (device) device.dialogFocus = null; };
   let lastHardwareSeenAt = '';
   const forwardDraining = (p, payload) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload) : Promise.resolve(null));
@@ -139,7 +142,6 @@ export function createStackChanGateway(options = {}) {
     audioCodec, audioFrontend, vad, telemetry, logger,
     onSpeech(device, carriedChunks, onsetAt) {
       abortDeviceTurn(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
-      if (!device.dialogFocus || device.dialogFocus.getFocus() === 'none') device.dialogFocus = audioFocus.acquire(AUDIO_CHANNELS.DIALOG, { owner: device.id });
       resumeAutoListening(device, { carriedChunks });
     },
   });
@@ -176,7 +178,7 @@ export function createStackChanGateway(options = {}) {
     maxAudioBytesPerUtterance,
     captureCameraOnListen,
     supportsStackChanFrames,
-    getHardwareCtrl: () => hardwareCtrl,
+    acquireDialogFocus, releaseDialogFocus, getHardwareCtrl: () => hardwareCtrl,
     stage,
     sessionRouter,
     lastDiagnostics,
@@ -562,7 +564,7 @@ export function createStackChanGateway(options = {}) {
   const handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}), ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}), ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
-    supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, releaseDialogFocus, resumeAutoListening,
+    supportsStackChanFrames, stopDeviceVad, abortDeviceAsr, createDeferredAsrSession, acquireDialogFocus, releaseDialogFocus, resumeAutoListening,
     startContinuationWatch, stopContinuationWatch, resetContinuationState, computePreSttMergePlan, resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
@@ -639,7 +641,7 @@ export function createStackChanGateway(options = {}) {
       }
       const sameReplyEnded = continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort;
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
-      if (!device.dialogFocus || device.dialogFocus.getFocus() === 'none') device.dialogFocus = audioFocus.acquire(AUDIO_CHANNELS.DIALOG, { owner: device.id });
+      acquireDialogFocus(device);
       stopDeviceVad(device);
       resetContinuationState(device);
       device.mode = mode;

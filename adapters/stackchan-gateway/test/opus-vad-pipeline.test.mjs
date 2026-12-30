@@ -1605,6 +1605,67 @@ test('playback without negotiated device AEC ignores open-speaker uplink but hon
   assert.deepEqual(commands, [{ type: 'tts', state: 'stop' }]);
 });
 
+test('realtime VAD reacquires dialog focus after a reply without a new listen:start', async (t) => {
+  const quiet = Buffer.alloc(1920);
+  const speech = makePcm16Tone(2200);
+  const game = {
+    gameId: 'ww_realtime_focus', phase: 'day_discuss', round: 1, revision: 1,
+    isHumanTurn: false, seats: [], speeches: [], channels: { public: [] },
+  };
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1', port: 0, defaultSessionId: 's_realtime_focus',
+    lanPresenceProbe: false, streamingAsr: false, captureCameraOnListen: false,
+    downlinkPacing: false, thinkingCue: false, toolCue: false, voicePromptHint: false,
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, completeSilenceMs: 180, inactivityTimeoutMs: 2500 },
+    audioCodec: {
+      async decodeOpusToPcm16(chunks) {
+        return Buffer.concat(chunks.map((chunk) => chunk[0] === 0x55 ? speech : quiet));
+      },
+      async encodeAudioToOpus() { return [Buffer.from([0xf8, 0x77])]; },
+    },
+    speechProvider: {
+      configured: true,
+      async transcribe() { return { text: '这是下一句提问', confidence: 1 }; },
+      async synthesize() { return { audio: Buffer.from('ID3\x03reply') }; },
+    },
+    hubClient: {
+      async sendTurn(_sessionId, { prompt }) { return { turnId: prompt }; },
+      async waitForTurnReply(_sessionId, turnId) { return { status: 'completed', content: `回答：${turnId}` }; },
+    },
+    werewolfClient: { async getGame() { return game; } },
+    werewolfPollIntervalMs: 60_000,
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const ws = await connectWsClient({ port });
+  t.after(() => ws.close());
+  ws.sendJson({ type: 'hello', version: 1, audio_params: { format: 'opus', frame_duration: 60 } });
+  await ws.waitForJson((msg) => msg.type === 'hello');
+  assert.equal((await gateway.bindWerewolf(game.gameId, { autoStep: false, seedExisting: true })).ok, true);
+  ws.sendJson({ type: 'listen', state: 'start', mode: 'realtime' });
+  ws.sendJson({ type: 'listen', state: 'stop', text: '第一句提问' });
+  await ws.waitForJson((msg) => msg.type === 'tts' && msg.state === 'stop' && !gateway.getWerewolfState().focusPaused);
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, true);
+
+  const waitForVad = async (predicate) => {
+    const deadline = Date.now() + 1000;
+    while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(predicate(), 'expected VAD window to be evaluated');
+  };
+  for (let i = 0; i < 2; i++) ws.sendBinary(Buffer.alloc(32, 0x11));
+  await waitForVad(() => gateway.getStatus().lastDiagnostics.lastVadRms === 0);
+  assert.equal(gateway.getWerewolfState().focusPaused, false, 'quiet open uplink must leave content in foreground');
+  for (let i = 0; i < 2; i++) ws.sendBinary(Buffer.alloc(32, 0x55));
+  await waitForVad(() => gateway.getStatus().lastDiagnostics.lastVadRms > 1000);
+  assert.equal(gateway.getWerewolfState().focusPaused, true, 'qualified speech must preempt content before endpointing');
+
+  for (let i = 0; i < 6; i++) ws.sendBinary(Buffer.alloc(32, 0x11));
+  await ws.waitForJson((msg) => msg.type === 'stt' && msg.text === '这是下一句提问');
+  await ws.waitForJson((msg) => msg.type === 'tts' && msg.state === 'sentence_start' && msg.text.includes('这是下一句提问'));
+  await ws.waitForJson((msg) => msg.type === 'tts' && msg.state === 'stop' && !gateway.getWerewolfState().focusPaused);
+  assert.equal(gateway.getStatus().connectedDevices[0].listening, true, 'content and passive realtime capture can resume after dialog');
+});
+
 test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush old frames, and replay a separate utterance', async (t) => {
     const turns = [];
     const stops = [];

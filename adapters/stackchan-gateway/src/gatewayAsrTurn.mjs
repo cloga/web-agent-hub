@@ -81,6 +81,7 @@ export function createGatewayAsrTurnHandler({
   stopDeviceVad,
   abortDeviceAsr,
   createDeferredAsrSession = null,
+  acquireDialogFocus = null,
   releaseDialogFocus,
   resumeAutoListening,
   startContinuationWatch = null,
@@ -420,6 +421,7 @@ export function createGatewayAsrTurnHandler({
       return;
     }
 
+    acquireDialogFocus?.(device);
     device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
     const abortController = new AbortController();
     device.activeTurnAbort = abortController;

@@ -15,6 +15,7 @@ const {
   canMemberAccessSession,
 } = require('./auth');
 const { authorizeDeviceGatewaySessionAccess } = require('./deviceGatewayAuth');
+const { isRelayOnlySnapshot } = require('./cloudAgentSanitizers');
 const { deriveWebAuthnContext } = require('./webauthn');
 const {
   EVENT_TYPES,
@@ -40,6 +41,7 @@ const {
   summarizeBatchState,
 } = require('./groupChat');
 const { getStore } = require('./store');
+const { pendingTurnDigest } = require('./storeShared');
 const { sendToGroup } = require('./webPubSub');
 const { isPrimaryPhase } = require('./superMasterHandover');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
@@ -67,7 +69,7 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
   const scopedTurnId = voiceStop || cancelReason ? sanitizeId(requestedTurnId) : '';
   const validScope = scopedTurnId && scopedTurnId === requestedTurnId;
 
-  const { nodeMap } = await loadNodeAndHostMaps(store);
+  const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const memberAllowed = member && canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap);
   if (!memberAllowed && !hostAuth && validScope) {
     hostAuth = await authenticateHostRequestAsync(request, store);
@@ -98,14 +100,14 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
     if (!Object.keys(active).length && !preparing) return { abort: true, result: {} };
     const cancelRequestedAt = new Date().toISOString();
     const isForeign = (entryHostId) => latest.kind !== 'room' && Boolean(latest.hostId) && entryHostId !== latest.hostId;
-    const nextQueueActiveTurns = {};
-    const matchedTurns = {};
+    const nextQueueActiveTurns = Object.create(null);
+    const matchedTurns = Object.create(null);
     for (const [id, turn] of Object.entries(active)) {
-      if (isForeign(turn?.hostId)) continue;
-      if (scopedTurnId && id !== scopedTurnId) {
+      if (scopedTurnId && (id !== scopedTurnId || isForeign(turn?.hostId))) {
         nextQueueActiveTurns[id] = turn;
         continue;
       }
+      if (isForeign(turn?.hostId)) continue;
       const nextTurn = {
         ...turn,
         cancelRequestedAt: turn.cancelRequestedAt || cancelRequestedAt,
@@ -116,8 +118,11 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
     }
     const cancelPreparing = Boolean(preparing && (!scopedTurnId || preparing.turnId === scopedTurnId));
     const nextQueueOutbox = (latest.queueOutbox || [])
-      .filter((entry) => !isForeign(entry?.hostId))
-      .map((entry) => matchedTurns[entry.turnId] ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry);
+      .filter((entry) => scopedTurnId || !isForeign(entry?.hostId))
+      .map((entry) => {
+        const match = matchedTurns[entry.turnId];
+        return match && match.hostId === entry.hostId ? { ...entry, deniedAt: entry.deniedAt || cancelRequestedAt } : entry;
+      });
     if (scopedTurnId && !Object.keys(matchedTurns).length && !cancelPreparing) {
       return { abort: true, result: {} };
     }
@@ -200,7 +205,8 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
   for (const [turnId, turn] of Object.entries(queueTurns || {})) {
     pairs.set(`${turn.hostId}:${turnId}`, { hostId: turn.hostId, turnId });
   }
-  if (scopedTurnId && pairs.size === 0 && session.kind !== 'room' && session.hostId) {
+  if (scopedTurnId && pairs.size === 0 && session.kind !== 'room'
+    && isRelayOnlySnapshot(session, hostMap.get(session.hostId), nodeMap.get(session.hostId))) {
     const directHostId = sanitizeId(session.hostId);
     if (directHostId) pairs.set(`${directHostId}:${scopedTurnId}`, { hostId: directHostId, turnId: scopedTurnId });
   }
@@ -225,8 +231,17 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
 
   if (scopedTurnId) {
     if (typeof store.ackPendingTurn === 'function') {
-      for (const { hostId, turnId } of pairs.values()) {
-        if (hostId && turnId && (!voiceStop || queueTurns?.[turnId])) await store.ackPendingTurn(hostId, turnId).catch(() => {});
+      // A relay-only fallback is a signal to the runner, not proof of pending delivery ownership.
+      for (const [turnId, { hostId }] of Object.entries(queueTurns || {})) {
+        if (!hostId || !turnId) continue;
+        try {
+          const pending = await store.getPendingTurn(hostId, turnId);
+          if (pending?.sessionId === sessionId) {
+            await store.ackPendingTurn(hostId, turnId, { expectedDigest: pendingTurnDigest(pending) });
+          }
+        } catch (error) {
+          console.warn('[sessions] Scoped stop pending cleanup deferred.', sessionId, hostId, error.message);
+        }
       }
     }
   } else if (typeof store.deletePendingTurnsForSession === 'function') {
