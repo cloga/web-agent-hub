@@ -1,8 +1,8 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { canMemberAccessSession, findMemberById } = require('./auth');
-const { EVENT_TYPES, ROLES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
+const { canMemberAccessSession, findMemberById, loadMembers } = require('./auth');
+const { EVENT_TYPES, ROLES, buildEnvelope, memberGroup, sanitizeId } = require('./protocol');
 const { isInteractiveSuperMasterSession } = require('./superMaster');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { createHumanDecision, recordHumanDecisionWake, resolveHumanDecision } = require('./humanDecisions');
@@ -11,6 +11,23 @@ const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const MAX_STORED_HANDOFF_RECEIPTS = 30;
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
+
+async function broadcastChiefHandoffInboxChanged(memberId, sendToGroup = defaultSendToGroup) {
+  const recipients = new Set([memberId, ...loadMembers().filter((member) => member.role === ROLES.OWNER)
+    .map((member) => member.memberId)]);
+  const message = buildEnvelope(EVENT_TYPES.DECISION_INBOX_CHANGED, {});
+  const signal = AbortSignal.timeout(2000);
+  await Promise.all([...recipients].map(async (recipient) => {
+    try {
+      const result = await sendToGroup({ group: memberGroup(recipient), message, signal });
+      if (!result?.sent && result?.reason !== 'pubsub_not_configured') {
+        console.warn('[chief-handoff] Decision Inbox notification failed; clients will poll.', result?.status || result?.reason);
+      }
+    } catch (error) {
+      console.warn('[chief-handoff] Decision Inbox notification failed; clients will poll.', error.message);
+    }
+  }));
+}
 
 function isChiefHandoffPolicyAllowed(member) {
   if (!member || !member.memberId) return false;
@@ -220,34 +237,31 @@ async function createDeferredChiefHandoffApproval(store, {
   const promptPreview = prompt.length > remainingForPrompt ? `${prompt.slice(0, remainingForPrompt - 1)}…` : prompt;
   const approvalSummary = `${headerLine}\n\n${promptPreview}`.slice(0, 500);
 
-  let decisionId = '';
-  if (typeof store.getHumanDecisions === 'function' && typeof store.saveHumanDecisions === 'function') {
-    const decRes = await createHumanDecision(store, {
-      memberId: member.memberId,
-      sourceSessionId,
-      sourceTurnId,
-      sourceSessionTitle: sourceSession.title || sourceSessionId,
-      approvalId,
-      chiefHandoffRunId: runId,
-      hostId: hostAuth.hostId,
-      title,
-      summary: approvalSummary,
-      category: 'chief_handoff',
-      options: [
-        { id: 'allowed-once', label: '批准转交 Chief', style: 'primary' },
-        { id: 'rejected', label: '拒绝', style: 'danger' },
-      ],
-      now,
-    });
-    if (!decRes?.ok || !decRes.decision) {
-      return {
-        status: decRes?.status || 500,
-        headers: NO_STORE_HEADERS,
-        jsonBody: { error: decRes?.error || 'Failed to create Chief handoff approval in Decision Inbox.', code: 'DECISION_CREATE_FAILED' },
-      };
-    }
-    decisionId = decRes.decision.decisionId || decRes.decision.id || '';
+  const decRes = await createHumanDecision(store, {
+    memberId: member.memberId,
+    sourceSessionId,
+    sourceTurnId,
+    sourceSessionTitle: sourceSession.title || sourceSessionId,
+    approvalId,
+    chiefHandoffRunId: runId,
+    hostId: hostAuth.hostId,
+    title,
+    summary: approvalSummary,
+    category: 'chief_handoff',
+    options: [
+      { id: 'allowed-once', label: '批准转交 Chief', style: 'primary' },
+      { id: 'rejected', label: '拒绝', style: 'danger' },
+    ],
+    now,
+  });
+  if (!decRes.ok) {
+    return {
+      status: decRes.status,
+      headers: NO_STORE_HEADERS,
+      jsonBody: { error: decRes.error, code: 'DECISION_CREATE_FAILED' },
+    };
   }
+  const { decisionId } = decRes.decision;
 
   const runRecord = {
     runId,
@@ -279,21 +293,7 @@ async function createDeferredChiefHandoffApproval(store, {
 
   await store.saveSuperMasterRun(runRecord);
 
-  await sendToGroup({
-    group: sessionGroup(sourceSessionId),
-    message: buildEnvelope(EVENT_TYPES.TURN_APPROVAL_REQUEST, {
-      approvalId,
-      decisionId,
-      chiefHandoffRunId: runId,
-      toolName: 'handoff_to_chief',
-      title,
-      summary: approvalSummary,
-    }, {
-      sessionId: sourceSessionId,
-      hostId: hostAuth.hostId,
-      ...(sourceTurnId ? { turnId: sourceTurnId } : {}),
-    }),
-  }).catch(() => {});
+  await broadcastChiefHandoffInboxChanged(member.memberId, sendToGroup);
 
   return {
     status: 202,
@@ -384,23 +384,6 @@ async function resolveChiefHandoffApproval({
     };
   }
 
-  const broadcastApprovalClosed = async () => {
-    if (!run.sourceSessionId) return;
-    await sendToGroup({
-      group: sessionGroup(run.sourceSessionId),
-      message: buildEnvelope(EVENT_TYPES.TURN_APPROVAL_DECISION, {
-        approvalId: run.approvalId,
-        chiefHandoffRunId: cleanRunId,
-        decision: normalizedDecision,
-        fromInbox: Boolean(fromInbox),
-      }, {
-        sessionId: run.sourceSessionId,
-        hostId: run.sourceHostId,
-        ...(run.sourceTurnId ? { turnId: run.sourceTurnId } : {}),
-      }),
-    }).catch(() => {});
-  };
-
   const syncDecisionInbox = async (wakeStatus, wakeTurnId = '') => {
     if (fromInbox || !run.decisionId || typeof store.getHumanDecisions !== 'function') return;
     const res = await resolveHumanDecision(store, {
@@ -429,6 +412,7 @@ async function resolveChiefHandoffApproval({
         ...(wakeTurnId ? { wakeTurnId } : {}),
         wakeAttempts: 1,
       }).catch(() => {});
+      await broadcastChiefHandoffInboxChanged(run.memberId, sendToGroup);
     }
   };
 
@@ -447,7 +431,6 @@ async function resolveChiefHandoffApproval({
     const wonReject = Boolean(rejected && rejected.rejectNonce === rejectNonce);
     if (wonReject) {
       await syncDecisionInbox('host_synced');
-      await broadcastApprovalClosed();
     }
     return {
       ok: true,
@@ -567,7 +550,6 @@ async function resolveChiefHandoffApproval({
   )).catch(() => {});
 
   await syncDecisionInbox(finalStatus, dispatchRes.turnId || '');
-  await broadcastApprovalClosed();
 
   return {
     ok: true,
@@ -593,6 +575,7 @@ module.exports = {
   findPrimaryChiefSession,
   buildDeferredChiefHandoffRunId,
   dispatchChiefHandoffToChief,
+  broadcastChiefHandoffInboxChanged,
   createDeferredChiefHandoffApproval,
   resolveChiefHandoffApproval,
 };

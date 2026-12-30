@@ -17,6 +17,7 @@ const EVENT_TYPES = Object.freeze({
   SESSION_QUEUE_UPDATED: 'session.queue.updated',
   SESSION_QUEUE_COMMAND: 'session.queue.command',
   SESSION_PHASE_CHANGED: 'session.phase.changed',
+  DECISION_INBOX_CHANGED: 'decision.inbox.changed',
   TURN_START: 'turn.start',
   TURN_QUEUE_PRESSURE: 'turn.queue_pressure',
   TURN_DELTA: 'turn.delta',

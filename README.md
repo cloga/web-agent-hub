@@ -688,6 +688,12 @@ Failures older than
 human boundaries, explicit approvals, two-rejection circuit breakers and recent
 Super Master failures create decision badges.
 
+Deferred Chief action handoffs from a voice front desk appear only in the global
+Decision Inbox, not as inline approvals in the source chat. An open drawer and
+its badge refresh in real time, with polling as a fallback. Approval dispatches
+to Chief, rejection does not dispatch, and failed dispatch stays retryable in the
+Inbox without waking the source turn.
+
 Each decision includes `decisionBrief`: `decisionKind`, `badgeLabel`,
 `whatHappened`, `whyNeedYou`, `whatToDo`, and `recommendedAction`.
 Cards show these three plain-language statements with contextual buttons;

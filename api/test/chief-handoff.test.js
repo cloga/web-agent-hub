@@ -12,6 +12,7 @@ const { handleChiefHandoff, handleChiefHandoffReadback } = require('../src/funct
 const { handleListHumanDecisions, handleResolveHumanDecision } = require('../src/functions/decisions');
 const { handlePubsubCommand } = require('../src/functions/pubsub');
 const { signSessionToken } = require('../src/lib/auth');
+const { buildDeferredChiefHandoffRunId, createDeferredChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
 require('../src/functions/sessions');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 Module._load = origLoad;
@@ -339,6 +340,54 @@ test('handleChiefHandoffReadback tracks running -> completed reply and queued tu
   assert.equal(completed.jsonBody.messageId, 'm_ro_reply');
 });
 
+test('deferred handoff only invalidates the authorized Decision Inboxes after persisting the card and run', async (t) => {
+  const store = await setupFixture(t);
+  const members = JSON.parse(process.env.HUB_MEMBERS_JSON);
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    ...members,
+    { memberId: 'owner-2', role: 'owner' },
+    { memberId: 'family-1', role: 'family' },
+  ]);
+  const events = [];
+  const runId = buildDeferredChiefHandoffRunId('s_ordinary', 't_voice_live');
+  const decisionIdsAtNotify = [];
+  const input = {
+    hostAuth: { hostId: 'host-a' },
+    sourceSession: await store.getSession('s_ordinary'),
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_voice_live',
+    chiefSession: await store.getSession('s_chief'),
+    member: members[0],
+    summary: 'Synthetic deferred handoff',
+    prompt: 'Only Chief should see this prompt after approval.',
+    sendToGroup: async ({ group, message }) => {
+      events.push({ group, type: message.type, payload: message.payload, sessionId: message.sessionId });
+      decisionIdsAtNotify.push((await store.getSuperMasterRun(runId))?.decisionId);
+      return { sent: true };
+    },
+  };
+  const deferred = await createDeferredChiefHandoffApproval(store, input);
+  assert.equal(deferred.status, 202);
+  assert.deepEqual(events.sort((a, b) => a.group.localeCompare(b.group)), [
+    { group: 'member:owner-1', type: 'decision.inbox.changed', payload: {}, sessionId: undefined },
+    { group: 'member:owner-2', type: 'decision.inbox.changed', payload: {}, sessionId: undefined },
+  ]);
+  assert.deepEqual(decisionIdsAtNotify, [deferred.jsonBody.decisionId, deferred.jsonBody.decisionId]);
+  const readInbox = (memberId) => handleListHumanDecisions({
+    headers: { cookie: `hub_session=${signSessionToken(memberId)}` },
+    url: 'http://localhost/api/decisions?status=all',
+  });
+  const ownerInbox = (await readInbox('owner-2')).jsonBody;
+  assert.equal(ownerInbox.pendingCount, 1);
+  assert.equal(ownerInbox.decisions[0].category, 'chief_handoff');
+  assert.equal((await readInbox('family-1')).jsonBody.pendingCount, 0);
+  const replay = await createDeferredChiefHandoffApproval(store, input);
+  assert.equal(replay.jsonBody.decisionId, deferred.jsonBody.decisionId);
+  assert.equal(events.length, 2);
+  assert.equal((await store.listMessages('s_ordinary', 20)).length, 0);
+  assert.equal((await store.listMessages('s_chief', 20)).length, 0);
+});
+
 test('Option B deferred approval creates Decision Inbox card without dispatching, then dispatches to Chief on owner approval (and rejects/retries cleanly)', async (t) => {
   const store = await setupFixture(t);
   const ownerCookie = `hub_session=${signSessionToken('owner-1')}`;
@@ -422,22 +471,39 @@ test('Option B deferred approval creates Decision Inbox card without dispatching
   });
   await store.updateSession('s_ordinary', { archivedAt: new Date().toISOString() });
 
-  const approved = await handleResolveHumanDecision({
+  const approveRequest = {
     headers: { cookie: ownerCookie },
     params: { decisionId: deferred2.jsonBody.decisionId },
     json: async () => ({ optionId: 'allowed-once' }),
-  });
+  };
+  const inboxUpdates = [];
+  const sendToGroupImpl = async ({ group, message }) => {
+    const inbox = await handleListHumanDecisions({
+      headers: { cookie: ownerCookie },
+      url: 'http://localhost/api/decisions?status=all',
+    });
+    inboxUpdates.push({
+      group, type: message.type,
+      wake: inbox.jsonBody.decisions.find((d) => d.decisionId === deferred2.jsonBody.decisionId)?.wakeStatus,
+    });
+    return { sent: true };
+  };
+  const approvals = await Promise.all([approveRequest, approveRequest].map((request) =>
+    handleResolveHumanDecision(request, { sendToGroupImpl })));
+  const approved = approvals.find((res) => !res.jsonBody.alreadyResolved);
   assert.equal(approved.status, 200);
   assert.equal(approved.jsonBody.sessionWakeStatus, 'dispatched');
   assert.ok(approved.jsonBody.wakeTurnId);
   assert.equal(approved.jsonBody.turnDispatched, true);
+  assert.equal(approvals.filter((res) => res.jsonBody.alreadyResolved).length, 1);
+  assert.deepEqual(inboxUpdates, [{ group: 'member:owner-1', type: 'decision.inbox.changed', wake: 'dispatched' }]);
 
   // Chief Phase 2 received the turn with structured handoff prompt; archived source was NOT woken
   const chiefP2Msgs = await store.listMessages('s_chief_p2', 20);
   assert.equal(chiefP2Msgs.length, 1);
   assert.match(chiefP2Msgs[0].content, /修复登录页移动端溢出/);
 
-  // Re-open s_ordinary for rejection & inline approval tests
+  // Re-open s_ordinary for rejection & legacy approval tests
   await store.updateSession('s_ordinary', { archivedAt: '' });
 
   // Rejection closes run & Decision Inbox cleanly without dispatching to Chief
@@ -460,8 +526,10 @@ test('Option B deferred approval creates Decision Inbox card without dispatching
   const rejectedRun = await store.getSuperMasterRun(deferred3.jsonBody.runId);
   assert.equal(rejectedRun.status, 'rejected');
   assert.equal((await store.listMessages('s_chief_p2', 20)).length, 1);
+  assert.equal(rejected.jsonBody.writeBackOk, true);
+  assert.equal((await store.getSession('s_ordinary')).queuedTurns?.length || 0, 0);
 
-  // Inline approval via pubsub.js apr_chh_... dispatches to Chief and sync-closes Decision Inbox
+  // Older clients may still send a decision for an already rendered approval.
   const deferred4 = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
     sourceTurnId: 't_voice_4',
@@ -604,14 +672,19 @@ test('Critic R1 regressions: AzureStorageStore mutateSuperMasterRun parity, cros
   });
   assert.equal(failRes.jsonBody.sessionWakeStatus, 'dispatch_failed');
   await store.updateSession('s_chief', { archivedAt: '' });
-  const retryRes = await handleResolveHumanDecision({
+  const retryRequest = {
     headers: { cookie: ownerCookie },
     params: { decisionId: dRetryInbox.jsonBody.decisionId },
     json: async () => ({ action: 'retry_wake' }),
-  });
+  };
+  const retryRes = await handleResolveHumanDecision(retryRequest);
   assert.equal(retryRes.status, 200);
   assert.ok(['dispatched', 'queued'].includes(retryRes.jsonBody.sessionWakeStatus));
   assert.ok(retryRes.jsonBody.wakeTurnId);
+  const retriedAgain = await handleResolveHumanDecision(retryRequest);
+  assert.equal(retriedAgain.jsonBody.alreadyWoken, true);
+  assert.equal(retriedAgain.jsonBody.wakeTurnId, retryRes.jsonBody.wakeTurnId);
+  assert.equal((await store.getSuperMasterRun(dRetryInbox.jsonBody.runId)).handoffTurnId, retryRes.jsonBody.wakeTurnId);
 
   // (c) Inline reject racing ahead of Decision Inbox Approve settles cleanly as host_synced (no infinite dispatch_failed loop)
   const dRace = await handleChiefHandoff(makeRequest({
