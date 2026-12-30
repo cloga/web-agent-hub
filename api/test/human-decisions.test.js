@@ -2373,6 +2373,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
   const now = Date.parse('2026-12-31T04:10:00.000Z');
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
 
+  const syntheticToken = ['ghp', 'SyntheticRedactionTest12345'].join('_');
   const failedWithIssueAndEvidence = buildWorkOrderListSummary({
     workOrderId: 'wo_doa_issue_1319',
     roomId: 's_chief',
@@ -2388,7 +2389,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
     verificationHistory: [{
       verdict: 'rejected',
       blockingFindings: [
-        { severity: 'P1', category: 'regression', message: 'HPF cutoff mismatch; token=ghp_SecretToken1234567890' },
+        { severity: 'P1', category: 'regression', message: `HPF cutoff mismatch; token=${syntheticToken}` },
         { severity: 'P0', category: 'security', message: 'Missing auth check on /control/doa' },
       ],
     }],
@@ -2525,7 +2526,7 @@ test('Aggregator emits session sourceTurnId, clean titleTags, same-repo relatedM
   const joinedEvidence = doaCard.evidenceLines.join('\n');
   assert.match(joinedEvidence, /Missing auth check on \/control\/doa/);
   assert.match(joinedEvidence, /doa-telemetry\.test\.mjs exited with code 1/);
-  assert.doesNotMatch(joinedEvidence, /ghp_SecretToken1234567890/);
+  assert.equal(joinedEvidence.includes(syntheticToken), false);
 });
 
 
