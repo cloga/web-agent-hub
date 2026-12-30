@@ -1819,6 +1819,7 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
   const fullSha = 'fec6981a5f4b803e8f043e659434bdb3f95cdbbf';
   const member = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
 
+  const syntheticPat = `${'ghp'}_${'supersecret1234567890abcd'}`;
   const newL3Full = {
     workOrderId: 'wo_l3_new',
     roomId: 's_chief',
@@ -1840,7 +1841,7 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
       '在 `cloga/web-agent-hub` 中为 StackChan 屏幕实现低侵入的 **Wi-Fi 信号强度（0–4 格 + RSSI）与连接状态角标显示**，兼顾设备主屏与伴随屏（`/stage`），零额外轮询。',
       '',
       '### 架构选型依据',
-      '- 使用 token=ghp_supersecret1234567890abcd 测试脱敏。',
+      `- 使用 token=${syntheticPat} 测试脱敏。`,
       '</task_instruction>',
     ].join('\n'),
     nodes: {
@@ -1978,18 +1979,24 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
       '- **password**: s3cr3tPass!',
       '- **password:** insideBoldSecret99',
       '- `password:` insideCodeSecret88',
+      '- ``password:`` doubleTickSecret55',
       '- __secret:__ insideUnderSecret77',
+      '- __api_key:__ snakeUnderColon44',
+      '- __api_key__: snakeUnderOuter33',
+      '- _api_key_: snakeItalic22',
+      '- *password*=italicEqSecret11',
+      '- _password_=underEqSecret00',
       '- `api_key`: my_custom_secret_key',
       '- **Bearer** custom_bearer_xyz',
+      '"password":',
+      '"quotedNextLineSecret67"',
       'token:',
       'nextLineSecret66',
     ].join('\n'),
     updatedAt: new Date(now - 5000).toISOString(),
   });
-  assert.doesNotMatch(
-    mdSecretOrder.promptPreview,
-    /s3cr3tPass|insideBoldSecret99|insideCodeSecret88|insideUnderSecret77|my_custom_secret_key|custom_bearer_xyz|nextLineSecret66/,
-  );
+  const leakedSecretRe = /s3cr3tPass|insideBoldSecret99|insideCodeSecret88|doubleTickSecret55|insideUnderSecret77|snakeUnderColon44|snakeUnderOuter33|snakeItalic22|italicEqSecret11|underEqSecret00|my_custom_secret_key|custom_bearer_xyz|quotedNextLineSecret67|nextLineSecret66/;
+  assert.doesNotMatch(mdSecretOrder.promptPreview, leakedSecretRe);
   assert.match(mdSecretOrder.promptPreview, /\[redacted\]/);
 
   // 1b. Multi-line <task_instruction> blocks starting with title heading, blank line, lead-in colon, or unclosed EOF must retain body
@@ -2107,10 +2114,7 @@ test('Aggregator builds concise 1-2 sentence redacted WorkOrder descriptions ins
   const regDerived = await collectDerivedPendingDecisions(regressionStore, member, { now });
 
   const dMdSecret = regDerived.find((d) => d.workOrderId === 'wo_md_secret');
-  assert.doesNotMatch(
-    dMdSecret.summary,
-    /s3cr3tPass|insideBoldSecret99|insideCodeSecret88|insideUnderSecret77|my_custom_secret_key|custom_bearer_xyz|nextLineSecret66/,
-  );
+  assert.doesNotMatch(dMdSecret.summary, leakedSecretRe);
 
   const dInlineTi = regDerived.find((d) => d.workOrderId === 'wo_inline_ti');
   assert.match(dInlineTi.summary, /Fix how extractWorkOrderPromptPreview parses <task_instruction> and <work_order_context> tags/);

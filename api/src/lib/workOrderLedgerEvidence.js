@@ -36,7 +36,28 @@ const PROMPT_WRAPPER_BLOCK_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b
 const PROMPT_WRAPPER_UNCLOSED_RE = new RegExp(`^[ \\t]*<(${PROMPT_WRAPPER_TAGS})\\b[^>]*>[ \\t]*\\r?\\n[\\s\\S]*(?![\\s\\S])`, 'gim');
 const TASK_INSTRUCTION_RE = /^[ \t]*<task_instruction\b[^>]*>(?:[ \t]*\r?\n([\s\S]*?)(?:^[ \t]*<\/task_instruction>[ \t]*(?:\r?\n|$)|(?![\s\S]))|([^\r\n]*)<\/task_instruction>[ \t]*(?:\r?\n|$))/im;
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/g;
-const SENSITIVE_KEY_LEADIN_RE = /\b[\w.-]*(?:token|password|secret|api[_-]?key|authorization|cookie|credential|signature|accountkey|sig)\s*[:=]\s*$/i;
+const SENSITIVE_KEY_LEADIN_RE = /(?:\b[\w.-]*(?:token|password|secret|api[_-]?key|authorization|cookie|credential|signature|accountkey|sig)["']?\s*[:=]|(?:\b(?:Bearer|Basic)))\s*$/i;
+
+function unwrapInlineMarkdown(line) {
+  let out = String(line || '')
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>+\s*/, '')
+    .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  for (let pass = 0; pass < 2; pass += 1) {
+    const next = out
+      .replace(/(`+)([^`\n]+)\1/g, '$2')
+      .replace(/\*\*((?:(?!\*\*)[^\n])+)\*\*/g, '$1')
+      .replace(/(^|[\s(["'])__((?:(?!__)[^\n])+)__(?=$|[\s),.;:!?="'])/g, '$1$2')
+      .replace(/~~((?:(?!~~)[^\n])+)~~/g, '$1')
+      .replace(/(^|[\s(["'])\*([^*\n]+)\*(?=$|[\s),.;:!?="'])/g, '$1$2')
+      .replace(/(^|[\s(["'])_([^\s_\n](?:[^\n]*?[^\s_\n])??)_(?=$|[\s),.;:!?="'])/g, '$1$2');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
 
 function normalizeCompareText(value) {
   return String(value || '')
@@ -74,19 +95,7 @@ function cleanReadableSummaryText(raw, { skipTitle = '', maxLen = 200 } = {}) {
     let line = rawLine.trim();
     if (!line || /^[-*_]{3,}$/.test(line)) continue;
     const isHeading = /^#{1,6}\s+/.test(line);
-    line = line
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^>+\s*/, '')
-      .replace(/^(?:[-*+•]|\d+[.)])\s+/, '')
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
-      .replace(/~~([^~]+)~~/g, '$1')
-      .replace(/(^|[\s(])\*([^*\n]+)\*(?=$|[\s),.;:!?])/g, '$1$2')
-      .replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s),.;:!?])/g, '$1$2');
-    line = redactLedgerText(line).replace(/\s+/g, ' ').trim();
+    line = redactLedgerText(unwrapInlineMarkdown(line)).replace(/\s+/g, ' ').trim();
     if (!line) continue;
     if (normalizedTitle && normalizeCompareText(line) === normalizedTitle) continue;
     const isSensitiveLead = SENSITIVE_KEY_LEADIN_RE.test(line);
