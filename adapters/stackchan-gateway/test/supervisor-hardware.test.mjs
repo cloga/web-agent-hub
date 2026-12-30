@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { createGatewaySupervisor } from '../src/supervisor.mjs';
 import { createGatewayRetirement, createRollingStatusController, forwardControlToDrainingChild, normalizeRetirePolicy } from '../src/supervisorDrain.mjs';
-import { createSupervisorEdgeProxy, probeGatewayHealthz } from '../src/supervisorProxy.mjs';
+import { computeGatewayActivity, createSupervisorEdgeProxy, probeGatewayHealthz } from '../src/supervisorProxy.mjs';
 import { buildGatewayBundle } from '../scripts/build-release.mjs';
 
 const gatewayDir = fileURLToPath(new URL('..', import.meta.url));
@@ -90,6 +90,7 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
       const logs = [];
       const sockets = [];
       let blue = null;
+      let duringActivate = null;
       let warmupObserved = false;
       const supervisor = createGatewaySupervisor({
         manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
@@ -101,6 +102,7 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         proxyPort: 0,
         idleQuietWindowMs: 20,
         idlePollIntervalMs: 20,
+        idleDrainTimeoutMs: 2000,
         retireTimeoutMs: policy === 'restart' ? 2000 : 350,
         retirePolicy: policy,
         env: {
@@ -117,11 +119,28 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           STACKCHAN_ONNX_DENOISE: 'false',
           STACKCHAN_SILERO_VAD: 'false',
           STACKCHAN_LAN_PROBE: 'false',
+          STACKCHAN_VAD_NO_SPEECH_MS: '500',
         },
         spawnImpl: (exec, args, opts) => {
-          const proc = spawn(exec, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+          const startingBlue = opts.env.STACKCHAN_BUNDLE_SHA === '0'.repeat(64);
+          const env = {
+            ...opts.env,
+            STACKCHAN_HA_URL: startingBlue ? 'http://127.0.0.1:8123' : '',
+            STACKCHAN_HA_TOKEN: startingBlue ? 'test' : '',
+          };
+          const proc = spawn(exec, args, { ...opts, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
           proc.stdout.on('data', (chunk) => logs.push(String(chunk)));
           proc.stderr.on('data', (chunk) => logs.push(String(chunk)));
+          const send = proc.send.bind(proc);
+          proc.send = (msg, ...rest) => {
+            if (msg?.type === 'activate' && duringActivate) {
+              const hook = duringActivate;
+              duringActivate = null;
+              void hook().then(() => send(msg, ...rest));
+              return true;
+            }
+            return send(msg, ...rest);
+          };
           return proc;
         },
         healthProbeImpl: async (port, timeoutMs) => {
@@ -169,13 +188,38 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         const oldPort = supervisor.getState().activeChildPort;
         const before = await health();
         assert.equal(before.connectedDevices.length, 1);
+        if (policy === 'preserve') {
+          await fetch(proxyUrl('/control/mode'), {
+            method: 'POST',
+            headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: 'robot-blue', mode: 'echo' }),
+          });
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+          await waitFor(() => blue.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'Blue is in a listening turn');
+        } else {
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+          await waitFor(() => blue.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'Blue holds dialog focus');
+          const blocked = await supervisor.checkForUpdate();
+          assert.equal(blocked.reason, 'deferred_busy', 'cutover without preservation waits for real audio activity');
+          assert.ok(blocked.busyReasons.includes('audio_focus'));
+          assert.equal(supervisor.getState().activeChildPort, oldPort);
+          const beforeStop = blue.messages.length;
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+          await waitFor(() => blue.messages.slice(beforeStop).some((msg) => msg.type === 'stt'), 'Blue finishes its manual turn');
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'realtime' }));
+          await waitFor(() => blue.messages.filter((msg) => msg.type === 'llm' && msg.emotion === 'curious').length >= 2, 'Blue enters continuous listening');
+        }
 
         const cutover = await supervisor.checkForUpdate();
-        assert.equal(cutover.updated, true);
+        assert.equal(cutover.updated, true, JSON.stringify(cutover));
         assert.equal(warmupObserved, true);
         const greenPort = supervisor.getState().activeChildPort;
         assert.notEqual(greenPort, oldPort);
         assert.equal(blue.close, null, 'cutover must not send 1001 or terminate hardware');
+        if (policy === 'restart') {
+          const blueStatus = await (await fetch(`http://127.0.0.1:${oldPort}/health`)).json();
+          assert.equal(blueStatus.connectedDevices.find((dev) => dev.deviceId === 'robot-blue')?.listening, true);
+        }
 
         // Zero split-brain BEFORE any device connects to Green:
         // 1. Green /health still projects robot-blue in connectedDevices so Hub hardwareCount never drops to 0
@@ -184,6 +228,18 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         assert.equal(splitHealth.connectedDevices.length, 1, 'preserved Blue device remains visible in /health connectedDevices');
         assert.equal(splitHealth.connectedDevices[0].deviceId, 'robot-blue');
         assert.equal(splitHealth.connectedDevices[0].preservedOnDrainingChild, true);
+        if (policy === 'preserve') {
+          const fresh = await connect('robot-new-during-blue-turn');
+          await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.some((dev) => dev.deviceId === 'robot-new-during-blue-turn' && dev.port === greenPort), 'new device connects to Green during Blue turn');
+          const turnStart = blue.messages.length;
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'stop', text: 'finish the original turn' }));
+          await waitFor(() => blue.messages.slice(turnStart).some((msg) => msg.type === 'stt' && msg.text === 'finish the original turn'), 'Blue finishes its existing turn after cutover');
+          await waitFor(() => blue.messages.slice(turnStart).some((msg) => msg.type === 'tts' && msg.state === 'stop'), 'Blue plays the in-flight reply to completion');
+          assert.equal(blue.ws.readyState, WebSocket.OPEN);
+          fresh.ws.close(1000, 'done');
+          await waitFor(() => fresh.close !== null, 'extra Green device disconnected');
+          await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.some((dev) => dev.deviceId === 'robot-new-during-blue-turn' && dev.status === 'reconnecting'), 'extra Green device tunnel removed');
+        }
 
         // 2. HTTP POST /control/speak routes through edgeProxy to Blue and delivers TTS to robot-blue
         const speakRes = await (await fetch(proxyUrl('/control/speak'), {
@@ -264,6 +320,15 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           await waitFor(() => supervisor.getState().retirement?.state === 'retained', 'preserved at deadline');
           assert.equal(blue.ws.readyState, WebSocket.OPEN);
           currentBundle = makeDistinctBundle('0.3.0');
+          let lateHardware;
+          duringActivate = async () => { lateHardware = await connect('robot-during-activate'); };
+          const raced = await supervisor.checkForUpdate();
+          assert.equal(raced.reason, 'previous_child_draining', 'an expired retirement slot must not let late hardware be evicted');
+          assert.equal(raced.deferred, true);
+          assert.equal(supervisor.getState().activeChildPort, greenPort);
+          assert.equal(lateHardware.ws.readyState, WebSocket.OPEN);
+          lateHardware.ws.close(1000, 'done');
+          await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.some((dev) => dev.deviceId === 'robot-during-activate' && dev.status === 'reconnecting'), 'activation-race device disconnected voluntarily');
           const emptyGreenUpgrade = await supervisor.checkForUpdate();
           assert.equal(emptyGreenUpgrade.updated, true, 'empty Green must upgrade to v3 without being wedged by retained Blue');
           assert.notEqual(supervisor.getState().activeChildPort, greenPort);
@@ -284,7 +349,33 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         })).json();
         assert.equal(fwdSpeak.ok, true, `mixed-mode control/speak for robot-blue must succeed: ${JSON.stringify(fwdSpeak)}`);
 
-        await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.length === 2, 'cutover telemetry');
+        const doa = await (await fetch(proxyUrl('/control/doa?deviceId=robot-blue'), {
+          headers: { Authorization: 'Bearer control-test' },
+        })).json();
+        assert.ok(doa.devices.some((dev) => dev.deviceId === 'robot-blue'), 'targeted status GET reaches Blue');
+        const doaPost = await (await fetch(proxyUrl('/control/doa'), {
+          method: 'POST',
+          headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId: 'robot-blue', action: 'probe' }),
+        })).json();
+        assert.ok(doaPost.devices.some((dev) => dev.deviceId === 'robot-blue'), 'body-targeted control POST reaches Blue');
+        if (policy === 'preserve') {
+          // Only Blue has HA enabled; invalid mode returns before any HA request.
+          for (const [headers, target] of [
+            [{ 'Device-Id': 'robot-blue' }, {}],
+            [{}, { deviceId: 'robot-blue' }],
+          ]) {
+            const tv = await fetch(proxyUrl('/control/tv/play'), {
+              method: 'POST',
+              headers: { Authorization: 'Bearer control-test', 'Content-Type': 'application/json', ...headers },
+              body: JSON.stringify({ ...target, mode: 'routing-test' }),
+            });
+            assert.equal(tv.status, 400);
+            assert.match((await tv.json()).error, /routing-test/, 'TV validation must run on the owning Blue child');
+          }
+        }
+
+        await waitFor(() => supervisor.getState().updateStatus.rollingUpdate?.devices.filter((dev) => dev.status !== 'reconnecting').length === 2, 'cutover telemetry');
         const stats = supervisor.getState().updateStatus.rollingUpdate;
         assert.ok(stats.cutovers >= 1);
         const blueInfo = stats.devices.find((info) => info.deviceId === 'robot-blue');
@@ -295,19 +386,33 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
         assert.equal(greenInfo.status, 'online');
 
         if (policy === 'preserve') {
-          // Now BOTH retained expired Blue (v1) and active Green (v3) hold live hardware;
-          // a subsequent release v4 gracefully retires expired Blue with 1012 and preserves v3 instead of wedging forever!
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+          await waitFor(() => blue.messages.filter((msg) => msg.type === 'llm' && msg.emotion === 'curious').length >= 2, 'retained Blue starts another turn');
+          green.ws.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+          await waitFor(() => green.messages.some((msg) => msg.type === 'llm' && msg.emotion === 'curious'), 'active Green is also listening');
           currentBundle = makeDistinctBundle('0.4.0');
+          const busyBlue = await supervisor.checkForUpdate();
+          assert.equal(busyBlue.reason, 'previous_child_draining');
+          assert.equal(busyBlue.deferred, true);
+          assert.equal(blue.ws.readyState, WebSocket.OPEN);
+          const beforeStop = blue.messages.length;
+          blue.ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+          await waitFor(() => blue.messages.slice(beforeStop).some((msg) => msg.type === 'stt'), 'retained Blue finishes listening');
+          // Now BOTH retained expired Blue (v1) and active Green (v3) hold live hardware;
+          // A subsequent release v4 retires expired Blue and preserves v3 instead of wedging.
           const v4Upgrade = await supervisor.checkForUpdate();
           assert.equal(v4Upgrade.updated, true, 'expired retained Blue must retire cleanly when active Green also holds hardware and v4 arrives');
-          await waitFor(() => blue.close !== null, 'expired Blue retired cleanly with 1012');
-          assert.deepEqual(blue.close, { code: 1012, reason: 'Gateway restarting' });
+          const beforeGreenStop = green.messages.length;
+          green.ws.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+          await waitFor(() => green.messages.slice(beforeGreenStop).some((msg) => msg.type === 'stt'), 'previous Green finishes listening on the retained process');
+          await waitFor(() => blue.close !== null, 'expired Blue retired cleanly');
+          assert.deepEqual(blue.close, { code: 1001, reason: 'Rolling update drain' });
           assert.equal(green.ws.readyState, WebSocket.OPEN, 'v3 hardware robot-green is now preserved without disconnect');
           green.ws.close(1000, 'done');
           await waitFor(() => supervisor.getState().retirement?.state === 'retired', 'safe retirement on device disconnect');
         } else {
           await waitFor(() => blue.close !== null, 'bounded service restart');
-          assert.deepEqual(blue.close, { code: 1012, reason: 'Gateway restarting' });
+          assert.deepEqual(blue.close, { code: 1001, reason: 'Rolling update drain' });
           const disconnectedAt = Date.now();
           await delay(400);
           const reconnected = await connect('robot-blue');
@@ -319,7 +424,8 @@ test('real gateways preserve active hardware through pre-warm/cutover without sp
           assert.ok(info.lastDisconnectDurationMs >= 350 && info.lastDisconnectDurationMs < 3000);
           const restored = await health();
           assert.equal(restored.hardwareHealth.reconnects24h, 1, 'shared device-health log records cross-child reconnect');
-          assert.equal(restored.hardwareHealth.counts24h.relayShutdowns, 1, '1012 close classifies as relay_shutdown');
+          assert.equal(restored.hardwareHealth.lastDisconnect.bucket, 'rolling_update');
+          assert.equal(restored.hardwareHealth.counts24h.relayShutdowns, 0, 'planned drains do not count as unexpected shutdowns');
           assert.ok(restored.hardwareHealth.lastDisconnectDurationMs >= 350);
           assert.equal(restored.updateStatus.rollingUpdate.devices.find((item) => item.deviceId === 'robot-blue').reconnectCount, 1);
           assert.equal(green.ws.readyState, WebSocket.OPEN, 'retiring Blue never closes Green');
@@ -857,15 +963,14 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   assert.ok(changes <= 4, `onChange should fire only on real state transitions, got ${changes}`);
 
   // Restart policy waits briefly for an active turn past deadline before closing
-  let busy = true;
+  const activeDevice = { activeTurnAbort: {} };
   let restartStoppedAt = 0;
-  const startedAt = Date.now();
   const rBusy = createGatewayRetirement({
-    timeoutMs: 100,
+    timeoutMs: 250,
     busyGraceMs: 400,
     policy: 'restart',
     pollIntervalMs: 20,
-    queryActivity: async () => ({ supported: true, busy, reasons: busy ? ['active_turn'] : [], connectedDevices: 1 }),
+    queryActivity: async () => ({ supported: true, ...computeGatewayActivity({ devices: [activeDevice] }) }),
     getConnectedCount: () => 1,
     stopProc: async () => { restartStoppedAt = Date.now(); },
     onChange: () => {},
@@ -873,10 +978,15 @@ test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDraini
   });
   const busyProc = { send() {}, once() {}, off() {} };
   rBusy.start(busyProc, 34887);
-  await delay(150);
+  await delay(300);
   assert.equal(restartStoppedAt, 0, 'restart policy must not chop active turn immediately at deadline');
-  busy = false;
+  delete activeDevice.activeTurnAbort;
+  activeDevice._speakingNow = true;
+  await delay(60);
+  assert.equal(restartStoppedAt, 0, 'standalone TTS must also get the bounded grace period');
+  const playbackFinishedAt = Date.now();
+  activeDevice._speakingNow = false;
   for (let i = 0; i < 40 && rBusy.hasChild(); i += 1) await delay(20);
-  assert.ok(restartStoppedAt >= startedAt + 150, 'retires promptly once busy turn finishes');
+  assert.ok(restartStoppedAt >= playbackFinishedAt, 'retires promptly once playback finishes');
   assert.equal(rBusy.getState().state, 'retired');
 });

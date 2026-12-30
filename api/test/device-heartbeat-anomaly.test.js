@@ -4,6 +4,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/memoryStore');
 const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const { sanitizeHardwareHealth } = require('../src/lib/deviceHealthProjection');
+
+test('hardware health projection preserves planned rolling disconnects in both views', () => {
+  const event = {
+    at: '2026-12-30T00:00:00.000Z',
+    kind: 'disconnect',
+    code: 1001,
+    reason: 'Rolling update drain',
+    initiator: 'local_shutdown',
+    bucket: 'rolling_update',
+  };
+  const health = sanitizeHardwareHealth({ lastDisconnect: event, recentEvents: [event] });
+  assert.equal(health.lastDisconnect.bucket, 'rolling_update');
+  assert.equal(health.recentEvents[0].bucket, 'rolling_update');
+  assert.equal(health.counts24h.relayShutdowns, 0);
+});
 
 test('StackChan heartbeat emits deduplicated updateStatus anomalies, skips unchanged repeats, and auto-resolves if supported', async () => {
   const store = new MemoryStore();

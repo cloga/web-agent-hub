@@ -27,7 +27,7 @@ export function createGatewaySupervisor({
   retireTimeoutMs = 30 * 60_000, retirePolicy = 'preserve', retireBusyGraceMs = 30_000,
   healthProbeImpl = probeGatewayHealthz,
   maxRapidCrashes = 5, onFatalExit = null,
-  stopTimeoutMs = 5000, killWaitMs = 2000,
+  stopTimeoutMs, drainStopTimeoutMs = stopTimeoutMs ?? 35_000, killWaitMs = 2000,
   restartBackoffBaseMs = 1000, restartBackoffMaxMs = 15_000,
   releasePublicKeys = null, pruneDelayMs = 60_000,
   fetchImpl = globalThis.fetch, spawnImpl = null, env = process.env, logger = console,
@@ -301,7 +301,7 @@ export function createGatewaySupervisor({
     return proc;
   }
 
-  async function stopProcGracefully(proc, { timeoutMs = stopTimeoutMs, finalKillWaitMs = killWaitMs, sendDrainFirst = false } = {}) {
+  async function stopProcGracefully(proc, { timeoutMs, finalKillWaitMs = killWaitMs, sendDrainFirst = false } = {}) {
     if (!proc) return;
     proc.__retired = true;
     if (proc === child && healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
@@ -309,7 +309,9 @@ export function createGatewaySupervisor({
       if (child === proc) { child = null; activeChildPort = 0; activeOtaDownloads = 0; resolveOtaDrainWaiters(); }
       return;
     }
-    const termMs = Math.max(0, Number(timeoutMs) || 0);
+    const stopBudget = Number(timeoutMs ?? (sendDrainFirst ? drainStopTimeoutMs : stopTimeoutMs) ?? 5000);
+    const termMs = Number.isFinite(stopBudget) ? Math.min(2_147_483_647, Math.max(0, stopBudget)) : sendDrainFirst ? 35_000 : 5000;
+    const drainTimeoutMs = termMs - Math.min(5000, Math.floor(termMs / 2));
     const killMs = Math.max(0, Number(finalKillWaitMs) || 0);
     await new Promise((resolve) => {
       let done = false;
@@ -334,7 +336,7 @@ export function createGatewaySupervisor({
       let drainSent = false;
       if (sendDrainFirst && typeof proc.send === 'function' && proc.connected !== false) {
         try {
-          proc.send({ type: 'drain_and_shutdown' }, (err) => {
+          proc.send({ type: 'drain_and_shutdown', drainTimeoutMs }, (err) => {
             if (err && !done) { try { proc.kill?.('SIGTERM'); } catch { finish(); } }
           });
           drainSent = true;
@@ -374,6 +376,10 @@ export function createGatewaySupervisor({
       if (stopping || isAborted()) return { idle: false, aborted: true, reasons: lastReasons };
       if (act.exited || !child) return { idle: true, reasons: [] };
       const busy = Boolean(act.busy || activeOtaDownloads > 0);
+      if (busy && resolvedRetirePolicy === 'preserve'
+          && activeOtaDownloads === 0 && act.connectedDevices > 0 && getPortHardwareCount(activeChildPort) > 0) {
+        return { idle: false, canPreserve: true, reasons: act.reasons };
+      }
       if (!busy) {
         if (!act.supported) return { idle: true, reasons: [] };
         if (!idleSince) idleSince = Date.now();
@@ -547,7 +553,7 @@ export function createGatewaySupervisor({
           logger.warn?.(`[stackchan-supervisor] ${updateStatus.lastError}`);
           return { ok: false, updated: false, rolledBack: true, failedSha: remoteSha, error: updateStatus.lastError };
         }
-        if (!drain.idle) {
+        if (!drain.idle && !drain.canPreserve) {
           greenProc.off?.('exit', onGreenEarlyExit); if (standbyChild === greenProc) standbyChild = null; await stopProcGracefully(greenProc);
           upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' });
           syncStatus({ state: 'deferred', lastError: null, deferredReasons: drain.reasons });
@@ -572,11 +578,10 @@ export function createGatewaySupervisor({
           return { ok: false, updated: false, rolledBack: true, failedSha: remoteSha, error: updateStatus.lastError };
         }
         if (retirement.hasChild() && oldHasHw) {
-          if (!retirement.isExpired()) {
+          if (!retirement.isExpired() || !(await retirement.retireNow())) {
             await abortStandby(); upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' }); syncStatus({});
             return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
           }
-          await retirement.retireNow();
           if (stopping || greenDead || greenProc.exitCode != null || greenProc.signalCode != null) {
             await abortStandby();
             if (stopping) return { ok: false, updated: false, reason: 'stopping' };
@@ -590,6 +595,7 @@ export function createGatewaySupervisor({
         }
 
         const actRes = await activateStandbyChild(greenProc, { deferDeviceSync: true });
+        const oldActivity = retirement.hasChild() ? await queryChildActivity(oldChild) : null;
         if (stopping) { await abortStandby(); return { ok: false, updated: false, reason: 'stopping' }; }
         if (!actRes.ok || greenDead || greenProc.exitCode != null || greenProc.signalCode != null) {
           await abortStandby(); failedSha = remoteSha; upgradeHealth.recordRollback({ stage: 'activate', errorCode: actRes.ok ? 'EARLY_EXIT' : 'IPC_FAILED', restoredVersion: activeVersion }); syncStatus({ state: 'rolled_back', lastError: actRes.error || 'Standby exited before cutover' });
@@ -602,7 +608,10 @@ export function createGatewaySupervisor({
           logger.log?.('[stackchan-supervisor] deferred rolling upgrade: OTA download started during activate');
           return { ok: true, updated: false, deferred: true, reason: 'deferred_busy', busyReasons: ['ota_download'] };
         }
-        if (retirement.hasChild() && !retirement.isExpired() && getPortHardwareCount(oldPort) > 0) {
+        // Check the proxy again after IPC: it tracks upgrades before the WS handshake completes.
+        if (child !== oldChild || (retirement.hasChild() && (
+          getPortHardwareCount(oldPort) > 0 || !oldActivity?.supported || oldActivity.busy || oldActivity.connectedDevices > 0
+        ))) {
           await abortStandby(); upgradeHealth.recordStage('drain', 'deferred', { errorCode: 'BUSY_DEFERRED' }); syncStatus({});
           return { ok: true, updated: false, deferred: true, reason: 'previous_child_draining' };
         }
@@ -766,6 +775,7 @@ if (isMain) {
     idleDrainTimeoutMs: Number(process.env.STACKCHAN_IDLE_DRAIN_TIMEOUT_MS || 5 * 60_000),
     idleQuietWindowMs: Number(process.env.STACKCHAN_IDLE_QUIET_MS || 1500),
     retireTimeoutMs: Number(process.env.STACKCHAN_RETIRE_TIMEOUT_MS || 30 * 60_000),
+    drainStopTimeoutMs: Number(process.env.STACKCHAN_DRAIN_STOP_TIMEOUT_MS || 35_000),
     retirePolicy: process.env.STACKCHAN_RETIRE_POLICY || 'preserve',
     onFatalExit: () => process.exit(1),
   });

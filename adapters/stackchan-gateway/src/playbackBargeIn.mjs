@@ -1,8 +1,18 @@
+import { FOCUS_STATES } from './audioFocus.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { buildTtsState } from './protocol.mjs';
 import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
+
+export function isListeningForTurn(device) {
+  return Boolean(device.listening && (
+    !isContinuousListen(device.mode)
+    || device.dialogFocus?.getFocus?.() === FOCUS_STATES.FOREGROUND
+    || device.vad?.hasSpeech?.()
+    || (device.asrSession && !device.asrDeferred)
+  ));
+}
 
 export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetry, logger, onSpeech }) {
   function stop(device) {

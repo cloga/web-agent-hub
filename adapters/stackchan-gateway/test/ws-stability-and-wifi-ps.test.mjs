@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createWebSocketServer, encodeWsFrame } from '../src/wsServer.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
+import { resolveGatewayLivenessOptions } from '../src/wsLiveness.mjs';
 import { WIFI_NO_SLEEP_MARKER, patchWifiNoSleepSource, patchWifiNoSleepFile } from '../scripts/patch-firmware-wifi-ps.mjs';
 
 function openRawWsClient(port, reqPath = '/ws') {
@@ -40,6 +43,20 @@ function encodeMaskedClientFrame(opcode, payload = Buffer.alloc(0)) {
   const header = Buffer.from([0x80 | opcode, 0x80 | body.length]);
   return Buffer.concat([header, mask, masked]);
 }
+
+test('CLI forwards WebSocket timing overrides and explicit gateway opts take priority', () => {
+  const env = {
+    STACKCHAN_WS_PING_INTERVAL_MS: '175',
+    STACKCHAN_WS_MAX_MISSED_PONGS: '4',
+    STACKCHAN_INACTIVITY_PROBE_TIMEOUT_MS: '120',
+    STACKCHAN_INACTIVITY_PROBE_ATTEMPTS: '3',
+  };
+  const expected = { wsPingIntervalMs: 175, wsMaxMissedPongs: 4, inactivityProbeTimeoutMs: 120, inactivityProbeAttempts: 3 };
+  const cfg = loadConfigFromEnv(env, { networkInterfaces: () => ({}) });
+  for (const [key, value] of Object.entries(expected)) assert.equal(cfg[key], value, key);
+  assert.deepEqual(resolveGatewayLivenessOptions({ wsPingIntervalMs: 0, inactivityProbeAttempts: 1 }, env),
+    { ...expected, wsPingIntervalMs: 0, inactivityProbeAttempts: 1 });
+});
 
 test('wsServer tolerates a single missed pong (maxMissedPongs=2) and closes only after consecutive misses', async (t) => {
   const server = http.createServer();
@@ -75,6 +92,35 @@ test('wsServer tolerates a single missed pong (maxMissedPongs=2) and closes only
   assert.equal(closedEvt?.initiator, 'local_ping_timeout');
   assert.equal(typeof closedEvt?.durationMs, 'number');
   assert.ok(encodeWsFrame(0x09, Buffer.alloc(0)).length >= 2);
+});
+
+test('WS probe retries a lost ping and settles on the next inbound frame without waiting another window', async (t) => {
+  const server = http.createServer();
+  const wss = createWebSocketServer({ httpServer: server, pingIntervalMs: 0 });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const connection = once(wss, 'connection');
+  const sock = await openRawWsClient(server.address().port);
+  t.after(() => { sock.destroy(); wss.close(); server.close(); });
+  const [conn] = await connection;
+
+  for (const [retry, opcode] of [[false, 0x0a], [true, 0x01]]) {
+    let pings = 0;
+    const readPing = (buf) => {
+      assert.equal(buf[0] & 0x0f, 0x09);
+      if (++pings === (retry ? 2 : 1)) sock.write(encodeMaskedClientFrame(opcode));
+    };
+    sock.on('data', readPing);
+    const started = performance.now();
+    assert.equal(await conn.probeAlive({ timeoutMs: 240 }), true);
+    assert.ok(performance.now() - started < (retry ? 215 : 100), 'the connection must settle on RX, not a timer');
+    sock.off('data', readPing);
+    assert.equal(pings, retry ? 2 : 1);
+    assert.equal(conn.readyState, 'open');
+  }
+
+  const started = performance.now();
+  assert.equal(await conn.probeAlive({ timeoutMs: 120 }), false);
+  assert.ok(performance.now() - started < 215, 'retry windows share the explicit total budget');
 });
 
 test('patch-firmware-wifi-ps patches SetPowerSaveLevel idempotently and rejects incompatible source', (t) => {

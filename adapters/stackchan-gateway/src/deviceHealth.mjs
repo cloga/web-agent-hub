@@ -264,6 +264,8 @@ function classifyDisconnectBucket({ code, reason = '', initiator = '', isSleep =
   const cleanReason = cleanStr(reason, 80).toLowerCase();
   const cleanInitiator = normalizeDisconnectInitiator(initiator);
   if (isSleep || code === 1000) return 'sleep_normal';
+  if ((!cleanInitiator || cleanInitiator === 'local_shutdown') && code === 1001
+      && (cleanReason.includes('rolling update') || cleanReason.includes('rolling_drain'))) return 'rolling_update';
   if (
     cleanInitiator === 'local_shutdown'
     || code === 1012
@@ -621,7 +623,7 @@ export function createDeviceHealthStore({
         if (ev.bucket === 'ping_timeout') counts24h.pingTimeouts += 1;
         else if (ev.bucket === 'relay_shutdown') counts24h.relayShutdowns += 1;
         else if (ev.bucket === 'sleep_normal') counts24h.normalDisconnects += 1;
-        else counts24h.abnormalDisconnects += 1;
+        else if (ev.bucket !== 'rolling_update') counts24h.abnormalDisconnects += 1;
       }
     }
     counts24h.powerResets = powerResetBootTs.length;

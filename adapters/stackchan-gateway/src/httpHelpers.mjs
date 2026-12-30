@@ -5,6 +5,7 @@ import { buildOtaFirmwarePayload } from './audioCodec.mjs';
 import { redactLogText } from './logRing.mjs';
 import { handleControlVoiceprints } from './speakerProfile.mjs';
 import { parseVisionUpload } from './visionUpload.mjs';
+import { DEVICE_STATE_CONTROL_PATHS } from './supervisorDrain.mjs';
 import {
   LOOPBACK_ADDRS, isPrivateOrLoopbackAddress, isPrivateOrLoopbackHostname, parseHostHeader,
   hasReverseProxyHeaders, isDirectLoopbackRequest, isDirectPrivateLanRequest, isPublicOrProxiedRequest,
@@ -601,6 +602,8 @@ export function createGatewayHttpHandler({
   cameraStream = null,
   doaControl = null,
   visionWatch = null,
+  isDraining = () => false,
+  forwardDeviceControl = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -667,7 +670,6 @@ export function createGatewayHttpHandler({
     };
     if (neteaseMusic && (pathname.startsWith('/stage/netease') || pathname.startsWith('/control/music/netease')) && await neteaseMusic.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, sendStatic, checkControlAuth, checkStageAuth, issueStageLanCookie })) return;
     if (homeAssistant && pathname.startsWith('/control/smart-home') && await homeAssistant.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
-    if (tvVideoRouter && pathname === '/control/tv/play' && await tvVideoRouter.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody, sendJson, checkControlAuth })) return;
     if (method === 'GET' && pathname === '/stage') {
       const cookie = issueStageLanCookie(req);
       return sendStatic(res, 'text/html; charset=utf-8', renderStageHtml(), cookie ? { 'Set-Cookie': cookie } : null);
@@ -686,6 +688,20 @@ export function createGatewayHttpHandler({
     if (pathname.startsWith('/control/')) {
       if (!checkControlAuth(req, res)) return;
       try {
+        if (method === 'POST' && isDraining()) return sendJson(res, 503, { ok: false, error: 'Gateway is draining' });
+        const drainForwarded = isDirectLoopbackRequest(req) && req.headers['x-stackchan-drain-forward'] === '1';
+        const deviceStateRoute = DEVICE_STATE_CONTROL_PATHS.has(pathname) && (pathname !== '/control/tv/play' || method === 'POST');
+        const stateBody = deviceStateRoute && method === 'POST' ? await readJsonBody(req) : undefined;
+        if (deviceStateRoute && (method === 'GET' || method === 'POST')) {
+          const deviceId = String(stateBody?.deviceId || reqUrl.searchParams.get('deviceId') || req.headers['device-id'] || req.headers['x-device-id'] || '').trim();
+          if (deviceId && stateBody && !stateBody.deviceId) stateBody.deviceId = deviceId;
+          if (deviceId && method === 'GET') reqUrl.searchParams.set('deviceId', deviceId);
+          const forwarded = drainForwarded ? null : await forwardDeviceControl?.(pathname, deviceId, stateBody, { method, query: reqUrl.searchParams });
+          if (forwarded) return sendJson(res, forwarded.ok === false ? 400 : 200, forwarded);
+        }
+        if (tvVideoRouter && pathname === '/control/tv/play') {
+          return tvVideoRouter.handleHttpRequest(req, res, pathname, reqUrl, { readJsonBody: () => stateBody, sendJson });
+        }
         if (method === 'GET' && pathname === '/control/session') return sendJson(res, 200, sessionRouter.getActiveSession());
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
@@ -693,12 +709,12 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/music') return sendJson(res, 200, musicPlayer ? musicPlayer.getStatus() : { ok: true, state: 'idle', tracks: [] });
         const isWatchRoute = /^\/control\/vision-watch(?:\/(?:start|control))?$/.test(pathname);
         if (isWatchRoute ? visionWatch : pathname.startsWith('/control/homework') && homework?.handleHttpControl) {
-          const body = method === 'POST' ? await readJsonBody(req) : undefined;
+          const body = isWatchRoute ? stateBody : method === 'POST' ? await readJsonBody(req) : undefined;
           const result = isWatchRoute ? await visionWatch.handleHttpControl(method, pathname, body) : (await homework.handleHttpControl(method, pathname, body))?.result;
           if (result) return sendJson(res, result.ok === false ? 400 : 200, result);
         }
         if (pathname === '/control/doa' && doaControl?.handleHttpControl) {
-          const doaRes = await doaControl.handleHttpControl(method, reqUrl, method === 'POST' ? await readJsonBody(req) : undefined);
+          const doaRes = await doaControl.handleHttpControl(method, reqUrl, stateBody);
           if (doaRes?.handled) return sendJson(res, doaRes.result?.ok === false ? 400 : 200, doaRes.result);
         }
         if (method === 'GET' && pathname === '/control/telemetry/asr') {
@@ -716,8 +732,8 @@ export function createGatewayHttpHandler({
             : { ok: true, backend: 'off', gatePolicy: 'off', profiles: [] });
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req);
-          if (String(req.headers['x-stackchan-drain-forward'] || '').trim() === '1') body.__drainForwarded = true;
+          const body = stateBody ?? await readJsonBody(req);
+          if (drainForwarded) body.__drainForwarded = true;
           const handlers = {
             '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),

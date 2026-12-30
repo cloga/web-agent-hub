@@ -109,7 +109,15 @@ export function persistActiveReleaseFile(resolvedStateDir, activeStateFile, { ac
   }
 }
 
-const FORWARDABLE_CONTROL_PATHS = new Set([
+export const DEVICE_STATE_CONTROL_PATHS = new Set([
+  '/control/music',
+  '/control/vision-watch',
+  '/control/vision-watch/start',
+  '/control/vision-watch/control',
+  '/control/doa',
+  '/control/tv/play',
+]);
+export const FORWARDABLE_CONTROL_PATHS = new Set([
   '/control/speak',
   '/control/photo',
   '/control/move-head',
@@ -117,6 +125,7 @@ const FORWARDABLE_CONTROL_PATHS = new Set([
   '/control/emote',
   '/control/mode',
   '/control/camera/stream',
+  ...DEVICE_STATE_CONTROL_PATHS,
 ]);
 const ALLOWED_RETIRE_POLICIES = new Set(['preserve', 'restart']);
 
@@ -343,6 +352,8 @@ export async function forwardControlToDrainingChild({
   drainingBackend,
   controlPath,
   payload = {},
+  method = 'POST',
+  query,
   controlToken = '',
   timeoutMs = 20_000,
   fetchImpl = globalThis.fetch,
@@ -350,6 +361,7 @@ export async function forwardControlToDrainingChild({
 } = {}) {
   if (!drainingBackend || typeof drainingBackend !== 'object' || typeof fetchImpl !== 'function') return null;
   if (!FORWARDABLE_CONTROL_PATHS.has(controlPath)) return null;
+  if (method !== 'POST' && method !== 'GET') return null;
   if (payload && typeof payload === 'object' && payload.__drainForwarded === true) return null;
   const host = String(drainingBackend.host || '127.0.0.1').trim();
   const port = Number(drainingBackend.port);
@@ -373,10 +385,12 @@ export async function forwardControlToDrainingChild({
       'x-stackchan-drain-forward': '1',
       ...(controlToken ? { Authorization: `Bearer ${controlToken}` } : {}),
     };
-    const res = await fetchImpl(`http://127.0.0.1:${port}${controlPath}`, {
-      method: 'POST',
+    const url = new URL(`http://127.0.0.1:${port}${controlPath}`);
+    if (method === 'GET') url.search = new URLSearchParams(query).toString();
+    const res = await fetchImpl(url.href, {
+      method,
       headers,
-      body: JSON.stringify(cleanPayload),
+      ...(method === 'POST' ? { body: JSON.stringify(cleanPayload) } : {}),
       signal: controller.signal,
     });
     const text = typeof res.text === 'function' ? await res.text() : '';
@@ -513,7 +527,7 @@ export function createGatewayRetirement({
       state.connectedDevices = connectedDevices;
       const nowMs = Date.now();
       const expired = nowMs >= deadlineMs;
-      const idleAndEmpty = connectedDevices === 0 && ((activity.supported && !activity.busy) || expired);
+      const idleAndEmpty = connectedDevices === 0 && !activity.busy && (activity.supported || expired);
       const forcedRestart = expired && policy === 'restart' && (!activity.busy || nowMs >= hardDeadlineMs);
 
       if (activity.exited || idleAndEmpty || forcedRestart) {
@@ -552,10 +566,10 @@ export function createGatewayRetirement({
 
   async function retireNow() {
     const proc = child;
-    if (!proc) return;
+    if (!proc) return true;
     if (stopPromise) {
       await stopPromise;
-      return;
+      return !child;
     }
     const parsedGrace = Number(busyGraceMs);
     const graceCapMs = Math.min(
@@ -565,12 +579,14 @@ export function createGatewayRetirement({
     const graceEnd = Date.now() + graceCapMs;
     while (child === proc && !stopPromise && isAlive(proc)) {
       const activity = await queryActivity(proc);
-      if (child !== proc || stopPromise) return;
+      if (child !== proc || stopPromise) return !child;
       state.connectedDevices = Math.max(
         Math.max(0, Number(getConnectedCount(childPort)) || 0),
         Math.max(0, Number(activity.connectedDevices) || 0),
       );
-      if (activity.exited || !activity.busy || Date.now() >= graceEnd) break;
+      if (activity.exited) break;
+      if (policy === 'preserve' && (!activity.supported || activity.busy)) return false;
+      if (!activity.busy || Date.now() >= graceEnd) break;
       await new Promise((resolve) => {
         const t = setTimeout(resolve, Math.max(20, Number(pollIntervalMs) || 200));
         t.unref?.();
@@ -579,6 +595,7 @@ export function createGatewayRetirement({
     if (child === proc) {
       await executeStop(proc, state.connectedDevices > 0 ? 'restarting' : 'retiring');
     }
+    return !child;
   }
 
   async function stop() {

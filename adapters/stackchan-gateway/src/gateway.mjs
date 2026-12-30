@@ -1,5 +1,7 @@
 import http from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createWebSocketServer } from './wsServer.mjs';
+import { resolveGatewayLivenessOptions, ROLLING_DRAIN_CLOSE_REASON } from './wsLiveness.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
@@ -23,6 +25,7 @@ import { PIPELINE_MODES, createPipelineModeController } from './pipelineMode.mjs
 export { PIPELINE_MODES };
 
 export function createStackChanGateway(options = {}) {
+  const { wsPingIntervalMs, wsMaxMissedPongs, inactivityProbeTimeoutMs, inactivityProbeAttempts } = resolveGatewayLivenessOptions(options);
   const {
     host = '127.0.0.1',
     port = 18790,
@@ -65,9 +68,10 @@ export function createStackChanGateway(options = {}) {
   const allowedMacSet = parseAllowedMacSet(allowedDeviceMacs);
   const stage = stageHub || createStageHub({ mediaDir: stageMediaDir });
   const devices = new Map();
+  let draining = false, stopPromise;
   let lastHardwareSeenAt = '';
 
-  const forwardDraining = (p, payload) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload) : Promise.resolve(null));
+  const forwardDraining = (p, payload, request) => (typeof options.forwardToDraining === 'function' ? options.forwardToDraining(p, payload, request) : Promise.resolve(null));
   const supportsStackChanFrames = (device) => device?.usesStackChanFrames !== false;
   const selectTargetDevices = (deviceId = '') => {
     if (!deviceId) return Array.from(devices.values());
@@ -153,6 +157,7 @@ export function createStackChanGateway(options = {}) {
     audioRuntime,
     onCapturePhoto: (args) => capturePhoto(args),
     onListenStop: (device, msg) => handleListenStop(device, msg),
+    isDraining: () => draining,
     logger,
   });
 
@@ -238,12 +243,12 @@ export function createStackChanGateway(options = {}) {
 
   handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
-    ...(options.inactivityProbeTimeoutMs !== undefined ? { inactivityProbeTimeoutMs: options.inactivityProbeTimeoutMs } : {}),
+    inactivityProbeTimeoutMs, inactivityProbeAttempts,
     ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}),
     ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames,
     stopDeviceVad: uplink.stopDeviceVad, abortDeviceAsr: uplink.abortDeviceAsr, createDeferredAsrSession: uplink.createDeferredAsrSession,
-    acquireDialogFocus, releaseDialogFocus, resumeAutoListening: uplink.resumeAutoListening,
+    acquireDialogFocus, releaseDialogFocus, resumeAutoListening: (...args) => { if (!draining) uplink.resumeAutoListening(...args); },
     startContinuationWatch: uplink.startContinuationWatch, stopContinuationWatch: uplink.stopContinuationWatch,
     resetContinuationState: uplink.resetContinuationState, computePreSttMergePlan: uplink.computePreSttMergePlan,
     resumeContinuationListening: uplink.resumeContinuationListening,
@@ -313,6 +318,15 @@ export function createStackChanGateway(options = {}) {
 
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
+    isDraining: () => draining,
+    forwardDeviceControl: async (controlPath, deviceId, payload, request) => {
+      const preserved = options.getPreservedDevices?.() || [];
+      const onBlue = deviceId ? !devices.has(deviceId) && preserved.some((dev) => dev.deviceId === deviceId) : !devices.size && preserved.length > 0;
+      if (!onBlue) return null;
+      const result = await forwardDraining(controlPath, payload, request);
+      if (!result) throw Object.assign(new Error('Draining gateway did not respond'), { statusCode: 503 });
+      return result;
+    },
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
@@ -327,6 +341,9 @@ export function createStackChanGateway(options = {}) {
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
   const wss = createWebSocketServer({
     httpServer,
+    pingIntervalMs: wsPingIntervalMs,
+    maxMissedPongs: wsMaxMissedPongs,
+    acceptUpgrade: () => !draining,
     pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws',
     authenticate: (req, url) => (
       url.pathname === '/stage/ws'
@@ -348,23 +365,43 @@ export function createStackChanGateway(options = {}) {
     });
   });
 
-  const stop = () => new Promise((resolve) => {
+  const getActivityState = () => computeGatewayActivity({
+    devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
+    homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
+  });
+  const closeGateway = (reason) => new Promise((resolve) => {
+    const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
     relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
-      try { dev.conn?.close?.(1012, 'Gateway restarting', { initiator: 'local_shutdown' }); } catch { /* ignore */ }
     }
-    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.(); wss.close();
+    wss.close({ reason: closeReason });
+    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });
+  const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
+    draining = true;
+    if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
+      const deadline = performance.now() + drainTimeoutMs;
+      while (getActivityState().busy) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) {
+          logger.warn?.('[stackchan-gateway] rolling drain deadline reached with activity still in flight');
+          break;
+        }
+        await delay(Math.min(100, remaining));
+      }
+    }
+    await closeGateway(reason);
+  })());
 
   return {
     start, stop, getStatus,
     getLocalAudioSettings: () => ({ ...speakerProfiles.getPersistedSettings(), volume: sessionRouter.getVolume?.() != null }),
-    getActivityState: () => computeGatewayActivity({ devices, otaDownloads: getActiveOtaDownloads(), homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive() }),
+    getActivityState,
     getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({
       ok: true, volume: getVolume(), audioFrontend: audioFrontend.getStatus(), asrCircuit: getAsrCircuit(),
       voiceprints: getVoiceprintSnapshot(), recentFiltered: recentFiltered.map((e) => ({ ...e })),
