@@ -120,7 +120,7 @@ test('patchOtaRetryFile patches xiaozhi-esp32/main/ota.cc on disk idempotently',
   }
 });
 
-test('build-stackchan-firmware.yml OTA retry step stays in sync with patch-firmware-ota-retry.mjs without L3 keywords', () => {
+test('build-stackchan-firmware.yml OTA retry step delegates to patch-firmware-ota-retry.mjs without L3 keywords', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const wfPath = path.resolve(testDir, '../../../.github/workflows/build-stackchan-firmware.yml');
   const wfText = fs.readFileSync(wfPath, 'utf8');
@@ -130,27 +130,12 @@ test('build-stackchan-firmware.yml OTA retry step stays in sync with patch-firmw
   const nextStep = wfText.indexOf('\n      - name:', stepStart + 1);
   const stepBlock = nextStep >= 0 ? wfText.slice(stepStart, nextStep) : wfText.slice(stepStart);
 
-  assert.ok(stepBlock.includes('#include <esp_netif.h>'));
-  assert.ok(stepBlock.includes('#include <sys/socket.h>'));
-  assert.ok(stepBlock.includes(OTA_LAN_SUBNET_MARKER));
-  assert.ok(stepBlock.includes('unsigned int val = 0;'));
-  assert.ok(stepBlock.includes('esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")'));
-  assert.ok(stepBlock.includes('O_NONBLOCK'));
-  assert.ok(stepBlock.includes('SO_ERROR'));
-  assert.ok(stepBlock.includes('lan_http->SetTimeout(2500);'));
-  assert.ok(stepBlock.includes('Skipping cached LAN OTA URL'));
+  assert.match(stepBlock, /ENABLE_OTA_AUTO_RETRY:\s*\$\{\{\s*github\.event\.inputs\.enable_ota_auto_retry\s*\}\}/);
+  assert.ok(
+    stepBlock.includes('node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-ota-retry.mjs" /tmp/stackchan/firmware'),
+    'workflow must delegate to SSOT patch-firmware-ota-retry.mjs',
+  );
   assert.equal(stepBlock.includes('secrets.'), false);
   assert.equal(stepBlock.includes('permissions:'), false);
   assert.equal(stepBlock.includes('pull_request_target'), false);
-
-  // Verify workflow replacement C++ block matches patch-firmware-ota-retry.mjs line-for-line (ignoring YAML indentation)
-  const jsPatched = patchOtaRetrySource(UPSTREAM_OTA_CC).source;
-  const norm = (s) => s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const pyMatch = stepBlock.match(/replacement = '''([\s\S]*?)'''\r?\n/);
-  assert.ok(pyMatch, 'Expected replacement block in workflow Python');
-  const wfCppLines = norm(pyMatch[1]);
-  const jsStart = jsPatched.indexOf('/* STACKCHAN_AUTO_LAN_OTA_RETRY_PATCHED');
-  const jsEnd = jsPatched.indexOf('cJSON *root = cJSON_Parse', jsStart);
-  const jsCppLines = norm(jsPatched.slice(jsStart, jsEnd));
-  assert.deepEqual(wfCppLines, jsCppLines, 'Workflow C++ block must match patch-firmware-ota-retry.mjs line-for-line');
 });

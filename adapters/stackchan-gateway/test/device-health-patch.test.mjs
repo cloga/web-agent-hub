@@ -156,21 +156,20 @@ test('patchDeviceHealthFiles patches xiaozhi-esp32 board.cc and wifi_board.cc on
   }
 });
 
-test('build-stackchan-firmware.yml wires enable_device_health and STACKCHAN_DEVICE_HEALTH_PATCHED without L3 keywords', () => {
+test('build-stackchan-firmware.yml wires enable_device_health and invokes patch-firmware-device-health.mjs without L3 keywords', () => {
   const testDir = path.dirname(fileURLToPath(import.meta.url));
   const wfPath = path.resolve(testDir, '../../../.github/workflows/build-stackchan-firmware.yml');
   const wf = fs.readFileSync(wfPath, 'utf8');
   assert.match(wf, /enable_device_health:/);
   assert.match(wf, /ENABLE_DEVICE_HEALTH:\s*\$\{\{\s*github\.event\.inputs\.enable_device_health\s*\}\}/);
-  assert.ok(wf.includes(DEVICE_HEALTH_MARKER));
-  assert.ok(wf.includes('xiaozhi-esp32/main/boards/common/board.cc'));
-  assert.ok(wf.includes('xiaozhi-esp32/main/boards/common/wifi_board.cc'));
-  assert.ok(wf.includes('ESP_RST_BROWNOUT'));
-  assert.ok(wf.includes('cJSON_AddNumberToObject(network, "rssi", rssi)'));
   const stepStart = wf.indexOf('- name: Apply optional device health telemetry patch');
   const stepEnd = wf.indexOf('- name: Write sdkconfig.defaults.local', stepStart);
   assert.ok(stepStart > 0 && stepEnd > stepStart, 'device health patch step must precede sdkconfig step');
   const stepBody = wf.slice(stepStart, stepEnd);
+  assert.ok(
+    stepBody.includes('node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-device-health.mjs" /tmp/stackchan/firmware'),
+    'workflow must delegate to SSOT patch-firmware-device-health.mjs',
+  );
   assert.equal(stepBody.includes('permissions:'), false);
   assert.equal(stepBody.includes('secrets.'), false);
   assert.equal(stepBody.includes('pull_request_target'), false);
