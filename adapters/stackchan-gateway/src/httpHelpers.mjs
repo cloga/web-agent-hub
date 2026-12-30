@@ -636,6 +636,7 @@ export function createGatewayHttpHandler({
   asrTelemetry = null,
   e2eTelemetry = null,
   cameraStream = null,
+  doaControl = null,
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
@@ -728,17 +729,17 @@ export function createGatewayHttpHandler({
           const hw = await homework.handleHttpControl(method, pathname, body);
           if (hw?.handled) return sendJson(res, hw.result?.ok === false ? 400 : 200, hw.result);
         }
+        if (pathname === '/control/doa' && doaControl?.handleHttpControl) {
+          const doaRes = await doaControl.handleHttpControl(method, reqUrl, method === 'POST' ? await readJsonBody(req) : undefined);
+          if (doaRes?.handled) return sendJson(res, doaRes.result?.ok === false ? 400 : 200, doaRes.result);
+        }
         if (method === 'GET' && pathname === '/control/telemetry/asr') {
           const limit = Number(reqUrl.searchParams.get('limit') || 50);
-          return sendJson(res, 200, asrTelemetry
-            ? { ok: true, summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(limit) }
-            : { ok: true, summary: null, recent: [] });
+          return sendJson(res, 200, asrTelemetry ? { ok: true, summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(limit) } : { ok: true, summary: null, recent: [] });
         }
         if (method === 'GET' && pathname === '/control/telemetry/e2e') {
           const limit = Number(reqUrl.searchParams.get('limit') || 50);
-          return sendJson(res, 200, e2eTelemetry
-            ? { ok: true, summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(limit) }
-            : { ok: true, summary: null, recent: [] });
+          return sendJson(res, 200, e2eTelemetry ? { ok: true, summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(limit) } : { ok: true, summary: null, recent: [] });
         }
         if (method === 'GET' && pathname === '/control/voiceprints') {
           const info = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : {};

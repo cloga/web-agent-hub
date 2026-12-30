@@ -10,7 +10,9 @@ import {
 } from './werewolfBridge.mjs';
 import { createCameraStreamHub } from './cameraStream.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
-import { createSpeakerGazeController } from './speakerGaze.mjs';
+import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
+import { createDoaTelemetryStore } from './doaTelemetry.mjs';
+import { createDoaControlHandler } from './doaControl.mjs';
 import { createDeviceHealthSampler } from './deviceHealth.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
@@ -63,7 +65,7 @@ export function createGatewayDeviceSession({
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
     lastDiagnostics, telemetry, stopVoiceTurn,
-    playback, listenMode, ambientGate,
+    playback, listenMode, ambientGate, turnTrace,
     uplink, getTtsProvider, networkAlert, speakDirect,
   } = audioRuntime;
   const {
@@ -106,14 +108,40 @@ export function createGatewayDeviceSession({
     stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger,
   });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : env.STACKCHAN_VISUAL_GAZE === 'true';
+  const explicitGazeArbitration = normalizeGazeArbitrationMode(options.gazeArbitration ?? options.gazeArbitrationMode ?? env.STACKCHAN_GAZE_ARBITRATION);
+  const doaLeadDelayMs = options.doaVisualLeadDelayMs !== undefined ? Math.max(0, Number(options.doaVisualLeadDelayMs) || 0) : 150;
+  let runtimeArbitrationChanged = false;
   const speakerGaze = createSpeakerGazeController({
     moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), setCameraStream: hardwareCtrl.setCameraStream,
     isCameraStreaming: () => cameraStream.getState().streaming, waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
     enabled: options.autoGaze ?? (env.STACKCHAN_AUTO_GAZE !== 'false'),
     visualTrackingEnabled: options.visualGazeTracking ?? (env.STACKCHAN_VISUAL_GAZE !== 'false'),
+    arbitrationMode: explicitGazeArbitration,
+    ...(options.doaVisualMinDeltaDeg !== undefined ? { doaVisualMinDeltaDeg: options.doaVisualMinDeltaDeg } : {}),
     defaultPitch: options.gazePitch ?? env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? env.STACKCHAN_GAZE_IDLE_PITCH, logger,
   });
   hardwareCtrl.setGazeController(speakerGaze);
+  const doaTelemetry = options.doaTelemetry || createDoaTelemetryStore({
+    ...(options.doaTelemetryMaxSamples !== undefined ? { maxSamplesPerDevice: options.doaTelemetryMaxSamples } : {}),
+    ...(options.doaProbeTimeoutMs !== undefined ? { probeTimeoutMs: options.doaProbeTimeoutMs } : {}),
+    logger,
+  });
+  const doaControl = createDoaControlHandler({
+    devices,
+    hardwareCtrl,
+    speakerGaze,
+    doaTelemetry,
+    turnTrace,
+    listenMode,
+    selectTargetDevices,
+    onArbitrationModeChange: () => { runtimeArbitrationChanged = true; },
+  });
+  const shouldTriggerVisualOnListen = () => {
+    const mode = speakerGaze.getArbitrationMode();
+    if (mode === 'doa_only') return false;
+    if (options.visualGazeTracking === false && !runtimeArbitrationChanged) return false;
+    return autoVisualGaze || Boolean(explicitGazeArbitration) || runtimeArbitrationChanged;
+  };
 
   const { getVolume } = hardwareCtrl;
   const moveHead = (args = {}) => (selectTargetDevices(args?.deviceId).length > 0 || args?.__drainForwarded || typeof options.forwardToDraining !== 'function'
@@ -364,7 +392,9 @@ export function createGatewayDeviceSession({
       if (device.mcpSupported) {
         hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort }));
         hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device);
-        void hardwareCtrl.discoverMcpTools?.(device).catch?.(() => {});
+        void Promise.resolve(hardwareCtrl.discoverMcpTools?.(device))
+          .then(() => doaTelemetry.probeDeviceOnHello(device, { hardwareCtrl, speakerGaze }))
+          .catch(() => {});
         cameraStream.syncConnectedDevice(device); healthSampler.scheduleOnHello(device);
       }
       if (networkAlert.getState().alertActive) networkAlert.onDeviceConnected(device);
@@ -402,8 +432,14 @@ export function createGatewayDeviceSession({
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
       device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true;
       lastDiagnostics.peakVadRms = null;
+      speakerGaze.beginTurn(device.id);
       hardwareCtrl.setFeedbackState(device, 'listening');
-      if (autoVisualGaze && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) void speakerGaze.trackSpeakerVisually(device);
+      if (shouldTriggerVisualOnListen() && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) {
+        speakerGaze.scheduleTurnVisualTrack(device, {
+          delayMs: doaLeadDelayMs,
+          shouldStillRun: () => device.listening && !werewolf.isActive() && !homework.isActive(),
+        });
+      }
       if (captureCameraOnListen && supportsStackChanFrames(device)) device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
       startDeviceAsr(device);
       if (continuous) startAutoVad(device);
@@ -534,7 +570,7 @@ export function createGatewayDeviceSession({
       });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
       hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
-      speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
+      speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (current) {
@@ -563,7 +599,7 @@ export function createGatewayDeviceSession({
   }
 
   return {
-    hardwareCtrl, healthSampler, cameraStream, speakerGaze,
+    hardwareCtrl, healthSampler, cameraStream, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
     homework, musicPlayer, neteaseMusic,

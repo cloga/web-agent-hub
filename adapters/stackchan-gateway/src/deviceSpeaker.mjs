@@ -4,6 +4,7 @@ import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from '
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
+import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createDeviceRebootHardware, DEVICE_REBOOT_TOOL } from './deviceReboot.mjs';
 export { formatUnhandledMcpError };
@@ -354,7 +355,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
           moved = true;
         }
         if (moved && !fromGaze) {
-          gazeCtrl?.setTarget?.(dev.id, { ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}) });
+          gazeCtrl?.setTarget?.(dev.id, { ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}), source: 'manual' });
         }
       }
       return { ok: true, deviceCount: syncedDevices, ...(hasYaw ? { yaw: safeYaw } : {}), ...(hasPitch ? { pitch: safePitch } : {}), speed: safeSpeed };
@@ -405,6 +406,8 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       return Boolean(device?.mcpTools instanceof Set && device.mcpTools.has(toolName));
     },
     getDeviceStatus,
+    getDoaStatus: (device, opts = {}) => fetchDeviceDoaStatus({ mcpClient, device, ...opts }),
+    setDoaTracking: (device, params = {}) => applyDeviceDoaTracking({ mcpClient, device, ...params }),
     setScreenBrightness,
     getRememberedBrightness,
     rememberScreenOffForWake,

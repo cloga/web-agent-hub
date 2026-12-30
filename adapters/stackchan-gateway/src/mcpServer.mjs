@@ -174,6 +174,38 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'robot.doa_status',
+    description: 'Get dual-mic DOA telemetry, gaze arbitration mode, summary accuracy/false-trigger metrics, and recent samples.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', description: 'Optional target StackChan deviceId.' },
+        probe: { type: 'boolean', description: 'Trigger a live self.robot.get_doa_status probe before returning.' },
+        limit: { type: 'number', description: 'Maximum recent samples to return (default 50).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'robot.doa_control',
+    description: 'Configure firmware dual-mic DOA tracking (enabled, invert, cooldownMs), switch gaze arbitrationMode (doa_then_visual, doa_only, visual_only), mark ground truth (left, center, right, tv_noise, family_chat), or reset telemetry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string', description: 'Optional target StackChan deviceId.' },
+        action: { type: 'string', description: 'Optional action: mark, reset, or probe.' },
+        groundTruth: { type: 'string', description: 'Ground-truth label for action=mark: left, center, right, tv_noise, or family_chat.' },
+        note: { type: 'string', description: 'Optional ephemeral operator note (not persisted to trace).' },
+        arbitrationMode: { type: 'string', description: 'Gaze arbitration mode: doa_then_visual, doa_only, or visual_only.' },
+        syncDeviceDoa: { type: 'boolean', description: 'Whether arbitrationMode change syncs firmware DOA enabled state (default true).' },
+        enabled: { type: 'boolean', description: 'Enable or disable firmware dual-mic DOA tracking.' },
+        invert: { type: 'boolean', description: 'Invert firmware DOA left/right polarity.' },
+        cooldownMs: { type: 'number', description: 'Firmware DOA turn cooldown in milliseconds (300-30000).' },
+      },
+      additionalProperties: false,
+    },
+  },
 ]);
 
 export function createHttpControlClient({
@@ -242,6 +274,15 @@ export function createHttpControlClient({
         ? request('GET', '/control/music')
         : request('POST', '/control/music', args)
     ),
+    doaStatus: ({ deviceId = '', probe = false, limit } = {}) => {
+      const params = new URLSearchParams();
+      if (deviceId) params.set('deviceId', String(deviceId));
+      if (probe) params.set('probe', '1');
+      if (limit !== undefined && Number.isFinite(Number(limit))) params.set('limit', String(Math.floor(Number(limit))));
+      const qs = params.toString();
+      return request('GET', `/control/doa${qs ? `?${qs}` : ''}`);
+    },
+    doaControl: (args = {}) => request('POST', '/control/doa', args),
   };
 }
 
@@ -292,6 +333,10 @@ export function createStackChanMcpServer({
         return client.homeworkControl(args);
       case 'music_control':
         return client.musicControl(args);
+      case 'robot.doa_status':
+        return client.doaStatus(args);
+      case 'robot.doa_control':
+        return client.doaControl(args);
       default:
         return null;
     }
