@@ -6,6 +6,7 @@ const { EVENT_TYPES, ROLES, buildEnvelope, memberGroup, sanitizeId } = require('
 const { isInteractiveSuperMasterSession } = require('./superMaster');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { createHumanDecision, recordHumanDecisionWake, resolveHumanDecision } = require('./humanDecisions');
+const { registerChiefHandoffCallback } = require('./chiefHandoffCallback');
 
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
@@ -169,6 +170,15 @@ async function dispatchChiefHandoffToChief(store, {
       await store.updateSession(sourceSessionId, {
         chiefHandoffs: appendHandoffReceipt(sourceSession.chiefHandoffs, receipt),
       }).catch(() => {});
+    }
+    if (scope === 'action' && resolvedTurnId) {
+      await registerChiefHandoffCallback(store, targetChiefSessionId, {
+        turnId: resolvedTurnId,
+        sourceSessionId,
+        memberId: member.memberId,
+        summary,
+        scope,
+      });
     }
   }
 
