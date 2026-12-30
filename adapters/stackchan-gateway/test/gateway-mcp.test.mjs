@@ -843,10 +843,8 @@ test('Companion Stage: serves strict-CSP /stage assets, syncs WS clients via MCP
     return mcpResponses[mcpResponses.length - 1];
   };
 
-  // Verify 13 MCP tools are registered
   const listRes = await rpc({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-  assert.equal(listRes.result.tools.length, 14);
-  assert.equal(MCP_TOOLS.length, 13);
+  assert.deepEqual(listRes.result.tools, MCP_TOOLS);
 
   // 4. MCP robot.stage_show -> video state broadcast
   stageClient.textMessages.length = 0;
