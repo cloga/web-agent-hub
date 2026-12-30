@@ -1,4 +1,5 @@
 import { renderStageHomeworkCss, renderStageHomeworkJs } from './stageHomeworkFragment.mjs';
+import { getStageWifiBadge, renderStageWifiBadge } from './stageWifiBadge.mjs';
 
 export const STAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http: data:; media-src 'self' https: http:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
@@ -20,7 +21,13 @@ export function renderStageHtml() {
 <body>
   <div id="stage-root" class="stage-shell">
     <header class="stage-topbar">
-      <div class="topbar-left"><span id="conn-dot" class="conn-dot"></span><span id="conn-label" class="conn-label">连接中...</span></div>
+      <div class="topbar-left">
+        <div class="wifi-badge" title="StackChan · Wi-Fi">
+          <span id="conn-dot" class="conn-dot" aria-hidden="true"></span><span id="conn-label" class="conn-label" role="status">连接中...</span>
+          <span id="wifi-bars" class="wifi-bars" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></span>
+          <span id="wifi-rssi" class="wifi-rssi"></span>
+        </div>
+      </div>
       <div class="topbar-right"><button id="camera-btn" class="topbar-btn" type="button">摄像头</button><span id="session-badge" class="pill-badge hidden"></span><span id="mode-badge" class="pill-badge">待机</span></div>
     </header>
     <main id="stage-main" class="stage-main"></main>
@@ -67,6 +74,19 @@ html, body {
   border-radius: var(--radius); gap: 8px 12px;
 }
 .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.wifi-badge { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
+.wifi-badge .conn-dot { width: 6px; height: 6px; }
+.wifi-bars:not([hidden]) { display: inline-flex; align-items: end; gap: 2px; }
+.wifi-bars i { width: 2px; height: 3px; border-radius: 1px; background: currentColor; opacity: .25; }
+.wifi-bars i:nth-child(2) { height: 5px; }
+.wifi-bars i:nth-child(3) { height: 7px; }
+.wifi-bars i:nth-child(4) { height: 9px; }
+.wifi-bars:is([data-bars="1"], [data-bars="2"], [data-bars="3"], [data-bars="4"]) i:nth-child(1),
+.wifi-bars:is([data-bars="2"], [data-bars="3"], [data-bars="4"]) i:nth-child(2),
+.wifi-bars:is([data-bars="3"], [data-bars="4"]) i:nth-child(3),
+.wifi-bars[data-bars="4"] i:nth-child(4) { opacity: 1; }
+.wifi-rssi { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wifi-rssi:empty { display: none; }
 .topbar-btn {
   min-height: 32px; padding: 4px 12px; border-radius: 999px;
   border: 1px solid var(--border); background: rgba(15, 23, 42, 0.85);
@@ -229,6 +249,7 @@ export function renderStageJs() {
   'use strict';
   const $ = (id) => document.getElementById(id);
   const connDot = $('conn-dot'), connLabel = $('conn-label'), sessionBadge = $('session-badge');
+  const wifiBars = $('wifi-bars'), wifiRssi = $('wifi-rssi');
   const cameraBtn = $('camera-btn'), modeBadge = $('mode-badge'), stageMain = $('stage-main'), subtitleBar = $('subtitle-bar');
   const subtitleAuthor = $('subtitle-author'), subtitleText = $('subtitle-text');
   const unlockOverlay = $('unlock-overlay'), unlockBtn = $('unlock-btn');
@@ -256,9 +277,13 @@ export function renderStageJs() {
   }
 
   function setConnState(status, label) {
-    connDot.className = 'conn-dot' + (status ? ' ' + status : '');
-    connLabel.textContent = label;
+    const cls = 'conn-dot' + (status ? ' ' + status : '');
+    if (connDot.className !== cls) connDot.className = cls;
+    if (connLabel.textContent !== label) connLabel.textContent = label;
   }
+
+  ${getStageWifiBadge.toString()}
+  ${renderStageWifiBadge.toString()}
 
   function getIdleHintText() {
     const hw = currentState.hardware || {};
@@ -269,18 +294,18 @@ export function renderStageJs() {
   }
 
   function renderConnStatus() {
+    const badge = renderStageWifiBadge(wifiBars, wifiRssi, wsConnected ? currentState.hardware : undefined);
     if (!wsConnected) {
       if (everOpened) setConnState('disconnected', '网关重连中...');
       else if (connectFailed) setConnState('disconnected', '网关未连接（需鉴权或离线）');
       else setConnState('', '网关连接中...');
     } else {
-      const hw = currentState.hardware || {};
-      if (hw.connected === true) setConnState('connected', '小机器人已连接');
-      else if (hw.reachable === true) setConnState('connected', '小机器人待机');
-      else if (hw.reachable === false) setConnState('offline', '小机器人已关机');
-      else setConnState('connected', '网关已连接 · 等待小机器人');
+      setConnState(badge.state === 'online' ? 'connected' : badge.state === 'offline' ? 'disconnected' : '', badge.label);
     }
-    if (idleHintEl) idleHintEl.textContent = getIdleHintText();
+    if (idleHintEl) {
+      const hint = getIdleHintText();
+      if (idleHintEl.textContent !== hint) idleHintEl.textContent = hint;
+    }
   }
 
   function formatSessionLabel(session) {
@@ -289,6 +314,7 @@ export function renderStageJs() {
   }
 
   function updateClock() {
+    if (wsConnected) renderConnStatus();
     if (hwTimerEl && currentState.kind === 'homework' && currentState.homework) {
       hwTimerEl.textContent = formatHomeworkClock(currentState.homework);
     }
@@ -531,6 +557,13 @@ export function renderStageJs() {
     return bar;
   }
 
+  function getWerewolfOfflineNotice() {
+    const ww = currentState.werewolf;
+    return ww?.isHumanTurn && ww.phase !== 'finished' && (ww.offlineNotice || currentState.hardware?.connected !== true)
+      ? (ww.offlineNotice || '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）')
+      : '';
+  }
+
   function renderWerewolf() {
     const ww = currentState.werewolf;
     if (!ww) return renderIdle();
@@ -559,9 +592,7 @@ export function renderStageJs() {
     });
     wrap.appendChild(grid);
 
-    const offlineNotice = ww.isHumanTurn && ww.phase !== 'finished' && (ww.offlineNotice || currentState.hardware?.connected !== true)
-      ? (ww.offlineNotice || '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）')
-      : '';
+    const offlineNotice = getWerewolfOfflineNotice();
     if (offlineNotice) wrap.appendChild(el('div', 'werewolf-offline-banner', offlineNotice));
 
     const actionBar = buildHumanActionBar(ww);
@@ -610,11 +641,12 @@ ${renderStageHomeworkJs()}
       if (sameCamera) { renderTopbar(); updateCameraHud(); renderSubtitleBar(); }
       else renderMain();
     } else if (msg.type === 'stage.hardware') {
+      const offlineNotice = getWerewolfOfflineNotice();
       if (msg.state) currentState = msg.state;
       else if (msg.hardware) currentState.hardware = msg.hardware;
       renderConnStatus();
       updateCameraHud();
-      if (currentState.kind === 'werewolf') renderMain();
+      if (currentState.kind === 'werewolf' && offlineNotice !== getWerewolfOfflineNotice()) renderMain();
     } else if (msg.type === 'stage.camera') {
       if (msg.state) currentState = msg.state;
       else if (msg.camera) currentState.camera = msg.camera;
@@ -662,6 +694,7 @@ ${renderStageHomeworkJs()}
       ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') handleMessage(ev.data); });
       ws.addEventListener('close', () => {
         wsConnected = false;
+        currentState.hardware = {};
         if (!everOpened) connectFailed = true;
         if (currentState.kind === 'camera') {
           cameraNeedsReconnect = true;

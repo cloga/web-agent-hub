@@ -71,6 +71,23 @@ export function createGatewayDeviceSession({
     startDeviceAsr, startAutoVad, pushUplinkAudio,
   } = uplink;
 
+  let lastStageDeviceId = '';
+  let lastStageDisconnect = '';
+  function updateStageHardware(health = deviceHealth.getSnapshot(), { reachable = lanPresence.getState().hardwareReachable } = {}) {
+    const preserved = options.getPreservedDevices?.() || [];
+    const connected = devices.size > 0 || preserved.length > 0;
+    const wifiId = health?.wifiDeviceId;
+    const hasSignal = wifiId && (devices.has(wifiId) || preserved.some((device) => device?.id === wifiId)
+      || (!connected && wifiId === lastStageDeviceId));
+    stage.updateHardwareStatus?.({
+      connected, reachable, lastSeenAt: getLastHardwareSeenAt(),
+      connectionState: connected ? 'online' : lastStageDisconnect,
+      wifiRssi: hasSignal ? health.wifiRssi : null,
+      wifiSignal: hasSignal ? health.wifiSignal : '',
+      wifiUpdatedAt: hasSignal ? health.wifiUpdatedAt : '',
+    });
+  }
+
   const visionBase = cleanPublicBaseUrl || lanUrl;
   const visionUrl = visionBase ? `${visionBase.replace(/\/+$/, '')}/vision/explain` : '';
   const persistedVolume = typeof sessionRouter.getVolume === 'function' ? sessionRouter.getVolume() : null;
@@ -80,7 +97,8 @@ export function createGatewayDeviceSession({
   });
   const healthSampler = createDeviceHealthSampler({
     deviceHealth, getDeviceStatus: hardwareCtrl.getDeviceStatus, devices,
-    initialDelayMs: options.healthProbeInitialDelayMs, intervalMs: options.healthProbeIntervalMs, logger,
+    initialDelayMs: options.healthProbeInitialDelayMs, intervalMs: options.healthProbeIntervalMs,
+    onSample: updateStageHardware, logger,
   });
   const cameraStream = createCameraStreamHub({
     visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount,
@@ -463,11 +481,13 @@ export function createGatewayDeviceSession({
       lastSeenAt: new Date().toISOString(),
     };
     devices.set(id, device);
-    deviceHealth.recordConnect?.({ deviceId: id });
+    lastStageDeviceId = id;
+    lastStageDisconnect = '';
+    const health = deviceHealth.recordConnect?.({ deviceId: id });
     setLastHardwareSeenAt(device.lastSeenAt);
     lanPresence.recordHardwareIp(resolveClientRemoteAddress(conn.req));
     deviceHealth.resetLanPing?.();
-    stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: device.lastSeenAt });
+    updateStageHardware(health);
     clearStaleWerewolfUi();
     conn.on('text', (text) => handleDeviceText(device, text));
     conn.on('binary', (buf) => handleDeviceBinary(device, buf));
@@ -482,7 +502,9 @@ export function createGatewayDeviceSession({
     conn.on('close', (ev = {}) => {
       telemetry.disconnects += 1;
       device.pendingReboot = null;
-      healthSampler.clearDevice(device);
+      const current = devices.get(id) === device;
+      const isSleep = Boolean(device.sleepTransition);
+      if (current) healthSampler.clearDevice(device);
       const closeCode = ev?.code ?? null;
       const closeReason = ev?.reason || '';
       const closeInitiator = String(ev?.initiator || conn.closeInitiator || '').trim() || 'unknown';
@@ -502,22 +524,24 @@ export function createGatewayDeviceSession({
         || closeInitiator === 'remote_eof';
       if (isAbnormalClose) logger.warn?.(closeLine);
       else logger.info?.(closeLine);
-      deviceHealth.recordDisconnect({
+      const snapshot = deviceHealth.recordDisconnect({
         deviceId: id,
         code: closeCode,
         reason: closeReason,
         initiator: closeInitiator === 'unknown' ? '' : closeInitiator,
         errorCode: closeErrorCode,
-        isSleep: Boolean(device.sleepTransition),
+        isSleep,
       });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
       hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); visionBuffer.cancelWaiters?.(id);
       speakerGaze.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
-      if (devices.get(id) === device) {
+      if (current) {
         devices.delete(id);
-        stage.updateHardwareStatus?.({ connected: devices.size > 0, reachable: lanPresence.getState().hardwareReachable, lastSeenAt: getLastHardwareSeenAt() });
+        lastStageDeviceId = id;
+        lastStageDisconnect = isSleep ? 'offline' : closeCode !== 1000 ? 'reconnecting' : '';
+        updateStageHardware(snapshot);
         if (devices.size === 0 && werewolf.isActive()) {
           const wwState = werewolf.getState();
           if (wwState?.isHumanTurn && wwState.phase !== 'finished') {
@@ -545,6 +569,6 @@ export function createGatewayDeviceSession({
     homework, musicPlayer, neteaseMusic,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
-    handleDeviceText, handleDeviceBinary, handleWsConnection,
+    handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,
   };
 }

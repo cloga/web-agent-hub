@@ -129,6 +129,14 @@ Open `http://<host>:18790/stage` on a tablet, phone, or monitor to pair StackCha
 - **MCP Tools**: `robot.stage_show`, `robot.stage_control`.
 - **Voice Commands** (intercepted locally, never forwarded to Hub): `暂停视频`, `继续播放`, `关闭视频`.
 
+### Wi-Fi and audio connection badge
+
+The robot's top-right badge is enabled by default (`enable_wifi_badge` in **Build StackChan Firmware**). Green means Wi-Fi and the audio channel are ready, amber means Wi-Fi is connected but the audio channel is not ready, and red means Wi-Fi is disconnected. Signal bars are 4/3/2/1 at −55/−65/−75/−85 dBm or better, and 0 below −85 dBm or without a signal. At idle the badge fits the active font and keeps the offline or reconnecting text visible even alongside the network alert bubble. Voice activity and ordinary online avatar bubbles reduce it to the dot and bars; sleep, photo preview, or the Werewolf HUD hide it entirely. The badge reads the local radio on state changes and otherwise at most every 15 seconds, with no network requests or audio protocol changes.
+
+The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnects from robot reconnects. It uses existing OTA/idle health samples and the existing LAN presence result; it hides signal after five minutes, when the robot is offline, or when reachability during a reconnect is unconfirmed. A fresh signal category without dBm is shown as approximate bars.
+
+**Live verification (authorized test robot only):** Build a non-publishing firmware artifact (`publish_release=false`), then record its firmware manifest and the gateway revision on the paired test robot and Stage. Within 10 minutes, disconnect Wi-Fi, restore Wi-Fi, then interrupt only the audio WebSocket on the test gateway. Verify red → amber → green as appropriate, readable idle RSSI and connection text (including with the default network alert), compact listening/thinking/speaking, and hide/restore for sleep, photo preview and Werewolf HUD. Compare a voice turn before/after on the same setup. On the real paired `/stage`, use desktop and a 360px viewport: within seven minutes, observe dBm from an existing health sample, keep the robot idle-sampler-ineligible (e.g. active listening) for just over five minutes to check expiry, then check reconnect/offline and recovery. Verify there is no horizontal overflow and that subtitles, Werewolf and Homework views still work. Record firmware/gateway revisions and observed outcomes; a build artifact or mocked Stage test is not a hardware or deployment receipt.
+
 ## MCP Tools (`npm run mcp` / `node src/index.mjs --mcp`)
 
 | Tool | Description |

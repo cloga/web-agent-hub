@@ -261,7 +261,7 @@ test('createDeviceHealthStore persists OTA, MCP status, and WS disconnects acros
   }
 });
 
-test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, and WS disconnect reasons into diagnostics.hardwareHealth', async () => {
+test('gateway projects existing OTA, MCP health and WS disconnects to diagnostics and Stage', async () => {
   const gw = createStackChanGateway({
     port: 0,
     lanPresenceProbe: false,
@@ -271,6 +271,7 @@ test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, 
     logger: { info() {}, warn() {}, error() {}, log() {}, debug() {} },
   });
   const addr = await gw.start();
+  const stage = await connectWsClient({ port: addr.port, path: '/stage/ws' });
   try {
     // 1. POST /xiaozhi/ota/ with Board::GetSystemInfoJson() including RSSI, battery, esp_reset_reason
     const otaBody = JSON.stringify({
@@ -311,6 +312,9 @@ test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, 
 
     // 2. Connect WS with MCP support and answer self.get_device_status -> live snapshot updates RSSI/battery/uptime
     const dev = await connectWsClient({ port: addr.port, path: '/ws?deviceId=dc:b4:d9:77:28:7c' });
+    const stageOta = await stage.waitForJson((msg) => msg.type === 'stage.hardware' && msg.hardware.wifiRssi === -78);
+    assert.equal(stageOta.hardware.connectionState, 'online');
+    assert.equal(stageOta.hardware.wifiUpdatedAt, afterOta.wifiUpdatedAt);
     dev.sendJson({
       type: 'hello',
       version: 1,
@@ -339,7 +343,7 @@ test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, 
         },
       },
     });
-    await new Promise((r) => setTimeout(r, 40));
+    const stageMcp = await stage.waitForJson((msg) => msg.type === 'stage.hardware' && msg.hardware.wifiRssi === -54);
     const afterMcp = gw.getDiagnostics().hardwareHealth;
     assert.equal(afterMcp.wifiRssi, -54);
     assert.equal(afterMcp.batteryLevel, 82);
@@ -347,13 +351,15 @@ test('gateway captures OTA POST telemetry, MCP self.get_device_status on hello, 
     assert.equal(afterMcp.resetReason, 'poweron');
     assert.equal(afterMcp.uptimeS, 120);
     assert.equal(afterMcp.diagnosis.code, 'healthy');
+    assert.equal(stageMcp.hardware.wifiUpdatedAt, afterMcp.wifiUpdatedAt);
 
     // 3. Abrupt TCP drop without close frame -> counted as abnormalDisconnects
     dev.socket.destroy();
-    await new Promise((r) => setTimeout(r, 40));
+    await stage.waitForJson((msg) => msg.type === 'stage.hardware' && msg.hardware.connectionState === 'reconnecting');
     const afterDrop = gw.getDiagnostics().hardwareHealth;
     assert.equal(afterDrop.counts24h.abnormalDisconnects, 1);
   } finally {
+    stage.socket.destroy();
     await gw.stop();
   }
 });

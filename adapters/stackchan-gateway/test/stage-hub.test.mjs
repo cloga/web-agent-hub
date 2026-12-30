@@ -533,11 +533,9 @@ describe('stagePage CSP and static guarantees', () => {
     await inFlight;
     assert.deepEqual(presenceEvents, [true, false, true, false]);
 
-    // Stage frontend includes honest offline/standby/connected labels, CSS offline dot, and LAN cookie refresh on reconnect
+    // Stage differentiates the device and gateway connections and refreshes the LAN cookie on reconnect.
     const js = renderStageJs();
-    assert.equal(js.includes('小机器人已关机'), true);
-    assert.equal(js.includes('小机器人待机'), true);
-    assert.equal(js.includes('小机器人已连接'), true);
+    assert.equal(js.includes('网关重连中'), true);
     assert.equal(js.includes('stage.hardware'), true);
     assert.equal(js.includes("fetch('/stage', { credentials: 'same-origin', cache: 'no-store' })"), true);
     assert.equal(renderStageCss().includes('.conn-dot.offline'), true);
@@ -619,7 +617,7 @@ describe('stagePage CSP and static guarantees', () => {
     hub.close();
   });
 
-  it('renders strict-CSP homework stage CSS and JS with live timer, posture trend, and control actions', async () => {
+  it('renders safe hardware updates, homework timers and controls, and the Werewolf offline notice', async () => {
     const html = renderStageHtml();
     const css = renderStageCss();
     const js = renderStageJs();
@@ -664,7 +662,6 @@ describe('stagePage CSP and static guarantees', () => {
       assert.equal(js.includes(token), true, `Expected JS to include ${token}`);
     }
 
-    // Behavioral execution inside a lightweight DOM mock to verify live rendering & button controls
     class MockClassList {
       constructor(node) { this.node = node; }
       add(...cls) {
@@ -693,7 +690,7 @@ describe('stagePage CSP and static guarantees', () => {
         this.title = '';
         this.type = '';
         this.children = [];
-        this.attrs = {};
+        this.attrs = {}; this.dataset = {};
         this.listeners = {};
         this.classList = new MockClassList(this);
       }
@@ -707,7 +704,7 @@ describe('stagePage CSP and static guarantees', () => {
     }
     const byId = {};
     for (const id of [
-      'conn-dot', 'conn-label', 'session-badge', 'camera-btn', 'mode-badge',
+      'conn-dot', 'conn-label', 'wifi-bars', 'wifi-rssi', 'session-badge', 'camera-btn', 'mode-badge',
       'stage-main', 'subtitle-bar', 'subtitle-author', 'subtitle-text', 'unlock-overlay', 'unlock-btn',
     ]) {
       byId[id] = new MockNode('div');
@@ -742,7 +739,7 @@ describe('stagePage CSP and static guarantees', () => {
       mockWindow, mockDocument, MockWebSocket, URLSearchParams,
     );
     await new Promise((r) => setImmediate(r));
-    assert.ok(wsInstance, 'WebSocket client should connect');
+    assert.ok(wsInstance, 'WebSocket client should connect'); wsInstance.emit('open');
 
     const findNodes = (root, pred, out = []) => {
       if (pred(root)) out.push(root);
@@ -750,7 +747,6 @@ describe('stagePage CSP and static guarantees', () => {
       return out;
     };
 
-    // Deliver a focus homework snapshot with 15 posture items -> capped at 12 dots, live clock, 4 focus buttons
     const focusEndsAt = Date.now() + 125_000;
     wsInstance.emit('message', {
       data: JSON.stringify({
@@ -782,6 +778,8 @@ describe('stagePage CSP and static guarantees', () => {
     assert.equal(byId['mode-badge'].textContent, '陪写作业');
     assert.equal(byId['subtitle-bar'].className.includes('hidden'), false);
     assert.equal(byId['subtitle-text'].textContent, '试试先画线段图');
+    wsInstance.emit('message', { data: JSON.stringify({ type: 'stage.hardware', hardware: { connected: true, wifiRssi: -65, wifiUpdatedAt: new Date().toISOString() } }) });
+    assert.deepEqual([byId['wifi-rssi'].textContent, byId['wifi-bars'].dataset.bars, byId['subtitle-text'].textContent], ['−65 dBm', '3', '试试先画线段图']);
 
     const dots = findNodes(byId['stage-main'], (n) => n.className.split(/\s+/).includes('hw-trend-dot'));
     assert.equal(dots.length, 12);
@@ -795,7 +793,6 @@ describe('stagePage CSP and static guarantees', () => {
 
     const timerNode = findNodes(byId['stage-main'], (n) => n.className.includes('hw-timer'))[0];
     assert.match(timerNode.textContent, /^02:0[456]$/);
-    // Ticking interval updates homework timer cleanly
     intervals[0]();
     assert.match(timerNode.textContent, /^02:0[3456]$/);
 
@@ -804,7 +801,6 @@ describe('stagePage CSP and static guarantees', () => {
     buttons[1].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'pause' });
 
-    // Deliver paused state -> verify remainingMs formatting and paused control set
     wsInstance.emit('message', {
       data: JSON.stringify({
         type: 'stage.homework',
@@ -822,7 +818,6 @@ describe('stagePage CSP and static guarantees', () => {
     pausedBtns[0].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'resume' });
 
-    // Break and calibrating button sets
     wsInstance.emit('message', {
       data: JSON.stringify({
         type: 'stage.homework',
@@ -850,6 +845,14 @@ describe('stagePage CSP and static guarantees', () => {
     assert.deepEqual(calBtns.map((b) => b.textContent), ['取消退出']);
     calBtns[0].click();
     assert.deepEqual(wsSent.at(-1), { type: 'stage.homework_control', action: 'stop' });
+    const werewolf = { kind: 'werewolf', werewolf: makeWerewolfGame({ isHumanTurn: true }), hardware: { connected: true } };
+    const deliver = (type, state) => wsInstance.emit('message', { data: JSON.stringify({ type, state }) });
+    deliver('stage.state', werewolf);
+    const main = byId['stage-main'], table = main.firstChild;
+    deliver('stage.hardware', { ...werewolf, hardware: { connected: true, wifiRssi: -60, wifiUpdatedAt: new Date().toISOString() } });
+    assert.equal(main.firstChild, table, 'health-only updates keep the Werewolf table mounted');
+    deliver('stage.hardware', { ...werewolf, hardware: { connected: false } });
+    assert.match(findNodes(main, (n) => n.className === 'werewolf-offline-banner')[0].textContent, /已离线/);
   });
 
   it('shows and clears werewolf offline waiting banner on hardware disconnect/reconnect during isHumanTurn (#1315)', () => {
@@ -873,6 +876,5 @@ describe('stagePage CSP and static guarantees', () => {
 
     assert.match(renderStageCss(), /\.werewolf-offline-banner/);
     assert.match(renderStageJs(), /werewolf-offline-banner/);
-    assert.match(renderStageJs(), /if \(currentState\.kind === 'werewolf'\) renderMain\(\)/);
   });
 });
