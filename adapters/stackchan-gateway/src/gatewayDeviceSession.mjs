@@ -352,12 +352,12 @@ export function createGatewayDeviceSession({
     } else if (msg.type === 'abort') {
       device.powerTransitionUntil = 0;
       const isWakeAbort = msg.reason === 'wake_word_detected';
-      releaseDialogAfterAbort(device, isWakeAbort, releaseDialogFocus);
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
         if (werewolf.isActive()) werewolf.interruptNarration();
         if (isWakeAbort) acquireDialogFocus(device);
         else audioFocus.pauseContent();
       }
+      releaseDialogAfterAbort(device, isWakeAbort, releaseDialogFocus);
       abortDeviceTurn(device, { reason: 'device_abort' });
     }
   }
