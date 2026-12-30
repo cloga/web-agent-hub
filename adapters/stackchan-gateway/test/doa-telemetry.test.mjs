@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 
 import { createHardwareController } from '../src/deviceSpeaker.mjs';
 import { createSpeakerGazeController, GAZE_ARBITRATION_MODES } from '../src/speakerGaze.mjs';
@@ -688,4 +690,85 @@ test('loadConfigFromEnv reads STACKCHAN_GAZE_ARBITRATION and GATEWAY_BUNDLE_FILE
   assert.equal(loadConfigFromEnv({}).gazeArbitration, '');
   assert.equal(GATEWAY_BUNDLE_FILES.includes('src/doaTelemetry.mjs'), true);
   assert.equal(GATEWAY_BUNDLE_FILES.includes('src/doaControl.mjs'), true);
+});
+
+test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into firmware-manifest.json without L3 keywords', (t) => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const wfPath = path.resolve(testDir, '../../../.github/workflows/build-stackchan-firmware.yml');
+  const wf = fs.readFileSync(wfPath, 'utf8');
+
+  const stepStart = wf.indexOf('- name: Build & merge ESP32-S3 firmware binaries');
+  const stepEnd = wf.indexOf('- name: Upload prebuilt firmware artifacts', stepStart);
+  assert.ok(stepStart > 0 && stepEnd > stepStart);
+  const stepBody = wf.slice(stepStart, stepEnd);
+
+  assert.match(stepBody, /SOURCE_COMMIT:\s*\$\{\{\s*github\.sha\s*\}\}/);
+  assert.match(stepBody, /ENABLE_DUAL_MIC_DOA:\s*\$\{\{\s*github\.event\.inputs\.enable_dual_mic_doa\s*\}\}/);
+  assert.match(stepBody, /ENABLE_NETWORK_ALERT:\s*\$\{\{\s*github\.event\.inputs\.enable_network_alert\s*\}\}/);
+  assert.match(stepBody, /ENABLE_CAMERA_STREAM:\s*\$\{\{\s*github\.event\.inputs\.enable_camera_stream\s*\}\}/);
+  assert.match(stepBody, /ENABLE_WIFI_NO_SLEEP:\s*\$\{\{\s*github\.event\.inputs\.enable_wifi_no_sleep\s*\}\}/);
+  assert.equal(stepBody.includes('permissions:'), false);
+  assert.equal(stepBody.includes('secrets.'), false);
+  assert.equal(stepBody.includes('pull_request_target'), false);
+
+  // Extract and execute the actual Python manifest writer against synthetic firmware bytes
+  const pyMatch = stepBody.match(/FW_VERSION="\$FW_VERSION" python3 - <<'PY'\r?\n([\s\S]*?)\r?\n\s*PY/);
+  assert.ok(pyMatch, 'workflow must contain the Python firmware-manifest.json writer');
+  const pyScript = pyMatch[1].replace(/^          /gm, '');
+
+  const pyBin = spawnSync('python3', ['--version']).status === 0 ? 'python3' : (spawnSync('python', ['--version']).status === 0 ? 'python' : '');
+  if (!pyBin) return;
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-wf-manifest-'));
+  t.after(() => fs.rmSync(tmpWs, { recursive: true, force: true }));
+  const distDir = path.join(tmpWs, 'dist-firmware');
+  fs.mkdirSync(distDir, { recursive: true });
+  const appBytes = Buffer.concat([Buffer.from([0xe9]), Buffer.alloc(63, 9)]);
+  fs.writeFileSync(path.join(distDir, 'stackchan-app.bin'), appBytes);
+  fs.writeFileSync(path.join(distDir, 'upstream-sha.txt'), 'fedcba9876543210fedcba9876543210fedcba98\n', 'utf8');
+
+  // 1. Default push event (empty workflow_dispatch inputs) -> dualMicDoa=true, voiceBargeIn=false, wifiNoSleep=true
+  const runDefault = spawnSync(pyBin, ['-c', pyScript], {
+    env: {
+      ...process.env,
+      GITHUB_WORKSPACE: tmpWs,
+      FW_VERSION: '1.6.2.26',
+      SOURCE_COMMIT: '9ed8cb2dc9bada374603d9c49cdb6e9dbebe859b',
+      ENABLE_DUAL_MIC_DOA: '',
+      ENABLE_VOICE_BARGE_IN: '',
+      ENABLE_WIFI_NO_SLEEP: '',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(runDefault.status, 0, runDefault.stderr);
+  const manifestDefault = JSON.parse(fs.readFileSync(path.join(distDir, 'firmware-manifest.json'), 'utf8'));
+  assert.equal(manifestDefault.sourceCommit, '9ed8cb2dc9bada374603d9c49cdb6e9dbebe859b');
+  assert.equal(manifestDefault.enabledPatches.dualMicDoa, true);
+  assert.equal(manifestDefault.enabledPatches.networkAlert, true);
+  assert.equal(manifestDefault.enabledPatches.cameraStream, true);
+  assert.equal(manifestDefault.enabledPatches.wsReconnect, true);
+  assert.equal(manifestDefault.enabledPatches.wifiNoSleep, true);
+  assert.equal(manifestDefault.enabledPatches.voiceBargeIn, false);
+  const roundTripped = sanitizeFirmwareManifest(manifestDefault, 'https://example.test/firmware-manifest.json');
+  assert.equal(roundTripped.sourceCommit, manifestDefault.sourceCommit);
+  assert.deepEqual(roundTripped.enabledPatches, manifestDefault.enabledPatches);
+
+  // 2. Explicit workflow_dispatch overrides -> false/true preserved accurately
+  const runOverride = spawnSync(pyBin, ['-c', pyScript], {
+    env: {
+      ...process.env,
+      GITHUB_WORKSPACE: tmpWs,
+      FW_VERSION: '1.6.2.27',
+      SOURCE_COMMIT: '2ab74d165fc9424c83354a90178cb958b0a7af8a',
+      ENABLE_DUAL_MIC_DOA: 'false',
+      ENABLE_VOICE_BARGE_IN: 'true',
+      ENABLE_WIFI_NO_SLEEP: 'false',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(runOverride.status, 0, runOverride.stderr);
+  const manifestOverride = JSON.parse(fs.readFileSync(path.join(distDir, 'firmware-manifest.json'), 'utf8'));
+  assert.equal(manifestOverride.enabledPatches.dualMicDoa, false);
+  assert.equal(manifestOverride.enabledPatches.voiceBargeIn, true);
+  assert.equal(manifestOverride.enabledPatches.wifiNoSleep, false);
 });

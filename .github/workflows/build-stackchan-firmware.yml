@@ -289,7 +289,20 @@ jobs:
       - name: Build & merge ESP32-S3 firmware binaries
         env:
           BUILD_RUN_NUMBER: ${{ github.run_number }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          ENABLE_AI_AUDIO_TRIAL: ${{ github.event.inputs.enable_ai_audio_trial }}
           ENABLE_VOICE_BARGE_IN: ${{ github.event.inputs.enable_voice_barge_in }}
+          DISABLE_IDLE_SWAY: ${{ github.event.inputs.disable_idle_sway }}
+          ENABLE_OTA_AUTO_RETRY: ${{ github.event.inputs.enable_ota_auto_retry }}
+          ENABLE_WEREWOLF_HUD: ${{ github.event.inputs.enable_werewolf_hud }}
+          ENABLE_NATIVE_EMOTIONS: ${{ github.event.inputs.enable_native_emotions }}
+          ENABLE_CAMERA_STREAM: ${{ github.event.inputs.enable_camera_stream }}
+          ENABLE_POWER_OFF: ${{ github.event.inputs.enable_power_off }}
+          ENABLE_DEVICE_HEALTH: ${{ github.event.inputs.enable_device_health }}
+          ENABLE_DUAL_MIC_DOA: ${{ github.event.inputs.enable_dual_mic_doa }}
+          ENABLE_NETWORK_ALERT: ${{ github.event.inputs.enable_network_alert }}
+          ENABLE_WS_RECONNECT: ${{ github.event.inputs.enable_ws_reconnect }}
+          ENABLE_WIFI_NO_SLEEP: ${{ github.event.inputs.enable_wifi_no_sleep }}
         run: |
           set -euo pipefail
           . "${IDF_PATH:-/opt/esp/idf}/export.sh"
@@ -329,15 +342,35 @@ jobs:
           import hashlib, json, os
           from datetime import datetime, timezone
           from pathlib import Path
+          def env_bool(name, default):
+              raw = os.environ.get(name, "").strip().lower()
+              return default if not raw else (raw == "true")
           dist = Path(os.environ["GITHUB_WORKSPACE"]) / "dist-firmware"
           app_bytes = (dist / "stackchan-app.bin").read_bytes()
+          source_commit = os.environ.get("SOURCE_COMMIT", "").strip().lower()
           manifest = {
               "version": os.environ["FW_VERSION"],
               "appFile": "stackchan-app.bin",
               "sha256": hashlib.sha256(app_bytes).hexdigest(),
               "size": len(app_bytes),
+              "sourceCommit": source_commit,
               "upstreamSha": (dist / "upstream-sha.txt").read_text(encoding="utf-8").strip(),
               "builtAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+              "enabledPatches": {
+                  "aiAudioTrial": env_bool("ENABLE_AI_AUDIO_TRIAL", True),
+                  "voiceBargeIn": env_bool("ENABLE_VOICE_BARGE_IN", False),
+                  "disableIdleSway": env_bool("DISABLE_IDLE_SWAY", True),
+                  "otaAutoRetry": env_bool("ENABLE_OTA_AUTO_RETRY", True),
+                  "werewolfHud": env_bool("ENABLE_WEREWOLF_HUD", True),
+                  "nativeEmotions": env_bool("ENABLE_NATIVE_EMOTIONS", True),
+                  "cameraStream": env_bool("ENABLE_CAMERA_STREAM", True),
+                  "powerOff": env_bool("ENABLE_POWER_OFF", True),
+                  "deviceHealth": env_bool("ENABLE_DEVICE_HEALTH", True),
+                  "dualMicDoa": env_bool("ENABLE_DUAL_MIC_DOA", True),
+                  "networkAlert": env_bool("ENABLE_NETWORK_ALERT", True),
+                  "wsReconnect": env_bool("ENABLE_WS_RECONNECT", True),
+                  "wifiNoSleep": env_bool("ENABLE_WIFI_NO_SLEEP", True),
+              },
           }
           (dist / "firmware-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
@@ -432,6 +465,14 @@ jobs:
           sha256 = str(manifest.get("sha256") or "").strip().lower()
           size = manifest.get("size")
           upstream_sha = str(manifest.get("upstreamSha") or "").strip().splitlines()[0] if str(manifest.get("upstreamSha") or "").strip() else ""
+          source_commit = str(manifest.get("sourceCommit") or "").strip().lower()
+          enabled_patches = manifest.get("enabledPatches")
+
+          if source_commit and not re.match(r"^[0-9a-f]{7,64}$", source_commit):
+              raise SystemExit(f"Invalid sourceCommit in manifest: {source_commit!r}")
+          if enabled_patches is not None:
+              if not isinstance(enabled_patches, dict) or any(not isinstance(k, str) or not isinstance(v, bool) for k, v in enabled_patches.items()):
+                  raise SystemExit(f"Invalid enabledPatches in manifest: {enabled_patches!r}")
 
           if not VERSION_RE.match(version):
               raise SystemExit(f"Invalid firmware version in manifest: {version!r}")
@@ -481,12 +522,14 @@ jobs:
                   if parse_ver(version) == parse_ver(cur_ver) and cur_sha == sha256:
                       action = "skip"
 
+          active_patches = sorted(k for k, v in (enabled_patches or {}).items() if v is True)
           notes = "\n".join([
               f"Automated StackChan ESP32-S3 firmware release (`v{version}`).",
               "",
-              f"- Built from commit `{os.environ['SOURCE_SHA']}` (run [{os.environ['RUN_ID']}]({os.environ['SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['RUN_ID']}))",
+              f"- Built from commit `{source_commit or os.environ['SOURCE_SHA']}` (run [{os.environ['RUN_ID']}]({os.environ['SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['RUN_ID']}))",
               f"- `stackchan-app.bin` SHA-256: `{sha256}` ({len(app_bytes):,} bytes)",
               f"- Upstream `m5stack/StackChan` SHA: `{upstream_sha}`" if upstream_sha else "- Upstream `m5stack/StackChan` SHA: unknown",
+              f"- Enabled patches: `{', '.join(active_patches)}`" if active_patches else "- Enabled patches: unknown",
               "",
           ])
           Path("/tmp/firmware-release-notes.md").write_text(notes, encoding="utf-8")
