@@ -251,7 +251,7 @@ export function createStackChanGateway(options = {}) {
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert,
     speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch,
-    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer, homeAssistant,
+    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
   });

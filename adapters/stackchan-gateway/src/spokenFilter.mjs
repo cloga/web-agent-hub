@@ -233,17 +233,34 @@ export function isRealToolExecutionEvent(ev) {
   return false;
 }
 
+export function buildGatewayCapabilityHint({
+  smartHomeEnabled = false,
+  neteaseEnabled = false,
+  neteaseLoggedIn = false,
+} = {}) {
+  const parts = [];
+  if (smartHomeEnabled) {
+    parts.push('已接入米家/Home Assistant 智能家居（有 smart_home_list / smart_home_control 工具时可直接查询与控制，用户也可直接说「关电视、打开风扇、打开客厅灯、关闭空调」零延迟本地直控）');
+  }
+  if (neteaseEnabled) {
+    const loginState = neteaseLoggedIn ? '账号已登录' : '尚未扫码登录，可在局域网 /stage/netease 页面扫码';
+    parts.push(`已接入网易云音乐在线点歌（支持 music_control 工具或直接说「放一首〈歌名〉」；${loginState}）`);
+  }
+  return parts.length > 0 ? `（本机已启用能力：${parts.join('；')}）` : '';
+}
+
 export function buildVoiceTurnPrompt(
   transcript,
   {
     enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '',
-    compact = false, readonlyFrontDesk = false, ambientSilent = false, listenState = '', peakRmsDb = null,
+    capabilityHint = '', compact = false, readonlyFrontDesk = false, ambientSilent = false, listenState = '', peakRmsDb = null,
   } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
   const cleanSpeaker = String(speakerName || '').trim();
   const cleanPresetHint = String(presetHint || '').trim();
+  const cleanCapabilityHint = String(capabilityHint || '').trim();
   if (!clean && !cleanFormatted) return '';
   const count = Number.isFinite(Number(speakerCount)) ? Math.floor(Number(speakerCount)) : 0;
   const isMultiSpeaker = count > 1 && Boolean(cleanFormatted);
@@ -259,7 +276,7 @@ export function buildVoiceTurnPrompt(
     contextTags.push(`音量：${peakRmsDb} dBFS`);
   }
   const contextLine = contextTags.length > 0 ? `（${contextTags.join('，')}）` : '';
-  const prefix = [basePrefix, frontDeskHint, ambientHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
+  const prefix = [basePrefix, frontDeskHint, ambientHint, cleanCapabilityHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
   if (isMultiSpeaker) {
     const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
     return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;

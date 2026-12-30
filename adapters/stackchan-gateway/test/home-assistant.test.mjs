@@ -10,7 +10,8 @@ import {
   parseSmartHomeVoiceCommand,
   validateHomeAssistantUrl,
 } from '../src/homeAssistant.mjs';
-import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
+import { parseLayer1VoiceCommand, executeLayer1VoiceCommand, getVoiceCommandCatalog } from '../src/voiceCommands.mjs';
+import { buildGatewayCapabilityHint, buildVoiceTurnPrompt } from '../src/spokenFilter.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 
 function makeTmpDir() {
@@ -235,4 +236,28 @@ test('gateway exposes authenticated /control/smart-home/* endpoints and returns 
     await gateway.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('voice command catalog and buildVoiceTurnPrompt expose smart-home and Netease music capability knowledge', () => {
+  const catalog = getVoiceCommandCatalog();
+  const smartEntry = catalog.layer1.find((c) => c.id === 'smart_home');
+  assert.ok(smartEntry);
+  assert.ok(smartEntry.examples.includes('关电视'));
+  const mediaEntry = catalog.layer1.find((c) => c.id === 'media');
+  assert.ok(mediaEntry.examples.some((ex) => ex.includes('晴天')));
+
+  assert.equal(buildGatewayCapabilityHint(), '');
+  const hint = buildGatewayCapabilityHint({ smartHomeEnabled: true, neteaseEnabled: true, neteaseLoggedIn: false });
+  assert.match(hint, /米家\/Home Assistant/);
+  assert.match(hint, /网易云音乐/);
+  assert.match(hint, /\/stage\/netease/);
+
+  const loggedInHint = buildGatewayCapabilityHint({ smartHomeEnabled: false, neteaseEnabled: true, neteaseLoggedIn: true });
+  assert.match(loggedInHint, /账号已登录/);
+  assert.doesNotMatch(loggedInHint, /Home Assistant/);
+
+  const prompt = buildVoiceTurnPrompt('帮我看看客厅电视开着吗', { capabilityHint: hint });
+  assert.match(prompt, /本机已启用能力/);
+  assert.match(prompt, /smart_home_list/);
+  assert.match(prompt, /帮我看看客厅电视开着吗/);
 });

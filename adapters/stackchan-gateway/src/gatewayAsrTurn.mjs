@@ -6,7 +6,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
-import { buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
+import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
@@ -81,7 +81,7 @@ export function createGatewayAsrTurnHandler({
   speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch,
-  werewolf, unbindWerewolf, homework = null, musicPlayer = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
+  werewolf, unbindWerewolf, homework = null, musicPlayer = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
 }) {
@@ -694,6 +694,7 @@ export function createGatewayAsrTurnHandler({
           prompt: buildVoiceTurnPrompt(transcript, {
             enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '',
             speakerName: speakerMatch?.speakerName || '', presetHint: combinedPresetHint, compact: useCompactPrompt,
+            capabilityHint: buildGatewayCapabilityHint({ smartHomeEnabled: Boolean(homeAssistant?.isEnabled?.()), neteaseEnabled: Boolean(neteaseMusic?.isEnabled?.()), neteaseLoggedIn: Boolean(neteaseMusic?.getAuthStatus?.()?.loggedIn) }),
             readonlyFrontDesk: true, ambientSilent: true, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient', peakRmsDb,
           }),
           executionMode: turnExec.executionMode,

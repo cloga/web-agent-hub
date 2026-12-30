@@ -2,14 +2,14 @@ import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage
 import {
   extractSpokenSentences, DETAIL_HINT, DEFAULT_SPOKEN_MAX_CHARS, DEFAULT_SPOKEN_MAX_SENTENCES,
   VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent,
-  buildVoiceTurnPrompt, splitCompletedStreamingSentences, stripAlreadySpokenPrefix, computeStreamingFinalTail,
+  buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences, stripAlreadySpokenPrefix, computeStreamingFinalTail,
 } from './spokenFilter.mjs';
 import { isPotentialControlPrefix, parseAgentReplyDirective } from './turnTrace.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 
-export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
+export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
 const STREAMING_COALESCE_MIN_CHARS = 24;
 const STREAMING_COALESCE_MAX_CHARS = 90;
