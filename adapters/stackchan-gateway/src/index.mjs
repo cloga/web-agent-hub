@@ -194,6 +194,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     audioFrontendConfig: {
       ...(env.STACKCHAN_AUDIO_HIGHPASS_HZ !== undefined ? { highpassHz: Number(env.STACKCHAN_AUDIO_HIGHPASS_HZ) } : {}),
       ...(env.STACKCHAN_ONNX_DENOISE !== undefined ? { denoiseEnabled: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_ONNX_DENOISE).trim().toLowerCase()) } : {}),
+      ...(env.STACKCHAN_STREAMING_DENOISE !== undefined ? { streamingDenoiseEnabled: env.STACKCHAN_STREAMING_DENOISE } : {}),
       ...(env.STACKCHAN_DENOISE_MODEL ? { denoiseModelPath: env.STACKCHAN_DENOISE_MODEL } : {}),
       ...(env.STACKCHAN_DENOISE_MODEL_TYPE ? { denoiseModelType: env.STACKCHAN_DENOISE_MODEL_TYPE } : {}),
       ...(env.STACKCHAN_DENOISE_ATTENUATION_DB ? { denoiseAttenuationDb: Number(env.STACKCHAN_DENOISE_ATTENUATION_DB) } : {}),

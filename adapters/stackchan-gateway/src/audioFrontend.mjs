@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ONNX_MODEL_DIR, pcm16ToFloat32 } from './onnxVoiceprint.mjs';
+import { createOnlineDenoiserPool, createStreamingDenoiseSession as createDenoiseSession, parseStreamingDenoiseEnabled } from './streamingDenoise.mjs';
 
 export const DEFAULT_AUDIO_MODEL_DIR = path.join(os.homedir(), '.web-agent-hub', 'audio-models');
 export const DEFAULT_HIGHPASS_HZ = 80;
@@ -140,7 +141,7 @@ function inferDenoiseModelType(modelPath, requestedType = 'auto') {
   return 'gtcrn';
 }
 
-function initOfflineSpeechDenoiser(sherpa, { modelPath, modelType, attenuationLimitDb, numThreads, provider }) {
+function initSpeechDenoiser(Denoiser, { modelPath, modelType, attenuationLimitDb, numThreads, provider, online = false }) {
   const safeThreads = Math.max(1, Math.min(8, Math.floor(Number(numThreads) || 1)));
   const safeProvider = String(provider || 'cpu');
   const safeAtten = Number.isFinite(Number(attenuationLimitDb))
@@ -148,10 +149,10 @@ function initOfflineSpeechDenoiser(sherpa, { modelPath, modelType, attenuationLi
     : DEFAULT_DENOISE_ATTENUATION_DB;
 
   const modelConfigs = modelType === 'dpdfnet'
-    ? [
+    ? (online ? [{ dpdfnet: { model: modelPath }, numThreads: safeThreads, debug: 0, provider: safeProvider }] : [
       { dpdfnet: { model: modelPath, attenuationLimitDb: safeAtten }, numThreads: safeThreads, debug: 0, provider: safeProvider },
       { dpdfnet: { model: modelPath }, numThreads: safeThreads, debug: 0, provider: safeProvider },
-    ]
+    ])
     : [
       { gtcrn: { model: modelPath }, numThreads: safeThreads, debug: 0, provider: safeProvider },
       { gtcrn: modelPath, numThreads: safeThreads, debug: 0, provider: safeProvider },
@@ -160,12 +161,12 @@ function initOfflineSpeechDenoiser(sherpa, { modelPath, modelType, attenuationLi
   let lastErr = null;
   for (const model of modelConfigs) {
     try {
-      return new sherpa.OfflineSpeechDenoiser({ model });
+      return new Denoiser({ model });
     } catch (err) {
       lastErr = err;
     }
   }
-  throw lastErr || new Error('Failed to initialize OfflineSpeechDenoiser.');
+  throw lastErr;
 }
 
 /**
@@ -179,6 +180,7 @@ export function createOnnxSpeechDenoiser({
   numThreads = 1,
   provider = 'cpu',
   enabled = true,
+  streamingEnabled = false,
   loader = null,
   logger = console,
 } = {}) {
@@ -199,23 +201,32 @@ export function createOnnxSpeechDenoiser({
   const sherpa = typeof loader === 'function'
     ? loader(path.dirname(resolvedModelPath))
     : defaultLoadSherpaOnnx([path.dirname(resolvedModelPath)]);
-  if (!sherpa || typeof sherpa.OfflineSpeechDenoiser !== 'function') {
+  const hasOffline = typeof sherpa?.OfflineSpeechDenoiser === 'function';
+  const hasOnline = streamingEnabled && typeof sherpa?.OnlineSpeechDenoiser === 'function';
+  if (!hasOffline && !hasOnline) {
     return fallback('package_not_installed');
   }
 
-  let denoiser;
-  try {
-    denoiser = initOfflineSpeechDenoiser(sherpa, {
-      modelPath: resolvedModelPath,
-      modelType: resolvedModelType,
-      attenuationLimitDb,
-      numThreads,
-      provider,
-    });
-  } catch (err) {
-    logger?.warn?.(`[audio-frontend] failed to initialize OfflineSpeechDenoiser (${resolvedModelType}): ${err?.message || err}`);
-    return fallback('init_failed');
+  const model = { modelPath: resolvedModelPath, modelType: resolvedModelType, attenuationLimitDb, numThreads, provider };
+  let denoiser = null;
+  if (hasOffline) {
+    try {
+      denoiser = initSpeechDenoiser(sherpa.OfflineSpeechDenoiser, model);
+    } catch (err) {
+      logger?.warn?.(`[audio-frontend] failed to initialize OfflineSpeechDenoiser (${resolvedModelType}): ${err?.message || err}`);
+    }
   }
+  let acquireOnline = null;
+  if (hasOnline) {
+    try {
+      acquireOnline = createOnlineDenoiserPool(
+        () => initSpeechDenoiser(sherpa.OnlineSpeechDenoiser, { ...model, online: true }), logger,
+      );
+    } catch (err) {
+      logger?.warn?.(`[audio-frontend] failed to initialize OnlineSpeechDenoiser (${resolvedModelType}): ${err?.message || err}`);
+    }
+  }
+  if (!denoiser && !acquireOnline) return fallback('init_failed');
 
   const backend = `sherpa-onnx-${resolvedModelType}`;
 
@@ -232,11 +243,11 @@ export function createOnnxSpeechDenoiser({
       const outSamples = res?.samples;
       const outSr = Number(res?.sampleRate) || sr;
       if (!outSamples || !outSamples.length) {
-        return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr };
+        return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr, reason: 'invalid_output_length' };
       }
       if (outSr !== sr) {
         logger?.warn?.(`[audio-frontend] neural denoiser sampleRate mismatch (${outSr} != ${sr}), falling back to filtered PCM`);
-        return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr };
+        return { ok: false, pcm: raw, backend, latencyMs: Date.now() - t0, sampleRate: sr, reason: 'sample_rate_mismatch' };
       }
       return {
         ok: true,
@@ -252,12 +263,14 @@ export function createOnnxSpeechDenoiser({
   }
 
   return {
-    available: true,
+    available: Boolean(denoiser),
     backend,
     modelType: resolvedModelType,
     modelPath: resolvedModelPath,
-    reason: 'ok',
-    denoise,
+    sampleRate: denoiser?.sampleRate,
+    reason: denoiser ? 'ok' : 'online_only',
+    denoise: denoiser ? denoise : null,
+    acquireOnline,
   };
 }
 
@@ -492,6 +505,7 @@ export function createOnnxSileroVad({
 export function createAudioFrontend({
   highpassHz = DEFAULT_HIGHPASS_HZ,
   denoiseEnabled = true,
+  streamingDenoiseEnabled = true,
   denoiseModelPath = '',
   denoiseModelType = 'auto',
   denoiseAttenuationDb = DEFAULT_DENOISE_ATTENUATION_DB,
@@ -502,10 +516,13 @@ export function createAudioFrontend({
   numThreads = 1,
   provider = 'cpu',
   loader = null,
+  denoiseNow,
   logger = console,
 } = {}) {
   const parsedHp = Number(highpassHz);
   const effectiveHighpassHz = Number.isFinite(parsedHp) && parsedHp > 0 ? Math.min(400, parsedHp) : 0;
+  const streamingEnabled = parseStreamingDenoiseEnabled(streamingDenoiseEnabled, logger);
+  const fallbackBackend = effectiveHighpassHz ? 'highpass' : 'passthrough';
 
   const denoiser = createOnnxSpeechDenoiser({
     modelPath: denoiseModelPath,
@@ -514,6 +531,7 @@ export function createAudioFrontend({
     numThreads,
     provider,
     enabled: Boolean(denoiseEnabled),
+    streamingEnabled,
     loader,
     logger,
   });
@@ -532,6 +550,15 @@ export function createAudioFrontend({
   function preprocessChunkPcm16(pcm16Buffer, { sampleRate = 16000, state = null } = {}) {
     if (!effectiveHighpassHz) return Buffer.isBuffer(pcm16Buffer) ? pcm16Buffer : Buffer.from(pcm16Buffer || []);
     return applyHighpassPcm16(pcm16Buffer, { sampleRate, cutoffHz: effectiveHighpassHz, state });
+  }
+
+  function createStreamingDenoiseSession() {
+    const state = createHighpassState();
+    return createDenoiseSession({
+      enabled: streamingEnabled, denoiser, fallbackBackend, now: denoiseNow, logger,
+      filter: (pcm, sampleRate) => preprocessChunkPcm16(pcm, { sampleRate, state }),
+      toPcm16: float32ToPcm16,
+    });
   }
 
   function processUtterancePcm16(pcm16Buffer, { sampleRate = 16000 } = {}) {
@@ -590,6 +617,9 @@ export function createAudioFrontend({
       denoiseBackend: denoiser.available ? denoiser.backend : (effectiveHighpassHz > 0 ? 'highpass' : 'none'),
       denoiseModelType: denoiser.modelType,
       denoiseReason: denoiser.reason,
+      streamingDenoiseEnabled: streamingEnabled,
+      streamingDenoiseMode: streamingEnabled && denoiser.acquireOnline ? 'online'
+        : streamingEnabled && denoiser.available ? 'offline-overlap' : fallbackBackend,
       vadAvailable: sileroVad.available,
       vadBackend: sileroVad.available ? sileroVad.backend : 'rms',
       vadThreshold: sileroVad.threshold,
@@ -602,6 +632,7 @@ export function createAudioFrontend({
     denoiser,
     sileroVad,
     preprocessChunkPcm16,
+    createStreamingDenoiseSession,
     processUtterancePcm16,
     createVadSession,
     getStatus,
@@ -616,6 +647,7 @@ export function createAudioFrontendFromOptions(options = {}, env = process.env, 
   return createAudioFrontend({
     highpassHz: cfg.highpassHz ?? env.STACKCHAN_AUDIO_HIGHPASS_HZ ?? DEFAULT_HIGHPASS_HZ,
     denoiseEnabled: cfg.denoiseEnabled ?? (env.STACKCHAN_ONNX_DENOISE !== 'false'),
+    streamingDenoiseEnabled: cfg.streamingDenoiseEnabled ?? env.STACKCHAN_STREAMING_DENOISE,
     denoiseModelPath: cfg.denoiseModelPath ?? env.STACKCHAN_DENOISE_MODEL ?? '',
     denoiseModelType: cfg.denoiseModelType ?? env.STACKCHAN_DENOISE_MODEL_TYPE ?? 'auto',
     denoiseAttenuationDb: cfg.denoiseAttenuationDb ?? env.STACKCHAN_DENOISE_ATTENUATION_DB ?? DEFAULT_DENOISE_ATTENUATION_DB,

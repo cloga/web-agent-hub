@@ -415,12 +415,10 @@ test('createStreamingAsrManager routes volcengine vs azure cleanly and records t
 });
 
 test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR skips redundant full-utterance denoise while preserving lazy voiceprint enroll & REST fallback (Issue #1162)', async () => {
-  // 1. Default delay profile is now low (explicit medium/high still honored)
   assert.equal(normalizeVolcengineRealtimeConfig({}).delay, 'low');
   assert.equal(normalizeVolcengineRealtimeConfig({ delay: 'medium' }).delay, 'medium');
   assert.equal(normalizeVolcengineRealtimeConfig({ delay: 'high' }).delay, 'high');
 
-  // 2. Active streaming ASR + 0 enrolled voiceprints skips processUtterancePcm16 upfront; enroll & REST fallback build WAV lazily
   const { createGatewayAsrTurnHandler } = await import('../src/gatewayAsrTurn.mjs');
   const { createSpeakerProfileStore } = await import('../src/speakerProfile.mjs');
   const { createAsrTelemetryStore } = await import('../src/asrTelemetry.mjs');
@@ -430,17 +428,20 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
   let hubTurns = [];
   const spoken = [];
   const enrolledCalls = [];
+  const asrTelemetry = createAsrTelemetryStore();
+  let embedding = [1, 0, 0, 0];
 
   const audioFrontend = {
     processUtterancePcm16(pcm) {
       denoiseCalls += 1;
-      return { pcm, latencyMs: 123, backend: 'gtcrn' };
+      assert.deepEqual(pcm, Buffer.alloc(3200, 1), 'REST and voiceprints must start from original, not streamed PCM');
+      return { pcm, latencyMs: 123, backend: 'gtcrn', denoised: true };
     },
   };
   const speakerProfiles = createSpeakerProfileStore({
     externalExtractor: async (wav) => {
       enrolledCalls.push(wav.length);
-      return { ok: true, embedding: [1, 0, 0, 0], rms: 800, voicedFrames: 10 };
+      return { ok: true, embedding, rms: 800, voicedFrames: 10 };
     },
   });
   const lastDiagnostics = {
@@ -497,7 +498,7 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
     speechProvider,
     audioCodec: null,
     audioFrontend,
-    asrTelemetry: createAsrTelemetryStore(),
+    asrTelemetry,
     speakerProfiles,
     speakerGaze: { clearDevice() {} },
     hardwareCtrl: { setFeedbackState() {}, stopPulse() {}, getVolume: () => 80 },
@@ -531,7 +532,7 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
     conn: { readyState: 'open', sendJson() {}, sendBinary() {} },
   });
 
-  // Case A: Streaming ASR succeeds with 0 enrolled profiles -> denoise is completely skipped,
+  // Case A: Streaming ASR succeeds without repeating the streaming denoise on a whole WAV,
   // and lastSttBytes uses decoded PCM metrics.audioBytes + 44-byte WAV header (not compressed Opus bytes)!
   const opusLikeDev = {
     ...makeDevice({
@@ -540,7 +541,7 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
         ok: true,
         provider: 'volcengine-ws',
         text: '今天天气怎么样',
-        metrics: { provider: 'volcengine-ws', model: 'seed-asr-realtime-2.0', audioBytes: 32000, audioDurationMs: 1000 },
+        metrics: { provider: 'volcengine-ws', model: 'seed-asr-realtime-2.0', audioBytes: 32000, audioDurationMs: 1000, denoiseMs: 18, denoiseChunks: 4, denoiseApplied: true, denoiseBackend: 'sherpa-onnx-gtcrn', denoiseMode: 'offline-overlap' },
       }),
       abort() {},
     }),
@@ -549,19 +550,24 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
   };
   await handleListenStop(opusLikeDev, {});
   assert.equal(denoiseCalls, 0, 'streaming ASR with 0 voiceprints must skip redundant post-utterance GTCRN denoise');
-  assert.equal(lastDiagnostics.lastDenoiseMs, 0);
+  assert.deepEqual([lastDiagnostics.lastDenoiseMs, lastDiagnostics.lastDenoiseChunks, lastDiagnostics.lastDenoiseBackend], [18, 4, 'sherpa-onnx-gtcrn']);
   assert.equal(lastDiagnostics.lastSttBytes, 32044, 'lastSttBytes must derive from streamRes.metrics.audioBytes + 44 instead of compressed Opus chunk size');
   assert.equal(hubTurns.length, 1);
 
   // Case B: Streaming ASR fails under auto -> lazily builds denoised WAV for Azure REST fallback
   await handleListenStop(makeDevice({
     backend: 'volcengine-ws',
-    finish: async () => ({ ok: false, provider: 'volcengine-ws', error: 'ws closed', reason: 'ws_error' }),
+    finish: async () => ({
+      ok: false, provider: 'volcengine-ws', error: 'ws closed', reason: 'ws_error',
+      metrics: { denoiseMs: 4, denoiseChunks: 1, denoiseMode: 'offline-overlap' },
+    }),
     abort() {},
   }), {});
   assert.equal(denoiseCalls, 1, 'REST fallback must lazily build denoised WAV');
   assert.equal(restCalls, 1);
   assert.equal(lastDiagnostics.lastDenoiseMs, 123);
+  assert.equal(asrTelemetry.getRecent(1)[0].denoiseMs, 123);
+  assert.equal(asrTelemetry.getRecent(1)[0].streamingDenoise.denoiseMs, 4);
 
   // Case C: Streaming ASR recognizes voiceprint enroll ("记住我的声音，我是主人") with 0 existing profiles -> lazily builds WAV for enrollment
   denoiseCalls = 0;
@@ -583,6 +589,17 @@ test('normalizeVolcengineRealtimeConfig defaults to delay=low and streaming ASR 
     abort() {},
   }), {});
   assert.equal(denoiseCalls, 1, 'enrolled voiceprint profiles must run upfront denoise + speaker identification');
+  assert.equal(lastDiagnostics.lastSpeaker.matched, true);
+  speakerProfiles.setGatePolicy('enrolled_only');
+  embedding = [0, 1, 0, 0];
+  const turnsBeforeDrop = hubTurns.length;
+  await handleListenStop(makeDevice({
+    backend: 'volcengine-ws',
+    finish: async () => ({ ok: true, provider: 'volcengine-ws', text: '不匹配的说话人', audioBytes: 3200 }),
+    abort() {},
+  }), {});
+  assert.equal(lastDiagnostics.lastSpeaker.shouldDrop, true);
+  assert.equal(hubTurns.length, turnsBeforeDrop);
 });
 
 test('SSRF guardrail: volcengineStreamingAsr rejects untrusted wss hosts, IP literals, credentials, and loopback ws unless opted in', async () => {

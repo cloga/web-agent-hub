@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { prepareUplinkPcm16 } from './audioCodec.mjs';
+import { createStreamingAsrUplink } from './streamingAsrUplink.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
 import { isPartialFlicker } from './asrTelemetry.mjs';
 import { createSpeechTokenManager } from './speechTokenManager.mjs';
@@ -113,6 +113,7 @@ function bindWsEvents(ws, handlers) {
 
 export function createStreamingAsrManager({
   speechProvider, audioCodec = null, preprocessPcm16 = null, createChunkPreprocessState = null,
+  createStreamingDenoiseSession = null,
   volcengineConfig = null,
   WebSocketImpl = globalThis.WebSocket,
   enabled = true, language = 'zh-CN', batchFrames = 4, finishTimeoutMs = 2500,
@@ -271,6 +272,7 @@ export function createStreamingAsrManager({
         audioCodec,
         preprocessPcm16,
         createChunkPreprocessState,
+        createStreamingDenoiseSession,
         WebSocketImpl,
         batchFrames: effectiveBatchFrames,
         finishTimeoutMs: defaultFinishTimeoutMs,
@@ -291,6 +293,7 @@ export function createStreamingAsrManager({
     let connectMs = null, firstAudioSentAt = null, firstPartialAt = null, finishCalledAt = null, finalReceivedAt = null;
     let decodeChain = Promise.resolve();
     const pendingRawChunks = [], outboundFrames = [], finalParts = [];
+    const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, logger });
 
     const resolveWaiter = () => {
       if (!finishWaiter) return;
@@ -300,6 +303,7 @@ export function createStreamingAsrManager({
       w.resolve();
     };
     const closeWsSafely = () => {
+      uplink.release();
       closed = true;
       wsReady = false;
       try { ws?.close?.(); } catch { /* ignore */ }
@@ -342,20 +346,17 @@ export function createStreamingAsrManager({
         try { ws.send(outboundFrames.shift()); } catch (err) { failSession(err?.message || 'ws_send_failed'); break; }
       }
     };
-    const preprocessState = typeof createChunkPreprocessState === 'function' ? createChunkPreprocessState() : null;
-    const chunkPreprocess = typeof preprocessPcm16 === 'function'
-      ? (pcm, opts) => preprocessPcm16(pcm, { ...opts, state: preprocessState })
-      : null;
+    const sendPcm = (pcm) => {
+      if (aborted || closed || failedReason || !pcm?.length) return;
+      audioBytes += pcm.length;
+      if (firstAudioSentAt === null) firstAudioSentAt = nowImpl();
+      sendFrame(buildAzureWsBinaryAudioFrame(requestId, pcm));
+    };
     const enqueueDecodeBatch = (batch) => {
       decodeChain = decodeChain
         .then(async () => {
-          if (aborted || failedReason || batch.length === 0) return;
-          const pcm = await prepareUplinkPcm16(batch, device, { codec: audioCodec, preprocessPcm16: chunkPreprocess, logger });
-          if (!aborted && !failedReason && pcm?.length) {
-            audioBytes += pcm.length;
-            if (firstAudioSentAt === null) firstAudioSentAt = nowImpl();
-            sendFrame(buildAzureWsBinaryAudioFrame(requestId, pcm));
-          }
+          if (aborted || closed || failedReason || batch.length === 0) return;
+          sendPcm(await uplink.decode(batch));
         })
         .catch((err) => {
           logger?.warn?.(`[stackchan-gateway] streaming ASR decode failed: ${err?.message || err}`);
@@ -443,6 +444,7 @@ export function createStreamingAsrManager({
             failSession(detail, { code: errCode, upstreamStatus: upStatus, provider: 'azure' });
           },
           close: (evtOrCode, maybeReason) => {
+            uplink.release();
             closed = true;
             wsReady = false;
             const closeCode = typeof evtOrCode === 'number'
@@ -527,6 +529,7 @@ export function createStreamingAsrManager({
         e2fMs,
         totalMs: Math.max(0, endAt - startedAt),
         audioBytes,
+        ...uplink.getMetrics(),
         partialsCount,
         partialFlickerCount,
         textChars: text.length,
@@ -540,8 +543,9 @@ export function createStreamingAsrManager({
       signal?.addEventListener?.('abort', onAbort, { once: true });
       try {
         await flush();
-        if (!aborted && !eofSent) {
+        if (!aborted && !closed && !failedReason && !eofSent) {
           eofSent = true;
+          sendPcm(uplink.finish());
           sendFrame(buildAzureWsBinaryAudioFrame(requestId, Buffer.alloc(0)));
         }
         if (!turnEnded && !aborted && !closed && !failedReason) {

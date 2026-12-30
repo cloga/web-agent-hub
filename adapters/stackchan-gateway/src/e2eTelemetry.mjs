@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeDenoiseMetrics } from './asrTelemetry.mjs';
 import { resolveTelemetryPresetKey } from './speedPresets.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
@@ -48,7 +49,8 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     ok: Boolean(raw.ok),
     ...(raw.error ? { error: cleanStr(raw.error, 120) } : {}),
     vadMethod: cleanStr(raw.vadMethod, 40),
-    denoiseMs: toFiniteNonNeg(raw.denoiseMs),
+    ...normalizeDenoiseMetrics(raw),
+    ...(raw.streamingDenoise ? { streamingDenoise: normalizeDenoiseMetrics(raw.streamingDenoise) } : {}),
     asrProvider: cleanStr(raw.asrProvider, 40),
     asrModel: cleanStr(raw.asrModel, 80),
     asrUsedStreaming: Boolean(raw.asrUsedStreaming),
@@ -428,7 +430,8 @@ export function recordGatewayE2eTurn(store, {
     ok: Boolean(completed && !error),
     ...(error ? { error: String(error?.message || error).slice(0, 120) } : {}),
     vadMethod: lastDiagnostics?.lastVadMethod || '',
-    denoiseMs: lastDiagnostics?.lastDenoiseMs ?? null,
+    ...normalizeDenoiseMetrics(asrTurnSummary?.denoiseMs != null ? asrTurnSummary : { denoiseMs: lastDiagnostics?.lastDenoiseMs }),
+    ...(asrTurnSummary?.streamingDenoise ? { streamingDenoise: asrTurnSummary.streamingDenoise } : {}),
     asrProvider: usedAsr,
     asrModel: asrTurnSummary?.asrModel || '',
     asrUsedStreaming: Boolean(asrTurnSummary?.asrUsedStreaming),
@@ -478,7 +481,8 @@ export function recordGatewayE2eTurn(store, {
     ...(record.executionMode ? { executionMode: record.executionMode } : {}),
     ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
     ...(record.vadMethod ? { vadMethod: record.vadMethod } : {}),
-    ...(record.denoiseMs !== null ? { denoiseMs: record.denoiseMs } : {}),
+    ...(record.denoiseMs !== null ? normalizeDenoiseMetrics(record) : {}),
+    ...(record.streamingDenoise ? { streamingDenoise: record.streamingDenoise } : {}),
     ...(record.audioDurationMs !== null ? { audioDurationMs: record.audioDurationMs } : {}),
     ...(record.agentTtftMs !== null ? { agentTtftMs: record.agentTtftMs } : {}),
     ...(record.agentTotalMs !== null ? { agentTotalMs: record.agentTotalMs } : {}),

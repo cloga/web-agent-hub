@@ -10,6 +10,7 @@ import {
   createOnnxSpeechDenoiser,
   createOnnxSileroVad,
   createAudioFrontend,
+  createAudioFrontendFromOptions,
 } from '../src/audioFrontend.mjs';
 import { computePcm16Rms, createAutoListenVad } from '../src/vad.mjs';
 import { prepareUplinkWav } from '../src/audioCodec.mjs';
@@ -66,6 +67,192 @@ test('applyHighpassPcm16 with continuous state matches whole-buffer filtering', 
 
   assert.deepEqual(stitched, whole);
 });
+
+test('streaming denoise defaults on and discards denoised lookback without shifting the current batch', (t) => {
+  const model = makeTempModelFile('gtcrn.onnx');
+  t.after(model.cleanup);
+  const inputs = [];
+  const frontend = createAudioFrontend({
+    denoiseModelPath: model.file,
+    sileroVadEnabled: false,
+    loader: () => ({
+      OfflineSpeechDenoiser: class {
+        sampleRate = 16000;
+        run({ samples, sampleRate }) {
+          inputs.push(samples.slice());
+          const wholeHops = samples.length - samples.length % 256;
+          return { samples: samples.subarray(0, wholeHops).map((sample) => sample * 0.5), sampleRate };
+        }
+      },
+    }),
+  });
+  const source = makeSinePcm16(437, 0.48);
+  const filtered = applyHighpassPcm16(source);
+  const session = frontend.createStreamingDenoiseSession();
+  const first = session.process(source.subarray(0, 7680), { sampleRate: 16000 });
+  const second = session.process(source.subarray(7680), { sampleRate: 16000 });
+  assert.deepEqual(float32ToPcm16(inputs[0].subarray(0, 3840)), filtered.subarray(0, 7680));
+  assert.deepEqual(float32ToPcm16(inputs[1].subarray(0, 5760)), filtered.subarray(7680 - 3840));
+  const expected = Buffer.from(filtered);
+  for (let i = 0; i < expected.length; i += 2) expected.writeInt16LE(Math.round(expected.readInt16LE(i) / 2), i);
+  assert.deepEqual(Buffer.concat([first, second, session.finish()]), expected);
+  const { denoiseMs, ...metrics } = session.getMetrics();
+  assert.deepEqual(metrics, {
+    denoiseChunks: 2, denoiseApplied: true, denoiseBackend: 'sherpa-onnx-gtcrn',
+    denoiseMode: 'offline-overlap', denoiseDegraded: '',
+  });
+  assert.ok(denoiseMs > 0);
+  assert.equal(frontend.getStatus().streamingDenoiseEnabled, true);
+  assert.equal(frontend.getStatus().streamingDenoiseMode, 'offline-overlap');
+});
+
+  test('streaming denoise softens a changing offline splice without replaying any samples', (t) => {
+    const model = makeTempModelFile('gtcrn.onnx');
+    t.after(model.cleanup);
+    const session = createAudioFrontend({
+      denoiseModelPath: model.file, highpassHz: 0, sileroVadEnabled: false,
+      loader: () => ({
+        OfflineSpeechDenoiser: class {
+          run({ samples, sampleRate }) {
+            const correction = samples.length > 4096 ? 0.125 : 0;
+            return { samples: samples.map((sample) => sample + correction), sampleRate };
+          }
+        },
+      }),
+    }).createStreamingDenoiseSession();
+    const samples = makeSinePcm16(400, 0.24);
+    const first = session.process(samples, { sampleRate: 16000 });
+    const second = session.process(samples, { sampleRate: 16000 });
+    assert.equal(second.length, samples.length);
+    assert.equal(second.readInt16LE(0), samples.readInt16LE(0), 'first sample should match the prior offset');
+    assert.equal(second.readInt16LE(160), first.readInt16LE(160) + 4096, 'settles to the new offset in 5ms');
+    session.release();
+  });
+
+  test('streaming-only opt-out preserves high-pass state and whole-utterance denoise', (t) => {
+    const model = makeTempModelFile('gtcrn.onnx');
+    t.after(model.cleanup);
+    let calls = 0;
+    const frontend = createAudioFrontend({
+      denoiseModelPath: model.file, sileroVadEnabled: false, streamingDenoiseEnabled: false,
+      loader: () => ({
+        OfflineSpeechDenoiser: class {
+          run({ samples, sampleRate }) {
+            calls += 1;
+            return { samples, sampleRate };
+          }
+        },
+        OnlineSpeechDenoiser: class { constructor() { assert.fail('disabled streaming must not initialize a native handle'); } },
+      }),
+    });
+    const session = frontend.createStreamingDenoiseSession();
+    const input = makeSinePcm16(70, 0.48);
+    const chunks = [input.subarray(0, 7680), input.subarray(7680)];
+    assert.deepEqual(Buffer.concat(chunks.map((pcm) => session.process(pcm, { sampleRate: 16000 }))), applyHighpassPcm16(input));
+    assert.equal(session.getMetrics().denoiseChunks, 0);
+    assert.equal(frontend.getStatus().streamingDenoiseMode, 'highpass');
+    assert.equal(calls, 0);
+    assert.equal(frontend.processUtterancePcm16(input).denoised, true);
+    assert.equal(calls, 1);
+    for (const flag of ['true', 'on', '1', 'false', 'Off', '0']) {
+      const env = { STACKCHAN_STREAMING_DENOISE: flag };
+      const cfg = loadConfigFromEnv(env);
+      const expected = ['true', 'on', '1'].includes(flag);
+      assert.equal(createAudioFrontendFromOptions({}, env).getStatus().streamingDenoiseEnabled, expected);
+      assert.equal(createAudioFrontendFromOptions({ audioFrontendConfig: cfg.audioFrontendConfig }, {}).getStatus().streamingDenoiseEnabled, expected);
+    }
+  });
+
+  test('streaming denoise degrades without losing PCM on sustained or hard overrun, exceptions and rate mismatch', (t) => {
+    const model = makeTempModelFile('gtcrn.onnx');
+    t.after(model.cleanup);
+    const cases = [
+      { cost: 61, rate: 16000, reason: 'realtime_budget', failureBatch: 1, attempted: 2 },
+      { cost: 80, rate: 16000, reason: 'realtime_budget', failureBatch: 0, attempted: 1 },
+      { cost: 7, rate: 16000, reason: 'inference_failed', failureBatch: 0, attempted: 1, throws: true },
+      { cost: 7, rate: 16000, reason: 'sample_rate_mismatch', failureBatch: 0, attempted: 1, outputRate: 8000 },
+      { cost: 7, rate: 8000, reason: 'sample_rate_mismatch', failureBatch: 0, attempted: 0 },
+      { cost: 7, rate: 16000, reason: 'invalid_output_length', failureBatch: 0, attempted: 1, truncated: true },
+    ];
+    for (const { cost, rate, reason, failureBatch, attempted, throws, outputRate, truncated } of cases) {
+      let clock = 0;
+      let calls = 0;
+      const warnings = [];
+      const frontend = createAudioFrontend({
+        denoiseModelPath: model.file, sileroVadEnabled: false, denoiseNow: () => clock,
+        logger: { warn: (message) => warnings.push(message) },
+        loader: () => ({
+          OfflineSpeechDenoiser: class {
+            sampleRate = 16000;
+            run({ samples, sampleRate }) {
+              clock += cost;
+              calls += 1;
+              if (throws) throw new Error('mock inference fault');
+              return { samples: truncated ? samples.subarray(0, 100) : samples.map((sample) => sample / 2), sampleRate: outputRate ?? sampleRate };
+            }
+          },
+        }),
+      });
+      const pcm = makeSinePcm16(425, 0.12, { sampleRate: rate });
+      const expected = applyHighpassPcm16(Buffer.concat([pcm, pcm, pcm]), { sampleRate: rate });
+      const session = frontend.createStreamingDenoiseSession();
+      for (let i = 0; i < 3; i += 1) {
+        const out = session.process(pcm, { sampleRate: rate });
+        if (i >= failureBatch) assert.deepEqual(out, expected.subarray(pcm.length * i, pcm.length * (i + 1)), reason);
+      }
+      const metrics = session.getMetrics();
+      assert.equal(metrics.denoiseDegraded, reason);
+      assert.equal(metrics.denoiseMs, cost * attempted);
+      assert.equal(metrics.denoiseChunks, attempted);
+      assert.equal(calls, attempted);
+      assert.equal(metrics.denoiseApplied, failureBatch === 1);
+      assert.ok(warnings.some((message) => message.includes(reason)));
+      session.release();
+    }
+  });
+
+  test('online buffering returns exactly the withheld samples on failure and resets for the next turn', (t) => {
+    const model = makeTempModelFile('gtcrn.onnx');
+    t.after(model.cleanup);
+    let resets = 0;
+    let constructions = 0;
+    const frontend = createAudioFrontend({
+      denoiseModelPath: model.file, sileroVadEnabled: false, highpassHz: 0, logger: { warn() {} },
+      loader: () => ({
+        OnlineSpeechDenoiser: class {
+          sampleRate = 16000;
+          frameShiftInSamples = 256;
+          buffered = false;
+          constructor() { constructions += 1; }
+          run() {
+            if (this.buffered) throw new Error('native fault after a buffered chunk');
+            this.buffered = true;
+            return { samples: new Float32Array(0), sampleRate: 0 };
+          }
+          flush() { return { samples: new Float32Array(100), sampleRate: 16000 }; }
+          reset() { this.buffered = false; resets += 1; }
+        },
+      }),
+    });
+    const input = makeSinePcm16(401, 100 / 16000);
+    const session = frontend.createStreamingDenoiseSession();
+    assert.equal(session.process(input, { sampleRate: 16000 }).length, 0);
+    assert.deepEqual(session.process(input, { sampleRate: 16000 }), Buffer.concat([input, input]));
+    assert.equal(session.getMetrics().denoiseDegraded, 'inference_failed');
+    assert.equal(session.finish().length, 0);
+    assert.equal(resets, 1);
+    const next = frontend.createStreamingDenoiseSession();
+    assert.equal(next.process(input, { sampleRate: 16000 }).length, 0);
+    assert.equal(next.finish().length, input.length);
+    assert.equal(resets, 2);
+    const aborted = frontend.createStreamingDenoiseSession();
+    aborted.process(input, { sampleRate: 16000 });
+    aborted.release();
+    aborted.release();
+    assert.equal(aborted.finish().length, 0);
+    assert.equal(resets, 3);
+    assert.equal(constructions, 1, 'abort, failure and finish must return the same isolated handle');
+  });
 
 test('createOnnxSpeechDenoiser supports GTCRN and DPDFNet and falls back cleanly when absent', () => {
   const missing = createOnnxSpeechDenoiser({
