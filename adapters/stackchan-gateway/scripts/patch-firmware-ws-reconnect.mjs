@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * Idempotent patcher for xiaozhi-esp32 WebSocket remote-disconnect auto-reconnect on StackChan:
+ * Idempotent patcher for xiaozhi-esp32 WebSocket remote-disconnect & post-reset auto-reconnect on StackChan:
  *  - Upstream xiaozhi-esp32 v2.5.2 WebsocketProtocol::Start() connects only on demand, and
  *    OnDisconnected -> OnAudioChannelClosed returns Application to kDeviceStateIdle with zero
- *    automatic reconnect regardless of server close code (1001, 1012, or TCP drop).
- *  - This patch schedules a silent background reconnect on the Application main task clock tick
- *    (never inside the WebSocket receive callback) after unexpected remote disconnects:
+ *    automatic reconnect regardless of server close code (1001, 1012, TCP drop, or power reset).
+ *  - This patch arms silent background connect on Start() (recovering from cold boot / unexpected
+ *    poweron/brownout resets without staying Idle offline) and schedules a silent background
+ *    reconnect on the Application main task clock tick (never inside the WebSocket receive
+ *    callback) after unexpected remote disconnects:
  *      1s initial delay, then bounded exponential backoff (2s -> 4s -> 8s -> 16s -> 30s cap),
  *      suppressing on_network_error_ during background retries so outages never spam error chimes,
  *      and invoking on_connected_() upon recovery to dismiss any stale alert.
  *  - Intentional local CloseAudioChannel() and server {"type":"goodbye"} (sent before gateway
- *    sleep/night_sleep) disable auto-reconnect until the next explicit OpenAudioChannel().
+ *    sleep/night_sleep) disable auto-reconnect until the next explicit OpenAudioChannel(), while
+ *    preserving upstream on_incoming_json_ delivery for goodbye frames (never swallowing goodbye).
  *  - A monotonic connection_gen_ counter prevents stale socket teardown callbacks from corrupting
  *    a newer connection's reconnect state.
  */
@@ -56,6 +59,22 @@ export function patchWsReconnectSource(source, kind) {
       + '    std::atomic<uint32_t> connection_gen_{0};',
     );
   } else if (kind === 'websocket') {
+    const startPattern = /bool WebsocketProtocol::Start\(\)\s*\{\r?\n[ \t]*\/\/ Only connect to server when audio channel is needed\r?\n[ \t]*return true;\r?\n\}/;
+    if (!startPattern.test(next)) {
+      throw new Error('WebSocket reconnect patch anchor missing: WebsocketProtocol::Start()');
+    }
+    next = next.replace(
+      startPattern,
+      'bool WebsocketProtocol::Start() {\n'
+      + '    // Arm silent background connect after boot or unexpected power reset\n'
+      + '    reconnect_enabled_ = true;\n'
+      + '    reconnect_delay_ms_ = 1000;\n'
+      + '    reconnect_at_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(\n'
+      + '        std::chrono::steady_clock::now().time_since_epoch()).count() + 1000;\n'
+      + '    reconnect_pending_ = true;\n'
+      + '    return true;\n'
+      + '}',
+    );
     next = replaceOnce(
       next,
       '    websocket_.reset();',
@@ -76,7 +95,8 @@ export function patchWsReconnectSource(source, kind) {
       '                if (strcmp(type->valuestring, "goodbye") == 0) {\n'
       + '                    reconnect_enabled_ = false;\n'
       + '                    reconnect_pending_ = false;\n'
-      + '                } else if (strcmp(type->valuestring, "hello") == 0) {',
+      + '                }\n'
+      + '                if (strcmp(type->valuestring, "hello") == 0) {',
     );
     next = replaceOnce(
       next,

@@ -195,6 +195,16 @@ export function buildHumanTurnPrompt(game) {
   }
 }
 
+export const WEREWOLF_OFFLINE_WAITING_NOTICE = '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）';
+
+function extractFatalHttpStatus(err) {
+  const status = Number(err?.status ?? err?.statusCode);
+  if (status === 401 || status === 403 || status === 404) return status;
+  const text = String(err?.message || err || '');
+  const match = /\((401|403|404)\)|\bHTTP\s+(401|403|404)\b|\bstatus[:=\s]+(401|403|404)\b/i.exec(text);
+  return match ? Number(match[1] || match[2] || match[3]) : null;
+}
+
 export function createWerewolfController({
   werewolfClient,
   speakItem,
@@ -206,6 +216,9 @@ export function createWerewolfController({
   ttsRate = '+5%',
   pollIntervalMs = 2000,
   interItemGapMs = 350,
+  fatalErrorThreshold = 3,
+  reconnectCueCooldownMs = 15_000,
+  now = () => Date.now(),
   onAutoUnbind = null,
   logger = console,
 } = {}) {
@@ -226,8 +239,11 @@ export function createWerewolfController({
   let userPaused = false;
   let pendingTick = false;
   let consecutiveFatalTicks = 0;
+  let lastReconnectCueAtMs = 0;
   let opChain = Promise.resolve();
-  const isFatalGameErr = (err) => /\b(?:401|403|404)\b/.test(String(err?.message || err || ''));
+  const safeFatalThreshold = Math.max(1, Math.min(10, Math.floor(Number(fatalErrorThreshold) || 3)));
+  const parsedReconnectCooldown = Number(reconnectCueCooldownMs);
+  const safeReconnectCooldownMs = Number.isFinite(parsedReconnectCooldown) ? Math.max(0, Math.floor(parsedReconnectCooldown)) : 15_000;
   const gapMs = Math.max(0, Number(interItemGapMs) || 0);
   const effectiveTtsRate = String(ttsRate || '').trim();
 
@@ -531,7 +547,7 @@ export function createWerewolfController({
     if (narrationAbort) { narrationAbort.abort(); narrationAbort = null; }
     if (bindAbort) { bindAbort.abort(); bindAbort = null; }
     boundGameId = ''; latestGame = null; spokenKeys = new Set(); promptedTurnKey = ''; hubTtsDisabled = false; ticking = false;
-    focusPaused = false; userPaused = false; consecutiveFatalTicks = 0;
+    focusPaused = false; userPaused = false; consecutiveFatalTicks = 0; lastReconnectCueAtMs = 0;
     if (previousGameId) notifyState('idle');
     return { ok: true, previousGameId };
   }
@@ -548,27 +564,35 @@ export function createWerewolfController({
       const gameSignal = bindAbort?.signal || null;
       try {
         const game = await werewolfClient.getGame(boundGameId, { signal: gameSignal });
-        consecutiveFatalTicks = 0;
         if (epoch !== bindEpoch || gameSignal?.aborted) return;
         const firstUpdate = await applyGameUpdate(game, epoch);
-        if (epoch !== bindEpoch || gameSignal?.aborted || userPaused || (!focusPaused && firstUpdate?.aborted)) return;
+        if (epoch !== bindEpoch || gameSignal?.aborted || userPaused || (!focusPaused && firstUpdate?.aborted)) {
+          consecutiveFatalTicks = 0;
+          return;
+        }
         if (autoStepEnabled && !game?.paused && !game?.isHumanTurn && game?.phase !== 'finished') {
           if (!focusPaused) notifyState('thinking');
           const stepRes = await werewolfClient.stepGame(boundGameId, { signal: gameSignal });
           if (epoch !== bindEpoch || gameSignal?.aborted) return;
           await applyGameUpdate(stepRes?.game, epoch);
         }
+        consecutiveFatalTicks = 0;
       } catch (err) {
         if (epoch === bindEpoch && !gameSignal?.aborted) {
           logger?.warn?.('[werewolfBridge] tick failed:', err?.message || err);
-          if (isFatalGameErr(err)) {
+          const fatalStatus = extractFatalHttpStatus(err);
+          if (fatalStatus) {
             consecutiveFatalTicks += 1;
-            if (consecutiveFatalTicks >= 3) {
-              logger?.warn?.(`[werewolfBridge] auto-unbinding ${boundGameId} after ${consecutiveFatalTicks} fatal API errors`);
+            if (consecutiveFatalTicks >= safeFatalThreshold) {
+              logger?.warn?.(
+                `[werewolfBridge] auto-unbound ${boundGameId} after repeated 401/403/404 (status=${fatalStatus}, count=${consecutiveFatalTicks})`,
+              );
               unbindGame();
               try { onAutoUnbind?.('fatal_api_error'); } catch { /* ignore */ }
               return;
             }
+          } else {
+            consecutiveFatalTicks = 0;
           }
         }
       } finally {
@@ -683,5 +707,43 @@ export function createWerewolfController({
     });
   }
 
-  return { bindGame, unbindGame, stepNow, handleVoiceInput, tick, setFocusPaused, skipCurrent, interruptNarration, getState, isActive };
+  async function onDeviceReconnected({ nowMs } = {}) {
+    if (!boundGameId || userPaused || focusPaused) return { ok: false, spoken: false, skipped: 'inactive_or_paused' };
+    if (!latestGame || latestGame.phase === 'finished' || !latestGame.isHumanTurn) {
+      return { ok: true, spoken: false, skipped: 'not_human_turn' };
+    }
+    const currentMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : now();
+    if (lastReconnectCueAtMs > 0 && currentMs - lastReconnectCueAtMs < safeReconnectCooldownMs) {
+      return { ok: true, spoken: false, skipped: 'cooldown' };
+    }
+    lastReconnectCueAtMs = currentMs;
+    const epoch = bindEpoch;
+    return runSerialized(async () => {
+      if (!boundGameId || userPaused || focusPaused || epoch !== bindEpoch) {
+        return { ok: false, spoken: false, skipped: 'superseded' };
+      }
+      if (!latestGame || latestGame.phase === 'finished' || !latestGame.isHumanTurn) {
+        return { ok: true, spoken: false, skipped: 'not_human_turn' };
+      }
+      const actionHint = buildHumanTurnPrompt(latestGame);
+      const cueText = actionHint ? `设备已重连，${actionHint}` : '设备已重连，当前仍轮到你行动，请继续操作。';
+      const cueCtrl = new AbortController();
+      narrationAbort = cueCtrl;
+      const cueSignal = buildNarrationSignal(cueCtrl);
+      try {
+        await emitCue(cueText, 'curious', 0, 'listening', cueSignal);
+        if (epoch === bindEpoch && !cueSignal.aborted && !focusPaused && latestGame?.isHumanTurn) {
+          notifyState('listening');
+        }
+        return { ok: true, spoken: !cueSignal.aborted, text: cueText };
+      } finally {
+        if (narrationAbort === cueCtrl) narrationAbort = null;
+      }
+    });
+  }
+
+  return {
+    bindGame, unbindGame, stepNow, handleVoiceInput, tick,
+    setFocusPaused, skipCurrent, interruptNarration, onDeviceReconnected, getState, isActive,
+  };
 }

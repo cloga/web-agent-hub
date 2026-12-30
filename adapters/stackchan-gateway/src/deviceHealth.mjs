@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
+const POWER_REBOOT_BURST_WINDOW_MS = 10 * 60 * 1000;
+const EARLY_BOOT_UPTIME_MAX_S = 15;
 const MAX_PING_SAMPLES = 10;
 const MAX_RECENT_EVENTS = 10;
 const MAX_STORED_EVENTS = 1000;
@@ -29,10 +31,36 @@ export const RESET_REASON_BY_CODE = Object.freeze({
 
 const KNOWN_RESET_NAMES = new Set(Object.values(RESET_REASON_BY_CODE));
 const BROWNOUT_REASONS = new Set(['brownout', 'pwr_glitch']);
+const POWER_RESET_REASONS = new Set(['poweron', 'brownout', 'pwr_glitch']);
 const CRASH_REASONS = new Set(['panic', 'int_wdt', 'task_wdt', 'wdt', 'cpu_lockup']);
+const ALLOWED_DISCONNECT_INITIATORS = new Set([
+  'local_ping_timeout', 'local_shutdown', 'local_close', 'remote_close_frame', 'remote_eof', 'tcp_error',
+]);
 
 function cleanStr(value, maxLen = 64) {
   return String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function normalizeDisconnectInitiator(raw) {
+  const clean = cleanStr(raw, 32).toLowerCase();
+  return ALLOWED_DISCONNECT_INITIATORS.has(clean) ? clean : '';
+}
+
+function cleanErrorCode(raw) {
+  return cleanStr(raw, 48).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
+}
+
+function computeMaxBurstInWindow(timestamps, windowMs) {
+  if (!Array.isArray(timestamps) || timestamps.length === 0) return 0;
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  let maxBurst = 0;
+  let left = 0;
+  for (let right = 0; right < sorted.length; right += 1) {
+    while (sorted[right] - sorted[left] > windowMs) left += 1;
+    const span = right - left + 1;
+    if (span > maxBurst) maxBurst = span;
+  }
+  return maxBurst;
 }
 
 function toFiniteInt(value, min, max) {
@@ -130,9 +158,7 @@ export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
 export function classifyHardwareHealthDiagnosis(metrics = {}) {
   const wifiRssi = toFiniteInt(metrics.wifiRssi, -120, 0);
   const rawSignal = cleanStr(metrics.wifiSignal, 16).toLowerCase();
-  const wifiSignal = (rawSignal === 'strong' || rawSignal === 'medium' || rawSignal === 'weak')
-    ? rawSignal
-    : deriveWifiSignal(wifiRssi, '');
+  const wifiSignal = deriveWifiSignal(wifiRssi, rawSignal);
   const batteryLevel = toFiniteInt(metrics.batteryLevel, 0, 100);
   const batteryCharging = typeof metrics.batteryCharging === 'boolean' ? metrics.batteryCharging : null;
   const resetReason = normalizeResetReason(metrics.resetReason, metrics.resetReasonCode);
@@ -141,6 +167,10 @@ export function classifyHardwareHealthDiagnosis(metrics = {}) {
   const pingTimeouts24h = Math.max(0, Number(metrics.pingTimeouts24h ?? metrics.counts24h?.pingTimeouts ?? 0) || 0);
   const abnormalDisconnects24h = Math.max(0, Number(metrics.abnormalDisconnects24h ?? metrics.counts24h?.abnormalDisconnects ?? 0) || 0);
   const relayShutdowns24h = Math.max(0, Number(metrics.relayShutdowns24h ?? metrics.counts24h?.relayShutdowns ?? 0) || 0);
+  const powerResetBurst10m = Math.max(0, Number(metrics.powerResetBurst10m ?? metrics.counts24h?.powerResetBurst10m ?? 0) || 0);
+  const lastDisconnectInitiator = normalizeDisconnectInitiator(
+    metrics.lastDisconnectInitiator ?? metrics.lastDisconnect?.initiator ?? '',
+  );
   const relayUpdateState = cleanStr(metrics.relayUpdateState, 32).toLowerCase();
 
   if (BROWNOUT_REASONS.has(resetReason) || (batteryLevel !== null && batteryLevel <= 10 && batteryCharging === false && otaChecks24h >= 2)) {
@@ -167,14 +197,41 @@ export function classifyHardwareHealthDiagnosis(metrics = {}) {
     return { status: 'warn', code: 'relay_unstable', label: '中继异常', summary };
   }
 
+  const hasPowerRebootLoop = powerResetBurst10m >= 3
+    || (powerResetBurst10m >= 2 && (abnormalDisconnects24h >= 1 || pingTimeouts24h >= 1));
+  if (hasPowerRebootLoop) {
+    const parts = [`检测到短时间多次上电/掉电复位（10 分钟内 ${powerResetBurst10m} 次，uptime≤${EARLY_BOOT_UPTIME_MAX_S}s）`];
+    if (wifiRssi !== null) parts.push(`Wi-Fi ${wifiRssi} dBm${wifiRssi >= -65 ? ' 信号正常' : ''}`);
+    if (abnormalDisconnects24h > 0) parts.push(`24h 异常断链 ${abnormalDisconnects24h} 次`);
+    if (lastDisconnectInitiator) parts.push(`最近断连归因 ${lastDisconnectInitiator}`);
+    parts.push('建议检查供电线/底座接触');
+    return { status: 'warn', code: 'power_reboot_loop', label: '高频电源复位', summary: parts.join(' · ') };
+  }
+
   const weakRssi = wifiRssi !== null && wifiRssi <= -75;
+  const strongRssi = (wifiRssi !== null && wifiRssi >= -65) || (wifiRssi === null && wifiSignal === 'strong');
   const highLoss = pingLossPct !== null && pingLossPct >= 25;
   const frequentDrops = pingTimeouts24h >= 2 || abnormalDisconnects24h >= 3;
-  if (weakRssi || wifiSignal === 'weak' || highLoss || frequentDrops) {
+  if (weakRssi || (!strongRssi && wifiSignal === 'weak') || highLoss) {
     const parts = [];
     if (wifiRssi !== null) parts.push(`Wi-Fi ${wifiRssi} dBm`);
     else if (wifiSignal === 'weak') parts.push('Wi-Fi 信号弱');
     if (highLoss) parts.push(`LAN Ping 丢包 ${pingLossPct}%`);
+    if (pingTimeouts24h > 0) parts.push(`24h 半开超时 ${pingTimeouts24h} 次`);
+    if (abnormalDisconnects24h > 0) parts.push(`24h 异常断链 ${abnormalDisconnects24h} 次`);
+    return { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: parts.join(' · ') || 'Wi-Fi 链路波动' };
+  }
+  if (frequentDrops) {
+    if (strongRssi) {
+      const parts = [wifiRssi !== null ? `Wi-Fi ${wifiRssi} dBm 信号正常，但 TCP 频繁异常中断` : 'Wi-Fi 信号正常，但 TCP 频繁异常中断'];
+      if (pingTimeouts24h > 0) parts.push(`24h 半开超时 ${pingTimeouts24h} 次`);
+      if (abnormalDisconnects24h > 0) parts.push(`24h 异常断链 ${abnormalDisconnects24h} 次`);
+      if (lastDisconnectInitiator) parts.push(`最近断连归因 ${lastDisconnectInitiator}`);
+      parts.push('非 Wi-Fi 弱信号，建议结合 WS 关闭归因与供电排查');
+      return { status: 'warn', code: 'tcp_drop_strong_wifi', label: '强信号异常断链', summary: parts.join(' · ') };
+    }
+    const parts = [];
+    if (wifiRssi !== null) parts.push(`Wi-Fi ${wifiRssi} dBm`);
     if (pingTimeouts24h > 0) parts.push(`24h 半开超时 ${pingTimeouts24h} 次`);
     if (abnormalDisconnects24h > 0) parts.push(`24h 异常断链 ${abnormalDisconnects24h} 次`);
     return { status: 'warn', code: 'wifi_weak', label: 'Wi-Fi 弱信号', summary: parts.join(' · ') || 'Wi-Fi 链路波动' };
@@ -202,13 +259,18 @@ export function classifyHardwareHealthDiagnosis(metrics = {}) {
   return { status: 'unknown', code: 'unknown', label: '待采集', summary: '等待小机器人上报 OTA 或心跳状态' };
 }
 
-function classifyDisconnectBucket({ code, reason = '', isSleep = false }) {
+function classifyDisconnectBucket({ code, reason = '', initiator = '', isSleep = false }) {
   const cleanReason = cleanStr(reason, 80).toLowerCase();
+  const cleanInitiator = normalizeDisconnectInitiator(initiator);
   if (isSleep || code === 1000) return 'sleep_normal';
-  if (code === 1012 || (code === 1001 && (cleanReason.includes('shutting down') || cleanReason.includes('shutdown') || cleanReason.includes('standby')))) {
+  if (
+    cleanInitiator === 'local_shutdown'
+    || code === 1012
+    || (code === 1001 && (cleanReason.includes('shutting down') || cleanReason.includes('shutdown') || cleanReason.includes('standby')))
+  ) {
     return 'relay_shutdown';
   }
-  if (cleanReason.includes('ping timeout') || (code === 1001 && cleanReason.includes('timeout'))) {
+  if (cleanInitiator === 'local_ping_timeout' || cleanReason.includes('ping timeout') || (code === 1001 && cleanReason.includes('timeout'))) {
     return 'ping_timeout';
   }
   return 'tcp_abnormal';
@@ -355,11 +417,15 @@ export function createDeviceHealthStore({
           if (normalized.kind === 'ota_check') {
             applySampleFields(normalized, normalized.at);
           } else if (normalized.kind === 'disconnect') {
+            const ldInitiator = normalizeDisconnectInitiator(normalized.initiator);
+            const ldErrCode = cleanErrorCode(normalized.errorCode);
             state.lastDisconnect = {
               at: normalized.at,
               code: normalized.code ?? null,
               reason: cleanStr(normalized.reason, 80),
               bucket: normalized.bucket || 'tcp_abnormal',
+              ...(ldInitiator ? { initiator: ldInitiator } : {}),
+              ...(ldErrCode ? { errorCode: ldErrCode } : {}),
             };
           }
         } catch { /* skip malformed line */ }
@@ -426,16 +492,35 @@ export function createDeviceHealthStore({
     return getSnapshot();
   }
 
-  function recordDisconnect({ deviceId = '', code = null, reason = '', isSleep = false } = {}) {
+  function recordDisconnect({ deviceId = '', code = null, reason = '', initiator = '', errorCode = '', isSleep = false } = {}) {
     const ts = nowImpl();
     const at = new Date(ts).toISOString();
     const numCode = toFiniteInt(code, 0, 4999);
     const cleanReason = cleanStr(reason, 80);
-    const bucket = classifyDisconnectBucket({ code: numCode, reason: cleanReason, isSleep });
+    const cleanInitiator = normalizeDisconnectInitiator(initiator);
+    const safeErrorCode = cleanErrorCode(errorCode);
+    const bucket = classifyDisconnectBucket({ code: numCode, reason: cleanReason, initiator: cleanInitiator, isSleep });
     state.updatedAt = at;
     if (deviceId) state.deviceId = cleanStr(deviceId, 48);
-    state.lastDisconnect = { at, code: numCode, reason: cleanReason, bucket };
-    appendEvent({ ts, at, kind: 'disconnect', deviceId: state.deviceId, code: numCode, reason: cleanReason, bucket });
+    state.lastDisconnect = {
+      at,
+      code: numCode,
+      reason: cleanReason,
+      bucket,
+      ...(cleanInitiator ? { initiator: cleanInitiator } : {}),
+      ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
+    };
+    appendEvent({
+      ts,
+      at,
+      kind: 'disconnect',
+      deviceId: state.deviceId,
+      code: numCode,
+      reason: cleanReason,
+      bucket,
+      ...(cleanInitiator ? { initiator: cleanInitiator } : {}),
+      ...(safeErrorCode ? { errorCode: safeErrorCode } : {}),
+    });
     return getSnapshot();
   }
 
@@ -470,11 +555,15 @@ export function createDeviceHealthStore({
         appendEvent(previous, false);
         const curLastTs = Date.parse(state.lastDisconnect?.at || '') || 0;
         if (!state.lastDisconnect || previous.ts >= curLastTs) {
+          const prevInitiator = normalizeDisconnectInitiator(previous.initiator);
+          const prevErrCode = cleanErrorCode(previous.errorCode);
           state.lastDisconnect = {
             at: previous.at,
             code: previous.code ?? null,
             reason: cleanStr(previous.reason, 80),
             bucket: previous.bucket || 'tcp_abnormal',
+            ...(prevInitiator ? { initiator: prevInitiator } : {}),
+            ...(prevErrCode ? { errorCode: prevErrCode } : {}),
           };
         }
       }
@@ -495,17 +584,34 @@ export function createDeviceHealthStore({
 
   function getSnapshot({ relayUpdateState = '' } = {}) {
     pruneOld(nowImpl());
-    const counts24h = { otaChecks: 0, pingTimeouts: 0, abnormalDisconnects: 0, relayShutdowns: 0, normalDisconnects: 0 };
+    const counts24h = {
+      otaChecks: 0,
+      pingTimeouts: 0,
+      abnormalDisconnects: 0,
+      relayShutdowns: 0,
+      normalDisconnects: 0,
+      powerResets: 0,
+      powerResetBurst10m: 0,
+    };
+    const powerResetBootTs = [];
     const reconnects = events.filter((ev) => ev.kind === 'connect' && ev.disconnectedMs !== null && ev.disconnectedMs !== undefined);
     for (const ev of events) {
-      if (ev.kind === 'ota_check') counts24h.otaChecks += 1;
-      else if (ev.kind === 'disconnect') {
+      if (ev.kind === 'ota_check') {
+        counts24h.otaChecks += 1;
+        const evReset = normalizeResetReason(ev.resetReason, ev.resetReasonCode);
+        const evUptime = toFiniteInt(ev.uptimeS, 0, 365 * 86400);
+        if (POWER_RESET_REASONS.has(evReset) && evUptime !== null && evUptime <= EARLY_BOOT_UPTIME_MAX_S) {
+          powerResetBootTs.push(ev.ts);
+        }
+      } else if (ev.kind === 'disconnect') {
         if (ev.bucket === 'ping_timeout') counts24h.pingTimeouts += 1;
         else if (ev.bucket === 'relay_shutdown') counts24h.relayShutdowns += 1;
         else if (ev.bucket === 'sleep_normal') counts24h.normalDisconnects += 1;
         else counts24h.abnormalDisconnects += 1;
       }
     }
+    counts24h.powerResets = powerResetBootTs.length;
+    counts24h.powerResetBurst10m = computeMaxBurstInWindow(powerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const lanPingLossPct = pingHistory.length >= 2 && pingHistory.some(Boolean)
       ? Math.round((pingHistory.filter((ok) => !ok).length / pingHistory.length) * 100)
       : null;
@@ -520,21 +626,30 @@ export function createDeviceHealthStore({
       lanPingRttMs: lastPingRttMs,
       lanPingLossPct,
       counts24h,
+      lastDisconnect: state.lastDisconnect,
       relayUpdateState,
     });
     const recentEvents = events
       .filter((e) => e.kind === 'ota_check' || e.kind === 'disconnect')
       .slice(-MAX_RECENT_EVENTS)
       .reverse()
-      .map((e) => ({
-        at: e.at,
-        kind: e.kind,
-        ...(e.rssi !== null && e.rssi !== undefined ? { rssi: e.rssi } : {}),
-        ...(e.battery?.level !== null && e.battery?.level !== undefined ? { batteryLevel: e.battery.level } : {}),
-        ...(e.resetReason ? { resetReason: e.resetReason } : {}),
-        ...(e.bucket ? { bucket: e.bucket } : {}),
-        ...(e.code !== null && e.code !== undefined ? { code: e.code } : {}),
-      }));
+      .map((e) => {
+        const evInitiator = normalizeDisconnectInitiator(e.initiator);
+        const evErrorCode = cleanErrorCode(e.errorCode);
+        const evUptime = toFiniteInt(e.uptimeS, 0, 365 * 86400);
+        return {
+          at: e.at,
+          kind: e.kind,
+          ...(e.rssi !== null && e.rssi !== undefined ? { rssi: e.rssi } : {}),
+          ...(e.battery?.level !== null && e.battery?.level !== undefined ? { batteryLevel: e.battery.level } : {}),
+          ...(e.resetReason ? { resetReason: e.resetReason } : {}),
+          ...(evUptime !== null ? { uptimeS: evUptime } : {}),
+          ...(e.bucket ? { bucket: e.bucket } : {}),
+          ...(e.code !== null && e.code !== undefined ? { code: e.code } : {}),
+          ...(evInitiator ? { initiator: evInitiator } : {}),
+          ...(evErrorCode ? { errorCode: evErrorCode } : {}),
+        };
+      });
 
     return {
       updatedAt: state.updatedAt,

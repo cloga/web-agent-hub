@@ -3,6 +3,7 @@ import path from 'node:path';
 
 export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework']);
 export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
+const DEFAULT_WEREWOLF_OFFLINE_NOTICE = '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）';
 
 const SAFE_MEDIA_FILENAME_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -56,7 +57,7 @@ export function parseStageVoiceControl(transcript) {
  */
 export function projectWerewolfStageView(
   game,
-  { speakingSeatNumber = 0, speakingAuthor = '', subtitle = '', emotion = 'neutral' } = {},
+  { speakingSeatNumber = 0, speakingAuthor = '', subtitle = '', emotion = 'neutral', offlineNotice = '' } = {},
 ) {
   if (!game || typeof game !== 'object') return null;
   const isFinished = game.phase === 'finished';
@@ -121,6 +122,7 @@ export function projectWerewolfStageView(
     speakingAuthor: String(speakingAuthor || ''),
     subtitle: String(subtitle || ''),
     emotion: String(emotion || 'neutral'),
+    offlineNotice: String(offlineNotice || ''),
     publicEntries,
   };
 }
@@ -322,7 +324,13 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
       broadcast({ type: 'stage.state', state: snapshot });
       return { ok: true, state: snapshot };
     }
-    const projected = projectWerewolfStageView(game, speakerInfo);
+    const autoOfflineNotice = game.isHumanTurn && game.phase !== 'finished' && state.hardware.connected !== true
+      ? DEFAULT_WEREWOLF_OFFLINE_NOTICE
+      : '';
+    const effectiveNotice = speakerInfo && Object.prototype.hasOwnProperty.call(speakerInfo, 'offlineNotice')
+      ? String(speakerInfo.offlineNotice || '')
+      : autoOfflineNotice;
+    const projected = projectWerewolfStageView(game, { ...speakerInfo, offlineNotice: effectiveNotice });
     state.werewolf = projected;
     state.kind = 'werewolf';
     if (speakerInfo?.subtitle) {
@@ -422,7 +430,15 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     const nextConnected = Boolean(connected);
     const nextReachable = nextConnected ? true : (typeof reachable === 'boolean' ? reachable : null);
     const nextSeen = String(lastSeenAt || state.hardware.lastSeenAt || '');
-    const changed = nextConnected !== state.hardware.connected || nextReachable !== state.hardware.reachable;
+    let werewolfNoticeChanged = false;
+    if (state.kind === 'werewolf' && state.werewolf && state.werewolf.phase !== 'finished') {
+      const nextNotice = !nextConnected && state.werewolf.isHumanTurn ? DEFAULT_WEREWOLF_OFFLINE_NOTICE : '';
+      if (nextNotice !== String(state.werewolf.offlineNotice || '')) {
+        state.werewolf = { ...state.werewolf, offlineNotice: nextNotice };
+        werewolfNoticeChanged = true;
+      }
+    }
+    const changed = nextConnected !== state.hardware.connected || nextReachable !== state.hardware.reachable || werewolfNoticeChanged;
     state.hardware = { connected: nextConnected, reachable: nextReachable, lastSeenAt: nextSeen };
     if (!changed) return { ok: true, changed: false, state: getState() };
     state.updatedAt = now();

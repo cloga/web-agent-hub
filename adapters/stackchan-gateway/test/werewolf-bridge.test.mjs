@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import net from 'node:net';
 import { describe, it } from 'node:test';
 
 import { isValidGameId, createWerewolfClient } from '../src/werewolfClient.mjs';
 import { createSpeechProvider } from '../src/speech.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { encodeWsFrame } from '../src/wsServer.mjs';
 import {
   MODERATOR_VOICE,
   AZURE_MODERATOR_VOICE,
@@ -1428,5 +1431,309 @@ describe('createWerewolfController', () => {
       'speak_end:二号接着说。',
     ]);
     prefetchCtrl.unbindGame();
+  });
+
+  it('auto-unbinds after repeated 401/403/404, tolerates transient 500/timeouts, and catches stepGame 403 (#1315)', async () => {
+    const warnings = [];
+    const autoUnbinds = [];
+    const seq = [
+      { ok: true, game: makeSampleGame({ gameId: 'game_401_test', isHumanTurn: false }) },
+      { err: Object.assign(new Error('Werewolf API GET /api/games/game_401_test failed (401): Unauthorized'), { status: 401 }) },
+      { err: Object.assign(new Error('Werewolf API GET /api/games/game_401_test failed (500): Internal error'), { status: 500 }) },
+      { err: Object.assign(new Error('Werewolf API GET /api/games/game_401_test failed (401): Unauthorized'), { status: 401 }) },
+      { err: Object.assign(new Error('Werewolf API GET /api/games/game_401_test failed (404): Not Found'), { status: 404 }) },
+    ];
+    let idx = 0;
+    const ctrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() {
+          const item = seq[Math.min(idx, seq.length - 1)];
+          idx += 1;
+          if (item.err) throw item.err;
+          return item.game;
+        },
+        async stepGame() { return { game: seq[0].game, stepped: false }; },
+        async submitHumanAction() { return { game: seq[0].game }; },
+      },
+      speakItem: async () => {},
+      fatalErrorThreshold: 2,
+      onAutoUnbind: (reason) => autoUnbinds.push(reason),
+      pollIntervalMs: 60_000,
+      logger: { info() {}, warn: (...a) => warnings.push(a.join(' ')), error() {} },
+    });
+
+    await ctrl.bindGame('game_401_test', { autoStep: false, seedExisting: true });
+    assert.equal(ctrl.isActive(), true);
+
+    // 1st 401 -> stays active
+    await ctrl.tick();
+    assert.equal(ctrl.isActive(), true);
+
+    // Interleaved 500 on gameId containing "401" -> must NOT auto-unbind and resets consecutive fatal count
+    await ctrl.tick();
+    assert.equal(ctrl.isActive(), true);
+
+    // 1st 401 after 500 -> stays active (count = 1)
+    await ctrl.tick();
+    assert.equal(ctrl.isActive(), true);
+
+    // 2nd consecutive fatal (404) -> trips threshold=2 and auto-unbinds
+    await ctrl.tick();
+    assert.equal(ctrl.isActive(), false);
+    assert.deepEqual(autoUnbinds, ['fatal_api_error']);
+    assert.ok(warnings.some((w) => w.includes('auto-unbound') && w.includes('401/403/404')));
+
+    // Subsequent tick is a no-op (zero further polling)
+    const callsAfterUnbind = idx;
+    await ctrl.tick();
+    assert.equal(idx, callsAfterUnbind);
+
+    // Also verify getGame 200 + stepGame 403 twice in a row trips threshold=2
+    let stepCalls = 0;
+    const stepUnbinds = [];
+    const stepCtrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return makeSampleGame({ gameId: 'ww_step_403', isHumanTurn: false, phase: 'day_discuss' }); },
+        async stepGame() {
+          stepCalls += 1;
+          throw Object.assign(new Error('Werewolf API POST /api/games/ww_step_403/step failed (403): Forbidden'), { status: 403 });
+        },
+        async submitHumanAction() { return { game: makeSampleGame() }; },
+      },
+      speakItem: async () => {},
+      fatalErrorThreshold: 2,
+      onAutoUnbind: (r) => stepUnbinds.push(r),
+      pollIntervalMs: 60_000,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await stepCtrl.bindGame('ww_step_403', { autoStep: true, seedExisting: true });
+    await stepCtrl.tick();
+    assert.equal(stepCtrl.isActive(), true);
+    await stepCtrl.tick();
+    assert.equal(stepCtrl.isActive(), false);
+    assert.equal(stepCalls, 2);
+    assert.deepEqual(stepUnbinds, ['fatal_api_error']);
+  });
+
+  it('onDeviceReconnected speaks short recovery prompt during human turn with anti-spam cooldown (#1315)', async () => {
+    let clock = 100_000;
+    const spoken = [];
+    const humanGame = makeSampleGame({
+      gameId: 'ww_reconn_1',
+      isHumanTurn: true,
+      allowedActions: {
+        action: 'vote',
+        validTargets: [{ seatId: 'seat_5', seatNumber: 5 }, { seatId: 'seat_9', seatNumber: 9 }],
+      },
+    });
+    const ctrl = createWerewolfController({
+      werewolfClient: {
+        async getGame() { return humanGame; },
+        async stepGame() { return { game: humanGame, stepped: false }; },
+        async submitHumanAction() { return { game: humanGame }; },
+      },
+      speakItem: async (entry) => { spoken.push(entry.text); },
+      reconnectCueCooldownMs: 15_000,
+      now: () => clock,
+      pollIntervalMs: 60_000,
+      interItemGapMs: 0,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await ctrl.bindGame('ww_reconn_1', { autoStep: false, seedExisting: true });
+    await new Promise((r) => setTimeout(r, 20));
+    const initialSpoken = spoken.length;
+
+    const r1 = await ctrl.onDeviceReconnected();
+    assert.equal(r1.spoken, true);
+    assert.match(r1.text, /已重连.*投票/);
+    assert.equal(spoken.length, initialSpoken + 1);
+
+    // Within 15s cooldown -> suppressed
+    clock += 5_000;
+    const r2 = await ctrl.onDeviceReconnected();
+    assert.equal(r2.spoken, false);
+    assert.equal(r2.skipped, 'cooldown');
+    assert.equal(spoken.length, initialSpoken + 1);
+
+    // After cooldown expires -> speaks again
+    clock += 15_000;
+    const r3 = await ctrl.onDeviceReconnected();
+    assert.equal(r3.spoken, true);
+    assert.equal(spoken.length, initialSpoken + 2);
+    ctrl.unbindGame();
+  });
+
+  it('gateway shows /stage offline notice on human-turn disconnect, re-syncs HUD + recovery cue on hello, and clears UI on 2x 401 (#1315)', async () => {
+    let fail401 = false;
+    const humanGame = makeSampleGame({
+      gameId: 'ww_gw_reconn',
+      isHumanTurn: true,
+      allowedActions: {
+        action: 'vote',
+        validTargets: [{ seatId: 'seat_5', seatNumber: 5 }],
+      },
+    });
+    const spokenTexts = [];
+    const speechProvider = {
+      configured: true,
+      provider: 'volcengine',
+      getTtsProvider: () => 'volcengine',
+      getVoice: () => 'test-voice',
+      getSpeed: () => 1,
+      getPitch: () => 0,
+      synthesize: async (text) => {
+        spokenTexts.push(text);
+        return { audio: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00', 'binary'), format: 'wav' };
+      },
+    };
+    const audioCodec = {
+      available: true,
+      encodeAudioToOpus: async () => [Buffer.from([0x11, 0x22])],
+    };
+    const gw = createStackChanGateway({
+      port: 0,
+      lanPresenceProbe: false,
+      downlinkPacing: false,
+      speechProvider,
+      audioCodec,
+      werewolfPollIntervalMs: 60_000,
+      werewolfFatalErrorThreshold: 2,
+      werewolfReconnectCueCooldownMs: 30_000,
+      werewolfClient: {
+        async getGame() {
+          if (fail401) {
+            throw Object.assign(new Error('Werewolf API GET /api/games/ww_gw_reconn failed (401): Unauthorized'), { status: 401 });
+          }
+          return humanGame;
+        },
+        async stepGame() { return { game: humanGame, stepped: false }; },
+        async submitHumanAction() { return { game: humanGame }; },
+      },
+      logger: { info() {}, warn() {}, error() {}, log() {}, debug() {} },
+    });
+    const addr = await gw.start();
+
+    const openDevice = () => new Promise((resolve, reject) => {
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      const socket = net.connect(addr.port, '127.0.0.1');
+      let upgraded = false;
+      let recvBuf = Buffer.alloc(0);
+      const messages = [];
+      const parse = () => {
+        while (recvBuf.length >= 2) {
+          const op = recvBuf[0] & 0x0f;
+          let len = recvBuf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) { if (recvBuf.length < 4) return; len = recvBuf.readUInt16BE(2); off = 4; }
+          else if (len === 127) { if (recvBuf.length < 10) return; len = Number(recvBuf.readBigUInt64BE(2)); off = 10; }
+          if (recvBuf.length < off + len) return;
+          const payload = recvBuf.subarray(off, off + len);
+          recvBuf = recvBuf.subarray(off + len);
+          if (op === 0x1) { try { messages.push(JSON.parse(payload.toString('utf8'))); } catch {} }
+        }
+      };
+      socket.on('connect', () => {
+        socket.write([
+          'GET /ws?deviceId=dc:b4:d9:77:28:7c HTTP/1.1',
+          `Host: 127.0.0.1:${addr.port}`,
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Key: ${wsKey}`,
+          'Sec-WebSocket-Version: 13',
+        ].join('\r\n') + '\r\n\r\n');
+      });
+      socket.on('data', (chunk) => {
+        recvBuf = Buffer.concat([recvBuf, chunk]);
+        if (!upgraded) {
+          const idx = recvBuf.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upgraded = true;
+          recvBuf = recvBuf.subarray(idx + 4);
+          resolve({
+            socket,
+            messages,
+            sendJson: (o) => socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(o), 'utf8'), { masked: true })),
+          });
+        }
+        parse();
+      });
+      socket.on('error', reject);
+    });
+
+    try {
+      // 1. Connect device, send hello, bind Werewolf in human turn
+      const d1 = await openDevice();
+      d1.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1 } });
+      await new Promise((r) => setTimeout(r, 30));
+      const bindRes = await gw.bindWerewolf('ww_gw_reconn', { autoStep: false, seedExisting: true });
+      assert.equal(bindRes.ok, true);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(gw.getStageState().werewolf?.offlineNotice, '');
+
+      // 2. Abrupt disconnect during isHumanTurn -> /stage surfaces offline waiting banner
+      d1.socket.destroy();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.match(gw.getStageState().werewolf?.offlineNotice || '', /已离线.*等待重连/);
+
+      // 3. Reconnect + hello -> /stage clears offlineNotice, HUD re-pushed, short recovery cue spoken once
+      const beforeCueCount = spokenTexts.length;
+      const d2 = await openDevice();
+      d2.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1 } });
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(gw.getStageState().werewolf?.offlineNotice, '');
+      const hudCalls = d2.messages.filter((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud');
+      assert.ok(hudCalls.length >= 1, 'reconnected device must receive self.screen.set_werewolf_hud');
+      assert.ok(
+        spokenTexts.slice(beforeCueCount).some((t) => t.includes('设备已重连')),
+        `expected recovery voice cue on hello, got: ${JSON.stringify(spokenTexts)}`,
+      );
+
+      // 4. Rapid second reconnect within cooldown re-pushes HUD without repeating recovery voice cue
+      const afterFirstReconnectSpoken = spokenTexts.length;
+      d2.socket.destroy();
+      await new Promise((r) => setTimeout(r, 30));
+      const d3 = await openDevice();
+      d3.sendJson({ type: 'hello', version: 1, features: { mcp: true }, audio_params: { format: 'opus', sample_rate: 16000, channels: 1 } });
+      await new Promise((r) => setTimeout(r, 60));
+      assert.ok(
+        d3.messages.some((m) => m.type === 'mcp' && m.payload?.params?.name === 'self.screen.set_werewolf_hud'),
+        'second reconnect must still re-sync HUD',
+      );
+      assert.equal(spokenTexts.length, afterFirstReconnectSpoken, 'voice recovery cue must respect cooldown');
+      d3.socket.destroy();
+
+      // 5. Gateway-level 2x consecutive 401 auto-unbinds and clears /stage
+      fail401 = true;
+      const gwFast = createStackChanGateway({
+        port: 0,
+        lanPresenceProbe: false,
+        downlinkPacing: false,
+        werewolfPollIntervalMs: 60,
+        werewolfFatalErrorThreshold: 2,
+        werewolfClient: {
+          calls: 0,
+          async getGame() {
+            this.calls += 1;
+            if (this.calls === 1) return humanGame;
+            throw Object.assign(new Error('Werewolf API GET /api/games/ww_gw_reconn failed (401): Unauthorized'), { status: 401 });
+          },
+          async stepGame() { return { game: humanGame, stepped: false }; },
+          async submitHumanAction() { return { game: humanGame }; },
+        },
+        logger: { info() {}, warn() {}, error() {}, log() {}, debug() {} },
+      });
+      await gwFast.start();
+      try {
+        await gwFast.bindWerewolf('ww_gw_reconn', { autoStep: false, seedExisting: true });
+        await new Promise((r) => setTimeout(r, 260));
+        assert.equal(gwFast.getWerewolfState().active, false, 'gateway must auto-unbind after 2 consecutive 401s');
+        assert.equal(gwFast.getStageState().werewolf, null, 'gateway must clear /stage on auto-unbind');
+      } finally {
+        await gwFast.stop();
+      }
+    } finally {
+      await gw.stop();
+    }
   });
 });

@@ -93,7 +93,9 @@ export function createWerewolfClient({
       }
       if (!res.ok) {
         const msg = data?.error || data?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
-        throw new Error(`Werewolf API ${method} ${urlPath} failed (${res.status}): ${msg}`);
+        const err = new Error(`Werewolf API ${method} ${urlPath} failed (${res.status}): ${msg}`);
+        err.status = res.status;
+        throw err;
       }
       return data ?? {};
     } finally {

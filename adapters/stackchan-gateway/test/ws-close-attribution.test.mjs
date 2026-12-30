@@ -1,0 +1,314 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import net from 'node:net';
+import { createWebSocketServer, encodeWsFrame } from '../src/wsServer.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { createSupervisorEdgeProxy } from '../src/supervisorProxy.mjs';
+
+function connectRawWs({ port, path = '/ws?deviceId=sc-test-1', headers = {} }) {
+  return new Promise((resolve, reject) => {
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const socket = net.connect(port, '127.0.0.1');
+    let upgraded = false;
+    let recvBuf = Buffer.alloc(0);
+
+    socket.on('connect', () => {
+      const extraHeaders = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
+      socket.write([
+        `GET ${path} HTTP/1.1`,
+        `Host: 127.0.0.1:${port}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+        ...extraHeaders,
+      ].join('\r\n') + '\r\n\r\n');
+    });
+
+    socket.on('data', (chunk) => {
+      if (upgraded) return;
+      recvBuf = Buffer.concat([recvBuf, chunk]);
+      const idx = recvBuf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      const head = recvBuf.subarray(0, idx).toString('latin1');
+      if (!/^HTTP\/1\.[01] 101\b/.test(head)) {
+        reject(new Error(`Upgrade rejected: ${head.split('\r\n')[0]}`));
+        return;
+      }
+      upgraded = true;
+      resolve({
+        socket,
+        sendText(text) {
+          socket.write(encodeWsFrame(0x1, Buffer.from(String(text), 'utf8'), { masked: true }));
+        },
+        sendPong(payload = Buffer.alloc(0)) {
+          socket.write(encodeWsFrame(0xa, payload, { masked: true }));
+        },
+        sendClose(code = 1000, reason = '') {
+          const reasonBuf = reason ? Buffer.from(reason, 'utf8') : Buffer.alloc(0);
+          const body = Buffer.allocUnsafe(2 + reasonBuf.length);
+          body.writeUInt16BE(code, 0);
+          if (reasonBuf.length > 0) reasonBuf.copy(body, 2);
+          socket.write(encodeWsFrame(0x8, body, { masked: true }));
+        },
+      });
+    });
+
+    socket.on('error', reject);
+  });
+}
+
+function waitForEvent(emitter, event, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`Timed out waiting for ${event}`)), timeoutMs);
+    emitter.once(event, (payload) => {
+      clearTimeout(t);
+      resolve(payload);
+    });
+  });
+}
+
+test('wsServer attributes local_ping_timeout, local_shutdown, local_close, remote_close_frame, remote_eof, and tcp_error', async (t) => {
+  const httpServer = http.createServer();
+  const wss = createWebSocketServer({ httpServer, pingIntervalMs: 40 });
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const { port } = httpServer.address();
+  t.after(async () => {
+    wss.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+  });
+
+  // 1. local_ping_timeout via pingIntervalMs (also verify diagnostic timestamps & ages)
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    assert.equal(typeof conn.connectedAtMs, 'number');
+    client.sendText('hello');
+    client.sendPong(Buffer.from('ok'));
+    const closeEv = await waitForEvent(conn, 'close');
+    client.socket.destroy();
+    assert.equal(closeEv.code, 1001);
+    assert.equal(closeEv.reason, 'Ping timeout');
+    assert.equal(closeEv.initiator, 'local_ping_timeout');
+    assert.equal(conn.closeInitiator, 'local_ping_timeout');
+    assert.equal(typeof closeEv.durationMs, 'number');
+    assert.ok(closeEv.durationMs >= 0);
+    assert.equal(typeof closeEv.lastRxAgeMs, 'number');
+    assert.equal(typeof closeEv.lastPongAgeMs, 'number');
+    assert.equal(typeof conn.lastPingAtMs, 'number');
+    assert.equal(typeof conn.lastPongAtMs, 'number');
+    assert.equal(closeEv.errorCode, '');
+  }
+
+  // 2. remote_close_frame
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    client.sendClose(1000, 'bye-device');
+    const closeEv = await closePromise;
+    client.socket.destroy();
+    assert.equal(closeEv.code, 1000);
+    assert.equal(closeEv.reason, 'bye-device');
+    assert.equal(closeEv.initiator, 'remote_close_frame');
+    assert.equal(conn.closeInitiator, 'remote_close_frame');
+  }
+
+  // 3. remote_eof (TCP FIN without WS Close frame -> 1006)
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    client.socket.end();
+    const closeEv = await closePromise;
+    assert.equal(closeEv.code, 1006);
+    assert.equal(closeEv.initiator, 'remote_eof');
+    assert.equal(conn.closeInitiator, 'remote_eof');
+    assert.equal(closeEv.errorCode, '');
+  }
+
+  // 4. local_close
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    conn.close(1000, 'sleep');
+    const closeEv = await closePromise;
+    client.socket.destroy();
+    assert.equal(closeEv.code, 1000);
+    assert.equal(closeEv.reason, 'sleep');
+    assert.equal(closeEv.initiator, 'local_close');
+  }
+
+  // 5. tcp_error (socket emits error with code ECONNRESET)
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const errors = [];
+    conn.on('error', (e) => errors.push(e.code));
+    const closePromise = waitForEvent(conn, 'close');
+    conn.req.socket.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+    const closeEv = await closePromise;
+    client.socket.destroy();
+    assert.deepEqual(errors, ['ECONNRESET']);
+    assert.equal(closeEv.code, 1006);
+    assert.equal(closeEv.initiator, 'tcp_error');
+    assert.equal(closeEv.errorCode, 'ECONNRESET');
+    assert.equal(conn.socketErrorCode, 'ECONNRESET');
+  }
+
+  // 6. local_shutdown via wss.close()
+  {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    wss.close();
+    const closeEv = await closePromise;
+    client.socket.destroy();
+    assert.equal(closeEv.code, 1001);
+    assert.equal(closeEv.initiator, 'local_shutdown');
+  }
+});
+
+test('gatewayDeviceSession logs redacted WS close/error attribution and persists initiator in deviceHealth', async () => {
+  const logs = [];
+  const capture = (level) => (...args) => logs.push({ level, text: args.map(String).join(' ') });
+  const gw = createStackChanGateway({
+    port: 0,
+    deviceToken: 'DEV_SECRET_TOKEN_XYZ',
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    logger: { info: capture('info'), warn: capture('warn'), error: capture('error'), log: capture('info'), debug() {} },
+  });
+  const addr = await gw.start();
+  try {
+    // 1. Abrupt remote EOF with secret in query string -> structured log + deviceHealth initiator + zero secret leak
+    const c1 = await connectRawWs({
+      port: addr.port,
+      path: '/ws?deviceId=dc:b4:d9:77:28:7c&token=DEV_SECRET_TOKEN_XYZ',
+    });
+    c1.sendText(JSON.stringify({ type: 'hello', version: 1, audio_params: { format: 'opus', sample_rate: 16000, channels: 1 } }));
+    await new Promise((r) => setTimeout(r, 30));
+    c1.socket.end();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const closeLog1 = logs.find((l) => l.text.includes('[stackchan-gateway] ws close') && l.text.includes('initiator=remote_eof'));
+    assert.ok(closeLog1, `expected remote_eof ws close log, got: ${JSON.stringify(logs)}`);
+    assert.equal(closeLog1.level, 'warn');
+    assert.match(closeLog1.text, /connId=[0-9a-f]{16}/);
+    assert.match(closeLog1.text, /deviceId=dc:b4:d9:77:28:7c/);
+    assert.match(closeLog1.text, /code=1006/);
+    assert.match(closeLog1.text, /durationMs=\d+/);
+    assert.match(closeLog1.text, /lastRxAgeMs=\d+/);
+    assert.match(closeLog1.text, /errorCode=-/);
+    assert.equal(logs.some((l) => l.text.includes('DEV_SECRET_TOKEN_XYZ')), false, 'device token must never appear in logs');
+
+    const health1 = gw.getDiagnostics().hardwareHealth;
+    assert.equal(health1.lastDisconnect?.code, 1006);
+    assert.equal(health1.lastDisconnect?.initiator, 'remote_eof');
+    assert.equal(health1.recentEvents[0]?.initiator, 'remote_eof');
+
+    // 2. Remote close frame whose reason includes a Bearer token -> redacted in logs
+    const c2 = await connectRawWs({
+      port: addr.port,
+      path: '/ws?deviceId=dc:b4:d9:77:28:7c&token=DEV_SECRET_TOKEN_XYZ',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    c2.sendClose(1000, 'Bearer SUPER_SECRET_BEARER_999');
+    await new Promise((r) => setTimeout(r, 40));
+    c2.socket.destroy();
+
+    const closeLog2 = logs.find((l) => l.text.includes('[stackchan-gateway] ws close') && l.text.includes('initiator=remote_close_frame'));
+    assert.ok(closeLog2, 'expected remote_close_frame log');
+    assert.equal(closeLog2.level, 'info');
+    assert.equal(closeLog2.text.includes('SUPER_SECRET_BEARER_999'), false, 'Bearer token in close reason must be redacted');
+    assert.match(closeLog2.text, /\[REDACTED\]/);
+  } finally {
+    await gw.stop();
+  }
+});
+
+test('supervisorProxy logs per-connection upgrade tunnel errors and closes without leaking query tokens', async () => {
+  const logs = [];
+  const capture = (level) => (...args) => logs.push({ level, text: args.map(String).join(' ') });
+  const proxy = createSupervisorEdgeProxy({
+    host: '127.0.0.1',
+    port: 0,
+    proxySecret: 'INTERNAL_PROXY_SECRET_ABC',
+    logger: { info: capture('info'), warn: capture('warn'), log: capture('log') },
+  });
+  const proxyAddr = await proxy.start();
+
+  // Reserve and immediately close a port so upstream connect deterministically fails with ECONNREFUSED
+  const deadServer = net.createServer();
+  await new Promise((resolve) => deadServer.listen(0, '127.0.0.1', resolve));
+  const deadPort = deadServer.address().port;
+  await new Promise((resolve) => deadServer.close(resolve));
+
+  const gw = createStackChanGateway({
+    port: 0,
+    deviceToken: 'PROXY_QUERY_SECRET_777',
+    lanPresenceProbe: false,
+    downlinkPacing: false,
+    logger: { info() {}, warn() {}, error() {}, log() {}, debug() {} },
+  });
+  const gwAddr = await gw.start();
+
+  try {
+    // 1. Upstream connect failure (handshake101=false, side=upstream, errorCode=ECONNREFUSED)
+    proxy.setTarget({ host: '127.0.0.1', port: deadPort });
+    await assert.rejects(
+      () => connectRawWs({
+        port: proxyAddr.port,
+        path: '/ws?deviceId=sc-dead-upstream&token=PROXY_QUERY_SECRET_777',
+      }),
+      /502 Bad Gateway/,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const upstreamErrLog = logs.find(
+      (l) => l.text.includes('[stackchan-supervisor] ws tunnel error')
+        && l.text.includes('deviceId=sc-dead-upstream')
+        && l.text.includes('side=upstream'),
+    );
+    assert.ok(upstreamErrLog, `expected upstream tunnel error log, got: ${JSON.stringify(logs)}`);
+    assert.match(upstreamErrLog.text, new RegExp(`targetPort=${deadPort}`));
+    assert.match(upstreamErrLog.text, /errorCode=ECONNREFUSED/);
+    assert.match(upstreamErrLog.text, /handshake101=false/);
+
+    // 2. Live 101 tunnel followed by client disconnect (handshake101=true, side=client)
+    proxy.setTarget({ host: '127.0.0.1', port: gwAddr.port });
+    const client = await connectRawWs({
+      port: proxyAddr.port,
+      path: '/ws?deviceId=sc-live-tunnel&token=PROXY_QUERY_SECRET_777',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    client.socket.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const closeLog = logs.find(
+      (l) => l.text.includes('[stackchan-supervisor] ws tunnel close')
+        && l.text.includes('deviceId=sc-live-tunnel'),
+    );
+    assert.ok(closeLog, `expected live tunnel close log, got: ${JSON.stringify(logs)}`);
+    assert.match(closeLog.text, new RegExp(`targetPort=${gwAddr.port}`));
+    assert.match(closeLog.text, /side=(?:client|upstream)/);
+    assert.match(closeLog.text, /durationMs=\d+/);
+    assert.match(closeLog.text, /handshake101=true/);
+
+    // Zero secret/token leaks across all proxy logs
+    assert.equal(logs.some((l) => l.text.includes('PROXY_QUERY_SECRET_777')), false);
+    assert.equal(logs.some((l) => l.text.includes('INTERNAL_PROXY_SECRET_ABC')), false);
+  } finally {
+    await proxy.close();
+    await gw.stop();
+  }
+});

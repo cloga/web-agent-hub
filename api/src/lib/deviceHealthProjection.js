@@ -3,7 +3,11 @@
 const ALLOWED_SIGNALS = new Set(['strong', 'medium', 'weak']);
 const ALLOWED_DIAG_STATUS = new Set(['ok', 'warn', 'critical', 'unknown']);
 const ALLOWED_DIAG_CODES = new Set([
-  'power_brownout', 'firmware_crash', 'wifi_weak', 'relay_unstable', 'battery_low', 'healthy', 'unknown',
+  'power_brownout', 'power_reboot_loop', 'firmware_crash', 'wifi_weak',
+  'tcp_drop_strong_wifi', 'relay_unstable', 'battery_low', 'healthy', 'unknown',
+]);
+const ALLOWED_DISCONNECT_INITIATORS = new Set([
+  'local_ping_timeout', 'local_shutdown', 'local_close', 'remote_close_frame', 'remote_eof', 'tcp_error',
 ]);
 const ALLOWED_RESET_REASONS = new Set([
   'unknown', 'poweron', 'ext', 'sw', 'panic', 'int_wdt', 'task_wdt', 'wdt',
@@ -63,18 +67,24 @@ function sanitizeHardwareHealth(raw) {
     abnormalDisconnects: sanitizeBoundedInt(c.abnormalDisconnects, 0, 100_000) ?? 0,
     relayShutdowns: sanitizeBoundedInt(c.relayShutdowns, 0, 100_000) ?? 0,
     normalDisconnects: sanitizeBoundedInt(c.normalDisconnects, 0, 100_000) ?? 0,
+    powerResets: sanitizeBoundedInt(c.powerResets, 0, 100_000) ?? 0,
+    powerResetBurst10m: sanitizeBoundedInt(c.powerResetBurst10m, 0, 100_000) ?? 0,
   };
 
   let lastDisconnect = null;
   if (isPlainObject(raw.lastDisconnect)) {
     const ldAt = sanitizeIso(raw.lastDisconnect.at);
     const ldBucket = cleanText(raw.lastDisconnect.bucket, 32).toLowerCase();
+    const ldInitiator = cleanText(raw.lastDisconnect.initiator, 32).toLowerCase();
+    const ldErrCode = cleanText(raw.lastDisconnect.errorCode, 48).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
     if (ldAt || ALLOWED_BUCKETS.has(ldBucket)) {
       lastDisconnect = {
         at: ldAt,
         code: sanitizeBoundedInt(raw.lastDisconnect.code, 0, 4999),
         reason: cleanText(raw.lastDisconnect.reason, 80),
         bucket: ALLOWED_BUCKETS.has(ldBucket) ? ldBucket : 'tcp_abnormal',
+        ...(ALLOWED_DISCONNECT_INITIATORS.has(ldInitiator) ? { initiator: ldInitiator } : {}),
+        ...(ldErrCode ? { errorCode: ldErrCode } : {}),
       };
     }
   }
@@ -101,16 +111,22 @@ function sanitizeHardwareHealth(raw) {
       const rssi = sanitizeBoundedInt(ev.rssi, -120, 0);
       const battery = sanitizeBoundedInt(ev.batteryLevel, 0, 100);
       const rr = cleanText(ev.resetReason, 32).toLowerCase();
+      const evUptimeS = sanitizeBoundedInt(ev.uptimeS, 0, 365 * 86400);
       const bucket = cleanText(ev.bucket, 32).toLowerCase();
       const code = sanitizeBoundedInt(ev.code, 0, 4999);
+      const evInitiator = cleanText(ev.initiator, 32).toLowerCase();
+      const evErrCode = cleanText(ev.errorCode, 48).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
       return {
         at: sanitizeIso(ev.at),
         kind,
         ...(rssi !== null ? { rssi } : {}),
         ...(battery !== null ? { batteryLevel: battery } : {}),
         ...(ALLOWED_RESET_REASONS.has(rr) ? { resetReason: rr } : {}),
+        ...(evUptimeS !== null ? { uptimeS: evUptimeS } : {}),
         ...(ALLOWED_BUCKETS.has(bucket) ? { bucket } : {}),
         ...(code !== null ? { code } : {}),
+        ...(ALLOWED_DISCONNECT_INITIATORS.has(evInitiator) ? { initiator: evInitiator } : {}),
+        ...(evErrCode ? { errorCode: evErrCode } : {}),
       };
     }).filter(Boolean)
     : [];
@@ -195,6 +211,8 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
       abnormalDisconnects: sanitizeBoundedInt(incomingRawCounts.abnormalDisconnects, 0, 100_000) ?? existing.counts24h.abnormalDisconnects,
       relayShutdowns: sanitizeBoundedInt(incomingRawCounts.relayShutdowns, 0, 100_000) ?? existing.counts24h.relayShutdowns,
       normalDisconnects: sanitizeBoundedInt(incomingRawCounts.normalDisconnects, 0, 100_000) ?? existing.counts24h.normalDisconnects,
+      powerResets: sanitizeBoundedInt(incomingRawCounts.powerResets, 0, 100_000) ?? existing.counts24h.powerResets,
+      powerResetBurst10m: sanitizeBoundedInt(incomingRawCounts.powerResetBurst10m, 0, 100_000) ?? existing.counts24h.powerResetBurst10m,
     }
     : existing.counts24h;
   const incomingHasLanPingLoss = isPlainObject(incomingRaw) && Object.prototype.hasOwnProperty.call(incomingRaw, 'lanPingLossPct');
