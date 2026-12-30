@@ -64,6 +64,12 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
     }
     return samples;
 }
+
+int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
+    if (!output_enabled_ || samples <= 0)
+        return 0;
+    return samples;
+}
 `;
 
 const SAMPLE_HAL_MCP = `#include "hal.h"
@@ -97,13 +103,16 @@ test('patch-firmware-dual-mic-doa patches header, codec, and hal_mcp cleanly and
   assert.equal(c1.changed, true);
   assert.match(c1.source, /ESP_CODEC_DEV_MAKE_CHANNEL_MASK\(2\)/);
   assert.match(c1.source, /ESP_CODEC_DEV_MAKE_CHANNEL_MASK\(0\) \| ESP_CODEC_DEV_MAKE_CHANNEL_MASK\(1\)/);
+  assert.match(c1.source, /s_last_audio_write_ms\.store/);
+  assert.match(c1.source, /kDoaSpeakerTailMs/);
   assert.match(c1.source, /FeedDualMicDoa/);
   assert.equal(patchCoreS3AudioCodecSource(c1.source).changed, false);
 
   const m1 = patchHalMcpDualMicDoaSource(SAMPLE_HAL_MCP);
   assert.equal(m1.changed, true);
-  assert.match(m1.source, /CoreS3AudioCodec::NotifyManualHeadMove\(\)/);
+  assert.match(m1.source, /if \(yaw != 0\) CoreS3AudioCodec::NotifyManualHeadMove\(\)/);
   assert.match(m1.source, /self\.robot\.get_doa_status/);
+  assert.match(m1.source, /"turns":\{\}/);
   assert.match(m1.source, /self\.robot\.set_doa_tracking/);
   assert.match(m1.source, /kDeviceStateListening/);
   assert.equal(patchHalMcpDualMicDoaSource(m1.source).changed, false);
