@@ -172,11 +172,11 @@ export function verifyStageSessionCookie(req, secret, { nowMs = Date.now() } = {
   return safeTokenEqual(sig, expected);
 }
 
-export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '' } = {}) {
+export function checkStageRequestAuth(req, url, { controlToken = '', deviceToken = '', publicBaseUrl = '', lanUrl = '' } = {}) {
   const candidate = extractBearerToken(req.headers.authorization) || String(url.searchParams.get('token') || '').trim();
   if (controlToken && safeTokenEqual(candidate, controlToken)) return true;
   if (deviceToken && safeTokenEqual(candidate, deviceToken)) return true;
-  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl }) && isSameOriginBrowserRequest(req)) {
+  if (isDirectPrivateLanAppBinRequest(req, { publicBaseUrl, lanUrl }) && isSameOriginBrowserRequest(req)) {
     if (!controlToken) return true;
     return verifyStageSessionCookie(req, controlToken || deviceToken);
   }

@@ -14,7 +14,7 @@ import {
 import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
-import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
+import { createGatewayHttpHandler, checkStageRequestAuth } from '../src/httpHelpers.mjs';
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-netease-test-'));
@@ -435,16 +435,21 @@ test('dual-entry host (publicBaseUrl + lanUrl) issues stage LAN cookie for direc
   const authFile = path.join(tmpDir, 'netease-auth.json');
   try {
     const neteaseMusic = createNeteaseMusicClient({ apiBaseUrl: 'http://127.0.0.1:18792', authFile });
+    const stageAuthOpts = {
+      controlToken: 'ctrl-secret-123',
+      publicBaseUrl: 'https://stackchan.example.com',
+      lanUrl: 'http://192.168.31.150:18790',
+    };
     const handler = createGatewayHttpHandler({
       getStatus: () => ({ ok: true }),
       neteaseMusic,
-      checkStageAuth: () => false,
+      checkStageAuth: (req, url) => checkStageRequestAuth(req, url, stageAuthOpts),
       checkControlAuth: () => false,
-      stageAuthOpts: { controlToken: 'ctrl-secret-123', publicBaseUrl: 'https://stackchan.example.com' },
-      otaConfig: { publicBaseUrl: 'https://stackchan.example.com', lanUrl: 'http://192.168.31.150:18790' },
+      stageAuthOpts,
+      otaConfig: { publicBaseUrl: stageAuthOpts.publicBaseUrl, lanUrl: stageAuthOpts.lanUrl },
     });
 
-    const invoke = async ({ remoteAddress, headers }) => {
+    const invoke = async ({ url = '/stage/netease', remoteAddress, headers }) => {
       let status = 0;
       let resHeaders = {};
       let body = '';
@@ -452,7 +457,7 @@ test('dual-entry host (publicBaseUrl + lanUrl) issues stage LAN cookie for direc
         writeHead(code, h = {}) { status = code; resHeaders = h; },
         end(chunk = '') { body += String(chunk || ''); },
       };
-      await handler({ method: 'GET', url: '/stage/netease', headers, socket: { remoteAddress } }, res);
+      await handler({ method: 'GET', url, headers, socket: { remoteAddress } }, res);
       return { status, headers: resHeaders, body };
     };
 
@@ -462,12 +467,24 @@ test('dual-entry host (publicBaseUrl + lanUrl) issues stage LAN cookie for direc
       headers: { host: '192.168.31.150:18790' },
     });
     assert.equal(lanRes.status, 200);
-    assert.match(String(lanRes.headers['Set-Cookie'] || ''), /wah_stage=/);
+    const cookieHeader = String(lanRes.headers['Set-Cookie'] || '');
+    assert.match(cookieHeader, /wah_stage=/);
+    const cookiePair = cookieHeader.split(';')[0];
 
-    // Proxied public Cloudflare Tunnel request -> still 401
+    // Follow-up API request on direct LAN with issued wah_stage cookie -> 200
+    const statusRes = await invoke({
+      url: '/stage/netease/status',
+      remoteAddress: '192.168.31.88',
+      headers: { host: '192.168.31.150:18790', cookie: cookiePair },
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal(JSON.parse(statusRes.body).auth.enabled, true);
+
+    // Proxied public Cloudflare Tunnel request (even with stolen cookie) -> still 401
     const pubRes = await invoke({
+      url: '/stage/netease/status',
       remoteAddress: '127.0.0.1',
-      headers: { host: 'stackchan.example.com', 'x-forwarded-for': '203.0.113.5' },
+      headers: { host: 'stackchan.example.com', 'x-forwarded-for': '203.0.113.5', cookie: cookiePair },
     });
     assert.equal(pubRes.status, 401);
   } finally {
