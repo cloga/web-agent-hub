@@ -31,6 +31,21 @@ function callbackMessageFields({ kind, refId, callbackMessageId: cardId }) {
   return { hidden: true, callbackMeta: { kind, refId, callbackMessageId: cardId } };
 }
 
+function isCallbackWakeInput(message) {
+  return message?.role === 'user' && message.hidden === true && Boolean(message.callbackMeta);
+}
+
+async function isCallbackWakeTurn(store, session, turnId, activeTurn = null) {
+  if (typeof turnId !== 'string' || !turnId.startsWith('t_q_')) return false;
+  return Boolean(session.queueActiveTurns?.[turnId]?.callbackWake || activeTurn?.callbackWake)
+    || isCallbackWakeInput(await store.getMessage(session.sessionId, `m_${turnId}`));
+}
+
+async function hideCallbackFailure(store, session, entry) {
+  if (['failed', 'error', 'timed_out', 'cancelled', 'stopped', 'interrupted'].includes(entry.status)
+    && await isCallbackWakeTurn(store, session, entry.turnId)) entry.hidden = true;
+}
+
 async function isVoiceCallbackSession(store, session) {
   const { isSessionBoundToStackChan, normalizeDirectPhaseProfile } = require('./directPhase');
   return normalizeDirectPhaseProfile(session.phaseProfile) === 'stackchan'
@@ -57,7 +72,7 @@ async function canEnqueueCallback(store, session, clientItemId, callback) {
 async function obsoleteCallback(store, session, item, callback) {
   // Old wakes copied the card's contents and have no trusted card reference. Keep their card, not their wake.
   if (!item.internalCallback) return true;
-  if (await callbackConsumed(store, session, callback) || await isVoiceCallbackSession(store, session)
+  if (hasNewerQueuedHuman(session, item) || await callbackConsumed(store, session, callback) || await isVoiceCallbackSession(store, session)
     || session.chatPreferences?.executionMode === 'readonly') return true;
   const { afterSeq } = item.internalCallback;
   let before = '';
@@ -73,6 +88,20 @@ async function obsoleteCallback(store, session, item, callback) {
   }
 }
 
+function hasNewerQueuedHuman(session, callback) {
+  const queue = session.queuedTurns || [];
+  const receipts = session.queueReceipts || [];
+  const receiptIndex = receipts.findIndex((receipt) => receipt.itemId === callback.id);
+  const queueIndex = queue.findIndex((item) => item.id === callback.id);
+  return queue.some((item, index) => {
+    if (queuedCallback(item) || item.sourceTurnId || item.retryOfTurnId || item.recoverOfTurnId || item.nativeReplayMessageId) return false;
+    const humanReceiptIndex = receipts.findIndex((receipt) => receipt.itemId === item.id);
+    // Submission order, not the user-editable FIFO order, decides same-tick races.
+    if (receiptIndex >= 0 && humanReceiptIndex >= 0) return humanReceiptIndex > receiptIndex;
+    return item.createdAt > callback.createdAt || (item.createdAt === callback.createdAt && index > queueIndex);
+  });
+}
+
 function removeWaitingCallbacks(session, matches) {
   const queue = session.queuedTurns || [];
   const runningItemId = session.queueDispatch?.itemId;
@@ -84,6 +113,21 @@ function removeWaitingCallbacks(session, matches) {
     ...(session.queueEditLock && !queuedTurns.some((item) => item.id === session.queueEditLock.itemId)
       ? { queueEditLock: null } : {}),
   };
+}
+
+function retireCallbackReservation(session, itemId) {
+  const patch = {
+    ...removeWaitingCallbacks({ ...session, queueDispatch: null }, (item) => item.id === itemId),
+    queueDispatch: null,
+  };
+  const turnId = session.queueDispatch?.turnId;
+  const registered = session.superMasterActiveTurns?.[turnId];
+  // Coordinator preparation registers the input before the host outbox commits.
+  if (session.queueDispatch?.itemId === itemId && registered?.sourceMessageId === `m_${turnId}` && !registered.deliveredAt) {
+    patch.superMasterActiveTurns = { ...session.superMasterActiveTurns };
+    delete patch.superMasterActiveTurns[turnId];
+  }
+  return patch;
 }
 
 async function consumeSourceCallback(store, sessionId, kind, refId) {
@@ -127,5 +171,6 @@ function queuedInputFields(options, previous) {
 
 module.exports = {
   callbackClientItemId, callbackMessageId, queuedCallback, queuedInputFields, isVoiceCallbackSession, callbackQueueResult,
-  canEnqueueCallback, callbackConsumed, obsoleteCallback, removeWaitingCallbacks, consumeSourceCallback, callbackWakeStatus,
+  canEnqueueCallback, obsoleteCallback, removeWaitingCallbacks, retireCallbackReservation, consumeSourceCallback, callbackWakeStatus,
+  isCallbackWakeInput, isCallbackWakeTurn, hideCallbackFailure,
 };

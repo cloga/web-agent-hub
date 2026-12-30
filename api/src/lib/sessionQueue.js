@@ -16,7 +16,8 @@ const { SUPER_MASTER_REASONING_EFFORTS } = require('./superMasterReasoning');
 const { resolveDirectChatReasoning, resolveQueuedContextTier } = require('./chatPreferences');
 const { bindWorkOrderTurn } = require('./workOrderAppendLifecycle');
 const { hasActiveBackgroundWake, pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('./backgroundWakePriority');
-const { queuedCallback, canEnqueueCallback, callbackConsumed, obsoleteCallback, removeWaitingCallbacks } = require('./callbackReceipts');
+const { queuedCallback, canEnqueueCallback, obsoleteCallback, removeWaitingCallbacks, retireCallbackReservation,
+  isCallbackWakeInput, isCallbackWakeTurn } = require('./callbackReceipts');
 const { QueueError, liveEditLock, queueSnapshot, queuePatch, MAX_QUEUE_CHARS, MAX_SESSION_CHARS } = require('./sessionQueueState');
 const {
   activeProjectForLead, canRequestProjectLeadLocalEdit, getProjectLeadLocalEditPolicy, isInteractiveProjectLead, isProjectCoordinator,
@@ -78,11 +79,11 @@ async function assertActiveProjectQueue(store, session) {
 function findOriginalUserMessage(messages, sourceTurnId, turnId) {
   const list = Array.isArray(messages) ? messages : [];
   if (sourceTurnId) {
-    const bySource = list.find((m) => m && m.role === 'user' && m.turnId === sourceTurnId);
+    const bySource = list.find((m) => isNativeReplaySource(m) && m.turnId === sourceTurnId);
     if (bySource) return bySource;
   }
   if (turnId && turnId !== sourceTurnId) {
-    const byTurn = list.find((m) => m && m.role === 'user' && m.turnId === turnId);
+    const byTurn = list.find((m) => isNativeReplaySource(m) && m.turnId === turnId);
     if (byTurn) return byTurn;
   }
   return null;
@@ -363,7 +364,7 @@ function createQueueService({
       } else if (require('./directPhase').isArchivedDirectPhase(latest)) {
         throw new QueueError(409, '该单聊阶段已归档，请在新阶段继续对话。', 'DIRECT_PHASE_ARCHIVED');
       }
-      const queue = [...(latest.queuedTurns || [])];
+      let queue = [...(latest.queuedTurns || [])];
       const lock = liveEditLock(latest);
       const ownsLock = lock && lock.memberId === member.memberId && lock.lockToken === body.lockToken;
       const preparing = latest.queueDispatch && Date.parse(latest.queueDispatch.leaseExpiresAt) > Date.now();
@@ -389,6 +390,7 @@ function createQueueService({
         }
         const receipts = latest.queueReceipts || [];
         if (receipts.some((r) => r.memberId === member.memberId && r.clientItemId === key)) return { abort: true };
+        if (!internalCallback) queue = removeWaitingCallbacks(latest, queuedCallback)?.queuedTurns || queue;
         if (queue.length >= MAX_QUEUE_ITEMS) throw new QueueError(409, 'Session queue is full (20 messages).');
         if (body.attachments !== undefined && (!Array.isArray(body.attachments) || body.attachments.length > 10 || body.attachments.some((a) => !a || typeof a !== 'object' || Array.isArray(a)))) {
           throw new QueueError(400, 'Queue attachments must be an array of at most 10 attachment objects.');
@@ -796,10 +798,11 @@ function createQueueService({
         if (steerItemId) throw new QueueError(404, 'Queued message already consumed or removed.');
         return { abort: true };
       }
-      const callback = queuedCallback(item);
+      const callback = savedInput ? null : queuedCallback(item);
       if (steerItemId && callback) throw new QueueError(404, 'Queued message not found.');
-      if (!previous && callback && await obsoleteCallback(store, latest, item, callback)) {
-        return { patch: removeWaitingCallbacks(latest, (queued) => queued.id === item.id), result: { skipped: true } };
+      if (callback && await obsoleteCallback(store, latest, item, callback)) {
+        return { patch: retireCallbackReservation(latest, item.id),
+          result: { skipped: true, completedOutboxId: previous?.outboxId } };
       }
       if (!previous && steerItemId && isInteractiveProjectLead(latest) && hasActiveTurns(latest)) {
         const parents = Object.values(latest.queueActiveTurns || {}).filter((turn) => !turn.parentTurnIds?.length);
@@ -868,10 +871,12 @@ function createQueueService({
     }
     if (!claim) return null;
     if (claim.skipped) {
+      if (claim.completedOutboxId) await cleanupOutboxes(sessionId, { completedOutboxIds: [claim.completedOutboxId] });
       await broadcast(session);
       return drain(sessionId, { steerItemId, member, now });
     }
-    return finishPreparation(sessionId, session, claim, owner);
+    const result = await finishPreparation(sessionId, session, claim, owner);
+    return result?.jsonBody?.callbackSkipped ? drain(sessionId) : result;
   }
 
   async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
@@ -879,7 +884,10 @@ function createQueueService({
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
+    const clientItemId = body.clientItemId || turnId;
+    if (queuedCallback({ clientItemId })) throw new QueueError(400, 'clientItemId is reserved for internal callbacks.');
     const input = { ...body, superMasterOrchestrateOnly };
+    delete input.internalCallback;
     await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
@@ -887,7 +895,6 @@ function createQueueService({
       ...(superMasterLeaseToken ? { superMasterLeaseToken } : {}),
       leaseOwner: owner, leaseExpiresAt: new Date(Date.now() + PREPARATION_TTL_MS).toISOString(),
     };
-    const clientItemId = body.clientItemId || turnId;
     const { session, result } = await store.mutateSession(sessionId, (latest) => {
       const projectLead = isInteractiveProjectLead(latest);
       const interactive = isInteractiveSuperMasterSession(latest) || projectLead;
@@ -931,13 +938,14 @@ function createQueueService({
   async function finishPreparation(sessionId, session, claim, owner, prepared = null) {
     let savedInput = prepared?.response?.jsonBody?.message;
     let accepted = false;
+    const internalCallback = !claim.reservation.inputOutboxId && claim.item.internalCallback;
     try {
       const initiator = await resolveMember(claim.reservation.memberId, session);
       if (!initiator) throw new QueueError(403, 'Queued message author is no longer authorized or host is not permitted.');
       prepared ||= await store.getQueueOutbox(sessionId, claim.reservation.outboxId);
       if (!prepared) {
         const envelopes = [];
-        let completedDuringSubmit = false;
+        let completedDuringSubmit;
         const response = await submit(store, session, initiator, {
           ...claim.item, replyToMessageId: claim.item.replyTo?.messageId || claim.item.replyToMessageId || '',
           deliveryMode: claim.reservation.deliveryMode,
@@ -948,7 +956,7 @@ function createQueueService({
           superMasterSteerParentTurnId: claim.reservation.superMasterSteerParentTurnId,
           superMasterOrchestrateOnly: claim.item.superMasterOrchestrateOnly === true,
           messageCreatedAt: claim.reservation.createdAt,
-          internalCallback: claim.item.internalCallback,
+          internalCallback,
           ...(!claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId
             ? { nativeReplayMessageId: claim.item.nativeReplayMessageId } : {}),
           ...(claim.item.createdAt && !claim.reservation.inputOutboxId ? { queuedAt: claim.item.createdAt } : {}),
@@ -959,8 +967,8 @@ function createQueueService({
                 createdAt: new Date().toISOString(), memberId: claim.reservation.memberId, envelopes, response,
               });
               const result = await finishPreparation(sessionId, session, claim, owner, packet);
-              completedDuringSubmit = true;
-              accepted = result.status === 202;
+              completedDuringSubmit = result;
+              accepted = result.status === 202 && !result.jsonBody?.callbackSkipped;
               return result;
             },
           } : {}),
@@ -978,7 +986,7 @@ function createQueueService({
             return { sent: false, reason: 'prepared_outbox' };
           },
         });
-        if (completedDuringSubmit) return response;
+        if (completedDuringSubmit) return completedDuringSubmit.jsonBody?.callbackSkipped ? completedDuringSubmit : response;
         if (claim.recoveredInput && usesRunnerLedger(session) && response.status === 409) {
           throw new QueueError(409, response.jsonBody.error);
         }
@@ -1006,9 +1014,8 @@ function createQueueService({
         if (latest.queueDispatch?.leaseOwner !== owner || latest.queueDispatch.outboxId !== claim.reservation.outboxId) {
           return { abort: true };
         }
-        if (claim.item.internalCallback && await callbackConsumed(store, latest, claim.item.internalCallback)) {
-          const patch = removeWaitingCallbacks({ ...latest, queueDispatch: null }, (item) => item.id === claim.item.id);
-          return { patch: { ...patch, queueDispatch: null }, result: 'skipped_callback' };
+        if (internalCallback && await obsoleteCallback(store, latest, claim.item, internalCallback)) {
+          return { patch: retireCallbackReservation(latest, claim.item.id), result: 'skipped_callback' };
         }
         const projectLead = isProjectCoordinator(latest);
         if (projectLead && (Date.parse(latest.queueDispatch.leaseExpiresAt) <= Date.now() || !await activeProjectForLead(store, latest))) {
@@ -1029,6 +1036,7 @@ function createQueueService({
         for (const entry of envelopes) active[entry.turnId] = {
           hostId: entry.hostId,
           createdAt: active[entry.turnId]?.createdAt || nowIso,
+          ...(internalCallback ? { callbackWake: true } : {}),
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' ? { interactivePressure: true } : {}),
           ...(entry.envelope.payload?.turnProfile === 'super_master_interactive' || projectLead
             ? { pageContextFree: !sanitizePageContext(claim.item.pageContext) } : {}),
@@ -1075,7 +1083,7 @@ function createQueueService({
       if (committedByUs === 'skipped_callback') {
         await cleanupOutboxes(sessionId, { completedOutboxIds: [claim.reservation.outboxId] });
         await broadcast(committed);
-        return drain(sessionId);
+        return { status: 202, jsonBody: { callbackSkipped: true } };
       }
       accepted = true;
       if (claim.reservation.inputOutboxId) {
@@ -1109,7 +1117,7 @@ function createQueueService({
         return acceptedInput(turnId, message);
       }
       // Heartbeat recovery cannot revoke a previously accepted input on transient runner contention.
-      const release = denied || (immediate && !saved && !claim.recoveredInput);
+      const release = denied || internalCallback || (immediate && !saved && !claim.recoveredInput);
       const { session: failed, result: changed } = await store.mutateSession(sessionId, (latest) => {
         if (latest.queueDispatch?.leaseOwner !== owner) return { abort: true };
         return {
@@ -1120,7 +1128,8 @@ function createQueueService({
               ...(latest.activeHopChain?.rootTurnId === claim.reservation.turnId
                 ? { activeHopChain: { ...latest.activeHopChain, stopped: true, phase: 'done', activeTurns: {} } } : {}),
             } : {}),
-            queueError: saved ? '' : String(error.message).slice(0, 300),
+            ...(internalCallback ? retireCallbackReservation(latest, claim.item.id)
+              : { queueError: saved ? '' : String(error.message).slice(0, 300) }),
           }),
           result: true,
         };
@@ -1132,6 +1141,10 @@ function createQueueService({
             completedOutboxIds: [claim.reservation.outboxId, claim.reservation.inputOutboxId],
           });
         }
+      }
+      if (changed && internalCallback) {
+        console.warn('[session.queue] Callback preparation failed; wake retired.', sessionId, turnId, error.message);
+        if (!usesRunnerLedger(session)) await drain(sessionId);
       }
       // A 409 restores the client's draft. A retained or already claimed input must not be resubmitted.
       if (saved && ((failed?.queueDispatch?.turnId === turnId && failed.queueDispatch.inputOutboxId === inputOutboxId)
@@ -1269,12 +1282,14 @@ function createQueueService({
 
     const effectiveActiveTurn = latest.queueActiveTurns?.[safeTurnId] || activeTurn || null;
     // Background wakes use durable patrol recovery and must never pause or hijack the user FIFO queue.
-    if (isBackgroundWake(safeTurnId) || effectiveActiveTurn?.followupWakeTurnId || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId) return null;
+    if (isBackgroundWake(safeTurnId) || effectiveActiveTurn?.followupWakeTurnId || latest.superMasterCompletedTurns?.[safeTurnId]?.followupWakeTurnId
+      || await isCallbackWakeTurn(store, latest, safeTurnId, effectiveActiveTurn)) return null;
 
     const sourceTurnId = sanitizeId(effectiveActiveTurn?.sourceTurnId) || safeTurnId;
     const sourceMessageId = effectiveActiveTurn?.nativeReplayMessageId;
     const originalUserMsg = (sourceMessageId && await store.getMessage(latest.sessionId, sourceMessageId))
       || findOriginalUserMessage(messages, sourceTurnId, safeTurnId);
+    if (isCallbackWakeInput(originalUserMsg)) return null;
     const nowIso = new Date(now).toISOString();
     const isPreStartZero = receipt.failurePhase === 'pre_start' && receipt.zeroSideEffect === true;
     const requireNewPage = needsFreshPageContext(latest, receipt, effectiveActiveTurn);
@@ -1412,7 +1427,7 @@ function createQueueService({
     };
   }
 
-  function buildHandledRecoveryMeta(latest, {
+  async function buildHandledRecoveryMeta(latest, {
     safeTurnId,
     receipt,
     activeTurn = null,
@@ -1421,7 +1436,8 @@ function createQueueService({
   }) {
     const restartReplay = isRestartReplayReceipt(receipt);
     if (!safeTurnId || !receipt || (!restartReplay && (receipt.role !== 'system' || receipt.status !== 'failed'))) return null;
-    if (!isInteractiveHumanSession(latest) || isBackgroundWake(safeTurnId)) return null;
+    if (!isInteractiveHumanSession(latest) || isBackgroundWake(safeTurnId)
+      || await isCallbackWakeTurn(store, latest, safeTurnId, activeTurn)) return null;
     const retryItem = (latest.queuedTurns || []).find((item) => item && item.retryOfTurnId === safeTurnId) || null;
     if (retryItem) {
       const sourceTurnId = sanitizeId(retryItem.sourceTurnId || activeTurn?.sourceTurnId) || safeTurnId;
@@ -1646,7 +1662,7 @@ function createQueueService({
             || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === recoveryTurnId)
             || null;
           if (!persistedReceipt?.recoveryMeta) {
-            const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
+            const fallbackMeta = await buildHandledRecoveryMeta(latestSession, {
               safeTurnId: recoveryTurnId,
               receipt: failureRecovery.receipt,
               activeTurn: failureRecovery.activeTurn || null,
@@ -1719,7 +1735,7 @@ function createQueueService({
           || messages.find((m) => m && m.role === 'system' && m.status === 'failed' && m.turnId === safeTurnId)
           || null;
         if (!persistedReceipt?.recoveryMeta) {
-          const fallbackMeta = buildHandledRecoveryMeta(latestSession, {
+          const fallbackMeta = await buildHandledRecoveryMeta(latestSession, {
             safeTurnId, receipt, activeTurn, messages, now,
           });
           if (fallbackMeta) {
@@ -1832,7 +1848,7 @@ function createQueueService({
     const sourceTurnId = sanitizeId(meta?.sourceTurnId) || targetTurnId;
     const originalUserMsg = (meta?.sourceMessageId && await store.getMessage(sessionId, meta.sourceMessageId))
       || findOriginalUserMessage(messages, sourceTurnId, targetTurnId);
-    if (originalUserMsg?.role !== 'user') {
+    if (!isNativeReplaySource(originalUserMsg) || await isCallbackWakeTurn(store, current, targetTurnId)) {
       throw new QueueError(404, 'Original interrupted user message not found.');
     }
     if (meta?.canResume === false) throw new QueueError(409, FRESH_PAGE_CONTEXT_NOTICE);

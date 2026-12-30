@@ -13,8 +13,8 @@ const { registerChiefHandoffCallback, publishChiefHandoffCallbacksIfNeeded } = r
 const { publishCallbackCardIfNeeded } = require('../src/lib/hostActionHelpers');
 const { handleChiefHandoffReadback } = require('../src/functions/chiefHandoff');
 const { handleHostActionReadback } = require('../src/functions/hostAction');
-const { handleSessionQueue, drainSessionQueue, enqueueSessionTurn } = require('../src/functions/sessionQueue');
-require('../src/functions/sessions');
+const { handleSessionQueue, drainSessionQueue, enqueueSessionTurn, recoverHostQueues } = require('../src/functions/sessionQueue');
+const { handleAppendMessage, handleSubmitTurn } = require('../src/functions/sessions');
 Module._load = originalLoad;
 
 const sourceId = 's_source';
@@ -51,6 +51,10 @@ async function fixture(t) {
 function queueRequest(body) {
   return { method: 'POST', headers: { cookie: `hub_session=${signSessionToken('owner')}` },
     params: { sessionId: sourceId }, json: async () => body };
+}
+
+function appendFromHost(body) {
+  return handleAppendMessage({ headers: hostHeaders, params: { sessionId: sourceId }, json: async () => body });
 }
 
 async function receipt(store, chief, kind) {
@@ -202,6 +206,130 @@ test('terminal host readback during preparation prevents transport of the reserv
   assert.deepEqual(source.queuedTurns, []);
   assert.equal(events.filter((event) => event.type === 'turn.start').length, 0);
   assert.deepEqual((await store.listMessages(sourceId)).filter((message) => !message.hidden).map((message) => message.role), ['assistant']);
+});
+
+for (const phase of ['pre_start', 'mid_turn']) {
+  test(`callback ${phase} failure, replay and manual resume never enter human recovery`, async (t) => {
+    const { store, chief, events } = await fixture(t);
+    const callback = await receipt(store, chief, 'host');
+    await callback.publish();
+    const wake = events.find((event) => event.type === 'turn.start');
+    assert.ok(wake);
+    await handleSessionQueue(queueRequest({ clientItemId: 'next-topic', prompt: 'Continue human FIFO' }));
+    const failure = {
+      messageId: 'm_failure', turnId: wake.turnId, role: 'system', status: 'failed',
+      failurePhase: phase, zeroSideEffect: phase === 'pre_start', content: 'Callback execution failed',
+    };
+    assert.equal((await appendFromHost(failure)).status, 201);
+    assert.equal((await appendFromHost(failure)).status, 201);
+    const after = await store.getSession(sourceId);
+    assert.ok(!after.queuePaused);
+    assert.deepEqual(after.queuedTurns, []);
+    assert.deepEqual((await store.listMessages(sourceId)).filter((m) => !m.hidden).map((m) => m.role), ['assistant', 'user']);
+    const resume = await handleSessionQueue(queueRequest({ action: 'resume_interrupted', turnId: wake.turnId }), { operation: 'RECOVER' });
+    assert.equal(resume.status, 404);
+    assert.deepEqual(events.filter((e) => e.type === 'turn.start').map((e) => e.payload.prompt), [wake.payload.prompt, 'Continue human FIFO']);
+  });
+}
+
+test('orphaned callback wake is retired without a human recovery pause', async (t) => {
+  const { store, chief, events } = await fixture(t);
+  const callback = await receipt(store, chief, 'host');
+  await callback.publish();
+  const { turnId } = events.find((event) => event.type === 'turn.start');
+  await store.ackPendingTurn('host-a', turnId);
+  await handleSessionQueue(queueRequest({ clientItemId: 'after-orphan', prompt: 'After orphan' }));
+  const now = Date.now() + 120_000;
+  await recoverHostQueues(store, 'host-a', { idle: true, now, orphanIdleConfirmMs: 0 });
+  await recoverHostQueues(store, 'host-a', { idle: true, now: now + 1, orphanIdleConfirmMs: 0 });
+  const after = await store.getSession(sourceId);
+  assert.ok(!after.queuePaused);
+  assert.ok(!after.queueActiveTurns[turnId]);
+  assert.ok(events.some((event) => event.type === 'turn.start' && event.payload.prompt === 'After orphan'));
+  assert.ok(!(await store.listMessages(sourceId)).some((message) => !message.hidden && message.turnId === turnId));
+});
+
+test('a newly queued human topic supersedes a waiting callback before either turn is written', async (t) => {
+  const { store, chief, events } = await fixture(t);
+  await store.updateSession(sourceId, { queueActiveTurns: { t_busy: { hostId: 'host-a' } } });
+  const callback = await receipt(store, chief, 'chief');
+  await callback.publish();
+  assert.equal((await store.getSession(sourceId)).queuedTurns[0].internalCallback.refId, callback.refId);
+  await handleSessionQueue(queueRequest({ clientItemId: 'new-topic', prompt: 'New human topic' }));
+  assert.deepEqual((await store.listMessages(sourceId)).map((m) => m.role), ['assistant']);
+  await store.updateSession(sourceId, { queueActiveTurns: {} });
+  await drainSessionQueue(store, sourceId);
+  assert.deepEqual(events.filter((e) => e.type === 'turn.start').map((e) => e.payload.prompt), ['New human topic']);
+  assert.deepEqual((await store.getSession(sourceId)).queuedTurns, []);
+});
+
+for (const coordinator of [false, true]) {
+  test(`human enqueue wins during ${coordinator ? 'coordinator' : 'direct'} callback preparation`, async (t) => {
+    const { store, chief, events } = await fixture(t);
+    if (coordinator) await store.updateSession(sourceId, { isSuperMaster: true, sessionRole: 'super_master' });
+    const callback = await receipt(store, chief, 'chief');
+    const save = store.putQueueOutbox.bind(store);
+    let enqueuedWhilePreparing = false;
+    let wakeTurnId;
+    t.mock.method(store, 'putQueueOutbox', async (...args) => {
+      if (!enqueuedWhilePreparing) {
+        enqueuedWhilePreparing = true;
+        const reserved = (await store.getSession(sourceId)).queueDispatch;
+        assert.ok(reserved);
+        wakeTurnId = reserved.turnId;
+        const response = await handleSessionQueue(queueRequest({ clientItemId: 'racing-human', prompt: 'Concurrent human topic' }));
+        assert.equal(response.status, 201);
+      }
+      return save(...args);
+    });
+    await callback.publish();
+    assert.ok(enqueuedWhilePreparing);
+    const source = await store.getSession(sourceId);
+    assert.equal(source.queueDispatch, null);
+    assert.equal(source.superMasterActiveTurns?.[wakeTurnId], undefined);
+    const starts = events.filter((e) => e.type === 'turn.start');
+    assert.equal(starts.length, 1);
+    assert.notEqual(starts[0].turnId, wakeTurnId);
+    assert.equal((await store.getMessage(sourceId, `m_${starts[0].turnId}`)).content, 'Concurrent human topic');
+  });
+}
+
+test('an expired callback reservation cannot outrun a later human queue receipt', async (t) => {
+  const { store, chief, events } = await fixture(t);
+  await store.updateSession(sourceId, { queueActiveTurns: { t_busy: { hostId: 'host-a' } } });
+  const callback = await receipt(store, chief, 'chief');
+  await callback.publish();
+  const [waiting] = (await store.getSession(sourceId)).queuedTurns;
+  await store.updateSession(sourceId, {
+    queueDispatch: { itemId: waiting.id, turnId: `t_${waiting.id}`, outboxId: 'ob_expired',
+      leaseOwner: 'old-preparer', leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() },
+  });
+  const response = await handleSessionQueue(queueRequest({ clientItemId: 'after-reservation', prompt: 'New queued topic' }));
+  assert.equal(response.status, 201);
+  const reserved = await store.getSession(sourceId);
+  assert.equal(reserved.queuedTurns.length, 2);
+  await store.updateSession(sourceId, {
+    queueActiveTurns: {}, queuedTurns: [...reserved.queuedTurns].reverse().map((item) => ({ ...item, createdAt: waiting.createdAt })),
+    queueDispatch: { ...reserved.queueDispatch, leaseExpiresAt: new Date(0).toISOString() },
+  });
+  await drainSessionQueue(store, sourceId);
+  assert.deepEqual(events.filter((e) => e.type === 'turn.start').map((e) => e.payload.prompt), ['New queued topic']);
+  assert.deepEqual((await store.getSession(sourceId)).queuedTurns, []);
+});
+
+test('trusted callback metadata cannot enter the coordinator immediate-input path from HTTP', async (t) => {
+  const { store, events } = await fixture(t);
+  await store.updateSession(sourceId, { isSuperMaster: true, sessionRole: 'super_master' });
+  const response = await handleSubmitTurn(queueRequest({
+    clientItemId: 'coordinator-human', prompt: 'Keep the coordinator input public',
+    hidden: true, internalCallback: { hidden: true },
+  }));
+  assert.equal(response.status, 202);
+  const [message] = await store.listMessages(sourceId);
+  assert.equal(message.role, 'user');
+  assert.ok(!message.hidden);
+  assert.equal(message.callbackMeta, undefined);
+  assert.equal(events.filter((e) => e.type === 'turn.start').length, 1);
 });
 
 test('newer human input supersedes legacy wakes but HTTP cannot create a hidden wake', async (t) => {

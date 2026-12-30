@@ -831,8 +831,9 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = isInteractiveSuperMasterSession(current || {}) || isInteractiveProjectLead(current);
-    backgroundWake ||= Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
-    if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
+    const callbackWake = current && (activeTurnSnapshot?.callbackWake || (receipt?.hidden && await isCallbackWakeTurn(store, current, parentTurnId)));
+    backgroundWake ||= callbackWake || Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
+    if (!callbackWake && !receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -1124,6 +1125,7 @@ async function recoverHostQueues(store, hostId, {
               const receipt = await persistExecutionReceipt(store, session, hostId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
+                ...(await isCallbackWakeTurn(store, session, turnId, turn) ? { hidden: true } : {}),
               });
               if (receipt) receipts.set(turnId, receipt);
             }
@@ -1257,7 +1259,7 @@ async function recoverHostQueues(store, hostId, {
             await settleSilentBackgroundTurn(store, session.sessionId, hostId, turnId);
             continue;
           }
-          const pauseInteractiveQueue = !turn.followupWakeTurnId
+          const pauseInteractiveQueue = !turn.followupWakeTurnId && !turn.callbackWake
             && isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
           const receipt = {
             messageId: `m_orphan_${turnId}`,
@@ -1377,7 +1379,7 @@ async function authorizeQueue(request) {
 
 const { handleRelayOnlyQueueCommand } = require('../lib/relaySessionQueue');
 const { isQueueCollapseToggle, queueErrorResponse: errorResponse, readQueueBody: readBody } = require('../lib/sessionQueueHttp');
-const { callbackQueueResult } = require('../lib/callbackReceipts');
+const { callbackQueueResult, isCallbackWakeTurn } = require('../lib/callbackReceipts');
 
 async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false, internalCallback } = {}) {
   const method = operation || request.method;
