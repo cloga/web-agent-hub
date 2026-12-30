@@ -116,6 +116,22 @@ test('createHomeAssistantClient lists devices, respects optional denyKeywords, c
   assert.equal(routerBlocked.ok, false);
   assert.equal(routerBlocked.code, 'PROTECTED_ENTITY');
   assert.equal(calls.length, prevCount + 1); // only GET /api/states/switch.router_plug, no POST /api/services
+
+  // select and number domains forward option and value params
+  SAMPLE_STATES.push(
+    { entity_id: 'select.fan_mode', state: 'normal', attributes: { friendly_name: '风扇模式' } },
+    { entity_id: 'number.fan_level', state: '2', attributes: { friendly_name: '风扇档位' } },
+  );
+  try {
+    const selRes = await client.controlDevice({ entityId: 'select.fan_mode', action: 'select_option', params: { option: 'sleep' } });
+    assert.equal(selRes.ok, true);
+    assert.deepEqual(calls[calls.length - 1].body, { entity_id: 'select.fan_mode', option: 'sleep' });
+    const numRes = await client.controlDevice({ entityId: 'number.fan_level', action: 'set_value', params: { value: 4 } });
+    assert.equal(numRes.ok, true);
+    assert.deepEqual(calls[calls.length - 1].body, { entity_id: 'number.fan_level', value: 4 });
+  } finally {
+    SAMPLE_STATES.splice(-2, 2);
+  }
 });
 
 test('parseSmartHomeVoiceCommand & Layer-1 execution control lights/AC/curtains/TV/fans and fall through when HA disabled', async () => {
@@ -141,6 +157,10 @@ test('parseSmartHomeVoiceCommand & Layer-1 execution control lights/AC/curtains/
     matched: true, command: 'smart_home', type: 'smart_home', domain: 'fan', action: 'turn_off', query: '空气净化器',
   });
   assert.equal(parseSmartHomeVoiceCommand('今天天气怎么样').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('关于电视').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('开始看电视').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('关键是空调').matched, false);
+  assert.equal(parseSmartHomeVoiceCommand('开着灯').matched, false);
 
   const cmd = parseLayer1VoiceCommand('打开客厅灯');
   assert.equal(cmd.matched, true);

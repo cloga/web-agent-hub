@@ -159,6 +159,14 @@ function normalizeServiceCall(domain, action, params = {}) {
       if (Number.isFinite(Number(params.humidity))) {
         data.humidity = Math.max(30, Math.min(80, Math.round(Number(params.humidity))));
       }
+    } else if (domain === 'select' && service === 'select_option') {
+      if (typeof params.option === 'string' && params.option.trim()) {
+        data.option = params.option.trim();
+      }
+    } else if (domain === 'number' && service === 'set_value') {
+      if (Number.isFinite(Number(params.value))) {
+        data.value = Number(params.value);
+      }
     }
   }
   return { service, data };
@@ -189,9 +197,14 @@ export function parseSmartHomeVoiceCommand(cleaned) {
   if (typeof cleaned !== 'string') return { matched: false };
   const text = cleaned.trim();
   if (!text || text.length > 16) return { matched: false };
-  const m = text.match(/^(?:请)?(?:帮我)?(打开|开启|开一下|开|关闭|关掉|关一下|关|拉开|合上|拉上)\s*([^\s，,。！？!?.]{0,10})(灯|灯光|台灯|吸顶灯|主灯|灯带|空调|窗帘|风扇|电风扇|加湿器|空气净化器|净化器|电视机|电视|插座|开关)[呀啊吧哦啦。！？!?.]*$/u);
+  const deviceKinds = '(灯|灯光|台灯|吸顶灯|主灯|灯带|空调|窗帘|风扇|电风扇|加湿器|空气净化器|净化器|电视机|电视|插座|开关)';
+  const fullMatch = text.match(new RegExp(`^(?:请)?(?:帮我)?(打开|开启|开一下|关闭|关掉|关一下|拉开|合上|拉上)\\s*([^\\s，,。！？!?.]{0,10})${deviceKinds}[呀啊吧哦啦。！？!?.]*$`, 'u'));
+  const shortMatch = !fullMatch && text.match(new RegExp(`^(?:请)?(?:帮我)?(开|关)\\s*(?:一下|一下儿|个)?${deviceKinds}[呀啊吧哦啦。！？!?.]*$`, 'u'));
+  const m = fullMatch || shortMatch;
   if (!m) return { matched: false };
-  const [, verb, roomOrPrefix, deviceKind] = m;
+  const verb = m[1];
+  const roomOrPrefix = fullMatch ? m[2] : '';
+  const deviceKind = fullMatch ? m[3] : m[2];
   const isOff = verb === '关闭' || verb === '关掉' || verb === '关一下' || verb === '关' || verb === '合上' || verb === '拉上';
   let domain = 'light';
   if (deviceKind === '空调') domain = 'climate';
