@@ -17,10 +17,15 @@ export const TOOL_CUE_PHRASES = Object.freeze({
   generic: '稍等，我查一下。',
 });
 
+export const SILENT_TOOL_CUE_RE = /(?:handoff_to_chief|request_human_decision)/;
+
 export function classifyToolCueCategory(ev) {
   const name = String(ev?.name || '').trim().toLowerCase();
   const label = String(ev?.label || '').trim().toLowerCase();
   const combined = `${name} ${label}`;
+  if (SILENT_TOOL_CUE_RE.test(combined)) {
+    return 'silent';
+  }
   if (/(?:web_search|web_fetch|bing_search|search_web|fetch_url|搜索|上网|网页|新闻)/.test(combined)) {
     return 'web';
   }
@@ -319,12 +324,13 @@ export function createThinkingCueController({
       }
       const phase = String(ev?.phase || '').trim().toLowerCase();
       if (phase === 'finish') return false;
+      const category = classifyToolCueCategory(ev);
+      if (!category || category === 'silent') return false;
       fired = true;
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
-      const category = classifyToolCueCategory(ev);
       const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
       playPhrase(phrase, { allowOnDemandSynth: true });
       return true;

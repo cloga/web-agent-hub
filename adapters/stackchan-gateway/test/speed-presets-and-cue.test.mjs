@@ -853,29 +853,32 @@ test('gateway integration: streaming delta mid-cue and Hub turn error both drain
 test('build-release & index config include speedPresets, thinkingCue, and env flags', () => {
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/speedPresets.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/thinkingCue.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/controlSpeak.mjs'));
   const bundle = buildGatewayBundle();
   assert.ok(bundle.bytes > 0);
   assert.equal(bundle.fileCount, GATEWAY_BUNDLE_FILES.length);
 
   const cfgDefault = loadConfigFromEnv({});
   assert.equal(cfgDefault.thinkingCue, false);
-  assert.equal(cfgDefault.toolCue, true);
+  assert.equal(cfgDefault.toolCue, false);
   assert.equal(cfgDefault.thinkingCueDelayMs, undefined);
 
   const cfgCustom = loadConfigFromEnv({
     STACKCHAN_THINKING_CUE: 'true',
-    STACKCHAN_TOOL_CUE: 'false',
+    STACKCHAN_TOOL_CUE: 'true',
     STACKCHAN_THINKING_CUE_DELAY_MS: '900',
   });
   assert.equal(cfgCustom.thinkingCue, true);
-  assert.equal(cfgCustom.toolCue, false);
+  assert.equal(cfgCustom.toolCue, true);
   assert.equal(cfgCustom.thinkingCueDelayMs, 900);
 });
 
-test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool, and suppresses firmware auto listen:start bounce-back', async (t) => {
+test('event-driven tool cue: silent by default, suppresses handoff_to_chief/request_human_decision, and speaks once when opted in', async (t) => {
   assert.equal(classifyToolCueCategory({ name: 'web_search', label: '正在调用 web_search…' }), 'web');
   assert.equal(classifyToolCueCategory({ name: 'device_take_photo', label: '正在拍照…' }), 'photo');
   assert.equal(classifyToolCueCategory({ name: 'powershell', label: '正在执行命令…' }), 'generic');
+  assert.equal(classifyToolCueCategory({ name: 'handoff_to_chief', label: '正在调用 handoff_to_chief…' }), 'silent');
+  assert.equal(classifyToolCueCategory({ name: 'request_human_decision', label: '正在调用 request_human_decision…' }), 'silent');
 
   const synthCalls = [];
   const stopTurnCalls = [];
@@ -888,6 +891,7 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
     port: 0,
     defaultSessionId: 's_tool_cue',
     pipelineMode: 'agent',
+    toolCue: true,
     streamingAsr: false,
     lanPresenceProbe: false,
     onnxVoiceprint: false,
@@ -952,9 +956,11 @@ test('event-driven tool cue: silent on pure chat, speaks once on real turn.tool,
   dev.sendJson({ type: 'listen', state: 'stop', text: '帮我搜一下古巴和美国的最新新闻' });
   await turnStarted.promise;
 
-  // Passive thinking event and phase:'finish' event must NOT trigger voice cue
+  // Passive thinking event, phase:'finish', and fast approval tools (handoff_to_chief / request_human_decision) must NOT trigger voice cue
   emitTool({ label: '正在思考…', totalCount: 0, activeCount: 0 });
   emitTool({ phase: 'finish', name: 'web_search', label: '工具执行完成…', totalCount: 1, activeCount: 0 });
+  emitTool({ phase: 'start', name: 'handoff_to_chief', label: '正在调用 handoff_to_chief…', totalCount: 1, activeCount: 1 });
+  emitTool({ phase: 'start', name: 'request_human_decision', label: '正在调用 request_human_decision…', totalCount: 1, activeCount: 1 });
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'start').length, 0);
 
