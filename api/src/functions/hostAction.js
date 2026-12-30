@@ -16,6 +16,7 @@ const {
   sanitizeId,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { consumeSourceCallback } = require('../lib/callbackReceipts');
 const {
   sendToGroup: defaultSendToGroup,
   sendToUser: defaultSendToUser,
@@ -548,7 +549,6 @@ async function handleHostActionReadback(request, { store: injectedStore = null }
 
   const runId = sanitizeId(request?.params?.runId);
   const sourceSessionId = sanitizeId(getQueryParam(request, 'sourceSessionId'));
-  const consume = getQueryParam(request, 'consume') === '1';
   if (!runId || !sourceSessionId) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'INVALID_PARAMS', error: 'runId and sourceSessionId are required.' } };
   }
@@ -562,11 +562,12 @@ async function handleHostActionReadback(request, { store: injectedStore = null }
   }
 
   const terminal = ['completed', 'failed', 'timeout', 'rejected', 'cancelled'].includes(String(run.status || ''));
-  if (terminal && consume && run.consumedInline !== true && !run.callbackMessageId) {
+  if (terminal) {
     const marked = await store.mutateSuperMasterRun(runId, (latest) => (
-      latest && !latest.callbackMessageId ? { ...latest, consumedInline: true } : null
-    )).catch(() => null);
+      latest && !latest.consumedInline ? { ...latest, consumedInline: true } : null
+    ));
     if (marked) run = marked;
+    await consumeSourceCallback(store, sourceSessionId, 'host', runId);
   }
 
   const entry = Array.isArray(run.results) && run.results[0] ? run.results[0] : null;

@@ -24,6 +24,17 @@ function compareMessages(a, b) {
     || ordinal(String(a.messageId), String(b.messageId));
 }
 
+function queuedMessageCreatedAt(createdAt, precedingCreatedAt) {
+  return new Date(Math.max(Date.now(), Date.parse(createdAt) || 0, (Date.parse(precedingCreatedAt) || 0) + 1)).toISOString();
+}
+
+function queuedMessageFields(message) {
+  return {
+    ...(message.enqueuedAt ? { enqueuedAt: message.enqueuedAt } : {}),
+    ...(message.hidden === true && message.callbackMeta ? { callbackMeta: message.callbackMeta } : {}),
+  };
+}
+
 function indexRows(partitionKey, message, fields) {
   const { messageId, seq, createdAt } = message;
   const key = String(sequence(seq)).padStart(16, '0') + sortableText(timestamp(message)) + sortableText(messageId);
@@ -148,7 +159,7 @@ function readLegacyPage(table, partitionKey, limit) {
   return readRange(table, partitionKey, { ge: '-' }, limit);
 }
 
-async function appendIndexedMessage(table, partitionKey, messageId, explicitSeq, insertOnly, minSeq, build) {
+async function appendIndexedMessage(table, partitionKey, messageId, explicitSeq, insertOnly, minSeq, build, queued = false) {
   for (let attempt = 0; attempt < 32; attempt++) {
     const [state, pointer] = await Promise.all([
       getRow(table, partitionKey, STATE), getRow(table, partitionKey, idKey(messageId)),
@@ -157,7 +168,11 @@ async function appendIndexedMessage(table, partitionKey, messageId, explicitSeq,
     if (pointer && insertOnly) return { existing: await readMessage(table, partitionKey, messageId) };
     const lastSeq = sequence(state.lastSeq);
     const seq = sequence(pointer?.seq) || explicitSeq || Math.max(lastSeq, state.count, minSeq) + 1;
-    const { message, fields, discard } = await build(seq);
+    // Use the same index ETag for the timestamp floor and the sequence. Retry both if an append wins.
+    const preceding = queued && !pointer && state.count > 0
+      ? (await readRange(table, partitionKey, { ge: BACKWARD, lt: `${BACKWARD}g` }, 1))[0] : null;
+    const existing = queued && pointer ? await getRow(table, partitionKey, pointer.forward) : null;
+    const { message, fields, discard } = await build(seq, { preceding, existing });
     const [forward, backward, id] = indexRows(partitionKey, message, fields);
     const actions = [stateWrite(state, {
       count: state.count + (pointer ? 0 : 1), lastSeq: Math.max(lastSeq, seq),
@@ -205,5 +220,5 @@ function readToolTelemetry(table, partitionKey, limit, abortSignal) {
 
 module.exports = {
   annotateRecovery, appendIndexedMessage, compareMessages, ensureIndex, getIndexState, readMessage, readPage,
-  readLegacyPage, readToolTelemetry,
+  readLegacyPage, readToolTelemetry, queuedMessageCreatedAt, queuedMessageFields,
 };

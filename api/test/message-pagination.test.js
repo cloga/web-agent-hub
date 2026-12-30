@@ -187,6 +187,32 @@ test('Azure message indexes carry sequences above Edm.Int32 without changing num
   }
 });
 
+test('Azure queued promotion recomputes its timestamp floor when a newer append wins the index ETag', async (t) => {
+  const { azure } = await stores(0);
+  const table = azure.messagesTable;
+  const publish = table.submitTransaction.bind(table);
+  await azure.appendMessage('page', { content: 'Initial message' });
+  let winner;
+  let injected = false;
+  const enqueuedAt = '2026-01-01T00:00:00.000Z';
+  t.mock.method(table, 'submitTransaction', async (actions) => {
+    if (!injected) {
+      injected = true;
+      winner = await azure.appendMessage('page', {
+        role: 'assistant', content: 'Concurrent reply', createdAt: new Date(Date.now() + 10_000).toISOString(),
+      });
+    }
+    return publish(actions);
+  });
+  const input = { messageId: 'm_t_q_queued', role: 'user', content: 'Queued input', enqueuedAt };
+  const promoted = await azure.appendMessage('page', input);
+  const replay = await azure.appendMessage('page', input);
+  assert.equal(promoted.enqueuedAt, enqueuedAt);
+  assert.equal(promoted.seq, winner.seq + 1);
+  assert.ok(promoted.createdAt > winner.createdAt);
+  assert.deepEqual(replay, promoted);
+});
+
 test('Azure permanent-session metadata round-trips across Table string chunks and rejects oversized state', async () => {
   const rows = new Map();
   const azure = Object.assign(Object.create(AzureStorageStore.prototype), {

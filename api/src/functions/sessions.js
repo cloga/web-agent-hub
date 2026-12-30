@@ -20,6 +20,7 @@ const { rolloverCoordinatorAfterTurn } = require('../lib/coordinatorPhase');
 const { handleSubmitTurn, projectLocalEditForbidden } = require('./sessionTurnIngress');
 const { coordinatorContextSwitchReason } = require('../lib/coordinatorContext');
 const { normalizeNativeCompaction } = require('../lib/storeShared');
+const { queuedInputFields, hideCallbackFailure, isCallbackWakeTurn } = require('../lib/callbackReceipts');
 const { isRelayOnlyTarget, RELAY_ONLY_NO_CLOUD_STORAGE_ERROR, messageRichFields, sanitizeTurnOptions } = require('../lib/cloudAgentSanitizers');
 const { resolveInteractiveTurnPolicy } = require('../lib/interactiveTurnPolicy');
 const {
@@ -296,6 +297,7 @@ async function handleAppendMessage(request, {
     return { status: 409, jsonBody: { error: 'This Super Master turn was retired during handover.', code: 'SUPER_MASTER_STALE_TURN' } };
   }
   if (orphanRecovery && !leasedSuperMaster) {
+    await hideCallbackFailure(store, session, body);
     persistedMessage = await persistExecutionReceipt(store, session, hostAuth.hostId, body, { orphanedAt });
     if (!persistedMessage) return { status: 204 };
     body = persistedMessage;
@@ -414,6 +416,7 @@ async function handleAppendMessage(request, {
     ...(body.status ? { status: String(body.status).slice(0, 20) } : {}),
     ...senderMeta,
   };
+  if (!persistedMessage) await hideCallbackFailure(store, session, entry);
   const replyReasoning = attachReplyReasoningMeta(entry, { session, hostAuth, sessionId, turnTelemetry: body.turnTelemetry, fallbackDurationMs: durationMs, allowResponseEvidence: !isRoom && !isWorkOrderExecution && !orphanRecovery, leasedSuperMaster });
   require('../lib/turnTrace').emitPersistedTurnTrace({ body, entry, sessionId, hostId: hostAuth.hostId, durationMs, failurePhase });
   const flushRunaway = await prepareRunawayTurnRecorder(store, { session, sessionId, hostId: hostAuth.hostId, body, persistedMessage });
@@ -439,6 +442,7 @@ async function handleAppendMessage(request, {
         const saved = await store.appendMessage(sessionId, {
           messageId: `m_cancel_${body.turnId}`, turnId: body.turnId, role: 'system', status: 'cancelled',
           content: 'Turn cancelled; retired runner output was not retained.', createdAt: queuedTurn.cancelRequestedAt,
+          ...(await isCallbackWakeTurn(store, latest, body.turnId, queuedTurn) ? { hidden: true } : {}),
         });
         await store.ackPendingTurn(hostAuth.hostId, body.turnId);
         return { status: 201, jsonBody: { message: saved }, skipRunaway: true };
@@ -1306,7 +1310,7 @@ async function handleAppendMessage(request, {
     await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
 
-  if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch(() => {});
+  if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch((error) => console.warn('[chief.handoff] Callback claim failed:', error.message));
 
   const phaseChange = body.turnId && await rolloverCoordinatorAfterTurn(store, session);
 
@@ -1351,8 +1355,7 @@ async function submitTurnForMember(store, session, member, body, options = {}) {
   const clientMessageId = require('../lib/cloudAgentSanitizers').sanitizeClientMessageId(body.clientMessageId || body.optimisticId);
   const messageIdentity = {
     ...(options.turnId ? { messageId: `m_${options.turnId}` } : {}),
-    ...(options.messageCreatedAt ? { createdAt: options.messageCreatedAt } : {}),
-    ...(previousQueuedMessage?.seq ? { seq: previousQueuedMessage.seq } : {}),
+    ...queuedInputFields(options, previousQueuedMessage),
     ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
   };
   if (session.isSuperMaster && session.memberId !== member.memberId) {

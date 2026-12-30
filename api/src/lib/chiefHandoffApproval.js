@@ -56,10 +56,12 @@ function resolveQueuedHandoffTurn(chiefSession, memberId, clientItemId) {
 function appendHandoffReceipt(existing, entry) {
   const list = Array.isArray(existing) ? existing.filter((r) => r && typeof r === 'object') : [];
   let preservedScope = null;
+  let consumedAt;
   const filtered = list.filter((r) => {
     const matchesTurn = entry.handoffTurnId && r.handoffTurnId === entry.handoffTurnId;
     const matchesClient = entry.clientItemId && r.clientItemId === entry.clientItemId;
     if (matchesTurn || matchesClient) {
+      if (matchesTurn && r.consumedAt) consumedAt = r.consumedAt;
       if (r.scope === 'action' || (!preservedScope && r.scope)) {
         preservedScope = r.scope;
       }
@@ -67,7 +69,7 @@ function appendHandoffReceipt(existing, entry) {
     }
     return true;
   });
-  filtered.push(preservedScope ? { ...entry, scope: preservedScope } : entry);
+  filtered.push({ ...entry, ...(preservedScope ? { scope: preservedScope } : {}), ...(consumedAt ? { consumedAt } : {}) });
   return filtered.slice(-MAX_STORED_HANDOFF_RECEIPTS);
 }
 
@@ -178,7 +180,7 @@ async function dispatchChiefHandoffToChief(store, {
         memberId: member.memberId,
         summary,
         scope,
-      });
+      }).catch((error) => console.warn('[chief.handoff] Callback registration failed:', error.message));
     }
   }
 

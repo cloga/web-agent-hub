@@ -831,8 +831,9 @@ async function settleSessionQueue(store, sessionId, turnIds, hostId, {
     // An ACK removes the pending row before execution. A later Super Master
     // receipt is not evidence that an independent sibling stopped.
     const interactive = isInteractiveSuperMasterSession(current || {}) || isInteractiveProjectLead(current);
-    backgroundWake ||= Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
-    if (!receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
+    const callbackWake = current && (activeTurnSnapshot?.callbackWake || (receipt?.hidden && await isCallbackWakeTurn(store, current, parentTurnId)));
+    backgroundWake ||= callbackWake || Boolean(current && (isOrdinarySuperMaster(current) || isProjectCoordinator(current)) && isBackgroundWake(parentTurnId));
+    if (!callbackWake && !receipt?.interruption && !interactive && current && current.kind !== 'room' && !current.workOrderId
       && current.queueActiveTurns?.[parentTurnId]?.hostId === hostId) {
       const parentTurn = current.queueActiveTurns[parentTurnId];
       const outboxSet = new Set(
@@ -1124,6 +1125,7 @@ async function recoverHostQueues(store, hostId, {
               const receipt = await persistExecutionReceipt(store, session, hostId, {
                 messageId: `m_cancel_${turnId}`, turnId, role: 'system', status: 'cancelled',
                 content: '回合已取消（宿主机已确认空闲）。', createdAt: turn.cancelRequestedAt,
+                ...(await isCallbackWakeTurn(store, session, turnId, turn) ? { hidden: true } : {}),
               });
               if (receipt) receipts.set(turnId, receipt);
             }
@@ -1257,7 +1259,7 @@ async function recoverHostQueues(store, hostId, {
             await settleSilentBackgroundTurn(store, session.sessionId, hostId, turnId);
             continue;
           }
-          const pauseInteractiveQueue = !turn.followupWakeTurnId
+          const pauseInteractiveQueue = !turn.followupWakeTurnId && !turn.callbackWake
             && isInteractiveHumanSession(session) && (session.queuedTurns || []).length > 0;
           const receipt = {
             messageId: `m_orphan_${turnId}`,
@@ -1376,17 +1378,10 @@ async function authorizeQueue(request) {
 }
 
 const { handleRelayOnlyQueueCommand } = require('../lib/relaySessionQueue');
-const { isQueueCollapseToggle, queueErrorResponse: errorResponse } = require('../lib/sessionQueueHttp');
+const { isQueueCollapseToggle, queueErrorResponse: errorResponse, readQueueBody: readBody } = require('../lib/sessionQueueHttp');
+const { callbackQueueResult, isCallbackWakeTurn } = require('../lib/callbackReceipts');
 
-async function readBody(request, optional = false) {
-  try {
-    const body = await request.json();
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid object');
-    return body;
-  } catch { if (optional && !request.body) return {}; throw new QueueError(400, 'Invalid JSON body.'); }
-}
-
-async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false } = {}) {
+async function handleSessionQueue(request, { operation, body: suppliedBody, steerOnEnqueue = false, internalCallback } = {}) {
   const method = operation || request.method;
   let isCollapseToggle = false;
   try {
@@ -1398,6 +1393,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     if (method !== 'GET' && session.sessionRole === VERIFIER_ROLE) return { status: 403, jsonBody: { error: 'Verifier sessions are readonly audit records. Inspect the bound work-order ledger instead.', code: 'VERIFIER_READONLY_ARCHIVE' } };
     if (method !== 'GET' && require('../lib/directPhase').isArchivedDirectPhase(session)) return require('../lib/directPhase').archivedDirectPhaseResponse(session);
     if (await require('../lib/cloudAgentSanitizers').isRelayOnlyTarget(store, session)) {
+      if (internalCallback) return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: { queued: false, callbackSkipped: true } };
       const itemId = sanitizeId(request.params?.itemId);
       const body = method === 'GET' ? null : (suppliedBody || await readBody(request, method === 'DELETE' || method === 'STEER'));
       isCollapseToggle = isQueueCollapseToggle(method, itemId, body);
@@ -1470,7 +1466,7 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
     }
     const body = postBody || suppliedBody || await readBody(request, method === 'DELETE');
     isCollapseToggle = isQueueCollapseToggle(method, itemId, body);
-    const mutatedSnapshot = await service.mutate(sessionId, member, method, itemId, body);
+    const mutatedSnapshot = await service.mutate(sessionId, member, method, itemId, body, { internalCallback });
     if (isCollapseToggle) return withAutomaticPhase({ status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: mutatedSnapshot }, phase);
     if (method === 'POST' && steerOnEnqueue) {
       const clientItemId = String(body.clientItemId);
@@ -1485,34 +1481,35 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       }, phase);
     }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
-    await service.drain(sessionId);
+    const drained = await service.drain(sessionId);
+    const latest = await store.getSession(sessionId);
     return withAutomaticPhase({
       status: method === 'POST' ? 201 : 200,
       headers: { 'Cache-Control': 'no-store' },
-      jsonBody: queueSnapshot(await store.getSession(sessionId)),
+      jsonBody: internalCallback ? callbackQueueResult(latest, internalCallback, drained) : queueSnapshot(latest),
     }, phase);
   } catch (error) {
     return errorResponse(error, { method, isCollapseToggle });
   }
 }
 
-async function enqueueSessionTurn(request, body, { steer = false } = {}) {
-  const response = await handleSessionQueue(request, { operation: 'POST', body, steerOnEnqueue: steer });
+async function enqueueSessionTurn(request, body, { steer = false, internalCallback } = {}) {
+  const response = await handleSessionQueue(request, { operation: 'POST', body, steerOnEnqueue: steer, internalCallback });
   return response.status === 201
-    ? { ...response, status: 202, jsonBody: { ...response.jsonBody, queued: true } } : response;
+    ? { ...response, status: 202, jsonBody: { queued: true, ...response.jsonBody } } : response;
 }
 
 app.http('sessionQueue', {
   methods: ['GET', 'POST', 'PATCH', 'DELETE'],
   authLevel: 'anonymous',
   route: 'sessions/{sessionId}/queue',
-  handler: handleSessionQueue,
+  handler: (request) => handleSessionQueue(request),
 });
 app.http('sessionQueueItem', {
   methods: ['PATCH', 'DELETE'],
   authLevel: 'anonymous',
   route: 'sessions/{sessionId}/queue/{itemId}',
-  handler: handleSessionQueue,
+  handler: (request) => handleSessionQueue(request),
 });
 app.http('sessionQueueSteer', {
   methods: ['POST'],
