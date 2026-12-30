@@ -52,8 +52,13 @@ function sanitizeRelayLifecycle(raw) {
       ...(uptimeMs !== null ? { uptimeMs } : {}),
     };
   }
-  if (!safeReason && !lastExit) return null;
-  return { ...(safeReason ? { bootReason: safeReason } : {}), ...(lastExit ? { lastExit } : {}) };
+  const activatedAt = sanitizeIso(raw.activatedAt);
+  if (!safeReason && !lastExit && !activatedAt) return null;
+  return {
+    ...(safeReason ? { bootReason: safeReason } : {}),
+    ...(lastExit ? { lastExit } : {}),
+    ...(activatedAt ? { activatedAt } : {}),
+  };
 }
 
 function reasonToCategory(reason) {
@@ -104,6 +109,7 @@ function sanitizeStoredState(raw, now) {
       firstObservedAtMs: now,
       lastSeenMs: null,
       startedAt: '',
+      activeAt: '',
       bundleSha: '',
       relayEvents: [],
       robotSegments: [],
@@ -155,10 +161,12 @@ function sanitizeStoredState(raw, now) {
       };
     }
   }
+  const storedStartedAt = sanitizeIso(raw.startedAt);
   return {
     firstObservedAtMs,
     lastSeenMs,
-    startedAt: sanitizeIso(raw.startedAt),
+    startedAt: storedStartedAt,
+    activeAt: sanitizeIso(raw.activeAt) || storedStartedAt,
     bundleSha: cleanText(raw.bundleSha, 64),
     relayEvents,
     robotSegments,
@@ -192,16 +200,30 @@ function updateDeviceAvailability(existingRaw, {
   const hasPrior = Number.isFinite(effectivePrevSeen) && safeNow > effectivePrevSeen;
   const gapMs = hasPrior ? safeNow - effectivePrevSeen : 0;
   const isOfflineGap = hasPrior && gapMs > DEVICE_ONLINE_WINDOW_MS;
-  const prevStartedMs = effectivePrevStarted ? Date.parse(effectivePrevStarted) : NaN;
+  const effectivePrevActive = st.activeAt || effectivePrevStarted;
+  const prevActiveMs = effectivePrevActive ? Date.parse(effectivePrevActive) : NaN;
   const incomingStartedIso = sanitizeIso(startedAt);
   const incomingStartedMs = incomingStartedIso ? Date.parse(incomingStartedIso) : NaN;
+  const rawActivatedIso = cleanLifecycle?.activatedAt || '';
+  const rawActivatedMs = rawActivatedIso ? Date.parse(rawActivatedIso) : NaN;
+  const validActivatedIso = (
+    Number.isFinite(rawActivatedMs)
+    && rawActivatedMs <= safeNow + 60_000
+    && (!Number.isFinite(incomingStartedMs) || rawActivatedMs >= incomingStartedMs)
+  ) ? rawActivatedIso : '';
+  const validActivatedMs = validActivatedIso ? Date.parse(validActivatedIso) : NaN;
+  const incomingActiveIso = (Number.isFinite(validActivatedMs) && (!Number.isFinite(incomingStartedMs) || validActivatedMs >= incomingStartedMs))
+    ? validActivatedIso
+    : incomingStartedIso;
+  const incomingActiveMs = incomingActiveIso ? Date.parse(incomingActiveIso) : NaN;
+  const nextActiveAt = incomingActiveIso || st.activeAt || nextStartedAt;
   const isStaleRetiringBeat = Boolean(
     !isOfflineGap
-    && Number.isFinite(prevStartedMs)
-    && Number.isFinite(incomingStartedMs)
-    && incomingStartedMs < prevStartedMs,
+    && Number.isFinite(prevActiveMs)
+    && Number.isFinite(incomingActiveMs)
+    && incomingActiveMs < prevActiveMs,
   );
-  const processRestarted = Boolean(!isStaleRetiringBeat && effectivePrevStarted && nextStartedAt && effectivePrevStarted !== nextStartedAt);
+  const processRestarted = Boolean(!isStaleRetiringBeat && effectivePrevActive && nextActiveAt && effectivePrevActive !== nextActiveAt);
 
   if (isOfflineGap || processRestarted) {
     const reason = classifyRelayTransition({
@@ -258,6 +280,7 @@ function updateDeviceAvailability(existingRaw, {
   st.lastSeenMs = Math.max(st.lastSeenMs || 0, safeNow);
   if (!isStaleRetiringBeat) {
     if (nextStartedAt) st.startedAt = nextStartedAt;
+    if (nextActiveAt) st.activeAt = nextActiveAt;
     if (nextSha) st.bundleSha = nextSha;
   }
   return st;

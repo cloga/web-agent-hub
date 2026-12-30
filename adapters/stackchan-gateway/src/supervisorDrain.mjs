@@ -1,8 +1,57 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function isSafeRelativePath(rel) {
+  if (!rel || typeof rel !== 'string') return false;
+  if (rel.startsWith('/') || rel.startsWith('\\') || rel.includes('\0')) return false;
+  if (/^[a-zA-Z]:/.test(rel)) return false;
+  const parts = rel.split(/[\\/]+/);
+  return parts.length > 0 && parts.every((p) => p !== '' && p !== '.' && p !== '..');
+}
+
+export function unpackGatewayBundle(bundleBuffer, targetDir) {
+  if (!Buffer.isBuffer(bundleBuffer) && !(bundleBuffer instanceof Uint8Array)) {
+    throw new Error('Bundle must be a Buffer or Uint8Array');
+  }
+  const rawBuf = Buffer.isBuffer(bundleBuffer) ? bundleBuffer : Buffer.from(bundleBuffer);
+  const jsonBuf = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b ? zlib.gunzipSync(rawBuf) : rawBuf;
+  let payload;
+  try { payload = JSON.parse(jsonBuf.toString('utf8')); } catch { throw new Error('Invalid bundle JSON payload'); }
+  if (!payload || typeof payload !== 'object' || !payload.files || typeof payload.files !== 'object' || Array.isArray(payload.files)) {
+    throw new Error('Bundle missing files map');
+  }
+  const resolvedTarget = path.resolve(targetDir);
+  const entries = Object.entries(payload.files);
+  if (entries.length === 0) throw new Error('Bundle contains no files');
+
+  for (const [relPath, content] of entries) {
+    if (!isSafeRelativePath(relPath)) throw new Error(`Unsafe bundle path rejected: ${relPath}`);
+    const dest = path.resolve(resolvedTarget, relPath);
+    if (!dest.startsWith(`${resolvedTarget}${path.sep}`)) throw new Error(`Bundle path escapes target directory: ${relPath}`);
+    if (typeof content !== 'string') throw new Error(`Bundle file content must be a string: ${relPath}`);
+  }
+
+  fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+  const stagingDir = `${resolvedTarget}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.mkdirSync(stagingDir, { recursive: true });
+    for (const [relPath, content] of entries) {
+      const dest = path.resolve(stagingDir, relPath);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content, 'utf8');
+    }
+    if (fs.existsSync(resolvedTarget)) fs.rmSync(resolvedTarget, { recursive: true, force: true });
+    fs.renameSync(stagingDir, resolvedTarget);
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw err;
+  }
+  return { targetDir: resolvedTarget, version: String(payload.version || '').trim(), fileCount: entries.length };
+}
 
 export function readPackageVersion(dir, fallback = '0.1.0') {
   try {
@@ -79,10 +128,13 @@ export function buildRollingUpdatePayload(edgeProxy, retirement) {
   };
 }
 
-export function createRollingStatusController(initialUpdateStatus = null) {
+export function createRollingStatusController(initialUpdateStatus = null, initialRelayLifecycle = null) {
   let liveUpdateStatus = initialUpdateStatus && typeof initialUpdateStatus === 'object' && !Array.isArray(initialUpdateStatus)
     ? { ...initialUpdateStatus }
     : initialUpdateStatus;
+  let liveRelayLifecycle = initialRelayLifecycle && typeof initialRelayLifecycle === 'object' && !Array.isArray(initialRelayLifecycle)
+    ? { ...initialRelayLifecycle }
+    : null;
   let rollingUpdate = liveUpdateStatus?.rollingUpdate && typeof liveUpdateStatus.rollingUpdate === 'object' && !Array.isArray(liveUpdateStatus.rollingUpdate)
     ? liveUpdateStatus.rollingUpdate
     : null;
@@ -101,6 +153,9 @@ export function createRollingStatusController(initialUpdateStatus = null) {
       if (msg.rollingUpdate === undefined && msg.updateStatus.rollingUpdate && typeof msg.updateStatus.rollingUpdate === 'object' && !Array.isArray(msg.updateStatus.rollingUpdate)) {
         rollingUpdate = msg.updateStatus.rollingUpdate;
       }
+    }
+    if (msg.relayLifecycle && typeof msg.relayLifecycle === 'object' && !Array.isArray(msg.relayLifecycle)) {
+      liveRelayLifecycle = { ...msg.relayLifecycle };
     }
     if (msg.rollingUpdate !== undefined) {
       rollingUpdate = msg.rollingUpdate && typeof msg.rollingUpdate === 'object' && !Array.isArray(msg.rollingUpdate)
@@ -136,7 +191,18 @@ export function createRollingStatusController(initialUpdateStatus = null) {
     return rollingUpdate?.drainingBackend || null;
   }
 
-  return { apply, getUpdateStatus, getPreservedDevices, getDrainingBackend };
+  function getRelayLifecycle() {
+    return liveRelayLifecycle ? { ...liveRelayLifecycle } : null;
+  }
+
+  return {
+    apply,
+    getUpdateStatus,
+    getPreservedDevices,
+    getDrainingBackend,
+    getRelayLifecycle,
+    getLastSeq: () => lastSeq,
+  };
 }
 
 export function sanitizeRollingUpdateSnapshot(raw) {

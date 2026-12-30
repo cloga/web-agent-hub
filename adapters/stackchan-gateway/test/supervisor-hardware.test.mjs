@@ -37,14 +37,42 @@ function makeCrashingStandbyBundle(versionTag) {
       'package.json': JSON.stringify({ name: '@web-agent-hub/stackchan-gateway', version: versionTag, type: 'module' }),
       'src/index.mjs': `
         import http from 'node:http';
+        const startedAt = new Date().toISOString();
         const srv = http.createServer((req, res) => { res.writeHead(200); res.end(JSON.stringify({ ok: true })); });
         srv.listen(0, '127.0.0.1', () => {
           process.send?.({ type: 'gateway_ready', host: '127.0.0.1', port: srv.address().port, pid: process.pid, standby: true });
         });
+        let beatSent = false;
+        const beatOnceThenCrash = async (msg) => {
+          if (beatSent) return;
+          beatSent = true;
+          const hubUrl = process.env.HUB_URL || '';
+          if (hubUrl) {
+            try {
+              await fetch(hubUrl + '/api/devices/heartbeat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Hub-Host-Token': process.env.HUB_HOST_TOKEN || '' },
+                body: JSON.stringify({
+                  deviceId: process.env.STACKCHAN_DEVICE_ID || 'stackchan-reclaim-test',
+                  kind: 'stackchan',
+                  version: ${JSON.stringify(versionTag)},
+                  bundleSha: process.env.STACKCHAN_BUNDLE_SHA || '',
+                  startedAt,
+                  relayLifecycle: msg?.relayLifecycle || { bootReason: 'hot_update', lastExit: null },
+                  connectedHardware: [],
+                  hardwareReachable: true,
+                }),
+              });
+            } catch {}
+          }
+          setTimeout(() => process.exit(77), 30);
+        };
         process.on('message', (msg) => {
           if (msg?.type === 'activate') {
             process.send?.({ type: 'gateway_activated', pid: process.pid });
-            setTimeout(() => process.exit(77), 60);
+            if (!msg.deferDeviceSync) void beatOnceThenCrash(msg);
+          } else if (msg?.type === 'rolling_state' && msg.startDeviceSync) {
+            void beatOnceThenCrash(msg);
           }
         });
       `,
@@ -426,18 +454,24 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
     assert.match(String(h.updateStatus?.lastError || ''), /crashed.*rolled back/i);
     assert.equal(h.hardwareHealth?.diagnosis?.code, 'relay_unstable', 'deviceHealth must diagnose relay_unstable on rolled_back');
 
-    // 2. The VERY FIRST Hub heartbeat emitted by reclaimed Blue after rollback carries rolled_back (never stale idle/updated!)
+    // 2. The VERY FIRST Hub heartbeat emitted by reclaimed Blue after rollback carries rolled_back + fresh rollback lifecycle (honest T0 startedAt!)
     await waitFor(() => heartbeats.slice(hbCountBeforeCutover).some((hb) => hb.bundleSha === '1'.repeat(64)), 'post-rollback Blue heartbeat');
+    const initialBlueHb = heartbeats[0];
+    const greenHb = heartbeats.slice(hbCountBeforeCutover).find((hb) => hb.bundleSha === badBundle.sha256);
+    assert.ok(greenHb, 'Green must have emitted its heartbeat before crashing');
     const postRollbackBlueHbs = heartbeats.slice(hbCountBeforeCutover).filter((hb) => hb.bundleSha === '1'.repeat(64));
+    assert.equal(postRollbackBlueHbs[0].startedAt, initialBlueHb.startedAt, 'reclaimed Blue must keep honest original startedAt T0');
     assert.equal(postRollbackBlueHbs[0].updateStatus?.state, 'rolled_back', 'first post-rollback heartbeat must carry rolled_back, not stale idle/updated');
     assert.equal(postRollbackBlueHbs[0].updateStatus?.failedSha, badBundle.sha256);
     assert.match(String(postRollbackBlueHbs[0].updateStatus?.lastError || ''), /crashed.*rolled back/i);
+    assert.equal(postRollbackBlueHbs[0].relayLifecycle?.bootReason, 'rollback_restart');
+    assert.ok(Date.parse(postRollbackBlueHbs[0].relayLifecycle?.activatedAt || '') > Date.parse(greenHb.startedAt), 'reclaim activatedAt must be strictly fresher than crashed Green T1');
 
-    // 3. Feeding the captured post-rollback heartbeat into real Hub deviceRegistry emits stackchan_update_rolled_back anomaly
+    // 3. Replay FULL Blue T0 -> Green T1 -> Reclaimed Blue T2 sequence into real Hub deviceRegistry
     const { createRequire } = await import('node:module');
     const reqApi = createRequire(import.meta.url);
     const { MemoryStore } = reqApi('../../../api/src/lib/memoryStore');
-    const { recordDeviceHeartbeat } = reqApi('../../../api/src/lib/deviceRegistry');
+    const { recordDeviceHeartbeat, getDevice } = reqApi('../../../api/src/lib/deviceRegistry');
     const hubStore = new MemoryStore();
     const recordedSignals = [];
     const origRecordAnomaly = hubStore.recordAnomaly.bind(hubStore);
@@ -445,17 +479,20 @@ test('crash-window rollback reclaims live draining Blue child without spawning d
       recordedSignals.push(input.signalKey);
       return origRecordAnomaly(input, now);
     };
-    const hbIngest = await recordDeviceHeartbeat(hubStore, {
-      hostId: 'test-host',
-      body: postRollbackBlueHbs[0],
-    });
+    const baseNow = Date.now();
+    await recordDeviceHeartbeat(hubStore, { hostId: 'test-host', now: baseNow, body: initialBlueHb });
+    await recordDeviceHeartbeat(hubStore, { hostId: 'test-host', now: baseNow + 1000, body: greenHb });
+    const midGreen = await getDevice(hubStore, 'stackchan-reclaim-test', { now: baseNow + 1050 });
+    assert.equal(midGreen.bundleSha, badBundle.sha256);
+    const hbIngest = await recordDeviceHeartbeat(hubStore, { hostId: 'test-host', now: baseNow + 2000, body: postRollbackBlueHbs[0] });
     assert.equal(hbIngest.ok, true);
-    assert.deepEqual(recordedSignals, ['stackchan_update_rolled_back:stackchan-reclaim-test']);
+    const recoveredDev = await getDevice(hubStore, 'stackchan-reclaim-test', { now: baseNow + 2100 });
+    assert.equal(recoveredDev.bundleSha, '1'.repeat(64), 'Hub bundleSha must recover from crashed Green back to Blue');
+    assert.equal(recoveredDev.diagnostics?.availability?.relay?.counts24h?.programCrash, 1, 'Hub availability must record program_crash on rollback reclaim');
+    assert.equal(recordedSignals.includes('stackchan_update_rolled_back:stackchan-reclaim-test'), true);
+    assert.equal(recordedSignals.includes('stackchan_relay_crash:stackchan-reclaim-test'), true);
     const anomalies = await hubStore.listAnomalies();
-    assert.equal(anomalies.length, 1);
-    assert.equal(anomalies[0].category, 'host_upgrade_issue');
-    assert.match(anomalies[0].message, /rolled back/i);
-    assert.match(anomalies[0].sample, new RegExp(badBundle.sha256.slice(0, 12)));
+    assert.equal(anomalies.some((a) => a.category === 'host_upgrade_issue' && /rolled back/i.test(a.message)), true);
 
     // 4. Reclaimed Blue still serves live WS frames
     ws.send(JSON.stringify({ type: 'session', action: 'bind', session_id: 's_after_rollback' }));
@@ -580,31 +617,184 @@ test('regular non-reclaim rollback (no active hardware on Blue) spawns replaceme
   }
 });
 
+test('Critic R3 regression: Green first Hub heartbeat includes preserved Blue hardware and deferred upgrades (OTA / previous_child_draining) NEVER publish Green T1 heartbeats', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-first-beat-defer-'));
+  const v2Bundle = makeDistinctBundle('0.2.1');
+  const v3Bundle = makeDistinctBundle('0.3.1');
+  let curBundle = v2Bundle;
+  const logs = [];
+  const sockets = [];
+  const heartbeats = [];
+  const spawnedProcs = [];
+
+  const mockHub = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/api/devices/heartbeat') {
+        try { heartbeats.push(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { /* ignore */ }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, commands: [] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+  const hubPort = mockHub.address().port;
+
+  const supervisor = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: gatewayDir,
+    stateDir: path.join(root, 'state'),
+    currentSha: 'a'.repeat(64),
+    pollIntervalMs: 0,
+    rollingProxy: true,
+    proxyPort: 0,
+    idleQuietWindowMs: 20,
+    idlePollIntervalMs: 20,
+    retireTimeoutMs: 60_000,
+    retirePolicy: 'preserve',
+    env: {
+      HOME: root,
+      HUB_URL: `http://127.0.0.1:${hubPort}`,
+      HUB_HOST_TOKEN: 'hub-host-secret',
+      STACKCHAN_DEVICE_ID: 'stackchan-r3-first-beat',
+      STACKCHAN_HUB_SYNC_INTERVAL_MS: '60',
+      STACKCHAN_DEVICE_TOKEN: 'device-test',
+      STACKCHAN_CONTROL_TOKEN: 'control-test',
+      STACKCHAN_FIRMWARE_MANIFEST_URL: 'off',
+      STACKCHAN_SPEECH_PROVIDER: 'mock',
+      STACKCHAN_SESSION_STATE_FILE: path.join(root, 'session.json'),
+      STACKCHAN_DEVICE_HEALTH_FILE: path.join(root, 'health.jsonl'),
+      STACKCHAN_E2E_TELEMETRY_FILE: 'off',
+      STACKCHAN_VOICEPRINT_PATH: 'off',
+      STACKCHAN_ONNX_POSTURE: 'false',
+      STACKCHAN_ONNX_DENOISE: 'false',
+      STACKCHAN_SILERO_VAD: 'false',
+      STACKCHAN_LAN_PROBE: 'false',
+    },
+    spawnImpl: (exec, args, opts) => {
+      const proc = spawn(exec, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      proc.stdout.on('data', (chunk) => logs.push(String(chunk)));
+      proc.stderr.on('data', (chunk) => logs.push(String(chunk)));
+      spawnedProcs.push(proc);
+      return proc;
+    },
+    fetchImpl: async (url) => (String(url).endsWith('manifest.json')
+      ? { ok: true, json: async () => ({ version: curBundle.version, sha256: curBundle.sha256, bundleUrl: 'bundle.bin' }) }
+      : { ok: true, arrayBuffer: async () => curBundle.buffer }),
+    logger: { log: (msg) => logs.push(msg), warn: (msg) => logs.push(msg) },
+  });
+
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 250; i += 1) {
+      if (predicate()) return;
+      await delay(20);
+    }
+    assert.fail(`${label}\n${logs.join('')}`);
+  };
+  const connect = async (id) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${supervisor.getProxyAddress().port}/ws?token=device-test&deviceId=${id}`);
+    sockets.push(ws);
+    const msgs = [];
+    ws.addEventListener('message', (ev) => { if (typeof ev.data === 'string') msgs.push(JSON.parse(ev.data)); });
+    await waitFor(() => ws.readyState === WebSocket.OPEN, 'ws open');
+    ws.send(JSON.stringify({ type: 'hello', version: 1, features: { mcp: false } }));
+    await waitFor(() => msgs.some((m) => m.type === 'hello'), 'hello');
+    return ws;
+  };
+
+  try {
+    supervisor.start();
+    assert.equal(await supervisor.waitForReady(5000), true);
+    await connect('robot-blue-r3');
+    await waitFor(() => heartbeats.length >= 1, 'Blue initial beat');
+
+    // 1. Cutover v1 -> v2: Green's VERY FIRST heartbeat must ALREADY include preserved robot-blue-r3 (never empty [])!
+    const cutRes = await supervisor.checkForUpdate();
+    assert.equal(cutRes.updated, true);
+    await waitFor(() => heartbeats.some((hb) => hb.bundleSha === v2Bundle.sha256), 'Green first beat');
+    const firstGreenHb = heartbeats.find((hb) => hb.bundleSha === v2Bundle.sha256);
+    assert.equal(firstGreenHb.connectedHardware.length, 1, 'Green very first heartbeat must NOT report empty connectedHardware');
+    assert.equal(firstGreenHb.connectedHardware[0].deviceId, 'robot-blue-r3');
+    assert.equal(firstGreenHb.updateStatus?.rollingUpdate?.cutovers, 1);
+
+    // 2. Connect robot-green-r3 to v2 while v1 is draining (within 60s deadline); v3 arrives -> deferred (previous_child_draining)
+    //    AND deferred v3 must NEVER emit a single heartbeat to mockHub!
+    await connect('robot-green-r3');
+    curBundle = v3Bundle;
+    const deferDrain = await supervisor.checkForUpdate();
+    assert.equal(deferDrain.deferred, true);
+    assert.equal(deferDrain.reason, 'previous_child_draining');
+    await delay(150);
+    assert.equal(heartbeats.some((hb) => hb.bundleSha === v3Bundle.sha256), false, 'previous_child_draining deferred Green must NEVER send Hub heartbeat');
+
+    // 3. Close robot-blue-r3 so v1 retires cleanly; simulate OTA starting on v2 right during v3 activate -> deferred (ota_download)
+    //    AND deferred v3 must NEVER emit a single heartbeat to mockHub!
+    sockets[0].close(1000, 'done');
+    await waitFor(() => supervisor.getState().retirement?.state === 'retired', 'v1 retired');
+    const v2Proc = spawnedProcs[1];
+    const origSend = v2Proc.send.bind(v2Proc);
+    let injectedOta = false;
+    // Inject ota_transfer_state=1 on v2 right when standby v3 is spawned and queried
+    const origSpawnCount = spawnedProcs.length;
+    const checkPromise = supervisor.checkForUpdate();
+    await waitFor(() => spawnedProcs.length > origSpawnCount, 'v3 spawned');
+    const v3Proc = spawnedProcs[spawnedProcs.length - 1];
+    const origV3Send = v3Proc.send.bind(v3Proc);
+    v3Proc.send = (msg, ...rest) => {
+      if (msg?.type === 'activate' && !injectedOta) {
+        injectedOta = true;
+        v2Proc.emit('message', { type: 'ota_transfer_state', activeDownloads: 1 });
+      }
+      return origV3Send(msg, ...rest);
+    };
+    const deferOta = await checkPromise;
+    assert.equal(deferOta.deferred, true);
+    assert.deepEqual(deferOta.busyReasons, ['ota_download']);
+    await delay(150);
+    assert.equal(heartbeats.some((hb) => hb.bundleSha === v3Bundle.sha256), false, 'OTA-deferred Green must NEVER publish T1 heartbeat to Hub');
+    v2Proc.emit('message', { type: 'ota_transfer_state', activeDownloads: 0 });
+    void origSend;
+  } finally {
+    for (const ws of sockets) ws.close();
+    await supervisor.stop();
+    await new Promise((resolve) => mockHub.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('createGatewayRetirement, normalizeRetirePolicy, and forwardControlToDrainingChild enforce concurrency, boundary, and error handling guards', async () => {
   // Policy normalization & validation
   assert.equal(normalizeRetirePolicy(' Preserve '), 'preserve');
   assert.equal(normalizeRetirePolicy('RESTART'), 'restart');
   assert.throws(() => normalizeRetirePolicy('invalid'), /preserve or restart/);
 
-  // createRollingStatusController: ordered seq, duplicate/late rejection, legacy activate compatibility
-  const ctrl = createRollingStatusController({ state: 'idle', currentSha: 'a'.repeat(64) });
+  // createRollingStatusController: ordered seq, duplicate/late rejection, relayLifecycle sync, legacy activate compatibility
+  const ctrl = createRollingStatusController({ state: 'idle', currentSha: 'a'.repeat(64) }, { bootReason: 'cold_start', lastExit: null });
   assert.equal(ctrl.getUpdateStatus().state, 'idle');
+  assert.equal(ctrl.getRelayLifecycle().bootReason, 'cold_start');
   // Legacy healthy activate without updateStatus preserves initial status cleanly
   assert.equal(ctrl.apply({ type: 'activate' }), true);
   assert.equal(ctrl.getUpdateStatus().state, 'idle');
-  // Sequenced rollback status update
+  // Sequenced rollback status + relayLifecycle update
   assert.equal(ctrl.apply({
     type: 'rolling_state',
     seq: 5,
     updateStatus: { state: 'rolled_back', failedSha: 'b'.repeat(64), lastError: 'crashed' },
     rollingUpdate: { cutovers: 1, devices: [], retirement: { state: 'reclaimed' } },
+    relayLifecycle: { bootReason: 'rollback_restart', activatedAt: '2026-12-30T03:00:12.000Z' },
   }), true);
   assert.equal(ctrl.getUpdateStatus().state, 'rolled_back');
   assert.equal(ctrl.getUpdateStatus().failedSha, 'b'.repeat(64));
-  // Duplicate seq rolling_state and stale lower seq must be ignored
-  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 5, updateStatus: { state: 'updated' } }), false);
-  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 3, updateStatus: { state: 'idle' } }), false);
+  assert.equal(ctrl.getRelayLifecycle().bootReason, 'rollback_restart');
+  // Duplicate seq rolling_state and stale lower seq must be ignored (including relayLifecycle)
+  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 5, updateStatus: { state: 'updated' }, relayLifecycle: { bootReason: 'hot_update' } }), false);
+  assert.equal(ctrl.apply({ type: 'rolling_state', seq: 3, updateStatus: { state: 'idle' }, relayLifecycle: { bootReason: 'cold_start' } }), false);
   assert.equal(ctrl.getUpdateStatus().state, 'rolled_back');
+  assert.equal(ctrl.getRelayLifecycle().bootReason, 'rollback_restart');
   // Same seq activate carrying rollback updateStatus still applies without regressing
   assert.equal(ctrl.apply({
     type: 'activate',
