@@ -3,10 +3,19 @@
 const { findMemberById, signSessionToken } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sessionGroup } = require('./protocol');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
+const { isSessionBoundToStackChan, normalizeDirectPhaseProfile } = require('./directPhase');
 
 const MAX_PENDING_CALLBACKS = 30;
 const MAX_CARD_BODY_CHARS = 4000;
+const MAX_VOICE_CARD_BODY_CHARS = 1200;
 const MAX_WAKE_BODY_CHARS = 2500;
+
+async function isVoiceOrDeviceSession(store, session) {
+  if (!session) return false;
+  if (normalizeDirectPhaseProfile(session.phaseProfile) === 'stackchan') return true;
+  if (session.sessionId && await isSessionBoundToStackChan(store, session.sessionId)) return true;
+  return false;
+}
 
 function cleanSingleLine(raw, maxLen = 200) {
   return typeof raw === 'string'
@@ -72,14 +81,14 @@ async function registerChiefHandoffCallback(store, chiefSessionId, {
   return false;
 }
 
-function formatChiefHandoffCallbackCard(entry, { ok, body }) {
+function formatChiefHandoffCallbackCard(entry, { ok, body, maxBodyChars = MAX_CARD_BODY_CHARS }) {
   const summary = cleanSingleLine(entry?.summary || 'Chief 转交事项', 200);
   const badge = ok ? '✅ Chief 交接已完成' : '⚠️ Chief 交接执行失败';
   const lines = [
     `**${badge}** · \`${cleanSingleLine(entry?.turnId || '', 64)}\``,
     `- **事项**：${summary}`,
   ];
-  const cleanBody = cleanMultiline(body, MAX_CARD_BODY_CHARS);
+  const cleanBody = cleanMultiline(body, maxBodyChars);
   if (cleanBody) lines.push('', cleanBody);
   return lines.join('\n');
 }
@@ -170,7 +179,12 @@ async function publishChiefHandoffCallbacksIfNeeded(store, {
         continue;
       }
 
-      const content = formatChiefHandoffCallbackCard(entry, { ok, body });
+      const isVoiceSession = await isVoiceOrDeviceSession(store, sourceSession);
+      const content = formatChiefHandoffCallbackCard(entry, {
+        ok,
+        body,
+        maxBodyChars: isVoiceSession ? MAX_VOICE_CARD_BODY_CHARS : MAX_CARD_BODY_CHARS,
+      });
       const saved = await store.appendMessage(entry.sourceSessionId, {
         role: 'assistant',
         content,
@@ -191,6 +205,7 @@ async function publishChiefHandoffCallbacksIfNeeded(store, {
       let wakeStatus = 'skipped';
       const canWake = Boolean(
         saved
+        && !isVoiceSession
         && sourceSession.kind !== 'room'
         && sourceSession.chatPreferences?.executionMode !== 'readonly',
       );

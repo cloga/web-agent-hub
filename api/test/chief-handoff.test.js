@@ -901,5 +901,39 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   });
   assert.equal(cbLoser.length, 0);
   assert.equal(wakes.length, 3);
+
+  // 6. StackChan voice-bound session (even without chatPreferences.executionMode='readonly') posts compact card and MUST NOT auto-wake!
+  await store.createSession({
+    sessionId: 's_stackchan_voice',
+    hostId: 'host-a',
+    memberId: 'owner-1',
+    title: 'StackChan',
+    phaseProfile: 'stackchan',
+    chatPreferences: { executionMode: 'autopilot' },
+  });
+  const scActRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_stackchan_voice',
+    sourceTurnId: 't_sc_voice_cb',
+    summary: '语音前台转交任务',
+    prompt: '排查语音网关',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(scActRes.status, 202);
+  const longBody = '长报告正文。'.repeat(500);
+  const cbSc = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: await store.getSession('s_chief'),
+    turnIds: [scActRes.jsonBody.turnId],
+    message: { role: 'assistant', content: longBody },
+    sendToGroup,
+    enqueueSessionTurnImpl,
+  });
+  assert.equal(cbSc.length, 1);
+  assert.equal(cbSc[0].posted, true);
+  assert.equal(cbSc[0].wakeStatus, 'skipped');
+  assert.equal(wakes.length, 3, 'StackChan voice session must never be auto-woken by Chief handoff callback');
+  const scMsgs = (await store.listMessages('s_stackchan_voice')).filter((m) => m.role === 'assistant');
+  assert.equal(scMsgs.length, 1);
+  assert.ok(scMsgs[0].content.length < 1500, 'StackChan callback card should stay compact');
 });
 

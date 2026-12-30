@@ -15,6 +15,7 @@ const {
 } = require('./protocol');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { mergeAgentWithHeartbeat } = require('../functions/hosts');
+const { isSessionBoundToStackChan, normalizeDirectPhaseProfile } = require('./directPhase');
 
 const MAX_TASK_CHARS = 6000;
 const HOST_ACTION_OK_RE = /\[HOST_ACTION_OK\]/gi;
@@ -129,6 +130,12 @@ async function wakeSourceSessionForHostAction(
 ) {
   if (!run?.runId || !run?.sourceSessionId || !session || session.archivedAt) return 'skipped';
   if (session.kind === 'room' || session.chatPreferences?.executionMode === 'readonly') return 'skipped';
+  if (
+    normalizeDirectPhaseProfile(session.phaseProfile) === 'stackchan'
+    || await isSessionBoundToStackChan(store, session.sessionId)
+  ) {
+    return 'skipped';
+  }
   const requester = findMemberById(run.memberId);
   if (!requester) return 'skipped';
 
