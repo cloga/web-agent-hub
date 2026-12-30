@@ -312,7 +312,7 @@ export function createStackChanGateway(options = {}) {
   const cameraStream = createCameraStreamHub({ visionBuffer, onStreamControl: (args) => hardwareCtrl.setCameraStream(args).deviceCount, onStateChange: (cs) => stage.updateCameraStatus?.(cs), stopGraceMs: options.cameraStreamStopGraceMs, attachGraceMs: options.cameraStreamAttachGraceMs, logger });
   const autoVisualGaze = options.visualGazeTracking !== undefined ? options.visualGazeTracking === true : process.env.STACKCHAN_VISUAL_GAZE === 'true';
   const speakerGaze = createSpeakerGazeController({
-    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), requestMcpPhoto: hardwareCtrl.requestMcpPhoto,
+    moveHead: (args) => hardwareCtrl.moveHead({ ...args, fromGaze: true }), setCameraStream: hardwareCtrl.setCameraStream, isCameraStreaming: () => cameraStream.getState().streaming,
     waitForFrame: (since, opts) => visionBuffer.waitForFrame(since, opts),
     enabled: options.autoGaze ?? (process.env.STACKCHAN_AUTO_GAZE !== 'false'), visualTrackingEnabled: options.visualGazeTracking ?? (process.env.STACKCHAN_VISUAL_GAZE !== 'false'),
     defaultPitch: options.gazePitch ?? process.env.STACKCHAN_GAZE_PITCH, idlePitch: options.gazeIdlePitch ?? process.env.STACKCHAN_GAZE_IDLE_PITCH, logger,
