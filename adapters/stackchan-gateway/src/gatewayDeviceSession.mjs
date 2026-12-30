@@ -21,6 +21,7 @@ import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
 import { createNeteaseMusicClient } from './neteaseMusic.mjs';
+import { createHomeAssistantClient } from './homeAssistant.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
 import { redactLogText } from './logRing.mjs';
@@ -300,6 +301,15 @@ export function createGatewayDeviceSession({
     apiBaseUrl: options.neteaseApiUrl !== undefined ? options.neteaseApiUrl : env.STACKCHAN_NETEASE_API_URL,
     ...(options.neteaseAuthFile || env.STACKCHAN_NETEASE_AUTH_FILE ? { authFile: options.neteaseAuthFile || env.STACKCHAN_NETEASE_AUTH_FILE } : {}),
     ...(options.neteaseFetchImpl ? { fetchImpl: options.neteaseFetchImpl } : {}),
+    logger,
+  });
+  const homeAssistant = options.homeAssistant || createHomeAssistantClient({
+    baseUrl: options.haUrl !== undefined ? options.haUrl : env.STACKCHAN_HA_URL,
+    token: options.haToken !== undefined ? options.haToken : env.STACKCHAN_HA_TOKEN,
+    ...(options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE ? { authFile: options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE } : {}),
+    allowedSwitches: options.haAllowedSwitches !== undefined ? options.haAllowedSwitches : env.STACKCHAN_HA_ALLOWED_SWITCHES,
+    denyKeywords: options.haDenyKeywords !== undefined ? options.haDenyKeywords : env.STACKCHAN_HA_DENY_KEYWORDS,
+    ...(options.haFetchImpl ? { fetchImpl: options.haFetchImpl } : {}),
     logger,
   });
   const detector = homework.postureDetector;
@@ -636,7 +646,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, visionWatch,
+    homework, musicPlayer, neteaseMusic, homeAssistant, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,
