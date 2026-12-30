@@ -515,9 +515,11 @@
     }
 
     function resolveSafeSameOriginUrl(rawUrl) {
+      const trimmed = String(rawUrl || '').trim();
+      if (!trimmed) return '';
       try {
         const base = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://hub.invalid';
-        const parsed = new URL(String(rawUrl || '').trim(), base);
+        const parsed = new URL(trimmed, base);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
         if (parsed.origin !== base) return '';
         return `${parsed.pathname}${parsed.search}${parsed.hash}`;

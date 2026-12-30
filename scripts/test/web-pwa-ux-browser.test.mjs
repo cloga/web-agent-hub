@@ -201,7 +201,15 @@ async function serveSiteWithSwaCsp(fixtures) {
           ttsProvider: 'volcengine',
           diagnostics: {
             audioFrontend: { denoiseAvailable: true, denoiseBackend: 'gtcrn-onnx', vadAvailable: true, vadBackend: 'silero-onnx', highpassHz: 80 },
-            asrCircuit: { state: 'healthy' },
+            asrCircuit: {
+              state: '',
+              consecutiveFailures: 0,
+              failureThreshold: 3,
+              providers: {
+                volcengine: { consecutiveFailures: 0, tripped: false, remainingCooldownMs: 0, lastError: '' },
+                azure: { consecutiveFailures: 0, tripped: false, remainingCooldownMs: 0, lastError: '' },
+              },
+            },
             asrTelemetry: { total: 6, fallbacks: 0, byProvider: { volcengine: { ok: 6, total: 6, e2fMs: { p50: 260, p90: 380, count: 6 } } } },
             e2eTelemetry: { total: 6, ok: 6, series: { ttfaMs: { p50: 1120, p90: 1580, count: 6 } } },
             lastDiagnostics: { lastError: null, lastSttError: null, lastTtsError: null },

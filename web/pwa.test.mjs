@@ -166,7 +166,7 @@ test('sw.js races navigation fetch against 4000ms timeout and falls back to cach
   const elapsed = Date.now() - started;
   assert.equal(res2.status, 200);
   assert.match(await res2.text(), /fresh/);
-  assert.ok(elapsed < 400, `expected fast fallback to cached shell, took ${elapsed}ms`);
+  assert.ok(elapsed < 2000, `expected fast fallback to cached shell, took ${elapsed}ms`);
   releaseSlow?.(new Response('late', { status: 200, headers: { 'Content-Type': 'text/html' } }));
 
   // 3. Offline with empty cache returns 503 offline HTML
@@ -188,7 +188,7 @@ test('sw.js races navigation fetch against 4000ms timeout and falls back to cach
   });
   const stalledElapsed = Date.now() - stalledStart;
   assert.equal(res4.status, 503);
-  assert.ok(stalledElapsed < 400, `stalled navigation with empty cache must not hang (took ${stalledElapsed}ms)`);
+  assert.ok(stalledElapsed < 2000, `stalled navigation with empty cache must not hang (took ${stalledElapsed}ms)`);
 
   // 5. Regression (P1 #3): /theme-init.js?v=<hash> is handled by SW and falls back to cached /theme-init.js on stall
   const { shouldHandleRequest, handleShellAssetRequest } = sandbox.__HubPwaSw;

@@ -155,6 +155,20 @@ test('document-preview.js unzips deflate & stored archives safely and rejects tr
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
+
+  // Regression (Round 2): open() rejects empty/missing URL and cross-origin URL without invoking fetch
+  let fetchCalled = 0;
+  const guardWin = { location: { origin: 'https://manifest.example' } };
+  loadWebScript('office-zip-reader.js', { window: guardWin });
+  loadWebScript('document-preview.js', {
+    window: guardWin,
+    fetch: async () => { fetchCalled += 1; return new Response(''); },
+    document: { getElementById: () => ({ classList: { remove() {}, add() {}, contains: () => true }, addEventListener() {}, appendChild() {} }), addEventListener() {}, createElement: () => ({}) },
+  });
+  assert.equal(await guardWin.HubDocumentPreview.open({ url: '', filename: 'report.html' }), false);
+  assert.equal(await guardWin.HubDocumentPreview.open({ filename: 'report.html' }), false);
+  assert.equal(await guardWin.HubDocumentPreview.open({ url: 'https://evil.example/a.html', filename: 'report.html' }), false);
+  assert.equal(fetchCalled, 0, 'empty or cross-origin preview URL must never trigger fetch');
 });
 
 test('preview-sandbox.js accepts only one matching nonce postMessage from window.parent and removes listener immediately', () => {
@@ -216,7 +230,17 @@ test('device-route-diagnostic.js handles real wrapped get_diagnostics command re
       connectedHardware: [{ id: 'hw-1', listening: true }],
       asrProvider: 'volcengine',
       ttsProvider: 'volcengine',
-      diagnostics: { asrCircuit: { state: 'healthy' } },
+      diagnostics: {
+        asrCircuit: {
+          state: '',
+          consecutiveFailures: 0,
+          failureThreshold: 3,
+          providers: {
+            volcengine: { consecutiveFailures: 0, tripped: false, remainingCooldownMs: 0, lastError: '' },
+            azure: { consecutiveFailures: 0, tripped: false, remainingCooldownMs: 0, lastError: '' },
+          },
+        },
+      },
     },
     liveProbe: {
       ok: true,
@@ -250,7 +274,15 @@ test('device-route-diagnostic.js handles real wrapped get_diagnostics command re
       ttsProvider: 'azure',
       diagnostics: {
         audioFrontend: { denoiseAvailable: false, vadAvailable: false, highpassHz: 80 },
-        asrCircuit: { state: 'tripped', consecutiveFailures: 4 },
+        asrCircuit: {
+          state: '',
+          consecutiveFailures: 0,
+          failureThreshold: 3,
+          providers: {
+            volcengine: { consecutiveFailures: 3, tripped: true, remainingCooldownMs: 45000, lastError: 'volc timeout' },
+            azure: { consecutiveFailures: 4, tripped: true, remainingCooldownMs: 60000, lastError: 'Azure 401' },
+          },
+        },
         lastDiagnostics: {
           lastSttError: { stage: 'stt', provider: 'azure', status: 401, code: 'AUTH_401', userMessage: 'Azure 语音鉴权失败' },
           lastTtsError: { stage: 'tts', provider: 'azure', status: 403, code: 'QUOTA_403', userMessage: 'TTS 额度耗尽' },
@@ -269,6 +301,67 @@ test('device-route-diagnostic.js handles real wrapped get_diagnostics command re
   assert.equal(ttsStep.status, 'error');
   assert.match(ttsStep.detail, /TTS 额度耗尽/);
   assert.equal(ttsStep.detail.includes('[object Object]'), false);
+
+  // 2b. Regression (Round 2): Real single-provider tripped asrCircuit (with lastSttError cleared after fallback) MUST report warn (degraded), not ok
+  const degraded = api.evaluateRouteDiagnostic({
+    health: { ok: true, status: 200, rttMs: 30, version: '0.1.0' },
+    device: {
+      deviceId: 'sc-1',
+      online: true,
+      relayMode: 'lan',
+      volume: 60,
+      connectedHardware: [{ id: 'hw-1', listening: true }],
+      asrProvider: 'auto',
+      ttsProvider: 'volcengine',
+      diagnostics: {
+        audioFrontend: { denoiseAvailable: true, denoiseBackend: 'gtcrn', vadAvailable: true, vadBackend: 'silero', highpassHz: 80 },
+        asrCircuit: {
+          state: '',
+          consecutiveFailures: 0,
+          failureThreshold: 3,
+          providers: {
+            volcengine: { consecutiveFailures: 3, tripped: true, remainingCooldownMs: 30000, lastError: 'WS 1006' },
+            azure: { consecutiveFailures: 0, tripped: false, remainingCooldownMs: 0, lastError: '' },
+          },
+        },
+        lastDiagnostics: { lastError: null, lastSttError: null, lastTtsError: null },
+      },
+    },
+    liveProbe: { ok: true, rttMs: 90, diagnostics: null },
+    speechCapabilities: { providers: { volcengine: { configured: true }, azure: { configured: true } } },
+  });
+  const degAsr = degraded.steps.find((s) => s.id === 'asr');
+  assert.equal(degAsr.status, 'warn', 'single tripped provider in real asrCircuit.providers must report degraded warn');
+  assert.match(degAsr.detail, /降级.*Azure/);
+
+  // 2c. Real both-providers-tripped asrCircuit with empty state='' and no lastSttError MUST report error/已熔断
+  const allTripped = api.evaluateRouteDiagnostic({
+    health: { ok: true, status: 200, rttMs: 30, version: '0.1.0' },
+    device: {
+      deviceId: 'sc-1',
+      online: true,
+      volume: 60,
+      connectedHardware: [{ id: 'hw-1' }],
+      asrProvider: 'auto',
+      diagnostics: {
+        audioFrontend: { denoiseAvailable: true, vadAvailable: true, highpassHz: 80 },
+        asrCircuit: {
+          state: '',
+          consecutiveFailures: 0,
+          failureThreshold: 3,
+          providers: {
+            volcengine: { consecutiveFailures: 3, tripped: true, remainingCooldownMs: 30000, lastError: 'volc fail' },
+            azure: { consecutiveFailures: 3, tripped: true, remainingCooldownMs: 30000, lastError: 'azure fail' },
+          },
+        },
+      },
+    },
+    liveProbe: { ok: true, rttMs: 90, diagnostics: null },
+    speechCapabilities: { providers: { volcengine: { configured: true }, azure: { configured: true } } },
+  });
+  const tripAsr = allTripped.steps.find((s) => s.id === 'asr');
+  assert.equal(tripAsr.status, 'error');
+  assert.equal(tripAsr.metric, '已熔断');
 
   // 3. runDiagnostic unwraps real { status: 'completed', result: { ok: false, error } } as ws warn (never falsely ok)
   const { window: winRun } = loadWebScript('device-route-diagnostic.js', {

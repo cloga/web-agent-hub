@@ -57,6 +57,66 @@
     return raw;
   }
 
+  function summarizeAsrCircuit(asrCircuit, configuredProvider = 'auto') {
+    if (!asrCircuit || typeof asrCircuit !== 'object') {
+      return { state: 'healthy', consecutiveFailures: 0, detail: '' };
+    }
+    const prov = asrCircuit.providers && typeof asrCircuit.providers === 'object' ? asrCircuit.providers : null;
+    const volc = prov?.volcengine || null;
+    const azure = prov?.azure || null;
+    const volcTripped = Boolean(volc?.tripped);
+    const azureTripped = Boolean(azure?.tripped);
+    const degradedTo = String(asrCircuit.degradedTo || '').trim().toLowerCase();
+    const rawState = String(asrCircuit.state || '').trim().toLowerCase();
+    const maxFails = Math.max(
+      Number(asrCircuit.consecutiveFailures) || 0,
+      Number(volc?.consecutiveFailures) || 0,
+      Number(azure?.consecutiveFailures) || 0,
+    );
+    const providerErr = formatDiagnosticError(
+      (configuredProvider === 'volcengine' ? volc?.lastError : (configuredProvider === 'azure' ? azure?.lastError : null))
+      || volc?.lastError || azure?.lastError || asrCircuit.lastError,
+    );
+    const configuredTripped = (configuredProvider === 'volcengine' && volcTripped)
+      || (configuredProvider === 'azure' && azureTripped);
+
+    if (
+      (volcTripped && azureTripped)
+      || configuredTripped
+      || (asrCircuit.tripped === true && !degradedTo)
+      || rawState === 'tripped'
+    ) {
+      return {
+        state: 'tripped',
+        consecutiveFailures: maxFails,
+        detail: providerErr || (maxFails > 0 ? `连续失败 ${maxFails} 次，ASR 熔断保护已触发` : '全部 ASR 引擎触发熔断冷却'),
+      };
+    }
+    if ((volcTripped && !azureTripped) || degradedTo === 'azure') {
+      return {
+        state: 'degraded',
+        consecutiveFailures: maxFails,
+        detail: volc?.lastError ? `火山 ASR 熔断（${formatDiagnosticError(volc.lastError)}），已自动降级到 Azure` : '火山 ASR 异常，已自动降级到 Azure',
+      };
+    }
+    if ((azureTripped && !volcTripped) || degradedTo === 'volcengine') {
+      return {
+        state: 'degraded',
+        consecutiveFailures: maxFails,
+        detail: azure?.lastError ? `Azure ASR 熔断（${formatDiagnosticError(azure.lastError)}），已自动降级到火山` : 'Azure ASR 异常，已自动降级到火山',
+      };
+    }
+    if (rawState === 'degraded' || maxFails > 0) {
+      const threshold = Number(asrCircuit.failureThreshold) || 3;
+      return {
+        state: 'degraded',
+        consecutiveFailures: maxFails,
+        detail: providerErr ? `ASR 波动 (${maxFails}/${threshold})：${providerErr}` : `近期存在识别波动 (${maxFails}/${threshold})`,
+      };
+    }
+    return { state: 'healthy', consecutiveFailures: 0, detail: '' };
+  }
+
   function evaluateRouteDiagnostic({ health, device, liveProbe, speechCapabilities, checkedAt = new Date().toISOString() } = {}) {
     const steps = [];
     const baseDiag = device?.diagnostics && typeof device.diagnostics === 'object' ? device.diagnostics : {};
@@ -163,14 +223,14 @@
     const providers = speechCapabilities?.providers || {};
     const anyAsrReady = Object.values(providers).some((p) => p?.configured);
     const asrLat = pickAsrLatency(asrTel);
-    const circuitState = String(asrCircuit?.state || 'healthy').toLowerCase();
-    if (circuitState === 'tripped') {
+    const circuitSummary = summarizeAsrCircuit(asrCircuit, asrProvider);
+    if (circuitSummary.state === 'tripped') {
       steps.push({
         id: 'asr',
         label: 'ASR 语音识别',
         status: 'error',
         metric: '已熔断',
-        detail: sttErrText ? `熔断中：${sttErrText}` : `连续失败 ${asrCircuit.consecutiveFailures || 0} 次，ASR 熔断保护已触发`,
+        detail: sttErrText ? `熔断中：${sttErrText}` : `熔断中：${circuitSummary.detail}`,
         hint: '请前往「设置 → 云能力密钥」核查语音密钥额度，或在「大脑与语音」切换备用 ASR 引擎。',
       });
     } else if (sttErrText) {
@@ -191,13 +251,13 @@
         detail: '云端未配置任何可用语音识别引擎。',
         hint: '请在「设置 → 云能力密钥」配置火山豆包或 Azure Speech。',
       });
-    } else if (circuitState === 'degraded' || (asrTel?.fallbacks || 0) > 0) {
+    } else if (circuitSummary.state === 'degraded' || (asrTel?.fallbacks || 0) > 0) {
       steps.push({
         id: 'asr',
         label: 'ASR 语音识别',
         status: 'warn',
-        metric: asrLat ? `P50 ${formatMs(asrLat.p50)}` : asrProvider,
-        detail: `当前降级/存在回退（回退 ${asrTel?.fallbacks || 0} 次）`,
+        metric: asrLat ? `P50 ${formatMs(asrLat.p50)}` : '已降级',
+        detail: circuitSummary.detail || `当前降级/存在回退（回退 ${asrTel?.fallbacks || 0} 次）`,
         hint: '建议检查主 ASR 引擎网络连通性。',
       });
     } else {
