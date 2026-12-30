@@ -1,33 +1,24 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import zlib from 'node:zlib';
 import { matchesBaselineBundle } from '../../shared/releaseBundle.mjs';
+import {
+  normalizeReleaseSeq,
+  pollReleaseManifest,
+  resolveTrustedPublicKeys,
+  scheduleDelayedReleasePrune,
+} from '../../shared/releaseSignature.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
 import { classifyUpgradeError, createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
+import {
+  DSH_PLUGIN_BUNDLE_FORMAT, DSH_PLUGIN_MANIFEST_FORMAT,
+  compareSemver, parseSemverTuple, readBaselineBundle, resolveBundleUrl, verifyAndExtractDshBundle,
+} from './bundleExtract.mjs';
+export { DSH_PLUGIN_BUNDLE_FORMAT, DSH_PLUGIN_MANIFEST_FORMAT, compareSemver, parseSemverTuple, verifyAndExtractDshBundle };
 export const DEFAULT_RUNTIME_DIR = path.join(os.homedir(), '.dsh', 'web-agent-hub-runtime');
-export const DSH_PLUGIN_MANIFEST_FORMAT = 'web-agent-hub-dsh-plugin-manifest-v1';
-export const DSH_PLUGIN_BUNDLE_FORMAT = 'web-agent-hub-dsh-plugin-bundle-v1';
 const DEFAULT_FETCH_TIMEOUT_MS = 30000;
 const MAX_FAILED_SHAS = 20;
-
-export function parseSemverTuple(raw) {
-  const m = String(raw || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
-}
-
-export function compareSemver(a, b) {
-  const ta = parseSemverTuple(a);
-  const tb = parseSemverTuple(b);
-  if (!ta || !tb) return 0;
-  for (let i = 0; i < 3; i += 1) {
-    if (ta[i] !== tb[i]) return ta[i] - tb[i];
-  }
-  return 0;
-}
 
 export function shouldEnableHotUpdate(config = {}, env = process.env) {
   if (typeof config.autoUpdate === 'boolean') return config.autoUpdate;
@@ -43,149 +34,6 @@ export function resolveManifestUrl({ hubUrl = '', manifestUrl = '', env = proces
   const base = String(hubUrl || '').trim().replace(/\/+$/, '');
   if (!base) return '';
   return `${base}/releases/dsh-plugin/manifest.json`;
-}
-
-function sha256Hex(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function readBaselineBundle(logger) {
-  try {
-    const fingerprint = JSON.parse(fs.readFileSync(new URL('./baseline-bundle.json', import.meta.url), 'utf8'));
-    if (!/^[a-f0-9]{64}$/.test(fingerprint?.sha256) || !/^[a-f0-9]{64}$/.test(fingerprint.uncompressedSha256)) {
-      throw new Error('Invalid baseline bundle fingerprint');
-    }
-    return fingerprint;
-  } catch (error) {
-    if (error.code !== 'ENOENT') logger.warn?.('[dsh-hot-updater] Cannot read baseline bundle fingerprint:', error.message);
-    return null;
-  }
-}
-
-function isSafeRelativeBundlePath(relPath) {
-  const normalized = String(relPath || '').replace(/\\/g, '/').trim();
-  if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) return false;
-  const parts = normalized.split('/');
-  if (parts.some((p) => !p || p === '.' || p === '..')) return false;
-  return true;
-}
-
-function resolveBundleUrl(manifestUrl, bundlePath) {
-  const raw = String(bundlePath || '').trim();
-  if (!raw) throw new Error('Manifest missing bundlePath');
-  if (/^https?:\/\//i.test(raw)) return raw;
-  return new URL(raw, manifestUrl).toString();
-}
-
-export function verifyAndExtractDshBundle(gzBuffer, manifest, targetDir) {
-  if (!Buffer.isBuffer(gzBuffer) || gzBuffer.length === 0) {
-    throw new Error('Empty bundle payload');
-  }
-  if (!manifest || typeof manifest !== 'object') {
-    throw new Error('Invalid manifest');
-  }
-  const expectedSha = String(manifest.sha256 || '').trim().toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
-    throw new Error('Manifest missing valid sha256');
-  }
-  const actualSha = sha256Hex(gzBuffer);
-  if (actualSha !== expectedSha) {
-    throw new Error(`Bundle sha256 mismatch (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`);
-  }
-
-  let jsonBuffer;
-  try {
-    jsonBuffer = zlib.gunzipSync(gzBuffer);
-  } catch (err) {
-    throw new Error(`Bundle gunzip failed: ${err && err.message ? err.message : err}`);
-  }
-
-  const expectedUncompressed = String(manifest.uncompressedSha256 || '').trim().toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(expectedUncompressed)) {
-    throw new Error('Manifest missing valid uncompressedSha256');
-  }
-  const actualUncompressed = sha256Hex(jsonBuffer);
-  if (actualUncompressed !== expectedUncompressed) {
-    throw new Error(
-      `Bundle uncompressedSha256 mismatch (expected ${expectedUncompressed.slice(0, 12)}, got ${actualUncompressed.slice(0, 12)})`,
-    );
-  }
-
-  let bundle;
-  try {
-    bundle = JSON.parse(jsonBuffer.toString('utf8'));
-  } catch (err) {
-    throw new Error(`Bundle JSON parse failed: ${err && err.message ? err.message : err}`);
-  }
-
-  if (!bundle || bundle.format !== DSH_PLUGIN_BUNDLE_FORMAT) {
-    throw new Error(`Unexpected bundle format: ${bundle && bundle.format}`);
-  }
-  const version = String(bundle.version || '').trim();
-  if (!version || version !== String(manifest.version || '').trim()) {
-    throw new Error(`Bundle version mismatch (manifest=${manifest.version}, bundle=${version})`);
-  }
-  const entryRel = String(bundle.entry || manifest.entry || '').trim();
-  if (!isSafeRelativeBundlePath(entryRel)) {
-    throw new Error(`Unsafe bundle entry path: ${entryRel}`);
-  }
-  if (!bundle.files || typeof bundle.files !== 'object' || !Object.prototype.hasOwnProperty.call(bundle.files, entryRel)) {
-    throw new Error(`Bundle missing entry file: ${entryRel}`);
-  }
-
-  const resolvedTarget = path.resolve(targetDir);
-  if (fs.existsSync(path.join(resolvedTarget, entryRel))) {
-    return {
-      releaseDir: resolvedTarget,
-      entryRel,
-      entryPath: path.join(resolvedTarget, entryRel),
-      version,
-      sha256: expectedSha,
-      commit: String(bundle.commit || manifest.commit || '').trim(),
-      minShellVersion: String(manifest.minShellVersion || bundle.minShellVersion || '').trim(),
-    };
-  }
-
-  const parentDir = path.dirname(resolvedTarget);
-  fs.mkdirSync(parentDir, { recursive: true });
-  const stageDir = path.join(parentDir, `.stage-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
-
-  try {
-    fs.mkdirSync(stageDir, { recursive: true });
-    for (const [rel, content] of Object.entries(bundle.files)) {
-      if (!isSafeRelativeBundlePath(rel)) {
-        throw new Error(`Unsafe path in bundle: ${rel}`);
-      }
-      if (typeof content !== 'string') {
-        throw new Error(`Non-string file content in bundle: ${rel}`);
-      }
-      const dest = path.resolve(stageDir, rel);
-      const relCheck = path.relative(stageDir, dest);
-      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-        throw new Error(`Path escape in bundle: ${rel}`);
-      }
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, content, 'utf8');
-    }
-
-    if (fs.existsSync(resolvedTarget)) {
-      fs.rmSync(resolvedTarget, { recursive: true, force: true });
-    }
-    fs.renameSync(stageDir, resolvedTarget);
-  } catch (err) {
-    try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
-    throw err;
-  }
-
-  return {
-    releaseDir: resolvedTarget,
-    entryRel,
-    entryPath: path.join(resolvedTarget, entryRel),
-    version,
-    sha256: expectedSha,
-    commit: String(bundle.commit || manifest.commit || '').trim(),
-    minShellVersion: String(manifest.minShellVersion || bundle.minShellVersion || '').trim(),
-  };
 }
 
 async function fetchWithTimeout(fetchImpl, url, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, headers = {}) {
@@ -224,6 +72,8 @@ export class DshHotUpdater {
     drainTimeoutMs = 30 * 60 * 1000,
     fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
     rollbackWindowMs = 15000,
+    pruneDelayMs = 60_000,
+    releasePublicKeys = null,
     fetchImpl = http1Fetch,
     importModule = (specifier) => import(specifier),
     logger = console,
@@ -246,6 +96,10 @@ export class DshHotUpdater {
     this.drainTimeoutMs = drainTimeoutMs === 0 ? 0 : Math.max(50, Number(drainTimeoutMs) || 30 * 60 * 1000);
     this.fetchTimeoutMs = Math.max(500, Number(fetchTimeoutMs) || DEFAULT_FETCH_TIMEOUT_MS);
     this.rollbackWindowMs = Math.max(100, Number(rollbackWindowMs) || 15000);
+    this.pruneDelayMs = Math.max(0, Number(pruneDelayMs) || 0);
+    this.trustedReleaseKeys = resolveTrustedPublicKeys({ extraKeys: releasePublicKeys, env });
+    this.manifestEtag = '';
+    this.pruneHandle = null;
     this.fetchImpl = fetchImpl;
     this.importModule = importModule;
     this.logger = logger || console;
@@ -274,12 +128,15 @@ export class DshHotUpdater {
 
     const ptr = this._readPointer();
     this.failedShas = new Set(Array.isArray(ptr && ptr.failedShas) ? ptr.failedShas.map((s) => String(s || '').toLowerCase()).filter(Boolean) : []);
+    this.acceptedSeq = normalizeReleaseSeq(ptr?.acceptedSeq || ptr?.seq) || 0;
+    this.activeSeq = normalizeReleaseSeq(ptr?.seq) || 0;
     this.upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(this.runtimeDir, 'upgrade-health.json') });
     this._upgradeCommitTimer = null; this._activeUpgradeStage = 'check';
     this.updateStatus = {
       managed: Boolean(this.autoUpdate && this.manifestUrl), mode: 'http',
-      currentVersion: this.shellVersion, currentSha: '', latestVersion: '',
-      lastCheckedAt: '', lastResult: 'idle', lastError: '',
+      currentVersion: this.shellVersion, currentSha: '', currentSeq: this.acceptedSeq,
+      signatureStatus: this.trustedReleaseKeys.length > 0 ? 'pinned' : 'unpinned',
+      latestVersion: '', lastCheckedAt: '', lastResult: 'idle', lastError: '',
       upgradeHealth: this.upgradeHealth.getSnapshot(),
     };
   }
@@ -324,25 +181,15 @@ export class DshHotUpdater {
   }
 
   _pruneOldReleases(keepDirs = []) {
-    const releasesDir = path.join(this.runtimeDir, 'releases');
-    if (!fs.existsSync(releasesDir)) return;
-    const keepSet = new Set(keepDirs.filter(Boolean).map((d) => path.resolve(d)));
-    try {
-      const entries = fs.readdirSync(releasesDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => {
-          const full = path.join(releasesDir, d.name);
-          const mtimeMs = fs.statSync(full).mtimeMs;
-          return { full: path.resolve(full), mtimeMs };
-        })
-        .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (let i = 0; i < entries.length; i += 1) {
-        if (i < 2 || keepSet.has(entries[i].full)) continue;
-        try { fs.rmSync(entries[i].full, { recursive: true, force: true }); } catch {}
-      }
-    } catch {
-      // best effort cleanup
-    }
+    if (this.pruneHandle) this.pruneHandle.cancel();
+    this.pruneHandle = scheduleDelayedReleasePrune({
+      releasesDir: path.join(this.runtimeDir, 'releases'),
+      keepDirs,
+      getKeepDirs: () => [this.activeReleaseDir, ...Array.from(this.drainingRuntimes.keys()).map((r) => r?.__releaseDir || '')],
+      delayMs: this.pruneDelayMs,
+      maxKeep: 2,
+      logger: this.logger,
+    });
   }
 
   _syncDrainingSessionsToCurrentRuntime({ notifyBridge = true } = {}) {
@@ -457,6 +304,7 @@ export class DshHotUpdater {
       }
       throw new Error(`Release v${version} startRuntime() returned invalid handle`);
     }
+    runtime.__releaseDir = path.resolve(releaseDir);
     this.currentRuntime = runtime;
     this.activeSource = 'release';
     this.activeVersion = runtime.version || version || this.shellVersion;
@@ -577,24 +425,41 @@ export class DshHotUpdater {
 
     try {
       this.updateStatus.lastCheckedAt = new Date().toISOString();
-      const cacheBustSep = this.manifestUrl.includes('?') ? '&' : '?';
-      const manifestRes = await fetchWithTimeout(
-        this.fetchImpl,
-        `${this.manifestUrl}${cacheBustSep}_t=${Date.now()}`,
-        this.fetchTimeoutMs,
-        { Accept: 'application/json' },
-      );
-      const manifest = await manifestRes.json();
-      if (!manifest || manifest.format !== DSH_PLUGIN_MANIFEST_FORMAT) {
-        throw new Error(`Invalid manifest format: ${manifest && manifest.format}`);
+      const fetched = await pollReleaseManifest({
+        fetchImpl: this.fetchImpl,
+        manifestUrl: this.manifestUrl,
+        etag: force ? '' : this.manifestEtag,
+        trustedKeys: this.trustedReleaseKeys,
+        timeoutMs: this.fetchTimeoutMs,
+        acceptedSeq: this.acceptedSeq,
+        expectedFormat: DSH_PLUGIN_MANIFEST_FORMAT,
+        resolveActiveSha: (m) => this.activeSha256 || (this.activeSource === 'baseline' && this.activeVersion === String(m?.version || '').trim() ? (this.baselineBundle?.sha256 || '') : ''),
+      });
+      if (!fetched.ok) {
+        this.manifestEtag = '';
+        if (['signature-missing', 'signature-invalid', 'unknown-key', 'rollback-detected', 'invalid-seq'].includes(fetched.reason)) {
+          if (fetched.status) this.updateStatus.signatureStatus = fetched.status;
+          this.updateStatus.lastResult = fetched.reason;
+          this.updateStatus.lastError = String(fetched.error || fetched.reason).slice(0, 240);
+          this.logger.warn?.(`[dsh-hot-updater] rejected manifest: ${this.updateStatus.lastError}`);
+          return { updated: false, reason: fetched.reason, error: this.updateStatus.lastError };
+        }
+        throw new Error(fetched.error || fetched.reason || 'Manifest fetch failed');
       }
-
+      if (fetched.notModified) {
+        this.manifestEtag = fetched.etag || this.manifestEtag;
+        this.updateStatus.lastResult = 'up-to-date';
+        this.updateStatus.lastError = '';
+        return { updated: false, notModified: true, reason: 'up-to-date', version: this.activeVersion };
+      }
+      const { manifest, remoteSha, seqCheck } = fetched;
+      this.updateStatus.signatureStatus = fetched.signature?.status || (this.trustedReleaseKeys.length > 0 ? 'verified' : 'unpinned');
       const remoteVersion = String(manifest.version || '').trim();
-      const remoteSha = String(manifest.sha256 || '').trim().toLowerCase();
       const minShellVersion = String(manifest.minShellVersion || '').trim();
       this.updateStatus.latestVersion = remoteVersion;
 
       if (minShellVersion && compareSemver(this.shellVersion, minShellVersion) < 0) {
+        this.manifestEtag = '';
         const msg = `新版本 v${remoteVersion} 需要插件壳子 >= v${minShellVersion}（当前 v${this.shellVersion}），请运行 dsh.cmd plugin --profile desktop add 更新壳子`;
         this.upgradeHealth.beginAttempt({ fromVersion: this.activeVersion, toVersion: remoteVersion, toSha: remoteSha, stage: 'check' });
         this.upgradeHealth.recordStage('check', 'blocked', { errorCode: 'INCOMPATIBLE_SHELL' });
@@ -604,6 +469,7 @@ export class DshHotUpdater {
       }
 
       if (this.failedShas.has(remoteSha)) {
+        this.manifestEtag = fetched.etag || '';
         this.updateStatus.lastResult = 'skipped-failed';
         return { updated: false, reason: 'previously-failed', version: remoteVersion };
       }
@@ -612,16 +478,28 @@ export class DshHotUpdater {
         && /^[a-f0-9]{64}$/.test(remoteSha) && matchesBaselineBundle(this.baselineBundle, { ...manifest, sha256: remoteSha });
       if ((remoteSha && remoteSha === this.activeSha256) || baselineMatches) {
         if (baselineMatches) this.updateStatus.currentSha = remoteSha.slice(0, 12);
+        if (seqCheck.seq > this.acceptedSeq) {
+          this.acceptedSeq = seqCheck.seq;
+          this.activeSeq = seqCheck.seq;
+          this.updateStatus.currentSeq = seqCheck.seq;
+          const ptr = this._readPointer();
+          if (ptr && ptr.sha256 === this.activeSha256) {
+            try { this._writePointer({ ...ptr, seq: seqCheck.seq, acceptedSeq: seqCheck.seq }); } catch {}
+          }
+        }
+        this.manifestEtag = fetched.etag || '';
         this.updateStatus.lastResult = 'up-to-date';
         this.updateStatus.lastError = '';
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
       }
 
       if (this.activeSource === 'baseline' && remoteVersion && compareSemver(remoteVersion, this.shellVersion) < 0 && !force) {
+        this.manifestEtag = fetched.etag || '';
         this.updateStatus.lastResult = 'up-to-date';
         this.updateStatus.lastError = '';
         return { updated: false, reason: 'up-to-date', version: remoteVersion };
       }
+      this.manifestEtag = '';
 
       this._attemptStartedInCheck = true;
       this.upgradeHealth.beginAttempt({ fromVersion: this.activeVersion, toVersion: remoteVersion, fromSha: this.activeSha256, toSha: remoteSha, trigger: force ? 'manual' : 'automatic', stage: 'download' });
@@ -634,6 +512,8 @@ export class DshHotUpdater {
       const safeVer = remoteVersion.replace(/[^a-zA-Z0-9._-]/g, '_') || 'unknown';
       const targetDir = path.join(this.runtimeDir, 'releases', `v${safeVer}-${remoteSha.slice(0, 8)}`);
       const extracted = verifyAndExtractDshBundle(gzBuffer, manifest, targetDir);
+      extracted.seq = seqCheck.seq || this.acceptedSeq;
+      extracted.etag = fetched.etag || '';
       this.upgradeHealth.recordStage('verify', 'succeeded'); this.upgradeHealth.recordStage('stage', 'succeeded');
       this.pendingUpdate = extracted;
 
@@ -675,6 +555,8 @@ export class DshHotUpdater {
       source: this.activeSource,
       version: this.activeVersion,
       sha256: this.activeSha256,
+      seq: this.activeSeq,
+      acceptedSeq: this.acceptedSeq,
       releaseDir: this.activeReleaseDir,
       entryRel: this.activeEntryRel,
     };
@@ -746,15 +628,24 @@ export class DshHotUpdater {
         await this._startExternalRelease(candidate);
       }
 
+      const nextSeq = normalizeReleaseSeq(candidate.seq) || this.acceptedSeq;
+      this.activeSeq = nextSeq;
+      this.acceptedSeq = nextSeq;
+      this.updateStatus.currentSeq = nextSeq;
+      this.manifestEtag = candidate.etag || '';
       this._writePointer({
         version: candidate.version,
         sha256: candidate.sha256,
+        seq: nextSeq,
+        acceptedSeq: nextSeq,
         commit: candidate.commit,
         minShellVersion: candidate.minShellVersion || '',
         activeReleaseDir: candidate.releaseDir,
         entry: candidate.entryRel,
         previousVersion: prevState.version,
         previousSha256: prevState.sha256,
+        previousSeq: prevState.seq || 0,
+        previousAcceptedSeq: prevState.acceptedSeq || 0,
         previousReleaseDir: prevState.releaseDir,
         previousEntry: prevState.entryRel,
       });
@@ -791,6 +682,8 @@ export class DshHotUpdater {
         source: (ptr && ptr.previousReleaseDir && ptr.previousEntry) ? 'release' : 'baseline',
         version: (ptr && ptr.previousVersion) || this.shellVersion,
         sha256: (ptr && ptr.previousSha256) || '',
+        seq: normalizeReleaseSeq(ptr?.previousSeq) || 0,
+        acceptedSeq: normalizeReleaseSeq(ptr?.previousAcceptedSeq || ptr?.previousSeq) || 0,
         releaseDir: (ptr && ptr.previousReleaseDir) || '',
         entryRel: (ptr && ptr.previousEntry) || '',
       };
@@ -806,6 +699,9 @@ export class DshHotUpdater {
 
   async _restorePreviousOrBaseline(prevState, failedVersion, reason, { stage = 'health', errorCode = 'EARLY_EXIT' } = {}) {
     if (this.stopped) return;
+    this.manifestEtag = '';
+    const restoredSeq = normalizeReleaseSeq(prevState?.seq) || 0;
+    const restoredAcceptedSeq = normalizeReleaseSeq(prevState?.acceptedSeq || prevState?.seq) || 0;
     if (
       prevState &&
       prevState.source === 'release' &&
@@ -821,9 +717,14 @@ export class DshHotUpdater {
           version: prevState.version,
           sha256: prevState.sha256,
         });
+        this.activeSeq = restoredSeq;
+        this.acceptedSeq = restoredAcceptedSeq;
+        this.updateStatus.currentSeq = restoredAcceptedSeq;
         this._writePointer({
           version: prevState.version,
           sha256: prevState.sha256,
+          seq: restoredSeq,
+          acceptedSeq: restoredAcceptedSeq,
           activeReleaseDir: prevState.releaseDir,
           entry: prevState.entryRel,
           rolledBackFrom: failedVersion || '',
@@ -835,7 +736,8 @@ export class DshHotUpdater {
       } catch {}
     }
     if (!this.currentRuntime || (this.currentRuntime.bridge && this.currentRuntime.bridge.stopped)) this._startBaselineSync();
-    try { this._writePointer({ version: this.shellVersion, sha256: '', activeReleaseDir: '', entry: '', rolledBackFrom: failedVersion || '' }); } catch {}
+    this.activeSeq = 0; this.acceptedSeq = restoredAcceptedSeq; this.updateStatus.currentSeq = restoredAcceptedSeq;
+    try { this._writePointer({ version: this.shellVersion, sha256: '', seq: 0, acceptedSeq: restoredAcceptedSeq, activeReleaseDir: '', entry: '', rolledBackFrom: failedVersion || '' }); } catch {}
     this.upgradeHealth.recordRollback({ stage, errorCode, restoredVersion: this.activeVersion });
     this.updateStatus.lastResult = 'rolled-back';
     this.updateStatus.lastError = `新版本 v${failedVersion || '?'} 加载失败，已回滚到 v${this.activeVersion}`;
@@ -848,6 +750,7 @@ export class DshHotUpdater {
     if (this.initialCheckTimer) { clearTimeout(this.initialCheckTimer); this.initialCheckTimer = null; }
     if (this.updateTimer) { clearInterval(this.updateTimer); this.updateTimer = null; }
     this._clearIdlePoll();
+    if (this.pruneHandle) { this.pruneHandle.cancel(); this.pruneHandle = null; }
     this.pendingUpdate = null;
     const rt = this.currentRuntime;
     this.currentRuntime = null;

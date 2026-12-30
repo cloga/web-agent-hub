@@ -1014,5 +1014,103 @@ test('createHubToolRegistry + createCordisRunner: Cordis v4 traceable Proxy Weak
   }
 });
 
+test('DshHotUpdater enforces Ed25519 signature, monotonic seq anti-rollback, ETag/304, and deferred retry without ETag poisoning (#1293)', async () => {
+  const { generateEd25519Keypair, signManifestBytes } = await import('../../shared/releaseSignature.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hot-signed-'));
+  const ctx = createTrackingCtx();
+  const kp = generateEd25519Keypair();
+  let baselineBusy = true;
+  const startBaselineRuntime = (_c, opts) => ({
+    version: opts.version,
+    isBusy: () => baselineBusy,
+    getBusyDiagnostics: () => ({ activeTurns: baselineBusy ? 1 : 0 }),
+    async stop() {},
+  });
+  const mkRel = (version, seq, etag) => {
+    const built = makeSignedRelease({
+      version,
+      minShellVersion: '0.2.24',
+      entryCode: `export const RUNTIME_VERSION = ${JSON.stringify(version)}; export function startRuntime() { return { version: ${JSON.stringify(version)}, isBusy: () => false, getBusyDiagnostics: () => ({ activeTurns: 0 }), async stop() {} }; }`,
+    });
+    const manifest = { ...built.manifest, seq };
+    const raw = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    return { manifest, raw, sig: signManifestBytes(raw, kp.privateKeyPem).sigText, gzBuf: built.gzBuf, etag };
+  };
+  const r1 = mkRel('0.2.25', 100, '"dsh-100"');
+  const rOld = mkRel('0.2.24', 90, '"dsh-90"');
+  let active = r1;
+  let badSig = false;
+  let sigHits = 0;
+
+  const updater = new DshHotUpdater({
+    ctx,
+    shellVersion: '0.2.24',
+    startBaselineRuntime,
+    hubUrl: 'https://hub.example.com',
+    runtimeDir: tmpDir,
+    autoUpdate: true,
+    byTurnDrain: false,
+    releasePublicKeys: [kp.publicKeyBase64],
+    pruneDelayMs: 0,
+    initialCheckDelayMs: 0,
+    checkIntervalMs: 60000,
+    idlePollIntervalMs: 60000,
+    fetchImpl: async (url, init = {}) => {
+      const p = new URL(String(url)).pathname;
+      if (p.endsWith('/manifest.json')) {
+        if (init.headers?.['If-None-Match'] === active.etag) {
+          return { ok: false, status: 304, headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) },
+          arrayBuffer: async () => active.raw,
+        };
+      }
+      if (p.endsWith('/manifest.sig')) {
+        sigHits += 1;
+        return { ok: true, status: 200, text: async () => (badSig ? 'invalid' : active.sig) };
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => active.gzBuf };
+    },
+  });
+
+  try {
+    updater.start();
+    // 1. Invalid signature rejected fail-closed
+    badSig = true;
+    const resBad = await updater.checkForUpdate();
+    assert.equal(resBad.updated, false);
+    assert.equal(resBad.reason, 'signature-invalid');
+
+    // 2. Busy deferral must NOT poison manifestEtag; once idle, subsequent check applies cleanly
+    badSig = false;
+    const resBusy = await updater.checkForUpdate();
+    assert.equal(resBusy.deferred, true);
+    assert.equal(updater.manifestEtag, '');
+    baselineBusy = false;
+    const resApplied = await updater.checkForUpdate();
+    assert.equal(resApplied.updated, true);
+    assert.equal(updater.acceptedSeq, 100);
+    assert.equal(updater.updateStatus.signatureStatus, 'verified');
+
+    // 3. Conditional ETag returns 304 without refetching manifest.sig
+    const sigBefore = sigHits;
+    const res304 = await updater.checkForUpdate();
+    assert.equal(res304.notModified, true);
+    assert.equal(sigHits, sigBefore);
+
+    // 4. Lower seq with valid signature is blocked as rollback-detected
+    active = rOld;
+    const resRb = await updater.checkForUpdate();
+    assert.equal(resRb.updated, false);
+    assert.equal(resRb.reason, 'rollback-detected');
+  } finally {
+    await updater.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 

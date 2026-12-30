@@ -399,6 +399,67 @@ test('SWA stages byte-identical DSH assets or stops before uploading', async (t)
     /HTTP 404/,
   );
   assert.equal(notFoundCalls, 1);
+
+  // Signed DSH staging verifies upstream manifest.sig, re-signs with bumped seq on commit update, and fails closed without key
+  const { generateEd25519Keypair, signManifestBytes, verifyManifestSignature, resolveTrustedPublicKeys } = await import('../../adapters/shared/releaseSignature.mjs');
+  const kp = generateEd25519Keypair();
+  const signedManifestObj = { ...JSON.parse(manifest), seq: 100 };
+  const signedManifestRaw = `${JSON.stringify(signedManifestObj, null, 2)}\n`;
+  const signedSig = signManifestBytes(Buffer.from(signedManifestRaw, 'utf8'), kp.privateKeyPem).sigText;
+  const signedFiles = new Map([
+    ['manifest.json', signedManifestRaw],
+    ['manifest.sig', signedSig],
+    ['bundle.bin', bundle],
+    [tarball, shell],
+    [latest, shell],
+  ]);
+  const signedFetch = async (url) => {
+    const content = signedFiles.get(url.slice(`${origin}${prefix}`.length));
+    return content ? new Response(content) : new Response(null, { status: 404 });
+  };
+  const outSigned = await mkdtemp(join(tmpdir(), 'wah-dsh-stage-signed-'));
+  t.after(() => rm(outSigned, { recursive: true, force: true }));
+  const trusted = resolveTrustedPublicKeys({ pinnedKeys: [kp.publicKeyBase64], env: {} });
+  // 1. Re-sign when commit updates with signing key -> monotonic seq > 100 and valid manifest.sig
+  assert.equal(await stageDeployedDshRelease({
+    ...options,
+    outDir: outSigned,
+    fetchImpl: signedFetch,
+    commit,
+    trustedPublicKeys: [kp.publicKeyBase64],
+    signingKeyPem: kp.privateKeyPem,
+    requireSignature: true,
+    env: {},
+  }), true);
+  const stagedRaw = await readFile(join(outSigned, 'manifest.json'));
+  const stagedSig = await readFile(join(outSigned, 'manifest.sig'), 'utf8');
+  assert.ok(JSON.parse(stagedRaw.toString('utf8')).seq > 100);
+  assert.equal(verifyManifestSignature(stagedRaw, stagedSig, trusted).ok, true);
+  // 2. Fails closed when requireSignature=true, commit changes, and no signing key provided
+  await assert.rejects(
+    stageDeployedDshRelease({
+      ...options,
+      outDir: outSigned,
+      fetchImpl: signedFetch,
+      commit: 'f'.repeat(40),
+      trustedPublicKeys: [kp.publicKeyBase64],
+      requireSignature: true,
+      env: {},
+    }),
+    /requires an Ed25519 signing key/,
+  );
+  // 3. Rejects tampered upstream manifest.sig when trustedPublicKeys configured
+  signedFiles.set('manifest.sig', 'tampered');
+  await assert.rejects(
+    stageDeployedDshRelease({
+      ...options,
+      outDir: outSigned,
+      fetchImpl: signedFetch,
+      trustedPublicKeys: [kp.publicKeyBase64],
+      env: {},
+    }),
+    /signature invalid/i,
+  );
 });
 
 test('room toolkit drafts preserve unchanged refs and honor a new origin or transport', () => {

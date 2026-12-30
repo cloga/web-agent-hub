@@ -84,9 +84,28 @@ export function loadPersistedActiveRelease(resolvedStateDir) {
     const rawSha = String(raw.activeSha || '').trim().toLowerCase();
     const activeSha = SHA256_RE.test(rawSha) ? rawSha : '';
     const activeVersion = String(raw.activeVersion || readPackageVersion(candidateDir)).trim();
-    return { activeDir: candidateDir, activeSha, activeVersion };
+    const activeSeq = Number.isSafeInteger(raw.activeSeq) && raw.activeSeq > 0 ? raw.activeSeq : 0;
+    const acceptedSeq = Number.isSafeInteger(raw.acceptedSeq) && raw.acceptedSeq > 0 ? raw.acceptedSeq : activeSeq;
+    return { activeDir: candidateDir, activeSha, activeVersion, activeSeq, acceptedSeq };
   } catch {
     return null;
+  }
+}
+
+export function persistActiveReleaseFile(resolvedStateDir, activeStateFile, { activeDir, activeSha, activeVersion, activeSeq, acceptedSeq }, logger = console) {
+  let tmpFile = '';
+  try {
+    fs.mkdirSync(resolvedStateDir, { recursive: true });
+    const payload = JSON.stringify({
+      activeDir, activeSha, activeVersion, activeSeq, acceptedSeq,
+      updatedAt: new Date().toISOString(),
+    }, null, 2);
+    tmpFile = `${activeStateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpFile, payload, 'utf8');
+    fs.renameSync(tmpFile, activeStateFile);
+  } catch (err) {
+    if (tmpFile) { try { fs.rmSync(tmpFile, { force: true }); } catch {} }
+    logger.warn?.(`[stackchan-supervisor] failed to persist active.json: ${err?.message || err}`);
   }
 }
 

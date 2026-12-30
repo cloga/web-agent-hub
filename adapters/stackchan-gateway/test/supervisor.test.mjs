@@ -1200,3 +1200,88 @@ test('supervisor IPC shutdown, retirement, rollback reclaim, and activity probes
     }
   }
 });
+
+test('createGatewaySupervisor enforces Ed25519 signature, monotonic seq anti-rollback, and ETag/304 (#1293)', async () => {
+  const { generateEd25519Keypair, signManifestBytes } = await import('../src/releaseSignature.mjs');
+  const root = makeScratchRoot('sup-signed');
+  const initialDir = makeInitialDir(root, '0.1.0');
+  const stateDir = path.join(root, 'state');
+  const kp = generateEd25519Keypair();
+  const b1 = makeBundle('0.2.0');
+  const bOld = makeBundle('0.1.9');
+  const mkSigned = (b, seq, etag) => {
+    const raw = Buffer.from(`${JSON.stringify({ seq, version: b.version, sha256: b.sha256, bytes: b.buffer.length, bundleUrl: 'bundle.bin' }, null, 2)}\n`, 'utf8');
+    return { raw, sig: signManifestBytes(raw, kp.privateKeyPem).sigText, buf: b.buffer, etag };
+  };
+  const r1 = mkSigned(b1, 100, '"gw-100"');
+  const rOld = mkSigned(bOld, 90, '"gw-90"');
+  let active = r1;
+  let corruptSig = false;
+  let sigHits = 0;
+
+  const sup = createGatewaySupervisor({
+    manifestUrl: 'https://hub.example.test/releases/stackchan-gateway/manifest.json',
+    currentDir: initialDir,
+    stateDir,
+    pollIntervalMs: 0,
+    crashWindowMs: 20,
+    releasePublicKeys: [kp.publicKeyBase64],
+    pruneDelayMs: 0,
+    fetchImpl: async (url, init = {}) => {
+      const s = String(url);
+      if (s.endsWith('manifest.json')) {
+        if (init.headers?.['If-None-Match'] === active.etag) {
+          return { ok: false, status: 304, headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'etag' ? active.etag : null) },
+          arrayBuffer: async () => active.raw,
+        };
+      }
+      if (s.endsWith('manifest.sig')) {
+        sigHits += 1;
+        return { ok: true, status: 200, text: async () => (corruptSig ? 'bad' : active.sig) };
+      }
+      return { ok: true, status: 200, arrayBuffer: async () => active.buf };
+    },
+    spawnImpl: () => {
+      const proc = new EventEmitter();
+      proc.exitCode = null; proc.signalCode = null;
+      proc.kill = (sig) => queueMicrotask(() => { proc.exitCode = 0; proc.emit('exit', 0, sig); });
+      return proc;
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  try {
+    sup.start();
+    corruptSig = true;
+    const bad = await sup.checkForUpdate();
+    assert.equal(bad.ok, false);
+    assert.equal(bad.reason, 'signature-invalid');
+
+    corruptSig = false;
+    const ok = await sup.checkForUpdate();
+    assert.equal(ok.ok, true);
+    assert.equal(ok.updated, true);
+    assert.equal(sup.getState().acceptedSeq, 100);
+    await delay(40);
+    const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, 'active.json'), 'utf8'));
+    assert.equal(persisted.acceptedSeq, 100);
+
+    const beforeSig = sigHits;
+    const res304 = await sup.checkForUpdate();
+    assert.equal(res304.notModified, true);
+    assert.equal(sigHits, beforeSig);
+
+    active = rOld;
+    const rb = await sup.checkForUpdate();
+    assert.equal(rb.ok, false);
+    assert.equal(rb.reason, 'rollback-detected');
+  } finally {
+    await sup.stop().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

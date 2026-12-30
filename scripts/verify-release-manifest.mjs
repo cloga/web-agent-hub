@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import zlib from 'node:zlib';
 import {
+  ALL_SUPPORTED_ADAPTERS,
   DEFAULT_REPO_ROOT,
   MANIFEST_FORMATS,
   SUPPORTED_ADAPTERS,
@@ -17,7 +18,14 @@ import {
   readRepoExpectedVersions,
   resolveLocalArtifactPath,
   resolveRemoteArtifactUrl,
+  verifyManifestSeqAndSig,
 } from './lib/release-manifest-io.mjs';
+import {
+  normalizeReleaseSeq,
+  resolveSignatureUrl,
+  resolveTrustedPublicKeys,
+  verifyManifestSignature,
+} from '../adapters/shared/releaseSignature.mjs';
 
 export {
   MANIFEST_FORMATS,
@@ -198,6 +206,9 @@ async function verifySingleAdapter({
   expectedMinShellOverride,
   repoVersionCheck,
   repoExpectedEntry,
+  trustedKeys = [],
+  requireSignature = false,
+  minSeq = 0,
   fetchImpl,
   timeoutMs,
   maxRedirects,
@@ -250,11 +261,20 @@ async function verifySingleAdapter({
 
   const expectedFormat = MANIFEST_FORMATS[adapter];
   result.format = typeof manifest.format === 'string' ? manifest.format : null;
-  if (manifest.format !== expectedFormat) {
+  if (expectedFormat && manifest.format !== expectedFormat) {
     result.errors.push(
       `Invalid manifest format: expected ${expectedFormat}, got ${JSON.stringify(manifest.format)}`,
     );
   }
+
+  const metaCheck = await verifyManifestSeqAndSig({
+    adapter, mode, manifest, manifestBytes, manifestTarget: result.manifestTarget, localDir, realLocalDir,
+    trustedKeys, requireSignature, minSeq, fetchImpl, timeoutMs, maxRedirects,
+    normalizeReleaseSeq, resolveSignatureUrl, verifyManifestSignature,
+  });
+  result.seq = metaCheck.seq;
+  result.signature = metaCheck.signature;
+  result.errors.push(...metaCheck.errors);
 
   // Version verification
   const actualVersion = manifest.version;
@@ -365,13 +385,14 @@ async function verifySingleAdapter({
     result.errors.push(`Missing required bundle artifact reference (${BUNDLE_REF_FIELDS.join('/')})`);
   } else {
     for (const field of declaredBundleFields) {
+      const usesBytesField = adapter === 'stackchan-gateway' && manifest.sizeBytes === undefined && manifest.bytes !== undefined;
       artifactSpecs.push({
         kind: 'bundle',
         field,
         declaredPath: manifest[field],
-        declaredSizeBytes: manifest.sizeBytes,
+        declaredSizeBytes: usesBytesField ? manifest.bytes : manifest.sizeBytes,
         declaredSha256: manifest.sha256,
-        sizeField: 'sizeBytes',
+        sizeField: usesBytesField ? 'bytes' : 'sizeBytes',
         shaField: 'sha256',
         checkUncompressed: true,
         declaredUncompressedSizeBytes: Object.hasOwn(manifest, 'uncompressedSizeBytes') ? manifest.uncompressedSizeBytes : undefined,
@@ -433,6 +454,10 @@ export async function verifyReleaseManifests({
   expectDshVersion = '',
   expectDshMinShellVersion = '',
   skipRepoVersionCheck = false,
+  publicKeys = null,
+  requireSignature = false,
+  minSeq = 0,
+  env = process.env,
   repoRoot = DEFAULT_REPO_ROOT,
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -452,14 +477,18 @@ export async function verifyReleaseManifests({
   if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0) {
     throw new Error(`maxRedirects must be a non-negative integer (got ${maxRedirects}).`);
   }
+  if (!Number.isSafeInteger(minSeq) || minSeq < 0) {
+    throw new Error(`minSeq must be a non-negative integer (got ${minSeq}).`);
+  }
+  const trustedKeys = resolveTrustedPublicKeys({ extraKeys: publicKeys, env });
 
   const adapterList = [];
   const seenAdapters = new Set();
   for (const raw of adapters) {
     const name = String(raw || '').trim();
     if (!name) continue;
-    if (!SUPPORTED_ADAPTERS.includes(name)) {
-      throw new Error(`Unsupported adapter "${name}". Expected one of: ${SUPPORTED_ADAPTERS.join(', ')}.`);
+    if (!ALL_SUPPORTED_ADAPTERS.includes(name)) {
+      throw new Error(`Unsupported adapter "${name}". Expected one of: ${ALL_SUPPORTED_ADAPTERS.join(', ')}.`);
     }
     if (!seenAdapters.has(name)) {
       seenAdapters.add(name);
@@ -467,7 +496,7 @@ export async function verifyReleaseManifests({
     }
   }
   if (adapterList.length === 0) {
-    throw new Error(`At least one adapter must be specified (${SUPPORTED_ADAPTERS.join(', ')}).`);
+    throw new Error(`At least one adapter must be specified (${ALL_SUPPORTED_ADAPTERS.join(', ')}).`);
   }
 
   const mode = hasLocal ? 'local' : 'remote';
@@ -504,7 +533,7 @@ export async function verifyReleaseManifests({
   for (const adapter of adapterList) {
     const expectedVersionOverride = adapter === 'copilot-worker'
       ? String(expectCopilotVersion || '').trim()
-      : String(expectDshVersion || '').trim();
+      : (adapter === 'dsh-plugin' ? String(expectDshVersion || '').trim() : '');
     const expectedMinShellOverride = adapter === 'dsh-plugin'
       ? String(expectDshMinShellVersion || '').trim()
       : '';
@@ -518,6 +547,9 @@ export async function verifyReleaseManifests({
       expectedMinShellOverride,
       repoVersionCheck,
       repoExpectedEntry: repoExpected?.[adapter] ?? null,
+      trustedKeys,
+      requireSignature: Boolean(requireSignature),
+      minSeq,
       fetchImpl,
       timeoutMs,
       maxRedirects,
@@ -601,6 +633,9 @@ export function parseCliArgs(argv, env = process.env) {
       'expect-dsh-version': { type: 'string' },
       'expect-dsh-min-shell-version': { type: 'string' },
       'skip-repo-version-check': { type: 'boolean', default: false },
+      'public-key': { type: 'string', multiple: true },
+      'require-signature': { type: 'boolean', default: false },
+      'min-seq': { type: 'string' },
       'repo-root': { type: 'string' },
       'timeout-ms': { type: 'string' },
       json: { type: 'boolean', default: false },
@@ -637,6 +672,15 @@ export function parseCliArgs(argv, env = process.env) {
     timeoutMs = parsed;
   }
 
+  let minSeq = 0;
+  if (values['min-seq'] !== undefined) {
+    const parsedSeq = Number(values['min-seq']);
+    if (!Number.isSafeInteger(parsedSeq) || parsedSeq < 0) {
+      throw new Error(`--min-seq must be a non-negative integer (got ${values['min-seq']}).`);
+    }
+    minSeq = parsedSeq;
+  }
+
   return {
     help: Boolean(values.help),
     json: Boolean(values.json),
@@ -648,6 +692,10 @@ export function parseCliArgs(argv, env = process.env) {
       expectDshVersion: values['expect-dsh-version'] || '',
       expectDshMinShellVersion: values['expect-dsh-min-shell-version'] || '',
       skipRepoVersionCheck: Boolean(values['skip-repo-version-check']),
+      publicKeys: values['public-key'] || null,
+      requireSignature: Boolean(values['require-signature']),
+      minSeq,
+      env,
       repoRoot: values['repo-root'] ? path.resolve(values['repo-root']) : DEFAULT_REPO_ROOT,
       timeoutMs,
     },

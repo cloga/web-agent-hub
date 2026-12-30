@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSupervisorEdgeProxy, probeGatewayHealthz, supportsRollingProxyRelease } from './supervisorProxy.mjs';
-import { buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
+import { buildRollingUpdatePayload, createGatewayRetirement, loadPersistedActiveRelease, normalizeRetirePolicy, persistActiveReleaseFile, queryGatewayActivity, readPackageVersion, unpackGatewayBundle } from './supervisorDrain.mjs';
 import { createUpgradeHealthTracker } from './upgradeHealth.mjs';
+import { pollReleaseManifest, resolveTrustedPublicKeys, scheduleDelayedReleasePrune } from './releaseSignature.mjs';
 
 export { unpackGatewayBundle };
 
@@ -28,6 +29,7 @@ export function createGatewaySupervisor({
   maxRapidCrashes = 5, onFatalExit = null,
   stopTimeoutMs = 5000, killWaitMs = 2000,
   restartBackoffBaseMs = 1000, restartBackoffMaxMs = 15_000,
+  releasePublicKeys = null, pruneDelayMs = 60_000,
   fetchImpl = globalThis.fetch, spawnImpl = null, env = process.env, logger = console,
 } = {}) {
   const spawnFn = spawnImpl || nodeSpawn;
@@ -59,12 +61,17 @@ export function createGatewaySupervisor({
     ? createSupervisorEdgeProxy({ host: proxyHost, port: proxyPort, proxySecret, onStatsChange: publishRollingState, logger })
     : null;
 
+  const trustedReleaseKeys = resolveTrustedPublicKeys({ extraKeys: releasePublicKeys, env });
+  const resolvedPruneDelayMs = Math.max(0, Number(pruneDelayMs) || 0);
+  let manifestEtag = ''; let pruneHandle = null;
   let activeDir = persistedActive ? persistedActive.activeDir : resolvedCurrentDir;
   let activeSha = persistedActive ? persistedActive.activeSha : String(currentSha || '').trim().toLowerCase();
   let activeVersion = persistedActive
     ? persistedActive.activeVersion
     : String(currentVersion || readPackageVersion(activeDir)).trim();
-  let previousDir = '', previousSha = '', previousVersion = '', failedSha = '';
+  let activeSeq = persistedActive ? (persistedActive.activeSeq || 0) : 0;
+  let acceptedSeq = persistedActive ? (persistedActive.acceptedSeq || activeSeq) : 0;
+  let previousDir = '', previousSha = '', previousVersion = '', previousSeq = 0, previousAcceptedSeq = 0, failedSha = '';
   let pendingUpgrade = false, stopping = false, checking = false;
   let consecutiveRapidCrashes = 0;
   let child = null, standbyChild = null, activeChildPort = 0;
@@ -91,31 +98,13 @@ export function createGatewaySupervisor({
     });
   };
 
-  function persistActiveRelease() {
-    let tmpFile = '';
-    try {
-      fs.mkdirSync(resolvedStateDir, { recursive: true });
-      const payload = JSON.stringify({
-        activeDir,
-        activeSha,
-        activeVersion,
-        updatedAt: new Date().toISOString(),
-      }, null, 2);
-      tmpFile = `${activeStateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-      fs.writeFileSync(tmpFile, payload, 'utf8');
-      fs.renameSync(tmpFile, activeStateFile);
-    } catch (err) {
-      if (tmpFile) {
-        try { fs.rmSync(tmpFile, { force: true }); } catch {}
-      }
-      logger.warn?.(`[stackchan-supervisor] failed to persist active.json: ${err?.message || err}`);
-    }
-  }
+  const persistActiveRelease = () => persistActiveReleaseFile(resolvedStateDir, activeStateFile, { activeDir, activeSha, activeVersion, activeSeq, acceptedSeq }, logger);
 
   const upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(resolvedStateDir, 'upgrade-health.json') });
   let activeUpgradeStage = 'check'; let attemptStartedInCheck = false;
   const updateStatus = {
-    state: 'idle', currentVersion: activeVersion, currentSha: activeSha,
+    state: 'idle', currentVersion: activeVersion, currentSha: activeSha, currentSeq: acceptedSeq,
+    signatureStatus: trustedReleaseKeys.length > 0 ? 'pinned' : 'unpinned',
     lastCheckedAt: null, lastUpdatedAt: null, lastError: null, failedSha: '',
     rollingProxy: useRollingProxy, upgradeHealth: upgradeHealth.getSnapshot(),
   };
@@ -123,7 +112,7 @@ export function createGatewaySupervisor({
   let rollingStateSeq = 0; let lastActivatedAtMs = 0; let activeRelayLifecycle = null;
   const nextMonotonicActivatedAt = () => { lastActivatedAtMs = Math.max(Date.now(), lastActivatedAtMs + 1); return new Date(lastActivatedAtMs).toISOString(); };
   const syncStatus = (patch = {}) => Object.assign(updateStatus, {
-    currentVersion: activeVersion, currentSha: activeSha, failedSha,
+    currentVersion: activeVersion, currentSha: activeSha, currentSeq: acceptedSeq, failedSha,
     upgradeHealth: upgradeHealth.getSnapshot(), ...patch,
   });
   function pushStatusToChild() {
@@ -172,18 +161,30 @@ export function createGatewaySupervisor({
     };
   }
 
+  function commitPendingUpgrade() {
+    if (!pendingUpgrade) return;
+    pendingUpgrade = false;
+    previousDir = ''; previousSha = ''; previousVersion = ''; previousSeq = 0; previousAcceptedSeq = 0;
+    persistActiveRelease();
+    upgradeHealth.recordStage('health', 'succeeded'); upgradeHealth.recordStage('register', 'succeeded'); upgradeHealth.recordStage('commit', 'committed');
+    syncStatus({});
+    if (child && !stopping) { if (useRollingProxy) publishRollingState(); else pushStatusToChild(); }
+    if (pruneHandle) pruneHandle.cancel();
+    pruneHandle = scheduleDelayedReleasePrune({
+      releasesDir: path.join(resolvedStateDir, 'releases'),
+      getKeepDirs: () => [activeDir, previousDir, retirement.getState?.()?.releaseDir || ''],
+      delayMs: resolvedPruneDelayMs,
+      logger,
+    });
+  }
+
   function armHealthyTimer(proc) {
     if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
     healthyTimer = setTimeout(() => {
       healthyTimer = null;
       if (stopping || child !== proc) return;
       consecutiveRapidCrashes = 0;
-      if (pendingUpgrade) {
-        pendingUpgrade = false; previousDir = ''; previousSha = ''; previousVersion = ''; persistActiveRelease();
-        upgradeHealth.recordStage('health', 'succeeded'); upgradeHealth.recordStage('register', 'succeeded'); upgradeHealth.recordStage('commit', 'committed');
-        syncStatus({});
-        if (child && !stopping) { if (useRollingProxy) publishRollingState(); else pushStatusToChild(); }
-      }
+      commitPendingUpgrade();
     }, Math.max(0, Number(crashWindowMs) || 0));
     healthyTimer.unref?.();
   }
@@ -216,10 +217,11 @@ export function createGatewaySupervisor({
       const uptimeMs = Date.now() - spawnedAt;
       lastChildExit = { at: new Date().toISOString(), code: Number.isInteger(code) ? code : null, signal: signal ? String(signal) : '', uptimeMs: Math.max(0, Math.round(uptimeMs)) };
       if (pendingUpgrade && code !== 0 && uptimeMs < crashWindowMs && previousDir) {
-        failedSha = activeSha; nextBootReason = 'rollback_restart';
+        failedSha = activeSha; manifestEtag = ''; nextBootReason = 'rollback_restart';
         const rollbackDir = previousDir, rollbackSha = previousSha, rollbackVersion = previousVersion;
         activeDir = rollbackDir; activeSha = rollbackSha; activeVersion = rollbackVersion;
-        previousDir = ''; previousSha = ''; previousVersion = ''; pendingUpgrade = false; consecutiveRapidCrashes = 0;
+        activeSeq = previousSeq; acceptedSeq = previousAcceptedSeq;
+        previousDir = ''; previousSha = ''; previousVersion = ''; previousSeq = 0; previousAcceptedSeq = 0; pendingUpgrade = false; consecutiveRapidCrashes = 0;
         persistActiveRelease();
         upgradeHealth.recordRollback({ stage: 'health', errorCode: 'EARLY_EXIT', restoredVersion: rollbackVersion });
         syncStatus({ state: 'rolled_back', lastError: `New release crashed (code=${code}, signal=${signal || 'none'}) within ${crashWindowMs}ms; rolled back` });
@@ -246,11 +248,7 @@ export function createGatewaySupervisor({
       }
       if (uptimeMs >= crashWindowMs) {
         consecutiveRapidCrashes = 0;
-        if (pendingUpgrade) {
-          pendingUpgrade = false;
-          previousDir = ''; previousSha = ''; previousVersion = '';
-          persistActiveRelease();
-        }
+        commitPendingUpgrade();
       }
       let delayMs = Math.max(0, Number(restartBackoffBaseMs) || 1000);
       if (code !== 0 && uptimeMs < crashWindowMs) {
@@ -494,16 +492,33 @@ export function createGatewaySupervisor({
     activeUpgradeStage = 'check'; attemptStartedInCheck = false;
     syncStatus({ lastCheckedAt: new Date().toISOString() });
     try {
-      const manifestRes = await fetchImpl(resolvedManifestUrl, { headers: { Accept: 'application/json' } });
-      if (!manifestRes.ok) throw new Error(`Manifest fetch failed with HTTP ${manifestRes.status}`);
-      const manifest = await manifestRes.json();
-      const remoteSha = String(manifest?.sha256 || '').trim().toLowerCase();
+      const fetched = await pollReleaseManifest({
+        fetchImpl, manifestUrl: resolvedManifestUrl, etag: manifestEtag,
+        trustedKeys: trustedReleaseKeys, acceptedSeq, resolveActiveSha: () => activeSha,
+      });
+      if (!fetched.ok) {
+        manifestEtag = '';
+        syncStatus({ state: 'error', lastError: fetched.error || fetched.reason, ...(fetched.status ? { signatureStatus: fetched.status } : {}) });
+        if (fetched.reason === 'rollback-detected' || fetched.reason === 'invalid-seq') logger.warn?.(`[stackchan-supervisor] rejected manifest: ${fetched.error}`);
+        return { ok: false, updated: false, reason: fetched.reason, error: fetched.error || fetched.reason };
+      }
+      if (fetched.notModified) {
+        manifestEtag = fetched.etag || manifestEtag;
+        syncStatus({ state: 'up_to_date', lastError: null });
+        return { ok: true, updated: false, notModified: true, reason: 'up_to_date', sha256: activeSha };
+      }
+      const { manifest, remoteSha, seqCheck } = fetched;
+      syncStatus({ signatureStatus: fetched.signature?.status || (trustedReleaseKeys.length > 0 ? 'verified' : 'unpinned') });
       if (!SHA256_RE.test(remoteSha)) throw new Error('Manifest missing valid sha256');
       if (remoteSha === activeSha) {
+        if (seqCheck.seq > acceptedSeq) { activeSeq = seqCheck.seq; acceptedSeq = seqCheck.seq; persistActiveRelease(); }
+        manifestEtag = fetched.etag || '';
         syncStatus({ state: 'up_to_date', lastError: null });
         return { ok: true, updated: false, reason: 'up_to_date', sha256: remoteSha };
       }
-      if (failedSha && remoteSha === failedSha) return { ok: true, updated: false, reason: 'skipped_failed_sha', sha256: remoteSha };
+      if (failedSha && remoteSha === failedSha) { manifestEtag = fetched.etag || ''; return { ok: true, updated: false, reason: 'skipped_failed_sha', sha256: remoteSha }; }
+      manifestEtag = '';
+      const nextSeq = seqCheck.seq || acceptedSeq;
 
       const bundleUrl = new URL(String(manifest.bundleUrl || 'bundle.bin'), resolvedManifestUrl).toString();
       const nextVersion = String(manifest.version || activeVersion).trim();
@@ -623,8 +638,8 @@ export function createGatewaySupervisor({
         standbyChild = null;
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
         activeOtaDownloads = 0; resolveOtaDrainWaiters();
-        previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
-        activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; failedSha = ''; pendingUpgrade = true;
+        previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion; previousSeq = activeSeq; previousAcceptedSeq = acceptedSeq;
+        activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; activeSeq = nextSeq; acceptedSeq = nextSeq; failedSha = ''; pendingUpgrade = true; manifestEtag = fetched.etag || '';
         activeRelayLifecycle = { bootReason: 'hot_update', lastExit: null, activatedAt: nextMonotonicActivatedAt() };
         upgradeHealth.recordStage('apply', 'succeeded'); upgradeHealth.recordStage('handoff', 'succeeded');
         upgradeHealth.recordStage('activate', 'succeeded'); upgradeHealth.recordStage('health', 'in_progress');
@@ -644,8 +659,8 @@ export function createGatewaySupervisor({
         await waitForOtaDrain();
       }
       if (stopping) return { ok: false, updated: false, reason: 'stopping' };
-      previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion;
-      activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion;
+      previousDir = activeDir; previousSha = activeSha; previousVersion = activeVersion; previousSeq = activeSeq; previousAcceptedSeq = acceptedSeq;
+      activeDir = releaseDir; activeSha = remoteSha; activeVersion = nextVersion; activeSeq = nextSeq; acceptedSeq = nextSeq; manifestEtag = fetched.etag || '';
       pendingUpgrade = true; nextBootReason = 'hot_update'; lastChildExit = null;
       upgradeHealth.recordStage('apply', 'succeeded'); upgradeHealth.recordStage('handoff', 'succeeded');
       upgradeHealth.recordStage('activate', 'in_progress'); upgradeHealth.recordStage('health', 'in_progress');
@@ -737,6 +752,7 @@ export function createGatewaySupervisor({
     if (initialCheckTimer) { clearTimeout(initialCheckTimer); initialCheckTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+    if (pruneHandle) { pruneHandle.cancel(); pruneHandle = null; }
     const sc = standbyChild;
     standbyChild = null;
     if (sc) await stopProcGracefully(sc);
@@ -746,7 +762,7 @@ export function createGatewaySupervisor({
   }
 
   const getState = () => ({
-    activeDir, activeSha, activeVersion, failedSha, pendingUpgrade, consecutiveRapidCrashes,
+    activeDir, activeSha, activeVersion, activeSeq, acceptedSeq, failedSha, pendingUpgrade, consecutiveRapidCrashes,
     rollingProxy: useRollingProxy,
     proxyAddress: edgeProxy?.getAddress() || null,
     activeChildPort,

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeReleaseBundle, readBundleSource } from '../../shared/releaseBundle.mjs';
+import { nextMonotonicSeq, normalizeReleaseSeq, writeSignedReleaseManifest } from '../../shared/releaseSignature.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -76,6 +77,23 @@ export function buildDshPluginBundle({ repoRoot = REPO_ROOT, minShellVersion = '
   };
 }
 
+function resolveBuildSeq(seqOverride, outDir, env = process.env) {
+  const explicit = seqOverride !== undefined && seqOverride !== ''
+    ? Number(seqOverride)
+    : (env?.RELEASE_MANIFEST_SEQ ? Number(env.RELEASE_MANIFEST_SEQ) : undefined);
+  if (explicit !== undefined) {
+    const parsed = normalizeReleaseSeq(explicit);
+    if (!parsed) throw new Error(`Invalid release seq: ${JSON.stringify(seqOverride ?? env?.RELEASE_MANIFEST_SEQ)}`);
+    return parsed;
+  }
+  let prevSeq = 0;
+  try {
+    const existing = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+    prevSeq = normalizeReleaseSeq(existing?.seq) || 0;
+  } catch {}
+  return nextMonotonicSeq(prevSeq);
+}
+
 export function buildDshPluginRelease({
   repoRoot = REPO_ROOT,
   outDir = DEFAULT_OUT_DIR,
@@ -83,13 +101,18 @@ export function buildDshPluginRelease({
   shellTarballPath = '',
   commit = getGitCommit(repoRoot),
   builtAt = new Date().toISOString(),
+  seq: seqOverride,
+  signingKeyPem = '',
+  signingKeyFile = '',
+  requireSignature = false,
+  env = process.env,
 } = {}) {
   const { bytes, ...bundle } = buildDshPluginBundle({ repoRoot, minShellVersion });
+  const seq = resolveBuildSeq(seqOverride, outDir, env);
   fs.mkdirSync(outDir, { recursive: true });
   // Use opaque .bin extension so Azure SWA / CDNs do not serve it with
   // Content-Encoding: gzip/br and break client-side SHA-256 verification.
   const bundleFileName = 'bundle.bin';
-  const manifestFileName = 'manifest.json';
   fs.writeFileSync(path.join(outDir, bundleFileName), bytes);
 
   let shellMeta = {};
@@ -112,13 +135,14 @@ export function buildDshPluginRelease({
 
   const manifest = {
     format: 'web-agent-hub-dsh-plugin-manifest-v1',
+    seq,
     ...bundle,
     commit,
     bundlePath: `/releases/dsh-plugin/${bundleFileName}`,
     ...shellMeta,
     builtAt,
   };
-  fs.writeFileSync(path.join(outDir, manifestFileName), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  writeSignedReleaseManifest({ outDir, manifest, signingKeyPem, signingKeyFile, requireSignature, env });
   return manifest;
 }
 
@@ -142,8 +166,13 @@ if (isMain) {
   if (tgzIdx >= 0 && process.argv[tgzIdx + 1]) {
     shellTarballPath = path.resolve(process.cwd(), process.argv[tgzIdx + 1]);
   }
-  const manifest = buildDshPluginRelease({ outDir, minShellVersion, shellTarballPath });
+  const seqIdx = process.argv.indexOf('--seq');
+  const seq = seqIdx >= 0 && process.argv[seqIdx + 1] ? process.argv[seqIdx + 1] : undefined;
+  const keyIdx = process.argv.indexOf('--signing-key-file');
+  const signingKeyFile = keyIdx >= 0 && process.argv[keyIdx + 1] ? path.resolve(process.cwd(), process.argv[keyIdx + 1]) : '';
+  const requireSignature = process.argv.includes('--require-signature');
+  const manifest = buildDshPluginRelease({ outDir, minShellVersion, shellTarballPath, seq, signingKeyFile, requireSignature });
   console.log(
-    `[build-release] built dsh-plugin v${manifest.version} (minShell>=${manifest.minShellVersion}, ${manifest.sizeBytes} bytes, sha256=${manifest.sha256.slice(0, 12)}) -> ${outDir}`,
+    `[build-release] built dsh-plugin v${manifest.version} (seq=${manifest.seq}, minShell>=${manifest.minShellVersion}, ${manifest.sizeBytes} bytes, sha256=${manifest.sha256.slice(0, 12)}) -> ${outDir}`,
   );
 }
