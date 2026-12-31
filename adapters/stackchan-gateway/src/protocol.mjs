@@ -19,6 +19,7 @@ export const STACKCHAN_MSG = Object.freeze({
 
 const LISTEN_STATES = new Set(['start', 'stop', 'detect']);
 const CAMERA_ACTIONS = new Set(['on', 'off', 'photo']);
+const DEVICE_EVENTS = new Set(['screen_poke', 'fall_tipped', 'fall_recovered', 'hard_shake']);
 
 function toPayloadBuffer(payload) {
   if (payload === undefined || payload === null) {
@@ -163,6 +164,9 @@ export function parseXiaozhiJson(rawText) {
         raw: parsed,
       };
 
+    case 'device_event':
+      return DEVICE_EVENTS.has(parsed.event) ? { type: 'device_event', event: parsed.event } : null;
+
     case 'mcp':
       return {
         type: 'mcp',
@@ -206,6 +210,7 @@ export function parseXiaozhiJson(rawText) {
 export function buildHelloReply({
   sessionId,
   version = 2,
+  deviceEvents = false,
   audioParams = {
     format: 'opus',
     sample_rate: 16000,
@@ -218,6 +223,7 @@ export function buildHelloReply({
     type: 'hello',
     transport: 'websocket',
     version: safeVersion,
+    ...(deviceEvents ? { features: { stackchan_device_events: true } } : {}),
     ...(sessionId ? { session_id: sessionId } : {}),
     audio_params: audioParams,
   };

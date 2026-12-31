@@ -14,7 +14,8 @@ import { createVisionWatch } from './visionWatch.mjs';
 import { createGameCompanion } from './gameCompanion.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
-import { clearPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
+import { clearPendingFoodChoice, getPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
+import { createPhysicalInteraction } from './physicalInteraction.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
@@ -415,9 +416,18 @@ export function createGatewayDeviceSession({
     isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive() || gameCompanion.isActive(),
     postTurnDelayMs: handoffPostTurnDelayMs, logger,
   });
+  const physicalInteraction = createPhysicalInteraction({
+    speakToDevice: audioRuntime.speakToDevice, stage, logger,
+    isBusy: (device) => devices.get(device.id) !== device || device.protocolVersion === null || isDraining()
+      || device.listening || device.activeTurnAbort || device.continuationWatch || device.asrSession || getPendingFoodChoice(device)
+      || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
+      || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
+      || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive() || homework.isActive(),
+  });
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
     device.musicListenPending = false;
+    physicalInteraction.interrupt(device);
     clearPendingFoodChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
@@ -488,6 +498,7 @@ export function createGatewayDeviceSession({
       const helloSent = device.conn.sendJson(buildHelloReply({
         sessionId: sessionRouter.getActiveSession().sessionId || 'unbound',
         version: msg.version,
+        deviceEvents: true,
         audioParams: {
           format: device.audioFormat || 'opus',
           sample_rate: device.audioSampleRate || 16000,
@@ -540,6 +551,7 @@ export function createGatewayDeviceSession({
       device.musicListenPending = false;
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && sameMode) return;
+      physicalInteraction.interrupt(device);
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
@@ -559,6 +571,8 @@ export function createGatewayDeviceSession({
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       device.musicListenPending = false;
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
+    } else if (msg.type === 'device_event') {
+      physicalInteraction.handle(device, msg.event);
     } else if (msg.type === 'mcp' && msg.payload) {
       if (!isDraining() && handleMiniGameNotification(device, msg.payload, {
         speakToDevice: audioRuntime.speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger,
@@ -636,11 +650,13 @@ export function createGatewayDeviceSession({
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const replaced = devices.get(id);
     if (replaced) {
+      physicalInteraction.disconnect(replaced);
       musicPlayer.handleDeviceDisconnect(id);
       gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced);
     }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
+      interruptPhysicalFeedback: () => physicalInteraction.interrupt(device),
       onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
       onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
       onMusicListenReady: () => {
@@ -693,7 +709,7 @@ export function createGatewayDeviceSession({
     conn.on('close', (ev = {}) => {
       clearPendingFoodChoice(device);
       cancelPhotoPose(device);
-      gameCompanion.disconnect(device); visionWatch.disconnect(device); silentCamera.disconnect(device);
+      physicalInteraction.disconnect(device); gameCompanion.disconnect(device); visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;
       device.pendingReboot = null;
       const current = devices.get(id) === device;

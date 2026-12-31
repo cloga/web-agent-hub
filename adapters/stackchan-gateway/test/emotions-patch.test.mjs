@@ -15,6 +15,7 @@ import {
   patchWerewolfHudFiles,
 } from '../scripts/patch-firmware-werewolf-hud.mjs';
 import { MINI_GAME_EMOTIONS } from '../scripts/firmware-mini-games.mjs';
+import { writePhysicalFirmwareAnchors } from './fixtures/physical-firmware.mjs';
 
 // Anchor excerpts from m5stack/StackChan@5832c4816a51861735958ec8332057be32db6083 (MIT).
 const UPSTREAM_HEADER = `#pragma once
@@ -78,6 +79,28 @@ StackChanAvatarDisplay::~StackChanAvatarDisplay()
 void StackChanAvatarDisplay::SetupUI()
 {
     DisplayLockGuard lock(this);
+
+    auto avatar = std::make_unique<DefaultAvatar>();
+    avatar->init(lv_screen_active());
+    avatar->getPanel()->onClick().connect([]() {
+        static uint32_t last_toggle_tick = 0;
+        const uint32_t now               = GetHAL().millis();
+        if (last_toggle_tick != 0 && now - last_toggle_tick < 2000) {
+            return;
+        }
+
+        if (hal_bridge::is_xiaozhi_ready()) {
+            last_toggle_tick = now;
+            hal_bridge::toggle_xiaozhi_chat_state();
+        }
+    });
+
+    stackchan.attachAvatar(std::move(avatar));
+    stackchan.addModifier(std::make_unique<BreathModifier>());
+    blink_modifier_id_ = stackchan.addModifier(std::make_unique<BlinkModifier>());
+    stackchan.addModifier(std::make_unique<HeadPetModifier>());
+    stackchan.addModifier(std::make_unique<ImuEventModifier>());
+
     preview_image_ = lv_image_create(lv_screen_active());
     lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
 }
@@ -246,6 +269,24 @@ void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) 
 }
 `;
 
+test('physical emotions use the shared overlay and the native touch/IMU anchors', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  assert.match(source, /LV_EVENT_SHORT_CLICKED/);
+  assert.match(source, /LV_EVENT_LONG_PRESSED/);
+  assert.match(source, /custom_emotion_ == "game_eat_menu"/);
+  assert.match(source, /if \(werewolf_hud_active_\) return true;/);
+  assert.match(source, /GetHAL\(\)\.getImuSample\(\)/);
+  assert.match(source, /ImuMotionEvent::Shake/);
+  assert.doesNotMatch(source, /std::make_unique<ImuEventModifier>/);
+  assert.match(source, /std::make_unique<HeadPetModifier>/);
+  assert.match(source, /make_unique<AngryDecorator>/);
+  assert.match(source, /ApplyPhysicalEmotion\(emotion\)/);
+  assert.match(source, /RemovePhysicalInteraction\(\);[\s\S]*StopCustomEmotionVisuals\(\);[\s\S]*resetAvatar\(\);/);
+  const mcp = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC).source;
+  for (const expression of ['poke_angry', 'fall_cry']) assert.ok(mcp.includes(`\\"${expression}\\"`));
+  assert.deepEqual(patchEmotionsDisplaySource(source), { source, changed: false });
+});
+
 test('native photo geometry and decorator ownership are present for all advertised poses', () => {
   const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
   const mcp = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC).source;
@@ -347,6 +388,7 @@ function writeFirmwareFixture(root) {
   fs.writeFileSync(path.join(boardDir, 'stackchan_display.cc'), UPSTREAM_DISPLAY_CC, 'utf8');
   fs.writeFileSync(path.join(root, 'main', 'hal', 'hal_mcp.cpp'), UPSTREAM_HAL_MCP, 'utf8');
   fs.writeFileSync(path.join(xiaozhiMainDir, 'mcp_server.cc'), UPSTREAM_MCP_SERVER_CC, 'utf8');
+  writePhysicalFirmwareAnchors(root);
 }
 
 function countBraces(code) {
@@ -430,7 +472,7 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
   // Destructor cleanup before resetAvatar()
   assert.match(
     first.source,
-    /DisplayLockGuard lock\(this\);\s*StopCustomEmotionVisuals\(\);\s*auto& stackchan = GetStackChan\(\);\s*if \(stackchan\.hasAvatar\(\)\) \{\s*stackchan\.resetAvatar\(\);\s*\}/,
+    /DisplayLockGuard lock\(this\);\s*RemovePhysicalInteraction\(\);\s*StopCustomEmotionVisuals\(\);\s*auto& stackchan = GetStackChan\(\);\s*if \(stackchan\.hasAvatar\(\)\) \{\s*stackchan\.resetAvatar\(\);\s*\}/,
   );
 
   // SetChatMessage clears thinking_bubble_active_ for non-empty system/assistant text
@@ -448,7 +490,7 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
   // Xiaozhi can deliver SPEAKING after the pose packet in the same scheduled batch.
   assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| custom_overlay_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
   assert.match(first.source, /StopCustomEmotionVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
-  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| IsPhysicalEmotion\(\)\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
 
   const second = patchEmotionsDisplaySource(first.source);
   assert.equal(second.changed, false);
@@ -478,7 +520,7 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.equal(parsed.protocolVersion, '2024-11-05');
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
-    ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock',
+    ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry',
   ] });
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
@@ -505,12 +547,10 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
         assert.ok(hudRun.every((r) => r.changed));
 
         const emoRun = patchNativeEmotionFiles(tmpRoot);
-        assert.equal(emoRun.length, 3);
-        assert.ok(emoRun.every((r) => r.changed));
+        assert.equal(emoRun.filter((r) => r.changed).length, 11);
       } else {
         const emoRun = patchNativeEmotionFiles(tmpRoot);
-        assert.equal(emoRun.length, 3);
-        assert.ok(emoRun.every((r) => r.changed));
+        assert.equal(emoRun.filter((r) => r.changed).length, 11);
 
         const hudRun = patchWerewolfHudFiles(tmpRoot);
         assert.equal(hudRun.length, 3);
@@ -542,6 +582,20 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
       assert.match(displayCc, /is_sleeping_ = false;\s*avatar\.setSpeech\(""\);/);
       assert.match(displayCc, /ThinkingExpressionModifier/);
       assert.match(displayCc, /void stackchan_set_werewolf_hud\(/);
+      assert.match(displayCc, /if \(active && IsPhysicalEmotion\(\)\) StopCustomEmotionVisuals\(\);/);
+
+      const read = (...parts) => fs.readFileSync(path.join(tmpRoot, ...parts), 'utf8');
+      const ws = read('xiaozhi-esp32', 'main', 'protocols', 'websocket_protocol.cc');
+      assert.match(ws, /!stackchan_device_events_\.load\(\) \|\| !IsAudioChannelOpened\(\)/);
+      assert.match(ws, /\\\"type\\\":\\\"device_event\\\"/);
+      const app = read('xiaozhi-esp32', 'main', 'application.cc');
+      assert.match(app, /Schedule\(\[this, event = std::string\(event\)\]\(\) \{/);
+      const pet = read('main', 'stackchan', 'modifiers', 'head_pet.h');
+      assert.match(pet, /_physical_suppressed\(\)[\s\S]*removeDecorator\(_heart_decorator_id\)[\s\S]*return;/);
+      assert.match(pet, /_event_swipe = false;\s*_event_release = false;/,
+        'ESP GCC rejects consuming the result of an assignment to an upstream volatile event flag');
+      const servo = read('main', 'stackchan', 'motion', 'servo.cpp');
+      assert.match(servo, /stop_motion_at_angle\(getCurrentAngle\(\)\);[\s\S]*if \(_physical_hold\) return;/);
 
       return { header, displayCc, halMcp, mcpServer };
     } finally {
