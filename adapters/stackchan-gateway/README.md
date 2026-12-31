@@ -74,6 +74,12 @@ Food-choice parsing is read-only. Choice state is cleared only by an accepted co
 
 The unified `patch-firmware-emotions.mjs` advertises the nine `game_*` emotions via MCP and uses only LVGL geometry/native decorators, with shared cleanup on transitions and destruction. Menu cards consume touch events instead of toggling chat. A `notifications/stackchan/mini_game` MCP notification accompanies immediate local selection/cancel so the gateway cancels its menu generation and speaks the selected reaction. Without a gateway, local touch animations still finish automatically. Known older firmware receives `happy`/`sad`/`curious`, a screen bubble, and companion subtitles instead of unsupported overlays; screen touch selection requires the new firmware. Unknown capability sets optimistically try the new emotions. Apply the V3 patch to pristine upstream sources (older applied patch versions fail explicitly); a second V3 run changes nothing. No firmware workflow or live host files are changed.
 
+## Scenery postcards
+
+Say `我现在来到了北京`, `我在上海外滩`, `带我去海边看风景` or `看看巴黎的风景`. `我在哪里` asks for a destination instead of locating you. Answer on the same robot within 20 seconds, or say `取消`, `不看了` or `算了`. Bare names outside that window, indoor status, weather queries and ordinary questions keep their usual routing.
+
+`placeScenery.mjs` matches short commands locally for either compute adapter. No map, camera or image service is involved. The V6 native-emotions patch draws ten animated LVGL scenes in the bottom-right corner; unlisted destinations get a fairy-tale town and keep their spoken name. The postcard stays for seven seconds after speech unless another turn, music, an interruption or disconnection replaces it. Without the advertised emotion the gateway uses `happy`, a screen bubble and the stage subtitle.
+
 ## Configuration (Environment Variables)
 
 | Variable | Default | Description |

@@ -15,6 +15,7 @@ import { joinContinuationTranscript } from './vad.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import { getPendingFoodChoice, clearPendingFoodChoice } from './miniGames.mjs';
+import { getPendingPlaceChoice, clearPendingPlaceChoice } from './placeScenery.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -510,6 +511,7 @@ export function createGatewayAsrTurnHandler({
         homeworkActive: Boolean(homework?.isActive?.()), werewolfActive: Boolean(werewolf?.isActive?.()),
         pendingPowerOffActive: Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now()),
         gameCompanionActive: companionActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
+        pendingPlaceChoice: getPendingPlaceChoice(device),
       });
       const layer1Cmd = !diagnosticMode ? resolveRebootConfirmation(device, parseCommand)
         : (companionActive ? parseCommand(false) : { matched: false });
@@ -581,6 +583,7 @@ export function createGatewayAsrTurnHandler({
       );
       if (werewolf.isActive() && !isPreemptingLayer1 && (werewolf.getState().isHumanTurn || /^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
         clearPendingFoodChoice(device);
+        clearPendingPlaceChoice(device);
         device.pendingPowerOff = null; resetIfOwner();
         const wwRes = await werewolf.handleVoiceInput(transcript);
         logTrace('werewolf_turn', 'werewolf_active');
@@ -590,6 +593,7 @@ export function createGatewayAsrTurnHandler({
 
       if (layer1Cmd.matched) {
         clearPendingFoodChoice(device);
+        clearPendingPlaceChoice(device);
         resetIfOwner();
         ambientGate?.clearPendingDefer?.(device.id);
         if (layer1Cmd.type === 'power' && layer1Cmd.action === 'sleep') abortDeviceAsr(device);
@@ -630,6 +634,7 @@ export function createGatewayAsrTurnHandler({
       }
 
       clearPendingFoodChoice(device);
+      clearPendingPlaceChoice(device);
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
         resetIfOwner();

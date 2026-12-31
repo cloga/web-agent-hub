@@ -317,6 +317,38 @@ test('game companion adds corner-only controller and wolf art and reuses the gla
   assert.deepEqual(second, { source, changed: false });
 });
 
+const postcards = ['Beijing', 'Shanghai', 'Beach', 'Mountain', 'Snow', 'Paris', 'Amusement', 'Desert', 'Space', 'Town'];
+
+test('all ten postcards draw inside a clipped bottom-right frame clear of the full speaking face', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  const draw = source.slice(source.indexOf('DrawPostcard('), source.indexOf('return std::make_unique<PostcardModifier>'));
+  for (const theme of postcards) {
+    assert.ok(source.includes(`{"place_${theme.toLowerCase()}", Scenery::${theme}}`));
+    const branch = draw.split(`case Scenery::${theme}:`)[1]?.split('break;')[0];
+    assert.ok(branch?.includes('PoseShape(sky,') && !branch.includes('case Scenery::'), theme);
+  }
+  assert.match(source, /lv_obj_align\(corner, LV_ALIGN_BOTTOM_RIGHT, -inset, -inset\)/);
+  const [, w, h, inset] = draw.match(/CreateGameCorner\(overlay, (\d+), (\d+), (\d+)\)/).map(Number);
+  assert.ok(inset >= 6 && inset <= 8 && Math.abs(w - 124) <= 2 && Math.abs(h - 86) <= 2);
+  assert.match(draw, /lv_obj_set_style_radius\(frame, 12, 0\)/);
+  assert.match(draw, /lv_obj_set_style_clip_corner\(sky, true, 0\)/);
+  assert.doesNotMatch(draw, /Pose(?:Shape|Sparkle|Line)\(overlay/);
+  const apply = source.split('bool StackChanAvatarDisplay::ApplyPlaceScenery')[1].split('return false;')[0];
+  assert.match(apply, /avatar\.setModifyLock\(true\);\s*avatar\.setEmotion\(Emotion::Happy\);/);
+  assert.doesNotMatch(apply, /setVisible\(false\)/);
+  for (const part of ['leftEye', 'rightEye', 'mouth']) assert.ok(apply.includes(`avatar.${part}().setPosition({-100, 0})`));
+  // DefaultMouth is widest when closed; speaking only decreases width. Allow
+  // full vertical travel plus half a rotated 32px eye container's diagonal.
+  assert.ok(320 - inset - w > 160 - 16 + 90 / 2);
+  assert.ok(240 - inset - h > 120 - 16 + 16 + Math.ceil(16 * Math.SQRT2));
+  assert.match(apply, /game_modifier_id_ = stackchan.addModifier\(DrawPostcard\(custom_overlay_, entry.theme\)\)/);
+  assert.match(source, /class PostcardModifier : public Modifier[\s\S]*lv_obj_set_x\(cloud_,[\s\S]*lv_obj_set_style_bg_opa\(glow_,/);
+  assert.match(source, /StopCustomEmotionVisuals\(\)[\s\S]*removeModifier\(game_modifier_id_\)[\s\S]*mouth\(\).setPosition\(\{0, 0\}\)[\s\S]*custom_emotion_\.clear\(\)[\s\S]*lv_obj_delete\(custom_overlay_\)/);
+  assert.match(source, /else if \(ApplyPlaceScenery\(emotion\)\) \{\s*return;/);
+  assert.deepEqual(patchEmotionsDisplaySource(source), { changed: false, source });
+  assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V5_PATCHED */`), /original upstream/);
+});
+
 test('feeding patch isolates six big touch cards and starts each food locally before its MCP notification', () => {
   const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
   const menu = source.slice(source.indexOf('bool StackChanAvatarDisplay::ApplyMiniGame'), source.indexOf('void StackChanAvatarDisplay::SetEmotion'));
@@ -521,7 +553,9 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
     ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry',
+    ...postcards.map((theme) => `place_${theme.toLowerCase()}`),
   ] });
+  assert.ok(parsed.capabilities.emotions.length <= 32, 'gateway only consumes the first 32 capabilities');
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
   const second = patchEmotionsMcpServerSource(first.source);
@@ -581,6 +615,8 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
       assert.match(displayCc, /thinking_bubble_active_ = false;/);
       assert.match(displayCc, /is_sleeping_ = false;\s*avatar\.setSpeech\(""\);/);
       assert.match(displayCc, /ThinkingExpressionModifier/);
+      assert.match(header, /bool ApplyPlaceScenery\(const char\* emotion\);/);
+      assert.match(displayCc, /DrawPostcard\(custom_overlay_, entry.theme\)/);
       assert.match(displayCc, /void stackchan_set_werewolf_hud\(/);
       assert.match(displayCc, /if \(active && IsPhysicalEmotion\(\)\) StopCustomEmotionVisuals\(\);/);
 

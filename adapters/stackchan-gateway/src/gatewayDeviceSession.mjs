@@ -15,6 +15,7 @@ import { createGameCompanion } from './gameCompanion.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
 import { clearPendingFoodChoice, getPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
+import { clearPendingPlaceChoice, getPendingPlaceChoice } from './placeScenery.mjs';
 import { createPhysicalInteraction } from './physicalInteraction.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
@@ -419,7 +420,7 @@ export function createGatewayDeviceSession({
   const physicalInteraction = createPhysicalInteraction({
     speakToDevice: audioRuntime.speakToDevice, stage, logger,
     isBusy: (device) => devices.get(device.id) !== device || device.protocolVersion === null || isDraining()
-      || device.listening || device.activeTurnAbort || device.continuationWatch || device.asrSession || getPendingFoodChoice(device)
+      || device.listening || device.activeTurnAbort || device.continuationWatch || device.asrSession || getPendingFoodChoice(device) || getPendingPlaceChoice(device)
       || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
       || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
       || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive() || homework.isActive(),
@@ -429,6 +430,7 @@ export function createGatewayDeviceSession({
     device.musicListenPending = false;
     physicalInteraction.interrupt(device);
     clearPendingFoodChoice(device);
+    clearPendingPlaceChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
@@ -708,6 +710,7 @@ export function createGatewayDeviceSession({
     });
     conn.on('close', (ev = {}) => {
       clearPendingFoodChoice(device);
+      clearPendingPlaceChoice(device);
       cancelPhotoPose(device);
       physicalInteraction.disconnect(device); gameCompanion.disconnect(device); visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;
