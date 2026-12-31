@@ -440,3 +440,55 @@ test('needs_lead_triage card renders concise status summary even when verificati
   const emptyNav = card.children.find((child) => child.className === 'sm-ledger-item-actions' && child.children.length === 0);
   assert.equal(emptyNav, undefined, 'empty navigation container should not be appended');
 });
+
+test('DecisionInbox surfaces localized mergeDispatch feedback on L3 approve without raw stale_review_base codes (#1419)', async () => {
+  const fullSha = 'a'.repeat(40);
+  const order = {
+    roomId: 'sm',
+    workOrderId: 'wo_l3_inbox',
+    title: 'L3 PR #1376',
+    status: 'completed',
+    bucket: 'needs_decision',
+    pendingHumanApproval: true,
+    headSha: fullSha,
+    updatedAt: '2026-12-31T01:00:00Z',
+    humanDecisionVersion: 0,
+    deliverySummary: { prNumber: 1376 },
+  };
+  let nextApiResult = {
+    workOrder: { ...order, verificationStatus: 'verifying' },
+    mergeDispatch: { dispatched: false, reason: 'stale_review_base', reverificationTriggered: true, verificationStatus: 'verifying' },
+  };
+  const { inbox, list, browser } = makeInbox({
+    api: async () => nextApiResult,
+    refresh: async () => {},
+    onUpdate: () => {},
+  });
+  // Load shared HumanDecisionsFilters formatter as web/index.html does in browser runtime
+  const filterSource = fs.readFileSync(new URL('../../web/human-decisions-filters.js', import.meta.url), 'utf8');
+  vm.runInContext(filterSource, browser);
+  inbox.render([order]);
+  await inbox.decide(order, 'approve');
+  assert.match(list.textContent, /目标分支已有新提交.*独立审校/);
+  assert.equal(/stale_review_base/.test(list.textContent), false);
+  assert.equal(inbox.messages.get('sm:wo_l3_inbox')?.error, false);
+
+  nextApiResult = {
+    workOrder: { ...order, verificationStatus: 'merged_externally' },
+    mergeDispatch: { dispatched: false, reason: 'already_merged', reconciledExternalMerge: true },
+  };
+  await inbox.decide(order, 'approve');
+  assert.match(list.textContent, /已在 GitHub 合并.*无需重复合并/);
+  assert.equal(inbox.messages.get('sm:wo_l3_inbox')?.error, false);
+
+  // Standalone fallback without HumanDecisionsFilters also never leaks raw reason codes
+  delete browser.HumanDecisionsFilters;
+  nextApiResult = {
+    workOrder: { ...order, verificationStatus: 'pending_verification' },
+    mergeDispatch: { dispatched: false, reason: 'stale_review_base' },
+  };
+  await inbox.decide(order, 'approve');
+  assert.equal(/stale_review_base/.test(list.textContent), false);
+  assert.equal(inbox.messages.get('sm:wo_l3_inbox')?.error, false);
+});
+

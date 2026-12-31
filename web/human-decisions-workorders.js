@@ -110,14 +110,18 @@
       if (data.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder);
       if (action === 'approve') {
         const md = data.mergeDispatch && typeof data.mergeDispatch === 'object' ? data.mergeDispatch : null;
-        if (md && md.dispatched === true) {
+        const formatter = root.HumanDecisionsFilters?.formatMergeDispatchFeedback;
+        if (typeof formatter === 'function') {
+          const fb = formatter(md, data.workOrder, { isL3 });
+          ctx.setFeedback(fb.tone, fb.text);
+        } else if (md && md.dispatched === true) {
           ctx.setFeedback('success', md.hostId
             ? `已批准 L3 合并，已自动派发宿主机（${md.hostId}）执行 PR 合并`
             : '已批准 L3 合并，已自动派发宿主机执行 PR 合并');
         } else if (data.workOrder?.mergeState?.status === 'awaiting_ado_completion') {
           ctx.setFeedback('success', '已批准 ADO L3 合并，已自动路由继续完成合并');
         } else if (md && md.dispatched === false) {
-          ctx.setFeedback('error', `已批准 L3 合并，但自动合并未派发（${md.reason || '无可用合并宿主机'}），请前往原会话处理`);
+          ctx.setFeedback('warning', '已批准 L3 合并，但自动合并暂未派发，请前往原会话查看处理');
         } else if (isL3) {
           ctx.setFeedback('success', '已批准 L3 合并（SHA 校验通过）');
         } else {

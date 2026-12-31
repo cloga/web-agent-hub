@@ -1169,8 +1169,15 @@
           method: 'POST', body: JSON.stringify(payload),
         });
         this.requests.delete(key);
-        this.messages.set(key, { text: result.syncPending ? '决策已保存，实时同步延迟；请刷新其他窗口。'
-          : action === 'approve' ? '批准已记录；若升级原因已解除，请标记解决。' : '决策已保存。' });
+        const mdFeedback = action === 'approve' && result.mergeDispatch
+          ? (typeof root.HumanDecisionsFilters?.formatMergeDispatchFeedback === 'function'
+            ? root.HumanDecisionsFilters.formatMergeDispatchFeedback(result.mergeDispatch, result.workOrder, { isL3: Boolean(order.headSha) })
+            : { tone: result.mergeDispatch.dispatched ? 'success' : 'warning', text: result.mergeDispatch.dispatched ? '已批准 L3 合并，已自动派发宿主机执行 PR 合并' : '目标分支或合并状态已变更，系统已自动处理或排入重审，请稍后刷新查看' })
+          : null;
+        this.messages.set(key, mdFeedback
+          ? { text: `${mdFeedback.text}${result.syncPending ? '（实时同步延迟，请刷新其他窗口）' : ''}`, error: mdFeedback.tone === 'error' }
+          : { text: result.syncPending ? '决策已保存，实时同步延迟；请刷新其他窗口。'
+            : action === 'approve' ? '批准已记录；若升级原因已解除，请标记解决。' : '决策已保存。' });
         this.onUpdate(result.workOrder);
         await this.refresh();
       } catch (error) {
