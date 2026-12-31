@@ -4901,6 +4901,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'tv_play_video',
         'tv_remote_control',
         'verify_task',
+        'weather_get',
       ],
     );
     const dshDecisionCall = apiCalls.find((c) => String(c.url).endsWith('/api/decisions'));

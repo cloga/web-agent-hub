@@ -26,6 +26,7 @@ const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
+  'weather_get',
   'music_assistant_status', 'music_assistant_players', 'music_assistant_play', 'music_assistant_control',
   'tv_play_video',
   'tv_capture_screen', 'tv_remote_control',

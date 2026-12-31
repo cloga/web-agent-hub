@@ -188,7 +188,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -365,7 +365,7 @@ export function createStackChanGateway(options = {}) {
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, weatherGet: weatherLocation.weatherGet, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
@@ -462,6 +462,7 @@ export function createStackChanGateway(options = {}) {
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
     musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
+    weatherGet: weatherLocation.weatherGet,
     tvPlayVideo: tvVideoRouter.playVideo,
     tvCaptureScreen: tvScreenRemote.captureScreen,
     tvRemoteControl: tvScreenRemote.remoteControl,

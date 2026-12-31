@@ -8,6 +8,7 @@ const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'smart_home_list',
+  'weather_get',
   'smart_home_control',
   'music_control',
   'tv_play_video',
@@ -542,6 +543,28 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    {
+      name: 'weather_get',
+      description: 'Read current weather and 1..5 daily forecasts. Omit city for home weather (local Home Assistant first); specify a city for Open-Meteo. Returns Celsius, km/h and city-level location only, never precise home coordinates.',
+      parameters: { type: 'object', additionalProperties: false, properties: {
+        city: { type: 'string', maxLength: 60, description: 'Optional city name; omit for home.' },
+        days: { type: 'integer', minimum: 1, maximum: 5, default: 3 },
+        deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
+      } },
+      async execute({ city, days = 3, deviceId = '', ...unused } = {}) {
+        if ((city !== undefined && (typeof city !== 'string' || !city.trim())) || !Number.isInteger(days)
+          || days < 1 || days > 5 || Object.keys(unused).length) {
+          return { ok: false, code: 'INVALID_WEATHER_PARAMS', error: 'Weather requires an optional city and 1..5 days.' };
+        }
+        notify('查询城市天气与每日预报…');
+        return dispatchAndWaitConnectorCommand(bridge, {
+          sessionId: sid, deviceId, action: 'weather_get',
+          payload: { ...(city !== undefined ? { city: city.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 60) } : {}), days },
+          timeoutMs: Math.max(60_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs, signal,
+          timeoutError: 'Timed out waiting for weather_get result.',
+        });
+      },
+    },
     {
       name: 'tv_capture_screen',
       description: 'Read one cached Android Debug Bridge TV frame into this private session, without controlling the TV. If unavailable or suspected blank, follow the camera hint only with an authorized camera aimed at the TV. Never guess unseen content or claim the frame is live.',

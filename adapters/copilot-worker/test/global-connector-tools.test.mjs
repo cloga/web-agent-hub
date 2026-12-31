@@ -6,11 +6,11 @@ import {
   buildDeviceSensoryTools,
   buildGlobalConnectorTools,
 } from '../../shared/bridge/device-tools.mjs';
-import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
+import { isToolAllowedUnderLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
 test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and allowed in readonly policy', () => {
   assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], [
-    'smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
+    'smart_home_list', 'weather_get', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
   ]);
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) {
     assert.ok(DEVICE_SENSORY_TOOL_NAMES.includes(name));
@@ -19,6 +19,31 @@ test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and all
   const sensoryTools = buildDeviceSensoryTools({ _hubApiRequest: async () => ({ ok: true, data: { ok: true } }) }, { sessionId: 's_1' });
   const names = new Set(sensoryTools.map((t) => t.name));
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) assert.ok(names.has(name));
+});
+
+test('weather_get is a registered readonly tool, dispatches city/days and waits for sanitized weather results', async () => {
+  for (const policy of ['readonly', 'orchestrate_only']) {
+    assert.equal(isToolAllowedUnderLocalEditPolicy('weather_get', policy), true);
+    assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: 'weather_get', registeredHubTool: true }, policy), true);
+    assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: 'weather_get', serverName: 'untrusted' }, policy), false);
+    assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: 'weather_get', readOnly: false }, policy), false);
+  }
+  const posts = [];
+  const bridge = { async _hubApiRequest(method, url, body) {
+    if (url.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'stackchan', online: true, supportedCommands: ['weather_get'] }] } };
+    if (method === 'POST') {
+      posts.push(body);
+      return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'weather-1' } } };
+    }
+    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, source: 'home_assistant', current: { temperatureC: -6.7 }, forecast: [] } } };
+  } };
+  const tool = buildGlobalConnectorTools(bridge, { sessionId: 'weather-session' }).find((item) => item.name === 'weather_get');
+  assert.equal((await tool.execute()).current.temperatureC, -6.7);
+  assert.deepEqual(posts[0], { sessionId: 'weather-session', action: 'weather_get', payload: { days: 3 } });
+  await tool.execute({ city: ' 北京\n ', days: 5, deviceId: 'stackchan' });
+  assert.deepEqual(posts[1].payload, { city: '北京', days: 5 });
+  for (const args of [{ days: 6 }, { days: 1.5 }, { city: 5 }, { latitude: 39.912345 }]) assert.equal((await tool.execute(args)).ok, false);
+  assert.equal(posts.length, 2);
 });
 
 test('connector tools preflight both implicit and explicit targets without dispatching unsupported commands', async () => {

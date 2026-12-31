@@ -116,6 +116,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'werewolf_get_status',
   'werewolf_stop_game',
   'smart_home_list',
+  'weather_get',
   'smart_home_control',
   'music_control',
   'tv_play_video',

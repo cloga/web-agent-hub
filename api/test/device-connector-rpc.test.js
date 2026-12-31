@@ -5,6 +5,8 @@ const { describe, test } = require('node:test');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const { sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
+const { sanitizeConnectorResultFields } = require('../src/lib/deviceConnectorSanitizer');
 const { handleDownloadAttachment, handleUploadTvAttachment } = require('../src/functions/attachments');
 const {
   handleGetDevices,
@@ -48,6 +50,71 @@ function setupEnv(t) {
 function cookieFor(memberId) {
   return `hub_session=${signSessionToken(memberId, process.env)}`;
 }
+
+test('weather_get validates readonly payloads and strips precise coordinates from weather and smart_home results', () => {
+  assert.deepEqual(sanitizeCommandPayload('weather_get', {}), { ok: true, payload: { days: 3 } });
+  assert.deepEqual(sanitizeCommandPayload('weather_get', { city: ' 北京\n\u0000 ', days: 5 }), { ok: true, payload: { city: '北京', days: 5 } });
+  assert.equal(sanitizeCommandPayload('weather_get', { city: '北'.repeat(80) }).payload.city.length, 60);
+  for (const input of [{ city: 2 }, { city: '\u0000' }, { days: 0 }, { days: 6 }, { days: 1.5 }, { days: '3' }, { latitude: 39.912345 }, { longitude: 116.412345 }, { token: 'secret' }]) {
+    assert.equal(sanitizeCommandPayload('weather_get', input).ok, false, JSON.stringify(input));
+  }
+  const result = sanitizeConnectorResultFields('weather_get', {
+    source: 'home_assistant+open_meteo', latitude: 39.912345, longitude: 116.412345,
+    location: { city: '北京', label: '北京', source: 'home_assistant', isHome: true, latitude: 39.912345 },
+    current: { condition: 'sunny', conditionZh: '晴', temperatureC: -6.7, humidityPct: 35, windSpeedKmh: 16.1, longitude: 116.412345 },
+    forecast: [{ date: '2026-12-31', condition: 'snowy', conditionZh: '雪', tempMinC: -10, tempMaxC: -3.3, precipitationProbabilityPct: 20, token: 'secret' }],
+    fetchedAt: '2026-12-31T00:00:00Z',
+  });
+  assert.equal(result.current.temperatureC, -6.7);
+  assert.equal(result.forecast[0].precipitationProbabilityPct, 20);
+  assert.equal(result.location.isHome, true);
+  assert.doesNotMatch(JSON.stringify(result), /latitude|longitude|39\.912345|116\.412345|secret/);
+  const weather = sanitizeConnectorResultFields('smart_home_list', { devices: [{
+    entityId: 'weather.home', domain: 'weather', state: 'sunny', temperatureUnit: '°F',
+    temperature: 20, temperatureC: -6.7, humidity: 35, targetTemperature: 20, latitude: 39.912345,
+  }] }).devices[0];
+  assert.equal(weather.temperatureC, -6.7);
+  assert.equal(weather.temperatureUnit, '°F');
+  assert.equal(weather.humidity, 35);
+  assert.equal(Object.hasOwn(weather, 'targetTemperature'), false);
+  assert.equal(Object.hasOwn(weather, 'latitude'), false);
+});
+
+test('member and session-bound host can dispatch weather_get and read back privacy-safe weather receipts', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, { hostId: 'stackchan-dell-7400', body: {
+    deviceId: 'stackchan-dell-7400', kind: 'stackchan', role: 'relay', supportedCommands: ['weather_get'],
+  } });
+  await store.createSession({ sessionId: 'weather-session', memberId: 'family1', hostId: 'work-host', title: 'Weather' });
+  for (const headers of [{ cookie: cookieFor('family1') }, { 'x-hub-host-id': 'work-host', 'x-hub-host-token': 'host-token-connectors' }]) {
+    const command = await handlePostDeviceCommand(makeRequest({
+      method: 'POST', headers, params: { deviceId: 'stackchan-dell-7400' },
+      body: { sessionId: 'weather-session', action: 'weather_get', payload: { days: 3 } },
+    }));
+    assert.equal(command.status, 202);
+    const commandId = command.jsonBody.command.commandId;
+    await recordDeviceHeartbeat(store, { hostId: 'stackchan-dell-7400', body: {
+      deviceId: 'stackchan-dell-7400', commandResults: [{
+        commandId, action: 'weather_get', ok: true, source: 'home_assistant', latitude: 39.912345,
+        location: { city: '北京', label: '北京', isHome: true, longitude: 116.412345 },
+        current: { temperatureC: -6.7, conditionZh: '晴' }, forecast: [],
+      }],
+    } });
+    const read = await handleGetDeviceCommandResult(makeRequest({
+      headers, url: 'https://hub.example.test/api/devices?sessionId=weather-session',
+      params: { deviceId: 'stackchan-dell-7400', commandId },
+    }));
+    assert.equal(read.status, 200);
+    assert.equal(read.jsonBody.status, 'completed');
+    assert.equal(read.jsonBody.result.current.temperatureC, -6.7);
+    assert.doesNotMatch(JSON.stringify(read.jsonBody), /latitude|longitude|39\.912345|116\.412345/);
+  }
+  const inaccessible = await handlePostDeviceCommand(makeRequest({
+    method: 'POST', headers: { cookie: cookieFor('other1') }, params: { deviceId: 'stackchan-dell-7400' },
+    body: { action: 'weather_get', payload: {} },
+  }));
+  assert.equal(inaccessible.status, 403);
+});
 
 test('GET /api/devices allowlists bounded command identifiers and forgets capabilities on a legacy heartbeat', async (t) => {
   const store = setupEnv(t);

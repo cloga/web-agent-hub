@@ -3949,6 +3949,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'tv_play_video',
         'tv_remote_control',
         'verify_task',
+        'weather_get',
       ],
     );
     const chiefDecisionCall = apiCalls.find((c) => String(c.url).endsWith('/api/decisions'));
