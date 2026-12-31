@@ -209,8 +209,11 @@ function createDispatchSessionLinkResolver(store, member, { nodeMap, hostMap, ho
     return linksFor(anchors, ledger);
   }
 
-  async function forOrder(roomId, workOrderId) {
+  async function forOrder(roomId, workOrderId, knownOrder = null) {
     if (!roomId || !workOrderId || !member?.memberId) return [];
+    if (knownOrder && knownOrder.workOrderId === workOrderId && knownOrder.roomId === roomId) {
+      return linksFor([{ order: knownOrder }], { successors: new Map() });
+    }
     const ledger = await getLedger(await getSession(roomId));
     const order = ledger?.byRef.get(orderKey(roomId, workOrderId));
     return order ? linksFor([{ order }], ledger) : [];

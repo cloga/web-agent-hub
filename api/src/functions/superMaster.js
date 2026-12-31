@@ -949,7 +949,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
     const recipients = decisionRecipients(order, session, member, nodeMap);
     const syncPending = await broadcastHumanDecision(order, context, recipients);
     const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
-    const links = await withDispatchSessionLinks({}, () => createDispatchSessionLinkResolver(store, member).forOrder(body.roomId, workOrderId));
+    const links = await withDispatchSessionLinks({}, () => createDispatchSessionLinkResolver(store, member).forOrder(body.roomId, workOrderId, order));
     return {
       status: decision.error?.status || 200,
       headers: { 'Cache-Control': 'no-store' },
