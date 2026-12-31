@@ -397,7 +397,7 @@ async function handleAppendMessage(request, {
     role: body.role === 'system' ? 'system' : 'assistant',
     content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
-    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [], ...messageRichFields(body),
+    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [], ...withoutDispatchSessionLinks(messageRichFields(body)),
     toolEvents: sanitizeToolEvents(body.toolEvents),
     senderHostId: hostAuth.hostId,
     ...(body.role === 'assistant' && (hasVisibleAssistantPayload || (!isRoom && !session.isSuperMaster && body.toolCallCount > 0))

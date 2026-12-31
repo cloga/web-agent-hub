@@ -74,12 +74,13 @@ function withoutDispatchSessionLinks(message) {
 }
 
 async function withDispatchSessionLinks(record, resolve, { includeEmpty = false } = {}) {
+  const { dispatchedSessions: _ignored, ...base } = record || {};
   try {
     const dispatchedSessions = await resolve();
-    return includeEmpty || dispatchedSessions.length ? { ...record, dispatchedSessions } : record;
+    return includeEmpty || dispatchedSessions.length ? { ...base, dispatchedSessions } : base;
   } catch (error) {
     console.warn('[dispatch-session-links] Could not resolve receipt targets:', error.message);
-    return includeEmpty ? { ...record, dispatchedSessions: [] } : record;
+    return includeEmpty ? { ...base, dispatchedSessions: [] } : base;
   }
 }
 
