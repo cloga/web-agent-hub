@@ -249,16 +249,30 @@ export function buildGatewayCapabilityHint({
   return parts.length > 0 ? `（本机已启用能力：${parts.join('；')}）` : '';
 }
 
+function describeVoiceprintTurn(match) {
+  if (!match) return '';
+  if (['mixed_speakers', 'ambiguous_speaker', 'partial_coverage'].includes(match.reason)) {
+    return '声纹有混杂、低置信或覆盖不全，请勿把全部内容归为同一人。';
+  }
+  if (!match.multiSpeaker && !(match.speakers?.length > 1)) return '';
+  const timeline = (match.segments || []).slice(0, 8).map((segment) => {
+    const name = segment.matched && segment.speakerName ? segment.speakerName : '未确认';
+    const seconds = (ms) => `${(ms / 1000).toFixed(1)}s`;
+    return `${name}(${seconds(segment.startMs)}-${seconds(segment.endMs)}, ${segment.score.toFixed(2)})`;
+  }).join(' → ');
+  return `当前音频检测到多位说话人${timeline ? `，分段时间约为：${timeline}` : ''}。请勿把全部内容归为同一人。`;
+}
+
 export function buildVoiceTurnPrompt(
   transcript,
   {
-    enabled = true, speakerCount = 0, formattedText = '', speakerName = '', presetHint = '',
+    enabled = true, speakerCount = 0, formattedText = '', speakerName = '', speakerMatch = null, hasEarlierAudio = false, presetHint = '',
     capabilityHint = '', compact = false, readonlyFrontDesk = false, ambientSilent = false, listenState = '', peakRmsDb = null,
   } = {},
 ) {
   const clean = String(transcript || '').trim();
   const cleanFormatted = String(formattedText || '').trim();
-  const cleanSpeaker = String(speakerName || '').trim();
+  const cleanSpeaker = hasEarlierAudio ? '' : String(speakerMatch?.speakerName || speakerName || '').trim();
   const cleanPresetHint = String(presetHint || '').trim();
   const cleanCapabilityHint = String(capabilityHint || '').trim();
   if (!clean && !cleanFormatted) return '';
@@ -279,8 +293,12 @@ export function buildVoiceTurnPrompt(
   }
   const contextLine = contextTags.length > 0 ? `（${contextTags.join('，')}）` : '';
   const prefix = [basePrefix, frontDeskHint, ambientHint, cleanCapabilityHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
+  const voiceprintHint = describeVoiceprintTurn(speakerMatch);
+  if (voiceprintHint) {
+    return `${prefix}\n（${voiceprintHint}）\n\n用户语音：\n${isMultiSpeaker ? cleanFormatted : clean}`;
+  }
   if (isMultiSpeaker) {
-    const primaryHint = cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
+    const primaryHint = !speakerMatch && cleanSpeaker ? `(主说话人：${cleanSpeaker})` : '';
     return `${prefix}\n（注：本段语音检测到 ${count} 位说话人${primaryHint}，请结合语义区分主对话者与背景/旁人话语）\n\n用户语音：\n${cleanFormatted}`;
   }
   if (cleanSpeaker) {

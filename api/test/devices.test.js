@@ -1354,6 +1354,46 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
   }
 });
 
+test('sanitizeDeviceDiagnostics preserves bounded voiceprint detail without carrying over text or unknown fields', () => {
+  const { sanitizeDeviceDiagnostics } = require('../src/lib/deviceRelayProjection');
+  const trusted = {
+    name: 'Incorrect dominant name', at: '2026-12-29T08:05:00Z', matched: true, multiSpeaker: true,
+    reason: 'multi_speaker', effectiveMinScore: 0.44, minScore: 0.48, score: 0.59,
+    speakers: [
+      { name: ' Da\u0000d ', startMs: 200, endMs: 1600, durationMs: 1400, segmentsCount: 1, score: 0.64127, secret: 'must strip' },
+      { name: 'Kid', startMs: 1900, endMs: 3400, durationMs: 1500, segmentsCount: 1, score: 0.59 },
+    ],
+    segments: [
+      { startMs: 200, endMs: 1600, matched: true, speakerName: 'Dad', score: 0.64127, reason: 'matched', text: 'transcript' },
+      { startMs: 1900, endMs: 3400, matched: 'true', speakerName: 'Kid', score: 2, reason: 'invalid_reason' },
+      { startMs: -1, endMs: 900, matched: true, speakerName: 'Invalid start' },
+      { startMs: 10, endMs: 12_001, matched: true, speakerName: 'Invalid end' },
+      Object.create({ startMs: 5, endMs: 19, speakerName: 'Inherited speaker' }),
+      JSON.parse('{"startMs":3500,"endMs":4000,"matched":false,"__proto__":{"polluted":true}}'),
+    ],
+  };
+  const projected = sanitizeDeviceDiagnostics({ lastDiagnostics: {
+    lastSpeaker: trusted, recentSpeakers: [null, { ...trusted, at: 'invalid' }, ...Array(9).fill(trusted)],
+  } }).lastDiagnostics;
+  assert.equal(projected.lastSpeaker.name, '');
+  assert.equal(projected.lastSpeaker.multiSpeaker, true);
+  assert.equal(projected.lastSpeaker.reason, 'multi_speaker');
+  assert.equal(projected.lastSpeaker.effectiveMinScore, 0.44);
+  assert.deepEqual(projected.lastSpeaker.speakers[0], {
+    name: 'Da d', startMs: 200, endMs: 1600, durationMs: 1400, segmentsCount: 1, score: 0.6413,
+  });
+  assert.deepEqual(projected.lastSpeaker.segments[0], {
+    startMs: 200, endMs: 1600, durationMs: 1400, matched: true, speakerName: 'Dad', score: 0.6413, reason: 'matched',
+  });
+  assert.equal(projected.lastSpeaker.segments[1].score, null);
+  assert.equal(projected.lastSpeaker.segments[1].matched, false);
+  assert.equal(projected.lastSpeaker.segments[1].speakerName, '');
+  assert.equal(projected.lastSpeaker.segments.length, 3);
+  assert.equal(projected.recentSpeakers.length, 8);
+  assert.deepEqual(projected.recentSpeakers[0], projected.lastSpeaker);
+  assert.doesNotMatch(JSON.stringify(projected), /must strip|transcript|Inherited|__proto__|polluted|invalid_reason/);
+});
+
 test('sanitizeDeviceDiagnostics preserves structured non-clobbering lastSttError, lastTtsError, and lastTurnError alongside lastError', async () => {
   const { sanitizeDeviceDiagnostics } = require('../src/lib/deviceRelayProjection');
   const now = Date.parse('2026-12-28T05:00:00.000Z');

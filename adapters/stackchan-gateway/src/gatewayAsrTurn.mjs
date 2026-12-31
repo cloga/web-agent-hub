@@ -6,7 +6,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
-import { createAsrDecisionTrace, createUtteranceAudioPrep } from './asrTurnDiagnostics.mjs';
+import { createAsrDecisionTrace, createUtteranceAudioPrep, prepareTurnVoiceprint, recordSpeakerDiagnostics } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
@@ -95,49 +95,22 @@ export function createGatewayAsrTurnHandler({
       const wantVoiceprint = hasEnrolledSpeakerProfiles(speakerProfiles)
         && (typeof speakerProfiles?.getGatePolicy !== 'function' || speakerProfiles.getGatePolicy() !== 'off');
       let wav = null;
-      let contentType = 'audio/wav';
       if (!asrSession) {
         const built = await ensureUplinkWav();
         wav = built?.wav || Buffer.alloc(0);
         wavLen = wav.length;
-        contentType = built?.contentType || 'audio/wav';
         if (wav.length === 0) return { aborted: false, failed: false, transcript: '', sttResult: null, sttMs: 0, wavLen: 0, uplinkWav: wav, ensureUplinkWav, speakerMatch: null, asrTurnSummary: null };
       }
 
       const sttStart = Date.now();
       let streamErr = null;
-      const runVoiceprintPipeline = async () => {
-        if (!wantVoiceprint) return null;
-        const maxVpChunks = Math.max(1, Math.ceil(6000 / Math.max(10, Number(device?.audioFrameDurationMs) || 60)));
-        const maxVpBytes = Math.max(8000, Math.min(48000, Math.floor(Number(device?.audioSampleRate) || 16000))) * Math.max(1, Math.min(2, Math.floor(Number(device?.audioChannels) || 1))) * 12;
-        const useCappedVp = Boolean(asrSession) && ((device?.audioFormat === 'opus' && rawChunks.length > maxVpChunks) || (device?.audioFormat !== 'opus' && rawChunkBytes > maxVpBytes));
-        const vpBuilt = useCappedVp
-          ? await prepareUplinkWav(device?.audioFormat === 'opus' ? rawChunks.slice(0, maxVpChunks) : rawChunks, device, {
-            codec: audioCodec, logger,
-            preprocessPcm16: (pcm, opts) => audioFrontend.processUtterancePcm16(pcm.subarray(0, maxVpBytes), opts).pcm,
-          })
-          : (prep.built || await ensureUplinkWav());
-        const vpWav = vpBuilt?.wav;
-        if (!vpWav || vpWav.length === 0) return null;
-        if (!wav && !useCappedVp) { wav = vpWav; contentType = vpBuilt?.contentType || 'audio/wav'; }
-        return speakerProfiles.identify(vpWav, { stickyKey: device?.id || '' });
-      };
-      const [streamRes, idRes] = await Promise.all([
-        asrSession ? asrSession.finish({ signal: abortController.signal }).catch((err) => { streamErr = err; return null; }) : Promise.resolve(null),
-        runVoiceprintPipeline().catch(() => null),
-      ]);
-      if (idRes && typeof idRes === 'object' && idRes.reason !== 'gate_off' && idRes.reason !== 'no_profiles') {
-        const vpInfo = typeof speakerProfiles?.getInfo === 'function' ? speakerProfiles.getInfo() : null;
-        lastDiagnostics.lastSpeaker = {
-          name: idRes.speakerName || '',
-          score: Number.isFinite(idRes.score) ? Math.round(idRes.score * 1000) / 1000 : null,
-          minScore: Number.isFinite(idRes.minScore) ? idRes.minScore : (Number.isFinite(vpInfo?.minScore) ? vpInfo.minScore : null),
-          matched: Boolean(idRes.matched),
-          shouldDrop: Boolean(idRes.shouldDrop),
-          gatePolicy: idRes.gatePolicy || vpInfo?.gatePolicy || (typeof speakerProfiles?.getGatePolicy === 'function' ? speakerProfiles.getGatePolicy() : '') || '',
-          at: new Date().toISOString(),
-        };
-      }
+      const voiceprint = wantVoiceprint ? prepareTurnVoiceprint({
+        streaming: Boolean(asrSession), rawChunks, rawChunkBytes, device, prep, codec: audioCodec, audioFrontend,
+        speakerProfiles, signal: abortController.signal, logger,
+      }) : null;
+      const streamRes = asrSession
+        ? await asrSession.finish({ signal: abortController.signal }).catch((err) => { streamErr = err; return null; })
+        : null;
       lastStreamRes = streamRes;
       if (asrSession) {
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: 0, ...streamRes?.metrics });
@@ -172,9 +145,8 @@ export function createGatewayAsrTurnHandler({
         prep.recordCapture();
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, prep.denoise);
         wav = targetWav;
-        contentType = built?.contentType || 'audio/wav';
         return speechProvider.transcribe(targetWav, {
-          contentType,
+          contentType: built?.contentType || 'audio/wav',
           ...(providerOverride ? { provider: providerOverride } : {}),
         });
       };
@@ -230,6 +202,9 @@ export function createGatewayAsrTurnHandler({
         speechProvider?.recordAsrSuccess?.(succeededProvider);
       }
       const sttMs = Date.now() - sttStart;
+      const identify = await voiceprint;
+      const idRes = identify ? await identify(sttResult) : null;
+      recordSpeakerDiagnostics(lastDiagnostics, idRes, speakerProfiles);
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
         vadMethod, denoise,
@@ -614,7 +589,8 @@ export function createGatewayAsrTurnHandler({
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          speakerMatch: speakerMatch?.multiSpeaker ? null : speakerMatch,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });
@@ -685,7 +661,7 @@ export function createGatewayAsrTurnHandler({
         turnOpts: {
           prompt: buildVoiceTurnPrompt(transcript, {
             enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '',
-            speakerName: speakerMatch?.speakerName || '', presetHint: combinedPresetHint, compact: useCompactPrompt,
+            speakerMatch, hasEarlierAudio: Boolean(savedPrefix), presetHint: combinedPresetHint, compact: useCompactPrompt,
             capabilityHint: buildGatewayCapabilityHint({ smartHomeEnabled: Boolean(homeAssistant?.isEnabled?.()), neteaseEnabled: Boolean(neteaseMusic?.isEnabled?.()), neteaseLoggedIn: Boolean(neteaseMusic?.getAuthStatus?.()?.loggedIn) }),
             readonlyFrontDesk: true, ambientSilent: true, listenState: entryListenState, peakRmsDb,
           }),

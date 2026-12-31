@@ -129,6 +129,7 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
   const recentFiltered = [];
   const traces = [];
   const warnings = [];
+  const spoken = [];
   const recordFiltered = (entry) => {
     recentFiltered.unshift(entry);
     if (recentFiltered.length > 15) recentFiltered.length = 15;
@@ -142,10 +143,16 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
 
   let nextIdentify = null;
   let nextTranscript = '';
+  let identifiedAudio;
+  let identifiedOptions;
   const speakerProfiles = {
     getInfo: () => ({ backend: 'stub', minScore: 0.78, gatePolicy: 'enrolled_only', profileCount: 1 }),
     getGatePolicy: () => 'enrolled_only',
-    identify: async () => nextIdentify,
+    identify: async (audio, options) => {
+      identifiedAudio = audio;
+      identifiedOptions = options;
+      return nextIdentify;
+    },
   };
   const speechProvider = {
     configured: true,
@@ -192,7 +199,10 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
     audioFocus: {},
     visionBuffer: { sampleFrames: () => [] },
     resolveTargetSession: async () => ({ ok: false, error: 'no_session' }),
-    speakToDevice: async () => ({ spokenSentences: 0, sentPackets: 0, ttsErrors: 0 }),
+    speakToDevice: async (_device, text) => {
+      spoken.push(text);
+      return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+    },
     recordFiltered,
     lastDiagnostics,
     telemetry,
@@ -247,6 +257,34 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
   assert.equal(recentFiltered[0].reason, 'background_noise');
   assert.equal(recentFiltered[0].transcriptPreview, 'a.');
 
+  const utterances = [{ startMs: 200, endMs: 2700, text: 'not in diagnostics' }, { startMs: 8700, endMs: 11_700, text: 'neither is this' }];
+  const multiSegments = [
+    { startMs: 200, endMs: 2700, durationMs: 2500, matched: true, speakerName: 'Owner', score: 0.64, reason: 'matched', text: utterances[0].text },
+    { startMs: 8700, endMs: 11_700, durationMs: 3000, matched: true, speakerName: 'Guest', score: 0.59, reason: 'matched' },
+  ];
+  nextIdentify = {
+    matched: true, multiSpeaker: true, score: 0.59, minScore: 0.48, effectiveMinScore: 0.44, reason: 'multi_speaker',
+    speakers: multiSegments.map((s) => ({ name: s.speakerName, score: s.score, startMs: s.startMs, endMs: s.endMs, durationMs: s.durationMs, segmentsCount: 1 })),
+    segments: multiSegments,
+  };
+  const longDevice = makeDevice();
+  longDevice.audioChunks = [Buffer.alloc(13_000 * 32, 1)];
+  longDevice.asrSession = { backend: 'azure', finish: async () => ({ ok: true, text: '请继续对话', utterances }) };
+  await handleListenStop(longDevice, { vadReason: 'silence' });
+  assert.equal(identifiedAudio.length, 12_000 * 32 + 44);
+  assert.deepEqual(identifiedOptions.utterances, utterances);
+  assert.equal(lastDiagnostics.lastSpeaker.multiSpeaker, true);
+  assert.equal(lastDiagnostics.lastSpeaker.reason, 'multi_speaker');
+  assert.deepEqual(lastDiagnostics.lastSpeaker.speakers.map((s) => s.name), ['Owner', 'Guest']);
+  assert.deepEqual(lastDiagnostics.lastSpeaker.segments.map((s) => s.startMs), [200, 8700]);
+  assert.doesNotMatch(JSON.stringify(lastDiagnostics.recentSpeakers), /not in diagnostics|请继续对话/);
+
+  nextTranscript = '重启自己';
+  const rebootDevice = makeDevice();
+  await handleListenStop(rebootDevice, { vadReason: 'silence' });
+  assert.match(spoken.at(-1), /只有已登记的家人才能语音重启/);
+  assert.ok(!rebootDevice.pendingReboot);
+
   for (const [ms, text, suspected] of [[3500, '你再给我。', true], [1999, '', false], [2000, '', true], [2500, '开门然后关灯', false]]) {
     nextTranscript = text;
     nextIdentify = { matched: false, shouldDrop: true, reason: 'ambiguous_speaker', secondBestScore: 0.475, margin: 0.03 };
@@ -259,6 +297,9 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
     assert.equal(trace.audio.vadReason, 'silence');
     if (text) assert.equal(trace.speaker.margin, 0.03);
   }
+  for (let i = 0; i < 4; i++) await handleListenStop(makeDevice(), { vadReason: 'silence' });
+  assert.equal(lastDiagnostics.recentSpeakers.length, 8);
+  assert.equal(lastDiagnostics.recentSpeakers[0], lastDiagnostics.lastSpeaker);
   assert.equal(telemetry.suspectedTruncations, 2);
   assert.equal(warnings.filter((line) => line.includes('suspected_truncation')).length, 2);
   assert.ok(warnings.every((line) => !line.includes('你再给我')));
