@@ -193,7 +193,7 @@ export function buildAsrHealthSnapshot(status, gateway) {
   };
 }
 
-const ASYNC_COMMANDS = new Set(['capture_photo', 'speak']);
+const ASYNC_COMMANDS = new Set(['capture_photo', 'tv_capture_screen', 'speak']);
 
 function capturePhotoCoalesceKey(payload) {
   const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
@@ -332,13 +332,14 @@ export function createHubDeviceSync({
       runPromise = executeCommand(cmd);
     }
 
+    const scope = action === 'tv_capture_screen' ? { sessionId: cmd?.payload?.sessionId } : {};
     void runPromise.then(
       (result) => {
         if (commandId) {
           inFlightCommandIds.delete(commandId);
         }
         if (stopped || !commandId) return;
-        enqueueCommandResult(commandId, action, result);
+        enqueueCommandResult(commandId, action, { ...result, ...scope });
         if (allowFollowup) scheduleFollowupFlush();
       },
       (err) => {
@@ -346,7 +347,7 @@ export function createHubDeviceSync({
           inFlightCommandIds.delete(commandId);
         }
         if (stopped || !commandId) return;
-        enqueueCommandResult(commandId, action, { ok: false, error: err?.message || String(err) });
+        enqueueCommandResult(commandId, action, { ok: false, error: err?.message || String(err), ...scope });
         if (allowFollowup) scheduleFollowupFlush();
       },
     );

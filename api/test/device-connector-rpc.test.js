@@ -1,10 +1,11 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { test } = require('node:test');
+const { describe, test } = require('node:test');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { recordDeviceHeartbeat } = require('../src/lib/deviceRegistry');
+const { handleDownloadAttachment, handleUploadTvAttachment } = require('../src/functions/attachments');
 const {
   handleGetDevices,
   handlePostDeviceCommand,
@@ -515,6 +516,96 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   }));
   assert.equal(playRes.status, 200);
   assert.equal(playRes.jsonBody.result.uri, 'spotify://track/123');
+});
+
+describe('TV screen and remote connector RPCs', () => {
+  test('TV capture grant, upload, receipt and downloads are restricted to the originating session', async (t) => {
+    const store = setupEnv(t);
+    const sessionId = 's_tv_private';
+    const deviceId = 'stackchan-dell-7400';
+    const host = { 'x-hub-host-token': 'host-token-connectors', 'x-hub-host-id': 'work-host' };
+    const gateway = { 'x-hub-host-token': 'sc-token', 'x-hub-host-id': deviceId };
+    const frame = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
+    for (const sid of [sessionId, 's_same_owner']) {
+      await store.createSession({ sessionId: sid, hostId: 'work-host', memberId: 'family1' });
+    }
+    await recordDeviceHeartbeat(store, { hostId: deviceId, body: { deviceId, kind: 'stackchan', role: 'relay' } });
+    const upload = (sid) => handleUploadTvAttachment(makeRequest({
+      method: 'POST', headers: gateway, params: { sessionId: sid },
+      body: { filename: 'tv-screen.jpg', mime: 'image/jpeg', dataBase64: frame.toString('base64') },
+    }));
+    const dispatch = (payload, headers = host) => handlePostDeviceCommand(makeRequest({
+      method: 'POST', headers, params: { deviceId }, body: { action: 'tv_capture_screen', sessionId, payload },
+    }));
+    assert.equal((await upload(sessionId)).status, 403);
+    assert.equal((await dispatch({ sessionId: 's_same_owner' })).status, 403);
+    assert.equal((await dispatch({}, { cookie: cookieFor('kid1') })).status, 403);
+    assert.equal((await dispatch({ entity_picture: '/api/camera_proxy/camera.tv' })).status, 400);
+    const dispatched = await dispatch({ adbEntityId: 'media_player.living_room' });
+    assert.equal(dispatched.status, 202);
+    assert.deepEqual(dispatched.jsonBody.command.payload, { sessionId, adbEntityId: 'media_player.living_room' });
+    assert.equal((await upload('s_same_owner')).status, 403);
+    const uploaded = await upload(sessionId);
+    assert.equal(uploaded.status, 201);
+    assert.match(uploaded.jsonBody.attachmentId, /^tv_/);
+    const { commandId } = dispatched.jsonBody.command;
+    const read = (sid, headers = host) => handleGetDeviceCommandResult(makeRequest({
+      headers, params: { deviceId, commandId }, url: `https://hub.example.test/api/devices/${deviceId}/commands/${commandId}?sessionId=${sid}`,
+    }));
+    await recordDeviceHeartbeat(store, {
+      hostId: deviceId,
+      body: { deviceId, kind: 'stackchan', commandResults: [{
+        commandId, action: 'tv_capture_screen', ok: true, sessionId, route: 'ha_androidtv',
+        entityId: 'media_player.living_room', frameCount: 1, attachments: [uploaded.jsonBody], token: 'not-projectable',
+      }] },
+    });
+    assert.equal((await read('s_same_owner')).status, 403);
+    assert.equal((await read(sessionId, { cookie: cookieFor('kid1') })).status, 403);
+    const receipt = await read(sessionId);
+    assert.equal(receipt.status, 200);
+    assert.equal(receipt.jsonBody.result.route, 'ha_androidtv');
+    assert.equal(receipt.jsonBody.result.attachments[0].attachmentId, uploaded.jsonBody.attachmentId);
+    assert.equal(receipt.jsonBody.result.token, undefined);
+
+    store.getAttachmentDownloadSas = () => { throw new Error('TV attachment must not issue a SAS'); };
+    const download = (headers) => handleDownloadAttachment({
+      ...makeRequest({ headers, params: { memberId: 'family1', attachmentId: uploaded.jsonBody.attachmentId } }),
+      query: new URLSearchParams({ redirect: '1' }),
+    });
+    assert.equal((await download(gateway)).status, 403);
+    assert.equal((await download({ cookie: cookieFor('kid1') })).status, 403);
+    assert.deepEqual((await download({ cookie: cookieFor('family1') })).body, frame);
+    const image = await download(host);
+    assert.deepEqual(image.body, frame);
+    assert.equal(image.headers['Cache-Control'], 'private, no-store');
+  });
+
+  test('TV remote RPC rejects raw commands and invalid repetitions and preserves its acknowledged route', async (t) => {
+    const store = setupEnv(t);
+    const deviceId = 'stackchan-dell-7400';
+    await recordDeviceHeartbeat(store, { hostId: deviceId, body: { deviceId, kind: 'stackchan' } });
+    const headers = { cookie: cookieFor('family1') };
+    const dispatch = (payload) => handlePostDeviceCommand(makeRequest({
+      method: 'POST', headers, params: { deviceId }, body: { action: 'tv_remote_control', payload },
+    }));
+    for (const payload of [{ action: 'up', command: 'anything' }, { action: 'up', repeat: 6 },
+      { action: 'up', repeat: '2' }, { action: 'home', repeat: 2 }, { action: 'up; reboot' }]) {
+      assert.equal((await dispatch(payload)).status, 400);
+    }
+    const response = await dispatch({ action: 'volume_down', repeat: 5 });
+    assert.equal(response.status, 202);
+    assert.deepEqual(response.jsonBody.command.payload, { action: 'volume_down', repeat: 5 });
+    const { commandId } = response.jsonBody.command;
+    await recordDeviceHeartbeat(store, { hostId: deviceId, body: { deviceId, commandResults: [{
+      commandId, action: 'tv_remote_control', ok: true, remoteAction: 'volume_down', route: 'xiaomi_home',
+      entityId: 'button.xiaomi_cn_mitv_living_press_volume_down_a_7_11', repeat: 5,
+    }] } });
+    const receipt = await handleGetDeviceCommandResult(makeRequest({ headers, params: { deviceId, commandId } }));
+    assert.equal(receipt.status, 200);
+    assert.equal(receipt.jsonBody.result.action, 'tv_remote_control');
+    assert.equal(receipt.jsonBody.result.remoteAction, 'volume_down');
+    assert.equal(receipt.jsonBody.result.route, 'xiaomi_home');
+  });
 });
 
 test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and sanitizes results', async (t) => {

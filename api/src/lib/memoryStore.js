@@ -1278,15 +1278,16 @@ class MemoryStore {
     return this.blobs.get(blobKey) || null;
   }
 
-  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '' }) {
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '' }) {
     const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
-    const id = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const id = `${sessionScope ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
     const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
     const safeName = String(filename || id).slice(0, 120);
     const safeRelPath = sanitizeRelativePath(relativePath);
     this.blobs.set(blobKey, {
       blobKey,
       memberId,
+      ...(sessionScope ? { sessionScope: sanitizeId(sessionScope) } : {}),
       filename: safeName,
       relativePath: safeRelPath,
       mime: safeMime,

@@ -2428,10 +2428,10 @@ class AzureStorageStore {
     }
   }
 
-  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '' }) {
+  async saveAttachment({ memberId, filename, mime, buffer, relativePath = '', sessionScope = '' }) {
     await this._ensureInit();
     const { mime: safeMime, ext } = validateAttachmentBuffer(buffer, mime, filename);
-    const id = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
+    const id = `${sessionScope ? 'tv_' : ''}${crypto.randomBytes(12).toString('hex')}.${ext}`;
     const blobKey = `attachments/${sanitizeId(memberId)}/${id}`;
     const safeName = String(filename || id).slice(0, 120);
     const safeRelPath = sanitizeRelativePath(relativePath);
@@ -2439,10 +2439,9 @@ class AzureStorageStore {
     const metadata = {
       memberId: sanitizeId(memberId),
       filename: Buffer.from(safeName, 'utf8').toString('base64'),
+      ...(safeRelPath ? { relativepath: Buffer.from(safeRelPath, 'utf8').toString('base64') } : {}),
+      ...(sessionScope ? { sessionscope: sanitizeId(sessionScope) } : {}),
     };
-    if (safeRelPath) {
-      metadata.relativepath = Buffer.from(safeRelPath, 'utf8').toString('base64');
-    }
     await client.uploadData(buffer, {
       blobHTTPHeaders: { blobContentType: safeMime },
       metadata,
@@ -2521,7 +2520,7 @@ class AzureStorageStore {
   }
 
   async getAttachmentDownloadSas(memberId, attachmentId, { usePublicBaseUrl = true } = {}) {
-    if (!this.storageCredential) return null;
+    if (!this.storageCredential || sanitizeId(attachmentId).startsWith('tv_')) return null;
     await this._ensureInit();
     const safeId = sanitizeId(attachmentId);
     const blobKey = `attachments/${sanitizeId(memberId)}/${safeId}`;
@@ -2574,6 +2573,7 @@ class AzureStorageStore {
       return {
         blobKey,
         memberId,
+        ...(props.metadata?.sessionscope ? { sessionScope: props.metadata.sessionscope } : {}),
         filename,
         mime: props.contentType || 'application/octet-stream',
         size: buffer.length,

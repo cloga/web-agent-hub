@@ -218,7 +218,22 @@ async function handlePresignAttachment(request) {
   }
 }
 
-async function handleUploadAttachment(request) {
+async function findCaptureUploadMember(store, hostAuth, session) {
+  if (!session || session.archivedAt || typeof store.getDeviceRegistry !== 'function') return '';
+  const devices = (await store.getDeviceRegistry().catch(() => null))?.value?.devices;
+  if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return '';
+  const now = Date.now();
+  for (const rec of Object.values(devices)) {
+    if (rec?.hostId !== hostAuth.hostId) continue;
+    const grant = sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
+    if (grant && grant.sessionId === session.sessionId && (!session.memberId || grant.memberId === session.memberId)) {
+      return grant.memberId;
+    }
+  }
+  return '';
+}
+
+async function uploadAttachment(request, sessionScoped) {
   const store = getStore();
   const hostAuth = await authenticateHostRequestAsync(request, store);
   const member = hostAuth ? null : authenticateMemberRequest(request);
@@ -241,39 +256,28 @@ async function handleUploadAttachment(request) {
   let targetMemberId = hostAuth
     ? sanitizeId(parsed.memberId)
     : member.memberId;
-  if (hostAuth && !targetMemberId) {
+  let sessionScope = '';
+  if (sessionScoped) {
+    sessionScope = sanitizeId(request.params?.sessionId);
+    const session = sessionScope ? await store.getSession(sessionScope) : null;
+    targetMemberId = hostAuth && session?.memberId ? await findCaptureUploadMember(store, hostAuth, session) : '';
+    if (!targetMemberId || parsed.memberId || parsed.sessionId) {
+      return { status: 403, jsonBody: { error: 'TV attachments require a session capture grant.' } };
+    }
+  } else if (hostAuth && !targetMemberId) {
     const paramSessionId = sanitizeId(request.params?.sessionId);
     if (paramSessionId) {
       const session = await store.getSession(paramSessionId);
       const deviceAuth = session ? await authorizeDeviceGatewaySessionAccess(store, hostAuth, session) : null;
       if (deviceAuth) {
         targetMemberId = deviceAuth.member.memberId;
-      } else if (session && !session.archivedAt && typeof store.getDeviceRegistry === 'function') {
-        const reg = await store.getDeviceRegistry().catch(() => null);
-        const devices = reg?.value?.devices;
-        const now = Date.now();
-        let grantedMemberId = '';
-        if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
-          for (const rec of Object.values(devices)) {
-            if (!rec || rec.hostId !== hostAuth.hostId) continue;
-            const grant = sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
-            if (grant && grant.sessionId === paramSessionId && (!session.memberId || grant.memberId === session.memberId)) {
-              grantedMemberId = grant.memberId;
-              break;
-            }
-          }
-        }
-        if (grantedMemberId) {
-          targetMemberId = grantedMemberId;
-        } else {
-          const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session);
+      } else {
+        targetMemberId = await findCaptureUploadMember(store, hostAuth, session);
+        if (!targetMemberId) {
+          const archivedFollow = session ? await resolveDeviceGatewayArchivedPhase(store, hostAuth, session) : null;
           if (archivedFollow) return archivedFollow;
           return { status: 403, jsonBody: { error: 'Forbidden' } };
         }
-      } else {
-        const archivedFollow = session ? await resolveDeviceGatewayArchivedPhase(store, hostAuth, session) : null;
-        if (archivedFollow) return archivedFollow;
-        return { status: 403, jsonBody: { error: 'Forbidden' } };
       }
     }
   }
@@ -284,6 +288,10 @@ async function handleUploadAttachment(request) {
   if (!resolvedBody.ok) {
     return { status: resolvedBody.status, jsonBody: resolvedBody.jsonBody };
   }
+  if (sessionScope && (resolvedBody.buffer.length > 2 * 1024 * 1024
+    || !['image/png', 'image/jpeg', 'image/webp'].includes(parsed.mime))) {
+    return { status: 400, jsonBody: { error: 'TV attachments must be PNG, JPEG or WebP images no larger than 2 MiB.' } };
+  }
 
   try {
     const saved = await store.saveAttachment({
@@ -292,6 +300,7 @@ async function handleUploadAttachment(request) {
       mime: parsed.mime || 'application/octet-stream',
       relativePath: parsed.relativePath || '',
       buffer: resolvedBody.buffer,
+      ...(sessionScope ? { sessionScope } : {}),
     });
     return {
       status: 201,
@@ -305,6 +314,9 @@ async function handleUploadAttachment(request) {
     return { status: 400, jsonBody: { error: err.message || 'Attachment rejected.' } };
   }
 }
+
+const handleUploadAttachment = (request) => uploadAttachment(request, false);
+const handleUploadTvAttachment = (request) => uploadAttachment(request, true);
 
 async function handleDownloadAttachment(request) {
   const targetMemberId = sanitizeId(request.params && request.params.memberId);
@@ -323,7 +335,8 @@ async function handleDownloadAttachment(request) {
   const queryRedirect = request.query && typeof request.query.get === 'function'
     ? request.query.get('redirect')
     : request.query && request.query.redirect;
-  const allowRedirect = queryRedirect === '1' || queryRedirect === 'true';
+  const scoped = attachmentId.startsWith('tv_');
+  const allowRedirect = !scoped && (queryRedirect === '1' || queryRedirect === 'true');
   if (allowRedirect && typeof store.getAttachmentDownloadSas === 'function') {
     // Only rewrite Blob origin (e.g. https://files.example.com) for browser downloads;
     // host adapters fetch directly from Azure Blob without depending on Cloudflare/local DNS.
@@ -345,6 +358,13 @@ async function handleDownloadAttachment(request) {
   if (!found) {
     return { status: 404, jsonBody: { error: 'Attachment not found.' } };
   }
+  if (scoped) {
+    const session = found.sessionScope ? await store.getSession(found.sessionScope) : null;
+    if (!session || session.archivedAt || session.memberId !== targetMemberId
+      || (hostAuth ? session.hostId !== hostAuth.hostId : member.memberId !== targetMemberId)) {
+      return { status: 403, jsonBody: { error: 'Forbidden' } };
+    }
+  }
 
   const disposition = buildContentDisposition(found.filename, found.mime, attachmentId);
 
@@ -354,7 +374,7 @@ async function handleDownloadAttachment(request) {
       'Content-Type': found.mime,
       'Content-Disposition': disposition,
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'private, max-age=3600',
+      'Cache-Control': scoped ? 'private, no-store' : 'private, max-age=3600',
     },
     body: found.buffer,
   };
@@ -388,6 +408,13 @@ app.http('sessionAttachmentsUpload', {
   handler: handleUploadAttachment,
 });
 
+app.http('sessionTvAttachmentsUpload', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'sessions/{sessionId}/tv-attachments',
+  handler: handleUploadTvAttachment,
+});
+
 app.http('attachmentsDownload', {
   methods: ['GET'],
   authLevel: 'anonymous',
@@ -395,4 +422,4 @@ app.http('attachmentsDownload', {
   handler: handleDownloadAttachment,
 });
 
-module.exports = { handlePresignAttachment, handleUploadAttachment, handleDownloadAttachment };
+module.exports = { handlePresignAttachment, handleUploadAttachment, handleUploadTvAttachment, handleDownloadAttachment };

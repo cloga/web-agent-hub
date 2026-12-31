@@ -3945,7 +3945,9 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'smart_home_control',
         'smart_home_list',
         'stop_task',
+        'tv_capture_screen',
         'tv_play_video',
+        'tv_remote_control',
         'verify_task',
       ],
     );

@@ -11,7 +11,7 @@ function photo(attachmentId, fields = {}) {
 
 async function runPhotoTurn(t, {
   adapterType = 'copilot-cli', deviceId = 'camera', relayOnly = false, receipts = [],
-  explicit = [], inputAttachments = [], voice = false,
+  explicit = [], inputAttachments = [], voice = false, tv = false,
 } = {}) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-photo-echo-'));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
@@ -38,12 +38,18 @@ async function runPhotoTurn(t, {
     runner: {
       async runTurn(opts) {
         runs += 1;
-        const tool = opts.hubTools.find(({ name }) => name === 'device_take_photo');
+        const tool = opts.hubTools.find(({ name }) => name === (tv ? 'tv_capture_screen' : 'device_take_photo'));
         assert.equal(Boolean(tool), !relayOnly);
         for (let i = 0; i < receipts.length; i += 1) {
           const lifecycle = { id: `photo_${i}`, name: tool.name };
           opts.onTool(tool.name, { ...lifecycle, phase: 'start' });
-          assert.equal((await tool.execute({ deviceId, maxFrames: 3 })).ok, true);
+          const result = await tool.execute(tv ? { deviceId, analyzeIfNeeded: false } : { deviceId, maxFrames: 3 });
+          assert.equal(result.ok, true);
+          if (tv) {
+            assert.ok(path.relative(workspace, result.localPath).startsWith(`.hub-uploads${path.sep}`));
+            assert.deepEqual(fs.readFileSync(result.localPath), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+            assert.match(result.hint, /缓存/);
+          }
           opts.onTool(tool.name, { ...lifecycle, phase: 'finish', status: 'completed' });
         }
         return { text: '', attachments: explicit };
@@ -53,8 +59,12 @@ async function runPhotoTurn(t, {
   t.after(() => bridge.stop());
   const hubApiRequest = bridge._hubApiRequest.bind(bridge);
   bridge._hubApiRequest = async (method, url, body, opts) => {
+    if (tv && method === 'GET' && url.startsWith('/api/devices?')) {
+      return { ok: true, data: { ok: true, devices: [{ deviceId, online: true, supportedCommands: ['tv_capture_screen'] }] } };
+    }
     if (method === 'POST' && url === `/api/devices/${deviceId}/command`) {
-      assert.deepEqual(body, { sessionId: 's_current', action: 'capture_photo', payload: { sessionId: 's_current', uploadToHub: true, maxFrames: 3, sourceMode: 'auto' } });
+      assert.deepEqual(body, tv ? { sessionId: 's_current', action: 'tv_capture_screen', payload: {} }
+        : { sessionId: 's_current', action: 'capture_photo', payload: { sessionId: 's_current', uploadToHub: true, maxFrames: 3, sourceMode: 'auto' } });
       captures += 1;
       return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: `cmd_${captures}` } } };
     }
@@ -99,6 +109,18 @@ test('Web and voice photo tools attach existing images to the same assistant tur
     assert.equal(assistant[0].toolEvents, undefined, 'not a tool-only result when the runner returns no text');
     assert.deepEqual(assistant[0].attachments, [image]);
     assert.deepEqual(done.attachments, [image]);
+  }
+});
+
+test('TV images are materialized and echoed to the same read-only chat on both adapters', async (t) => {
+  const image = photo('tv_screen.jpg');
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const { persisted, done, downloaded } = await runPhotoTurn(t, {
+      adapterType, deviceId: 'stackchan', tv: true, receipts: [{ sessionId: 's_current', frameCount: 1, attachments: [image] }],
+    });
+    assert.deepEqual(persisted.find(({ role }) => role === 'assistant').attachments, [image]);
+    assert.deepEqual(done.attachments, [image]);
+    assert.deepEqual(downloaded, [image.url]);
   }
 });
 

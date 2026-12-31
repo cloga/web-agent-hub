@@ -17,6 +17,8 @@ const connectorHandlers = new Map([
   ['music_assistant_play', { method: 'musicAssistantPlay', withPayload: true }],
   ['music_assistant_control', { method: 'musicAssistantControl', withPayload: true }],
   ['tv_play_video', { method: 'tvPlayVideo', withPayload: true }],
+  ['tv_capture_screen', { method: 'tvCaptureScreen', withPayload: true }],
+  ['tv_remote_control', { method: 'tvRemoteControl', withPayload: true }],
 ]);
 
 export const CONNECTOR_COMMAND_ACTIONS = new Set(connectorHandlers.keys());
@@ -194,6 +196,18 @@ export function projectConnectorCommandResult(action, result) {
     return {
       ...(result.playerId ? { playerId: truncateText(String(result.playerId), 120) } : {}),
       ...(result.action ? { action: truncateText(String(result.action), 32) } : {}),
+    };
+  }
+  if (action === 'tv_capture_screen' || action === 'tv_remote_control') {
+    return {
+      ...Object.fromEntries(
+        ['route', 'entityId', 'code', 'hint', 'fallbackCameraHint', 'cameraFallbackHint']
+          .filter((key) => typeof result[key] === 'string' && result[key])
+          .map((key) => [key, truncateText(result[key], 240)]),
+      ),
+      ...(typeof result.action === 'string' ? { remoteAction: truncateText(result.action, 32) } : {}),
+      ...(typeof result.suspectedDrmBlank === 'boolean' ? { suspectedDrmBlank: result.suspectedDrmBlank } : {}),
+      ...(Number.isInteger(result.repeat) ? { repeat: result.repeat } : {}),
     };
   }
   if (action === 'tv_play_video') {

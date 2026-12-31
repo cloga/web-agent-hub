@@ -2,15 +2,17 @@ import { materializeAttachments } from '../attachments.mjs';
 import { readToolImageFiles } from '../tool-image-files.mjs';
 import { collectToolPhotoAttachments } from './tool-attachments.mjs';
 
-async function analyzePhoto(bridge, result, { workspaceDir, question, signal }) {
+async function analyzePhoto(bridge, result, { workspaceDir, question, signal, name }) {
   try {
     const images = await readToolImageFiles(result, workspaceDir);
     if (!images.length) throw new Error('没有可用于视觉分析的本地图片。');
     const image = images.at(-1);
     const response = await bridge._hubApiRequest('POST', '/api/capabilities/vision/analyze', {
       imageBase64: image.data.toString('base64'), mimeType: image.mediaType,
-      prompt: question || '请简要描述摄像头画面中的内容，不要猜测看不到的细节。',
-      responseFormat: 'text', maxTokens: 384, featureTag: 'device_take_photo',
+      prompt: question || (name === 'tv_capture_screen'
+        ? '请简要描述电视截图中的内容，不要猜测看不到的细节。'
+        : '请简要描述摄像头画面中的内容，不要猜测看不到的细节。'),
+      responseFormat: 'text', maxTokens: 384, featureTag: name,
     }, { timeoutMs: 12_000, signal });
     if (!response?.ok || response.data?.ok !== true || !response.data.text?.trim()) {
       throw new Error(response?.data?.code === 'VISION_NOT_CONFIGURED'
@@ -20,13 +22,53 @@ async function analyzePhoto(bridge, result, { workspaceDir, question, signal }) 
     return { ...result, visualSummary: {
       text: response.data.text, question, frameIndex: images.length - 1,
       provider: response.data.provider || '', model: response.data.model || '',
-    }, hint: '请根据 visualSummary 回答；这是最新一帧的云端视觉描述，不要声称直接看到了图片。' };
+    }, hint: `请根据 visualSummary 回答；这是${name === 'tv_capture_screen' ? '缓存电视画面' : '最新一帧'}的云端视觉描述，不要声称直接看到了图片。` };
   } catch (err) {
     const error = String(err?.message || err);
-    bridge.logger?.warn?.(`[device_take_photo] vision fallback failed: ${error}`);
+    bridge.logger?.warn?.(`[${name}] vision fallback failed: ${error}`);
     return { ...result, visionFallbackError: error,
-      hint: `拍照成功，但当前模型无法直接看图，视觉降级不可用：${error} 请勿猜测画面内容。` };
+      hint: `${name === 'tv_capture_screen' ? '已取得电视画面' : '拍照成功'}，但当前模型无法直接看图，视觉降级不可用：${error} 请勿猜测画面内容。` };
   }
+}
+
+export async function presentDeviceImages(bridge, commandResult, {
+  turnId, memberId, workspaceDir, signal, onToolAttachments, maxFrames, question, analyzeIfNeeded,
+  name = 'device_take_photo', execution = {},
+}) {
+  const { deviceId, commandId } = commandResult;
+  const attachments = collectToolPhotoAttachments([], commandResult.attachments, memberId)
+    .filter(({ attachmentId }) => name !== 'tv_capture_screen' || attachmentId.startsWith('tv_'))
+    .slice(0, maxFrames);
+  if (commandResult.frameCount === 0 || !attachments.length) {
+    return { ok: false, deviceId, commandId, frameCount: 0,
+      error: `${name === 'tv_capture_screen' ? 'TV' : 'Camera'} did not return an authorized image attachment.` };
+  }
+  if (commandResult.turnPosted !== true && commandResult.turn?.ok !== true) onToolAttachments?.(attachments);
+  let staged = [];
+  if (workspaceDir && bridge.hubUrl && bridge.hostToken) {
+    try {
+      staged = await materializeAttachments({
+        attachments, hubUrl: bridge.hubUrl, authHeaders: { 'X-Hub-Host-Token': bridge.hostToken },
+        workspaceDir, turnId: turnId || `photo_${Date.now()}`,
+        ...(typeof bridge.fetchImpl === 'function' ? { fetchImpl: bridge.fetchImpl } : {}),
+        logger: bridge.logger || console,
+      });
+    } catch (err) {
+      bridge.logger?.warn?.(`[${name}] local staging failed: ${err?.message || err}`);
+    }
+  }
+  const localPaths = staged.map((item) => item.localPath).filter(Boolean);
+  const freshness = name === 'tv_capture_screen' ? '这是 HA 缓存的电视画面，可能不是当前画面。' : '';
+  let result = { ok: true, deviceId, commandId, frameCount: attachments.length, attachments,
+    ...(commandResult.route ? { route: commandResult.route } : {}),
+    ...(commandResult.entityId ? { entityId: commandResult.entityId } : {}),
+    ...(localPaths.length ? { localPath: localPaths[0], localPaths } : {}),
+    hint: `${freshness}若收到内联图片，请直接看图回答；否则用 read_image（DSH）或 view（Copilot）检查 localPath，或依据 visualSummary 回答。` };
+  if (typeof execution.prepareImageOutput === 'function') result = await execution.prepareImageOutput(result);
+  if (analyzeIfNeeded && (execution.imageInputSupported === false || result.imageOutputError)) {
+    result = await analyzePhoto(bridge, result, { workspaceDir, question, signal, name });
+  }
+  return result;
 }
 
 export function buildDevicePhotoTool({
@@ -67,35 +109,13 @@ export function buildDevicePhotoTool({
       if (!waited.ok) return { ok: false, deviceId: dispatched.deviceId,
         commandId: dispatched.commandId, status: waited.status, error: waited.error };
       const cmdRes = waited.result || {};
-      const attachments = collectToolPhotoAttachments([], cmdRes.attachments, memberId).slice(0, maxFrames);
-      if (cmdRes.ok === false || cmdRes.frameCount === 0 || !attachments.length) {
+      if (cmdRes.ok === false) {
         return { ok: false, deviceId: dispatched.deviceId, commandId: dispatched.commandId,
           frameCount: 0, error: cmdRes.error || 'Camera did not return an authorized image attachment.' };
       }
-      if (cmdRes.turnPosted !== true && cmdRes.turn?.ok !== true) onToolAttachments?.(attachments);
-      let staged = [];
-      if (workspaceDir && bridge.hubUrl && bridge.hostToken) {
-        try {
-          staged = await materializeAttachments({
-            attachments, hubUrl: bridge.hubUrl, authHeaders: { 'X-Hub-Host-Token': bridge.hostToken },
-            workspaceDir, turnId: turnId || `photo_${Date.now()}`,
-            ...(typeof bridge.fetchImpl === 'function' ? { fetchImpl: bridge.fetchImpl } : {}),
-            logger: bridge.logger || console,
-          });
-        } catch (err) {
-          bridge.logger?.warn?.(`[device_take_photo] local staging failed: ${err?.message || err}`);
-        }
-      }
-      const localPaths = staged.map((s) => s.localPath).filter(Boolean);
-      let result = { ok: true, deviceId: dispatched.deviceId, commandId: dispatched.commandId,
-        frameCount: attachments.length, attachments,
-        ...(localPaths.length ? { localPath: localPaths[0], localPaths } : {}),
-        hint: '若收到内联图片，请直接看图回答；否则用 read_image（DSH）或 view（Copilot）检查 localPath，或依据 visualSummary 回答。' };
-      if (typeof execution.prepareImageOutput === 'function') result = await execution.prepareImageOutput(result);
-      if (analyzeIfNeeded && (execution.imageInputSupported === false || result.imageOutputError)) {
-        result = await analyzePhoto(bridge, result, { workspaceDir, question, signal });
-      }
-      return result;
+      return presentDeviceImages(bridge, { ...cmdRes, deviceId: dispatched.deviceId, commandId: dispatched.commandId }, {
+        turnId, memberId, workspaceDir, signal, onToolAttachments, maxFrames, question, analyzeIfNeeded, execution,
+      });
     },
   };
 }

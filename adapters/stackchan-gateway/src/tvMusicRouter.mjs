@@ -1,6 +1,6 @@
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 import {
-  appHomeCommand, discoverTvEntities, globalSearchCommand, MAX_TV_ENTITY_ID_LENGTH, normalizeTvEntityOverrides,
+  appHomeCommand, discoverTvEntities, findMiotTvControls, globalSearchCommand, normalizeTvEntityOverrides,
   safeAdbQuery, sendAcknowledgedAdbCommand, TV_MEDIA_ENTITY_OPTIONS,
 } from './tvPlaybackShared.mjs';
 
@@ -16,11 +16,11 @@ const YTDLP_SOURCES = new Set(['ytdlp', 'bilibili', 'youtube']);
 const ADB_KEYS = new Map([['pause', 127], ['resume', 126], ['stop', 86], ['next', 87], ['prev', 88]]);
 const DLNA_SERVICES = new Map([['pause', 'media_pause'], ['resume', 'media_play'], ['stop', 'media_stop']]);
 const MIOT_ENTITIES = [
-  ['mode', /^switch\.(xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+)_is_on_p_8_1$/],
-  ['on', /^button\.(xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+)_turn_mode_on_a_8_1$/],
-  ['off', /^button\.(xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+)_turn_mode_off_a_8_2$/],
-  ['resume', /^button\.(xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+)_play_a_3_1$/],
-  ['pause', /^button\.(xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+)_pause_a_3_2$/],
+  ['mode', 'switch', 'is_on_p_8_1'],
+  ['on', 'button', 'turn_mode_on_a_8_1'],
+  ['off', 'button', 'turn_mode_off_a_8_2'],
+  ['resume', 'button', 'play_a_3_1'],
+  ['pause', 'button', 'pause_a_3_2'],
 ];
 const URL_QUERY_RE = /^[a-z][a-z\d+.-]*:\/\//i;
 const SETUP_HINT = '请在电视开启 ADB 调试并在 Home Assistant 添加「Android Debug Bridge」；要投放音频流，请添加「DLNA Digital Media Renderer」并确认电视与 Home Assistant 在同一局域网。';
@@ -69,23 +69,6 @@ function normalizePlayIntent(body, targets) {
   return { ok: true, query, source, app, url, queryUrl, songId, pinsAdb, nativeSource, needsDlna, modeOnly, basicPlay };
 }
 
-function findMiotControls(devices) {
-  const groups = new Map();
-  for (const { entityId, state } of devices || []) {
-    if (typeof entityId !== 'string' || entityId.length > MAX_TV_ENTITY_ID_LENGTH || state === 'unavailable') continue;
-    for (const [control, pattern] of MIOT_ENTITIES) {
-      const match = pattern.exec(entityId);
-      if (!match) continue;
-      const group = groups.get(match[1]) || {};
-      group[control] = { entityId, state };
-      groups.set(match[1], group);
-      break;
-    }
-  }
-  if (groups.size > 1) return fail('发现多台小米电视，无法安全选择音箱模式实体。请仅启用目标电视的 Xiaomi Home 音箱模式和播控实体。');
-  return { ok: true, controls: groups.values().next().value || {} };
-}
-
 function describeTrack(track, fallbackName) {
   return {
     kind: 'url',
@@ -125,7 +108,11 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
 
   async function getMiotControls() {
     const listed = await homeAssistant.listDevices({ query: 'mitv', includeSensors: false, limit: 30 });
-    return listed?.ok ? findMiotControls(listed.devices) : fail(listed?.error || '无法查询 Xiaomi Home 电视实体。');
+    if (!listed?.ok) return fail(listed?.error || '无法查询 Xiaomi Home 电视实体。');
+    const { ambiguous, controls } = findMiotTvControls(listed.devices, MIOT_ENTITIES);
+    return ambiguous
+      ? fail('发现多台小米电视，无法安全选择音箱模式实体。请仅启用目标电视的 Xiaomi Home 音箱模式和播控实体。')
+      : { ok: true, controls };
   }
 
   async function prepareSpeakerMode(value) {

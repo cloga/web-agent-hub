@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isBuiltinReadTool, isToolAllowedUnderLocalEditPolicy } from './policy.mjs';
+import { isHubImageTool } from './tool-image-files.mjs';
 
 export const INTERACTIVE_WRAP_LABEL = '已到 150 秒软收尾提醒；建议尽快汇总或交接，不限制合规工具。';
 const WRAP_MS = 150_000;
@@ -29,7 +30,7 @@ export function formatHubToolError(err, fallbackCode = 'TOOL_EXECUTION_ERROR') {
 const LIVE_FOLLOWUP_STATES = new Set(['registered', 'wake_pending', 'enqueued', 'received']);
 const CLOSED_FOLLOWUP_LABELS = new Map([['cancelled', '已取消'], ['disposed', '已处置'], ['blocked', '已阻塞']]);
 const UNCONFIRMED_HANDOFF = '未确认持久交接回执；不会自动重派或重试登记。';
-const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'read_a2a_payload', 'read_memory_entries', 'get_host_telemetry', 'list_devices', 'device_get_diagnostics', 'device_take_photo', 'device_move_head', 'device_set_led', 'device_set_volume', 'werewolf_start_game', 'werewolf_get_status', 'werewolf_stop_game', 'smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video', 'request_human_decision', 'read_chief_handoff_result', 'ask_host_readonly', 'read_host_action_result', 'ask_agents', 'manage_task_followup']);
+const HUB_READ_TOOLS = new Set(['get_global_directory', 'get_task_status', 'read_session_reference', 'read_a2a_payload', 'read_memory_entries', 'get_host_telemetry', 'list_devices', 'device_get_diagnostics', 'device_take_photo', 'device_move_head', 'device_set_led', 'device_set_volume', 'werewolf_start_game', 'werewolf_get_status', 'werewolf_stop_game', 'smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control', 'request_human_decision', 'read_chief_handoff_result', 'ask_host_readonly', 'read_host_action_result', 'ask_agents', 'manage_task_followup']);
 // DSH's HOST_UNSUPPORTED can reject a remote route without identifying it; local execution may still work.
 const UNAVAILABLE_CODES = new Set(['UNKNOWN_TOOL', 'TOOL_CONTEXT_UNAVAILABLE', -32601]);
 const UNAVAILABLE_PREFLIGHT = new Set(['readonly_unsupported', 'bounded_version_unsupported']);
@@ -340,7 +341,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
           }
           const notice = takeNotice();
           if (!notice) return result;
-          if (name === 'device_take_photo' && result && typeof result === 'object') {
+          if (isHubImageTool(name) && result && typeof result === 'object') {
             return { ...result, interactiveNotice: notice };
           }
           const text = typeof result === 'string' ? result : JSON.stringify(result);

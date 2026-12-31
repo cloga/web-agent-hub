@@ -119,6 +119,8 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'smart_home_control',
   'music_control',
   'tv_play_video',
+  'tv_capture_screen',
+  'tv_remote_control',
   'request_human_decision',
   'handoff_to_chief',
   'read_chief_handoff_result',

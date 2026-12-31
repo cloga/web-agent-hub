@@ -19,6 +19,8 @@ const CONNECTOR_COMMAND_ACTIONS = new Set([
   'music_assistant_play',
   'music_assistant_control',
   'tv_play_video',
+  'tv_capture_screen',
+  'tv_remote_control',
 ]);
 
 const NETEASE_AUTH_MUTATION_ACTIONS = new Set([
@@ -55,6 +57,14 @@ const ALLOWED_TV_MODES = new Set(['auto', 'dlna', 'adb']);
 const ALLOWED_TV_APPS = new Set(['xiaomi', 'mango', 'bilibili', 'tencent', 'iqiyi', 'youku', 'youtube']);
 const ALLOWED_TV_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
 const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
+const TV_REMOTE_ACTIONS = new Set([
+  'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
+  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
+]);
+const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
+const TV_CAPTURE_PAYLOAD_KEYS = new Set(['sessionId', 'adbEntityId']);
+const TV_REMOTE_PAYLOAD_KEYS = new Set(['action', 'repeat', 'adbEntityId']);
+const TV_CONTROL_ROUTES = new Set(['ha_androidtv', 'xiaomi_home']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
@@ -373,6 +383,35 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     clean.action = maAction;
     return { ok: true, payload: clean };
   }
+  if (action === 'tv_capture_screen' || action === 'tv_remote_control') {
+    const capture = action === 'tv_capture_screen';
+    const keys = capture ? TV_CAPTURE_PAYLOAD_KEYS : TV_REMOTE_PAYLOAD_KEYS;
+    if (Object.keys(src).some((key) => !keys.has(key))) return { ok: false, error: 'Unexpected TV command parameter.' };
+    const clean = {};
+    if (src.adbEntityId !== undefined) {
+      const id = typeof src.adbEntityId === 'string' ? src.adbEntityId.trim().toLowerCase() : '';
+      if (id.length > MAX_ENTITY_ID_LEN || !SAFE_MEDIA_PLAYER_ID_RE.test(id)) {
+        return { ok: false, error: 'Invalid adbEntityId.' };
+      }
+      clean.adbEntityId = id;
+    }
+    if (capture) {
+      if (typeof src.sessionId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,120}$/.test(src.sessionId)
+        || src.sessionId !== src.sessionId.trim() || src.sessionId === '.' || src.sessionId === '..') {
+        return { ok: false, error: 'tv_capture_screen requires an authorized sessionId.' };
+      }
+      return { ok: true, payload: { ...clean, sessionId: src.sessionId } };
+    }
+    if (!TV_REMOTE_ACTIONS.has(src.action)) return { ok: false, error: 'Invalid tv_remote_control action.' };
+    if (clean.adbEntityId && src.action.startsWith('speaker_mode_')) {
+      return { ok: false, error: 'Speaker mode uses Xiaomi Home, not adbEntityId.' };
+    }
+    const repeat = src.repeat === undefined ? 1 : src.repeat;
+    if (!Number.isInteger(repeat) || repeat < 1 || repeat > 5 || (repeat !== 1 && !REPEATABLE_TV_ACTIONS.has(src.action))) {
+      return { ok: false, error: 'repeat must be an integer from 1 to 5; only direction and volume keys can repeat.' };
+    }
+    return { ok: true, payload: { ...clean, action: src.action, repeat } };
+  }
   if (action === 'tv_play_video') {
     const clean = {};
     if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
@@ -542,6 +581,16 @@ function sanitizeConnectorResultFields(action, inner) {
     out = {
       ...(inner.playerId ? { playerId: cleanText(inner.playerId, 120) } : {}),
       ...(ALLOWED_MA_CONTROL_ACTIONS.has(maAction) ? { action: maAction } : {}),
+    };
+  } else if (action === 'tv_capture_screen' || action === 'tv_remote_control') {
+    out = {
+      ...(TV_CONTROL_ROUTES.has(inner.route) ? { route: inner.route } : {}),
+      ...(inner.entityId ? { entityId: cleanText(inner.entityId, MAX_ENTITY_ID_LEN) } : {}),
+      ...(TV_REMOTE_ACTIONS.has(inner.remoteAction) ? { remoteAction: inner.remoteAction } : {}),
+      ...(Number.isInteger(inner.repeat) && inner.repeat >= 1 && inner.repeat <= 5 ? { repeat: inner.repeat } : {}),
+      ...(typeof inner.suspectedDrmBlank === 'boolean' ? { suspectedDrmBlank: inner.suspectedDrmBlank } : {}),
+      ...Object.fromEntries(['code', 'hint', 'fallbackCameraHint', 'cameraFallbackHint']
+        .filter((key) => typeof inner[key] === 'string').map((key) => [key, cleanText(inner[key], 240)])),
     };
   } else if (action === 'tv_play_video') {
     const route = cleanText(inner.route, 16).toLowerCase();

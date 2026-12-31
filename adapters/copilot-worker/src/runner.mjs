@@ -22,6 +22,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
+import { isHubImageTool } from '../../shared/tool-image-files.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
 import { createWorkflowRunTracker, executeWorkflowResume } from '../../shared/workflow.mjs';
 import fs from 'node:fs';
@@ -2292,7 +2293,7 @@ export function createCopilotRunner({
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, async (args) => {
           ctx.signal?.throwIfAborted();
           ctx.onToolInvocation?.();
-          if (spec.name === 'device_take_photo') {
+          if (isHubImageTool(spec.name)) {
             let imageInputSupported;
             if (typeof client.listModels === 'function' && model && model !== 'auto') {
               try {
