@@ -2,7 +2,7 @@
   'use strict';
 
   function append(container, links) {
-    if (!Array.isArray(links) || !links.length) return;
+    if (!Array.isArray(links) || !links.length) return container;
     const list = document.createElement('ul');
     list.className = 'dispatch-session-links';
     list.setAttribute('aria-label', '执行会话');
@@ -32,7 +32,13 @@
       list.appendChild(item);
     }
     if (list.childElementCount) container.appendChild(list);
+    return container;
   }
 
-  root.HubDispatchSessionLinks = { append };
+  function needsRefresh(message) {
+    return !message.dispatchedSessions
+      && Boolean((message.workOrderMeta || message.dispatchMeta || message.superMasterVerificationMeta)?.workOrderId);
+  }
+
+  root.HubDispatchSessionLinks = { append, needsRefresh };
 })(typeof window !== 'undefined' ? window : globalThis);

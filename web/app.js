@@ -6557,8 +6557,7 @@
       card.appendChild(details);
     }
 
-    window.HubDispatchSessionLinks?.append(card, msg.dispatchedSessions);
-    row.appendChild(card);
+    row.appendChild(window.HubDispatchSessionLinks?.append(card, msg.dispatchedSessions) || card);
     return row;
   }
 
@@ -7314,8 +7313,7 @@
           openWorkOrderDetail(meta.workOrderId);
         });
         card.appendChild(buildDispatchNoticeActions(jumpBtn, m, activeRoomForOrder));
-        window.HubDispatchSessionLinks?.append(card, m.dispatchedSessions);
-        noticeRow.appendChild(card);
+        noticeRow.appendChild(window.HubDispatchSessionLinks?.append(card, m.dispatchedSessions) || card);
         noticeRow.dataset.workOrderId = meta.workOrderId;
         appendRow(noticeRow);
         continue;
@@ -10554,9 +10552,7 @@
           || (hadStream && !state.sessionStreams.has(targetSid))) {
           renderMessages();
         }
-        if (!msg.dispatchedSessions && (msg.workOrderMeta || msg.dispatchMeta || msg.superMasterVerificationMeta)?.workOrderId) {
-          loadMessages(targetSid, { isPoll: true }).catch(() => {});
-        }
+        if (window.HubDispatchSessionLinks?.needsRefresh(msg)) loadMessages(targetSid, { isPoll: true }).catch(() => {});
       }
       return;
     }
