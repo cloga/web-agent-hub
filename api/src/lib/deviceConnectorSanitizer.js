@@ -9,6 +9,11 @@ const CONNECTOR_COMMAND_ACTIONS = new Set([
   'netease_qr_start',
   'netease_qr_check',
   'netease_logout',
+  'bilibili_status',
+  'bilibili_qr_start',
+  'bilibili_qr_check',
+  'bilibili_cookie_set',
+  'bilibili_logout',
   'music_assistant_status',
   'music_assistant_players',
   'music_assistant_play',
@@ -20,6 +25,13 @@ const NETEASE_AUTH_MUTATION_ACTIONS = new Set([
   'netease_qr_start',
   'netease_qr_check',
   'netease_logout',
+]);
+
+const BILIBILI_AUTH_MUTATION_ACTIONS = new Set([
+  'bilibili_qr_start',
+  'bilibili_qr_check',
+  'bilibili_cookie_set',
+  'bilibili_logout',
 ]);
 
 const KID_BLOCKED_SMART_HOME_DOMAINS = new Set([
@@ -120,6 +132,20 @@ function sanitizeNeteaseDiagnostics(raw) {
   };
 }
 
+function sanitizeBilibiliDiagnostics(raw) {
+  if (!isPlainObject(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    loggedIn: Boolean(raw.loggedIn),
+    nickname: cleanText(raw.nickname, 64),
+    isVip: Boolean(raw.isVip),
+    source: cleanText(raw.source, 16),
+    updatedAt: sanitizeIso(raw.updatedAt) || null,
+    expiresHint: cleanText(raw.expiresHint, 120),
+    cookieFilePresent: Boolean(raw.cookieFilePresent),
+  };
+}
+
 function sanitizeMusicAssistantDiagnostics(raw) {
   if (!isPlainObject(raw)) return null;
   const baseUrl = raw.baseUrl ? sanitizeHttpUrl(raw.baseUrl, { maxLen: 240, stripQuery: true }) : '';
@@ -135,6 +161,7 @@ function sanitizeYtdlpDiagnostics(raw) {
   return {
     enabled: Boolean(raw.enabled),
     ...(typeof raw.available === 'boolean' ? { available: raw.available } : {}),
+    ...(typeof raw.bilibiliLoggedIn === 'boolean' ? { bilibiliLoggedIn: raw.bilibiliLoggedIn } : {}),
     bin: cleanText(raw.bin, 120),
   };
 }
@@ -143,11 +170,13 @@ function sanitizeConnectorDiagnostics(raw) {
   if (!isPlainObject(raw)) return {};
   const smartHome = sanitizeSmartHomeDiagnostics(raw.smartHome);
   const netease = sanitizeNeteaseDiagnostics(raw.netease);
+  const bilibili = sanitizeBilibiliDiagnostics(raw.bilibili);
   const musicAssistant = sanitizeMusicAssistantDiagnostics(raw.musicAssistant);
   const ytdlp = sanitizeYtdlpDiagnostics(raw.ytdlp);
   return {
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),
+    ...(bilibili ? { bilibili } : {}),
     ...(musicAssistant ? { musicAssistant } : {}),
     ...(ytdlp ? { ytdlp } : {}),
   };
@@ -173,6 +202,9 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     || action === 'netease_status'
     || action === 'netease_qr_start'
     || action === 'netease_logout'
+    || action === 'bilibili_status'
+    || action === 'bilibili_qr_start'
+    || action === 'bilibili_logout'
     || action === 'music_assistant_status'
     || action === 'music_assistant_players'
   ) {
@@ -260,12 +292,24 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     }
     return { ok: true, payload: clean };
   }
-  if (action === 'netease_qr_check') {
+  if (action === 'netease_qr_check' || action === 'bilibili_qr_check') {
     const clean = {};
     if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
     const key = cleanText(src.key, 128);
-    if (!key) return { ok: false, error: 'netease_qr_check requires key.' };
+    if (!key) return { ok: false, error: `${action} requires key.` };
     clean.key = key;
+    return { ok: true, payload: clean };
+  }
+  if (action === 'bilibili_cookie_set') {
+    const clean = {};
+    if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
+    if (typeof src.cookieText !== 'string') return { ok: false, error: 'bilibili_cookie_set requires cookieText.' };
+    const text = src.cookieText.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim();
+    if (!text) return { ok: false, error: 'bilibili_cookie_set requires non-empty cookieText.' };
+    if (Buffer.byteLength(text, 'utf8') > 16 * 1024) {
+      return { ok: false, error: 'cookieText exceeds 16KB limit.' };
+    }
+    clean.cookieText = text;
     return { ok: true, payload: clean };
   }
   if (action === 'music_assistant_play') {
@@ -478,6 +522,23 @@ function sanitizeConnectorResultFields(action, inner) {
       ...(inner.message ? { message: cleanText(inner.message, 200) } : {}),
       ...(auth ? { auth } : {}),
     };
+  } else if (action === 'bilibili_status' || action === 'bilibili_logout' || action === 'bilibili_cookie_set') {
+    const auth = sanitizeBilibiliDiagnostics(inner.auth);
+    out = auth ? { auth } : {};
+  } else if (action === 'bilibili_qr_start') {
+    const qrurl = typeof inner.qrurl === 'string' ? sanitizeHttpUrl(inner.qrurl, { maxLen: 1024, stripQuery: false }) : '';
+    out = {
+      ...(inner.key ? { key: cleanText(inner.key, 128) } : {}),
+      ...(qrurl ? { qrurl } : {}),
+    };
+  } else if (action === 'bilibili_qr_check') {
+    const auth = sanitizeBilibiliDiagnostics(inner.auth);
+    out = {
+      ...(typeof inner.code === 'number' && Number.isFinite(inner.code) ? { code: Math.floor(inner.code) } : {}),
+      ...(inner.status ? { status: cleanText(inner.status, 32) } : {}),
+      ...(inner.message ? { message: cleanText(inner.message, 200) } : {}),
+      ...(auth ? { auth } : {}),
+    };
   }
   try {
     if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_CONNECTOR_RESULT_BYTES) {
@@ -508,9 +569,11 @@ module.exports = {
   sanitizeSupportedCommands,
   CONNECTOR_COMMAND_ACTIONS,
   NETEASE_AUTH_MUTATION_ACTIONS,
+  BILIBILI_AUTH_MUTATION_ACTIONS,
   KID_BLOCKED_SMART_HOME_DOMAINS,
   sanitizeSmartHomeDiagnostics,
   sanitizeNeteaseDiagnostics,
+  sanitizeBilibiliDiagnostics,
   sanitizeMusicAssistantDiagnostics,
   sanitizeYtdlpDiagnostics,
   sanitizeConnectorDiagnostics,

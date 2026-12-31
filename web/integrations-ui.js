@@ -14,6 +14,8 @@
   );
   const mediaCardApi = (root && root.IntegrationsMediaCard)
     || (typeof require === 'function' ? require('./integrations-media-card.js') : null);
+  const bilibiliCardApi = (root && root.IntegrationsBilibiliCard)
+    || (typeof require === 'function' ? require('./integrations-bilibili-card.js') : null);
 
   function selectTargetDevice(devices) {
     const list = Array.isArray(devices) ? devices : [];
@@ -77,6 +79,7 @@
       qr: { active: false, key: '', qrimg: '', status: '', message: '' },
       music: { state: 'idle', track: '', query: '', busy: false },
       musicAssistant: null,
+      bilibili: null,
     };
 
     let qrTimer = null;
@@ -189,6 +192,7 @@
             state.netease.isVip = Boolean(ne.isVip);
           }
           applyYtdlpStatus(state.targetDevice.diagnostics.ytdlp);
+          if (bilibiliCtrl) bilibiliCtrl.applyDiagnostics(state.targetDevice.diagnostics);
           if (musicAssistantCtrl) musicAssistantCtrl.applyDiagnostics(state.targetDevice.diagnostics);
         }
         updateSidebarDot();
@@ -284,6 +288,7 @@
         sendConnectorRpc('smart_home_status', {}, signal),
         sendConnectorRpc('netease_status', {}, signal),
         sendConnectorRpc('music_control', { action: 'status' }, signal),
+        bilibiliCtrl ? bilibiliCtrl.refresh(signal) : Promise.resolve(),
         musicAssistantCtrl ? musicAssistantCtrl.refresh(signal) : Promise.resolve(),
       ]);
       if (signal?.aborted) return;
@@ -671,6 +676,7 @@
         nodes.push(fb);
       }
       nodes.push(renderSmartHomeCard(), renderNeteaseCard());
+      if (bilibiliCtrl) nodes.push(bilibiliCtrl.renderCard());
       if (musicAssistantCtrl) nodes.push(musicAssistantCtrl.renderCard());
       body.replaceChildren(...nodes);
     }
@@ -700,6 +706,7 @@
       if (!state.open && qrTimer === null) { if (!fromShell) shell?.closeToChat?.('integrations'); return; }
       state.open = false;
       clearQrState();
+      if (bilibiliCtrl) bilibiliCtrl.clearQrState();
       if (activeAbort) { activeAbort.abort(); activeAbort = null; }
       if (doc && keydownBound) { doc.removeEventListener('keydown', onKeyDown); keydownBound = false; }
       if (!fromShell) shell?.closeToChat?.('integrations');
@@ -729,18 +736,18 @@
       if (statusTimer !== null) { clearIntervalFn(statusTimer); statusTimer = null; }
     }
 
-    const musicAssistantCtrl = mediaCardApi && typeof mediaCardApi.createMusicAssistantController === 'function'
-      ? mediaCardApi.createMusicAssistantController({
-        doc,
-        sendConnectorRpc,
-        setFeedback,
-        render,
-        getTargetDevice: () => state.targetDevice,
-        isRpcUnsupported: () => state.rpcUnsupported,
-        isLoading: () => state.loading,
-        onStatusChange: updateSidebarDot,
-      })
-      : null;
+    const cardSharedOpts = {
+      doc, sendConnectorRpc, setFeedback, render,
+      getTargetDevice: () => state.targetDevice,
+      isRpcUnsupported: () => state.rpcUnsupported,
+      isLoading: () => state.loading,
+      isOpen: () => state.open,
+      onStatusChange: updateSidebarDot,
+      setIntervalFn, clearIntervalFn, qrPollIntervalMs: qrPollMs,
+    };
+    const bilibiliCtrl = bilibiliCardApi?.createBilibiliController ? bilibiliCardApi.createBilibiliController(cardSharedOpts) : null;
+    if (bilibiliCtrl) state.bilibili = bilibiliCtrl.state;
+    const musicAssistantCtrl = mediaCardApi?.createMusicAssistantController ? mediaCardApi.createMusicAssistantController(cardSharedOpts) : null;
     if (musicAssistantCtrl) state.musicAssistant = musicAssistantCtrl.state;
 
     return {

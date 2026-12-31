@@ -136,8 +136,8 @@ function createMockDom() {
   return { doc, byId, findAll };
 }
 
-test('web/integrations-ui.js and web/integrations-media-card.js have zero forbidden HTML/inline-style sinks', () => {
-  for (const file of ['integrations-ui.js', 'integrations-media-card.js']) {
+test('web/integrations-ui.js, media-card, and bilibili-card have zero forbidden HTML/inline-style sinks', () => {
+  for (const file of ['integrations-ui.js', 'integrations-media-card.js', 'integrations-bilibili-card.js']) {
     const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
     assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${file} must not use HTML sinks`);
     assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false, `${file} must not set inline style/event attributes`);
@@ -651,4 +651,82 @@ test('Integrations mounts in right-pane HubWorkspaceShell, toggles aria-current,
     ['devices'],
   );
   ctrl.destroy();
+});
+
+test('IntegrationsBilibiliCard: renders QR SVG, completes QR login, imports cookie, and logs out', async () => {
+  const { createBilibiliController } = require('./integrations-bilibili-card.js');
+  const { doc } = createMockDom();
+  const sent = [];
+  const feedbacks = [];
+  let isOpen = true;
+  let pollCount = 0;
+
+  const ctrl = createBilibiliController({
+    doc,
+    getTargetDevice: () => ({ deviceId: 'stackchan-dell-7400', online: true }),
+    isRpcUnsupported: () => false,
+    isOpen: () => isOpen,
+    render: () => {},
+    setFeedback: (kind, text) => { if (text) feedbacks.push({ kind, text }); },
+    setIntervalFn: () => 42,
+    clearIntervalFn: () => {},
+    hubQr: {
+      renderQrSvg: (text) => {
+        const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('data-qr-text', text);
+        return svg;
+      },
+    },
+    sendConnectorRpc: async (action, payload) => {
+      sent.push({ action, payload });
+      if (action === 'bilibili_status') {
+        return { ok: true, auth: { enabled: true, loggedIn: false, nickname: '', isVip: false, cookieFilePresent: false } };
+      }
+      if (action === 'bilibili_qr_start') {
+        return { ok: true, key: 'bili_k1', qrurl: 'https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=bili_k1' };
+      }
+      if (action === 'bilibili_qr_check') {
+        pollCount += 1;
+        return {
+          ok: true,
+          code: 0,
+          status: 'confirmed',
+          auth: { enabled: true, loggedIn: true, nickname: 'B站用户', isVip: true, source: 'qr', cookieFilePresent: true },
+        };
+      }
+      if (action === 'bilibili_cookie_set') {
+        return { ok: true, auth: { enabled: true, loggedIn: true, nickname: '导入用户', isVip: false, source: 'cookie', cookieFilePresent: true } };
+      }
+      if (action === 'bilibili_logout') {
+        return { ok: true, auth: { enabled: true, loggedIn: false, nickname: '', isVip: false, cookieFilePresent: false } };
+      }
+      return { ok: false, error: 'unexpected' };
+    },
+  });
+
+  await ctrl.refresh();
+  assert.equal(ctrl.state.loggedIn, false);
+
+  await ctrl.startQrLogin();
+  assert.equal(ctrl.state.qr.active, true);
+  const qrCard = ctrl.renderCard();
+  assert.equal(qrCard.getAttribute('data-connector'), 'bilibili');
+
+  await ctrl.pollQrOnce();
+  assert.equal(pollCount, 1);
+  assert.equal(ctrl.state.loggedIn, true);
+  assert.equal(ctrl.state.nickname, 'B站用户');
+  assert.equal(ctrl.state.qr.active, false);
+
+  ctrl.state.cookieDraft = 'SESSDATA=abc123';
+  await ctrl.saveCookies();
+  assert.equal(ctrl.state.nickname, '导入用户');
+  assert.equal(ctrl.state.cookieDraft, '');
+
+  await ctrl.logout();
+  assert.equal(ctrl.state.loggedIn, false);
+  isOpen = false;
+  assert.ok(sent.some((s) => s.action === 'bilibili_qr_start'));
+  assert.ok(sent.some((s) => s.action === 'bilibili_cookie_set'));
+  assert.ok(sent.some((s) => s.action === 'bilibili_logout'));
 });
