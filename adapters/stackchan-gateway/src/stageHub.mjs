@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework']);
+export const STAGE_KINDS = Object.freeze(['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework', 'music']);
 export const STAGE_CONTROLS = Object.freeze(['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
 const DEFAULT_WEREWOLF_OFFLINE_NOTICE = '小机器人当前已离线，正等待重连后继续轮到你的行动（也可直接点击下方按钮操作）';
 
@@ -203,6 +203,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 },
     werewolf: null,
     homework: null,
+    music: null,
     visionWatch: null,
     session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
@@ -221,6 +222,7 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
           ? { postureHistory: state.homework.postureHistory.map((item) => ({ ...item })) }
           : {}),
       } : null,
+      music: state.music ? { ...state.music, track: state.music.track ? { ...state.music.track } : null } : null,
       session: state.session && typeof state.session === 'object' ? { ...state.session } : state.session,
       hardware: { ...state.hardware },
       camera: { ...state.camera },
@@ -491,5 +493,40 @@ export function createStageHub({ mediaDir = '', now = () => Date.now() } = {}) {
     broadcast({ type: 'stage.vision_watch', visionWatch: watch });
   }
 
-  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateHardwareStatus, updateCameraStatus, updateVisionWatch, serveMediaFile, close };
+  function updateMusic(musicState) {
+    if (!musicState || typeof musicState !== 'object' || !musicState.track || musicState.state === 'idle') {
+      state.music = null;
+      if (state.kind === 'music') state.kind = 'idle';
+      state.updatedAt = now();
+      const snapshot = getState();
+      broadcast({ type: 'stage.state', state: snapshot });
+      return { ok: true, state: snapshot };
+    }
+    const t = musicState.track;
+    const projected = {
+      state: String(musicState.state || 'playing'),
+      positionMs: Math.max(0, Math.round(Number(musicState.positionMs) || 0)),
+      updatedAt: now(),
+      track: {
+        kind: String(t.kind || 'url'),
+        name: String(t.name || '').slice(0, 160),
+        title: String(t.title || t.name || '').slice(0, 120),
+        artists: String(t.artists || '').slice(0, 120),
+        album: String(t.album || '').slice(0, 120),
+        durationMs: Math.max(0, Math.round(Number(t.durationMs) || 0)),
+        source: String(t.source || '').slice(0, 32),
+        sourcePlatform: String(t.sourcePlatform || t.source || '').slice(0, 32),
+      },
+    };
+    state.music = projected;
+    if (state.kind !== 'werewolf' && state.kind !== 'homework' && state.kind !== 'camera') {
+      state.kind = 'music';
+    }
+    state.updatedAt = now();
+    const snapshot = getState();
+    broadcast({ type: 'stage.music', music: { ...projected }, state: snapshot });
+    return { ok: true, state: snapshot };
+  }
+
+  return { attachClient, getState, show, control, updateSubtitle, updateWerewolf, updateHomework, updateMusic, updateHardwareStatus, updateCameraStatus, updateVisionWatch, serveMediaFile, close };
 }

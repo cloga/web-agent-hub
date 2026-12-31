@@ -10,6 +10,7 @@ import { AUDIO_CHANNELS, FOCUS_STATES } from './audioFocus.mjs';
 import { createDownlinkPacer } from './audioCodec.mjs';
 import { createDevicePacketSender } from './downlinkBuffer.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
+import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
 
 export const DEFAULT_MUSIC_DIR = path.join(os.homedir(), '.web-agent-hub', 'music');
 export const FFMPEG_LOCAL_PROTOCOL_WHITELIST = 'file';
@@ -371,6 +372,13 @@ export function createMusicPlayer({
     notifyState();
   };
 
+  const disarmMusicPlayback = (device) => {
+    if (!device || !device._musicPlayToken) return false;
+    device._musicPlayToken = null;
+    device.onReplyPlayback?.(false);
+    return true;
+  };
+
   const ensureFocus = () => {
     if (!audioFocus) return true;
     if (focusHandle && focusHandle.getFocus() !== FOCUS_STATES.NONE) {
@@ -382,6 +390,7 @@ export function createMusicPlayer({
       onPreempt: (meta = {}) => {
         if (!currentTrack || state === 'idle') return;
         killActiveStream(meta.userPaused ? 'user_pause' : 'focus_preempt');
+        disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
         if (meta.userPaused) { userPaused = true; state = 'paused'; }
         else if (!userPaused) { state = 'paused_by_focus'; }
         notifyState();
@@ -394,6 +403,7 @@ export function createMusicPlayer({
       onFocusChange: (nextFocus, meta = {}) => {
         if (nextFocus === FOCUS_STATES.NONE && meta?.reason !== 'user_stop') {
           killActiveStream(meta?.reason || 'focus_lost');
+          disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
           focusHandle = null; state = 'idle'; userPaused = false; activeDeviceId = ''; notifyState();
         }
       },
@@ -435,6 +445,7 @@ export function createMusicPlayer({
     child.stderr?.on?.('data', (c) => { if (stderrChunks.length < 8) stderrChunks.push(c); });
     child.stdin?.on?.('error', () => { /* ignore EPIPE when ffmpeg exits early */ });
 
+    const musicPlayToken = Symbol('music_playback');
     activeRunPromise = (async () => {
       let ttsStarted = false, runPackets = 0, streamError = null, disconnected = false, runUpstream = null;
       child.on?.('error', (err) => { streamError = err; });
@@ -485,7 +496,13 @@ export function createMusicPlayer({
             for (const pkt of demuxer.push(chunk)) {
               if (signal.aborted || runId !== activeRunId) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
-              if (!ttsStarted) { ttsStarted = true; device.conn.sendJson(buildTtsState('start')); }
+              if (!ttsStarted) {
+                ttsStarted = true;
+                device.onReplyPlayback?.(true);
+                device._musicPlayToken = musicPlayToken;
+                device.conn.sendJson(buildTtsState('start'));
+                device.conn.sendJson(buildTtsState('sentence_start', formatMusicScreenBanner(trackSnapshot)));
+              }
               await pacer.paceNext(signal);
               if (signal.aborted || runId !== activeRunId) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
@@ -513,6 +530,10 @@ export function createMusicPlayer({
           try { runUpstream.destroy?.(); } catch { /* ignore */ }
         }
         killChild(child);
+        if (ttsStarted && device._musicPlayToken === musicPlayToken) {
+          device._musicPlayToken = null;
+          device.onReplyPlayback?.(false);
+        }
         if (ttsStarted && device.conn?.readyState === 'open' && !signal.aborted && runId === activeRunId) {
           device.conn.sendJson(buildTtsState('stop'));
         }
@@ -650,8 +671,15 @@ export function createMusicPlayer({
 
   function pause() {
     if (!currentTrack || state === 'idle') return { ok: false, error: 'Nothing is playing' };
+    const wasPlaying = state === 'playing';
     userPaused = true;
     killActiveStream('user_pause');
+    const device = resolveDevice(activeDeviceId || targetDeviceId);
+    if (wasPlaying && device) {
+      device._musicPlayToken = null;
+      device.onReplyPlayback?.(false);
+      if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
+    }
     state = 'paused';
     if (focusHandle) audioFocus?.pauseContent?.({ reason: 'music_pause' });
     notifyState();
@@ -705,10 +733,13 @@ export function createMusicPlayer({
   const prev = (opts = {}) => stepPlaylist(-1, opts);
 
   function stop() {
-    const wasActive = state !== 'idle' || Boolean(currentTrack);
+    const wasPlaying = state === 'playing';
     killActiveStream('user_stop');
-    const device = resolveDevice(targetDeviceId);
-    if (wasActive && device?.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
+    const device = resolveDevice(activeDeviceId || targetDeviceId);
+    if (wasPlaying && device) {
+      disarmMusicPlayback(device);
+      if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
+    }
     resetToIdle('user_stop', { resetPosition: true });
     return { ok: true, ...getStatus() };
   }
@@ -730,7 +761,12 @@ export function createMusicPlayer({
       track: currentTrack ? {
         kind: currentTrack.kind,
         name: currentTrack.name,
+        ...(currentTrack.title ? { title: currentTrack.title } : {}),
+        ...(currentTrack.artists ? { artists: currentTrack.artists } : {}),
+        ...(currentTrack.album ? { album: currentTrack.album } : {}),
+        ...(currentTrack.durationMs ? { durationMs: currentTrack.durationMs } : {}),
         ...(currentTrack.source ? { source: currentTrack.source } : {}),
+        ...(currentTrack.sourcePlatform ? { sourcePlatform: currentTrack.sourcePlatform } : {}),
         ...(currentTrack.songId ? { songId: currentTrack.songId } : {}),
         ...(currentTrack.relativePath ? { relativePath: currentTrack.relativePath } : {}),
       } : null,

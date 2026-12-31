@@ -1,4 +1,5 @@
 import { renderStageHomeworkCss, renderStageHomeworkJs } from './stageHomeworkFragment.mjs';
+import { renderStageMusicCss, renderStageMusicJs } from './stageMusicFragment.mjs';
 import { getStageWifiBadge, renderStageWifiBadge } from './stageWifiBadge.mjs';
 
 export const STAGE_CSP =
@@ -251,7 +252,7 @@ html, body {
   .seat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .markdown-stage { padding: 18px; }
 }
-` + renderStageHomeworkCss();
+` + renderStageHomeworkCss() + renderStageMusicCss();
 }
 
 export function renderStageJs() {
@@ -266,12 +267,12 @@ export function renderStageJs() {
   const watchBar = $('vision-watch-bar'), watchStatus = $('vision-watch-status'), watchStop = $('vision-watch-stop');
   const KIND_LABELS = {
     idle: '待机', subtitle: '实时字幕', video: '视频播放',
-    image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌', camera: '实时摄像头', homework: '陪写作业',
+    image: '图片展示', markdown: '图文看板', werewolf: '狼人杀圆桌', camera: '实时摄像头', homework: '陪写作业', music: '音乐播放',
   };
   let ws = null, wsConnected = false, everOpened = false, connectFailed = false, reconnectDelay = 1000, mediaUnlocked = false, activeVideo = null, activeCameraImg = null, cameraHudDot = null, cameraHudText = null, cameraEmptyEl = null, cameraFrameLoaded = false, cameraNeedsReconnect = false, cameraRetryTimer = null, clockEl = null, dateEl = null, idleHintEl = null, hwTimerEl = null;
   let currentState = {
     kind: 'idle', title: '', text: '', url: '', autoplay: true, muted: true, paused: false,
-    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, homework: null, session: null,
+    subtitle: { author: '', text: '', emotion: 'neutral', seatNumber: 0 }, werewolf: null, homework: null, music: null, session: null,
     hardware: { connected: false, reachable: null, lastSeenAt: '' },
     camera: { streaming: false, active: false, viewers: 0, fps: 0, lastFrameAt: '' },
   };
@@ -330,6 +331,9 @@ export function renderStageJs() {
     renderVisionWatch();
     if (hwTimerEl && currentState.kind === 'homework' && currentState.homework) {
       hwTimerEl.textContent = formatHomeworkClock(currentState.homework);
+    }
+    if (currentState.kind === 'music' && currentState.music) {
+      updateMusicClock();
     }
     if (!clockEl || !dateEl) return;
     const now = new Date();
@@ -632,17 +636,21 @@ export function renderStageJs() {
     stageMain.appendChild(wrap);
   }
 ${renderStageHomeworkJs()}
+${renderStageMusicJs()}
   function renderMain() {
     teardownCameraFeed();
     activeVideo = null;
     clockEl = null;
     dateEl = null;
     hwTimerEl = null;
+    musicProgressEl = null;
+    musicElapsedEl = null;
+    musicDurationEl = null;
     clearChildren(stageMain);
     renderTopbar();
     const views = {
       subtitle: renderSubtitleFocus, video: renderVideo, image: renderImage,
-      markdown: renderMarkdown, werewolf: renderWerewolf, camera: renderCamera, homework: renderHomework,
+      markdown: renderMarkdown, werewolf: renderWerewolf, camera: renderCamera, homework: renderHomework, music: renderMusic,
     };
     (views[currentState.kind] || renderIdle)();
     renderSubtitleBar();
@@ -694,6 +702,11 @@ ${renderStageHomeworkJs()}
       if (msg.state) currentState = msg.state;
       else if (msg.homework) { currentState.homework = msg.homework; currentState.kind = 'homework'; }
       else { currentState.homework = null; if (currentState.kind === 'homework') currentState.kind = 'idle'; }
+      renderMain();
+    } else if (msg.type === 'stage.music') {
+      if (msg.state) currentState = msg.state;
+      else if (msg.music) { currentState.music = msg.music; currentState.kind = 'music'; }
+      else { currentState.music = null; if (currentState.kind === 'music') currentState.kind = 'idle'; }
       renderMain();
     } else if (msg.type === 'stage.control') {
       if (msg.state) currentState = msg.state;
