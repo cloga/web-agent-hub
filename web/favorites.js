@@ -2,6 +2,7 @@
   'use strict';
 
   const FAVORITES_FOLD_STORAGE_KEY = 'hub_favorites_fold_v1';
+  const ACTIVE_FAVORITE_STORAGE_PREFIX = 'web_agent_hub_active_favorite:';
 
   function loadFavoritesCollapsed() {
     try {
@@ -76,6 +77,43 @@
         };
       }
       return favorites;
+    }
+
+    function activeFavoriteStorageKey() {
+      const mid = state.member?.memberId;
+      return mid ? `${ACTIVE_FAVORITE_STORAGE_PREFIX}${mid}` : '';
+    }
+
+    function saveActiveFavoriteOrigin(sessionId, key) {
+      if (embedMode) return;
+      const storageKey = activeFavoriteStorageKey();
+      if (!storageKey) return;
+      try {
+        if (sessionId && key) localStorage.setItem(storageKey, JSON.stringify({ sessionId: String(sessionId), key: String(key) }));
+        else localStorage.removeItem(storageKey);
+      } catch {}
+    }
+
+    function restoreFavoriteSourceForSession(sessionId) {
+      if (embedMode || !sessionId) return '';
+      const storageKey = activeFavoriteStorageKey();
+      if (!storageKey) return '';
+      let saved = null;
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) saved = JSON.parse(raw);
+      } catch {
+        return '';
+      }
+      if (!saved || saved.sessionId !== sessionId || !saved.key) return '';
+      const items = currentFavorites().snapshot?.items;
+      if (!Array.isArray(items) || items.length === 0) return '';
+      const matched = items.find((item) => item && (item.key === saved.key || item.sessionId === sessionId));
+      if (!matched) {
+        saveActiveFavoriteOrigin('', '');
+        return '';
+      }
+      return matched.key;
     }
 
     function setCollapsed(collapsed) {
@@ -560,12 +598,13 @@
       if (shouldRefresh) refreshSessionsStatus().catch(() => {});
     }
 
-    function onSelectSession(favoriteSource = '') {
+    function onSelectSession(favoriteSource = '', sessionId = '') {
       if (embedMode) return;
       const view = currentFavorites();
       view.selectedKey = favoriteSource;
       view.openIntent = null;
       view.loadingRollback = null;
+      saveActiveFavoriteOrigin(favoriteSource ? (sessionId || state.activeSessionId || '') : '', favoriteSource || '');
     }
 
     function onOffline() {
@@ -594,9 +633,10 @@
       hasActiveFavorite,
       onSessionDeleted,
       onSelectSession,
+      restoreFavoriteSourceForSession,
       onOffline,
       restoreFocus,
-      clearSelectedKey: () => { if (!embedMode) currentFavorites().selectedKey = ''; },
+      clearSelectedKey: () => { if (!embedMode) { currentFavorites().selectedKey = ''; saveActiveFavoriteOrigin('', ''); } },
       clearOpenIntent: () => { if (!embedMode) currentFavorites().openIntent = null; },
     };
   }

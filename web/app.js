@@ -10953,7 +10953,9 @@
     if (skipAutoSelect) return;
     if (preferredSessionId) {
       try {
-        await selectSession(preferredSessionId);
+        const restoredFav = hubFavorites.restoreFavoriteSourceForSession(preferredSessionId);
+        if (restoredFav) expandSidebarSection('favorites', { render: false });
+        await selectSession(preferredSessionId, restoredFav ? { expandTree: false, favoriteSource: restoredFav } : {});
         return;
       } catch (err) {
         clearSessionQuery();
@@ -10965,7 +10967,9 @@
     if (!state.activeSessionId && navigable.length > 0) {
       const savedId = loadSavedActiveSessionId();
       const target = navigable.find((s) => s.sessionId === savedId)?.sessionId || navigable[0].sessionId;
-      await selectSession(target);
+      const restoredFav = hubFavorites.restoreFavoriteSourceForSession(target);
+      if (restoredFav) expandSidebarSection('favorites', { render: false });
+      await selectSession(target, restoredFav ? { expandTree: false, favoriteSource: restoredFav } : {});
     }
   }
 
@@ -10994,7 +10998,7 @@
   }
 
   async function selectSession(sessionId, { expandTree = true, favoriteSource = '', deviceSource = '' } = {}) {
-    hubFavorites.onSelectSession(favoriteSource);
+    hubFavorites.onSelectSession(favoriteSource, sessionId);
     closeComposerMenu(els.composerMoreBtn, els.composerMoreMenu);
     closeComposerMenu(els.smReasoningBtn, els.smReasoningMenu);
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
