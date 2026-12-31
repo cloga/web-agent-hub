@@ -21,6 +21,7 @@ export const READONLY_DOMAINS = Object.freeze(
 );
 
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
+const MEDIA_PLAYER_PLAY_MEDIA = 512;
 
 const ALLOWED_ACTIONS = Object.freeze({
   light: new Set(['turn_on', 'turn_off', 'toggle']),
@@ -172,7 +173,7 @@ function normalizeServiceCall(domain, action, params = {}) {
   return { service, data };
 }
 
-function summarizeEntity(raw, { denyKeywords = [] } = {}) {
+function summarizeEntity(raw, { denyKeywords = [], includeMediaCapabilities = false } = {}) {
   const entityId = String(raw?.entity_id || '').trim();
   const domain = getEntityDomain(entityId);
   const attrs = raw?.attributes && typeof raw.attributes === 'object' ? raw.attributes : {};
@@ -190,6 +191,10 @@ function summarizeEntity(raw, { denyKeywords = [] } = {}) {
   if (attrs.temperature !== undefined) out.targetTemperature = Number(attrs.temperature);
   if (attrs.brightness !== undefined) out.brightnessPct = Math.round((Number(attrs.brightness) / 255) * 100);
   if (attrs.current_position !== undefined) out.position = Number(attrs.current_position);
+  if (includeMediaCapabilities && domain === 'media_player') {
+    out.isAdb = Object.hasOwn(attrs, 'adb_response');
+    out.supportsPlayMedia = Boolean(Number(attrs.supported_features) & MEDIA_PLAYER_PLAY_MEDIA);
+  }
   return out;
 }
 
@@ -307,7 +312,7 @@ export function createHomeAssistantClient({
     };
   }
 
-  async function listDevices({ domain = '', query = '', includeSensors = true, limit = 50 } = {}) {
+  async function listDevices({ domain = '', query = '', includeSensors = true, includeMediaCapabilities = false, limit = 50 } = {}) {
     if (!isEnabled()) return { ok: false, error: 'Home Assistant 智能家居控制未启用' };
     const res = await haRequest('/api/states');
     if (!res.ok) return res;
@@ -322,7 +327,7 @@ export function createHomeAssistantClient({
       if (!d) continue;
       if (!ALLOWED_CONTROL_DOMAINS.has(d) && !(includeSensors && READONLY_DOMAINS.has(d)) && !BLOCKED_DOMAINS.has(d)) continue;
       if (filterDomain && d !== filterDomain) continue;
-      const summary = summarizeEntity(raw, { denyKeywords: extraDenyList });
+      const summary = summarizeEntity(raw, { denyKeywords: extraDenyList, includeMediaCapabilities });
       if (filterQuery) {
         const hay = `${summary.entityId} ${summary.name}`.toLowerCase();
         if (!hay.includes(filterQuery)) continue;
@@ -333,13 +338,14 @@ export function createHomeAssistantClient({
     return { ok: true, count: items.length, devices: items };
   }
 
+  async function getEntityState(entityId) {
+    const single = await haRequest(`/api/states/${encodeURIComponent(entityId)}`);
+    return single.ok ? { ok: true, entity: single.data } : single;
+  }
+
   async function resolveEntity({ entityId = '', query = '', domain = '' } = {}) {
     const cleanId = String(entityId || '').trim().toLowerCase();
-    if (cleanId) {
-      const single = await haRequest(`/api/states/${encodeURIComponent(cleanId)}`);
-      if (!single.ok) return single;
-      return { ok: true, entity: single.data };
-    }
+    if (cleanId) return getEntityState(cleanId);
     const cleanQuery = String(query || '').trim().toLowerCase();
     if (!cleanQuery) return { ok: false, error: '请提供设备 entityId 或设备名称 query' };
     const res = await haRequest('/api/states');
@@ -395,7 +401,7 @@ export function createHomeAssistantClient({
     };
   }
 
-  async function callService(domain, service, data = {}) {
+  async function callService(domain, service, data = {}, { returnResponse = false } = {}) {
     if (!isEnabled()) return { ok: false, error: 'Home Assistant 智能家居控制未启用' };
     const cleanDomain = String(domain || '').trim().toLowerCase();
     const cleanService = String(service || '').trim().toLowerCase();
@@ -410,10 +416,13 @@ export function createHomeAssistantClient({
       return { ok: false, code: 'INVALID_SERVICE', error: '无效的 Home Assistant 服务动作' };
     }
     const safeData = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
-    const callRes = await haRequest(`/api/services/${encodeURIComponent(cleanDomain)}/${encodeURIComponent(cleanService)}`, {
-      method: 'POST',
-      body: safeData,
-    });
+    const endpoint = `/api/services/${encodeURIComponent(cleanDomain)}/${encodeURIComponent(cleanService)}`;
+    const request = { method: 'POST', body: safeData };
+    let callRes = await haRequest(returnResponse ? `${endpoint}?return_response` : endpoint, request);
+    if (returnResponse && callRes.status === 400 && callRes.error.endsWith('Service does not support responses. Remove return_response from request.')) {
+      // Older HA releases reject return_response before executing the action.
+      callRes = await haRequest(endpoint, request);
+    }
     if (!callRes.ok) return callRes;
     return { ok: true, domain: cleanDomain, service: cleanService, data: callRes.data };
   }
@@ -459,6 +468,7 @@ export function createHomeAssistantClient({
     isEnabled,
     getStatus,
     listDevices,
+    getEntityState,
     controlDevice,
     callService,
     handleHttpRequest,

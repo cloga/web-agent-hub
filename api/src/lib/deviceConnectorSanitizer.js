@@ -36,7 +36,7 @@ const ALLOWED_MUSIC_ACTIONS = new Set(['play', 'pause', 'resume', 'next', 'prev'
 const ALLOWED_MUSIC_SOURCES = new Set(['auto', 'netease', 'ytdlp', 'bilibili', 'youtube']);
 const ALLOWED_MA_CONTROL_ACTIONS = new Set(['play', 'pause', 'stop', 'next', 'previous']);
 const ALLOWED_TV_MODES = new Set(['auto', 'dlna', 'adb']);
-const ALLOWED_TV_APPS = new Set(['bilibili', 'tencent', 'iqiyi', 'youku', 'youtube']);
+const ALLOWED_TV_APPS = new Set(['xiaomi', 'mango', 'bilibili', 'tencent', 'iqiyi', 'youku', 'youtube']);
 const ALLOWED_TV_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
 const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
@@ -306,7 +306,7 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     if (src.app !== undefined && src.app !== '') {
       app = cleanText(src.app, 32).toLowerCase();
       if (!ALLOWED_TV_APPS.has(app)) {
-        return { ok: false, error: 'tv_play_video app must be one of: bilibili, tencent, iqiyi, youku, youtube.' };
+        return { ok: false, error: `tv_play_video app must be one of: ${[...ALLOWED_TV_APPS].join(', ')}.` };
       }
     }
     if (!query && !url && !app) {
@@ -451,6 +451,8 @@ function sanitizeConnectorResultFields(action, inner) {
       ...(inner.entityId ? { entityId: cleanText(inner.entityId, 120) } : {}),
       ...(inner.title ? { title: cleanText(inner.title, 160) } : {}),
       ...(ALLOWED_TV_APPS.has(app) ? { app } : {}),
+      ...(typeof inner.searchSupported === 'boolean' ? { searchSupported: inner.searchSupported } : {}),
+      ...(typeof inner.manualStepHint === 'string' ? { manualStepHint: cleanText(inner.manualStepHint, 240) } : {}),
       ...(inner.fallbackFrom ? { fallbackFrom: cleanText(inner.fallbackFrom, 240) } : {}),
       ...(inner.hint ? { hint: cleanText(inner.hint, 240) } : {}),
     };

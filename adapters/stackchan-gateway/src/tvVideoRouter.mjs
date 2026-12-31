@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 
 export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
+  xiaomi: Object.freeze({ label: '小米影视 / 全局搜索', pkg: 'com.mitv.video' }),
+  mango: Object.freeze({ label: '芒果TV', pkg: 'com.hunantv.license' }),
   bilibili: Object.freeze({ label: '云视听小电视 (B站)', pkg: 'com.xiaodianshi.tv.yst' }),
   tencent: Object.freeze({ label: '云视听极光 (腾讯视频)', pkg: 'com.ktcp.video' }),
   iqiyi: Object.freeze({ label: '银河奇异果 (爱奇艺)', pkg: 'com.gitvdemo.video' }),
@@ -10,13 +13,28 @@ export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
 
 const ALLOWED_MODES = new Set(['auto', 'dlna', 'adb']);
 const DIRECT_VIDEO_EXT_RE = /\.(?:mp4|m3u8|webm|mkv)(?:$|[?#])/i;
-const SHELL_META_RE = /[;&|`$<>\\'"\r\n\0]/g;
+const UNSAFE_QUERY_RE = /[;&|`$<>\\'"]|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
 const DLNA_ENTITY_RE = /dlna|dmr/i;
-const ADB_ENTITY_RE = /androidtv|android_tv|adb/i;
-const TV_ENTITY_HINT_RE = /tv|电视|xiaomi|hisense|sony|lg|samsung|tcl|projector|投影|客厅/i;
+const ADB_ENTITY_RE = /android[ _]?tv|(?:^|[\s._-])adb(?:$|[\s._-])/i;
+const MIOT_ENTITY_RE = /^media_player\.xiaomi_(?:[a-z]{2}_)?mitv_/i;
+const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]{1,107}$/;
+const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|Status: timeout\b|No activities found\b)/im;
+const NO_ADB_TARGET = '未在 Home Assistant 中找到在线的 Android TV (ADB) 电视实体。';
+const NO_DLNA_TARGET = '未在 Home Assistant 中找到可用的 DLNA 电视播放器实体。';
+const ADB_SETUP_HINT = '在小米电视「设置 → 关于」连续点击系统版本以启用开发者选项；在「设置 → 开发者选项」开启 ADB 调试（部分机型位于「账号与安全」）。在同一局域网的 Home Assistant「设置 → 设备与服务 → 添加集成」选择「Android Debug Bridge」，填入电视 IP，并在电视上确认授权；接入后即可使用小米会员片库。';
 
 function strictEncodeUriComponent(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function appHomeCommand(pkg) {
+  return `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`;
+}
+
+function manualSearchHint(label, query) {
+  return query
+    ? `已打开 ${label}，当前电视无法通过此应用直搜，请用遥控器搜索并点选《${query}》。`
+    : `已打开 ${label}，请用遥控器选片。`;
 }
 
 export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
@@ -28,17 +46,17 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
       error: `不支持的电视应用：${key || '空'}（支持：${Object.keys(TV_APP_CATALOG).join(', ')}）`,
     };
   }
-  const safeQuery = String(query || '').replace(SHELL_META_RE, '').trim().slice(0, 120);
-  if (key === 'youtube' && safeQuery) {
+  const safeQuery = [...String(query || '').replace(UNSAFE_QUERY_RE, '').trim()].slice(0, 120).join('');
+  let searchCommand = '';
+  if (safeQuery && key === 'xiaomi') {
+    // Android expects plain text in --es, unlike percent-encoded URI parameters.
+    searchCommand = `am start -a android.search.action.GLOBAL_SEARCH --es query '${safeQuery}'`;
+  } else if (safeQuery && (key === 'tencent' || key === 'youtube')) {
     const encoded = strictEncodeUriComponent(safeQuery);
-    return {
-      ok: true,
-      app: key,
-      label: entry.label,
-      pkg: entry.pkg,
-      query: safeQuery,
-      command: `am start -a android.intent.action.VIEW -d https://www.youtube.com/results?search_query=${encoded} ${entry.pkg}`,
-    };
+    const uri = key === 'tencent'
+      ? `tenvideo2://?action=9&search_key=${encoded}`
+      : `https://www.youtube.com/results?search_query=${encoded}`;
+    searchCommand = `am start -a android.intent.action.VIEW -d '${uri}' ${entry.pkg}`;
   }
   return {
     ok: true,
@@ -46,7 +64,11 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
     label: entry.label,
     pkg: entry.pkg,
     query: safeQuery,
-    command: `monkey -p ${entry.pkg} -c android.intent.category.LAUNCHER 1`,
+    command: searchCommand || appHomeCommand(entry.pkg),
+    searchSupported: Boolean(searchCommand),
+    manualStepHint: searchCommand
+      ? '已向电视发送搜索请求，如未自动起播，请用遥控器确认选片。'
+      : manualSearchHint(entry.label, safeQuery),
   };
 }
 
@@ -63,44 +85,42 @@ function isDirectVideoStreamUrl(rawUrl) {
 
 function isUsableEntity(entity) {
   const st = String(entity?.state || '').trim().toLowerCase();
-  return st !== 'unavailable';
+  return Boolean(st && st !== 'unavailable' && st !== 'unknown');
+}
+
+function isMediaPlayerId(id) {
+  return typeof id === 'string' && MEDIA_PLAYER_ID_RE.test(id);
 }
 
 function discoverTvEntities(devices, { playerEntityId = '', adbEntityId = '' } = {}) {
   const list = Array.isArray(devices) ? devices : [];
-  const usable = list.filter((d) => d?.entityId && isUsableEntity(d));
-  const hay = (d) => `${d.entityId || ''} ${d.name || ''}`;
-
-  let dlnaTarget = String(playerEntityId || '').trim().toLowerCase();
-  if (!dlnaTarget) {
-    const dlnaMatch = usable.find((d) => DLNA_ENTITY_RE.test(hay(d)));
-    const nonAdbTvMatch = !dlnaMatch
-      ? usable.find((d) => !ADB_ENTITY_RE.test(hay(d)) && TV_ENTITY_HINT_RE.test(hay(d)))
-      : null;
-    const nonAdbAny = !dlnaMatch && !nonAdbTvMatch
-      ? usable.find((d) => !ADB_ENTITY_RE.test(hay(d)))
-      : null;
-    dlnaTarget = (dlnaMatch || nonAdbTvMatch || nonAdbAny)?.entityId || '';
+  const usable = list.filter((d) => isMediaPlayerId(d?.entityId) && isUsableEntity(d));
+  const hay = (d) => `${d.entityId} ${d.name || ''}`;
+  const isMiot = (d) => MIOT_ENTITY_RE.test(d.entityId);
+  const isAdb = (d) => d.isAdb || (!DLNA_ENTITY_RE.test(hay(d)) && ADB_ENTITY_RE.test(hay(d)));
+  const casting = usable.filter((d) => !isMiot(d) && !isAdb(d) && d.entityId !== adbEntityId);
+  const dlnaTarget = playerEntityId
+    || (casting.find((d) => DLNA_ENTITY_RE.test(hay(d))) || casting.find((d) => d.supportsPlayMedia))?.entityId
+    || '';
+  if (adbEntityId) {
+    const known = list.find((d) => d?.entityId === adbEntityId);
+    return { dlnaTarget, adbTarget: !known || isUsableEntity(known) ? adbEntityId : '' };
   }
-
-  let adbTarget = String(adbEntityId || '').trim().toLowerCase();
-  if (!adbTarget) {
-    const adbMatch = usable.find((d) => ADB_ENTITY_RE.test(hay(d)));
-    adbTarget = adbMatch?.entityId || '';
-  }
-
+  const adbTarget = usable.find((d) => !isMiot(d) && d.isAdb)?.entityId
+    || usable.find((d) => !isMiot(d) && isAdb(d))?.entityId || '';
   return { dlnaTarget, adbTarget };
 }
 
-function inferFallbackApp(query, explicitApp = '') {
-  const cleanApp = String(explicitApp || '').trim().toLowerCase();
-  if (cleanApp && Object.hasOwn(TV_APP_CATALOG, cleanApp)) return cleanApp;
-  const text = String(query || '');
-  if (/爱奇艺|奇异果/u.test(text)) return 'iqiyi';
-  if (/优酷|酷喵/u.test(text)) return 'youku';
-  if (/youtube/i.test(text)) return 'youtube';
-  if (/电影|电视剧|剧集|综艺|腾讯|极光/u.test(text)) return 'tencent';
-  return 'bilibili';
+function inferPreferredApp(query, explicitApp, defaultApp) {
+  if (explicitApp) return explicitApp;
+  if (/芒果|后会友期/u.test(query)) return 'mango';
+  if (/爱奇艺|奇异果/u.test(query)) return 'iqiyi';
+  if (/腾讯|极光/u.test(query)) return 'tencent';
+  if (/优酷|酷喵/u.test(query)) return 'youku';
+  if (/b站|哔哩|bilibili/iu.test(query)) return 'bilibili';
+  if (/youtube/i.test(query)) return 'youtube';
+  if (/小米/u.test(query)) return 'xiaomi';
+  return defaultApp;
 }
 
 export function createTvVideoRouter({
@@ -108,26 +128,67 @@ export function createTvVideoRouter({
   ytdlpMedia,
   lookupImpl,
   logger = console,
+  defaultApp = process.env.STACKCHAN_TV_DEFAULT_APP,
 } = {}) {
-  async function runRouteB({ adbTarget, app, query = '', fallbackFrom = '' }) {
-    if (!adbTarget) {
-      return {
-        ok: false,
-        error: '未在 Home Assistant 中找到 Android TV (ADB) 电视实体。',
-        hint: '请先在电视端开启 ADB 调试，并在 Home Assistant 添加「Android Debug Bridge」集成后重试。',
-      };
+  const configuredApp = String(defaultApp || '').trim().toLowerCase();
+  const nativeDefault = Object.hasOwn(TV_APP_CATALOG, configuredApp) ? configuredApp : 'xiaomi';
+  if (configuredApp && configuredApp !== nativeDefault) {
+    logger?.warn?.('[tv-video-router] invalid STACKCHAN_TV_DEFAULT_APP; using xiaomi');
+  }
+  const validateUrl = (url) => validatePublicStreamUrl(url, lookupImpl ? { lookupImpl } : {});
+
+  async function sendAdbCommand(entityId, command) {
+    // Legacy HA only reports state changes; a per-launch exit receipt cannot be confused with cached output.
+    const receipt = `wah-tv:${randomUUID()}:`;
+    const response = await homeAssistant.callService('androidtv', 'adb_command', {
+      entity_id: entityId,
+      command: `${command}; printf '\\n${receipt}%s\\n' "$?"`,
+    }, { returnResponse: true });
+    if (!response?.ok) return { error: response?.error || '通过 ADB 控制电视失败。' };
+    const data = response.data;
+    const legacy = Array.isArray(data);
+    const changed = legacy ? data : data?.changed_states;
+    let target = Array.isArray(changed) ? changed.findLast((state) => state?.entity_id === entityId) : undefined;
+    if (legacy && !target) {
+      const current = await homeAssistant.getEntityState(entityId);
+      if (!current.ok) return { error: current.error };
+      if (current.entity?.entity_id === entityId) target = current.entity;
     }
+    if (target && !isUsableEntity(target)) return { error: '电视 ADB 实体已离线或不可用。' };
+
+    const output = legacy ? target?.attributes?.adb_response : data?.service_response?.[entityId]?.adb_response;
+    const text = typeof output === 'string' ? output.trimEnd() : '';
+    const lastLine = text.slice(text.lastIndexOf('\n') + 1);
+    const status = lastLine.startsWith(receipt) ? lastLine.slice(receipt.length) : '';
+    if (!/^\d{1,3}$/.test(status)) return { error: '电视未返回本次 ADB 执行结果。' };
+    if (status !== '0' || ADB_SHELL_FAILURE_RE.test(text)) {
+      return { rejected: true, error: '电视未能打开请求的应用或搜索页面。' };
+    }
+    return { ok: true };
+  }
+
+  async function runRouteB({ adbTarget, app, query, fallbackFrom }) {
+    if (!adbTarget) return { ok: false, error: NO_ADB_TARGET, hint: ADB_SETUP_HINT };
     const built = buildSafeAdbLaunchCommand({ app, query });
     if (!built.ok) return built;
-    const svcRes = await homeAssistant.callService('androidtv', 'adb_command', {
-      entity_id: adbTarget,
-      command: built.command,
-    });
-    if (!svcRes?.ok) {
+    let result = await sendAdbCommand(adbTarget, built.command);
+    if (result.rejected && app === 'tencent' && built.searchSupported) {
+      // Some Tencent TV releases register the vendor action instead of ACTION_VIEW.
+      result = await sendAdbCommand(adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
+    }
+    let { searchSupported, manualStepHint } = built;
+    if (result.rejected && searchSupported) {
+      logger?.info?.(`[tv-video-router] ${app} search intent rejected; opening the app home`);
+      result = await sendAdbCommand(adbTarget, appHomeCommand(built.pkg));
+      searchSupported = false;
+      manualStepHint = manualSearchHint(built.label, built.query);
+    }
+    if (!result.ok) {
       return {
         ok: false,
-        error: svcRes?.error || '通过 ADB 启动电视应用失败。',
-        hint: '请确认电视已开机并在 Home Assistant 的 Android Debug Bridge 集成中保持在线。',
+        error: result.error,
+        hint: '请确认电视已开机、已安装所选应用，并在 Home Assistant 的「Android Debug Bridge」集成中保持在线。',
+        ...(fallbackFrom ? { fallbackFrom } : {}),
       };
     }
     return {
@@ -136,6 +197,41 @@ export function createTvVideoRouter({
       entityId: adbTarget,
       app: built.app,
       title: built.label,
+      searchSupported,
+      manualStepHint,
+      ...(fallbackFrom ? { fallbackFrom } : {}),
+    };
+  }
+
+  async function runRouteA({ dlnaTarget, query, publicUrl, source, fallbackFrom }) {
+    const fail = (error, hint = '请确认电视已开机且与 Home Assistant 位于同一局域网。') => ({
+      ok: false, error, hint, ...(fallbackFrom ? { fallbackFrom } : {}),
+    });
+    if (!dlnaTarget) return fail(NO_DLNA_TARGET, '请在 Home Assistant 添加「DLNA Digital Media Renderer」集成以投放公开视频。');
+    let videoUrl = publicUrl?.url || '';
+    let title = query || publicUrl?.hostname || '在线视频';
+    if (!isDirectVideoStreamUrl(videoUrl)) {
+      if (!videoUrl && !query) return fail('仅指定 App 需要 Android TV (ADB)；DLNA 需要片名或公开 URL。', ADB_SETUP_HINT);
+      if (typeof ytdlpMedia?.resolveVideo !== 'function') return fail('网关未启用 yt-dlp 视频解析服务。');
+      const resolved = await ytdlpMedia.resolveVideo(videoUrl || query, { source });
+      if (!resolved?.ok || !resolved.video?.url) return fail(resolved?.error || '未能解析到可直投的公开视频流。');
+      const validated = await validateUrl(resolved.video.url);
+      if (!validated.ok) return { ...fail(validated.error), code: 'INVALID_STREAM_URL' };
+      videoUrl = validated.url;
+      title = resolved.video.name || resolved.video.title || title;
+    }
+    const playRes = await homeAssistant.callService('media_player', 'play_media', {
+      entity_id: dlnaTarget,
+      media_content_id: videoUrl,
+      media_content_type: /\.m3u8(?:$|[?#])/i.test(videoUrl) ? 'application/x-mpegURL' : 'video/mp4',
+    });
+    if (!playRes?.ok) {
+      const error = playRes?.error || 'DLNA 投屏播放失败。';
+      logger?.warn?.(`[tv-video-router] DLNA play_media failed on ${dlnaTarget}: ${error}`);
+      return fail(error);
+    }
+    return {
+      ok: true, route: 'dlna', entityId: dlnaTarget, title, url: videoUrl,
       ...(fallbackFrom ? { fallbackFrom } : {}),
     };
   }
@@ -175,8 +271,20 @@ export function createTvVideoRouter({
     if (!cleanQuery && !cleanUrl && !cleanApp) {
       return { ok: false, error: '请提供视频搜索词（query）、视频链接（url）或电视应用（app）。' };
     }
+    const targets = {};
+    for (const [key, value] of Object.entries({ playerEntityId, adbEntityId })) {
+      const id = typeof value === 'string' ? value.trim().toLowerCase() : value;
+      if (id !== '' && !isMediaPlayerId(id)) {
+        return { ok: false, error: `${key} 必须是单个 Home Assistant media_player 实体 ID。` };
+      }
+      targets[key] = id;
+    }
 
-    const listed = await homeAssistant.listDevices({ domain: 'media_player', includeSensors: false, limit: 50 });
+    const publicUrl = cleanUrl && cleanMode !== 'adb' ? await validateUrl(cleanUrl) : null;
+    if (publicUrl && !publicUrl.ok) return { ok: false, error: publicUrl.error };
+    const listed = await homeAssistant.listDevices({
+      domain: 'media_player', includeSensors: false, includeMediaCapabilities: true, limit: 50,
+    });
     if (!listed?.ok) {
       return {
         ok: false,
@@ -184,89 +292,22 @@ export function createTvVideoRouter({
         hint: '请检查 Home Assistant 服务是否在线及访问令牌是否有效。',
       };
     }
-    const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, { playerEntityId, adbEntityId });
+    const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, targets);
 
-    if (cleanMode === 'adb' || (cleanMode === 'auto' && cleanApp)) {
-      return runRouteB({
-        adbTarget,
-        app: inferFallbackApp(cleanQuery, cleanApp),
-        query: cleanQuery,
-      });
+    const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp, nativeDefault), query: cleanQuery };
+    const dlnaArgs = { dlnaTarget, query: cleanQuery, publicUrl, source: cleanSource };
+    if (cleanMode === 'adb') return runRouteB(adbArgs);
+    if (cleanMode === 'dlna') return runRouteA(dlnaArgs);
+    if (!adbTarget && !dlnaTarget) return { ok: false, error: `${NO_ADB_TARGET}${NO_DLNA_TARGET}`, hint: ADB_SETUP_HINT };
+
+    if (publicUrl) {
+      const cast = await runRouteA(dlnaArgs);
+      if (cast.ok || cast.code === 'INVALID_STREAM_URL' || !adbTarget) return cast;
+      return runRouteB({ ...adbArgs, fallbackFrom: cast.error });
     }
-
-    // Route A: DLNA direct media_player.play_media
-    let videoUrl = '';
-    let videoTitle = cleanQuery || '在线视频';
-    let routeAError = '';
-
-    if (cleanUrl && isDirectVideoStreamUrl(cleanUrl)) {
-      const validated = await validatePublicStreamUrl(cleanUrl, lookupImpl ? { lookupImpl } : {});
-      if (!validated.ok) {
-        return { ok: false, error: validated.error };
-      }
-      videoUrl = validated.url;
-      videoTitle = cleanQuery || validated.hostname || '在线视频';
-    } else {
-      if (cleanUrl) {
-        const precheck = await validatePublicStreamUrl(cleanUrl, lookupImpl ? { lookupImpl } : {});
-        if (!precheck.ok) {
-          return { ok: false, error: precheck.error };
-        }
-      }
-      if (!ytdlpMedia || typeof ytdlpMedia.resolveVideo !== 'function') {
-        routeAError = '网关未启用 yt-dlp 视频解析服务';
-      } else {
-        const resolved = await ytdlpMedia.resolveVideo(cleanUrl || cleanQuery, { source: cleanSource });
-        if (resolved?.ok && resolved.video?.url) {
-          const validatedResolved = await validatePublicStreamUrl(resolved.video.url, lookupImpl ? { lookupImpl } : {});
-          if (!validatedResolved.ok) {
-            return { ok: false, error: validatedResolved.error };
-          }
-          videoUrl = validatedResolved.url;
-          videoTitle = resolved.video.name || resolved.video.title || videoTitle;
-        } else {
-          routeAError = resolved?.error || '未能解析到可直投的公开视频流';
-        }
-      }
-    }
-
-    if (videoUrl && dlnaTarget) {
-      const mediaContentType = /\.m3u8(?:$|[?#])/i.test(videoUrl) ? 'application/x-mpegURL' : 'video/mp4';
-      const playRes = await homeAssistant.callService('media_player', 'play_media', {
-        entity_id: dlnaTarget,
-        media_content_id: videoUrl,
-        media_content_type: mediaContentType,
-      });
-      if (playRes?.ok) {
-        return {
-          ok: true,
-          route: 'dlna',
-          entityId: dlnaTarget,
-          title: videoTitle,
-          url: videoUrl,
-        };
-      }
-      routeAError = playRes?.error || 'DLNA 投屏播放失败';
-      logger?.warn?.(`[tv-video-router] DLNA play_media failed on ${dlnaTarget}: ${routeAError}`);
-    } else if (videoUrl && !dlnaTarget) {
-      routeAError = '未在 Home Assistant 中找到可用的 DLNA 电视播放器实体';
-    }
-
-    if (cleanMode === 'auto' && adbTarget) {
-      const fallbackApp = inferFallbackApp(cleanQuery, cleanApp);
-      logger?.info?.(`[tv-video-router] Route A failed (${routeAError}); falling back to ADB app=${fallbackApp} on ${adbTarget}`);
-      return runRouteB({
-        adbTarget,
-        app: fallbackApp,
-        query: cleanQuery,
-        fallbackFrom: routeAError,
-      });
-    }
-
-    const hint = !dlnaTarget && !adbTarget
-      ? '请在 Home Assistant 中添加「DLNA Digital Media Renderer」集成（支持公开视频直投）或「Android Debug Bridge」集成（支持启动电视端 B站/腾讯/爱奇艺/优酷/YouTube）。'
-      : '请确认电视已开机并与 Home Assistant 处于同一局域网；若为版权片源，可配置 Android TV (ADB) 集成作为兜底播放方式。';
-    return { ok: false, error: routeAError || '无法向电视播放该视频。', hint };
+    const native = await runRouteB(adbArgs);
+    if (native.ok || !dlnaTarget || !cleanQuery) return native;
+    return runRouteA({ ...dlnaArgs, fallbackFrom: native.error });
   }
 
   async function handleHttpRequest(req, res, pathname, _reqUrl, {

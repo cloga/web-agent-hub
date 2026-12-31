@@ -157,6 +157,19 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.vision_watch_start` | Explicitly start a bounded silent Vision Watch |
 | `robot.vision_watch_status` | Read progress, metrics, and the text timeline |
 | `robot.vision_watch_control` | `pause`, `resume`, `stop`, `report`, or a one-frame `probe` |
+| `tv_play_video` | Search native TV apps for titles or cast explicit public URLs; returns a remote-control hint when selection is needed |
+
+### Xiaomi TV and native video apps
+
+`tv_play_video` (also `POST /control/tv/play`) uses Home Assistant's Android Debug Bridge integration for titles and apps in `auto` mode. Set `STACKCHAN_TV_DEFAULT_APP` on the gateway to one of `xiaomi`, `mango`, `bilibili`, `tencent`, `iqiyi`, `youku`, or `youtube`. Explicit app and platform keywords take precedence over the default. Unset or invalid values use `xiaomi` (invalid values produce a gateway warning). Existing memberships remain entirely in the TV apps.
+
+On Xiaomi TV, enable Developer options under Settings → About, turn on ADB debugging (menu location varies by firmware), then add [Android Debug Bridge](https://www.home-assistant.io/integrations/androidtv/) in Home Assistant with the TV's LAN IP and approve the connection on the TV. Keep ADB on a trusted LAN; do not expose its port publicly. `adbEntityId` can select an existing Home Assistant ADB entity. Xiaomi Home/MiOT-only media players are not automatically used for casting, even if a generic feature flag suggests otherwise. A public video `url` still tries DLNA first; explicit `adb` or `dlna` mode disables switching between routes.
+
+Xiaomi uses Android's [global search Intent](https://developer.android.com/reference/android/app/SearchManager#INTENT_ACTION_GLOBAL_SEARCH); Tencent attempts `tenvideo2` (including the [observed vendor action](https://github.com/kwedo/generic_tv#readme)), and YouTube TV attempts its results URL. Firmware and app builds determine which handlers actually respond. If Android rejects a search, the gateway tries the app home and provides `manualStepHint` with `searchSupported: false`. Mango, iQIYI, Youku and Bilibili open the app home without prefilled search. ADB acceptance does not confirm playback; use the hint rather than announcing that the title is playing.
+
+**Verification record (2026-12-31).** [HA service calls](https://developers.home-assistant.io/docs/api/rest/#post-apiservicesdomainservice) return either changed states or a separate service response. For older HA without response mode, the gateway reads the specific entity once if it is absent from `changed_states`. Both paths require the current launch's exit receipt, and an unavailable entity invalidates cached output. Explicit entity overrides accept only a single `media_player` ID. The router regression suite checks these boundaries, URL and shell safety, MIoT exclusion and route fallback; the connector RPC suite covers Hub allowlisting and result readback. App-specific search handlers remain unverified on the target firmware until the live observation below.
+
+**Live acceptance (`canary_observation`).** Within 24 hours of verified rollout, observe authorized `tv_play_video` calls on a paired StackChan and Xiaomi TV. Record the serving Hub commit and gateway, DSH/Copilot adapter versions. Confirm a query with no platform uses Xiaomi search or reports a manual step if firmware rejects it; a Mango query opens its home with `searchSupported: false`; an authorized public test URL casts through DLNA; and a MiOT-only HA setup returns the ADB setup hint without dispatching a playback call. Check the tool result and spoken message on each adapter that uses the shared tool. Record actual screen and correlated result, including whether the search really opened. No live pass if a route or adapter is unobserved by the deadline.
 
 ## Scheduled Vision Watch
 

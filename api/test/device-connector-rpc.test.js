@@ -472,7 +472,7 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
         query: '航拍中国',
         mode: 'auto',
         source: 'bilibili',
-        app: 'bilibili',
+        app: 'xiaomi',
         playerEntityId: 'media_player.xiaomi_tv_dlna',
         adbEntityId: 'media_player.android_tv_living',
       },
@@ -482,7 +482,7 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
   assert.equal(tvCmd.jsonBody.command.payload.query, '航拍中国');
   assert.equal(tvCmd.jsonBody.command.payload.mode, 'auto');
   assert.equal(tvCmd.jsonBody.command.payload.source, 'bilibili');
-  assert.equal(tvCmd.jsonBody.command.payload.app, 'bilibili');
+  assert.equal(tvCmd.jsonBody.command.payload.app, 'xiaomi');
 
   // Validation failures return 400
   const emptyTv = await handlePostDeviceCommand(makeRequest({
@@ -522,8 +522,10 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
         ok: true,
         route: 'adb',
         entityId: 'media_player.android_tv_living',
-        title: '云视听小电视 (B站)',
-        app: 'bilibili',
+        title: '芒果TV',
+        app: 'mango',
+        searchSupported: false,
+        manualStepHint: '请用遥控器搜索并点选《航拍中国》',
         fallbackFrom: '未找到 DLNA 播放器',
         hint: '已通过 ADB 启动',
         token: 'SHOULD_STRIP',
@@ -538,7 +540,9 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
   assert.equal(tvRes.status, 200);
   assert.equal(tvRes.jsonBody.result.route, 'adb');
   assert.equal(tvRes.jsonBody.result.entityId, 'media_player.android_tv_living');
-  assert.equal(tvRes.jsonBody.result.app, 'bilibili');
+  assert.equal(tvRes.jsonBody.result.app, 'mango');
+  assert.equal(tvRes.jsonBody.result.searchSupported, false);
+  assert.equal(tvRes.jsonBody.result.manualStepHint, '请用遥控器搜索并点选《航拍中国》');
   assert.equal(tvRes.jsonBody.result.fallbackFrom, '未找到 DLNA 播放器');
   assert.equal(tvRes.jsonBody.result.token, undefined);
 });
