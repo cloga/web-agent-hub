@@ -730,3 +730,62 @@ test('IntegrationsBilibiliCard: renders QR SVG, completes QR login, imports cook
   assert.ok(sent.some((s) => s.action === 'bilibili_cookie_set'));
   assert.ok(sent.some((s) => s.action === 'bilibili_logout'));
 });
+
+test('IntegrationsUi dispatches smart_home_list and music_assistant_players in wave 1 when heartbeat diagnostics report enabled (#1440)', async () => {
+  const { doc, byId } = createMockDom();
+  const dispatchedActions = [];
+  let releaseSlowStatus;
+  const slowStatusGate = new Promise((resolve) => { releaseSlowStatus = resolve; });
+
+  const fetchFn = async (url, init = {}) => {
+    if (url === '/api/devices') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          devices: [{
+            deviceId: 'stackchan-dell-7400',
+            displayName: 'StackChan',
+            kind: 'stackchan',
+            online: true,
+            diagnostics: {
+              smartHome: { configured: true, enabled: true },
+              musicAssistant: { configured: true, enabled: true, baseUrl: 'http://127.0.0.1:8095' },
+              netease: { enabled: true, loggedIn: true, nickname: 'Cloga', isVip: true },
+            },
+          }],
+        }),
+      };
+    }
+    if (url.endsWith('/command')) {
+      const body = JSON.parse(init.body);
+      dispatchedActions.push(body.action);
+      if (body.action === 'smart_home_list') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, devices: [{ entityId: 'light.living', domain: 'light', name: '客厅灯', state: 'on' }] }) };
+      }
+      if (body.action === 'music_assistant_players') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, players: [{ playerId: 'p1', name: '客厅音箱', state: 'idle', available: true }] }) };
+      }
+      // Hold status RPCs to prove smart_home_list & music_assistant_players fire in wave 1 and render incrementally
+      await slowStatusGate;
+      if (body.action === 'smart_home_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, enabled: true }) };
+      if (body.action === 'music_assistant_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, enabled: true }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+  };
+
+  const ctrl = ui.createIntegrationsController({ doc, fetchFn, setIntervalFn: () => 1, clearIntervalFn: () => {} });
+  ctrl.open();
+  const refreshPromise = ctrl.refresh();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(dispatchedActions.includes('smart_home_list'), true, 'smart_home_list must fire in wave 1 without waiting for smart_home_status');
+  assert.equal(dispatchedActions.includes('music_assistant_players'), true, 'music_assistant_players must fire in wave 1 without waiting for music_assistant_status');
+  assert.ok(byId.get('integrations-view-body').textContent.includes('客厅灯'), 'smart home devices must render incrementally while slower RPCs are still pending');
+
+  releaseSlowStatus();
+  await refreshPromise;
+  ctrl.destroy();
+});
