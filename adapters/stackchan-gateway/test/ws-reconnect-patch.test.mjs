@@ -133,12 +133,14 @@ int main() {
     assert(ws.Start());
     assert(ws.reconnect_enabled_);
     assert(ws.reconnect_pending_);
+    assert(ws.IsAudioChannelReconnecting());
     assert(ws.reconnect_delay_ms_ == 1000);
     assert(ws.reconnect_at_ms_ >= Now() + 950);
     ws.reconnect_at_ms_ = 0;
     ws.PollAudioChannelReconnect();
     assert(ws.attempts_ == 1);
     assert(!ws.reconnect_pending_);
+    assert(!ws.IsAudioChannelReconnecting());
     assert(ws.connected_callbacks_ == 1);
     assert(ws.error_alerts_ == 0);
 
@@ -148,6 +150,7 @@ int main() {
     sock1->disconnected();
     assert(ws.attempts_ == 1);
     assert(ws.reconnect_pending_);
+    assert(ws.IsAudioChannelReconnecting());
     assert(ws.reconnect_at_ms_ >= Now() + 950);
     ws.PollAudioChannelReconnect();
     assert(ws.attempts_ == 1);
@@ -194,6 +197,7 @@ int main() {
     ws.reconnect_at_ms_ = 0;
     ws.PollAudioChannelReconnect();
     assert(!ws.reconnect_pending_);
+    assert(!ws.IsAudioChannelReconnecting());
 
     // 7. Intentional local CloseAudioChannel disables auto-reconnect
     assert(ws.OpenAudioChannel());
@@ -204,6 +208,7 @@ int main() {
     ws.reconnect_at_ms_ = 0;
     ws.PollAudioChannelReconnect();
     assert(!ws.reconnect_pending_);
+    assert(!ws.IsAudioChannelReconnecting());
 }
 `;
   try {

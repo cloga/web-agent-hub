@@ -38,7 +38,7 @@ export function patchWsReconnectSource(source, kind) {
     next = replaceOnce(
       next,
       anchor,
-      `${anchor}\n    /* ${WS_RECONNECT_MARKER} */\n    virtual void PollAudioChannelReconnect() {}`,
+      `${anchor}\n    /* ${WS_RECONNECT_MARKER} */\n    virtual void PollAudioChannelReconnect() {}\n    virtual bool IsAudioChannelReconnecting() const { return false; }`,
     );
   } else if (kind === 'header') {
     const headerIncludes = ['#include "protocol.h"'];
@@ -47,7 +47,11 @@ export function patchWsReconnectSource(source, kind) {
     if (!next.includes('#include <cstdint>')) headerIncludes.push('#include <cstdint>');
     next = replaceOnce(next, '#include "protocol.h"', headerIncludes.join('\n'));
     const anchor = '    bool IsAudioChannelOpened() const override;';
-    next = replaceOnce(next, anchor, `${anchor}\n    void PollAudioChannelReconnect() override;`);
+    next = replaceOnce(
+      next,
+      anchor,
+      `${anchor}\n    void PollAudioChannelReconnect() override;\n    bool IsAudioChannelReconnecting() const override { return reconnect_enabled_.load() && !IsAudioChannelOpened(); }`,
+    );
     next = replaceOnce(
       next,
       'private:',
