@@ -11,8 +11,9 @@ const ATTACHMENT_BRIDGE_PREFIX_RE =
 const SUPER_MASTER_PROMPT_WRAPPER_RE =
   /^\s*\[(?:Super Master 总助手行为约束|Agent Teams? 模式已开启|Agent Team \/ 并行编排模式已开启)\][\s\S]*?\[人类当前提问\]\s*/;
 
-export function stripSystemInjections(text) {
-  const cleaned = stripVTControlCharacters(String(text || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '')
+export function stripSystemInjections(text, { stripHostContext = false } = {}) {
+  const base = stripHostContext ? stripHostTaskContexts(text) : text;
+  const cleaned = stripVTControlCharacters(String(base || '')).replace(SYSTEM_INJECTION_BLOCK_RE, '')
     .replace(PROJECT_CONTEXT_HISTORY_RE, '');
   if (LEADING_SYSTEM_INJECTION_RE.test(cleaned.replace(ATTACHMENT_BRIDGE_PREFIX_RE, ''))
     || /<system-reminder>\s*\[Page context: untrusted read-only data\]/i.test(cleaned)) {

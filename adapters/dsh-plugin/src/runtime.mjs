@@ -14,7 +14,7 @@ import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { createDshControlPlaneInfo } from './controlPlane.mjs';
 import { resolveWorkspaceMainDirectory } from './workspaceEnv.mjs';
 import { resolveDshAgentTeamDirective, stripTeamSlashPrefix } from './agentTeam.mjs';
-import { stripHostTaskContexts, stripSystemInjections as stripInjectedPromptBlocks } from '../../shared/hostTaskContext.mjs';
+import { stripSystemInjections as stripSharedSystemInjections } from '../../shared/hostTaskContext.mjs';
 import { evaluateDshHostActionApproval, isApprovalOrBoundaryQuestion, resolveDshPermissionPolicy, UNATTENDED_AUTOPILOT_QUESTION_REJECTION } from './dshPolicy.mjs';
 import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isTurnLifecycleToolName, SUPER_MASTER_PROJECT_TOOLS, toolPolicyPrompt } from '../../shared/policy.mjs';
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
@@ -59,7 +59,7 @@ function formatApprovalReason(req) {
 }
 
 export function stripSystemInjections(text) {
-  return stripInjectedPromptBlocks(stripHostTaskContexts(text));
+  return stripSharedSystemInjections(text, { stripHostContext: true });
 }
 
 function isHumanUserMessage(data) {

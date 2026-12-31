@@ -10,6 +10,7 @@ import {
   scheduleDelayedReleasePrune,
 } from '../../shared/releaseSignature.mjs';
 import { http1Fetch } from '../../shared/http1Fetch.mjs';
+import { normalizeShaSet, resolveReleaseManifestUrl } from '../../shared/updateManifest.mjs';
 import { classifyUpgradeError, createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 import {
   DSH_PLUGIN_BUNDLE_FORMAT, DSH_PLUGIN_MANIFEST_FORMAT,
@@ -29,11 +30,11 @@ export function shouldEnableHotUpdate(config = {}, env = process.env) {
 }
 
 export function resolveManifestUrl({ hubUrl = '', manifestUrl = '', env = process.env } = {}) {
-  const explicit = String(manifestUrl || (env && env.DSH_HUB_RELEASE_MANIFEST_URL) || '').trim();
-  if (explicit) return explicit;
-  const base = String(hubUrl || '').trim().replace(/\/+$/, '');
-  if (!base) return '';
-  return `${base}/releases/dsh-plugin/manifest.json`;
+  return resolveReleaseManifestUrl({
+    manifestUrl: manifestUrl || (env && env.DSH_HUB_RELEASE_MANIFEST_URL) || '',
+    hubUrl,
+    releaseName: 'dsh-plugin',
+  });
 }
 
 async function fetchWithTimeout(fetchImpl, url, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, headers = {}) {
@@ -127,7 +128,7 @@ export class DshHotUpdater {
     this.idlePollTimer = null;
 
     const ptr = this._readPointer();
-    this.failedShas = new Set(Array.isArray(ptr && ptr.failedShas) ? ptr.failedShas.map((s) => String(s || '').toLowerCase()).filter(Boolean) : []);
+    this.failedShas = normalizeShaSet(ptr && ptr.failedShas);
     this.acceptedSeq = normalizeReleaseSeq(ptr?.acceptedSeq || ptr?.seq) || 0;
     this.activeSeq = normalizeReleaseSeq(ptr?.seq) || 0;
     this.upgradeHealth = createUpgradeHealthTracker({ statePath: path.join(this.runtimeDir, 'upgrade-health.json') });

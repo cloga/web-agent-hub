@@ -1,16 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+export { isSafeRelativeBundlePath as isSafeRelativePath } from '../../shared/updateManifest.mjs';
 
 export const RUNTIME_POINTER_LOCK_STALE_MS = 60 * 1000;
-
-export function isSafeRelativePath(rel) {
-  if (!rel || typeof rel !== 'string') return false;
-  if (rel.startsWith('/') || rel.startsWith('\\') || rel.includes('\0')) return false;
-  if (/^[a-zA-Z]:/.test(rel)) return false;
-  const parts = rel.split(/[\\/]+/);
-  return parts.every((p) => p !== '' && p !== '.' && p !== '..');
-}
 
 export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
