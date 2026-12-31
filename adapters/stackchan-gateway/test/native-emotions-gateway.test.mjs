@@ -231,6 +231,67 @@ async function connectCompanionDevice(t, port, deviceId) {
   return { dev, camera, indicator, ackIndicator };
 }
 
+async function startCompanionCapture(t) {
+  const timers = new Map();
+  const warnings = [];
+  const { gateway } = createTestGatewayWithToolHook({
+    handoffPostTurnDelayMs: 0,
+    captureCameraOnListen: false,
+    visualGazeTracking: false,
+    logger: { warn: (message) => warnings.push(message) },
+    gameCompanion: {
+      schedule(fn, ms) { timers.set(ms, fn); return ms; },
+      cancel(ms) { timers.delete(ms); },
+    },
+    hubClient: { configured: true, analyzeVision() { assert.fail('no frame was sent'); } },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const { dev, camera, indicator, ackIndicator } = await connectCompanionDevice(t, port, 'companion-lifecycle');
+  dev.sendJson({ type: 'listen', state: 'stop', text: '一起玩游戏' });
+  ackIndicator(await dev.waitForJson(indicator));
+  await waitForCondition(() => timers.has(6000) && !gateway.getActivityState().activeTurns);
+  dev.reset();
+  timers.get(6000)();
+  ackIndicator(await dev.waitForJson(indicator));
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === true);
+  return {
+    gateway, dev, warnings, expire: timers.get(1_200_000),
+    cameraOff: (m) => camera(m) && m.payload.params.arguments.enabled === false,
+  };
+}
+
+test('relay handoff remains pending while the companion is active and reboots after voice exit', { timeout: 6000 }, async (t) => {
+  const { gateway, dev, cameraOff } = await startCompanionCapture(t);
+  const reboot = (m) => m.payload?.params?.name === 'self.reboot';
+  const result = gateway.setRelayRouting({ selected: false }, { triggerHandoffReboot: true });
+  assert.equal(result.rebootedDevices, 0, 'normal handoff must not reboot a device that is watching');
+  assert.equal(result.handoffPending, true);
+  dev.sendJson({ type: 'listen', state: 'stop', text: '退出陪玩' });
+  const released = await dev.waitForJson(cameraOff);
+  const rebooted = await dev.waitForJson(reboot);
+  assert.ok(dev.textMessages.indexOf(released) < dev.textMessages.indexOf(rebooted));
+});
+
+for (const [ending, drainTimeoutMs] of [['expiry', 3000], ['deadline', 100], ['immediate close', 0]]) {
+  test(`rolling drain keeps companion capture until ${ending}, then releases it`, { timeout: 6000 }, async (t) => {
+    const { gateway, dev, warnings, expire, cameraOff } = await startCompanionCapture(t);
+    const before = gateway.getActivityState();
+    const released = dev.waitForJson(cameraOff);
+    const stopping = gateway.stop({ reason: 'rolling_drain', drainTimeoutMs });
+    if (drainTimeoutMs > 0) {
+      const during = gateway.getActivityState();
+      assert.deepEqual([before.reasons, during.reasons], [['game_companion'], ['game_companion']],
+        'the companion alone must keep the gateway busy even after final drain starts');
+      assert.ok(before.busy && during.busy);
+    }
+    if (ending === 'expiry') expire();
+    await Promise.all([stopping, released]);
+    assert.equal(gateway.getActivityState().busy, false);
+    assert.equal(warnings.some((message) => message.includes('rolling drain deadline reached')), ending === 'deadline');
+  });
+}
+
 test('voice companion acknowledges before the badge and camera; persisted speaker gate allows only owner-device privacy stops', { timeout: 15_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'stackchan-game-vp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -275,6 +275,8 @@ The first frame establishes a local baseline. Only sufficiently changed frames g
 
 **Implementation note (2026-12-31).** The controller and both reactions are children of the existing avatar-owned [LVGL object tree](https://github.com/lvgl/lvgl/blob/c016f72d4c125098287be5e83c0f1abed4706ee5/src/core/lv_obj_tree.h#L40-L54), not a persistent [display top layer](https://lvgl.io/docs/open/9.4/details/main-modules/display/screen_layers). Remove modifiers before deleting that tree, and pass [AbortSignal](https://openjsf.org/blog/using-abortsignal-in-node-js) through capture and vision rather than only racing a timeout. Recheck these contracts if the firmware LVGL major version or silent-camera transport changes.
 
+An active companion session defers normal relay handoff and counts as `game_companion` activity during a rolling update. The existing drain deadline and immediate shutdown still close the session and release its camera.
+
 **Live acceptance:** Within 24 hours of an authorized test-device rollout, record the gateway bundle digest and firmware build. Use a synthetic game clip and confirm zero camera activity before opt-in, acknowledgement before the badge, visible LED during capture, wolf clap and sunglasses laugh at the corner/face respectively, badge restoration, silence over a concurrent turn, and LED/badge cleanup on stop or disconnect. Do not save the camera frames. A successful compile does not replace this device probe.
 
 ## Device-only reboot

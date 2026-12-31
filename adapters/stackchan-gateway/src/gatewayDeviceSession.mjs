@@ -412,7 +412,7 @@ export function createGatewayDeviceSession({
 
   const relayHandoff = createRelayHandoffController({
     devices, rebootDevice: hardwareCtrl.dispatchRelayHandoffReboot,
-    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive(),
+    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive() || gameCompanion.isActive(),
     postTurnDelayMs: handoffPostTurnDelayMs, logger,
   });
 

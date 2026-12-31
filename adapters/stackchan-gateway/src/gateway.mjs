@@ -406,10 +406,12 @@ export function createStackChanGateway(options = {}) {
   const getActivityState = () => computeGatewayActivity({
     devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
     homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
+    gameCompanionActive: gameCompanion.isActive(),
   });
   const closeGateway = (reason) => new Promise((resolve) => {
     const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
-    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
+    relayHandoff.stop(); lanPresence.stop(); healthSampler.stop();
+    gameCompanion.destroy(); visionWatch.destroy(); cameraStream.close(); silentCamera.close(); visionBuffer.cancelWaiters?.(); homework.destroy(); musicPlayer.destroy();
     for (const dev of Array.from(devices.values())) {
       uplink.stopDeviceVad(dev); uplink.resetContinuationState(dev); uplink.abortDeviceAsr(dev); dev.listening = false;
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
@@ -423,7 +425,6 @@ export function createStackChanGateway(options = {}) {
   });
   const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
     draining = true;
-    gameCompanion.destroy();
     asrAudioCapture.close();
     if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
       const deadline = performance.now() + drainTimeoutMs;
