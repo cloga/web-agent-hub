@@ -125,6 +125,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${ADAPTER_DIR}
 EnvironmentFile=${ENV_FILE}
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=${NODE_BIN} ${ADAPTER_DIR}/src/index.mjs
 Restart=always
 RestartSec=3

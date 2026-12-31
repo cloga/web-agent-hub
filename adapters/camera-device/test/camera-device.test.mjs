@@ -1,8 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildFfmpegCaptureArgs, captureSingleFrame } from '../src/capture.mjs';
 import { createCameraDeviceClient, loadCameraConfig } from '../src/index.mjs';
 
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ADAPTER_DIR = path.resolve(TEST_DIR, '..');
 const VALID_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
 
 describe('buildFfmpegCaptureArgs', () => {
@@ -182,8 +189,8 @@ describe('createCameraDeviceClient', () => {
                 ok: true,
                 commands: [
                   { id: 'c0', type: 'bind_session', payload: { sessionId: '..' } },
-                  { id: 'c1', type: 'bind_session', payload: { sessionId: 'sess_abc123' } },
-                  { id: 'c2', action: 'capture_photo', requestedBy: 'm_owner', payload: { prompt: 'Describe the desk.', uploadToHub: true } },
+                  { commandId: 'c1', action: 'bind_session', payload: { sessionId: 'sess_abc123' } },
+                  { commandId: 'c2', action: 'capture_photo', requestedBy: 'm_owner', payload: { prompt: 'Describe the desk.', uploadToHub: true } },
                 ],
               }),
             };
@@ -206,6 +213,10 @@ describe('createCameraDeviceClient', () => {
     assert.equal(res1.results[1].result.ok, true);
     assert.equal(res1.results[2].result.ok, true);
     assert.equal(captureCount, 1);
+    assert.equal(res1.results[2].result.frameCount, 1);
+    assert.equal(res1.results[2].result.attachments[0].url, '/api/attachments/m_owner/att_1');
+    assert.equal(res1.results[2].result.attachments[0].mime, 'image/jpeg');
+    assert.equal(res1.results[2].result.attachments[0].size, VALID_JPEG.length);
 
     const uploadCall = calls.find((c) => c.url.includes('/attachments'));
     assert.ok(uploadCall);
@@ -225,6 +236,24 @@ describe('createCameraDeviceClient', () => {
     const secondHeartbeat = calls.filter((c) => c.url.endsWith('/api/devices/heartbeat'))[1];
     assert.deepEqual(secondHeartbeat.body.activeSession, { sessionId: 'sess_abc123', alias: '' });
     assert.equal(captureCount, 1);
+    const commandResults = secondHeartbeat.body.commandResults;
+    assert.equal(Array.isArray(commandResults), true);
+    assert.deepEqual(commandResults.map((r) => r.commandId), ['c0', 'c1', 'c2']);
+    assert.equal(commandResults[0].ok, false);
+    assert.equal(commandResults[0].error, 'Invalid sessionId.');
+    assert.equal(commandResults[1].ok, true);
+    assert.equal(commandResults[1].action, 'bind_session');
+    assert.equal(commandResults[1].sessionId, 'sess_abc123');
+    assert.equal(commandResults[2].action, 'capture_photo');
+    assert.equal(commandResults[2].ok, true);
+    assert.equal(commandResults[2].frameCount, 1);
+    assert.equal(commandResults[2].sessionId, 'sess_abc123');
+    assert.equal(commandResults[2].attachments[0].attachmentId, 'att_1');
+    assert.equal(commandResults[2].attachments[0].url, '/api/attachments/m_owner/att_1');
+
+    await client.beat();
+    const thirdHeartbeat = calls.filter((c) => c.url.endsWith('/api/devices/heartbeat'))[2];
+    assert.equal('commandResults' in thirdHeartbeat.body, false, 'acknowledged command results must not be re-sent');
   });
 
   it('skips /turns without member authHeader and skips capture when memberId or session is missing', async () => {
@@ -311,5 +340,140 @@ describe('createCameraDeviceClient', () => {
       assert.ok(first.health.rssBytes > 0);
       assert.equal(first.health.sourceType, expectedSourceType);
     }
+  });
+
+  it('retains capture results when the acknowledgement heartbeat fails and clears them after success', async () => {
+    const heartbeats = [];
+    let heartbeatIndex = 0;
+
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-cred-placeholder',
+      deviceId: 'camera-lab-retry',
+      source: '/dev/video0',
+      defaultSessionId: 'sess_retry',
+      captureFrame: async () => ({ buffer: VALID_JPEG, mime: 'image/jpeg', size: VALID_JPEG.length, capturedAt: '2026-12-27T10:00:00.000Z' }),
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        if (url.endsWith('/api/devices/heartbeat')) {
+          heartbeatIndex += 1;
+          heartbeats.push(body);
+          if (heartbeatIndex === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                commands: [{ commandId: 'cmd_capture_retry', action: 'capture_photo', requestedBy: 'm_owner', payload: {} }],
+              }),
+            };
+          }
+          if (heartbeatIndex === 2) {
+            return { ok: false, status: 503, json: async () => ({ error: 'temporarily unavailable' }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ attachmentId: 'att_retry', url: '/api/attachments/m_owner/att_retry' }) };
+      },
+    });
+
+    const first = await client.beat();
+    assert.equal(first.ok, true);
+    assert.equal(first.results[0].result.ok, true);
+    assert.equal('commandResults' in heartbeats[0], false);
+
+    const failedAck = await client.beat();
+    assert.equal(failedAck.ok, false);
+    assert.equal(failedAck.status, 503);
+    assert.equal(heartbeats[1].commandResults.length, 1);
+    assert.equal(heartbeats[1].commandResults[0].commandId, 'cmd_capture_retry');
+    assert.equal(heartbeats[1].commandResults[0].attachments[0].url, '/api/attachments/m_owner/att_retry');
+
+    const retried = await client.beat();
+    assert.equal(retried.ok, true);
+    assert.equal(heartbeats[2].commandResults.length, 1, 'unacknowledged results must be retried');
+    assert.equal(heartbeats[2].commandResults[0].commandId, 'cmd_capture_retry');
+
+    const cleared = await client.beat();
+    assert.equal(cleared.ok, true);
+    assert.equal('commandResults' in heartbeats[3], false, 'successful heartbeat must clear acknowledged results');
+  });
+});
+
+describe('standalone camera-device process', () => {
+  it('keeps heartbeating across intervals instead of exiting after the first beat', async () => {
+    let beats = 0;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/api/devices/heartbeat') {
+        beats += 1;
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, commands: [] }));
+        });
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const env = {
+      ...process.env,
+      HUB_URL: `http://127.0.0.1:${address.port}`,
+      HUB_HOST_TOKEN: 'host-token-placeholder',
+      CAMERA_DEVICE_ID: 'camera-process-test',
+      CAMERA_SOURCE: '/dev/video0',
+      CAMERA_POLL_INTERVAL_MS: '1000',
+    };
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete env[key];
+    env.NO_PROXY = '127.0.0.1,localhost';
+
+    const child = spawn(process.execPath, [path.join(ADAPTER_DIR, 'src', 'index.mjs')], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    let exited = false;
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+    child.on('exit', () => { exited = true; });
+
+    try {
+      const deadline = Date.now() + 8000;
+      while (beats < 2 && !exited && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(beats >= 2, true, `expected at least two heartbeats, got ${beats}; child output: ${output}`);
+      assert.equal(exited, false, `camera process exited after ${beats} heartbeat(s); child output: ${output}`);
+    } finally {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => {
+        let finished = false;
+        let timer = null;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          if (timer) clearTimeout(timer);
+          resolve();
+        };
+        timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+          finish();
+        }, 2000);
+        if (exited) finish();
+        else child.once('exit', finish);
+      });
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe('install-ubuntu-systemd.sh', () => {
+  it('uses LF line endings and puts ffmpeg locations on the service PATH', () => {
+    const script = fs.readFileSync(path.join(ADAPTER_DIR, 'scripts', 'install-ubuntu-systemd.sh'), 'utf8');
+    assert.equal(script.includes('\r'), false, 'installer must use LF line endings');
+    assert.match(script, /Environment=PATH=.*%h\/\.local\/bin/);
   });
 });

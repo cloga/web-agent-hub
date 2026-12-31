@@ -86,6 +86,7 @@ export function createCameraDeviceClient({
   let timer = null;
   let inFlight = false;
   let stopped = false;
+  let pendingCommandResults = [];
 
   async function postJson(urlPath, body, { useMemberAuth = false } = {}) {
     const controller = new AbortController();
@@ -196,6 +197,14 @@ export function createCameraDeviceClient({
       turnResult = { ok: turnRes.ok, status: turnRes.status, data: turnRes.data };
     }
 
+    const uploaded = uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {};
+    const attachment = {
+      ...(uploaded.attachmentId ? { attachmentId: String(uploaded.attachmentId) } : {}),
+      ...(uploaded.url ? { url: String(uploaded.url) } : {}),
+      filename: uploaded.filename || filename,
+      mime: uploaded.mime || 'image/jpeg',
+      size: Number.isFinite(Number(uploaded.size)) ? Number(uploaded.size) : frame.size,
+    };
     return {
       ok: true,
       sessionId: targetSessionId,
@@ -203,7 +212,9 @@ export function createCameraDeviceClient({
       filename,
       size: frame.size,
       capturedAt: frame.capturedAt,
+      frameCount: 1,
       attachment: uploadRes.data,
+      attachments: [attachment],
       ...(turnResult ? { turn: turnResult } : {}),
       ...(prompt && !cleanAuthHeader ? { turnSkipped: 'member_auth_required' } : {}),
     };
@@ -235,6 +246,7 @@ export function createCameraDeviceClient({
 
     try {
       const mode = /^rtsps?:\/\//i.test(resolvedSource) ? 'rtsp' : 'uvc';
+      const commandResults = pendingCommandResults.slice();
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -255,12 +267,16 @@ export function createCameraDeviceClient({
           lastSeenAt: new Date().toISOString(),
         }],
         activeSession: activeSessionId ? { sessionId: activeSessionId, alias: '' } : null,
+        ...(commandResults.length > 0 ? { commandResults } : {}),
       };
 
       const res = await postJson('/api/devices/heartbeat', body);
       if (!res.ok) {
         logger.warn?.(`[camera-device] heartbeat rejected with HTTP ${res.status}`);
         return { ok: false, status: res.status };
+      }
+      if (commandResults.length > 0) {
+        pendingCommandResults = pendingCommandResults.slice(commandResults.length);
       }
 
       const srvProto = Number(res.data?.negotiatedProtocol ?? res.data?.protocol);
@@ -272,8 +288,23 @@ export function createCameraDeviceClient({
       const results = [];
       for (const cmd of commands) {
         if (stopped) break;
+        const commandId = String(cmd?.commandId || cmd?.id || '').trim();
+        const action = String(cmd?.type || cmd?.action || '').trim();
         const result = await executeCommand(cmd);
-        results.push({ id: cmd?.id || null, type: cmd?.type || cmd?.action || '', result });
+        results.push({ id: commandId || null, type: action, result });
+        if (commandId) {
+          pendingCommandResults.push({
+            commandId,
+            action,
+            ok: result?.ok !== false,
+            ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
+            ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
+            ...(Number.isFinite(Number(result?.frameCount)) ? { frameCount: Number(result.frameCount) } : {}),
+            ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
+            completedAt: new Date().toISOString(),
+          });
+          if (pendingCommandResults.length > 16) pendingCommandResults = pendingCommandResults.slice(-16);
+        }
       }
       return { ok: true, executedCount: results.length, results };
     } catch (err) {
@@ -291,7 +322,6 @@ export function createCameraDeviceClient({
     timer = setInterval(() => {
       if (!stopped) void beat();
     }, resolvedIntervalMs);
-    timer.unref?.();
     return true;
   }
 
