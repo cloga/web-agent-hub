@@ -60,6 +60,7 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
 export function createAsrDecisionTrace({
   capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
   speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
+  audioDiagSampler = null, prepareDiagPcm = null,
 }) {
   let reported = false;
   return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent }) => {
@@ -73,11 +74,25 @@ export function createAsrDecisionTrace({
       telemetry.suspectedTruncations = (telemetry.suspectedTruncations || 0) + 1;
       logger?.warn?.(`[stackchan-gateway] suspected_truncation audio_ms=${durationMs} text_chars=${textChars}`);
     }
+    const diagAudio = audioDiagSampler?.enqueueCapture?.({
+      decision, reason: decisionReason, durationMs: durationMs || 0, transcript,
+      preparePcm: prepareDiagPcm,
+      sampleRate: device?.audioSampleRate || 16000, channels: device?.audioChannels || 1,
+      meta: { deviceId: device.id, vadMethod, asrProvider: summary?.asrProvider || '', lastPartial: summary?.lastPartial || '' },
+    }) || null;
     const audio = {
       durationMs, vadMethod, vadReason, peakRmsDb,
       rawRmsDb: summary?.rawRmsDb ?? null, denoisedRmsDb: summary?.denoisedRmsDb ?? null,
       denoiseAttenuationDb: summary?.denoiseAttenuationDb ?? null, asrDurationMs: summary?.asrDurationMs ?? sttMs,
       suspectedTruncation, playbackSuppressedFrames,
+      ...(summary?.preDenoiseRmsDb !== undefined ? { preDenoiseRmsDb: summary.preDenoiseRmsDb } : (summary?.rawRmsDb !== undefined ? { preDenoiseRmsDb: summary.rawRmsDb } : {})),
+      ...(summary?.postDenoiseRmsDb !== undefined ? { postDenoiseRmsDb: summary.postDenoiseRmsDb } : (summary?.denoisedRmsDb !== undefined ? { postDenoiseRmsDb: summary.denoisedRmsDb } : {})),
+      ...(summary?.denoiseMs !== undefined ? { denoiseMs: summary.denoiseMs } : {}),
+      ...(summary?.denoiseApplied !== undefined ? { denoiseApplied: summary.denoiseApplied } : {}),
+      ...(summary?.denoiseBackend ? { denoiseBackend: summary.denoiseBackend } : {}),
+      ...(summary?.denoiseMode ? { denoiseMode: summary.denoiseMode } : {}),
+      ...(summary?.denoiseDegraded ? { denoiseDegraded: summary.denoiseDegraded } : {}),
+      ...(diagAudio ? { diagAudio } : {}),
     };
     const speaker = {
       name: speakerMatch?.speakerName || '', score: speakerMatch?.score ?? null, minScore: speakerMatch?.minScore ?? null,
@@ -95,7 +110,17 @@ export function createAsrDecisionTrace({
     const baseRecord = {
       turnId, sessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
       audio: { ...audio, ...(captureId ? { captureId } : {}) }, speaker,
-      asr: { transcript, mergedPrefix: savedPrefix, reason: asrReason }, decision, decisionReason, ...(agent ? { agent } : {}),
+      asr: {
+        transcript, mergedPrefix: savedPrefix, reason: asrReason,
+        ...(summary?.asrProvider ? { provider: summary.asrProvider } : {}),
+        ...(summary?.asrModel ? { model: summary.asrModel } : {}),
+        ...(summary?.sttMs !== undefined ? { sttMs: summary.sttMs } : (sttMs > 0 ? { sttMs } : {})),
+        ...(summary?.asrUsedStreaming !== undefined ? { usedStreaming: summary.asrUsedStreaming } : {}),
+        ...(summary?.asrFallback !== undefined ? { fallbackUsed: summary.asrFallback } : {}),
+        ...(summary?.partialsCount !== undefined ? { partialsCount: summary.partialsCount } : {}),
+        ...(summary?.lastPartial ? { lastPartial: summary.lastPartial } : {}),
+      },
+      decision, decisionReason, ...(agent ? { agent } : {}),
     };
     if (doaTelemetry) doaTelemetry.recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze, hardwareCtrl });
     else turnTrace?.record?.(baseRecord);

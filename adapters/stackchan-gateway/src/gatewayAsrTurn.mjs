@@ -354,8 +354,19 @@ export function createGatewayAsrTurnHandler({
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
     const peakRmsDb = rmsToDbfs(lastDiagnostics?.peakVadRms > 1 ? lastDiagnostics.peakVadRms / 32768 : lastDiagnostics?.peakVadRms);
     const vadMethod = device.lastVadMethod ?? lastDiagnostics.lastVadMethod ?? '';
+    const diagChunks = rawChunks.length > 0 ? rawChunks.slice() : null;
+    const prepareDiagPcm = diagChunks && audioDiagSampler?.enabled
+      ? async () => {
+        let prePcm = null, postPcm = null;
+        await prepareUplinkWav(diagChunks, { audioFormat: device.audioFormat, audioSampleRate: device.audioSampleRate, audioChannels: device.audioChannels, audioFrameDurationMs: device.audioFrameDurationMs }, {
+          codec: audioCodec, logger,
+          preprocessPcm16: (pcm, opts) => { prePcm = Buffer.from(pcm); const res = audioFrontend.processUtterancePcm16(pcm, opts); postPcm = Buffer.from(res.pcm); return res.pcm; },
+        });
+        return { prePcm, postPcm };
+      }
+      : null;
     const trace = createAsrDecisionTrace({ capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, priorAudioMs,
-      playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger });
+      playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger, audioDiagSampler, prepareDiagPcm });
     device.playbackSuppressedFrames = 0;
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
