@@ -595,7 +595,7 @@ export function buildGlobalConnectorTools(bridge, {
     },
     {
       name: 'music_control',
-      description: 'Control music playback on the connected StackChan / host gateway, supporting Netease Cloud Music and yt-dlp (Bilibili / YouTube) fallback (play/pause/resume/next/prev/stop/status).',
+      description: 'Play music on StackChan (default) or a Home Assistant TV. TV uses DLNA audio casting or native ADB search/apps; follow manualStepHint instead of claiming playback after opening an app.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -603,7 +603,12 @@ export function buildGlobalConnectorTools(bridge, {
         properties: {
           action: { type: 'string', enum: ['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status'], description: 'Playback control action.' },
           query: { type: 'string', description: 'Song title / artist search query (or public media URL) when action is play.' },
-          source: { type: 'string', enum: ['auto', 'netease', 'ytdlp', 'bilibili', 'youtube'], description: 'Optional media source preference (auto tries Netease then falls back to yt-dlp Bilibili/YouTube).' },
+          output: { type: 'string', enum: ['stackchan', 'tv'], description: 'Playback target. Omit to play on StackChan or control its currently selected output.' },
+          source: { type: 'string', enum: ['auto', 'netease', 'ytdlp', 'bilibili', 'youtube', 'tv'], description: 'Auto tries NetEase then yt-dlp. tv selects the native TV search or app.' },
+          speakerMode: { type: 'boolean', description: 'Enable or disable Xiaomi Home speaker mode. Use with action=status to change the mode without starting music.' },
+          tvApp: { type: 'string', enum: ['xiaomi', 'qqmusic', 'netease_tv', 'kugou'], description: 'Native TV app or Xiaomi global search (requires ADB).' },
+          playerEntityId: { type: 'string', description: 'Optional Home Assistant DLNA media_player entity ID.' },
+          adbEntityId: { type: 'string', description: 'Optional Home Assistant Android Debug Bridge media_player entity ID.' },
           songId: { type: 'integer', minimum: 1, description: 'Optional Netease Cloud Music numeric song ID.' },
           track: { type: 'string', description: 'Optional local audio track filename/relative path.' },
           url: { type: 'string', description: 'Optional public HTTP(S) audio stream URL.' },
@@ -612,12 +617,17 @@ export function buildGlobalConnectorTools(bridge, {
           deviceId: { type: 'string', description: 'Optional target gateway deviceId.' },
         },
       },
-      async execute({ action = 'status', query = '', source = '', songId, track = '', url = '', index, seekSec, deviceId = '' } = {}) {
+      async execute({ action = 'status', query = '', source = '', output, speakerMode, tvApp, playerEntityId, adbEntityId, songId, track = '', url = '', index, seekSec, deviceId = '' } = {}) {
         notify(`控制音乐播放（${action}${query ? `: ${query}` : ''}）…`);
         const payload = {
           action: String(action || 'status').trim().toLowerCase(),
           ...(query ? { query: String(query).trim() } : {}),
           ...(source ? { source: String(source).trim().toLowerCase() } : {}),
+          ...(output !== undefined ? { output } : {}),
+          ...(speakerMode !== undefined ? { speakerMode } : {}),
+          ...(tvApp !== undefined ? { tvApp } : {}),
+          ...(playerEntityId !== undefined ? { playerEntityId } : {}),
+          ...(adbEntityId !== undefined ? { adbEntityId } : {}),
           ...(songId !== undefined ? { songId } : {}),
           ...(track ? { track: String(track).trim() } : {}),
           ...(url ? { url: String(url).trim() } : {}),

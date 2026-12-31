@@ -166,6 +166,26 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.vision_watch_status` | Read progress, metrics, and the text timeline |
 | `robot.vision_watch_control` | `pause`, `resume`, `stop`, `report`, or a one-frame `probe` |
 | `tv_play_video` | Search native TV apps for titles or cast explicit public URLs; returns a remote-control hint when selection is needed |
+| `music_control` | Play on StackChan or a Home Assistant TV; control playback and Xiaomi Home speaker mode |
+
+### Music on Xiaomi TV
+
+`music_control` (Hub, local MCP, and `POST /control/music`) still plays on StackChan by default. To use the TV:
+
+| Request | Result |
+| --- | --- |
+| `{"action":"play","source":"tv","query":"稻香"}` | Xiaomi global search over ADB; choose the result with the remote. `xiaomi` and `xiaomi_tv` are accepted aliases. |
+| `{"action":"play","output":"tv","tvApp":"qqmusic"}` | Opens the selected installed app. The allowlist is `xiaomi` (global search), `qqmusic`, `netease_tv`, and `kugou`; package availability varies by firmware and region. |
+| `{"action":"play","output":"tv","query":"稻香"}` | Prefers DLNA via NetEase or yt-dlp. A `songId` uses NetEase directly; `url` must be a public HTTP(S) audio stream. Only NetEase search supplies a queue for DLNA `next`/`prev`. |
+| `{"action":"status","output":"tv","speakerMode":false}` | Switches off Xiaomi Home speaker mode without starting playback. Omit `speakerMode` to refresh it from Home Assistant. |
+
+Add [Android Debug Bridge](https://www.home-assistant.io/integrations/androidtv/) for native search and media keys, and [DLNA Digital Media Renderer](https://www.home-assistant.io/integrations/dlna_dmr/) for audio casting. Keep ADB on the trusted LAN and approve it on the TV. You can select an online entity with `adbEntityId` or `playerEntityId`. Without ADB, `source: "tv"` plus a song query can fall back to DLNA (`fallbackFrom: "adb"`). Without DLNA, a song query can open ADB search; a stream URL cannot. Xiaomi Home alone can switch speaker mode and send play/pause (`resume`/`pause`), but cannot search, cast, or skip tracks.
+
+Follow `manualStepHint` for ADB results: `awaiting_selection` is not playback. DLNA success means Home Assistant accepted the stream, not that it is audible. The router validates the public URL before handing it off; the renderer controls its own DNS, redirects, and codecs. Do not expose the renderer to untrusted media origins on a privileged network. A gateway-local filename is not a castable URL.
+
+`GET /control/music` keeps the existing StackChan fields and adds `tv` and `activeOutput`. It reads the gateway's cached command state, not the live TV transport. `music_control` stops the other active output before starting, and omitted-output transport controls follow the TV when StackChan is idle.
+
+**Live acceptance (`canary_observation`).** Within 24 hours of verified rollout of the Hub API and the gateway/adapter bundles, observe authorized `music_control` calls on the paired test StackChan and Xiaomi TV. For both DSH and Copilot, capture the correlated receipt and actual TV behavior: ADB search/app opens with a manual selection hint, media keys control the selected app, DLNA plays a test stream and steps a two-song NetEase queue, and the Xiaomi Home switch agrees after on/off. Also check HTTP/MCP status and handoff in both directions without overlapping audio. On a test HA setup with only Xiaomi Home, verify the setup hint and basic controls. Record deployed commit and observed bundle digests; an unobserved path is not a live pass.
 
 ### Xiaomi TV and native video apps
 

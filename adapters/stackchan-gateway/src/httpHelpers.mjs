@@ -588,7 +588,7 @@ export function createGatewayHttpHandler({
   bindWerewolf,
   unbindWerewolf,
   homework = null,
-  musicPlayer = null, neteaseMusic = null, homeAssistant = null, tvVideoRouter = null,
+  musicOutput = null, neteaseMusic = null, homeAssistant = null, tvVideoRouter = null,
   stage,
   speak,
   setSpeechProvider,
@@ -715,7 +715,7 @@ export function createGatewayHttpHandler({
         if (method === 'GET' && pathname === '/control/mode') return sendJson(res, 200, { ok: true, mode: getPipelineMode(), modes: pipelineModes });
         if (method === 'GET' && pathname === '/control/werewolf') return sendJson(res, 200, werewolf.getState());
         if (method === 'GET' && pathname === '/control/stage') return sendJson(res, 200, stage.getState());
-        if (method === 'GET' && pathname === '/control/music') return sendJson(res, 200, musicPlayer ? musicPlayer.getStatus() : { ok: true, state: 'idle', tracks: [] });
+        if (method === 'GET' && pathname === '/control/music') return sendJson(res, 200, musicOutput ? musicOutput.getStatus() : { ok: true, state: 'idle', tracks: [] });
         const isWatchRoute = /^\/control\/vision-watch(?:\/(?:start|control))?$/.test(pathname);
         if (isWatchRoute ? visionWatch : pathname.startsWith('/control/homework') && homework?.handleHttpControl) {
           const body = isWatchRoute ? stateBody : method === 'POST' ? await readJsonBody(req) : undefined;
@@ -768,7 +768,7 @@ export function createGatewayHttpHandler({
             '/control/werewolf/step': () => werewolf.stepNow(),
             '/control/stage/show': () => stage.show(body),
             '/control/stage/control': () => stage.control(body),
-            '/control/music': () => (musicPlayer ? musicPlayer.control(body) : { ok: false, error: 'Music player unsupported.' }),
+            '/control/music': () => (musicOutput ? musicOutput.control(body) : { ok: false, error: 'Music player unsupported.' }),
             '/control/camera/stream': () => (cameraStream ? cameraStream.setDesiredStreaming(body.enabled, { intervalMs: body.intervalMs, quality: body.quality, manual: Boolean(body.enabled), reason: 'control_api' }) : { ok: false, error: 'Camera stream unsupported.' }),
           };
           if (Object.prototype.hasOwnProperty.call(handlers, pathname)) {

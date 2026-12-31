@@ -133,6 +133,22 @@ export function projectConnectorCommandResult(action, result) {
       ...(typeof result.trackIndex === 'number' ? { trackIndex: result.trackIndex } : {}),
       ...(Array.isArray(result.tracks) ? { tracks: result.tracks.slice(0, 100) } : {}),
       ...(result.lastError !== undefined ? { lastError: result.lastError ? String(result.lastError).slice(0, 200) : null } : {}),
+      ...Object.fromEntries(
+        ['output', 'activeOutput', 'route', 'entityId', 'app', 'manualStepHint', 'fallbackFrom', 'hint', 'code']
+          .filter((key) => typeof result[key] === 'string' && result[key])
+          .map((key) => [key, truncateText(result[key], 240)]),
+      ),
+      ...(typeof result.searchSupported === 'boolean' ? { searchSupported: result.searchSupported } : {}),
+      ...(result.speakerMode === null || typeof result.speakerMode === 'boolean' ? { speakerMode: result.speakerMode } : {}),
+      ...(result.tv ? { tv: {
+        state: truncateText(result.tv.state, 32),
+        active: Boolean(result.tv.active),
+        route: truncateText(result.tv.route, 16) || null,
+        entityId: truncateText(result.tv.entityId, 120) || null,
+        track: result.tv.track ?? null,
+        speakerMode: typeof result.tv.speakerMode === 'boolean' ? result.tv.speakerMode : null,
+        lastError: truncateText(result.tv.lastError, 200) || null,
+      } } : {}),
       ...(netease ? { netease } : {}),
       ...(ytdlp ? { ytdlp } : {}),
     };

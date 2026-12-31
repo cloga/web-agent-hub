@@ -1,5 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
+import {
+  appHomeCommand, discoverTvEntities, globalSearchCommand, normalizeTvEntityOverrides,
+  safeAdbQuery, sendAcknowledgedAdbCommand, TV_MEDIA_ENTITY_OPTIONS,
+} from './tvPlaybackShared.mjs';
 
 export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
   xiaomi: Object.freeze({ label: '小米影视 / 全局搜索', pkg: 'com.mitv.video' }),
@@ -13,22 +16,12 @@ export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
 
 const ALLOWED_MODES = new Set(['auto', 'dlna', 'adb']);
 const DIRECT_VIDEO_EXT_RE = /\.(?:mp4|m3u8|webm|mkv)(?:$|[?#])/i;
-const UNSAFE_QUERY_RE = /[;&|`$<>\\'"]|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
-const DLNA_ENTITY_RE = /dlna|dmr/i;
-const ADB_ENTITY_RE = /android[ _]?tv|(?:^|[\s._-])adb(?:$|[\s._-])/i;
-const MIOT_ENTITY_RE = /^media_player\.xiaomi_(?:[a-z]{2}_)?mitv_/i;
-const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]{1,107}$/;
-const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|Status: timeout\b|No activities found\b)/im;
 const NO_ADB_TARGET = '未在 Home Assistant 中找到在线的 Android TV (ADB) 电视实体。';
 const NO_DLNA_TARGET = '未在 Home Assistant 中找到可用的 DLNA 电视播放器实体。';
 const ADB_SETUP_HINT = '在小米电视「设置 → 关于」连续点击系统版本以启用开发者选项；在「设置 → 开发者选项」开启 ADB 调试（部分机型位于「账号与安全」）。在同一局域网的 Home Assistant「设置 → 设备与服务 → 添加集成」选择「Android Debug Bridge」，填入电视 IP，并在电视上确认授权；接入后即可使用小米会员片库。';
 
 function strictEncodeUriComponent(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
-}
-
-function appHomeCommand(pkg) {
-  return `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`;
 }
 
 function manualSearchHint(label, query) {
@@ -46,11 +39,10 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
       error: `不支持的电视应用：${key || '空'}（支持：${Object.keys(TV_APP_CATALOG).join(', ')}）`,
     };
   }
-  const safeQuery = [...String(query || '').replace(UNSAFE_QUERY_RE, '').trim()].slice(0, 120).join('');
+  const safeQuery = safeAdbQuery(query);
   let searchCommand = '';
   if (safeQuery && key === 'xiaomi') {
-    // Android expects plain text in --es, unlike percent-encoded URI parameters.
-    searchCommand = `am start -a android.search.action.GLOBAL_SEARCH --es query '${safeQuery}'`;
+    searchCommand = globalSearchCommand(safeQuery);
   } else if (safeQuery && (key === 'tencent' || key === 'youtube')) {
     const encoded = strictEncodeUriComponent(safeQuery);
     const uri = key === 'tencent'
@@ -83,34 +75,6 @@ function isDirectVideoStreamUrl(rawUrl) {
   }
 }
 
-function isUsableEntity(entity) {
-  const st = String(entity?.state || '').trim().toLowerCase();
-  return Boolean(st && st !== 'unavailable' && st !== 'unknown');
-}
-
-function isMediaPlayerId(id) {
-  return typeof id === 'string' && MEDIA_PLAYER_ID_RE.test(id);
-}
-
-function discoverTvEntities(devices, { playerEntityId = '', adbEntityId = '' } = {}) {
-  const list = Array.isArray(devices) ? devices : [];
-  const usable = list.filter((d) => isMediaPlayerId(d?.entityId) && isUsableEntity(d));
-  const hay = (d) => `${d.entityId} ${d.name || ''}`;
-  const isMiot = (d) => MIOT_ENTITY_RE.test(d.entityId);
-  const isAdb = (d) => d.isAdb || (!DLNA_ENTITY_RE.test(hay(d)) && ADB_ENTITY_RE.test(hay(d)));
-  const casting = usable.filter((d) => !isMiot(d) && !isAdb(d) && d.entityId !== adbEntityId);
-  const dlnaTarget = playerEntityId
-    || (casting.find((d) => DLNA_ENTITY_RE.test(hay(d))) || casting.find((d) => d.supportsPlayMedia))?.entityId
-    || '';
-  if (adbEntityId) {
-    const known = list.find((d) => d?.entityId === adbEntityId);
-    return { dlnaTarget, adbTarget: !known || isUsableEntity(known) ? adbEntityId : '' };
-  }
-  const adbTarget = usable.find((d) => !isMiot(d) && d.isAdb)?.entityId
-    || usable.find((d) => !isMiot(d) && isAdb(d))?.entityId || '';
-  return { dlnaTarget, adbTarget };
-}
-
 function inferPreferredApp(query, explicitApp, defaultApp) {
   if (explicitApp) return explicitApp;
   if (/芒果|后会友期/u.test(query)) return 'mango';
@@ -137,56 +101,26 @@ export function createTvVideoRouter({
   }
   const validateUrl = (url) => validatePublicStreamUrl(url, lookupImpl ? { lookupImpl } : {});
 
-  async function sendAdbCommand(entityId, command) {
-    // Legacy HA only reports state changes; a per-launch exit receipt cannot be confused with cached output.
-    const receipt = `wah-tv:${randomUUID()}:`;
-    const response = await homeAssistant.callService('androidtv', 'adb_command', {
-      entity_id: entityId,
-      command: `${command}; printf '\\n${receipt}%s\\n' "$?"`,
-    }, { returnResponse: true });
-    if (!response?.ok) return { error: response?.error || '通过 ADB 控制电视失败。' };
-    const data = response.data;
-    const legacy = Array.isArray(data);
-    const changed = legacy ? data : data?.changed_states;
-    let target = Array.isArray(changed) ? changed.findLast((state) => state?.entity_id === entityId) : undefined;
-    if (legacy && !target) {
-      const current = await homeAssistant.getEntityState(entityId);
-      if (!current.ok) return { error: current.error };
-      if (current.entity?.entity_id === entityId) target = current.entity;
-    }
-    if (target && !isUsableEntity(target)) return { error: '电视 ADB 实体已离线或不可用。' };
-
-    const output = legacy ? target?.attributes?.adb_response : data?.service_response?.[entityId]?.adb_response;
-    const text = typeof output === 'string' ? output.trimEnd() : '';
-    const lastLine = text.slice(text.lastIndexOf('\n') + 1);
-    const status = lastLine.startsWith(receipt) ? lastLine.slice(receipt.length) : '';
-    if (!/^\d{1,3}$/.test(status)) return { error: '电视未返回本次 ADB 执行结果。' };
-    if (status !== '0' || ADB_SHELL_FAILURE_RE.test(text)) {
-      return { rejected: true, error: '电视未能打开请求的应用或搜索页面。' };
-    }
-    return { ok: true };
-  }
-
   async function runRouteB({ adbTarget, app, query, fallbackFrom }) {
     if (!adbTarget) return { ok: false, error: NO_ADB_TARGET, hint: ADB_SETUP_HINT };
     const built = buildSafeAdbLaunchCommand({ app, query });
     if (!built.ok) return built;
-    let result = await sendAdbCommand(adbTarget, built.command);
+    let result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, built.command);
     if (result.rejected && app === 'tencent' && built.searchSupported) {
       // Some Tencent TV releases register the vendor action instead of ACTION_VIEW.
-      result = await sendAdbCommand(adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
+      result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
     }
     let { searchSupported, manualStepHint } = built;
     if (result.rejected && searchSupported) {
       logger?.info?.(`[tv-video-router] ${app} search intent rejected; opening the app home`);
-      result = await sendAdbCommand(adbTarget, appHomeCommand(built.pkg));
+      result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, appHomeCommand(built.pkg));
       searchSupported = false;
       manualStepHint = manualSearchHint(built.label, built.query);
     }
     if (!result.ok) {
       return {
         ok: false,
-        error: result.error,
+        error: result.rejected ? '电视未能打开请求的应用或搜索页面。' : result.error,
         hint: '请确认电视已开机、已安装所选应用，并在 Home Assistant 的「Android Debug Bridge」集成中保持在线。',
         ...(fallbackFrom ? { fallbackFrom } : {}),
       };
@@ -271,20 +205,12 @@ export function createTvVideoRouter({
     if (!cleanQuery && !cleanUrl && !cleanApp) {
       return { ok: false, error: '请提供视频搜索词（query）、视频链接（url）或电视应用（app）。' };
     }
-    const targets = {};
-    for (const [key, value] of Object.entries({ playerEntityId, adbEntityId })) {
-      const id = typeof value === 'string' ? value.trim().toLowerCase() : value;
-      if (id !== '' && !isMediaPlayerId(id)) {
-        return { ok: false, error: `${key} 必须是单个 Home Assistant media_player 实体 ID。` };
-      }
-      targets[key] = id;
-    }
+    const targets = normalizeTvEntityOverrides({ playerEntityId, adbEntityId });
+    if (targets.error) return { ok: false, error: targets.error };
 
     const publicUrl = cleanUrl && cleanMode !== 'adb' ? await validateUrl(cleanUrl) : null;
     if (publicUrl && !publicUrl.ok) return { ok: false, error: publicUrl.error };
-    const listed = await homeAssistant.listDevices({
-      domain: 'media_player', includeSensors: false, includeMediaCapabilities: true, limit: 50,
-    });
+    const listed = await homeAssistant.listDevices(TV_MEDIA_ENTITY_OPTIONS);
     if (!listed?.ok) {
       return {
         ok: false,
