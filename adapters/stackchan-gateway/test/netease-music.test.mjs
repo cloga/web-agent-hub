@@ -238,6 +238,79 @@ test('searchAndResolve skips VIP trial-only tracks and returns first playable tr
   }
 });
 
+test('resolveSongUrl retries classic NetEase URLs after upstream failures with the mapped bitrate and cookie', async (t) => {
+  const tmpDir = makeTmpDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const authFile = path.join(tmpDir, 'netease-auth.json');
+  fs.writeFileSync(authFile, JSON.stringify({ cookie: 'fixture-cookie' }));
+  const calls = [];
+  let failV1;
+  const client = createNeteaseMusicClient({
+    apiBaseUrl: 'http://127.0.0.1:18792',
+    authFile,
+    nowImpl: () => 1000,
+    urlTtlMs: 5000,
+    fetchImpl: async (url, init) => {
+      const endpoint = new URL(url).pathname;
+      calls.push([endpoint, init.method, JSON.parse(init.body)]);
+      if (endpoint === '/song/url/v1') return failV1();
+      return Response.json({ code: 200, data: [{ url: 'https://example.com/song', br: 128000, type: 'mp3' }] });
+    },
+  });
+
+  for (const [level, br, failure] of [
+    ['standard', 128000, () => Response.json({ code: 404, msg: 'Not Found' }, { status: 404 })],
+    ['exhigh', 320000, () => Response.json({}, { status: 503 })],
+    ['lossless', 999000, () => Response.json({ code: 200 })],
+    ['hires', 999000, () => { throw new Error('connection reset'); }],
+    ['other', 320000, () => Response.json({ code: 404, data: [] })],
+  ]) {
+    failV1 = failure;
+    assert.deepEqual(await client.resolveSongUrl('123', { level }), {
+      ok: true, songId: 123, url: 'https://example.com/song', br: 128000, type: 'mp3', expiresAtMs: 6000,
+    });
+    assert.deepEqual(calls.splice(0), [
+      ['/song/url/v1', 'POST', { id: 123, level, cookie: 'fixture-cookie' }],
+      ['/song/url', 'POST', { id: 123, br, cookie: 'fixture-cookie' }],
+    ]);
+  }
+});
+
+test('resolveSongUrl distinguishes upstream failure from unavailable and trial-only tracks', async (t) => {
+  const tmpDir = makeTmpDir();
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const missing = () => Response.json({ code: 404, msg: 'Not Found' }, { status: 404 });
+  const unavailable = () => Response.json({ code: 200, data: [{ url: null }] });
+  const trialOnly = () => Response.json({ code: 200, data: [{ url: 'https://example.com/trial', freeTrialInfo: { end: 30 } }] });
+  let v1 = missing;
+  let classic = () => Response.json({ code: 404, msg: 'fixture-upstream-detail' }, { status: 404 });
+  let fallbackCalls = 0;
+  const client = createNeteaseMusicClient({
+    apiBaseUrl: 'http://127.0.0.1:18792',
+    authFile: path.join(tmpDir, 'netease-auth.json'),
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === '/song/url/v1') return v1();
+      fallbackCalls += 1;
+      return classic();
+    },
+  });
+
+  const failed = await client.resolveSongUrl(123);
+  assert.equal(failed.code, 'UPSTREAM_ERROR');
+  assert.match(failed.error, /本机网易云服务.*\/song\/url\/v1.*Not Found.*\/song\/url .*Not Found.*配置.*xeapi/);
+  assert.doesNotMatch(failed.error, /fixture-upstream-detail/);
+  classic = trialOnly;
+  assert.equal((await client.resolveSongUrl(123)).code, 'VIP_TRIAL_ONLY');
+  classic = unavailable;
+  assert.equal((await client.resolveSongUrl(123)).code, 'UNAVAILABLE');
+
+  v1 = unavailable;
+  assert.equal((await client.resolveSongUrl(123)).code, 'UNAVAILABLE');
+  v1 = trialOnly;
+  assert.equal((await client.resolveSongUrl(123)).code, 'VIP_TRIAL_ONLY');
+  assert.equal(fallbackCalls, 3);
+});
+
 test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expired signed URL on resume', async () => {
   const tmpDir = makeTmpDir();
   const authFile = path.join(tmpDir, 'netease-auth.json');

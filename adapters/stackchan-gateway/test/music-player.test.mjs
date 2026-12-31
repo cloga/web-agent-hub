@@ -20,6 +20,8 @@ import {
 } from '../src/musicPlayer.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { executeConnectorCommand } from '../src/hubConnectorCommands.mjs';
+import { forwardControlToDrainingChild } from '../src/supervisorDrain.mjs';
 import { MCP_TOOLS, createHttpControlClient, createStackChanMcpServer } from '../src/mcpServer.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
@@ -406,6 +408,55 @@ test('POST /control/music, GET /control/music, getActivityState().musicActive, M
     await gateway.stop();
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('Hub music_control reaches the preserved device via the draining gateway', async (t) => {
+  const { base, musicDir } = makeTempMusicDir();
+  const opts = {
+    host: '127.0.0.1', port: 0, musicDir, downlinkPacing: false, lanPresenceProbe: false,
+    controlToken: 'fixture-control', musicSpawnImpl: () => makeFakeChildProcess(),
+  };
+  const blue = createStackChanGateway(opts);
+  const forwarded = [];
+  const green = createStackChanGateway({
+    ...opts,
+    getPreservedDevices: () => blue.getStatus().connectedDevices.map(({ deviceId }) => ({ deviceId, connected: true, status: 'preserved' })),
+    forwardToDraining: (controlPath, payload, request) => {
+      forwarded.push({ controlPath, payload });
+      return forwardControlToDrainingChild({ drainingBackend: blue.address(), controlPath, payload, controlToken: opts.controlToken, ...request });
+    },
+  });
+  t.after(async () => {
+    await Promise.all([green.stop(), blue.stop()]);
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const { port } = await blue.start();
+  const deviceId = 'robot-blue';
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=${deviceId}`);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', reject, { once: true });
+  });
+  assert.equal(green.getStatus().connectedDevices[0].preservedOnDrainingChild, true);
+
+  const control = (payload) => executeConnectorCommand('music_control', payload, green);
+  const play = { action: 'play', track: '01-alpha.mp3', deviceId };
+  const result = await control(play);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.state, 'playing');
+  assert.equal(blue.getMusicStatus().state, 'playing');
+  assert.equal(green.getMusicStatus().state, 'idle');
+  assert.equal((await control({ action: 'status' })).state, 'playing');
+  assert.equal((await control({ action: 'stop', deviceId })).ok, true);
+  assert.equal(blue.getMusicStatus().state, 'idle');
+
+  assert.equal((await control({ ...play, __drainForwarded: true })).ok, false);
+  assert.equal((await control({ ...play, deviceId: 'unknown' })).ok, false);
+  assert.deepEqual(forwarded, [
+    { controlPath: '/control/music', payload: play },
+    { controlPath: '/control/music', payload: { action: 'status' } },
+    { controlPath: '/control/music', payload: { action: 'stop', deviceId } },
+  ]);
 });
 
 test('buildFfmpegMusicArgs strictly splits protocol_whitelist between local file and remote pipe:0', () => {
