@@ -1,7 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
-import { isContinuousListen } from './playbackBargeIn.mjs';
+import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
 import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
 import {
   createAutoListenVad,
@@ -357,6 +357,8 @@ export function createUplinkListenController({
 
   function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening' } = {}) {
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
+    if (!carriedChunks.length) releaseDialogFocus?.(device, 'awaiting_speech');
+    if (deferPlaybackListening(device)) return;
     resetContinuationState(device);
     device.audioChunks = [];
     device.lastVadMethod = '';
@@ -370,7 +372,6 @@ export function createUplinkListenController({
     device.listening = true;
     const carried = device.audioChunks.length;
     if (carried) acquireDialogFocus?.(device);
-    else releaseDialogFocus?.(device, 'awaiting_speech');
     getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening', { emitEmotion: carried > 0 || !hasActivePhotoPose(device) });
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));

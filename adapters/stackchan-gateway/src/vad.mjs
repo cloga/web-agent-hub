@@ -173,6 +173,8 @@ export function createAutoListenVad({
   getPartialUpdatedAt = null,
   audioCodec = null,
   speechDetector = null,
+  detectorResetMs = 0,
+  onDetectorReset = null,
   preprocessPcm16 = null,
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
   enforceMinRmsWithNeuralVad = false,
@@ -242,6 +244,8 @@ export function createAutoListenVad({
   let inactivityTimer = null;
   let noSpeechTimer = null;
   let maxUtteranceTimer = null;
+  let detectorMs = 0;
+  const detectorTail = [];
 
   function clearTimers() {
     if (inactivityTimer) {
@@ -261,6 +265,7 @@ export function createAutoListenVad({
   function stop() {
     active = false;
     pendingEval = false;
+    detectorTail.length = 0;
     clearTimers();
     try {
       if (typeof speechDetector?.release === 'function') speechDetector.release();
@@ -287,7 +292,9 @@ export function createAutoListenVad({
     if (!chunks || evaluating || chunks.length <= safePreRollFrames) {
       return { trimmedFrames: 0, remainingFrames: chunks ? chunks.length : 0 };
     }
-    const maxDrop = Math.min(checkedIndex, chunks.length - safePreRollFrames);
+    // Only classified idle frames are disposable. Neither queued future
+    // windows nor the candidate awaiting confirmation count as pre-roll.
+    const maxDrop = checkedIndex - speechFrames - safePreRollFrames;
     if (maxDrop <= 0) {
       return { trimmedFrames: 0, remainingFrames: chunks.length };
     }
@@ -397,6 +404,20 @@ export function createAutoListenVad({
         if (res && typeof res.isSpeech === 'boolean') {
           const rmsPass = !enforceMinRmsWithNeuralVad || rms >= safeRmsThreshold;
           const neuralAny = typeof res.anySpeech === 'boolean' ? res.anySpeech : res.isSpeech;
+          if (detectorResetMs > 0 && typeof speechDetector.reset === 'function') {
+            detectorMs += pcm.length * 500 / sampleRate;
+            // Preserve Silero's onset context even when the first syllable has
+            // not yet passed its internal minimum-duration test at rotation.
+            detectorTail.push(pcm);
+            if (detectorTail.length > 4) detectorTail.shift();
+            if (detectorMs >= detectorResetMs && !speechDetected && !speechFrames && !(rmsPass && neuralAny)) {
+              speechDetector.reset();
+              const tail = Buffer.concat(detectorTail);
+              speechDetector.acceptPcm16(tail);
+              detectorMs = tail.length * 500 / sampleRate;
+              onDetectorReset?.();
+            }
+          }
           return {
             isSpeech: rmsPass && res.isSpeech,
             anySpeech: rmsPass && neuralAny,
@@ -429,6 +450,7 @@ export function createAutoListenVad({
           channels: device.audioChannels || 1,
           frameDurationMs: device.audioFrameDurationMs || 60,
         });
+        if (!active || ended) return {};
         return classifyPcm16(pcm, 'rms');
       } catch (err) {
         logger?.warn?.(`[stackchan-gateway] VAD Opus decode failed: ${err?.message || err}`);
@@ -511,6 +533,7 @@ export function createAutoListenVad({
         }
       } else {
         speechFrames = 0;
+        firstSpeechChunk = null;
       }
     } finally {
       evaluating = false;
@@ -534,6 +557,8 @@ export function createAutoListenVad({
     try { speechDetector?.reset?.(); } catch { /* ignore */ }
     active = true;
     ended = false;
+    detectorMs = 0;
+    detectorTail.length = 0;
     speechDetected = Boolean(initialSpeechDetected);
     speechFrames = speechDetected ? safeMinSpeechFrames : 0;
     firstSpeechChunk = null;

@@ -1,13 +1,22 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { createAudioFocusManager } from '../src/audioFocus.mjs';
+import { createAudioFrontend } from '../src/audioFrontend.mjs';
+import { speakToDevice } from '../src/deviceSpeaker.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
 import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { createStageHub } from '../src/stageHub.mjs';
 import { renderStageCss, renderStageJs } from '../src/stagePage.mjs';
 import { formatMusicScreenBanner, resolveMusicSourceLabel } from '../src/stageMusicFragment.mjs';
+import { createListenModeController } from '../src/turnTrace.mjs';
 
 function buildMinimalOggOpusPage(packetPayload = Buffer.from([0xf8, 0xff, 0xfe, 0x01])) {
   const segCount = 1;
@@ -47,6 +56,278 @@ function createFakeOggSpawn({ keepOpen = true } = {}) {
   };
   return { spawnImpl, children };
 }
+
+async function localTracks(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'music-barge-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const name of ['a.mp3', 'b.mp3']) await writeFile(join(dir, name), 'ID3');
+  return dir;
+}
+
+async function until(condition, label) {
+  for (let i = 0; i < 300; i++) {
+    if (condition()) return;
+    await delay(10);
+  }
+  assert.fail(`Timed out: ${label}`);
+}
+
+test('late speakToDevice completion and replaced music attempts cannot disarm the new track', async (t) => {
+  const events = [], commands = [];
+  const device = {
+    id: 'speaker', audioFormat: 'opus', onReplyPlayback: (started) => events.push(started),
+    conn: { readyState: 'open', sendJson: (msg) => commands.push(msg), sendBinary() {} },
+  };
+  const { spawnImpl } = createFakeOggSpawn();
+  const player = createMusicPlayer({ musicDir: await localTracks(t), getTargetDevice: () => device, pacing: false, spawnImpl });
+  t.after(() => player.stop());
+  const encoding = Promise.withResolvers(), entered = Promise.withResolvers();
+  const speech = speakToDevice(device, '正在播放', {
+    downlinkPacing: false, ttsStartSubtitleDelayMs: 0, audio: Buffer.from('ID3\x03reply'),
+    audioCodec: { encodeAudioToOpus() { entered.resolve(); return encoding.promise; } },
+  });
+  await entered.promise;
+  await player.play({ index: 0 });
+  await until(() => player.getStatus().packetsSent === 1, 'first track');
+  encoding.resolve([Buffer.from([0xf8, 0x11])]);
+  await speech;
+  assert.deepEqual(events, [true, true]);
+  assert.equal(commands.some((m) => m.type === 'tts' && m.state === 'stop'), false);
+  await player.next();
+  await player.prev();
+  await until(() => player.getStatus().packetsSent >= 2, 'replacement');
+  assert.equal(events.at(-1), true);
+  assert.equal(player.getStatus().trackIndex, 0);
+});
+
+async function gatewayFixture(t, overrides = {}) {
+  const { spawnImpl, children } = createFakeOggSpawn();
+  const audioFrontend = createAudioFrontend({ denoiseEnabled: false, sileroVadEnabled: false, highpassHz: 0 });
+  audioFrontend.createVadSession = () => ({ acceptPcm16: (pcm) => ({ isSpeech: pcm[0] !== 0 }) });
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1', port: 0, defaultSessionId: 'barge', musicDir: await localTracks(t), musicSpawnImpl: spawnImpl,
+    downlinkPacing: false, lanPresenceProbe: false, captureCameraOnListen: false, streamingAsr: false,
+    thinkingCue: false, toolCue: false, audioFrontend, logger: {},
+    vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, inactivityTimeoutMs: 250 },
+    ...overrides,
+  });
+  const { port } = await gateway.start();
+  const sockets = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await gateway.stop();
+  });
+  const connect = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=player`);
+    sockets.push(ws);
+    await once(ws, 'open');
+    const send = (msg) => ws.send(JSON.stringify(msg));
+    const messages = [];
+    ws.addEventListener('message', ({ data }) => { if (typeof data === 'string') messages.push(JSON.parse(data)); });
+    send({ type: 'hello', version: 1, features: { stackchan_barge_in: true }, audio_params: { format: 'pcm', frame_duration: 60 } });
+    await until(() => messages.some((m) => m.type === 'hello'), 'hello');
+    return { ws, send, messages, listen: (mode) => send({ type: 'listen', state: 'start', mode }) };
+  };
+  return { connect, gateway, children, status: () => gateway.getStatus().connectedDevices[0] };
+}
+
+test('reconnect during external playback syncs mode without stealing focus; wake abort hands off to dialog', async (t) => {
+  const { gateway, connect, status } = await gatewayFixture(t);
+  const old = await connect();
+  const { ws, listen, send } = await connect();
+  await gateway.musicControl({ action: 'play' });
+  await until(() => status().downlinkPackets === 1, 'music');
+  old.ws.close();
+  await until(() => gateway.getStatus().telemetry.disconnects === 1, 'superseded connection closed');
+  assert.equal(gateway.getMusicStatus().state, 'playing');
+  for (const mode of ['realtime', 'auto']) {
+    listen(mode);
+    await until(() => status().mode === mode, mode);
+    assert.equal(status().listening, false);
+  }
+  ws.send(Buffer.alloc(1920, 5));
+  await until(() => gateway.getStatus().lastDiagnostics.lastPlaybackSuppressedReason === 'not_realtime', 'auto suppression');
+  send({ type: 'abort', reason: 'wake_word_detected' });
+  listen('manual');
+  await until(() => status().listening, 'manual handoff');
+  assert.equal(gateway.getMusicStatus().state, 'paused_by_focus');
+  send({ type: 'listen', state: 'stop' });
+  await until(() => status().downlinkPackets === 2, 'resume after empty manual turn');
+  send({ type: 'abort' });
+  await until(() => gateway.getMusicStatus().state === 'paused', 'explicit abort');
+});
+
+test('starting music cancels residual auto VAD and ASR before inactivity can steal the next track', async (t) => {
+  const aborted = [];
+  const { gateway, connect, status, children } = await gatewayFixture(t, {
+    vad: { windowFrames: 5, minSpeechFrames: 2, inactivityTimeoutMs: 250 },
+    streamingAsrManager: {
+      isAvailable: () => true,
+      startSession: () => ({ pushChunk() {}, abort() { aborted.push(true); } }),
+    },
+  });
+  const { ws, listen, send, messages } = await connect();
+  listen('realtime');
+  send({ type: 'listen', state: 'stop', text: '暂停' });
+  await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop') && status().listening, 'passive auto listen');
+  const before = aborted.length;
+  ws.send(Buffer.alloc(1920));
+  ws.send(Buffer.alloc(1920));
+  await until(() => status().uplinkFrames === 2, 'pending frames below the VAD window');
+  await gateway.musicControl({ action: 'play' });
+  await until(() => gateway.getMusicStatus().packetsSent === 1, 'music');
+  assert.equal(status().listening, false);
+  assert.equal(aborted.length, before + 1);
+  children[0].stdout.end();
+  children[0].emit('close', 0);
+  await until(() => gateway.getMusicStatus().trackIndex === 1, 'natural transition');
+  listen('realtime');
+  await delay(350);
+  assert.equal(gateway.getMusicStatus().state, 'playing');
+  assert.equal(status().listening, false);
+  assert.notEqual(status().lastVadReason, 'inactivity');
+});
+
+test('listen:start between truncated CDN attempts cannot kill the retry', async (t) => {
+  t.mock.method(http, 'get', (_options, cb) => {
+    const stream = Object.assign(new PassThrough(), { statusCode: 200, headers: { 'content-length': '8' } });
+    queueMicrotask(() => { cb(stream); stream.end('abc'); });
+    return new EventEmitter();
+  });
+  const { gateway, connect, status, children } = await gatewayFixture(t);
+  const { listen, messages } = await connect();
+  await gateway.musicControl({ action: 'play', url: 'http://93.184.216.34/music.mp3' });
+  await until(() => status().downlinkPackets === 1, 'first attempt');
+  children[0].stdout.end();
+  children[0].emit('close', 9);
+  await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop'), 'retry gap');
+  listen('realtime');
+  await until(() => status().mode === 'realtime', 'mode in gap');
+  assert.equal(status().listening, false);
+  await until(() => status().downlinkPackets === 2, 'retry');
+  assert.equal(gateway.getMusicStatus().state, 'playing');
+});
+
+test('realtime listen deferred during a retry resumes when all retries fail before their first packet', async (t) => {
+  let requests = 0;
+  t.mock.method(http, 'get', (_options, cb) => {
+    const stream = Object.assign(new PassThrough(), { statusCode: ++requests === 1 ? 200 : 503, headers: { 'content-length': '8' } });
+    queueMicrotask(() => { cb(stream); stream.end('abc'); });
+    return new EventEmitter();
+  });
+  const { gateway, connect, status, children } = await gatewayFixture(t);
+  const { ws, listen, messages } = await connect();
+  await gateway.musicControl({ action: 'play', url: 'http://93.184.216.34/music.mp3' });
+  await until(() => status().downlinkPackets === 1, 'first attempt');
+  children[0].stdout.end();
+  children[0].emit('close', 9);
+  await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop'), 'retry gap');
+  listen('realtime');
+  await until(() => status().mode === 'realtime', 'listen received during backoff');
+  assert.equal(status().listening, false);
+  await until(() => gateway.getMusicStatus().state === 'idle', 'retries exhausted');
+  assert.equal(requests, 3);
+  assert.equal(status().downlinkPackets, 1);
+  assert.equal(status().listening, true);
+  ws.send(Buffer.alloc(1920, 5));
+  await until(() => status().uplinkFrames === 1, 'first post-failure frame reaches listening pipeline');
+});
+
+for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement', 'listen cancelled']) {
+  test(`deferred auto listen during async track advance: ${outcome}`, async (t) => {
+    const next = Promise.withResolvers();
+    t.after(() => next.resolve({ ok: false }));
+    t.mock.method(http, 'get', (_options, cb) => {
+      const stream = Object.assign(new PassThrough(), { statusCode: 200, headers: {} });
+      queueMicrotask(() => { cb(stream); stream.end('abc'); });
+      return new EventEmitter();
+    });
+    const { gateway, connect, status, children } = await gatewayFixture(t, {
+      neteaseMusic: {
+        isEnabled: () => true,
+        searchAndResolve: async () => ({
+          ok: true, candidates: [{ id: 1 }, { id: 2 }],
+          track: { kind: 'url', source: 'netease', songId: 1, input: 'http://93.184.216.34/song.mp3', urlExpiresAtMs: Infinity },
+        }),
+        resolveSongUrl: () => next.promise,
+      },
+    });
+    const { ws, listen, messages, send } = await connect();
+    await gateway.musicControl({ action: 'play', query: 'playlist' });
+    await until(() => status().downlinkPackets === 1, 'first song');
+    children[0].stdout.end();
+    children[0].emit('close', 0);
+    await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop'), 'between songs');
+    listen('auto');
+    await until(() => status().mode === 'auto', 'listen received during lookup');
+    assert.equal(status().listening, false);
+    if (outcome === 'replacement') {
+      await gateway.musicControl({ action: 'play', index: 1 });
+      await until(() => status().downlinkPackets === 2, 'new owner');
+      next.resolve({ ok: false });
+      await delay(20);
+      assert.equal(status().listening, false);
+      assert.equal(gateway.getMusicStatus().state, 'playing');
+      children[1].stdout.end();
+      children[1].emit('close', 0);
+    } else if (outcome === 'listen cancelled') {
+      send({ type: 'listen', state: 'stop' });
+      send({ type: 'hello', version: 1, features: { stackchan_barge_in: true } });
+      await until(() => messages.filter((m) => m.type === 'hello').length === 2, 'listen stop processed');
+      next.resolve({ ok: false });
+      await until(() => gateway.getMusicStatus().state === 'idle', 'lookup finished');
+      assert.equal(status().listening, false);
+      return;
+    } else if (outcome === 'rejected') next.reject(new Error('lookup rejected'));
+    else if (outcome === 'unavailable') next.resolve({ ok: false });
+    else await gateway.musicControl({ action: outcome });
+    await until(() => gateway.getMusicStatus().state === (outcome === 'pause' ? 'paused' : 'idle'), 'terminal state');
+    if (outcome === 'rejected') assert.equal(gateway.getMusicStatus().lastError, 'lookup rejected');
+    assert.equal(status().listening, true);
+    ws.send(Buffer.alloc(1920, 5));
+    await until(() => status().uplinkFrames === 1, 'capture resumed without another listen:start');
+  });
+}
+
+test('ambient music interruptions carry short commands through ASR, confirmation, resume, skip and pause', async (t) => {
+  let now = 1000;
+  const listenMode = createListenModeController({ nowImpl: () => now });
+  const commands = ['音量调到50', '大声点', '小声点', '换一首', '暂停'];
+  const replies = [], traces = [];
+  const { gateway, connect, status, children } = await gatewayFixture(t, {
+    listenMode, turnTrace: { record: (entry) => traces.push(entry) },
+    speechProvider: {
+      configured: true,
+      transcribe: async () => ({ text: commands.shift(), confidence: 1 }),
+      synthesize: async (text) => { replies.push(text); return { audio: Buffer.from('ID3\x03ok') }; },
+    },
+  });
+  const { ws, listen } = await connect();
+  listenMode.markReplied('player');
+  now += 70_000;
+  await gateway.musicControl({ action: 'play' });
+  await until(() => status().downlinkPackets === 1, 'play');
+  listen('realtime');
+  for (const [i, volume] of [50, 65, 50, 50, 50].entries()) {
+    for (let j = 0; j < 4; j++) ws.send(Buffer.alloc(1920, 5));
+    await until(() => gateway.getStatus().telemetry.bargeIns === i + 1, `barge-in ${i}`);
+    listen('realtime');
+    for (let j = 0; j < 6; j++) ws.send(Buffer.alloc(1920));
+    await until(() => traces.length > i, `command ${i}`);
+    assert.equal(traces[i].decision, 'layer1_cmd');
+    assert.equal(traces[i].listenState, 'ambient');
+    assert.equal(gateway.getStatus().volume, volume);
+    assert.equal(status().mode, 'realtime');
+    if (i < 4) {
+      await until(() => children.length === i + 2 && gateway.getMusicStatus().packetsSent === i + 2, 'music resumed');
+      assert.equal(status().listening, false);
+    }
+  }
+  assert.equal(replies.length, 5);
+  assert.equal(gateway.getMusicStatus().trackIndex, 1);
+  assert.equal(gateway.getMusicStatus().state, 'paused');
+  assert.equal(status().listening, true);
+});
 
 test('formatMusicScreenBanner and resolveMusicSourceLabel format source, title, and artist', () => {
   assert.equal(resolveMusicSourceLabel({ source: 'netease' }), '网易云音乐');

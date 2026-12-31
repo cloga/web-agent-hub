@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { createPlaybackBargeIn } from '../src/playbackBargeIn.mjs';
+import { createAutoListenVad } from '../src/vad.mjs';
+import { parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
+
+test('short track requests are Layer-1 skips even without a wake word', () => {
+  for (const text of ['换一首', '换一首歌。', '换首歌', '再换一首', '下一首']) {
+    assert.deepEqual(parseLayer1VoiceCommand(text), { matched: true, type: 'media', command: 'media', action: 'skip' }, text);
+  }
+  assert.notEqual(parseLayer1VoiceCommand('再换一首诗给我听').action, 'skip');
+});
+
+function fixture(t, { decode, stopOnSpeech = true } = {}) {
+  const telemetry = {}, lastDiagnostics = {}, turns = [];
+  const device = { mode: 'realtime', voiceBargeIn: true, audioFormat: 'opus', audioFrameDurationMs: 60, _musicPlayToken: 1 };
+  const playback = createPlaybackBargeIn({
+    telemetry, lastDiagnostics,
+    audioCodec: { decodeOpusToPcm16: decode || ((chunks) => Buffer.concat(chunks)) },
+    audioFrontend: {
+      preprocessChunkPcm16: (pcm) => pcm,
+      createVadSession() {
+        let elapsed = 0;
+        return {
+          reset() { elapsed = 0; },
+          acceptPcm16(pcm) {
+            elapsed += pcm.length / 32;
+            // Simulate a detector that stops responding once its native history fills.
+            return { isSpeech: elapsed < 65_000 && pcm.readInt16LE() > 0 };
+          },
+        };
+      },
+    },
+    onSpeech(dev, chunks) {
+      turns.push(chunks.map((c) => c.readInt16LE()));
+      if (stopOnSpeech) playback.stop(dev);
+    },
+  });
+  const push = (value, count) => {
+    const frame = Buffer.alloc(1920).fill(Buffer.from([value & 255, value >> 8]));
+    for (let i = 0; i < count; i++) playback.push(device, frame);
+  };
+  t.after(() => playback.stop(device));
+  return { playback, device, telemetry, lastDiagnostics, turns, push };
+}
+
+test('repeated long music playback rejects bleed, rotates while idle and carries the short command onset', async (t) => {
+  const { playback, device, telemetry, lastDiagnostics, turns, push } = fixture(t);
+  for (let turn = 0; turn < 3; turn++) {
+    playback.start(device);
+    for (let i = 0; i < 200; i++) {
+      push(-950, 10); // 120 seconds of energetic non-speech
+      await setImmediate();
+    }
+    push(100, 6); // faint neural positive
+    push(1100, 2); // one loud window
+    push(-900, 6);
+    await setImmediate();
+    assert.equal(turns.length, turn);
+    push(1300, 4);
+    await setImmediate();
+    assert.equal(turns.length, turn + 1);
+    assert.deepEqual(turns.at(-1).slice(-10), [...Array(6).fill(-900), ...Array(4).fill(1300)]);
+  }
+  assert.ok(telemetry.playbackVadRotations >= 6);
+  assert.ok(telemetry.playbackRejectedWindows.below_rms > 0);
+  assert.ok(telemetry.playbackRejectedWindows.not_speech > 0);
+  assert.equal(lastDiagnostics.lastBargeInRms, 1300);
+});
+
+test('backlogged decode preserves recent onset, ignores stale results and never double-dispatches', async (t) => {
+  const stalled = Promise.withResolvers();
+  let first = true;
+  const { playback, device, telemetry, turns, push } = fixture(t, {
+    decode(chunks) {
+      if (!first) return Buffer.concat(chunks);
+      first = false;
+      return stalled.promise;
+    },
+  });
+  playback.start(device);
+  push(-850, 22);
+  push(1200, 4);
+  await setImmediate();
+  stalled.resolve(Buffer.alloc(3840, 12));
+  await setImmediate();
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].slice(-4), [1200, 1200, 1200, 1200]);
+  assert.equal(telemetry.playbackBacklogRebuilds, 1);
+});
+
+for (const [scenario, leading, trailing] of [['moderate lag', 6, 8], ['rebuilt tail', 16, 6], ['speech at replay boundary', 10, 12]]) {
+  test(`${scenario}: unchecked frames cannot evict onset or the first positive window`, async (t) => {
+    const { playback, device, telemetry, turns, push } = fixture(t);
+    playback.start(device);
+    push(-850, leading);
+    push(1100, 2);
+    push(1200, 2);
+    push(-700, trailing);
+    await setImmediate();
+    assert.equal(telemetry.playbackBacklogRebuilds || 0, leading === 6 ? 0 : 1);
+    const context = leading === 10 ? [] : Array(6).fill(-850);
+    assert.deepEqual(turns, [[...context, 1100, 1100, 1200, 1200, ...Array(trailing).fill(-700)]]);
+  });
+}
+
+test('even zero idle pre-roll retains an unconfirmed candidate across a no-speech timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const device = { audioChunks: [], audioBytes: 0 };
+  let first;
+  const vad = createAutoListenVad({
+    device, windowFrames: 1, minSpeechFrames: 2, preRollFrames: 0, keepListeningOnNoSpeech: true,
+    noSpeechTimeoutMs: 500, onSpeechStart: ({ firstSpeechChunk }) => { first = firstSpeechChunk; },
+  });
+  t.after(() => vad.stop());
+  vad.start();
+  for (const value of [0, 5, 6]) {
+    const chunk = Buffer.alloc(32, value);
+    device.audioChunks.push(chunk);
+    device.audioBytes += chunk.length;
+    vad.onFrame();
+    await setImmediate();
+    if (value === 5) t.mock.timers.tick(500);
+  }
+  assert.equal(device.audioChunks[0], first);
+  assert.equal(device.audioBytes, 64);
+});
+
+test('checked pre-roll does not count as decode backlog and a candidate survives the rotation boundary', async (t) => {
+  const { playback, device, telemetry, turns, push } = fixture(t);
+  playback.start(device);
+  for (let i = 0; i < 37; i++) {
+    push(-850, 20);
+    await setImmediate();
+  }
+  assert.equal(telemetry.playbackBacklogRebuilds || 0, 0);
+  push(-850, 8);
+  push(1250, 2); // first positive window ends exactly at 45s
+  await setImmediate();
+  assert.equal(telemetry.playbackVadRotations || 0, 0);
+  push(1250, 2);
+  await setImmediate();
+  assert.equal(turns.length, 1);
+});
+
+test('unexpected playback VAD end releases the watch immediately and the next frame rearms it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { playback, device, turns, push, lastDiagnostics } = fixture(t, { stopOnSpeech: false });
+  playback.start(device);
+  push(1250, 6);
+  await setImmediate();
+  t.mock.timers.tick(2300);
+  assert.equal(device.playbackWatch, null);
+  assert.equal(lastDiagnostics.lastPlaybackResetReason, 'inactivity');
+  push(1250, 6);
+  await setImmediate();
+  assert.equal(turns.length, 2);
+});
