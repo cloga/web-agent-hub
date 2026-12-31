@@ -73,9 +73,15 @@ async function handleHostReadonlyAsk(request, { store: injectedStore = null, sen
   }
 
   const sourceSessionId = sanitizeId(body.sourceSessionId);
-  const question = String(body.question || '').trim().slice(0, MAX_QUESTION_CHARS);
+  const rawDiag = body.diagnostic && typeof body.diagnostic === 'object' && !Array.isArray(body.diagnostic) ? body.diagnostic : null;
+  const diagAction = rawDiag ? String(rawDiag.action || '').trim() : '';
+  const diagnostic = rawDiag && diagAction && JSON.stringify(rawDiag).length <= 4096 ? rawDiag : null;
+  if (rawDiag && !diagnostic) {
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'INVALID_DIAGNOSTIC', error: 'diagnostic must be a bounded object with an action.' } };
+  }
+  const question = String(body.question || (diagnostic ? `[direct_diagnostic:${diagAction}]` : '')).trim().slice(0, MAX_QUESTION_CHARS);
   if (!sourceSessionId || !question) {
-    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'INVALID_PARAMS', error: 'sourceSessionId and question are required.' } };
+    return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'INVALID_PARAMS', error: 'sourceSessionId and question (or diagnostic) are required.' } };
   }
 
   // Strict hop guard prevents peer-to-peer recursion loops.
@@ -159,6 +165,7 @@ async function handleHostReadonlyAsk(request, { store: injectedStore = null, sen
     prompt,
     purpose: 'direct_readonly_ask',
     allowReadonlyDiagnostics: true,
+    ...(diagnostic ? { diagnostic } : {}),
     executionMode: 'readonly',
     allowWrite: false,
     disableSkills: true,
