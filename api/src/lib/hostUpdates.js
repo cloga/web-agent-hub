@@ -20,12 +20,22 @@ function recommendedAdapterRelease(adapterType, env) {
   };
 }
 
-function isHostUpdateAvailable(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
-  if (!release.version || !hb?.lastSeenAt) return false;
+function getHostUpdateReason(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
+  if (!release.version || !hb?.lastSeenAt) return null;
   const current = String(hb.version || '').trim();
+  if (!current) return 'version_missing';
+  const cmp = compareSemver(current, release.version);
+  if (cmp < 0) return 'version_outdated';
+  if (cmp > 0) return null;
   const digest = hostBundleSha(hb);
-  return !current || compareSemver(current, release.version) < 0
-    || Boolean(release.sha && digest && !bundleShaMatches(release.sha, digest));
+  if (release.sha && digest && !bundleShaMatches(release.sha, digest)) {
+    return 'bundle_digest_mismatch';
+  }
+  return null;
+}
+
+function isHostUpdateAvailable(adapterType, hb, release = recommendedAdapterRelease(adapterType)) {
+  return Boolean(getHostUpdateReason(adapterType, hb, release));
 }
 
 function dispatchHostUpdate({ hostId, requestedBy, force, signal }) {
@@ -33,4 +43,10 @@ function dispatchHostUpdate({ hostId, requestedBy, force, signal }) {
   return sendToGroup({ group: hostGroup(hostId), message, signal });
 }
 
-module.exports = { RECOMMENDED_ADAPTER_VERSIONS, recommendedAdapterRelease, isHostUpdateAvailable, dispatchHostUpdate };
+module.exports = {
+  RECOMMENDED_ADAPTER_VERSIONS,
+  recommendedAdapterRelease,
+  getHostUpdateReason,
+  isHostUpdateAvailable,
+  dispatchHostUpdate,
+};

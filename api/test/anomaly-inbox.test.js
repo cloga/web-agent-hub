@@ -119,13 +119,26 @@ test('telemetry failure does not alter committed work orders; failure transition
   assert.equal((await store.createWorkOrder('room', { status: 'blocked' })).status, 'blocked');
 });
 
-test('ask_agents and host upgrade observations use actual runtime telemetry fields', async () => {
+test('ask_agents and host upgrade observations are edge-triggered and ignore busy deferrals', async () => {
   const store = new MemoryStore();
   const run = await store.saveSuperMasterRun({ runId: 'run', memberId: 'owner', results: [{ hostId: 'h', status: 'pending' }] });
   await store.mutateSuperMasterRun(run.runId, (r) => ({ ...r, results: [{ hostId: 'h', status: 'timeout' }] }));
   await store.mutateSuperMasterRun(run.runId, (r) => r);
+
+  // Repeated heartbeats with the same upgrade error record only once (no 15x spam per 5m poll)
   await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'error', lastError: 'Upgrade failed' } });
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'error', lastError: 'Upgrade failed' } });
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'error', lastError: 'Upgrade failed' } });
+  // Normal busy deferrals must not emit host_upgrade_issue error anomalies
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'deferred' } });
   await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'deferred-busy' } });
+  // Recovery followed by a distinct rollback transition records a second anomaly once
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'up-to-date', lastError: '' } });
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'rolled-back', lastError: 'Early exit' } });
+  await store.upsertHost({ hostId: 'h', updateStatus: { lastResult: 'rolled-back', lastError: 'Early exit' } });
+  // Auth-only update must not re-trigger upgrade anomalies
+  await store.upsertHost({ hostId: 'h', adapterType: 'copilot-cli', copilotAuthStatus: 'authenticated' }, { authOnly: true });
+
   const summary = summarizeAnomalies(await store.listAnomalies());
   assert.equal(summary.byCategory.ask_agents_error, 1);
   assert.equal(summary.byCategory.host_upgrade_issue, 2);

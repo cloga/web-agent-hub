@@ -20,7 +20,7 @@ const {
   projectHostTelemetry,
   projectHostLoadDiagnostics,
 } = require('../lib/hostCapacity');
-const { recommendedAdapterRelease, isHostUpdateAvailable } = require('../lib/hostUpdates');
+const { recommendedAdapterRelease, getHostUpdateReason } = require('../lib/hostUpdates');
 const { sanitizeUpgradeHealth } = require('../lib/upgradeHealth');
 const { sanitizeTransportMetrics } = require('../lib/runtimeMetricsRing');
 
@@ -108,6 +108,7 @@ function buildHostTelemetrySnapshot(node, hb, now, { anomalies = [], includeAnom
   const recommended = recommendedAdapterRelease(adapterType);
   const version = (hb && hb.version) || '';
   const bundleSha256 = normalizeBundleSha(hb?.bundleSha256) || null;
+  const updateReason = getHostUpdateReason(adapterType, hb, recommended);
   const transportMetrics = sanitizeTransportMetrics(hb?.transportMetrics);
   const upgradeHealth = sanitizeUpgradeHealth(hb?.updateStatus?.upgradeHealth);
 
@@ -123,8 +124,10 @@ function buildHostTelemetrySnapshot(node, hb, now, { anomalies = [], includeAnom
     startedAt: (hb && hb.startedAt) || null,
     version,
     recommendedVersion: recommended.version,
+    ...(recommended.sha ? { recommendedSha: recommended.sha.slice(0, 12) } : {}),
     ...(bundleSha256 ? { bundleSha256 } : {}),
-    updateAvailable: isHostUpdateAvailable(adapterType, hb, recommended),
+    updateAvailable: Boolean(updateReason),
+    ...(updateReason ? { updateReason } : {}),
     updateStatus: (hb && hb.updateStatus) ? hb.updateStatus : null,
     ...(upgradeHealth ? { upgradeHealth } : {}),
     ...(transportMetrics ? { transportMetrics } : {}),
