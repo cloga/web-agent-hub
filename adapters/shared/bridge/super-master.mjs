@@ -808,7 +808,7 @@ export const superMasterMethods = {
               enum: ['implementation', 'refactor', 'research', 'review'],
               description: '任务类型，默认 implementation（重构/合并重复代码类任务可指定 refactor）',
             },
-            modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID' },
+            modelOverride: { type: 'string', description: '可选：覆盖目标节点的模型 ID（留空时由 Hub 按任务复杂度/风险从目标宿主 live 目录自动分档选型）' },
             reasoningEffort: {
               type: 'string',
               enum: ['low', 'medium', 'high', 'xhigh'],
@@ -1597,7 +1597,7 @@ export const superMasterMethods = {
         attachments: [], executionMode: 'readonly', autoApprove: false, isSuperMasterAsk: true,
         ...(allowReadonlyDiagnostics ? { allowReadonlyDiagnostics: true } : {}),
         ...(requiredMcp ? { requiredMcp } : { disableMcp: true }),
-        reasoningEffort, member, workspaceDir, signal: abortController.signal,
+        reasoningEffort, ...(typeof payload.model === 'string' && payload.model.trim() ? { model: payload.model.trim().slice(0, 120) } : {}), member, workspaceDir, signal: abortController.signal,
         ...(witness || reportUnboundStages ? {
           askLifecycle: {
             submitted: () => { submitted = true; },

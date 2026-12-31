@@ -1409,9 +1409,17 @@ async function wakeWorkOrderFollowup({
     const activeProject = projectLead ? (project || await activeCoordinatorProject(store, runner)) : null;
     if (projectLead && (!activeProject || activeProject.projectId !== current.projectId)) return {};
     const curHook = current.followupHook;
-    const quietPolicy = require('./workOrderFollowupBatch').computeFollowupQuietNotificationPolicy({
+    const followupBatch = require('./workOrderFollowupBatch');
+    const quietPolicy = followupBatch.computeFollowupQuietNotificationPolicy({
       isRealL3: isUrgentBackgroundWake(current),
     });
+    const hostRecord = typeof store.getHost === 'function' ? await store.getHost(parent.hostId) : null;
+    const wakeRouting = followupBatch.resolveAutoWakeModelRouting({
+      riskClass: followupBatch.classifyFollowupRiskClass(current, curHook),
+      hostRecord, session: runner, policy: policy || {},
+    });
+    if (wakeRouting.source === 'explicit_lock' && !wakeRouting.allowed) return {};
+    const wakeModel = (wakeRouting.allowed && wakeRouting.confirmedModel) || '';
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId,
       role: 'system',
@@ -1469,6 +1477,8 @@ async function wakeWorkOrderFollowup({
       ...(projectLead
         ? projectBackgroundWakeFields(activeProject, runner)
         : { ...superMasterRunnerPayload(runner, { background: true }), workspacePath: runner.workspacePath || undefined, isSuperMaster: true }),
+      ...(wakeModel ? { model: wakeModel } : {}),
+      autoWakeModelRouting: wakeRouting,
       quietPolicy,
       sourceMessageId: trigger.messageId,
       reportFailureToHub: true,

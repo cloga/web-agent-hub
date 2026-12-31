@@ -18,7 +18,14 @@ const {
   resolveSessionModel,
   resolveWorkOrderNodeModel,
   resolveHostDefaultModel,
+  MODEL_ROUTING_MODES,
+  DEFAULT_MODEL_ROUTING_MODE,
+  MODEL_TIERS,
+  MODEL_TIER_PREFERENCES,
+  classifyTaskModelTier,
+  resolveTaskModelRouting,
 } = require('../src/lib/modelPolicy');
+const { normalizeSuperMasterPolicy, validateSuperMasterPolicyInput, buildSuperMasterSystemPrompt } = require('../src/lib/superMaster');
 
 test('modelPolicy: sanitizeModelId, isAutoModelId, and extractHostModelIds normalize uniformly (#1461)', () => {
   assert.equal(isAutoModelId('auto'), true);
@@ -291,4 +298,393 @@ test('Project Lead cross-host validation, auto-only catalog fail-open, legacy au
     },
   });
   assert.equal(authorizeResult, false, 'authorizeDispatch must reject when chatPreferences.model changed on a modelLocked session');
+});
+
+test('Stage 2 modelPolicy: classifyTaskModelTier maps roles and complexity/risk consistently across 3 tiers (#1462)', () => {
+  assert.deepEqual(MODEL_ROUTING_MODES, ['tiered', 'host_default']);
+  assert.equal(DEFAULT_MODEL_ROUTING_MODE, 'tiered');
+  assert.deepEqual(MODEL_TIERS, ['light', 'standard', 'strong']);
+  assert.equal(MODEL_TIER_PREFERENCES.light[0], 'gemini-4-neon');
+  assert.equal(MODEL_TIER_PREFERENCES.standard[0], 'gpt-6.2-sol');
+  assert.equal(MODEL_TIER_PREFERENCES.strong[0], 'gpt-6.3-astra');
+
+  assert.equal(classifyTaskModelTier({ role: 'dispatch_task', reasoningEffort: 'medium' }).tier, 'light');
+  assert.equal(classifyTaskModelTier({ role: 'dispatch_task', reasoningEffort: 'high' }).tier, 'standard');
+  assert.equal(classifyTaskModelTier({ role: 'dispatch_task', reasoningEffort: 'xhigh' }).tier, 'strong');
+  assert.equal(classifyTaskModelTier({ role: 'verifier', reasoningEffort: 'medium' }).tier, 'light');
+  assert.equal(classifyTaskModelTier({ role: 'verifier', reasoningEffort: 'high' }).tier, 'standard');
+  assert.equal(classifyTaskModelTier({ role: 'verifier', reasoningEffort: 'xhigh' }).tier, 'strong');
+  assert.equal(classifyTaskModelTier({ role: 'ask_agents', reasoningEffort: 'low' }).tier, 'light');
+  assert.equal(classifyTaskModelTier({ role: 'ask_agents', reasoningEffort: 'medium' }).tier, 'standard');
+  assert.equal(classifyTaskModelTier({ role: 'lead_triage', reasoningEffort: 'high' }).tier, 'standard');
+  assert.equal(classifyTaskModelTier({ role: 'lead_triage', reasoningEffort: 'high', isHighRisk: true }).tier, 'strong');
+  assert.equal(classifyTaskModelTier({ role: 'auto_wake', riskClass: 'low' }).tier, 'light');
+  assert.equal(classifyTaskModelTier({ role: 'auto_wake', riskClass: 'high' }).tier, 'strong');
+});
+
+test('Stage 2 modelPolicy: resolveTaskModelRouting enforces precedence, live entitlement, DSH suffix match, and host_default policy switch (#1462)', () => {
+  const copilotLive = {
+    hostId: 'h-cop', adapterType: 'copilot-cli', modelsSource: 'live',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon'],
+  };
+  const dshLive = {
+    hostId: 'h-dsh', adapterType: 'dsh', modelsSource: 'live',
+    models: ['github-copilot/gpt-6.2-sol', 'google/gemini-4-neon', 'anthropic/claude-opus-4.6'],
+  };
+  const fallbackHost = {
+    hostId: 'h-old', adapterType: 'copilot-cli', modelsSource: 'fallback',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon'],
+  };
+
+  // 1. Explicit override wins over everything
+  const explicit = resolveTaskModelRouting({
+    role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: copilotLive,
+    explicitModel: 'gemini-4-neon', participantModel: 'gpt-6.2-sol',
+  });
+  assert.equal(explicit.model, 'gemini-4-neon');
+  assert.equal(explicit.source, 'explicit_override');
+
+  // 2. Participant config wins over auto tier
+  const participant = resolveTaskModelRouting({
+    role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: copilotLive,
+    participantModel: 'gpt-6.2-sol',
+  });
+  assert.equal(participant.model, 'gpt-6.2-sol');
+  assert.equal(participant.source, 'participant_config');
+
+  // 3. Auto tier picks exact tier model on live Copilot host
+  assert.equal(resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'medium', hostRecord: copilotLive }).model, 'gemini-4-neon');
+  assert.equal(resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'high', hostRecord: copilotLive }).model, 'gpt-6.2-sol');
+  assert.equal(resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: copilotLive }).model, 'gpt-6.3-astra');
+
+  // 4. DSH provider/model suffix matching + tier fallback within same tier (claude-opus-4.6 for strong)
+  assert.equal(resolveTaskModelRouting({ role: 'ask_agents', reasoningEffort: 'low', hostRecord: dshLive }).model, 'google/gemini-4-neon');
+  assert.equal(resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'high', hostRecord: dshLive }).model, 'github-copilot/gpt-6.2-sol');
+  const dshStrong = resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: dshLive });
+  assert.equal(dshStrong.model, 'github-copilot/gpt-6.2-sol');
+  assert.equal(dshStrong.code, 'OK_TIER_FALLBACK');
+
+  // 5. Session pinned preference honored when preferSessionPinned=true and supported; falls through to auto tier when unsupported on verifier host
+  const smPinnedSupported = {
+    isSuperMaster: true,
+    chatPreferences: { model: { revision: 1, value: { mode: 'pinned', id: 'gpt-6.2-sol' } } },
+  };
+  const verPinned = resolveTaskModelRouting({
+    role: 'verifier', reasoningEffort: 'xhigh', hostRecord: copilotLive,
+    session: smPinnedSupported, preferSessionPinned: true,
+  });
+  assert.equal(verPinned.model, 'gpt-6.2-sol');
+  assert.equal(verPinned.source, 'session_pinned');
+
+  const smPinnedUnsupported = {
+    isSuperMaster: true,
+    chatPreferences: { model: { revision: 1, value: { mode: 'pinned', id: 'deepseek/deepseek-reasoner' } } },
+  };
+  const verFallbackTier = resolveTaskModelRouting({
+    role: 'verifier', reasoningEffort: 'xhigh', hostRecord: copilotLive,
+    session: smPinnedUnsupported, preferSessionPinned: true,
+  });
+  assert.equal(verFallbackTier.model, 'gpt-6.3-astra');
+  assert.equal(verFallbackTier.source, 'auto_tier');
+
+  // 6. Non-live or truncated host falls back safely to host default (empty string)
+  const nonLive = resolveTaskModelRouting({ role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: fallbackHost });
+  assert.equal(nonLive.model, '');
+  assert.equal(nonLive.source, 'host_default_fallback');
+  assert.equal(nonLive.code, 'MODEL_ENTITLEMENT_UNCONFIRMED');
+
+  // 7. Reversible policy switch modelRoutingMode='host_default' disables automatic tiering
+  const disabledByPolicy = resolveTaskModelRouting({
+    role: 'dispatch_task', reasoningEffort: 'xhigh', hostRecord: copilotLive,
+    policy: { modelRoutingMode: 'host_default' },
+  });
+  assert.equal(disabledByPolicy.model, '');
+  assert.equal(disabledByPolicy.source, 'host_default_policy');
+});
+
+test('Stage 2 Super Master policy validates modelRoutingMode and prompt stays within golden budget (#1462)', () => {
+  assert.equal(normalizeSuperMasterPolicy({}).modelRoutingMode, 'tiered');
+  assert.equal(normalizeSuperMasterPolicy({ modelRoutingMode: 'host_default' }).modelRoutingMode, 'host_default');
+  assert.equal(normalizeSuperMasterPolicy({ modelRoutingMode: 'bogus' }).modelRoutingMode, 'tiered');
+
+  const valid = validateSuperMasterPolicyInput({ modelRoutingMode: 'host_default' });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.policy.modelRoutingMode, 'host_default');
+
+  const invalid = validateSuperMasterPolicyInput({ modelRoutingMode: 'unknown_mode' });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, 'INVALID_MODEL_ROUTING_MODE');
+
+  const prompt = buildSuperMasterSystemPrompt(valid.policy, '');
+  assert.ok(prompt.length <= 6800, `SuperMasterSystemPrompt exceeded budget: ${prompt.length}`);
+});
+
+test('Stage 2 end-to-end: workOrders, singleton followup, and ask_agents route tiered models on live hosts (#1462)', async () => {
+  const { wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+  const { handleSuperMasterAsk } = require('../src/functions/superMaster');
+  const { handleCreateWorkOrder } = require('../src/functions/workOrders');
+  const { resetStoreForTest } = require('../src/lib/store');
+  const { buildSessionCookie, signSessionToken, sha256Hex } = require('../src/lib/auth');
+
+  const store = new MemoryStore();
+  await store.saveAgentNode({ agentId: 'host-live', displayName: 'Live Host', adapterType: 'copilot-cli', allowedMembers: ['*'], tokenHash: `sha256:${sha256Hex('stage2-host-token')}` });
+  await store.upsertHost({
+    hostId: 'host-live',
+    adapterType: 'copilot-cli',
+    online: true,
+    controlPlane: {
+      sdkAvailable: true,
+      readonlyCapable: true,
+      canCreatePr: true,
+      toolchains: { node: '22.0', git: '2.47', gh: 'auth:owner' },
+      ghPrOwners: ['owner'],
+    },
+    capabilities: { readonlyAsk: true },
+    modelsSource: 'live',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon'],
+    workspaceTree: [{
+      workspaceId: 'ws_repo',
+      title: 'repo',
+      path: 'C:/repo',
+      git: { repo: 'owner/repo', remoteHost: 'github.com', branch: 'main', commit: 'abc1234', pushHealth: 'ok', canGitPush: true, canCreatePr: true },
+      sessions: [],
+    }],
+  });
+  const sm = await store.createSession({
+    sessionId: 'sm_stage2_1',
+    memberId: 'owner',
+    hostId: 'host-live',
+    title: 'Chief',
+    isSuperMaster: true,
+  });
+
+  // 1. Singleton followup wake injects live high-risk tier model (gpt-6.3-astra) and blocks unentitled explicit_lock.
+  const pastIso = new Date(Date.now() - 60_000).toISOString();
+  const wo = await store.createWorkOrder(sm.sessionId, {
+    roomId: sm.sessionId,
+    workOrderId: 'wo_s2_fu',
+    title: 'Stage 2 singleton wake test',
+    status: 'completed',
+    verificationStatus: 'verified',
+    sourceSessionId: sm.sessionId,
+    superMasterSessionId: sm.sessionId,
+    createdAt: pastIso,
+    updatedAt: pastIso,
+    followupHook: {
+      followupId: 'fu_s2_1',
+      ownerSuperMasterSessionId: sm.sessionId,
+      ownerMemberId: 'owner',
+      status: FOLLOWUP_STATUSES.WAKE_PENDING,
+      precondition: { kind: 'pr_merged', repo: 'owner/repo', prNumber: 42 },
+      preconditionSatisfied: true,
+      nextGoal: 'verify deploy',
+      registeredAt: pastIso,
+      triggeredAt: pastIso,
+      updatedAt: pastIso,
+      wakeTrigger: 'pr_merged',
+      wakeEventKey: 'ev_s2_1',
+      wakeAttempts: 0,
+      wakeLeaseSeq: 0,
+      wakeLeaseUntil: 0,
+      riskClass: 'high',
+    },
+  });
+  let singletonEnvelope = null;
+  await wakeWorkOrderFollowup({
+    store,
+    order: wo,
+    nowMs: Date.now(),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ policy: {}, member: { memberId: 'owner', role: 'owner' } }),
+    dispatch: async (_s, _h, env) => { singletonEnvelope = env; return { ok: true, delivered: true }; },
+  });
+  assert.equal(singletonEnvelope?.payload?.model, 'gpt-6.3-astra');
+  assert.equal(singletonEnvelope?.payload?.autoWakeModelRouting?.code, 'OK');
+
+  // Explicit lock to an unentitled model on singleton wake must NOT silently fall back.
+  let lockedDispatched = false;
+  const woLocked = await store.createWorkOrder(sm.sessionId, {
+    roomId: sm.sessionId,
+    workOrderId: 'wo_s2_fu_locked',
+    title: 'Locked singleton wake',
+    status: 'completed',
+    verificationStatus: 'verified',
+    sourceSessionId: sm.sessionId,
+    superMasterSessionId: sm.sessionId,
+    createdAt: pastIso,
+    updatedAt: pastIso,
+    followupHook: {
+      followupId: 'fu_s2_locked',
+      ownerSuperMasterSessionId: sm.sessionId,
+      ownerMemberId: 'owner',
+      status: FOLLOWUP_STATUSES.WAKE_PENDING,
+      precondition: { kind: 'verified' },
+      preconditionSatisfied: true,
+      nextGoal: 'noop',
+      registeredAt: pastIso,
+      triggeredAt: pastIso,
+      updatedAt: pastIso,
+      wakeTrigger: 'verified',
+      wakeEventKey: 'ev_s2_locked',
+      wakeAttempts: 0,
+      wakeLeaseSeq: 0,
+      wakeLeaseUntil: 0,
+      riskClass: 'high',
+    },
+  });
+  await wakeWorkOrderFollowup({
+    store,
+    order: woLocked,
+    nowMs: Date.now(),
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ policy: { lockedAutoWakeModel: 'nonexistent-locked-model' }, member: { memberId: 'owner', role: 'owner' } }),
+    dispatch: async () => { lockedDispatched = true; return { ok: true, delivered: true }; },
+  });
+  assert.equal(lockedDispatched, false, 'singleton wake must block on unentitled explicit lock');
+
+  // 2. End-to-end workOrders + ask_agents tier routing with live PubSub capture.
+  const sentEnvelopes = [];
+  const prevPubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevHostToken = process.env.HUB_HOST_TOKEN;
+  const origFetch = globalThis.fetch;
+  resetStoreForTest(store);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit-test.webpubsub.azure.com;AccessKey=unit-test-secret-key;Version=1.0;';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner' }]);
+  process.env.HUB_SESSION_SECRET = 'stage2-test-secret-0123456789abcdef';
+  process.env.HUB_HOST_TOKEN = 'stage2-host-token';
+  const smSourceMsg = await store.appendMessage(sm.sessionId, {
+    messageId: 'm_sm_src_1462', role: 'user', senderType: 'member', senderId: 'owner', content: 'dispatch work',
+  });
+  globalThis.fetch = async (_url, init) => {
+    try { sentEnvelopes.push(JSON.parse(String(init?.body || '{}'))); } catch {}
+    return { ok: true, status: 202, text: async () => '' };
+  };
+  try {
+    const cookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+    const makeAuthedReq = (body, params = {}) => ({
+      headers: { get: (k) => (String(k).toLowerCase() === 'cookie' ? cookie : '') },
+      params,
+      json: async () => body,
+    });
+    const makeChiefHostReq = (body, params = {}) => ({
+      headers: {
+        get: (k) => {
+          const lk = String(k).toLowerCase();
+          if (lk === 'x-hub-host-token') return 'stage2-host-token';
+          if (lk === 'x-hub-host-id') return 'host-live';
+          return '';
+        },
+      },
+      params,
+      json: async () => body,
+    });
+
+    // 2a. dispatch_task: pure docs -> light (gemini-4-neon), refactor -> strong (gpt-6.3-astra), candidateHostIds + explicit modelOverride -> override wins
+    const docsRes = await handleCreateWorkOrder(makeAuthedReq({
+      targetHostId: 'host-live',
+      projectRepo: 'owner/repo',
+      title: '纯文档 typo 微调',
+      prompt: '纯文档文案微调，仅改 README 错别字',
+      acceptanceCriteria: ['README typo fixed'],
+      independentTask: true,
+    }, { sessionId: sm.sessionId }));
+    assert.equal(docsRes.status, 201);
+    assert.equal(docsRes.jsonBody.workOrder.configSnapshot.nodes['host-live'].model, 'gemini-4-neon');
+    assert.equal(docsRes.jsonBody.workOrder.configSnapshot.modelRouting.tier, 'light');
+
+    const refactorRes = await handleCreateWorkOrder(makeAuthedReq({
+      targetHostId: 'host-live',
+      projectRepo: 'owner/repo',
+      taskType: 'refactor',
+      title: '核心架构重构',
+      prompt: '重构调度核心架构并消除循环依赖',
+      acceptanceCriteria: ['zero circular deps and tests pass'],
+      independentTask: true,
+    }, { sessionId: sm.sessionId }));
+    assert.equal(refactorRes.status, 201);
+    assert.equal(refactorRes.jsonBody.workOrder.configSnapshot.nodes['host-live'].model, 'gpt-6.3-astra');
+    assert.equal(refactorRes.jsonBody.workOrder.configSnapshot.modelRouting.tier, 'strong');
+
+    const candidateOverrideRes = await handleCreateWorkOrder(makeChiefHostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: smSourceMsg.messageId,
+      candidateHostIds: ['host-live'],
+      projectRepo: 'owner/repo',
+      taskType: 'implementation',
+      title: 'Candidate override impl',
+      prompt: 'Implement feature with explicit model override',
+      modelOverride: 'gemini-4-neon',
+      acceptanceCriteria: ['feature works and passes tests'],
+      independentTask: true,
+    }, { sessionId: sm.sessionId }));
+    assert.equal(candidateOverrideRes.status, 201);
+    assert.equal(candidateOverrideRes.jsonBody.workOrder.configSnapshot.nodes['host-live'].model, 'gemini-4-neon');
+    assert.equal(candidateOverrideRes.jsonBody.workOrder.configSnapshot.modelRouting.source, 'explicit_override');
+
+    const candidateAutoRes = await handleCreateWorkOrder(makeChiefHostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: smSourceMsg.messageId,
+      candidateHostIds: ['host-live'],
+      projectRepo: 'owner/repo',
+      taskType: 'implementation',
+      title: 'Candidate standard impl',
+      prompt: 'Add standard API endpoint with tests',
+      acceptanceCriteria: ['endpoint passes tests'],
+      independentTask: true,
+    }, { sessionId: sm.sessionId }));
+    assert.equal(candidateAutoRes.status, 201);
+    assert.equal(candidateAutoRes.jsonBody.workOrder.configSnapshot.nodes['host-live'].model, 'gpt-6.2-sol');
+    assert.equal(candidateAutoRes.jsonBody.workOrder.configSnapshot.modelRouting.tier, 'standard');
+
+    // 2b. ask_agents: lookup -> light (gemini-4-neon), analysis -> standard (gpt-6.2-sol), host_default policy -> undefined
+    sentEnvelopes.length = 0;
+    const lookupRes = await handleSuperMasterAsk(makeChiefHostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: smSourceMsg.messageId,
+      targets: ['host-live'],
+      question: '在线吗？',
+      async: true,
+      timeoutMs: 15000,
+    }));
+    assert.equal(lookupRes.status, 200);
+    assert.equal(sentEnvelopes.at(-1)?.payload?.model, 'gemini-4-neon');
+    assert.equal(sentEnvelopes.at(-1)?.payload?.modelRouting?.tier, 'light');
+
+    const analysisRes = await handleSuperMasterAsk(makeChiefHostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: smSourceMsg.messageId,
+      targets: ['host-live'],
+      question: '排查 api/src 日志报错的根因',
+      async: true,
+      timeoutMs: 15000,
+    }));
+    assert.equal(analysisRes.status, 200);
+    assert.equal(sentEnvelopes.at(-1)?.payload?.model, 'gpt-6.2-sol');
+    assert.equal(sentEnvelopes.at(-1)?.payload?.modelRouting?.tier, 'standard');
+
+    await store.saveSuperMasterPolicy('owner', { modelRoutingMode: 'host_default' });
+    const hostDefRes = await handleSuperMasterAsk(makeChiefHostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: smSourceMsg.messageId,
+      targets: ['host-live'],
+      question: '排查 api/src 日志报错的根因',
+      async: true,
+      timeoutMs: 15000,
+    }));
+    assert.equal(hostDefRes.status, 200);
+    assert.equal(sentEnvelopes.at(-1)?.payload?.model, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevPubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = prevPubSub;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevHostToken === undefined) delete process.env.HUB_HOST_TOKEN;
+    else process.env.HUB_HOST_TOKEN = prevHostToken;
+    resetStoreForTest(null);
+  }
 });
