@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
-const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
+const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|missing_final|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
 
 /**
  * Detect whether a streaming partial transcript revised/retracted earlier text
@@ -416,7 +416,7 @@ export function recordGatewayAsrTurn(store, {
     mode: base?.mode,
     noiseSuppression: base?.noiseSuppression,
     ...segmentMetrics(streamRes?.metrics ?? {}),
-    usedStreaming: Boolean(base && !usedFallback),
+    usedStreaming: Boolean(base && base.usedStreaming !== false),
     fallbackUsed: Boolean(usedFallback || base?.fallbackUsed),
     ok,
     reason,

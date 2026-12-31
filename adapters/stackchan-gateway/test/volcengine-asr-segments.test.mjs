@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { on, once } from 'node:events';
 import test from 'node:test';
+import { createAsrTelemetryStore, recordGatewayAsrTurn } from '../src/asrTelemetry.mjs';
+import { createCapabilityUsageTracker } from '../src/capabilityUsageTracker.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHubSpeechProvider } from '../src/speech.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { createStreamingAsrManager } from '../src/streamingAsr.mjs';
 import { normalizeVolcengineRealtimeConfig, startVolcengineRealtimeSession } from '../src/volcengineStreamingAsr.mjs';
@@ -181,8 +186,11 @@ test('default finish budget accepts a late 20s final; explicit deadlines still b
 
 test('a failed single segment gets one Azure attempt before partial promotion, and abort cancels a pending recovery', async () => {
   const calls = [];
+  const failures = [];
   const provider = {
     configured: true, getAsrProvider: () => 'auto',
+    recordAsrFailure: (name) => failures.push(name),
+    usageTracker: createCapabilityUsageTracker(),
     transcribe: async (wav) => {
       calls.push(wav.subarray(44));
       if (wav.length === 32044) return new Promise(() => {});
@@ -197,6 +205,13 @@ test('a failed single segment gets one Azure attempt before partial promotion, a
   ws.receiveJson({ type: 'input_audio_buffer.speech_stopped', item_id: 'a', audio_end_ms: 800 });
   const result = await session.finish({ timeoutMs: 20 });
   assert.equal(result.text, '定稿');
+  assert.equal(result.provider, 'azure');
+  assert.equal(result.metrics.provider, 'azure');
+  assert.equal(result.metrics.usedStreaming, false);
+  assert.equal(result.metrics.finalSegmentsCount, 0);
+  assert.deepEqual(failures, ['volcengine']);
+  const [attempt] = provider.usageTracker.peekDelta().items;
+  assert.deepEqual([attempt.provider, attempt.errors, attempt.fallbacks], ['volcengine', 1, 1]);
   assert.equal(result.metrics.partialSafetyNetUsed, false);
   assert.deepEqual(calls, [pcm(800)]);
   const next = await setup({}, provider);
@@ -209,6 +224,7 @@ test('a failed single segment gets one Azure attempt before partial promotion, a
   assert.equal(calls.length, 2);
   next.session.abort();
   assert.equal((await pending).reason, 'aborted');
+  assert.deepEqual(failures, ['volcengine']);
 });
 
 test('server_vad rejection replays queued PCM once into manual commits, caches per model and resets on invalidation', async () => {
@@ -255,6 +271,7 @@ test('only missing manual commit gets REST recovery, even with a finalized later
   ws.fail();
   const res = await session.finish();
   assert.equal(res.text, 'one two three');
+  assert.equal(res.metrics.finalSegmentsCount, 2);
   assert.deepEqual(calls, [pcm(8000, 2)]);
 });
 
@@ -276,6 +293,7 @@ test('failed old socket retains finals and recovers only the uncovered slice bef
   next.receiveJson({ type: 'session.closed' });
   const result = await session.finish();
   assert.equal(result.text, '开头补全尾段');
+  assert.equal(result.metrics.finalSegmentsCount, 2);
   assert.deepEqual(calls, [pcm(8000, 2)]);
 });
 
@@ -315,4 +333,186 @@ test('only a timeout without finals or Azure can use lastPartial; abort before o
   other.session.abort();
   other.ws.fail('Connection was closed before it was established.');
   assert.deepEqual(other.warnings, []);
+});
+
+test('auto: three real Volcengine failures yield one gateway REST call each, then Azure streaming', { timeout: 12000 }, async (t) => {
+  const calls = [], backends = [];
+  const { FakeWebSocket } = createFakeVolcWebSocketClass();
+  class ProviderSocket extends FakeWebSocket {
+    constructor(url, opts) {
+      super(url, opts);
+      this.azure = url.includes('stt.speech.microsoft.com');
+      backends.push(this.azure ? 'azure' : 'volcengine');
+      queueMicrotask(() => this.open());
+    }
+    send(frame) {
+      if (this.azure) {
+        if (Buffer.isBuffer(frame) && frame.length === frame.readUInt16BE(0) + 2) {
+          this.receiveText('Path:speech.phrase\r\n\r\n{"RecognitionStatus":"Success","DisplayText":"Azure streaming"}');
+          this.receiveText('Path:turn.end\r\n\r\n{}');
+        }
+        return;
+      }
+      const { type } = JSON.parse(frame);
+      if (type === 'session.create') {
+        if (backends.length === 1) this.receiveJson({ type: 'session.failed', error: { code: 'invalid_value', message: 'rejected' } });
+        else this.receiveJson({ type: 'session.created' });
+      } else if (type === 'session.close') {
+        if (backends.length === 2) this.fail('connection lost');
+        else partial(this, 'a', 'not final');
+      }
+    }
+  }
+  const speech = createHubSpeechProvider({
+    hubUrl: 'https://hub.example.test', hostToken: 'fixture', speechProvider: 'auto',
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/capabilities')) return Response.json({
+        defaultProvider: 'volcengine',
+        providers: { volcengine: { configured: true, realtimeAsr: true }, azure: { configured: true, realtimeAsr: true } },
+      });
+      const body = JSON.parse(init.body);
+      if (url.endsWith('/token')) return Response.json({ provider: body.provider, token: 'fixture', region: 'eastus' });
+      assert.ok(url.endsWith('/stt'));
+      calls.push(body.provider);
+      return Response.json({ provider: 'azure', text: `Azure fallback ${calls.length}` });
+    },
+  });
+  await speech.getCapabilities();
+  const logger = { log() {}, info() {}, warn() {}, error() {} };
+  const manager = createStreamingAsrManager({ speechProvider: speech, WebSocketImpl: ProviderSocket, finishTimeoutMs: 100, logger });
+  const gateway = createStackChanGateway({
+    port: 0, host: '127.0.0.1', pipelineMode: 'stt_only', speechProvider: speech, streamingAsrManager: manager,
+    lanPresenceProbe: false, continuationCapture: false, downlinkPacing: false, captureCameraOnListen: false,
+    onnxVoiceprint: false, voiceprintStorePath: '', asrTelemetryFile: '', e2eTelemetryFile: '', turnTraceFile: '', logger,
+  });
+  const { port } = await gateway.start();
+  const client = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=asr-circuit-test`);
+  t.after(async () => { client.close(); await gateway.stop(); });
+  await once(client, 'open');
+  const messages = on(client, 'message', { signal: t.signal });
+  async function receive(type) {
+    for (;;) {
+      const { value: [evt] } = await messages.next();
+      if (typeof evt.data !== 'string') continue;
+      const msg = JSON.parse(evt.data);
+      if (msg.type === type) return msg;
+    }
+  }
+  client.send(JSON.stringify({ type: 'hello', version: 1, audio_params: { format: 'pcm', sample_rate: 16000, channels: 1 } }));
+  await receive('hello');
+  for (let turn = 1; turn <= 4; turn++) {
+    client.send(JSON.stringify({ type: 'listen', state: 'start', mode: 'manual' }));
+    client.send(pcm(500, 0x22));
+    client.send(JSON.stringify({ type: 'listen', state: 'stop' }));
+    const msg = await receive('stt');
+    assert.equal(msg.text, turn === 4 ? 'Azure streaming' : `Azure fallback ${turn}`);
+    const status = gateway.getStatus();
+    assert.equal(status.asrCircuit.providers.volcengine.consecutiveFailures, Math.min(turn, 3));
+    assert.equal(status.asrCircuit.providers.volcengine.tripped, turn >= 3);
+    if (turn < 4) {
+      const record = status.asrTelemetry.lastAsr;
+      assert.equal(record.provider, 'azure');
+      assert.equal(record.fallbackUsed, true);
+      assert.equal(record.usedStreaming, false);
+      assert.equal(record.partialSafetyNetUsed, false);
+      assert.equal(record.finalSegmentsCount, 0);
+    }
+  }
+  assert.deepEqual(calls, ['azure', 'azure', 'azure']);
+  assert.deepEqual(backends, ['volcengine', 'volcengine', 'volcengine', 'azure']);
+  const usage = speech.usageTracker.peekDelta().items.find((row) => row.provider === 'volcengine');
+  assert.deepEqual([usage.calls, usage.errors, usage.units, usage.audioDurationMs], [3, 3, 32000, 1000]);
+});
+
+test('auto delegates zero-final rollover failure once, without hiding the WS failure behind a partial', async () => {
+  const rest = [];
+  const { session, ws, instances } = await setup({ maxUncommittedMs: 8000 }, {
+    configured: true, getProvider: () => 'auto', resolveAsrProvider: () => 'azure',
+    transcribe: async () => { rest.push('azure'); return { text: 'unexpected' }; },
+  });
+  ready(ws);
+  session.pushChunk(pcm(9000));
+  await session.flush();
+  ws.fail();
+  partial(ready(instances[1]), 'a', '待定');
+  const result = await session.finish({ timeoutMs: 20 });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'timeout');
+  assert.equal(result.metrics.partialSafetyNetUsed, false);
+  assert.equal(result.metrics.finalSegmentsCount, 0);
+  assert.deepEqual(rest, []);
+});
+
+test('an explicit Volcengine turn recovered entirely by direct Azure charges only the actual WS and REST attempts', async () => {
+  const speech = createHubSpeechProvider({
+    hubUrl: 'https://hub.example.test', hostToken: 'fixture', speechProvider: 'volcengine',
+    directSpeech: true, diarization: false,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/capabilities')) return Response.json({ providers: { azure: { configured: true } } });
+      if (url.endsWith('/token')) {
+        const { provider } = JSON.parse(init.body);
+        return Response.json({ provider, token: 'fixture', region: 'eastus', endpoint: 'wss://invalid.example.test' });
+      }
+      assert.ok(url.startsWith('https://eastus.stt.speech.microsoft.com/speech/recognition/'));
+      assert.deepEqual(init.body.subarray(44), pcm(500));
+      return Response.json({ RecognitionStatus: 'Success', DisplayText: '恢复' });
+    },
+  });
+  await speech.getCapabilities();
+  const { session, instances } = await setup({}, speech);
+  session.pushChunk(pcm(500));
+  const res = await session.finish();
+  await session.finish();
+  assert.equal(instances.length, 0);
+  assert.equal(res.text, '恢复');
+  assert.equal(speech.getAsrCircuitState().providers.volcengine.consecutiveFailures, 1);
+  const store = createAsrTelemetryStore();
+  recordGatewayAsrTurn(store, { streamRes: res, sttResult: res, transcript: res.text });
+  const [row] = store.getRecent();
+  assert.deepEqual([row.provider, row.usedStreaming, row.fallbackUsed, row.finalSegmentsCount], ['azure', false, true, 0]);
+  assert.equal(row.errorCode, 'UNTRUSTED_ENDPOINT');
+  const usage = speech.usageTracker.peekDelta().items;
+  assert.deepEqual(usage.map((r) => [r.provider, r.calls, r.errors, r.units, r.audioDurationMs]), [
+    ['azure', 1, 0, 16044, 500], ['volcengine', 1, 1, 0, 0],
+  ]);
+});
+
+test('a broken REST capability lookup cannot discard finalized words', async () => {
+  const { session, ws } = await setup({}, {
+    configured: true, getAsrProvider: () => 'auto',
+    resolveAsrProvider() { throw new Error('capabilities unavailable'); },
+    transcribe: async () => assert.fail('no resolved Azure capability'),
+  });
+  ready(ws);
+  session.pushChunk(pcm(1000));
+  await session.flush();
+  final(ws, 'a', '已定稿');
+  session.pushChunk(pcm(500));
+  await session.flush();
+  ws.fail();
+  const result = await session.finish();
+  assert.equal(result.text, '已定稿');
+  assert.equal(result.metrics.finalSegmentsCount, 1);
+  assert.equal(result.metrics.fallbackUsed, false);
+});
+
+test('a timeout-only safety net is usable but is not a successful Volcengine final or usage sample', async () => {
+  const failures = [];
+  const usageTracker = createCapabilityUsageTracker();
+  const { session, ws } = await setup({}, {
+    configured: true, getAsrProvider: () => 'auto', resolveAsrProvider: () => '',
+    recordAsrFailure: (name) => failures.push(name), usageTracker,
+    transcribe: async () => assert.fail('no Azure available'),
+  });
+  ready(ws);
+  session.pushChunk(pcm(500));
+  await session.flush();
+  partial(ws, 'a', '待定');
+  const result = await session.finish({ timeoutMs: 20 });
+  assert.equal(result.text, '待定');
+  assert.equal(result.metrics.partialSafetyNetUsed, true);
+  assert.equal(result.metrics.finalSegmentsCount, 0);
+  assert.notEqual(result.provider.replace(/-ws$/, ''), 'volcengine');
+  assert.deepEqual(failures, ['volcengine']);
+  assert.equal(usageTracker.peekDelta().items[0].errors, 1);
 });

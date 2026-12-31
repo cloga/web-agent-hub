@@ -51,6 +51,8 @@ it('recovers only unfinalized PCM with Azure REST when a Volcengine tail times o
   ws.receiveJson({ type: 'conversation.item.input_audio_transcription.partial', item_id: 'b', partial_transcript: 'not final' });
   const result = await session.finish({ timeoutMs: 20 });
   assert.equal(result.text, 'hello tail');
+  assert.equal(result.provider, 'volcengine-ws');
+  assert.equal(result.metrics.finalSegmentsCount, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].opts.provider, 'azure');
   assert.deepEqual(calls[0].wav.subarray(44), tail);

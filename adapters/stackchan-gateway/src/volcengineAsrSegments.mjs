@@ -126,7 +126,7 @@ export function createVolcengineAsrSegments({ sampleRate, channels, smart }) {
     let cursor = 0;
     for (const item of list) {
       if (anchors.has(item)) parts.push(edits[cursor++].text);
-      if (!item.edited) parts.push(item.text || (live && item.partial) || '');
+      if (!item.edited) parts.push(item.text || item.recoveredText || (live && item.partial) || '');
     }
     return stitchTranscripts(parts);
   }
@@ -172,7 +172,7 @@ export function createVolcengineAsrSegments({ sampleRate, channels, smart }) {
     get bytes() { return bytes; },
     get uncommittedBytes() { return bytes - (manualEnds.at(-1) ?? finalizedEnd); },
     get lastPartial() { return ordered().findLast((item) => item.partial)?.partial || ''; },
-    get count() { return ordered().filter((item) => item.edited || item.text).length; },
+    get count() { return ordered().filter((item) => item.edited || (item.final && item.text)).length; },
     get stitchMode() { return windows.size ? 'smart' : [...items.keys()].some((id) => typeof id === 'string') ? 'items' : 'arrival'; },
     get partialsCount() { return partialsCount; },
     get partialFlickerCount() { return partialFlickerCount; },

@@ -248,17 +248,18 @@ export function createStreamingAsrManager({
     throw err;
   }
 
-  function canRecoverWithAzure() {
-    if (speechProvider?.configured === false || typeof speechProvider?.transcribe !== 'function') return false;
-    const mode = speechProvider.getAsrProvider?.() || speechProvider.provider;
-    if (mode === 'azure') return true;
+  function resolveRecovery(hasFinals) {
+    if (speechProvider?.configured === false || typeof speechProvider?.transcribe !== 'function') return '';
+    const mode = String(speechProvider.getAsrProvider?.() ?? speechProvider.getProvider?.() ?? speechProvider.provider ?? '').trim().toLowerCase();
+    if (mode === 'azure') return 'azure';
     if (typeof speechProvider.resolveAsrProvider === 'function') {
       const rest = speechProvider.resolveAsrProvider({ restOnly: true });
-      if (rest === 'azure') return true;
-      if (mode === 'auto' && rest !== 'auto') return false;
+      // The gateway owns auto-mode full-turn REST, including failure/circuit accounting.
+      if (rest === 'azure') return !hasFinals && mode === 'auto' && speechProvider.configured ? 'gateway' : 'azure';
+      if (mode === 'auto' && rest !== 'auto') return '';
     }
     const azure = speechProvider.getCachedCapabilities?.()?.providers?.azure;
-    return azure?.configured === true || (mode === 'auto' && azure?.configured !== false);
+    return azure?.configured === true || (mode === 'auto' && azure?.configured !== false) ? 'azure' : '';
   }
 
   function startSession(device, { onPartial = null, capture = null } = {}) {
@@ -283,14 +284,13 @@ export function createStreamingAsrManager({
         onServerVadUnsupported: (model) => {
           if (serverVadUnsupportedModels.size < 32) serverVadUnsupportedModels.add(model);
         },
-        recoverPcm: (pcm) => {
-          if (!canRecoverWithAzure()) return null;
-          return speechProvider.transcribe(wrapPcm16AsWav(pcm, { sampleRate, channels }), {
-            contentType: `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`,
-            provider: 'azure',
-            language,
-          });
-        },
+        resolveRecovery,
+        onRecoveredFailure: (error) => speechProvider?.recordAsrFailure?.('volcengine', error),
+        recoverPcm: (pcm) => speechProvider.transcribe(wrapPcm16AsWav(pcm, { sampleRate, channels }), {
+          contentType: `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`,
+          provider: 'azure',
+          language,
+        }),
         isNoiseSuppressionDisabled: (model) => noiseSuppressionUnsupportedModels.has(String(model || '').trim().toLowerCase()),
         onNoiseSuppressionUnsupported: ({ model }) => {
           const key = String(model || '').trim().toLowerCase();

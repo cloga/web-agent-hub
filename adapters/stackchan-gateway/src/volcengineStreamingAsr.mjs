@@ -200,6 +200,8 @@ export function startVolcengineRealtimeSession({
   onNoiseSuppressionUnsupported = null,
   isServerVadDisabled = null,
   onServerVadUnsupported = null,
+  resolveRecovery = null,
+  onRecoveredFailure = null,
   recoverPcm = null,
   audioCodec = null,
   preprocessPcm16 = null,
@@ -236,6 +238,9 @@ export function startVolcengineRealtimeSession({
   let effectiveNoiseSuppression = resolveEffectiveNoiseSuppression(cfg);
   let turnDetection = cfg.turnDetection;
   let fallbackUsed = false;
+  let delegateRecovery = false;
+  let recoveredModel = '';
+  let streamEndedAt = null;
   let finishPromise;
   let decodeChain = Promise.resolve();
   const cancellation = Promise.withResolvers();
@@ -258,8 +263,10 @@ export function startVolcengineRealtimeSession({
   function send(part, type, fields = {}) {
     try {
       part.ws.send(JSON.stringify({ type, event_id: randomUUID(), ...fields }));
+      return true;
     } catch (err) {
       settle(part, err?.message || 'ws_send_failed');
+      return false;
     }
   }
 
@@ -291,7 +298,7 @@ export function startVolcengineRealtimeSession({
       queuedBytes -= chunk.length;
       part.segments.append(chunk);
       firstAudioSentAt ??= nowImpl();
-      send(part, 'input_audio_buffer.append', { audio: chunk.toString('base64') });
+      if (send(part, 'input_audio_buffer.append', { audio: chunk.toString('base64') })) part.sentBytes += chunk.length;
       if (part.closed || !canSplit || part.segments.uncommittedBytes < segmentBytes) continue;
       if (manual) {
         part.segments.commit();
@@ -495,6 +502,7 @@ export function startVolcengineRealtimeSession({
 
   function startPart() {
     const part = {
+      sentBytes: 0,
       done: Promise.withResolvers(),
       segments: createVolcengineAsrSegments({ sampleRate, channels, smart: cfg.mode === 'smart' }),
     };
@@ -521,17 +529,16 @@ export function startVolcengineRealtimeSession({
     return decodeChain;
   };
 
-  async function recoverMissingAudio(part) {
-    const gaps = part.segments.missingAudio(Boolean(part.error));
-    if (!gaps.length || !recoverPcm || aborted) return;
+  async function recoverMissingAudio(gaps) {
     for (const { item, pcm } of gaps) {
       if (aborted) return;
       try {
-        const pending = recoverPcm(pcm);
-        if (!pending) return;
         fallbackUsed = true;
-        const result = await Promise.race([pending, cancellation.promise]);
-        if (!aborted && result?.text) item.text = result.text.trim();
+        const result = await Promise.race([recoverPcm(pcm), cancellation.promise]);
+        if (!aborted && result?.text) {
+          item.recoveredText = result.text.trim();
+          recoveredModel ||= result.model || 'azure';
+        }
       } catch (err) {
         logger?.warn?.(`[stackchan-gateway] Azure ASR segment recovery failed (${err?.code || 'transcription_failed'})`);
       }
@@ -544,28 +551,34 @@ export function startVolcengineRealtimeSession({
     const tail = parts.findLast((part) => part.segments.bytes || part.segments.lastPartial) ?? parts.at(-1);
     const error = tail.error || parts.find((part) => part.error)?.error;
     const lastPartial = tail.segments.lastPartial;
+    const finalSegmentsCount = segments.reduce((sum, s) => sum + s.count, 0);
     const finalText = stitchTranscripts(segments.map((s) => s.render()));
-    const partialSafetyNetUsed = !aborted && !finalText && tail.error?.reason === 'timeout' && Boolean(lastPartial);
+    const partialSafetyNetUsed = !aborted && !delegateRecovery && !finalText && tail.error?.reason === 'timeout' && Boolean(lastPartial);
     const text = aborted ? '' : partialSafetyNetUsed ? lastPartial : finalText;
     const ok = Boolean(text);
     const reason = aborted ? 'aborted' : error?.reason || (ok ? '' : lastPartial ? 'no_final_phrase' : 'empty');
+    const azureOnly = ok && !finalSegmentsCount && !partialSafetyNetUsed;
+    const provider = azureOnly ? 'azure' : partialSafetyNetUsed ? 'volcengine-partial' : 'volcengine-ws';
+    const model = azureOnly ? recoveredModel : resolvedModel;
+    // Non-gateway recovery returns usable text, so the caller will not see a stream failure.
+    if (azureOnly || partialSafetyNetUsed) onRecoveredFailure?.(new Error(reason || 'no_final_phrase'));
     const partialsCount = segments.reduce((sum, s) => sum + s.partialsCount, 0);
     const tailWaitMs = Math.max(0, now - finishCalledAt);
     const modes = segments.map((s) => s.stitchMode);
+    const audioDurationMs = parts.reduce((sum, p) => sum + (p.duration ?? Math.round(p.sentBytes * 500 / (sampleRate * channels))), 0);
     const metrics = {
-      provider: 'volcengine-ws',
-      model: resolvedModel,
+      provider, model,
       delayProfile: cfg.delay,
       mode: /2\.5/i.test(resolvedModel) ? cfg.mode : 'transcribe',
       ...(effectiveNoiseSuppression === 0 || effectiveNoiseSuppression === 1 ? { noiseSuppression: effectiveNoiseSuppression } : {}),
       turnDetectionMode: turnDetection,
       vadSilenceMs: cfg.vadSilenceMs,
-      finalSegmentsCount: segments.reduce((sum, s) => sum + s.count, 0),
+      finalSegmentsCount,
       rotatedSessionsCount: parts.length - 1,
       tailWaitMs,
       stitchMode: modes.includes('smart') ? 'smart' : modes.includes('items') ? 'items' : 'arrival',
       partialSafetyNetUsed,
-      usedStreaming: true,
+      usedStreaming: !azureOnly,
       fallbackUsed,
       ok,
       ...(reason ? { reason } : {}),
@@ -576,14 +589,19 @@ export function startVolcengineRealtimeSession({
       totalMs: Math.max(0, now - startedAt),
       audioBytes,
       ...uplink.getMetrics(),
-      audioDurationMs: parts.reduce((sum, p) => sum + (p.duration ?? Math.round(p.segments.bytes * 500 / (sampleRate * channels))), 0) || null,
+      audioDurationMs: audioDurationMs || null,
       partialsCount,
       partialFlickerCount: segments.reduce((sum, s) => sum + s.partialFlickerCount, 0),
       textChars: text.length,
     };
     return {
-      ok, text, metrics, partialsCount, usedStreaming: true, model: resolvedModel,
-      provider: !ok && error && !aborted ? 'volcengine' : 'volcengine-ws',
+      ok, text, metrics, partialsCount, usedStreaming: metrics.usedStreaming, model,
+      provider: !ok && error && !aborted ? 'volcengine' : provider,
+      streamingUsage: {
+        provider: 'volcengine', model: resolvedModel, ok: !aborted && finalSegmentsCount > 0,
+        audioBytes: parts.reduce((sum, part) => sum + part.sentBytes, 0),
+        audioDurationMs, totalMs: Math.max(0, (streamEndedAt ?? now) - startedAt),
+      },
       ...(!ok ? { reason } : {}),
       ...(reason === 'no_final_phrase' ? { lastPartial } : {}),
       ...(!ok && !aborted && error ? {
@@ -632,10 +650,26 @@ export function startVolcengineRealtimeSession({
       // A pending handshake can still split buffered PCM into additional sessions.
       for (const part of parts) await part.done.promise;
       clearTimeout(timer);
+      streamEndedAt = nowImpl();
       if (!aborted) {
         for (const pcm of pendingPcm) parts.at(-1).segments.append(pcm);
         pendingPcm.length = 0;
-        await Promise.all(parts.map(recoverMissingAudio));
+        const missing = parts.map((part) => {
+          const gaps = part.segments.missingAudio(Boolean(part.error));
+          if (gaps.length) part.error ??= { reason: 'missing_final' };
+          return gaps;
+        });
+        if (parts.some((part) => part.error)) {
+          const hasFinals = parts.some((part) => part.segments.count > 0);
+          let recovery;
+          try {
+            recovery = resolveRecovery ? resolveRecovery(hasFinals) : 'azure';
+          } catch (err) {
+            logger?.warn?.(`[stackchan-gateway] Azure ASR recovery lookup failed (${err?.code || 'capabilities_unavailable'})`);
+          }
+          delegateRecovery = recovery === 'gateway';
+          if (recovery === 'azure' && recoverPcm) await Promise.all(missing.map(recoverMissingAudio));
+        }
       }
       return buildResult();
     } finally {
