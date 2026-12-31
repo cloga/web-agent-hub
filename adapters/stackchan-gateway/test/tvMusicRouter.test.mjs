@@ -56,7 +56,7 @@ function mockHa(devices, { onCall, staleReceipt = false } = {}) {
 }
 
 test('native TV music searches and launches only allowlisted applications, with honest ADB receipts', async () => {
-  const ha = mockHa([miot, adb, dlna]);
+  const ha = mockHa([miot, adb, dlna, ...miotEntities]);
   const router = createTvMusicRouter({ homeAssistant: ha, lookupImpl: publicLookup });
   const search = await router.control({ action: 'play', source: 'xiaomi_tv', query: '青花瓷' });
   assert.equal(search.ok, true, search.error);
@@ -73,7 +73,8 @@ test('native TV music searches and launches only allowlisted applications, with 
   assert.match(app.manualStepHint, /青花瓷/);
   assert.match(ha.serviceCalls[1].data.command, /^monkey -p com\.tencent\.qqmusictv -c android\.intent\.category\.LAUNCHER 1;/);
   for (const [action, key] of [['pause', 127], ['resume', 126], ['next', 87], ['prev', 88], ['stop', 86]]) {
-    assert.equal((await router.control({ action })).ok, true);
+    assert.equal((await router.control({ action, speakerMode: true })).ok, true);
+    assert.equal(ha.serviceCalls.at(-2).data.entity_id, miotEntities[1].entityId);
     assert.match(ha.serviceCalls.at(-1).data.command, new RegExp(`^input keyevent ${key}; printf `));
   }
   assert.equal(router.isActive(), false);
@@ -94,7 +95,7 @@ test('MIoT-only TV can report and switch speaker mode and use basic transport wi
   assert.equal(router.getStatus().speakerMode, null);
   assert.equal(ha.listCalls.length, 0);
   assert.equal((await router.control({ action: 'status' })).speakerMode, false);
-  const turnedOn = await router.control({ action: 'play', source: 'tv', speakerMode: true });
+  const turnedOn = await router.control({ action: 'play', speakerMode: true });
   assert.equal(turnedOn.ok, true);
   assert.equal(turnedOn.speakerMode, true);
   assert.match(turnedOn.hint, /Android Debug Bridge.*DLNA Digital Media Renderer/);
@@ -114,9 +115,125 @@ test('MIoT-only TV can report and switch speaker mode and use basic transport wi
   assert.equal(ha.serviceCalls.length, 4);
 });
 
+test('speaker mode does not consume explicit native play intent, and MIoT-only media requests fail before mutation', async () => {
+  for (const intent of [{ source: 'tv' }, { source: ' XIAOMI ' }, { source: 'xiaomi_tv' }, { tvApp: 'qqmusic' }]) {
+    const ha = mockHa([adb, dlna, ...miotEntities]);
+    const router = createTvMusicRouter({ homeAssistant: ha });
+    const result = await router.control({ action: 'play', speakerMode: true, ...intent });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.route, 'adb');
+    assert.equal(result.state, 'awaiting_selection');
+    assert.match(result.manualStepHint, /尚未确认起播/);
+    assert.deepEqual(ha.serviceCalls.map(({ service }) => service), ['press', 'adb_command']);
+  }
+  const pureHa = mockHa([adb, dlna, ...miotEntities]);
+  const pure = await createTvMusicRouter({ homeAssistant: pureHa }).control({ action: 'play', speakerMode: true });
+  assert.equal(pure.ok, true);
+  assert.equal(pure.active, false);
+  assert.deepEqual(pureHa.serviceCalls.map(({ service }) => service), ['press']);
+
+  const ha = mockHa([miot, ...miotEntities]);
+  const router = createTvMusicRouter({ homeAssistant: ha, lookupImpl: publicLookup });
+  for (const intent of [
+    { query: 'music' }, { url: stream(1) }, { songId: 1 }, { source: 'tv' },
+    { source: 'xiaomi', query: 'music' }, { source: 'netease', query: 'music' }, { tvApp: 'qqmusic' },
+  ]) {
+    const result = await router.control({ action: 'play', speakerMode: true, ...intent });
+    assert.equal(result.ok, false, JSON.stringify(intent));
+    assert.match(result.hint, /Android Debug Bridge.*DLNA Digital Media Renderer/);
+    assert.equal(result.speakerMode, null);
+    assert.equal(router.isActive(), false);
+    assert.deepEqual(ha.serviceCalls, []);
+  }
+  assert.equal((await router.control({ action: 'play' })).route, 'miot');
+  assert.equal((await router.control({ action: 'pause', speakerMode: true })).ok, true);
+  assert.deepEqual(ha.serviceCalls.map(({ data }) => data.entity_id), [
+    miotEntities[2].entityId, miotEntities[1].entityId, miotEntities[3].entityId,
+  ]);
+  const bareHa = mockHa([miot]);
+  const missing = await createTvMusicRouter({ homeAssistant: bareHa }).control({ action: 'play', query: 'music', speakerMode: true });
+  assert.equal(missing.ok, false);
+  assert.match(missing.hint, /Android Debug Bridge.*DLNA Digital Media Renderer/);
+  assert.deepEqual(bareHa.serviceCalls, []);
+});
+
+test('rejected transport validates MIoT buttons and DLNA queue ownership before speaker-mode or playback side effects', async () => {
+  const playbackStatus = (router) => { const { lastError, ...status } = router.getStatus(); return status; };
+  for (const [action, devices] of [
+    ...['next', 'prev', 'stop'].map((action) => [action, [miot, ...miotEntities]]),
+    ['pause', [miot, ...miotEntities.filter((entity) => entity !== miotEntities[3])]],
+    ['resume', [miot, ...miotEntities.filter((entity) => entity !== miotEntities[2])]],
+  ]) {
+    const ha = mockHa(devices);
+    const router = createTvMusicRouter({ homeAssistant: ha });
+    const before = playbackStatus(router);
+    for (const speakerMode of [true, false]) {
+      const result = await router.control({ action, speakerMode }, { beforePlayback: () => assert.fail('invalid transport must not hand off') });
+      assert.equal(result.ok, false, action);
+      assert.match(result.hint, /Android Debug Bridge.*DLNA Digital Media Renderer/);
+      assert.deepEqual(ha.serviceCalls, []);
+      assert.deepEqual(playbackStatus(router), before);
+    }
+  }
+  const miotHa = mockHa([miot, ...miotEntities]);
+  const miotRouter = createTvMusicRouter({ homeAssistant: miotHa });
+  assert.equal((await miotRouter.control({ action: 'resume' })).ok, true);
+  const miotBefore = playbackStatus(miotRouter);
+  miotHa.serviceCalls.length = 0;
+  for (const action of ['next', 'prev', 'shuffle']) {
+    assert.equal((await miotRouter.control({ action, speakerMode: true })).ok, false);
+    assert.deepEqual(miotHa.serviceCalls, []);
+    assert.deepEqual(playbackStatus(miotRouter), miotBefore);
+  }
+  const alternate = { ...dlna, entityId: 'media_player.dlna_other' };
+  const ha = mockHa([dlna, alternate, ...miotEntities]);
+  let resolutionFailure;
+  const router = createTvMusicRouter({
+    homeAssistant: ha, lookupImpl: publicLookup,
+    neteaseMusic: {
+      isEnabled: () => true,
+      searchAndResolve: async () => ({
+        ok: true, track: { input: stream(1), source: 'netease', songId: 1 },
+        candidates: [{ id: 1 }, { id: 2 }, { id: 3 }], candidateIndex: 0,
+      }),
+      resolveSongUrl: async (id) => resolutionFailure || { ok: true, url: stream(id) },
+    },
+  });
+  assert.equal((await router.control({ action: 'play', url: stream(1) })).ok, true);
+  let before = playbackStatus(router);
+  ha.serviceCalls.length = 0;
+  for (const action of ['next', 'prev']) {
+    assert.equal((await router.control({ action, speakerMode: true })).ok, false);
+    assert.deepEqual(ha.serviceCalls, []);
+    assert.deepEqual(playbackStatus(router), before);
+  }
+  assert.equal((await router.control({ action: 'play', query: 'music' })).ok, true);
+  before = playbackStatus(router);
+  ha.serviceCalls.length = 0;
+  for (const action of ['next', 'prev']) {
+    assert.equal((await router.control({ action, playerEntityId: alternate.entityId, speakerMode: true })).ok, false);
+    assert.deepEqual(ha.serviceCalls, []);
+    assert.deepEqual(playbackStatus(router), before);
+  }
+  assert.equal((await router.control({ action: 'next', speakerMode: true })).track.songId, 2);
+  assert.equal((await router.control({ action: 'next', speakerMode: false })).track.songId, 3);
+  assert.equal((await router.control({ action: 'prev', speakerMode: true })).track.songId, 2);
+  assert.deepEqual(ha.serviceCalls.map(({ service }) => service), ['press', 'play_media', 'turn_off', 'play_media', 'press', 'play_media']);
+  before = playbackStatus(router);
+  ha.serviceCalls.length = 0;
+  for (const failure of [{ ok: false, error: 'unavailable' }, { ok: true, url: 'http://127.0.0.1/private' }]) {
+    resolutionFailure = failure;
+    assert.equal((await router.control({ action: 'next', speakerMode: false })).ok, false);
+    assert.deepEqual(ha.serviceCalls, []);
+    assert.deepEqual(playbackStatus(router), before);
+  }
+  resolutionFailure = null;
+  assert.equal((await router.control({ action: 'next' })).track.songId, 3);
+});
+
 test('DLNA casts NetEase candidates and yt-dlp audio, preserves the cursor across failures, and supports fallback', async () => {
   let rejectCast = false;
-  const ha = mockHa([dlna, miot], { onCall: (_, service) => rejectCast && service === 'play_media' ? { ok: false, error: 'renderer offline' } : null });
+  const ha = mockHa([dlna, miot, ...miotEntities], { onCall: (_, service) => rejectCast && service === 'play_media' ? { ok: false, error: 'renderer offline' } : null });
   const songs = [{ id: 1, name: 'One' }, { id: 2, name: 'Unavailable' }, { id: 3, name: 'Three' }];
   const resolved = [];
   const neteaseMusic = {
@@ -141,7 +258,8 @@ test('DLNA casts NetEase candidates and yt-dlp audio, preserves the cursor acros
   assert.equal((await router.control({ action: 'prev' })).track.songId, 1);
   assert.deepEqual(resolved, [2, 3, 2, 3, 2, 1]);
   for (const [action, service] of [['pause', 'media_pause'], ['resume', 'media_play'], ['stop', 'media_stop']]) {
-    assert.equal((await router.control({ action })).ok, true);
+    assert.equal((await router.control({ action, speakerMode: true })).ok, true);
+    assert.equal(ha.serviceCalls.at(-2).data.entity_id, miotEntities[1].entityId);
     assert.equal(ha.serviceCalls.at(-1).service, service);
   }
   const directSong = await router.control({ action: 'play', songId: 3 });
@@ -159,7 +277,7 @@ test('DLNA casts NetEase candidates and yt-dlp audio, preserves the cursor acros
 });
 
 test('TV rejects unsafe explicit and resolved URLs, destinations, and ADB input without dispatch', async () => {
-  const ha = mockHa([dlna, adb, miot]);
+  const ha = mockHa([dlna, adb, miot, ...miotEntities]);
   const router = createTvMusicRouter({
     homeAssistant: ha,
     lookupImpl: async () => [{ address: '93.184.216.34' }, { address: '127.0.0.1' }],
@@ -178,7 +296,7 @@ test('TV rejects unsafe explicit and resolved URLs, destinations, and ADB input 
     { source: 'tv', adbEntityId: 'media_player.tv,media_player.other' },
     { source: 'tv', adbEntityId: miot.entityId },
   ]) {
-    assert.equal((await router.control({ action: 'play', ...request })).ok, false, JSON.stringify(request));
+    assert.equal((await router.control({ action: 'play', speakerMode: true, ...request })).ok, false, JSON.stringify(request));
   }
   assert.equal(ha.serviceCalls.length, 0);
 });

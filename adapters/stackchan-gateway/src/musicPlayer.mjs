@@ -552,7 +552,7 @@ export function createMusicPlayer({
     return { ok: true };
   }
 
-  async function play({ track = '', url = '', query = '', source = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}, { beforePlayback } = {}) {
+  async function play({ track = '', url = '', query = '', source = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}, { beforePlayback, remoteQueue } = {}) {
     const revision = ++preparationRevision;
     const preferredId = deviceId ? String(deviceId).trim() : targetDeviceId;
     const ready = () => resolveDevice(preferredId)?.conn?.readyState === 'open';
@@ -562,7 +562,7 @@ export function createMusicPlayer({
     const cleanSource = String(source || '').trim().toLowerCase();
     const numericSongId = songId !== null && songId !== undefined && String(songId).trim() !== '' ? Number(songId) : null;
     if (numericSongId !== null && (!Number.isSafeInteger(numericSongId) || numericSongId <= 0)) return { ok: false, error: 'songId must be a positive integer' };
-    let selectedTrack, selectedIndex = -1, tracks = playlist, candidates = [], candidateIndex = -1;
+    let selectedTrack, selectedIndex = -1, tracks = playlist, candidates = remoteQueue?.tracks || [], candidateIndex = remoteQueue?.index ?? -1;
     if (cleanQuery || numericSongId) {
       let resolvedTrack;
       if (cleanQuery) {
@@ -594,7 +594,6 @@ export function createMusicPlayer({
               if (fallback.ok) {
                 resolvedTrack = fallback.track;
               } else {
-                candidates = remotePlaylist; candidateIndex = remoteIndex;
                 return { ok: false, error: `网易云失败（${neteaseError}）；yt-dlp 回退失败（${fallback.error || '未找到可播放音频'}）` };
               }
             } else {
@@ -705,19 +704,19 @@ export function createMusicPlayer({
 
   async function stepRemotePlaylist(delta, { deviceId = '', wrap = true } = {}, options) {
     if (remotePlaylist.length === 0) return { ok: false, error: '没有可切换的在线歌曲列表' };
-    const len = remotePlaylist.length;
+    const queue = remotePlaylist, len = queue.length;
     const base = remoteIndex >= 0 ? remoteIndex : 0;
     for (let step = 1; step < len; step += 1) {
       const rawIdx = base + delta * step;
       if (!wrap && (rawIdx < 0 || rawIdx >= len)) break;
       const idx = ((rawIdx % len) + len) % len;
-      const song = remotePlaylist[idx];
+      const song = queue[idx];
       if (!song?.id) continue;
-      const preparing = play({ songId: song.id, trackName: song.name, deviceId: deviceId || targetDeviceId }, options);
+      const preparing = play({ songId: song.id, trackName: song.name, deviceId: deviceId || targetDeviceId }, { ...options, remoteQueue: { tracks: queue, index: idx } });
       const revision = preparationRevision;
       const res = await preparing;
       if (revision !== preparationRevision) return superseded();
-      if (res.ok) { remoteIndex = idx; return res; }
+      if (res.ok) return res;
       if (res.code === 'TV_HANDOFF_FAILED') return res;
     }
     return { ok: false, error: '列表中的候选歌曲均无法播放' };
@@ -738,6 +737,7 @@ export function createMusicPlayer({
   function stop() {
     const wasPlaying = state === 'playing';
     preparationRevision += 1;
+    remotePlaylist = []; remoteIndex = -1;
     killActiveStream('user_stop');
     const device = resolveDevice(activeDeviceId || targetDeviceId);
     if (wasPlaying && device) {
