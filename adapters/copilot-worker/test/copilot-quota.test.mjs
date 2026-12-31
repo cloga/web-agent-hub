@@ -253,6 +253,98 @@ test('missing quota RPC, invalid response, and startup auth errors are diagnosed
   await collector.stop();
 });
 
+test('opaque quota startup failures are bounded without retrying an attempted primary or hiding classified errors', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  const warnings = [];
+  const launches = [];
+  let failure = new Error('Runtime startup failed with fixture-sensitive detail');
+  const collector = createCopilotQuotaCollector({
+    listAccounts: () => ['example'],
+    getActiveAccount: () => 'example',
+    logger: { warn: (line) => warnings.push(line) },
+    createClient: (account) => ({
+      async start() { launches.push(account); if (failure) throw failure; },
+      async forceStop() {},
+      rpc: { account: { getQuota: async () => rpcResult(80) } },
+    }),
+  });
+  t.after(() => collector.stop());
+  collector.start();
+  await setImmediate();
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.deepEqual(launches, ['example', 'example'], 'one primary startup per cycle; no duplicate default probe');
+  assert.equal(collector.getSnapshot(), null);
+  assert.deepEqual(warnings, [
+    '[copilot-worker] Copilot account quota unavailable (start): optional SDK probe could not start; this does not indicate sign-out.',
+  ]);
+
+  for (const [error, diagnosis] of [
+    [new Error('401 Unauthorized Bearer fixture-secret'), 'Unauthorized, HTTP 401'],
+    ...['EBUSY', 'EPERM'].map((code) => [Object.assign(new Error('fixture-private-path'), { code }), `code ${code}`]),
+  ]) {
+    failure = error;
+    t.mock.timers.tick(300_000);
+    await setImmediate();
+    assert.equal(warnings.at(-1), `[copilot-worker] Copilot account quota unavailable (start): ${diagnosis}.`);
+    assert.equal(launches.at(-1), 'example');
+    assert.equal(collector.getSnapshot(), null);
+  }
+  assert.equal(warnings.length, 4);
+  failure = null;
+  collector.invalidateAuth();
+  await setImmediate();
+  assert.equal(remaining(collector), 80);
+
+  const before = warnings.length;
+  failure = new Error('Opaque startup failure again');
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.equal(remaining(collector), 80);
+  assert.equal(warnings.length, before + 1, 'a new failure after recovery is diagnosable');
+  assert.match(warnings.at(-1), /optional SDK probe could not start/);
+});
+
+test('quota warning state follows the logical account across default fallback, casing and roster changes', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
+  let accounts = ['secondary'];
+  const launches = [];
+  const warnings = [];
+  const collector = createCopilotQuotaCollector({
+    listAccounts: () => accounts,
+    getActiveAccount: () => 'Primary',
+    logger: { warn: (line) => warnings.push(line) },
+    createClient: (account) => ({
+      async start() {
+        launches.push(account);
+        throw new Error('Opaque SDK startup failure');
+      },
+      async forceStop() {},
+    }),
+  });
+  t.after(() => collector.stop());
+  collector.start();
+  await setImmediate();
+  assert.deepEqual(launches, ['secondary', ''], 'default probe is needed when primary is not listed');
+  assert.deepEqual(warnings.map((line) => line.split(' unavailable')[0]), [
+    '[copilot-worker] Copilot quota for @secondary', '[copilot-worker] Copilot account quota',
+  ]);
+  assert.ok(warnings.every((line) => line.includes('optional SDK probe could not start')));
+
+  accounts = ['PRIMARY'];
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.deepEqual(launches.splice(0), ['secondary', '', 'PRIMARY']);
+  assert.equal(warnings.length, 2, 'named primary shares the default probe warning state despite casing');
+
+  accounts = ['primary', 'SECONDARY'];
+  t.mock.timers.tick(300_000);
+  await setImmediate();
+  assert.deepEqual(launches, ['primary', 'SECONDARY']);
+  assert.equal(warnings.length, 3, 'a removed account does not keep stale warning state when it returns');
+  assert.match(warnings.at(-1), /@SECONDARY.*optional SDK probe could not start/);
+});
+
 test('a stalled quota cleanup cannot block worker shutdown or start another quota client', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   let created = 0;
