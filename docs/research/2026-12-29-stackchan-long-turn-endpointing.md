@@ -1,13 +1,14 @@
 # StackChan Long-Turn Conversational Endpointing Benchmark & Guardrails
 
-- **verified_at**: `2026-12-29`
-- **recheck_trigger**: Revisit if Volcengine Realtime ASR adds native Chinese semantic EOU scoring, if `stackchan-gateway` adopts a local ONNX turn-completion model (e.g., Smart Turn v3+), or if live `telemetry.continuations` / premature cutoff reports recur on long turns.
+- **verified_at**: `2027-01-01` (segmentation follow-up)
+- **recheck_trigger**: Volcengine item, edit or close contract changes, new semantic EOU model, or recurring long-turn loss / premature cutoff.
 - **related_assets**:
   - `adapters/stackchan-gateway/src/vad.mjs`
   - `adapters/stackchan-gateway/src/audioFrontend.mjs`
   - `adapters/stackchan-gateway/src/gateway.mjs`
   - `adapters/stackchan-gateway/src/gatewayAsrTurn.mjs`
   - `adapters/stackchan-gateway/src/volcengineStreamingAsr.mjs`
+  - `adapters/stackchan-gateway/src/volcengineAsrSegments.mjs`
   - `adapters/stackchan-gateway/src/streamingAsr.mjs`
   - `adapters/stackchan-gateway/src/index.mjs`
 
@@ -23,8 +24,8 @@
    - Source: https://developers.openai.com/api/docs/guides/realtime-vad (crawled 2026-12-27)
    - Key contracts: Contrasts fixed acoustic `server_vad` with `semantic_vad`, which keeps short definitive statements fast while extending silence patience substantially when words trail off or leave syntax incomplete.
 4. **Volcengine Doubao Realtime ASR v3 — Manual vs. Server VAD Framing**
-   - Source: https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition (updated 2026-12-22)
-   - Key contracts: In manual segmentation mode (`turn_detection: null`), the server auto-commits around 50s (hard cap 60s, *including silence*) and emits per-segment `partial` and `completed` events. Streaming idle silence across `no_speech` windows leaks stale background speech into the next turn and risks hitting the 50–60s cliff mid-utterance.
+   - Source: https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition (updated 2026-12-30)
+   - `server_vad` commits items; only `session.closed` confirms the drain. Manual commits need ≥300 ms (20–30 s recommended; auto-commit at 50–60 s including silence). `session.close` flushes shorter tails.
 
 ## 2. Adopted Guardrails & Executable Contracts
 
@@ -38,9 +39,11 @@
 4. **Idle `no_speech` ASR deferral & cumulative multi-segment partials (`gateway.mjs`, `volcengineStreamingAsr.mjs`, `streamingAsr.mjs`)**: Abort idle streaming ASR sessions when `no_speech` fires and wake a fresh session on `onSpeechStart` with bounded pre-roll replay; prepend completed segments to live `onPartial` updates before `finish()`.
 5. **Pre-TTS Continuation Capture & Turn Merge (`gateway.mjs`, `gatewayAsrTurn.mjs`)**: Because `xiaozhi-esp32` in `mode: "auto"` keeps streaming uplink Opus until `tts:start`, keep a stricter secondary continuation watcher (`minSpeechFrames >= 3`, capped at 3 merges) armed during STT + LLM thinking. If the user resumes speaking before `tts:start`, abort the premature turn (`hubClient.stopTurn`), carry/stitch the prior audio or transcript, and resume listening with long-turn patience; if the continuation audio yields empty/noise STT, recover and dispatch the saved prefix without loss.
 
+6. **Separate recognition from endpointing (#1506)**: Default to 800 ms server VAD. Order by predecessor within each socket, replace only smart window sources, and publish cumulative partials. Neither final event ends a turn. After 22 s without a final, drain the old socket alongside the next one; manual mode commits in place. Keep finals on timeout, retry only missing PCM with available Azure, and flag a timeout-only partial if no final survives. `volcengine-asr-segments.test.mjs` checks reverse delivery and 60 s byte continuity.
+
 ## 3. Rejected / Deferred Alternatives (Why)
 
-- **Volcengine `turn_detection.type = "server_vad"`**: Rejected because fixed server-side acoustic silence (`silence_duration_ms: 800`) cannot distinguish mid-sentence Chinese thinking pauses from finished short commands and removes local sub-frame/continuation control.
+- **Ending the local turn on server VAD**: Acoustic pauses cannot distinguish thinking from yielding the floor. Keep Silero, semantic silence and pre-TTS continuation in charge.
 - **Globally increasing static VAD silence to 2.5–3.0s**: Rejected because it would penalize every short voice command (`现在几点了？`, `大声点`) with +1.5–2.0s dead air.
 - **Bundling Smart Turn v3 ONNX weights into `stackchan-gateway`**: Deferred because the gateway is a zero-dependency Node package deployed to modest LAN hosts; sub-frame Silero + semantic tiered endpointing + pre-TTS continuation merge resolves premature cutoffs at zero added latency and zero model footprint. Revisit if production `telemetry.continuations` remains high.
 
