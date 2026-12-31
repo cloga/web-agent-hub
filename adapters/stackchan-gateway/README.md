@@ -205,7 +205,9 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `tv_play_video` | Search Xiaomi native video by default or cast public URLs; returns remote-control guidance instead of switching apps |
 | `music_control` | Play on StackChan or a Home Assistant TV; control playback and Xiaomi Home speaker mode |
 
-Hub `device_show_image` waits for firmware confirmation. Keep the original Markdown image/link in the web reply; the preview is temporary. Requires a direct LAN gateway, ffmpeg and firmware with `self.screen.show_image` (built with the HUD patch). Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
+Hub `device_show_image` waits for firmware confirmation. Keep the original Markdown image/link in the web reply; the preview is temporary. Requires a direct LAN gateway, ffmpeg and firmware with `self.screen.show_image` (built with the HUD patch). For devices connecting via mDNS behind the supervisor, configure the gateway LAN URL with its private IPv4 address and external port.
+
+Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Animated images display their first frame. Local control and stdio can read attachments only from the active Hub-authorized session. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
 
 ### Home Assistant TV volume
 

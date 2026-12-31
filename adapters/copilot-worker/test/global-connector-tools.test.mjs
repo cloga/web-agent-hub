@@ -52,6 +52,20 @@ test('screen tool checks the gateway and waits for positive firmware evidence, n
   assert.deepEqual(posts.at(-1).payload, { clear: true });
 });
 
+test('inaccessible explicit device IDs fail before connector dispatch, distinct from outdated gateways', async () => {
+  const bridge = { async _hubApiRequest(method) {
+    assert.equal(method, 'GET');
+    return { ok: true, data: { ok: true, devices: [null, { deviceId: 'sc', supportedCommands: ['device_show_image'] }] } };
+  } };
+  const tools = buildGlobalConnectorTools(bridge, { sessionId: 'current' });
+  for (const [name, args] of [['device_show_image', { clear: true }], ['weather_get', {}]]) {
+    const result = await tools.find((tool) => tool.name === name).execute({ ...args, deviceId: 'unknown' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'DEVICE_NOT_ACCESSIBLE');
+    assert.doesNotMatch(result.error, /升级/);
+  }
+});
+
 test('weather_get is a registered readonly tool, dispatches city/days and waits for sanitized weather results', async () => {
   for (const policy of ['readonly', 'orchestrate_only']) {
     assert.equal(isToolAllowedUnderLocalEditPolicy('weather_get', policy), true);

@@ -592,7 +592,7 @@ export function createHubClient({
     createSession,
     rolloverSession,
     fetchScreenAttachment(path, sessionId, signal) {
-      if (!base || !/^\/api\/attachments\/[\w-][\w.:-]{0,119}\/[\w-][\w.-]{0,119}$/.test(path)) {
+      if (!base || !/^\/api\/attachments\/[\w-][\w.-]{0,63}\/[\w-][\w.-]{0,63}$/.test(path)) {
         throw new Error('IMAGE_ATTACHMENT_DENIED');
       }
       return fetchImpl(`${base}${path}`, {

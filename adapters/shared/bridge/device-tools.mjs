@@ -478,7 +478,10 @@ async function dispatchAndWaitConnectorCommand(bridge, {
   if (!resolved.ok) return { ok: false, error: resolved.error };
   const target = listed.devices.find((device) => device?.deviceId === resolved.deviceId)
     || listed.relays.find((relay) => relay?.relayId === resolved.deviceId);
-  const supported = target?.supportedCommands;
+  if (!target) {
+    return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', deviceId: resolved.deviceId, error: '目标设备不存在或当前会话无权访问。' };
+  }
+  const supported = target.supportedCommands;
   if ((action === 'device_show_image' || (Array.isArray(supported) && supported.length > 0))
     && !(Array.isArray(supported) && supported.includes(action))) {
     const gatewayVersion = target.connectorGatewayVersion || target.version;

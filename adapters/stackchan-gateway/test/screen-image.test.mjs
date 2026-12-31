@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { createFrameStore, createScreenImage, encodeFrame, convertImage, loadImage, publicAddress } from '../src/screenImage.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
+import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
 import { createHttpControlClient, MCP_TOOLS } from '../src/mcpServer.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAKklEQVR4nO3NQQ0AAAjEMEjw75gEE9yvE7D2VrYJ/wEAAAAAAAAAAMBbBwOEAXu0pSyZAAAAAElFTkSuQmCC', 'base64');
@@ -12,6 +14,18 @@ const address = '93.184.216.34';
 const resolve = async () => [{ address }];
 const response = (chunks, headers = {}, statusCode = 200) => Object.assign(Readable.from(chunks), { headers, statusCode });
 const req = { headers: { host: '192.168.1.2:18790' }, socket: { remoteAddress: '192.168.1.3' }, method: 'GET' };
+
+test('IPv6 requires the whole global-unicast prefix at the first and redirected hop', async () => {
+  for (const ip of ['2::1', '3::1', '200::1', '300::1', '0200::1', '1fff:ffff::1', '4000::1', '2001:db8::1', '3ffe::1', '3fff::1']) {
+    assert.equal(publicAddress(ip), false, ip);
+    await assert.rejects(loadImage(`https://[${ip}]/image`, '', { request: assert.fail }), /BLOCKED_ADDRESS/);
+    await assert.rejects(loadImage(url, '', {
+      resolve: (host) => host === 'img.example' ? resolve() : [{ address }, { address: ip }],
+      request: () => response([], { location: 'https://other.example/' }, 301),
+    }), /BLOCKED_ADDRESS/);
+  }
+  for (const ip of ['2000::1', '2606:4700:4700::1111', '3000::1']) assert.equal(publicAddress(ip), true);
+});
 
 test('screen image resolves and pins every hop, rejecting mixed DNS, non-public addresses and the fourth redirect', async () => {
   for (const ip of ['127.0.0.1', '0.0.0.0', '10.0.0.1', '172.31.1.9', '192.168.1.1', '100.127.255.255',
@@ -61,8 +75,37 @@ test('attachment downloads stay at the Hub and require a matching acknowledged s
   await assert.rejects(load(path, ''), /DENIED/);
   await assert.rejects(load(path, 'current'), /DENIED/);
   await assert.rejects(load('/api/attachments/me/..', 'current'), /INVALID_URL/);
+  await assert.rejects(load('/api/attachments/me/abc:123/file', 'current'), /INVALID_URL/);
+  await assert.rejects(load(`/api/attachments/me/${'a'.repeat(65)}`, 'current'), /INVALID_URL/);
   session = 'current';
   assert.deepEqual(await load(path, 'current'), png);
+});
+
+test('local control pins attachment downloads to the active session even if the caller supplies another one', async () => {
+  const path = '/api/attachments/me/p.png';
+  let active = 'bound';
+  const hub = createHubClient({ hubUrl: 'https://hub.example', hostToken: 'fixture', fetchImpl: async (target, init) => {
+    assert.equal(target, `https://hub.example${path}`);
+    assert.equal(init.headers['X-Hub-Screen-Session'], 'bound');
+    return new Response(png, { headers: { 'X-Hub-Screen-Session': 'bound' } });
+  } });
+  const screenImage = createScreenImage({
+    selectTargetDevices: () => [{ conn: { req }, mcpTools: new Set(['self.screen.show_image']) }],
+    fetchAttachment: hub.fetchScreenAttachment, convert: () => Buffer.alloc(153612), callDeviceMcp: () => true,
+  });
+  const handler = createGatewayHttpHandler({ screenImage, checkControlAuth: (r) => r.headers.Authorization === 'Bearer fixture',
+    sessionRouter: { getActiveSession: () => ({ sessionId: active }) } });
+  const client = createHttpControlClient({ controlToken: 'fixture', fetchImpl: async (url, init) => {
+    const request = Object.assign(Readable.from([Buffer.from(init.body)]), {
+      method: init.method, url: new URL(url).pathname, headers: init.headers, socket: { remoteAddress: '127.0.0.1' },
+    });
+    let response;
+    await handler(request, { writeHead(status) { this.status = status; }, end(data) { response = new Response(data, { status: this.status }); } });
+    return response;
+  } });
+  assert.equal((await client.showImage({ url: path, sessionId: 'other' })).displayed, true);
+  active = '';
+  assert.equal((await client.showImage({ url: path, sessionId: 'bound' })).code, 'IMAGE_ATTACHMENT_DENIED');
 });
 
 test('SCIM header, RGB565 native byte order, transparency and exact length', () => {
@@ -80,6 +123,31 @@ test('ffmpeg letterboxes a square PNG and rejects truncated data', { skip: spawn
     assert.equal(frame.readUInt16LE(12 + (120 * 320 + x) * 2), x >= 40 && x <= 279 ? 0xf800 : 0);
   }
   await assert.rejects(convertImage(png.subarray(0, 12)), /TRANSCODE_FAILED/);
+});
+
+test('early stdin EPIPE still requires a clean ffmpeg exit and exact first frame', async () => {
+  const run = (code, error, size = 307200) => (_bin, _args, _opts, done) => {
+    const stdin = new EventEmitter();
+    stdin.end = () => {
+      stdin.emit('error', Object.assign(new Error(code), { code }));
+      queueMicrotask(() => done(error, Buffer.alloc(size)));
+    };
+    return { stdin };
+  };
+  assert.equal((await convertImage(png, run('EPIPE', null))).length, 153612);
+  for (const runner of [run('EPIPE', new Error('decode failed')), run('EPIPE', null, 1), run('EIO', null)]) {
+    await assert.rejects(convertImage(png, runner), /TRANSCODE_FAILED/);
+  }
+});
+
+test('real multi-frame GIF larger than the pipe buffer yields a preview', { skip: spawnSync('ffmpeg', ['-version']).status !== 0 }, async () => {
+  const gif = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=24:d=3',
+    '-threads', '1', '-f', 'gif', 'pipe:1'], { maxBuffer: 8 * 1024 * 1024 });
+  assert.equal(gif.status, 0, gif.stderr.toString());
+  assert.ok(gif.stdout.length > 65536);
+  const frame = await convertImage(gif.stdout);
+  assert.equal(frame.length, 153612);
+  assert.ok(frame.subarray(12).some((byte) => byte));
 });
 
 function fetchFrame(store, id, overrides = {}) {
@@ -101,7 +169,44 @@ test('one-use frames require the direct LAN peer; stale and excess frames fail c
   assert.throws(put, /IMAGE_BUSY/);
   now = 60_000;
   assert.equal(fetchFrame(store, ids[0]).status, 404);
+  assert.equal(fetchFrame(store, put()).status, 200);
   store.close();
+});
+
+test('trusted supervisor preserves LAN peer and uses a private IPv4 fallback for mDNS; unresolved origins fail before fetch', async (t) => {
+  const prior = process.env.STACKCHAN_PROXY_SECRET;
+  t.after(() => { if (prior === undefined) delete process.env.STACKCHAN_PROXY_SECRET; else process.env.STACKCHAN_PROXY_SECRET = prior; });
+  const secret = 'test-screen-proxy-value';
+  process.env.STACKCHAN_PROXY_SECRET = secret;
+  const headers = { host: 'hub.local', 'x-stackchan-proxy-auth': secret, 'x-stackchan-client-ip': req.socket.remoteAddress };
+  const socket = { localAddress: '127.0.0.1', remoteAddress: '127.0.0.1', localPort: 32123 };
+  const device = { conn: { req: { headers, socket } }, mcpTools: new Set(['self.screen.show_image']) };
+  let calls = 0;
+  const run = (lanUrl) => createScreenImage({
+    selectTargetDevices: () => [device], lanUrl,
+    load: () => { calls++; return png; }, convert: () => Buffer.alloc(153612),
+    callDeviceMcp: (_device, _name, args) => {
+      assert.match(args.url, /^http:\/\/192\.168\.1\.2:18790\/screen-image\//);
+      return true;
+    },
+  }).showImage({ url });
+  const lan = 'http://192.168.1.2:18790';
+  assert.equal((await run(lan)).ok, true);
+  assert.equal((await run('http://203.0.113.2:18790')).code, 'IMAGE_LAN_REQUIRED');
+  headers.host = '';
+  assert.equal((await run('')).code, 'IMAGE_LAN_REQUIRED');
+  assert.equal((await run('invalid')).code, 'IMAGE_LAN_REQUIRED');
+  headers['x-stackchan-proxy-auth'] = 'wrong';
+  assert.equal((await run(lan)).code, 'IMAGE_LAN_REQUIRED');
+  assert.equal(calls, 1);
+});
+
+test('empty device vision URL and absent connection yield a LAN error without fetching', async () => {
+  const device = { conn: { req: { headers: {}, socket: req.socket } }, mcpTools: new Set(['self.screen.show_image']) };
+  const gateway = createScreenImage({ selectTargetDevices: () => [device], load: assert.fail });
+  assert.equal((await gateway.showImage({ url })).code, 'IMAGE_LAN_REQUIRED');
+  delete device.conn;
+  assert.equal((await gateway.showImage({ url })).code, 'IMAGE_LAN_REQUIRED');
 });
 
 test('only confirmed firmware success displays; legacy, corrupt and negative receipts are failures', async () => {

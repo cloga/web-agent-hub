@@ -21,13 +21,13 @@ export function buildScreenImageTool(dispatch) {
       clear: { type: 'boolean', default: false },
     } },
     async execute({ url, clear = false, durationSec = 15, deviceId = '', ...extra } = {}) {
-      if (Object.keys(extra).length || typeof deviceId !== 'string' || typeof clear !== 'boolean'
+      if (Object.keys(extra).length || typeof deviceId !== 'string' || deviceId !== deviceId.trim() || typeof clear !== 'boolean'
         || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
         || (clear ? url !== undefined : typeof url !== 'string' || !url || url.length > 2048)) {
         return { ok: false, code: 'IMAGE_INVALID_PARAMS', error: '请提供图片 URL 和 3–120 秒的显示时长，或仅指定 clear=true。' };
       }
       const receipt = await dispatch(deviceId, clear ? { clear } : { url, durationSec });
-      if (receipt.ok !== true || !receipt.commandId || !(clear ? receipt.cleared : receipt.displayed)) {
+      if (receipt.ok !== true || !receipt.commandId || (clear ? receipt.cleared : receipt.displayed) !== true) {
         const error = reasons[receipt.code] || receipt.error || '未收到设备执行确认。';
         return { ok: false, code: receipt.code || 'IMAGE_UNCONFIRMED', error, deviceId: receipt.deviceId,
           hint: `${error}请如实说明，不能声称已上屏。${clear ? '' : original}` };

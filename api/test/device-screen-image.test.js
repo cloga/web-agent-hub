@@ -2,8 +2,9 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
-const { recordDeviceHeartbeat, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
+const { MemoryStore, AzureStorageStore, resetStoreForTest } = require('../src/lib/store');
+const { recordDeviceHeartbeat, sanitizeCommandPayload, dispatchDeviceCommand } = require('../src/lib/deviceRegistry');
+const { indexedTable } = require('./helpers/indexed-table');
 const { handleDownloadAttachment } = require('../src/functions/attachments');
 const { handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
 
@@ -17,12 +18,14 @@ test('screen image payload accepts only a bounded URL/duration or a boolean clea
   for (const payload of [{}, { clear: 'true' }, { clear: true, url }, { url, clear: 1 }, { url, token: 'bad' },
     ...[2, 121, 4.5, '5', null].map((durationSec) => ({ url, durationSec })),
     ...['file:///private', 'https://user:pass@host/path', 'http://a/\n', 'https://a/%0d', 'https://a/' + 'a'.repeat(2048),
-      '/api/attachments/me/../secret', '/api/attachments/me/%2Ftmp'].map((url) => ({ url }))]) {
+      '/api/attachments/me/../secret', '/api/attachments/me/%2Ftmp'].map((url) => ({ url })),
+    { url: `/api/attachments/me/${'a'.repeat(65)}`, sessionId: 'a' },
+    { url: '/api/attachments/me/file', sessionId: 'a:b' }]) {
     assert.equal(check(payload).ok, false);
   }
 });
 
-test('only a session message grants its device access to the same member image; receipts cannot echo URLs', async (t) => {
+async function fixture(t) {
   const store = new MemoryStore();
   resetStoreForTest(store);
   const env = {
@@ -50,7 +53,64 @@ test('only a session message grants its device access to the same member image; 
   const headers = (host, sessionId) => new Headers({ 'x-hub-host-id': host, 'x-hub-host-token': `test-${host}`, 'x-hub-screen-session': sessionId });
   const send = (sessionId, payload) => handlePostDeviceCommand({ params: { deviceId }, headers: headers('compute', sessionId),
     async json() { return { action, payload, sessionId }; } });
-  const download = (host, sid) => handleDownloadAttachment({ params: { memberId: 'me', attachmentId: saved.attachmentId }, headers: headers(host, sid) });
+  const download = (host, sid, attachmentId = saved.attachmentId) => handleDownloadAttachment({ params: { memberId: 'me', attachmentId }, headers: headers(host, sid) });
+  return { store, saved, path, headers, send, download, deviceId, heartbeat };
+}
+
+test('local control may fetch a session image via an authorized binding, not via heartbeat or another member', async (t) => {
+  const { store, saved, path, deviceId, download } = await fixture(t);
+  await store.appendMessage('a', { role: 'user', attachments: [{ ...saved, url: path }] });
+  const beat = () => recordDeviceHeartbeat(store, { hostId: 'robot', body: { deviceId, activeSession: { sessionId: 'a' } } });
+  await beat();
+  assert.equal((await download('robot', 'a')).status, 403);
+  const bind = (sid) => dispatchDeviceCommand(store, { deviceId, action: 'bind_session', payload: { sessionId: sid },
+    requestedBy: 'me', authorizedGrant: { memberId: 'me', allowedSessionId: sid } });
+  assert.equal((await bind('a')).ok, true);
+  await beat();
+  const result = await download('robot', 'a');
+  assert.equal(result.status, 200);
+  assert.equal(result.headers['X-Hub-Screen-Session'], 'a');
+  const { createHubClient } = await import('../../adapters/stackchan-gateway/src/hubClient.mjs');
+  const { loadImage } = await import('../../adapters/stackchan-gateway/src/screenImage.mjs');
+  const client = createHubClient({ hubUrl: 'https://hub.example', hostToken: 'test-robot', fetchImpl: async (url, init) => {
+    const [, , , memberId, attachmentId] = new URL(url).pathname.split('/');
+    const response = await handleDownloadAttachment({ params: { memberId, attachmentId }, headers: new Headers(init.headers) });
+    return new Response(response.body, { status: response.status, headers: response.headers });
+  } });
+  assert.deepEqual(await loadImage(path, 'a', { fetchAttachment: client.fetchScreenAttachment }), result.body);
+  assert.equal((await download('other', 'a')).status, 403);
+  assert.equal((await download('robot', 'b')).status, 403);
+  assert.equal((await bind('b')).ok, true);
+  await beat();
+  assert.equal((await download('robot', 'a')).status, 403);
+});
+
+for (const kind of ['memory', 'azure']) test(`${kind}: concurrent screen commands retain independent expiring attachment grants through heartbeat`, async (t) => {
+  const { store, download, saved, deviceId } = await fixture(t);
+  if (kind === 'azure') {
+    const azure = Object.assign(Object.create(AzureStorageStore.prototype), { _ensureInit: async () => {}, sessionsTable: indexedTable().table });
+    store.getDeviceRegistry = azure.getDeviceRegistry.bind(azure);
+    store.saveDeviceRegistry = azure.saveDeviceRegistry.bind(azure);
+  }
+  const now = Date.now();
+  const beat = (time) => recordDeviceHeartbeat(store, { hostId: 'robot', now: time, body: { deviceId, kind: 'stackchan' } });
+  await beat(now);
+  const second = await store.saveAttachment({ memberId: 'me', filename: 'other.png', mime: 'image/png',
+    buffer: (await store.getAttachment('me', saved.attachmentId)).buffer });
+  const images = [saved, second].map((item) => ({ ...item, url: `/api/attachments/me/${item.attachmentId}` }));
+  await store.appendMessage('a', { role: 'user', attachments: images });
+  const results = await Promise.all(images.map(({ url }) => dispatchDeviceCommand(store, {
+    deviceId, action, now, requestedBy: 'me', payload: { url, sessionId: 'a' },
+  })));
+  assert.ok(results.every((result) => result.ok));
+  assert.equal((await beat(now + 1000)).commands.length, 2);
+  for (const image of images) assert.equal((await download('robot', 'a', image.attachmentId)).status, 200);
+  await beat(now + 121000);
+  for (const image of images) assert.equal((await download('robot', 'a', image.attachmentId)).status, 403);
+});
+
+test('only a session message grants its device access to the same member image; receipts cannot echo URLs', async (t) => {
+  const { store, saved, path, headers, send, download, deviceId, heartbeat } = await fixture(t);
   assert.equal((await send('a', { url: path })).status, 403);
   await store.appendMessage('a', { role: 'user', attachments: [{ ...saved, url: path }] });
   assert.equal((await send('b', { url: path })).status, 403);

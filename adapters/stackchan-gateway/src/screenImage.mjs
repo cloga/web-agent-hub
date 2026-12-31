@@ -10,21 +10,23 @@ import { isDirectPrivateLanRequest, isPrivateOrLoopbackAddress, resolveClientRem
 const TOOL = 'self.screen.show_image';
 const MAX_BYTES = 8 * 1024 * 1024;
 const PIXELS = 320 * 240;
-const attachment = /^\/api\/attachments\/([a-zA-Z0-9_-][\w.:-]{0,119})\/([a-zA-Z0-9_-][\w.-]{0,119})$/;
+const attachment = /^\/api\/attachments\/[\w-][\w.-]{0,63}\/[\w-][\w.-]{0,63}$/;
+const globalIPv6 = new BlockList();
+globalIPv6.addSubnet('2000::', 3, 'ipv6');
 const blocked = new BlockList();
 for (const [address, bits] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
   ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
   ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3], ['168.63.129.16', 32],
 ]) blocked.addSubnet(address, bits);
-for (const [address, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]]) {
+for (const [address, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3ffe::', 16], ['3fff::', 20]]) {
   blocked.addSubnet(address, bits, 'ipv6');
 }
 
 export function publicAddress(address) {
   if (isIP(address) === 4) return !blocked.check(address);
   // Only global unicast; excludes IPv4-mapped, link-local, NAT64, ULA and multicast.
-  return isIP(address) === 6 && /^[23]/i.test(address) && !address.includes('%') && !blocked.check(address, 'ipv6');
+  return isIP(address) === 6 && !address.includes('%') && globalIPv6.check(address, 'ipv6') && !blocked.check(address, 'ipv6');
 }
 
 function fail(code) {
@@ -83,7 +85,7 @@ function codec(data) {
 
 async function download(raw, sessionId, signal, { resolve = lookup, request = requestImage, fetchAttachment }) {
   if (attachment.test(raw)) {
-    if (!sessionId || !fetchAttachment) fail('IMAGE_ATTACHMENT_DENIED');
+    if (typeof sessionId !== 'string' || !/^[\w-][\w.-]{0,63}$/.test(sessionId) || !fetchAttachment) fail('IMAGE_ATTACHMENT_DENIED');
     const res = await fetchAttachment(raw, sessionId, signal);
     if (!res?.ok || res.headers.get('x-hub-screen-session') !== sessionId) {
       await res?.body?.cancel();
@@ -145,7 +147,9 @@ export async function convertImage(data, run = execFile) {
       '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
     ], { encoding: 'buffer', timeout: 8000, killSignal: 'SIGKILL', maxBuffer: PIXELS * 4, windowsHide: true },
     (err, stdout) => err ? reject(err) : resolve(stdout));
-    child.stdin.on('error', reject);
+    // With -frames:v 1 a decoder can finish before consuming the remaining animation.
+    // Only the exit callback and the exact RGBA length can establish success.
+    child.stdin.on('error', (err) => { if (err.code !== 'EPIPE') reject(err); });
     child.stdin.end(data);
   }).catch(() => fail('IMAGE_TRANSCODE_FAILED'));
   return encodeFrame(rgba);
@@ -154,13 +158,32 @@ export async function convertImage(data, run = execFile) {
 const peer = (req) => resolveClientRemoteAddress(req).replace(/^::ffff:/, '');
 const lanIp = (ip) => isIP(ip) === 4 && !ip.startsWith('127.') && isPrivateOrLoopbackAddress(ip);
 
+function frameOrigin(req, lanUrl, externalPort) {
+  if (!isDirectPrivateLanRequest(req) || !lanIp(peer(req))) fail('IMAGE_LAN_REQUIRED');
+  const resolved = resolveDeviceVisionUrl(req, lanUrl, { lanUrl, externalPort });
+  if (!URL.canParse(resolved)) fail('IMAGE_LAN_REQUIRED');
+  const origin = new URL(resolved);
+  if (origin.protocol !== 'http:' || origin.username || origin.password || origin.port === '0') fail('IMAGE_LAN_REQUIRED');
+  const local = req.socket?.localAddress?.replace(/^::ffff:/, '');
+  const configured = URL.canParse(lanUrl) ? new URL(lanUrl) : null;
+  const fallback = configured?.protocol === 'http:' && !configured.username && !configured.password ? configured.hostname : '';
+  // The supervisor terminates the socket on loopback; the ESP expects a numeric RFC1918 host.
+  const ip = [origin.hostname, local, fallback].find(lanIp);
+  if (!ip) fail('IMAGE_LAN_REQUIRED');
+  return `http://${ip}:${origin.port || 80}`;
+}
+
 export function createFrameStore(now = Date.now) {
   const frames = new Map();
   function remove(id) {
     clearTimeout(frames.get(id)?.expiry);
     frames.delete(id);
   }
+  function prune() {
+    for (const [id, frame] of frames) if (now() >= frame.until) remove(id);
+  }
   function put(data, ip) {
+    prune();
     if (frames.size >= 4) fail('IMAGE_BUSY');
     const id = randomBytes(24).toString('hex');
     const expiry = setTimeout(() => remove(id), 60_000);
@@ -169,10 +192,11 @@ export function createFrameStore(now = Date.now) {
     return id;
   }
   function serve(req, res) {
+    prune();
     const id = /^\/screen-image\/([a-f0-9]{48})$/.exec(req.url)?.[1];
     const frame = frames.get(id);
     if (!frame || req.method !== 'GET' || !isDirectPrivateLanRequest(req) || !lanIp(peer(req))
-      || frame.ip !== peer(req) || now() >= frame.until) {
+      || frame.ip !== peer(req)) {
       res.writeHead(404).end();
       return;
     }
@@ -186,14 +210,15 @@ export function createFrameStore(now = Date.now) {
 export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment, load = loadImage, convert = convertImage }) {
   const frames = createFrameStore();
   const busy = new Set();
-  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId } = {}) {
-    if (typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
+  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId, ...extra } = {}) {
+    if (Object.keys(extra).length || (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim()))
+      || typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
       || (!clear && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
     const targets = selectTargetDevices(deviceId);
     if (targets.length > 1) return { ok: false, code: 'IMAGE_INVALID_PARAMS', error: 'Specify one deviceId.' };
     const [device] = targets;
     if (!device) return { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
-    if (!device.mcpTools?.has(TOOL)) return { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'Firmware update required.' };
+    if (!device.mcpTools?.has?.(TOOL)) return { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'Firmware update required.' };
     if (busy.has(device) || busy.size >= 4) return { ok: false, code: 'IMAGE_BUSY' };
     busy.add(device);
     let id;
@@ -201,15 +226,12 @@ export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, 
     try {
       const args = { clear, duration_ms: durationSec * 1000 };
       if (!clear) {
-        const req = device.conn.req;
-        if (!isDirectPrivateLanRequest(req) || !lanIp(peer(req))) fail('IMAGE_LAN_REQUIRED');
-        const origin = new URL(resolveDeviceVisionUrl(req, lanUrl, { lanUrl, externalPort }));
-        const ip = lanIp(origin.hostname) ? origin.hostname : req.socket?.localAddress?.replace(/^::ffff:/, '');
-        if (!lanIp(ip) || origin.protocol !== 'http:') fail('IMAGE_LAN_REQUIRED');
+        const req = device.conn?.req;
+        const origin = frameOrigin(req, lanUrl, externalPort);
         const data = await load(url, sessionId, { fetchAttachment });
         const frame = await convert(data);
         id = frames.put(frame, peer(req));
-        args.url = `http://${ip}:${origin.port || 80}/screen-image/${id}`;
+        args.url = `${origin}/screen-image/${id}`;
       }
       stage = 'IMAGE_DEVICE_FAILED';
       const result = await callDeviceMcp(device, TOOL, args, { timeoutMs: 12_000 });
