@@ -4,10 +4,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MINI_GAME_EMOTIONS, MINI_GAME_HELPERS, APPLY_MINI_GAME_IMPL } from './firmware-mini-games.mjs';
 import { GAME_COMPANION_EMOTIONS, GAME_COMPANION_HELPERS, APPLY_GAME_COMPANION_IMPL } from './firmware-game-companion.mjs';
+import { PLACE_EMOTIONS, PLACE_HELPERS, APPLY_PLACE_IMPL } from './firmware-place-scenery.mjs';
 import { PHYSICAL_EMOTIONS, PHYSICAL_FIELDS, PHYSICAL_HELPERS, PHYSICAL_DISPLAY_IMPL } from './firmware-physical-interaction.mjs';
 import { physicalFirmwareTargets } from './firmware-physical-wire.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V5_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V6_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -117,6 +118,7 @@ void DrawSunglasses(lv_obj_t* overlay)
 
 ${MINI_GAME_HELPERS}
 ${GAME_COMPANION_HELPERS}
+${PLACE_HELPERS}
 ${PHYSICAL_HELPERS}
 
 }  // namespace
@@ -132,13 +134,13 @@ void StackChanAvatarDisplay::StopCustomEmotionVisuals()
         stackchan.removeModifier(game_modifier_id_);
         game_modifier_id_ = -1;
     }
-    custom_emotion_.clear();
     if (thinking_modifier_id_ >= 0) {
         stackchan.removeModifier(thinking_modifier_id_);
         thinking_modifier_id_ = -1;
     }
     if (stackchan.hasAvatar()) {
         auto& avatar = stackchan.avatar();
+        if (custom_emotion_.compare(0, 6, "place_") == 0) avatar.mouth().setPosition({0, 0});
         // Decorators own their LVGL children, so destroy them before the parent overlay.
         for (auto id : custom_decorator_ids_) {
             avatar.removeDecorator(id);
@@ -167,6 +169,7 @@ void StackChanAvatarDisplay::StopCustomEmotionVisuals()
     } else {
         thinking_bubble_active_ = false;
     }
+    custom_emotion_.clear();
     custom_decorator_ids_.clear();
     if (custom_overlay_) {
         lv_obj_delete(custom_overlay_);
@@ -262,6 +265,7 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
 
 ${APPLY_MINI_GAME_IMPL}
 ${APPLY_GAME_COMPANION_IMPL}
+${APPLY_PLACE_IMPL}
 ${PHYSICAL_DISPLAY_IMPL}
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
@@ -301,6 +305,8 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (strcmp(emo
         return;
     } else if (ApplyGameCompanion(emotion)) {
         return;
+    } else if (ApplyPlaceScenery(emotion)) {
+        return;
     } else if (ApplyPhotoPose(emotion)) {
         return;
     } else if (strcmp(emotion, "neutral") == 0) {`;
@@ -310,7 +316,7 @@ const MCP_INIT_CAPABILITIES_RAW =
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
     'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
-    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS,
+    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS, ...PLACE_EMOTIONS,
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -328,7 +334,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[234]_PATCHED/.test(text)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[2345]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -359,6 +365,7 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}void StopCustomEmotionVisuals();\n`
       + `${indent}bool ApplyMiniGame(const char* emotion);\n`
       + `${indent}bool ApplyGameCompanion(const char* emotion);\n`
+      + `${indent}bool ApplyPlaceScenery(const char* emotion);\n`
       + `${indent}bool ApplyPhotoPose(const char* emotion);\n${PHYSICAL_FIELDS}`,
     'blink_modifier_id_ in stackchan_display.h',
   );

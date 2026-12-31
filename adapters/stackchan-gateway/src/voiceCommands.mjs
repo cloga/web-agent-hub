@@ -4,6 +4,7 @@ import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
 import { parsePhotoPoseVoiceCommand, executePhotoPoseCommand } from './photoPose.mjs';
 import { parseMiniGameVoiceCommand, executeMiniGameCommand } from './miniGames.mjs';
+import { parsePlaceSceneryVoiceCommand, executePlaceSceneryCommand } from './placeScenery.mjs';
 import { parseGameCompanionVoiceCommand, executeGameCompanionVoiceCommand } from './gameCompanion.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
@@ -51,6 +52,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
     Object.freeze({ id: 'photo_pose', title: '拍照表情', examples: Object.freeze(['一起拍照', '摆个姿势', '茄子']) }),
     Object.freeze({ id: 'mini_game', title: '喂食与小互动', examples: Object.freeze(['吃点东西', '喂你吃辣条', '喝点水', '打个盹', '变个魔术']) }),
+    Object.freeze({ id: 'place_scenery', title: '风景明信片', examples: Object.freeze(['我现在来到了北京', '带我去海边看风景', '我在哪里']) }),
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
     Object.freeze({ id: 'game_companion', title: '游戏陪玩模式', examples: Object.freeze(['我们来玩游戏', '我们来打游戏', '退出陪玩']) }),
@@ -109,7 +111,7 @@ export function parseLayer1VoiceCommand(transcript, {
   parseStageVoiceControl = null,
   homeworkActive = false, werewolfActive = false, gameCompanionActive = false,
   pendingPowerOffActive = false,
-  pendingRebootActive = false, pendingFoodChoice = null,
+  pendingRebootActive = false, pendingFoodChoice = null, pendingPlaceChoice = false,
 } = {}) {
   if (typeof transcript !== 'string') return { matched: false };
   const cleaned = stripWakeWordPrefix(transcript);
@@ -281,7 +283,7 @@ export function parseLayer1VoiceCommand(transcript, {
     }
   }
 
-  return { matched: false };
+  return parsePlaceSceneryVoiceCommand(cleaned, { pendingPlaceChoice });
 }
 
 export async function executeLayer1VoiceCommand(cmd, {
@@ -295,18 +297,14 @@ export async function executeLayer1VoiceCommand(cmd, {
   requestDeviceReboot,
   listenMode = null,
   ambientGate = null,
-  hardwareCtrl,
-  resumeAutoListening,
-  timezone,
-  now,
+  hardwareCtrl, resumeAutoListening,
+  timezone, now,
   sleepDelayMs,
   lastUplinkWav,
   getSpeechProvider, getSpeechVoice, setSpeechProvider,
   getSpeedPreset, setSpeedPreset,
-  getVolume,
-  setVolume,
-  speakToDevice,
-  buildEmotionMessage,
+  getVolume, setVolume,
+  speakToDevice, buildEmotionMessage,
   setIdle,
   logger,
 } = {}) {
@@ -317,6 +315,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   switch (cmd.command || cmd.type) {
     case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'mini_game': return executeMiniGameCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, resumeAutoListening, logger });
+    case 'place_scenery': return executePlaceSceneryCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, resumeAutoListening, setIdle: toIdle, logger });
     case 'game_companion': return executeGameCompanionVoiceCommand(cmd, { device, signal, speakToDevice, gameCompanion });
     case 'smart_home':
       return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });

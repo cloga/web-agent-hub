@@ -11,14 +11,14 @@ constexpr struct { const char* name; GameCompanionPose pose; } kGameCompanionPos
 ${POSES.map(([name, pose]) => `    {"${name}", GameCompanionPose::${pose}},`).join('\n')}
 };
 
-lv_obj_t* CreateGameCorner(lv_obj_t* overlay)
+lv_obj_t* CreateGameCorner(lv_obj_t* overlay, int width = 76, int height = 62, int inset = 8)
 {
     auto* corner = lv_obj_create(overlay);
     lv_obj_remove_style_all(corner);
     lv_obj_remove_flag(corner, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(corner, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(corner, 76, 62);
-    lv_obj_align(corner, LV_ALIGN_BOTTOM_RIGHT, -8, -8);
+    lv_obj_set_size(corner, width, height);
+    lv_obj_align(corner, LV_ALIGN_BOTTOM_RIGHT, -inset, -inset);
     return corner;
 }
 

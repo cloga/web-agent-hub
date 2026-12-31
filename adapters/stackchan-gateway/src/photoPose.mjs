@@ -45,7 +45,7 @@ export function hasPendingPhotoPose(device) {
   return Boolean(pose && !pose.started);
 }
 
-// These existing lifecycle hooks also own mini-games: one display generation per device.
+// Photo poses, games and postcards share one display generation per device.
 export function cancelPhotoPose(device, { includePending = true, clearEmotion = false, onlyEmotion = null } = {}) {
   const pose = getActivePose(device);
   if (!pose || (!includePending && !pose.started) || (onlyEmotion && pose.emotion !== onlyEmotion)) return false;
@@ -109,6 +109,7 @@ export async function executeEmotionPerformance({
   let playbackEpoch = null;
   let playbackStopped = false;
   let screenBubble = false;
+  const onAbort = () => cancel({ clearEmotion: pose.clearOnAbort });
   const ownsAudioEpoch = () => playbackEpoch === null || device.audioEpoch === playbackEpoch;
   function start() {
     if (state.started) return;
@@ -121,7 +122,7 @@ export async function executeEmotionPerformance({
     activePoseByDevice.delete(device.id);
     clearTimeout(settleTimer);
     clearTimeout(restoreTimer);
-    signal?.removeEventListener('abort', cancel);
+    signal?.removeEventListener('abort', onAbort);
     playback.abort();
     onCancel?.({ clearEmotion });
     if (!connected() || !ownsAudioEpoch()) return;
@@ -165,7 +166,7 @@ export async function executeEmotionPerformance({
     restoreTimer.unref?.();
   }
   activePoseByDevice.set(device.id, state);
-  signal?.addEventListener('abort', cancel, { once: true });
+  signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
     const result = await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true, shouldStart });

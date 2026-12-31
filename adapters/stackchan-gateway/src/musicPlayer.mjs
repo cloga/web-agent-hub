@@ -15,6 +15,7 @@ import { feedMusicStream, requestMusicStream } from './musicStreamInput.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
 import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
+import { clearPendingPlaceChoice } from './placeScenery.mjs';
 import { bindMusicStream } from './playbackBargeIn.mjs';
 
 export const DEFAULT_MUSIC_DIR = path.join(os.homedir(), '.web-agent-hub', 'music');
@@ -473,7 +474,7 @@ export function createMusicPlayer({
               if (!isCurrent()) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
               if (!musicPlayToken) {
-                cancelPhotoPose(device, { clearEmotion: true });
+                clearPendingPlaceChoice(device); cancelPhotoPose(device, { clearEmotion: true });
                 musicPlayToken = device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
                 device.onReplyPlayback?.(true);
                 device._musicPlayToken = musicPlayToken;
