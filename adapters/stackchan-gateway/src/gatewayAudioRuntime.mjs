@@ -249,6 +249,7 @@ export function createGatewayAudioRuntime({
     downlinkPacing,
     downlinkPrebufferFrames,
     delayMs: options.thinkingCueDelayMs ?? env.STACKCHAN_THINKING_CUE_DELAY_MS,
+    slowProgressCueMs: options.slowProgressCueMs ?? env.STACKCHAN_SLOW_PROGRESS_CUE_MS,
     enabled: thinkingCueEnabled,
     toolCueEnabled,
     logger,
