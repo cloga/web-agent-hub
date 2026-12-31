@@ -292,14 +292,18 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     });
     let rolloverRecommendation = null;
     if (!before && !after && !isRelayOnly) {
-      const directPhase = require('./directPhase');
-      const { isStackChanKind } = require('./deviceRelayProjection');
-      if (directPhase.isDirectChatPhaseSession(responseSession) && !directPhase.isArchivedDirectPhase(responseSession)) {
-        const phaseProfile = (deviceAuth && isStackChanKind(deviceAuth.deviceKind))
-          ? 'stackchan'
-          : (directPhase.normalizeDirectPhaseProfile(responseSession.phaseProfile)
-            || ((await directPhase.isSessionBoundToStackChan(store, sessionId)) ? 'stackchan' : 'direct'));
-        rolloverRecommendation = directPhase.evaluateDirectPhaseRolloverRecommendation(
+      const phasePolicy = require('./phaseRolloverPolicy');
+      if (phasePolicy.isPhaseRolloverEligibleSession(responseSession)) {
+        const directPhase = require('./directPhase');
+        const { isStackChanKind } = require('./deviceRelayProjection');
+        const isDirect = phasePolicy.isDirectChatPhaseSession(responseSession);
+        const phaseProfile = isDirect
+          ? ((deviceAuth && isStackChanKind(deviceAuth.deviceKind))
+            ? 'stackchan'
+            : (phasePolicy.normalizePhaseProfile(responseSession.phaseProfile)
+              || ((await directPhase.isSessionBoundToStackChan(store, sessionId)) ? 'stackchan' : 'direct')))
+          : 'direct';
+        rolloverRecommendation = phasePolicy.evaluateSessionPhaseRolloverRecommendation(
           responseSession,
           messages,
           { profile: phaseProfile },

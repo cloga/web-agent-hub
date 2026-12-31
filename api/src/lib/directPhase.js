@@ -5,56 +5,22 @@ const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccess
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
 const { migrateMemberDeviceRolloverGrants } = require('./deviceRegistry');
 const { isStackChanKind } = require('./deviceRelayProjection');
-const { isProjectCoordinator } = require('./projects');
-const { EVENT_TYPES, ROUTED_FOLLOWUP_ROLE, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
+const { EVENT_TYPES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { getStore } = require('./store');
-const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { sendToGroup } = require('./webPubSub');
-const { decideTurnCompaction, extractSessionCompactionContext } = require('./compactionDecide');
-
-const DIRECT_PHASE_PROFILES = Object.freeze({
-  direct: Object.freeze({
-    profile: 'direct',
-    journalWarningBytes: 250 * 1024 * 1024,
-    ttftWarningMs: 45 * 1000,
-    ttftWarningWindow: 5,
-    ttftWarningMinSlow: 2,
-    compactionThresholdRatio: 0.8,
-    messageWarningCount: 400,
-  }),
-  stackchan: Object.freeze({
-    profile: 'stackchan',
-    journalWarningBytes: 50 * 1024 * 1024,
-    ttftWarningMs: 15 * 1000,
-    ttftWarningWindow: 5,
-    ttftWarningMinSlow: 2,
-    compactionThresholdRatio: 0.6,
-    messageWarningCount: 80,
-  }),
-});
-
-const JOURNAL_WARNING_BYTES = DIRECT_PHASE_PROFILES.direct.journalWarningBytes;
-const TTFT_WARNING_MS = DIRECT_PHASE_PROFILES.direct.ttftWarningMs;
-const TTFT_WARNING_WINDOW = DIRECT_PHASE_PROFILES.direct.ttftWarningWindow;
-const TTFT_WARNING_MIN_SLOW = DIRECT_PHASE_PROFILES.direct.ttftWarningMinSlow;
-const MESSAGE_WARNING_COUNT = DIRECT_PHASE_PROFILES.direct.messageWarningCount;
-
-function normalizeDirectPhaseProfile(value) {
-  const clean = String(value || '').trim().toLowerCase();
-  if (clean === 'stackchan' || clean === 'voice') return 'stackchan';
-  if (clean === 'direct' || clean === 'default') return 'direct';
-  return '';
-}
-
-function resolveDirectPhaseProfile(session, options = {}) {
-  const explicit = normalizeDirectPhaseProfile(options?.profile || options?.phaseProfile);
-  if (explicit) return DIRECT_PHASE_PROFILES[explicit];
-  const fromSession = normalizeDirectPhaseProfile(session?.phaseProfile);
-  if (fromSession) return DIRECT_PHASE_PROFILES[fromSession];
-  return DIRECT_PHASE_PROFILES.direct;
-}
+const {
+  PHASE_ROLLOVER_PROFILES: DIRECT_PHASE_PROFILES,
+  JOURNAL_WARNING_BYTES,
+  TTFT_WARNING_MS,
+  TTFT_WARNING_WINDOW,
+  TTFT_WARNING_MIN_SLOW,
+  MESSAGE_WARNING_COUNT,
+  normalizePhaseProfile: normalizeDirectPhaseProfile,
+  resolvePhaseProfile: resolveDirectPhaseProfile,
+  isDirectChatPhaseSession,
+  evaluateSessionPhaseRolloverRecommendation,
+} = require('./phaseRolloverPolicy');
 
 async function isSessionBoundToStackChan(store, sessionId) {
   const safeSid = sanitizeId(sessionId);
@@ -94,141 +60,9 @@ async function isSessionBoundToStackChan(store, sessionId) {
   }
 }
 
-function finiteNonNeg(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? num : null;
-}
-
-function sumToolWaitMs(msg) {
-  const breakdown = msg.turnTelemetry && typeof msg.turnTelemetry.latencyBreakdown === 'object'
-    ? msg.turnTelemetry.latencyBreakdown : null;
-  const fromLedger = finiteNonNeg(breakdown?.toolWaitMs);
-  if (fromLedger !== null && fromLedger > 0) return fromLedger;
-  const toolBreakdown = Array.isArray(msg.reasoningMeta?.toolBreakdown) ? msg.reasoningMeta.toolBreakdown : null;
-  if (toolBreakdown && toolBreakdown.length > 0) {
-    let sum = 0;
-    for (const row of toolBreakdown) {
-      const ms = finiteNonNeg(row?.latency?.totalMs);
-      if (ms !== null) sum += ms;
-    }
-    if (sum > 0) return sum;
-  }
-  const toolEvents = Array.isArray(msg.toolEvents) ? msg.toolEvents : null;
-  if (toolEvents && toolEvents.length > 0) {
-    let sum = 0;
-    for (const ev of toolEvents) {
-      const ms = finiteNonNeg(ev?.durationMs);
-      if (ms !== null) sum += ms;
-    }
-    if (sum > 0) return sum;
-  }
-  return 0;
-}
-
-function extractMessageTtftMs(msg) {
-  if (!msg || typeof msg !== 'object') return null;
-  const num = finiteNonNeg(msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs);
-  if (num === null) return null;
-  const tel = msg.turnTelemetry;
-  const breakdown = tel && typeof tel.latencyBreakdown === 'object' ? tel.latencyBreakdown : null;
-  const durationMs = finiteNonNeg(msg.reasoningMeta?.durationMs)
-    ?? finiteNonNeg(msg.durationMs)
-    ?? finiteNonNeg(tel?.durationMs)
-    ?? finiteNonNeg(breakdown?.totalMs);
-  const toolWaitMs = sumToolWaitMs(msg);
-  const approvalWaitMs = finiteNonNeg(breakdown?.approvalWaitMs)
-    ?? finiteNonNeg(msg.reasoningMeta?.approvalWaitMs)
-    ?? 0;
-  const waitMs = toolWaitMs + approvalWaitMs;
-  if (durationMs !== null && waitMs > 0) {
-    return Math.min(num, Math.max(0, durationMs - waitMs));
-  }
-  return num;
-}
-
 function evaluateDirectPhaseRolloverRecommendation(session, messages = [], options = {}) {
   if (!isDirectChatPhaseSession(session) || isArchivedDirectPhase(session)) return null;
-  const profile = resolveDirectPhaseProfile(session, options);
-  const bytes = finiteNonNeg(session.journalBytes);
-  const overJournal = bytes !== null && bytes >= profile.journalWarningBytes;
-  const activeSid = sanitizeId(session.sessionId);
-  let checkedCount = 0;
-  let slowCount = 0;
-  let maxSlowTtftMs = 0;
-  let currentPhaseListCount = 0;
-  if (Array.isArray(messages)) {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const m = messages[i];
-      if (!m || typeof m !== 'object') continue;
-      if (activeSid && m._phaseSessionId && sanitizeId(m._phaseSessionId) !== activeSid) continue;
-      currentPhaseListCount += 1;
-      if (checkedCount >= profile.ttftWarningWindow || m.role !== 'assistant' || m.status === 'failed') continue;
-      const ttftMs = extractMessageTtftMs(m);
-      if (ttftMs === null) continue;
-      checkedCount += 1;
-      if (ttftMs >= profile.ttftWarningMs) {
-        if (ttftMs > maxSlowTtftMs) maxSlowTtftMs = ttftMs;
-        slowCount += 1;
-      }
-    }
-  }
-  const overTtft = slowCount >= profile.ttftWarningMinSlow;
-  const messageCount = Math.max(finiteNonNeg(session.messageCount) ?? 0, currentPhaseListCount);
-  const overMessages = messageCount >= profile.messageWarningCount;
-  const compactionContext = extractSessionCompactionContext(session, messages, {
-    ...(options && typeof options === 'object' ? options : {}),
-    defaultThresholdRatio: profile.compactionThresholdRatio,
-  });
-  const compaction = compactionContext ? decideTurnCompaction(compactionContext) : null;
-  const overCompaction = Boolean(compaction?.shouldCompact);
-  const thresholds = {
-    journalWarningBytes: profile.journalWarningBytes,
-    ttftWarningMs: profile.ttftWarningMs,
-    compactionThresholdRatio: profile.compactionThresholdRatio,
-    messageWarningCount: profile.messageWarningCount,
-  };
-  if (!overJournal && !overTtft && !overCompaction && !overMessages) {
-    if (compaction && options?.includeDiagnostics === true) {
-      return {
-        recommended: false,
-        profile: profile.profile,
-        reason: compaction.reason,
-        overJournal: false,
-        overTtft: false,
-        overCompaction: false,
-        overMessages: false,
-        messageCount,
-        ttftSlowCount: slowCount,
-        ttftWindow: checkedCount,
-        maxTtftSec: 0,
-        thresholds,
-        compaction,
-      };
-    }
-    return null;
-  }
-  const reason = overJournal && overTtft
-    ? 'journal_and_ttft'
-    : (overJournal
-      ? 'journal_size'
-      : (overTtft
-        ? 'slow_ttft'
-        : (overCompaction ? 'compaction_pressure' : 'message_count')));
-  return {
-    recommended: true,
-    profile: profile.profile,
-    reason,
-    overJournal,
-    overTtft,
-    overMessages,
-    ...(compaction ? { overCompaction, compaction } : { overCompaction: false }),
-    messageCount,
-    ttftSlowCount: slowCount,
-    ttftWindow: checkedCount,
-    maxTtftSec: overTtft ? Math.round(maxSlowTtftMs / 1000) : 0,
-    thresholds,
-  };
+  return evaluateSessionPhaseRolloverRecommendation(session, messages, options);
 }
 
 function directPhaseCreateFields({ isRoom, superMaster, sessionRole, previousSessionId, phaseNumber, phaseRootSessionId, titleCustom, preferredModel, phaseProfile } = {}) {
@@ -250,14 +84,6 @@ function normalizeJournalBytes(value) {
   const num = Number(value);
   if (!Number.isFinite(num) || num < 0) return null;
   return Math.floor(num);
-}
-
-function isDirectChatPhaseSession(session) {
-  if (!session || session.kind === 'room' || session.isSuperMaster || session.hidden) return false;
-  if (isProjectCoordinator(session)) return false;
-  if (session.workOrderId && session.workOrderRoomId) return false;
-  if ([VERIFIER_ROLE, LEAD_TRIAGE_ROLE, ROUTED_FOLLOWUP_ROLE].includes(session.sessionRole)) return false;
-  return true;
 }
 
 function isArchivedDirectPhase(session) {

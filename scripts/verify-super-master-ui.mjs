@@ -506,13 +506,13 @@ export async function verifySuperMasterUi(evaluate, viewport) {
         compactMeta: { reason: 'native_sdk_compaction', native: true, count: 2, runnerEpoch: 2 } });
       state.messages = [{ ...compactMessage, seq: 1 }, nativeMessage(2)];
       app.renderMessages({ forceScroll: true });
-      check(rolloverAction()?.textContent === '开启新阶段', 'latest native divider renders a direct rollover action');
+      check(!rolloverAction(), 'routine successful native compaction divider does not duplicate inline rollover action');
       state.messages.push({ ...nativeMessage(3), content: 'Copilot 原生压缩未成功，Hub 会在需要时接管上下文切换',
         compactMeta: { reason: 'native_sdk_compaction', native: true, failed: true, failedCount: 1 } });
       app.renderMessages({ forceScroll: true });
       const nativeDividers = document.querySelectorAll('.context-native-compact-divider');
       check(nativeDividers.length === 2 && !nativeDividers[0].querySelector('button')
-        && nativeDividers[1].contains(rolloverAction()), 'a new divider moves the action off the previous one');
+        && nativeDividers[1].contains(rolloverAction()), 'failed native compaction divider surfaces recovery rollover action');
       check(nativeDividers[1].classList.contains('context-native-compact-failed')
         && nativeDividers[1].textContent.includes('Copilot 原生压缩未成功'), 'failure is a distinct native outcome');
       const nativeBox = nativeDividers[1].getBoundingClientRect();
@@ -544,7 +544,8 @@ export async function verifySuperMasterUi(evaluate, viewport) {
       rolloverAction().click();
       check(calls === 4 && rolloverAction().disabled && rolloverAction().textContent === '正在开启…',
         'inline rollover has a visible pending state and submits once');
-      state.messages.push(nativeMessage(4));
+      state.messages.push({ ...nativeMessage(4), content: 'Copilot 原生压缩未成功，Hub 会在需要时接管上下文切换',
+        compactMeta: { reason: 'native_sdk_compaction', native: true, failed: true, failedCount: 2 } });
       app.renderMessages({ forceScroll: true });
       rolloverAction().click();
       check(calls === 4 && rolloverAction().disabled, 'a streaming rerender cannot re-enable the pending action');

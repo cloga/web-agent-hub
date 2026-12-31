@@ -2,54 +2,14 @@
   'use strict';
 
   const MAX_EMPTY_PHASE_HOPS = 4;
-  const DIRECT_PHASE_PROFILES = Object.freeze({
-    direct: Object.freeze({
-      profile: 'direct',
-      journalWarningBytes: 250 * 1024 * 1024,
-      ttftWarningMs: 45 * 1000,
-      ttftWarningWindow: 5,
-      ttftWarningMinSlow: 2,
-      compactionThresholdRatio: 0.8,
-      messageWarningCount: 400,
-    }),
-    stackchan: Object.freeze({
-      profile: 'stackchan',
-      journalWarningBytes: 50 * 1024 * 1024,
-      ttftWarningMs: 15 * 1000,
-      ttftWarningWindow: 5,
-      ttftWarningMinSlow: 2,
-      compactionThresholdRatio: 0.6,
-      messageWarningCount: 80,
-    }),
+  // Pure Relay sessions store zero cloud messages, so only their local journalBytes can be checked client-side.
+  const RELAY_ONLY_JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
+  const DEFAULT_DISPLAY_THRESHOLDS = Object.freeze({
+    journalWarningBytes: RELAY_ONLY_JOURNAL_WARNING_BYTES,
+    ttftWarningMs: 45 * 1000,
+    compactionThresholdRatio: 0.8,
+    messageWarningCount: 400,
   });
-  const JOURNAL_WARNING_BYTES = DIRECT_PHASE_PROFILES.direct.journalWarningBytes;
-  const TTFT_WARNING_MS = DIRECT_PHASE_PROFILES.direct.ttftWarningMs;
-  const TTFT_WARNING_WINDOW = DIRECT_PHASE_PROFILES.direct.ttftWarningWindow;
-  const TTFT_WARNING_MIN_SLOW = DIRECT_PHASE_PROFILES.direct.ttftWarningMinSlow;
-  const MESSAGE_WARNING_COUNT = DIRECT_PHASE_PROFILES.direct.messageWarningCount;
-
-  function resolvePhaseThresholds(session, recommendation = null) {
-    const rawProfile = String(recommendation?.profile || session?.phaseProfile || '').trim().toLowerCase();
-    const base = rawProfile === 'stackchan' || rawProfile === 'voice'
-      ? DIRECT_PHASE_PROFILES.stackchan
-      : DIRECT_PHASE_PROFILES.direct;
-    const t = recommendation?.thresholds && typeof recommendation.thresholds === 'object'
-      ? recommendation.thresholds
-      : null;
-    const pos = (v, fallback) => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? n : fallback;
-    };
-    return {
-      profile: base.profile,
-      journalWarningBytes: pos(t?.journalWarningBytes, base.journalWarningBytes),
-      ttftWarningMs: pos(t?.ttftWarningMs, base.ttftWarningMs),
-      ttftWarningWindow: base.ttftWarningWindow,
-      ttftWarningMinSlow: base.ttftWarningMinSlow,
-      compactionThresholdRatio: pos(t?.compactionThresholdRatio, base.compactionThresholdRatio),
-      messageWarningCount: pos(t?.messageWarningCount, base.messageWarningCount),
-    };
-  }
 
   function cleanId(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -75,95 +35,21 @@
     return Number.isFinite(num) && num >= 0 ? num : null;
   }
 
-  function sumToolWaitMs(msg) {
-    const breakdown = msg.turnTelemetry && typeof msg.turnTelemetry.latencyBreakdown === 'object'
-      ? msg.turnTelemetry.latencyBreakdown : null;
-    const fromLedger = finiteNonNeg(breakdown?.toolWaitMs);
-    if (fromLedger !== null && fromLedger > 0) return fromLedger;
-    const toolBreakdown = Array.isArray(msg.reasoningMeta?.toolBreakdown) ? msg.reasoningMeta.toolBreakdown : null;
-    if (toolBreakdown && toolBreakdown.length > 0) {
-      let sum = 0;
-      for (const row of toolBreakdown) {
-        const ms = finiteNonNeg(row?.latency?.totalMs);
-        if (ms !== null) sum += ms;
-      }
-      if (sum > 0) return sum;
-    }
-    const toolEvents = Array.isArray(msg.toolEvents) ? msg.toolEvents : null;
-    if (toolEvents && toolEvents.length > 0) {
-      let sum = 0;
-      for (const ev of toolEvents) {
-        const ms = finiteNonNeg(ev?.durationMs);
-        if (ms !== null) sum += ms;
-      }
-      if (sum > 0) return sum;
-    }
-    return 0;
-  }
-
-  function extractMessageTtftMs(msg) {
-    if (!msg || typeof msg !== 'object') return null;
-    const num = finiteNonNeg(msg.reasoningMeta?.ttftMs ?? msg.turnTelemetry?.ttftMs);
-    if (num === null) return null;
-    const tel = msg.turnTelemetry;
-    const breakdown = tel && typeof tel.latencyBreakdown === 'object' ? tel.latencyBreakdown : null;
-    const durationMs = finiteNonNeg(msg.reasoningMeta?.durationMs)
-      ?? finiteNonNeg(msg.durationMs)
-      ?? finiteNonNeg(tel?.durationMs)
-      ?? finiteNonNeg(breakdown?.totalMs);
-    const toolWaitMs = sumToolWaitMs(msg);
-    const approvalWaitMs = finiteNonNeg(breakdown?.approvalWaitMs)
-      ?? finiteNonNeg(msg.reasoningMeta?.approvalWaitMs)
-      ?? 0;
-    const waitMs = toolWaitMs + approvalWaitMs;
-    if (durationMs !== null && waitMs > 0) {
-      return Math.min(num, Math.max(0, durationMs - waitMs));
-    }
-    return num;
-  }
-
-  function getSlowTtftWindow(messages, activeSessionId = '', thresholdMs = TTFT_WARNING_MS) {
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return { slowCount: 0, checkedCount: 0, maxSlowTtftMs: 0, latestSlowTtftMs: 0 };
-    }
-    const sid = cleanId(activeSessionId);
-    const effectiveThresholdMs = Number.isFinite(Number(thresholdMs)) && Number(thresholdMs) > 0
-      ? Number(thresholdMs)
-      : TTFT_WARNING_MS;
-    let checkedCount = 0;
-    let slowCount = 0;
-    let maxSlowTtftMs = 0;
-    let latestSlowTtftMs = 0;
-    for (let i = messages.length - 1; i >= 0 && checkedCount < TTFT_WARNING_WINDOW; i -= 1) {
-      const m = messages[i];
-      if (!m || m.role !== 'assistant' || m.status === 'failed') continue;
-      if (sid && m._phaseSessionId && cleanId(m._phaseSessionId) !== sid) break;
-      const ttftMs = extractMessageTtftMs(m);
-      if (ttftMs === null) continue;
-      checkedCount += 1;
-      if (ttftMs >= effectiveThresholdMs) {
-        if (slowCount === 0) latestSlowTtftMs = ttftMs;
-        if (ttftMs > maxSlowTtftMs) maxSlowTtftMs = ttftMs;
-        slowCount += 1;
-      }
-    }
-    return { slowCount, checkedCount, maxSlowTtftMs, latestSlowTtftMs };
-  }
-
-  function countCurrentPhaseMessages(messages, activeSessionId = '') {
-    if (!Array.isArray(messages) || messages.length === 0) return 0;
-    const sid = cleanId(activeSessionId);
-    let count = 0;
-    for (const m of messages) {
-      if (!m || typeof m !== 'object') continue;
-      if (sid && m._phaseSessionId && cleanId(m._phaseSessionId) !== sid) continue;
-      count += 1;
-    }
-    return count;
+  function normalizeDisplayThresholds(rawThresholds) {
+    const t = rawThresholds && typeof rawThresholds === 'object' ? rawThresholds : null;
+    const pos = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    };
+    return {
+      journalWarningBytes: pos(t?.journalWarningBytes, DEFAULT_DISPLAY_THRESHOLDS.journalWarningBytes),
+      ttftWarningMs: pos(t?.ttftWarningMs, DEFAULT_DISPLAY_THRESHOLDS.ttftWarningMs),
+      compactionThresholdRatio: pos(t?.compactionThresholdRatio, DEFAULT_DISPLAY_THRESHOLDS.compactionThresholdRatio),
+      messageWarningCount: pos(t?.messageWarningCount, DEFAULT_DISPLAY_THRESHOLDS.messageWarningCount),
+    };
   }
 
   function getRolloverWarningReason(session, {
-    messages = null,
     recommendation = null,
     isRoom = false,
     isArchived = false,
@@ -173,55 +59,79 @@
     if (!session || typeof session !== 'object' || !session.sessionId) return null;
     if (isRoom || isArchived || isReadonly) return null;
     if (dismissedBySession && dismissedBySession.get(session.sessionId) === true) return null;
+
     const serverRec = recommendation && typeof recommendation === 'object' && recommendation.recommended === true
       ? recommendation
       : null;
-    const thresholds = resolvePhaseThresholds(session, serverRec);
-    const bytes = Number(session.journalBytes);
-    const overJournal = (Number.isFinite(bytes) && bytes >= thresholds.journalWarningBytes)
-      || Boolean(serverRec?.overJournal);
-    const { slowCount, checkedCount, maxSlowTtftMs } = getSlowTtftWindow(messages, session.sessionId, thresholds.ttftWarningMs);
-    const overTtft = slowCount >= TTFT_WARNING_MIN_SLOW || Boolean(serverRec?.overTtft);
-    const effSlowCount = serverRec?.overTtft ? Math.max(slowCount, Number(serverRec.ttftSlowCount) || 0) : slowCount;
-    const effWindow = serverRec?.overTtft ? Math.max(checkedCount, Number(serverRec.ttftWindow) || 0) : checkedCount;
-    const effMaxTtftSec = overTtft
-      ? Math.max(Math.round(maxSlowTtftMs / 1000), Number(serverRec?.maxTtftSec) || 0)
-      : 0;
-    const overCompaction = Boolean(serverRec?.overCompaction || serverRec?.compaction?.shouldCompact);
+
+    if (!serverRec) {
+      // Cloud-persisted sessions strictly follow the backend SSOT (rolloverRecommendation).
+      // Only Pure Relay sessions (zero cloud storage) fall back to local journalBytes from WS history sync.
+      if (session.relayOnly === true) {
+        const bytes = finiteNonNeg(session.journalBytes);
+        if (bytes !== null && bytes >= RELAY_ONLY_JOURNAL_WARNING_BYTES) {
+          return {
+            profile: 'direct',
+            reason: 'journal_size',
+            overJournal: true,
+            overTtft: false,
+            overCompaction: false,
+            overMessages: false,
+            mb: formatJournalSizeMb(bytes),
+            ttftSlowCount: 0,
+            ttftWindow: 0,
+            maxTtftSec: 0,
+            compactionPct: 0,
+            messageCount: 0,
+            canStartNewSession: true,
+            thresholds: normalizeDisplayThresholds(null),
+          };
+        }
+      }
+      return null;
+    }
+
+    const thresholds = normalizeDisplayThresholds(serverRec.thresholds);
+    const overJournal = Boolean(serverRec.overJournal);
+    const overTtft = Boolean(serverRec.overTtft);
+    const overCompaction = Boolean(serverRec.overCompaction || serverRec.compaction?.shouldCompact);
+    const overMessages = Boolean(serverRec.overMessages);
+    if (!overJournal && !overTtft && !overCompaction && !overMessages) return null;
+
+    const bytes = finiteNonNeg(serverRec.journalBytes) ?? finiteNonNeg(session.journalBytes);
     const compactionPct = (() => {
       if (!overCompaction) return 0;
-      const effTokens = finiteNonNeg(serverRec?.compaction?.effectiveTokens);
+      const directPct = finiteNonNeg(serverRec.compactionPct);
+      if (directPct !== null && directPct > 0) return Math.min(100, Math.round(directPct));
+      const effTokens = finiteNonNeg(serverRec.compaction?.effectiveTokens);
       const cw = finiteNonNeg(session.compactionState?.contextWindow);
       if (effTokens !== null && cw && cw > 0) return Math.min(100, Math.round((effTokens / cw) * 100));
       return Math.round(thresholds.compactionThresholdRatio * 100);
     })();
-    const messageCount = Math.max(
-      finiteNonNeg(session.messageCount) ?? 0,
-      finiteNonNeg(serverRec?.messageCount) ?? 0,
-      countCurrentPhaseMessages(messages, session.sessionId),
+    const reasonCode = String(serverRec.reason || '').trim() || (
+      overJournal && overTtft
+        ? 'journal_and_ttft'
+        : (overJournal
+          ? 'journal_size'
+          : (overTtft
+            ? 'slow_ttft'
+            : (overCompaction ? 'compaction_pressure' : 'message_count')))
     );
-    const overMessages = messageCount >= thresholds.messageWarningCount || Boolean(serverRec?.overMessages);
-    if (!overJournal && !overTtft && !overCompaction && !overMessages) return null;
-    const reasonCode = overJournal && overTtft
-      ? 'journal_and_ttft'
-      : (overJournal
-        ? 'journal_size'
-        : (overTtft
-          ? 'slow_ttft'
-          : (overCompaction ? 'compaction_pressure' : 'message_count')));
     return {
-      profile: thresholds.profile,
+      profile: String(serverRec.profile || 'direct').trim() || 'direct',
+      sessionKind: String(serverRec.sessionKind || '').trim(),
       reason: reasonCode,
       overJournal,
       overTtft,
       overCompaction,
       overMessages,
-      mb: overJournal ? formatJournalSizeMb(Number.isFinite(bytes) && bytes > 0 ? bytes : thresholds.journalWarningBytes) : '',
-      ttftSlowCount: effSlowCount,
-      ttftWindow: effWindow,
-      maxTtftSec: effMaxTtftSec,
+      mb: overJournal ? formatJournalSizeMb(bytes && bytes > 0 ? bytes : thresholds.journalWarningBytes) : '',
+      ttftSlowCount: finiteNonNeg(serverRec.ttftSlowCount) ?? 0,
+      ttftWindow: finiteNonNeg(serverRec.ttftWindow) ?? 0,
+      maxTtftSec: finiteNonNeg(serverRec.maxTtftSec) ?? 0,
       compactionPct,
-      messageCount,
+      messageCount: finiteNonNeg(serverRec.messageCount) ?? finiteNonNeg(session.messageCount) ?? 0,
+      ...(typeof serverRec.canStartNewSession === 'boolean' ? { canStartNewSession: serverRec.canStartNewSession } : {}),
       thresholds,
     };
   }
@@ -231,7 +141,6 @@
   }
 
   function renderJournalSizeBanner(container, session, {
-    messages = null,
     recommendation = null,
     isRoom = false,
     isArchived = false,
@@ -244,20 +153,21 @@
     onDismiss = null,
   } = {}) {
     if (!container) return false;
-    const reason = getRolloverWarningReason(session, { messages, recommendation, isRoom, isArchived, isReadonly, dismissedBySession });
+    const reason = getRolloverWarningReason(session, { recommendation, isRoom, isArchived, isReadonly, dismissedBySession });
     if (!reason) {
       container.classList.add('hidden');
       container.replaceChildren();
       return false;
     }
-    const key = `${session.sessionId}:${reason.profile}:${reason.reason}:${reason.mb}:${reason.ttftSlowCount}/${reason.ttftWindow}:${reason.maxTtftSec}:${reason.compactionPct}:${reason.messageCount}:${canStartNewSession ? 1 : 0}:${pending ? 1 : 0}`;
+    const allowNewSession = Boolean(canStartNewSession && reason.canStartNewSession !== false);
+    const key = `${session.sessionId}:${reason.profile}:${reason.reason}:${reason.mb}:${reason.ttftSlowCount}/${reason.ttftWindow}:${reason.maxTtftSec}:${reason.compactionPct}:${reason.messageCount}:${allowNewSession ? 1 : 0}:${pending ? 1 : 0}`;
     if (container.dataset.journalBannerKey === key && !container.classList.contains('hidden')) return true;
     container.dataset.journalBannerKey = key;
     container.replaceChildren();
 
     const text = document.createElement('span');
     text.className = 'journal-size-banner-text';
-    const actionHint = canStartNewSession ? '建议开启新阶段或新建会话' : '建议开启新阶段';
+    const actionHint = allowNewSession ? '建议开启新阶段或新建会话' : '建议开启新阶段';
     const thresholdMb = formatJournalSizeMb(reason.thresholds.journalWarningBytes);
     const thresholdTtftSec = Math.round(reason.thresholds.ttftWarningMs / 1000);
     const thresholdMessages = Math.round(reason.thresholds.messageWarningCount);
@@ -288,7 +198,7 @@
       actions.appendChild(phaseBtn);
     }
 
-    if (canStartNewSession && typeof onStartNewSession === 'function') {
+    if (allowNewSession && typeof onStartNewSession === 'function') {
       const newBtn = document.createElement('button');
       newBtn.type = 'button';
       newBtn.className = 'btn-secondary journal-size-action-btn';
@@ -547,7 +457,6 @@
       const isWorkOrderExec = Boolean(active && deps.isWorkOrderExecutionSession(active));
       const isDirect = Boolean(active && !deps.isRoomSession(active) && !active.isSuperMaster && !deps.isProjectLead(active) && !isWorkOrderExec);
       renderJournalSizeBanner(deps.getContainer(), active, {
-        messages: typeof deps.getMessages === 'function' ? deps.getMessages() : null,
         recommendation: active ? (recommendations.get(active.sessionId) || null) : null,
         isRoom: deps.isRoomSession(active),
         isArchived: deps.isArchivedChatPhase(active),
@@ -630,14 +539,8 @@
   }
 
   const api = Object.freeze({
-    DIRECT_PHASE_PROFILES,
-    JOURNAL_WARNING_BYTES,
-    TTFT_WARNING_MS,
-    TTFT_WARNING_WINDOW,
-    TTFT_WARNING_MIN_SLOW,
-    MESSAGE_WARNING_COUNT,
+    RELAY_ONLY_JOURNAL_WARNING_BYTES,
     formatJournalSizeMb,
-    getSlowTtftWindow,
     getRolloverWarningReason,
     shouldShowJournalWarning,
     renderJournalSizeBanner,

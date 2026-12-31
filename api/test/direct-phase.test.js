@@ -133,6 +133,61 @@ test('evaluateDirectPhaseRolloverRecommendation mirrors canonical journalBytes a
   assert.equal(byTtft?.reason, 'slow_ttft');
   assert.equal(byTtft?.ttftSlowCount, 2);
   assert.equal(byTtft?.maxTtftSec, 52);
+
+  // Sliding-window TTFT edge cases (survives warm-cache hit, ages out after 4 fast turns, ignores prior phases & tool-heavy legacy turns, preserves null durationMs)
+  const withWarmHit = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 10_000 } },
+    { role: 'user', content: 'next' },
+    { role: 'assistant', reasoningMeta: { ttftMs: 45_000 } },
+    { role: 'assistant', status: 'failed', reasoningMeta: { ttftMs: 5_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 126_800 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 9_200 } },
+  ];
+  const warmRec = evaluateDirectPhaseRolloverRecommendation(baseSession, withWarmHit);
+  assert.equal(warmRec?.overTtft, true);
+  assert.equal(warmRec?.ttftSlowCount, 2);
+  assert.equal(warmRec?.ttftWindow, 4);
+  assert.equal(warmRec?.maxTtftSec, 127);
+
+  const agedOut = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 120_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 118_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 8_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 7_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 6_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 9_000 } },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, agedOut), null);
+
+  const crossPhase = [
+    { role: 'assistant', _phaseSessionId: 's_prev', reasoningMeta: { ttftMs: 90_000 } },
+    { role: 'assistant', _phaseSessionId: 's_1', reasoningMeta: { ttftMs: 55_000 } },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, crossPhase), null);
+
+  const legacyPersistedToolHeavy = [
+    {
+      role: 'assistant',
+      reasoningMeta: {
+        ttftMs: 123_000,
+        durationMs: 126_000,
+        toolBreakdown: [{ tool: 'cordis_inspect', calls: 2, latency: { totalMs: 118_000, maxMs: 90_000 } }],
+      },
+    },
+    {
+      role: 'assistant',
+      durationMs: 72_000,
+      reasoningMeta: { ttftMs: 68_000 },
+      toolEvents: [{ durationMs: 40_000 }, { durationMs: 22_000 }],
+    },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, legacyPersistedToolHeavy), null);
+
+  const genuineSlowWithNullDuration = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 52_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 48_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
+  ];
+  assert.equal(evaluateDirectPhaseRolloverRecommendation(baseSession, genuineSlowWithNullDuration)?.overTtft, true);
 });
 
 test('scenario-specific direct phase profiles apply tighter thresholds for stackchan and message-count safety valve for direct', async () => {
@@ -328,3 +383,112 @@ test('scenario-specific direct phase profiles apply tighter thresholds for stack
   );
   assert.equal(droppedBelow60?.thrashPhase, undefined);
 });
+
+test('unified backend SSOT phaseRolloverPolicy evaluates Chief, Project Lead, Direct, and StackChan identically and wires GET /messages (#1451)', async () => {
+  const phasePolicy = require('../src/lib/phaseRolloverPolicy');
+  const { createListMessagesHandler } = require('../src/lib/sessionMessageHelpers');
+
+  // 1. Chief (Super Master) and Project Lead use the exact same SSOT evaluator as direct chat
+  const chief = {
+    sessionId: 's_chief_ssot',
+    kind: 'direct',
+    isSuperMaster: true,
+    memberId: 'owner-1',
+    hostId: 'home-copilot',
+    messageCount: 449,
+    journalBytes: 1024,
+  };
+  const projectLead = {
+    sessionId: 's_proj_ssot',
+    kind: 'direct',
+    sessionRole: 'project_coordinator',
+    projectId: 'proj_1',
+    memberId: 'owner-1',
+    hostId: 'home-copilot',
+    preferredModel: 'claude-sonnet-4',
+    compactionState: { storedUsageTokens: 170_000, contextWindow: 200_000, prevModel: 'claude-sonnet-4' },
+  };
+  const direct = {
+    sessionId: 's_direct_ssot',
+    kind: 'direct',
+    memberId: 'owner-1',
+    hostId: 'home-copilot',
+    messageCount: 405,
+  };
+
+  const chiefRec = phasePolicy.evaluateSessionPhaseRolloverRecommendation(chief, []);
+  assert.equal(chiefRec?.recommended, true);
+  assert.equal(chiefRec?.sessionKind, 'super_master');
+  assert.equal(chiefRec?.canStartNewSession, false);
+  assert.equal(chiefRec?.reason, 'message_count');
+  assert.equal(chiefRec?.messageCount, 449);
+  assert.equal(chiefRec?.thresholds?.messageWarningCount, 400);
+
+  const projRec = phasePolicy.evaluateSessionPhaseRolloverRecommendation(projectLead, []);
+  assert.equal(projRec?.recommended, true);
+  assert.equal(projRec?.sessionKind, 'project_coordinator');
+  assert.equal(projRec?.canStartNewSession, false);
+  assert.equal(projRec?.reason, 'compaction_pressure');
+  assert.equal(projRec?.overCompaction, true);
+  assert.equal(projRec?.compactionPct, 85);
+
+  const directRec = phasePolicy.evaluateSessionPhaseRolloverRecommendation(direct, []);
+  assert.equal(directRec?.recommended, true);
+  assert.equal(directRec?.sessionKind, 'direct');
+  assert.equal(directRec?.canStartNewSession, true);
+
+  // Archived, room, work-order execution, and verifier sessions are excluded
+  assert.equal(phasePolicy.evaluateSessionPhaseRolloverRecommendation({ ...chief, archivedAt: '2026-12-31T00:00:00Z' }, []), null);
+  assert.equal(phasePolicy.evaluateSessionPhaseRolloverRecommendation({ ...projectLead, rolloverTargetId: 's_next' }, []), null);
+  assert.equal(phasePolicy.evaluateSessionPhaseRolloverRecommendation({ ...direct, kind: 'room' }, []), null);
+  assert.equal(phasePolicy.evaluateSessionPhaseRolloverRecommendation({ ...direct, workOrderId: 'wo_1', workOrderRoomId: 'r_1' }, []), null);
+  assert.equal(phasePolicy.evaluateSessionPhaseRolloverRecommendation({ ...direct, sessionRole: 'super_master_verifier' }, []), null);
+
+  // 2. GET /api/sessions/{id}/messages emits canonical rolloverRecommendation for Chief & Project Lead too
+  const auth = require('../src/lib/auth');
+  const { getStore } = require('../src/lib/store');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_SESSION_SECRET = 'phase-ssot-test-secret';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner-1', displayName: 'Owner', role: 'owner', pin: '1234' },
+  ]);
+  try {
+    const store = getStore();
+    await store.createSession(chief);
+    await store.updateSession(chief.sessionId, { messageCount: 449 });
+    await store.createSession(projectLead);
+    await store.updateSession(projectLead.sessionId, { compactionState: projectLead.compactionState });
+
+    const listHandler = createListMessagesHandler({
+      reconcileRoomBatchTimeout: async () => null,
+      computeRoomBusyMeta: () => ({}),
+    });
+    const cookie = auth.buildSessionCookie(auth.signSessionToken('owner-1'), { secure: false }).split(';')[0];
+    const makeReq = (sid) => ({
+      params: { sessionId: sid },
+      url: `https://hub.example/api/sessions/${sid}/messages`,
+      headers: { get: (k) => (String(k || '').toLowerCase() === 'cookie' ? cookie : '') },
+    });
+
+    const chiefRes = await listHandler(makeReq(chief.sessionId));
+    assert.equal(chiefRes.status, 200);
+    assert.equal(chiefRes.jsonBody.rolloverRecommendation?.recommended, true);
+    assert.equal(chiefRes.jsonBody.rolloverRecommendation?.sessionKind, 'super_master');
+    assert.equal(chiefRes.jsonBody.rolloverRecommendation?.reason, 'message_count');
+    assert.equal(chiefRes.jsonBody.rolloverRecommendation?.canStartNewSession, false);
+
+    const projRes = await listHandler(makeReq(projectLead.sessionId));
+    assert.equal(projRes.status, 200);
+    assert.equal(projRes.jsonBody.rolloverRecommendation?.recommended, true);
+    assert.equal(projRes.jsonBody.rolloverRecommendation?.sessionKind, 'project_coordinator');
+    assert.equal(projRes.jsonBody.rolloverRecommendation?.reason, 'compaction_pressure');
+    assert.equal(projRes.jsonBody.rolloverRecommendation?.compactionPct, 85);
+  } finally {
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+  }
+});
+

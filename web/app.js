@@ -7222,9 +7222,12 @@
       }
       if (m.role === 'system' && m.compactMeta) {
         const native = m.compactMeta.native === true;
+        const failed = native && m.compactMeta.failed === true;
+        const contextLost = !native && m.compactMeta.reason === 'native_checkpoint_recovery';
+        const needsRecoveryRollover = failed || contextLost;
         let action;
         if (msgIdx === latestCompactIndex && !state.messagePaging.hasNewer && !isArchivedChatPhase(activeSession)) {
-          if (isProjectLead(activeSession)) {
+          if (isProjectLead(activeSession) && needsRecoveryRollover) {
             action = {
               action: 'inline-project-rollover', label: '开启新阶段',
               onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
@@ -7232,7 +7235,7 @@
             };
           } else if (isWritableSuperMasterSession(activeSession) && !native && !m.compactMeta.reason) {
             action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
-          } else if (isWritableSuperMasterSession(activeSession)) {
+          } else if (isWritableSuperMasterSession(activeSession) && needsRecoveryRollover) {
             action = {
               action: 'inline-sm-rollover',
               onClick: () => {
@@ -7241,7 +7244,6 @@
             };
           }
         }
-        const failed = native && m.compactMeta.failed === true;
         const divider = buildContextDivider(m.content, { native, failed, ...action });
         divider._renderSignature = JSON.stringify([m.content, native, failed, action?.action]);
         appendRow(divider);

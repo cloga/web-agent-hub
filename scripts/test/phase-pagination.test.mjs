@@ -229,21 +229,42 @@ test('web/app.js scopes renderKey by _phaseSessionId and guards all earlier-phas
   assert.match(appSrc, /const isEarlierPhase = pageResult\.phaseOrder < 0;/);
 });
 
-test('250MB journal warning threshold, formatting, and dismissal rules', () => {
-  assert.equal(PhasePagination.JOURNAL_WARNING_BYTES, 250 * 1024 * 1024);
+test('relayOnly 250MB fallback, formatting, dismissal rules, and resolveCurrentPhaseId', () => {
+  assert.equal(PhasePagination.RELAY_ONLY_JOURNAL_WARNING_BYTES, 250 * 1024 * 1024);
   assert.equal(PhasePagination.formatJournalSizeMb(220 * 1024 * 1024), '220');
   assert.equal(PhasePagination.formatJournalSizeMb(250 * 1024 * 1024), '250');
 
-  const below = { sessionId: 's1', journalBytes: 249 * 1024 * 1024 };
-  const above = { sessionId: 's2', journalBytes: 260 * 1024 * 1024 };
-  assert.equal(PhasePagination.shouldShowJournalWarning(below), false);
-  assert.equal(PhasePagination.shouldShowJournalWarning(above), true);
-  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isRoom: true }), false);
-  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isArchived: true }), false);
-  assert.equal(PhasePagination.shouldShowJournalWarning(above, { isReadonly: true }), false);
+  const belowRelay = { sessionId: 's1', relayOnly: true, journalBytes: 249 * 1024 * 1024 };
+  const aboveRelay = { sessionId: 's2', relayOnly: true, journalBytes: 260 * 1024 * 1024 };
+  assert.equal(PhasePagination.shouldShowJournalWarning(belowRelay), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(aboveRelay), true);
+  assert.equal(PhasePagination.shouldShowJournalWarning(aboveRelay, { isRoom: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(aboveRelay, { isArchived: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(aboveRelay, { isReadonly: true }), false);
 
   const dismissed = new Map([['s2', true]]);
-  assert.equal(PhasePagination.shouldShowJournalWarning(above, { dismissedBySession: dismissed }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(aboveRelay, { dismissedBySession: dismissed }), false);
+
+  // Server-issued recommendation honors room/archived/readonly/dismissed guards identically
+  const serverJournalRec = {
+    recommended: true,
+    profile: 'direct',
+    sessionKind: 'direct',
+    canStartNewSession: true,
+    reason: 'journal_size',
+    overJournal: true,
+    overTtft: false,
+    overCompaction: false,
+    overMessages: false,
+    journalBytes: 260 * 1024 * 1024,
+    thresholds: { journalWarningBytes: 250 * 1024 * 1024, ttftWarningMs: 45_000, compactionThresholdRatio: 0.8, messageWarningCount: 400 },
+  };
+  const cloudAbove = { sessionId: 's2', journalBytes: 260 * 1024 * 1024 };
+  assert.equal(PhasePagination.shouldShowJournalWarning(cloudAbove, { recommendation: serverJournalRec }), true);
+  assert.equal(PhasePagination.shouldShowJournalWarning(cloudAbove, { recommendation: serverJournalRec, isRoom: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(cloudAbove, { recommendation: serverJournalRec, isArchived: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(cloudAbove, { recommendation: serverJournalRec, isReadonly: true }), false);
+  assert.equal(PhasePagination.shouldShowJournalWarning(cloudAbove, { recommendation: serverJournalRec, dismissedBySession: dismissed }), false);
 
   // resolveCurrentPhaseId resolves direct-chat active successor instead of Super Master
   const d1 = { sessionId: 'd1', kind: 'direct', archivedAt: '2026-12-24T00:00:00Z', nextSessionId: 'd2' };
@@ -259,81 +280,6 @@ test('250MB journal warning threshold, formatting, and dismissal rules', () => {
     }),
     'd3',
   );
-});
-
-test('sliding-window slow TTFT (>= 45s in at least 2 of last 5 turns) survives warm-cache hits and ignores prior phases', () => {
-  assert.equal(PhasePagination.TTFT_WARNING_MS, 45 * 1000);
-  assert.equal(PhasePagination.TTFT_WARNING_WINDOW, 5);
-  assert.equal(PhasePagination.TTFT_WARNING_MIN_SLOW, 2);
-
-  const session = { sessionId: 's-cur', journalBytes: 40 * 1024 * 1024 };
-  const singleSlow = [
-    { role: 'assistant', reasoningMeta: { ttftMs: 12_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 60_000 } },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: singleSlow }), false);
-
-  // Two slow turns followed by a 9s warm-cache hit still trigger within the 5-turn window.
-  const withWarmHit = [
-    { role: 'assistant', reasoningMeta: { ttftMs: 10_000 } },
-    { role: 'user', content: 'next' },
-    { role: 'assistant', reasoningMeta: { ttftMs: 45_000 } },
-    { role: 'assistant', status: 'failed', reasoningMeta: { ttftMs: 5_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 126_800 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 9_200 } },
-  ];
-  const reason = PhasePagination.getRolloverWarningReason(session, { messages: withWarmHit });
-  assert.ok(reason);
-  assert.equal(reason.overJournal, false);
-  assert.equal(reason.overTtft, true);
-  assert.equal(reason.ttftSlowCount, 2);
-  assert.equal(reason.ttftWindow, 4);
-  assert.equal(reason.maxTtftSec, 127);
-
-  // Once 4 fast turns push the earlier slow turns out of the 5-turn window, warning clears.
-  const agedOut = [
-    { role: 'assistant', reasoningMeta: { ttftMs: 120_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 118_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 8_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 7_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 6_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 9_000 } },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: agedOut }), false);
-
-  // Earlier phase slow messages do not count toward the current phase window.
-  const crossPhase = [
-    { role: 'assistant', _phaseSessionId: 's-prev', reasoningMeta: { ttftMs: 90_000 } },
-    { role: 'assistant', _phaseSessionId: 's-cur', reasoningMeta: { ttftMs: 55_000 } },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: crossPhase }), false);
-
-  // Legacy tool-heavy turns whose recorded ttftMs included tool/approval waits must not falsely trigger rollover
-  // (covers real persisted reasoningMeta.toolBreakdown, toolEvents, and ledger turnTelemetry shapes).
-  const legacyPersistedToolHeavy = [
-    {
-      role: 'assistant',
-      reasoningMeta: {
-        ttftMs: 123_000,
-        durationMs: 126_000,
-        toolBreakdown: [{ tool: 'cordis_inspect', calls: 2, latency: { totalMs: 118_000, maxMs: 90_000 } }],
-      },
-    },
-    {
-      role: 'assistant',
-      durationMs: 72_000,
-      reasoningMeta: { ttftMs: 68_000 },
-      toolEvents: [{ durationMs: 40_000 }, { durationMs: 22_000 }],
-    },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: legacyPersistedToolHeavy }), false);
-
-  // Null durationMs must NOT coerce to 0 and mask genuinely slow TTFT turns.
-  const genuineSlowWithNullDuration = [
-    { role: 'assistant', reasoningMeta: { ttftMs: 52_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 48_000, durationMs: null }, turnTelemetry: { durationMs: null, latencyBreakdown: { toolWaitMs: 1000 } } },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning(session, { messages: genuineSlowWithNullDuration }), true);
 });
 
 test('matchesRedactedNativeText deduplicates secret-redacted native prompts and assistant replies', () => {
@@ -375,33 +321,58 @@ test('matchesRedactedNativeText deduplicates secret-redacted native prompts and 
   assert.equal(helpers.matchDirectAssistantMessage(existing, nativeReply, existing, []).index, 1);
 });
 
-test('getRolloverWarningReason honors stackchan scenario thresholds and canonical Hub rolloverRecommendation', () => {
+test('getRolloverWarningReason consumes canonical Hub rolloverRecommendation across stackchan and compaction_pressure profiles', () => {
   const stackchanSession = { sessionId: 's_sc_ui', phaseProfile: 'stackchan', messageCount: 84, journalBytes: 1024 };
-  const byMessages = PhasePagination.getRolloverWarningReason(stackchanSession, { messages: [] });
+  const byMessages = PhasePagination.getRolloverWarningReason(stackchanSession, {
+    recommendation: {
+      recommended: true,
+      profile: 'stackchan',
+      sessionKind: 'direct',
+      canStartNewSession: true,
+      reason: 'message_count',
+      overJournal: false,
+      overTtft: false,
+      overCompaction: false,
+      overMessages: true,
+      messageCount: 84,
+      thresholds: { journalWarningBytes: 50 * 1024 * 1024, ttftWarningMs: 15_000, compactionThresholdRatio: 0.6, messageWarningCount: 80 },
+    },
+  });
   assert.ok(byMessages);
   assert.equal(byMessages.profile, 'stackchan');
   assert.equal(byMessages.reason, 'message_count');
   assert.equal(byMessages.overMessages, true);
   assert.equal(byMessages.thresholds.messageWarningCount, 80);
 
-  // StackChan TTFT threshold is 15s (vs 45s for standard direct chat)
-  const slowVoiceMsgs = [
-    { role: 'assistant', reasoningMeta: { ttftMs: 16_000 } },
-    { role: 'assistant', reasoningMeta: { ttftMs: 17_500 } },
-  ];
-  assert.equal(PhasePagination.shouldShowJournalWarning({ sessionId: 's_dir', journalBytes: 0 }, { messages: slowVoiceMsgs }), false);
+  // StackChan TTFT server recommendation renders exact server window and threshold
   const byVoiceTtft = PhasePagination.getRolloverWarningReason(
     { sessionId: 's_sc_ttft', phaseProfile: 'stackchan', journalBytes: 0 },
-    { messages: slowVoiceMsgs },
+    {
+      recommendation: {
+        recommended: true,
+        profile: 'stackchan',
+        sessionKind: 'direct',
+        canStartNewSession: true,
+        reason: 'slow_ttft',
+        overJournal: false,
+        overTtft: true,
+        overCompaction: false,
+        overMessages: false,
+        ttftSlowCount: 2,
+        ttftWindow: 2,
+        maxTtftSec: 18,
+        thresholds: { journalWarningBytes: 50 * 1024 * 1024, ttftWarningMs: 15_000, compactionThresholdRatio: 0.6, messageWarningCount: 80 },
+      },
+    },
   );
   assert.equal(byVoiceTtft?.overTtft, true);
   assert.equal(byVoiceTtft?.reason, 'slow_ttft');
+  assert.equal(byVoiceTtft?.maxTtftSec, 18);
 
   // Canonical Hub compaction_pressure recommendation surfaces cleanly in Web UI banner evaluation
   const byServerCompaction = PhasePagination.getRolloverWarningReason(
     { sessionId: 's_sc_cmp', journalBytes: 0, compactionState: { contextWindow: 128_000 } },
     {
-      messages: [],
       recommendation: {
         recommended: true,
         profile: 'stackchan',
@@ -410,6 +381,7 @@ test('getRolloverWarningReason honors stackchan scenario thresholds and canonica
         overTtft: false,
         overCompaction: true,
         overMessages: false,
+        compactionPct: 65,
         compaction: { shouldCompact: true, effectiveTokens: 83_200 },
         thresholds: { journalWarningBytes: 50 * 1024 * 1024, ttftWarningMs: 15_000, compactionThresholdRatio: 0.6, messageWarningCount: 80 },
       },
@@ -419,5 +391,55 @@ test('getRolloverWarningReason honors stackchan scenario thresholds and canonica
   assert.equal(byServerCompaction?.reason, 'compaction_pressure');
   assert.equal(byServerCompaction?.compactionPct, 65);
 });
+
+test('web/phase-pagination.js is a pure SSOT consumer of backend rolloverRecommendation with zero duplicated scoring rules (#1451)', () => {
+  const src = fs.readFileSync(new URL('../../web/phase-pagination.js', import.meta.url), 'utf8');
+  assert.equal(/\bDIRECT_PHASE_PROFILES\b/.test(src), false, 'frontend must not duplicate backend DIRECT_PHASE_PROFILES');
+  assert.equal(/\bfunction\s+getSlowTtftWindow\b/.test(src), false, 'frontend must not duplicate backend TTFT window scoring');
+  assert.equal(/\bfunction\s+sumToolWaitMs\b/.test(src), false, 'frontend must not duplicate backend tool-wait subtraction');
+  assert.equal(/\bfunction\s+countCurrentPhaseMessages\b/.test(src), false, 'frontend must not duplicate backend message counting');
+
+  // Cloud-persisted session without server recommendation MUST NOT trigger locally even with high messageCount/TTFT/journalBytes
+  const cloudSession = { sessionId: 's_chief_local', isSuperMaster: true, messageCount: 500, journalBytes: 300 * 1024 * 1024 };
+  const slowMsgs = [
+    { role: 'assistant', reasoningMeta: { ttftMs: 90_000 } },
+    { role: 'assistant', reasoningMeta: { ttftMs: 95_000 } },
+  ];
+  assert.equal(PhasePagination.getRolloverWarningReason(cloudSession, { messages: slowMsgs, recommendation: null }), null);
+
+  // Pure Relay session (relayOnly: true, zero cloud storage) retains 250MB journalBytes fallback
+  const relaySession = { sessionId: 's_relay_1', relayOnly: true, journalBytes: 260 * 1024 * 1024 };
+  const relayReason = PhasePagination.getRolloverWarningReason(relaySession, { recommendation: null });
+  assert.equal(relayReason?.reason, 'journal_size');
+  assert.equal(relayReason?.overJournal, true);
+  assert.equal(relayReason?.mb, '260');
+
+  // Canonical server recommendation for Chief surfaces exact server fields and suppresses New Session button
+  const serverReason = PhasePagination.getRolloverWarningReason(cloudSession, {
+    recommendation: {
+      recommended: true,
+      profile: 'direct',
+      sessionKind: 'super_master',
+      canStartNewSession: false,
+      reason: 'message_count',
+      overJournal: false,
+      overTtft: false,
+      overCompaction: false,
+      overMessages: true,
+      messageCount: 449,
+      compactionPct: 0,
+      thresholds: {
+        journalWarningBytes: 250 * 1024 * 1024,
+        ttftWarningMs: 45_000,
+        compactionThresholdRatio: 0.8,
+        messageWarningCount: 400,
+      },
+    },
+  });
+  assert.equal(serverReason?.reason, 'message_count');
+  assert.equal(serverReason?.messageCount, 449);
+  assert.equal(serverReason?.canStartNewSession, false);
+});
+
 
 
