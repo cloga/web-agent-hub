@@ -261,3 +261,43 @@ test('voice command catalog and buildVoiceTurnPrompt expose smart-home and Netea
   assert.match(prompt, /smart_home_list/);
   assert.match(prompt, /帮我看看客厅电视开着吗/);
 });
+
+test('Home Assistant media_player supports volume_up, volume_down, volume_mute, and volume_set params (#1433)', async () => {
+  const serviceCalls = [];
+  const tvState = { entity_id: 'media_player.android_tv_192_168_31_137', state: 'playing', attributes: { friendly_name: '客厅小米电视' } };
+  const ha = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123',
+    token: 'ha_test_token',
+    fetchImpl: async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname === `/api/states/${tvState.entity_id}`) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(tvState) };
+      }
+      if (u.pathname.startsWith('/api/services/media_player/')) {
+        serviceCalls.push({ path: u.pathname, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    },
+    logger: { warn() {} },
+  });
+
+  const up = await ha.controlDevice({ entityId: tvState.entity_id, action: 'volume_up' });
+  assert.equal(up.ok, true);
+  const down = await ha.controlDevice({ entityId: tvState.entity_id, action: 'volume_down' });
+  assert.equal(down.ok, true);
+  const setLevel = await ha.controlDevice({ entityId: tvState.entity_id, action: 'volume_set', params: { volume_level: 0.45 } });
+  assert.equal(setLevel.ok, true);
+  const setPct = await ha.controlDevice({ entityId: tvState.entity_id, action: 'volume_set', params: { volumePct: 60 } });
+  assert.equal(setPct.ok, true);
+  const mute = await ha.controlDevice({ entityId: tvState.entity_id, action: 'volume_mute', params: { isVolumeMuted: true } });
+  assert.equal(mute.ok, true);
+
+  assert.deepEqual(serviceCalls, [
+    { path: '/api/services/media_player/volume_up', body: { entity_id: tvState.entity_id } },
+    { path: '/api/services/media_player/volume_down', body: { entity_id: tvState.entity_id } },
+    { path: '/api/services/media_player/volume_set', body: { entity_id: tvState.entity_id, volume_level: 0.45 } },
+    { path: '/api/services/media_player/volume_set', body: { entity_id: tvState.entity_id, volume_level: 0.6 } },
+    { path: '/api/services/media_player/volume_mute', body: { entity_id: tvState.entity_id, is_volume_muted: true } },
+  ]);
+});

@@ -30,7 +30,7 @@ const ALLOWED_ACTIONS = Object.freeze({
   fan: new Set(['turn_on', 'turn_off', 'toggle', 'set_percentage']),
   scene: new Set(['turn_on']),
   switch: new Set(['turn_on', 'turn_off', 'toggle']),
-  media_player: new Set(['turn_on', 'turn_off', 'media_play_pause', 'volume_set']),
+  media_player: new Set(['turn_on', 'turn_off', 'media_play_pause', 'volume_set', 'volume_up', 'volume_down', 'volume_mute']),
   humidifier: new Set(['turn_on', 'turn_off', 'set_humidity']),
   vacuum: new Set(['start', 'pause', 'return_to_base', 'stop']),
   alarm_control_panel: new Set(['alarm_disarm', 'alarm_arm_home', 'alarm_arm_away', 'alarm_arm_night', 'turn_on', 'turn_off']),
@@ -167,6 +167,20 @@ function normalizeServiceCall(domain, action, params = {}) {
     } else if (domain === 'number' && service === 'set_value') {
       if (Number.isFinite(Number(params.value))) {
         data.value = Number(params.value);
+      }
+    } else if (domain === 'media_player') {
+      if (service === 'volume_set') {
+        const rawLevel = params.volume_level ?? params.volumeLevel;
+        const rawPct = params.volumePct ?? params.volume_pct ?? params.volume;
+        if (rawLevel !== undefined && rawLevel !== null && rawLevel !== '' && Number.isFinite(Number(rawLevel))) {
+          const num = Number(rawLevel);
+          data.volume_level = Math.max(0, Math.min(1, num > 1 && num <= 100 ? num / 100 : num));
+        } else if (rawPct !== undefined && rawPct !== null && rawPct !== '' && Number.isFinite(Number(rawPct))) {
+          data.volume_level = Math.max(0, Math.min(1, Number(rawPct) / 100));
+        }
+      } else if (service === 'volume_mute') {
+        const muted = params.is_volume_muted ?? params.isVolumeMuted ?? params.muted;
+        if (typeof muted === 'boolean') data.is_volume_muted = muted;
       }
     }
   }
