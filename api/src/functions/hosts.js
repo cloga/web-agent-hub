@@ -17,6 +17,7 @@ const { ROLES, sanitizeId, resolveServerProtocolCap, negotiateProtocol } = requi
 const { handlePingHost } = require('../lib/reachabilityPing');
 const { getStore, pendingTurnDigest, sanitizeHostCapabilities } = require('../lib/store');
 const { sanitizeAdapterType, resolveAdapterTypeInput, sanitizeAdapterLabel, sanitizeHostModels, agentNodeInputCloudFields, mergeCapabilitiesMonotonic } = require('../lib/cloudAgentSanitizers');
+const { sanitizeModelId } = require('../lib/modelPolicy');
 const { isFencedAppendPending, matchesAppendRegistration } = require('../lib/workOrderAppendLifecycle');
 const { deriveWebAuthnContext } = require('../lib/webauthn');
 const { isBackgroundWake, normalizeControlPlaneTelemetry, runnerEpoch } = require('../lib/superMaster');
@@ -448,7 +449,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '', ...(hb?.osPlatform ? { osPlatform: hb.osPlatform } : {}), ...(hb?.osDistro ? { osDistro: hb.osDistro } : {}),
-    models: sanitizeHostModels((hb && hb.models) || []),
+    models: sanitizeHostModels((hb && hb.models) || []), ...(hb && (hb.modelsSource === 'live' || hb.modelsSource === 'fallback') ? { modelsSource: hb.modelsSource } : {}), ...(hb?.modelsTruncated === true ? { modelsTruncated: true } : {}), ...(hb?.defaultModel ? { defaultModel: sanitizeModelId(hb.defaultModel, { rejectAuto: true }) } : {}),
     workspaceTree: filteredTree,
     mcpServers,
     scheduledTasks,
@@ -660,6 +661,7 @@ async function handleHostHeartbeat(request) {
     turnInventoryComplete, turnActivity,
     models: sanitizeHostModels(body.models),
     ...(body.modelsSource === 'live' || body.modelsSource === 'fallback' ? { modelsSource: body.modelsSource } : {}),
+    ...(sanitizeModelId(body.defaultModel, { rejectAuto: true }) ? { defaultModel: sanitizeModelId(body.defaultModel, { rejectAuto: true }) } : {}),
     workspaces: Array.isArray(body.workspaces) ? body.workspaces.slice(0, 20) : [],
     ...(hasWorkspaceTree ? { workspaceTree: sanitizeWorkspaceTree(body.workspaceTree) } : {}),
     ...(hasMcpServers ? { mcpServers: sanitizeMcpServers(body.mcpServers, nowIso) } : {}),

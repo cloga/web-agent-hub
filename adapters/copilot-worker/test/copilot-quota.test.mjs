@@ -537,3 +537,34 @@ test('runner.getCopilotQuota preserves snapshot.account instead of overwriting w
   assert.equal(snap?.account, altLogin);
   assert.equal(snap?.quotaSnapshots.premium_interactions.remainingPercentage, 17.7);
 });
+
+test('quota collector captures live SDK listModels on primary account even when getQuota is unavailable and clears on invalidateAuth (#1461)', async () => {
+  let availableCalls = 0;
+  const collector = createCopilotQuotaCollector({
+    logger: { warn() {} },
+    onAvailable: () => { availableCalls += 1; },
+    createClient: () => ({
+      async start() {},
+      async forceStop() {},
+      async listModels() {
+        return [
+          { id: 'gpt-6.3-astra', policy: { state: 'enabled' } },
+          { id: 'disabled-model', policy: { state: 'disabled' } },
+          { id: 'gemini-4-neon' },
+        ];
+      },
+      rpc: {},
+    }),
+  });
+  collector.start();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const modelsSnap = collector.getModelsSnapshot();
+  assert.equal(modelsSnap?.modelsSource, 'live');
+  assert.deepEqual(modelsSnap?.models, ['gpt-6.3-astra', 'gemini-4-neon']);
+  assert.equal(availableCalls, 1);
+
+  collector.invalidateAuth(false);
+  assert.equal(collector.getModelsSnapshot(), null);
+  await collector.stop();
+});
+

@@ -270,7 +270,8 @@
         defModelOpt.value = '';
         defModelOpt.textContent = '默认模型';
         els.roomMemberModelSelect.appendChild(defModelOpt);
-        const hostModels = Array.isArray(host.models) ? host.models.map((m) => (typeof m === 'string' ? { id: m.trim(), label: m.trim() } : { id: String(m?.id || m?.name || '').trim(), label: String(m?.label || m?.id || m?.name || '').trim() })).filter((m) => m.id) : [];
+        const selectors = globalThis.CloudAgentSelectors;
+        const hostModels = selectors ? selectors.normalizeHostModels(host.models) : [];
         if (cfg.model && !hostModels.some((m) => m.id === cfg.model)) {
           const savedOpt = document.createElement('option');
           savedOpt.value = cfg.model;
@@ -444,7 +445,7 @@
         const hostId = (draft.hostId && String(draft.hostId)) || pid;
         const h = getHostInfo(hostId);
         const selectedModel = String(draft.model || '').trim();
-        const defaultModel = (h && Array.isArray(h.models) && h.models[0]) ? (typeof h.models[0] === 'string' ? h.models[0] : String(h.models[0].label || h.models[0].id || '')) : '';
+        const defaultModel = globalThis.CloudAgentSelectors ? globalThis.CloudAgentSelectors.resolveHostDefaultModel(h) : '';
         const modelLabel = selectedModel || (defaultModel ? `默认: ${defaultModel}` : '默认模型');
         const offlineSuffix = (h && h.online) ? '' : '（离线）';
         const labelName = (draft.displayName && String(draft.displayName).trim()) || (h && h.displayName) || pid;

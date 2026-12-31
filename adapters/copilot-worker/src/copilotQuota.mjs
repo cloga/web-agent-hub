@@ -1,4 +1,5 @@
 import { withAbortSignal } from '../../shared/abortable.mjs';
+import { serializeModelList } from './models.mjs';
 import { sanitizeRelayText } from './sanitize.mjs';
 
 const POLL_MS = 5 * 60_000;
@@ -65,6 +66,7 @@ export function readCopilotUsageEvent(event) {
 
 export function createCopilotQuotaCollector({ createClient, listAccounts, getActiveAccount, onAvailable, logger = console }) {
   let latest = null;
+  let latestModels = null;
   let running = false;
   let closed = false;
   let poll;
@@ -76,7 +78,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
   let lastAttemptAt = -Infinity;
   const opaqueStartupFailures = new Set();
 
-  async function fetchAccountSnapshot(account, startupKey, parentSignal, warnUnavailable) {
+  async function fetchAccountSnapshot(account, startupKey, parentSignal, warnUnavailable, { collectModels = false } = {}) {
     const acctController = new AbortController();
     const onParentAbort = () => acctController.abort(parentSignal.reason);
     if (parentSignal.aborted) acctController.abort(parentSignal.reason);
@@ -86,6 +88,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
     const { signal } = acctController;
     let client;
     let phase = 'create client';
+    let liveModels = null;
     try {
       return await withAbortSignal(async () => {
         client = createClient(account);
@@ -93,11 +96,23 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         await client.start();
         signal.throwIfAborted();
         opaqueStartupFailures.delete(startupKey);
+        if (collectModels && typeof client.listModels === 'function') {
+          try {
+            const rawModels = await client.listModels();
+            signal.throwIfAborted();
+            const serialized = serializeModelList(rawModels, { limit: 50, fallbackToDefault: false });
+            if (serialized.length > 0) liveModels = serialized;
+          } catch (modelErr) {
+            if (!signal.aborted) {
+              logger.warn(`[copilot-worker] Copilot live model catalog unavailable: ${sdkFailureReason(modelErr)}.`);
+            }
+          }
+        }
         phase = 'account.getQuota';
         const rpcAccount = client.rpc?.account;
         if (typeof rpcAccount?.getQuota !== 'function') {
           warnUnavailable(phase, 'RPC not supported by this SDK');
-          return null;
+          return { snapshot: null, liveModels };
         }
         const quota = await rpcAccount.getQuota({});
         signal.throwIfAborted();
@@ -105,9 +120,9 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         const snapshot = snapshotFromSdk(quota);
         if (!snapshot) {
           warnUnavailable(phase, 'empty quota snapshot');
-          return null;
+          return { snapshot: null, liveModels };
         }
-        return snapshot;
+        return { snapshot, liveModels };
       }, signal);
     } catch (error) {
       if (!signal.aborted) {
@@ -123,7 +138,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       } else if (signal.reason === 'timeout') {
         warnUnavailable(phase, `timed out after ${FETCH_TIMEOUT_MS}ms`);
       }
-      return null;
+      return { snapshot: null, liveModels };
     } finally {
       clearTimeout(acctTimeout);
       parentSignal.removeEventListener('abort', onParentAbort);
@@ -163,14 +178,21 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       let primaryAccount = '';
       let triedPrimary = false;
       let fetchedAny = false;
+      let collectedLiveModels = null;
       if (accounts.length > 0) {
         for (const acct of accounts) {
           if (signal.aborted) break;
           const isPrimary = !triedPrimary && (!activeAcct || acct.toLowerCase() === activeAcct.toLowerCase());
           if (isPrimary) triedPrimary = true;
-          const snap = await fetchAccountSnapshot(acct, startupKey(acct), signal, isPrimary
+          const result = await fetchAccountSnapshot(acct, startupKey(acct), signal, isPrimary
             ? warnUnavailable
-            : (phase, reason) => logger.warn(`[copilot-worker] Copilot quota for @${acct} unavailable (${phase}): ${reason}.`));
+            : (phase, reason) => logger.warn(`[copilot-worker] Copilot quota for @${acct} unavailable (${phase}): ${reason}.`), {
+            collectModels: isPrimary,
+          });
+          if (isPrimary && Array.isArray(result?.liveModels) && result.liveModels.length > 0) {
+            collectedLiveModels = result.liveModels;
+          }
+          const snap = result?.snapshot || null;
           if (snap) {
             fetchedAny = true;
             byAccount[acct] = snap;
@@ -182,7 +204,13 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         }
       }
       if (!primary && !triedPrimary && !signal.aborted) {
-        primary = await fetchAccountSnapshot('', startupKey(''), signal, warnUnavailable);
+        const result = await fetchAccountSnapshot('', startupKey(''), signal, warnUnavailable, {
+          collectModels: !collectedLiveModels,
+        });
+        if (!collectedLiveModels && Array.isArray(result?.liveModels) && result.liveModels.length > 0) {
+          collectedLiveModels = result.liveModels;
+        }
+        primary = result?.snapshot || null;
         if (primary) {
           fetchedAny = true;
           if (activeAcct) {
@@ -194,6 +222,13 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
         }
       }
       if (signal.aborted) return;
+      let modelsUpdated = false;
+      if (Array.isArray(collectedLiveModels) && collectedLiveModels.length > 0) {
+        const prevKey = Array.isArray(latestModels?.models) ? latestModels.models.join('\0') : '';
+        const nextKey = collectedLiveModels.join('\0');
+        modelsUpdated = prevKey !== nextKey;
+        latestModels = { models: collectedLiveModels, modelsSource: 'live', fetchedAt: new Date().toISOString() };
+      }
       const prevByAccount = latest?.byAccount && typeof latest.byAccount === 'object' ? latest.byAccount : null;
       if (prevByAccount && accounts.length > 0) {
         for (const acct of accounts) {
@@ -212,18 +247,23 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       const firstEntry = Object.entries(byAccount)[0] || null;
       const fallbackPrimary = primary || firstEntry?.[1] || null;
       const fallbackAccount = primary ? primaryAccount : (firstEntry?.[0] || '');
-      if (!fallbackPrimary) return;
-      if (!fetchedAny && latest) {
-        const prevKeys = prevByAccount ? Object.keys(prevByAccount).map((k) => k.toLowerCase()).sort().join('\0') : '';
-        const nextKeys = Object.keys(byAccount).map((k) => k.toLowerCase()).sort().join('\0');
-        if (prevKeys === nextKeys && (latest.account || '') === fallbackAccount) return;
+      let becameAvailable = false;
+      if (fallbackPrimary) {
+        let shouldUpdateQuota = true;
+        if (!fetchedAny && latest) {
+          const prevKeys = prevByAccount ? Object.keys(prevByAccount).map((k) => k.toLowerCase()).sort().join('\0') : '';
+          const nextKeys = Object.keys(byAccount).map((k) => k.toLowerCase()).sort().join('\0');
+          if (prevKeys === nextKeys && (latest.account || '') === fallbackAccount) shouldUpdateQuota = false;
+        }
+        if (shouldUpdateQuota) {
+          const merged = Object.keys(byAccount).length > 0
+            ? { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}), byAccount }
+            : { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}) };
+          becameAvailable = latest === null;
+          latest = merged;
+        }
       }
-      const merged = Object.keys(byAccount).length > 0
-        ? { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}), byAccount }
-        : { ...fallbackPrimary, ...(fallbackAccount ? { account: fallbackAccount } : {}) };
-      const becameAvailable = latest === null;
-      latest = merged;
-      if (becameAvailable && onAvailable) {
+      if ((becameAvailable || modelsUpdated) && onAvailable) {
         void Promise.resolve().then(() => {
           if (!signal.aborted) return onAvailable();
         }).catch((error) => {
@@ -242,6 +282,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
 
   return {
     getSnapshot: () => latest,
+    getModelsSnapshot: () => latestModels,
     start() {
       if (running || closed) return;
       running = true;
@@ -263,6 +304,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
     },
     invalidateAuth(refreshNow = true) {
       latest = null;
+      latestModels = null;
       clearTimeout(afterTurnTimer);
       afterTurnTimer = undefined;
       if (inFlight) {
@@ -274,6 +316,7 @@ export function createCopilotQuotaCollector({ createClient, listAccounts, getAct
       running = false;
       closed = true;
       latest = null;
+      latestModels = null;
       retryAfterAuth = false;
       clearInterval(poll);
       clearTimeout(afterTurnTimer);

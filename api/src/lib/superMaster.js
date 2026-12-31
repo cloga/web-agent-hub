@@ -1,6 +1,7 @@
 'use strict';
 
 const { sanitizeId } = require('./protocol');
+const { resolveEffectiveHostModel } = require('./modelPolicy');
 const { normalizeA2aAnswer } = require('./a2aPayload');
 const { createHostLoadComparator, isHostExecutionHealthy } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
@@ -390,26 +391,7 @@ function normalizeCapabilityPacks(rawList) {
 }
 
 function resolveSuperMasterEffectiveModel(preferredModel, hostRecord = null) {
-  const pref = String(preferredModel || '').trim().slice(0, 100);
-  if (!pref) {
-    return { preferredModel: '', effectiveModel: '', fallback: false, reason: '' };
-  }
-  const rawModels = hostRecord && Array.isArray(hostRecord.models) ? hostRecord.models : [];
-  const supported = rawModels
-    .map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()))
-    .filter(Boolean);
-  if (supported.length === 0) {
-    return { preferredModel: pref, effectiveModel: pref, fallback: false, reason: '' };
-  }
-  if (supported.includes(pref)) {
-    return { preferredModel: pref, effectiveModel: pref, fallback: false, reason: '' };
-  }
-  return {
-    preferredModel: pref,
-    effectiveModel: '',
-    fallback: true,
-    reason: `当前承载宿主不支持首选模型「${pref}」，已自动降级为宿主默认模型（原偏好已保留，切回支持节点后自动恢复）。`,
-  };
+  return resolveEffectiveHostModel(preferredModel, hostRecord, { emptyCatalogPolicy: 'fail_open' });
 }
 
 function createDefaultSuperMasterPolicy(updatedAt = '') {

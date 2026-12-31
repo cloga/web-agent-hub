@@ -1044,3 +1044,22 @@ test('dispatchTurn rollback re-arms draft Pure Relay and suppresses localStorage
   assert.equal(alerts.length, 1);
 });
 
+test('CloudAgentSelectors SSOT strips auto case-insensitively, resolves host defaultModel, and reads chatPreferences.model (#1461)', () => {
+  const host = {
+    defaultModel: 'gpt-6.3-astra',
+    models: ['auto', 'AUTO', 'gpt-6.3-astra', { id: 'github-copilot/gpt-6.2-sol', label: 'GPT 6.2' }],
+  };
+  assert.deepEqual(ui.extractHostModelIds(host), ['gpt-6.3-astra', 'github-copilot/gpt-6.2-sol']);
+  assert.equal(ui.resolveHostDefaultModel(host), 'gpt-6.3-astra');
+  assert.equal(ui.resolveHostDefaultModel({ defaultModel: 'auto', models: ['auto', 'gpt-6.2-sol'] }), '');
+  assert.deepEqual(ui.readSessionModelPreference({
+    preferredModel: 'legacy-model',
+    chatPreferences: { model: { revision: 2, value: { mode: 'pinned', id: 'gemini-4-neon' } } },
+  }), { mode: 'pinned', id: 'gemini-4-neon' });
+  assert.deepEqual(ui.readSessionModelPreference({
+    preferredModel: 'legacy-model',
+    chatPreferences: { model: { revision: 3, value: { mode: 'automatic' } } },
+  }), { mode: 'automatic', id: '' });
+});
+
+

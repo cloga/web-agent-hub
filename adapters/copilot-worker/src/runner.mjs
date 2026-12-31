@@ -63,7 +63,7 @@ import {
   READONLY_EXCLUDED_TOOLS,
   toolPolicyPrompt,
 } from '../../shared/policy.mjs';
-import { normalizeModelId } from './models.mjs';
+import { normalizeModelId, serializeModelList } from './models.mjs';
 import { buildCopilotClientOptions, loadCopilotSdk, resolveEffectiveCopilotBin } from './sdkLoader.mjs';
 import { createCopilotQuotaCollector, readCopilotUsageEvent } from './copilotQuota.mjs';
 import { createTurnRuntimeMetrics } from '../../shared/bridge/telemetry.mjs';
@@ -1300,6 +1300,7 @@ export function createCopilotRunner({
     systemPrompt = '',
     attachments,
     model,
+    useHostDefaultModel = false,
     workspaceDir,
     azureConfigDir,
     githubConfigDir,
@@ -1313,7 +1314,7 @@ export function createCopilotRunner({
     onActivity,
     onRuntimeTurnStart,
   }) {
-    const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir })];
+    const args = ['--acp', ...buildBaseCopilotArgs({ model: model || defaultModel || (useHostDefaultModel === true ? 'auto' : ''), disableBuiltinMcps, configDir })];
     const childEnv = (azureConfigDir || githubConfigDir || process.platform === 'win32')
       ? taskEnvironment({ azureConfigDir, githubConfigDir })
       : undefined;
@@ -1639,6 +1640,7 @@ export function createCopilotRunner({
     prompt,
     systemPrompt = '',
     model,
+    useHostDefaultModel = false,
     executionMode,
     autoApprove = false,
     fleetMode = false,
@@ -1678,7 +1680,7 @@ export function createCopilotRunner({
       '--silent',
       '--no-color',
       '--no-ask-user',
-      ...buildBaseCopilotArgs({ model: model || defaultModel, disableBuiltinMcps, configDir }),
+      ...buildBaseCopilotArgs({ model: model || defaultModel || (useHostDefaultModel === true ? 'auto' : ''), disableBuiltinMcps, configDir }),
     ];
     if (cliAutopilot) args.push('--autopilot', '--max-autopilot-continues', String(safeAutopilotMaxContinues), '--allow-all-tools');
     if (cliFleet) args.push('--fleet');
@@ -2295,10 +2297,12 @@ export function createCopilotRunner({
           ctx.onToolInvocation?.();
           if (isHubImageTool(spec.name)) {
             let imageInputSupported;
-            if (typeof client.listModels === 'function' && model && model !== 'auto') {
+            if (typeof client.listModels === 'function' && safeModel && safeModel !== 'auto') {
               try {
                 const models = await withBoundedTimeout(client.listModels(), 3000, 'Image capability lookup timed out');
-                const exact = models.find((info) => info.id === model);
+                const serialized = serializeModelList(models, { limit: 50, fallbackToDefault: false });
+                if (serialized.length > 0) turnObservedLiveModels = { models: serialized, modelsSource: 'live', fetchedAt: new Date().toISOString() };
+                const exact = Array.isArray(models) ? models.find((info) => info && info.id === safeModel) : null;
                 if (typeof exact?.capabilities?.supports?.vision === 'boolean') imageInputSupported = exact.capabilities.supports.vision;
               } catch (err) {
                 logger.warn(`[copilot-worker] image capability lookup failed: ${err?.message || err}`);
@@ -3372,6 +3376,7 @@ export function createCopilotRunner({
     if (sid) await turnPool.detachSession(sid).catch(() => {});
   };
   const activeWorkflowRuns = new Map();
+  let turnObservedLiveModels = null;
 
   return {
     askAttemptEvidence: true,
@@ -3379,6 +3384,15 @@ export function createCopilotRunner({
       if (engine !== 'sdk') return;
       quotaSdk = mod;
       quota.start();
+    },
+    getLiveModels: () => quota.getModelsSnapshot() || turnObservedLiveModels,
+    getDefaultModel: () => {
+      try {
+        const clean = normalizeModelId(defaultModel);
+        return clean && clean.toLowerCase() !== 'auto' ? clean : '';
+      } catch {
+        return '';
+      }
     },
     getCopilotQuota: () => {
       syncHostCliAccountChange();
@@ -3438,6 +3452,7 @@ export function createCopilotRunner({
       return mcpController.disposeAll();
     },
     async invalidateAuthCache() {
+      turnObservedLiveModels = null;
       quota.invalidateAuth();
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),

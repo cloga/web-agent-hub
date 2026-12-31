@@ -718,9 +718,9 @@ function fitHostRecordToBudget(record, maxChars = MAX_HOST_PAYLOAD_CHARS) {
   }
 
   // Pass 3: trim models / workspaces / scheduledTasks / mcpServers lists if still over budget
-  while (next.models.length > 0 && JSON.stringify(next).length > maxChars) {
-    next.models.pop();
-  }
+  let trimmedModels = false;
+  while (next.models.length > 0 && JSON.stringify(next).length > maxChars) { next.models.pop(); trimmedModels = true; }
+  if (trimmedModels) { next.modelsTruncated = true; if (next.modelsSource === 'live') next.modelsSource = 'fallback'; }
   while (next.workspaces.length > 0 && JSON.stringify(next).length > maxChars) {
     next.workspaces.pop();
   }

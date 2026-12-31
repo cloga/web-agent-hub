@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { roomSweepSignal } = require('./roomSweepDeadline');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { formatArtifactWakeHint } = require('./workOrderResultArtifact');
+const { resolveSessionModel } = require('./modelPolicy');
 const {
   authenticateHostRequestAsync,
   canMemberAccessAgentNode,
@@ -26,7 +27,6 @@ const {
   evaluateStrictVerificationGate,
   normalizeEscalationMeta,
   normalizeSuperMasterPolicy,
-  resolveSuperMasterEffectiveModel,
   resolveSuperMasterTurnEffort,
   readInternalDesignReview,
   canUseBoundedPivot,
@@ -910,13 +910,13 @@ function createSuperMasterVerificationHandlers({
     });
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
-    const smModelRes = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', smHostMap.get(smSession.hostId) || null);
+    const smModelRes = resolveSessionModel({ session: smSession, host: smHostMap.get(smSession.hostId) || null });
     const envelope = buildEnvelope(
       EVENT_TYPES.TURN_START,
       {
         prompt: triggerPrompt,
         attachments: [],
-        ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}),
+        ...(smModelRes.effectiveModel ? { model: smModelRes.effectiveModel } : {}), ...(smModelRes.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
         ...require('./chatPreferences').contextTierPayloadForSession(smSession, smHostMap, smNodeMap),
         executionMode: smRestrictedEdit ? 'readonly' : 'autopilot',
         deliveryMode: 'queue',

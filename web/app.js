@@ -2100,8 +2100,8 @@
       try { saved = localStorage.getItem(`web_agent_hub_model:${host.hostId}`) || ''; } catch {}
     }
     saved = String(saved || '').trim();
-    if (!saved) return '';
-    const models = Array.isArray(host.models) ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean) : [];
+    if (!saved || saved.toLowerCase() === 'auto') return '';
+    const models = globalThis.CloudAgentSelectors ? globalThis.CloudAgentSelectors.extractHostModelIds(host) : [];
     if (models.length > 0 && !models.includes(saved)) return '';
     return saved;
   }
@@ -12309,12 +12309,8 @@
     for (const pid of checkedIds) {
       const hostId = getDraftParticipantHostId(pid);
       const host = getHostInfo(hostId);
-      const rawModels = (host && Array.isArray(host.models))
-        ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean)
-        : [];
-      if (rawModels.length === 0) continue;
-      const concreteModels = rawModels.filter((m) => m.toLowerCase() !== 'auto');
-      const basePool = concreteModels.length > 0 ? concreteModels : rawModels;
+      const basePool = globalThis.CloudAgentSelectors ? globalThis.CloudAgentSelectors.extractHostModelIds(host) : [];
+      if (basePool.length === 0) continue;
       const unused = basePool.filter((m) => !usedModels.has(m));
       const pool = unused.length > 0 ? unused : basePool;
       const picked = pool[Math.floor(Math.random() * pool.length)];

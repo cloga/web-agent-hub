@@ -3,6 +3,7 @@ const { compareHostCapacity, normalizeHostCapacity, isHostExecutionHealthy } = r
 
 const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
+const { extractHostModelIds, sanitizeModelId } = require('./modelPolicy');
 
 const GAME_TYPES = Object.freeze({
   UNDERCOVER: 'undercover',
@@ -115,23 +116,9 @@ function formatSeatLabel(seat) {
 }
 
 function extractAgentModels(agent) {
-  if (!agent) return [];
-  const rawList = Array.isArray(agent.availableModels) && agent.availableModels.length > 0
-    ? agent.availableModels
-    : (Array.isArray(agent.models) && agent.models.length > 0 ? agent.models : []);
-  const seen = new Set();
-  const out = [];
-  for (const item of rawList) {
-    const id = String(item && typeof item === 'object' ? (item.id || item.name || '') : (item || '')).trim().slice(0, 80);
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  const def = String(agent.defaultModel || '').trim().slice(0, 80);
-  if (def && !seen.has(def)) {
-    out.unshift(def);
-  }
+  const out = extractHostModelIds(agent, { includeAvailableModels: true, excludeAuto: true, maxLength: 80 });
+  const def = sanitizeModelId(agent?.defaultModel, { maxLength: 80, rejectAuto: true });
+  if (def && !out.includes(def)) out.unshift(def);
   return out;
 }
 

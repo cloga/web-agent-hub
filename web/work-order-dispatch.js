@@ -319,17 +319,16 @@
         modelSelect.dataset.hostId = h.hostId;
         modelSelect.setAttribute('aria-label', `${h.displayName || h.hostId} 执行模型`);
 
-        const availableModels = Array.isArray(h.models)
-          ? h.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean)
-          : [];
-        const fallbackDefaultModel = h.defaultModel || availableModels[0] || '';
+        const selectors = globalThis.CloudAgentSelectors;
+        const availableModels = selectors ? selectors.extractHostModelIds(h) : [];
+        const fallbackDefaultModel = selectors ? selectors.resolveHostDefaultModel(h) : '';
         const defaultOpt = document.createElement('option');
         defaultOpt.value = '';
         defaultOpt.textContent = fallbackDefaultModel ? `默认模型（${fallbackDefaultModel}）` : '默认模型';
         modelSelect.appendChild(defaultOpt);
 
         const optionSet = new Set(availableModels);
-        if (pCfg.model && !optionSet.has(pCfg.model)) {
+        if (pCfg.model && pCfg.model.toLowerCase() !== 'auto' && !optionSet.has(pCfg.model)) {
           optionSet.add(pCfg.model);
         }
         for (const mName of optionSet) {

@@ -110,7 +110,11 @@ export const superMasterMethods = {
       ...(explicitApproval ? { explicitApproval: true } : {}),
       ...(superMasterSessionId ? { superMasterSessionId: String(superMasterSessionId).trim() } : {}),
       ...(projectCoordinatorSessionId ? { projectCoordinatorSessionId } : {}),
-      ...(modelOverride ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } } : {}),
+      ...(modelOverride
+        ? (String(targetHostId || '').trim()
+          ? { modelOverrides: { [String(targetHostId || '').trim()]: String(modelOverride).trim() } }
+          : { modelOverride: String(modelOverride).trim() })
+        : {}),
       ...(reasoningEffort ? { reasoningEffort: String(reasoningEffort).trim().toLowerCase() } : {}),
       ...(idempotencyKey ? { idempotencyKey: String(idempotencyKey).trim() } : {}),
       ...(independentTask === true ? { independentTask: true } : {}),

@@ -181,7 +181,7 @@
 
   const selectors = globalScope.CloudAgentSelectors
     || (typeof require === 'function' ? require('./cloud-agent-selectors.js') : null);
-  const { normalizeHostModels, filterModelsForSubMode, partitionHostModels } = selectors;
+  const { normalizeHostModels, extractHostModelIds, resolveHostDefaultModel, readSessionModelPreference, filterModelsForSubMode, partitionHostModels } = selectors;
 
   function populateSubModeSelect(selectEl, opts = {}) {
     return selectors.populateSubModeSelect(selectEl, { ...opts, resolveHostCapabilities });
@@ -786,7 +786,7 @@
   const exported = {
     ADAPTER_SLUG_RE, RELAY_ATTACH_TITLE, RELAY_IMAGE_ATTACH_TITLE, RELAY_IMAGE_ATTACH_ARIA, RELAY_IMAGE_ACCEPT, RELAY_BADGE_TITLE, sanitizeSafeHttpUrl,
     resolveHostCapabilities, formatAdapterLabel, createAdapterIconSvg,
-    normalizeHostModels, filterModelsForSubMode, partitionHostModels, populateSubModeSelect, populateModelSelect,
+    normalizeHostModels, extractHostModelIds, resolveHostDefaultModel, readSessionModelPreference, filterModelsForSubMode, partitionHostModels, populateSubModeSelect, populateModelSelect,
     renderCitationsList, renderExternalArtifacts, appendMessageRichMetadata,
     createRelaySessionStore, syncCapabilityControls,
     bindAdminAdapterControls, readAdminAdapterPayload, mountAdminEditAction,

@@ -1,5 +1,7 @@
 'use strict';
 
+const { readSessionConfiguredModel } = require('./modelPolicy');
+
 const DEFAULT_THRESHOLD_RATIO = 0.8;
 const STACKCHAN_THRESHOLD_RATIO = 0.6;
 const MAX_REARM_GROWTH_TOKENS = 50_000;
@@ -23,6 +25,8 @@ function matchFamilySegment(segment) {
   if (/\bdeepseek\b|deepseek[-_.\s]/i.test(segment)) return 'deepseek';
   if (/\bqwen\b|qwen[-_.\s\d]|\bqwq\b|qwq[-_.\s\d]/i.test(segment)) return 'qwen';
   if (/\bglm\b|glm[-_.\s\d]|chatglm/i.test(segment)) return 'glm';
+  if (/\bgrok\b|grok[-_.\s\d]/i.test(segment)) return 'grok';
+  if (/\bmai[-_.\s]?code\b/i.test(segment)) return 'mai-code';
   if (/\bgpt\b|gpt[-_.\s\d]|\bchatgpt\b|\bcodex\b|(?:^|[-_./:\s])o[134](?:$|[-_.\s])/i.test(segment)) return 'openai';
   return '';
 }
@@ -310,7 +314,7 @@ function extractSessionCompactionContext(session, messages = [], options = {}) {
       ? merged.thresholdRatio
       : options?.defaultThresholdRatio,
     prevModel: merged.prevModel || lastAssistantModel || '',
-    nextModel: merged.nextModel || session?.preferredModel || lastAssistantModel || '',
+    nextModel: merged.nextModel || readSessionConfiguredModel(session).model || lastAssistantModel || '',
     thrashPhase: merged.thrashPhase,
     thrashSuspendedAtTokens: merged.thrashSuspendedAtTokens,
   };

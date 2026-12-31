@@ -12,6 +12,7 @@ const { postSuperMasterNotice, sanitizeCarriedQueueTurns } = require('./superMas
 const { buildEnvelope, EVENT_TYPES, hostGroup } = require('./protocol');
 const { sendToGroup } = require('./webPubSub');
 const { isInternalWorkOrder } = require('./workOrderInbox');
+const { matchHostModel } = require('./modelPolicy');
 
 function projectLeadConflict() {
   return projectError(409, 'PROJECT_SESSION_UNAVAILABLE', 'Open the current Project Lead chat before continuing.');
@@ -41,7 +42,8 @@ function noHost() {
 }
 
 function compatibleProjectModel(host, model) {
-  return model && Array.isArray(host?.models) && host.models.some((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()) === model) ? model : '';
+  const res = matchHostModel(host, model, { emptyCatalogPolicy: 'fail_closed' });
+  return res.matched ? res.modelId : '';
 }
 
 function projectLeadTurnBody(body, current, target, hostMap) {

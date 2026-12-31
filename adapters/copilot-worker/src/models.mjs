@@ -36,9 +36,9 @@ export function normalizeModelId(raw) {
   return cleaned;
 }
 
-export function serializeModelList(models, { limit = 40 } = {}) {
+export function serializeModelList(models, { limit = 40, fallbackToDefault = true } = {}) {
   if (!Array.isArray(models) || models.length === 0) {
-    return [...DEFAULT_COPILOT_MODELS];
+    return fallbackToDefault ? [...DEFAULT_COPILOT_MODELS] : [];
   }
   const out = [];
   const seen = new Set();
@@ -54,5 +54,5 @@ export function serializeModelList(models, { limit = 40 } = {}) {
     out.push(id);
     if (out.length >= limit) break;
   }
-  return out.length > 0 ? out : [...DEFAULT_COPILOT_MODELS];
+  return out.length > 0 ? out : (fallbackToDefault ? [...DEFAULT_COPILOT_MODELS] : []);
 }

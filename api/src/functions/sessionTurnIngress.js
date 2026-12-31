@@ -113,6 +113,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       prompt: body.prompt,
       ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
       ...(model ? { model } : {}),
+      ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...(contextTier ? { contextTier } : {}),
       ...turnOptions,
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),

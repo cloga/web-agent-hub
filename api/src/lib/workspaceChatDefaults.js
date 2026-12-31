@@ -7,6 +7,7 @@ const {
   isPreferenceValue,
 } = require('./chatPreferences');
 const { isPlainObject } = require('./pageContext');
+const { extractHostModelIds } = require('./modelPolicy');
 
 const PREFERENCE_FIELDS = Object.freeze(['model', 'reasoning', 'contextTier']);
 const MAX_DEFAULT_ENTRIES = 120;
@@ -50,19 +51,7 @@ function isDirectChatDefaultValue(field, value) {
 }
 
 function collectSupportedHostModels(hostRecord) {
-  const ids = new Set();
-  const add = (list) => {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      const id = typeof item === 'string' ? item.trim() : String(item?.id || item?.name || '').trim();
-      if (id) ids.add(id);
-    }
-  };
-  add(hostRecord?.models);
-  if (Array.isArray(hostRecord?.subModes)) {
-    for (const sub of hostRecord.subModes) add(sub?.models);
-  }
-  return ids;
+  return new Set(extractHostModelIds(hostRecord));
 }
 
 function isCompatibleInheritedValue(field, value, { adapterType, supportedModels }) {

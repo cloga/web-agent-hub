@@ -173,7 +173,7 @@ async function prepareFailoverOutbox(store, next, target, member, nodeMap, histo
   const { envelope, prompt, pageContext, explicitModel } = failedTurn;
   const { turnId } = envelope;
   const context = await prepareSuperMasterHandover(store, next, member, nodeMap, history, { phase: envelope.payload.handoverPhase });
-  const { effectiveModel, useHostDefaultModel } = resolveSessionModelPreference({ session: next, host: target, bodyModel: explicitModel });
+  const { effectiveModel, useHostDefaultModel } = resolveSessionModelPreference({ session: next, host: target, bodyModel: explicitModel, validateExplicit: true });
   const replacement = { ...envelope, hostId, payload: {
     ...envelope.payload, ...superMasterRunnerPayload(next),
     workspacePath: next.workspacePath || undefined,
