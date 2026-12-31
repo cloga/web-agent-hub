@@ -5,6 +5,7 @@ import {
   buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences, stripAlreadySpokenPrefix, computeStreamingFinalTail,
 } from './spokenFilter.mjs';
 import { isPotentialControlPrefix, parseAgentReplyDirective } from './turnTrace.mjs';
+import { BACKGROUND_HANDOFF_PHRASE } from './backgroundTurnWatcher.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
@@ -645,7 +646,7 @@ export async function runStreamingTurnReply({
   hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
   speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
   downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics,
-  telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, logger, agentDispatchAt = Date.now(),
+  telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
 }) {
   let firstRawDeltaAt = null;
   let observedToolCount = 0;
@@ -737,15 +738,24 @@ export async function runStreamingTurnReply({
   if (reply.status !== 'completed' || !reply.content) {
     const alreadySpoke = streamingSpeaker.hasStreamed();
     await streamingSpeaker.abort();
+    const handedOff = reply.status === 'timeout' && !alreadySpoke && typeof onBackgroundTimeout === 'function'
+      ? Boolean(onBackgroundTimeout({ sessionId, turnId, deviceId: device?.id || '', reply }))
+      : false;
     if (!alreadySpoke) {
       if (ensureBeforeFirstSpeech) await ensureBeforeFirstSpeech();
       if (!signal?.aborted) {
-        await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+        if (handedOff) {
+          stage?.updateSubtitle?.({ author: 'StackChan', text: BACKGROUND_HANDOFF_PHRASE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
+          await speakToDevice(device, BACKGROUND_HANDOFF_PHRASE, { emotion: 'neutral', signal });
+        } else {
+          await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+        }
       }
     }
     return {
       reply,
       completed: false,
+      ...(handedOff ? { backgrounded: true } : {}),
       metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
     };
   }

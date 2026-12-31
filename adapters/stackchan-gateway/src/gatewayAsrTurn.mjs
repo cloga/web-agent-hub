@@ -50,7 +50,7 @@ export function createGatewayAsrTurnHandler({
   getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider,
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
   speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler = null, e2eTelemetry = null, recordGatewayE2eTurn = null,
-  thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
+  thinkingCue = null, networkAlert = null, backgroundTurnWatcher = null, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch,
   werewolf, unbindWerewolf, homework = null, musicPlayer = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
@@ -723,6 +723,7 @@ export function createGatewayAsrTurnHandler({
           cueHandle?.triggerToolCue?.(ev);
           thinkingProgress?.onToolEvent?.(ev);
         },
+        onBackgroundTimeout: ({ sessionId: sid, turnId: tid, deviceId: did }) => backgroundTurnWatcher?.track?.({ deviceId: did, sessionId: sid, turnId: tid, transcript }),
         logger, agentDispatchAt,
       });
       if (continuationTriggered || abortController.signal.aborted) { logTrace(continuationTriggered ? 'continuation_merged' : 'aborted', continuationTriggered ? 'continuation_merge' : 'aborted'); return; }
