@@ -53,6 +53,9 @@ test('timeout/abort release a lease without stopping a stage-owned stream; singl
   assert.deepEqual(await samplePhotoFrames({ ...h, sourceMode: 'single', maxFrames: 1 }), []);
   assert.deepEqual(h.controls, []);
   const abort = new AbortController();
+  const cancelled = AbortSignal.abort();
+  assert.deepEqual(await samplePhotoFrames({ ...h, signal: cancelled }), []);
+  assert.deepEqual(h.controls, []);
   const pending = samplePhotoFrames({ ...h, signal: abort.signal });
   abort.abort();
   assert.deepEqual(await pending, []);

@@ -9,6 +9,11 @@ const IMAGE_TYPES = {
   '.webp': 'image/webp', '.gif': 'image/gif',
 };
 
+function isInside(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
 function sniffImage(data) {
   if (data.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
   if (data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
@@ -28,16 +33,16 @@ export async function readToolImageFiles(result, workspaceDir, {
   if (paths.length > 3) throw new Error('Image output supports at most 3 images.');
   const workspace = await fs.realpath(workspaceDir);
   const root = path.join(workspace, '.hub-uploads');
-  if (await fs.realpath(root) !== root) throw new Error('Image upload root must not be a symlink.');
+  if (path.relative(root, await fs.realpath(root)) !== '') throw new Error('Image upload root must not be a symlink.');
   const images = [];
   let totalBytes = 0;
   for (const candidate of paths) {
     if (typeof candidate !== 'string' || !candidate || candidate.includes('\0')
       || candidate.split(/[\\/]/).includes('..')) throw new Error('Invalid image path or path traversal.');
     const target = path.resolve(workspace, candidate);
-    if (!target.startsWith(root + path.sep)) throw new Error('Image path escapes session uploads.');
+    if (!isInside(root, target)) throw new Error('Image path escapes session uploads.');
     const real = await fs.realpath(target);
-    if (!real.startsWith(root + path.sep)) throw new Error('Image symlink escapes session uploads.');
+    if (!isInside(root, real)) throw new Error('Image symlink escapes session uploads.');
     const mediaType = IMAGE_TYPES[path.extname(real).toLowerCase()];
     if (!mediaType) throw new Error('Unsupported image file extension.');
     const file = await fs.open(real, constants.O_RDONLY | constants.O_NOFOLLOW);

@@ -1,6 +1,7 @@
 export async function samplePhotoFrames({
   visionBuffer, silentCamera, cameraStream, device, deviceId = '', maxFrames, sourceMode, timeoutMs, signal,
 }) {
+  if (signal?.aborted) return [];
   const state = cameraStream.getState();
   const recentStream = state.active && state.streaming && Date.now() - Date.parse(state.lastFrameAt) <= 3000;
   if (sourceMode !== 'stream_sample' && maxFrames === 1 && !(sourceMode === 'auto' && recentStream)) return [];
