@@ -1558,13 +1558,13 @@ test('inactivity VAD runs parallel WS probeAlive: aborts dead half-open turns cl
     await new Promise((r) => setTimeout(r, 20));
   }
   assert.equal(gateway.getStatus().connectedDevices.length, 0, 'dead half-open socket must be closed by liveness probe');
-  assert.equal(deadDev.pingPayloads.length, 2, 'the dead link must exhaust both attempts');
+  assert.equal(deadDev.pingPayloads.length, 3, 'the dead link must exhaust all three attempts');
   assert.equal(gateway.getDiagnostics().hardwareHealth.lastDisconnect.reason, 'Liveness probe timeout');
   assert.equal(hubTurns.length, 0, 'dead socket must NOT dispatch Hub turn');
   assert.equal(ttsCalls.length, 0, 'dead socket must NOT blind-synthesize TTS');
   assert.equal(gateway.getStatus().telemetry.sttErrors, 0);
   assert.match(probeWarnings.find((msg) => msg.includes('Aborting inactivity turn')) ?? '',
-    /lastRxAgeMs=\d+ lastPongAgeMs=- probeTimeoutMs=400 probeAttempts=2/);
+    /lastRxAgeMs=\d+ lastPongAgeMs=- probeTimeoutMs=400 probeAttempts=3/);
 
   // Case B: Dead half-open socket when STT throws -> must still await probe and skip error TTS / sttErrors
   failStt = true;
