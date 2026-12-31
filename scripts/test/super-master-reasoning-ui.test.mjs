@@ -212,6 +212,8 @@ test('Super Master timeline handoff and archived phases work on desktop and mobi
       if (width === 1440) {
         await revisit.click();
         await bar.waitFor();
+        const gamesToggle = page.locator('[data-sidebar-disclosure="games"]');
+        if (await gamesToggle.getAttribute('aria-expanded') === 'false') await gamesToggle.click();
         await page.locator('.game-room-nav-section .game-entity-main').first().click();
         await bar.waitFor({ state: 'hidden' });
       }

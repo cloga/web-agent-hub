@@ -86,16 +86,17 @@
     let lastFocused = null;
     let keydownBound = false;
 
+    const shell = opts.workspaceShell || root?.HubWorkspaceShell || null;
+
     const getEls = () => (doc ? {
       appView: doc.getElementById('app-view'),
       entryBtn: doc.getElementById('integrations-entry-btn'),
       entryDot: doc.getElementById('integrations-entry-dot'),
-      backdrop: doc.getElementById('integrations-modal-backdrop'),
-      modal: doc.getElementById('integrations-modal'),
-      subtitle: doc.getElementById('integrations-modal-subtitle'),
+      view: doc.getElementById('integrations-view'),
+      subtitle: doc.getElementById('integrations-view-subtitle'),
       refreshBtn: doc.getElementById('integrations-refresh-btn'),
       closeBtn: doc.getElementById('integrations-close-btn'),
-      body: doc.getElementById('integrations-modal-body'),
+      body: doc.getElementById('integrations-view-body'),
     } : {});
 
     function stopQrPolling() {
@@ -641,9 +642,16 @@
     }
 
     function render() {
-      const { backdrop, subtitle, refreshBtn, body } = getEls();
-      if (!backdrop || !body) return;
-      backdrop.classList.toggle('hidden', !state.open);
+      const { view, entryBtn, subtitle, refreshBtn, body } = getEls();
+      if (entryBtn) {
+        if (state.open) entryBtn.setAttribute('aria-current', 'true');
+        else entryBtn.removeAttribute?.('aria-current');
+      }
+      if (!view || !body) return;
+      if (!shell) {
+        view.classList.toggle('hidden', !state.open);
+        view.classList.toggle('is-active', state.open);
+      }
       if (refreshBtn) refreshBtn.disabled = state.loading;
       if (subtitle) {
         const dev = state.targetDevice;
@@ -667,61 +675,48 @@
       body.replaceChildren(...nodes);
     }
 
-    function onKeyDown(e) {
-      if (e.key === 'Escape' && state.open) {
-        e.preventDefault();
-        close();
-      }
-    }
+    const isEditingField = () => Boolean(
+      doc?.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(doc.activeElement.tagName || ''),
+    );
+
+    function onKeyDown(e) { if (e.key === 'Escape' && state.open && !isEditingField()) { e.preventDefault(); close(); } }
 
     function open() {
       closeMobileSidebarIfOpen();
       if (doc) lastFocused = doc.activeElement || null;
       state.open = true;
       setFeedback('info', '');
+      shell?.activatePane?.('integrations');
       render();
-      if (doc && !keydownBound) {
-        doc.addEventListener('keydown', onKeyDown);
-        keydownBound = true;
-      }
-      const { closeBtn } = getEls();
-      if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
+      if (doc && !keydownBound) { doc.addEventListener('keydown', onKeyDown); keydownBound = true; }
       void refresh();
     }
 
-    function close() {
-      if (!state.open && qrTimer === null) return;
+    function close(closeOpts = {}) {
+      const fromShell = Boolean(closeOpts?.fromShell);
+      if (!state.open && qrTimer === null) { if (!fromShell) shell?.closeToChat?.('integrations'); return; }
       state.open = false;
       clearQrState();
-      if (activeAbort) {
-        activeAbort.abort();
-        activeAbort = null;
-      }
-      if (doc && keydownBound) {
-        doc.removeEventListener('keydown', onKeyDown);
-        keydownBound = false;
-      }
+      if (activeAbort) { activeAbort.abort(); activeAbort = null; }
+      if (doc && keydownBound) { doc.removeEventListener('keydown', onKeyDown); keydownBound = false; }
+      if (!fromShell) shell?.closeToChat?.('integrations');
       render();
-      if (lastFocused && typeof lastFocused.focus === 'function') {
-        lastFocused.focus();
-      }
+      if (!fromShell && lastFocused && typeof lastFocused.focus === 'function') lastFocused.focus();
       lastFocused = null;
     }
 
     function init() {
-      const { entryBtn, backdrop, refreshBtn, closeBtn } = getEls();
+      const { entryBtn, view, refreshBtn, closeBtn } = getEls();
+      shell?.registerPane?.('integrations', { element: view, elementId: 'integrations-view', onDeactivate: () => close({ fromShell: true }) });
       if (entryBtn) entryBtn.addEventListener('click', () => open());
       if (refreshBtn) refreshBtn.addEventListener('click', () => { void refresh(); });
       if (closeBtn) closeBtn.addEventListener('click', () => close());
-      if (backdrop) backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
       const pollStatusIfVisible = () => {
         const { appView } = getEls();
         if ((appView && appView.classList.contains('hidden')) || doc?.visibilityState === 'hidden') return;
         void fetchDevices();
       };
-      if (doc && typeof doc.addEventListener === 'function') {
-        doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') pollStatusIfVisible(); });
-      }
+      if (doc && typeof doc.addEventListener === 'function') doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') pollStatusIfVisible(); });
       if (statusTimer === null) statusTimer = setIntervalFn(pollStatusIfVisible, STATUS_POLL_INTERVAL_MS);
       pollStatusIfVisible();
     }
@@ -750,6 +745,7 @@
       logoutNetease, toggleSmartHomeDevice, runMusicAction,
       playMusicAssistant: (query, playerId) => (musicAssistantCtrl ? musicAssistantCtrl.play(query, playerId) : Promise.resolve()),
       controlMusicAssistant: (action, playerId) => (musicAssistantCtrl ? musicAssistantCtrl.control(action, playerId) : Promise.resolve()),
+      isWorkspaceOpen: () => state.open,
       getState: () => state,
       hasActiveQrTimer: () => qrTimer !== null,
     };
@@ -764,7 +760,11 @@
         if (!document.getElementById('integrations-entry-btn')) return;
         const controller = createIntegrationsController();
         Object.assign(root.IntegrationsUi, {
-          controller, open: () => controller.open(), close: () => controller.close(), refresh: () => controller.refresh(),
+          controller,
+          open: () => controller.open(),
+          close: (...a) => controller.close(...a),
+          refresh: () => controller.refresh(),
+          isWorkspaceOpen: () => controller.isWorkspaceOpen(),
         });
         controller.init();
       };

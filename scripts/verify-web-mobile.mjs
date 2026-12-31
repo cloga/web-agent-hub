@@ -485,12 +485,12 @@ if (!staticOnly) {
       const { state, renderSessions, findActiveSessionLocation } = layoutFixture;
       const check = (condition, message) => { if (!condition) throw new Error(message); };
       const count = (selector) => document.querySelectorAll(selector).length;
-      const resetFolds = () => {
+      const resetFolds = (expandedSection = 'machines') => {
         state.collapsedMachines.clear();
         state.collapsedAgents.clear();
-        state.machinesSectionCollapsed = false;
-        state.roomsCollapsed = false;
-        state.gameRoomsCollapsed = false;
+        state.machinesSectionCollapsed = expandedSection !== 'machines';
+        state.roomsCollapsed = expandedSection !== 'rooms';
+        state.gameRoomsCollapsed = expandedSection !== 'games';
         state.workspaceExpandPref = { 'host-0:repo': true, 'host-0:__web_loose__': true };
       };
       state.sessions.push({
@@ -504,7 +504,7 @@ if (!staticOnly) {
           ['single', 'host-0-linked'], ['single', 'host-0-web'], ['single', 'host-0-loose'],
           ['game', 'sm'], ['game', 'room'], ['game', 'host-0-linked'], ['game', 'host-0-loose'],
         ]) {
-          resetFolds();
+          resetFolds(mode === 'room' ? 'rooms' : (mode === 'game' ? 'games' : 'machines'));
           state.activeSessionId = sessionId;
           state.selectedHostId = 'host-0';
           Object.assign(state.gameRoom, {
@@ -522,6 +522,7 @@ if (!staticOnly) {
           if (mode === 'game' || mode === 'super-master') {
             check(loc === null, label + ': no ordinary session location');
             // A collapsed workspace used to turn this click into revealActiveSession.
+            resetFolds('machines');
             state.workspaceExpandPref['host-0:repo'] = false;
             renderSessions();
             document.querySelector('.agent-toggle').click();
@@ -544,8 +545,8 @@ if (!staticOnly) {
         }
       }
       state.gameRoom.active = false;
-      resetFolds();
-      // Verify two-stage collapse button + collapsed ancestor highlight.
+      resetFolds('machines');
+      // Verify two-stage collapse button + single-expand accordion + collapsed ancestor highlight.
       state.activeSessionId = 'host-0-linked';
       state.selectedHostId = 'host-0';
       renderSessions();
@@ -566,14 +567,15 @@ if (!staticOnly) {
         'collapsed-active highlight: never sets .active on ancestors');
       check(foldBtn.dataset.foldMode === 'expand-all', 'two-stage fold: transitions to expand-all');
       foldBtn.click();
-      check(state.machinesSectionCollapsed === false && state.roomsCollapsed === false
+      check(state.machinesSectionCollapsed === false && state.roomsCollapsed === true && state.gameRoomsCollapsed === true
+        && count('.sidebar-section-title-wrap[aria-expanded="true"]') === 1
         && count('.has-collapsed-active') === 0,
-        'two-stage fold: 3rd click expands all and clears collapsed-active highlight');
+        'two-stage fold: 3rd click expands only active section under single-expand accordion and clears collapsed-active highlight');
       // Super Master skips collapse-others and goes straight to collapse-all.
       state.activeSessionId = 'sm';
       renderSessions();
       check(foldBtn.dataset.foldMode === 'collapse-all', 'two-stage fold: Super Master goes directly to collapse-all');
-      resetFolds();
+      resetFolds('machines');
     })()`);
     console.log('[verify-web-mobile] Sidebar active exclusivity: Super Master/game/room/single, both adapters, stale selections and fold clicks verified.');
     await verifyLiveTurnTimers(evaluate);
@@ -693,10 +695,12 @@ if (!staticOnly) {
     assert.equal(layout.offlineDivider, 'dashed', `${label}: disconnected agents remain visually separate.`);
     assert.equal(layout.noTopGuides, true, `${label}: first-level lists must not draw a vertical guide.`);
     assert.equal(layout.nestedGuides, true, `${label}: expanded nested groups must retain their vertical guides.`);
+    assert.equal(layout.singleExpandAccordion, true, `${label}: single-expand accordion must keep at most one top-level section expanded.`);
     assert.equal(layout.sidebarVisible, true, `${label}: measure an open, visible sidebar.`);
-    assert.equal(layout.leadingDisclosures, true, `${label}: foldable titles must begin with a chevron SVG.`);
+    assert.equal(layout.topTrailingDisclosures, true, `${label}: top-level section rows must place chevron on the trailing edge.`);
+    assert.equal(layout.leadingDisclosures, true, `${label}: nested tree toggles must begin with a chevron SVG.`);
     for (const coordinates of [layout.topIcons, layout.topLabels]) {
-      assert.equal(coordinates.length, 5, `${label}: all member-visible top-level entries must render.`);
+      assert.equal(coordinates.length, 6, `${label}: all member-visible top-level entries (Chief, sections, Integrations) must render.`);
       assert.ok(Math.max(...coordinates) - Math.min(...coordinates) <= 2, `${label}: top-level axes must align within 2px (${coordinates}).`);
     }
     assert.ok(layout.wsCounts.length >= 2, `${label}: measure both regular and Web chats workspace counts.`);

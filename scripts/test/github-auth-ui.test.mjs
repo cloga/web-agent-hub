@@ -2513,6 +2513,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           await page.locator('#menu-btn').click();
           await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
         }
+        const devToggle = page.locator('[data-sidebar-disclosure="devices"]');
+        if (await devToggle.getAttribute('aria-expanded') === 'false') await devToggle.click();
         const deviceRow = page.locator('.devices-section .sidebar-device-row[data-device-id="dell-7400"]');
         await deviceRow.waitFor({ state: 'visible' });
         assert.equal(await deviceRow.evaluate((el) => el.classList.contains('is-online')), true);
@@ -2880,6 +2882,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await devicesSec.waitFor({ state: 'visible' });
         const expectedLabel = await page.evaluate(() => (document.documentElement.lang === 'en' ? 'Devices' : '外设'));
         assert.equal(await devicesSec.locator('.sidebar-section-title').textContent(), expectedLabel);
+        const devicesToggle = devicesSec.locator('[data-sidebar-disclosure="devices"]');
+        if (await devicesToggle.getAttribute('aria-expanded') === 'false') await devicesToggle.click();
         await devicesSec.locator('.sidebar-device-type-group[data-device-type="stackchan"]').waitFor({ state: 'visible' });
         await devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]').waitFor({ state: 'visible' });
 
@@ -3088,6 +3092,8 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         };
         await openSidebarIfMobile();
 
+        const devicesDisc = page.locator('[data-sidebar-disclosure="devices"]');
+        if (await devicesDisc.getAttribute('aria-expanded') === 'false') await devicesDisc.click();
         const stackchanRow = page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-dell-7400"]');
         await stackchanRow.waitFor({ state: 'visible' });
         await stackchanRow.click();
@@ -3126,8 +3132,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           state.workspaceExpandPref['host-0:repo'] = true;
           renderSessions();
         });
+        await page.locator('[data-sidebar-disclosure="machines"]').click();
         assert.equal(await page.locator('.machines-section .tree-session-row.active').count(), 0);
         assert.equal(await page.locator('.machines-section [aria-current="true"]').count(), 0);
+        assert.equal(await page.locator('.devices-section.collapsed.has-collapsed-active .sidebar-active-dot').count(), 1);
+        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 0);
+
+        // Re-expanding Devices restores single aria-current on the bound device row
+        await devicesDisc.click();
         assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
         assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
 
@@ -3140,6 +3152,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
 
         // Selecting the concrete session row under Compute transfers selection ownership cleanly to Compute
+        await page.locator('[data-sidebar-disclosure="machines"]').click();
         const computeChatRow = page.locator('.machines-section .tree-session-row').filter({ hasText: 'UX probe chat' }).first();
         await computeChatRow.click();
         await openSidebarIfMobile();
@@ -3149,6 +3162,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await page.locator('#device-session-bar').isVisible(), true);
 
         // Clicking StackChan in Devices again while already on 'chat' reclaims focus in Devices
+        await devicesDisc.click();
         await stackchanRow.click();
         await openSidebarIfMobile();
         assert.equal(await stackchanRow.getAttribute('aria-current'), 'true');
@@ -3220,19 +3234,28 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         });
         await page.evaluate(() => window.DeviceControlUi.refresh());
         await openSidebarIfMobile();
+        const machinesDisc = page.locator('[data-sidebar-disclosure="machines"]');
+        if (await machinesDisc.getAttribute('aria-expanded') !== 'true') await machinesDisc.click();
         const looseToggle = page.locator('[data-sidebar-disclosure="workspace:host-0:__web_loose__"]');
         const repoToggle = page.locator('[data-sidebar-disclosure="workspace:host-0:repo"]');
         assert.equal(await repoToggle.getAttribute('aria-expanded'), 'true');
         assert.equal(await looseToggle.getAttribute('aria-expanded'), 'false');
+        const expandDevices = async () => {
+          const d = page.locator('[data-sidebar-disclosure="devices"]');
+          if (await d.getAttribute('aria-expanded') === 'false') await d.click();
+        };
+        await expandDevices();
         await page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-loose"]').click();
         await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'loose-chat');
         await openSidebarIfMobile();
+        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
+        await page.locator('[data-sidebar-disclosure="machines"]').click();
         assert.equal(await repoToggle.getAttribute('aria-expanded'), 'true', `${width}px default recent workspace must stay expanded`);
         assert.equal(await looseToggle.getAttribute('aria-expanded'), 'false', `${width}px Web chats must NOT auto-expand`);
         assert.equal(await page.locator('.machines-section .has-collapsed-active').count(), 0);
-        assert.equal(await page.locator('.session-list [aria-current="true"]').count(), 1);
 
         // Regression #3: topbar locate button on a room-bound device transfers focus to expanded Rooms section
+        await expandDevices();
         await page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-room"]').click();
         await page.waitForFunction(() => window.uxFixture.state.activeSessionId === 'room-1');
         await openSidebarIfMobile();
@@ -3255,7 +3278,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
           state.gameRoom.activeGameType = 'undercover';
           renderSessions();
         });
+        await page.locator('[data-sidebar-disclosure="games"]').click();
         assert.equal(await page.locator('.game-entity-main[aria-current="true"]').count(), 1);
+        await expandDevices();
         await page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-unbound"]').click();
         await page.locator('#device-workspace-view').waitFor({ state: 'visible' });
         await openSidebarIfMobile();
@@ -3301,6 +3326,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         });
         await openSidebarIfMobile();
         await page.locator('.project-section .project-list-item[aria-current="true"]').waitFor({ state: 'visible' });
+        await expandDevices();
         await page.locator('.devices-section .sidebar-device-row[data-device-id="stackchan-unbound"]').click();
         await page.locator('#device-workspace-view').waitFor({ state: 'visible' });
         await openSidebarIfMobile();

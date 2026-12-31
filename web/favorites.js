@@ -5,10 +5,14 @@
 
   function loadFavoritesCollapsed() {
     try {
+      const accordion = localStorage.getItem('hub_sidebar_expanded_section_v1');
+      if (accordion === 'favorites') return false;
+      if (accordion && accordion !== 'favorites') return true;
       const raw = localStorage.getItem(FAVORITES_FOLD_STORAGE_KEY);
-      return raw === 'true' || raw === '1';
+      if (raw === 'false' || raw === '0') return false;
+      return true;
     } catch {
-      return false;
+      return true;
     }
   }
 

@@ -49,6 +49,7 @@
       getHubFavorites,
       loadStringOrder,
       getChiefLabel,
+      onToggleSection,
     } = deps;
     let sectionOrder;
 
@@ -471,7 +472,7 @@
       const chevron = createActionSvg('chevron-right');
       chevron.classList.add(...part('chev').split(' '));
       icon.classList.add('sidebar-section-icon');
-      disclosure.append(chevron, icon, label);
+      disclosure.append(icon, label);
       if (isCollapsedActive) {
         const dot = document.createElement('span');
         dot.className = 'sidebar-active-dot';
@@ -484,8 +485,14 @@
         badge.textContent = String(count);
         disclosure.appendChild(badge);
       }
+      disclosure.appendChild(chevron);
       disclosure.addEventListener('click', () => {
-        setCollapsed(!collapsed);
+        const nextCollapsed = !collapsed;
+        if (typeof onToggleSection === 'function') {
+          onToggleSection(key, nextCollapsed, setCollapsed);
+        } else {
+          setCollapsed(nextCollapsed);
+        }
         renderSidebarDisclosure(disclosure);
       });
       header.appendChild(disclosure);

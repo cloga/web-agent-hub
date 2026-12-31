@@ -13,6 +13,8 @@
       currentFavorites,
       hubFavorites,
       getHubProjects,
+      getDeviceControlUi,
+      expandSidebarSection,
       hasFoldableSidebarSections,
       saveCollapsedMachines,
       saveWorkspaceExpandPref,
@@ -98,11 +100,13 @@
       const path = state.activeSidebarPath;
       if (!path) return 'collapse-all';
       const hubProjects = getHubProjects();
+      const deviceUi = typeof getDeviceControlUi === 'function' ? getDeviceControlUi() : globalScope.DeviceControlUi;
       const hasOtherSectionExpanded = (
         (path.section !== 'favorites' && state.hasFoldableFavorites && !currentFavorites().collapsed)
         || (path.section !== 'projects' && state.hasFoldableProjects && hubProjects && !hubProjects.isCollapsed())
         || (path.section !== 'rooms' && state.hasFoldableRooms && !state.roomsCollapsed)
         || (path.section !== 'game-room' && state.hasFoldableGameRooms && !state.gameRoomsCollapsed)
+        || (path.section !== 'devices' && state.hasFoldableDevices && deviceUi && !deviceUi.isCollapsed())
         || (path.section !== 'machines' && (state.foldableMachineKeys.length > 0 || state.foldableAgentIds.length > 0) && !state.machinesSectionCollapsed)
       );
       if (hasOtherSectionExpanded) return 'collapse-others';
@@ -141,39 +145,54 @@
       const foldMode = getSidebarFoldMode();
       const path = state.activeSidebarPath;
       const hubProjects = getHubProjects();
-      if (foldMode === 'expand-all') {
-        if (state.hasFoldableFavorites) hubFavorites.setCollapsed(false);
-        if (state.hasFoldableProjects && hubProjects) hubProjects.setCollapsed(false);
-        state.roomsCollapsed = false;
-        state.gameRoomsCollapsed = false;
-        state.machinesSectionCollapsed = false;
-        state.collapsedMachines.clear();
-        saveCollapsedMachines();
-        state.collapsedAgents.clear();
-        for (const wsKey of Object.keys(state.workspaceExpandPref)) {
-          state.workspaceExpandPref[wsKey] = true;
+      const deviceUi = typeof getDeviceControlUi === 'function' ? getDeviceControlUi() : globalScope.DeviceControlUi;
+      const setSingleExpanded = (sectionKey) => {
+        if (typeof expandSidebarSection === 'function') {
+          expandSidebarSection(sectionKey);
+          return;
         }
-        for (const host of (state.hosts || [])) {
-          if (!host || !host.hostId) continue;
-          for (const ws of (Array.isArray(host.workspaceTree) ? host.workspaceTree : [])) {
-            if (ws && ws.workspaceId) {
-              state.workspaceExpandPref[`${host.hostId}:${ws.workspaceId}`] = true;
+        const target = sectionKey === 'game-room' ? 'games' : (sectionKey || '');
+        if (state.hasFoldableFavorites) hubFavorites.setCollapsed(target !== 'favorites');
+        if (state.hasFoldableProjects && hubProjects) hubProjects.setCollapsed(target !== 'projects');
+        state.roomsCollapsed = target !== 'rooms';
+        state.gameRoomsCollapsed = target !== 'games';
+        state.machinesSectionCollapsed = target !== 'machines';
+        if (deviceUi?.setCollapsed) deviceUi.setCollapsed(target !== 'devices');
+      };
+      if (foldMode === 'expand-all') {
+        // Single-expand accordion contract: expanding from all-collapsed opens only the active (or default Compute) section.
+        const targetSection = path?.section
+          || ((state.foldableMachineKeys.length > 0 || state.foldableAgentIds.length > 0) ? 'machines'
+            : (state.hasFoldableRooms ? 'rooms'
+              : (state.hasFoldableProjects ? 'projects'
+                : (state.hasFoldableFavorites ? 'favorites'
+                  : (state.hasFoldableGameRooms ? 'games' : 'devices')))));
+        setSingleExpanded(targetSection);
+        if (targetSection === 'machines') {
+          state.collapsedMachines.clear();
+          saveCollapsedMachines();
+          state.collapsedAgents.clear();
+          for (const wsKey of Object.keys(state.workspaceExpandPref)) {
+            state.workspaceExpandPref[wsKey] = true;
+          }
+          for (const host of (state.hosts || [])) {
+            if (!host || !host.hostId) continue;
+            for (const ws of (Array.isArray(host.workspaceTree) ? host.workspaceTree : [])) {
+              if (ws && ws.workspaceId) {
+                state.workspaceExpandPref[`${host.hostId}:${ws.workspaceId}`] = true;
+              }
             }
           }
-        }
-        for (const wsKey of state.foldableWorkspaceKeys) {
-          state.workspaceExpandPref[wsKey] = true;
+          for (const wsKey of state.foldableWorkspaceKeys) {
+            state.workspaceExpandPref[wsKey] = true;
+          }
         }
       } else if (foldMode === 'collapse-others' && path) {
-        if (state.hasFoldableFavorites) hubFavorites.setCollapsed(path.section !== 'favorites');
-        if (state.hasFoldableProjects && hubProjects) hubProjects.setCollapsed(path.section !== 'projects');
-        state.roomsCollapsed = path.section !== 'rooms';
-        state.gameRoomsCollapsed = path.section !== 'game-room';
+        setSingleExpanded(path.section);
         if (path.section !== 'game-room' && state.gameRoom && state.gameRoom.expandedGameTypes) {
           state.gameRoom.expandedGameTypes.clear();
         }
         if (path.section === 'machines') {
-          state.machinesSectionCollapsed = false;
           for (const mKey of state.foldableMachineKeys) {
             if (mKey === path.machineKey) state.collapsedMachines.delete(mKey);
             else state.collapsedMachines.add(mKey);
@@ -188,7 +207,6 @@
           }
           if (path.wsKey) state.workspaceExpandPref[path.wsKey] = true;
         } else {
-          state.machinesSectionCollapsed = true;
           for (const mKey of state.foldableMachineKeys) state.collapsedMachines.add(mKey);
           saveCollapsedMachines();
           for (const hid of state.foldableAgentIds) state.collapsedAgents.add(hid);
@@ -196,14 +214,10 @@
         }
         state.expandedSessionLists.clear();
       } else {
-        if (state.hasFoldableFavorites) hubFavorites.setCollapsed(true);
-        if (state.hasFoldableProjects && hubProjects) hubProjects.setCollapsed(true);
-        state.roomsCollapsed = true;
-        state.gameRoomsCollapsed = true;
+        setSingleExpanded('');
         if (state.gameRoom && state.gameRoom.expandedGameTypes) {
           state.gameRoom.expandedGameTypes.clear();
         }
-        state.machinesSectionCollapsed = true;
         for (const mKey of state.foldableMachineKeys) {
           state.collapsedMachines.add(mKey);
         }

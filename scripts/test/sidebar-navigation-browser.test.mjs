@@ -1222,15 +1222,22 @@ async function seed(page, touch) {
 
 async function checkCopy(page, language) {
   const expected = copy[language];
+  const prevExpanded = await page.evaluate(() => document.querySelector('.sidebar-section-title-wrap[aria-expanded="true"]')?.dataset.sidebarDisclosure || '');
+  const openSection = async (key) => {
+    const btn = page.locator(`[data-sidebar-disclosure="${key}"]`);
+    if (await btn.getAttribute('aria-expanded') !== 'true') await btn.click();
+  };
   assert.equal(await page.locator('html').getAttribute('lang'), language);
   assert.deepEqual(await page.locator(`${header} .sidebar-section-title`).allTextContents(), expected.heads);
-  assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
+  await openSection('machines');
   for (const [i, title] of ['Chat', 'Build', 'Review', 'Archive'].entries()) {
     const row = page.locator('.machines-section .tree-session-row').filter({
       has: page.getByText(title, { exact: true }),
     });
     assert.equal(await row.locator('.tree-session-time').textContent(), expected.times[i]);
   }
+  await openSection('games');
+  assert.deepEqual(await page.locator('.game-entity-name').allTextContents(), expected.games);
   assert.equal(await page.locator('.game-entity-count').first().textContent(), expected.count);
   for (const selector of ['.game-entity-row .room-create-btn', '.project-section .room-create-btn', '#sidebar-reorder-btn', '#sidebar-close-btn']) {
     const label = await page.locator(selector).first().getAttribute('aria-label');
@@ -1242,6 +1249,11 @@ async function checkCopy(page, language) {
       `${language}: ${selector} titles: ${titles}`);
   }
   await checkSidebarLanguage(page, language);
+  if (prevExpanded) await openSection(prevExpanded);
+  else {
+    const cur = page.locator('.sidebar-section-title-wrap[aria-expanded="true"]');
+    if (await cur.count()) await cur.first().click();
+  }
 }
 
 async function checkSidebarLanguage(page, language) {
@@ -1997,10 +2009,15 @@ for (const [width, touch] of [[1280, false], [360, true]]) {
     const sidebar = page.locator('#sidebar');
     const showSidebar = async () => { if (touch) await page.locator('#menu-btn').tap(); };
     const checkSidebar = async () => {
+      const machinesBtn = sidebar.locator('[data-sidebar-disclosure="machines"]');
+      if (await machinesBtn.getAttribute('aria-expanded') !== 'true') await machinesBtn.click();
       await sidebar.getByText('[派单] ordinary chat', { exact: true }).waitFor();
-      await sidebar.getByText('Project Group', { exact: true }).waitFor();
-      await sidebar.locator('.sm-entry-btn').waitFor();
       assert.equal(await sidebar.getByText(/(?:Worker|Bound|Loose|Native) execution/).count(), 0);
+      await sidebar.locator('[data-sidebar-disclosure="rooms"]').click();
+      await sidebar.getByText('Project Group', { exact: true }).waitFor();
+      assert.equal(await sidebar.getByText(/(?:Worker|Bound|Loose|Native) execution/).count(), 0);
+      await machinesBtn.click();
+      await sidebar.locator('.sm-entry-btn').waitFor();
     };
     const checkHistory = async () => {
       await page.getByText('Original dispatch instructions', { exact: true }).waitFor();
@@ -2040,23 +2057,51 @@ async function checkLayout(page) {
       weight: getComputedStyle(node.querySelector('.sidebar-section-title')).fontWeight };
   }));
   assert.equal(heads.length, 6);
-  assert.ok(heads.every(h => h.chevron < h.icon && h.icon < h.title && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
+  assert.ok(heads.every(h => h.icon < h.title && h.title < h.chevron && h.chevronSize === 14 && h.iconSize === 15 && h.font === '13px' && h.weight === '600')
     && ['chevron', 'icon', 'title'].every(key => spread(heads.map(h => h[key])) <= 2),
-  `six headings must share leading chevron/icon/title columns: ${JSON.stringify(heads)}`);
-  const xs = await page.locator('.game-entity-name, .machine-group-name, .room-list .tree-session-title')
-    .evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x })));
-  assert.ok(xs.length === 7 && spread(xs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(xs)}`);
-  const chevs = await page.locator('.game-entity-chev > svg, .machine-chevron')
-    .evaluateAll(nodes => nodes.map(n => ({ cls: n.parentElement?.className || n.className, x: n.getBoundingClientRect().x, w: n.getBoundingClientRect().width })));
-  assert.ok(chevs.length >= 3 && chevs.every(c => c.w === 14 && c.x < xs[0].x) && spread(chevs.map(c => c.x)) <= 2,
-    `first-level leading chevron alignment: ${JSON.stringify(chevs)}`);
+  `six headings must share icon/title/trailing-chevron columns: ${JSON.stringify(heads)}`);
+
+  // Verify ALL 8 top-level rows (Chief, 6 collapsible sections, Integrations) share flush-left icon & title columns
+  const allTopRows = await page.evaluate(() => {
+    const icons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon, .integrations-entry-icon')].map(n => n.getBoundingClientRect().x);
+    const labels = [...document.querySelectorAll('.sm-entry-label, .sidebar-section-title, .integrations-entry-label')].map(n => n.getBoundingClientRect().x);
+    const heights = [...document.querySelectorAll('.sm-entry-btn, .sidebar-section-title-wrap, .integrations-entry-btn')].map(n => n.getBoundingClientRect().height);
+    const expandedCount = document.querySelectorAll('.sidebar-section-title-wrap[aria-expanded="true"]').length;
+    return { icons, labels, heights, expandedCount };
+  });
+  assert.equal(allTopRows.icons.length, 8, `expected 8 top-level rows (Chief + 6 sections + Integrations), got ${allTopRows.icons.length}`);
+  assert.ok(spread(allTopRows.icons) <= 2, `all 8 top-level icons must align within 2px: ${JSON.stringify(allTopRows.icons)}`);
+  assert.ok(spread(allTopRows.labels) <= 2, `all 8 top-level labels must align within 2px: ${JSON.stringify(allTopRows.labels)}`);
+  assert.ok(allTopRows.heights.every(h => h >= 35), `all top-level rows must be >= 36px touch-friendly: ${JSON.stringify(allTopRows.heights)}`);
+  assert.ok(allTopRows.expandedCount <= 1, `single-expand accordion must allow <= 1 expanded top-level section, got ${allTopRows.expandedCount}`);
+
+  // Expand each section sequentially (verifying single-expand at every step) and verify first-level child alignment across sections
+  const collectedXs = [];
+  const collectedChevs = [];
+  for (const [secKey, textSel, chevSel] of [
+    ['machines', '.machine-group-name', '.machine-chevron'],
+    ['rooms', '.room-list .tree-session-title', ''],
+    ['games', '.game-entity-name', '.game-entity-chev > svg'],
+  ]) {
+    const btn = page.locator(`[data-sidebar-disclosure="${secKey}"]`);
+    if (await btn.getAttribute('aria-expanded') !== 'true') await btn.click();
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 1, `only ${secKey} may be expanded`);
+    collectedXs.push(...await page.locator(textSel).evaluateAll(nodes => nodes.map(n => ({ name: n.textContent, x: n.getBoundingClientRect().x }))));
+    if (chevSel) {
+      collectedChevs.push(...await page.locator(chevSel).evaluateAll(nodes => nodes.map(n => ({ cls: n.parentElement?.className || n.className, x: n.getBoundingClientRect().x, w: n.getBoundingClientRect().width }))));
+    }
+  }
+  await page.locator('[data-sidebar-disclosure="machines"]').click();
+  assert.ok(collectedXs.length === 7 && spread(collectedXs.map(n => n.x)) <= 2, `first-level text alignment: ${JSON.stringify(collectedXs)}`);
+  assert.ok(collectedChevs.length >= 3 && collectedChevs.every(c => c.w === 14 && c.x < collectedXs[0].x) && spread(collectedChevs.map(c => c.x)) <= 2,
+    `first-level leading chevron alignment: ${JSON.stringify(collectedChevs)}`);
   const clips = await page.evaluate(() => {
     const drawer = document.querySelector('.sidebar').getBoundingClientRect();
     const problems = [];
     if (document.documentElement.scrollWidth > innerWidth || drawer.left < -1 || drawer.right > innerWidth + 1) {
       problems.push({ viewport: innerWidth, document: document.documentElement.scrollWidth, drawer: [drawer.left, drawer.right] });
     }
-    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.project-list-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count')) {
+    for (const el of document.querySelectorAll('.session-list,.sidebar-section-header,.project-list-row,.game-entity-row,.sidebar-section-title,.game-entity-name,.game-entity-count,.tree-session-time,.machine-group-count,.integrations-entry-btn')) {
       const box = el.getBoundingClientRect();
       if (box.width && (el.scrollWidth > el.clientWidth + 1 || box.left < drawer.left - 1 || box.right > drawer.right + 1)) problems.push(el.className);
     }
@@ -2073,9 +2118,15 @@ async function checkDisclosures(page, language) {
   for (const [section, count] of [['machines', 2], ['rooms', 1], ['games', 4]]) {
     const button = page.locator(`[data-sidebar-disclosure="${section}"]`);
     const badge = button.locator('.sidebar-section-count:visible');
+    if (await button.getAttribute('aria-expanded') !== 'true') {
+      await button.focus(); await page.keyboard.press('Enter');
+    }
+    assert.equal(await button.getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 1, `single-expand keeps only ${section} open`);
     assert.equal(await badge.count(), 0, `expanded ${section} needs no summary count`);
     await button.focus(); await page.keyboard.press('Enter');
     assert.equal(await button.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 0, `collapsing ${section} leaves 0 open`);
     assert.equal(await badge.textContent(), String(count), `collapsed ${section} summarizes children`);
     await checkSidebarLanguage(page, language);
     await button.press('Enter');
@@ -2175,13 +2226,16 @@ async function checkGameNavigation(page, touch) {
     if (touch && !await page.locator('.sidebar.open').count()) await page.locator('#menu-btn').tap();
   };
   await showDrawer();
+  const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
+  if (await gamesDisclosure.getAttribute('aria-expanded') !== 'true') await gamesDisclosure.click();
   const row = page.locator('.game-entity-row').first();
   if (!touch) await row.hover();
   await row.locator('.room-create-btn').click();
   await page.waitForFunction(() => uxFixture.state.gameRoom.gamesLoaded);
   await showDrawer();
   await checkCurrent(page, '.game-entity-main');
-  await row.locator('.game-entity-chev').click();
+  const matchChev = row.locator('.game-entity-chev');
+  if (await matchChev.getAttribute('aria-expanded') !== 'true') await matchChev.click();
   await page.locator('.game-match-subitem').filter({ hasText: finalGame.title }).click();
   await page.locator('.game-match-subitem[aria-current="true"]').waitFor({ state: 'attached' });
   await showDrawer();
@@ -2219,9 +2273,12 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     }));
     assert.equal(dots.length, 2, 'two online machines');
     assert.ok(dots.every(([w,h,bg]) => w === 6 && h === 6 && bg !== 'rgba(0, 0, 0, 0)'), `6px solid active dots: ${JSON.stringify(dots)}`);
+    await page.locator('[data-sidebar-disclosure="games"]').click();
     await checkActions(page, touch);
     await checkDisclosures(page, initial);
     const rooms = page.locator('[data-sidebar-disclosure="rooms"]');
+    await rooms.click();
+    assert.equal(await rooms.getAttribute('aria-expanded'), 'true');
     await rooms.click();
     assert.equal(await rooms.getAttribute('aria-expanded'), 'false');
     const before = await page.locator('#messages').innerText();
@@ -2231,23 +2288,65 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.equal(await rooms.getAttribute('aria-expanded'), 'false', 'language change preserves disclosure');
     assert.equal(await page.locator('#messages').innerText(), before, 'language change preserves chat');
     assert.equal(await page.locator('#prompt-input').inputValue(), 'Keep my draft');
+    await page.locator('[data-sidebar-disclosure="machines"]').click();
     await checkCopy(page, next); await checkCurrent(page, '.tree-session-row');
-    await rooms.click(); await checkLayout(page);
+    await checkLayout(page);
     await page.reload(); await seed(page, touch); await checkCopy(page, next);
     await checkMachineNavigation(page, touch);
     await checkGameNavigation(page, touch);
+
+    // Integrations renders in the unified right-pane workspace (not a modal), shares sidebar chrome, and owns single aria-current
+    await page.route('**/api/devices', route => route.fulfill({ json: { devices: [] } }));
+    const integrationsBtn = page.locator('#integrations-entry-btn');
+    await integrationsBtn.click();
+    await page.locator('#integrations-view').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#integrations-modal-backdrop').count(), 0, 'Integrations must not render as a modal backdrop');
+    assert.equal(await page.locator('#messages-stage').isVisible(), false, 'active workspace pane hides chat body');
+    assert.equal(await page.locator('.chat-main').evaluate(el => el.classList.contains('is-workspace-pane')), true);
+    if (!touch) {
+      const splitCheck = await page.evaluate(() => {
+        const sb = document.getElementById('sidebar').getBoundingClientRect();
+        const pane = document.getElementById('integrations-view').getBoundingClientRect();
+        return { sbWidth: sb.width, paneLeft: pane.left, sbRight: sb.right, paneWidth: pane.width };
+      });
+      assert.ok(splitCheck.sbWidth >= 240 && splitCheck.paneLeft >= splitCheck.sbRight - 2 && splitCheck.paneWidth >= 400,
+        `desktop Integrations must use left-right split layout: ${JSON.stringify(splitCheck)}`);
+    } else {
+      await page.locator('#menu-btn').tap();
+      await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+    }
+    assert.equal(await integrationsBtn.getAttribute('aria-current'), 'true');
+    assert.equal(await page.locator('.sidebar [aria-current="true"]').count(), 1, 'Integrations owns sole active mark across sidebar');
+    if (touch) {
+      await page.locator('#sidebar-close-btn').click();
+      await page.waitForFunction(() => !document.querySelector('#sidebar')?.classList.contains('open'));
+    }
+    await page.locator('#integrations-close-btn').click();
+    await page.locator('#integrations-view').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('#messages-stage').isVisible(), true, 'closing Integrations restores chat');
+    if (touch) {
+      await page.locator('#menu-btn').tap();
+      await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+    }
+    assert.equal(await integrationsBtn.getAttribute('aria-current'), null);
+
+    // Re-enter Game Room so fold-all exercises active Game Room + single-expand accordion
+    await checkGameNavigation(page, touch);
+
     const foldAllBtn = page.locator('#sidebar-fold-all-btn');
     const projectRows = page.locator('.project-list-row:visible');
     const machinesDisclosure = page.locator('[data-sidebar-disclosure="machines"]');
     const roomsDisclosure = page.locator('[data-sidebar-disclosure="rooms"]');
     const gamesDisclosure = page.locator('[data-sidebar-disclosure="games"]');
     const expectedLabel = (key) => page.evaluate((k) => window.SidebarI18n.t(k), key);
-    for (const disclosure of [projectsDisclosure, machinesDisclosure, roomsDisclosure, gamesDisclosure]) {
-      if (await disclosure.getAttribute('aria-expanded') === 'false') {
-        await disclosure.click();
-      }
-    }
+
+    // Opening Projects under single-expand automatically collapses Games (and keeps <= 1 expanded)
+    await projectsDisclosure.click();
     await projectRows.first().waitFor();
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 1, 'single-expand collapses Games when Projects opens');
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'false');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false');
     const repo = projectRows.locator('.project-row-repo');
     assert.equal(await repo.textContent(), projectRepo.replace('dev.azure.com/', '').replace('%20', ' '));
     assert.equal(await repo.getAttribute('title'), projectRepo);
@@ -2262,17 +2361,16 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
       assert.deepEqual(size, { nowrap: 'nowrap', ellipsis: 'ellipsis', overflow: 'hidden', fontSize: text.endsWith('name') ? '13px' : '11px',
         clipped: true, fits: true });
     }
-    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true');
-    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
+    // Non-active Projects is open while Game Room is active -> Stage 1 is collapse-others
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
 
     await foldAllBtn.click();
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Projects');
     assert.equal(await projectRows.count(), 0);
     assert.equal(await projectsDisclosure.locator('.sidebar-section-count').textContent(), '1');
-    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Rooms');
-    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 collapses non-active Machines');
-    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Stage 1 keeps active Game Room path expanded');
+    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 keeps non-active Rooms collapsed');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'false', 'Stage 1 keeps non-active Machines collapsed');
+    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Stage 1 opens active Game Room path only');
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
 
@@ -2281,40 +2379,28 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 0);
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_sidebar_expanded_section_v1')), 'none');
 
-    await projectsDisclosure.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true');
-    assert.equal(await projectRows.count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'),
-      'button must not report all collapsed while Projects is expanded');
-    await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'Collapse Others folds Projects and focuses active Game Room');
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseAll'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'true');
-
-    // Persistence across reload (collapsed state).
+    // Persistence across reload (all collapsed state)
     await page.reload(); await seed(page, touch);
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 0, 'all-collapsed state persists across reload');
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false', 'collapsed Projects persists across reload');
     assert.equal(await projectRows.count(), 0);
     await projectsDisclosure.locator('.sidebar-section-count:text-is("1")').waitFor();
 
-    // Expand All reopens Projects alongside the other groups.
-    for (let step = 0; step < 2 && await foldAllBtn.getAttribute('aria-label') !== await expectedLabel('expandAll'); step += 1) {
-      await foldAllBtn.click();
-    }
+    // Expand All under single-expand opens ONLY the single active/default section (Machines)
     assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('expandAll'));
     await foldAllBtn.click();
-    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Projects');
-    assert.equal(await projectRows.count(), 1);
-    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Machines');
-    assert.equal(await roomsDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Rooms');
-    assert.equal(await gamesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All re-expands Game Room');
-    assert.equal(await page.locator('.game-room-nav-section .game-entity-list').count(), 1);
-    assert.equal(await foldAllBtn.getAttribute('aria-label'), await expectedLabel('collapseOthers'));
-    assert.equal(await page.evaluate(() => localStorage.getItem('hub_projects_fold_v1')), 'false');
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 1, 'Expand All preserves single-expand invariant');
+    assert.equal(await machinesDisclosure.getAttribute('aria-expanded'), 'true', 'Expand All opens active Machines section');
+    assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'false');
 
-    // Persistence across reload (expanded state).
+    // Persistence across reload (single expanded Projects state)
+    await projectsDisclosure.click();
+    await projectRows.first().waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('hub_sidebar_expanded_section_v1')), 'projects');
     await page.reload(); await seed(page, touch);
+    assert.equal(await page.locator('.sidebar-section-title-wrap[aria-expanded="true"]').count(), 1, 'single expanded section persists across reload');
     assert.equal(await projectsDisclosure.getAttribute('aria-expanded'), 'true', 'expanded Projects persists across reload');
     await projectRows.first().waitFor();
     assert.deepEqual(errors, []);

@@ -11,9 +11,10 @@ import { verifyCapabilityArchitectureGuardrails } from './lib/capability-guardra
 import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
 import { verifyDocPathReferences } from './lib/doc-path-guardrails.mjs';
 import { verifyA2aPayloadProtocol } from './lib/verify-a2a-payload-protocol.mjs';
+import { verifyUiShellGuardrails } from './lib/ui-shell-guardrails.mjs';
 import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
 
-export { verifyDocPathReferences };
+export { verifyDocPathReferences, verifyUiShellGuardrails };
 
 const scriptPath = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(scriptPath), '..');
@@ -623,6 +624,8 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: source file line ratchet (${ratchet.checked} files checked; default cap ${ratchet.maxDefault}, ${ratchet.grandfathered} grandfathered).`);
   const docs = verifyDocPathReferences(repoRoot);
   log(`[verify-repo-guardrails] OK: doc path references (${docs.checkedPaths} paths across ${docs.checkedDocs} docs).`);
+  const uiShell = verifyUiShellGuardrails(repoRoot);
+  log(`[verify-repo-guardrails] OK: UI shell contract (${uiShell.panes.length} workspace panes: ${uiShell.panes.join(', ')}; single-expand accordion enforced).`);
   const frames = verifyServerFrameDelivery(repoRoot);
   log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
   const a2a = verifyA2aPayloadProtocol(repoRoot);
