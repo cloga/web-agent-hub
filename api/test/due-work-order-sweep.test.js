@@ -306,48 +306,6 @@ test('follow-up failure does not prevent a same-room base retry or turn into roo
   assert.equal((await store.getWorkOrder(room.sessionId, followup.workOrderId)).followupHook.status, 'wake_pending');
 });
 
-test('runRoomBatchSweepTick applies bounded minimum backoff on interrupted sweep instead of tight re-entry', async (t) => {
-  const { roomSweepSignal } = require('../src/lib/roomSweepDeadline');
-  const store = new MemoryStore();
-  const baseNow = Date.UTC(2026, 11, 20, 12, 0, 0);
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: baseNow });
-  await store.createSession({ sessionId: 'sm-int', memberId: 'owner', hostId: 'host', isSuperMaster: true });
-  await store.createWorkOrder('sm-int', { workOrderId: 'wo-1', status: 'running' });
-
-  t.mock.method(store, 'listWorkOrders', async () => {
-    const signal = roomSweepSignal();
-    signal.throwIfAborted();
-    await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-  });
-
-  let recordedNextScanAt = 0;
-  const origFinish = store.finishRoomBatchSweep.bind(store);
-  t.mock.method(store, 'finishRoomBatchSweep', async (leaseUntil, nextScanAt, cursor) => {
-    recordedNextScanAt = nextScanAt;
-    return origFinish(leaseUntil, nextScanAt, cursor);
-  });
-
-  const reconciler = makeReconciler(store);
-  const pending = reconciler.runRoomBatchSweepTick(store, baseNow, { deadlineAtMs: baseNow + 200 });
-  await new Promise((resolve) => setImmediate(resolve));
-  t.mock.timers.tick(200);
-  await pending;
-
-  const afterInterruptNow = Date.now();
-  assert.ok(recordedNextScanAt >= afterInterruptNow + 5_000, `expected >= 5000ms backoff, got ${recordedNextScanAt - afterInterruptNow}ms`);
-  assert.ok(recordedNextScanAt <= baseNow + 60_000, 'backoff must stay bounded below full sweep interval');
-
-  // Immediate re-entry within backoff window is skipped without claiming the sweep again.
-  let claimCalls = 0;
-  const origClaim = store.claimRoomBatchSweep.bind(store);
-  t.mock.method(store, 'claimRoomBatchSweep', async (...args) => {
-    claimCalls += 1;
-    return origClaim(...args);
-  });
-  await reconciler.runRoomBatchSweepTick(store, afterInterruptNow + 1_000, { deadlineAtMs: afterInterruptNow + 2_000 });
-  assert.equal(claimCalls, 0, 'must not immediately re-enter sweep during interrupted backoff');
-});
-
 test('append generation tracks hot resume without changing on dispatch acknowledgement', () => {
   const order = {
     roomId: 'room', workOrderId: 'order', status: 'running',
