@@ -126,7 +126,8 @@ test('ordinary sidebar session reads ignore stale responses, hydrate favorites, 
   const state = { member: { memberId: 'owner' } };
   const pending = [];
   const win = {};
-  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  const storage = new Map();
+  const context = vm.createContext({ window: win, localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); }, removeItem: (k) => { storage.delete(k); } }, navigator: { onLine: true } });
   vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
   const ctrl = win.HubFavorites.createFavoritesController({
     state, els: {}, embedMode: false, nav: (k) => k, renderSessions: () => {},
@@ -165,7 +166,8 @@ test('openFavorite switches immediately without POST /api/sessions for known ses
   const pendingPosts = [];
   let loadingActive = false;
   const win = {};
-  const context = vm.createContext({ window: win, localStorage: { getItem: () => null, setItem: () => {} }, navigator: { onLine: true } });
+  const storage = new Map();
+  const context = vm.createContext({ window: win, localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => { storage.set(k, String(v)); }, removeItem: (k) => { storage.delete(k); } }, navigator: { onLine: true } });
   vm.runInContext(favoritesSrc, context, { filename: 'web/favorites.js' });
   const ctrl = win.HubFavorites.createFavoritesController({
     state,
@@ -201,6 +203,11 @@ test('openFavorite switches immediately without POST /api/sessions for known ses
   assert.equal(selected[0].sessionId, 's_known');
   assert.equal(selected[0].opts.expandTree, false);
   assert.equal(selected[0].opts.favoriteSource, '["s_known"]');
+  ctrl.onSelectSession('["s_known"]', 's_known');
+  assert.equal(ctrl.restoreFavoriteSourceForSession('s_known'), '["s_known"]', 'reopening a session last selected from Favorites must restore its favorite origin (#1468)');
+  assert.equal(ctrl.restoreFavoriteSourceForSession('s_other'), '', 'unrelated session must not inherit favorite origin');
+  ctrl.onSelectSession('', 's_known');
+  assert.equal(ctrl.restoreFavoriteSourceForSession('s_known'), '', 'selecting from Compute clears persisted favorite origin');
 
   // 2) Unbound native favorite: closes sidebar and enters optimistic loading BEFORE POST /api/sessions resolves
   state.activeSessionId = 'prev';
@@ -1541,4 +1548,3 @@ test('PWA background transition pauses live turn timer/animations, virtualizes h
   assert.match(visBlock, /clearInterval\(liveTurnTimerInterval\)/);
   assert.match(visBlock, /ensureLiveTurnTimerTicker\(\)/);
 });
-
