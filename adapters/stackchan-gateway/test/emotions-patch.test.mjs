@@ -15,6 +15,7 @@ import {
   patchWerewolfHudFiles,
 } from '../scripts/patch-firmware-werewolf-hud.mjs';
 
+// Anchor excerpts from m5stack/StackChan@5832c4816a51861735958ec8332057be32db6083 (MIT).
 const UPSTREAM_HEADER = `#pragma once
 #include <display/lvgl_display/lvgl_display.h>
 #include <esp_lcd_panel_io.h>
@@ -182,6 +183,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
         GetHAL().refreshRgb();
 
     } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
+        _is_xiaozhi_ready = true;
+
         if (speaking_modifier_id_ >= 0) {
             stackchan.removeModifier(speaking_modifier_id_);
             avatar.mouth().setWeight(0);
@@ -225,6 +228,7 @@ void Hal::xiaozhi_mcp_init()
 }
 `;
 
+// Initialize response anchor from 78/xiaozhi-esp32@v2.5.2, pinned by firmware/repos.json.
 const UPSTREAM_MCP_SERVER_CC = `#include "mcp_server.h"
 #include <esp_app_desc.h>
 
@@ -240,6 +244,18 @@ void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) 
     }
 }
 `;
+
+test('native photo geometry and decorator ownership are present for all advertised poses', () => {
+  const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
+  const mcp = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC).source;
+  for (const suffix of ['sunglasses', 'heart', 'wink', 'peace', 'puffy', 'star']) {
+    assert.ok(source.includes(`"photo_${suffix}"`), suffix);
+    assert.ok(mcp.includes(`\\"photo_${suffix}\\"`), suffix);
+  }
+  assert.match(source, /avatar\.addDecorator\(/);
+  assert.match(source, /avatar\.removeDecorator\(/);
+  assert.match(source, /lv_obj_delete\(custom_overlay_\)/);
+});
 
 function writeFirmwareFixture(root) {
   const boardDir = path.join(root, 'main', 'hal', 'board');
@@ -261,14 +277,15 @@ function countBraces(code) {
   return depth;
 }
 
-test('patchEmotionsDisplayHeader adds thinking members and StopThinkingVisuals idempotently', () => {
+test('patchEmotionsDisplayHeader adds custom visual ownership idempotently', () => {
   const first = patchEmotionsDisplayHeader(UPSTREAM_HEADER);
   assert.equal(first.changed, true);
   assert.ok(first.source.includes(NATIVE_EMOTIONS_MARKER));
-  assert.match(first.source, /int blink_modifier_id_\s*=\s*-1;\s*\/\* STACKCHAN_NATIVE_EMOTIONS_PATCHED \*\//);
+  assert.ok(first.source.indexOf(NATIVE_EMOTIONS_MARKER) > first.source.indexOf('int blink_modifier_id_'));
   assert.match(first.source, /int thinking_modifier_id_\s*=\s*-1;/);
   assert.match(first.source, /bool thinking_bubble_active_\s*=\s*false;/);
-  assert.match(first.source, /void StopThinkingVisuals\(\);/);
+  assert.match(first.source, /void StopCustomEmotionVisuals\(\);/);
+  assert.match(first.source, /std::vector<int> custom_decorator_ids_;/);
 
   const second = patchEmotionsDisplayHeader(first.source);
   assert.equal(second.changed, false);
@@ -294,14 +311,14 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
   assert.match(first.source, /kEyeY\[4\]\s*=\s*\{-68, -80, -68, -75\};/);
   assert.match(first.source, /kMouthR\[4\]\s*=\s*\{3570, 0, 30, 0\};/);
 
-  // StopThinkingVisuals helper
-  assert.match(first.source, /void StackChanAvatarDisplay::StopThinkingVisuals\(\)/);
+  assert.match(first.source, /void StackChanAvatarDisplay::StopCustomEmotionVisuals\(\)/);
   assert.match(first.source, /stackchan\.removeModifier\(thinking_modifier_id_\);\s*thinking_modifier_id_ = -1;/);
   assert.match(first.source, /avatar\.leftEye\(\)\.setPosition\(\{0, 0\}\);/);
   assert.match(first.source, /avatar\.rightEye\(\)\.setPosition\(\{0, 0\}\);/);
   assert.match(first.source, /avatar\.leftEye\(\)\.setSize\(0\);/);
   assert.match(first.source, /avatar\.rightEye\(\)\.setSize\(0\);/);
   assert.match(first.source, /avatar\.mouth\(\)\.setRotation\(0\);/);
+  assert.match(first.source, /avatar\.leftEye\(\)\.setVisible\(true\);\s*avatar\.rightEye\(\)\.setVisible\(true\);/);
   assert.match(first.source, /if \(thinking_bubble_active_\)\s*\{\s*thinking_bubble_active_ = false;\s*avatar\.clearSpeech\(\);\s*\}/);
 
   // Native "thinking" (idempotent guard + "思考中…")
@@ -323,14 +340,16 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
   assert.match(first.source, /avatar\.leftEye\(\)\.setPosition\(\{0, -18\}\);/);
   assert.match(first.source, /avatar\.rightEye\(\)\.setPosition\(\{0, -18\}\);/);
 
-  // Other emotions call StopThinkingVisuals() before dispatch and preserve BlinkModifier::resyncEyeWeights()
-  assert.match(first.source, /\} else \{\s*StopThinkingVisuals\(\);\s*if \(strcmp\(emotion, "neutral"\) == 0\)/);
+  assert.match(first.source, /if \(strcmp\(emotion, "thinking"\) != 0 \|\| thinking_modifier_id_ < 0\)\s*\{\s*StopCustomEmotionVisuals\(\);\s*\}/);
+  assert.match(first.source, /avatar\.setModifyLock\(true\);/);
+  assert.match(first.source, /if \(photo_owns_modify_lock_\) \{\s*avatar\.setModifyLock\(false\);/);
+  assert.match(first.source, /else if \(ApplyPhotoPose\(emotion\)\) \{\s*return;/);
   assert.match(first.source, /blink_modifier->resyncEyeWeights\(\);/);
 
   // Destructor cleanup before resetAvatar()
   assert.match(
     first.source,
-    /if \(thinking_modifier_id_ >= 0\) \{\s*stackchan\.removeModifier\(thinking_modifier_id_\);\s*thinking_modifier_id_ = -1;\s*\}\s*thinking_bubble_active_ = false;\s*if \(stackchan\.hasAvatar\(\)\) \{\s*stackchan\.resetAvatar\(\);\s*\}/,
+    /DisplayLockGuard lock\(this\);\s*StopCustomEmotionVisuals\(\);\s*auto& stackchan = GetStackChan\(\);\s*if \(stackchan\.hasAvatar\(\)\) \{\s*stackchan\.resetAvatar\(\);\s*\}/,
   );
 
   // SetChatMessage clears thinking_bubble_active_ for non-empty system/assistant text
@@ -345,10 +364,10 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
     /ClearChatMessages\(\)[\s\S]*?stackchan\.avatar\(\)\.clearSpeech\(\);\s*thinking_bubble_active_ = false;/,
   );
 
-  // SetStatus guards LISTENING/SPEAKING StopThinkingVisuals() so curious wide eyes are not wiped, while STANDBY resets unconditionally
-  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopThinkingVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
-  assert.match(first.source, /StopThinkingVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
-  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopThinkingVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
+  // Xiaozhi can deliver SPEAKING after the pose packet in the same scheduled batch.
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| custom_overlay_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
+  assert.match(first.source, /StopCustomEmotionVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
 
   const second = patchEmotionsDisplaySource(first.source);
   assert.equal(second.changed, false);
@@ -365,11 +384,6 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   const first = patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC);
   assert.equal(first.changed, true);
   assert.ok(first.source.includes(`/* ${NATIVE_EMOTIONS_MARKER} */`));
-  assert.ok(
-    first.source.includes(
-      '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{},\\"emotions\\":[\\"thinking\\",\\"curious\\"]},\\"serverInfo\\":{"',
-    ),
-  );
 
   // Verify the resulting C++ literal concatenates to valid JSON with capabilities.emotions
   const literalMatch = first.source.match(
@@ -381,7 +395,9 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
     `${unescapeCpp(literalMatch[1])}${unescapeCpp(literalMatch[2])}StackChan${unescapeCpp(literalMatch[3])}1.0.0"}}`;
   const parsed = JSON.parse(jsonText);
   assert.equal(parsed.protocolVersion, '2024-11-05');
-  assert.deepEqual(parsed.capabilities, { tools: {}, emotions: ['thinking', 'curious'] });
+  assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
+    'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
+  ] });
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
   const second = patchEmotionsMcpServerSource(first.source);

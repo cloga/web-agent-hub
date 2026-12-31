@@ -2,6 +2,7 @@ import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
+import { parsePhotoPoseVoiceCommand, executePhotoPoseCommand } from './photoPose.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
   stripWakeWordPrefix,
@@ -46,6 +47,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'gaze', title: '头部朝向', examples: Object.freeze(['看我', '抬头一点', '低头一点', '回正']) }),
     Object.freeze({ id: 'voiceprint', title: '声纹管理', examples: Object.freeze(['记住我的声音，我是主人', '开启声纹过滤', '关闭声纹过滤', '清空声纹']) }),
     Object.freeze({ id: 'voice_help', title: '口令帮助', examples: Object.freeze(['你会哪些口令', '语音帮助', '怎么录声纹']) }),
+    Object.freeze({ id: 'photo_pose', title: '拍照表情', examples: Object.freeze(['一起拍照', '摆个姿势', '茄子']) }),
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
     Object.freeze({ id: 'vision_watch', title: '定时视觉观察', examples: Object.freeze(['开始定时观察', '观察10分钟', '每10秒观察5分钟', '暂停观察', '继续观察', '停止观察', '汇报观察结果']) }),
@@ -109,13 +111,12 @@ export function parseLayer1VoiceCommand(transcript, {
   if (typeof transcript !== 'string') return { matched: false };
   const cleaned = stripWakeWordPrefix(transcript);
   if (!cleaned) return { matched: false };
-
   if (pendingPowerOffActive || pendingRebootActive) {
     const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive, pendingRebootActive });
     if (confirmCmd.matched) return confirmCmd;
   }
-
-  // Short-sentence local fast-intercept commands (<=16 chars) to prevent false positives in normal chat
+  const photoPose = parsePhotoPoseVoiceCommand(cleaned);
+  if (photoPose.matched) return photoPose;
   if (cleaned.length <= LAYER1_MAX_CHARS) {
     if (/^(?:暂停|暂停播放|暂停播报|暂停音乐|停一下|先停一下)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'pause' };
@@ -317,6 +318,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
+    case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'smart_home':
       return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });
     case 'vision_watch': {
@@ -613,7 +615,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；只重启设备说「重启机器人」，再说「确认重启」或「取消」。开启声纹并登记后，只有已登记的家人才能语音重启。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」。';
+        : '我支持这些本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；只重启设备说「重启机器人」，再说「确认重启」或「取消」。开启声纹并登记后，只有已登记的家人才能语音重启。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」；摆拍说「一起拍照、茄子」。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }

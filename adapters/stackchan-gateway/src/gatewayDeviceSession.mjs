@@ -12,6 +12,7 @@ import { createCameraStreamHub } from './cameraStream.mjs';
 import { createSilentCamera } from './silentCamera.mjs';
 import { createVisionWatch } from './visionWatch.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
+import { cancelPhotoPose, consumePhotoPoseListenRearm } from './photoPose.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
@@ -183,6 +184,7 @@ export function createGatewayDeviceSession({
     const hasMotion = (pan !== null && pan !== undefined) || (tilt !== null && tilt !== undefined);
     for (const dev of targets) {
       if (emotion) {
+        cancelPhotoPose(dev);
         const resolvedEmotion = resolveFirmwareEmotion(String(emotion), dev);
         dev.conn.sendJson(buildEmotionMessage(resolvedEmotion));
         if (supportsStackChanFrames(dev)) {
@@ -395,6 +397,7 @@ export function createGatewayDeviceSession({
   });
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
+    cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
     if (reason === 'voice_barge_in' && audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
@@ -508,15 +511,17 @@ export function createGatewayDeviceSession({
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (device.replyPlayback || device.continuationWatch || (device.listening && device.mode === mode)) return;
+        if (device.replyPlayback || device.continuationWatch) return;
       }
-      const sameReplyEnded = continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort;
+      const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
+      if (continuous && device.listening && device.mode === mode) return;
+      const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
       device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
       lastDiagnostics.peakVadRms = null;
       speakerGaze.beginTurn(device.id);
-      hardwareCtrl.setFeedbackState(device, 'listening');
+      hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: !poseRearm, preservePendingPose: sameReplyEnded });
       if (shouldTriggerVisualOnListen() && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) {
         speakerGaze.scheduleTurnVisualTrack(device, {
           delayMs: doaLeadDelayMs,
@@ -538,6 +543,7 @@ export function createGatewayDeviceSession({
           if (ver) device.firmwareVersion = ver;
         }
         if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
+        else if (result.serverInfo && result.capabilities && device.supportedEmotions === null) applyDeviceEmotions(device, []);
       }
     } else if (msg.type === 'abort') {
       device.powerTransitionUntil = 0;
@@ -630,6 +636,7 @@ export function createGatewayDeviceSession({
       );
     });
     conn.on('close', (ev = {}) => {
+      cancelPhotoPose(device);
       visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;
       device.pendingReboot = null;

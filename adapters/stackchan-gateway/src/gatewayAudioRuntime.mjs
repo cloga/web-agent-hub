@@ -16,6 +16,7 @@ import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createControlSpeakCoordinator, selectPrimarySpeakTarget } from './controlSpeak.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
 import { createGatewayNetworkAlert } from './networkAlert.mjs';
+import { cancelPhotoPose } from './photoPose.mjs';
 
 export function createGatewayAudioRuntime({
   options = {},
@@ -46,6 +47,7 @@ export function createGatewayAudioRuntime({
     onPreempt: () => {
       for (const dev of devices.values()) {
         if (!dev.sleepTransition && dev.conn?.readyState === 'open') {
+          cancelPhotoPose(dev, { includePending: false, clearEmotion: true });
           dev.conn.sendJson(buildTtsState('stop'));
         }
       }

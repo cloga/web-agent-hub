@@ -26,6 +26,8 @@ import { executeConnectorCommand } from '../src/hubConnectorCommands.mjs';
 import { forwardControlToDrainingChild } from '../src/supervisorDrain.mjs';
 import { MCP_TOOLS, createHttpControlClient, createStackChanMcpServer } from '../src/mcpServer.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
+import { createHardwareController } from '../src/deviceSpeaker.mjs';
+import { executePhotoPoseCommand, hasActivePhotoPose } from '../src/photoPose.mjs';
 
 function makeMockDevice(id = 'dev-music-1') {
   const jsonFrames = [];
@@ -268,6 +270,57 @@ test('createMusicPlayer streams Opus packets incrementally before EOF with tts:s
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+for (const legacy of [false, true]) {
+  test(`first music packet replaces a ${legacy ? 'legacy' : 'native'} photo pose without an expiry write`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { base, musicDir } = makeTempMusicDir();
+    const device = makeMockDevice(`music-photo-${legacy}`);
+    device.supportedEmotions = legacy ? new Set() : null;
+    const hardwareCtrl = createHardwareController();
+    const child = makeFakeChildProcess();
+    const player = createMusicPlayer({ musicDir, getTargetDevice: () => device, pacing: false, spawnImpl: () => child });
+    t.after(() => { player.stop(); fs.rmSync(base, { recursive: true, force: true }); });
+    await executePhotoPoseCommand({ device, hardwareCtrl, rng: () => 0, speakToDevice: async () => {} });
+    const handoff = device.jsonFrames.length;
+    assert.equal((await player.play({ track: '01-alpha.mp3' })).ok, true);
+    assert.equal(hasActivePhotoPose(device), true, 'preparing a track does not replace the pose yet');
+
+    child.stdout.write(packOpusPacketsToOgg([Buffer.from([0x78, 0xaa])], { frameDurationMs: 60 }));
+    await setImmediate();
+    assert.equal(device.binaryFrames.length, 1);
+    const frames = device.jsonFrames.slice(handoff);
+    const start = frames.findIndex((msg) => msg.type === 'tts' && msg.state === 'start');
+    assert.equal(hasActivePhotoPose(device), false);
+    assert.ok(start >= 0);
+    assert.ok(frames.slice(0, start).some(({ type, emotion }) => type === 'llm' && emotion === 'neutral'));
+    if (legacy) assert.ok(frames.slice(0, start).some((msg) => msg.state === 'sentence_start' && !msg.text.trim()));
+    assert.match(frames[start + 1].text, /alpha/i);
+    const snapshot = device.jsonFrames.length;
+    t.mock.timers.tick(5000);
+    assert.equal(device.jsonFrames.length, snapshot);
+    assert.equal(player.getStatus().state, 'playing');
+  });
+}
+
+test('a replaced music stream cannot send tts:stop into the new playback', async (t) => {
+  const { base, musicDir } = makeTempMusicDir();
+  const device = makeMockDevice();
+  const child = makeFakeChildProcess();
+  const player = createMusicPlayer({ musicDir, getTargetDevice: () => device, pacing: false, spawnImpl: () => child });
+  t.after(() => { player.stop(); fs.rmSync(base, { recursive: true, force: true }); });
+  assert.equal((await player.play({ track: '02-beta.ogg' })).ok, true);
+  child.stdout.write(packOpusPacketsToOgg([Buffer.from([0x78, 0xaa])], { frameDurationMs: 60 }));
+  await setImmediate();
+  assert.equal(device.binaryFrames.length, 1);
+  assert.ok(device._musicPlayToken);
+  device._musicPlayToken = null; // Gateway onReplyPlayback clears the old token when new speech starts.
+  const snapshot = device.jsonFrames.length;
+  child.stdout.end();
+  child.emit('close', 0);
+  await player.waitForIdle();
+  assert.equal(device.jsonFrames.length, snapshot);
 });
 
 test('AudioFocus preemption pauses ffmpeg and resumes with -ss breakpoint seek when focus returns', async () => {

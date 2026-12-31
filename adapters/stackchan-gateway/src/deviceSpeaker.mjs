@@ -8,6 +8,7 @@ import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUn
 import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createDeviceRebootHardware, DEVICE_REBOOT_TOOL } from './deviceReboot.mjs';
+import { cancelPhotoPose, notePhotoPosePlaybackStop, prepareQueuedPhotoPosePlayback } from './photoPose.mjs';
 export { formatUnhandledMcpError };
 
 const LED_STATES = Object.freeze({
@@ -43,9 +44,7 @@ export function deviceSupportsEmotion(device, emotion) {
 
 export function resolveFirmwareEmotion(emotion, device = null) {
   const clean = String(emotion || '').trim().toLowerCase();
-  if (clean === 'thinking') {
-    return deviceSupportsEmotion(device, 'thinking') ? 'thinking' : 'doubtful';
-  }
+  if (clean === 'thinking' && !deviceSupportsEmotion(device, clean)) return 'doubtful';
   return clean || 'neutral';
 }
 
@@ -86,7 +85,8 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     pulseTimers.clear();
   };
 
-  const setFeedbackState = (device, state, { emitEmotion = true, skipGaze = false } = {}) => {
+  const setFeedbackState = (device, state, { emitEmotion = true, skipGaze = false, preservePendingPose = false } = {}) => {
+    if (emitEmotion) cancelPhotoPose(device, { includePending: !preservePendingPose });
     if (!device || device?.conn?.readyState !== 'open') {
       stopPulse(device);
       return false;
@@ -480,6 +480,7 @@ export async function speakToDevice(
     ttsStartSubtitleDelayMs = 80,
     subtitlePrefix = '',
     postState = '',
+    preserveEmotion = false,
     skipFeedbackState = false,
     hardwareCtrl = null,
     gazeCtrl = null,
@@ -496,6 +497,7 @@ export async function speakToDevice(
   const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
+  prepareQueuedPhotoPosePlayback(device, signal);
 
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
@@ -763,27 +765,27 @@ export async function speakToDevice(
         if (ttsErrors === 0) { lastDiagnostics.lastTtsError = null; syncDiagnosticsLastError(lastDiagnostics); }
       }
     }
-    if (device.conn.readyState === 'open') {
-      if (!isAborted()) {
-        await pacer.drain(signal);
-        clearSubtitleTimers();
-        if (!isAborted() && device.conn.readyState === 'open') {
-          if (hasPreAudio && spokenSentences > 0) device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
-          // Closing the audio channel ends the farewell in idle; tts:stop would restart the firmware mic.
-          if (!device.sleepTransition) {
-            device.conn.sendJson(buildTtsState('stop'));
-            const nextState = postState || (device.listening ? 'listening' : 'idle');
-            if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState);
-            else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
-          }
+    const connectedBeforeDrain = device.conn.readyState === 'open';
+    if (connectedBeforeDrain && !isAborted()) await pacer.drain(signal);
+    clearSubtitleTimers();
+    if (!connectedBeforeDrain) hardwareCtrl?.stopPulse?.(device);
+    if (connectedBeforeDrain && !isAborted() && device.conn.readyState === 'open') {
+      if (hasPreAudio && spokenSentences > 0) device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
+      // Closing the audio channel ends the farewell in idle; tts:stop would restart the firmware mic.
+      if (!device.sleepTransition) {
+        if (preserveEmotion) notePhotoPosePlaybackStop(device, signal);
+        device.conn.sendJson(buildTtsState('stop'));
+        if (!preserveEmotion) {
+          const nextState = postState || (device.listening ? 'listening' : 'idle');
+          if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState, { preservePendingPose: true });
+          else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
         }
-      } else clearSubtitleTimers();
-    } else { clearSubtitleTimers(); hardwareCtrl?.stopPulse?.(device); }
+      }
+    }
     startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
     if (device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
   }
-  const pacerStats = pacer.getStats?.() || {};
   return {
     spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, firstSubtitleAt, ttsErrors,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
@@ -791,6 +793,6 @@ export async function speakToDevice(
     ...pauses.getMetrics(),
     ttsPrefetchCount,
     ttsPrefetchHits,
-    ttsMaxGapMs: pacerStats.maxGapMs ?? 0,
+    ttsMaxGapMs: pacer.getStats().maxGapMs,
   };
 }

@@ -11,6 +11,7 @@ import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalT
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
 import { createPlaybackPauseTracker, mergePlaybackPauseMetrics, PREFETCH_AHEAD, startSentencePreparation } from './playbackPause.mjs';
 import { buildAgentTimingMetrics, waitForVoiceTurnReply } from './streamingTurnWait.mjs';
+import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
 
 export { VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX, isRealToolExecutionEvent, buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences };
 
@@ -186,6 +187,7 @@ export function createStreamingSpeaker({
 
   function ensureTtsStarted() {
     if (startedTts || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return;
+    cancelPhotoPose(device);
     if (device?.activeStreamSpeaker && device.activeStreamSpeaker !== speakerApi) {
       void device.activeStreamSpeaker.abort?.().catch?.(() => {});
     }
@@ -656,10 +658,10 @@ export function createStreamingSpeaker({
         syncDiagnosticsLastError(lastDiagnostics);
       }
     }
-    if (!effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+    if (!effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open' && !hasActivePhotoPose(device)) {
       const nextState = device.listening ? 'listening' : 'idle';
       if (hardwareCtrl?.setFeedbackState) {
-        hardwareCtrl.setFeedbackState(device, nextState);
+        hardwareCtrl.setFeedbackState(device, nextState, { preservePendingPose: true });
       } else {
         device.conn.sendJson(buildEmotionMessage(nextState === 'listening' ? 'curious' : 'sleepy'));
       }

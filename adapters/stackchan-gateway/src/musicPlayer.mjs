@@ -14,6 +14,7 @@ import { createDevicePacketSender } from './downlinkBuffer.mjs';
 import { feedMusicStream, requestMusicStream } from './musicStreamInput.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
 import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
+import { cancelPhotoPose } from './photoPose.mjs';
 
 export const DEFAULT_MUSIC_DIR = path.join(os.homedir(), '.web-agent-hub', 'music');
 export const FFMPEG_LOCAL_PROTOCOL_WHITELIST = 'file';
@@ -467,6 +468,7 @@ export function createMusicPlayer({
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
               if (!ttsStarted) {
                 ttsStarted = true;
+                cancelPhotoPose(device, { clearEmotion: true });
                 device.onReplyPlayback?.(true);
                 device._musicPlayToken = musicPlayToken;
                 device.conn.sendJson(buildTtsState('start'));
@@ -498,9 +500,9 @@ export function createMusicPlayer({
         input?.dispose();
         if (!input) runUpstream?.destroy();
         killChild(child);
-        if (device._musicPlayToken === musicPlayToken) disarmMusicPlayback(device);
-        if (ttsStarted && device.conn?.readyState === 'open' && isCurrent()) {
-          device.conn.sendJson(buildTtsState('stop'));
+        if (device._musicPlayToken === musicPlayToken) {
+          disarmMusicPlayback(device);
+          if (device.conn?.readyState === 'open' && isCurrent()) device.conn.sendJson(buildTtsState('stop'));
         }
       }
       return { streamError, disconnected, runPackets, stderrChunks, interrupted: Boolean(input?.error || input?.bytesReceived),
@@ -669,9 +671,7 @@ export function createMusicPlayer({
     userPaused = true;
     killActiveStream('user_pause');
     const device = resolveDevice(activeDeviceId || targetDeviceId);
-    if (wasPlaying && device) {
-      device._musicPlayToken = null;
-      device.onReplyPlayback?.(false);
+    if (wasPlaying && disarmMusicPlayback(device)) {
       if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
     }
     state = 'paused';
@@ -740,8 +740,7 @@ export function createMusicPlayer({
     remotePlaylist = []; remoteIndex = -1;
     killActiveStream('user_stop');
     const device = resolveDevice(activeDeviceId || targetDeviceId);
-    if (wasPlaying && device) {
-      disarmMusicPlayback(device);
+    if (wasPlaying && disarmMusicPlayback(device)) {
       if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
     }
     resetToIdle('user_stop', { resetPosition: true });
