@@ -292,6 +292,24 @@ test('POST /api/devices/{deviceId}/command supports member & host-token connecto
   assert.equal(badQrCheck.status, 400);
 });
 
+test('smart_home_control and smart_home_list preserve Xiaomi Home entityIds longer than 120 chars (#1433)', () => {
+  const { sanitizeConnectorCommandPayload, sanitizeConnectorResultFields } = require('../src/lib/deviceConnectorSanitizer');
+  const longId = 'button.xiaomi_cn_mitv_f13b3c2d836739cd5174a29222052cda_fd3e32ae060748f39c33a17e53e1ab98_mitv5proh1_press_volume_down_a_7_11';
+  assert.ok(longId.length > 120, 'fixture must exceed legacy 120-char truncation cap');
+
+  const ctrl = sanitizeConnectorCommandPayload('smart_home_control', {}, { entityId: longId, action: 'press' });
+  assert.equal(ctrl.ok, true);
+  assert.equal(ctrl.payload.entityId, longId);
+
+  const listed = sanitizeConnectorResultFields('smart_home_list', {
+    devices: [{ entityId: longId, domain: 'button', name: '客厅的电视 音量减', state: 'unknown' }],
+  });
+  assert.equal(listed.devices[0].entityId, longId);
+
+  const res = sanitizeConnectorResultFields('smart_home_control', { entityId: longId, domain: 'button', service: 'press' });
+  assert.equal(res.entityId, longId);
+});
+
 test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp and supports music_assistant_* RPCs + music_control.source', async (t) => {
   const store = setupEnv(t);
   await recordDeviceHeartbeat(store, {
