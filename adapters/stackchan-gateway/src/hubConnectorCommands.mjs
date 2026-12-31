@@ -161,6 +161,8 @@ export function projectConnectorCommandResult(action, result) {
   if (action === 'smart_home_control') {
     return {
       ...(result.code ? { code: String(result.code).slice(0, 64) } : {}),
+      ...(typeof result.hint === 'string' ? { hint: truncateText(result.hint, 240) } : {}),
+      ...(result.state === 'unavailable' ? { state: result.state } : {}),
       ...(result.entityId ? { entityId: String(result.entityId).slice(0, MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(result.route === 'adb_volume_fallback' ? { route: result.route } : {}),
       ...(result.originalEntityId ? { originalEntityId: truncateText(String(result.originalEntityId), MAX_HA_ENTITY_ID_LEN) } : {}),
@@ -232,6 +234,7 @@ export function projectConnectorCommandResult(action, result) {
           .map((key) => [key, truncateText(result[key], 240)]),
       ),
       ...(typeof result.action === 'string' ? { remoteAction: truncateText(result.action, 32) } : {}),
+      ...(['adb_wakeup', 'exit_speaker_mode', 'already_on'].includes(result.wakeupMethod) ? { wakeupMethod: result.wakeupMethod } : {}),
       ...(typeof result.suspectedDrmBlank === 'boolean' ? { suspectedDrmBlank: result.suspectedDrmBlank } : {}),
       ...(Number.isInteger(result.repeat) ? { repeat: result.repeat } : {}),
     };

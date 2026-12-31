@@ -222,3 +222,32 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
   const postActions = apiCalls.filter((c) => c.method === 'POST').map((c) => c.body.action);
   assert.deepEqual(postActions, ['smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video']);
 });
+
+test('shared TV power_on tool validates single presses and preserves wakeup and offline receipts', async () => {
+  for (const receipt of [
+    ...['adb_wakeup', 'exit_speaker_mode', 'already_on'].map((wakeupMethod) => ({
+      ok: true, remoteAction: 'power_on', repeat: 1, wakeupMethod,
+    })),
+    { ok: false, code: 'TV_OFFLINE_DEEP_STANDBY', error: 'TV offline', hint: 'Use remote or Mi Home Bluetooth' },
+  ]) {
+    const posts = [];
+    const bridge = { async _hubApiRequest(method, url, body) {
+      if (url.startsWith('/api/devices?')) return { ok: true, data: {
+        ok: true, devices: [{ deviceId: 'tv-gateway', online: true, supportedCommands: ['tv_remote_control'] }],
+      } };
+      if (method === 'POST') {
+        posts.push(body);
+        return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'wake-1' } } };
+      }
+      return { ok: true, data: { ok: true, status: 'completed', result: receipt } };
+    } };
+    const tool = buildGlobalConnectorTools(bridge, { sessionId: 'tv-session' }).find((item) => item.name === 'tv_remote_control');
+    assert.ok(tool.parameters.properties.action.enum.includes('power_on'));
+    assert.match(tool.description, /one-way ADB wakeup.*speaker mode.*offline/);
+    assert.equal((await tool.execute({ action: 'power_on', repeat: 2 })).code, 'INVALID_TV_REPEAT');
+    assert.equal(posts.length, 0);
+    const result = await tool.execute({ action: 'power_on' });
+    assert.deepEqual(posts, [{ sessionId: 'tv-session', action: 'tv_remote_control', payload: { action: 'power_on', repeat: 1 } }]);
+    for (const [key, value] of Object.entries(receipt)) assert.equal(result[key], value);
+  }
+});

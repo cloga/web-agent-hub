@@ -60,7 +60,7 @@ const ALLOWED_TV_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
 const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
 const TV_REMOTE_ACTIONS = new Set([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
-  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
+  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_on', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
 ]);
 const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
 const TV_CAPTURE_PAYLOAD_KEYS = new Set(['sessionId', 'adbEntityId']);
@@ -556,6 +556,8 @@ function sanitizeConnectorResultFields(action, inner) {
   } else if (action === 'smart_home_control') {
     out = {
       ...(typeof inner.code === 'string' && inner.code ? { code: cleanText(inner.code, 64) } : {}),
+      ...(typeof inner.hint === 'string' && inner.hint ? { hint: cleanText(inner.hint, 240) } : {}),
+      ...(inner.state === 'unavailable' ? { state: inner.state } : {}),
       ...(typeof inner.entityId === 'string' && inner.entityId ? { entityId: cleanText(inner.entityId, MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(inner.route === 'adb_volume_fallback' ? { route: inner.route } : {}),
       ...(typeof inner.originalEntityId === 'string' && inner.originalEntityId ? { originalEntityId: cleanText(inner.originalEntityId, MAX_HA_ENTITY_ID_LEN) } : {}),
@@ -629,6 +631,7 @@ function sanitizeConnectorResultFields(action, inner) {
       ...(TV_CONTROL_ROUTES.has(inner.route) ? { route: inner.route } : {}),
       ...(inner.entityId ? { entityId: cleanText(inner.entityId, MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(TV_REMOTE_ACTIONS.has(inner.remoteAction) ? { remoteAction: inner.remoteAction } : {}),
+      ...(['adb_wakeup', 'exit_speaker_mode', 'already_on'].includes(inner.wakeupMethod) ? { wakeupMethod: inner.wakeupMethod } : {}),
       ...(Number.isInteger(inner.repeat) && inner.repeat >= 1 && inner.repeat <= 5 ? { repeat: inner.repeat } : {}),
       ...(typeof inner.suspectedDrmBlank === 'boolean' ? { suspectedDrmBlank: inner.suspectedDrmBlank } : {}),
       ...Object.fromEntries(['code', 'hint', 'fallbackCameraHint', 'cameraFallbackHint']

@@ -24,6 +24,7 @@ export const READONLY_DOMAINS = Object.freeze(
 
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const MEDIA_PLAYER_PLAY_MEDIA = 512;
+const MEDIA_PLAYER_POWER_FEATURES = Object.freeze({ turn_on: 128, turn_off: 256 });
 const ADB_VOLUME_COMMANDS = Object.freeze({
   volume_up: 'input keyevent 24',
   volume_down: 'input keyevent 25',
@@ -464,6 +465,21 @@ export function createHomeAssistantClient({
     if (!safety.allowed) {
       logger?.warn?.(`[home-assistant] blocked control entity=${entity.entity_id} action=${action} code=${safety.code}`);
       return { ok: false, code: safety.code, error: safety.reason, entityId: entity.entity_id };
+    }
+    if (entity.state === 'unavailable') {
+      return { ok: false, code: 'ENTITY_UNAVAILABLE', error: '设备当前离线（unavailable），无法执行控制。',
+        entityId: entity.entity_id, state: 'unavailable' };
+    }
+    const feature = MEDIA_PLAYER_POWER_FEATURES[safety.action];
+    const supportedFeatures = entity.attributes?.supported_features;
+    if (safety.domain === 'media_player' && feature && Number.isInteger(supportedFeatures)
+      && supportedFeatures >= 0 && (supportedFeatures & feature) === 0) {
+      const turningOn = safety.action === 'turn_on';
+      return { ok: false, code: 'UNSUPPORTED_ENTITY_FEATURE', entityId: entity.entity_id,
+        error: `该媒体设备不支持通过 media_player.${safety.action} ${turningOn ? '开机' : '关机'}。`,
+        hint: turningOn
+          ? '可改用 tv_remote_control(action="power_on") 退出息屏音箱模式或通过在线 ADB 唤醒；若电视已深关机断网，请用遥控器或米家 App 蓝牙开机。'
+          : '可改用 tv_remote_control(action="power_off") 通过在线 ADB 或 Xiaomi Home 关屏。' };
     }
     const normalized = normalizeServiceCall(safety.domain, safety.action, params);
     if (normalized.error) return { ok: false, ...normalized, entityId: entity.entity_id };

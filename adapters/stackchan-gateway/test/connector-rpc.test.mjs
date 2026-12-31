@@ -85,6 +85,70 @@ test('weather_get dispatch and projection retain weather but drop raw coordinate
   assert.doesNotMatch(JSON.stringify(projected), /latitude|longitude|39\.912345|116\.412345|secret/);
 });
 
+test('TV wakeup RPC projects only allowed wake methods and retains offline/capability recovery details', async () => {
+  for (const wakeupMethod of ['adb_wakeup', 'exit_speaker_mode', 'already_on', 'unverified_ble']) {
+    const payload = { action: 'power_on', repeat: 1 };
+    const raw = { ok: true, ...payload, route: 'xiaomi_home', entityId: 'switch.xiaomi_cn_mitv_living_is_on_p_8_1',
+      wakeupMethod, token: 'DROP' };
+    const result = await connectorCommands.executeConnectorCommand('tv_remote_control', payload, {
+      tvRemoteControl: async (args) => { assert.deepEqual(args, payload); return raw; },
+    });
+    const projected = connectorCommands.projectConnectorCommandResult('tv_remote_control', result);
+    assert.equal(projected.remoteAction, 'power_on');
+    assert.equal(projected.wakeupMethod, wakeupMethod === 'unverified_ble' ? undefined : wakeupMethod);
+    assert.equal(projected.token, undefined);
+  }
+  for (const action of ['tv_remote_control', 'smart_home_control']) {
+    const result = connectorCommands.projectConnectorCommandResult(action, {
+      ok: false, code: 'ENTITY_UNAVAILABLE', hint: 'Use the remote', state: 'unavailable', token: 'DROP',
+    });
+    assert.equal(result.code, 'ENTITY_UNAVAILABLE');
+    assert.equal(result.hint, 'Use the remote');
+    assert.equal(result.state, action === 'smart_home_control' ? 'unavailable' : undefined);
+    assert.equal(result.token, undefined);
+  }
+});
+
+test('hubDeviceSync forwards TV power_on wakeup and deep-standby receipts in heartbeats', async (t) => {
+  const receipts = [
+    { ok: true, route: 'ha_androidtv', entityId: 'media_player.living', wakeupMethod: 'adb_wakeup' },
+    { ok: false, code: 'TV_OFFLINE_DEEP_STANDBY', error: 'TV offline', hint: 'Use the remote' },
+  ];
+  let deliver;
+  const delivered = new Promise((resolve) => { deliver = resolve; });
+  let first = true;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test', hostToken: 'fixture-only', deviceId: 'tv-gateway',
+    gateway: {
+      getStatus: () => ({ connectedDevices: [] }),
+      tvRemoteControl: async (payload) => {
+        assert.deepEqual(payload, { action: 'power_on', repeat: 1 });
+        return { ...receipts.shift(), action: payload.action, repeat: payload.repeat, token: 'DROP' };
+      },
+    },
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      if (body.commandResults?.length) deliver(body.commandResults);
+      const commands = first ? ['wake', 'offline'].map((commandId) => ({
+        commandId, action: 'tv_remote_control', payload: { action: 'power_on', repeat: 1 },
+      })) : [];
+      first = false;
+      return Response.json({ ok: true, commands });
+    },
+  });
+  t.after(() => sync.stop());
+  await sync.beat();
+  const results = await delivered;
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].wakeupMethod, 'adb_wakeup');
+  assert.equal(results[0].remoteAction, 'power_on');
+  assert.equal(results[1].ok, false);
+  assert.equal(results[1].code, 'TV_OFFLINE_DEEP_STANDBY');
+  assert.equal(results[1].hint, 'Use the remote');
+  assert.equal(results[1].error, 'TV offline');
+  assert.ok(results.every((result) => result.token === undefined));
+});
+
 test('hubDeviceSync executes all 8 connector actions and projects smartHome & netease in heartbeat diagnostics without secrets', async () => {
   const calls = [];
   const mockGateway = {
