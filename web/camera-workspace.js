@@ -428,7 +428,7 @@
     );
     const badges = createEl('div', 'cam-badges');
     badges.appendChild(createEl('span', `device-badge ${online ? 'is-online' : 'is-offline'}`, online ? '在线' : '离线'));
-    if (hw) badges.appendChild(createEl('span', 'device-badge', '已连摄像头'));
+    if (hw || device?.hardwareConnected) badges.appendChild(createEl('span', 'device-badge', '已连摄像头'));
     if (st.streaming) badges.appendChild(createEl('span', 'cam-live-pill', `LIVE · ${st.streamFrames} 帧`));
     if (device.version) badges.appendChild(createEl('span', 'device-badge', `v${device.version}`));
     head.append(titleWrap, badges);
