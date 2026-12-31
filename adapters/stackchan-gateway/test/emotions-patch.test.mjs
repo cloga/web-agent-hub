@@ -593,6 +593,8 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
       assert.match(app, /Schedule\(\[this, event = std::string\(event\)\]\(\) \{/);
       const pet = read('main', 'stackchan', 'modifiers', 'head_pet.h');
       assert.match(pet, /_physical_suppressed\(\)[\s\S]*removeDecorator\(_heart_decorator_id\)[\s\S]*return;/);
+      assert.match(pet, /_event_swipe = false;\s*_event_release = false;/,
+        'ESP GCC rejects consuming the result of an assignment to an upstream volatile event flag');
       const servo = read('main', 'stackchan', 'motion', 'servo.cpp');
       assert.match(servo, /stop_motion_at_angle\(getCurrentAngle\(\)\);[\s\S]*if \(_physical_hold\) return;/);
 

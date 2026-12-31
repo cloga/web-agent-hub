@@ -24,7 +24,9 @@ export function physicalFirmwareTargets(replace, marker) {
         'HeadPetModifier(uint32_t restoreDelayMs = 3000, std::function<bool()> suppressed = {})\n'
         + '        : _restore_delay_ms(restoreDelayMs), _physical_suppressed(std::move(suppressed))'],
       ['        uint32_t now = GetHAL().millis();', `        if (_physical_suppressed && _physical_suppressed()) {
-            _event_swipe = _event_release = _is_waiting_restore = _in_happy_state = false;
+            _event_swipe = false;
+            _event_release = false;
+            _is_waiting_restore = _in_happy_state = false;
             stackchan.avatar().removeDecorator(_heart_decorator_id);
             stackchan.avatar().removeDecorator(_shy_decorator_id);
             _heart_decorator_id = _shy_decorator_id = -1;
