@@ -19,7 +19,6 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     device.playbackWatch?.vad.stop();
     device.playbackWatch = null;
     device.replyPlayback = false;
-    device.playbackCaptureGrant = null;
   }
 
   function start(device) {
@@ -27,7 +26,6 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     device.replyPlayback = true;
     device.replyStartedFor = device.activeTurnAbort;
     device.playbackSuppressionReported = false;
-    if (device.voiceBargeIn && device.mode === 'realtime') device.playbackCaptureGrant = asrAudioCapture?.begin();
   }
 
   function push(device, payload) {
@@ -76,7 +74,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
           if (device.playbackWatch !== watch || !device.replyPlayback) return;
           const first = input.audioChunks.indexOf(firstSpeechChunk);
           const carried = input.audioChunks.slice(Math.max(0, first - Math.ceil(120 / frameMs)));
-          onSpeech(device, carried, watch.times.get(firstSpeechChunk) ?? Date.now(), device.playbackCaptureGrant?.fork());
+          onSpeech(device, carried, watch.times.get(firstSpeechChunk) ?? Date.now());
         },
         onSpeechEnd() {},
       });
@@ -85,6 +83,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     }
     const watch = device.playbackWatch;
     const chunk = Buffer.from(payload);
+    asrAudioCapture?.noteChunk(chunk);
     watch.times.set(chunk, Date.now());
     watch.input.audioChunks.push(chunk);
     // Discard an unbounded decode backlog instead of triggering from stale audio.

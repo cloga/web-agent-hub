@@ -1,6 +1,20 @@
 import { createAsrAudioMeter } from './asrAudioMetrics.mjs';
 import { updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
-import { prepareUplinkWav } from './audioCodec.mjs';
+import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
+
+export async function prepareCaptureReplay(chunks, device, { codec, audioFrontend, logger }) {
+  let audio;
+  const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
+  await prepareUplinkPcm16(chunks, device, {
+    codec, logger,
+    preprocessPcm16(raw, opts) {
+      const denoised = audioFrontend.processUtterancePcm16(raw, opts).pcm;
+      audio = { raw, denoised, rate: opts.sampleRate, channels };
+      return denoised;
+    },
+  });
+  return audio;
+}
 
 export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFrontend, capture, lastDiagnostics, logger }) {
   let built, promise, raw, output, durationMs;

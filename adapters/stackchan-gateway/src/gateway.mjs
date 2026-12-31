@@ -260,6 +260,7 @@ export function createStackChanGateway(options = {}) {
     ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames,
     stopDeviceVad: uplink.stopDeviceVad, abortDeviceAsr: uplink.abortDeviceAsr, createDeferredAsrSession: uplink.createDeferredAsrSession,
+    getTurnCapture: uplink.getTurnCapture,
     acquireDialogFocus, releaseDialogFocus, resumeAutoListening: (...args) => { if (!draining) uplink.resumeAutoListening(...args); },
     startContinuationWatch: uplink.startContinuationWatch, stopContinuationWatch: uplink.stopContinuationWatch,
     resetContinuationState: uplink.resetContinuationState, computePreSttMergePlan: uplink.computePreSttMergePlan,

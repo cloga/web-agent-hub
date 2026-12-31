@@ -43,7 +43,7 @@ export function createGatewayAsrTurnHandler({
   captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel = '',
   inactivityProbeTimeoutMs, inactivityProbeAttempts, sleepDelayMs = 150, timezone = '',
   downlinkPacing, downlinkPrebufferFrames, supportsStackChanFrames,
-  stopDeviceVad, abortDeviceAsr, createDeferredAsrSession = null,
+  stopDeviceVad, abortDeviceAsr, createDeferredAsrSession = null, getTurnCapture = null,
   acquireDialogFocus = null, releaseDialogFocus, resumeAutoListening,
   startContinuationWatch = null, stopContinuationWatch = null, resetContinuationState = null,
   computePreSttMergePlan = null, resumeContinuationListening = null, schedulePostTurn,
@@ -324,7 +324,7 @@ export function createGatewayAsrTurnHandler({
     }
 
     const rawChunks = device.audioChunks;
-    const capture = device.asrDebugTurn;
+    const capture = getTurnCapture?.(device, rawChunks, Boolean(asrSession));
     device.asrDebugTurn = null;
     device.audioChunks = [];
     device.audioBytes = 0;
@@ -439,14 +439,14 @@ export function createGatewayAsrTurnHandler({
             resumeContinuationListening(device, {
               carriedChunks,
               prefixText: resolvedTranscript,
-              priorAudioMs, asrDebugTurn: capture?.fork(),
+              priorAudioMs,
             });
           } else {
             resumeContinuationListening(device, {
               carriedChunks,
               prefixText: savedPrefix,
               fallbackPrefixText: preSttFallback,
-              priorAudioMs, asrDebugTurn: capture?.fork(),
+              priorAudioMs,
               rawPrefixChunks: rawChunks,
             });
           }

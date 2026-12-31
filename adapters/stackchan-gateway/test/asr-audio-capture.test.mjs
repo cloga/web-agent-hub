@@ -1,9 +1,10 @@
 import test from 'node:test';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, rmdir, stat, symlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createAsrAudioCapture } from '../src/asrAudioCapture.mjs';
 import { createAsrTelemetryStore } from '../src/asrTelemetry.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
@@ -89,6 +90,78 @@ test('opt-in writes a private 16 kHz pair off the turn path, expires, clips rete
   assert.deepEqual(await readdir(directory), []);
 });
 
+test('an owned 0775 parent allows authenticated enable and purge without widening capture access', { skip: process.platform === 'win32' }, async (t) => {
+  const base = await tempDir(t);
+  const parent = join(base, 'hub');
+  await mkdir(parent);
+  await chmod(parent, 0o775);
+  const directory = join(parent, 'capture');
+  const capture = createAsrAudioCapture({ directory, logger: { warn() {} } });
+  const gateway = createStackChanGateway({
+    host: '127.0.0.1', port: 0, controlToken: 'fixture', asrAudioCapture: capture,
+    lanPresenceProbe: false, speechProvider: { configured: false },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const post = (body) => fetch(`http://127.0.0.1:${port}/control/asr-capture`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture' }, body: JSON.stringify(body),
+  });
+  assert.equal((await post({ enabled: true })).status, 200);
+  assert.equal((await stat(parent)).mode & 0o7777, 0o1775);
+  const turn = capture.begin();
+  turn.append('raw', Buffer.alloc(32), 16000, 1);
+  turn.append('denoised', Buffer.alloc(32), 16000, 1);
+  const id = turn.finish({});
+  await capture.flush();
+  assert.equal((await stat(directory)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(directory, id, 'raw.wav'))).mode & 0o777, 0o600);
+  assert.equal((await post({ action: 'purge' })).status, 200);
+  assert.deepEqual(await readdir(directory), []);
+  await chmod(parent, 0o777);
+  assert.equal((await post({ enabled: true })).status, 500);
+  await chmod(parent, 0o775);
+  await rmdir(directory);
+  await symlink(base, directory, 'dir');
+  assert.equal((await post({ enabled: true })).status, 500);
+  assert.equal((await post({ action: 'purge' })).status, 500);
+  assert.deepEqual(await readdir(base), ['hub']);
+});
+
+test('extending live capture preserves the grant, while off, expiry and purge revoke it', { skip: process.platform === 'win32' }, async (t) => {
+  const directory = join(await tempDir(t), 'capture');
+  let time = Date.now();
+  const capture = createAsrAudioCapture({ directory, nowImpl: () => time });
+  t.after(() => capture.close());
+  const startTurn = () => {
+    const turn = capture.begin();
+    turn.append('raw', Buffer.alloc(32), 16000, 1);
+    turn.append('denoised', Buffer.alloc(32), 16000, 1);
+    return turn;
+  };
+  await capture.control({ enabled: true, durationMinutes: 1 });
+  const live = startTurn();
+  time += 30_000;
+  await capture.control({ enabled: true, durationMinutes: 2 });
+  time += 31_000;
+  const id = live.finish({});
+  assert.equal(typeof id, 'string');
+  await capture.flush();
+  assert.deepEqual(await readdir(directory), [id]);
+  const revoked = startTurn();
+  await capture.control({ enabled: false });
+  await capture.control({ enabled: true, durationMinutes: 1 });
+  assert.equal(revoked.finish({}), null);
+  const expired = startTurn();
+  time += 60_001;
+  await capture.control({ enabled: true });
+  assert.equal(expired.finish({}), null, 'renewing after expiry must not revive the old grant');
+  const purged = startTurn();
+  await capture.control({ action: 'purge' });
+  await capture.control({ enabled: true });
+  assert.equal(purged.finish({}), null);
+  assert.deepEqual(await readdir(directory), []);
+});
+
 test('a REST ASR turn writes the same processed PCM sent for transcription and links its local trace', {
   skip: process.platform === 'win32', timeout: 5000,
 }, async (t) => {
@@ -137,6 +210,85 @@ test('a REST ASR turn writes the same processed PCM sent for transcription and l
   assert.equal(meta.decision, 'empty_asr');
   assert.equal(meta.rawRmsDb, trace.audio.rawRmsDb);
 });
+
+for (const mode of ['auto', 'realtime', 'streaming']) {
+  test(`live capture records the next ${mode} turn without backfilling pre-opt-in frames`, {
+    skip: process.platform === 'win32', timeout: 8000,
+  }, async (t) => {
+    const directory = join(await tempDir(t), 'capture');
+    const capture = createAsrAudioCapture({ directory });
+    const before = Buffer.alloc(1920, 0x01);
+    const after = Buffer.alloc(1920);
+    for (let i = 0; i < 960; ++i) after.writeInt16LE(i % 16 < 8 ? 3400 : -3400, i * 2);
+    const streaming = mode === 'streaming';
+    const streamed = [];
+    let uploaded;
+    const gateway = createStackChanGateway({
+      host: '127.0.0.1', port: 0, controlToken: 'fixture', asrAudioCapture: capture,
+      lanPresenceProbe: false, streamingAsr: false, captureCameraOnListen: false,
+      vad: { windowFrames: 1, minSpeechFrames: 1, noSpeechTimeoutMs: streaming ? 4000 : 180, inactivityTimeoutMs: 2500 },
+      ...(streaming ? { streamingAsrManager: {
+        isAvailable: () => true,
+        startSession: () => ({
+          backend: 'azure', pushChunk: (chunk) => streamed.push(chunk), abort() {},
+          finish: async () => ({ ok: true, text: '', provider: 'azure-ws' }),
+        }),
+      } } : {}),
+      speechProvider: {
+        configured: true,
+        transcribe: async (wav) => { uploaded = wav; return { text: '' }; },
+      },
+    });
+    const { port } = await gateway.start();
+    t.after(() => gateway.stop());
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=live`);
+    t.after(() => ws.close());
+    await once(ws, 'open');
+    const onMessage = (predicate) => new Promise((resolve) => {
+      const handle = ({ data }) => {
+        if (typeof data !== 'string' || !predicate(JSON.parse(data))) return;
+        ws.removeEventListener('message', handle);
+        resolve();
+      };
+      ws.addEventListener('message', handle);
+    });
+    const send = (msg) => ws.send(JSON.stringify(msg));
+    const hello = onMessage((msg) => msg.type === 'hello');
+    send({ type: 'hello', version: 1, audio_params: { format: 'pcm', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+    await hello;
+    const listening = onMessage((msg) => msg.type === 'llm' && msg.emotion === 'curious');
+    send({ type: 'listen', state: 'start', mode: mode === 'auto' ? 'auto' : 'realtime' });
+    await listening;
+    ws.send(before);
+    if (!streaming) {
+      while (gateway.getStatus().connectedDevices[0]?.lastVadReason !== 'no_speech') await delay(15, undefined, { signal: t.signal });
+    } else {
+      await delay(60);
+    }
+    const response = await fetch(`http://127.0.0.1:${port}/control/asr-capture`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fixture' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(response.status, 200);
+    const stt = onMessage((msg) => msg.type === 'stt');
+    for (let i = 0; i < 8; ++i) { ws.send(after); await delay(30); }
+    send({ type: 'listen', state: 'stop' });
+    await stt;
+    await capture.flush();
+    if (streaming) assert.deepEqual(streamed[0], before, 'live capture must not change the existing ASR stream');
+    else assert.ok(uploaded?.length > 44, 'ASR must still receive the input');
+    const entries = await readdir(directory);
+    assert.equal(entries.length, 1);
+    const raw = (await readFile(join(directory, entries[0], 'raw.wav'))).subarray(44);
+    assert.ok(raw.length >= after.length);
+    assert.equal(raw.includes(before), false);
+    assert.deepEqual(raw.subarray(0, after.length), after);
+    const meta = JSON.parse(await readFile(join(directory, entries[0], 'meta.json'), 'utf8'));
+    assert.equal(meta.audioSource, 'post_opt_in_replay');
+    assert.equal(meta.asrFinal, '');
+    assert.deepEqual(meta.asrPartials, []);
+  });
+}
 
 test('streaming capture observes real PCM on both sides of denoise, including the deferred neural tail', async () => {
   const observed = { raw: [], denoised: [] };

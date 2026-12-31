@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,19 @@ const PCM_RATE = 16_000;
 const MINUTE_MS = 60_000;
 const PRIVATE_MODES_AVAILABLE = process.platform !== 'win32';
 const clip = (value, limit = 500) => typeof value === 'string' ? value.slice(0, limit) : '';
+const newTrack = () => ({ chunks: [], bytes: 0, rate: 0, channels: 0 });
+
+function appendPcm(track, pcm, rate, channels) {
+  if (!track || !Buffer.isBuffer(pcm) || !pcm.length || !Number.isInteger(rate) || rate < 8000 || rate > 48000 || ![1, 2].includes(channels)) return;
+  const stride = 2 * channels;
+  if (pcm.length % stride || (track.rate && (track.rate !== rate || track.channels !== channels))) return;
+  const bytes = Math.min(pcm.length, stride * rate * 60 - track.bytes);
+  if (bytes <= 0) return;
+  track.rate = rate;
+  track.channels = channels;
+  track.chunks.push(pcm.subarray(0, bytes));
+  track.bytes += bytes;
+}
 
 function toWav(track) {
   const { chunks, rate, channels } = track;
@@ -50,6 +64,7 @@ export function createAsrAudioCapture({
   let expiresAt = null;
   let queue = Promise.resolve();
   let epoch = 0;
+  let optedInChunks = new WeakSet();
   let commandVersion = 0;
   let closed = false;
   let pending = 0;
@@ -62,9 +77,12 @@ export function createAsrAudioCapture({
 
   const setEnabled = (next) => {
     clearTimeout(expiryTimer);
+    if (enabled !== next) {
+      epoch += 1;
+      optedInChunks = new WeakSet();
+    }
     enabled = next;
     expiresAt = null;
-    epoch += 1;
   };
   const isEnabled = () => {
     if (expiresAt !== null && nowImpl() >= expiresAt) setEnabled(false);
@@ -82,11 +100,18 @@ export function createAsrAudioCapture({
   };
 
   async function checkDirectory(dir, { privateMode = false } = {}) {
-    const info = await fs.lstat(dir);
-    if (!info.isDirectory() || info.uid !== process.getuid() || (!privateMode && (info.mode & 0o022))) {
-      throw new Error('Unsafe capture directory');
+    const handle = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const info = await handle.stat();
+      if (!info.isDirectory() || info.uid !== process.getuid() || (!privateMode && (info.mode & 0o002))) {
+        throw new Error('Unsafe capture directory');
+      }
+      if (privateMode && (info.mode & 0o7777) !== 0o700) await handle.chmod(0o700);
+      // Permit an owned 0775 state dir, but prevent its group from replacing the owned capture root.
+      if (!privateMode && (info.mode & 0o020) && !(info.mode & 0o1000)) await handle.chmod((info.mode & 0o7777) | 0o1000);
+    } finally {
+      await handle.close();
     }
-    if (privateMode && (info.mode & 0o777) !== 0o700) await fs.chmod(dir, 0o700);
   }
   async function ensureDirectory() {
     const parent = path.dirname(directory);
@@ -98,6 +123,7 @@ export function createAsrAudioCapture({
 
   async function prune({ purge = false, newest = '' } = {}) {
     try {
+      await fs.lstat(directory); // A default-off installation must not change its parent for a nonexistent store.
       await checkDirectory(path.dirname(directory));
       await checkDirectory(directory, { privateMode: true });
     } catch (err) {
@@ -170,6 +196,7 @@ export function createAsrAudioCapture({
       if (commandVersion !== command || closed) return status();
       startMaintenance();
     }
+    isEnabled(); // An enable after the previous deadline is a new grant, not a renewal.
     setEnabled(body.enabled);
     if (enabled && body.durationMinutes !== undefined) {
       expiresAt = nowImpl() + body.durationMinutes * MINUTE_MS;
@@ -179,38 +206,28 @@ export function createAsrAudioCapture({
     return status();
   }
 
-  function begin() {
+  function begin({ replay = null } = {}) {
     if (!isEnabled()) return null;
     const grant = epoch;
-    const newTrack = () => ({ chunks: [], bytes: 0, rate: 0, channels: 0 });
     let tracks = { raw: newTrack(), denoised: newTrack() };
     const partials = [];
     const valid = () => isEnabled() && grant === epoch;
     const capture = {
       append(kind, pcm, rate, channels) {
-        if (!valid() || !tracks || !Buffer.isBuffer(pcm) || !pcm.length || !Number.isInteger(rate) || rate < 8000 || rate > 48000 || ![1, 2].includes(channels)) return;
-        const track = tracks[kind];
-        const stride = 2 * channels;
-        if (!track || pcm.length % stride || (track.rate && (track.rate !== rate || track.channels !== channels))) return;
-        const bytes = Math.min(pcm.length, stride * rate * 60 - track.bytes);
-        if (bytes <= 0) return;
-        track.rate = rate;
-        track.channels = channels;
-        track.chunks.push(pcm.subarray(0, bytes));
-        track.bytes += bytes;
+        if (!replay && valid()) appendPcm(tracks?.[kind], pcm, rate, channels);
       },
       partial(text) {
         const clean = clip(text);
-        if (!valid() || !tracks || !clean || partials.at(-1) === clean) return;
+        if (replay || !valid() || !tracks || !clean || partials.at(-1) === clean) return;
         if (partials.length === 32) partials.shift();
         partials.push(clean);
       },
       resetAudio() { if (tracks) tracks = { raw: newTrack(), denoised: newTrack() }; },
-      fork: () => valid() ? begin() : null,
+      isActive: valid,
       finish(meta) {
         const pair = tracks;
         tracks = null;
-        if (!valid() || !pair?.raw.bytes || !pair.denoised.bytes || pending >= 4) return null;
+        if (!valid() || !pair || (!replay && (!pair.raw.bytes || !pair.denoised.bytes)) || pending >= 4) return null;
         const captureId = randomUUID();
         const ts = meta.ts || new Date(nowImpl()).toISOString();
         pending += 1;
@@ -220,8 +237,15 @@ export function createAsrAudioCapture({
             if (!valid()) return;
             await ensureDirectory();
             if (!valid()) return;
+            if (replay) {
+              const audio = await replay();
+              if (!valid() || !audio) return;
+              for (const kind of ['raw', 'denoised']) appendPcm(pair[kind], audio[kind], audio.rate, audio.channels);
+              if (!pair.raw.bytes || !pair.denoised.bytes) return;
+            }
             const raw = toWav(pair.raw), denoised = toWav(pair.denoised);
-            const metadata = JSON.stringify({ ...meta, captureId, ts, asrPartials: partials, asrFinal: clip(meta.asrFinal) });
+            const metadata = JSON.stringify({ ...meta, captureId, ts, asrPartials: partials, asrFinal: replay ? '' : clip(meta.asrFinal),
+              ...(replay ? { audioSource: 'post_opt_in_replay', speaker: null } : {}) });
             if (raw.length + denoised.length + Buffer.byteLength(metadata) > maxTotalBytes) return;
             staging = path.join(directory, `.pending-${captureId}`);
             await fs.mkdir(staging, { mode: 0o700 });
@@ -248,5 +272,22 @@ export function createAsrAudioCapture({
     return capture;
   }
 
-  return { status, control, begin, flush: () => queue, close() { closed = true; setEnabled(false); clearInterval(sweepTimer); } };
+  return {
+    status, control, begin,
+    noteChunk(chunk) { if (isEnabled()) optedInChunks.add(chunk); },
+    beginForChunks(chunks) { return isEnabled() && chunks.every((chunk) => optedInChunks.has(chunk)) ? begin() : null; },
+    forTurn(chunks, grant, { streaming, prepareReplay }) {
+      if (!isEnabled() || !chunks.length) return null;
+      const eligible = chunks.filter((chunk) => optedInChunks.has(chunk));
+      if (!eligible.length) return null;
+      if (eligible.length === chunks.length) {
+        if (grant?.isActive()) return grant;
+        if (!streaming) return begin();
+      }
+      // Mixed pre-roll (or a stream opened before opt-in) cannot safely supply PCM or text directly.
+      return begin({ replay: () => prepareReplay(eligible) });
+    },
+    flush: () => queue,
+    close() { closed = true; setEnabled(false); clearInterval(sweepTimer); },
+  };
 }

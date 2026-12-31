@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
+import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import {
   createAutoListenVad,
@@ -96,8 +97,7 @@ export function createUplinkListenController({
 
   function startDeviceAsr(device, { preservePartial = '' } = {}) {
     abortDeviceAsr(device);
-    if (!device.audioChunks?.length) device.asrDebugTurn = asrAudioCapture?.begin();
-    const capture = device.asrDebugTurn;
+    const capture = device.asrDebugTurn = asrAudioCapture?.beginForChunks(device.audioChunks);
     if (preservePartial) {
       device.lastPartialTranscript = String(preservePartial);
       device.lastPartialAt = Date.now();
@@ -121,6 +121,15 @@ export function createUplinkListenController({
         },
       });
     }
+  }
+
+  function getTurnCapture(device, chunks, streaming) {
+    if (!asrAudioCapture) return null;
+    const { audioFormat, audioSampleRate, audioChannels, audioFrameDurationMs } = device;
+    const format = { audioFormat, audioSampleRate, audioChannels, audioFrameDurationMs };
+    return asrAudioCapture.forTurn(chunks, device.asrDebugTurn, {
+      streaming, prepareReplay: (eligible) => prepareCaptureReplay(eligible, format, { codec: audioCodec, audioFrontend, logger }),
+    });
   }
 
   function startAutoVad(device, vadOverrides = null) {
@@ -154,13 +163,11 @@ export function createUplinkListenController({
           device.asrDeferred = false;
           device.idleFramesSinceNoSpeech = 0;
           startDeviceAsr(device, { preservePartial: device.continuationPrefix || '' });
-          if (device.asrSession && Array.isArray(device.audioChunks)) {
-            for (const chunk of device.audioChunks) device.asrSession.pushChunk(chunk);
-          }
+          for (const chunk of device.audioChunks) device.asrSession?.pushChunk(chunk);
         }
       },
       onNoSpeech: () => {
-        device.asrDebugTurn = device.asrDebugTurn?.fork();
+        device.asrDebugTurn = null;
         device.lastVadReason = 'no_speech';
         lastDiagnostics.lastVadReason = 'no_speech';
         releaseDialogFocus?.(device, 'no_speech');
@@ -277,7 +284,6 @@ export function createUplinkListenController({
     fallbackPrefixText = '',
     priorAudioMs = 0,
     rawPrefixChunks = null,
-    asrDebugTurn = null,
   } = {}) {
     if (!device || device.sleepTransition || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return false;
     const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
@@ -305,7 +311,6 @@ export function createUplinkListenController({
       : plan.configuredMaxUtteranceMs;
 
     device.audioChunks = initialChunks;
-    device.asrDebugTurn = asrDebugTurn;
     device.audioBytes = totalBytes;
     device.continuationCount = (device.continuationCount || 0) + 1;
     device.continuationMode = true;
@@ -345,11 +350,10 @@ export function createUplinkListenController({
     return true;
   }
 
-  function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening', asrDebugTurn = null } = {}) {
+  function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening' } = {}) {
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
-    device.asrDebugTurn = asrDebugTurn;
     device.lastVadMethod = '';
     device.audioBytes = 0;
     for (const chunk of carriedChunks) {
@@ -378,6 +382,7 @@ export function createUplinkListenController({
   function pushUplinkAudio(device, payload) {
     if (device.listening && device.audioBytes + payload.length <= maxAudioBytesPerUtterance) {
       const copy = Buffer.from(payload);
+      asrAudioCapture?.noteChunk(copy);
       device.audioChunks.push(copy);
       device.audioBytes += copy.length;
       device.uplinkFrames = (device.uplinkFrames || 0) + 1;
@@ -395,6 +400,7 @@ export function createUplinkListenController({
         return;
       }
       const copy = Buffer.from(payload);
+      asrAudioCapture?.noteChunk(copy);
       watch.device.audioChunks.push(copy);
       watch.device.audioBytes += copy.length;
       device.uplinkFrames = (device.uplinkFrames || 0) + 1;
@@ -408,6 +414,7 @@ export function createUplinkListenController({
     resetContinuationState,
     abortDeviceAsr,
     startDeviceAsr,
+    getTurnCapture,
     createDeferredAsrSession,
     startAutoVad,
     startContinuationWatch,

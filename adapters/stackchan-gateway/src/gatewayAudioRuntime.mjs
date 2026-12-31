@@ -196,9 +196,9 @@ export function createGatewayAudioRuntime({
     telemetry,
     lastDiagnostics,
     logger,
-    onSpeech(device, carriedChunks, onsetAt, asrDebugTurn) {
+    onSpeech(device, carriedChunks, onsetAt) {
       onBargeInAbort(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
-      uplink.resumeAutoListening(device, { carriedChunks, asrDebugTurn });
+      uplink.resumeAutoListening(device, { carriedChunks });
     },
   });
 

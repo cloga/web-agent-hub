@@ -97,6 +97,34 @@ test('multi-profile voiceprints reject a low, narrow lead without assigning a sp
   assert.equal((await store.identify(audio, { minMargin: 0.02 })).speakerName, 'A');
 });
 
+test('below-threshold voiceprints keep their sticky follow-up rules instead of becoming ambiguous', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stackchan-vp-sticky-margin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let time = 20_000;
+  const store = createSpeakerProfileStore({
+    storePath: join(dir, 'voiceprints.json'), minScore: 0.48, now: () => time, autoAdapt: false,
+    externalExtractor: makeStubExtractor({
+      1: [1, 0, 0], 2: [0, 1, 0], 3: [0.38, 0.34, Math.sqrt(1 - 0.38 ** 2 - 0.34 ** 2)],
+      4: [0.38, 0.36, Math.sqrt(1 - 0.38 ** 2 - 0.36 ** 2)],
+    }),
+  });
+  assert.equal((await store.enroll('A', Buffer.from([1]))).ok, true);
+  assert.equal((await store.enroll('B', Buffer.from([2]))).ok, true);
+  const stickyKey = 'same-device';
+  const short = Buffer.alloc(32_000, 3);
+  assert.equal((await store.identify(short)).reason, 'below_threshold');
+  assert.equal((await store.identify(Buffer.alloc(96_000, 1), { stickyKey })).speakerName, 'A');
+  const tight = await store.identify(Buffer.alloc(32_000, 4), { stickyKey });
+  assert.equal(tight.reason, 'below_threshold');
+  assert.equal(tight.matched, false);
+  const followup = await store.identify(short, { stickyKey });
+  assert.equal(followup.reason, 'sticky_followup');
+  assert.equal(followup.margin, 0.04);
+  assert.equal(followup.speakerName, 'A');
+  time += 15_001;
+  assert.equal((await store.identify(short, { stickyKey })).reason, 'below_threshold');
+});
+
 test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voiceprint_drop and noise_filter', async () => {
   const recentFiltered = [];
   const traces = [];

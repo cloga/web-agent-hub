@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -10,6 +13,7 @@ import {
   sendDownlinkAudio,
 } from '../src/audioCodec.mjs';
 import { createStackChanGateway, PIPELINE_MODES } from '../src/gateway.mjs';
+import { createAsrAudioCapture } from '../src/asrAudioCapture.mjs';
 import { createUplinkListenController } from '../src/continuationWatch.mjs';
 import { createPlaybackBargeIn } from '../src/playbackBargeIn.mjs';
 import { decodeStackChanFrame, STACKCHAN_MSG } from '../src/protocol.mjs';
@@ -1689,12 +1693,19 @@ test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush ol
     const oldReply = Promise.withResolvers();
     const firstSubscription = Promise.withResolvers();
     const nextTurn = Promise.withResolvers();
+    const diagnosticTrace = Promise.withResolvers();
+    const directory = process.platform === 'win32' ? null : await mkdtemp(join(tmpdir(), 'stackchan-playback-capture-'));
+    if (directory) t.after(() => rm(directory, { recursive: true, force: true }));
+    const capture = directory && createAsrAudioCapture({ directory: join(directory, 'audio') });
     let transcribed = null;
     const quiet = makePcm16Tone(100);
+    const beforeOptIn = makePcm16Tone(85);
     const human = makePcm16Tone(2200);
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const gateway = createStackChanGateway({
       port: 0, defaultSessionId: 's_duplex', captureCameraOnListen: false, streamingAsr: false,
+      controlToken: 'capture-test', asrAudioCapture: capture,
+      turnTrace: { record: (entry) => { if (entry.turnId === 't_duplex_2') diagnosticTrace.resolve(entry); } },
       lanPresenceProbe: false, voicePromptHint: false, toolCue: false, thinkingCue: false, downlinkPrebufferFrames: 1,
       vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 180, completeSilenceMs: 180, inactivityTimeoutMs: 800 },
       speechProvider: {
@@ -1706,7 +1717,7 @@ test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush ol
         async encodeAudioToOpus() { return Array.from({ length: 55 }, () => Buffer.from([0xf8, 0x77])); },
         async decodeOpusToPcm16(chunks) {
           if (chunks.some((chunk) => chunk[0] === 0x22)) throw new Error('corrupted Opus');
-          return Buffer.concat(chunks.map((chunk) => chunk[0] === 0x55 ? human : quiet));
+          return Buffer.concat(chunks.map((chunk) => chunk[0] === 0x55 ? human : chunk[0] === 0x12 ? beforeOptIn : quiet));
         },
       },
       hubClient: {
@@ -1722,7 +1733,7 @@ test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush ol
         },
         async waitForTurnReply(_sid, turnId) {
           if (turnId === 't_duplex_1') return oldReply.promise; // Deliberately ignore cancellation to exercise stale completion.
-          return { status: 'completed', content: '' };
+          return { status: 'completed', content: '[SILENT]' };
         },
         async stopTurn(sessionId, options) {
           stops.push({ sessionId, ...options });
@@ -1754,6 +1765,16 @@ test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush ol
     }
     assert.equal(stops.length, 0, 'decode failure, residual echo, and a short spike cannot interrupt playback');
     assert.equal(ws.textMessages.some((msg) => msg.interrupt), false);
+    if (capture) {
+      ws.sendBinary(Buffer.alloc(32, 0x12));
+      ws.sendBinary(Buffer.alloc(32, 0x12));
+      await wait(40);
+      const response = await fetch(`http://127.0.0.1:${port}/control/asr-capture`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer capture-test' },
+        body: JSON.stringify({ enabled: true }),
+      });
+      assert.equal(response.status, 200);
+    }
 
     const onset = Date.now();
     const interrupted = ws.waitForJson((msg) => msg.type === 'tts' && msg.state === 'stop' && msg.interrupt, 1000);
@@ -1780,6 +1801,17 @@ test('realtime WebSocket barge-in: reject weak or brief playback bleed, flush ol
     assert.ok(stats.lastBargeInStopMs > 0 && stats.lastBargeInStopMs < 1000);
     assert.equal(stats.stopTurnFailureRate, 1);
     assert.equal(ws.textMessages.some((msg) => String(msg.text || '').includes('过期回复')), false);
+    if (capture) {
+      const trace = await Promise.race([diagnosticTrace.promise, wait(2000).then(() => null)]);
+      assert.ok(trace, 'the interrupting turn must finish');
+      assert.ok(trace.audio?.captureId, 'live opt-in during TTS must capture the interrupting turn');
+      await capture.flush();
+      const folder = join(directory, 'audio');
+      assert.deepEqual(await readdir(folder), [trace.audio.captureId]);
+      const pcm = (await readFile(join(folder, trace.audio.captureId, 'raw.wav'))).subarray(44);
+      assert.ok(pcm.includes(human));
+      assert.equal(pcm.includes(beforeOptIn), false);
+    }
 });
 
 test('thinking-phase continuation gates distant audio and distinguishes firmware reassertion from cue suppression', async (t) => {

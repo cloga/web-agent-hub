@@ -576,9 +576,10 @@ export function createSpeakerProfileStore({
       const margin = bestScore - secondBestScore;
       const requiredMargin = Number.isFinite(turnMinMargin) && turnMinMargin >= 0 && turnMinMargin <= 2 ? turnMinMargin : safeMinMargin;
       const nowMs = now();
-      const ambiguous = profiles.length >= 2 && rms >= safeMinRms
+      const aboveThreshold = score >= effectiveMinScore && rms >= safeMinRms;
+      const ambiguous = profiles.length >= 2 && aboveThreshold
         && score < effectiveMinScore + 0.08 && margin < requiredMargin;
-      let matched = !ambiguous && score >= effectiveMinScore && rms >= safeMinRms;
+      let matched = aboveThreshold && !ambiguous;
       let reason = ambiguous ? 'ambiguous_speaker' : matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold');
       let sticky = false;
       const cleanStickyKey = String(stickyKey || '').trim();
