@@ -128,6 +128,7 @@
             itemRow.append(dot, createEl('span', 'sidebar-device-name', device.displayName || device.name || device.deviceId), createEl('span', 'sidebar-device-meta', metaLabel));
             itemRow.addEventListener('click', (e) => {
               e.stopPropagation(); closeMobileSidebarIfOpen();
+              if (kind === 'camera') { open({ kind, deviceId: device.deviceId }); return; }
               const boundSid = getBoundSessionId(device);
               if (boundSid && canSelectBoundSession(boundSid)) { openBoundSession(boundSid, device.deviceId); return; }
               open({ kind, deviceId: device.deviceId });
@@ -338,6 +339,7 @@
         devices = devices.filter((d) => d.deviceId !== device.deviceId);
         draftBindings.delete(device.deviceId);
         window.DeviceTelemetryUi?.stopDevice?.(device.deviceId, { dispose: true });
+        window.CameraWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true, silent: true });
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
         if (selectedDeviceId === device.deviceId) selectedDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
@@ -550,9 +552,16 @@
     };
 
     if (isCamera) {
+      if (window.CameraWorkspaceUi?.renderCameraCard) {
+        return window.CameraWorkspaceUi.renderCameraCard(device, {
+          embedded: Boolean(opts?.embedded), isBusy, sessions, getBoundSessionId, getActiveSessionId, buildConfigSection, makeDeleteBtn, setFeedback,
+          openBoundSession: (sid, did) => { if (!openBoundSession(sid, did)) setFeedback('未找到该绑定会话，请刷新后重试', 'error'); },
+          onBindCurrentSession: (dev) => { const s = getActiveSessionId(); if (!s) { setFeedback('未检测到当前会话', 'error'); return; } sendCommand(dev, 'bind_session', { sessionId: s }, '已发送绑定指令'); },
+          onUpdate: () => renderViews(),
+        });
+      }
       card.appendChild(buildConfigSection(device));
-      const actions = buildQuickActions();
-      actions.append(makeActionBtn('在线升级', false, () => sendCommand(device, 'trigger_update', {}, '已发送升级指令')), makeDeleteBtn());
+      const actions = buildQuickActions(); actions.append(makeDeleteBtn());
       card.appendChild(actions);
       return card;
     }
@@ -614,8 +623,9 @@
 
   function findBoundDeviceForSession(sessionId) {
     const sid = String(sessionId || '').trim();
-    if (!sid) return null;
-    return devices.find((d) => getBoundSessionId(d) === sid) || null;
+    const bound = sid ? devices.filter((d) => getBoundSessionId(d) === sid) : [];
+    if (bound.length === 0) return null;
+    return (selectedDeviceId && bound.find((d) => d.deviceId === selectedDeviceId)) || bound.find((d) => !isCameraDevice(d)) || bound[0];
   }
 
   function renderSessionBar() {
@@ -755,6 +765,7 @@
 
   function close(opts = {}) {
     window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
+    window.CameraWorkspaceUi?.stopAll?.();
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
@@ -776,7 +787,7 @@
       if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
     });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {

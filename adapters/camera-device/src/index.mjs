@@ -203,7 +203,9 @@ export function createCameraDeviceClient({
       ...(uploaded.url ? { url: String(uploaded.url) } : {}),
       filename: uploaded.filename || filename,
       mime: uploaded.mime || 'image/jpeg',
-      size: Number.isFinite(Number(uploaded.size)) ? Number(uploaded.size) : frame.size,
+      size: uploaded.size !== null && uploaded.size !== undefined && Number.isFinite(Number(uploaded.size))
+        ? Number(uploaded.size)
+        : frame.size,
     };
     return {
       ok: true,
@@ -239,14 +241,14 @@ export function createCameraDeviceClient({
     }
   }
 
-  async function beat() {
+  async function beat({ isFollowup = false } = {}) {
     if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
     if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
     inFlight = true;
 
     try {
       const mode = /^rtsps?:\/\//i.test(resolvedSource) ? 'rtsp' : 'uvc';
-      const commandResults = pendingCommandResults.slice();
+      const commandResults = pendingCommandResults.slice(0, 8);
       const body = {
         deviceId: resolvedDeviceId,
         displayName: resolvedDisplayName,
@@ -312,6 +314,11 @@ export function createCameraDeviceClient({
       return { ok: false, error: err?.message || String(err) };
     } finally {
       inFlight = false;
+      if (!stopped && timer && !isFollowup && pendingCommandResults.length > 0) {
+        queueMicrotask(() => {
+          if (!stopped && pendingCommandResults.length > 0) void beat({ isFollowup: true });
+        });
+      }
     }
   }
 

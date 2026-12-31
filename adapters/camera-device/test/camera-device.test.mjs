@@ -398,6 +398,50 @@ describe('createCameraDeviceClient', () => {
     assert.equal(cleared.ok, true);
     assert.equal('commandResults' in heartbeats[3], false, 'successful heartbeat must clear acknowledged results');
   });
+
+  it('batches commandResults to at most 8 per heartbeat and flushes immediately when running via start()', async () => {
+    const heartbeats = [];
+    let beatIndex = 0;
+    const tenCommands = Array.from({ length: 10 }, (_, i) => ({
+      commandId: `cmd_batch_${i}`,
+      action: 'bind_session',
+      payload: { sessionId: `sess_${i}` },
+    }));
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test',
+      hostToken: 'host-cred-placeholder',
+      deviceId: 'camera-lab-batch',
+      source: '/dev/video0',
+      intervalMs: 60_000,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        heartbeats.push(body);
+        beatIndex += 1;
+        if (beatIndex === 1) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, commands: tenCommands }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, commands: [] }) };
+      },
+    });
+
+    client.start();
+    try {
+      const deadline = Date.now() + 2000;
+      while (heartbeats.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(heartbeats.length >= 2, true, 'start() must immediately flush commandResults without waiting for 60s interval');
+      assert.equal(heartbeats[1].commandResults.length, 8, 'each heartbeat must cap commandResults to 8 (matching Hub sanitizer)');
+      assert.equal(heartbeats[1].commandResults[0].commandId, 'cmd_batch_0');
+      assert.equal(heartbeats[1].commandResults[7].commandId, 'cmd_batch_7');
+
+      await client.beat();
+      assert.equal(heartbeats[2].commandResults.length, 2, 'remaining 2 commandResults must be sent on the next beat');
+      assert.deepEqual(heartbeats[2].commandResults.map((r) => r.commandId), ['cmd_batch_8', 'cmd_batch_9']);
+    } finally {
+      client.stop();
+    }
+  });
 });
 
 describe('standalone camera-device process', () => {

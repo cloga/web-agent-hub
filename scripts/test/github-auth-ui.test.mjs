@@ -2962,8 +2962,39 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await modal.isVisible(), false);
         await camGroup.locator('[data-device-type-trigger="camera"]').click();
         assert.equal(await camGroup.locator('.sidebar-device-row').count(), 1);
-        // Clicking a device row bound to an existing native session opens that native session with the top device bar
+        // Clicking a camera device row opens the dedicated Camera Workspace instead of jumping to chat
         await camRow.click();
+        await modal.waitFor({ state: 'visible' });
+        const camCard = popover.locator('[data-camera-workspace="cam-usb-01"]');
+        await camCard.waitFor({ state: 'visible' });
+        await camCard.getByText('书房 USB 摄像头', { exact: true }).waitFor();
+        await camCard.locator('[data-cam-stage="cam-usb-01"]').waitFor({ state: 'visible' });
+        await camCard.locator('[data-cam-capture="cam-usb-01"]').waitFor({ state: 'visible' });
+        await camCard.locator('[data-cam-stream-toggle="cam-usb-01"]').waitFor({ state: 'visible' });
+        await camCard.locator('[data-cam-resolution="cam-usb-01"]').waitFor({ state: 'visible' });
+        await camCard.locator('[data-cam-interval="cam-usb-01"]').waitFor({ state: 'visible' });
+        await camCard.locator('[data-cam-telemetry="cam-usb-01"]').waitFor({ state: 'visible' });
+        assert.equal(await camCard.locator('[data-device-asr-select]').count(), 0);
+        assert.equal(await camCard.locator('[data-device-tts-select]').count(), 0);
+        assert.equal(await camCard.locator('[data-device-speed-preset-btn]').count(), 0);
+        assert.equal(await camCard.getByRole('button', { name: '测试播报', exact: true }).count(), 0);
+        assert.equal(await camCard.getByRole('button', { name: '在线升级', exact: true }).count(), 0);
+        assert.equal(await camCard.locator('[data-device-asr-test-btn]').count(), 0);
+        assert.equal(await camCard.locator('[data-device-telemetry-panel]').count(), 0);
+        const camLayoutOk = await camCard.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          const controlsOk = [...el.querySelectorAll('.cam-toolbar .device-action-btn, .cam-toolbar .device-select')].every((ctrl) => {
+            const r = ctrl.getBoundingClientRect();
+            return r.height >= 32 && r.left >= rect.left - 0.5 && r.right <= rect.right + 0.5;
+          });
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
+            && controlsOk;
+        });
+        assert.equal(camLayoutOk, true, `Camera workspace must fit without overflow at ${width}px`);
+
+        // Opening the bound session from the Camera Workspace shows the top device bar
+        await camCard.locator('[data-cam-open-session="chat"]').click();
         const sessionBar = page.locator('#device-session-bar');
         await sessionBar.waitFor({ state: 'visible' });
         assert.equal(await modal.isVisible(), false);
