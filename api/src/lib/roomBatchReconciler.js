@@ -1034,13 +1034,13 @@ function createRoomBatchReconciler({
       const isDurableV1 = wo.orchestrationEngine === 'durable_v1' && wo.durableShadowMode !== true;
       const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs) && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master' || wo.projectId);
       if (isDurableV1 && !baseRetry) return;
-      if (isRetiredWorkOrder(wo)) { await runFollowupReconcile(wo); return; }
+      const canRunFollowup = (target) => !isDurableV1 || ['wake_pending', 'enqueued', 'received'].includes(target?.followupHook?.status);
+      if (isRetiredWorkOrder(wo)) { if (canRunFollowup(wo)) await runFollowupReconcile(wo); return; }
       if (!isDurableV1) queuePostMerge(wo);
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
       const woVersion = String(wo.updatedAt || '');
       const priorFailure = failureMap.get(failureKey);
-      if (priorFailure?.updatedAt === woVersion
-        && nowMs < priorFailure.nextRetryAt) {
+      if (priorFailure?.updatedAt === woVersion && nowMs < priorFailure.nextRetryAt) {
         workOrdersSkipped += 1;
         return;
       }
@@ -1048,7 +1048,7 @@ function createRoomBatchReconciler({
         if (baseRetry) {
           if (deferredBaseRetries) {
             rememberVerificationBaseRetry(deferredBaseRetries, wo);
-            await runFollowupReconcile(wo);
+            if (canRunFollowup(wo)) await runFollowupReconcile(wo);
             return;
           }
           const result = await triggerSuperMasterWorkOrderVerification(store, room.sessionId, wo, { nowMs });
@@ -1056,7 +1056,7 @@ function createRoomBatchReconciler({
           if (next && (next.updatedAt !== wo.updatedAt || workOrderGeneration(next).key !== workOrderGeneration(wo).key)) {
             workOrdersReconciled += 1;
           }
-          await runFollowupReconcile(next || wo);
+          if (canRunFollowup(next || wo)) await runFollowupReconcile(next || wo);
           failureMap.delete(failureKey);
           return;
         }
@@ -1687,12 +1687,10 @@ function createRoomBatchReconciler({
           checkDeadline();
           if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) {
             regularCursor = checkpoint.afterOrderId = order.workOrderId;
-            if (!order.stoppedAt && order.verificationStatus !== 'stopped') {
-              if (['wake_pending', 'enqueued', 'received'].includes(order.followupHook?.status)) {
-                await runFollowupReconcile(order);
-                if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
-              }
-              if (!allDueIds.has(order.workOrderId) && isVerificationBaseRetryDue(order, nowMs) && (order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master' || order.projectId)) await reconcileOrder(room, order);
+            if (!order.stoppedAt && order.verificationStatus !== 'stopped' && !allDueIds.has(order.workOrderId)) {
+              if (isVerificationBaseRetryDue(order, nowMs) && (order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master' || order.projectId)) await reconcileOrder(room, order);
+              else if (['wake_pending', 'enqueued', 'received'].includes(order.followupHook?.status)) await runFollowupReconcile(order);
+              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
             }
             continue;
           }

@@ -760,6 +760,42 @@ test('roomBatchReconciler and dueWorkOrderSweep execute verificationBaseRetry on
   await reconciler.reconcileAllExpiredRoomBatches(store, nowMs, { allowEmptyCursor: true });
   assert.deepEqual(baseRetryTriggers, ['wo-001-durable-base-retry']);
   assert.deepEqual(livenessCalls, []);
+
+  // 3. P1-1 regression: durable_v1 baseRetry must NEVER flush a registered follow-up hook, and flushes wake_pending at most once
+  const flushedHooks = [];
+  const hookedOrders = [
+    {
+      ...orders[0],
+      workOrderId: 'wo-dur-reg-hook',
+      followupHook: { followupId: 'fu-reg', status: 'registered', precondition: { kind: 'terminal' } },
+    },
+    {
+      ...orders[0],
+      workOrderId: 'wo-dur-wake-hook',
+      followupHook: { followupId: 'fu-wake', status: 'wake_pending', precondition: { kind: 'terminal' } },
+    },
+  ];
+  const hookedMap = new Map(hookedOrders.map((o) => [o.workOrderId, o]));
+  const hookedStore = {
+    ...store,
+    async listWorkOrders() { return hookedOrders; },
+    async listWorkOrdersPage() { return { orders: hookedOrders, hasMore: false, lastId: 'wo-dur-wake-hook' }; },
+    async getWorkOrder(_r, wid) { return hookedMap.get(wid) || null; },
+  };
+  const hookedReconciler = createRoomBatchReconciler({
+    getStore: () => hookedStore,
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map(), nodeMap: new Map() }),
+    reconcileWorkOrderLiveness: async (_s, _r, wo) => wo,
+    reconcileWorkOrderTimeout: async (_s, _r, wo) => wo,
+    triggerSuperMasterWorkOrderVerification: async (_s, _r, wo) => ({ workOrder: { ...wo, verificationStatus: 'verifying', verificationBaseRetry: null } }),
+    flushFollowupBatches: async (_s, batch) => {
+      flushedHooks.push(...batch.map((o) => `${o.workOrderId}:${o.followupHook?.status}`));
+      return { dispatchedBatches: 1, dispatchedItems: batch.length };
+    },
+    detectMissedFollowups: async () => ({ scanned: 0, redelivered: 0, exhausted: 0 }),
+  });
+  await hookedReconciler.reconcileAllExpiredRoomBatches(hookedStore, nowMs, { allowEmptyCursor: true });
+  assert.deepEqual(flushedHooks, ['wo-dur-wake-hook:wake_pending']);
 });
 
 test('runRoomBatchSweepTick baseRetryOnly returns verificationBaseRetryPending until all queued retries drain (#1419)', async () => {

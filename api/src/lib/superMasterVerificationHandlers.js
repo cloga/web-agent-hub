@@ -745,7 +745,7 @@ function createSuperMasterVerificationHandlers({
           || !await canAccessLeadTriage(store, member, smSession, workOrder, nodeMap)) {
           throw new Error('Verification retry owner or work order scope is no longer authorized.');
         }
-        const externalMerge = await reconcilePendingBaseRetryExternalMerge({ store, order: workOrder, nowMs: opts.nowMs ?? Date.now(), send: sendToGroup });
+        const externalMerge = await reconcilePendingBaseRetryExternalMerge({ store, order: workOrder, nowMs: opts.nowMs ?? Date.now(), send: sendToGroup, preparationGuard: opts.preparationGuard });
         if (externalMerge?.reconciled) return { workOrder: externalMerge.workOrder, reconciledExternalMerge: true };
       }
       const hosts = Array.from(hostMap.values()).filter((h) => (

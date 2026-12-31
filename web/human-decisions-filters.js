@@ -386,22 +386,31 @@
       if (reason === 'already_merged' || md.reconciledExternalMerge === true || verificationStatus === 'merged_externally') {
         return MERGE_DISPATCH_REASON_FEEDBACK.already_merged;
       }
-      if (reason === 'stale_review_base') {
-        if (md.reverificationTriggered === true || verificationStatus === 'verifying' || verificationStatus === 'preparing') {
-          return {
-            tone: 'warning',
-            text: '目标分支已有新提交，原 L3 审校基线已过期；已自动重新发起基于最新基线的独立审校，审校通过后将重新生成 L3 合并确认',
-          };
-        }
+      if (reason === 'stale_review_base' || reason === 'missing_independent_review_for_base') {
+        const prefix = reason === 'stale_review_base'
+          ? '目标分支已有新提交，原 L3 审校基线已过期；'
+          : '当前提交缺少对应最新基线的独立审校记录；';
         if (verificationStatus === 'rejected') {
           return {
             tone: 'warning',
-            text: '目标分支已有新提交，原 L3 审校基线已过期；已自动核查最新 PR 状态并转入返工处理',
+            text: `${prefix}已自动核查最新 PR 状态并转入返工处理`,
+          };
+        }
+        if (verificationStatus === 'needs_lead_triage' || verificationStatus === 'needs_lead_triage_incomplete' || verificationStatus === 'escalated') {
+          return {
+            tone: 'warning',
+            text: `${prefix}自动重审未能直接启动，已转入异常排查队列，请稍后刷新查看或前往原会话处理`,
+          };
+        }
+        if (md.reverificationTriggered === true || verificationStatus === 'verifying' || verificationStatus === 'preparing') {
+          return {
+            tone: 'warning',
+            text: `${prefix}已自动重新发起基于最新基线的独立审校，审校通过后将重新生成 L3 合并确认`,
           };
         }
         return {
           tone: 'warning',
-          text: '目标分支已有新提交，原 L3 审校基线已过期；已自动排入最新基线重审队列，审校通过后将重新生成 L3 合并确认',
+          text: `${prefix}已自动排入最新基线重审队列，审校通过后将重新生成 L3 合并确认`,
         };
       }
       if (MERGE_DISPATCH_REASON_FEEDBACK[reason]) {

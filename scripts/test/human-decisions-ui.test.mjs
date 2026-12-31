@@ -2536,7 +2536,7 @@ test('HumanDecisionsUi localizes stale_review_base and already_merged mergeDispa
   assert.match(h.api.getState().feedback?.text || '', /已在 GitHub 合并.*无需重复合并/);
   assert.equal(/already_merged/.test(h.api.getState().feedback?.text || ''), false);
 
-  // 3. Direct helper check for other internal reasons
+  // 3. Direct helper check for other internal reasons and P1-2 non-verifying statuses
   const hostUnavailable = h.filterApi.formatMergeDispatchFeedback(
     { dispatched: false, reason: 'no_capable_merge_host' },
     { verificationStatus: 'escalated' },
@@ -2544,5 +2544,33 @@ test('HumanDecisionsUi localizes stale_review_base and already_merged mergeDispa
   );
   assert.equal(hostUnavailable.tone, 'warning');
   assert.equal(/no_capable_merge_host/.test(hostUnavailable.text), false);
+
+  for (const reason of ['stale_review_base', 'missing_independent_review_for_base']) {
+    const rejectedFb = h.filterApi.formatMergeDispatchFeedback(
+      { dispatched: false, reason, verificationStatus: 'rejected' },
+      { verificationStatus: 'rejected' },
+      { isL3: true },
+    );
+    assert.equal(rejectedFb.tone, 'warning');
+    assert.match(rejectedFb.text, /转入返工处理/);
+    assert.equal(/重新发起.*独立审校/.test(rejectedFb.text), false);
+
+    const triageFb = h.filterApi.formatMergeDispatchFeedback(
+      { dispatched: false, reason, verificationStatus: 'needs_lead_triage' },
+      { verificationStatus: 'needs_lead_triage' },
+      { isL3: true },
+    );
+    assert.equal(triageFb.tone, 'warning');
+    assert.match(triageFb.text, /异常排查队列/);
+    assert.equal(/重新发起.*独立审校/.test(triageFb.text), false);
+
+    const verifyingFb = h.filterApi.formatMergeDispatchFeedback(
+      { dispatched: false, reason, reverificationTriggered: true, verificationStatus: 'verifying' },
+      { verificationStatus: 'verifying' },
+      { isL3: true },
+    );
+    assert.equal(verifyingFb.tone, 'warning');
+    assert.match(verifyingFb.text, /重新发起基于最新基线的独立审校/);
+  }
 });
 

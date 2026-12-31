@@ -16,7 +16,7 @@ const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { TERMINAL_NODE_STATUSES, deliveryAppends } = require('./workOrders');
 const { isExternallyMergedDelivery, mergeReconciliationGeneration } = require('./workOrderMergeState');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
-const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const { canRetryVerificationBase, hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
@@ -289,9 +289,21 @@ async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, 
   return saved.result === 'execution_unsettled' ? stall : null;
 }
 
-async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Date.now(), send }) {
+function resolveExpectedBaseBranch(order, prevBase, project) {
+  const candidates = [prevBase?.ref, order?.configSnapshot?.baselineRef, project?.ref, project?.baseBranch];
+  for (const raw of candidates) {
+    const cleaned = String(raw || '').trim()
+      .replace(/^refs\/heads\//, '')
+      .replace(/^(?:refs\/remotes\/)?origin\//, '');
+    if (cleaned && !/^[0-9a-f]{7,40}$/i.test(cleaned)) return cleaned;
+  }
+  return '';
+}
+
+async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Date.now(), send, preparationGuard }) {
   if (!order || order.status !== 'completed' || order.stoppedAt || order.supersededBy
     || isExternallyMergedDelivery(order) || !hasPendingVerificationBaseRetry(order)
+    || !canRetryVerificationBase(order) || (preparationGuard && !preparationGuard(order))
     || !isUnifiedPremergeOrder(order)
     || order.configSnapshot?.executionMode === 'readonly'
     || order.configSnapshot?.deliveryContract?.state === 'issue_created'
@@ -317,7 +329,7 @@ async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Da
   if (!repo || (boundRepo && repo !== boundRepo) || !Number.isSafeInteger(prNumber) || prNumber < 1) {
     return { reconciled: false, workOrder: order };
   }
-  const expectedBaseRef = String(prevBase?.ref || project?.baseBranch || '').trim();
+  const expectedBaseRef = resolveExpectedBaseBranch(order, prevBase, project);
   const dispatchedAt = order.createdAt || order.startedAt || '';
   if (!dispatchedAt) return { reconciled: false, workOrder: order };
 
@@ -341,6 +353,7 @@ async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Da
   const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
     if (!latest || latest.status !== 'completed' || latest.stoppedAt || latest.supersededBy
       || isExternallyMergedDelivery(latest) || !hasPendingVerificationBaseRetry(latest)
+      || !canRetryVerificationBase(latest) || (preparationGuard && !preparationGuard(latest))
       || !isDeepStrictEqual(latest.verificationBaseRetry, order.verificationBaseRetry)
       || mergeReconciliationGeneration(latest) !== expectedGen) {
       return { abort: true };
@@ -395,13 +408,15 @@ async function triggerImmediateStaleBaseReverification({
         },
       };
     }
-    if (reverify?.workOrder && reverify.workOrder.verificationStatus !== 'pending_verification') {
+    const nextStatus = String(reverify?.workOrder?.verificationStatus || '').trim();
+    if (nextStatus && nextStatus !== 'pending_verification') {
+      const startedVerification = nextStatus === 'preparing' || nextStatus === 'verifying';
       return {
         workOrder: reverify.workOrder,
         mergeDispatch: {
           ...mergeDispatch,
-          reverificationTriggered: true,
-          verificationStatus: reverify.workOrder.verificationStatus || '',
+          ...(startedVerification ? { reverificationTriggered: true } : {}),
+          verificationStatus: nextStatus,
         },
       };
     }

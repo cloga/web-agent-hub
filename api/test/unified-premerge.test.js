@@ -1984,6 +1984,63 @@ test('pending verificationBaseRetry reconciles externally merged PR (even with r
     assert.equal(saved.mergeState?.headSha, rebasedHeadSha);
     assert.equal(saved.appends.length, 1, 'must NOT append a bogus rework turn for an already-merged PR');
     assert.deepEqual(githubReads, ['/repos/cloga/web-agent-hub/pulls/1376']);
+
+    // P1-3 regression A: TOCTOU concurrent resolve / supersede / preparationGuard failure aborts reconciliation
+    const { reconcilePendingBaseRetryExternalMerge } = require('../src/lib/workOrderMergeReconciliation');
+    const casOrder = { ...order, workOrderId: 'wo_1376_cas' };
+    await store.createWorkOrder('sm_ext_merge_retry', casOrder);
+    let sentNotifications = 0;
+    const origGet = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      // Simulate concurrent human resolve arriving mid-GitHub read
+      await store.mutateWorkOrder('sm_ext_merge_retry', 'wo_1376_cas', () => ({
+        patch: { humanResolvedAt: new Date(nowMs).toISOString() },
+      }));
+      return origGet(url);
+    });
+    const aborted = await reconcilePendingBaseRetryExternalMerge({
+      store, order: casOrder, nowMs, send: async () => { sentNotifications += 1; },
+    });
+    assert.equal(aborted.reconciled, false);
+    assert.equal(sentNotifications, 0);
+    assert.equal((await store.getWorkOrder('sm_ext_merge_retry', 'wo_1376_cas')).verificationStatus, 'pending_verification');
+
+    // P1-3 regression B: preparationGuard rejection blocks reconciliation even before GitHub read
+    const guardedOrder = { ...order, workOrderId: 'wo_1376_guard' };
+    await store.createWorkOrder('sm_ext_merge_retry', guardedOrder);
+    const guardBlocked = await reconcilePendingBaseRetryExternalMerge({
+      store, order: guardedOrder, nowMs, preparationGuard: () => false,
+    });
+    assert.equal(guardBlocked.reconciled, false);
+
+    // P1-3 regression C: baselineRef fallback rejects PR merged into an unrelated branch when previousBase is null
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/pulls/1376') {
+        return Response.json({
+          number: 1376,
+          html_url: 'https://github.com/cloga/web-agent-hub/pull/1376',
+          state: 'closed',
+          draft: false,
+          merged: true,
+          merged_at: mergedAt,
+          merge_commit_sha: MERGE_SHA,
+          head: { sha: rebasedHeadSha },
+          base: { ref: 'unrelated-branch', sha: SHA_B, repo: { full_name: PREMERGE_REPO } },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const branchMismatchOrder = {
+      ...order,
+      workOrderId: 'wo_1376_branch_mismatch',
+      configSnapshot: { ...order.configSnapshot, baselineRef: 'origin/main' },
+      verificationBaseRetry: { forceFull: true, scopeChanged: false, notBefore: Date.parse('2026-12-31T01:00:58.285Z'), previousBase: null },
+    };
+    await store.createWorkOrder('sm_ext_merge_retry', branchMismatchOrder);
+    const mismatchRes = await reconcilePendingBaseRetryExternalMerge({ store, order: branchMismatchOrder, nowMs });
+    assert.equal(mismatchRes.reconciled, false);
+    assert.equal((await store.getWorkOrder('sm_ext_merge_retry', 'wo_1376_branch_mismatch')).verificationStatus, 'pending_verification');
   } finally {
     if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
     else process.env.HUB_MEMBERS_JSON = prevMembers;

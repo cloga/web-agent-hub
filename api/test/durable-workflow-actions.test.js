@@ -713,5 +713,52 @@ test('DispatchZeroLlmMerge exposes stale_review_base reason and triggers immedia
   assert.equal(res.jsonBody.reverificationTriggered, true);
   assert.equal(res.jsonBody.verificationStatus, 'verifying');
   assert.equal(triggerCalls, 1);
+
+  // P1-2 regression: rejected / needs_lead_triage outcomes must NOT falsely report reverificationTriggered: true
+  for (const terminalStatus of ['rejected', 'needs_lead_triage']) {
+    const store2 = createMemoryStore({
+      roomId: `room-${terminalStatus}`,
+      workOrderId: `wo-${terminalStatus}`,
+      status: 'completed',
+      verificationStatus: 'verified',
+      orchestrationEngine: 'durable_v1',
+      durableShadowMode: false,
+      ownerKind: 'super_master',
+      dispatchedBySuperMasterSessionId: `room-${terminalStatus}`,
+      mergeState: { status: 'merge_eligible', repo: 'cloga/web-agent-hub', prNumber: 1376, headSha: 'a'.repeat(40) },
+    });
+    const r2 = await handleDurableWorkflowAction(
+      makeRequest(makeSignedBody({
+        roomId: `room-${terminalStatus}`,
+        workOrderId: `wo-${terminalStatus}`,
+        action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+        idempotencyKey: `k-stale-${terminalStatus}`,
+      })),
+      {
+        store: store2,
+        env,
+        nowMs: NOW_MS,
+        authorizedMergeOwner: async () => ({ memberId: 'owner-1', sessionId: `room-${terminalStatus}` }),
+        loadMembers: () => [{ memberId: 'owner-1', role: 'owner' }],
+        dispatchHostPrMerge: async () => ({
+          dispatched: false,
+          reason: 'stale_review_base',
+          workOrder: {
+            ...store2.getCurrent(),
+            verificationStatus: 'pending_verification',
+            mergeState: null,
+            verificationBaseRetry: { forceFull: true, scopeChanged: false, notBefore: NOW_MS },
+          },
+        }),
+        triggerSuperMasterWorkOrderVerification: async (_s, _r, wo) => ({
+          workOrder: { ...wo, verificationStatus: terminalStatus, verificationBaseRetry: null },
+        }),
+      },
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.jsonBody.reason, 'stale_review_base');
+    assert.equal(r2.jsonBody.reverificationTriggered, undefined);
+    assert.equal(r2.jsonBody.verificationStatus, terminalStatus);
+  }
 });
 
