@@ -68,11 +68,11 @@
     while (node && node.firstChild) node.removeChild(node.firstChild);
   }
 
-  function setFeedback(type, text) {
+  function setFeedback(type, text, dispatchedSessions) {
     if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
-    state.feedback = text ? { type, text } : null;
+    state.feedback = text ? { type, text, dispatchedSessions } : null;
     renderFeedback();
-    if (text && type === 'success') {
+    if (text && type === 'success' && !dispatchedSessions?.length) {
       feedbackTimer = setTimeout(() => { feedbackTimer = null; state.feedback = null; renderFeedback(); }, FEEDBACK_TIMEOUT_MS);
     }
   }
@@ -83,6 +83,7 @@
     el.className = 'hd-feedback';
     if (!state.feedback?.text) { el.textContent = ''; el.classList.add('hidden'); return; }
     el.textContent = state.feedback.text;
+    root.HubDispatchSessionLinks?.append(el, state.feedback.dispatchedSessions);
     if (state.feedback.type === 'success') el.classList.add('is-success');
     else if (state.feedback.type === 'warning') el.classList.add('is-warning');
     else if (state.feedback.type === 'error') el.classList.add('is-error');
@@ -406,6 +407,7 @@
     }
 
     if (meta.childNodes.length > 0) card.appendChild(meta);
+    root.HubDispatchSessionLinks?.append(card, decision.dispatchedSessions);
 
     if (status === 'resolved') {
       if (decision.wakeError && wakeChipInfo && wakeChipInfo.tone !== 'ok') {
@@ -671,7 +673,7 @@
           feedbackMsg = `已提交决策：${decisionLabel}（未自动唤醒原会话${effectiveWakeError ? `：${effectiveWakeError}` : ''}）`;
         }
       }
-      setFeedback(feedbackType, feedbackMsg);
+      setFeedback(feedbackType, feedbackMsg, updated?.dispatchedSessions);
       if (state.open) renderDrawer();
       emitPendingQuestionSync();
       return data;
@@ -790,7 +792,7 @@
     return false;
   }
 
-  root.HumanDecisionsUi = { refresh, open, close, reset, getState, findPendingQuestionForSession, onSync, applyApprovalDecision, setSessionHandler, bindAppNavigation };
+  root.HumanDecisionsUi = { refresh, open, close, reset, getState, findPendingQuestionForSession, onSync, applyApprovalDecision, setSessionHandler, bindAppNavigation, jumpToSourceSession };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 })(typeof window !== 'undefined' ? window : globalThis);

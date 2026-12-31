@@ -4,6 +4,9 @@ const { findMemberById, signSessionToken } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sessionGroup } = require('./protocol');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { callbackClientItemId, callbackMessageId, isVoiceCallbackSession, callbackWakeStatus } = require('./callbackReceipts');
+const {
+  createDispatchSessionLinkResolver, publishDispatchSessionMessage, withDispatchSessionLinks, withoutDispatchSessionLinks,
+} = require('./dispatchSessionLinks');
 
 const MAX_PENDING_CALLBACKS = 30;
 const MAX_CARD_BODY_CHARS = 4000;
@@ -141,22 +144,28 @@ async function publishChiefHandoffCallbacksIfNeeded(store, {
         body,
         maxBodyChars: isVoiceSession ? MAX_VOICE_CARD_BODY_CHARS : MAX_CARD_BODY_CHARS,
       });
-      const saved = await store.appendMessage(entry.sourceSessionId, {
+      const requester = findMemberById(entry.memberId);
+      const resolver = createDispatchSessionLinkResolver(store, requester);
+      const card = await withDispatchSessionLinks({
         messageId: cardId,
         role: 'assistant',
         content,
         senderId: chiefSession.hostId || 'chief',
         senderName: 'Chief (Super Master)',
         hostId: chiefSession.hostId || '',
-      }, { insertOnly: true });
+      }, () => resolver.forHandoff(sourceSession, {
+        chiefSessionId: chiefSession.sessionId, handoffTurnId: entry.turnId, scope: entry.scope,
+      }));
+      const saved = await store.appendMessage(entry.sourceSessionId, card, { insertOnly: true });
       if (saved) {
         await sendToGroup({
           group: sessionGroup(entry.sourceSessionId),
-          message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message: saved }, {
+          message: buildEnvelope(EVENT_TYPES.MESSAGE_CREATED, { message: withoutDispatchSessionLinks(saved) }, {
             sessionId: entry.sourceSessionId,
             hostId: chiefSession.hostId || '',
           }),
         }).catch(() => {});
+        await publishDispatchSessionMessage(sendToGroup, sourceSession, saved);
       }
 
       let wakeStatus = isVoiceSession ? 'skipped_voice_session' : 'skipped';
@@ -166,7 +175,6 @@ async function publishChiefHandoffCallbacksIfNeeded(store, {
         && sourceSession.kind !== 'room'
         && sourceSession.chatPreferences?.executionMode !== 'readonly',
       );
-      const requester = canWake ? findMemberById(entry.memberId) : null;
       if (canWake && requester) {
         const wakeFn = typeof enqueueSessionTurnImpl === 'function'
           ? enqueueSessionTurnImpl

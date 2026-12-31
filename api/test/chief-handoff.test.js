@@ -920,6 +920,15 @@ test('approved action Chief handoff registers callback, pushes completion/failur
     userApproved: true,
   }));
   assert.equal(scActRes.status, 202);
+  const { turnId: voiceTurnId } = scActRes.jsonBody;
+  await store.createSession({ sessionId: 's_remote_exec', memberId: 'owner-1', hostId: 'host-b', title: 'Remote execution', workOrderId: 'wo_1' });
+  await store.createWorkOrder('s_chief', {
+    workOrderId: 'wo_1', roomId: 's_chief', sourceTurnId: voiceTurnId, createdBy: { memberId: 'owner-1' },
+    nodes: {
+      'host-a': { hostId: 'host-a', execSessionId: 's_workorder' },
+      'host-b': { hostId: 'host-b', execSessionId: 's_remote_exec' },
+    },
+  });
   const longBody = '长报告正文。'.repeat(500);
   const cbSc = await publishChiefHandoffCallbacksIfNeeded(store, {
     chiefSession: await store.getSession('s_chief'),
@@ -935,6 +944,24 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   const scMsgs = (await store.listMessages('s_stackchan_voice')).filter((m) => m.role === 'assistant');
   assert.equal(scMsgs.length, 1);
   assert.ok(scMsgs[0].content.length < 1500, 'StackChan callback card should stay compact');
+  assert.doesNotMatch(scMsgs[0].content, /\/\?session=/);
+  assert.deepEqual(scMsgs[0].dispatchedSessions.map((link) => link.sessionId), ['s_workorder', 's_remote_exec']);
+  const voiceFrames = sentGroups.filter((sent) => sent.message?.payload?.message?.messageId === scMsgs[0].messageId);
+  assert.equal(voiceFrames.find((sent) => sent.group === 'session:s_stackchan_voice').message.payload.message.dispatchedSessions, undefined);
+  assert.deepEqual(voiceFrames.find((sent) => sent.group === 'member:owner-1').message.payload.message.dispatchedSessions,
+    scMsgs[0].dispatchedSessions);
+  const { handleListMessages } = require('../src/functions/sessions');
+  const webRead = await handleListMessages({
+    params: { sessionId: 's_stackchan_voice' }, headers: { cookie: `hub_session=${signSessionToken('owner-1')}` },
+  });
+  assert.deepEqual(webRead.jsonBody.messages.find((message) => message.messageId === scMsgs[0].messageId).dispatchedSessions,
+    scMsgs[0].dispatchedSessions);
+  await store.appendMessage('s_chief', { turnId: voiceTurnId, role: 'assistant', content: 'Dispatch accepted.' });
+  const toolRead = await handleChiefHandoffReadback({
+    ...makeRequest(), params: { turnId: voiceTurnId }, query: new URLSearchParams({ sourceSessionId: 's_stackchan_voice' }),
+  });
+  assert.equal(toolRead.jsonBody.status, 'completed');
+  assert.deepEqual(toolRead.jsonBody.dispatchedSessions.map((link) => link.sessionId), ['s_workorder']);
 });
 
 test('Consecutive Chief handoffs queue in FIFO session queue when Chief already has an active turn (#1445)', async (t) => {

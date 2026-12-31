@@ -1,3 +1,5 @@
+const { sanitizeId } = require('./protocol');
+
 const HOST_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const ADAPTER_TYPE_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
@@ -381,10 +383,16 @@ function messageRichFields(raw) {
   const citations = sanitizeMessageCitations(raw?.citations);
   const externalArtifacts = sanitizeExternalArtifacts(raw?.externalArtifacts);
   const clientMessageId = sanitizeClientMessageId(raw?.clientMessageId || raw?.optimisticId);
+  const dispatchSourceMessageId = sanitizeId(raw?.dispatchSourceMessageId);
+  const dispatchDecisionId = sanitizeId(raw?.dispatchDecisionId);
   return {
     ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
     ...(citations.length > 0 ? { citations } : {}),
     ...(externalArtifacts.length > 0 ? { externalArtifacts } : {}),
+    ...(dispatchSourceMessageId ? { dispatchSourceMessageId } : {}),
+    ...(dispatchDecisionId ? { dispatchDecisionId } : {}),
+    ...(Array.isArray(raw?.dispatchedSessions) && raw.dispatchedSessions.length
+      ? { dispatchedSessions: raw.dispatchedSessions.slice(0, 16) } : {}),
   };
 }
 

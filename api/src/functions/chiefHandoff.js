@@ -7,6 +7,7 @@ const { getStore } = require('../lib/store');
 const { spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 const { consumeSourceCallback } = require('../lib/callbackReceipts');
+const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
 const {
   MAX_SUMMARY_CHARS,
   MAX_PROMPT_CHARS,
@@ -213,7 +214,7 @@ async function handleChiefHandoffReadback(request) {
 
   const messages = await store.listMessages(chiefSession.sessionId, HANDOFF_MESSAGE_SCAN_LIMIT);
   const assistantMessages = (messages || []).filter(
-    (m) => m && !m.hidden && m.turnId === turnId && (m.role === 'assistant' || m.role === 'system')
+    (m) => m && !m.hidden && (m.turnId === turnId || m.steeredTurnIds?.includes(turnId)) && (m.role === 'assistant' || m.role === 'system')
       && !['streaming', 'interrupted'].includes(m.status),
   );
   const replyMsg = assistantMessages.length > 0 ? assistantMessages[assistantMessages.length - 1] : null;
@@ -235,6 +236,8 @@ async function handleChiefHandoffReadback(request) {
     const status = msgStatus === 'cancelled'
       ? 'cancelled'
       : (msgStatus === 'error' || msgStatus === 'failed' || replyMsg.role === 'system' ? 'failed' : 'completed');
+    const resolver = createDispatchSessionLinkResolver(store, findMemberById(sourceSession.memberId), { hostId: hostAuth.hostId });
+    const links = await withDispatchSessionLinks({}, () => resolver.forHandoff(sourceSession, receipt));
     await consumeSourceCallback(store, sourceSessionId, 'chief', turnId);
     await store.mutateSession(chiefSession.sessionId, (latest) => {
       if (latest.chiefHandoffCallbacks?.[turnId]?.sourceSessionId !== sourceSessionId) return { abort: true };
@@ -255,6 +258,7 @@ async function handleChiefHandoffReadback(request) {
         reply,
         replyTruncated,
         ...buildA2aPayloadMeta(spilled),
+        ...links,
         messageId: replyMsg.messageId || null,
         createdAt: receipt.createdAt || null,
         completedAt: replyMsg.createdAt || null,

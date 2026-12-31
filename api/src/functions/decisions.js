@@ -26,6 +26,7 @@ const {
   mergeStandaloneAndDerivedDecisions,
 } = require('../lib/humanDecisionAggregator');
 const { loadNodeAndHostMaps } = require('../lib/roomParticipants');
+const { createDecisionDispatchProjector } = require('../lib/humanDecisionLedgerSource');
 const {
   buildDecisionClientItemId,
   detectAcrossSourceAndSuccessor,
@@ -263,7 +264,7 @@ async function handleListHumanDecisions(request) {
   return {
     status: 200,
     headers: NO_STORE_HEADERS,
-    jsonBody: { ok: true, pendingCount, decisions: items },
+    jsonBody: { ok: true, pendingCount, decisions: await Promise.all(items.map(createDecisionDispatchProjector(store, member))) },
   };
 }
 
@@ -379,6 +380,7 @@ async function handleResolveHumanDecision(
     };
   }
 
+  const projectDecision = viaHost ? (item) => item : createDecisionDispatchProjector(store, member);
   if (requestedAction === 'retry_wake') {
     if (viaHost) {
       return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only signed-in members may retry waking a decision.' } };
@@ -397,7 +399,7 @@ async function handleResolveHumanDecision(
         headers: NO_STORE_HEADERS,
         jsonBody: {
           ok: true,
-          decision: existing,
+          decision: await projectDecision(existing),
           alreadyResolved: true,
           alreadyWoken: true,
           retried: false,
@@ -437,7 +439,7 @@ async function handleResolveHumanDecision(
         headers: NO_STORE_HEADERS,
         jsonBody: {
           ok: true,
-          decision: existing,
+          decision: await projectDecision(existing),
           alreadyResolved: true,
           alreadyWoken: Boolean(persisted.preservedTerminal),
           retried: !persisted.preservedTerminal,
@@ -472,7 +474,7 @@ async function handleResolveHumanDecision(
         headers: NO_STORE_HEADERS,
         jsonBody: {
           ok: true,
-          decision: existing,
+          decision: await projectDecision(existing),
           alreadyResolved: true,
           alreadyWoken: Boolean(persisted.preservedTerminal),
           retried: !persisted.preservedTerminal,
@@ -506,7 +508,7 @@ async function handleResolveHumanDecision(
         headers: NO_STORE_HEADERS,
         jsonBody: {
           ok: true,
-          decision: existing,
+          decision: await projectDecision(existing),
           alreadyResolved: true,
           alreadyWoken: Boolean(persisted.preservedTerminal),
           retried: !persisted.preservedTerminal,
@@ -564,7 +566,7 @@ async function handleResolveHumanDecision(
         headers: NO_STORE_HEADERS,
         jsonBody: {
           ok: true,
-          decision: existing,
+          decision: await projectDecision(existing),
           alreadyResolved: true,
           alreadyWoken: true,
           retried: false,
@@ -609,7 +611,7 @@ async function handleResolveHumanDecision(
       headers: NO_STORE_HEADERS,
       jsonBody: {
         ok: true,
-        decision: existing,
+        decision: await projectDecision(existing),
         alreadyResolved: true,
         alreadyWoken: Boolean(persisted.preservedTerminal),
         retried: !persisted.preservedTerminal,
@@ -751,7 +753,7 @@ async function handleResolveHumanDecision(
     headers: NO_STORE_HEADERS,
     jsonBody: {
       ok: true,
-      decision: item,
+      decision: await projectDecision(item),
       writeBackOk: preservedTerminal ? (finalStatus !== 'host_synced' && finalStatus !== 'approval_dispatched') : wake.writeBackOk,
       alreadyResolved,
       approvalDispatched: preservedTerminal ? finalStatus === 'approval_dispatched' : approvalDispatched,

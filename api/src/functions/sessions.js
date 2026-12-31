@@ -157,13 +157,13 @@ const {
   triggerSuperMasterWorkOrderVerification,
   wakeTriage,
 } = require('./workOrders');
-
 const {
   buildGroupTimelinePayload,
   resolveReplyToContext,
   buildPromptWithReplyQuote,
   createListMessagesHandler,
 } = require('../lib/sessionMessageHelpers');
+const { enrichCoordinatorReply, publishDispatchSessionMessage, withoutDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
 const {
   preparationConflict,
   createDirectTurnSubmitter,
@@ -285,7 +285,7 @@ async function handleAppendMessage(request, {
       const saved = await store.getMessage(sessionId, completed.messageId);
       if (saved) {
         if (nativeCompaction) await postNativeCompactionNotice(store, session, saved, nativeCompaction);
-        return { status: 201, jsonBody: { message: saved } };
+        return { status: 201, jsonBody: { message: withoutDispatchSessionLinks(saved) } };
       }
     }
   }
@@ -397,7 +397,7 @@ async function handleAppendMessage(request, {
     role: body.role === 'system' ? 'system' : 'assistant',
     content,
     attachments: Array.isArray(body.attachments) ? body.attachments : [],
-    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [], ...messageRichFields(body),
+    artifacts: Array.isArray(body.artifacts) ? body.artifacts : [], ...withoutDispatchSessionLinks(messageRichFields(body)),
     toolEvents: sanitizeToolEvents(body.toolEvents),
     senderHostId: hostAuth.hostId,
     ...(body.role === 'assistant' && (hasVisibleAssistantPayload || (!isRoom && !session.isSuperMaster && body.toolCallCount > 0))
@@ -525,7 +525,7 @@ async function handleAppendMessage(request, {
         ...(replaySourceTurnId && entry.role === 'assistant' ? { replyToTurnId: replaySourceTurnId } : {}),
       };
       const saved = persistedMessage || (watchWake && await store.getMessage(sessionId, entryToSave.messageId))
-        || await store.appendMessage(sessionId, entryToSave);
+        || await store.appendMessage(sessionId, await enrichCoordinatorReply(store, latest, entryToSave, sourceMessageId));
       // Leave the wake tracked if storage fails after the receipt landed.
       // Heartbeat can then finish this receipt instead of delivering it again.
       const backgroundWake = isBackgroundWake(body.turnId);
@@ -607,7 +607,7 @@ async function handleAppendMessage(request, {
         const settled = await settleWatchBatchWake(store, sourceMessage, sessionId, body.turnId, message);
         if (settled && !message.hidden && ref.quietPolicy?.redDotAllowed) {
           await sendToGroup({ group: sessionGroup(sessionId), message: buildEnvelope(
-            EVENT_TYPES.MESSAGE_CREATED, { message }, { sessionId, turnId: body.turnId },
+            EVENT_TYPES.MESSAGE_CREATED, { message: withoutDispatchSessionLinks(message) }, { sessionId, turnId: body.turnId },
           ) });
         }
       } else if (ref?.roomId && ref.workOrderId
@@ -1305,7 +1305,7 @@ async function handleAppendMessage(request, {
     body.turnId, ...new Set([...savedSteers, ...steeredTurnIds]),
   ], hostAuth.hostId, { receipt: message, sourceMessage, claimReceipt: orphanRecovery || isWorkOrderExecution ? null : body });
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
-
+  await publishDispatchSessionMessage(sendToGroup, session, message);
   if (isWorkOrderExecution) {
     await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
   }
@@ -1318,7 +1318,7 @@ async function handleAppendMessage(request, {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
-      message,
+      message: withoutDispatchSessionLinks(message),
       ...(phaseChange ? { phaseChange } : {}),
       ...(handoff ? { handoff } : {}),
       ...(batchDispatched ? { batch: batchDispatched } : {}),

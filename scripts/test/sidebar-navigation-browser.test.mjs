@@ -680,6 +680,14 @@ for (const width of [360, 1280]) {
       if (res.status() >= 400 && !isAllowlistedDeletedSession) errors.push(`http ${res.status()}: ${res.url()}`);
     });
     const messageFetches = [];
+    const executionLink = {
+      sessionId: 'chat', title: 'Target execution', hostId: 'host-0', hostName: 'Probe DSH',
+      workOrderId: 'wo_dispatch', href: '/?session=chat',
+    };
+    const remoteLink = {
+      sessionId: 's_remote_origin', title: 'Remote execution', hostId: `host-${'remote'.repeat(12)}`,
+      workOrderId: `wo_${'continued'.repeat(12)}`, href: '/?session=s_remote_origin',
+    };
     const decisions = [
       {
         decisionId: 'dec_jump_known',
@@ -692,6 +700,7 @@ for (const width of [360, 1280]) {
         sourceSessionTitle: 'UX probe chat',
         chosenOption: { id: 'allowed-once', label: '批准执行' },
         wakeStatus: 'approval_dispatched',
+        dispatchedSessions: [executionLink, remoteLink],
       },
       {
         decisionId: 'dec_jump_unloaded',
@@ -855,6 +864,53 @@ for (const width of [360, 1280]) {
       && !window.uxFixture.state.loadingSession);
     failNetworkAll = false;
     allowNetworkFailure = false;
+    await page.evaluate(({ executionLink, remoteLink }) => {
+      const { state, renderMessages } = window.uxFixture;
+      state.messages.push(
+        { messageId: 'm_dispatch', role: 'assistant', content: 'Chief dispatched work', dispatchedSessions: [executionLink, remoteLink] },
+        { messageId: 'm_wo', role: 'system', content: 'Work notice', dispatchMeta: { workOrderId: 'wo_dispatch' }, dispatchedSessions: [executionLink] },
+        { messageId: 'm_verify', role: 'system', content: 'Verification notice', superMasterVerificationMeta: { workOrderId: 'wo_dispatch' }, dispatchedSessions: [executionLink] },
+      );
+      renderMessages();
+    }, { executionLink, remoteLink });
+    const receipt = page.locator('[data-message-id="m_dispatch"] .dispatch-session-link');
+    await receipt.first().waitFor({ state: 'visible' });
+    assert.equal(await receipt.count(), 2);
+    assert.match(await receipt.first().innerText(), /Target execution.*\n.*Probe DSH \(host-0\) · chat · wo_dispatch/);
+    assert.equal(await receipt.nth(1).getAttribute('href'), remoteLink.href);
+    for (const selector of ['.dispatch-notice-card', '.sm-verification-card']) {
+      assert.equal(await page.locator(`${selector} .dispatch-session-link`).getAttribute('href'), executionLink.href);
+    }
+    assert.ok(await receipt.evaluateAll((links) => links.every((link) => link.clientHeight >= 36
+      && link.scrollWidth <= link.clientWidth + 1) && document.documentElement.scrollWidth <= innerWidth + 1));
+    const screenshotDir = process.env.DECISION_SCREENSHOT_DIR;
+    if (screenshotDir) {
+      await mkdir(screenshotDir, { recursive: true });
+      await receipt.first().scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(screenshotDir, `dispatch-receipts-${width}.png`) });
+    }
+    await openResolvedTab();
+    const links = drawer.locator('[data-decision-id="dec_jump_known"] .dispatch-session-link');
+    assert.equal(await links.count(), 2);
+    assert.equal(await links.first().getAttribute('href'), executionLink.href);
+    if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, `dispatch-decision-${width}.png`) });
+    assert.equal(await links.first().evaluate((link) => {
+      let intercepted;
+      link.addEventListener('click', (event) => {
+        intercepted = event.defaultPrevented;
+        event.preventDefault();
+      }, { once: true });
+      link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+      return intercepted;
+    }), false, 'modified clicks keep native link behavior');
+    const beforeJump = messageFetches.filter((id) => id === 'chat').length;
+    const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+    await links.first().click();
+    await drawer.waitFor({ state: 'hidden', timeout: 2500 });
+    await page.locator('#messages').getByText('Hello from chat').waitFor({ timeout: 2500 });
+    assert.equal(messageFetches.filter((id) => id === 'chat').length, beforeJump + 1);
+    assert.equal(await page.evaluate(() => performance.timeOrigin), timeOrigin, 'dispatch link must not reload the document');
+    if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, `dispatch-target-${width}.png`) });
     assert.deepEqual(errors, [], 'Decision Inbox jump flows must produce zero unexpected browser errors');
   });
 }

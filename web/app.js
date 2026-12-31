@@ -6557,7 +6557,7 @@
       card.appendChild(details);
     }
 
-    row.appendChild(card);
+    row.appendChild(window.HubDispatchSessionLinks?.append(card, msg.dispatchedSessions) || card);
     return row;
   }
 
@@ -7313,7 +7313,7 @@
           openWorkOrderDetail(meta.workOrderId);
         });
         card.appendChild(buildDispatchNoticeActions(jumpBtn, m, activeRoomForOrder));
-        noticeRow.appendChild(card);
+        noticeRow.appendChild(window.HubDispatchSessionLinks?.append(card, m.dispatchedSessions) || card);
         noticeRow.dataset.workOrderId = meta.workOrderId;
         appendRow(noticeRow);
         continue;
@@ -7561,6 +7561,7 @@
       } else {
         row.appendChild(bubble);
       }
+      window.HubDispatchSessionLinks?.append(row, m.dispatchedSessions);
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
       if (!isUser) window.CloudAgentUi.appendMessageRichMetadata(row, m);
@@ -9530,6 +9531,7 @@
       if (!next) next = { ...target };
       return next;
     };
+    if (!Array.isArray(target.dispatchedSessions) && Array.isArray(source.dispatchedSessions)) ensureNext().dispatchedSessions = source.dispatchedSessions;
     const tAtt = Array.isArray(target.attachments) ? target.attachments : [];
     const sAtt = Array.isArray(source.attachments) ? source.attachments : [];
     if (tAtt.length === 0 && sAtt.length > 0) {
@@ -10521,7 +10523,7 @@
           if (dupIdx >= 0) {
             const before = state.messages[dupIdx];
             state.messages[dupIdx] = msg.superMasterRun ? mergeSuperMasterRunMessage(before, msg)
-              : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
+              : msg.dispatchedSessions || (msg.messageId && !before.messageId) ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
           } else if (state.messagePaging.viewingOlder) {
             state.messagePaging.hasNewer = true;
             if (isSuperMasterReceiptMessage(msg)) cacheHiddenSuperMasterRuns(state.messagePaging, [msg]);
@@ -10550,6 +10552,7 @@
           || (hadStream && !state.sessionStreams.has(targetSid))) {
           renderMessages();
         }
+        if (window.HubDispatchSessionLinks?.needsRefresh(msg)) loadMessages(targetSid, { isPoll: true }).catch(() => {});
       }
       return;
     }
