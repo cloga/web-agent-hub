@@ -238,6 +238,14 @@ Point `xiaozhi-esp32` / `m5stack/StackChan` firmware OTA config URL at `http://<
 - By default restricted to loopback and RFC1918 private LAN clients (`127.*`, `::1`, `10.*`, `192.168.*`, `172.16-31.*`); non-LAN callers receive `403`.
 - For **cloud-hosted public HTTPS deployments**, set `STACKCHAN_OTA_TOKEN` (validated via `Authorization: Bearer`, `X-Ota-Token`, or `?token=`) and optionally `STACKCHAN_ALLOWED_MACS` (comma-separated device MACs checked against the `Device-Id` header) plus `STACKCHAN_PUBLIC_URL`.
 
+### Power telemetry and idle behavior
+
+The device-health firmware patch adds `battery.vbus_good` (AXP2101 external 5 V status) and `battery.voltage_mv` (battery ADC, in millivolts) to the OTA request and MCP `self.get_device_status`. The fields are optional: old firmware, unsupported boards, and invalid reads do not report them. Gateway `/health` exposes them as `hardwareHealth.battery.vbusGood` and `.voltageMv`; valid VBUS transitions persist immediately, while small voltage changes follow the normal status sampling cadence. A high battery level with no VBUS is a supply-loss hint, not proof the charger cut its output.
+
+The power-off firmware patch keeps the existing display sleep/wake callbacks and the five-minute screen-off delay when power saving is enabled. It disables idle hard shutdown, regardless of the configured shutdown delay. The physical power key and explicit MCP `self.system.power_off` still work. `counts24h.powerResetBurst10m` remains historical; active `power_reboot_loop` uses early boots for the current device and firmware in the last 60 minutes (`recentPowerResetBurst10m`).
+
+**Live verification (`canary_observation`, authorized spare robot):** Record the candidate firmware manifest and gateway revision. Within 30 minutes, observe matching OTA/MCP and gateway battery readings with 5 V connected and removed, including the high-charge hint if at least 95%. Leave it idle on battery for over 10 minutes: the screen can sleep, but the robot stays on and wakes normally. Verify MCP power-off, power it back on, then verify the physical key long press. Check the current-firmware recent burst counter alongside the historical counter without inducing repeated reboots on a live robot.
+
 ## Cloud Container Deployment (Azure Container Apps — Zero Local Host Needed)
 
 Run `adapters/stackchan-gateway/` directly in the cloud (e.g., Azure Container Apps Consumption plan with `min-replicas 0`, `0.25 vCPU`, `0.5 GiB` RAM) so StackChan connects over public `wss://` from any Wi-Fi or mobile hotspot without requiring a local PC:
