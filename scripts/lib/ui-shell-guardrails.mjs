@@ -66,12 +66,14 @@ export function verifyUiShellGuardrails(repoRoot) {
   const allWebJs = fs.existsSync(webDir)
     ? fs.readdirSync(webDir).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js')).map((f) => fs.readFileSync(path.join(webDir, f), 'utf8')).join('\n')
     : '';
+  const registeredPanes = new Set(
+    [...allWebJs.matchAll(/\bregisterPane(?:\?\.)?\s*\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]),
+  );
   for (const paneId of new Set(allDeclaredPanes)) {
     if (!mainDeclaredPanes.has(paneId)) {
       errors.push(`web/index.html: data-workspace-pane="${paneId}" must be placed inside <main class="chat-main">.`);
     }
-    const regRe = new RegExp(`\\bregisterPane(?:\\?\\.)?\\s*\\(\\s*['"]${paneId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`);
-    if (!regRe.test(allWebJs)) {
+    if (!registeredPanes.has(paneId)) {
       errors.push(`web/: data-workspace-pane="${paneId}" has no matching HubWorkspaceShell.registerPane('${paneId}', ...) registration.`);
     }
   }
