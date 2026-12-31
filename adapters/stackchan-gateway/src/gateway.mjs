@@ -328,17 +328,30 @@ export function createStackChanGateway(options = {}) {
   const checkStageAuth = (req, url) => checkStageRequestAuth(req, url, { controlToken: cleanControlToken, deviceToken: cleanDeviceToken, publicBaseUrl: cleanPublicBaseUrl, lanUrl });
   const checkControlAuth = (req, res) => checkControlRequestAuth(req, res, { controlToken: cleanControlToken });
 
+  async function forwardDeviceControl(controlPath, deviceId, payload, request) {
+    const preserved = options.getPreservedDevices?.() || [];
+    const onBlue = deviceId ? !devices.has(deviceId) && preserved.some((dev) => dev.deviceId === deviceId) : !devices.size && preserved.length > 0;
+    if (!onBlue) return null;
+    const result = await forwardDraining(controlPath, payload, request);
+    if (!result) throw Object.assign(new Error('Draining gateway did not respond'), { statusCode: 503 });
+    return result;
+  }
+
+  async function musicControl(payload) {
+    if (!payload?.__drainForwarded) {
+      const deviceId = String(payload?.deviceId || '').trim();
+      const action = String(payload?.action || 'status').trim().toLowerCase();
+      if (deviceId || action !== 'status' || musicPlayer.getStatus().state === 'idle') {
+        const result = await forwardDeviceControl('/control/music', deviceId, payload);
+        if (result) return result;
+      }
+    }
+    return musicPlayer.control(payload);
+  }
+
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
-    isDraining: () => draining,
-    forwardDeviceControl: async (controlPath, deviceId, payload, request) => {
-      const preserved = options.getPreservedDevices?.() || [];
-      const onBlue = deviceId ? !devices.has(deviceId) && preserved.some((dev) => dev.deviceId === deviceId) : !devices.size && preserved.length > 0;
-      if (!onBlue) return null;
-      const result = await forwardDraining(controlPath, payload, request);
-      if (!result) throw Object.assign(new Error('Draining gateway did not respond'), { statusCode: 503 });
-      return result;
-    },
+    isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
@@ -430,7 +443,7 @@ export function createStackChanGateway(options = {}) {
     setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
-    musicControl: musicPlayer.control, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
+    musicControl, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     tvPlayVideo: tvVideoRouter.playVideo,
     musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,

@@ -580,7 +580,7 @@ export function createMusicPlayer({
                 remotePlaylist = [];
                 remoteIndex = -1;
               } else {
-                return { ok: false, error: fallback.error || neteaseError };
+                return { ok: false, error: `网易云失败（${neteaseError}）；yt-dlp 回退失败（${fallback.error || '未找到可播放音频'}）` };
               }
             } else {
               return { ok: false, error: neteaseError };

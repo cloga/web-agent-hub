@@ -41,7 +41,14 @@ function makeFakeSpawn() {
   };
 }
 
-test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallback, and SSRF checks', async () => {
+test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallback, and SSRF checks', async (t) => {
+  const proxy = 'socks5h://127.0.0.1:1080';
+  const originalProxy = process.env.STACKCHAN_YTDLP_PROXY;
+  process.env.STACKCHAN_YTDLP_PROXY = proxy;
+  t.after(() => {
+    if (originalProxy === undefined) delete process.env.STACKCHAN_YTDLP_PROXY;
+    else process.env.STACKCHAN_YTDLP_PROXY = originalProxy;
+  });
   const calls = [];
   const client = createYtdlpMediaClient({
     bin: 'yt-dlp',
@@ -79,6 +86,12 @@ test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallba
   assert.ok(res.track.urlExpiresAtMs > 1_700_000_000_000);
   const searchTargets = calls.filter((c) => !c.args.includes('--version')).map((c) => c.args[c.args.length - 1]);
   assert.deepEqual(searchTargets, ['bilisearch1:稻香', 'ytsearch1:稻香']);
+  assert.equal(calls[1].args.includes('--proxy'), false);
+  assert.match(calls[1].args[calls[1].args.indexOf('--user-agent') + 1], /^Mozilla\/5\.0/);
+  assert.equal(calls[2].args.includes('--user-agent'), false);
+  const proxyIndex = calls[2].args.indexOf('--proxy');
+  assert.ok(proxyIndex >= 0 && proxyIndex < calls[2].args.indexOf('--'));
+  assert.equal(calls[2].args[proxyIndex + 1], proxy);
   assert.equal(calls[1].opts.windowsHide, true);
   assert.equal(calls[1].opts.maxBuffer, 256 * 1024);
 
@@ -98,6 +111,50 @@ test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallba
   const blockedResolved = await ssrfClient.searchAndResolve('test song', { source: 'youtube' });
   assert.equal(blockedResolved.ok, false);
   assert.match(blockedResolved.error, /Blocked/i);
+});
+
+test('ytdlpMedia accepts only credential-free loopback proxy URLs and keeps Bilibili video targets off the proxy', async () => {
+  const warnings = [];
+  let args;
+  const createClient = (proxyUrl) => createYtdlpMediaClient({
+    proxyUrl,
+    lookupImpl: publicLookup,
+    logger: { warn: (message) => warnings.push(message) },
+    execFileImpl: (_bin, execArgs, _opts, cb) => {
+      args = execArgs;
+      cb(null, 'Video\tArtist\thttps://example.com/watch\thttps://cdn.example.com/video.mp4\n', '');
+    },
+  });
+
+  for (const proxy of ['http://localhost:3128', 'https://127.0.0.1:8443', 'socks5://[::1]:1080']) {
+    assert.equal((await createClient(proxy).resolveVideo('https://youtube.com/watch?v=test')).ok, true);
+    assert.ok(args.includes('--proxy'));
+    assert.equal(args[args.indexOf('--proxy') + 1], proxy);
+  }
+  const client = createClient('socks5://[::1]:1080');
+  for (const target of ['https://www.bilibili.com/video/BV123', 'https://b23.tv/short']) {
+    assert.equal((await client.resolveVideo(target)).ok, true);
+    assert.equal(args.includes('--proxy'), false);
+    assert.match(args[args.indexOf('--user-agent') + 1], /^Mozilla\/5\.0/);
+    assert.ok(args.includes('Referer:https://www.bilibili.com/'));
+  }
+  await client.resolveVideo('https://b23.tv.example.com/video');
+  assert.equal(args.includes('--proxy'), true);
+  assert.equal(args.includes('--user-agent'), false);
+
+  const invalid = [
+    'http://192.168.0.1:3128', 'http://localhost.example.com:8080', 'http://127.1:8080', 'file://localhost',
+    'http://user:fixture-secret@127.0.0.1:1080', 'http://localhost:65536', 'http://localhost:1080/path',
+    'http://localhost:1080?x=y', 'http://localhost:1080#x', 'http://local\thost:1080', 'http://localhost:1080\r\n--exec=oops',
+  ];
+  for (const proxy of invalid) {
+    assert.equal((await createClient(proxy).resolveVideo('https://youtube.com/watch?v=test')).ok, true);
+    assert.equal(args.includes('--proxy'), false);
+    assert.ok(!args.includes(proxy));
+  }
+  assert.equal(warnings.length, invalid.length);
+  assert.ok(warnings.every((message) => message === warnings[0] && message.includes('STACKCHAN_YTDLP_PROXY')));
+  assert.doesNotMatch(warnings.join('\n'), /fixture-secret/);
 });
 
 test('ytdlpMedia marks available=false on ENOENT without retrying fallback prefix', async () => {
@@ -128,6 +185,7 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
     getStatus: () => ({ enabled: true, available: true, bin: 'yt-dlp' }),
     searchAndResolve: async (query, opts) => {
       ytdlpCalls.push({ query, opts });
+      if (query === '双源失败') return { ok: false, error: '网络连接已重置' };
       return {
         ok: true,
         track: {
@@ -175,6 +233,11 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
   const res3 = await player.play({ query: '七里香', source: 'netease' });
   assert.equal(res3.ok, false);
   assert.equal(ytdlpCalls.length, 2);
+
+  const bothFailed = await player.play({ query: '双源失败', source: 'auto' });
+  assert.deepEqual(bothFailed, {
+    ok: false, error: '网易云失败（该歌曲为 VIP 试听，无法播放完整版）；yt-dlp 回退失败（网络连接已重置）',
+  });
 });
 
 test('musicAssistant validates loopback/LAN URLs, handles RPCs, and never leaks token', async () => {

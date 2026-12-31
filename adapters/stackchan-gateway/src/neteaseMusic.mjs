@@ -11,6 +11,7 @@ export const DEFAULT_NETEASE_AUTH_FILE = path.join(os.homedir(), '.web-agent-hub
 export const DEFAULT_NETEASE_URL_TTL_MS = 12 * 60 * 1000;
 const QR_KEY_TTL_MS = 5 * 60 * 1000;
 const MAX_ACTIVE_QR_KEYS = 8;
+const CLASSIC_SONG_BITRATES = new Map([['standard', 128000], ['exhigh', 320000], ['lossless', 999000], ['hires', 999000]]);
 
 const NON_MUSIC_QUERY_RE = /^(?:音乐|歌|首歌|一首歌|点歌|点音乐|视频|电影|新闻|播客|狼人杀|副屏|摄像头|作业|写作业|闹钟|提醒|刚才|上一段|暂停|继续|停止|下一首|上一首|这首歌)$/u;
 const NON_MUSIC_LISTEN_RE = /(?:故事|笑话|相声|评书|天气|日程|新闻|广播|你讲|你说|你唱吗|解释|课文|绘本)/u;
@@ -62,6 +63,14 @@ function isTrialOnlyEntry(item) {
   const end = Number(trial.end || 0);
   const start = Number(trial.start || 0);
   return (Number.isFinite(end) && end > 0) || (Number.isFinite(start) && start > 0);
+}
+
+function songUrlUpstreamFailure({ ok, status, data }) {
+  const code = status ?? Number(data?.code ?? 200);
+  if (code === 404) return '返回 404 Not Found';
+  if (!ok) return status ? `返回 HTTP ${status}` : '请求连接失败';
+  if (code !== 200) return Number.isInteger(code) ? `返回错误码 ${code}` : '响应错误码无效';
+  return Array.isArray(data?.data) ? '' : '响应缺少歌曲数据';
 }
 
 export function createNeteaseMusicClient({
@@ -295,10 +304,23 @@ export function createNeteaseMusicClient({
     if (!isEnabled()) return { ok: false, code: 'DISABLED', error: '网易云音乐本机服务未启用' };
     const songId = Number(rawSongId);
     if (!Number.isInteger(songId) || songId <= 0) return { ok: false, code: 'INVALID_ID', error: '无效的歌曲 ID' };
-    const body = { id: songId, level, ...(auth.cookie ? { cookie: auth.cookie } : {}) };
-    const res = await apiRequest('/song/url/v1', { method: 'POST', body });
-    if (!res.ok) return { ok: false, code: 'UPSTREAM_ERROR', error: res.error || '获取播放链接失败' };
-    const item = Array.isArray(res.data?.data) ? res.data.data[0] : null;
+    const song = { id: songId, ...(auth.cookie ? { cookie: auth.cookie } : {}) };
+    let res = await apiRequest('/song/url/v1', { body: { ...song, level } });
+    const primaryFailure = songUrlUpstreamFailure(res);
+    if (primaryFailure) {
+      const br = CLASSIC_SONG_BITRATES.get(level) ?? 320000;
+      res = await apiRequest('/song/url', { body: { ...song, br } });
+      const fallbackFailure = songUrlUpstreamFailure(res);
+      if (fallbackFailure) {
+        const keyHint = primaryFailure.includes('Not Found') ? '与 xeapi 密钥' : '';
+        return {
+          ok: false,
+          code: 'UPSTREAM_ERROR',
+          error: `本机网易云服务获取播放链接异常（/song/url/v1 ${primaryFailure}，/song/url ${fallbackFailure}；请检查本机 netease-music-api 配置${keyHint}）`,
+        };
+      }
+    }
+    const item = res.data.data[0];
     const url = String(item?.url || '').trim();
     if (!url) {
       return {

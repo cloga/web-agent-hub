@@ -9,6 +9,7 @@ export const DEFAULT_YTDLP_URL_TTL_MS = 10 * 60 * 1000;
 
 const ALLOWED_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
 const HAS_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/u;
+const BILIBILI_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function parseEnabledFlag(raw, fallback = true) {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -23,7 +24,23 @@ function isDirectHttpUrl(text) {
   return /^https?:\/\//i.test(text);
 }
 
-export function buildYtdlpArgs(target) {
+function validateLoopbackProxyUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || /[\x00-\x20\x7f-\x9f]/.test(rawUrl)) return '';
+  if (!/^(?:https?|socks5h?):\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?\/?$/i.test(rawUrl)) return '';
+  const parsed = URL.parse(rawUrl);
+  return parsed && parsed.port !== '0' ? rawUrl : '';
+}
+
+function getNetworkArgs(target, validatedProxy) {
+  const text = String(target);
+  const hostname = isDirectHttpUrl(text) ? URL.parse(text)?.hostname.replace(/\.$/, '') : '';
+  if (/^bilisearch1:/i.test(text) || /(?:^|\.)(?:bilibili\.com|b23\.tv)$/i.test(hostname || '')) {
+    return ['--user-agent', BILIBILI_USER_AGENT, '--add-headers', 'Referer:https://www.bilibili.com/'];
+  }
+  return validatedProxy ? ['--proxy', validatedProxy] : [];
+}
+
+export function buildYtdlpArgs(target, validatedProxy = '') {
   return [
     '--no-playlist',
     '--no-warnings',
@@ -34,12 +51,13 @@ export function buildYtdlpArgs(target) {
     '%(title)s\t%(uploader)s\t%(url)s',
     '--socket-timeout',
     '10',
+    ...getNetworkArgs(target, validatedProxy),
     '--',
     String(target),
   ];
 }
 
-export function buildYtdlpVideoArgs(target) {
+export function buildYtdlpVideoArgs(target, validatedProxy = '') {
   return [
     '--no-playlist',
     '--no-warnings',
@@ -50,6 +68,7 @@ export function buildYtdlpVideoArgs(target) {
     '%(title)s\t%(uploader)s\t%(webpage_url)s\t%(url)s',
     '--socket-timeout',
     '10',
+    ...getNetworkArgs(target, validatedProxy),
     '--',
     String(target),
   ];
@@ -126,6 +145,7 @@ function runExecFile(execFileImpl, bin, args, opts) {
 export function createYtdlpMediaClient({
   bin = process.env.STACKCHAN_YTDLP_BIN || DEFAULT_YTDLP_BIN,
   enabled = process.env.STACKCHAN_YTDLP_ENABLED,
+  proxyUrl = process.env.STACKCHAN_YTDLP_PROXY,
   timeoutMs = DEFAULT_YTDLP_TIMEOUT_MS,
   maxBuffer = DEFAULT_YTDLP_MAX_BUFFER,
   urlTtlMs = DEFAULT_YTDLP_URL_TTL_MS,
@@ -136,6 +156,8 @@ export function createYtdlpMediaClient({
 } = {}) {
   const resolvedBin = String(bin || DEFAULT_YTDLP_BIN).trim() || DEFAULT_YTDLP_BIN;
   const isClientEnabled = parseEnabledFlag(enabled, true);
+  const validatedProxy = validateLoopbackProxyUrl(proxyUrl);
+  if (proxyUrl && !validatedProxy) logger?.warn?.('[ytdlp-media] ignoring invalid STACKCHAN_YTDLP_PROXY (expected a credential-free loopback proxy URL)');
   const safeTimeoutMs = Math.max(2000, Math.min(30_000, Math.floor(Number(timeoutMs) || DEFAULT_YTDLP_TIMEOUT_MS)));
   const safeMaxBuffer = Math.max(16 * 1024, Math.min(1024 * 1024, Math.floor(Number(maxBuffer) || DEFAULT_YTDLP_MAX_BUFFER)));
   let cachedAvailable = isClientEnabled ? null : false;
@@ -166,7 +188,7 @@ export function createYtdlpMediaClient({
   }
 
   async function resolveTarget(target, fallbackTitle = '') {
-    const args = buildYtdlpArgs(target);
+    const args = buildYtdlpArgs(target, validatedProxy);
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
       windowsHide: true,
@@ -245,7 +267,7 @@ export function createYtdlpMediaClient({
   }
 
   async function resolveVideoTarget(target, fallbackTitle = '', resolvedSource = 'ytdlp') {
-    const args = buildYtdlpVideoArgs(target);
+    const args = buildYtdlpVideoArgs(target, validatedProxy);
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
       windowsHide: true,
