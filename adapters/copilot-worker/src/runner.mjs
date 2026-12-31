@@ -1925,11 +1925,16 @@ export function createCopilotRunner({
       }));
     },
   });
+  let turnObservedLiveModels = null;
+  const invalidateQuotaAndModels = (refreshNow = true) => {
+    turnObservedLiveModels = null;
+    quota.invalidateAuth(refreshNow);
+  };
   const syncHostCliAccountChange = () => {
     const snap = readCopilotAccountsSnapshot({ configDir: baseConfigDir });
     if (snap.activeAccount !== lastObservedCliAccount) {
       lastObservedCliAccount = snap.activeAccount;
-      quota.invalidateAuth(true);
+      invalidateQuotaAndModels(true);
     }
     return snap;
   };
@@ -1962,7 +1967,7 @@ export function createCopilotRunner({
         : new Error(String(importErr || 'Failed to load @github/copilot-sdk'));
       sdkErr.isSdkUnavailable = true;
       const authFailure = isCopilotAuthError(sdkErr.message);
-      if (authFailure) quota.invalidateAuth(false);
+      if (authFailure) invalidateQuotaAndModels(false);
       sdkErr.zeroSideEffect ??= !authFailure;
       throw sdkErr;
     }
@@ -2301,7 +2306,7 @@ export function createCopilotRunner({
               try {
                 const models = await withBoundedTimeout(client.listModels(), 3000, 'Image capability lookup timed out');
                 const serialized = serializeModelList(models, { limit: 50, fallbackToDefault: false });
-                if (serialized.length > 0) turnObservedLiveModels = { models: serialized, modelsSource: 'live', fetchedAt: new Date().toISOString() };
+                if (!ctx.copilotAccount && serialized.length > 0) turnObservedLiveModels = { models: serialized, modelsSource: 'live', fetchedAt: new Date().toISOString() };
                 const exact = Array.isArray(models) ? models.find((info) => info && info.id === safeModel) : null;
                 if (typeof exact?.capabilities?.supports?.vision === 'boolean') imageInputSupported = exact.capabilities.supports.vision;
               } catch (err) {
@@ -3247,7 +3252,7 @@ export function createCopilotRunner({
         const err = retainTurnContext(error, state.fullText, effectiveSdkSid);
         Object.assign(err, compactionReceipt());
         turnAuthFailed = isCopilotAuthError(err.message);
-        if (turnAuthFailed) quota.invalidateAuth(false);
+        if (turnAuthFailed) invalidateQuotaAndModels(false);
         err.telemetry = telemetry.snapshot();
         err.failurePhase = 'mid_turn';
         err.zeroSideEffect = false;
@@ -3294,7 +3299,7 @@ export function createCopilotRunner({
           const hasPartial = Boolean(typeof error.partialText === 'string' && error.partialText.trim());
           const authFailure = isCopilotAuthError(error.message || '');
           if (authFailure) {
-            if (!turnAuthFailed) quota.invalidateAuth(false);
+            if (!turnAuthFailed) invalidateQuotaAndModels(false);
             healthy = false;
             error.authRequired = { kind: 'copilot' };
           }
@@ -3376,7 +3381,6 @@ export function createCopilotRunner({
     if (sid) await turnPool.detachSession(sid).catch(() => {});
   };
   const activeWorkflowRuns = new Map();
-  let turnObservedLiveModels = null;
 
   return {
     askAttemptEvidence: true,
@@ -3452,8 +3456,7 @@ export function createCopilotRunner({
       return mcpController.disposeAll();
     },
     async invalidateAuthCache() {
-      turnObservedLiveModels = null;
-      quota.invalidateAuth();
+      invalidateQuotaAndModels(true);
       await Promise.all([
         askPool.invalidateIdle().catch(() => {}),
         turnPool.invalidateIdle().catch(() => {}),

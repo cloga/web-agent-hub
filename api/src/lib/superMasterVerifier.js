@@ -1604,7 +1604,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const systemPrompt = buildVerifierSystemPrompt(policy,
     marked.projectId ? '' : await loadSuperMasterMemoryBlock(store, smSession.memberId),
     { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL, ado });
-  const model = resolveSessionModel({ session: smSession, host: chosenHost });
+  const model = resolveSessionModel({ session: smSession, host: chosenHost, validateAgainstHost: true });
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const structured = structuredDeliveryEvidence(marked);

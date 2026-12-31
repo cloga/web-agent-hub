@@ -77,7 +77,7 @@ function matchHostModel(hostRecord, candidate, {
   if (!clean) {
     return { matched: false, modelId: '', catalogCount: 0, reason: 'empty_candidate' };
   }
-  const catalog = extractHostModelIds(hostRecord, { liveOnly, maxLength });
+  const catalog = extractHostModelIds(hostRecord, { liveOnly, excludeAuto: true, maxLength });
   if (catalog.length === 0) {
     if (emptyCatalogPolicy === 'fail_open') {
       return { matched: true, modelId: clean, catalogCount: 0, reason: 'empty_catalog_allowed' };

@@ -910,7 +910,7 @@ function createSuperMasterVerificationHandlers({
     });
     const smReasoningEffort = smReasoning.requestedEffort || legacyEffort;
     const { hostMap: smHostMap, nodeMap: smNodeMap } = await loadNodeAndHostMaps(store);
-    const smModelRes = resolveSessionModel({ session: smSession, host: smHostMap.get(smSession.hostId) || null });
+    const smModelRes = resolveSessionModel({ session: smSession, host: smHostMap.get(smSession.hostId) || null, validateAgainstHost: true });
     const envelope = buildEnvelope(
       EVENT_TYPES.TURN_START,
       {

@@ -6,7 +6,8 @@ const { MemoryStore } = require('../src/lib/memoryStore');
 const { fitHostRecordToBudget } = require('../src/lib/storeShared');
 const { mergeAgentWithHeartbeat } = require('../src/functions/hosts');
 const { extractSessionCompactionContext, isCrossModelFamily } = require('../src/lib/compactionDecide');
-const { resolveAutoWakeModelRouting } = require('../src/lib/workOrderFollowupBatch');
+const { resolveAutoWakeModelRouting, flushCoalescedFollowupBatches } = require('../src/lib/workOrderFollowupBatch');
+const { FOLLOWUP_STATUSES } = require('../src/lib/workOrderFollowup');
 const {
   sanitizeModelId,
   isAutoModelId,
@@ -186,4 +187,108 @@ test('downstream consumers honor chatPreferences.model over legacy preferredMode
   });
   assert.equal(routing.allowed, true);
   assert.equal(routing.confirmedModel, 'gpt-6.2-sol');
+});
+
+test('Project Lead cross-host validation, auto-only catalog fail-open, legacy auto defaultModel omission, and modelLocked chatPreferences invalidation (#1461)', async () => {
+  // 1. Project Lead (isSuperMaster: false) with pinned model unsupported on verifier host falls back when validateAgainstHost: true.
+  const projectLeadSession = {
+    isSuperMaster: false,
+    sessionRole: 'project_coordinator',
+    chatPreferences: { model: { revision: 1, value: { mode: 'pinned', id: 'deepseek/deepseek-reasoner' } } },
+  };
+  const verifierHost = {
+    hostId: 'copilot-b',
+    adapterType: 'copilot-cli',
+    modelsSource: 'live',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+  };
+  const res = resolveSessionModel({ session: projectLeadSession, host: verifierHost, validateAgainstHost: true });
+  assert.equal(res.effectiveModel, '');
+  assert.equal(res.fallback, true);
+  assert.equal(res.useHostDefaultModel, true);
+
+  // 2. Host catalog containing only ['auto'] is treated as empty under fail_open.
+  const autoOnlyMatch = matchHostModel({ models: ['auto'] }, 'gpt-6.3-astra', { emptyCatalogPolicy: 'fail_open' });
+  assert.equal(autoOnlyMatch.matched, true);
+  assert.equal(autoOnlyMatch.modelId, 'gpt-6.3-astra');
+
+  // 3. mergeAgentWithHeartbeat omits defaultModel cleanly if stored record contains legacy 'auto'.
+  const projectedAuto = mergeAgentWithHeartbeat(
+    null,
+    { hostId: 'h-legacy', models: ['auto', 'gpt-6.2-sol'], defaultModel: 'auto', lastSeenAt: new Date().toISOString() },
+    Date.now(),
+    { role: 'owner', memberId: 'owner' },
+  );
+  assert.equal(Object.hasOwn(projectedAuto, 'defaultModel'), false);
+
+  // 4. workOrderFollowupBatch authorizeDispatch rejects stale model when chatPreferences.model mutates on a modelLocked session.
+  const store = new MemoryStore();
+  await store.upsertHost({
+    hostId: 'host-sm',
+    adapterType: 'copilot-cli',
+    online: true,
+    controlPlane: { sdkAvailable: true },
+    modelsSource: 'live',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+  });
+  const sm = await store.createSession({
+    sessionId: 'sm_locked_1',
+    memberId: 'owner',
+    hostId: 'host-sm',
+    title: 'Chief',
+    isSuperMaster: true,
+    preferredModel: 'gpt-6.3-astra',
+    chatPreferences: { model: { revision: 1, value: { mode: 'pinned', id: 'gpt-6.3-astra' } } },
+  });
+  store.sessions.get(sm.sessionId).modelLocked = true;
+  const pastIso = new Date(Date.now() - 120_000).toISOString();
+  const wo = await store.createWorkOrder(sm.sessionId, {
+    roomId: sm.sessionId,
+    workOrderId: 'wo_lock_1',
+    title: 'Locked test order',
+    status: 'completed',
+    verificationStatus: 'verified',
+    sourceSessionId: sm.sessionId,
+    superMasterSessionId: sm.sessionId,
+    createdAt: pastIso,
+    updatedAt: pastIso,
+    followupHook: {
+      followupId: 'fu_lock_1',
+      ownerSuperMasterSessionId: sm.sessionId,
+      ownerMemberId: 'owner',
+      status: FOLLOWUP_STATUSES.WAKE_PENDING,
+      precondition: { kind: 'verified' },
+      nextGoal: 'continue',
+      registeredAt: pastIso,
+      triggeredAt: pastIso,
+      updatedAt: pastIso,
+      wakeQueuedAtMs: Date.now() - 120_000,
+      wakeTrigger: 'verified',
+      wakeEventKey: 'ev_lock_1',
+      wakeAttempts: 0,
+      wakeLeaseSeq: 0,
+      wakeLeaseUntil: 0,
+      riskClass: 'high',
+    },
+  });
+
+  let authorizeResult = null;
+  await flushCoalescedFollowupBatches({
+    store,
+    orders: [wo],
+    nowMs: Date.now(),
+    immediateBacklog: true,
+    authorizeRunner: async () => true,
+    buildRunnerContext: async () => ({ policy: {}, member: { memberId: 'owner', role: 'owner' } }),
+    dispatch: async (_store, _hostId, _env, opts) => {
+      // Verify authorizeDispatch succeeds before mutation, then fails once chatPreferences.model mutates without changing preferredModel.
+      assert.equal(await opts.authorizeDispatch(), true);
+      await store.updateSession(sm.sessionId, {
+        chatPreferences: { model: { revision: 2, value: { mode: 'pinned', id: 'gpt-6.2-sol' } } },
+      });
+      authorizeResult = await opts.authorizeDispatch();
+      return { ok: false, delivered: false };
+    },
+  });
+  assert.equal(authorizeResult, false, 'authorizeDispatch must reject when chatPreferences.model changed on a modelLocked session');
 });

@@ -449,7 +449,7 @@ function mergeAgentWithHeartbeat(node, hb, now, member = null, githubConfig = nu
     lastSeenAt,
     startedAt: (hb && hb.startedAt) || null,
     machine: (hb && hb.machine) || '', ...(hb?.osPlatform ? { osPlatform: hb.osPlatform } : {}), ...(hb?.osDistro ? { osDistro: hb.osDistro } : {}),
-    models: sanitizeHostModels((hb && hb.models) || []), ...(hb && (hb.modelsSource === 'live' || hb.modelsSource === 'fallback') ? { modelsSource: hb.modelsSource } : {}), ...(hb?.modelsTruncated === true ? { modelsTruncated: true } : {}), ...(hb?.defaultModel ? { defaultModel: sanitizeModelId(hb.defaultModel, { rejectAuto: true }) } : {}),
+    models: sanitizeHostModels((hb && hb.models) || []), ...(hb && (hb.modelsSource === 'live' || hb.modelsSource === 'fallback') ? { modelsSource: hb.modelsSource } : {}), ...(hb?.modelsTruncated === true ? { modelsTruncated: true } : {}), ...(sanitizeModelId(hb?.defaultModel, { rejectAuto: true }) ? { defaultModel: sanitizeModelId(hb.defaultModel, { rejectAuto: true }) } : {}),
     workspaceTree: filteredTree,
     mcpServers,
     scheduledTasks,

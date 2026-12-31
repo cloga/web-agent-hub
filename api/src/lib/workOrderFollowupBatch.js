@@ -422,8 +422,10 @@ async function dispatchBatchBucket({
   const authorizeDispatch = async (expected = claimedOrders, { ignoreTurnId = '' } = {}) => {
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
+    const resolvedModel = readSessionConfiguredModel(resolved);
+    const parentModel = readSessionConfiguredModel(parent);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-      || (resolved.modelLocked && (!parent.modelLocked || resolved.preferredModel !== parent.preferredModel))
+      || (resolved.modelLocked && (!parent.modelLocked || resolvedModel.mode !== parentModel.mode || resolvedModel.model !== parentModel.model))
       || deferBackgroundWakeForHuman(resolved, {
         ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : ''), nowMs, urgent,
       })) return false;
