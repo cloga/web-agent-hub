@@ -570,7 +570,9 @@ export function createGatewayDeviceSession({
         } else if (msg?.type === 'stage.homework_control' && payload?.action) {
           void homework.controlHomework(payload).catch(() => {});
         } else if (msg?.type === 'stage.music_control' && payload?.action) {
-          void musicPlayer.control({ action: String(payload.action) }).catch(() => {});
+          void Promise.resolve(musicOutput.control({ action: String(payload.action) }))
+            .then((result) => { if (!result.ok) logger?.warn?.(`[stage] music control failed: ${result.error}`); })
+            .catch((error) => logger?.warn?.(`[stage] music control failed: ${error.message}`));
         } else if (msg?.type === 'stage.vision_watch_stop') {
           void visionWatch.control({ action: 'stop' });
         }

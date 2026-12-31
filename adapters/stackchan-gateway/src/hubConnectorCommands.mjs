@@ -144,7 +144,7 @@ export function projectConnectorCommandResult(action, result) {
         state: truncateText(result.tv.state, 32),
         active: Boolean(result.tv.active),
         route: truncateText(result.tv.route, 16) || null,
-        entityId: truncateText(result.tv.entityId, 120) || null,
+        entityId: truncateText(result.tv.entityId, 200) || null,
         track: result.tv.track ?? null,
         speakerMode: typeof result.tv.speakerMode === 'boolean' ? result.tv.speakerMode : null,
         lastError: truncateText(result.tv.lastError, 200) || null,

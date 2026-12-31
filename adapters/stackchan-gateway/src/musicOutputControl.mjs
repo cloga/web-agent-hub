@@ -20,6 +20,11 @@ export function createMusicOutputControl(musicPlayer, tvMusicRouter) {
     return hasLocalSession() ? musicPlayer.stop() : { ok: true };
   }
 
+  async function stopTvPlayback() {
+    const stopped = await tvMusicRouter.control({ action: 'stop' });
+    return stopped.ok ? stopped : { ...stopped, code: 'TV_HANDOFF_FAILED', error: `未能先停止电视音乐：${stopped.error}` };
+  }
+
   function control(payload) {
     const body = payload ?? {};
     const action = String(body.action || 'status').trim().toLowerCase();
@@ -46,11 +51,8 @@ export function createMusicOutputControl(musicPlayer, tvMusicRouter) {
         const tv = await tvMusicRouter.control(body, { beforePlayback: stopLocalPlayback });
         return action === 'status' && tv.ok ? getStatus() : { ...tv, output: 'tv' };
       }
-      if (START_ACTIONS.has(action) && tvMusicRouter.isActive()) {
-        const stopped = await tvMusicRouter.control({ action: 'stop' });
-        if (!stopped.ok) return { ...stopped, error: `未能先停止电视音乐：${stopped.error}` };
-      }
-      return musicPlayer.control(body);
+      const beforePlayback = START_ACTIONS.has(action) && tvMusicRouter.isActive() ? stopTvPlayback : undefined;
+      return musicPlayer.control(body, { beforePlayback });
     });
     pending = result.then(() => undefined, () => undefined);
     return result;

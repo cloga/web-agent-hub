@@ -284,7 +284,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   werewolf,
   unbindWerewolf,
   homework, visionWatch,
-  musicPlayer = null, homeAssistant = null,
+  musicOutput = null, homeAssistant = null,
   audioFocus,
   sessionRouter,
   hubClient,
@@ -352,30 +352,27 @@ export async function executeLayer1VoiceCommand(cmd, {
         logger,
       });
     case 'media': {
-      if (cmd.action === 'pause') {
-        const res = audioFocus?.pauseContent?.();
-        await speakToDevice(device, res?.ok ? '好的，已暂停。' : '当前没有正在播放的内容。', { emotion: 'neutral', signal });
-        return true;
-      }
-      if (cmd.action === 'resume') {
-        const res = audioFocus?.resumeContent?.();
-        await speakToDevice(device, res?.ok ? '好的，继续播放。' : '当前没有可继续播放的内容。', { emotion: res?.ok ? 'happy' : 'neutral', signal });
-        return true;
-      }
-      if (cmd.action === 'skip') {
-        const res = audioFocus?.skipContent?.();
-        await speakToDevice(device, res?.ok ? '好的，跳过当前内容。' : '当前没有可跳过的内容。', { emotion: res?.ok ? 'happy' : 'neutral', signal });
-        return true;
-      }
-      return false;
+      const owner = musicOutput?.getStatus().activeOutput;
+      const content = audioFocus?.getState?.()?.content;
+      const musicTransport = (owner === 'tv' || owner === 'stackchan') && (!content || content.owner === 'music');
+      const commands = {
+        pause: ['pause', 'pauseContent', '好的，已暂停。', '当前没有正在播放的内容。'],
+        resume: ['resume', 'resumeContent', '好的，继续播放。', '当前没有可继续播放的内容。'],
+        skip: ['next', 'skipContent', '好的，跳过当前内容。', '当前没有可跳过的内容。'],
+      };
+      if (!Object.hasOwn(commands, cmd.action)) return false;
+      const [action, focusAction, success, unavailable] = commands[cmd.action];
+      const res = musicTransport ? await musicOutput.control({ action }) : audioFocus?.[focusAction]?.();
+      await speakToDevice(device, res?.ok ? success : unavailable, { emotion: res?.ok && action !== 'pause' ? 'happy' : 'neutral', signal });
+      return true;
     }
     case 'music': {
-      if (!musicPlayer) {
+      if (!musicOutput) {
         await speakToDevice(device, '当前网关未启用本地音乐播放功能。', { emotion: 'neutral', signal });
         return true;
       }
       if (cmd.action === 'play') {
-        const res = await musicPlayer.play({ deviceId: device?.id || '', ...(cmd.query ? { query: cmd.query } : {}) });
+        const res = await musicOutput.control({ action: 'play', deviceId: device?.id || '', ...(cmd.query ? { query: cmd.query } : {}) });
         const msg = res?.ok
           ? (res.track?.name ? `好的，为你播放 ${res.track.name}。` : '好的，开始播放音乐。')
           : `暂时无法播放音乐：${res?.error || '未找到可播放文件'}`;
@@ -383,9 +380,10 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (cmd.action === 'stop') {
-        if (musicPlayer.isActive?.()) {
-          musicPlayer.stop();
-          await speakToDevice(device, '好的，已停止播放音乐。', { emotion: 'neutral', signal });
+        if (musicOutput.getStatus().activeOutput !== 'idle') {
+          const res = await musicOutput.control({ action: 'stop' });
+          const msg = res.ok ? '好的，已停止播放音乐。' : `暂时无法停止播放音乐：${res.error}`;
+          await speakToDevice(device, msg, { emotion: 'neutral', signal });
         } else if (audioFocus?.getState?.()?.content) {
           audioFocus.pauseContent();
           await speakToDevice(device, '好的，已停止播放。', { emotion: 'neutral', signal });
@@ -395,7 +393,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (cmd.action === 'prev') {
-        const res = await musicPlayer.prev({ deviceId: device?.id || '' });
+        const res = await musicOutput.control({ action: 'prev', deviceId: device?.id || '' });
         const msg = res?.ok
           ? (res.track?.name ? `好的，切换到上一首 ${res.track.name}。` : '好的，切换到上一首。')
           : '当前没有可切换的上一首音乐。';

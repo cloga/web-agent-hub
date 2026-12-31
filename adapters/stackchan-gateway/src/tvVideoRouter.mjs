@@ -111,8 +111,7 @@ export function createTvVideoRouter({
       if (res.rejected && candidate === 'tencent') {
         res = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, alt.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
       }
-      if (res.ok) return { built: alt, result: res };
-      if (!res.rejected) return { built: alt, result: res };
+      if (res.ok || !res.rejected) return { built: alt, result: res };
     }
     return null;
   }

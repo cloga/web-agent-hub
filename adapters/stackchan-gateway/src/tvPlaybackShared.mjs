@@ -4,9 +4,10 @@ const UNSAFE_QUERY_RE = /[;&|`$<>\\'"]|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
 const DLNA_ENTITY_RE = /dlna|dmr/i;
 const ADB_ENTITY_RE = /android[ _]?tv|(?:^|[\s._-])adb(?:$|[\s._-])/i;
 const MIOT_ENTITY_RE = /^media_player\.xiaomi_(?:[a-z]{2}_)?mitv_/i;
-const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]{1,107}$/;
+const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]+$/;
 const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|Status: timeout\b|No activities found\b)/im;
 
+export const MAX_TV_ENTITY_ID_LENGTH = 200;
 export const TV_MEDIA_ENTITY_OPTIONS = Object.freeze({
   domain: 'media_player', includeSensors: false, includeMediaCapabilities: true, limit: 50,
 });
@@ -33,7 +34,7 @@ function isUsableEntity(entity) {
 }
 
 function isMediaPlayerId(id) {
-  return typeof id === 'string' && MEDIA_PLAYER_ID_RE.test(id);
+  return typeof id === 'string' && id.length <= MAX_TV_ENTITY_ID_LENGTH && MEDIA_PLAYER_ID_RE.test(id);
 }
 
 export function normalizeTvEntityOverrides({ playerEntityId = '', adbEntityId = '' }) {

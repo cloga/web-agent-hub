@@ -280,7 +280,7 @@ export function createStackChanGateway(options = {}) {
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert, backgroundTurnWatcher,
     speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch,
-    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant,
+    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
   });
@@ -315,7 +315,7 @@ export function createStackChanGateway(options = {}) {
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
-      werewolf: werewolf.getState(), homework: homework.getState(), music: musicPlayer.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
+      werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),

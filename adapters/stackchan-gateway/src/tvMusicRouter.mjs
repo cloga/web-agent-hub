@@ -1,6 +1,6 @@
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 import {
-  appHomeCommand, discoverTvEntities, globalSearchCommand, normalizeTvEntityOverrides,
+  appHomeCommand, discoverTvEntities, globalSearchCommand, MAX_TV_ENTITY_ID_LENGTH, normalizeTvEntityOverrides,
   safeAdbQuery, sendAcknowledgedAdbCommand, TV_MEDIA_ENTITY_OPTIONS,
 } from './tvPlaybackShared.mjs';
 
@@ -28,10 +28,51 @@ const SETUP_HINT = '请在电视开启 ADB 调试并在 Home Assistant 添加「
 const fail = (error, details = {}) => ({ ok: false, error, ...details });
 export const isNativeTvMusicSource = (source) => NATIVE_SOURCES.has(String(source || '').trim().toLowerCase());
 
+function explicitTargetError({ playerEntityId, adbEntityId }, { dlnaTarget, adbTarget }) {
+  if (playerEntityId && !dlnaTarget) return fail('指定的 DLNA 电视实体未配置、不可用或与播放通路不匹配。', { hint: SETUP_HINT });
+  if (adbEntityId && !adbTarget) return fail('指定的 Android TV (ADB) 实体未配置、不可用或与播放通路不匹配。', { hint: SETUP_HINT });
+  return null;
+}
+
+function normalizePlayIntent(body, targets) {
+  const { playerEntityId, adbEntityId } = targets;
+  for (const key of ['query', 'source', 'tvApp', 'url']) {
+    if (body[key] !== undefined && typeof body[key] !== 'string') return fail(`${key} 必须是字符串。`);
+  }
+  const query = body.query?.trim() || '';
+  const source = body.source?.trim().toLowerCase() || 'auto';
+  const app = body.tvApp?.trim().toLowerCase();
+  const url = body.url?.trim() || '';
+  const queryUrl = URL_QUERY_RE.test(query) ? query : '';
+  const songId = body.songId == null ? 0 : Number(body.songId);
+  const nativeSource = isNativeTvMusicSource(source);
+  const provider = source === 'netease' || YTDLP_SOURCES.has(source);
+  const pinsAdb = Boolean(app || adbEntityId);
+  const needsDlna = Boolean(playerEntityId || url || queryUrl || songId || provider);
+
+  if (body.track || body.index != null) return fail('电视不能读取网关本地曲库路径。请提供可公开访问的 HTTP(S) 音频 URL，或使用 StackChan 播放本地文件。');
+  if (body.songId != null && (!['string', 'number'].includes(typeof body.songId) || !Number.isSafeInteger(songId) || songId <= 0)) {
+    return fail('songId 必须是正整数。');
+  }
+  if (app !== undefined && !Object.hasOwn(TV_MUSIC_APP_CATALOG, app)) return fail('不支持的电视音乐 App。');
+  if (!nativeSource && source !== 'auto' && !provider) return fail('不支持的电视音乐来源。');
+  if ((pinsAdb || nativeSource) && needsDlna) {
+    return fail('ADB 原生播放与 DLNA 参数冲突。请勿将 tvApp、adbEntityId 或电视原生来源与 playerEntityId、流媒体来源、URL 或 songId 混用。');
+  }
+  if ((url && (query || songId || provider)) || (songId && (query || YTDLP_SOURCES.has(source))) || (queryUrl && source === 'netease')) {
+    return fail('歌曲输入或来源冲突。请只提供一个匹配来源的搜索词、音频 URL 或 songId。');
+  }
+  const hasMedia = Boolean(query || songId || url);
+  const modeOnly = body.speakerMode !== undefined && !hasMedia && !pinsAdb && !needsDlna;
+  if (!hasMedia && !pinsAdb && !nativeSource && !modeOnly) return fail('请提供歌曲搜索词、音频 URL、songId 或 tvApp。');
+  if (!hasMedia && needsDlna) return fail('DLNA 需要歌曲搜索词、音频 URL 或 songId。', { hint: SETUP_HINT });
+  return { ok: true, query, source, app, url, queryUrl, songId, pinsAdb, nativeSource, needsDlna, modeOnly };
+}
+
 function findMiotControls(devices) {
   const groups = new Map();
   for (const { entityId, state } of devices || []) {
-    if (typeof entityId !== 'string' || entityId.length > 120 || state === 'unavailable') continue;
+    if (typeof entityId !== 'string' || entityId.length > MAX_TV_ENTITY_ID_LENGTH || state === 'unavailable') continue;
     for (const [control, pattern] of MIOT_ENTITIES) {
       const match = pattern.exec(entityId);
       if (!match) continue;
@@ -62,6 +103,7 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
   let remoteIndex = -1;
 
   const isActive = () => session !== null;
+  const matchesSession = ({ route, entityId }) => session?.route === route && session.entityId === entityId;
   const getStatus = () => ({
     state: session?.state || 'idle',
     active: isActive(),
@@ -136,7 +178,7 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
   }
 
   async function preparePlayback(route, entityId, beforePlayback) {
-    if (session && (session.route !== route || session.entityId !== entityId)) {
+    if (session && !matchesSession({ route, entityId })) {
       const stopped = session.route === 'miot' ? await basicMiotTransport('stop', true) : await transport('stop', session);
       if (!stopped.ok) return stopped;
     }
@@ -177,51 +219,43 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
   }
 
   async function play(body, targets, beforePlayback) {
-    const query = String(body.query || '').trim();
-    const source = String(body.source || 'auto').trim().toLowerCase();
-    const app = String(body.tvApp || '').trim().toLowerCase();
-    const nativeSource = isNativeTvMusicSource(source);
-    const songId = Number(body.songId || 0);
-    const modeOnly = body.speakerMode !== undefined && !query && !songId && !body.url && !app && !body.track && body.index == null;
-    if (body.track || body.index != null) return fail('电视不能读取网关本地曲库路径。请提供可公开访问的 HTTP(S) 音频 URL，或使用 StackChan 播放本地文件。');
-    if (body.songId && (!Number.isSafeInteger(songId) || songId <= 0)) return fail('songId 必须是正整数。');
-    if (app && !Object.hasOwn(TV_MUSIC_APP_CATALOG, app)) return fail('不支持的电视音乐 App。');
-    if (!nativeSource && source !== 'auto' && source !== 'netease' && !YTDLP_SOURCES.has(source)) return fail('不支持的电视音乐来源。');
-
-    const url = body.url ? await validateUrl(body.url) : null;
-    const queryUrl = URL_QUERY_RE.test(query) ? await validateUrl(query) : null;
-    const invalid = [url, queryUrl].find((item) => item && !item.ok);
-    if (invalid) return fail(invalid.error, { code: 'INVALID_STREAM_URL' });
-    if (app && (url || queryUrl || songId)) return fail('电视原生 App 只能使用搜索词或遥控器选歌；音频 URL 和 songId 请走 DLNA。');
+    const intent = normalizePlayIntent(body, targets);
+    if (!intent.ok) return intent;
+    const { query, source, app, songId, pinsAdb, nativeSource, needsDlna, modeOnly } = intent;
+    const directUrl = intent.url || intent.queryUrl;
+    const validated = directUrl ? await validateUrl(directUrl) : null;
+    if (validated && !validated.ok) return fail(validated.error, { code: 'INVALID_STREAM_URL' });
 
     const found = await discover(targets);
     if (!found.ok && !modeOnly) return found;
     const { dlnaTarget, adbTarget } = found;
-    if (!modeOnly && ((targets.playerEntityId && !dlnaTarget) || (targets.adbEntityId && !adbTarget))) {
-      return fail('指定的电视实体未配置、不可用或与播放通路不匹配。', { hint: SETUP_HINT });
-    }
-    const hasMedia = Boolean(query || songId || url);
-    const useAdb = adbTarget && (app || nativeSource || !dlnaTarget) && !url && !queryUrl && !songId;
-    const safeQuery = useAdb ? safeAdbQuery(query, { rejectUnsafe: true }) : '';
-    if (safeQuery === null) return fail('电视搜索词包含不允许的字符。');
-    if (body.speakerMode !== undefined) {
+    const unavailable = explicitTargetError(targets, found);
+    if (unavailable) return unavailable;
+    if (modeOnly || (body.speakerMode !== undefined && !adbTarget && !dlnaTarget && !needsDlna && !pinsAdb)) {
       const mode = await controlSpeakerMode(body.speakerMode);
       if (!mode.ok) return mode;
-      if (modeOnly || (!adbTarget && !dlnaTarget)) {
-        return success(!adbTarget && !dlnaTarget ? { hint: `仅切换了音箱模式，未起播。${SETUP_HINT}` } : {});
+      return success(!adbTarget && !dlnaTarget ? { hint: `仅切换了音箱模式，未起播。${SETUP_HINT}` } : {});
+    }
+    const prepare = async () => {
+      if (body.speakerMode !== undefined) {
+        const mode = await controlSpeakerMode(body.speakerMode);
+        if (!mode.ok) return mode;
       }
+      return beforePlayback ? beforePlayback() : { ok: true };
+    };
+    if (!needsDlna && adbTarget && (pinsAdb || nativeSource || !dlnaTarget)) {
+      const safeQuery = safeAdbQuery(query, { rejectUnsafe: true });
+      if (safeQuery === null) return fail('电视搜索词包含不允许的字符。');
+      return launchNative(adbTarget, app || 'xiaomi', safeQuery, prepare);
     }
-    if (useAdb) {
-      if (!query && !app && !nativeSource) return fail('请提供歌曲搜索词、音频 URL、songId 或 tvApp。');
-      return launchNative(adbTarget, app || 'xiaomi', safeQuery, beforePlayback);
-    }
-    if (!dlnaTarget || app || (nativeSource && !hasMedia)) {
+    if (!dlnaTarget || pinsAdb || (nativeSource && !query)) {
       return fail('未找到本次播放所需的在线 Android TV (ADB) 或 DLNA 电视实体。', { hint: SETUP_HINT });
     }
-    if (!hasMedia) return fail('DLNA 需要歌曲搜索词、音频 URL 或 songId。', { hint: SETUP_HINT });
-    const resolved = await resolveDlna({ query, url, queryUrl, songId, source, trackName: body.trackName });
+    const resolved = await resolveDlna({
+      query, url: intent.url ? validated : null, queryUrl: intent.queryUrl ? validated : null, songId, source, trackName: body.trackName,
+    });
     if (!resolved.ok) return resolved;
-    const result = await cast(dlnaTarget, resolved.track, beforePlayback);
+    const result = await cast(dlnaTarget, resolved.track, prepare);
     if (!result.ok) return result;
     remotePlaylist = Array.isArray(resolved.candidates) ? resolved.candidates : [];
     remoteIndex = Number.isInteger(resolved.candidateIndex) ? resolved.candidateIndex : -1;
@@ -247,23 +281,34 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
   }
 
   async function transport(action, target, beforePlayback) {
-    if (target.route === 'dlna' && !DLNA_SERVICES.has(action)) return stepRemotePlaylist(action, target.entityId, beforePlayback);
+    const sameSession = matchesSession(target) || (target.route === 'miot' && session?.route === 'miot');
+    if (target.route === 'dlna' && !DLNA_SERVICES.has(action)) {
+      if (!sameSession) return fail('指定的 DLNA 电视没有已记录的网易云候选队列。');
+      return stepRemotePlaylist(action, target.entityId, beforePlayback);
+    }
     if (action === 'resume' || action === 'next' || action === 'prev') {
-      const prepared = await (beforePlayback ? beforePlayback() : { ok: true });
+      const prepared = target.route === 'miot' && sameSession
+        ? await (beforePlayback ? beforePlayback() : { ok: true })
+        : await preparePlayback(target.route, target.entityId, beforePlayback);
       if (!prepared.ok) return prepared;
     }
     const result = await sendTransport(target, action);
     if (!result?.ok) return fail(result?.error || '电视播控失败。', { hint: SETUP_HINT });
+    if (session && !sameSession && (action === 'pause' || action === 'stop')) {
+      return success({ route: target.route, entityId: target.entityId, track: null, state: action === 'pause' ? 'paused' : 'idle', active: false });
+    }
     if (action === 'stop') {
       session = null;
+    }
+    if (!sameSession || action === 'stop') {
       remotePlaylist = [];
       remoteIndex = -1;
-      return success({ route: target.route, entityId: target.entityId });
     }
+    if (action === 'stop') return success({ route: target.route, entityId: target.entityId });
     const state = action === 'pause' ? 'paused'
       : target.route === 'dlna' ? 'playing'
         : action === 'resume' ? 'resume_requested' : session?.state || 'transport_requested';
-    session = { route: target.route, entityId: target.entityId, track: session?.track || null, state };
+    session = { route: target.route, entityId: target.entityId, track: sameSession ? session?.track || null : null, state };
     return success();
   }
 
@@ -289,23 +334,32 @@ export function createTvMusicRouter({ homeAssistant, neteaseMusic, ytdlpMedia, l
     }
     const targets = normalizeTvEntityOverrides(body);
     if (targets.error) return fail(targets.error);
+    for (const key of ['playerEntityId', 'adbEntityId']) {
+      if (body[key] !== undefined && !targets[key]) return fail(`${key} 必须是单个 Home Assistant media_player 实体 ID。`);
+    }
+    const explicitTarget = targets.playerEntityId || targets.adbEntityId;
+    if (targets.playerEntityId && targets.adbEntityId) return fail('playerEntityId 与 adbEntityId 不能同时指定。');
+    if (action !== 'play' && body.tvApp !== undefined) return fail('tvApp 只适用于 play。');
+    if (action === 'status' && explicitTarget) return fail('status 返回当前会话状态，不接受目标实体。');
     if (action === 'status') return controlSpeakerMode(body.speakerMode);
     if (action === 'play') return play(body, targets, beforePlayback);
+    let target = session;
+    if (explicitTarget || !target) {
+      const found = await discover(targets);
+      if (!found.ok) return found;
+      const unavailable = explicitTargetError(targets, found);
+      if (unavailable) return unavailable;
+      const { adbTarget, dlnaTarget } = found;
+      target = targets.playerEntityId || (!adbTarget && dlnaTarget)
+        ? { route: 'dlna', entityId: dlnaTarget }
+        : adbTarget ? { route: 'adb', entityId: adbTarget } : null;
+    }
     if (body.speakerMode !== undefined) {
       const mode = await controlSpeakerMode(body.speakerMode);
       if (!mode.ok) return mode;
     }
-    if (session?.route === 'miot') return basicMiotTransport(action, true, beforePlayback);
-    if (session) return transport(action, session, beforePlayback);
-    const found = await discover(targets);
-    if (!found.ok) return found;
-    const { adbTarget, dlnaTarget } = found;
-    if ((targets.playerEntityId && !dlnaTarget) || (targets.adbEntityId && !adbTarget)) {
-      return fail('指定的电视实体未配置、不可用或与播放通路不匹配。', { hint: SETUP_HINT });
-    }
-    if (dlnaTarget && (body.playerEntityId || !adbTarget)) return transport(action, { route: 'dlna', entityId: dlnaTarget }, beforePlayback);
-    if (adbTarget) return transport(action, { route: 'adb', entityId: adbTarget }, beforePlayback);
-    return basicMiotTransport(action, false, beforePlayback);
+    if (!target || target.route === 'miot') return basicMiotTransport(action, Boolean(target), beforePlayback);
+    return transport(action, target, beforePlayback);
   }
 
   async function control(body = {}, { beforePlayback } = {}) {

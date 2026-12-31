@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { EventEmitter, once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { describe, test } from 'node:test';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { executeConnectorCommand, projectConnectorCommandResult } from '../src/hubConnectorCommands.mjs';
 import { createHttpControlClient, MCP_TOOLS } from '../src/mcpServer.mjs';
 import { createMusicOutputControl } from '../src/musicOutputControl.mjs';
+import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { createTvMusicRouter } from '../src/tvMusicRouter.mjs';
+import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
 const adb = { entityId: 'media_player.living_room', state: 'idle', isAdb: true };
 const dlna = { entityId: 'media_player.living_room_dlna', state: 'idle' };
-const miot = { entityId: 'media_player.xiaomi_cn_mitv_fixture', state: 'idle', supportsPlayMedia: true };
+const miotName = `xiaomi_cn_mitv_${'a'.repeat(88)}_mitv5proh1`;
+const miot = { entityId: `media_player.${miotName}`, state: 'idle', supportsPlayMedia: true };
 const miotEntities = [
-  { entityId: 'switch.xiaomi_cn_mitv_fixture_is_on_p_8_1', state: 'off' },
-  { entityId: 'button.xiaomi_cn_mitv_fixture_turn_mode_on_a_8_1', state: 'unknown' },
-  { entityId: 'button.xiaomi_cn_mitv_fixture_play_a_3_1', state: 'unknown' },
-  { entityId: 'button.xiaomi_cn_mitv_fixture_pause_a_3_2', state: 'unknown' },
+  { entityId: `switch.${miotName}_is_on_p_8_1`, state: 'off' },
+  { entityId: `button.${miotName}_turn_mode_on_a_8_1`, state: 'unknown' },
+  { entityId: `button.${miotName}_play_a_3_1`, state: 'unknown' },
+  { entityId: `button.${miotName}_pause_a_3_2`, state: 'unknown' },
 ];
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
 const stream = (id) => `https://audio.example.com/${id}.mp3`;
@@ -27,6 +35,7 @@ function mockHa(devices, { onCall, staleReceipt = false } = {}) {
     serviceCalls,
     listCalls,
     isEnabled: () => true,
+    getStatus: () => ({ enabled: true }),
     async listDevices(args) {
       listCalls.push(args);
       return { ok: true, devices: devices.filter(({ entityId }) => args.domain
@@ -174,6 +183,185 @@ test('TV rejects unsafe explicit and resolved URLs, destinations, and ADB input 
   assert.equal(ha.serviceCalls.length, 0);
 });
 
+describe('Music output boundaries', () => {
+  test('explicit TV play intent wins over discovery; ambiguous input fails before even listing entities', async () => {
+    for (const [payload, route] of [
+      [{ query: 'music', adbEntityId: ` ${adb.entityId.toUpperCase()} ` }, 'adb'],
+      [{ query: 'music', playerEntityId: ` ${dlna.entityId} ` }, 'dlna'],
+      [{ query: 'music', source: ' XIAOMI_TV ' }, 'adb'],
+      [{ query: 'music', tvApp: ' QQMUSIC ' }, 'adb'],
+      [{ query: 'music' }, 'dlna'],
+      [{ url: stream(4) }, 'dlna'],
+    ]) {
+      const ha = mockHa([adb, dlna]);
+      const router = createTvMusicRouter({
+        homeAssistant: ha, lookupImpl: publicLookup,
+        ytdlpMedia: { isEnabled: () => true, searchAndResolve: async () => ({ ok: true, track: { input: stream(1) } }) },
+      });
+      const played = await router.control({ action: 'play', output: 'tv', ...payload });
+      assert.equal(played.route, route, JSON.stringify(payload));
+      assert.equal(ha.serviceCalls.length, 1);
+      assert.equal(ha.serviceCalls[0].data.entity_id, route === 'adb' ? adb.entityId : dlna.entityId);
+    }
+    for (const payload of [
+      { playerEntityId: dlna.entityId, tvApp: 'qqmusic' },
+      { playerEntityId: dlna.entityId, source: 'tv' },
+      { playerEntityId: dlna.entityId, adbEntityId: adb.entityId },
+      { adbEntityId: adb.entityId, url: stream(1) },
+      { adbEntityId: adb.entityId, query: stream(1) },
+      { adbEntityId: adb.entityId, songId: 1 },
+      { adbEntityId: adb.entityId, source: 'netease' },
+      { tvApp: 'xiaomi', source: 'youtube' },
+      { source: 'xiaomi', songId: 1 },
+      { source: 'youtube', songId: 1 },
+      { source: 'netease', query: stream(1) },
+      { url: stream(1), query: 'music' },
+      { url: stream(1), source: 'bilibili' },
+      { url: stream(1), songId: 1 },
+      { songId: 1, query: 'music' },
+      { adbEntityId: ' ' },
+    ]) {
+      const ha = mockHa([adb, dlna, ...miotEntities]);
+      const router = createTvMusicRouter({ homeAssistant: ha, lookupImpl: () => assert.fail('must validate intent before DNS') });
+      const result = await router.control({ action: 'play', speakerMode: true, ...payload });
+      assert.equal(result.ok, false, JSON.stringify(payload));
+      assert.ok(result.error);
+      assert.deepEqual(ha.listCalls, []);
+      assert.deepEqual(ha.serviceCalls, []);
+    }
+  });
+
+  test('explicit streaming sources and direct media never fall through to ADB without DLNA', async () => {
+    const ha = mockHa([adb, ...miotEntities]);
+    const router = createTvMusicRouter({ homeAssistant: ha, lookupImpl: publicLookup });
+    for (const payload of [
+      ...['netease', 'ytdlp', 'bilibili', 'youtube'].map((source) => ({ source, query: 'music' })),
+      { url: stream(1) }, { query: stream(1) }, { songId: 1 },
+    ]) {
+      const res = await router.control({ action: 'play', speakerMode: true, ...payload });
+      assert.equal(res.ok, false, JSON.stringify(payload));
+      assert.match(res.error, /DLNA/);
+      assert.match(res.hint, /DLNA Digital Media Renderer/);
+    }
+    assert.deepEqual(ha.serviceCalls, []);
+  });
+
+  test('all TV transport actions validate explicit selectors ahead of the saved session and speaker mode', async () => {
+    const alternate = { ...adb, entityId: `media_player.androidtv_${'a'.repeat(150)}` };
+    const offline = { ...adb, entityId: 'media_player.androidtv_offline', state: 'unavailable' };
+    for (const [action, key] of [['pause', 127], ['resume', 126], ['stop', 86], ['next', 87], ['prev', 88]]) {
+      const ha = mockHa([adb, alternate, offline, dlna, miot, ...miotEntities]);
+      const router = createTvMusicRouter({ homeAssistant: ha });
+      assert.equal((await router.control({ action: 'play', source: 'tv', query: 'original' })).ok, true);
+      for (const selector of [
+        { adbEntityId: '' }, { playerEntityId: ' \t ' }, { adbEntityId: 'media_player.absent' },
+        { adbEntityId: offline.entityId }, { adbEntityId: miot.entityId }, { playerEntityId: miot.entityId },
+        { playerEntityId: adb.entityId }, { adbEntityId: dlna.entityId },
+        { playerEntityId: dlna.entityId, adbEntityId: alternate.entityId },
+      ]) {
+        assert.equal((await router.control({ action, speakerMode: true, ...selector })).ok, false, `${action}: ${JSON.stringify(selector)}`);
+        assert.equal(ha.serviceCalls.length, 1);
+        assert.equal(router.getStatus().entityId, adb.entityId);
+      }
+      const result = await router.control({ action, adbEntityId: ` ${alternate.entityId.toUpperCase()} ` });
+      assert.equal(result.ok, true);
+      assert.equal(ha.serviceCalls.at(-1).data.entity_id, alternate.entityId);
+      assert.match(ha.serviceCalls.at(-1).data.command, new RegExp(`^input keyevent ${key};`));
+      assert.notEqual(result.track?.name, 'original');
+      if (action === 'pause' || action === 'stop') assert.equal(router.getStatus().entityId, adb.entityId);
+    }
+  });
+
+  test('explicit DLNA transport does not borrow another renderer’s track or queue', async () => {
+    const alt = { ...dlna, entityId: 'media_player.dlna_other' };
+    const ha = mockHa([adb, dlna, alt]);
+    const neteaseMusic = {
+      isEnabled: () => true,
+      searchAndResolve: async () => ({
+        ok: true, track: { input: stream(1), songId: 1 }, candidates: [{ id: 1 }, { id: 2 }], candidateIndex: 0,
+      }),
+      resolveSongUrl: async () => ({ ok: true, url: stream(2) }),
+    };
+    const router = createTvMusicRouter({ homeAssistant: ha, neteaseMusic, lookupImpl: publicLookup });
+    assert.equal((await router.control({ action: 'play', query: 'music' })).ok, true);
+    const playerEntityId = ` ${alt.entityId} `;
+    for (const action of ['next', 'prev']) assert.equal((await router.control({ action, playerEntityId })).ok, false);
+    assert.equal(ha.serviceCalls.length, 1);
+    for (const [action, service] of [['pause', 'media_pause'], ['stop', 'media_stop'], ['resume', 'media_play']]) {
+      assert.equal((await router.control({ action, playerEntityId })).ok, true);
+      assert.deepEqual(ha.serviceCalls.at(-1), { domain: 'media_player', service, data: { entity_id: alt.entityId }, opts: undefined });
+    }
+    assert.equal(router.getStatus().track, null);
+    assert.equal((await router.control({ action: 'next' })).ok, false);
+  });
+
+  test('failed local preflight and voice playback leave a live TV session untouched', async () => {
+    const ha = mockHa([adb]);
+    const local = createMusicPlayer({ getTargetDevice: () => null });
+    const arbiter = createMusicOutputControl(local, createTvMusicRouter({ homeAssistant: ha }));
+    assert.equal((await arbiter.control({ action: 'play', source: 'tv' })).ok, true);
+    for (const action of ['play', 'resume', 'next', 'prev']) {
+      assert.equal((await arbiter.control({ action, output: 'stackchan' })).ok, false);
+      assert.equal(arbiter.getStatus().activeOutput, 'tv');
+    }
+    const spoken = [];
+    await executeLayer1VoiceCommand(parseLayer1VoiceCommand('放首歌'), {
+      musicOutput: arbiter, speakToDevice: async (_, text) => spoken.push(text),
+    });
+    assert.match(spoken[0], /No connected StackChan device/);
+    assert.equal(ha.serviceCalls.length, 1);
+    await executeLayer1VoiceCommand(parseLayer1VoiceCommand('下一首'), {
+      musicOutput: arbiter, speakToDevice: async () => {},
+    });
+    assert.match(ha.serviceCalls.at(-1).data.command, /^input keyevent 87;/);
+  });
+});
+
+test('voice hands off to a valid local track, and a delayed local resolution cannot restart after TV takes over', async (t) => {
+  const musicDir = mkdtempSync(join(tmpdir(), 'wah-tv-music-'));
+  writeFileSync(join(musicDir, 'song.mp3'), 'fixture');
+  const timeline = [];
+  const { promise, resolve } = Promise.withResolvers();
+  const ha = mockHa([adb], { onCall: (_domain, _service, data) => { timeline.push(data.command.split(';')[0]); } });
+  const local = createMusicPlayer({
+    musicDir,
+    getTargetDevice: () => ({ id: 'stackchan', conn: { readyState: 'open', sendJson() {} } }),
+    neteaseMusic: { isEnabled: () => true, searchAndResolve: () => promise },
+    lookupImpl: publicLookup,
+    spawnImpl() {
+      timeline.push('local-start');
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { child.stdout.destroy(); child.stderr.destroy(); };
+      return child;
+    },
+  });
+  t.after(async () => {
+    local.stop();
+    await local.waitForIdle();
+    rmSync(musicDir, { recursive: true });
+  });
+  const musicOutput = createMusicOutputControl(local, createTvMusicRouter({ homeAssistant: ha }));
+  assert.equal((await musicOutput.control({ action: 'play', source: 'tv' })).ok, true);
+  for (const input of [{ track: 'missing.mp3' }, { url: 'http://127.0.0.1/audio.mp3' }, { index: 99 }, { songId: -1 }]) {
+    assert.equal((await musicOutput.control({ action: 'play', ...input })).ok, false);
+    assert.equal(musicOutput.getStatus().activeOutput, 'tv');
+  }
+  assert.equal(timeline.length, 1);
+
+  await executeLayer1VoiceCommand(parseLayer1VoiceCommand('放首歌'), { musicOutput, speakToDevice: async () => {} });
+  assert.deepEqual(timeline.slice(-2), ['input keyevent 86', 'local-start']);
+  assert.equal(musicOutput.getStatus().activeOutput, 'stackchan');
+
+  const stale = local.play({ query: 'pending continuation' });
+  assert.equal((await musicOutput.control({ action: 'play', source: 'tv' })).ok, true);
+  resolve({ ok: true, track: { input: stream(2) } });
+  assert.equal((await stale).ok, false);
+  assert.equal(timeline.filter((event) => event === 'local-start').length, 1);
+  assert.equal(musicOutput.getStatus().activeOutput, 'tv');
+});
+
 test('all live StackChan sessions hand off to the TV and automatic transport follows the new owner', async () => {
   for (const initialState of ['playing', 'paused', 'paused_by_focus']) {
     const events = [];
@@ -234,29 +422,41 @@ test('conflicting or unaddressed TV parameters fail without side effects or fall
 
 test('HTTP, MCP and Hub music share routing, output arbitration and TV receipts', async (t) => {
   const events = [];
+  const actions = new EventEmitter();
   let localState = 'idle';
   const musicPlayer = {
     isActive: () => localState === 'playing',
     getStatus: () => ({ ok: true, state: localState, tracks: ['local fixture'] }),
     stop: () => { events.push('local:stop'); localState = 'idle'; return { ok: true }; },
-    control: ({ action }) => { events.push(`local:${action}`); if (action === 'play') localState = 'playing'; return { ok: true, state: localState }; },
+    async control({ action }, { beforePlayback } = {}) {
+      if (beforePlayback) {
+        const prepared = await beforePlayback();
+        if (!prepared.ok) return prepared;
+      }
+      events.push(`local:${action}`);
+      if (action === 'play') localState = 'playing';
+      actions.emit('control', `local:${action}`);
+      actions.emit('local', action);
+      return { ok: true, state: localState };
+    },
     destroy() {},
   };
   let refuseTvStop = false;
   const ha = mockHa([dlna, adb, miot, ...miotEntities], {
     onCall: (_domain, service, data) => {
       events.push(`tv:${service}`);
+      actions.emit('control', data.command);
       if (refuseTvStop && data.command?.startsWith('input keyevent 86;')) return { ok: false, error: 'TV offline' };
     },
   });
   const gateway = createStackChanGateway({
     host: '127.0.0.1', port: 0, lanPresenceProbe: false, ytdlpEnabled: false, homeAssistant: ha,
-    musicPlayer, musicLookupImpl: publicLookup,
+    musicPlayer, musicLookupImpl: publicLookup, controlToken: 'fixture-control',
   });
   t.after(() => gateway.stop());
   const { port } = await gateway.start();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const client = createHttpControlClient({ baseUrl });
+  const client = createHttpControlClient({ baseUrl, controlToken: 'fixture-control' });
   const hub = (payload) => executeConnectorCommand('music_control', payload, gateway);
   assert.match((await client.musicControl({ action: 'status', adbEntityId: adb.entityId })).error || '', /adbEntityId/);
   assert.equal((await client.musicControl({ action: 'play' })).state, 'playing');
@@ -266,19 +466,29 @@ test('HTTP, MCP and Hub music share routing, output arbitration and TV receipts'
   assert.equal(tv.route, 'adb');
   assert.deepEqual(events, ['local:play', 'local:stop', 'tv:adb_command']);
   assert.match(projectConnectorCommandResult('music_control', tv).manualStepHint, /遥控器/);
-  assert.equal((await client.musicControl({ action: 'pause' })).route, 'adb');
+  const stage = new WebSocket(`ws://127.0.0.1:${port}/stage/ws?token=fixture-control`);
+  t.after(() => stage.close());
+  await once(stage, 'open', { signal: AbortSignal.timeout(3000) });
+  const paused = once(actions, 'control', { signal: AbortSignal.timeout(3000) });
+  stage.send(JSON.stringify({ type: 'stage.music_control', action: 'pause' }));
+  assert.match((await paused)[0], /^input keyevent 127;/);
   assert.equal((await client.musicControl({ action: 'resume' })).route, 'adb');
-  const status = await fetch(`${baseUrl}/control/music`).then((res) => res.json());
+  const status = await client.musicControl({ action: 'status' });
   assert.equal(status.activeOutput, 'tv');
   assert.equal(status.state, 'idle');
   assert.deepEqual(status.tracks, ['local fixture']);
   assert.equal(projectConnectorCommandResult('music_control', status).tv.route, 'adb');
+  assert.deepEqual(gateway.getMusicStatus(), status);
+  assert.deepEqual((await client.getStatus()).music, status, 'MCP robot.get_status reads /health');
 
   refuseTvStop = true;
   assert.equal((await hub({ action: 'play' })).ok, false);
   assert.equal(localState, 'idle');
   refuseTvStop = false;
-  assert.equal((await hub({ action: 'play' })).state, 'playing');
+  const started = once(actions, 'local', { signal: AbortSignal.timeout(3000) });
+  stage.send(JSON.stringify({ type: 'stage.music_control', action: 'play' }));
+  assert.deepEqual(await started, ['play']);
+  assert.equal(gateway.getMusicStatus().activeOutput, 'stackchan');
   assert.deepEqual(events.slice(-2), ['tv:adb_command', 'local:play']);
   const mode = await client.musicControl({ action: 'status', output: 'tv', speakerMode: false });
   assert.equal(mode.tv.speakerMode, false);

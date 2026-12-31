@@ -432,7 +432,7 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
   }
 });
 
-test('Layer-1 voice command parses and executes online song query via musicPlayer', async () => {
+test('Layer-1 voice command parses and forwards an online song query to the output controller', async () => {
   const cmd = parseLayer1VoiceCommand('放一首周杰伦的晴天');
   assert.equal(cmd.matched, true);
   assert.equal(cmd.command, 'music');
@@ -443,13 +443,13 @@ test('Layer-1 voice command parses and executes online song query via musicPlaye
   const spoken = [];
   const handled = await executeLayer1VoiceCommand(cmd, {
     device: { id: 'dev-1', conn: { sendJson() {} } },
-    musicPlayer: {
-      play: async (args) => { played.push(args); return { ok: true, track: { name: '晴天 - 周杰伦' } }; },
+    musicOutput: {
+      control: async (args) => { played.push(args); return { ok: true, track: { name: '晴天 - 周杰伦' } }; },
     },
     speakToDevice: async (_dev, text) => { spoken.push(text); },
   });
   assert.equal(handled, true);
-  assert.deepEqual(played, [{ deviceId: 'dev-1', query: '周杰伦的晴天' }]);
+  assert.deepEqual(played, [{ action: 'play', deviceId: 'dev-1', query: '周杰伦的晴天' }]);
   assert.match(spoken[0], /晴天 - 周杰伦/);
 });
 
