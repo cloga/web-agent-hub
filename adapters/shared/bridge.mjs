@@ -38,6 +38,7 @@ import { isBackgroundProjectLead, superMasterMethods } from './bridge/super-mast
 import { hostActionMethods } from './bridge/host-action-runner.mjs';
 import { buildReadMemoryTool } from './bridge/hub-memory.mjs';
 import { buildOrdinaryDirectChatTools } from './bridge/chief-handoff.mjs';
+import { collectToolPhotoAttachments, mergeUniqueAttachments } from './bridge/tool-attachments.mjs';
 import { buildHumanDecisionTools } from './bridge/decision-tools.mjs';
 import { buildGlobalConnectorTools } from './bridge/device-tools.mjs';
 import { buildGetHostTelemetryTool } from './bridge/host-telemetry.mjs';
@@ -2913,8 +2914,12 @@ export class WebAgentHubBridge {
         && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
         hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'project_lead' }));
       }
+      const toolOutputAttachments = [];
+      const onToolAttachments = isRelayOnly ? null : (attachments) => {
+        collectToolPhotoAttachments(toolOutputAttachments, attachments, member?.memberId);
+      };
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
-        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, buildGetHostTelemetryTool }));
+        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
@@ -3144,7 +3149,7 @@ export class WebAgentHubBridge {
           logger: this.logger,
         });
       }
-      const outputAttachments = [...explicitAttachments, ...uploadedDeliverables];
+      const outputAttachments = mergeUniqueAttachments(explicitAttachments, toolOutputAttachments, uploadedDeliverables);
       if (outputAttachments.length > 0) rearviewChain?.markWaypoint('attachment', '✓');
       const effectiveExternalSessionId = (result && result.externalSessionId)
         ? String(result.externalSessionId)

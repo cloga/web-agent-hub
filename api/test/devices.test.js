@@ -996,8 +996,12 @@ test('capture_photo grants single-session attachment upload and round-trips comm
         action: 'capture_photo',
         ok: true,
         frameCount: 1,
+        turnPosted: false,
         sessionId: targetSession.sessionId,
-        attachments: [{ attachmentId: uploadOk.jsonBody.attachmentId, filename: 'desk.jpg', mime: 'image/jpeg', size: 8, url: uploadOk.jsonBody.url }],
+        attachments: [
+          { attachmentId: uploadOk.jsonBody.attachmentId, filename: 'desk.jpg', mime: 'image/jpeg', size: 8, url: uploadOk.jsonBody.url },
+          { url: '/api/attachments/owner/invalid-size', size: -1 },
+        ],
       }],
     }),
   });
@@ -1012,7 +1016,19 @@ test('capture_photo grants single-session attachment upload and round-trips comm
   assert.equal(doneRes.jsonBody.status, 'completed');
   assert.equal(doneRes.jsonBody.result.ok, true);
   assert.equal(doneRes.jsonBody.result.frameCount, 1);
+  assert.equal(doneRes.jsonBody.result.turnPosted, false);
+  assert.equal(doneRes.jsonBody.result.attachments.length, 1);
   assert.equal(doneRes.jsonBody.result.attachments[0].url, uploadOk.jsonBody.url);
+});
+
+test('camera result sanitization preserves a boolean turnPosted but does not coerce untrusted values', () => {
+  const { sanitizeCommandResultsInput } = require('../src/lib/deviceCommandResults');
+  const [posted, malformed] = sanitizeCommandResultsInput([
+    { commandId: 'cmd_posted', action: 'capture_photo', result: { turnPosted: true } },
+    { commandId: 'cmd_malformed', action: 'capture_photo', turnPosted: 'false' },
+  ]);
+  assert.equal(posted.turnPosted, true);
+  assert.equal(Object.hasOwn(malformed, 'turnPosted'), false);
 });
 
 test('sanitizeDeviceTelemetry validates bounded counters/lastTurn, heartbeat persists it, and projectLogicalDevices exposes active relay telemetry', async () => {

@@ -163,7 +163,7 @@ test('shared memory tool is readonly and binds its request to the executing turn
       }
       return { ok: false, httpStatus: 404, error: 'unexpected' };
     },
-  }, { sessionId: 's_1', turnId: 't_cam', workspaceDir: photoWorkspace, photoPollIntervalMs: 5, photoWaitTimeoutMs: 2000 });
+  }, { sessionId: 's_1', turnId: 't_cam', memberId: 'owner', workspaceDir: photoWorkspace, photoPollIntervalMs: 5, photoWaitTimeoutMs: 2000 });
   const photoRes = await photoTools.find((toolItem) => toolItem.name === 'device_take_photo').execute({ question: 'desk' });
   assert.equal(photoRes.ok, true);
   assert.equal(photoRes.frameCount, 1);
