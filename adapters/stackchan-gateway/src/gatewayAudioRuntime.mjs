@@ -125,15 +125,17 @@ export function createGatewayAudioRuntime({
     maxEntries: options.turnTraceMaxEntries ?? env.STACKCHAN_TURN_TRACE_MAX_ENTRIES ?? 0,
     logger,
   });
+  const activeWindowMs = options.activeWindowMs ?? env.STACKCHAN_ACTIVE_WINDOW_MS;
+  const activeWindowSec = Math.max(1, Math.round((Number(activeWindowMs) || 25_000) / 1000));
   const listenMode = options.listenMode || createListenModeController({
-    activeWindowMs: options.activeWindowMs ?? env.STACKCHAN_ACTIVE_WINDOW_MS,
+    activeWindowMs,
     onActiveExpire: (deviceId) => {
       const dev = devices?.get?.(deviceId);
       if (!dev || dev.conn?.readyState !== 'open' || dev.sleepTransition || dev.activeTurnAbort || dev.replyPlayback) return;
       const hw = getHardwareCtrl?.();
       hw?.setFeedbackState?.(dev, 'silent');
       hw?.showScreenBubble?.(dev, '旁听中 · 叫小智或直接提问');
-      stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: '已自动转入开放旁听（60秒无对话）', emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
+      stage?.updateSubtitle?.({ author: 'StackChan (旁听)', text: `已自动转入开放旁听（${activeWindowSec}秒无对话）`, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
     },
   });
   const ambientGate = options.ambientGate || createAmbientGate();

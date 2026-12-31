@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const DEFAULT_ACTIVE_WINDOW_MS = 60_000;
+export const DEFAULT_ACTIVE_WINDOW_MS = 25_000;
 export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 0; // 0 = unlimited append-only retention (no time or line cap)
 
 const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
 const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+([\s\S]*)$)/iu;
 const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
-const WAKE_OR_DIRECT_CALL_RE = /(?:小智|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+const WAKE_OR_DIRECT_CALL_RE = /(?:小智|小志|小治|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
 
 function cleanSilentReason(raw) {
   let s = String(raw || '').replace(/[\r\n]+/g, ' ').trim();
@@ -21,6 +21,8 @@ const GATE_REASON_LABELS = Object.freeze({
   restaurant_commerce: '点菜/买单',
   phone_call: '打电话/语音消息',
   family_third_person: '家人/旁人闲聊',
+  other_assistant_wake: '呼叫其他设备',
+  far_field_unmatched: '远场旁人声音',
   filler_interjection: '短语气词',
   short_incomplete_fragment: '短句等待续说',
   passive_listen_mode: '旁听锁已开启',

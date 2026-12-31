@@ -270,7 +270,9 @@ export function buildVoiceTurnPrompt(
   const ambientHint = ambientSilent ? (compact ? VOICE_AMBIENT_SILENT_COMPACT_HINT : VOICE_AMBIENT_SILENT_HINT) : '';
   const contextTags = [];
   if (ambientSilent && listenState) {
-    contextTags.push(listenState === 'active' ? '当前状态：活跃对话中' : '当前状态：开放环境旁听（非明确对你说话优先输出 [SILENT]）');
+    contextTags.push(listenState === 'active'
+      ? '当前状态：活跃对话中（接续上一轮话题或直接追问请简答；若明显转向家人闲聊、点单买吃喝、打电话，或用第三人称「他/它」向旁人议论你且未向你提问，输出 [SILENT]）'
+      : '当前状态：开放环境旁听（非明确对你说话优先输出 [SILENT]）');
   }
   if (ambientSilent && typeof peakRmsDb === 'number' && Number.isFinite(peakRmsDb)) {
     contextTags.push(`音量：${peakRmsDb} dBFS`);

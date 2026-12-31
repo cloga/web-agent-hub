@@ -330,3 +330,96 @@ test('tolerant [SILENT] directive with parenthetical or dash commentary never le
     assert.equal(fallbackSpoken.length, 0);
   }
 });
+
+test('real-world ambient & active gate optimization: mid-sentence family vocatives, other-device wakes, far-field drop, homophone wake pass, and zero false drops on short active follow-ups', async () => {
+  const { DEFAULT_ACTIVE_WINDOW_MS } = await import('../src/turnTrace.mjs');
+  const { buildVoiceTurnPrompt } = await import('../src/spokenFilter.mjs');
+  assert.equal(DEFAULT_ACTIVE_WINDOW_MS, 25_000);
+
+  const gate = createAmbientGate();
+
+  // 1. Ambient drops mid/end-sentence family vocatives & other-assistant wake calls
+  for (const [text, expectedReason] of [
+    ['准备几点放学？媳妇，11:50马上了。', 'family_third_person'],
+    ['你听着了，媳妇。', 'family_third_person'],
+    ['不过其实像我们这走了老公，回头跟老师吃饭。', 'family_third_person'],
+    ['没有，爸爸一直在弄小机器。', 'family_third_person'],
+    ['小度。', 'other_assistant_wake'],
+    ['小爱同学，把灯打开', 'other_assistant_wake'],
+  ]) {
+    const r = gate.evaluate({ deviceId: 'dev-real', transcript: text, listenState: 'ambient' });
+    assert.equal(r.action, 'DROP', `expected DROP in ambient for "${text}"`);
+    assert.equal(r.reason, expectedReason);
+  }
+
+  // 2. Ambient drops far-field low-RMS unmatched speech, but passes matched speaker or explicit wake
+  const farDrop = gate.evaluate({
+    deviceId: 'dev-real',
+    transcript: '家里全是放的，嘿嘿，中医调养。',
+    listenState: 'ambient',
+    rawRmsDb: -41.6,
+    speakerMatched: false,
+    speakerScore: 0.329,
+  });
+  assert.equal(farDrop.action, 'DROP');
+  assert.equal(farDrop.reason, 'far_field_unmatched');
+
+  const farMatchedPass = gate.evaluate({
+    deviceId: 'dev-real',
+    transcript: '今天的天气怎么这么冷？',
+    listenState: 'ambient',
+    rawRmsDb: -41.0,
+    speakerMatched: true,
+    speakerScore: 0.65,
+  });
+  assert.equal(farMatchedPass.action, 'PASS');
+
+  // 3. Homophone wake words ("小志") and mixed utterances containing "小智" always pass
+  for (const text of [
+    '小志，我问你一下，出去滑冰滑雪是不是应该挑冷的天气？',
+    '妈，我这粉衣服你不用管。小智，我们现在是把所有的音频都收下来了对吧？',
+  ]) {
+    const r = gate.evaluate({ deviceId: 'dev-real', transcript: text, listenState: 'ambient', rawRmsDb: -42, speakerMatched: false, speakerScore: 0.2 });
+    assert.equal(r.action, 'PASS', `expected PASS for explicit wake "${text}"`);
+    assert.equal(r.reason, 'explicit_wake');
+  }
+
+  // 4. Active mode drops high-confidence side chatter (milk tea / family / other device) while preserving ALL short follow-ups
+  for (const text of [
+    '要胡吃海塞吗？我吃早餐了，给你买点什么？买杯奶茶。',
+    '你听着了，媳妇。',
+    '小度。',
+  ]) {
+    const r = gate.evaluate({ deviceId: 'dev-real', transcript: text, listenState: 'active' });
+    assert.equal(r.action, 'DROP', `expected DROP in active for "${text}"`);
+  }
+
+  for (const followUp of ['摸了，没反应。', '解释。', '不用，先不用。', '你这个信息是哪来的？', '嗯？', '这家店好吃吗？', '能用团购券吗？', '能开发票吗？', '你比 Siri 聪明多了']) {
+    const r = gate.evaluate({ deviceId: 'dev-real', transcript: followUp, listenState: 'active', rawRmsDb: -42, speakerMatched: false, speakerScore: 0.2 });
+    assert.equal(r.action, 'PASS', `active follow-up must NEVER be dropped: "${followUp}"`);
+  }
+
+  for (const queryAboutOther of ['帮我查一下 Siri 怎么关掉', '为什么 Alexa 连不上网']) {
+    const r = gate.evaluate({ deviceId: 'dev-real', transcript: queryAboutOther, listenState: 'ambient' });
+    assert.equal(r.action, 'PASS', `direct assistant query mentioning other assistant must PASS: "${queryAboutOther}"`);
+  }
+
+  // 5. Active prompt authorizes gentle [SILENT] on third-person/side-chatter
+  const activePrompt = buildVoiceTurnPrompt('测试', { ambientSilent: true, listenState: 'active', peakRmsDb: -15 });
+  assert.match(activePrompt, /活跃对话中.*第三人称.*\[SILENT\]/);
+
+  // 6. turnTrace records entryListenState ('ambient') rather than post-markReplied ('active')
+  const recorded = [];
+  const listenMode = createListenModeController({ activeWindowMs: 25_000 });
+  const harness = buildTurnHarness({
+    mode: 'auto',
+    listenMode,
+    ambientGate: createAmbientGate(),
+    turnTrace: { record: (entry) => recorded.push(entry) },
+    hubReply: { status: 'completed', content: '我在。' },
+  });
+  await harness.sendUtterance('你好小智');
+  assert.equal(listenMode.getState('dev-1').mode, 'active');
+  assert.equal(recorded.at(-1)?.decision, 'replied');
+  assert.equal(recorded.at(-1)?.listenState, 'ambient');
+});

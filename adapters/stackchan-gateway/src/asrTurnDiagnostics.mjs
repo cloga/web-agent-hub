@@ -59,7 +59,7 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
 
 export function createAsrDecisionTrace({
   capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
-  speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
+  speakerProfiles, listenMode, entryListenState = '', turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
   audioDiagSampler = null, prepareDiagPcm = null,
 }) {
   let reported = false;
@@ -108,7 +108,7 @@ export function createAsrDecisionTrace({
       asrUsedStreaming: summary?.asrUsedStreaming ?? false, decision, decisionReason,
     });
     const baseRecord = {
-      turnId, sessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
+      turnId, sessionId, deviceId: device.id, listenState: entryListenState || listenMode?.getState?.(device.id)?.mode || 'ambient',
       audio: { ...audio, ...(captureId ? { captureId } : {}) }, speaker,
       asr: {
         transcript, mergedPrefix: savedPrefix, reason: asrReason,

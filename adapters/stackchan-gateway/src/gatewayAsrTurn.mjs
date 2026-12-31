@@ -365,8 +365,9 @@ export function createGatewayAsrTurnHandler({
         return { prePcm, postPcm };
       }
       : null;
+    const entryListenState = listenMode?.getState?.(device.id)?.mode || 'ambient';
     const trace = createAsrDecisionTrace({ capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, priorAudioMs,
-      playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger, audioDiagSampler, prepareDiagPcm });
+      playbackSuppressedFrames: device.playbackSuppressedFrames || 0, speakerProfiles, listenMode, entryListenState, turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger, audioDiagSampler, prepareDiagPcm });
     device.playbackSuppressedFrames = 0;
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
@@ -624,7 +625,11 @@ export function createGatewayAsrTurnHandler({
       }
 
       if (ambientGate) {
-        const gateRes = ambientGate.evaluate({ deviceId: device.id, transcript, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient', speaker: speakerMatch?.speakerName || '' });
+        const gateRes = ambientGate.evaluate({
+          deviceId: device.id, transcript, listenState: entryListenState, speaker: speakerMatch?.speakerName || '',
+          rawRmsDb: asrTurnSummary?.rawRmsDb ?? asrTurnSummary?.preDenoiseRmsDb ?? null,
+          speakerMatched: Boolean(speakerMatch?.matched), speakerScore: speakerMatch?.score ?? null,
+        });
         if (gateRes.action === 'DROP' || gateRes.action === 'DEFER') {
           const kind = gateRes.action === 'DEFER' ? 'ambient_defer' : 'ambient_drop';
           finishFiltered(kind, kind, gateRes.reason);
@@ -678,7 +683,7 @@ export function createGatewayAsrTurnHandler({
             enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '',
             speakerName: speakerMatch?.speakerName || '', presetHint: combinedPresetHint, compact: useCompactPrompt,
             capabilityHint: buildGatewayCapabilityHint({ smartHomeEnabled: Boolean(homeAssistant?.isEnabled?.()), neteaseEnabled: Boolean(neteaseMusic?.isEnabled?.()), neteaseLoggedIn: Boolean(neteaseMusic?.getAuthStatus?.()?.loggedIn) }),
-            readonlyFrontDesk: true, ambientSilent: true, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient', peakRmsDb,
+            readonlyFrontDesk: true, ambientSilent: true, listenState: entryListenState, peakRmsDb,
           }),
           executionMode: turnExec.executionMode,
           ...(turnExec.disableSkills ? { disableSkills: true } : {}),
