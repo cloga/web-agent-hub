@@ -26,7 +26,8 @@ export function readWebAssetReferences(html) {
       });
     }
     const stylesheet = element === 'link';
-    if (stylesheet && !attributes.get('rel')?.value.toLowerCase().split(/\s+/).includes('stylesheet')) continue;
+    const relTokens = attributes.get('rel')?.value.toLowerCase().split(/\s+/) || [];
+    if (stylesheet && !relTokens.includes('stylesheet') && !relTokens.includes('x-lazy-stylesheet')) continue;
     const attribute = attributes.get(stylesheet ? 'href' : 'src');
     const value = attribute?.value.trim();
     if (!value || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(value)) continue;

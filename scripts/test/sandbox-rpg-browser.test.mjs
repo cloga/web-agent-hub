@@ -40,7 +40,7 @@ test('real browser: sandbox lobby/stage, drafts, controls and private audio at 3
     fs.mkdirSync(artifacts, { recursive: true });
   }
   const indexHtml = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
-  const styleAssets = [...indexHtml.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+  const styleAssets = [...indexHtml.matchAll(/<link\b[^>]*rel=["'](?:stylesheet|x-lazy-stylesheet)["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
     .map((m) => m[1]);
   const assets = ['dom-helpers.js', 'game-audio-controls.js', 'werewolf-stage.js', 'werewolf-audio.js', 'sandbox-rpg.js'];
   const html = `<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
