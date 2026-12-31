@@ -157,6 +157,7 @@ for (const [name, src] of [
   ['web/thread-ledger.js', fs.readFileSync(path.join(root, 'web', 'thread-ledger.js'), 'utf8')],
   ['web/phone-alert-gate.js', fs.readFileSync(path.join(root, 'web', 'phone-alert-gate.js'), 'utf8')],
   ['web/integrations-media-card.js', fs.readFileSync(path.join(root, 'web', 'integrations-media-card.js'), 'utf8')],
+  ['web/integrations-smart-home-card.js', fs.readFileSync(path.join(root, 'web', 'integrations-smart-home-card.js'), 'utf8')],
   ['web/integrations-ui.js', fs.readFileSync(path.join(root, 'web', 'integrations-ui.js'), 'utf8')],
   ['web/today-view.js', fs.readFileSync(path.join(root, 'web', 'today-view.js'), 'utf8')],
   ...(gameRoomJs !== null ? [['web/game-room.js', gameRoomJs]] : []),

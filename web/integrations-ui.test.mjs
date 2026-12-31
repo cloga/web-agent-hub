@@ -136,8 +136,8 @@ function createMockDom() {
   return { doc, byId, findAll };
 }
 
-test('web/integrations-ui.js, media-card, and bilibili-card have zero forbidden HTML/inline-style sinks', () => {
-  for (const file of ['integrations-ui.js', 'integrations-media-card.js', 'integrations-bilibili-card.js']) {
+test('web/integrations-ui.js, media-card, bilibili-card, and smart-home-card have zero forbidden HTML/inline-style sinks', () => {
+  for (const file of ['integrations-ui.js', 'integrations-media-card.js', 'integrations-bilibili-card.js', 'integrations-smart-home-card.js']) {
     const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
     assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false, `${file} must not use HTML sinks`);
     assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false, `${file} must not set inline style/event attributes`);
@@ -246,13 +246,24 @@ test('renders Xiaomi Home devices, toggles via async command polling, and disabl
   await ctrl.refresh();
 
   const body = byId.get('integrations-view-body');
-  const rows = findAll(body, (n) => n.classList.contains('integration-device-row'));
-  assert.equal(rows.length, 2);
+  // Offline fan is collapsed by default; online light renders immediately
+  const initialRows = findAll(body, (n) => n.classList.contains('integration-device-row'));
+  assert.equal(initialRows.length, 1);
+  assert.equal(initialRows[0].getAttribute('data-entity-id'), 'light.living');
 
-  const lightBtn = findAll(rows[0], (n) => n.tagName === 'BUTTON')[0];
-  const fanBtn = findAll(rows[1], (n) => n.tagName === 'BUTTON')[0];
+  const lightBtn = findAll(initialRows[0], (n) => n.tagName === 'BUTTON')[0];
   assert.equal(lightBtn.textContent, '开');
   assert.equal(lightBtn.disabled, false);
+
+  // Expanding offline section reveals the disabled offline fan row
+  const offlineToggle = findAll(body, (n) => n.getAttribute('data-action') === 'toggle-offline')[0];
+  assert.ok(offlineToggle, 'offline disclosure toggle should render');
+  assert.match(offlineToggle.textContent, /1/);
+  offlineToggle.click();
+
+  const rows = findAll(body, (n) => n.classList.contains('integration-device-row'));
+  assert.equal(rows.length, 2);
+  const fanBtn = findAll(rows[1], (n) => n.tagName === 'BUTTON')[0];
   assert.equal(fanBtn.disabled, true);
 
   await ctrl.toggleSmartHomeDevice(ctrl.getState().smartHome.devices[0]);
@@ -787,5 +798,150 @@ test('IntegrationsUi dispatches smart_home_list and music_assistant_players in w
 
   releaseSlowStatus();
   await refreshPromise;
+  ctrl.destroy();
+});
+
+test('Xiaomi Home card prioritizes online primary/setting controls above buttons, fixes stateless button press & number/select display, collapses offline, and preserves search focus (#1437)', async () => {
+  const { doc, byId, findAll } = createMockDom();
+  const rpcCalls = [];
+  const sampleDevices = [
+    { entityId: 'button.fan_toggle', domain: 'button', name: '风扇  风扇 开关状态切换', state: 'unavailable', protected: false },
+    { entityId: 'button.scale_wake', domain: 'button', name: '米家体脂秤 S400 * 工作模式 唤醒设备', state: 'unknown', protected: false },
+    { entityId: 'button.tv_exit_speaker', domain: 'button', name: '客厅的电视 * 音箱模式 退出音箱模式', state: '2026-12-31T02:01:43.639426+00:00', protected: false },
+    { entityId: 'fan.living', domain: 'fan', name: '风扇  风扇', state: 'unavailable', protected: false },
+    { entityId: 'light.gateway', domain: 'light', name: '网关  灯', state: 'unavailable', protected: false },
+    { entityId: 'media_player.tv_idle', domain: 'media_player', name: '客厅的电视', state: 'idle', protected: false },
+    { entityId: 'number.fridge_cool', domain: 'number', name: '冰箱  冷藏室 冷藏调温', state: '5', unit: '°C', protected: false },
+    { entityId: 'select.fridge_mode', domain: 'select', name: '冰箱  冰箱 模式', state: '手动', protected: false },
+    { entityId: 'switch.tv_speaker', domain: 'switch', name: '客厅的电视 * 音箱模式', state: 'off', protected: false },
+    { entityId: 'switch.fridge_cool', domain: 'switch', name: '冰箱  冷藏室 开关', state: 'on', protected: false },
+  ];
+
+  const fetchFn = async (url, init = {}) => {
+    if (url === '/api/devices') {
+      return { ok: true, status: 200, json: async () => ({ devices: [{ deviceId: 'sc-1', kind: 'stackchan', online: true }] }) };
+    }
+    const { action, payload } = JSON.parse(init.body);
+    rpcCalls.push({ action, payload });
+    if (action === 'smart_home_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, enabled: true }) };
+    if (action === 'smart_home_list') return { ok: true, status: 200, json: async () => ({ ok: true, count: sampleDevices.length, devices: sampleDevices }) };
+    if (action === 'smart_home_control') return { ok: true, status: 200, json: async () => ({ ok: true, entityId: payload.entityId, service: payload.action }) };
+    if (action === 'netease_status') return { ok: true, status: 200, json: async () => ({ ok: true, auth: { enabled: false, loggedIn: false } }) };
+    if (action === 'music_control') return { ok: true, status: 200, json: async () => ({ ok: true, state: 'idle', track: '' }) };
+    if (action === 'music_assistant_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const ctrl = ui.createIntegrationsController({ doc, fetchFn, setIntervalFn: () => 1, clearIntervalFn: () => {} });
+  ctrl.open();
+  await ctrl.refresh();
+
+  // 1. smart_home_list requests limit: 100 to prevent truncating online switches/media players
+  const listCall = rpcCalls.find((c) => c.action === 'smart_home_list');
+  assert.equal(listCall?.payload?.limit, 100);
+
+  const body = byId.get('integrations-view-body');
+  const card = findAll(body, (n) => n.getAttribute('data-connector') === 'smart-home')[0];
+  assert.ok(card);
+  assert.match(card.textContent, /7 项可用/);
+  assert.match(card.textContent, /3 项离线/);
+
+  // 2. Default view sorts online primary (on -> idle -> off) -> settings (number/select) -> stateless buttons, hiding 3 offline entities
+  const rows = findAll(card, (n) => n.classList.contains('integration-device-row'));
+  assert.deepEqual(
+    rows.map((r) => r.getAttribute('data-entity-id')),
+    [
+      'switch.fridge_cool',
+      'media_player.tv_idle',
+      'switch.tv_speaker',
+      'number.fridge_cool',
+      'select.fridge_mode',
+      'button.scale_wake',
+      'button.tv_exit_speaker',
+    ],
+  );
+
+  // 3. Number & select format values + units cleanly and do NOT render broken turn_on toggle buttons
+  const numRow = rows.find((r) => r.getAttribute('data-entity-id') === 'number.fridge_cool');
+  assert.match(numRow.textContent, /5°C/);
+  assert.equal(findAll(numRow, (n) => n.tagName === 'BUTTON').length, 0);
+  const selRow = rows.find((r) => r.getAttribute('data-entity-id') === 'select.fridge_mode');
+  assert.match(selRow.textContent, /手动/);
+  assert.equal(findAll(selRow, (n) => n.tagName === 'BUTTON').length, 0);
+
+  // 4. Stateless buttons (unknown & ISO timestamp) show 可触发 (never 不可用 / raw ISO) and send action: 'press'
+  const scaleRow = rows.find((r) => r.getAttribute('data-entity-id') === 'button.scale_wake');
+  assert.match(scaleRow.textContent, /可触发/);
+  assert.equal(/不可用/.test(scaleRow.textContent), false);
+  const tvBtnRow = rows.find((r) => r.getAttribute('data-entity-id') === 'button.tv_exit_speaker');
+  assert.match(tvBtnRow.textContent, /可触发/);
+  assert.equal(/2026-12-31T/.test(tvBtnRow.textContent), false);
+
+  const pressBtn = findAll(scaleRow, (n) => n.tagName === 'BUTTON')[0];
+  assert.equal(pressBtn.textContent, '触发');
+  assert.equal(pressBtn.disabled, false);
+  pressBtn.click();
+  await new Promise((r) => setImmediate(r));
+  const pressCall = rpcCalls.find((c) => c.action === 'smart_home_control' && c.payload.entityId === 'button.scale_wake');
+  assert.deepEqual(pressCall?.payload, { entityId: 'button.scale_wake', action: 'press' });
+  assert.match(body.textContent, /已触发/);
+
+  // 5. Filter pill switches to 按键 only (2 buttons) and back to 常用控制 (5 primary+settings)
+  const freshCard = findAll(body, (n) => n.getAttribute('data-connector') === 'smart-home')[0];
+  const buttonsPill = findAll(freshCard, (n) => n.getAttribute('data-filter') === 'buttons')[0];
+  assert.ok(buttonsPill);
+  buttonsPill.click();
+  assert.deepEqual(
+    findAll(freshCard, (n) => n.classList.contains('integration-device-row')).map((r) => r.getAttribute('data-entity-id')),
+    ['button.scale_wake', 'button.tv_exit_speaker'],
+  );
+
+  // 6. Search input filters across both online and offline devices WITHOUT replacing the <input> node
+  const searchInput = findAll(freshCard, (n) => n.classList.contains('integration-search-input'))[0];
+  assert.ok(searchInput, 'search input should render when devices > 6');
+  searchInput.value = '风扇';
+  searchInput.dispatchEvent('input');
+  assert.equal(
+    findAll(freshCard, (n) => n.classList.contains('integration-search-input'))[0],
+    searchInput,
+    'filtering must update list in place without recreating search input',
+  );
+  const searchedRows = findAll(freshCard, (n) => n.classList.contains('integration-device-row'));
+  assert.deepEqual(
+    searchedRows.map((r) => r.getAttribute('data-entity-id')),
+    ['fan.living', 'button.fan_toggle'],
+  );
+  assert.match(searchedRows[0].textContent, /离线/);
+  ctrl.destroy();
+});
+
+test('Xiaomi Home card shows reassuring connected banner when HA is healthy but all entities are offline (#1437)', async () => {
+  const { doc, byId, findAll } = createMockDom();
+  const offlineOnly = [
+    { entityId: 'fan.living', domain: 'fan', name: '风扇', state: 'unavailable', protected: false },
+    { entityId: 'light.gateway', domain: 'light', name: '网关 灯', state: 'unavailable', protected: false },
+  ];
+  const fetchFn = async (url, init = {}) => {
+    if (url === '/api/devices') {
+      return { ok: true, status: 200, json: async () => ({ devices: [{ deviceId: 'sc-1', kind: 'stackchan', online: true }] }) };
+    }
+    const { action } = JSON.parse(init.body);
+    if (action === 'smart_home_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: true, enabled: true }) };
+    if (action === 'smart_home_list') return { ok: true, status: 200, json: async () => ({ ok: true, count: 2, devices: offlineOnly }) };
+    if (action === 'netease_status') return { ok: true, status: 200, json: async () => ({ ok: true, auth: { enabled: false, loggedIn: false } }) };
+    if (action === 'music_control') return { ok: true, status: 200, json: async () => ({ ok: true, state: 'idle', track: '' }) };
+    if (action === 'music_assistant_status') return { ok: true, status: 200, json: async () => ({ ok: true, configured: false, enabled: false }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const ctrl = ui.createIntegrationsController({ doc, fetchFn, setIntervalFn: () => 1, clearIntervalFn: () => {} });
+  ctrl.open();
+  await ctrl.refresh();
+  const card = findAll(byId.get('integrations-view-body'), (n) => n.getAttribute('data-connector') === 'smart-home')[0];
+  assert.match(card.textContent, /Home Assistant 连接正常.*2 项.*离线/);
+  assert.equal(findAll(card, (n) => n.classList.contains('integration-device-row')).length, 0);
+  const toggle = findAll(card, (n) => n.getAttribute('data-action') === 'toggle-offline')[0];
+  assert.ok(toggle);
+  toggle.click();
+  assert.equal(findAll(card, (n) => n.classList.contains('integration-device-row')).length, 2);
   ctrl.destroy();
 });
