@@ -171,7 +171,8 @@
   function classifySmartHomeDevice(dev, index = 0) {
     const domain = resolveDomain(dev);
     const st = formatSmartHomeState(dev?.state, dev);
-    const tier = PRIMARY_DOMAINS.has(domain) ? 0 : (SETTING_DOMAINS.has(domain) ? 1 : 2);
+    const tier = PRIMARY_DOMAINS.has(domain) ? 0
+      : (SETTING_DOMAINS.has(domain) ? 1 : (domain === 'button' ? 2 : 3));
     const activeRank = st.isOn ? 0 : (st.cls === 'is-ready' ? 1 : 2);
     const displayName = cleanDisplayName(dev?.name, dev?.entityId);
     const domainLabel = DOMAIN_LABELS[domain] || domain || '设备';
@@ -195,7 +196,7 @@
     offline.sort((a, b) => a.tier - b.tier || a.index - b.index);
 
     const commonCount = available.filter((item) => item.tier < 2).length;
-    const buttonCount = available.length - commonCount;
+    const buttonCount = available.filter((item) => item.tier === 2).length;
     return { available, offline, commonCount, buttonCount };
   }
 
@@ -304,13 +305,16 @@
     const showFilterPills = commonCount > 0 && buttonCount > 0;
     if (!showFilterPills && smartHome.filter !== 'all') smartHome.filter = 'all';
     const showSearch = smartHome.devices.length > 6;
+    if (!showSearch && smartHome.query) smartHome.query = '';
 
     const filterBtns = new Map();
+    let searchInput = null;
     const contentHost = makeEl(doc, 'div', 'integration-smart-home-content');
 
     function syncFilterPillState() {
+      const hasQuery = Boolean(String(smartHome.query || '').trim());
       for (const [key, btn] of filterBtns.entries()) {
-        const active = (smartHome.filter || 'all') === key;
+        const active = !hasQuery && (smartHome.filter || 'all') === key;
         btn.classList.toggle('is-active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       }
@@ -407,6 +411,8 @@
           btn.type = 'button';
           btn.setAttribute('data-filter', key);
           btn.addEventListener('click', () => {
+            smartHome.query = '';
+            if (searchInput) searchInput.value = '';
             smartHome.filter = key;
             renderContent();
           });
@@ -416,16 +422,16 @@
         toolbar.appendChild(pillGroup);
       }
       if (showSearch) {
-        const search = makeEl(doc, 'input', 'integration-search-input');
-        search.type = 'search';
-        search.placeholder = '筛选设备或实体…';
-        search.value = String(smartHome.query || '');
-        search.setAttribute('aria-label', '筛选智能家居设备');
-        search.addEventListener('input', (e) => {
-          smartHome.query = String(e.target?.value ?? search.value ?? '');
+        searchInput = makeEl(doc, 'input', 'integration-search-input');
+        searchInput.type = 'search';
+        searchInput.placeholder = '筛选设备或实体…';
+        searchInput.value = String(smartHome.query || '');
+        searchInput.setAttribute('aria-label', '筛选智能家居设备');
+        searchInput.addEventListener('input', (e) => {
+          smartHome.query = String(e.target?.value ?? searchInput.value ?? '');
           renderContent();
         });
-        toolbar.appendChild(search);
+        toolbar.appendChild(searchInput);
       }
       card.appendChild(toolbar);
     }

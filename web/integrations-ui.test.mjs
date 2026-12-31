@@ -912,7 +912,83 @@ test('Xiaomi Home card prioritizes online primary/setting controls above buttons
     ['fan.living', 'button.fan_toggle'],
   );
   assert.match(searchedRows[0].textContent, /离线/);
+  // While global search is active, filter pills must not report aria-pressed="true"
+  assert.equal(
+    findAll(freshCard, (n) => n.classList.contains('integration-filter-pill') && n.getAttribute('aria-pressed') === 'true').length,
+    0,
+  );
+
+  // 7. Clicking a filter pill exits search, clears input value, and switches cleanly to that category
+  const commonPill = findAll(freshCard, (n) => n.getAttribute('data-filter') === 'common')[0];
+  commonPill.click();
+  assert.equal(searchInput.value, '');
+  assert.equal(ctrl.getState().smartHome.query, '');
+  assert.equal(commonPill.getAttribute('aria-pressed'), 'true');
+  assert.equal(findAll(freshCard, (n) => n.classList.contains('integration-device-row')).length, 5);
   ctrl.destroy();
+});
+
+test('Xiaomi Home card clears stale query when list shrinks to <= 6 and keeps non-button fallback domains out of 按键 filter (#1437)', () => {
+  const smartHomeCard = require('./integrations-smart-home-card.js');
+  const { doc, findAll } = createMockDom();
+  const baseDeps = {
+    doc,
+    makeEl: mediaCard.makeEl,
+    makeSvg: mediaCard.makeSvg,
+    targetDevice: { deviceId: 'sc-1', online: true },
+    rpcUnsupported: false,
+    loading: false,
+    onControlDevice: async () => {},
+  };
+
+  // 1. Stale query clears automatically when devices <= 6 hides search box
+  const shShort = {
+    configured: true,
+    enabled: true,
+    devices: [
+      { entityId: 'light.living', domain: 'light', name: '客厅灯', state: 'on', protected: false },
+      { entityId: 'update.ha_core', domain: 'update', name: 'HA Core 更新', state: 'off', protected: true },
+    ],
+    pendingEntityIds: new Set(),
+    filter: 'all',
+    query: '风扇',
+    showOffline: false,
+  };
+  const card = smartHomeCard.renderSmartHomeCard({ ...baseDeps, smartHome: shShort });
+  assert.equal(shShort.query, '', 'stale query must clear when search input is hidden');
+  assert.equal(findAll(card, (n) => n.classList.contains('integration-search-input')).length, 0);
+  // 2. Protected update.* entity must NOT trigger 按键 filter pill or count as a button
+  assert.equal(findAll(card, (n) => n.getAttribute('data-filter') === 'buttons').length, 0);
+  const rows = findAll(card, (n) => n.classList.contains('integration-device-row'));
+  assert.deepEqual(rows.map((r) => r.getAttribute('data-entity-id')), ['light.living', 'update.ha_core']);
+  assert.match(rows[1].textContent, /已保护/);
+
+  // 3. When real buttons also exist, update.* stays in tier 3 (after buttons) and out of 按键 filter
+  const shMixed = {
+    configured: true,
+    enabled: true,
+    devices: [
+      { entityId: 'update.ha_core', domain: 'update', name: 'HA Core 更新', state: 'off', protected: true },
+      { entityId: 'button.scale_wake', domain: 'button', name: '体脂秤 唤醒', state: 'unknown', protected: false },
+      { entityId: 'light.living', domain: 'light', name: '客厅灯', state: 'on', protected: false },
+    ],
+    pendingEntityIds: new Set(),
+    filter: 'all',
+    query: '',
+    showOffline: false,
+  };
+  const mixedCard = smartHomeCard.renderSmartHomeCard({ ...baseDeps, smartHome: shMixed });
+  assert.deepEqual(
+    findAll(mixedCard, (n) => n.classList.contains('integration-device-row')).map((r) => r.getAttribute('data-entity-id')),
+    ['light.living', 'button.scale_wake', 'update.ha_core'],
+  );
+  const btnPill = findAll(mixedCard, (n) => n.getAttribute('data-filter') === 'buttons')[0];
+  assert.equal(btnPill.textContent, '按键 (1)');
+  btnPill.click();
+  assert.deepEqual(
+    findAll(mixedCard, (n) => n.classList.contains('integration-device-row')).map((r) => r.getAttribute('data-entity-id')),
+    ['button.scale_wake'],
+  );
 });
 
 test('Xiaomi Home card shows reassuring connected banner when HA is healthy but all entities are offline (#1437)', async () => {
