@@ -3402,6 +3402,170 @@ test('Aggregator handles INVALID_PROJECT & transient getProject errors safely, d
   }
 });
 
+test('handleSuperMasterWorkOrderDecision and bulk-resolve use getWorkOrderLedgerSources once, tolerate INVALID_PROJECT, and resolve legacy archived-phase work orders (#1413)', async (t) => {
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_SESSION_SECRET = 'test-session-secret-0123456789abcdef';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner', allowedHosts: ['*'] }]);
+  const { resetStoreForTest } = require('../src/lib/store');
+  const { handleSuperMasterWorkOrderDecision, handleSuperMasterWorkOrdersBulkResolve } = require('../src/functions/superMaster');
+  const { buildSessionCookie, signSessionToken } = require('../src/lib/auth');
+  const { buildWorkOrderListSummary } = require('../src/lib/storeShared');
+  const { MemoryStore } = require('../src/lib/memoryStore');
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => {
+    resetStoreForTest(null);
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+  });
+
+  await store.saveAgentNode({ agentId: 'home-copilot', displayName: '家里的github copilot', allowedMembers: ['*'] });
+  const oldIso = '2026-12-12T01:15:28.300Z';
+  await store.createSession({
+    sessionId: 's_archived_phase',
+    memberId: 'owner',
+    hostId: 'home-copilot',
+    isSuperMaster: true,
+    title: 'Super Master',
+    archivedAt: '2026-12-12T01:24:24.728Z',
+    nextSessionId: 's_live_phase',
+  });
+  await store.createSession({
+    sessionId: 's_live_phase',
+    memberId: 'owner',
+    hostId: 'home-copilot',
+    isSuperMaster: true,
+    title: 'Super Master',
+  });
+  // Orphaned project coordinator whose projectId triggers INVALID_PROJECT (400) must not crash resolution
+  await store.createSession({
+    sessionId: 's_bad_proj',
+    memberId: 'owner',
+    hostId: 'home-copilot',
+    sessionRole: 'project_coordinator',
+    projectId: '../invalid',
+    title: 'Broken Project',
+  });
+  await store.createWorkOrder('s_archived_phase', {
+    workOrderId: 'wo_legacy_part2',
+    roomId: 's_archived_phase',
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 's_archived_phase',
+    title: '并发调度优化 Part 2：修复 Adapter 同机多角色误串行 Bug 并上报并发容量遥测',
+    status: 'blocked',
+    createdAt: '2026-12-12T00:22:58.965Z',
+    updatedAt: oldIso,
+    verificationStatus: 'escalated',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '本机无非交互 PR 写凭据' },
+    configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', displayName: '家里的github copilot', status: 'blocked', extraFullBlobField: 'x'.repeat(500) } },
+  });
+  await store.createWorkOrder('s_archived_phase', {
+    workOrderId: 'wo_legacy_no_updated_at',
+    roomId: 's_archived_phase',
+    ownerKind: 'super_master',
+    title: '遗留工单缺少顶层 updatedAt',
+    status: 'blocked',
+    createdAt: '2026-12-12T00:10:00.000Z',
+    verificationStatus: 'escalated',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked', extraFullBlobField: 'y'.repeat(500) } },
+  });
+  // Force exact legacy timestamps on stored objects
+  store.workOrders.get('s_archived_phase').get('wo_legacy_part2').updatedAt = oldIso;
+  delete store.workOrders.get('s_archived_phase').get('wo_legacy_no_updated_at').updatedAt;
+
+  let fullListCalls = 0;
+  let ledgerSourceLoads = 0;
+  let projectLookups = 0;
+  const origListWorkOrders = store.listWorkOrders.bind(store);
+  store.listWorkOrders = async (roomId, limit, opts) => {
+    if (!opts || opts.projection !== 'summary') fullListCalls += 1;
+    return origListWorkOrders(roomId, limit, opts);
+  };
+  store.getWorkOrderLedgerSources = async (roomIds) => ({
+    revision: store.getLedgerRevision(),
+    load: async () => {
+      ledgerSourceLoads += 1;
+      const lists = await Promise.all(roomIds.map((id) => origListWorkOrders(id, 200, { includeAll: true })));
+      return lists.map((list) => list.map((wo) => buildWorkOrderListSummary(wo)));
+    },
+  });
+  store.getProject = async (_memberId, projectId) => {
+    projectLookups += 1;
+    if (projectId === '../invalid') {
+      const err = new Error('Invalid projectId');
+      err.code = 'INVALID_PROJECT';
+      err.status = 400;
+      throw err;
+    }
+    return null;
+  };
+
+  const cookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+  const makeReq = (body, params = {}) => ({
+    headers: new Headers({ cookie, 'content-type': 'application/json' }),
+    params,
+    async json() { return body; },
+  });
+
+  // 1. Single resolve uses getWorkOrderLedgerSources ONCE (never full listWorkOrders) and closes legacy archived-phase order
+  const res1 = await handleSuperMasterWorkOrderDecision(makeReq({
+    roomId: 's_archived_phase',
+    action: 'resolve',
+    expectedUpdatedAt: oldIso,
+    expectedDecisionVersion: 0,
+    idempotencyKey: 'hd_bulk_wo_legacy_part2_0001',
+    note: '',
+  }, { workOrderId: 'wo_legacy_part2' }), { warn() {}, error() {} });
+  assert.equal(res1.status, 200, JSON.stringify(res1.jsonBody));
+  assert.equal(fullListCalls, 0, 'POST /decision must not fall back to unindexed full listWorkOrders');
+  assert.equal(ledgerSourceLoads, 1, 'POST /decision must reuse peer orders and load ledger sources at most once');
+  assert.equal(projectLookups, 1, 'INVALID_PROJECT must be memoized and isolated without failing decision');
+  assert.ok((await store.getWorkOrder('s_archived_phase', 'wo_legacy_part2')).humanResolvedAt);
+
+  // 2. Legacy order missing top-level updatedAt resolves cleanly via createdAt fallback
+  const res2 = await handleSuperMasterWorkOrderDecision(makeReq({
+    roomId: 's_archived_phase',
+    action: 'resolve',
+    expectedUpdatedAt: '2026-12-12T00:10:00.000Z',
+    expectedDecisionVersion: 0,
+    idempotencyKey: 'hd_bulk_wo_no_updated_0002',
+    note: '',
+  }, { workOrderId: 'wo_legacy_no_updated_at' }), { warn() {}, error() {} });
+  assert.equal(res2.status, 200, JSON.stringify(res2.jsonBody));
+  assert.equal(fullListCalls, 0);
+
+  // 3. Bulk resolve uses getWorkOrderLedgerSources (summary) while hydrating full selected records so bulkReviewedState CAS succeeds
+  await store.createWorkOrder('s_archived_phase', {
+    workOrderId: 'wo_bulk_summary_diff',
+    roomId: 's_archived_phase',
+    ownerKind: 'super_master',
+    title: '批量归档摘要与全量字段一致校验',
+    status: 'failed',
+    createdAt: '2026-12-12T00:30:00.000Z',
+    updatedAt: '2026-12-12T00:31:00.000Z',
+    humanResolvedAt: '',
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'failed', resultPreview: 'z'.repeat(800) } },
+  });
+  const bulkRes = await handleSuperMasterWorkOrdersBulkResolve(makeReq({
+    scope: 'ids',
+    workOrderIds: ['wo_bulk_summary_diff'],
+    idempotencyKey: 'bulk_indexed_summary_0003',
+    note: '',
+  }), { warn() {}, error() {} });
+  assert.equal(bulkRes.status, 200, JSON.stringify(bulkRes.jsonBody));
+  assert.equal(bulkRes.jsonBody.resolvedCount, 1);
+  assert.equal(fullListCalls, 0, 'bulk-resolve must scan via getWorkOrderLedgerSources instead of full listWorkOrders');
+});
+
 
 
 

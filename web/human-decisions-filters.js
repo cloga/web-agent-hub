@@ -170,9 +170,21 @@
     return `hd_bulk_${safeWo}_${rand}`.slice(0, 80);
   }
 
+  function describeBulkCleanupError(res, data) {
+    const code = String(data?.code || '').trim();
+    if (code === 'STALE_HUMAN_DECISION') return '记录状态刚发生变化';
+    if (code === 'WORK_ORDER_STILL_ACTIVE') return '工单仍在运行或验收中';
+    if (code === 'FORBIDDEN' || res?.status === 403) return '无权限操作该记录';
+    if (code === 'HUMAN_DECISION_UNAVAILABLE' || res?.status === 503 || res?.status === 504) return '服务暂时繁忙或超时';
+    if (res?.status >= 500) return `服务异常 (${res.status})`;
+    return '';
+  }
+
   async function executeBulkCleanup(candidates, ctx) {
     let closed = 0;
     let skipped = 0;
+    let alreadyClosed = 0;
+    let failedReason = '';
     const nowMs = Date.now();
     const eligible = [];
     const lockedIds = [];
@@ -200,16 +212,25 @@
               expectedDecisionVersion: t.expectedDecisionVersion, idempotencyKey: makeBulkKey(t.workOrderId), note: '',
             });
             if (res?.ok && data?.ok !== false) { closed += 1; if (data.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder); }
-            else skipped += 1;
+            else {
+              skipped += 1;
+              if (res?.status === 409 && data?.code === 'DECISION_NOT_REQUIRED') alreadyClosed += 1;
+              else if (!failedReason) failedReason = describeBulkCleanupError(res, data);
+            }
           } else {
             const { res, data } = await ctx.postJson(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
               optionId: null, note: '', action: 'dismiss',
             });
             if (res?.ok && data?.ok !== false && data?.alreadyResolved !== true) closed += 1;
-            else skipped += 1;
+            else {
+              skipped += 1;
+              if (data?.alreadyResolved === true) alreadyClosed += 1;
+              else if (!failedReason) failedReason = describeBulkCleanupError(res, data);
+            }
           }
         } catch {
           skipped += 1;
+          if (!failedReason) failedReason = '网络异常或请求超时';
         } finally {
           ctx.submittingIds?.delete(id);
         }
@@ -219,7 +240,8 @@
     }
     if (closed > 0 && skipped === 0) ctx.setFeedback('success', `已关闭 ${closed} 条较早/已合入记录`);
     else if (closed > 0) ctx.setFeedback('warning', `已关闭 ${closed} 条记录，另有 ${skipped} 条状态已变更已跳过`);
-    else ctx.setFeedback('error', '未能关闭选中的记录，请刷新后重试');
+    else if (alreadyClosed > 0 && !failedReason) ctx.setFeedback('warning', '选中的记录已无需拍板（可能已被替代或已关闭），已刷新列表');
+    else ctx.setFeedback('error', failedReason ? `未能关闭选中的记录（${failedReason}），请刷新后重试` : '未能关闭选中的记录，请刷新后重试');
     await ctx.refresh({ silent: true });
     return { closed, skipped };
   }
