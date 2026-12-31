@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createPlaybackBargeIn } from '../src/playbackBargeIn.mjs';
+import { createAutoListenVad } from '../src/vad.mjs';
 import { parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 
 test('short track requests are Layer-1 skips even without a wake word', () => {
@@ -87,6 +88,43 @@ test('backlogged decode preserves recent onset, ignores stale results and never 
   assert.equal(turns.length, 1);
   assert.deepEqual(turns[0].slice(-4), [1200, 1200, 1200, 1200]);
   assert.equal(telemetry.playbackBacklogRebuilds, 1);
+});
+
+for (const [scenario, leading, trailing] of [['moderate lag', 6, 8], ['rebuilt tail', 16, 6], ['speech at replay boundary', 10, 12]]) {
+  test(`${scenario}: unchecked frames cannot evict onset or the first positive window`, async (t) => {
+    const { playback, device, telemetry, turns, push } = fixture(t);
+    playback.start(device);
+    push(-850, leading);
+    push(1100, 2);
+    push(1200, 2);
+    push(-700, trailing);
+    await setImmediate();
+    assert.equal(telemetry.playbackBacklogRebuilds || 0, leading === 6 ? 0 : 1);
+    const context = leading === 10 ? [] : Array(6).fill(-850);
+    assert.deepEqual(turns, [[...context, 1100, 1100, 1200, 1200, ...Array(trailing).fill(-700)]]);
+  });
+}
+
+test('even zero idle pre-roll retains an unconfirmed candidate across a no-speech timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const device = { audioChunks: [], audioBytes: 0 };
+  let first;
+  const vad = createAutoListenVad({
+    device, windowFrames: 1, minSpeechFrames: 2, preRollFrames: 0, keepListeningOnNoSpeech: true,
+    noSpeechTimeoutMs: 500, onSpeechStart: ({ firstSpeechChunk }) => { first = firstSpeechChunk; },
+  });
+  t.after(() => vad.stop());
+  vad.start();
+  for (const value of [0, 5, 6]) {
+    const chunk = Buffer.alloc(32, value);
+    device.audioChunks.push(chunk);
+    device.audioBytes += chunk.length;
+    vad.onFrame();
+    await setImmediate();
+    if (value === 5) t.mock.timers.tick(500);
+  }
+  assert.equal(device.audioChunks[0], first);
+  assert.equal(device.audioBytes, 64);
 });
 
 test('checked pre-roll does not count as decode backlog and a candidate survives the rotation boundary', async (t) => {

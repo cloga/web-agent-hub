@@ -5,9 +5,28 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
-// A music run spans first-packet preparation, retries and automatic track selection.
-// Preemption aborts its signal synchronously, before the new utterance is replayed.
-export const isPlaybackActive = (device) => device.replyPlayback || device.musicStreamSignal?.aborted === false;
+export function deferPlaybackListening(device) {
+  const musicActive = device.musicStreamSignal?.aborted === false;
+  if (musicActive) device.musicListenPending = true;
+  return musicActive || device.replyPlayback;
+}
+
+// A run spans first-packet preparation, retries and automatic track selection.
+// A stop can happen while the next URL lookup is still pending, so don't wait
+// for the lookup to settle. Let a synchronous replacement claim ownership first.
+export function bindMusicStream(device, signal) {
+  device.musicStreamSignal = signal;
+  if (device.listening && isContinuousListen(device.mode)) device.musicListenPending = true;
+  function finish() {
+    if (device.musicStreamSignal !== signal) return;
+    device.musicStreamSignal = null;
+    if (!device.musicListenPending) return;
+    device.musicListenPending = false;
+    device.onMusicListenReady?.();
+  }
+  signal.addEventListener('abort', () => queueMicrotask(finish), { once: true });
+  return finish;
+}
 
 const ROTATE_AFTER_MS = 45_000;
 const MAX_BACKLOG_MS = 1500;
@@ -75,7 +94,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
       enforceMinRmsWithNeuralVad: true,
       strictSpeech: true,
       windowFrames, minSpeechFrames,
-      preRollFrames: onsetFrames + minSpeechFrames,
+      preRollFrames: onsetFrames,
       keepListeningOnNoSpeech: true,
       detectorResetMs: ROTATE_AFTER_MS,
       onDetectorReset() {

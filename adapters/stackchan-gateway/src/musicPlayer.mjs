@@ -15,6 +15,7 @@ import { feedMusicStream, requestMusicStream } from './musicStreamInput.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
 import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
+import { bindMusicStream } from './playbackBargeIn.mjs';
 
 export const DEFAULT_MUSIC_DIR = path.join(os.homedir(), '.web-agent-hub', 'music');
 export const FFMPEG_LOCAL_PROTOCOL_WHITELIST = 'file';
@@ -349,6 +350,11 @@ export function createMusicPlayer({
     return true;
   };
 
+  const stopMusicPlayback = () => {
+    const device = resolveDevice(activeDeviceId || targetDeviceId);
+    if (state === 'playing' && disarmMusicPlayback(device) && device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
+  };
+
   const ensureFocus = () => {
     if (!audioFocus) return true;
     if (focusHandle && focusHandle.getFocus() !== FOCUS_STATES.NONE) {
@@ -394,7 +400,7 @@ export function createMusicPlayer({
     const abortController = new AbortController();
     activeAbort = abortController;
     const { signal } = abortController;
-    device.musicStreamSignal = signal;
+    const finishStream = bindMusicStream(device, signal);
     const isCurrent = () => !signal.aborted && runId === activeRunId;
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
@@ -531,10 +537,7 @@ export function createMusicPlayer({
           }
           const root = firstUpstreamError || streamError.message;
           const stderr = Buffer.concat(stderrChunks).toString('utf8').trim().slice(0, 200);
-          lastError = [root, streamError.message !== root ? streamError.message : '', stderr].filter(Boolean).join('; ');
-          logger?.warn?.(`[music-player] stream error: ${lastError}`);
-          resetToIdle('track_complete', { resetPosition: true });
-          return;
+          throw new Error([root, streamError.message !== root ? streamError.message : '', stderr].filter(Boolean).join('; '));
         }
         if (!isCurrent()) return;
         if (currentTrack?.kind === 'local' && playlist.length > 1 && currentIndex >= 0 && currentIndex + 1 < playlist.length) {
@@ -546,8 +549,13 @@ export function createMusicPlayer({
           if (advanced?.ok || !isCurrent()) return;
         }
         resetToIdle('track_complete', { resetPosition: true });
+      } catch (err) {
+        if (!isCurrent()) return;
+        lastError = err?.message || String(err);
+        logger?.warn?.(`[music-player] stream error: ${lastError}`);
+        resetToIdle('track_complete', { resetPosition: true });
       } finally {
-        if (device.musicStreamSignal === signal) device.musicStreamSignal = null;
+        finishStream();
         if (activeAbort === abortController) activeAbort = null;
       }
     })();
@@ -667,13 +675,9 @@ export function createMusicPlayer({
   function pause() {
     if (!currentTrack || state === 'idle') return { ok: false, error: 'Nothing is playing' };
     preparationRevision += 1;
-    const wasPlaying = state === 'playing';
     userPaused = true;
     killActiveStream('user_pause');
-    const device = resolveDevice(activeDeviceId || targetDeviceId);
-    if (wasPlaying && disarmMusicPlayback(device)) {
-      if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
-    }
+    stopMusicPlayback();
     state = 'paused';
     if (focusHandle) audioFocus?.pauseContent?.({ reason: 'music_pause' });
     notifyState();
@@ -735,14 +739,10 @@ export function createMusicPlayer({
   const prev = (opts, prepare) => stepPlaylist(-1, opts, prepare);
 
   function stop() {
-    const wasPlaying = state === 'playing';
     preparationRevision += 1;
     remotePlaylist = []; remoteIndex = -1;
     killActiveStream('user_stop');
-    const device = resolveDevice(activeDeviceId || targetDeviceId);
-    if (wasPlaying && disarmMusicPlayback(device)) {
-      if (device.conn?.readyState === 'open') device.conn.sendJson(buildTtsState('stop'));
-    }
+    stopMusicPlayback();
     resetToIdle('user_stop', { resetPosition: true });
     return { ok: true, ...getStatus() };
   }

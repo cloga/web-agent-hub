@@ -19,7 +19,7 @@ import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './spe
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
 import { createDeviceHealthSampler } from './deviceHealth.mjs';
-import { isContinuousListen, isListeningForTurn, isPlaybackActive } from './playbackBargeIn.mjs';
+import { isContinuousListen, isListeningForTurn, deferPlaybackListening } from './playbackBargeIn.mjs';
 import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
@@ -417,6 +417,7 @@ export function createGatewayDeviceSession({
   });
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
+    device.musicListenPending = false;
     clearPendingFoodChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
@@ -534,8 +535,9 @@ export function createGatewayDeviceSession({
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (isPlaybackActive(device) || device.continuationWatch || hasPendingPhotoPose(device)) return;
+        if (deferPlaybackListening(device) || device.continuationWatch || hasPendingPhotoPose(device)) return;
       }
+      device.musicListenPending = false;
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && sameMode) return;
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
@@ -555,6 +557,7 @@ export function createGatewayDeviceSession({
       startDeviceAsr(device);
       if (continuous) startAutoVad(device);
     } else if (msg.type === 'listen' && msg.state === 'stop') {
+      device.musicListenPending = false;
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
       if (!isDraining() && handleMiniGameNotification(device, msg.payload, {
@@ -640,6 +643,12 @@ export function createGatewayDeviceSession({
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
       onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
       onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
+      onMusicListenReady: () => {
+        if (devices.get(id) !== device || isDraining() || device.activeTurnAbort || device.replyPlayback
+          || device.continuationWatch || hasPendingPhotoPose(device) || audioFocus.getForeground()
+          || device.powerTransitionUntil > Date.now() || device.suppressAutoListenUntil > Date.now()) return;
+        uplink.resumeAutoListening(device);
+      },
       onReplyPlayback: (started) => {
         if (started) {
           device._musicPlayToken = null;

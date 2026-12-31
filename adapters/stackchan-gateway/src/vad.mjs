@@ -292,7 +292,9 @@ export function createAutoListenVad({
     if (!chunks || evaluating || chunks.length <= safePreRollFrames) {
       return { trimmedFrames: 0, remainingFrames: chunks ? chunks.length : 0 };
     }
-    const maxDrop = Math.min(checkedIndex, chunks.length - safePreRollFrames);
+    // Only classified idle frames are disposable. Neither queued future
+    // windows nor the candidate awaiting confirmation count as pre-roll.
+    const maxDrop = checkedIndex - speechFrames - safePreRollFrames;
     if (maxDrop <= 0) {
       return { trimmedFrames: 0, remainingFrames: chunks.length };
     }
@@ -531,6 +533,7 @@ export function createAutoListenVad({
         }
       } else {
         speechFrames = 0;
+        firstSpeechChunk = null;
       }
     } finally {
       evaluating = false;

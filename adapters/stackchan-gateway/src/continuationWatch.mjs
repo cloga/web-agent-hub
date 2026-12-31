@@ -1,7 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
-import { isContinuousListen, isPlaybackActive } from './playbackBargeIn.mjs';
+import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
 import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
 import {
   createAutoListenVad,
@@ -358,7 +358,7 @@ export function createUplinkListenController({
   function resumeAutoListening(device, { carriedChunks = [], feedbackState = 'listening' } = {}) {
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     if (!carriedChunks.length) releaseDialogFocus?.(device, 'awaiting_speech');
-    if (isPlaybackActive(device)) return;
+    if (deferPlaybackListening(device)) return;
     resetContinuationState(device);
     device.audioChunks = [];
     device.lastVadMethod = '';

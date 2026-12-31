@@ -208,6 +208,87 @@ test('listen:start between truncated CDN attempts cannot kill the retry', async 
   assert.equal(gateway.getMusicStatus().state, 'playing');
 });
 
+test('realtime listen deferred during a retry resumes when all retries fail before their first packet', async (t) => {
+  let requests = 0;
+  t.mock.method(http, 'get', (_options, cb) => {
+    const stream = Object.assign(new PassThrough(), { statusCode: ++requests === 1 ? 200 : 503, headers: { 'content-length': '8' } });
+    queueMicrotask(() => { cb(stream); stream.end('abc'); });
+    return new EventEmitter();
+  });
+  const { gateway, connect, status, children } = await gatewayFixture(t);
+  const { ws, listen, messages } = await connect();
+  await gateway.musicControl({ action: 'play', url: 'http://93.184.216.34/music.mp3' });
+  await until(() => status().downlinkPackets === 1, 'first attempt');
+  children[0].stdout.end();
+  children[0].emit('close', 9);
+  await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop'), 'retry gap');
+  listen('realtime');
+  await until(() => status().mode === 'realtime', 'listen received during backoff');
+  assert.equal(status().listening, false);
+  await until(() => gateway.getMusicStatus().state === 'idle', 'retries exhausted');
+  assert.equal(requests, 3);
+  assert.equal(status().downlinkPackets, 1);
+  assert.equal(status().listening, true);
+  ws.send(Buffer.alloc(1920, 5));
+  await until(() => status().uplinkFrames === 1, 'first post-failure frame reaches listening pipeline');
+});
+
+for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement', 'listen cancelled']) {
+  test(`deferred auto listen during async track advance: ${outcome}`, async (t) => {
+    const next = Promise.withResolvers();
+    t.after(() => next.resolve({ ok: false }));
+    t.mock.method(http, 'get', (_options, cb) => {
+      const stream = Object.assign(new PassThrough(), { statusCode: 200, headers: {} });
+      queueMicrotask(() => { cb(stream); stream.end('abc'); });
+      return new EventEmitter();
+    });
+    const { gateway, connect, status, children } = await gatewayFixture(t, {
+      neteaseMusic: {
+        isEnabled: () => true,
+        searchAndResolve: async () => ({
+          ok: true, candidates: [{ id: 1 }, { id: 2 }],
+          track: { kind: 'url', source: 'netease', songId: 1, input: 'http://93.184.216.34/song.mp3', urlExpiresAtMs: Infinity },
+        }),
+        resolveSongUrl: () => next.promise,
+      },
+    });
+    const { ws, listen, messages, send } = await connect();
+    await gateway.musicControl({ action: 'play', query: 'playlist' });
+    await until(() => status().downlinkPackets === 1, 'first song');
+    children[0].stdout.end();
+    children[0].emit('close', 0);
+    await until(() => messages.some((m) => m.type === 'tts' && m.state === 'stop'), 'between songs');
+    listen('auto');
+    await until(() => status().mode === 'auto', 'listen received during lookup');
+    assert.equal(status().listening, false);
+    if (outcome === 'replacement') {
+      await gateway.musicControl({ action: 'play', index: 1 });
+      await until(() => status().downlinkPackets === 2, 'new owner');
+      next.resolve({ ok: false });
+      await delay(20);
+      assert.equal(status().listening, false);
+      assert.equal(gateway.getMusicStatus().state, 'playing');
+      children[1].stdout.end();
+      children[1].emit('close', 0);
+    } else if (outcome === 'listen cancelled') {
+      send({ type: 'listen', state: 'stop' });
+      send({ type: 'hello', version: 1, features: { stackchan_barge_in: true } });
+      await until(() => messages.filter((m) => m.type === 'hello').length === 2, 'listen stop processed');
+      next.resolve({ ok: false });
+      await until(() => gateway.getMusicStatus().state === 'idle', 'lookup finished');
+      assert.equal(status().listening, false);
+      return;
+    } else if (outcome === 'rejected') next.reject(new Error('lookup rejected'));
+    else if (outcome === 'unavailable') next.resolve({ ok: false });
+    else await gateway.musicControl({ action: outcome });
+    await until(() => gateway.getMusicStatus().state === (outcome === 'pause' ? 'paused' : 'idle'), 'terminal state');
+    if (outcome === 'rejected') assert.equal(gateway.getMusicStatus().lastError, 'lookup rejected');
+    assert.equal(status().listening, true);
+    ws.send(Buffer.alloc(1920, 5));
+    await until(() => status().uplinkFrames === 1, 'capture resumed without another listen:start');
+  });
+}
+
 test('ambient music interruptions carry short commands through ASR, confirmation, resume, skip and pause', async (t) => {
   let now = 1000;
   const listenMode = createListenModeController({ nowImpl: () => now });
