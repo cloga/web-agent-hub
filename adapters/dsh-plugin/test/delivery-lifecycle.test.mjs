@@ -28,7 +28,7 @@ test('Project Lead exposes only ledger-bound orchestration on both adapters', as
     assert.deepEqual([...tools.keys()].sort(), [
       'append_task', 'ask_agents', 'dispatch_task', 'get_github_auth_status', 'get_project_directory',
       'get_task_status', 'list_repo_pull_requests', 'manage_task_followup', 'manage_watch_batch',
-      'read_session_reference', 'stop_task',
+      'read_a2a_payload', 'read_session_reference', 'stop_task',
     ]);
     for (const tool of tools.values()) {
       assert.equal(isToolAllowedUnderLocalEditPolicy(tool.name, 'orchestrate_only'), true, tool.name);
