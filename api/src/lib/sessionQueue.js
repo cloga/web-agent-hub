@@ -888,6 +888,7 @@ function createQueueService({
     if (queuedCallback({ clientItemId })) throw new QueueError(400, 'clientItemId is reserved for internal callbacks.');
     const input = { ...body, superMasterOrchestrateOnly };
     delete input.internalCallback;
+    delete input.queueWhenBusy;
     await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
@@ -899,7 +900,8 @@ function createQueueService({
       const projectLead = isInteractiveProjectLead(latest);
       const interactive = isInteractiveSuperMasterSession(latest) || projectLead;
       if (body.deliveryMode !== 'steer' && interactive
-        && (hasActiveBackgroundWake(latest) || (projectLead && latest.superMasterLease?.expiresAt > Date.now())
+        && ((body.queueWhenBusy === true && (hasActiveTurns(latest) || (latest.queuedTurns || []).length > 0 || Boolean(latest.queueDispatch)))
+          || hasActiveBackgroundWake(latest) || (projectLead && latest.superMasterLease?.expiresAt > Date.now())
           || latest.queueReceipts?.some((receipt) =>
           receipt.memberId === member.memberId && receipt.clientItemId === clientItemId))) {
         return { abort: true, result: 'queue' };
@@ -914,7 +916,7 @@ function createQueueService({
     if (result === 'queue') {
       await store.deleteQueueOutbox(sessionId, inputOutboxId);
       const snapshot = await mutate(sessionId, member, 'POST', '', {
-        ...body, clientItemId,
+        ...input, clientItemId,
         replyTo: body.replyToMessageId ? { ...body.replyTo, messageId: body.replyToMessageId } : null,
       });
       return { status: 202, headers: { 'Cache-Control': 'no-store' }, jsonBody: { ...snapshot, queued: true } };

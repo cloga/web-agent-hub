@@ -131,6 +131,7 @@ async function dispatchChiefHandoffToChief(store, {
   const turnBody = {
     prompt: formattedPrompt,
     clientItemId: effectiveClientItemId,
+    queueWhenBusy: true,
     ...(scope === 'readonly' ? { executionMode: 'readonly' } : {}),
   };
 
