@@ -481,6 +481,15 @@
             onClick: () => resolveDecision(decisionId, { optionId: opt.id, note: '', action: 'resolve', label: opt.label || String(opt.id) }),
           }));
         }
+        if (filterUi?.copyDecisionContent) {
+          actions.appendChild(createBtn({
+            text: '复制内容',
+            className: 'hd-btn',
+            disabled: isSubmitting,
+            attrs: { 'data-action': 'copy-decision' },
+            onClick: () => { void filterUi.copyDecisionContent(decision, { setFeedback: (t, m) => { setFeedback(t, m); renderDrawer(); } }); },
+          }));
+        }
         actions.appendChild(createBtn({
           text: '忽略',
           className: 'hd-btn hd-btn-ghost',

@@ -291,6 +291,59 @@
       && !t.canRecheck && !t.canContinue && !t.canChatRetry && !t.canApprove && !t.canRework;
   }
 
+  function buildCopyableDecisionText(decision) {
+    if (!decision || typeof decision !== 'object') return '';
+    const explicit = typeof decision.copyText === 'string' ? decision.copyText.trim() : '';
+    if (explicit) return explicit;
+    const title = String(decision.title || '').replace(/^转交\s*Chief\s*[·:：-]\s*/i, '').trim();
+    const rawSummary = String(decision.summary || '').trim();
+    const cleanedSummary = rawSummary.replace(/^来源：[^\n]*?批准后派发给\s*Chief\s*执行\s*/i, '').trim();
+    const parts = [];
+    if (title) parts.push(title);
+    if (cleanedSummary && cleanedSummary !== title) parts.push(cleanedSummary);
+    if (decision.decisionBrief?.whyNeedYou) parts.push(`卡在哪里：${String(decision.decisionBrief.whyNeedYou).trim()}`);
+    if (Array.isArray(decision.evidenceLines) && decision.evidenceLines.length > 0) {
+      parts.push(...decision.evidenceLines.slice(0, 4).map((l) => String(l || '').trim()).filter(Boolean));
+    }
+    return parts.join('\n\n').trim();
+  }
+
+  async function copyDecisionContent(decision, { setFeedback } = {}) {
+    const text = buildCopyableDecisionText(decision);
+    if (!text) {
+      setFeedback?.('error', '无可复制的内容');
+      return false;
+    }
+    try {
+      if (root.navigator?.clipboard?.writeText) {
+        await root.navigator.clipboard.writeText(text);
+        setFeedback?.('success', '已复制内容，可直接粘贴到目标会话');
+        return true;
+      }
+    } catch {
+      // fall through to textarea fallback
+    }
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.execCommand === 'function') {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        document.body.appendChild(ta);
+        ta.select?.();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          setFeedback?.('success', '已复制内容，可直接粘贴到目标会话');
+          return true;
+        }
+      }
+    } catch {
+      // ignore fallback failure
+    }
+    setFeedback?.('error', '复制失败，请手动选中文本复制');
+    return false;
+  }
+
   root.HumanDecisionsFilters = {
     CATEGORY_LABELS,
     describeWakeChip,
@@ -302,6 +355,8 @@
     classifyDecisionType,
     isLowPriorityNoise,
     sortPendingDecisions,
+    buildCopyableDecisionText,
+    copyDecisionContent,
     renderFilterAndCleanupBar,
     executeBulkCleanup,
   };

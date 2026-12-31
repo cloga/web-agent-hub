@@ -202,6 +202,7 @@ async function createHumanDecision(store, input = {}) {
     hostId = '',
     title,
     summary,
+    copyText = '',
     category = 'other',
     prUrl,
     prNumber,
@@ -221,6 +222,9 @@ async function createHumanDecision(store, input = {}) {
   if (!cleanSummary || cleanSummary.length > 500) {
     return { ok: false, status: 400, error: 'summary must be 1 to 500 characters.' };
   }
+  const cleanCopyText = typeof copyText === 'string' && copyText.trim()
+    ? cleanMultiline(copyText).slice(0, 6000)
+    : '';
   const cleanCategory = category === undefined || category === null || category === ''
     ? 'other'
     : String(category).trim().toLowerCase();
@@ -304,6 +308,7 @@ async function createHumanDecision(store, input = {}) {
       ...(safeHostId ? { hostId: safeHostId } : {}),
       title: cleanTitle,
       summary: cleanSummary,
+      ...(cleanCopyText ? { copyText: cleanCopyText } : {}),
       category: cleanCategory,
       prUrl: prUrlCheck.value,
       prNumber: prNumCheck.value,
