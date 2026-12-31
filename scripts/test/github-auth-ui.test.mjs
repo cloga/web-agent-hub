@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import Module, { createRequire } from 'node:module';
 import path from 'node:path';
 import { launchBrowser } from '../ux-probe/browser.mjs';
+import { verifyOwnerVoiceprintControls } from '../verify-voiceprint-ui.mjs';
 import { serveLocalSite, renderLocalState } from '../ux-probe/local-site.mjs';
 import deferred from './fixtures/deferred.cjs';
 
@@ -2587,6 +2588,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await vpSection.evaluate((el) => el.open), true, `${width}px voiceprint section should default open in dedicated tab`);
         await page.evaluate(() => window.DeviceControlUi.refresh());
         assert.equal(await popover.locator('[data-voiceprint-section="1"]').evaluate((el) => el.open), true, `${width}px voiceprint section must stay open after refresh`);
+        await verifyOwnerVoiceprintControls(page, vpSection);
 
         // Switch to 'config' (大脑与语音) tab
         await tabBar.locator('[data-device-tab="config"]').click();

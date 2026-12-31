@@ -6,6 +6,7 @@
   const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
   let isOpen = false, isBusy = false, focusSetupOnOpen = false;
+  let canManageOwner = false;
   let sectionCollapsed = window.HubWorkspaceShell?.initialSectionCollapsed?.('devices', true) ?? true;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
   let activeChatSessionId = null, selectedDeviceId = '', sessionDrawerDeviceId = '';
@@ -565,7 +566,10 @@
     } else if (activeTab === 'config') {
       card.appendChild(buildConfigSection(device));
     } else if (activeTab === 'voiceprint') {
-      const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({ deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, onCommand: (a, p, m) => sendCommand(device, a, p, m), onRefresh: () => refresh() });
+      const vpSec = window.DeviceVoiceprintUi?.renderVoiceprintSection?.({
+        deviceId: device.deviceId, defaultOpen: true, diagnostics: device.diagnostics || device, isBusy, canManageOwner,
+        onCommand: (a, p, m, deviceId) => sendCommand({ deviceId }, a, p, m), onRefresh: refresh,
+      });
       if (vpSec) card.appendChild(vpSec);
     } else if (activeTab === 'diag') {
       const routeCard = window.DeviceRouteDiagnosticUi?.buildDiagnosticCard?.(device, { speechCapabilities, onUpdate: () => renderViews() });
@@ -723,6 +727,7 @@
       fetchJsonSilent('/api/devices'), fetchJsonSilent('/api/speech/capabilities'),
       fetchJsonSilent('/api/sessions'), fetchJsonSilent('/api/hosts'),
     ]);
+    canManageOwner = devData?.canManageVoiceprintOwner === true;
     if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
     const normalizedCaps = window.DeviceWorkspaceUi?.normalizeSpeechCapabilities?.(capData);
     if (normalizedCaps) speechCapabilities = normalizedCaps;

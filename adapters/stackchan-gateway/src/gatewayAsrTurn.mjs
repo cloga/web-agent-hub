@@ -7,7 +7,7 @@ import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { isContinuousListen, deferPlaybackListening, getBargeInCapture } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
-import { createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics } from './asrTurnDiagnostics.mjs';
+import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
@@ -256,6 +256,7 @@ export function createGatewayAsrTurnHandler({
     const inlineText = String(msg?.text || '').trim();
     const { rawSavedPrefix, prefixAgeMs, prefixDispatched } = takeContinuationPrefix(device, turnEntryAt);
     let savedPrefix = prefixAgeMs > Math.max(65_000, continuationPrefixTtlMs) ? '' : rawSavedPrefix;
+    let hasEarlierAudio = Boolean(savedPrefix || device.continuationMode);
     const recoverablePrefix = prefixAgeMs > continuationPrefixTtlMs ? '' : savedPrefix;
     const vadHadSpeech = Boolean(device.vad?.hasSpeech?.()), wasAsrDeferred = Boolean(device.asrDeferred), idleFramesSinceNoSpeech = Number(device.idleFramesSinceNoSpeech || 0);
     device.asrDeferred = false; device.idleFramesSinceNoSpeech = 0;
@@ -626,6 +627,7 @@ export function createGatewayAsrTurnHandler({
           return;
         }
         if (gateRes.effectiveTranscript && gateRes.effectiveTranscript !== transcript) {
+          hasEarlierAudio = true;
           transcript = gateRes.effectiveTranscript;
           resolvedTranscript = transcript;
         }
@@ -677,9 +679,10 @@ export function createGatewayAsrTurnHandler({
         sessionId: resolved.sessionId,
         keyframes,
         turnOpts: {
+          voiceprintAttestation: buildVoiceprintAttestation(speakerMatch, { hasEarlierAudio, speakerCount: sttResult?.speakerCount }),
           prompt: buildVoiceTurnPrompt(transcript, {
             enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '',
-            speakerMatch, hasEarlierAudio: Boolean(savedPrefix), presetHint: combinedPresetHint, compact: useCompactPrompt,
+            speakerMatch, hasEarlierAudio, presetHint: combinedPresetHint, compact: useCompactPrompt,
             capabilityHint: buildGatewayCapabilityHint({ smartHomeEnabled: Boolean(homeAssistant?.isEnabled?.()), neteaseEnabled: Boolean(neteaseMusic?.isEnabled?.()), neteaseLoggedIn: Boolean(neteaseMusic?.getAuthStatus?.()?.loggedIn) }),
             readonlyFrontDesk: true, ambientSilent: true, listenState: entryListenState, peakRmsDb,
           }),

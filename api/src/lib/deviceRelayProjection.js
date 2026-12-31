@@ -5,6 +5,7 @@ const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./devi
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { sanitizeSpeakerDiagnostics } = require('./deviceVoiceprintDiagnostics');
+const { OWNER_VOICEPRINT_ACTIONS } = require('./deviceVoiceprintOwner');
 const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
 const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorDiagnostics } = require('./deviceConnectorSanitizer');
 
@@ -217,14 +218,22 @@ function sanitizeVoiceprints(raw) {
     .map((p) => ({
       id: cleanText(p.id, 64),
       name: cleanText(p.name, 64),
+      isOwnerBound: p.isOwnerBound === true && p.id === raw.ownerProfileId,
       sampleCount: sanitizeBoundedNonNegInt(p.sampleCount ?? p.samples, 10000) ?? 0,
       updatedAt: sanitizeIsoLocal(p.updatedAt),
     }))
     .filter((p) => p.id || p.name);
   const rawCount = sanitizeBoundedNonNegInt(raw.profileCount, 10000);
   const profileCount = rawCount !== null ? rawCount : profiles.length;
-  if (!backend && minScore === null && !gatePolicy && profiles.length === 0 && rawCount === null) return null;
-  return { backend, minScore, gatePolicy, profileCount, profiles };
+  // An explicit empty list reports a local clear; absent diagnostics say nothing about the binding.
+  if (!backend && minScore === null && !gatePolicy && !Array.isArray(raw.profiles) && rawCount === null) return null;
+  const bound = profiles.filter((p) => p.id && p.isOwnerBound);
+  const owner = bound.length === 1 ? bound[0] : null;
+  return {
+    backend, minScore, gatePolicy, profileCount, profiles: profiles.map((p) => ({ ...p, isOwnerBound: p === owner })),
+    ownerProfileId: owner?.id || '', ownerProfileName: owner?.name || '',
+    voiceprintAutoReadonlyHandoff: raw.voiceprintAutoReadonlyHandoff === true,
+  };
 }
 
 function sanitizeAsrCircuit(raw) {
@@ -706,6 +715,7 @@ function selectRelayCommandTargets({
   sanitizeSafeId,
 }) {
   const safeDeviceId = existing.deviceId;
+  if (action === 'manage_voiceprints' && OWNER_VOICEPRINT_ACTIONS.includes(payload?.action)) return [safeDeviceId];
   if (!Array.isArray(siblingRelays) || siblingRelays.length === 0) return [safeDeviceId];
 
   if (CONFIG_FANOUT_ACTIONS.has(action) || (action === 'manage_voiceprints' && payload?.action !== 'list')) {

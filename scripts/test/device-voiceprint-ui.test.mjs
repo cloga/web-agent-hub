@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const UI_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-ui.js'), 'utf8');
 const HISTORY_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-history.js'), 'utf8');
+const OWNER_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-owner-ui.js'), 'utf8');
 
 function makeElement(tag = 'div') {
   const listeners = new Map();
@@ -74,12 +75,12 @@ function loadVoiceprintUi() {
     createElement: (tag) => makeElement(tag),
     createElementNS: (_ns, tag) => makeElement(tag),
   };
-  vm.runInNewContext(`${HISTORY_SRC}\n${UI_SRC}`, { window: windowObj, document: documentObj });
+  vm.runInNewContext(`${HISTORY_SRC}\n${OWNER_SRC}\n${UI_SRC}`, { window: windowObj, document: documentObj });
   return windowObj.DeviceVoiceprintUi;
 }
 
 test('device-voiceprint-ui obeys strict CSP (no innerHTML or inline style attributes)', () => {
-  for (const src of [HISTORY_SRC, UI_SRC]) {
+  for (const src of [HISTORY_SRC, OWNER_SRC, UI_SRC]) {
     assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false);
     assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false);
   }

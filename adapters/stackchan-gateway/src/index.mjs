@@ -7,7 +7,7 @@ import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCa
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
 import { resolveSlowProgressCueMs } from './thinkingCue.mjs';
-import { createHubDeviceSync } from './hubDeviceSync.mjs';
+import { createHubDeviceSync, resolveGatewayDeviceId } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
 import { resolveGatewayLivenessOptions } from './wsLiveness.mjs';
@@ -308,6 +308,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   const hubClient = createHubClient({
     hubUrl: config.hubUrl,
+    deviceId: resolveGatewayDeviceId(config.deviceId),
     authHeader: config.hubAuthHeader,
     hostToken: config.hubHostToken,
     turnTimeoutMs: config.baseTimeoutMs,

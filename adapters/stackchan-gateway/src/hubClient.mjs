@@ -160,6 +160,7 @@ export function createHubClient({
   authHeader = '',
   cookie = '',
   hostToken = '',
+  deviceId = '',
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
   timeoutMs = 15_000,
@@ -270,7 +271,7 @@ export function createHubClient({
     };
   }
 
-  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false } = {}) {
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false, voiceprintAttestation } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
@@ -281,6 +282,7 @@ export function createHubClient({
     if (contextTier) payload.contextTier = contextTier;
     if (executionMode) payload.executionMode = executionMode;
     if (disableSkills === true) payload.disableSkills = true;
+    if (hostToken && deviceId && voiceprintAttestation) payload.voiceprintAttestation = { ...voiceprintAttestation, deviceId };
 
     const raw = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/turns`, {
       method: 'POST',

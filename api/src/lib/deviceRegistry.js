@@ -7,7 +7,8 @@ const {
   isStackChanKind, isEdgeRelayDevice, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
-const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
+const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSettings } = require('./deviceCommandSanitizer');
+const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
@@ -210,19 +211,17 @@ function sanitizeDesiredConfig(raw) {
   const speechProvider = sanitizeSpeechProvider(raw.speechProvider), asrProvider = sanitizeSpeechProvider(raw.asrProvider), ttsProvider = sanitizeSpeechProvider(raw.ttsProvider);
   const speechVoice = sanitizeSpeechVoice(raw.speechVoice), speechSpeed = sanitizeSpeechSpeed(raw.speechSpeed), speechPitch = sanitizeSpeechPitch(raw.speechPitch), volume = sanitizeVolume(raw.volume);
   const relayMode = sanitizeRelayMode(raw.relayMode), preferredRelayHostId = sanitizeSafeId(raw.preferredRelayHostId);
-  const vpPolicy = ['off', 'tag', 'enrolled_only'].includes(String(raw.voiceprintGatePolicy || '').trim().toLowerCase()) ? String(raw.voiceprintGatePolicy).trim().toLowerCase() : '';
-  const voiceprintMinScore = sanitizeVoiceprintMinScore(raw.voiceprintMinScore);
-  if (!computeBinding && !activeSession && !speechProvider && !asrProvider && !ttsProvider && !speechVoice && speechSpeed === null && speechPitch === null && volume === null && !relayMode && !preferredRelayHostId && !vpPolicy && voiceprintMinScore === null) return null;
-  return {
+  const settings = {
+    ...sanitizeVoiceprintSettings(raw),
     ...(computeBinding ? { computeBinding } : {}), ...(activeSession ? { activeSession } : {}),
     ...(speechProvider ? { speechProvider } : {}), ...(asrProvider ? { asrProvider } : {}), ...(ttsProvider ? { ttsProvider } : {}),
     ...(speechVoice ? { speechVoice } : {}), ...(speechSpeed !== null ? { speechSpeed } : {}), ...(speechPitch !== null ? { speechPitch } : {}), ...(volume !== null ? { volume } : {}),
     ...(relayMode ? { relayMode } : {}), ...(preferredRelayHostId ? { preferredRelayHostId } : {}),
-    ...(vpPolicy ? { voiceprintGatePolicy: vpPolicy } : {}), ...(voiceprintMinScore !== null ? { voiceprintMinScore } : {}),
   };
+  return Object.keys(settings).length ? settings : null;
 }
 
-function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
+function mergeDesiredConfigFromCommand(existingRaw, action, payload, ownerTarget) {
   const cur = sanitizeDesiredConfig(existingRaw) || {};
   if (action === 'bind_compute') {
     const nextBinding = sanitizeComputeBinding(payload);
@@ -246,11 +245,7 @@ function mergeDesiredConfigFromCommand(existingRaw, action, payload) {
     });
   }
   if (action === 'set_volume') return sanitizeDesiredConfig({ ...cur, volume: payload?.volume });
-  if (action === 'manage_voiceprints') {
-    const vpAct = String(payload?.action || '').trim().toLowerCase();
-    if (vpAct === 'set_policy' && payload?.gatePolicy) return sanitizeDesiredConfig({ ...cur, voiceprintGatePolicy: payload.gatePolicy });
-    if (vpAct === 'set_min_score' && payload?.minScore !== undefined) return sanitizeDesiredConfig({ ...cur, voiceprintMinScore: payload.minScore });
-  }
+  if (action === 'manage_voiceprints') return sanitizeDesiredConfig({ ...cur, ...voiceprintCommandSettings(cur, payload, ownerTarget) });
   if (action === 'set_relay_mode') {
     const mode = ALLOWED_RELAY_MODES.includes(payload?.mode) ? payload.mode : 'lan';
     const nextPreferred = payload?.relayHostId !== undefined
@@ -333,6 +328,7 @@ function projectDevice(record, now) {
   );
   const availability = projectDeviceAvailability(record.availabilityState, { now, online, hardwareHealth: baseDiag?.hardwareHealth || null });
   const diagnostics = availability ? { ...(baseDiag || {}), availability } : baseDiag;
+  if (diagnostics?.voiceprints) diagnostics.voiceprints = projectOwnerSettings(diagnostics.voiceprints, record);
   const supportedCommands = sanitizeSupportedCommands(record.supportedCommands);
   const projected = {
     deviceId: record.deviceId,
@@ -433,7 +429,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const existingGrant = sanitizeAuthorizedGrant(existing?.authorizedGrant);
     let inheritedDesired = sanitizeDesiredConfig(existing?.desiredConfig);
     const wantsRestore = body?.needsConfigRestore === true;
-    let restoreConfig = wantsRestore ? resolveRestoreConfig(existing) : null;
+    let restoreConfig = wantsRestore ? resolveRestoreConfig(existing)
+      : body?.needsVoiceprintRestore === true ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
     // Security: never copy authorizedGrant or grant-backed bindings on unauthenticated host heartbeat.
     // Only inherit non-privileged UX preferences (speech/volume/relayMode) on cold-start relay boot.
     if (isRelay && !inheritedDesired) {
@@ -455,6 +452,9 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       }
     }
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
+    if (!wantsRestore && !body?.needsVoiceprintRestore) {
+      inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, rawSanitizedDiagnostics?.voiceprints);
+    }
     const reportedVolume = sanitizeVolume(body?.volume);
     if (restoreConfig && isPlainObject(body?.localAudioSettings)) {
       const local = body.localAudioSettings;
@@ -596,10 +596,13 @@ async function dispatchDeviceCommand(store, {
       sanitizeSafeId,
     });
 
+    const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';
+    const ownerTarget = bindingOwner && resolveOwnerTarget(checked.payload, existing);
+    if (bindingOwner && !ownerTarget) return { ok: false, status: 400, error: 'Missing or ambiguous voiceprint profile.' };
     const command = {
       commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
       action,
-      payload: checked.payload,
+      payload: ownerTarget ? { action: 'bind_owner', id: ownerTarget.id } : checked.payload,
       requestedBy: cleanText(requestedBy, 80),
       createdAt: new Date(now).toISOString(),
     };
@@ -620,7 +623,7 @@ async function dispatchDeviceCommand(store, {
         ? sanitizeCaptureUploadGrant(captureUploadGrant, now)
         : sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
       const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
-      const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload);
+      const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload, ownerTarget);
       registry.devices[tid] = {
         ...rec,
         authorizedGrant: nextGrant,

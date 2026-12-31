@@ -107,6 +107,19 @@ function takeAudioPrefix(chunks, bytes) {
   return prefix;
 }
 
+export function buildVoiceprintAttestation(match, { hasEarlierAudio = false, speakerCount = 0 } = {}) {
+  if (!match?.evidence) return null;
+  const e = match.evidence;
+  return {
+    profileId: e.profileId, profileName: match.speakerName, boundMemberId: e.boundMemberId,
+    autoReadonlyEnabled: e.autoReadonlyEnabled, matched: match.matched,
+    multiSpeaker: match.multiSpeaker !== false || speakerCount > 1, stickyUsed: match.sticky === true,
+    complete: e.complete, hasEarlierAudio, reason: match.reason, score: e.score,
+    effectiveMinScore: e.effectiveMinScore, secondBestScore: e.secondBestScore, margin: e.margin,
+    minMargin: e.minMargin, segmentCount: match.segments.length, verifiedAt: e.verifiedAt,
+  };
+}
+
 export function recordSpeakerDiagnostics(lastDiagnostics, match, profiles) {
   if (!match || match.reason === 'gate_off' || match.reason === 'no_profiles') return;
   const info = profiles.getInfo?.();

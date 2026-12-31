@@ -392,6 +392,14 @@ A failed inference, incompatible rate/length, batch longer than 480 ms, single i
 
 **Maintenance (2026-12-30):** Recheck the [Sherpa JS contract](https://k2-fsa.github.io/sherpa/onnx/javascript-api/examples/api_speech_denoiser.html), [native buffering](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/sherpa-onnx/csrc/online-speech-denoiser-stft-impl.h), and [upstream GTCRN test](https://github.com/k2-fsa/sherpa-onnx/blob/master/nodejs-addon-examples/test_online_speech_enhancement_gtcrn.js) when upgrading Sherpa. `npm run test:stackchan` checks exact PCM sample counts, bounded fallback, and both cloud wire paths without credentials.
 
+### Owner voiceprint and turn evidence
+
+In **Devices → StackChan → Voiceprints**, the signed-in owner can bind one existing profile on the displayed gateway, replace or remove that binding, and opt in to read-only handoff (off by default). The preference does **not** bypass approval or route requests to Chief in this slice. A spoken name is never a binding. Bound profiles cannot be updated by enrollment or self-learning; deleting, clearing or combining them removes the binding. Unbind before retraining. A different relay must be configured independently.
+
+Only an owner-granted device turn can supply `voiceprintAttestation`. The Hub requires the registered gateway's latest heartbeat and turn to agree with the owner's configured profile ID and opt-in. It checks complete single-speaker coverage without earlier audio or sticky matching, a 60-second window, and score/margin floors of 0.68/0.08 or higher local thresholds. The session keeps the latest 30 decisions by server turn ID, not embeddings or audio. Pure Relay stays non-persistent and cannot supply this evidence. Use `readVerifiedOwnerTurn` with the exact source session and turn to recheck consent; never infer ownership from a prompt, display name or heartbeat alone. The authenticated gateway is trusted to measure audio; this is not a liveness test.
+
+Within 15 minutes of deployment, use an authorized test device and consenting speaker to verify binding and opt-in across a restart, a single clean match, rejection of mixed/continued speech and immediate revocation from the Web panel. Confirm that the gateway still submits read-only turns and that no new automatic handoff occurs.
+
 ### Local ASR diagnostics
 
 On a Volcengine transport timeout, socket error or disconnect with no final text, the gateway can replay up to 25 s of non-silent PCM once on a new socket (3.5 s total replay deadline, cancelled with the turn). Clean silence, authentication or parameter failures and an open Volcengine circuit skip replay. In `auto`, if no final is recovered, the gateway tries one full-turn Azure REST request unless Azure is disabled or its circuit is open. A fixed Volcengine selection does not opt into this automatic route; its existing segment recovery requires confirmed Azure support.

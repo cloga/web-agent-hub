@@ -8,6 +8,7 @@ const {
   canMemberDispatchHost,
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
+const { sanitizeVoiceprintAttestation } = require('../lib/voiceprintAttestation');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -213,6 +214,8 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
+  const voiceprintAttestation = sanitizeVoiceprintAttestation(body.voiceprintAttestation, deviceAuth);
+  delete body.voiceprintAttestation;
   if (deviceAuth) {
     body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
   }
@@ -252,7 +255,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const response = target.isSuperMaster
     ? await queue.submitInteractiveSessionTurn(store, target, member, body)
-    : await queue.submitSessionTurn(store, target.sessionId, member, body);
+    : await queue.submitSessionTurn(store, target.sessionId, member, body, { voiceprintAttestation });
   return withAutomaticPhase(response, phase);
 }
 
