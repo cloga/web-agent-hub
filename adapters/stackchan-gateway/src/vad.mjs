@@ -6,15 +6,18 @@ export const DEFAULT_SPEECH_RMS_THRESHOLD = 180;
 export const DEFAULT_PRE_ROLL_FRAMES = 10;
 export const DEFAULT_SILENCE_DURATION_MS = 1100;
 export const DEFAULT_COMPLETE_SILENCE_MS = 700;
-export const DEFAULT_LONG_UTTERANCE_SILENCE_MS = 1550;
+export const DEFAULT_LONG_UTTERANCE_SILENCE_MS = 2100;
+export const DEFAULT_MONOLOGUE_SILENCE_MS = 2700;
 export const DEFAULT_INCOMPLETE_SILENCE_MS = 2100;
-export const DEFAULT_LONG_INCOMPLETE_SILENCE_MS = 2500;
+export const DEFAULT_LONG_INCOMPLETE_SILENCE_MS = 3300;
 export const DEFAULT_INACTIVITY_TIMEOUT_MS = 2200;
 export const DEFAULT_MAX_UTTERANCE_MS = 60_000;
 export const DEFAULT_PARTIAL_GRACE_MS = 350;
 
 const LONG_UTTERANCE_SPEECH_MS = 3200;
 const LONG_UTTERANCE_MIN_CHARS = 18;
+export const MONOLOGUE_SPEECH_MS = 10_000;
+const MONOLOGUE_MIN_CHARS = 45;
 const SHORT_COMPLETE_MAX_CHARS = 16;
 
 const SHORT_COMPLETE_ACK_RE =
@@ -29,9 +32,14 @@ const COMPLETE_NUMERAL_CONTEXT_RE = /(?:调到|调成|设为|调至|设置为|�
 const INCOMPLETE_DETERMINER_RE = /(?:这个|那个|这些|那些|每个|各个|某个|几个|多少个|一个|两个|三个|一些|一点|这种|那种|这类|那类)$/;
 const INCOMPLETE_TRUNCATED_MODIFIER_RE = /[的得地](?![吗呢吧呀啊嘛哦啦咯么了着过人车家书水饭钱门灯猫狗话事])[\u4e00-\u9fff]$/;
 const INCOMPLETE_REQUEST_RE = /(?:给我|帮我|告诉我|[查找看问讲说放播]一下|打开一下)$/;
+const INCOMPLETE_FRAME_RE =
+  /(?:现在|目前|这里|这边|那边|之后|之前|方面|角度|情况|问题|逻辑|原则|阶段|层面|首先|其次|反过来|接下来呢?|当时|其中|相对|所|为|且|并|而)$/;
+const NEW_CLAUSE_RE = /[,，、；;][^,，、；;。！？!?]{1,5}$/u;
 const INCOMPLETE_WORD_RE =
   /(?:但是|不过|而且|所以|因为|如果|虽然|然而|然后|既然|只要|除非|哪怕|即使|不管|无论|不仅|不但|并且|同时|另外|此外|接着|于是|因此|总之|就是|那个|这个|我觉得|我想|比如说|例如|像是|或者|还是|还有|以及|关于|对于|针对|为了|通过|按照|根据|除了|相比|比起|其实|好像|似乎|大概|也许|可能|应该|需要|想要|打算|准备|正在|刚想|刚才|刚刚|一直|总是|经常|有点|有些|比较|非常|特别|是不是|能不能|要不要|怎么|什么|为什么|不是|没有|不要|不能|不会|不想|还没|已经|以为|发现|感觉|认为|希望|担心|记得|忘了|知道|明白|意思是|意思|在于|属于|导致|造成|影响|用来|摸了|说了|买了|看了|听了|写了|做了|去了|来了|给了|拿了|用了|开了|关了|发了|到了|出了|进了|找了|问了|讲了|但|的|得|地|叫|想|说|看|是|在|和|跟|与|把|被|将|给|让|向|往|朝|从|到|没|别|太|很|挺|更|最|也|还|又|再|就|都|才|只|仅|连)$/;
-const EXPLICIT_QUESTION_END_RE = /(?:[？?]|(?:吗|对吧|对不对|是不是|可以吗|行吗|好吗|怎么样|你说呢|你觉得呢)[？?]?)$/;
+const EXPLICIT_QUESTION_END_RE = /(?:[？?]|吗|对吧|对不对|怎么样|怎么看|你说呢|你觉得呢)$/;
+const LONG_HANDOFF_RE = /(?:帮我|请你)(?:查|总结|分析|解释)一下[吧！!]?$/;
+const SHORT_COMMAND_RE = /^(?:现在几点了|[大小]声(?:一)?点|换一首|停一下)[！!]?$/;
 const SHORT_COMPLETE_PUNCT_RE = /[？?！!]$/;
 const SHORT_COMPLETE_PARTICLE_RE =
   /(?:吗|吧|呀|嘛|哦|啦|咯|好了|行了|算了|够了|懂了|知道了|明白了|没事了|可以了|不用了|结束了|完成了|谢谢|好的|可以|行|没事|拜拜|再见)$/;
@@ -50,7 +58,8 @@ function resolveTierThresholds({
   const rawComplete = parseExplicit(completeSilenceMs) ?? Math.round(DEFAULT_COMPLETE_SILENCE_MS * scale);
   const safeComplete = Math.max(120, Math.min(safeBase, rawComplete));
 
-  const rawLong = parseExplicit(longUtteranceSilenceMs) ?? Math.round(DEFAULT_LONG_UTTERANCE_SILENCE_MS * scale);
+  const explicitLong = parseExplicit(longUtteranceSilenceMs);
+  const rawLong = explicitLong ?? Math.round(DEFAULT_LONG_UTTERANCE_SILENCE_MS * scale);
   const safeLong = Math.max(safeBase, rawLong);
 
   const rawIncomplete = parseExplicit(incompleteSilenceMs) ?? Math.round(DEFAULT_INCOMPLETE_SILENCE_MS * scale);
@@ -58,8 +67,32 @@ function resolveTierThresholds({
 
   const rawLongIncomplete = parseExplicit(longIncompleteSilenceMs) ?? Math.round(DEFAULT_LONG_INCOMPLETE_SILENCE_MS * scale);
   const safeLongIncomplete = Math.max(safeIncomplete, safeLong, rawLongIncomplete);
+  const rawMonologue = explicitLong ?? Math.round(DEFAULT_MONOLOGUE_SILENCE_MS * scale);
+  const safeMonologue = Math.min(safeLongIncomplete, Math.max(safeLong, rawMonologue));
 
-  return { safeBase, safeComplete, safeLong, safeIncomplete, safeLongIncomplete };
+  return { safeBase, safeComplete, safeLong, safeMonologue, safeIncomplete, safeLongIncomplete };
+}
+
+function isIncomplete(core) {
+  return INCOMPLETE_PUNCT_RE.test(core)
+    || (core.length >= 3 && INCOMPLETE_STUTTER_RE.test(core))
+    || INCOMPLETE_FILLER_RE.test(core)
+    || INCOMPLETE_ORDINAL_RE.test(core)
+    || (INCOMPLETE_BARE_NUMERAL_RE.test(core) && !COMPLETE_NUMERAL_CONTEXT_RE.test(core))
+    || INCOMPLETE_DETERMINER_RE.test(core)
+    || (core.length >= 6 && INCOMPLETE_TRUNCATED_MODIFIER_RE.test(core))
+    || INCOMPLETE_WORD_RE.test(core)
+    || INCOMPLETE_FRAME_RE.test(core)
+    || INCOMPLETE_REQUEST_RE.test(core)
+    || NEW_CLAUSE_RE.test(core);
+}
+
+// Normalize once, before storing a prefix: cumulative partials must still start
+// with the exact saved prefix when the user continues more than once.
+export function prepareContinuationPrefix(text) {
+  const prefix = String(text || '').trim();
+  const core = prefix.replace(/。+$/, '').trimEnd();
+  return core !== prefix && !SHORT_COMPLETE_ACK_RE.test(core) && isIncomplete(core) ? core : prefix;
 }
 
 /**
@@ -82,82 +115,33 @@ export function joinContinuationTranscript(prefix, suffix) {
  * - Multi-clause / long utterances get widened breathing room so inter-sentence pauses are not cut off.
  * - Incomplete/dangling clauses, fillers, bare numerals, or mid-word cutoffs wait significantly longer.
  */
-export function computeSemanticSilenceMs(
-  partialText,
-  {
-    baseSilenceMs = DEFAULT_SILENCE_DURATION_MS,
-    completeSilenceMs,
-    longUtteranceSilenceMs,
-    incompleteSilenceMs,
-    longIncompleteSilenceMs,
-    speechDurationMs = 0,
-    continuationMode = false,
-  } = {},
-) {
-  const { safeBase, safeComplete, safeLong, safeIncomplete, safeLongIncomplete } = resolveTierThresholds({
-    baseSilenceMs,
-    completeSilenceMs,
-    longUtteranceSilenceMs,
-    incompleteSilenceMs,
-    longIncompleteSilenceMs,
-  });
-  const text = String(partialText || '').trim();
-  const clauseCount = text ? (text.match(/[，,、；;。！？!?]/g) || []).length : 0;
-  const hasMultiSentence = Boolean(text && /[。！？!?]\s*\S/.test(text));
-  const isLong = Boolean(continuationMode)
+export function computeSemanticSilenceMs(partialText, options = {}) {
+  return semanticSilenceMs(partialText, resolveTierThresholds(options), options.speechDurationMs, options.continuationMode);
+}
+
+function semanticSilenceMs(partialText, thresholds, speechDurationMs, continuationMode) {
+  const { safeBase, safeComplete, safeLong, safeMonologue, safeIncomplete, safeLongIncomplete } = thresholds;
+  // server_vad can add a period at a breath. Count nonempty clauses, not punctuation.
+  const core = String(partialText || '').replace(/\s+/g, '').replace(/。+$/, '');
+  const clauseCount = core.match(/[^，,、；;。！？!?]+/g)?.length || 0;
+  const isMonologue = Number(speechDurationMs) >= MONOLOGUE_SPEECH_MS
+    || core.length >= MONOLOGUE_MIN_CHARS
+    || clauseCount >= 4;
+  const isLong = isMonologue || Boolean(continuationMode)
     || Number(speechDurationMs) >= LONG_UTTERANCE_SPEECH_MS
-    || text.length >= LONG_UTTERANCE_MIN_CHARS
-    || clauseCount >= 2
-    || hasMultiSentence;
-
-  if (!text) {
-    return isLong ? safeLong : safeBase;
+    || core.length >= LONG_UTTERANCE_MIN_CHARS
+    || clauseCount >= 2;
+  const short = !isLong && core.length <= SHORT_COMPLETE_MAX_CHARS;
+  if (EXPLICIT_QUESTION_END_RE.test(core) || SHORT_COMPLETE_ACK_RE.test(core) || SHORT_COMMAND_RE.test(core)) {
+    return short ? safeComplete : safeBase;
   }
-
-  if (!continuationMode && text.length <= SHORT_COMPLETE_MAX_CHARS && SHORT_COMPLETE_ACK_RE.test(text)) {
+  if (isLong && LONG_HANDOFF_RE.test(core)) return safeBase;
+  if (isIncomplete(core)) return isLong ? safeLongIncomplete : safeIncomplete;
+  if (short && (SHORT_COMPLETE_PUNCT_RE.test(core) || (core.length >= 2 && SHORT_COMPLETE_PARTICLE_RE.test(core)))) {
     return safeComplete;
   }
-
-  const effectiveIncomplete = isLong ? safeLongIncomplete : safeIncomplete;
-  const coreText = text.replace(/。+$/, '').trimEnd();
-  const isIncompleteBareNumeral = INCOMPLETE_BARE_NUMERAL_RE.test(coreText) && !COMPLETE_NUMERAL_CONTEXT_RE.test(coreText);
-  const isTruncatedModifier = coreText.length >= 6 && INCOMPLETE_TRUNCATED_MODIFIER_RE.test(coreText);
-  const isStutter = coreText.length >= 3 && INCOMPLETE_STUTTER_RE.test(coreText);
-
-  if (
-    INCOMPLETE_PUNCT_RE.test(coreText)
-    || isStutter
-    || INCOMPLETE_FILLER_RE.test(coreText)
-    || INCOMPLETE_ORDINAL_RE.test(coreText)
-    || isIncompleteBareNumeral
-    || INCOMPLETE_DETERMINER_RE.test(coreText)
-    || isTruncatedModifier
-    || INCOMPLETE_WORD_RE.test(coreText)
-    || INCOMPLETE_REQUEST_RE.test(coreText)
-  ) {
-    return effectiveIncomplete;
-  }
-
-  if (!isLong && text.length <= SHORT_COMPLETE_MAX_CHARS) {
-    if (
-      SHORT_COMPLETE_PUNCT_RE.test(text)
-      || (text.endsWith('。') && text.length <= 12)
-      || (text.length >= 2 && SHORT_COMPLETE_PARTICLE_RE.test(text))
-    ) {
-      return safeComplete;
-    }
-    return safeBase;
-  }
-
-  if (isLong) {
-    // Explicit closing questions hand the floor back cleanly without making the user wait 1.55s+
-    if (EXPLICIT_QUESTION_END_RE.test(text)) {
-      return safeBase;
-    }
-    return safeLong;
-  }
-
-  return safeBase;
+  if (isMonologue) return safeMonologue;
+  return isLong ? safeLong : safeBase;
 }
 
 /**
@@ -350,15 +334,7 @@ export function createAutoListenVad({
         partial = '';
       }
     }
-    const resolved = computeSemanticSilenceMs(partial, {
-      baseSilenceMs: thresholds.safeBase,
-      completeSilenceMs: thresholds.safeComplete,
-      longUtteranceSilenceMs: thresholds.safeLong,
-      incompleteSilenceMs: thresholds.safeIncomplete,
-      longIncompleteSilenceMs: thresholds.safeLongIncomplete,
-      speechDurationMs: speechAudioMs,
-      continuationMode,
-    });
+    const resolved = semanticSilenceMs(partial, thresholds, speechAudioMs, continuationMode);
     lastResolvedSilenceMs = resolved;
     return resolved;
   }
@@ -375,20 +351,25 @@ export function createAutoListenVad({
     }
   }
 
-  function resetInactivityTimer() {
+  function resetInactivityTimer(elapsedMs = 0) {
     if (inactivityTimer) clearTimeout(inactivityTimer);
     const waitMs = speechDetected
       ? Math.max(safeInactivityMs, resolveSilenceThresholdMs() + 300)
       : safeInactivityMs;
     inactivityTimer = setTimeout(() => {
       if (!active || ended) return;
+      // A late partial or the last async decode can raise the tier after the final frame.
+      if (speechDetected && resolveSilenceThresholdMs() + 300 > waitMs) {
+        resetInactivityTimer(waitMs);
+        return;
+      }
       const chunkCount = Array.isArray(device?.audioChunks) ? device.audioChunks.length : 0;
       if (speechDetected || (checkedIndex === 0 && chunkCount >= safeMinSpeechFrames)) {
         triggerEnd('inactivity');
       } else {
         handleNoSpeech();
       }
-    }, waitMs);
+    }, waitMs - elapsedMs);
     inactivityTimer.unref?.();
   }
 

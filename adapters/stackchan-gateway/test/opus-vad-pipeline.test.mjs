@@ -372,24 +372,24 @@ test('semantic endpointing protects long utterances, Chinese mid-sentence pauses
   assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了十'), 2100);
   assert.equal(computeSemanticSilenceMs('小明在一个袋子里摸了'), 2100);
   assert.equal(computeSemanticSilenceMs('你再给我。'), 2100);
-  assert.equal(computeSemanticSilenceMs('你再给我。', { speechDurationMs: 3500 }), 2500);
+  assert.equal(computeSemanticSilenceMs('你再给我。', { speechDurationMs: 3500 }), 3300);
   assert.equal(computeSemanticSilenceMs('帮我查一下。'), 2100);
   assert.equal(computeSemanticSilenceMs('好。'), 700);
-  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频'), 2100);
-  assert.equal(computeSemanticSilenceMs('嗯，怎么说呢'), 2100);
+  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频'), 3300);
+  assert.equal(computeSemanticSilenceMs('嗯，怎么说呢'), 3300);
   assert.equal(computeSemanticSilenceMs('其实吧'), 2100);
   assert.equal(computeSemanticSilenceMs('就是啊'), 2100);
   assert.equal(computeSemanticSilenceMs('那明天 A 股的'), 2100);
   assert.equal(computeSemanticSilenceMs('我的意思是我觉得你现在想'), 2100);
   assert.equal(computeSemanticSilenceMs('但是那个我我'), 2100);
   assert.equal(computeSemanticSilenceMs('这个音色，'), 2100);
-  // Multi-sentence / long turns: declarative period waits 1550ms (no 700ms fast-cut!), closing question hands off at 1100ms, dangling long clause waits 2500ms
-  assert.equal(computeSemanticSilenceMs('我昨天去医院检查了一下，大夫说情况不太好。'), 1550);
+  // Long statements wait through a breath; explicit closing questions still hand off.
+  assert.equal(computeSemanticSilenceMs('我昨天去医院检查了一下，大夫说情况不太好。'), 2100);
   assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得有点慢，对吗？'), 1100);
-  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得'), 2500);
-  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频', { speechDurationMs: 4240 }), 2500);
-  assert.equal(computeSemanticSilenceMs('', { speechDurationMs: 3600 }), 1550);
-  assert.equal(computeSemanticSilenceMs('补充一下背景。', { continuationMode: true }), 1550);
+  assert.equal(computeSemanticSilenceMs('你能看一下最近的数据吗？我觉得'), 3300);
+  assert.equal(computeSemanticSilenceMs('不是，我的意思你你可能太长对话的频', { speechDurationMs: 4240 }), 3300);
+  assert.equal(computeSemanticSilenceMs('', { speechDurationMs: 3600 }), 2100);
+  assert.equal(computeSemanticSilenceMs('补充一下背景。', { continuationMode: true }), 2100);
 
   // joinContinuationTranscript stitches CJK directly and spaces ASCII words
   assert.equal(
@@ -430,7 +430,7 @@ test('semantic endpointing protects long utterances, Chinese mid-sentence pauses
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(vad.hasSpeech(), true);
 
-  // 34 DTX frames = 2040ms (< 2500ms long incomplete threshold) -> must NOT cut off dangling "我觉得"
+  // 34 DTX frames = 2040ms -> must NOT cut off dangling "我觉得"
   for (let i = 0; i < 34; i += 1) vadDevice.audioChunks.push(dtxFrame);
   vad.onFrame();
   await new Promise((r) => setTimeout(r, 20));
@@ -1036,8 +1036,8 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   // User continues speaking Part 2 (4 speech frames >= minSpeechFrames=3 in continuationWatch)
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
   await waitForContinuations(1);
-  // Now user finishes Part 2 with silence (>= longUtterance threshold ~254ms -> 6 frames = 360ms)
-  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  // With no new partial, the prefix remains incomplete (scaled threshold 540ms).
+  for (let i = 0; i < 10; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('完整句子我听明白了'));
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
@@ -1069,7 +1069,7 @@ test('pre-TTS continuation capture rescues mid-thought pauses during LLM thinkin
   // False-positive sound triggers continuation watch, followed by silence -> STT returns ''
   for (let i = 0; i < 4; i += 1) dev.sendBinary(Buffer.alloc(32, 0x55));
   await waitForContinuations(2);
-  for (let i = 0; i < 8; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
+  for (let i = 0; i < 10; i += 1) dev.sendBinary(Buffer.alloc(32, 0x00));
 
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && String(m.text || '').includes('十个球我记住了'));
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
@@ -1380,10 +1380,10 @@ test('continuation regression guards: initialSpeechDetected preserves raw prefix
     await new Promise((r) => setTimeout(r, 15));
   }
   assert.ok((chainGateway.getStatus().telemetry.continuations || 0) >= 1, 'expected continuation #1 to trigger');
-  // Send 14 speech frames + 6 silence frames (total 24 frames x 60ms = 1440ms > 1000ms maxUtteranceMs) -> enters slow STT #2
+  // Exceed the raw budget, but reach the scaled silence ceiling before the wall-clock maximum.
   for (let i = 0; i < 14; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x88));
   await new Promise((r) => setTimeout(r, 25));
-  for (let i = 0; i < 8; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x00));
+  for (let i = 0; i < 10; i += 1) chainDev.sendBinary(Buffer.alloc(32, 0x00));
   await seg2SttEntered.promise;
 
   // While STT #2 is in flight (with rawChunks > maxUtteranceMs and NO new streaming partial beyond savedPrefix),
@@ -1828,8 +1828,8 @@ test('thinking-phase continuation gates distant audio and distinguishes firmware
   assert.equal(envCfg.vad.continuationIgnoreFrames, 4);
 
   // 1. Dual Silero + RMS gate and sustained speech without discarding the onset.
-  const quietTvPcm = makePcm16Tone(120, 960);   // RMS ~85 < 270 (distant TV speech)
-  const closeVoicePcm = makePcm16Tone(2000, 960); // RMS ~1414 >= 270 (close speaker)
+  const quietTvPcm = makePcm16Tone(120, 960);   // RMS ~85 (distant TV speech)
+  const closeVoicePcm = makePcm16Tone(300, 960); // RMS ~212 (moderate speech)
   const mockAudioFrontend = {
     preprocessChunkPcm16: (pcm) => pcm,
     createVadSession: () => ({
@@ -1875,22 +1875,20 @@ test('thinking-phase continuation gates distant audio and distinguishes firmware
   const continuedEvents = [];
   uplink.startContinuationWatch(dev, { onContinued: (carried) => continuedEvents.push(carried) });
 
-  // Case A: Distant TV voices (Silero=true, RMS ~85 < 270) for 15 frames MUST NEVER trigger continuation!
+  // Distant TV voices below the noise floor must not trigger continuation.
   for (let i = 0; i < 15; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0x11));
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(continuedEvents.length, 0, 'distant TV speech below RMS floor must not trigger continuation even when Silero returns true');
 
-  // Two short loud windows alone are not enough.
   uplink.startContinuationWatch(dev, { onContinued: (carried) => continuedEvents.push(carried) });
-  for (let i = 0; i < 6; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
+  for (let i = 0; i < 2; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(continuedEvents.length, 0, 'six high-energy frames do not meet the sustained speech floor');
+  assert.equal(continuedEvents.length, 0, 'two frames do not meet the speech floor');
 
-  // Case C: 3 more sustained close-voice frames (total 9 evaluated >= 7 -> 540ms continuous speech) DOES trigger cleanly and carries all 9 speech frames!
-  for (let i = 0; i < 3; i += 1) uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
+  uplink.pushUplinkAudio(dev, Buffer.alloc(32, 0xaa));
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(continuedEvents.length, 1, 'sustained close-range speech (>= 540ms) must trigger continuation');
-  assert.equal(continuedEvents[0].length, 9, 'preRollFrames must preserve all 9 carried speech frames without clipping');
+  assert.equal(continuedEvents.length, 1, 'one Silero-confirmed 180ms window should trigger continuation');
+  assert.equal(continuedEvents[0].length, 3, 'carry the entire onset without clipping');
 
   // 2. Post-VAD listen:start reasserts the open uplink; only actual cue audio can arm cue-tail suppression.
   const quietPcm = Buffer.alloc(960 * 2);

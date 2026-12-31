@@ -18,6 +18,161 @@ import { loadConfigFromEnv } from '../src/index.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 import { createHardwareController } from '../src/deviceSpeaker.mjs';
+import { createUplinkListenController } from '../src/continuationWatch.mjs';
+import { computeSemanticSilenceMs, createAutoListenVad } from '../src/vad.mjs';
+
+test('ASR periods do not yield the floor; duration, nonempty clauses and explicit handoffs set patience', () => {
+  const ms = computeSemanticSilenceMs;
+  for (const text of ['现在几点了？', '大声点', '小声点。', '好的。', '谢谢', '换一首。', '停一下', '没问题。']) {
+    assert.equal(ms(text), 700, text);
+  }
+  assert.equal(ms('窗外下雨了。'), 1100);
+  for (const tail of ['现在', '目前', '我觉得', '角度', '方面', '情况', '问题', '之后', '原则', '层面', '首先', '第三', '反过来']) {
+    assert.equal(ms(`${tail}。`), 2100, tail);
+    assert.equal(ms(`我们再讨论一下${tail}。`, { speechDurationMs: 15_000 }), 3300, tail);
+  }
+  assert.equal(ms('', { speechDurationMs: 3199 }), 1100);
+  assert.equal(ms('', { speechDurationMs: 3200 }), 2100);
+  assert.equal(ms('雨停了。', { speechDurationMs: 9999 }), 2100);
+  assert.equal(ms('', { speechDurationMs: 10_000 }), 2700);
+  assert.equal(ms('云'.repeat(18)), 2100);
+  assert.equal(ms('云'.repeat(45)), 2700);
+  assert.equal(ms('下雨了，最好带上雨衣'), 2100);
+  assert.equal(ms('起风。下雨。打雷。放晴。'), 2700);
+  for (const tail of ['，云', '、新路线', '；沿着小路走', '，从这个角度', '，然后呢', '，但是', '的', '的颜']) {
+    assert.equal(ms(`我们刚才讨论过的计划${tail}。`, { speechDurationMs: 12_000 }), 3300, tail);
+  }
+  for (const end of ['你觉得呢？', '怎么看？', '对不对？', '帮我查一下。', '帮我总结一下']) {
+    assert.equal(ms(`刚才讨论了两条路线，${end}`, { speechDurationMs: 25_000 }), 1100, end);
+  }
+});
+
+test('monologue survives a two-second breath, then hands off once after a closing question', async () => {
+  const device = { audioChunks: [], audioFormat: 'opus', audioFrameDurationMs: 60 };
+  let partial = '院子里的花都开了。';
+  const ends = [];
+  const vad = createAutoListenVad({
+    device, initialSpeechDetected: true, initialSpeechDurationMs: 12_000,
+    audioCodec: { decodeOpusToPcm16: async () => speechFrame(500) },
+    getPartialTranscript: () => partial,
+    onSpeechEnd: (reason, meta) => ends.push([reason, meta.silenceThresholdMs]),
+  });
+  const feed = async (count, frame) => {
+    device.audioChunks.push(...Array(count).fill(frame));
+    vad.onFrame();
+    await new Promise(setImmediate);
+  };
+  const dtx = Buffer.from([0xf8, 0, 1]);
+  vad.start();
+  await feed(34, dtx);
+  assert.deepEqual(ends, []);
+  await feed(5, Buffer.alloc(32, 1));
+  partial += '你觉得呢？';
+  await feed(20, dtx);
+  assert.deepEqual(ends, [['silence', 1100]]);
+});
+
+test('late partial extends inactivity past the monologue silence tier without restarting the full timer', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let partial = '';
+  let end;
+  const vad = createAutoListenVad({
+    device: { audioChunks: [] }, initialSpeechDetected: true, initialSpeechDurationMs: 20_000,
+    getPartialTranscript: () => partial, onSpeechEnd: (reason, meta) => { end = [reason, meta.silenceThresholdMs]; },
+  });
+  vad.start();
+  t.mock.timers.tick(2000);
+  partial = '新路线绕过公园，北门。';
+  t.mock.timers.tick(1000);
+  t.mock.timers.tick(599);
+  assert.equal(end, undefined);
+  t.mock.timers.tick(1);
+  assert.deepEqual(end, ['inactivity', 3300]);
+});
+
+function speechFrame(rms) {
+  const pcm = Buffer.alloc(1920);
+  for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(i % 4 ? rms : -rms, i);
+  return pcm;
+}
+
+test('continuation gates separate neural speech, energy-only audio and explicit deployment overrides', async () => {
+  for (const [neural, rms, frames, expected, vad] of [
+    [true, 85, 9, 'below_rms'],
+    [true, 180, 3, 'speech_detected'],
+    [true, 260, 3, 'speech_detected'],
+    [false, 260, 6, 'below_rms'],
+    [false, 320, 3, 'speech_detected'],
+    [true, 260, 6, 'below_rms', { continuationRmsThreshold: 310 }],
+    [true, 320, 3, 'pending_speech', { continuationMinSpeechFrames: 6 }],
+    [true, 320, 6, 'speech_detected', { continuationMinSpeechFrames: 6 }],
+  ]) {
+    const device = { mode: 'auto', audioFormat: 'pcm', conn: { readyState: 'open' } };
+    const lastDiagnostics = {};
+    const uplink = createUplinkListenController({
+      vad, lastDiagnostics,
+      audioFrontend: {
+        createVadSession: () => neural ? { acceptPcm16: () => ({ isSpeech: true }) } : null,
+        preprocessChunkPcm16: (pcm) => pcm,
+      },
+    });
+    let carried = [];
+    uplink.startContinuationWatch(device, { onContinued: (chunks) => { carried = chunks; } });
+    for (let i = 0; i < frames; i++) uplink.pushUplinkAudio(device, speechFrame(rms));
+    await new Promise(setImmediate);
+    assert.equal(lastDiagnostics.lastContinuationReason, expected);
+    assert.equal(lastDiagnostics.lastContinuationRms, rms);
+    assert.equal(carried.length, expected === 'speech_detected' ? frames : 0);
+    uplink.stopContinuationWatch(device);
+  }
+});
+
+test('pre-TTS rescue during a 30s streaming final recognizes only the onset and joins the partial exactly once', async () => {
+  const telemetry = { continuations: 0 };
+  const pushed = [];
+  const lastDiagnostics = {};
+  const pending = Promise.withResolvers();
+  const device = {
+    id: 'long-turn', mode: 'auto', listening: true, conn: { readyState: 'open' },
+    audioFormat: 'pcm', audioFrameDurationMs: 60, audioChunks: Array(500).fill(speechFrame(500)),
+    lastPartialTranscript: '前半段。我们要比较不同颜色的。',
+    asrSession: { backend: 'volcengine', finish: () => pending.promise, abort: () => pending.resolve({ ok: false, reason: 'aborted' }) },
+  };
+  let partial;
+  const uplink = createUplinkListenController({
+    captureCameraOnListen: false, lastDiagnostics,
+    stage: { updateSubtitle() {} }, sessionRouter: { getActiveSession: () => null },
+    streamingAsr: {
+      isAvailable: () => true,
+      startSession: (_, { onPartial }) => {
+        partial = onPartial;
+        return { pushChunk: (c) => pushed.push(c) };
+      },
+    },
+    audioFrontend: {
+      createVadSession: () => ({ acceptPcm16: () => ({ isSpeech: true }) }),
+      preprocessChunkPcm16: (pcm) => pcm,
+    },
+  });
+  const handler = createGatewayAsrTurnHandler({
+    ...uplink, telemetry, lastDiagnostics, logger: { info() {} },
+    getDevicePipelineMode: () => 'agent', getAsrProvider: () => 'volcengine',
+    hardwareCtrl: { setFeedbackState() {} }, werewolf: { isActive: () => false }, stopVoiceTurn() {},
+  });
+  const finishing = handler(device, { vadReason: 'silence' });
+  for (let i = 0; i < 3; i++) uplink.pushUplinkAudio(device, speechFrame(200));
+  await new Promise(setImmediate);
+  assert.equal(telemetry.continuations, 1);
+  await finishing;
+  assert.equal(lastDiagnostics.lastContinuationReason, 'merged_text');
+  assert.equal(device.listening, true);
+  assert.equal(pushed.length, 3);
+  assert.deepEqual(pushed, device.audioChunks);
+  partial('花朵');
+  partial('花朵和树叶。');
+  assert.equal(device.lastPartialTranscript, '前半段。我们要比较不同颜色的花朵和树叶。');
+  uplink.stopDeviceVad(device);
+});
 
 test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PASSIVE], and normal replies', () => {
   assert.equal(isPotentialControlPrefix(''), true);
