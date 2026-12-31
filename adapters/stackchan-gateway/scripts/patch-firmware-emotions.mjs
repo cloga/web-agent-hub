@@ -4,8 +4,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MINI_GAME_EMOTIONS, MINI_GAME_HELPERS, APPLY_MINI_GAME_IMPL } from './firmware-mini-games.mjs';
 import { GAME_COMPANION_EMOTIONS, GAME_COMPANION_HELPERS, APPLY_GAME_COMPANION_IMPL } from './firmware-game-companion.mjs';
+import { PHYSICAL_EMOTIONS, PHYSICAL_FIELDS, PHYSICAL_HELPERS, PHYSICAL_DISPLAY_IMPL } from './firmware-physical-interaction.mjs';
+import { physicalFirmwareTargets } from './firmware-physical-wire.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V4_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V5_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -115,6 +117,7 @@ void DrawSunglasses(lv_obj_t* overlay)
 
 ${MINI_GAME_HELPERS}
 ${GAME_COMPANION_HELPERS}
+${PHYSICAL_HELPERS}
 
 }  // namespace
 
@@ -259,10 +262,12 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
 
 ${APPLY_MINI_GAME_IMPL}
 ${APPLY_GAME_COMPANION_IMPL}
+${PHYSICAL_DISPLAY_IMPL}
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
 
-const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 || thinking_modifier_id_ < 0) {
+const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (strcmp(emotion, "poke_angry") == 0 || strcmp(emotion, "fall_cry") == 0)) return;
+    if (strcmp(emotion, "thinking") != 0 || thinking_modifier_id_ < 0) {
         StopCustomEmotionVisuals();
     }
     if (strcmp(emotion, "thinking") == 0) {
@@ -290,6 +295,8 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 |
         avatar.rightEye().setWeight(100);
         avatar.leftEye().setPosition({0, -18});
         avatar.rightEye().setPosition({0, -18});
+    } else if (ApplyPhysicalEmotion(emotion)) {
+        return;
     } else if (ApplyMiniGame(emotion)) {
         return;
     } else if (ApplyGameCompanion(emotion)) {
@@ -302,7 +309,8 @@ const MCP_INIT_CAPABILITIES_RAW =
   '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"';
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
-    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`), ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS,
+    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
+    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS,
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -320,7 +328,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[23]_PATCHED/.test(text)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[234]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -351,10 +359,11 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}void StopCustomEmotionVisuals();\n`
       + `${indent}bool ApplyMiniGame(const char* emotion);\n`
       + `${indent}bool ApplyGameCompanion(const char* emotion);\n`
-      + `${indent}bool ApplyPhotoPose(const char* emotion);`,
+      + `${indent}bool ApplyPhotoPose(const char* emotion);\n${PHYSICAL_FIELDS}`,
     'blink_modifier_id_ in stackchan_display.h',
   );
-  let withIncludes = replaceOnce(patched, '#pragma once', '#pragma once\n#include <vector>', 'pragma in stackchan_display.h');
+  let withIncludes = replaceOnce(patched, '#pragma once',
+    '#pragma once\n#include <vector>\n#define STACKCHAN_PHYSICAL_INTERACTION 1', 'pragma in stackchan_display.h');
   if (!withIncludes.includes('#include <string>')) {
     withIncludes = replaceOnce(withIncludes, '#include <memory>', '#include <memory>\n#include <string>', 'memory include in stackchan_display.h');
   }
@@ -380,6 +389,7 @@ export function patchEmotionsDisplaySource(source) {
     /([ \t]*)auto&\s+stackchan\s*=\s*GetStackChan\(\);\r?\n[ \t]*if\s*\(stackchan\.hasAvatar\(\)\)\s*\{\r?\n[ \t]*stackchan\.resetAvatar\(\);\r?\n[ \t]*\}/,
     (_match, indent) =>
       `${indent}DisplayLockGuard lock(this);\n`
+      + `${indent}RemovePhysicalInteraction();\n`
       + `${indent}StopCustomEmotionVisuals();\n`
       + `${indent}auto& stackchan = GetStackChan();\n`
       + `${indent}if (stackchan.hasAvatar()) {\n`
@@ -387,7 +397,12 @@ export function patchEmotionsDisplaySource(source) {
       + `${indent}}`,
     '~StackChanAvatarDisplay() resetAvatar() cleanup in stackchan_display.cc',
   );
-  patched = replaceOnce(patched, '#include "stackchan_display.h"', '#include "stackchan_display.h"\n#include <application.h>', 'display include');
+  patched = replaceOnce(patched, '#include "stackchan_display.h"',
+    '#include "stackchan_display.h"\n#include <application.h>\n#include <atomic>\n#include <cmath>\n#include <functional>', 'display include');
+  patched = replaceOnce(patched, /[ \t]*avatar->getPanel\(\)->onClick\(\)\.connect\(\[\]\(\) \{[\s\S]*?hal_bridge::toggle_xiaozhi_chat_state\(\);[\s\S]*?^    \}\);\r?\n/m, '',
+    'avatar panel native click/toggle callback');
+  patched = replaceOnce(patched, /    stackchan\.addModifier\(std::make_unique<HeadPetModifier>\(\)\);\r?\n    stackchan\.addModifier\(std::make_unique<ImuEventModifier>\(\)\);/,
+    '    InstallPhysicalInteraction();', 'native HeadPetModifier and ImuEventModifier registration');
   patched = replaceOnce(patched, 'auto lvgl_theme = static_cast<LvglTheme*>(theme);',
     'current_theme_ = theme;\n    auto lvgl_theme = static_cast<LvglTheme*>(theme);', 'SetTheme current font');
 
@@ -430,7 +445,7 @@ export function patchEmotionsDisplaySource(source) {
     ['LISTENING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*50,\s*0\);)/m, `${thinkingActive} || custom_overlay_`],
     ['STANDBY', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*0\);)/m, ''],
     // The deferred SPEAKING status can arrive after SetEmotion(photo_*).
-    ['SPEAKING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, thinkingActive],
+    ['SPEAKING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, `${thinkingActive} || IsPhysicalEmotion()`],
   ]) {
     patched = replaceOnce(
       patched,
@@ -485,20 +500,18 @@ export function patchNativeEmotionFiles(firmwareDir) {
       file: path.join(root, 'xiaozhi-esp32', 'main', 'mcp_server.cc'),
       fn: patchEmotionsMcpServerSource,
     },
+    ...physicalFirmwareTargets(replaceOnce, NATIVE_EMOTIONS_MARKER).map(({ file, fn }) => ({ file: path.join(root, ...file), fn })),
   ];
-  const results = [];
-  for (const { file, fn } of targets) {
+  const results = targets.map(({ file, fn }) => {
     if (!fs.existsSync(file)) {
       throw new Error(`Required firmware file not found: ${file}`);
     }
-    const raw = fs.readFileSync(file, 'utf8');
-    const res = fn(raw);
-    if (res.changed) {
-      fs.writeFileSync(file, res.source, 'utf8');
-    }
-    results.push({ target: file, changed: res.changed });
-  }
-  return results;
+    return { target: file, ...fn(fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n')) };
+  });
+  return results.map(({ target, changed, source }) => {
+    if (changed) fs.writeFileSync(target, source, 'utf8');
+    return { target, changed };
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { PHYSICAL_STATE } from '../scripts/firmware-physical-interaction.mjs';
+import { HAL_IMU } from './fixtures/physical-firmware.mjs';
+
+const compiler = process.env.CXX || 'c++';
+const hasCompiler = spawnSync(compiler, ['--version']).status === 0;
+
+test('compiled firmware state rejects stale/invalid samples and exercises hysteresis, timeouts and cooldowns', {
+  skip: process.platform === 'win32' && !hasCompiler ? 'runs with the host C++ compiler in Linux CI' : false,
+}, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-physical-state-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'physical.cpp'), binary = path.join(dir, process.platform === 'win32' ? 'physical.exe' : 'physical');
+  fs.writeFileSync(input, `#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+${HAL_IMU.slice(0, HAL_IMU.indexOf('class Hal'))}
+${PHYSICAL_STATE}
+int main()
+{
+    using E = PhysicalEvent;
+    PhysicalInteractionState s;
+    const auto sample = [&](uint32_t t, float y, float z, bool valid = true) {
+        return s.sample(t, {0, y, z, t, valid});
+    };
+    for (uint32_t t : {0u, 100u, 200u, 300u, 400u}) assert(sample(t, 0, 9.8f) == E::None);
+    assert(sample(449, 0, 9.8f) == E::None);
+    assert(sample(450, 0, 9.8f) == E::FallTipped && s.tipped);
+    assert(!s.shake(450) && !s.poke(450));
+    for (uint32_t t : {550u, 650u, 750u, 850u, 950u, 1050u}) {
+        assert(sample(t, 7, 7) == E::None && s.tipped);
+    }
+    for (uint32_t t : {1150u, 1250u, 1350u, 1450u, 1550u}) assert(sample(t, 9.8f, 0) == E::None);
+    assert(sample(1649, 9.8f, 0) == E::None);
+    assert(sample(1650, 9.8f, 0) == E::FallRecovered && !s.tipped);
+
+    assert(sample(1750, 0, 9.8f) == E::None);
+    assert(sample(1850, 0, 9.8f) == E::None);
+    for (uint32_t t : {1950u, 2050u, 2150u, 2250u}) {
+        assert(s.sample(t, {0, 0, 9.8f, 1850, true}) == E::None);
+    }
+    assert(sample(2350, 0, 9.8f) == E::None);
+    assert(sample(2450, 0, 0) == E::None);
+    assert(sample(2550, 0, 19) == E::None);
+    assert(sample(2650, std::numeric_limits<float>::quiet_NaN(), 9.8f) == E::None);
+    assert(sample(2750, 0, 9.8f, false) == E::None);
+    assert(sample(2850, 0, 9.8f) == E::None);
+    assert(sample(2950, 0, 9.8f) == E::None);
+    assert(sample(3300, 0, 9.8f) == E::None && !s.tipped);
+
+    assert(s.poke(0));
+    assert(!s.poke(50));
+    s.expire(3499);
+    assert(s.reaction == E::ScreenPoke);
+    s.expire(3500);
+    assert(s.reaction == E::None && !s.poke(4999) && s.poke(5000));
+    assert(s.shake(5200));
+    s.expire(9199);
+    assert(s.reaction == E::HardShake);
+    s.expire(9200);
+    assert(s.reaction == E::None && !s.shake(11199) && s.shake(11200));
+
+    PhysicalInteractionState wrap;
+    const uint32_t first = UINT32_MAX - 1000;
+    assert(wrap.poke(first));
+    wrap.expire(first + 3500);
+    assert(!wrap.poke(first + 4999) && wrap.poke(first + 5000));
+}
+`);
+  const build = spawnSync(compiler, ['-std=c++17', input, '-o', binary], { encoding: 'utf8' });
+  assert.ifError(build.error);
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(binary, [], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr || run.signal);
+});

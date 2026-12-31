@@ -7,6 +7,7 @@ export const WEREWOLF_HUD_MARKER = 'STACKCHAN_WEREWOLF_HUD_PATCHED';
 
 const HEADER_PRIVATE_SNIPPET = `    void CreateIdleMotionModifier();
 
+#define STACKCHAN_HAS_WEREWOLF_HUD 1
     /* ${WEREWOLF_HUD_MARKER} */
     bool werewolf_hud_active_ = false;
     const lv_font_t* hud_text_font_ = nullptr;
@@ -116,6 +117,9 @@ void StackChanAvatarDisplay::SetWerewolfHud(bool active, const std::string& them
                                             int human_seat, const std::string& subtitle)
 {
     DisplayLockGuard lock(this);
+#ifdef STACKCHAN_PHYSICAL_INTERACTION
+    if (active && IsPhysicalEmotion()) StopCustomEmotionVisuals();
+#endif
     werewolf_hud_active_ = active;
     if (!hud_top_bar_ || !hud_speaker_pill_ || !hud_seats_row_ || !hud_subtitle_box_) return;
 

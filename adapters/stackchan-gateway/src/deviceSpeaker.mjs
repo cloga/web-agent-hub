@@ -482,6 +482,7 @@ export async function speakToDevice(
     postState = '',
     preserveEmotion = false,
     skipFeedbackState = false,
+    physicalFeedback = false,
     hardwareCtrl = null,
     gazeCtrl = null,
     lastDiagnostics = null,
@@ -498,14 +499,14 @@ export async function speakToDevice(
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
   const markPerformancePlayback = prepareQueuedPhotoPosePlayback(device, signal);
-
+  const sendTts = (state, text) => !physicalFeedback ? device.conn.sendJson(buildTtsState(state, text))
+    : (state === 'start' || state === 'stop') && device.conn.sendJson({ ...buildTtsState(state), physical_feedback: true });
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
     const body = String(chunk || '').trim();
     if (!body) return '';
     return prefix && !body.startsWith(prefix) ? `${prefix}${body}` : body;
   };
-
   const hasPan = pan !== undefined && pan !== null && Number.isFinite(Number(pan));
   const activeGaze = gazeCtrl || hardwareCtrl?.getGazeController?.() || null;
   let panApplied = false;
@@ -522,16 +523,15 @@ export async function speakToDevice(
   device.audioEpoch = myEpoch;
   markPerformancePlayback?.(myEpoch);
   const isAborted = () => Boolean(signal?.aborted) || Number(device?.audioEpoch || 0) !== myEpoch;
-
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
   // Send tts:start FIRST so firmware enters Speaking + ResetDecoder() before LVGL lock contention.
   device.onReplyPlayback?.(true);
-  device.conn.sendJson(buildTtsState('start'));
+  sendTts('start');
   const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
   const startDelayPromise = startDelay.promise;
   try {
-    device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
-    if (!skipFeedbackState) {
+    if (!physicalFeedback) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spokenEmotion, device)));
+    if (!physicalFeedback && !skipFeedbackState) {
       hardwareCtrl?.setFeedbackState?.(device, spokenEmotion === 'sad' ? 'error' : 'speaking', { emitEmotion: false, skipGaze: panApplied });
     }
   } catch (err) {
@@ -588,7 +588,7 @@ export async function speakToDevice(
           .map(formatSubtitle)
           .filter(Boolean);
         const firstSubtitle = subtitleChunks[0] ?? formatSubtitle(cleanText);
-        device.conn.sendJson(buildTtsState('sentence_start', firstSubtitle));
+        sendTts('sentence_start', firstSubtitle);
         pendingPreAudioEndText = subtitleChunks[subtitleChunks.length - 1] ?? firstSubtitle;
         const totalDurationMs = Array.isArray(preparedPackets) && preparedPackets.length > 0
           ? preparedPackets.length * frameDurationMs
@@ -602,7 +602,7 @@ export async function speakToDevice(
             const chunkText = subtitleChunks[idx];
             const timer = setTimeout(() => {
               if (!isAborted() && device.conn.readyState === 'open') {
-                device.conn.sendJson(buildTtsState('sentence_start', chunkText));
+                sendTts('sentence_start', chunkText);
               }
             }, delayMs);
             timer.unref?.();
@@ -687,7 +687,7 @@ export async function speakToDevice(
               onBeforeFirstPacket: async () => {
                 await startDelayPromise;
                 if (isAborted() || device.conn.readyState !== 'open') return false;
-                device.conn.sendJson(buildTtsState('sentence_start', subtitle));
+                sendTts('sentence_start', subtitle);
                 sentenceStarted = true;
                 return true;
               },
@@ -702,7 +702,7 @@ export async function speakToDevice(
               handledByStream = true;
               sentPackets += streamOut.sentPackets;
               if (sentenceStarted && !isAborted() && device.conn.readyState === 'open') {
-                device.conn.sendJson(buildTtsState('sentence_end', subtitle));
+                sendTts('sentence_end', subtitle);
                 spokenSentences += 1;
               }
             }
@@ -712,12 +712,12 @@ export async function speakToDevice(
             if (!sentenceStarted) {
               await startDelayPromise;
               if (isAborted() || device.conn.readyState !== 'open') break;
-              device.conn.sendJson(buildTtsState('sentence_start', subtitle));
+              sendTts('sentence_start', subtitle);
               sentenceStarted = true;
             }
             recordSpeakTtsFailure(streamErr);
             if (!isAborted() && device.conn.readyState === 'open') {
-              device.conn.sendJson(buildTtsState('sentence_end', subtitle));
+              sendTts('sentence_end', subtitle);
               spokenSentences += 1;
             }
           } finally { chunk.end(); }
@@ -736,7 +736,7 @@ export async function speakToDevice(
         if (i === 0) await startDelayPromise;
         if (isAborted() || device.conn.readyState !== 'open') break;
         fillWindow(i + 1, i + 1 + PREFETCH_AHEAD, i);
-        device.conn.sendJson(buildTtsState('sentence_start', subtitle));
+        sendTts('sentence_start', subtitle);
         if (prepared.error) {
           recordSpeakTtsFailure(prepared.error);
         } else if (prepared.audio?.length > 0) {
@@ -752,7 +752,7 @@ export async function speakToDevice(
           chunk.end();
         } else if (!canSynth) firstSubtitleAt ??= Date.now();
         if (isAborted() || device.conn.readyState !== 'open') break;
-        device.conn.sendJson(buildTtsState('sentence_end', subtitle));
+        sendTts('sentence_end', subtitle);
         spokenSentences += 1;
       }
     }
@@ -771,12 +771,12 @@ export async function speakToDevice(
     clearSubtitleTimers();
     if (!connectedBeforeDrain) hardwareCtrl?.stopPulse?.(device);
     if (connectedBeforeDrain && !isAborted() && device.conn.readyState === 'open') {
-      if (hasPreAudio && spokenSentences > 0) device.conn.sendJson(buildTtsState('sentence_end', pendingPreAudioEndText));
+      if (hasPreAudio && spokenSentences > 0) sendTts('sentence_end', pendingPreAudioEndText);
       // Closing the audio channel ends the farewell in idle; tts:stop would restart the firmware mic.
       if (!device.sleepTransition) {
         if (preserveEmotion) notePhotoPosePlaybackStop(device, signal);
-        device.conn.sendJson(buildTtsState('stop'));
-        if (!preserveEmotion) {
+        sendTts('stop');
+        if (!preserveEmotion && !physicalFeedback) {
           const nextState = postState || (device.listening ? 'listening' : 'idle');
           if (!skipFeedbackState && hardwareCtrl?.setFeedbackState) hardwareCtrl.setFeedbackState(device, nextState, { preservePendingPose: true });
           else device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(nextState === 'listening' ? 'curious' : (nextState === 'thinking' ? 'thinking' : 'neutral'), device)));
