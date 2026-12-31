@@ -72,7 +72,7 @@ const {
   resolveDerivedRoleReasoningEffort,
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
-const { matchHostModel, resolveWorkOrderNodeModel, sanitizeModelId } = require('../lib/modelPolicy');
+const { matchHostModel, resolveTaskModelRouting, resolveWorkOrderNodeModel, sanitizeModelId, summarizeModelRouting } = require('../lib/modelPolicy');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
 const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, isInternalWorkOrder, normalizeContextualOrder } = require('../lib/workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
@@ -1812,7 +1812,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   if (candidateHostIds) {
     if (!effectiveProjectRepo?.repo || continuationOf || (isWriteTask && !['implementation', 'refactor'].includes(taskType))
       || explicitWorkspaceId || Object.keys(workspaceOverrides).length
-      || body.modelOverride || Object.keys(modelOverrides).length) {
+      || Object.keys(modelOverrides).length) {
       return { status: 400, jsonBody: { code: 'INVALID_ROUTING_CANDIDATES',
         error: 'Load routing requires a repo-bound implementation, refactor or restricted execution mode without continuation or host-specific overrides.' } };
     }
@@ -2442,6 +2442,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
 
   // Phase 1: Complete all read-only auth, ACL, workspace, and strict delegation checks
   // BEFORE any deduplication early-return or atomic reservation.
+  const workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
+    requestedEffort: rawWorkOrderEffort, taskType, title, prompt, acceptanceCriteria,
+    boundedPivotCount: Number(continuationRoot?.boundedPivot?.count || 0), isContinuation: Boolean(continuationOf),
+  });
   const resolvedTargets = [];
   for (const hid of targetHostIds) {
     const pInfo = participantInfos.find((p) => p.hostId === hid) || { hostId: hid, displayName: hid, adapterType: 'dsh' };
@@ -2468,12 +2472,21 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       inferredCommit = String(wsCheck.matchedGit.commit).slice(0, 64);
     }
 
+    const rawExplicitModel = resolveWorkOrderNodeModel({ hostId: hid, modelOverride: body.modelOverride, modelOverrides });
+    const explicitNodeModel = (candidateHostIds && rawExplicitModel)
+      ? (matchHostModel(hostRecord, rawExplicitModel, { allowSuffixMatch: true, emptyCatalogPolicy: 'fail_open' }).modelId || '')
+      : rawExplicitModel;
+    const nodeModelRouting = resolveTaskModelRouting({
+      role: 'dispatch_task', reasoningEffort: workOrderReasoningEffort, hostRecord,
+      explicitModel: explicitNodeModel, participantModel: pInfo.model, policy: superMasterPolicy,
+    });
     const nodeSnap = {
       hostId: hid,
       displayName: pInfo.displayName || hid,
       adapterType: pInfo.adapterType || 'dsh',
       machine: pInfo.machine || '',
-      model: resolveWorkOrderNodeModel({ hostId: hid, modelOverride: body.modelOverride, modelOverrides, participantModel: pInfo.model }),
+      model: nodeModelRouting.model,
+      modelRouting: summarizeModelRouting(nodeModelRouting),
       rolePrompt: pInfo.rolePrompt || '',
       workspaceId: wsCheck.workspaceId,
       workspaceTitle: wsCheck.workspaceTitle,
@@ -2616,7 +2629,6 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
   let workOrder;
   let summary;
   let noticeMessage = null;
-  let workOrderReasoningEffort = '';
   let allImmediatelyTerminal = false;
   let isSuperMasterWorkOrder = false;
   let executorReservation;
@@ -2791,15 +2803,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     plannedDispatches.push({ hostId: hid, nodeSnap, execSessionId: execSession.sessionId, turnId });
   }
 
-  workOrderReasoningEffort = resolveDerivedRoleReasoningEffort('dispatch_task', {
-    requestedEffort: rawWorkOrderEffort,
-    taskType,
-    title,
-    prompt,
-    acceptanceCriteria,
-    boundedPivotCount: Number(continuationRoot?.boundedPivot?.count || 0),
-    isContinuation: Boolean(continuationOf),
-  });
+  const primaryModelRouting = targetHostIds.length === 1 ? snapshotNodes[targetHostIds[0]]?.modelRouting : undefined;
   const configSnapshot = {
     executionMode,
     taskType,
@@ -2807,6 +2811,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     ...deliveryFields(nowIso),
     dispatchSource,
     reasoningEffort: workOrderReasoningEffort,
+    ...(primaryModelRouting ? { modelRouting: primaryModelRouting } : {}),
     explicitApproval: body.explicitApproval === true,
     detectedHighRiskActions,
     projectRepo: effectiveProjectRepo ? { ...effectiveProjectRepo } : null,
@@ -4799,11 +4804,12 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const chosenHostId = chosen.hostId;
     const execSessionId = `exec_${crypto.randomUUID().slice(0, 12)}`;
     const turnId = `t_wo_${workOrderId}_${chosenHostId}`.slice(0, 80);
+    const dequeuePolicy = smOrder ? (checked?.policy || await loadSuperMasterPolicy(store, member)) : null;
     const verification = smOrder ? explainVerificationStrategy({
       isSuperMasterWorkOrder: true, taskType, title: wo.title, prompt: wo.prompt, executionMode: execMode, targetHosts: [chosen.host],
       deliveryContract: wo.configSnapshot?.deliveryContract,
       projectRepo: targetRepo?.repo,
-      parallelVerification: (checked?.policy || await loadSuperMasterPolicy(store, member)).parallelVerification !== false,
+      parallelVerification: dequeuePolicy.parallelVerification !== false,
     }) : {};
     const reasoningEffort = smOrder ? resolveDerivedRoleReasoningEffort('dispatch_task', {
       requestedEffort: spec.reasoningEffort, taskType, title: wo.title, prompt: wo.prompt,
@@ -4823,9 +4829,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       if (!access.ok) return { changed: false, state: `continuation_${access.reason}` };
       continuationSource = access.sourceOrder;
     }
-    const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
-    const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
-      && matchHostModel(chosen.host, spec.modelOverride, { emptyCatalogPolicy: 'fail_closed' }).matched);
+    const preferredAdapter = preferredHostId ? (maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType) : '';
+    const candidateOverride = (!preferredHostId && spec.modelOverride) ? matchHostModel(chosen.host, spec.modelOverride, { allowSuffixMatch: true, emptyCatalogPolicy: 'fail_open' }) : null;
+    const explicitDequeueModel = !preferredHostId
+      ? (candidateOverride?.matched ? candidateOverride.modelId : '')
+      : ((!rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType && matchHostModel(chosen.host, spec.modelOverride, { emptyCatalogPolicy: 'fail_closed' }).matched)) ? spec.modelOverride : '');
 
     await store.createSession({
       sessionId: execSessionId,
@@ -4844,12 +4852,17 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     });
     createdExecSessionId = execSessionId;
 
+    const dequeueModelRouting = resolveTaskModelRouting({
+      role: 'dispatch_task', reasoningEffort, hostRecord: chosen.host,
+      explicitModel: explicitDequeueModel, participantModel: roomSession?.participantConfigs?.[chosenHostId]?.model || '', policy: dequeuePolicy,
+    });
     const nodeSnap = {
       hostId: chosenHostId,
       displayName: chosen.host.displayName || chosenHostId,
       adapterType: chosen.host.adapterType || 'copilot-cli',
       machine: chosen.host.machine || '',
-      model: (keepModel && sanitizeModelId(spec.modelOverride, { rejectAuto: true })) || sanitizeModelId(roomSession?.participantConfigs?.[chosenHostId]?.model, { rejectAuto: true }) || '',
+      model: dequeueModelRouting.model,
+      modelRouting: summarizeModelRouting(dequeueModelRouting),
       workspaceId: wsId,
       workspaceTitle: wsTitle,
       workspacePath: wsPath,
@@ -4892,6 +4905,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
           ...(smOrder ? { ...verification, reasoningEffort } : {}),
           configSnapshot: {
             ...(latest.configSnapshot || {}),
+            modelRouting: nodeSnap.modelRouting,
             nodes: { [chosenHostId]: nodeSnap },
             dequeueRouting: {
               preferredHostId, chosenHostId, rerouted, chosenWorkspaceId: wsId, evaluatedAt: nowIso,

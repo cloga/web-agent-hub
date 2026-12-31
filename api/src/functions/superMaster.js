@@ -21,7 +21,7 @@ const {
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { maybeSpillA2aReplyBody } = require('../lib/a2aPayload');
-const { extractHostModelIds } = require('../lib/modelPolicy');
+const { extractHostModelIds, resolveTaskModelRouting, summarizeModelRouting } = require('../lib/modelPolicy');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
 const {
@@ -1846,9 +1846,11 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
     question: validated.question,
     purpose: safePurpose,
   });
+  const askPolicy = typeof store.getSuperMasterPolicy === 'function' ? await store.getSuperMasterPolicy(member.memberId).catch(() => null) : null;
   const deadlineAt = new Date(deadline).toISOString();
   const prompt = buildSuperMasterAskPrompt({ ...validated, purpose: safePurpose });
   const dispatches = new Map(toDispatch.map((target) => {
+    const askModel = resolveTaskModelRouting({ role: 'ask_agents', reasoningEffort: resolvedAskEffort, hostRecord: hbMap.get(target.hostId) || null, policy: askPolicy });
     const payload = {
       runId,
       superMasterSessionId: smSession.sessionId,
@@ -1862,6 +1864,7 @@ async function handleSuperMasterAsk(request, context = console, requireBounded =
       ...(waitMode ? { boundedAsk: true, answerReceiptTelemetry: true } : {}),
       ...(waitMode && !target.attempt ? { askLifecycleAcks: true } : {}),
       reasoningEffort: resolvedAskEffort,
+      ...(askModel.model ? { model: askModel.model } : {}), ...(askModel.model ? { modelRouting: summarizeModelRouting(askModel) } : {}),
       ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
       ...(target.workspacePath ? { workspacePath: target.workspacePath } : {}),
       ...(target.projectRepo ? { projectRepo: target.projectRepo } : {}),
@@ -2397,14 +2400,17 @@ async function handleSuperMasterPolicyPut(request) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
   const packs = body?.capabilityPacks;
+  const existingPolicy = (body && typeof body === 'object' && !Array.isArray(body) && body.modelRoutingMode === undefined && typeof store.getSuperMasterPolicy === 'function')
+    ? await store.getSuperMasterPolicy(caller.member.memberId).catch(() => null) : null;
+  const basePolicyInput = existingPolicy?.modelRoutingMode && body && typeof body === 'object' && !Array.isArray(body) ? { ...body, modelRoutingMode: existingPolicy.modelRoutingMode } : body;
   const policyInput = Array.isArray(packs) && packs.length <= MAX_CAPABILITY_PACKS ? {
-    ...body,
+    ...basePolicyInput,
     capabilityPacks: packs.map((pack) => {
       if (!pack || typeof pack !== 'object' || Array.isArray(pack)) return pack;
       const { repo, url, ...settings } = pack;
       return { ...settings, repo: normalizeRepo(repo || url) };
     }),
-  } : body;
+  } : basePolicyInput;
   const validated = validateSuperMasterPolicyInput(policyInput);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };

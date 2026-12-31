@@ -446,6 +446,7 @@ function createSuperMasterVerificationHandlers({
         const { reasoningEffort, reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isTriage: true });
         return {
           member: toPublicMember(member),
+          policy,
           superMasterSystemPrompt: order.projectId
             ? buildProjectOrchestrationPrompt(policy)
             : buildSuperMasterSystemPrompt(policy),

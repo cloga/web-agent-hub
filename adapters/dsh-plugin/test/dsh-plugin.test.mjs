@@ -7499,5 +7499,40 @@ test('issue-1461: DSH reports defaultModel via readDshDefaultModel and maps lite
   await runner.dispose();
 });
 
+test('issue-1462: WebAgentHubBridge forwards payload.model on super_master.ask turns to runner.runTurn', async () => {
+  const { WebAgentHubBridge } = await import('../../shared/bridge.mjs');
+  const seen = [];
+  const bridge = new WebAgentHubBridge({
+    hubUrl: 'https://hub.example',
+    hostId: 'host-ask-1462',
+    hostToken: 'tok',
+    adapterType: 'dsh',
+    runner: {
+      runTurn: async (ctx) => {
+        seen.push({ model: ctx.model, reasoningEffort: ctx.reasoningEffort, isSuperMasterAsk: ctx.isSuperMasterAsk });
+        return { text: 'ok', effectiveModel: ctx.model || 'default' };
+      },
+    },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  await bridge._handleSuperMasterAsk({
+    type: 'super_master.ask',
+    payload: {
+      runId: 'smr_1462_1',
+      superMasterSessionId: 'sm_1',
+      question: '在线吗？',
+      prompt: '在线吗？',
+      reasoningEffort: 'low',
+      model: 'google/gemini-4-neon',
+      timeoutMs: 10000,
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].model, 'google/gemini-4-neon');
+  assert.equal(seen[0].reasoningEffort, 'low');
+  assert.equal(seen[0].isSuperMasterAsk, true);
+});
+
 
 

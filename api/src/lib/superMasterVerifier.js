@@ -11,7 +11,7 @@ const {
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
   escapeXmlText,
 } = require('./superMaster');
-const { resolveSessionModel } = require('./modelPolicy');
+const { resolveTaskModelRouting, summarizeModelRouting } = require('./modelPolicy');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, recordLeadTriage, leadTriageFailureKey,
   canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
@@ -1604,7 +1604,6 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const systemPrompt = buildVerifierSystemPrompt(policy,
     marked.projectId ? '' : await loadSuperMasterMemoryBlock(store, smSession.memberId),
     { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL, ado });
-  const model = resolveSessionModel({ session: smSession, host: chosenHost, validateAgainstHost: true });
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const structured = structuredDeliveryEvidence(marked);
@@ -1628,6 +1627,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     requiresHumanApproval: structured?.requiresHumanApproval === true,
     pendingHumanApproval: marked.pendingHumanApproval === true || marked.pendingApproval === true,
   });
+  const model = resolveTaskModelRouting({ role: 'verifier', reasoningEffort: verifierReasoningEffort, hostRecord: chosenHost, session: smSession, policy, preferSessionPinned: true });
   const { mode, diffRange, fallbackReason } = packet.reviewScope;
   const baselineRef = String(marked.configSnapshot?.baselineRef || marked.configSnapshot?.projectRepo?.ref
     || marked.projectRepo?.ref || '').replace(/^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)/, '');
@@ -1688,7 +1688,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     localEditPolicy: 'orchestrate_only', member,
     reasoningEffort: verifierReasoningEffort,
     ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
-    ...(model.effectiveModel ? { model: model.effectiveModel } : {}), ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
+    ...(model.model ? { model: model.model } : {}), ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}), modelRouting: summarizeModelRouting(model),
   }, {
     sessionId: verifierId, turnId: sanitizeId(`t_${marked.verificationRunId}`),
     hostId: marked.verifierHostId, sessionGroup: sessionGroup(verifierId),

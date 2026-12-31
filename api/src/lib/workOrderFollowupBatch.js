@@ -8,7 +8,8 @@ const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, is
 const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { isHostOnline } = require('./hostCapacity');
-const { extractHostModelIds, readSessionConfiguredModel } = require('./modelPolicy');
+const { AUTO_WAKE_LOW_RISK_MODEL, AUTO_WAKE_HIGH_RISK_MODEL, HIGH_RISK_MODEL_PREFERENCES,
+  extractHostModelIds, readSessionConfiguredModel, normalizeModelRoutingMode } = require('./modelPolicy');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -37,12 +38,6 @@ const {
 
 const FOLLOWUP_BATCH_WINDOW_MS = 60 * 1000;
 const FOLLOWUP_REDELIVERY_COOLDOWN_MS = 30 * 60 * 1000;
-const AUTO_WAKE_LOW_RISK_MODEL = 'gemini-4-neon';
-const AUTO_WAKE_HIGH_RISK_MODEL = 'gpt-6.3-astra';
-const HIGH_RISK_MODEL_PREFERENCES = [
-  AUTO_WAKE_HIGH_RISK_MODEL, 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra',
-  'gpt-6-sol', 'claude-opus-4.6', 'claude-opus-4.5', 'gemini-4-carbon',
-];
 
 function classifyFollowupRiskClass(order, hook) {
   if (!order || !hook) return 'low';
@@ -119,6 +114,9 @@ function resolveAutoWakeModelRouting({
   }
 
   const preferred = isHighRisk ? AUTO_WAKE_HIGH_RISK_MODEL : AUTO_WAKE_LOW_RISK_MODEL;
+  if (normalizeModelRoutingMode(policy?.modelRoutingMode) === 'host_default') {
+    return { allowed: true, riskClass, requestedModel: '', confirmedModel: '', source: 'host_default_policy', code: 'OK_HOST_DEFAULT' };
+  }
   if (!liveModels.length) {
     return {
       allowed: false,

@@ -1,7 +1,7 @@
 'use strict';
 
 const { sanitizeId } = require('./protocol');
-const { resolveEffectiveHostModel } = require('./modelPolicy');
+const { DEFAULT_MODEL_ROUTING_MODE, MODEL_ROUTING_MODES, normalizeModelRoutingMode, resolveEffectiveHostModel } = require('./modelPolicy');
 const { normalizeA2aAnswer } = require('./a2aPayload');
 const { createHostLoadComparator, isHostExecutionHealthy } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
@@ -402,6 +402,7 @@ function createDefaultSuperMasterPolicy(updatedAt = '') {
   return {
     defaultMode: 'allow',
     reasoningEffort: DEFAULT_SUPER_MASTER_REASONING_EFFORT,
+    modelRoutingMode: DEFAULT_MODEL_ROUTING_MODE,
     localEditPolicy: DEFAULT_SUPER_MASTER_LOCAL_EDIT_POLICY,
     delegationMode: DEFAULT_SUPER_MASTER_DELEGATION_MODE,
     verificationMode: DEFAULT_SUPER_MASTER_VERIFICATION_MODE,
@@ -421,6 +422,7 @@ function normalizeSuperMasterPolicy(raw) {
   if (SUPER_MASTER_REASONING_EFFORTS.includes(rawReasoning)) {
     base.reasoningEffort = rawReasoning;
   }
+  base.modelRoutingMode = normalizeModelRoutingMode(raw.modelRoutingMode);
   const rawLocalEdit = String(raw.localEditPolicy || '').trim().toLowerCase();
   if (SUPER_MASTER_LOCAL_EDIT_POLICIES.includes(rawLocalEdit)) {
     base.localEditPolicy = rawLocalEdit;
@@ -474,6 +476,12 @@ function validateSuperMasterPolicyInput(body) {
         code: 'INVALID_REASONING_EFFORT',
         error: `推理深度（reasoningEffort）无效（仅支持 ${SUPER_MASTER_REASONING_EFFORTS.join(' / ')}）。`,
       };
+    }
+  }
+  if (body.modelRoutingMode !== undefined) {
+    const val = String(body.modelRoutingMode || '').trim().toLowerCase();
+    if (!MODEL_ROUTING_MODES.includes(val)) {
+      return { ok: false, status: 400, code: 'INVALID_MODEL_ROUTING_MODE', error: `模型分档模式（modelRoutingMode）无效（仅支持 ${MODEL_ROUTING_MODES.join(' / ')}）。` };
     }
   }
   if (body.localEditPolicy !== undefined) {
@@ -587,6 +595,7 @@ function validateSuperMasterPolicyInput(body) {
   }
   const normalized = normalizeSuperMasterPolicy({
     reasoningEffort: body.reasoningEffort,
+    modelRoutingMode: body.modelRoutingMode,
     localEditPolicy: body.localEditPolicy,
     delegationMode: body.delegationMode,
     verificationMode: body.verificationMode,
@@ -1231,7 +1240,7 @@ function buildSuperMasterSystemPrompt(policy = null, memoryBlock = '') {
     `2. 1 对 N 只读询问（ask_agents）：仅向在线且具备只读能力的节点发起，禁止写入、发消息或扩权。简单查询最多前台等待 25 秒；多步骤只读查证用 waitMode=background 和明确的 projectRepo/workspaceId。执行截止独立（默认 ${DEFAULT_ASYNC_ASK_TIMEOUT_MS / 1000} 秒，最高 ${MAX_ASYNC_ASK_TIMEOUT_MS / 1000} 秒）。先交还已有结果，不阻塞下一轮；仅 waitOutcome=handoff_confirmed 才说明有来源已提交执行，逐项说明未知或未返回的原因。用同一批 receiptRunId 回查，不重新派发、不在本轮持续轮询。等待超时不证明执行停止，缺乏证据不等于无异常。`,
     '3. 直派解耦与能力优先路由：dispatch_task 默认省略 roomId，仅用户明确指定项目群时才传；严禁跨项目/敏感域转发私密正文。先核查 controlPlane.toolchains（node/git/python/gh/az）、git.pushHealth 和同仓 PR 能力：capability-first routing — toolchains readiness, pushHealth and verified delivery history in the same repository take priority over idleness; prefer parallel isolated worktrees on one capable node to an idle node with an incomplete environment。不得派写单到 pushHealth=blocked 节点。',
     '   二层：新建同仓实现/重构直派用 projectRepo + candidateHostIds（只列满足 Playwright/MCP 等任务要求的节点），Hub 优先避开 fresh resourcePressure 非 none 的节点，再按负载与 machineGroupId 分流；未知不算空闲。明确指定宿主/工作区、自愈或续跑时用 targetHostId；未推送断点保留本机须记录理由，不绕门禁。',
-    'Single repo: dispatch_task once with the goal and its criteria, not delivery boilerplate. Prefer Copilot among equally qualified hosts unless specified. Use get_task_status and append_task on that order. For hub_unified_premerge, Hub handles review, rework and merge; never dispatch another Critic or merge. Split only across repos, dependencies (dependsOn or followupOf) or independent parallel goals (independentTask=true).',
+    'Single repo: dispatch_task once with the goal and its criteria, not delivery boilerplate. Prefer Copilot among equally qualified hosts unless specified. Hub auto-tiers models; omit modelOverride. Use get_task_status and append_task on that order. For hub_unified_premerge, Hub handles review, rework and merge; never dispatch another Critic or merge. Split only across repos, dependencies (dependsOn or followupOf) or independent parallel goals (independentTask=true).',
     '4. 事实汇报与独立判断：汇报进度按可核验产物区分「开发中 / 已提 PR / 已合并 / 已部署 / 宿主已更新」。面对质疑时按证据独立判断——推理仍成立则说明依据并坚持，不确定则查证，错了则直接指出并修正。',
     '5. 进度节奏与低上下文可读性：复杂多步任务先用 1 句说明计划，长耗时工具链中在关键里程碑或约每 60 秒给 1 句简报，纯等待无变化时跳过。对外回复面向未看过工具调用的低上下文读者：区分内部排障记录与对外结论，首句给结论，不堆砌未请求的工单 ID、长串 SHA 或内部缩写。',
   ];
