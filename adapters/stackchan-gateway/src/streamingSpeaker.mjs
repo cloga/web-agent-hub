@@ -665,15 +665,18 @@ export async function runStreamingTurnReply({
     onBeforeFirstSpeech: ensureBeforeFirstSpeech,
     logger,
   });
+  const activityLease = typeof hubClient.createTurnLease === 'function' ? hubClient.createTurnLease() : null;
   const deltaSub = typeof hubClient.subscribeTurnDeltas === 'function'
     ? await hubClient.subscribeTurnDeltas(sessionId, turnId, {
       onDelta: (ev) => {
-        if (firstRawDeltaAt === null && typeof ev?.delta === 'string' && ev.delta.trim().length > 0) {
-          firstRawDeltaAt = Date.now();
+        if (typeof ev?.delta === 'string' && ev.delta.trim().length > 0) {
+          if (firstRawDeltaAt === null) firstRawDeltaAt = Date.now();
+          activityLease?.touch('delta');
         }
         streamingSpeaker.pushDelta(ev);
       },
       onTool: (ev) => {
+        activityLease?.touch('tool');
         if (!signal?.aborted && isRealToolExecutionEvent(ev)) {
           const tc = finiteNonNeg(ev?.totalCount);
           if (tc !== null) observedToolCount = Math.max(observedToolCount, tc);
@@ -682,17 +685,23 @@ export async function runStreamingTurnReply({
         }
         streamingSpeaker.notifyTool(ev);
       },
+      onActivity: () => {
+        activityLease?.touch('state');
+      },
       signal,
     })
     : null;
   let reply;
   try {
-    reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal, wakeSource: deltaSub });
+    reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal, wakeSource: deltaSub, ...(activityLease ? { activityLease } : {}) });
   } catch (err) {
     await streamingSpeaker.abort();
     throw err;
   } finally {
     deltaSub?.close?.();
+  }
+  if (reply?.status === 'timeout') {
+    logger?.warn?.(`[stackchan-gateway] Turn reply timed out (reason=${reply.timeoutReason || 'timeout'}, extensions=${reply.leaseExtensions ?? 0}, elapsedMs=${reply.elapsedMs ?? (Date.now() - agentDispatchAt)})`);
   }
   const replyReadyAt = Date.now();
   const msg = reply?.message || null;

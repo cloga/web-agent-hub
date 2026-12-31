@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStackChanGateway } from './gateway.mjs';
 import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
-import { createHubClient } from './hubClient.mjs';
+import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
@@ -256,6 +256,11 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     azureSpeechLanguage: env.AZURE_SPEECH_LANGUAGE || 'zh-CN',
     hubUrl,
     hubAuthHeader: env.HUB_AUTH_HEADER || '',
+    ...resolveTurnLeaseConfig({
+      turnTimeoutMs: env.STACKCHAN_TURN_TIMEOUT_MS,
+      turnMaxTimeoutMs: env.STACKCHAN_TURN_MAX_TIMEOUT_MS,
+      turnLeaseExtendMs: env.STACKCHAN_TURN_LEASE_EXTEND_MS,
+    }),
     hubHostToken: env.HUB_HOST_TOKEN || '',
   };
 }
@@ -297,6 +302,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     hubUrl: config.hubUrl,
     authHeader: config.hubAuthHeader,
     hostToken: config.hubHostToken,
+    turnTimeoutMs: config.baseTimeoutMs,
+    turnMaxTimeoutMs: config.maxTimeoutMs,
+    turnLeaseExtendMs: config.leaseExtendMs,
     persistentPubSub: true,
   });
 

@@ -1,5 +1,95 @@
 import { createHubPubSubClient } from './hubPubSub.mjs';
 
+export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
+export const DEFAULT_TURN_MAX_TIMEOUT_MS = 240_000;
+export const DEFAULT_TURN_LEASE_EXTEND_MS = 60_000;
+
+export function resolveTurnLeaseConfig({
+  turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  turnMaxTimeoutMs = DEFAULT_TURN_MAX_TIMEOUT_MS,
+  turnLeaseExtendMs = DEFAULT_TURN_LEASE_EXTEND_MS,
+} = {}) {
+  const parseDuration = (raw, fallback, min, max) => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  const baseTimeoutMs = parseDuration(turnTimeoutMs, DEFAULT_TURN_TIMEOUT_MS, 10, 600_000);
+  const rawMax = turnMaxTimeoutMs === undefined || turnMaxTimeoutMs === null || turnMaxTimeoutMs === ''
+    ? Math.max(DEFAULT_TURN_MAX_TIMEOUT_MS, baseTimeoutMs)
+    : parseDuration(turnMaxTimeoutMs, Math.max(DEFAULT_TURN_MAX_TIMEOUT_MS, baseTimeoutMs), 10, 600_000);
+  const maxTimeoutMs = Math.max(baseTimeoutMs, rawMax);
+  const leaseExtendMs = parseDuration(turnLeaseExtendMs, DEFAULT_TURN_LEASE_EXTEND_MS, 10, maxTimeoutMs);
+  return { baseTimeoutMs, maxTimeoutMs, leaseExtendMs };
+}
+
+export function createTurnActivityLease({
+  baseTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  maxTimeoutMs = DEFAULT_TURN_MAX_TIMEOUT_MS,
+  leaseExtendMs = DEFAULT_TURN_LEASE_EXTEND_MS,
+  nowImpl = Date.now,
+} = {}) {
+  const cfg = resolveTurnLeaseConfig({
+    turnTimeoutMs: baseTimeoutMs,
+    turnMaxTimeoutMs: maxTimeoutMs,
+    turnLeaseExtendMs: leaseExtendMs,
+  });
+  const startedAt = nowImpl();
+  const hardDeadline = startedAt + cfg.maxTimeoutMs;
+  let leaseDeadline = Math.min(hardDeadline, startedAt + cfg.baseTimeoutMs);
+  let extensions = 0;
+  let lastActivityAt = startedAt;
+  let lastActivityKind = 'start';
+
+  const touch = (kind = 'progress') => {
+    const now = nowImpl();
+    const prevDeadline = leaseDeadline;
+    const candidate = Math.min(hardDeadline, now + cfg.leaseExtendMs);
+    const extended = candidate > leaseDeadline;
+    if (extended) {
+      leaseDeadline = candidate;
+      extensions += 1;
+    }
+    lastActivityAt = now;
+    lastActivityKind = String(kind || 'progress').slice(0, 40);
+    return { extended, leaseDeadline, prevDeadline, hardDeadline, extensions };
+  };
+
+  const remainingMs = (now = nowImpl()) => Math.max(0, Math.min(leaseDeadline, hardDeadline) - now);
+  const isExpired = (now = nowImpl()) => remainingMs(now) <= 0;
+  const getTimeoutReason = (now = nowImpl()) => (now >= hardDeadline ? 'hard_cap' : 'inactivity_lease');
+  const getSnapshot = (now = nowImpl()) => ({
+    elapsedMs: Math.max(0, now - startedAt),
+    extensions,
+    lastActivityAt,
+    lastActivityKind,
+    remainingMs: remainingMs(now),
+    leaseDeadline,
+    hardDeadline,
+    ...cfg,
+  });
+
+  return { touch, remainingMs, isExpired, getTimeoutReason, getSnapshot };
+}
+
+function getStreamingProgressSignature(messages, turnId) {
+  if (!Array.isArray(messages) || !turnId) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') continue;
+    const msgTurnId = msg.turnId || msg.meta?.turnId || '';
+    if (msgTurnId !== turnId) continue;
+    const status = String(msg.status || '').toLowerCase();
+    if (status === 'streaming' || status === 'pending' || status === 'running' || msg.streaming === true) {
+      const len = String(msg.content || '').length;
+      const toolCount = Array.isArray(msg.toolEvents) ? msg.toolEvents.length : Number(msg.toolCallCount || 0);
+      return `${status}:${len}:${toolCount}:${msg.updatedAt || ''}`;
+    }
+  }
+  return '';
+}
+
 function sleepWithSignal(ms, signal, wakeSource = null) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
@@ -74,12 +164,15 @@ export function createHubClient({
   WebSocketImpl = globalThis.WebSocket,
   timeoutMs = 15_000,
   pollIntervalMs = 250,
-  turnTimeoutMs = 120_000,
+  turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  turnMaxTimeoutMs = DEFAULT_TURN_MAX_TIMEOUT_MS,
+  turnLeaseExtendMs = DEFAULT_TURN_LEASE_EXTEND_MS,
   persistentPubSub = false,
   nowImpl = Date.now,
 } = {}) {
   const base = String(hubUrl || '').trim().replace(/\/+$/, '');
   const configured = Boolean(base);
+  const defaultLeaseConfig = resolveTurnLeaseConfig({ turnTimeoutMs, turnMaxTimeoutMs, turnLeaseExtendMs });
 
   function buildHeaders(extra = {}) {
     const headers = { Accept: 'application/json', ...extra };
@@ -226,19 +319,46 @@ export function createHubClient({
     return messages;
   }
 
+  function createTurnLease({
+    timeoutMs: waitTimeout,
+    maxTimeoutMs: waitMaxTimeout,
+    leaseExtendMs: waitExtend,
+  } = {}) {
+    const hasCustomBase = waitTimeout !== undefined && waitTimeout !== null;
+    const baseMs = hasCustomBase ? waitTimeout : defaultLeaseConfig.baseTimeoutMs;
+    const maxMs = waitMaxTimeout !== undefined && waitMaxTimeout !== null
+      ? waitMaxTimeout
+      : (hasCustomBase ? baseMs : defaultLeaseConfig.maxTimeoutMs);
+    const extendMs = waitExtend !== undefined && waitExtend !== null
+      ? waitExtend
+      : defaultLeaseConfig.leaseExtendMs;
+    return createTurnActivityLease({
+      baseTimeoutMs: baseMs,
+      maxTimeoutMs: maxMs,
+      leaseExtendMs: extendMs,
+      nowImpl,
+    });
+  }
+
   async function waitForTurnReply(
     sessionId,
     turnId,
     {
       onPoll,
-      timeoutMs: waitTimeout = turnTimeoutMs,
+      timeoutMs: waitTimeout,
+      maxTimeoutMs: waitMaxTimeout,
+      leaseExtendMs: waitExtend,
+      activityLease = null,
       pollIntervalMs: interval = pollIntervalMs,
       connectedPollIntervalMs = 2500,
       wakeSource = null,
       signal,
     } = {},
   ) {
-    const deadline = Date.now() + Math.max(0, Number(waitTimeout) || 0);
+    const lease = activityLease && typeof activityLease.remainingMs === 'function'
+      ? activityLease
+      : createTurnLease({ timeoutMs: waitTimeout, maxTimeoutMs: waitMaxTimeout, leaseExtendMs: waitExtend });
+    let lastPollSig = '';
 
     while (true) {
       if (signal?.aborted) {
@@ -265,9 +385,23 @@ export function createHubClient({
         return { ...terminal, rolloverRecommendation: snapshot.rolloverRecommendation };
       }
 
-      const remaining = deadline - Date.now();
+      const pollSig = getStreamingProgressSignature(snapshot.messages, turnId);
+      if (pollSig && pollSig !== lastPollSig) {
+        if (lastPollSig) lease.touch('poll_progress');
+        lastPollSig = pollSig;
+      }
+
+      const remaining = lease.remainingMs();
       if (remaining <= 0) {
-        return { status: 'timeout', content: '', message: null };
+        const snap = lease.getSnapshot();
+        return {
+          status: 'timeout',
+          content: '',
+          message: null,
+          timeoutReason: lease.getTimeoutReason(),
+          leaseExtensions: snap.extensions,
+          elapsedMs: snap.elapsedMs,
+        };
       }
 
       const seqAfter = typeof wakeSource?.getWakeSeq === 'function' ? wakeSource.getWakeSeq() : 0;
@@ -457,6 +591,7 @@ export function createHubClient({
     sendTurn,
     stopTurn,
     listMessages,
+    createTurnLease,
     waitForTurnReply,
     analyzeVision,
     subscribeTurnDeltas: pubSub.subscribeTurnDeltas,
