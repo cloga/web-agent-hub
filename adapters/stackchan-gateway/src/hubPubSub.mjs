@@ -1,7 +1,7 @@
 const PUBSUB_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const PUBSUB_DEFAULT_TTL_MS = 55 * 60 * 1000;
 
-function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onTerminalHint, triggerWake }) {
+function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onActivity, onTerminalHint, triggerWake }) {
   if (!env || typeof env !== 'object') return;
   if (env.sessionId && env.sessionId !== safeId) return;
   const payload = env.payload && typeof env.payload === 'object' ? env.payload : {};
@@ -66,6 +66,8 @@ function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onTermin
     if (payload.active === false || ['completed', 'done', 'failed', 'error', 'aborted'].includes(stateStr)) {
       try { onTerminalHint?.({ type: 'turn.state', turnId: env.turnId || '' }); } catch { /* ignore */ }
       triggerWake('turn.state');
+    } else if (payload.active === true || ['running', 'streaming', 'thinking'].includes(stateStr)) {
+      try { onActivity?.({ type: 'turn.state', state: stateStr || 'active', turnId: env.turnId || '' }); } catch { /* ignore */ }
     }
   }
 }
@@ -292,7 +294,7 @@ export function createHubPubSubClient({
     return ready === 'one_shot' ? 'one_shot' : null;
   }
 
-  async function subscribeOneShot(safeId, turnId, { onDelta, onTool, onTerminalHint, signal }) {
+  async function subscribeOneShot(safeId, turnId, { onDelta, onTool, onActivity, onTerminalHint, signal }) {
     const noop = { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} };
     let neg;
     try {
@@ -368,7 +370,7 @@ export function createHubPubSubClient({
         if (closed) return;
         const env = parsePubSubMessageEnvelope(parsePubSubFrame(event));
         if (!env) return;
-        dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onTerminalHint, triggerWake });
+        dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onActivity, onTerminalHint, triggerWake });
       },
       close: handleCloseOrError,
       error: handleCloseOrError,
@@ -407,9 +409,9 @@ export function createHubPubSubClient({
     }
   }
 
-  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, onTool, onTerminalHint, signal } = {}) {
+  async function subscribeTurnDeltas(sessionId, turnId, { onDelta, onTool, onActivity, onTerminalHint, signal } = {}) {
     const noop = { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} };
-    if (!base || typeof WebSocketImpl !== 'function' || (typeof onDelta !== 'function' && typeof onTool !== 'function' && typeof onTerminalHint !== 'function') || signal?.aborted || shutdownController.signal.aborted) {
+    if (!base || typeof WebSocketImpl !== 'function' || (typeof onDelta !== 'function' && typeof onTool !== 'function' && typeof onActivity !== 'function' && typeof onTerminalHint !== 'function') || signal?.aborted || shutdownController.signal.aborted) {
       return noop;
     }
     let safeId;
@@ -419,13 +421,13 @@ export function createHubPubSubClient({
       return noop;
     }
     if (!persistentPubSub) {
-      return subscribeOneShot(safeId, turnId, { onDelta, onTool, onTerminalHint, signal });
+      return subscribeOneShot(safeId, turnId, { onDelta, onTool, onActivity, onTerminalHint, signal });
     }
 
     const conn = await ensurePersistentConn(safeId, signal);
     if (!conn || signal?.aborted) return noop;
     if (conn === 'one_shot') {
-      return subscribeOneShot(safeId, turnId, { onDelta, onTool, onTerminalHint, signal });
+      return subscribeOneShot(safeId, turnId, { onDelta, onTool, onActivity, onTerminalHint, signal });
     }
     if (conn.closed) return noop;
 
@@ -459,6 +461,7 @@ export function createHubPubSubClient({
       turnId,
       onDelta,
       onTool,
+      onActivity,
       onTerminalHint,
       triggerWake,
       onDisconnect: () => detach(true),
