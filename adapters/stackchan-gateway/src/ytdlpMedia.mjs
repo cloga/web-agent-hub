@@ -211,11 +211,18 @@ export function createYtdlpMediaClient({
     if (!validated.ok) {
       return { ok: false, error: validated.error };
     }
+    const rawTarget = String(target || '').toLowerCase();
+    const sourcePlatform = rawTarget.startsWith('bilisearch') || rawTarget.includes('bilibili.com') || rawTarget.includes('b23.tv')
+      ? 'bilibili'
+      : (rawTarget.startsWith('ytsearch') || rawTarget.includes('youtube.com') || rawTarget.includes('youtu.be') ? 'youtube' : 'ytdlp');
     return {
       ok: true,
       track: {
         kind: 'url',
         source: 'ytdlp',
+        sourcePlatform,
+        title: parsed.title,
+        artists: parsed.uploader || '',
         name: parsed.name,
         input: validated.url,
         urlExpiresAtMs: nowImpl() + urlTtlMs,

@@ -359,6 +359,7 @@ export function createGatewayDeviceSession({
   });
   const musicPlayer = options.musicPlayer || createMusicPlayer({
     musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, ytdlpMedia, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
+    onStateChange: (musicState) => { stage.updateMusic?.(musicState); },
     ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
@@ -384,7 +385,7 @@ export function createGatewayDeviceSession({
       if (werewolf.isActive()) werewolf.interruptNarration();
       acquireDialogFocus(device);
     }
-    playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
+    playback.stop(device); device._musicPlayToken = null; stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
     device.listening = false; device.suppressAutoListenUntil = 0; device.powerTransitionUntil = 0;
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     playback.interrupt(device, onsetAt);
@@ -562,6 +563,8 @@ export function createGatewayDeviceSession({
           else if (typeof payload?.enabled === 'boolean') stageControl({ action: payload.enabled ? 'camera_on' : 'camera_off' });
         } else if (msg?.type === 'stage.homework_control' && payload?.action) {
           void homework.controlHomework(payload).catch(() => {});
+        } else if (msg?.type === 'stage.music_control' && payload?.action) {
+          void musicPlayer.control({ action: String(payload.action) }).catch(() => {});
         } else if (msg?.type === 'stage.vision_watch_stop') {
           void visionWatch.control({ action: 'stop' });
         }
@@ -577,7 +580,7 @@ export function createGatewayDeviceSession({
     if (replaced) { visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
-      onReplyPlayback: (started) => { if (started) { stopContinuationWatch(device); playback.start(device); } else playback.stop(device); },
+      onReplyPlayback: (started) => { if (started) { device._musicPlayToken = null; stopContinuationWatch(device); playback.start(device); } else playback.stop(device); },
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       firmwareVersion: '', supportedEmotions: null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,

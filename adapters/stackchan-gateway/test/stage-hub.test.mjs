@@ -83,7 +83,7 @@ function makeWerewolfGame(overrides = {}) {
 
 describe('stageHub helpers', () => {
   it('exposes frozen stage kinds and controls', () => {
-    assert.deepEqual(STAGE_KINDS, ['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework']);
+    assert.deepEqual(STAGE_KINDS, ['idle', 'subtitle', 'video', 'image', 'markdown', 'werewolf', 'camera', 'homework', 'music']);
     assert.deepEqual(STAGE_CONTROLS, ['pause', 'resume', 'mute', 'unmute', 'clear', 'camera_on', 'camera_off']);
     assert.equal(Object.isFrozen(STAGE_KINDS), true);
     assert.equal(Object.isFrozen(STAGE_CONTROLS), true);

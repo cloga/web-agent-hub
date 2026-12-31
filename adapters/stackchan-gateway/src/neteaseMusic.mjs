@@ -364,6 +364,8 @@ export function createNeteaseMusicClient({
             songId: song.id,
             title: song.title,
             artists: song.artists,
+            album: song.album || '',
+            durationMs: song.durationMs || 0,
             name: song.name,
             input: resolved.url,
             urlExpiresAtMs: resolved.expiresAtMs,
