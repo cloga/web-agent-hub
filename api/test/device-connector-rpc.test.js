@@ -292,22 +292,67 @@ test('POST /api/devices/{deviceId}/command supports member & host-token connecto
   assert.equal(badQrCheck.status, 400);
 });
 
-test('smart_home_control and smart_home_list preserve Xiaomi Home entityIds longer than 120 chars (#1433)', () => {
+test('smart_home_control and smart_home_list round-trip real 121/123-character Xiaomi button IDs', async () => {
   const { sanitizeConnectorCommandPayload, sanitizeConnectorResultFields } = require('../src/lib/deviceConnectorSanitizer');
-  const longId = 'button.xiaomi_cn_mitv_f13b3c2d836739cd5174a29222052cda_fd3e32ae060748f39c33a17e53e1ab98_mitv5proh1_press_volume_down_a_7_11';
-  assert.ok(longId.length > 120, 'fixture must exceed legacy 120-char truncation cap');
-
-  const ctrl = sanitizeConnectorCommandPayload('smart_home_control', {}, { entityId: longId, action: 'press' });
-  assert.equal(ctrl.ok, true);
-  assert.equal(ctrl.payload.entityId, longId);
-
-  const listed = sanitizeConnectorResultFields('smart_home_list', {
-    devices: [{ entityId: longId, domain: 'button', name: '客厅的电视 音量减', state: 'unknown' }],
+  const { projectConnectorCommandResult } = await import('../../adapters/stackchan-gateway/src/hubConnectorCommands.mjs');
+  const { createHomeAssistantClient } = await import('../../adapters/stackchan-gateway/src/homeAssistant.mjs');
+  const ids = [
+    'button.xiaomi_cn_mitv_f13b3c2d836739cd5174a29222052cda_fd3e32ae060748f39c33a17e53e1ab98_mitv5proh1_press_volume_up_a_7_12',
+    'button.xiaomi_cn_mitv_f13b3c2d836739cd5174a29222052cda_fd3e32ae060748f39c33a17e53e1ab98_mitv5proh1_press_volume_down_a_7_11',
+  ];
+  assert.deepEqual(ids.map((id) => id.length), [121, 123]);
+  const states = ids.map((entity_id) => ({ entity_id, state: 'unknown', attributes: {} }));
+  const pressed = [];
+  const ha = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123', token: 'fixture-only',
+    fetchImpl: async (url, init) => {
+      const { pathname } = new URL(url);
+      const data = pathname === '/api/states' ? states : states.find((s) => pathname === `/api/states/${s.entity_id}`);
+      if (data) return { ok: true, text: async () => JSON.stringify(data) };
+      assert.equal(pathname, '/api/services/button/press');
+      pressed.push(JSON.parse(init.body).entity_id);
+      return { ok: true, text: async () => '[]' };
+    },
   });
-  assert.equal(listed.devices[0].entityId, longId);
+  const listed = sanitizeConnectorResultFields('smart_home_list', {
+    ...projectConnectorCommandResult('smart_home_list', await ha.listDevices({ domain: 'button' })),
+  });
+  for (const [index, device] of listed.devices.entries()) {
+    assert.equal(device.entityId, ids[index]);
+    const ctrl = sanitizeConnectorCommandPayload('smart_home_control', {}, { entityId: device.entityId, action: 'press' });
+    assert.equal(ctrl.ok, true);
+    const result = await ha.controlDevice(ctrl.payload);
+    assert.equal(result.ok, true);
+    assert.equal(sanitizeConnectorResultFields('smart_home_control', projectConnectorCommandResult('smart_home_control', result)).entityId, ids[index]);
+  }
+  assert.deepEqual(pressed, ids);
+});
 
-  const res = sanitizeConnectorResultFields('smart_home_control', { entityId: longId, domain: 'button', service: 'press' });
-  assert.equal(res.entityId, longId);
+test('HA entity IDs preserve 255 characters across API/TV projections and fallback metadata stays bounded', async () => {
+  const { sanitizeConnectorCommandPayload: payload, sanitizeConnectorResultFields: fields, isKidBlockedSmartHomeControl } = require('../src/lib/deviceConnectorSanitizer');
+  const { projectConnectorCommandResult: project } = await import('../../adapters/stackchan-gateway/src/hubConnectorCommands.mjs');
+  const { normalizeTvEntityOverrides } = await import('../../adapters/stackchan-gateway/src/tvPlaybackShared.mjs');
+  const id = `media_player.${'a'.repeat(242)}`;
+  assert.equal(payload('smart_home_control', {}, { entityId: id, action: 'volume_up' }).payload.entityId, id);
+  assert.equal(fields('smart_home_list', { devices: [{ entityId: id }] }).devices[0].entityId, id);
+  for (const key of ['playerEntityId', 'adbEntityId']) {
+    assert.equal(payload('tv_play_video', {}, { app: 'xiaomi', [key]: id }).payload[key], id);
+    assert.equal(payload('music_control', {}, { output: 'tv', [key]: id }).payload[key], id);
+    assert.equal(payload('music_control', {}, { output: 'tv', [key]: `${id}a` }).ok, false);
+    assert.equal(normalizeTvEntityOverrides({ [key]: id })[key], id);
+    assert.ok(normalizeTvEntityOverrides({ [key]: `${id}a` }).error);
+  }
+  for (const action of ['smart_home_control', 'tv_play_video', 'music_control']) {
+    assert.equal(fields(action, project(action, { entityId: id })).entityId, id);
+  }
+  assert.equal(isKidBlockedSmartHomeControl({ entityId: `lock.${'a'.repeat(250)}` }), true);
+  assert.equal(isKidBlockedSmartHomeControl({ entityId: id }), false);
+  const originalEntityId = `media_player.${'b'.repeat(242)}`;
+  const result = fields('smart_home_control', project('smart_home_control', {
+    entityId: id, originalEntityId, route: 'adb_volume_fallback', params: { keyevent: 24, steps: 5, token: 'DROP' }, token: 'DROP',
+  }));
+  assert.deepEqual(result, { entityId: id, originalEntityId, route: 'adb_volume_fallback', params: { keyevent: 24, steps: 5 } });
+  assert.equal(fields('smart_home_control', { route: 'arbitrary', token: 'DROP' }).route, undefined);
 });
 
 test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp and supports music_assistant_* RPCs + music_control.source', async (t) => {
@@ -390,7 +435,7 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   assert.deepEqual(dlnaCmd.jsonBody.command.payload, dlnaPayload);
   for (const invalid of [
     { output: 'all' }, { speakerMode: 'false' }, { tvApp: 'constructor' }, { adbEntityId: 'media_player.a,media_player.b' },
-    { adbEntityId: ' ' }, { adbEntityId: `media_player.${'a'.repeat(188)}` },
+    { adbEntityId: ' ' }, { adbEntityId: `media_player.${'a'.repeat(243)}` },
   ]) {
     assert.equal((await musicCommand({ ...tvPayload, ...invalid })).status, 400);
   }

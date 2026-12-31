@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_HA_AUTH_FILE = path.join(os.homedir(), '.web-agent-hub', 'home-assistant-auth.json');
+export const MAX_HA_ENTITY_ID_LEN = 255;
 
 export const BLOCKED_DOMAINS = Object.freeze(
   new Set(['update', 'hassio', 'homeassistant', 'shell_command']),
@@ -22,6 +23,10 @@ export const READONLY_DOMAINS = Object.freeze(
 
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const MEDIA_PLAYER_PLAY_MEDIA = 512;
+const ADB_VOLUME_COMMANDS = Object.freeze({
+  volume_up: 'input keyevent 24',
+  volume_down: 'input keyevent 25',
+});
 
 const ALLOWED_ACTIONS = Object.freeze({
   light: new Set(['turn_on', 'turn_off', 'toggle']),
@@ -119,7 +124,39 @@ export function evaluateSmartHomeSafety(entity, action, {
   return { allowed: true, domain, action: normAction };
 }
 
+function normalizeMediaServiceCall(service, params) {
+  const src = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+  const data = {};
+  const invalid = (error) => ({ code: 'INVALID_PARAMS', error });
+  const number = (raw) => (typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN);
+  if (service === 'volume_set') {
+    const key = ['volume_level', 'volumeLevel', 'volume', 'volumePct', 'volume_pct']
+      .find((k) => src[k] !== undefined && src[k] !== null);
+    const value = number(key ? src[key] : undefined);
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      return invalid('volume_set 需要有效音量参数（0..1 或 0..100 百分比）');
+    }
+    const level = key === 'volumePct' || key === 'volume_pct' || value > 1 ? value / 100 : value;
+    data.volume_level = Math.round(level * 1000) / 1000;
+  } else if (service === 'volume_mute') {
+    const raw = src.is_volume_muted ?? src.isVolumeMuted ?? src.muted ?? src.mute;
+    const muted = typeof raw === 'string' ? raw.trim().toLowerCase() : raw;
+    if (![true, false, 1, 0, 'true', 'false', '1', '0'].includes(muted)) {
+      return invalid('volume_mute 需要明确的布尔参数（is_volume_muted / muted / mute）');
+    }
+    data.is_volume_muted = [true, 1, 'true', '1'].includes(muted);
+  } else if (Object.hasOwn(ADB_VOLUME_COMMANDS, service)) {
+    const steps = number(src.steps ?? src.repeat ?? 1);
+    if (!Number.isInteger(steps) || steps < 1 || steps > 5) {
+      return invalid('音量 steps / repeat 必须为 1..5 的整数');
+    }
+    return { service, data, steps };
+  }
+  return { service, data };
+}
+
 function normalizeServiceCall(domain, action, params = {}) {
+  if (domain === 'media_player') return normalizeMediaServiceCall(action, params);
   let service = action;
   if (domain === 'cover') {
     if (action === 'turn_on') service = 'open_cover';
@@ -167,20 +204,6 @@ function normalizeServiceCall(domain, action, params = {}) {
     } else if (domain === 'number' && service === 'set_value') {
       if (Number.isFinite(Number(params.value))) {
         data.value = Number(params.value);
-      }
-    } else if (domain === 'media_player') {
-      if (service === 'volume_set') {
-        const rawLevel = params.volume_level ?? params.volumeLevel;
-        const rawPct = params.volumePct ?? params.volume_pct ?? params.volume;
-        if (rawLevel !== undefined && rawLevel !== null && rawLevel !== '' && Number.isFinite(Number(rawLevel))) {
-          const num = Number(rawLevel);
-          data.volume_level = Math.max(0, Math.min(1, num > 1 && num <= 100 ? num / 100 : num));
-        } else if (rawPct !== undefined && rawPct !== null && rawPct !== '' && Number.isFinite(Number(rawPct))) {
-          data.volume_level = Math.max(0, Math.min(1, Number(rawPct) / 100));
-        }
-      } else if (service === 'volume_mute') {
-        const muted = params.is_volume_muted ?? params.isVolumeMuted ?? params.muted;
-        if (typeof muted === 'boolean') data.is_volume_muted = muted;
       }
     }
   }
@@ -398,20 +421,54 @@ export function createHomeAssistantClient({
       logger?.warn?.(`[home-assistant] blocked control entity=${entity.entity_id} action=${action} code=${safety.code}`);
       return { ok: false, code: safety.code, error: safety.reason, entityId: entity.entity_id };
     }
-    const { service, data } = normalizeServiceCall(safety.domain, safety.action, params);
-    const callRes = await haRequest(`/api/services/${encodeURIComponent(safety.domain)}/${encodeURIComponent(service)}`, {
-      method: 'POST',
-      body: { entity_id: entity.entity_id, ...data },
-    });
-    if (!callRes.ok) return callRes;
+    const normalized = normalizeServiceCall(safety.domain, safety.action, params);
+    if (normalized.error) return { ok: false, ...normalized, entityId: entity.entity_id };
+    const { service, data, steps = 1 } = normalized;
     const name = String(entity?.attributes?.friendly_name || entity.entity_id).trim();
+    for (let step = 0; step < steps; step += 1) {
+      const callRes = await haRequest(`/api/services/${encodeURIComponent(safety.domain)}/${encodeURIComponent(service)}`, {
+        method: 'POST',
+        body: { entity_id: entity.entity_id, ...data },
+      });
+      if (callRes.ok) continue;
+      if (safety.domain !== 'media_player' || !Object.hasOwn(ADB_VOLUME_COMMANDS, service)
+        || !/mitv|tv|电视/i.test(`${entity.entity_id} ${name}`)) return callRes;
+      const listed = await listDevices({
+        domain: 'media_player', includeSensors: false, includeMediaCapabilities: true, limit: 50,
+      });
+      if (!listed.ok) return listed;
+      const adbTargets = listed.devices.filter((d) => d.isAdb && !d.protected
+        && d.entityId.length <= MAX_HA_ENTITY_ID_LEN && /^media_player\.[a-z0-9_]+$/.test(d.entityId)
+        && d.state.trim() && !['unavailable', 'unknown'].includes(d.state.trim().toLowerCase()));
+      // Do not guess a TV when multiple ADB entities are online, or replay successful direct steps.
+      if (adbTargets.length !== 1) return callRes;
+      const adbEntity = adbTargets[0];
+      logger?.warn?.(`[home-assistant] volume fallback entity=${entity.entity_id} target=${adbEntity.entityId} service=${service}`);
+      for (let remaining = step; remaining < steps; remaining += 1) {
+        const adbRes = await callService('androidtv', 'adb_command', {
+          entity_id: adbEntity.entityId, command: ADB_VOLUME_COMMANDS[service],
+        }, { returnResponse: true });
+        if (!adbRes.ok) return adbRes;
+        const changed = Array.isArray(adbRes.data) ? adbRes.data : adbRes.data?.changed_states;
+        const output = adbRes.data?.service_response?.[adbEntity.entityId]?.adb_response
+          ?? (Array.isArray(changed) ? changed.findLast((state) => state?.entity_id === adbEntity.entityId)?.attributes?.adb_response : undefined);
+        if (typeof output === 'string' && /^\s*(?:Error\b|Exception\b|SecurityException\b)/im.test(output)) {
+          return { ok: false, code: 'ADB_VOLUME_FAILED', error: '电视未能执行 ADB 音量操作', entityId: adbEntity.entityId };
+        }
+      }
+      return {
+        ok: true, entityId: adbEntity.entityId, originalEntityId: entity.entity_id, name,
+        domain: safety.domain, service, route: 'adb_volume_fallback',
+        params: { keyevent: service === 'volume_up' ? 24 : 25, steps },
+      };
+    }
     return {
       ok: true,
       entityId: entity.entity_id,
       name,
       domain: safety.domain,
       service,
-      params: data,
+      params: normalized.steps ? { ...data, steps } : data,
     };
   }
 
