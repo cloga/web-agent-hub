@@ -40,9 +40,10 @@ export function hasActivePhotoPose(device) {
   return Boolean(getActivePose(device)?.started);
 }
 
-export function cancelPhotoPose(device, { includePending = true, clearEmotion = false } = {}) {
+// These existing lifecycle hooks also own mini-games: one display generation per device.
+export function cancelPhotoPose(device, { includePending = true, clearEmotion = false, onlyEmotion = null } = {}) {
   const pose = getActivePose(device);
-  if (!pose || (!includePending && !pose.started)) return false;
+  if (!pose || (!includePending && !pose.started) || (onlyEmotion && pose.emotion !== onlyEmotion)) return false;
   pose.cancel({ clearEmotion });
   return true;
 }
@@ -71,22 +72,32 @@ function resolvePhotoEmotion(device, pose) {
   if (!(supported instanceof Set) && !Array.isArray(supported)) return pose.emotion;
   const has = (emotion) => supported instanceof Set ? supported.has(emotion) : supported.includes(emotion);
   if (has(pose.emotion)) return pose.emotion;
-  return has(pose.fallbackEmotion) ? pose.fallbackEmotion : 'happy';
+  return pose.nativeFallback || has(pose.fallbackEmotion) ? pose.fallbackEmotion : 'happy';
 }
 
 export async function executePhotoPoseCommand({
   device, signal, speakToDevice, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
   holdMs = 5000, rng = Math.random, logger = console,
 }) {
+  if (signal?.aborted || device?.conn?.readyState !== 'open') return true;
+  const pose = pickNextPhotoPose(device.id, rng);
+  return executeEmotionPerformance({
+    device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, holdMs, logger,
+    pose, spokenLine: pose.spokenLines[Math.floor(rng() * pose.spokenLines.length)],
+  });
+}
+
+export async function executeEmotionPerformance({
+  device, signal, speakToDevice, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
+  holdMs = 5600, logger = console, pose, spokenLine, onStart, onCancel,
+}) {
   const connected = () => device?.conn?.readyState === 'open';
   if (signal?.aborted || !connected()) return true;
   activePoseByDevice.get(device.id)?.cancel();
 
-  const pose = pickNextPhotoPose(device.id, rng);
   const emotion = resolvePhotoEmotion(device, pose);
-  const spokenLine = pose.spokenLines[Math.floor(rng() * pose.spokenLines.length)];
   const playback = new AbortController();
-  const state = { device, signal: playback.signal, started: false, rearmMode: null, start, cancel, onPlaybackStop, present };
+  const state = { device, emotion: pose.emotion, signal: playback.signal, started: false, rearmMode: null, start, cancel, onPlaybackStop, present };
   let settleTimer, restoreTimer;
   let playbackStopped = false;
   let screenBubble = false;
@@ -94,6 +105,7 @@ export async function executePhotoPoseCommand({
     if (state.started) return;
     state.started = true;
     stage?.updateSubtitle?.({ author: 'StackChan', text: `${pose.bubble} · ${spokenLine}`, emotion });
+    onStart?.();
   }
   function cancel({ clearEmotion = false } = {}) {
     if (activePoseByDevice.get(device.id) !== state) return;
@@ -102,6 +114,7 @@ export async function executePhotoPoseCommand({
     clearTimeout(restoreTimer);
     signal?.removeEventListener('abort', cancel);
     playback.abort();
+    onCancel?.({ clearEmotion });
     if (!connected()) return;
     if (screenBubble) device.conn.sendJson(buildTtsState('sentence_start', ' '));
     if (clearEmotion && state.started) device.conn.sendJson(buildEmotionMessage('neutral'));
@@ -137,7 +150,7 @@ export async function executePhotoPoseCommand({
   try {
     await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true });
   } catch (err) {
-    if (!playback.signal.aborted) logger.warn?.(`[stackchan-gateway] photo pose cue failed (${device.id}): ${err?.message || err}`);
+    if (!playback.signal.aborted) logger.warn?.(`[stackchan-gateway] emotion cue failed (${device.id}): ${err?.message || err}`);
   }
   if (!playbackStopped) present();
   return true;

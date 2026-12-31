@@ -14,6 +14,7 @@ import { createThinkingProgressTracker } from './thinkingProgress.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
+import { getPendingFoodChoice } from './miniGames.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -547,7 +548,7 @@ export function createGatewayAsrTurnHandler({
         sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
         homeworkActive: Boolean(homework?.isActive?.()),
         werewolfActive: Boolean(werewolf?.isActive?.()),
-        pendingPowerOffActive, pendingRebootActive,
+        pendingPowerOffActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
       }));
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;

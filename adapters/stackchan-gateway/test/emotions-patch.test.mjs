@@ -14,6 +14,7 @@ import {
   WEREWOLF_HUD_MARKER,
   patchWerewolfHudFiles,
 } from '../scripts/patch-firmware-werewolf-hud.mjs';
+import { MINI_GAME_EMOTIONS } from '../scripts/firmware-mini-games.mjs';
 
 // Anchor excerpts from m5stack/StackChan@5832c4816a51861735958ec8332057be32db6083 (MIT).
 const UPSTREAM_HEADER = `#pragma once
@@ -257,6 +258,63 @@ test('native photo geometry and decorator ownership are present for all advertis
   assert.match(source, /lv_obj_delete\(custom_overlay_\)/);
 });
 
+test('feeding patch isolates six big touch cards and starts each food locally before its MCP notification', () => {
+  const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
+  const menu = source.slice(source.indexOf('bool StackChanAvatarDisplay::ApplyMiniGame'), source.indexOf('void StackChanAvatarDisplay::SetEmotion'));
+  assert.match(menu, /GameGroup\(avatar\.getPanel\(\)->get\(\), 320, 240\)/);
+  assert.match(menu, /LV_OBJ_FLAG_CLICKABLE/);
+  assert.match(menu, /LV_OBJ_FLAG_EVENT_BUBBLE \| LV_OBJ_FLAG_GESTURE_BUBBLE/);
+  assert.match(menu, /lv_event_stop_bubbling\(event\)/);
+  assert.match(menu, /lv_event_stop_processing\(event\)/);
+  assert.match(menu, /i < 6/);
+  assert.match(menu, /94, 76, 16/);
+  assert.match(menu, /current_theme_\)->text_font\(\)->font\(\)/);
+  assert.match(menu, /lv_obj_set_style_text_font\(label, font, 0\)/);
+  assert.match(menu, /display->StopCustomEmotionVisuals\(\);[\s\S]*display->ApplyMiniGame\(name\);[\s\S]*notifications\/stackchan\/mini_game/);
+  assert.match(menu, /menu \? 20000 : 5600/);
+  assert.doesNotMatch(menu, /ToggleChatState|onClick\(\)|LV_OBJ_FLAG_EVENT_BUBBLE\);/);
+});
+
+test('all foods share hand travel and chewing, then branch into hearts/blush or squint/sweat/shake', () => {
+  const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
+  for (const name of ['Latiao', 'Bread', 'Cake', 'Chili', 'Bittermelon']) {
+    assert.match(source, new RegExp(`case MiniGame::${name}:`));
+  }
+  const modifier = source.slice(source.indexOf('class MiniGameModifier'), source.indexOf('}  // namespace'));
+  assert.match(modifier, /Palm, wrist, thumb and three tiny fingers/);
+  assert.match(modifier, /elapsed < 2800/);
+  assert.match(modifier, /p \* \(4400 - p\) \/ 2200/);
+  assert.match(modifier, /120 - eased \* 112 \/ 2200, 80 - eased \* 42 \/ 2200/);
+  assert.match(modifier, /elapsed \/ 180 % 2 \? 22 : 8/);
+  assert.match(modifier, /const bool bad = _game == MiniGame::Chili \|\| _game == MiniGame::Bittermelon/);
+  assert.match(modifier, /if \(bad\)[\s\S]*make_unique<SweatDecorator>[\s\S]*else[\s\S]*make_unique<HeartDecorator>[\s\S]*make_unique<ShyDecorator>/);
+  assert.match(modifier, /if \(bad\) PoseLine\(_reaction, squint/);
+  assert.match(modifier, /if \(bad\) PoseLine\(_reaction, wave/);
+  assert.match(modifier, /elapsed \/ 90 % 2 \? -3 : 3/);
+  assert.doesNotMatch(modifier, /motion\(\)|setRgbColor|setSleeping|power_off/);
+});
+
+test('water, pretend nap and magic are geometric animations in the same cleanup generation', () => {
+  const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
+  for (const name of MINI_GAME_EMOTIONS) {
+    assert.ok(source.includes(`"${name}"`), name);
+    assert.ok(patchEmotionsMcpServerSource(UPSTREAM_MCP_SERVER_CC).source.includes(`\\"${name}\\"`), name);
+  }
+  assert.match(source, /case MiniGame::Water:[\s\S]*0x83DBFF/);
+  assert.match(source, /case MiniGame::Nap:[\s\S]*LV_RADIUS_CIRCLE/);
+  assert.match(source, /lv_label_set_text\(zzz, "Z z"\)/);
+  assert.match(source, /case MiniGame::Magic:[\s\S]*0x856AE8/);
+  assert.match(source, /PoseSparkle\(_extra/);
+  const cleanup = source.slice(source.indexOf('void StackChanAvatarDisplay::StopCustomEmotionVisuals'), source.indexOf('bool StackChanAvatarDisplay::ApplyPhotoPose'));
+  assert.match(cleanup, /lv_timer_delete\(game_timer_\);[\s\S]*game_timer_ = nullptr/);
+  assert.match(cleanup, /removeModifier\(game_modifier_id_\);[\s\S]*game_modifier_id_ = -1/);
+  assert.ok(cleanup.indexOf('removeModifier(game_modifier_id_)') < cleanup.indexOf('avatar.removeDecorator(id)'));
+  assert.ok(cleanup.indexOf('avatar.removeDecorator(id)') < cleanup.indexOf('lv_obj_delete(custom_overlay_)'));
+  assert.match(source, /if \(custom_overlay_ && custom_emotion_ == emotion\) return/);
+  assert.deepEqual(patchEmotionsDisplaySource(source), { changed: false, source });
+  assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED */`), /original upstream/);
+});
+
 function writeFirmwareFixture(root) {
   const boardDir = path.join(root, 'main', 'hal', 'board');
   const xiaozhiMainDir = path.join(root, 'xiaozhi-esp32', 'main');
@@ -397,6 +455,7 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.equal(parsed.protocolVersion, '2024-11-05');
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
+    ...MINI_GAME_EMOTIONS,
   ] });
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
