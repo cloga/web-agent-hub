@@ -77,6 +77,36 @@ test('createAsrTelemetryStore persists JSONL and reloads entries across restarts
   }
 });
 
+test('segment diagnostics survive gateway and bounded JSONL reload without transcripts or untrusted labels', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-asr-segments-'));
+  const logFile = path.join(dir, 'asr.jsonl');
+  try {
+    const store = createAsrTelemetryStore({ logFile, maxLogBytes: 1600 });
+    const fields = {
+      turnDetectionMode: 'server_vad', vadSilenceMs: 800, finalSegmentsCount: 3, rotatedSessionsCount: 1,
+      tailWaitMs: 2350, stitchMode: 'smart', partialSafetyNetUsed: false,
+    };
+    const summary = recordGatewayAsrTurn(store, {
+      streamRes: { metrics: { ...fields, provider: 'volcengine-ws', fallbackUsed: true, reason: 'timeout' } },
+      transcript: 'private', sttMs: 3000,
+    });
+    store.record({ turnDetectionMode: 'private', stitchMode: 'private', lastPartial: 'private' });
+    await store.flush();
+    const disk = fs.readFileSync(logFile, 'utf8');
+    assert.doesNotMatch(disk, /private/);
+    assert.ok(Buffer.byteLength(disk) <= 1600);
+    const record = createAsrTelemetryStore({ logFile }).getRecent()[1];
+    for (const [key, value] of Object.entries(fields)) {
+      assert.equal(summary[key], value, key);
+      assert.equal(record[key], value, key);
+    }
+    assert.equal(record.fallbackUsed, true);
+    assert.equal(record.reason, 'timeout');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('createAudioDiagSampler saves pre/post WAV pairs for anomalies and evicts oldest beyond ring cap', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-audio-diag-'));
   try {

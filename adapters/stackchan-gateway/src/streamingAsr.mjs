@@ -116,7 +116,7 @@ export function createStreamingAsrManager({
   createStreamingDenoiseSession = null,
   volcengineConfig = null,
   WebSocketImpl = globalThis.WebSocket,
-  enabled = true, language = 'zh-CN', batchFrames = 4, finishTimeoutMs = 2500,
+  enabled = true, language = 'zh-CN', batchFrames = 4, finishTimeoutMs = null,
   logger = console, nowImpl = Date.now,
 } = {}) {
   const effectiveBatchFrames = Math.max(1, Math.floor(Number(batchFrames) || 4));
@@ -130,6 +130,7 @@ export function createStreamingAsrManager({
     });
   let localCapsCache = null, capsInFlight = false;
   const noiseSuppressionUnsupportedModels = new Set();
+  const serverVadUnsupportedModels = new Set();
 
   const hasHubToken = () => (
     (typeof speechProvider?.issueToken === 'function' || typeof speechProvider?.tokenManager?.getToken === 'function')
@@ -140,6 +141,7 @@ export function createStreamingAsrManager({
     tokenManager.invalidate(provider);
     if (!provider || String(provider).trim().toLowerCase() === 'volcengine') {
       noiseSuppressionUnsupportedModels.clear();
+      serverVadUnsupportedModels.clear();
     }
   };
 
@@ -246,6 +248,20 @@ export function createStreamingAsrManager({
     throw err;
   }
 
+  function resolveRecovery(hasFinals) {
+    if (speechProvider?.configured === false || typeof speechProvider?.transcribe !== 'function') return '';
+    const mode = String(speechProvider.getAsrProvider?.() ?? speechProvider.getProvider?.() ?? speechProvider.provider ?? '').trim().toLowerCase();
+    if (mode === 'azure') return 'azure';
+    if (typeof speechProvider.resolveAsrProvider === 'function') {
+      const rest = speechProvider.resolveAsrProvider({ restOnly: true });
+      // The gateway owns auto-mode full-turn REST, including failure/circuit accounting.
+      if (rest === 'azure') return !hasFinals && mode === 'auto' && speechProvider.configured ? 'gateway' : 'azure';
+      if (mode === 'auto' && rest !== 'auto') return '';
+    }
+    const azure = speechProvider.getCachedCapabilities?.()?.providers?.azure;
+    return azure?.configured === true || (mode === 'auto' && azure?.configured !== false) ? 'azure' : '';
+  }
+
   function startSession(device, { onPartial = null, capture = null } = {}) {
     const backend = resolveBackend();
     if (!backend) return null;
@@ -264,6 +280,17 @@ export function createStreamingAsrManager({
         config: volcCfg,
         resolveAuth: getVolcengineAuth,
         onAuthFailure: () => { invalidateToken('volcengine'); },
+        isServerVadDisabled: (model) => serverVadUnsupportedModels.has(model),
+        onServerVadUnsupported: (model) => {
+          if (serverVadUnsupportedModels.size < 32) serverVadUnsupportedModels.add(model);
+        },
+        resolveRecovery,
+        onRecoveredFailure: (error) => speechProvider?.recordAsrFailure?.('volcengine', error),
+        recoverPcm: (pcm) => speechProvider.transcribe(wrapPcm16AsWav(pcm, { sampleRate, channels }), {
+          contentType: `audio/wav; codecs=audio/pcm; samplerate=${sampleRate}`,
+          provider: 'azure',
+          language,
+        }),
         isNoiseSuppressionDisabled: (model) => noiseSuppressionUnsupportedModels.has(String(model || '').trim().toLowerCase()),
         onNoiseSuppressionUnsupported: ({ model }) => {
           const key = String(model || '').trim().toLowerCase();
@@ -276,7 +303,7 @@ export function createStreamingAsrManager({
         capture,
         WebSocketImpl,
         batchFrames: effectiveBatchFrames,
-        finishTimeoutMs: defaultFinishTimeoutMs,
+        finishTimeoutMs,
         onPartial,
         logger,
         nowImpl,

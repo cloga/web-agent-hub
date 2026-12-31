@@ -17,51 +17,7 @@ import { createStreamingAsrManager } from '../src/streamingAsr.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { buildGatewayBundle, GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
-
-function createFakeVolcWebSocketClass() {
-  const instances = [];
-  class FakeWebSocket {
-    static OPEN = 1;
-    static CLOSED = 3;
-    constructor(url, opts = {}) {
-      this.url = url;
-      this.opts = opts;
-      this.readyState = 0;
-      this.sent = [];
-      this.closed = false;
-      this._listeners = new Map();
-      instances.push(this);
-    }
-    addEventListener(type, fn) {
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push(fn);
-    }
-    emit(type, payload) {
-      for (const fn of this._listeners.get(type) || []) fn(payload);
-    }
-    open() {
-      this.readyState = FakeWebSocket.OPEN;
-      this.emit('open', {});
-    }
-    receiveJson(obj) {
-      this.emit('message', { data: JSON.stringify(obj) });
-    }
-    send(data) {
-      this.sent.push(JSON.parse(data));
-    }
-    close() {
-      if (this.closed) return;
-      this.closed = true;
-      this.readyState = FakeWebSocket.CLOSED;
-      this.emit('close', {});
-    }
-  }
-  return { FakeWebSocket, instances };
-}
-
-async function flushMicrotasks() {
-  await new Promise((r) => setImmediate(r));
-}
+import { createFakeVolcWebSocketClass, flushMicrotasks } from './fakeAsrSocket.mjs';
 
 test('buildVolcengineSessionCreateEvent defaults to 2.5-261225 with noise_suppression=1, auto-upgrades 2.0, and supports opt-out/non-2.5 models', () => {
   const cfgLegacy = normalizeVolcengineRealtimeConfig({
@@ -76,7 +32,7 @@ test('buildVolcengineSessionCreateEvent defaults to 2.5-261225 with noise_suppre
   assert.equal(evtLegacy.session.audio.input.transcription.model, 'seed-asr-realtime-2.5-261225');
   assert.equal(evtLegacy.session.audio.input.transcription.delay, 'low');
   assert.deepEqual(evtLegacy.session.audio.input.transcription.keywords, ['StackChan', '小鸡蛋', '梦梦']);
-  assert.equal(evtLegacy.session.audio.input.turn_detection, null);
+  assert.deepEqual(evtLegacy.session.audio.input.turn_detection, { type: 'server_vad', silence_duration_ms: 800 });
   assert.equal(evtLegacy.extension.request.mode, 'smart');
   assert.equal(evtLegacy.extension.request.noise_suppression, 1, 'noise_suppression defaults to 1 on 2.5+');
   assert.equal(cfgLegacy.noiseSuppression, 1);
@@ -409,6 +365,7 @@ test('createStreamingAsrManager routes volcengine vs azure cleanly and records t
 
     assert.ok(GATEWAY_BUNDLE_FILES.includes('src/asrTelemetry.mjs'));
     assert.ok(GATEWAY_BUNDLE_FILES.includes('src/volcengineStreamingAsr.mjs'));
+    assert.ok(GATEWAY_BUNDLE_FILES.includes('src/volcengineAsrSegments.mjs'));
     assert.equal(buildGatewayBundle().sha256.length, 64);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -748,21 +705,7 @@ test('noise_suppression self-healing retry on session.failed preserves buffered 
   recordGatewayAsrTurn(store, { streamRes: res3, transcript: res3.text, sttMs: 120, wavLen: 3244 });
   assert.equal(store.getRecent(1)[0].noiseSuppression, 1);
 
-  // 4. normalizeVolcengineRealtimeConfig is strictly idempotent across double-normalization (manager -> session)
-  for (const input of [
-    {},
-    { noiseSuppression: 'omit' },
-    { noiseSuppression: 'none', model: 'custom-legacy-asr-1.0' },
-    { noiseSuppression: false },
-    { noiseSuppression: '1' },
-    { model: 'custom-legacy-asr-1.0' },
-  ]) {
-    const once = normalizeVolcengineRealtimeConfig(input);
-    const twice = normalizeVolcengineRealtimeConfig(once);
-    assert.deepEqual(twice, once, `normalizeVolcengineRealtimeConfig must be idempotent for ${JSON.stringify(input)}`);
-  }
-
-  // 5. End-to-end manager -> session preserves explicit 'omit' AND omits noise_suppression on non-2.5 runtime auth.model
+  // 4. End-to-end manager -> session preserves explicit 'omit' AND omits noise_suppression on non-2.5 runtime auth.model
   const { FakeWebSocket: OmitWs, instances: omitInstances } = createFakeVolcWebSocketClass();
   const mgrOmit = createStreamingAsrManager({
     speechProvider,

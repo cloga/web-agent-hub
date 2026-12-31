@@ -11,62 +11,7 @@ import {
 import { createHubSpeechProvider } from '../src/speech.mjs';
 import { createSpeechTokenManager } from '../src/speechTokenManager.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
-
-function createFakeWebSocketClass() {
-  const instances = [];
-
-  class FakeWebSocket {
-    static OPEN = 1;
-    static CLOSED = 3;
-
-    constructor(url, opts = {}) {
-      this.url = url;
-      this.opts = opts;
-      this.readyState = 0;
-      this.sent = [];
-      this.closed = false;
-      this._listeners = new Map();
-      instances.push(this);
-    }
-
-    addEventListener(type, fn) {
-      if (!this._listeners.has(type)) this._listeners.set(type, []);
-      this._listeners.get(type).push(fn);
-    }
-
-    emit(type, payload) {
-      for (const fn of this._listeners.get(type) || []) {
-        fn(payload);
-      }
-    }
-
-    open() {
-      this.readyState = FakeWebSocket.OPEN;
-      this.emit('open', {});
-    }
-
-    receiveText(text) {
-      this.emit('message', { data: text });
-    }
-
-    fail(message = 'socket boom') {
-      this.emit('error', { message });
-    }
-
-    send(data) {
-      this.sent.push(data);
-    }
-
-    close() {
-      if (this.closed) return;
-      this.closed = true;
-      this.readyState = FakeWebSocket.CLOSED;
-      this.emit('close', {});
-    }
-  }
-
-  return { FakeWebSocket, instances };
-}
+import { createFakeWebSocketClass, createFakeVolcWebSocketClass, flushMicrotasks } from './fakeAsrSocket.mjs';
 
 function parseBinaryFrame(buf) {
   assert.ok(Buffer.isBuffer(buf), 'expected binary frame Buffer');
@@ -76,9 +21,45 @@ function parseBinaryFrame(buf) {
   return { headerLen, headerText, payload };
 }
 
-async function flushMicrotasks() {
-  await new Promise((resolve) => setImmediate(resolve));
-}
+it('recovers only unfinalized PCM with Azure REST when a Volcengine tail times out', async () => {
+  const { FakeWebSocket, instances } = createFakeVolcWebSocketClass();
+  const calls = [];
+  const manager = createStreamingAsrManager({
+    WebSocketImpl: FakeWebSocket,
+    volcengineConfig: { apiKey: 'test' },
+    speechProvider: {
+      configured: true,
+      getAsrProvider: () => 'auto',
+      resolveAsrProvider: () => 'azure',
+      transcribe: async (wav, opts) => {
+        calls.push({ wav, opts });
+        return { text: 'tail' };
+      },
+    },
+  });
+  const session = manager.startSession({ audioFormat: 'pcm', audioSampleRate: 16000 });
+  await flushMicrotasks();
+  const [ws] = instances;
+  ws.open();
+  ws.receiveJson({ type: 'session.created' });
+  const tail = Buffer.alloc(32000, 2);
+  session.pushChunk(Buffer.alloc(64000, 1));
+  session.pushChunk(tail);
+  await session.flush();
+  ws.receiveJson({ type: 'input_audio_buffer.speech_stopped', item_id: 'a', audio_end_ms: 2000 });
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'a', transcript: 'hello' });
+  ws.receiveJson({ type: 'conversation.item.input_audio_transcription.partial', item_id: 'b', partial_transcript: 'not final' });
+  const result = await session.finish({ timeoutMs: 20 });
+  assert.equal(result.text, 'hello tail');
+  assert.equal(result.provider, 'volcengine-ws');
+  assert.equal(result.metrics.finalSegmentsCount, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].opts.provider, 'azure');
+  assert.deepEqual(calls[0].wav.subarray(44), tail);
+  assert.equal(result.metrics.reason, 'timeout');
+  assert.equal(result.metrics.fallbackUsed, true);
+  assert.equal(result.metrics.partialSafetyNetUsed, false);
+});
 
 describe('streamingAsr framing helpers', () => {
   it('buildAzureWsTextMessage formats CRLF headers and body', () => {

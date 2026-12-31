@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
-const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
+const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|missing_final|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
 
 /**
  * Detect whether a streaming partial transcript revised/retracted earlier text
@@ -22,6 +22,17 @@ function toFiniteNonNeg(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+function segmentMetrics(raw = {}) {
+  const fields = {};
+  if (['server_vad', 'manual'].includes(raw.turnDetectionMode)) fields.turnDetectionMode = raw.turnDetectionMode;
+  if (['items', 'smart', 'arrival'].includes(raw.stitchMode)) fields.stitchMode = raw.stitchMode;
+  if (typeof raw.partialSafetyNetUsed === 'boolean') fields.partialSafetyNetUsed = raw.partialSafetyNetUsed;
+  for (const key of ['vadSilenceMs', 'finalSegmentsCount', 'rotatedSessionsCount', 'tailWaitMs']) {
+    if (Number.isSafeInteger(raw[key]) && raw[key] >= 0) fields[key] = raw[key];
+  }
+  return fields;
 }
 
 function computePercentile(sorted, p) {
@@ -98,6 +109,7 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
     ...(raw.delayProfile ? { delayProfile: String(raw.delayProfile) } : {}),
     ...(raw.mode ? { mode: String(raw.mode) } : {}),
     ...(raw.noiseSuppression === 0 || raw.noiseSuppression === 1 ? { noiseSuppression: raw.noiseSuppression } : {}),
+    ...segmentMetrics(raw),
     usedStreaming: Boolean(raw.usedStreaming),
     fallbackUsed: Boolean(raw.fallbackUsed),
     ok: Boolean(raw.ok),
@@ -403,8 +415,9 @@ export function recordGatewayAsrTurn(store, {
     delayProfile: base?.delayProfile,
     mode: base?.mode,
     noiseSuppression: base?.noiseSuppression,
-    usedStreaming: Boolean(base && !usedFallback),
-    fallbackUsed: Boolean(usedFallback),
+    ...segmentMetrics(streamRes?.metrics ?? {}),
+    usedStreaming: Boolean(base && base.usedStreaming !== false),
+    fallbackUsed: Boolean(usedFallback || base?.fallbackUsed),
     ok,
     reason,
     errorCode: base?.errorCode || streamRes?.metrics?.errorCode || '',
@@ -429,6 +442,7 @@ export function recordGatewayAsrTurn(store, {
     asrModel: rec.model,
     asrUsedStreaming: rec.usedStreaming,
     asrFallback: rec.fallbackUsed,
+    ...segmentMetrics(rec),
     audioDurationMs: rec.audioDurationMs,
     sttMs: rec.totalMs,
     asrDurationMs: rec.totalMs,

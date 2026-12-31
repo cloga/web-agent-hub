@@ -434,7 +434,9 @@ export function wrapStreamingAsrSession(
         const res = await origFinish(opts);
         if (!recorded) {
           recorded = true;
-          const metrics = res?.metrics || {};
+          // REST recovery has its own accounting; charge only the actual WS attempt here.
+          const attempt = res?.streamingUsage ?? res;
+          const metrics = res?.streamingUsage ?? res?.metrics ?? {};
           const audioBytes = toNonNegInt(metrics.audioBytes ?? res?.audioBytes);
           const reportedDur = Number(metrics.audioDurationMs);
           const audioDurationMs = Number.isFinite(reportedDur) && reportedDur > 0
@@ -446,11 +448,11 @@ export function wrapStreamingAsrSession(
             : Math.max(0, nowImpl() - startedAt);
           usageTracker.record({
             capability: 'speech.asr',
-            provider: res?.provider || metrics.provider || session.backend || provider,
-            model: res?.model || metrics.model || '',
+            provider: attempt?.provider || metrics.provider || session.backend || provider,
+            model: attempt?.model || metrics.model || '',
             featureTag,
-            ok: Boolean(res?.ok),
-            fallback: Boolean(metrics.fallbackUsed || res?.fallbackUsed),
+            ok: Boolean(attempt?.ok),
+            fallback: Boolean(res?.metrics?.fallbackUsed || res?.fallbackUsed),
             units: audioBytes,
             audioDurationMs,
             latencyMs,
