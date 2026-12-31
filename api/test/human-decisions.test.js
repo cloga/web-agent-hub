@@ -3013,6 +3013,397 @@ test('POST /api/decisions/sess_att_<sid>/resolve dismisses stuck session pending
   assert.equal(smDerived.find((d) => d.workOrderId === 'wo_vstopped_non_l3').actionTarget.kind, 'work_order_decision');
 });
 
+test('Aggregator matches contextualInboxOrder across >30 containers, archived rooms, cross-member owner ledgers, and getWorkOrderLedgerSources so superseded cards never deadlock with 409 DECISION_NOT_REQUIRED (#1377)', async (t) => {
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { contextualInboxOrder } = require('../src/lib/superMasterLedger');
+  const { humanDecisionStateError } = require('../src/lib/workOrderInbox');
+
+  const store = new MemoryStore();
+  resetStoreForTest(store);
+  t.after(() => resetStoreForTest());
+
+  await store.saveAgentNode({ agentId: 'home-copilot', allowedMembers: ['owner', 'alice'] });
+  const now = Date.parse('2026-12-31T06:00:00.000Z');
+  const fifteenDaysAgo = new Date(now - 15 * 86_400_000).toISOString();
+  const fourteenDaysAgo = new Date(now - 14 * 86_400_000).toISOString();
+
+  // Create live Chief + rolled-over old Chief phase + 35 intermediate Chief phases (> old MAX_WO_CONTAINERS=30)
+  await store.createSession({ sessionId: 's_chief_live', memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: 'Chief Live' });
+  await store.createSession({ sessionId: 's_chief_old', memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: 'Chief Old' });
+  await store.updateSession('s_chief_old', { archivedAt: fifteenDaysAgo, nextSessionId: 's_chief_live', updatedAt: fifteenDaysAgo });
+
+  for (let i = 1; i <= 34; i += 1) {
+    const sid = `s_chief_mid_${String(i).padStart(2, '0')}`;
+    const iso = new Date(now - i * 3600_000).toISOString();
+    await store.createSession({ sessionId: sid, memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: `Chief Mid ${i}` });
+    await store.updateSession(sid, { archivedAt: iso, nextSessionId: 's_chief_live', updatedAt: iso });
+  }
+
+  // Container #36 (beyond old 30 cap): archived Chief phase WITHOUT nextSessionId holding successor for wo_part2_cap
+  await store.createSession({ sessionId: 's_chief_far_36', memberId: 'owner', hostId: 'home-copilot', isSuperMaster: true, title: 'Chief Far 36' });
+  await store.updateSession('s_chief_far_36', { archivedAt: fourteenDaysAgo, updatedAt: fourteenDaysAgo });
+
+  // Archived room holding successor for wo_archived_room_superseded
+  await store.createSession({ sessionId: 's_room_archived', memberId: 'owner', hostId: 'home-copilot', kind: 'room', participants: ['home-copilot'], title: 'Archived Relay Room' });
+  await store.updateSession('s_room_archived', { archivedAt: fourteenDaysAgo, updatedAt: fourteenDaysAgo });
+
+  // Another member's room visible to owner (requires listSessionsForMember(..., true)) holding successor for wo_family_superseded,
+  // plus an unrelated pending order in Alice's room that must NOT flood owner's Decision Inbox
+  await store.createSession({ sessionId: 's_alice_room', memberId: 'alice', hostId: 'home-copilot', kind: 'room', participants: ['home-copilot'], title: 'Alice Room' });
+  await store.createSession({ sessionId: 's_alice_direct', memberId: 'alice', hostId: 'home-copilot', kind: 'direct', title: 'Alice Direct' });
+  await store.updateSession('s_alice_direct', { pendingApproval: true });
+
+  // 1) Old interactive_auth order in rolled-over Chief phase superseded by container #36 (beyond 30 cap)
+  const woPart2Old = await store.createWorkOrder('s_chief_old', {
+    workOrderId: 'wo_part2_old',
+    title: '并发调度优化 Part 2: 修复 Adapter 同机多角色误串行 Bug 并上报并发容量遥测',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'completed',
+    verificationStatus: 'escalated',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: 'gh 未认证、MCP 只读，需交互式 OAuth。' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'completed' } },
+    createdAt: fifteenDaysAgo,
+    updatedAt: fifteenDaysAgo,
+  });
+  await store.createWorkOrder('s_chief_far_36', {
+    workOrderId: 'wo_part2_successor',
+    title: '并发调度优化 Part 2: 修复 Adapter 同机多角色误串行 Bug 并上报并发容量遥测',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'completed',
+    verificationStatus: 'verified',
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'completed' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+
+  // 2) Old interactive_auth order in live Chief superseded by an ARCHIVED room
+  await store.createWorkOrder('s_chief_live', {
+    workOrderId: 'wo_arch_room_old',
+    title: '修复音频队列并发丢帧问题并补充回归测试',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked' } },
+    createdAt: fifteenDaysAgo,
+    updatedAt: fifteenDaysAgo,
+  });
+  await store.createWorkOrder('s_room_archived', {
+    workOrderId: 'wo_arch_room_new',
+    title: '修复音频队列并发丢帧问题并补充回归测试',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'completed',
+    verificationStatus: 'verified',
+    continuationOf: { roomId: 's_chief_live', workOrderId: 'wo_arch_room_old' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'completed' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+
+  // 3) Old order in live Chief superseded by a successor in Alice's room (visible to owner via includeAll=true)
+  await store.createWorkOrder('s_chief_live', {
+    workOrderId: 'wo_cross_member_old',
+    title: '同步多节点心跳采样与健康状态机校验',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked' } },
+    createdAt: fifteenDaysAgo,
+    updatedAt: fifteenDaysAgo,
+  });
+  await store.createWorkOrder('s_alice_room', {
+    workOrderId: 'wo_cross_member_new',
+    title: '同步多节点心跳采样与健康状态机校验',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'completed',
+    verificationStatus: 'verified',
+    continuationOf: { roomId: 's_chief_live', workOrderId: 'wo_cross_member_old' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'completed' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+  await store.createWorkOrder('s_alice_room', {
+    workOrderId: 'wo_alice_only_pending',
+    title: 'Alice private room unrelated blocked order',
+    projectRepo: 'cloga/other',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+
+  // 4) Genuinely unsuperseded order in live Chief MUST still surface AND pass humanDecisionStateError(resolve)
+  const woRealOpen = await store.createWorkOrder('s_chief_live', {
+    workOrderId: 'wo_genuinely_open',
+    title: '真正仍待人工确认的独立工单',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要登录认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+
+  // 5) Orphaned projectId work order inside a non-project Chief session must NOT surface (POST /decision rejects 403)
+  await store.createWorkOrder('s_chief_live', {
+    workOrderId: 'wo_orphan_project',
+    projectId: 'proj_orphan',
+    title: 'Orphaned project order in Chief',
+    projectRepo: 'cloga/web-agent-hub',
+    status: 'blocked',
+    escalationTier: 'needs_human_decision',
+    escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+    targetHostIds: ['home-copilot'],
+    nodes: { 'home-copilot': { hostId: 'home-copilot', status: 'blocked' } },
+    createdAt: fourteenDaysAgo,
+    updatedAt: fourteenDaysAgo,
+  });
+
+  // Spy on getWorkOrderLedgerSources to confirm fast-path index usage + retry when first load() returns null
+  let ledgerSourcesCalls = 0;
+  let loadCalls = 0;
+  const origGetSources = store.getWorkOrderLedgerSources.bind(store);
+  store.getWorkOrderLedgerSources = async (roomIds) => {
+    ledgerSourcesCalls += 1;
+    const src = await origGetSources(roomIds);
+    return {
+      ...src,
+      load: async () => {
+        loadCalls += 1;
+        if (loadCalls === 1) return null;
+        return src.load();
+      },
+    };
+  };
+
+  const owner = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const nodeMap = new Map([['home-copilot', await store.getAgentNode('home-copilot')]]);
+
+  // Confirm contextualInboxOrder indeed marks wo_part2_old as superseded -> 409 DECISION_NOT_REQUIRED
+  const oldSess = await store.getSession('s_chief_old');
+  const ctxProj = await contextualInboxOrder(store, owner, nodeMap, oldSess, woPart2Old);
+  assert.equal(ctxProj.autoArchivedReason, 'superseded');
+  assert.equal(humanDecisionStateError(woPart2Old, {
+    action: 'resolve',
+    expectedUpdatedAt: woPart2Old.updatedAt,
+    expectedDecisionVersion: 0,
+  }, ctxProj)?.code, 'DECISION_NOT_REQUIRED');
+
+  // Aggregator MUST match contextualInboxOrder: drop all 3 superseded cards & orphan, do not leak Alice's session/room, keep only wo_genuinely_open
+  const derived = await collectDerivedPendingDecisions(store, owner, { now });
+  assert.ok(ledgerSourcesCalls >= 2, 'must use store.getWorkOrderLedgerSources fast path and retry on null revision');
+  assert.deepEqual(
+    derived.map((d) => d.workOrderId || d.id),
+    ['wo_genuinely_open'],
+    'all superseded cards (beyond 30 containers, in archived room, or in cross-member owner-visible room) must disappear; Alice cards must not leak',
+  );
+  assert.equal(derived[0].actionTarget?.canResolve, true);
+  // And the surfaced card is guaranteed resolvable by contextualInboxOrder
+  const openSess = await store.getSession('s_chief_live');
+  const openProj = await contextualInboxOrder(store, owner, nodeMap, openSess, woRealOpen);
+  assert.equal(humanDecisionStateError(woRealOpen, {
+    action: 'resolve',
+    expectedUpdatedAt: woRealOpen.updatedAt,
+    expectedDecisionVersion: 0,
+  }, openProj), null);
+});
+
+test('Aggregator handles INVALID_PROJECT & transient getProject errors safely, deduplicates project reads, preserves promptPreview through Azure WorkOrderLedgerIndex & legacy checkpoints, caches 30s polls, and honors abortSignal (#1377)', async () => {
+  const { gzipSync } = require('node:zlib');
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('../src/lib/storeShared');
+  const { indexedTable } = require('./helpers/indexed-table');
+
+  const createAzureLedgerTestStore = () => {
+    const metrics = { checkpointDownloads: 0, workOrderDownloads: 0 };
+    const blobs = new Map();
+    const backing = {
+      hostsTable: indexedTable({ emptyPage: true }).table,
+      sessionsTable: indexedTable({ emptyPage: true }).table,
+      messagesTable: indexedTable({ emptyPage: true }).table,
+      authTable: indexedTable({ emptyPage: true }).table,
+      blobContainer: {
+        async createIfNotExists() {},
+        getBlockBlobClient(blobKey) {
+          return {
+            async uploadData(buf) { blobs.set(blobKey, Buffer.from(buf)); return { etag: '1' }; },
+            async downloadToBuffer() {
+              if (blobKey.startsWith('ledger-checkpoints/')) metrics.checkpointDownloads += 1;
+              if (blobKey.startsWith('work-orders/')) metrics.workOrderDownloads += 1;
+              const data = blobs.get(blobKey);
+              if (!data) throw Object.assign(new Error('Blob missing'), { statusCode: 404 });
+              return data;
+            },
+            async deleteIfExists() { blobs.delete(blobKey); },
+          };
+        },
+      },
+    };
+    const store = Object.assign(Object.create(AzureStorageStore.prototype), backing, {
+      _initialized: true,
+      _ledgerRevision: 0,
+    });
+    return { store, blobs, metrics };
+  };
+
+  const owner = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const now = Date.parse('2026-12-31T06:30:00.000Z');
+  const freshIso = new Date(now - 60_000).toISOString();
+
+  // 1. Corrupted project_coordinator session (INVALID_PROJECT) + multi-phase getProject deduplication + transient getProject failure fail-closed
+  {
+    const store = new MemoryStore();
+    await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
+    await store.createSession({ sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief' });
+    await store.createSession({ sessionId: 's_chat_appr', memberId: 'owner', hostId: 'host-a', kind: 'direct', title: 'Direct Approval' });
+    await store.updateSession('s_chat_appr', { pendingApproval: true });
+    await store.createSession({ sessionId: 's_proj_bad', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: '', title: 'Corrupt Project' });
+    await store.createSession({ sessionId: 's_proj_p1', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: 'proj_same', title: 'Proj P1' });
+    await store.createSession({ sessionId: 's_proj_p2', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: 'proj_same', title: 'Proj P2' });
+    await store.createWorkOrder('s_chief', {
+      workOrderId: 'wo_ok_chief',
+      title: 'Valid Chief order',
+      status: 'blocked',
+      escalationTier: 'needs_human_decision',
+      escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'blocked' } },
+      createdAt: freshIso,
+      updatedAt: freshIso,
+    });
+
+    let getProjectCalls = 0;
+    const origGetProject = store.getProject.bind(store);
+    store.getProject = async (mid, pid) => {
+      getProjectCalls += 1;
+      return origGetProject(mid, pid);
+    };
+    const res1 = await collectDerivedPendingDecisions(store, owner, { now });
+    assert.ok(res1.some((d) => d.workOrderId === 'wo_ok_chief'), 'corrupted INVALID_PROJECT session must not crash GET /api/decisions');
+    assert.ok(res1.some((d) => d.id === 'sess_att_s_chat_appr'));
+    assert.equal(getProjectCalls, 2, 'getProject must deduplicate across multiple phases of proj_same (1 for "", 1 for proj_same)');
+
+    // Transient storage error in getProject must fail closed for work orders while still returning session pending items (never throw)
+    store.getProject = async () => { throw new Error('Simulated Azure Table outage'); };
+    const res2 = await collectDerivedPendingDecisions(store, owner, { now: now + 120_000 });
+    assert.deepEqual(res2.map((d) => d.id), ['sess_att_s_chat_appr']);
+  }
+
+  // 2. AzureStorageStore + WorkOrderLedgerIndex: inline prompt -> promptPreview preserved, legacy checkpoint hydrated, 40-room 30s poll cache + 256-room LRU
+  {
+    const { store, blobs, metrics } = createAzureLedgerTestStore();
+    await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
+    await store.createSession({ sessionId: 's_chief_live', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief Live' });
+    for (let i = 1; i <= 39; i += 1) {
+      const sid = `s_room_${String(i).padStart(2, '0')}`;
+      await store.createSession({ sessionId: sid, memberId: 'owner', hostId: 'host-a', kind: 'room', participants: ['host-a'], title: `Room ${i}` });
+      await store.createWorkOrder(sid, {
+        workOrderId: `wo_room_${i}`,
+        title: `Completed room order ${i}`,
+        status: 'completed',
+        verificationStatus: 'verified',
+        targetHostIds: ['host-a'],
+        nodes: { 'host-a': { hostId: 'host-a', status: 'completed' } },
+        createdAt: freshIso,
+        updatedAt: freshIso,
+      });
+    }
+    const inlineWo = await store.createWorkOrder('s_chief_live', {
+      workOrderId: 'wo_inline_prompt',
+      title: 'StackChan 屏幕信号角标',
+      prompt: '为 StackChan 设备屏幕实现低侵入 Wi-Fi 信号强度角标显示。',
+      status: 'blocked',
+      escalationTier: 'needs_human_decision',
+      escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要登录 GitHub OAuth' },
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'blocked' } },
+      createdAt: freshIso,
+      updatedAt: freshIso,
+    });
+
+    // Poll #1: builds checkpoints across all 40 rooms and preserves promptPreview from inline prompt
+    const poll1 = await collectDerivedPendingDecisions(store, owner, { now });
+    assert.equal(poll1.length, 1);
+    assert.equal(poll1[0].workOrderId, 'wo_inline_prompt');
+    assert.match(poll1[0].summary, /Wi-Fi 信号强度角标显示/, 'WorkOrderLedgerIndex must preserve promptPreview for inline Azure Table orders');
+
+    // Poll #2 (+30s, unchanged revision): hits WeakMap revision cache -> 0 checkpoint Blob downloads
+    const ckptBeforePoll2 = metrics.checkpointDownloads;
+    const poll2 = await collectDerivedPendingDecisions(store, owner, { now: now + 30_000 });
+    assert.equal(poll2.length, 1);
+    assert.equal(metrics.checkpointDownloads - ckptBeforePoll2, 0, 'unchanged 30s poll must hit revision cache with 0 Blob downloads');
+
+    // Mutate 1 room out of 40 -> revision changes, MAX_ROOM_ENTRIES=256 serves the 39 unchanged rooms from LRU with 0 Blob downloads
+    const ckptBeforeWrite = metrics.checkpointDownloads;
+    await store.createWorkOrder('s_room_01', {
+      workOrderId: 'wo_room_01_extra',
+      title: 'Extra completed order',
+      status: 'completed',
+      verificationStatus: 'verified',
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'completed' } },
+      createdAt: new Date(now + 35_000).toISOString(),
+      updatedAt: new Date(now + 35_000).toISOString(),
+    });
+    const poll3 = await collectDerivedPendingDecisions(store, owner, { now: now + 40_000 });
+    assert.equal(poll3.length, 1);
+    assert.equal(metrics.checkpointDownloads - ckptBeforeWrite, 0, '40 rooms fit in 256-entry LRU without re-downloading Blob checkpoints');
+
+    // Legacy checkpoint blob written BEFORE this PR (missing prompt & promptPreview) still hydrates promptPreview for surfaced cards
+    const src = await store.getWorkOrderLedgerSources(['s_chief_live']);
+    const [[gen, rev]] = src.revision;
+    const ckptKey = `ledger-checkpoints/v${WORK_ORDER_INBOX_PR_IDENTITY_VERSION}/s_chief_live/${gen}.json.gz`;
+    const legacyRecord = { ...inlineWo };
+    delete legacyRecord.prompt;
+    delete legacyRecord.promptPreview;
+    blobs.set(ckptKey, gzipSync(JSON.stringify({
+      generation: gen,
+      revision: rev,
+      fingerprint: store._workOrderLedgerIndex.rooms.get('s_chief_live').fingerprint.toString(16),
+      records: [['wo_inline_prompt', [rev, legacyRecord]]],
+    })));
+    store._workOrderLedgerIndex.rooms.delete('s_chief_live');
+    const pollLegacy = await collectDerivedPendingDecisions(store, owner, { now: now + 120_000 });
+    assert.equal(pollLegacy.length, 1);
+    assert.match(pollLegacy[0].summary, /Wi-Fi 信号强度角标显示/, 'legacy checkpoint without promptPreview must hydrate task overview for surfaced cards');
+  }
+
+  // 3. Stalled getWorkOrderLedgerSources honors abortSignal and fails closed cleanly
+  {
+    const stalledStore = {
+      async listSessionsForMember() {
+        return [{ sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: freshIso }];
+      },
+      async listHosts() { return []; },
+      async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+      async getWorkOrderLedgerSources() {
+        return new Promise(() => {}); // intentionally hangs forever
+      },
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('timeout')), 30);
+    const t0 = Date.now();
+    const res = await collectDerivedPendingDecisions(stalledStore, owner, { now, abortSignal: ac.signal });
+    assert.deepEqual(res, []);
+    assert.ok(Date.now() - t0 < 2000, 'stalled getWorkOrderLedgerSources must fail closed promptly on abortSignal');
+  }
+});
+
+
+
 
 
 

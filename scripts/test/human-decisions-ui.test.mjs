@@ -2168,6 +2168,56 @@ test('HumanDecisionsUi renders durable ignore/close button on every pending card
   assert.equal(h.api.getState().pendingCount, 1);
 });
 
+test('HumanDecisionsUi handles concurrent 409 DECISION_NOT_REQUIRED on wo-resolve with localized warning and refreshes list (#1377)', async () => {
+  const iso = new Date(Date.now() - 3600_000).toISOString();
+  let decisions = [{
+    decisionId: 'wo_att_raced',
+    workOrderId: 'wo_raced',
+    status: 'pending',
+    category: 'other',
+    title: 'Raced superseded order',
+    summary: 'Just superseded by a newer run.',
+    sourceSessionId: 's_chief',
+    createdAt: iso,
+    updatedAt: iso,
+    decisionBrief: { decisionKind: 'auth_or_credential', badgeLabel: '需要认证', whatHappened: 'x', whyNeedYou: 'y', whatToDo: 'z' },
+    readOnlyActions: false,
+    options: [],
+    actionTarget: {
+      kind: 'work_order_decision',
+      roomId: 's_chief',
+      workOrderId: 'wo_raced',
+      expectedUpdatedAt: iso,
+      expectedDecisionVersion: 0,
+      decisionKind: 'auth_or_credential',
+      canResolve: true,
+    },
+  }];
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: decisions.length, decisions }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_raced/decision') {
+      decisions = [];
+      return {
+        ok: false,
+        status: 409,
+        async json() { return { code: 'DECISION_NOT_REQUIRED', error: 'This work order is not awaiting a human decision.' }; },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  backdrop.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.type, 'warning');
+  assert.match(h.api.getState().feedback?.text || '', /已无需拍板|替代|完结/);
+  assert.equal(h.api.getState().pendingCount, 0);
+});
+
+
 
 
 

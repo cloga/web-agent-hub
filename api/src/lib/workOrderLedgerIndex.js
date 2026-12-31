@@ -5,6 +5,7 @@ const { promisify } = require('node:util');
 const { gzip, gunzip } = require('node:zlib');
 const { getRow, tableRows, writeConflict } = require('./tablePagination');
 const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('./storeShared');
+const { extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -12,7 +13,7 @@ const HEAD = '!ledger1';
 const CHANGES = `${HEAD}_`;
 const RANGE_END = `${HEAD}a`;
 const PAGE_SIZE = 100;
-const MAX_ROOM_ENTRIES = 32;
+const MAX_ROOM_ENTRIES = 256;
 const CHECKPOINT_INTERVAL = 100;
 const changeKey = (revision) => `${CHANGES}${String(revision).padStart(16, '0')}`;
 // Deltas coalesce per order, so missing rows are detected by the set fingerprint, not revision gaps.
@@ -196,7 +197,11 @@ class WorkOrderLedgerIndex {
   async _merge(entry, rows) {
     const decoded = await this.decodeRows(rows);
     for (let i = 0; i < rows.length; i++) {
-      const { prompt, ...order } = decoded[i];
+      const { prompt, ...rest } = decoded[i];
+      const promptPreview = !rest.promptPreview && typeof prompt === 'string' && prompt
+        ? extractWorkOrderPromptPreview(prompt, rest.title, 220)
+        : '';
+      const order = promptPreview ? { ...rest, promptPreview } : rest;
       const { rowKey, ledgerGeneration, ledgerRevision } = rows[i];
       const revision = ledgerGeneration === entry.generation ? ledgerRevision : 0;
       entry.fingerprint ^= fingerprint(rowKey, entry.records.get(rowKey)?.[0]) ^ fingerprint(rowKey, revision);
