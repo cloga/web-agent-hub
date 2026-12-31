@@ -531,11 +531,10 @@ export function createGatewayDeviceSession({
       const continuous = isContinuousListen(mode);
       const sameMode = device.mode === mode;
       device.mode = mode;
-      if (msg.mode !== 'manual' && isPlaybackActive(device)) return;
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (device.continuationWatch || hasPendingPhotoPose(device)) return;
+        if (isPlaybackActive(device) || device.continuationWatch || hasPendingPhotoPose(device)) return;
       }
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && sameMode) return;
