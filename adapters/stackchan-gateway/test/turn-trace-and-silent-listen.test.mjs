@@ -472,7 +472,8 @@ test('silent & passive visual cues show distinct LED states, zero-audio screen b
   assert.equal(formatSilentStatusSummary({ kind: 'ambient_drop', reason: 'filler_interjection', listenState: 'ambient' }).bubble, '本地跳过 · 短语气词');
 });
 
-test('createListenModeController fires onActiveExpire timer when active window elapses and cancels on clear/passive', async () => {
+test('createListenModeController fires onActiveExpire timer when active window elapses and cancels on clear/passive', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const expired = [];
   const ctrl = createListenModeController({
     activeWindowMs: 60,
@@ -480,14 +481,25 @@ test('createListenModeController fires onActiveExpire timer when active window e
   });
   ctrl.enterActive('dev-exp');
   assert.equal(ctrl.getState('dev-exp').mode, 'active');
-  await new Promise((r) => setTimeout(r, 110));
+
+  t.mock.timers.tick(59);
+  assert.deepEqual(expired, []);
+  assert.equal(ctrl.getState('dev-exp').mode, 'active');
+
+  t.mock.timers.tick(1);
   assert.deepEqual(expired, ['dev-exp']);
   assert.equal(ctrl.getState('dev-exp').mode, 'ambient');
 
   // Entering passive before expiry cancels pending timer
   ctrl.enterActive('dev-cancel');
   ctrl.enterPassive('dev-cancel', 'quiet_lock');
-  await new Promise((r) => setTimeout(r, 110));
+  t.mock.timers.tick(120);
+  assert.deepEqual(expired, ['dev-exp']);
+
+  // Clearing device before expiry cancels pending timer
+  ctrl.enterActive('dev-clear');
+  ctrl.clearDevice('dev-clear');
+  t.mock.timers.tick(120);
   assert.deepEqual(expired, ['dev-exp']);
 });
 
