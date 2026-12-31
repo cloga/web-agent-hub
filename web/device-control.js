@@ -13,18 +13,12 @@
   const STACKCHAN_TABS = Object.freeze([{ id: 'quick', label: '常用' }, { id: 'config', label: '大脑与语音' }, { id: 'voiceprint', label: '声纹' }, { id: 'diag', label: '诊断' }]);
   const getDeviceTab = (deviceId) => activeDeviceTabs.get(deviceId) || 'quick';
   let feedbackText = '', feedbackKind = '', feedbackTimer = null;
-  let sidebarRenderFn = null;
-  let selectSessionFn = null;
-
+  let sidebarRenderFn = null, selectSessionFn = null;
   const getEls = () => ({
-    appView: document.getElementById('app-view'),
-    workspace: document.getElementById('device-workspace-view'),
-    popover: document.getElementById('device-control-popover'),
-    sessionBar: document.getElementById('device-session-bar'),
-    messagesStage: document.getElementById('messages-stage'),
-    composerWrap: document.getElementById('composer-wrap'),
-    composer: document.querySelector('.composer'),
-    gameRoomView: document.getElementById('game-room-view'),
+    appView: document.getElementById('app-view'), workspace: document.getElementById('device-workspace-view'),
+    popover: document.getElementById('device-control-popover'), sessionBar: document.getElementById('device-session-bar'),
+    messagesStage: document.getElementById('messages-stage'), composerWrap: document.getElementById('composer-wrap'),
+    composer: document.querySelector('.composer'), gameRoomView: document.getElementById('game-room-view'),
   });
 
   const normalizeKind = (device) => String(device?.kind || 'stackchan').trim().toLowerCase() || 'stackchan';
@@ -560,10 +554,8 @@
           onUpdate: () => renderViews(),
         });
       }
-      card.appendChild(buildConfigSection(device));
       const actions = buildQuickActions(); actions.append(makeDeleteBtn());
-      card.appendChild(actions);
-      return card;
+      card.append(buildConfigSection(device), actions); return card;
     }
 
     const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
