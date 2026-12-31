@@ -1,3 +1,5 @@
+import { prepareToolImageOutput, renderToolImageOutput, supportsToolImages } from './toolImageOutput.mjs';
+
 export const SHARED_HUB_TOOLS_BY_SERVICE_KEY = Symbol.for('web-agent-hub.dsh.registeredHubToolsByService');
 const CORDIS_ORIGINAL_KEY = Symbol.for('cordis.original');
 
@@ -80,6 +82,7 @@ export function resolveAgentToolsService(agent) {
 }
 
 export function createHubToolRegistry({
+  ctx,
   activeByDshSession,
   isReadonlyDiagnosticTool,
   isRestrictedToolMode,
@@ -143,12 +146,10 @@ export function createHubToolRegistry({
           parameters: spec.parameters || { type: 'object', properties: {} },
           output: {
             schema: { type: 'string' },
-            render: (_args, value) => [
-              { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? '') },
-            ],
+            render: (_args, value) => renderToolImageOutput(value),
           },
           environment: 'independent',
-          execute: async (args) => {
+          execute: async (args, exec = {}) => {
             const active = activeByDshSession.get(dshSessionId);
             if (spec.turnBound && !active?.ownsTool?.(spec)) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
@@ -169,7 +170,26 @@ export function createHubToolRegistry({
               ? active.hubTools.find((t) => t && t.name === toolName)
               : null) || spec;
             try {
-              const res = await liveSpec.execute(args || {});
+              const imageExec = { agent: exec.agent || active?.agent, signal: exec.signal || active?.signal };
+              let supported = toolName === 'device_take_photo' ? await supportsToolImages(ctx, imageExec) : false;
+              let prepared = false;
+              const prepareImageOutput = async (result) => {
+                prepared = true;
+                if (result?.localPath || result?.localPaths?.length) supported = await supportsToolImages(ctx, imageExec);
+                return prepareToolImageOutput(ctx, result, {
+                  workspaceDir: active?.workspaceDir, supported, signal: imageExec.signal,
+                });
+              };
+              let res = await liveSpec.execute(args || {}, { imageInputSupported: supported, prepareImageOutput });
+              if (!prepared) {
+                if (typeof res === 'string') {
+                  try {
+                    const parsed = JSON.parse(res);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) res = parsed;
+                  } catch { /* Plain text Hub tool results remain text. */ }
+                }
+                res = await prepareImageOutput(res);
+              }
               return typeof res === 'string' ? res : JSON.stringify(res);
             } catch (err) {
               return formatHubToolError(err);

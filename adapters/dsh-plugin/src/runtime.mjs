@@ -477,6 +477,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
   const activeByDshSession = new Map(); // dshSessionId -> { sessionId, turnId, member }
   const activeByQueueKey = new Map(); // queueKey -> { agent, signal, isSuperMasterAsk }
   const hubToolRegistry = createHubToolRegistry({
+    ctx,
     activeByDshSession,
     isReadonlyDiagnosticTool,
     isRestrictedToolMode,
@@ -1175,6 +1176,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           });
         };
         const activeTurn = {
+          agent, workspaceDir, signal,
           sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, isHostAction: Boolean(isHostAction), allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),

@@ -1,5 +1,4 @@
-import { materializeAttachments } from '../attachments.mjs';
-import { collectToolPhotoAttachments } from './tool-attachments.mjs';
+import { buildDevicePhotoTool } from './device-photo.mjs';
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'smart_home_list',
@@ -262,101 +261,10 @@ export function buildDeviceSensoryTools(bridge, {
         };
       },
     },
-    {
-      name: 'device_take_photo',
-      description: 'Trigger a connected StackChan robot or camera device to capture a fresh real-time photo, wait for the JPEG upload, and download it locally to localPath in the current workspace. Always inspect localPath with the view tool before answering or acting on what the camera sees.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          deviceId: { type: 'string', description: 'Optional target deviceId. Omit to auto-select the StackChan or camera bound to this session.' },
-          question: { type: 'string', description: 'Optional short visual caption/question forwarded only to the camera firmware.' },
-        },
-      },
-      async execute({ deviceId = '', question = '' } = {}) {
-        notify('触发外设摄像头拍照并等待画面回传…');
-        const dispatched = await dispatchDeviceCommand(bridge, {
-          sessionId: sid,
-          deviceId,
-          action: 'capture_photo',
-          payload: { sessionId: sid, uploadToHub: true, ...(question ? { question: String(question).slice(0, 120) } : {}) },
-        });
-        if (!dispatched.ok) return dispatched;
-        if (!dispatched.deviceOnline) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            commandId: dispatched.commandId,
-            deviceOnline: false,
-            error: 'Target camera device is currently offline.',
-          };
-        }
-        if (!dispatched.commandId) return dispatched;
-
-        const waited = await waitForDeviceCommandResult(bridge, {
-          sessionId: sid,
-          deviceId: dispatched.deviceId,
-          commandId: dispatched.commandId,
-          timeoutMs: photoWaitTimeoutMs,
-          pollIntervalMs: photoPollIntervalMs,
-          signal,
-        });
-        if (!waited.ok) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            commandId: dispatched.commandId,
-            status: waited.status,
-            error: waited.error,
-          };
-        }
-        const cmdRes = waited.result || {};
-        const attachments = collectToolPhotoAttachments([], cmdRes.attachments, memberId);
-        const frameCount = typeof cmdRes.frameCount === 'number' ? cmdRes.frameCount : attachments.length;
-        if (cmdRes.ok === false || frameCount === 0 || attachments.length === 0) {
-          return {
-            ok: false,
-            deviceId: dispatched.deviceId,
-            commandId: dispatched.commandId,
-            frameCount,
-            error: cmdRes.error || 'Camera did not return an authorized image attachment.',
-          };
-        }
-
-        if (cmdRes.turnPosted !== true && cmdRes.turn?.ok !== true) onToolAttachments?.(attachments);
-        let staged = [];
-        if (workspaceDir && bridge?.hubUrl && bridge?.hostToken) {
-          try {
-            staged = await materializeAttachments({
-              attachments,
-              hubUrl: bridge.hubUrl,
-              authHeaders: { 'X-Hub-Host-Token': bridge.hostToken },
-              workspaceDir,
-              turnId: turnId || `photo_${Date.now()}`,
-              ...(typeof bridge.fetchImpl === 'function' ? { fetchImpl: bridge.fetchImpl } : {}),
-              logger: bridge.logger || console,
-            });
-          } catch (err) {
-            bridge?.logger?.warn?.(`[device_take_photo] local staging failed: ${err?.message || err}`);
-          }
-        }
-        const localPaths = staged.map((s) => s.localPath).filter(Boolean);
-        return {
-          ok: true,
-          deviceId: dispatched.deviceId,
-          commandId: dispatched.commandId,
-          frameCount,
-          attachments,
-          ...(localPaths.length > 0
-            ? {
-                localPath: localPaths[0],
-                localPaths,
-                hint: 'Photo downloaded to localPath. Call the view tool on localPath to inspect the real-time image before answering or acting.',
-              }
-            : {}),
-        };
-      },
-    },
+    buildDevicePhotoTool({
+      bridge, sessionId: sid, turnId, memberId, workspaceDir, signal, onToolAttachments,
+      photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
+    }),
     {
       name: 'device_move_head',
       description: 'Move StackChan robot head servos via native MCP self.robot.set_head_angles. Neutral is {yaw: 0, pitch: 0}. Stay within yaw -45..45 for natural interaction (max yaw -128..128 where negative is left, pitch 0..90 where positive is up, speed 100..1000 default 150).',

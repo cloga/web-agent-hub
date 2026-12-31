@@ -96,6 +96,14 @@ The gateway finishes the farewell, turns off the status LED, resets the head, an
 - Up to 4 uniformly sampled keyframes are uploaded to the bound Hub session alongside each voice turn.
 - `POST /control/photo` and `robot.capture_photo` sample recent frames (or trigger `0x1A AIMED_TAKE_PHOTO` if empty) and accept an optional per-call `sessionId` override.
 
+### On-demand vision in voice turns
+
+`device_take_photo` accepts `maxFrames` (integer 1–3, default 1), `sourceMode` (`auto`, `single`, or `stream_sample`, default `auto`), and a visual `question`. Multi-frame/stream requests first reuse device-scoped frames from the last 3 seconds, then acquire a short `self.camera.set_stream` lease (firmware supporting that MCP tool, including 1.6.2.37). It samples at most 3 frames within 5 seconds, preserves audio and screen state, and releases the lease even on timeout/cancellation. A Stage-owned stream remains running; otherwise release stops streaming. Legacy firmware falls back to the existing photo request and ring buffer. This does not create a resident camera-to-model loop.
+
+DSH readonly sessions now retain `read_image`. Hub tools inject native images only when the exact current provider/model route declares `inputModalities: ['…', 'image']` and the attachment store is available. Only valid files in the active workspace's `.hub-uploads/` are accepted (no traversal or escaping symlinks; at most 3 images, 2 MiB each / 6 MiB total, or stricter store limits). `imageInjected: true` means the model can answer directly, without another read tool or cloud LLM call.
+
+Text-only DSH routes, missing attachment stores, and native save failures use the shared Hub Vision Broker fallback unless `analyzeIfNeeded: false`. It analyzes **only the newest sampled frame**, with the user's question, a 12-second timeout and 384-token output cap; `visualSummary` names that frame. Missing `vision_model` or failed analysis leaves the photo successful and returns `visionFallbackError` with a Chinese explanation. Copilot SDK uses exact model capability metadata when available; CLI/ACP and `auto` lack a reliable exact-route capability seam, so they keep `localPath` plus the existing `view` workflow without speculative cloud calls. Both adapters still echo authorized photo attachments into the active turn.
+
 ## Werewolf Game Mode
 
 Bind StackChan to an active Web Agent Hub Werewolf game so the robot acts as a physical tabletop narrator and voice interface:

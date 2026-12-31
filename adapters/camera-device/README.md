@@ -5,7 +5,7 @@ Zero-dependency, privacy-first camera adapter for Web Agent Hub. Connects USB UV
 ## Privacy-First Design
 
 - **Zero background capture or streaming**: The adapter never captures, buffers, or uploads frames on a timer.
-- **On-demand only**: A single JPEG frame is captured via `ffmpeg` (`execFile`, never a shell) **only** when the Hub delivers an explicit `capture_photo` remote command.
+- **On-demand only**: JPEG frames are captured via `ffmpeg` (`execFile`, never a shell) **only** when the Hub delivers an explicit `capture_photo` remote command. `maxFrames` defaults to 1 and is clamped to 1–3; a burst has 500ms gaps between captures and uploads all frames as `attachments` with `frameCount`. An optional prompt posts one turn with all uploaded frames. There is no background burst or streaming.
 - **Chat echo**: `device_take_photo` reuses the uploaded JPEG in the active assistant reply. A capture that already posted a separate image-bearing prompt is not echoed again. As of 2026-12-31, the camera agent sends command results in batches of at most eight per heartbeat, retrying unacknowledged results.
 
 ## Prerequisites

@@ -251,7 +251,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
       const { name, execute } = spec;
       const wrapped = {
         ...spec,
-        async execute(args = {}) {
+        async execute(args = {}, execution) {
           if (inactive()) throw codedError('TURN_INACTIVE', INACTIVE_TURN);
           const startSeq = ++receiptSeq;
           const dispatch = name === 'dispatch_task';
@@ -268,7 +268,7 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
           if (handoffWrite) pendingHandoffs++;
           let result;
           try {
-            result = await execute(args);
+            result = await execute(args, execution);
           } finally {
             inFlight--;
             if (!stopped) {
@@ -340,6 +340,9 @@ export function createInteractiveWrap({ turnId, sessionId = '', signal, onReques
           }
           const notice = takeNotice();
           if (!notice) return result;
+          if (name === 'device_take_photo' && result && typeof result === 'object') {
+            return { ...result, interactiveNotice: notice };
+          }
           const text = typeof result === 'string' ? result : JSON.stringify(result);
           return [text, handoffWrite ? summarizeHandoffs() : '', notice].filter(Boolean).join('\n\n');
         },

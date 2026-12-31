@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { captureSingleFrame, validateWarmupFrames } from './capture.mjs';
+import { captureFrames, captureSingleFrame, validateWarmupFrames } from './capture.mjs';
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const VERSION = '0.1.0';
@@ -154,78 +154,79 @@ export function createCameraDeviceClient({
     const targetMemberId = sanitizeSessionId(payload.memberId || cmd?.requestedBy || cleanDefaultMemberId);
     if (!targetMemberId) return { ok: false, error: 'memberId is required for host attachment upload.' };
 
-    const frame = await captureFrame({
+    const frames = await captureFrames({
+      maxFrames: payload.maxFrames,
       source: resolvedSource,
       platform,
       resolution: String(payload.resolution || '').trim() || resolvedResolution,
       warmupFrames,
-    });
+      timeoutMs: resolvedTimeoutMs,
+    }, { captureFrame });
     const fallbackName = `camera-${resolvedDeviceId.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.jpg`;
-    const filename = sanitizeFilename(payload.filename, fallbackName);
+    const baseFilename = sanitizeFilename(payload.filename, fallbackName);
     const uploadPath = `/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`;
 
-    let uploadRes = null;
-    if (negotiatedProtocol >= 2) {
-      uploadRes = await postBinary(uploadPath, frame.buffer, {
-        filename,
-        mime: 'image/jpeg',
-        memberId: targetMemberId,
-      });
-      if (!uploadRes.ok && (uploadRes.status === 415 || uploadRes.status === 400)) {
-        negotiatedProtocol = 1;
-        uploadRes = null;
+    const attachments = [];
+    let firstUpload = null;
+    for (const [index, frame] of frames.entries()) {
+      const filename = frames.length === 1 ? baseFilename : baseFilename.replace(/(\.jpe?g)$/i, `-${index + 1}$1`);
+      let uploadRes = null;
+      if (negotiatedProtocol >= 2) {
+        uploadRes = await postBinary(uploadPath, frame.buffer, {
+          filename,
+          mime: 'image/jpeg',
+          memberId: targetMemberId,
+        });
+        if (!uploadRes.ok && (uploadRes.status === 415 || uploadRes.status === 400)) {
+          negotiatedProtocol = 1;
+          uploadRes = null;
+        }
       }
+      if (!uploadRes) {
+        const attachmentBody = {
+          filename,
+          mime: 'image/jpeg',
+          dataBase64: frame.buffer.toString('base64'),
+          memberId: targetMemberId,
+        };
+        uploadRes = await postJson(uploadPath, attachmentBody);
+      }
+      if (!uploadRes.ok) {
+        return { ok: false, status: uploadRes.status, error: uploadRes.data?.error || `Upload failed (${uploadRes.status})`,
+          attachments, frameCount: attachments.length };
+      }
+      const uploaded = uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {};
+      attachments.push({
+        ...(uploaded.attachmentId ? { attachmentId: String(uploaded.attachmentId) } : {}),
+        ...(uploaded.url ? { url: String(uploaded.url) } : {}),
+        filename: uploaded.filename || filename,
+        mime: uploaded.mime || 'image/jpeg',
+        size: uploaded.size !== null && uploaded.size !== undefined && Number.isFinite(Number(uploaded.size))
+          ? Number(uploaded.size)
+          : frame.size,
+      });
+      firstUpload ??= uploadRes.data;
     }
-    if (!uploadRes) {
-      const attachmentBody = {
-        filename,
-        mime: 'image/jpeg',
-        dataBase64: frame.buffer.toString('base64'),
-        memberId: targetMemberId,
-      };
-      uploadRes = await postJson(uploadPath, attachmentBody);
-    }
-    if (!uploadRes.ok) {
-      return { ok: false, status: uploadRes.status, error: uploadRes.data?.error || `Upload failed (${uploadRes.status})` };
-    }
-
     const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
     let turnResult = null;
     if (prompt && cleanAuthHeader) {
-      const attachmentRef = {
-        filename,
-        mime: 'image/jpeg',
-        size: frame.size,
-        ...(uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {}),
-      };
       const turnRes = await postJson(
         `/api/sessions/${encodeURIComponent(targetSessionId)}/turns`,
-        { prompt, attachments: [attachmentRef] },
+        { prompt, attachments },
         { useMemberAuth: true },
       );
       turnResult = { ok: turnRes.ok, status: turnRes.status, data: turnRes.data };
     }
-
-    const uploaded = uploadRes.data && typeof uploadRes.data === 'object' ? uploadRes.data : {};
-    const attachment = {
-      ...(uploaded.attachmentId ? { attachmentId: String(uploaded.attachmentId) } : {}),
-      ...(uploaded.url ? { url: String(uploaded.url) } : {}),
-      filename: uploaded.filename || filename,
-      mime: uploaded.mime || 'image/jpeg',
-      size: uploaded.size !== null && uploaded.size !== undefined && Number.isFinite(Number(uploaded.size))
-        ? Number(uploaded.size)
-        : frame.size,
-    };
     return {
       ok: true,
       sessionId: targetSessionId,
       memberId: targetMemberId,
-      filename,
-      size: frame.size,
-      capturedAt: frame.capturedAt,
-      frameCount: 1,
-      attachment: uploadRes.data,
-      attachments: [attachment],
+      filename: attachments[0].filename,
+      size: frames[0].size,
+      capturedAt: frames[0].capturedAt,
+      frameCount: frames.length,
+      attachment: firstUpload,
+      attachments,
       turnPosted: Boolean(turnResult?.ok),
       ...(turnResult ? { turn: turnResult } : {}),
       ...(prompt && !cleanAuthHeader ? { turnSkipped: 'member_auth_required' } : {}),

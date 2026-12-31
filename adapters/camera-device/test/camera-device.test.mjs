@@ -5,12 +5,61 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildFfmpegCaptureArgs, captureSingleFrame } from '../src/capture.mjs';
+import { buildFfmpegCaptureArgs, captureSingleFrame, captureFrames } from '../src/capture.mjs';
 import { createCameraDeviceClient, loadCameraConfig } from '../src/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER_DIR = path.resolve(TEST_DIR, '..');
 const VALID_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+
+describe('on-demand bounded burst capture', () => {
+  it('clamps to 1..3 with 500ms gaps and retains single-frame defaults', async () => {
+    for (const [maxFrames, expected] of [[undefined, 1], [0, 1], [-2, 1], [2, 2], [3, 3], [99, 3], [2.9, 2]]) {
+      const gaps = [];
+      const frames = await captureFrames({ maxFrames, source: '/dev/video2' }, {
+        async captureFrame(options) { assert.equal(options.source, '/dev/video2'); return { buffer: VALID_JPEG }; },
+        async delay(ms) { gaps.push(ms); },
+      });
+      assert.equal(frames.length, expected);
+      assert.deepEqual(gaps, Array(expected - 1).fill(500));
+    }
+  });
+
+  it('uploads every burst frame, includes all refs in an optional turn and does not capture on the next empty heartbeat', async (t) => {
+    const uploads = [];
+    const turns = [];
+    let captures = 0;
+    let beats = 0;
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test', hostToken: 'fixture', authHeader: 'Bearer member',
+      defaultSessionId: 'session', deviceId: 'camera', logger: { warn() {} },
+      async captureFrame() { captures += 1; return { buffer: VALID_JPEG, size: VALID_JPEG.length, capturedAt: new Date().toISOString() }; },
+      async fetchImpl(url, options) {
+        if (url.endsWith('/heartbeat')) {
+          return Response.json({ ok: true, protocol: 2, commands: beats++ === 0
+            ? [{ commandId: 'burst', action: 'capture_photo', requestedBy: 'owner', payload: { maxFrames: 3, prompt: 'Describe', filename: 'desk.jpg' } }]
+            : [] });
+        }
+        if (url.endsWith('/attachments')) {
+          uploads.push(options);
+          return Response.json({ attachmentId: `image-${uploads.length}`, url: `/api/attachments/owner/image-${uploads.length}` });
+        }
+        if (url.endsWith('/turns')) { turns.push(JSON.parse(options.body)); return Response.json({ ok: true }); }
+        throw new Error(`Unexpected request ${url}`);
+      },
+    });
+    t.after(() => client.stop());
+    const result = (await client.beat()).results[0].result;
+    assert.equal(result.frameCount, 3);
+    assert.equal(result.attachments.length, 3);
+    assert.equal(result.turnPosted, true);
+    assert.deepEqual(result.attachments.map((image) => image.filename), ['desk-1.jpg', 'desk-2.jpg', 'desk-3.jpg']);
+    assert.deepEqual(turns[0].attachments, result.attachments);
+    assert.equal(uploads.length, 3);
+    await client.beat();
+    assert.equal(captures, 3);
+  });
+});
 
 describe('buildFfmpegCaptureArgs', () => {
   it('builds Linux V4L2 args for /dev/video0 and defaults when source is empty', () => {

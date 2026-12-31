@@ -1297,7 +1297,7 @@ test('Abort diagnostics & capturePhoto guard: spurious listen:start ignored duri
   const pushVisionFrame = async () => {
     const res = await fetch(`http://127.0.0.1:${addr.port}/vision/explain`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer dev-photo-guard', 'Content-Type': 'image/jpeg' },
+      headers: { Authorization: 'Bearer dev-photo-guard', 'Content-Type': 'image/jpeg', 'Device-Id': 'sc-photo-guard' },
       body: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
     });
     assert.equal(res.status, 200);
