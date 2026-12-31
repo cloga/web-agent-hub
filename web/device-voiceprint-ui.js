@@ -70,39 +70,7 @@
     return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
   }
 
-  function renderSpeakerPill(lastSpeaker) {
-    if (!lastSpeaker || typeof lastSpeaker !== 'object') return null;
-    const name = String(lastSpeaker.speakerName || lastSpeaker.name || '').trim();
-    const hasScore = typeof lastSpeaker.score === 'number' && Number.isFinite(lastSpeaker.score);
-    const scoreText = hasScore ? formatScore(lastSpeaker.score) : '';
-    const matched = Boolean(lastSpeaker.matched && name);
-    const blocked = Boolean(lastSpeaker.dropped || lastSpeaker.shouldDrop || lastSpeaker.filtered);
-    if (!matched && !blocked && !hasScore && !name) return null;
-
-    let label = '';
-    let mod = 'is-stranger';
-    if (matched) {
-      label = scoreText ? `声纹: ${name} · ${scoreText}` : `声纹: ${name}`;
-      mod = 'is-matched';
-    } else if (blocked) {
-      label = scoreText ? `陌生人 · ${scoreText} (已拦截)` : '陌生人 (已拦截)';
-      mod = 'is-blocked';
-    } else {
-      label = scoreText ? `陌生人 · ${scoreText}` : '陌生人';
-      mod = 'is-stranger';
-    }
-    const pill = el('span', `device-pill dvp-speaker-pill ${mod}`, label);
-    pill.dataset.speakerPill = '1';
-    const titleParts = [label];
-    if (typeof lastSpeaker.minScore === 'number' && Number.isFinite(lastSpeaker.minScore)) {
-      titleParts.push(`阈值 ${formatScore(lastSpeaker.minScore)}`);
-    } else if (typeof lastSpeaker.threshold === 'number' && Number.isFinite(lastSpeaker.threshold)) {
-      titleParts.push(`阈值 ${formatScore(lastSpeaker.threshold)}`);
-    }
-    if (lastSpeaker.reason) titleParts.push(`原因: ${lastSpeaker.reason}`);
-    pill.title = titleParts.join(' · ');
-    return pill;
-  }
+  const { renderSpeakerPill, renderRecentSpeakers } = window.createDeviceVoiceprintHistoryUi({ el, formatScore, formatTimeHms });
 
   function renderAsrHealthBadge(asrCircuit) {
     if (!asrCircuit || typeof asrCircuit !== 'object') return null;
@@ -555,6 +523,7 @@
       profBlock.appendChild(el('div', 'dt-empty', '暂未录入声纹 — 对小机器人说「记住我的声音，我是爸爸」即可录入。'));
     }
     body.appendChild(profBlock);
+    body.appendChild(renderRecentSpeakers(diagnostics?.lastDiagnostics?.recentSpeakers));
 
     const filtBlock = el('div', 'dt-section');
     const filtHead = el('div', 'dt-section-head');

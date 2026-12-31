@@ -4,6 +4,7 @@ const { sanitizeLatencySeries, sanitizePlaybackPause, sanitizeE2eRecentRecord, s
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
+const { sanitizeSpeakerDiagnostics } = require('./deviceVoiceprintDiagnostics');
 const { ALLOWED_RELAY_MODES, normalizeDeviceKind } = require('./deviceCapabilities');
 const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorDiagnostics } = require('./deviceConnectorSanitizer');
 
@@ -226,26 +227,6 @@ function sanitizeVoiceprints(raw) {
   return { backend, minScore, gatePolicy, profileCount, profiles };
 }
 
-function sanitizeLastSpeaker(raw) {
-  if (!isPlainObjectLocal(raw)) return null;
-  const name = cleanText(raw.name, 64);
-  const score = sanitizeScore(raw.score);
-  const minScore = sanitizeScore(raw.minScore);
-  const gatePolicy = sanitizeVoiceprintPolicy(raw.gatePolicy);
-  const at = sanitizeIsoLocal(raw.at);
-  const hasBool = typeof raw.matched === 'boolean' || typeof raw.shouldDrop === 'boolean';
-  if (!name && score === null && minScore === null && !gatePolicy && !at && !hasBool) return null;
-  return {
-    name,
-    score,
-    minScore,
-    matched: Boolean(raw.matched),
-    shouldDrop: Boolean(raw.shouldDrop),
-    gatePolicy,
-    at,
-  };
-}
-
 function sanitizeAsrCircuit(raw) {
   if (!isPlainObjectLocal(raw) || Object.keys(raw).length === 0) return null;
   let cooldownUntil = null;
@@ -335,7 +316,6 @@ function sanitizeDeviceDiagnostics(raw) {
     const lastSttError = sanitizeDiagnosticError(ld.lastSttError);
     const lastTtsError = sanitizeDiagnosticError(ld.lastTtsError);
     const lastTurnError = sanitizeDiagnosticError(ld.lastTurnError);
-    const lastSpeaker = sanitizeLastSpeaker(ld.lastSpeaker);
     lastDiagnostics = {
       lastSttAt: sanitizeIsoLocal(ld.lastSttAt),
       lastVadReason: cleanText(ld.lastVadReason, 40),
@@ -346,7 +326,7 @@ function sanitizeDeviceDiagnostics(raw) {
       ...(lastTtsError !== null ? { lastTtsError } : {}),
       ...(lastTurnError !== null ? { lastTurnError } : {}),
       ...(ld.lastTtsMuted === true ? { lastTtsMuted: true } : {}),
-      ...(lastSpeaker !== null ? { lastSpeaker } : {}),
+      ...sanitizeSpeakerDiagnostics(ld, { isPlainObject: isPlainObjectLocal, cleanText, sanitizeIso: sanitizeIsoLocal, sanitizePolicy: sanitizeVoiceprintPolicy }),
     };
   }
   let asrTelemetry = null;

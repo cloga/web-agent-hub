@@ -2,14 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
-  estimateAudioDurationMs,
-  resolveEffectiveMinScore,
   normalizeAdaptiveProfile,
-  scoreProfilePrototypes,
   applyManualEnrollmentSample,
   tryAdaptiveSelfEnroll,
   evaluateStickyFallback,
 } from './voiceprintAdaptive.mjs';
+import { extractVoiceprintSegments, resolveEnrollmentSample, resolveVoiceprintTurn } from './voiceprintDiarization.mjs';
 
 export const DEFAULT_VOICEPRINT_MIN_SCORE = 0.78;
 export const DEFAULT_VOICEPRINT_MIN_RMS = 120;
@@ -318,16 +316,17 @@ export function createSpeakerProfileStore({
       return { ok: true, minScore: activeMinScore };
     },
 
-    async enroll(name, pcm16Buffer, { sampleRate = 16000 } = {}) {
+    async enroll(name, pcm16Buffer, { sampleRate = 16000, force = false } = {}) {
       const cleanName = typeof name === 'string' ? name.trim() : '';
       if (!cleanName || cleanName.length > MAX_NAME_LENGTH) return { ok: false, error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
-      const extracted = await extract(pcm16Buffer, sampleRate);
-      if (!extracted?.ok || !Array.isArray(extracted.embedding) || extracted.embedding.length === 0) {
-        return { ok: false, error: 'insufficient_voiced_audio', rms: Number(extracted?.rms) || 0, voicedFrames: Number(extracted?.voicedFrames) || 0 };
-      }
-      const newEmb = l2Normalize(extracted.embedding.map(Number));
-      const nowIso = new Date(now()).toISOString();
+      const extracted = await extractVoiceprintSegments(pcm16Buffer, { sampleRate, extract, minRms: safeMinRms, enrollment: true });
       const existing = profiles.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+      const sample = resolveEnrollmentSample(extracted, profiles, existing, {
+        minScore: activeMinScore, minFloor: MIN_VOICEPRINT_SCORE, minRms: safeMinRms, minMargin: safeMinMargin,
+      }, force === true);
+      if (!sample.ok) return sample;
+      const newEmb = sample.embedding;
+      const nowIso = new Date(now()).toISOString();
       if (existing) {
         const updated = applyManualEnrollmentSample(existing, newEmb);
         existing.embedding = updated.embedding;
@@ -537,7 +536,7 @@ export function createSpeakerProfileStore({
       return { ok: true, count };
     },
 
-    async identify(pcm16Buffer, { sampleRate = 16000, stickyKey = '', autoAdapt: turnAutoAdapt = autoAdapt, minMargin: turnMinMargin = safeMinMargin } = {}) {
+    async identify(pcm16Buffer, { sampleRate = 16000, stickyKey = '', autoAdapt: turnAutoAdapt = autoAdapt, minMargin: turnMinMargin = safeMinMargin, utterances, truncated = false } = {}) {
       if (activeGatePolicy === 'off') {
         return {
           enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms: 0,
@@ -547,61 +546,28 @@ export function createSpeakerProfileStore({
       if (profiles.length === 0) {
         return { enrolledCount: 0, matched: false, speakerName: '', score: 0, rms: 0, shouldDrop: false, reason: 'no_profiles' };
       }
-      const durationMs = estimateAudioDurationMs(pcm16Buffer, sampleRate);
-      const effectiveMinScore = resolveEffectiveMinScore(activeMinScore, durationMs, { minFloor: MIN_VOICEPRINT_SCORE });
-      const extracted = await extract(pcm16Buffer, sampleRate);
-      const rms = Number(extracted?.rms) || 0;
-      if (!extracted?.ok || !Array.isArray(extracted.embedding) || extracted.embedding.length === 0) {
-        return {
-          enrolledCount: profiles.length, matched: false, speakerName: '', score: 0, rms,
-          shouldDrop: activeGatePolicy === 'enrolled_only', reason: rms < safeMinRms ? 'low_rms' : 'below_threshold',
-          gatePolicy: activeGatePolicy, minScore: activeMinScore, effectiveMinScore,
-        };
-      }
-      const queryUnit = l2Normalize(extracted.embedding.map(Number));
-      let bestProfile = profiles[0];
-      let bestScore = -1;
-      let secondBestScore = -1;
-      for (const profile of profiles) {
-        const { score: sim } = scoreProfilePrototypes(queryUnit, profile);
-        if (sim > bestScore) {
-          secondBestScore = bestScore;
-          bestScore = sim;
-          bestProfile = profile;
-        } else if (sim > secondBestScore) {
-          secondBestScore = sim;
-        }
-      }
-      const score = Number.isFinite(bestScore) && bestScore >= 0 ? bestScore : 0;
-      const margin = bestScore - secondBestScore;
+      const extracted = await extractVoiceprintSegments(pcm16Buffer, { sampleRate, utterances, extract, minRms: safeMinRms });
+      if (truncated) extracted.complete = false;
       const requiredMargin = Number.isFinite(turnMinMargin) && turnMinMargin >= 0 && turnMinMargin <= 2 ? turnMinMargin : safeMinMargin;
       const nowMs = now();
-      const aboveThreshold = score >= effectiveMinScore && rms >= safeMinRms;
-      const ambiguous = profiles.length >= 2 && aboveThreshold
-        && score < effectiveMinScore + 0.08 && margin < requiredMargin;
-      let matched = aboveThreshold && !ambiguous;
-      let reason = ambiguous ? 'ambiguous_speaker' : matched ? 'matched' : (rms < safeMinRms ? 'low_rms' : 'below_threshold');
-      let sticky = false;
       const cleanStickyKey = String(stickyKey || '').trim();
-      if (!matched && !ambiguous && cleanStickyKey) {
-        const stickyRes = evaluateStickyFallback({
+      const { cleanMatch, sticky, representative, voicedDurationMs, summary } = resolveVoiceprintTurn(extracted, profiles, {
+        minScore: activeMinScore, minFloor: MIN_VOICEPRINT_SCORE, minRms: safeMinRms, minMargin: requiredMargin,
+        gatePolicy: activeGatePolicy,
+        stickyFallback: ({ bestProfile, score, secondBestScore, effectiveMinScore, rms }) => Boolean(cleanStickyKey) && evaluateStickyFallback({
           stickyRecord: stickySpeakers.get(cleanStickyKey) || null,
           bestProfile, bestScore: score, secondBestScore, effectiveMinScore,
-          durationMs, rms, minRms: safeMinRms, nowMs,
-        });
-        if (stickyRes.matched) {
-          matched = true;
-          sticky = true;
-          reason = stickyRes.reason;
-        }
-      }
+          durationMs: extracted.durationMs, rms, minRms: safeMinRms, nowMs,
+        }).matched,
+      });
       let adapted = false;
-      if (matched) {
+      if (cleanMatch || sticky) {
+        const { bestProfile, embedding, score, secondBestScore, effectiveMinScore, rms } = cleanMatch || representative;
         if (cleanStickyKey) stickySpeakers.set(cleanStickyKey, { id: bestProfile.id, name: bestProfile.name, atMs: nowMs, score });
         if (!sticky && turnAutoAdapt !== false) {
-          const adaptRes = tryAdaptiveSelfEnroll(bestProfile, queryUnit, {
+          const adaptRes = tryAdaptiveSelfEnroll(bestProfile, embedding, {
             bestScore: score, secondBestScore, profileCount: profiles.length, effectiveMinScore,
-            durationMs, rms, backend: activeBackend,
+            durationMs: voicedDurationMs, rms, backend: activeBackend,
             lastAdaptedAtMs: lastAdaptedAt.get(bestProfile.id) || 0, nowMs,
           });
           if (adaptRes.adapted) {
@@ -612,10 +578,7 @@ export function createSpeakerProfileStore({
         }
       }
       return {
-        enrolledCount: profiles.length, matched, speakerName: matched ? bestProfile.name : '',
-        score: Number(score.toFixed(3)), rms, shouldDrop: !matched && activeGatePolicy === 'enrolled_only',
-        reason, gatePolicy: activeGatePolicy, minScore: activeMinScore, effectiveMinScore,
-        ...(profiles.length >= 2 ? { secondBestScore: Number(secondBestScore.toFixed(3)), margin: Number(margin.toFixed(3)) } : {}),
+        ...summary, enrolledCount: profiles.length, gatePolicy: activeGatePolicy, minScore: activeMinScore,
         ...(sticky ? { sticky: true } : {}),
         ...(adapted ? { adapted: true } : {}),
       };

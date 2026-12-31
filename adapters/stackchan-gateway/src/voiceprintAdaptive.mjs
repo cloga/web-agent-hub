@@ -11,14 +11,14 @@ export const AUTO_ADAPT_MERGE_SIM = 0.85;
 export const AUTO_ADAPT_EMA_ALPHA = 0.05;
 export const AUTO_ADAPT_COOLDOWN_MS = 30_000;
 
-function l2Norm(vec) {
+export function l2Norm(vec) {
   let sumSq = 0;
   for (let i = 0; i < vec.length; i += 1) sumSq += vec[i] * vec[i];
   const norm = Math.sqrt(sumSq);
   return Number.isFinite(norm) && norm > 0 ? vec.map((v) => v / norm) : vec.map(() => 0);
 }
 
-function dotCosine(a, b) {
+export function dotCosine(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return 0;
   let dot = 0;
   let na = 0;

@@ -17,6 +17,7 @@ import { verifyDecisionInboxUi } from './verify-decision-inbox-ui.mjs';
 import { verifyExperienceUi } from './verify-experience-ui.mjs';
 import { verifySuperMasterWorkOrderLinks, verifySuperMasterUi } from './verify-super-master-ui.mjs';
 import { verifyDispatchOwnershipUi } from './verify-dispatch-ownership-ui.mjs';
+import { verifyVoiceprintScriptOrder, verifyVoiceprintUi } from './verify-voiceprint-ui.mjs';
 
 const root = process.cwd();
 const staticOnly = process.argv.includes('--static-only');
@@ -59,6 +60,7 @@ const inboxJs = fs.readFileSync(inboxJsPath, 'utf8');
 
 const errors = [];
 
+verifyVoiceprintScriptOrder(html);
 const appJsLineCount = appJs.split(/\r?\n/).length;
 if (appJsLineCount > MAX_APP_JS_LINES) {
   errors.push(`web/app.js line-count ratchet exceeded: ${appJsLineCount} lines > MAX_APP_JS_LINES (${MAX_APP_JS_LINES}). Extract new features into standalone web/*.js modules instead of growing web/app.js.`);
@@ -479,6 +481,7 @@ if (!staticOnly) {
     verifyExperiencePage: verifyExperienceUi,
     verifyHandoverPage: async (evaluate, viewport) => {
       if (viewport === 360 || viewport > 1000) await verifyLiveTurnProgress(evaluate, viewport);
+      await verifyVoiceprintUi(evaluate, viewport);
       await verifySuperMasterUi(evaluate, viewport);
       await verifySuperMasterWorkOrderLinks(evaluate, viewport);
     },

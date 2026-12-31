@@ -8,6 +8,7 @@ import {
   DETAIL_HINT,
   DEFAULT_SPOKEN_MAX_CHARS,
   DEFAULT_SPOKEN_MAX_SENTENCES,
+  buildVoiceTurnPrompt,
   extractSpokenSentences,
   stripAlreadySpokenPrefix,
 } from '../src/spokenFilter.mjs';
@@ -22,6 +23,20 @@ import {
 } from '../src/controlSpeak.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
+
+test('voice prompt includes time-bounded labels for multi-speaker turns and never labels mixed speech as one person', () => {
+  const prompt = buildVoiceTurnPrompt('Hi there. Hello.', { speakerMatch: {
+    multiSpeaker: true, speakerName: 'Dad', segments: [
+      { startMs: 100, endMs: 2100, matched: true, speakerName: 'Dad', score: 0.64 },
+      { startMs: 2400, endMs: 3900, matched: true, speakerName: 'Kid', score: 0.59 },
+    ],
+  } });
+  assert.match(prompt, /Dad\(0\.1s-2\.1s, 0\.64\).*Kid\(2\.4s-3\.9s, 0\.59\)/);
+  assert.match(prompt, /Hi there\. Hello\./);
+  assert.doesNotMatch(prompt, /用户语音（说话人|主说话人/);
+  assert.doesNotMatch(buildVoiceTurnPrompt('Hi.', { speakerName: 'Dad', speakerMatch: { reason: 'mixed_speakers' } }), /说话人：Dad/);
+  assert.doesNotMatch(buildVoiceTurnPrompt('Hi.', { speakerMatch: { speakerName: 'Dad' }, hasEarlierAudio: true }), /说话人：Dad/);
+});
 
 function makeMockDevice(id = 'dev-1', { lastSeenAt = new Date().toISOString() } = {}) {
   const sentJson = [];

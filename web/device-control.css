@@ -626,6 +626,8 @@
 .dvp-speaker-pill.is-matched { color: var(--online); border-color: var(--online); }
 .dvp-speaker-pill.is-blocked { color: var(--danger); border-color: var(--danger); }
 .dvp-speaker-pill.is-stranger { color: var(--text-muted); border-color: var(--border); }
+.dvp-recent-speakers { list-style: none; padding: 0; margin: 0; }
+.dvp-recent-speakers .dvp-speaker-pill { white-space: normal; overflow-wrap: anywhere; }
 
 .dvp-asr-badge.is-healthy { color: var(--online); border-color: var(--online); }
 .dvp-asr-badge.is-degraded { color: var(--attention); border-color: var(--attention); }

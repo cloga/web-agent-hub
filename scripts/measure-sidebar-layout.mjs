@@ -22,7 +22,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     'work-orders-ui.js', 'work-order-detail.js', 'work-order-dispatch.js',
     'room-members-ui.js', 'host-update-ui.js', 'sidebar-reorder.js',
     'message-actions-ui.js', 'super-master-policy-ui.js', 'peer-controls-ui.js', 'phase-pagination.js',
-    'thread-ledger.js', 'phone-alert-gate.js', 'today-view.js',
+    'thread-ledger.js', 'phone-alert-gate.js', 'today-view.js', 'device-voiceprint-history.js', 'device-voiceprint-ui.js',
   ].map(readWeb);
   const linkedCssNames = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/([a-z0-9._-]+\.css)["'][^>]*>/gi)]
     .map((m) => m[1])

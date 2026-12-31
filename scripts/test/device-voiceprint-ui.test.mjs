@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const UI_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-ui.js'), 'utf8');
+const HISTORY_SRC = fs.readFileSync(path.join(ROOT, 'web', 'device-voiceprint-history.js'), 'utf8');
 
 function makeElement(tag = 'div') {
   const listeners = new Map();
@@ -73,13 +74,44 @@ function loadVoiceprintUi() {
     createElement: (tag) => makeElement(tag),
     createElementNS: (_ns, tag) => makeElement(tag),
   };
-  vm.runInNewContext(UI_SRC, { window: windowObj, document: documentObj });
+  vm.runInNewContext(`${HISTORY_SRC}\n${UI_SRC}`, { window: windowObj, document: documentObj });
   return windowObj.DeviceVoiceprintUi;
 }
 
 test('device-voiceprint-ui obeys strict CSP (no innerHTML or inline style attributes)', () => {
-  assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(UI_SRC), false);
-  assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(UI_SRC), false);
+  for (const src of [HISTORY_SRC, UI_SRC]) {
+    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), false);
+    assert.equal(/\bsetAttribute\s*\(\s*['"](?:style|on[a-z]+)['"]/i.test(src), false);
+  }
+});
+
+test('voiceprint pill and recent records show bounded confidence details, not a dominant speaker', () => {
+  const ui = loadVoiceprintUi();
+  const multi = {
+    at: '2026-12-29T08:05:00Z', multiSpeaker: true, matched: true, name: 'Incorrect dominant name',
+    minScore: 0.48, effectiveMinScore: 0.44, reason: 'multi_speaker',
+    speakers: [{ name: '<img src=x>', score: 0.64 }, { name: 'Kid', score: 0.59 }],
+    segments: [
+      { startMs: 0, endMs: 1500, matched: true, speakerName: '<img src=x>', score: 0.64 },
+      { startMs: 1800, endMs: 2300, matched: false, score: 0.33 },
+      { startMs: 2400, endMs: 3900, matched: true, speakerName: 'Kid', score: 0.59 },
+    ],
+  };
+  const pill = ui.renderSpeakerPill(multi);
+  assert.match(pill.textContent, /多人声纹.*<img src=x>.*0\.64.*Kid.*0\.59/);
+  assert.match(pill.title, /2\.4s.*3\.9s.*Kid.*0\.59/);
+  assert.match(pill.title, /0\.44/);
+  assert.doesNotMatch(pill.textContent, /dominant name/);
+  const mixed = { ...multi, multiSpeaker: false, reason: 'ambiguous_speaker' };
+  assert.match(ui.renderSpeakerPill(mixed).textContent, /低置信/);
+  assert.doesNotMatch(ui.renderSpeakerPill(mixed).textContent, /dominant name|<img/);
+  const section = ui.renderVoiceprintSection({
+    diagnostics: { lastDiagnostics: { recentSpeakers: [multi, ...Array(9).fill(mixed)] } },
+  });
+  assert.ok(section.find((n) => n.textContent === '最近声纹识别记录'));
+  assert.equal(section.findAll((n) => n.dataset.vpRecentSpeaker === '1').length, 8);
+  assert.ok(section.find((n) => /未识别.*0\.33/.test(n.textContent)));
+  assert.equal(section.findAll((n) => n.tagName === 'IMG').length, 0);
 });
 
 test('device telemetry renders generation and playback separately, with no diagnosis invented for old records', () => {

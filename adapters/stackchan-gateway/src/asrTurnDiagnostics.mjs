@@ -1,6 +1,7 @@
 import { createAsrAudioMeter } from './asrAudioMetrics.mjs';
 import { updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
+import { MAX_DIARIZATION_SEGMENTS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS } from './voiceprintDiarization.mjs';
 
 export async function prepareCaptureReplay(chunks, device, { codec, audioFrontend, logger }) {
   let audio;
@@ -55,6 +56,71 @@ export function createUtteranceAudioPrep({ rawChunks, device, codec, audioFronte
       }
     },
   };
+}
+
+export async function prepareTurnVoiceprint({ streaming, rawChunks, rawChunkBytes, device, prep, codec, audioFrontend, speakerProfiles, signal, logger }) {
+  const rate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
+  const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
+  const maxBytes = rate * channels * 2 * MAX_VOICEPRINT_AUDIO_MS / 1000;
+  const maxPackets = Math.max(1, Math.ceil(MAX_VOICEPRINT_AUDIO_MS / Math.max(10, Number(device.audioFrameDurationMs) || 60)));
+  const opus = device.audioFormat === 'opus';
+  const capped = streaming && (opus ? rawChunks.length > maxPackets : rawChunkBytes > maxBytes);
+  const onError = (err) => {
+    logger?.warn?.(`[stackchan-gateway] voiceprint analysis failed: ${err?.message || err}`);
+    return null;
+  };
+  let audio;
+  try {
+    audio = capped ? await prepareUplinkWav(opus ? rawChunks.slice(0, maxPackets) : takeAudioPrefix(rawChunks, maxBytes), device, {
+      codec, logger,
+      preprocessPcm16: (pcm, opts) => audioFrontend.processUtterancePcm16(pcm.subarray(0, maxBytes), opts).pcm,
+    }) : (prep.built || await prep.ensure());
+  } catch (err) { return onError(err); }
+  if (!audio?.wav?.length || signal.aborted) return null;
+
+  const identify = async (result) => {
+    if (signal.aborted) return null;
+    try {
+      return await speakerProfiles.identify(audio.wav, {
+        sampleRate: rate, stickyKey: device.id || '', truncated: capped,
+        utterances: result?.utterances?.length ? result.utterances : result?.segments,
+      });
+    } catch (err) { return onError(err); }
+  };
+  if (audio.pcmBytes * 1000 < SHORT_VOICEPRINT_TURN_MS * rate * channels * 2) {
+    const pending = identify();
+    return () => pending;
+  }
+  return identify;
+}
+
+function takeAudioPrefix(chunks, bytes) {
+  const prefix = [];
+  for (const chunk of chunks) {
+    if (!chunk?.length || bytes <= 0) continue;
+    prefix.push(chunk.subarray(0, bytes));
+    bytes -= chunk.length;
+    if (bytes <= 0) break;
+  }
+  return prefix;
+}
+
+export function recordSpeakerDiagnostics(lastDiagnostics, match, profiles) {
+  if (!match || match.reason === 'gate_off' || match.reason === 'no_profiles') return;
+  const info = profiles.getInfo?.();
+  const round = (score) => Number.isFinite(score) ? Math.round(score * 1000) / 1000 : null;
+  const entry = {
+    at: new Date().toISOString(), name: match.matched && !match.multiSpeaker ? (match.speakerName || '') : '',
+    matched: match.matched === true, shouldDrop: match.shouldDrop === true, multiSpeaker: match.multiSpeaker === true,
+    score: round(match.score), minScore: round(match.minScore ?? info?.minScore), effectiveMinScore: round(match.effectiveMinScore),
+    gatePolicy: match.gatePolicy || info?.gatePolicy || profiles.getGatePolicy?.() || '', reason: match.reason || '',
+    speakers: (match.speakers || []).slice(0, MAX_DIARIZATION_SEGMENTS)
+      .map(({ name, score, durationMs, segmentsCount, startMs, endMs }) => ({ name, score, durationMs, segmentsCount, startMs, endMs })),
+    segments: (match.segments || []).slice(0, MAX_DIARIZATION_SEGMENTS)
+      .map(({ startMs, endMs, durationMs, matched, speakerName, score, reason }) => ({ startMs, endMs, durationMs, matched, speakerName, score, reason })),
+  };
+  lastDiagnostics.lastSpeaker = entry;
+  lastDiagnostics.recentSpeakers = [entry, ...(lastDiagnostics.recentSpeakers || [])].slice(0, 8);
 }
 
 export function createAsrDecisionTrace({
