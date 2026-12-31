@@ -372,6 +372,41 @@ test('all ten postcards draw inside a clipped bottom-right frame clear of the fu
   assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V5_PATCHED */`), /original upstream/);
 });
 
+test('birthday scenes own the candles, delayed touch prompt, smoke and outward falling confetti', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  const animation = source.split('class BirthdayCakeModifier : public Modifier')[1]?.split('}  // namespace')[0];
+  assert.ok(animation);
+  assert.match(animation, /i < 3;[\s\S]*flame[\s\S]*smoke/);
+  assert.match(animation, /elapsed >= 1500[\s\S]*lv_obj_remove_flag\(badge_, LV_OBJ_FLAG_HIDDEN\)[\s\S]*lv_obj_set_style_opa\(badge_/);
+  assert.match(animation, /PoseSparkle[\s\S]*lv_obj_set_pos\(.*particle/);
+  const apply = source.split('bool StackChanAvatarDisplay::ApplyBirthdayCake')[1].split('\n}\n')[0];
+  assert.match(apply, /CreateCustomOverlay[\s\S]*setModifyLock\(true\)/);
+  assert.match(apply, /game_modifier_id_ = stackchan.addModifier/);
+  assert.match(apply, /custom_decorator_ids_\.push_back\(avatar.addDecorator/);
+  assert.match(apply, /HeartDecorator/);
+  assert.match(apply, /game_timer_ = lv_timer_create/);
+  assert.match(source, /removeModifier\(game_modifier_id_\)[\s\S]*removeDecorator\(id\)[\s\S]*lv_obj_delete\(custom_overlay_\)/);
+  assert.deepEqual(patchEmotionsDisplaySource(source), { changed: false, source });
+  assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V7_PATCHED */`), /original upstream/);
+});
+
+test('birthday badge owns the entire gesture and blows locally before notifying the gateway', () => {
+  const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
+  const apply = source.split('bool StackChanAvatarDisplay::ApplyBirthdayCake')[1]?.split('\n}\n')[0];
+  assert.ok(apply);
+  for (const target of ['overlay', 'badge']) {
+    assert.ok(apply.includes(`lv_obj_add_flag(${target}, LV_OBJ_FLAG_CLICKABLE)`));
+    for (const flag of ['EVENT_BUBBLE', 'GESTURE_BUBBLE']) {
+      assert.ok(apply.includes(`lv_obj_remove_flag(${target}, LV_OBJ_FLAG_${flag})`));
+    }
+  }
+  assert.match(apply, /lv_obj_remove_flag\(label, LV_OBJ_FLAG_CLICKABLE\)/);
+  assert.match(apply, /lv_obj_set_style_text_font\(label, .*current_theme_.*text_font\(\)->font\(\)/);
+  assert.match(apply, /lv_label_set_text\(label, "吹"\)/);
+  assert.match(apply, /lv_event_stop_bubbling\(event\)[\s\S]*lv_event_stop_processing\(event\)[\s\S]*display->StopCustomEmotionVisuals\(\);[\s\S]*display->ApplyBirthdayCake\("birthday_cake_confetti"\);[\s\S]*notifications\/stackchan\/birthday_blow/);
+  assert.doesNotMatch(apply, /toggle_xiaozhi_chat_state|onClick\(/);
+});
+
 test('feeding patch isolates six big touch cards and starts each food locally before its MCP notification', () => {
   const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
   const menu = source.slice(source.indexOf('bool StackChanAvatarDisplay::ApplyMiniGame'), source.indexOf('void StackChanAvatarDisplay::SetEmotion'));
@@ -576,7 +611,7 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
     ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry',
-    ...postcards.map((theme) => `place_${theme.toLowerCase()}`), 'stumped_dizzy',
+    ...postcards.map((theme) => `place_${theme.toLowerCase()}`), 'stumped_dizzy', 'birthday_cake_lit', 'birthday_cake_confetti',
   ] });
   assert.ok(parsed.capabilities.emotions.length <= 64, 'gateway only consumes the first 64 capabilities');
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });

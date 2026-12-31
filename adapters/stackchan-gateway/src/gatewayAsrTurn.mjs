@@ -15,6 +15,7 @@ import { joinContinuationTranscript } from './vad.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import { getPendingFoodChoice, clearPendingFoodChoice } from './miniGames.mjs';
+import { getPendingBirthdayBlow, clearBirthdayMode } from './birthdayMode.mjs';
 import { getPendingPlaceChoice, clearPendingPlaceChoice } from './placeScenery.mjs';
 import { getRiddlePromptHint } from './stumpedReaction.mjs';
 import {
@@ -329,7 +330,7 @@ export function createGatewayAsrTurnHandler({
     device.activeTurnAbort = abortController;
     device.activeTurnSessionId = '';
     device.activeTurnId = '';
-    hardwareCtrl.setFeedbackState(device, 'thinking');
+    hardwareCtrl.setFeedbackState(device, 'thinking', { emitEmotion: !getPendingBirthdayBlow(device) });
 
     const turnStartedAt = Date.now();
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
@@ -512,7 +513,7 @@ export function createGatewayAsrTurnHandler({
         homeworkActive: Boolean(homework?.isActive?.()), werewolfActive: Boolean(werewolf?.isActive?.()),
         pendingPowerOffActive: Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now()),
         gameCompanionActive: companionActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
-        pendingPlaceChoice: getPendingPlaceChoice(device),
+        pendingPlaceChoice: getPendingPlaceChoice(device), pendingBirthdayBlow: getPendingBirthdayBlow(device),
       });
       const layer1Cmd = !diagnosticMode ? resolveRebootConfirmation(device, parseCommand)
         : (companionActive ? parseCommand(false) : { matched: false });
@@ -583,6 +584,7 @@ export function createGatewayAsrTurnHandler({
         ),
       );
       if (werewolf.isActive() && !isPreemptingLayer1 && (werewolf.getState().isHumanTurn || /^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        clearBirthdayMode(device);
         clearPendingFoodChoice(device);
         clearPendingPlaceChoice(device);
         device.pendingPowerOff = null; resetIfOwner();
@@ -593,6 +595,7 @@ export function createGatewayAsrTurnHandler({
       }
 
       if (layer1Cmd.matched) {
+        if (layer1Cmd.command !== 'birthday') clearBirthdayMode(device);
         clearPendingFoodChoice(device);
         clearPendingPlaceChoice(device);
         resetIfOwner();
@@ -636,6 +639,7 @@ export function createGatewayAsrTurnHandler({
 
       clearPendingFoodChoice(device);
       clearPendingPlaceChoice(device);
+      clearBirthdayMode(device);
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
         resetIfOwner();

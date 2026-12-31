@@ -2,7 +2,7 @@ import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
 import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
-import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
+import { cancelPhotoPose, getPoseFollowUp, hasActivePhotoPose } from './photoPose.mjs';
 import {
   createAutoListenVad,
   DEFAULT_MAX_UTTERANCE_MS,
@@ -160,7 +160,7 @@ export function createUplinkListenController({
       },
       onSpeechStart: () => {
         if (!device.listening) return;
-        if (cancelPhotoPose(device)) getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
+        if (!getPoseFollowUp(device) && cancelPhotoPose(device)) getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
         acquireDialogFocus?.(device);
         if (!device.asrSession && device.asrDeferred) {
           device.asrDeferred = false;

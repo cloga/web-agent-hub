@@ -45,7 +45,12 @@ export function hasPendingPhotoPose(device) {
   return Boolean(pose && !pose.started);
 }
 
-// Photo poses, games and postcards share one display generation per device.
+export function getPoseFollowUp(device) {
+  const pose = getActivePose(device);
+  return pose?.started && device.conn?.readyState === 'open' ? pose.followUp : null;
+}
+
+// Interactive prompts and their timers belong to the same generation as the display.
 export function cancelPhotoPose(device, { includePending = true, clearEmotion = false, onlyEmotion = null } = {}) {
   const pose = getActivePose(device);
   if (!pose || (!includePending && !pose.started) || (onlyEmotion && pose.emotion !== onlyEmotion)) return false;
@@ -95,7 +100,7 @@ export async function executePhotoPoseCommand({
 
 function beginPerformance({
   device, signal, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
-  holdMs = 5600, pose, spokenLine, onStart, onCancel, onRestore,
+  holdMs = 5600, pose, spokenLine, onStart, onCancel, onRestore, followUp = null,
 }) {
   const connected = () => device?.conn?.readyState === 'open';
   if (signal?.aborted || !connected()) return null;
@@ -103,7 +108,7 @@ function beginPerformance({
 
   const emotion = resolvePhotoEmotion(device, pose);
   const playback = new AbortController();
-  const state = { device, emotion: pose.emotion, signal: playback.signal, started: false, rearmMode: null,
+  const state = { device, emotion: pose.emotion, signal: playback.signal, started: false, rearmMode: null, followUp,
     start, cancel, onPlaybackStart: (epoch) => { playbackEpoch = epoch; }, onPlaybackStop, present };
   let settleTimer, restoreTimer;
   let playbackEpoch = null;
@@ -139,7 +144,7 @@ function beginPerformance({
     if (getActivePose(device) !== state) return;
     if (playbackStopped) return;
     playbackStopped = true;
-    if (isContinuousListen(device.mode)) state.rearmMode = device.mode;
+    if (isContinuousListen(device.mode) || followUp) state.rearmMode = device.mode;
     // Manual and some realtime transitions send no listen:start after resetting the display.
     settleTimer = setTimeout(present, POST_TTS_VISUAL_SETTLE_MS);
     settleTimer.unref?.();

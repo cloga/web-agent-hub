@@ -5,10 +5,11 @@ import { pathToFileURL } from 'node:url';
 import { MINI_GAME_EMOTIONS, MINI_GAME_HELPERS, APPLY_MINI_GAME_IMPL } from './firmware-mini-games.mjs';
 import { GAME_COMPANION_EMOTIONS, GAME_COMPANION_HELPERS, APPLY_GAME_COMPANION_IMPL } from './firmware-game-companion.mjs';
 import { PLACE_EMOTIONS, PLACE_HELPERS, APPLY_PLACE_IMPL } from './firmware-place-scenery.mjs';
+import { BIRTHDAY_EMOTIONS, BIRTHDAY_HELPERS, APPLY_BIRTHDAY_IMPL } from './firmware-birthday-cake.mjs';
 import { PHYSICAL_EMOTIONS, PHYSICAL_FIELDS, PHYSICAL_HELPERS, PHYSICAL_DISPLAY_IMPL } from './firmware-physical-interaction.mjs';
 import { physicalFirmwareTargets } from './firmware-physical-wire.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V7_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V8_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -154,6 +155,7 @@ private:
 ${MINI_GAME_HELPERS}
 ${GAME_COMPANION_HELPERS}
 ${PLACE_HELPERS}
+${BIRTHDAY_HELPERS}
 ${PHYSICAL_HELPERS}
 
 }  // namespace
@@ -301,6 +303,7 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
 ${APPLY_MINI_GAME_IMPL}
 ${APPLY_GAME_COMPANION_IMPL}
 ${APPLY_PLACE_IMPL}
+${APPLY_BIRTHDAY_IMPL}
 ${PHYSICAL_DISPLAY_IMPL}
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
@@ -358,6 +361,8 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (strcmp(emo
         return;
     } else if (ApplyPlaceScenery(emotion)) {
         return;
+    } else if (ApplyBirthdayCake(emotion)) {
+        return;
     } else if (ApplyPhotoPose(emotion)) {
         return;
     } else if (strcmp(emotion, "neutral") == 0) {`;
@@ -367,7 +372,7 @@ const MCP_INIT_CAPABILITIES_RAW =
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
     'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
-    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS, ...PLACE_EMOTIONS, 'stumped_dizzy',
+    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS, ...PLACE_EMOTIONS, 'stumped_dizzy', ...BIRTHDAY_EMOTIONS,
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -385,7 +390,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[23456]_PATCHED/.test(text)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[234567]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -417,6 +422,7 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}bool ApplyMiniGame(const char* emotion);\n`
       + `${indent}bool ApplyGameCompanion(const char* emotion);\n`
       + `${indent}bool ApplyPlaceScenery(const char* emotion);\n`
+      + `${indent}bool ApplyBirthdayCake(const char* emotion);\n`
       + `${indent}bool ApplyPhotoPose(const char* emotion);\n${PHYSICAL_FIELDS}`,
     'blink_modifier_id_ in stackchan_display.h',
   );

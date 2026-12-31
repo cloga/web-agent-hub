@@ -97,25 +97,31 @@ export function handleMiniGameNotification(device, payload, options) {
   if (payload?.method !== 'notifications/stackchan/mini_game' || !getPendingFoodChoice(device)) return false;
   const game = MINI_GAME_CATALOG.find(({ food, emotion }) => food && emotion === payload.params?.emotion);
   if (!game && payload.params?.emotion !== 'neutral') return false;
+  clearPendingFoodChoice(device);
+  return runGameInteraction(device, options, (context) =>
+    executeMiniGameCommand(game ? { action: 'play', game: game.id } : { action: 'cancel' }, context), Boolean(game));
+}
+
+export function runGameInteraction(device, options, execute, restoreFeedback = true) {
   const previousTurn = device.activeTurnAbort;
   const turn = new AbortController();
   device.activeTurnAbort = turn;
   device.activeTurnSessionId = ''; device.activeTurnId = '';
-  // Bind the touch turn before aborting the guide so its ASR finally cannot drain this turn.
-  previousTurn?.abort(new Error('Superseded by mini-game touch'));
-  clearPendingFoodChoice(device);
+  // Release the old display before its abort handler can overwrite a local touch transition.
   cancelPhotoPose(device);
+  previousTurn?.abort(new Error('Superseded by game interaction'));
   device.listening = false;
-  options.onTouchStart?.();
-  void executeMiniGameCommand(game ? { action: 'play', game: game.id } : { action: 'cancel' }, { ...options, device, signal: turn.signal })
+  device.onGameInteractionStart?.();
+  const signal = options.signal ? AbortSignal.any([options.signal, turn.signal]) : turn.signal;
+  void execute({ ...options, device, signal })
     .finally(() => {
       if (device.activeTurnAbort !== turn) return;
       device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
       device.suppressAutoListenUntil = 0;
       options.hardwareCtrl?.stopPulse?.(device);
-      if (game && !turn.signal.aborted) finishMiniGameFeedback(device, options);
-      options.onTouchFinish?.();
+      if (restoreFeedback && !signal.aborted && !device._musicPlayToken) finishMiniGameFeedback(device, options);
+      device.onGameInteractionFinish?.();
     })
-    .catch((err) => options.logger?.warn?.(`[stackchan-gateway] touch mini-game failed (${device.id}): ${err?.message || err}`));
+    .catch((err) => (options.logger ?? console).warn?.(`[stackchan-gateway] game interaction failed (${device.id}): ${err?.message || err}`));
   return true;
 }
