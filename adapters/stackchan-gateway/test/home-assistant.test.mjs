@@ -520,3 +520,67 @@ test('non-volume actions, non-TV targets, protected and unavailable ADB entities
   assert.equal((await denied.client.controlDevice({ entityId: denied.entity.entity_id, action: 'volume_up' })).code, 'PROTECTED_ENTITY');
   assert.deepEqual(denied.calls, []);
 });
+
+function controlFixture(entity) {
+  const posts = [];
+  const client = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123', token: 'ha-fixture', logger: { warn() {} },
+    async fetchImpl(url, init) {
+      if (init.method === 'POST') {
+        posts.push({ pathname: new URL(url).pathname, body: JSON.parse(init.body) });
+        return Response.json([]);
+      }
+      return Response.json(new URL(url).pathname === '/api/states' ? [entity] : entity);
+    },
+  });
+  return { client, posts };
+}
+
+test('unavailable media, button, switch and scene controls fail before a misleading HTTP 200 service call', async () => {
+  for (const [domain, action] of [['media_player', 'turn_on'], ['button', 'press'], ['switch', 'turn_off'], ['scene', 'turn_on']]) {
+    for (const byQuery of [false, true]) {
+      const entityId = `${domain}.living_room_tv`;
+      const { client, posts } = controlFixture({
+        entity_id: entityId, state: 'unavailable', attributes: { friendly_name: 'TV', supported_features: 0 },
+      });
+      assert.deepEqual(await client.controlDevice({ ...(byQuery ? { query: 'TV', domain } : { entityId }), action }), {
+        ok: false, code: 'ENTITY_UNAVAILABLE', error: '设备当前离线（unavailable），无法执行控制。',
+        entityId, state: 'unavailable',
+      });
+      assert.equal(posts.length, 0);
+    }
+  }
+});
+
+test('online stateless buttons and scenes remain callable with unknown and timestamp states', async () => {
+  for (const [domain, action] of [['button', 'press'], ['scene', 'turn_on']]) {
+    for (const state of ['unknown', '2026-12-31T00:00:00Z']) {
+      const entityId = `${domain}.living_room_tv`;
+      const { client, posts } = controlFixture({ entity_id: entityId, state, attributes: {} });
+      assert.equal((await client.controlDevice({ entityId, action })).ok, true);
+      assert.deepEqual(posts, [{ pathname: `/api/services/${domain}/${action}`, body: { entity_id: entityId } }]);
+    }
+  }
+});
+
+test('media-player power services require advertised TURN_ON/TURN_OFF bits, with backward-compatible missing metadata', async () => {
+  for (const [action, bit, otherBit] of [['turn_on', 128, 256], ['turn_off', 256, 128]]) {
+    for (const supported_features of [0, otherBit, 512, bit, bit + 512, 384, undefined, null, '0', 1.5, -1]) {
+      const entityId = 'media_player.xiaomi_cn_mitv_living';
+      const { client, posts } = controlFixture({
+        entity_id: entityId, state: 'off', attributes: { supported_features },
+      });
+      const result = await client.controlDevice({ entityId, action });
+      const rejected = [0, otherBit, 512].includes(supported_features);
+      assert.equal(result.ok, !rejected, `${action}: ${supported_features}`);
+      assert.equal(posts.length, rejected ? 0 : 1);
+      if (rejected) {
+        assert.equal(result.code, 'UNSUPPORTED_ENTITY_FEATURE');
+        assert.equal(result.entityId, entityId);
+        assert.match(result.error, new RegExp(`media_player\\.${action}`));
+        assert.match(result.hint, /tv_remote_control/);
+        if (action === 'turn_on') assert.match(result.hint, /power_on.*音箱模式.*ADB.*蓝牙/);
+      }
+    }
+  }
+});

@@ -2,7 +2,7 @@ import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
-  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
+  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_on', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
 ]);
 const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
 
@@ -591,7 +591,7 @@ export function buildGlobalConnectorTools(bridge, {
     },
     {
       name: 'tv_remote_control',
-      description: 'Press a whitelisted TV remote key via Home Assistant ADB or Xiaomi Home. Speaker mode uses Xiaomi Home only. Never retry an unconfirmed press without checking the TV state.',
+      description: 'Press a whitelisted TV remote key via Home Assistant ADB or Xiaomi Home. power_on uses one-way ADB wakeup or exits Xiaomi speaker mode; deep standby without network returns an explicit offline error. Speaker mode uses Xiaomi Home only. Never retry an unconfirmed press without checking the TV state.',
       parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
         ...tvTargetProperties,
         action: { type: 'string', enum: TV_REMOTE_ACTIONS },

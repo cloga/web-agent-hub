@@ -41,16 +41,17 @@ function png({ black = false, width = 40, height = 24 } = {}) {
   ]);
 }
 
-function fixture({ picture = PICTURE, frame = png(), online = true, buttons = [], fetchFrame, adbError = false } = {}) {
+function fixture({ picture = PICTURE, frame = png(), online = true, buttons = [], entityStates = [],
+  fetchFrame, adbError = false, miotError = false, denyKeywords = '' } = {}) {
   const requests = [];
   const uploads = [];
   const adbState = {
     entity_id: ADB, state: online ? 'idle' : 'unavailable',
     attributes: { adb_response: null, entity_picture: picture, friendly_name: 'Living room' },
   };
-  const states = [adbState, ...buttons.map((entity_id) => ({ entity_id, state: 'unknown', attributes: {} }))];
+  const states = [adbState, ...buttons.map((entity_id) => ({ entity_id, state: 'unknown', attributes: {} })), ...entityStates];
   const homeAssistant = createHomeAssistantClient({
-    baseUrl: 'http://ha.local:8123', token: 'ha-fixture',
+    baseUrl: 'http://ha.local:8123', token: 'ha-fixture', denyKeywords,
     async fetchImpl(url, init) {
       const target = new URL(url);
       requests.push({ target, init });
@@ -61,7 +62,9 @@ function fixture({ picture = PICTURE, frame = png(), online = true, buttons = []
         const receipt = command.match(/wah-tv:[\da-f-]+:/)?.[0];
         return Response.json({ service_response: { [ADB]: { adb_response: `${receipt}${adbError ? 1 : 0}` } } });
       }
-      if (target.pathname === '/api/services/button/press') return Response.json([]);
+      if (target.pathname === '/api/services/button/press' || target.pathname === '/api/services/switch/turn_off') {
+        return Response.json([], { status: miotError ? 503 : 200 });
+      }
       return fetchFrame ? fetchFrame(target, init) : new Response(frame);
     },
   });
@@ -183,4 +186,100 @@ test('TV remote uses discovered Xiaomi buttons for fallback or speaker mode, and
     { action: 'up', adbEntityId: 'switch.another_device' },
   ]) assert.equal((await router.remoteControl(args)).ok, false);
   assert.equal(requests.length, before);
+});
+
+const TV = 'xiaomi_cn_mitv_living_room';
+const SPEAKER = `switch.${TV}_is_on_p_8_1`;
+const EXIT_SPEAKER = `button.${TV}_turn_mode_off_a_8_2`;
+const MEDIA = `media_player.${TV}`;
+const state = (entity_id, value) => ({ entity_id, state: value, attributes: {} });
+const writes = (requests) => requests.filter(({ init }) => init.method === 'POST');
+
+test('power_on uses acknowledged ADB WAKEUP 224, never POWER 26 or a fallback after a failed write', async () => {
+  for (const adbError of [false, true]) {
+    const { router, requests } = fixture({ adbError,
+      entityStates: [state(SPEAKER, 'on'), state(EXIT_SPEAKER, 'unknown')] });
+    const result = await router.remoteControl({ action: 'power_on' });
+    assert.equal(result.ok, !adbError);
+    assert.equal(result.route, 'ha_androidtv');
+    assert.equal(result.entityId, ADB);
+    assert.equal(result.repeat, 1);
+    assert.equal(result.wakeupMethod, adbError ? undefined : 'adb_wakeup');
+    assert.equal(result.code, adbError ? 'ADB_KEY_UNCONFIRMED' : undefined);
+    assert.equal(writes(requests).length, 1);
+    assert.match(JSON.parse(writes(requests)[0].init.body).command, /^input keyevent 224; printf /);
+  }
+});
+
+test('power_on exits speaker mode with a stateless button, or the switch when no online button exists', async () => {
+  for (const buttonState of ['unknown', '2026-12-31T00:00:00Z', 'unavailable', null]) {
+    const entityStates = [state(SPEAKER, 'on'), state(MEDIA, 'off'),
+      ...(buttonState ? [state(EXIT_SPEAKER, buttonState)] : [])];
+    const { router, requests } = fixture({ online: false, entityStates });
+    const result = await router.remoteControl({ action: 'power_on' });
+    const button = buttonState && buttonState !== 'unavailable';
+    assert.deepEqual(result, { ok: true, route: 'xiaomi_home', entityId: button ? EXIT_SPEAKER : SPEAKER,
+      action: 'power_on', repeat: 1, wakeupMethod: 'exit_speaker_mode' });
+    assert.equal(writes(requests).length, 1);
+    assert.equal(writes(requests)[0].target.pathname, button ? '/api/services/button/press' : '/api/services/switch/turn_off');
+    assert.deepEqual(JSON.parse(writes(requests)[0].init.body), { entity_id: result.entityId });
+  }
+  const failed = fixture({ online: false, miotError: true,
+    entityStates: [state(SPEAKER, 'on'), state(EXIT_SPEAKER, 'unknown')] });
+  const result = await failed.router.remoteControl({ action: 'power_on' });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'MIOT_KEY_UNCONFIRMED');
+  assert.equal(result.wakeupMethod, undefined);
+  assert.equal(writes(failed.requests).length, 1);
+});
+
+test('power_on is idempotent for online Xiaomi media players with speaker mode off', async () => {
+  for (const value of ['on', 'idle', 'playing', 'paused']) {
+    const { router, requests } = fixture({ online: false,
+      entityStates: [state(MEDIA, value), state(SPEAKER, 'off'), state(EXIT_SPEAKER, 'unknown')] });
+    assert.deepEqual(await router.remoteControl({ action: 'power_on' }), {
+      ok: true, route: 'xiaomi_home', entityId: MEDIA, action: 'power_on', repeat: 1, wakeupMethod: 'already_on',
+    });
+    assert.equal(writes(requests).length, 0);
+  }
+});
+
+test('power_on reports deep standby with a recovery hint and never presses an offline turn-on button', async () => {
+  for (const entityStates of [[], [
+    state(MEDIA, 'unavailable'), state(SPEAKER, 'unavailable'), state(EXIT_SPEAKER, 'unavailable'),
+    state(`button.${TV}_turn_on_a_6_1`, 'unavailable'),
+  ], [state(MEDIA, 'off'), state(SPEAKER, 'off'), state(EXIT_SPEAKER, 'unknown')]]) {
+    const { router, requests } = fixture({ online: false, entityStates });
+    const result = await router.remoteControl({ action: 'power_on' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'TV_OFFLINE_DEEP_STANDBY');
+    assert.match(result.error, /深待机断网/);
+    assert.match(result.hint, /遥控器.*蓝牙.*音箱模式/);
+    assert.equal(writes(requests).length, 0);
+  }
+});
+
+test('power_on rejects repetitions, explicit invalid/offline ADB targets, ambiguous TVs and protected targets', async () => {
+  const entityStates = [state(SPEAKER, 'on'), state(EXIT_SPEAKER, 'unknown'), state(MEDIA, 'off')];
+  const invalid = fixture({ online: false, entityStates });
+  for (const repeat of [2, 5, 0, 1.5, '1']) {
+    assert.equal((await invalid.router.remoteControl({ action: 'power_on', repeat })).code, 'INVALID_TV_REPEAT');
+  }
+  assert.equal(invalid.requests.length, 0);
+  for (const [adbEntityId, code] of [[ADB, 'NO_ADB_TARGET'], ['media_player.missing', 'NO_ADB_TARGET'],
+    ['switch.invalid', 'INVALID_TV_ENTITY']]) {
+    assert.equal((await invalid.router.remoteControl({ action: 'power_on', adbEntityId })).code, code);
+  }
+  assert.equal(writes(invalid.requests).length, 0);
+  for (const [options, code] of [
+    [{ online: false, entityStates: [...entityStates, state('media_player.xiaomi_cn_mitv_bedroom', 'unavailable')] }, 'AMBIGUOUS_TV_TARGET'],
+    [{ online: true, entityStates: [{ ...state('media_player.adb_bedroom', 'idle'), attributes: { adb_response: '' } }] }, 'AMBIGUOUS_TV_TARGET'],
+    [{ online: true, denyKeywords: ADB }, 'PROTECTED_ENTITY'],
+    ...[SPEAKER, EXIT_SPEAKER, MEDIA].map((denyKeywords) =>
+      [{ online: false, entityStates, denyKeywords }, 'PROTECTED_ENTITY']),
+  ]) {
+    const { router, requests } = fixture(options);
+    assert.equal((await router.remoteControl({ action: 'power_on' })).code, code);
+    assert.equal(writes(requests).length, 0);
+  }
 });
