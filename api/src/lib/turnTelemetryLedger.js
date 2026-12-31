@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
+const { JOURNAL_WARNING_BYTES } = require('./phaseRolloverPolicy');
 const { sanitizeId } = require('./protocol');
 
 const TURN_RETENTION_MS = 30 * 86400000;
@@ -12,7 +13,6 @@ const MAX_EVENT_BATCH = 50;
 const MAX_MS = 86400000;
 const MAX_TOKENS = 100000000;
 const MAX_JOURNAL_BYTES = 10 * 1024 * 1024 * 1024;
-const JOURNAL_WARNING_BYTES = 250 * 1024 * 1024;
 const MAX_COUNT = 10000;
 const MAX_FAILURE_CLUSTERS = 15;
 

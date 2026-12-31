@@ -1647,6 +1647,7 @@ for (const [width, touch] of [[1280, false], [390, true], [360, true]]) {
     role = 'owner';
     await page.reload();
     await page.locator('#app-view').waitFor();
+    await page.waitForLoadState('networkidle');
     if (touch) await page.locator('#menu-btn').tap();
     const section = page.locator('.project-section');
     const header = section.locator(':scope > .sidebar-section-header');

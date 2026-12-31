@@ -6070,7 +6070,7 @@
     button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
   }
 
-  const journalBanner = window.HubPhasePagination?.createJournalBannerController?.({ getActiveSession, getMessages: () => state.messages, getContainer: () => els.journalSizeBanner, isRoomSession, isProjectLead, isArchivedChatPhase, isReadonlyWatchSession, isWorkOrderExecutionSession, isRolloverBusy: () => inlineSuperMasterRolloverPending || projectPhaseChanging, rolloverSuperMaster: () => rolloverSuperMasterSession({ inline: true }), rolloverProjectLead: (s) => changeProjectLeadPhase('rollover', s).catch((err) => showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' })), api, loadSessions, selectSession, rememberTransition: (next, prev) => rememberSuperMasterTransition(next, prev, { carryQueue: false }), carryDraft: (nextId) => { const d = els.promptInput.value; if (d && !readDraft(nextId)) saveDraft(nextId, d); }, notify: (t, m, ms) => showTurnRailPreview(t, m, ms), notifyError: (t, err) => showTurnRailPreview(t, formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' }) });
+  const journalBanner = window.HubPhasePagination?.createJournalBannerController?.({ getActiveSession, getMessages: () => state.messages, getContainer: () => els.journalSizeBanner, isRoomSession, isProjectLead, isArchivedChatPhase, isReadonlyWatchSession, isWorkOrderExecutionSession, isRelayOnlySession: (s) => Boolean(s && (s.relayOnly || (typeof getActiveCapabilities === 'function' && getActiveCapabilities(getHostInfo(s.hostId), s).relayOnly))), isRolloverBusy: () => inlineSuperMasterRolloverPending || projectPhaseChanging, rolloverSuperMaster: () => rolloverSuperMasterSession({ inline: true }), rolloverProjectLead: (s) => changeProjectLeadPhase('rollover', s).catch((err) => showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' })), api, loadSessions, selectSession, rememberTransition: (next, prev) => rememberSuperMasterTransition(next, prev, { carryQueue: false }), carryDraft: (nextId) => { const d = els.promptInput.value; if (d && !readDraft(nextId)) saveDraft(nextId, d); }, notify: (t, m, ms) => showTurnRailPreview(t, m, ms), notifyError: (t, err) => showTurnRailPreview(t, formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' }) });
   async function rolloverSuperMasterSession({ inline = false, errorTarget = els.smPolicyError } = {}) {
     const buttons = [els.smRolloverBtn, els.smResetBtn];
     if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
@@ -7221,27 +7221,18 @@
         continue;
       }
       if (m.role === 'system' && m.compactMeta) {
-        const native = m.compactMeta.native === true;
+        const native = m.compactMeta.native === true, failed = native && m.compactMeta.failed === true;
+        const needsRecoveryRollover = failed || (!native && m.compactMeta.reason === 'native_checkpoint_recovery');
         let action;
         if (msgIdx === latestCompactIndex && !state.messagePaging.hasNewer && !isArchivedChatPhase(activeSession)) {
-          if (isProjectLead(activeSession)) {
-            action = {
-              action: 'inline-project-rollover', label: '开启新阶段',
-              onClick: () => changeProjectLeadPhase('rollover').catch((error) =>
-                showTurnRailPreview('开启新阶段失败', error.message, 5000, { tone: 'error' })),
-            };
+          if (isProjectLead(activeSession) && needsRecoveryRollover) {
+            action = { action: 'inline-project-rollover', label: '开启新阶段', onClick: () => changeProjectLeadPhase('rollover').catch((e) => showTurnRailPreview('开启新阶段失败', e.message, 5000, { tone: 'error' })) };
           } else if (isWritableSuperMasterSession(activeSession) && !native && !m.compactMeta.reason) {
             action = { action: 'inline-sm-reset', label: '重置并交接', onClick: openInlineSuperMasterResetConfirm };
-          } else if (isWritableSuperMasterSession(activeSession)) {
-            action = {
-              action: 'inline-sm-rollover',
-              onClick: () => {
-                if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ inline: true });
-              },
-            };
+          } else if (isWritableSuperMasterSession(activeSession) && needsRecoveryRollover) {
+            action = { action: 'inline-sm-rollover', onClick: () => { if (state.activeSessionId === activeSession.sessionId) rolloverSuperMasterSession({ inline: true }); } };
           }
         }
-        const failed = native && m.compactMeta.failed === true;
         const divider = buildContextDivider(m.content, { native, failed, ...action });
         divider._renderSignature = JSON.stringify([m.content, native, failed, action?.action]);
         appendRow(divider);
@@ -11562,7 +11553,7 @@
         }
         if (data.session.leadHostId !== undefined) existing.leadHostId = data.session.leadHostId;
         if (data.session.autoSummarizeAll !== undefined) existing.autoSummarizeAll = data.session.autoSummarizeAll;
-        if (typeof data.session.relayOnly === 'boolean') existing.relayOnly = data.session.relayOnly;
+        if (typeof data.session.relayOnly === 'boolean' || data.relayOnly === true) existing.relayOnly = typeof data.session.relayOnly === 'boolean' ? data.session.relayOnly : true;
         if (data.session.adapterLabel) existing.adapterLabel = data.session.adapterLabel;
         if (data.session.dshSessionId && !existing.dshSessionId) existing.dshSessionId = data.session.dshSessionId;
         existing.activeBatch = data.session.activeBatch || null;
