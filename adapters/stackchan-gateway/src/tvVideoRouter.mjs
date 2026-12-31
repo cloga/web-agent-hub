@@ -1,11 +1,12 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 import {
   appHomeCommand, discoverTvEntities, globalSearchCommand, normalizeTvEntityOverrides,
-  safeAdbQuery, sendAcknowledgedAdbCommand, TV_MEDIA_ENTITY_OPTIONS,
+  sendAcknowledgedAdbCommand, stripUnsafeAdbQueryChars, TV_MEDIA_ENTITY_OPTIONS,
 } from './tvPlaybackShared.mjs';
 
 export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
-  xiaomi: Object.freeze({ label: '小米影视 / 全局搜索', pkg: 'com.mitv.video', fallbackPkgs: Object.freeze(['com.mitv.tvhome']) }),
+  xiaomi: Object.freeze({ label: '小米影视', pkg: 'com.mitv.tvhome', fallbackPkgs: Object.freeze(['com.mitv.video']) }),
   mango: Object.freeze({ label: '芒果TV', pkg: 'com.hunantv.license' }),
   bilibili: Object.freeze({ label: '云视听小电视 (B站)', pkg: 'com.xiaodianshi.tv.yst' }),
   tencent: Object.freeze({ label: '云视听极光 (腾讯视频)', pkg: 'com.ktcp.video' }),
@@ -15,6 +16,8 @@ export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
 }));
 
 const ALLOWED_MODES = new Set(['auto', 'dlna', 'adb']);
+const VIDEO_SHELL_META_RE = /[()[\]{}*?!~#]/g;
+const XIAOMI_SEARCH_PREFIX = '搜索';
 const DIRECT_VIDEO_EXT_RE = /\.(?:mp4|m3u8|webm|mkv)(?:$|[?#])/i;
 const NO_ADB_TARGET = '未在 Home Assistant 中找到在线的 Android TV (ADB) 电视实体。';
 const NO_DLNA_TARGET = '未在 Home Assistant 中找到可用的 DLNA 电视播放器实体。';
@@ -24,10 +27,13 @@ function strictEncodeUriComponent(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
-function manualSearchHint(label, query) {
-  return query
-    ? `已打开 ${label}，当前电视无法通过此应用直搜，请用遥控器搜索并点选《${query}》。`
-    : `已打开 ${label}，请用遥控器选片。`;
+function manualSearchHint(label, query, opened = true) {
+  const remote = opened ? `已打开 ${label}，请用遥控器` : `请用遥控器打开 ${label}，`;
+  return `${remote}${query ? `搜索并点选《${query}》` : '选片'}。`;
+}
+
+function videoAppHomeCommand(app, pkg) {
+  return app === 'xiaomi' ? `am start -n ${pkg}/.MainActivity` : appHomeCommand(pkg);
 }
 
 export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
@@ -39,10 +45,14 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
       error: `不支持的电视应用：${key || '空'}（支持：${Object.keys(TV_APP_CATALOG).join(', ')}）`,
     };
   }
-  const safeQuery = safeAdbQuery(query);
+  const text = stripUnsafeAdbQueryChars(String(query || '')).replace(VIDEO_SHELL_META_RE, '').replace(/\s+/gu, ' ').trim();
+  const hasSearchPrefix = key === 'xiaomi' && text.startsWith(XIAOMI_SEARCH_PREFIX);
+  const title = hasSearchPrefix ? text.slice(XIAOMI_SEARCH_PREFIX.length).trimStart() || text : text;
+  const safeQuery = [...title].slice(0, 80).join('').trimEnd();
   let searchCommand = '';
   if (safeQuery && key === 'xiaomi') {
-    searchCommand = globalSearchCommand(safeQuery);
+    const xiaomiSearchText = text === XIAOMI_SEARCH_PREFIX ? text : `${XIAOMI_SEARCH_PREFIX}${safeQuery}`;
+    searchCommand = `am startservice -n com.xiaomi.voicecontrol/.VoiceControlService -a com.xiaomi.mitv.voice.EXTERNAL_TEXT_STOP --es query '${xiaomiSearchText}'`;
   } else if (safeQuery && key === 'mango') {
     searchCommand = `am start -a android.intent.action.SEARCH --es query '${safeQuery}' ${entry.pkg}`;
   } else if (safeQuery && (key === 'tencent' || key === 'youtube')) {
@@ -58,7 +68,7 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
     label: entry.label,
     pkg: entry.pkg,
     query: safeQuery,
-    command: searchCommand || appHomeCommand(entry.pkg),
+    command: searchCommand || videoAppHomeCommand(key, entry.pkg),
     searchSupported: Boolean(searchCommand),
     manualStepHint: searchCommand
       ? '已向电视发送搜索请求，如未自动起播，请用遥控器确认选片。'
@@ -77,16 +87,15 @@ function isDirectVideoStreamUrl(rawUrl) {
   }
 }
 
-function inferPreferredApp(query, explicitApp, defaultApp) {
+function inferPreferredApp(query, explicitApp) {
   if (explicitApp) return explicitApp;
-  if (/芒果|后会友期|后会有期/u.test(query)) return 'mango';
-  if (/爱奇艺|奇异果/u.test(query)) return 'iqiyi';
-  if (/腾讯|极光/u.test(query)) return 'tencent';
+  if (/芒果\s*tv|^芒果[\s:：]/iu.test(query)) return 'mango';
+  if (/爱奇艺|银河奇异果/u.test(query)) return 'iqiyi';
+  if (/腾讯视频|云视听极光|^腾讯[\s:：]/u.test(query)) return 'tencent';
   if (/优酷|酷喵/u.test(query)) return 'youku';
   if (/b站|哔哩|bilibili/iu.test(query)) return 'bilibili';
   if (/youtube/i.test(query)) return 'youtube';
-  if (/小米/u.test(query)) return 'xiaomi';
-  return defaultApp;
+  return 'xiaomi';
 }
 
 export function createTvVideoRouter({
@@ -94,65 +103,47 @@ export function createTvVideoRouter({
   ytdlpMedia,
   lookupImpl,
   logger = console,
-  defaultApp = process.env.STACKCHAN_TV_DEFAULT_APP,
 } = {}) {
-  const configuredApp = String(defaultApp || '').trim().toLowerCase();
-  const nativeDefault = Object.hasOwn(TV_APP_CATALOG, configuredApp) ? configuredApp : 'xiaomi';
-  if (configuredApp && configuredApp !== nativeDefault) {
-    logger?.warn?.('[tv-video-router] invalid STACKCHAN_TV_DEFAULT_APP; using xiaomi');
-  }
   const validateUrl = (url) => validatePublicStreamUrl(url, lookupImpl ? { lookupImpl } : {});
 
-  async function trySearchableFallbackApps(adbTarget, query) {
-    for (const candidate of ['tencent', 'mango']) {
-      const alt = buildSafeAdbLaunchCommand({ app: candidate, query });
-      if (!alt.ok || !alt.searchSupported) continue;
-      let res = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, alt.command);
-      if (res.rejected && candidate === 'tencent') {
-        res = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, alt.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
-      }
-      if (res.ok || !res.rejected) return { built: alt, result: res };
-    }
-    return null;
+  async function sendAdbCommand(entityId, command) {
+    const result = await sendAcknowledgedAdbCommand(homeAssistant, entityId, command);
+    if (!result.missingReceipt) return result;
+    // HA can skip the action while the Android TV poll holds the ADB lock.
+    await delay(400);
+    return sendAcknowledgedAdbCommand(homeAssistant, entityId, command);
   }
 
-  async function runRouteB({ adbTarget, app, query, explicitApp = false, fallbackFrom }) {
-    if (!adbTarget) return { ok: false, error: NO_ADB_TARGET, hint: ADB_SETUP_HINT };
-    let built = buildSafeAdbLaunchCommand({ app, query });
+  async function runRouteB({ adbTarget, app, query, fallbackFrom }) {
+    const built = buildSafeAdbLaunchCommand({ app, query });
     if (!built.ok) return built;
-    let result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, built.command);
+    const manualSelection = (opened) => ({
+      searchSupported: false,
+      doNotRetryOtherApps: true,
+      manualStepHint: manualSearchHint(built.label, built.query, opened),
+    });
+    if (!adbTarget) return { ok: false, error: NO_ADB_TARGET, hint: ADB_SETUP_HINT, ...manualSelection(false) };
+
+    let result = await sendAdbCommand(adbTarget, built.command);
+    if (app === 'xiaomi' && built.searchSupported && result.serviceNotFound) {
+      result = await sendAdbCommand(adbTarget, globalSearchCommand(built.query));
+    }
     if (result.rejected && app === 'tencent' && built.searchSupported) {
       // Some Tencent TV releases register the vendor action instead of ACTION_VIEW.
-      result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
+      result = await sendAdbCommand(adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
       if (result.rejected) {
-        result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, `am start -a android.intent.action.SEARCH --es query '${built.query}' ${built.pkg}`);
+        result = await sendAdbCommand(adbTarget, `am start -a android.intent.action.SEARCH --es query '${built.query}' ${built.pkg}`);
       }
     }
-    let { searchSupported, manualStepHint } = built;
+    let { searchSupported } = built;
     if (result.rejected && searchSupported) {
       logger?.info?.(`[tv-video-router] ${app} search intent rejected; opening the app home`);
-      result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, appHomeCommand(built.pkg));
+      result = await sendAdbCommand(adbTarget, videoAppHomeCommand(app, built.pkg));
       searchSupported = false;
-      manualStepHint = manualSearchHint(built.label, built.query);
-    }
-    if (result.rejected && app === 'xiaomi' && !explicitApp && built.query) {
-      const altHit = await trySearchableFallbackApps(adbTarget, built.query);
-      if (altHit) {
-        built = altHit.built;
-        result = altHit.result;
-        searchSupported = true;
-        manualStepHint = built.manualStepHint;
-      }
     }
     if (result.rejected) {
-      const fallbackPkgs = TV_APP_CATALOG[built.app]?.fallbackPkgs || [];
-      for (const fallbackPkg of fallbackPkgs) {
-        result = await sendAcknowledgedAdbCommand(homeAssistant, adbTarget, appHomeCommand(fallbackPkg));
-        if (result.ok) {
-          searchSupported = false;
-          manualStepHint = manualSearchHint(built.label, built.query);
-          break;
-        }
+      for (const fallbackPkg of TV_APP_CATALOG[app].fallbackPkgs || []) {
+        result = await sendAdbCommand(adbTarget, appHomeCommand(fallbackPkg));
         if (!result.rejected) break;
       }
     }
@@ -161,6 +152,7 @@ export function createTvVideoRouter({
         ok: false,
         error: result.rejected ? '电视未能打开请求的应用或搜索页面。' : result.error,
         hint: '请确认电视已开机、已安装所选应用，并在 Home Assistant 的「Android Debug Bridge」集成中保持在线。',
+        ...manualSelection(false),
         ...(fallbackFrom ? { fallbackFrom } : {}),
       };
     }
@@ -170,8 +162,7 @@ export function createTvVideoRouter({
       entityId: adbTarget,
       app: built.app,
       title: built.label,
-      searchSupported,
-      manualStepHint,
+      ...(searchSupported ? { searchSupported, manualStepHint: built.manualStepHint } : manualSelection(true)),
       ...(fallbackFrom ? { fallbackFrom } : {}),
     };
   }
@@ -259,20 +250,20 @@ export function createTvVideoRouter({
     }
     const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, targets);
 
-    const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp, nativeDefault), query: cleanQuery, explicitApp: Boolean(cleanApp) };
+    const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp), query: cleanQuery };
     const dlnaArgs = { dlnaTarget, query: cleanQuery, publicUrl, source: cleanSource };
     if (cleanMode === 'adb') return runRouteB(adbArgs);
     if (cleanMode === 'dlna') return runRouteA(dlnaArgs);
-    if (!adbTarget && !dlnaTarget) return { ok: false, error: `${NO_ADB_TARGET}${NO_DLNA_TARGET}`, hint: ADB_SETUP_HINT };
 
     if (publicUrl) {
+      if (!adbTarget && !dlnaTarget) return { ok: false, error: `${NO_ADB_TARGET}${NO_DLNA_TARGET}`, hint: ADB_SETUP_HINT };
       const cast = await runRouteA(dlnaArgs);
       if (cast.ok || cast.code === 'INVALID_STREAM_URL' || !adbTarget) return cast;
       return runRouteB({ ...adbArgs, fallbackFrom: cast.error });
     }
-    const native = await runRouteB(adbArgs);
-    if (native.ok || !dlnaTarget || !cleanQuery) return native;
-    return runRouteA({ ...dlnaArgs, fallbackFrom: native.error });
+    const onlineAdb = adbTarget || (targets.adbEntityId && discoverTvEntities(listed.devices, {}).adbTarget);
+    if (!onlineAdb && dlnaTarget && cleanQuery) return runRouteA({ ...dlnaArgs, fallbackFrom: NO_ADB_TARGET });
+    return runRouteB(adbArgs);
   }
 
   async function handleHttpRequest(req, res, pathname, _reqUrl, {

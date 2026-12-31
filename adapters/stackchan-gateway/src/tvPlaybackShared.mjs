@@ -6,16 +6,21 @@ const DLNA_ENTITY_RE = /dlna|dmr/i;
 const ADB_ENTITY_RE = /android[ _]?tv|(?:^|[\s._-])adb(?:$|[\s._-])/i;
 const MIOT_ENTITY_RE = /^media_player\.xiaomi_(?:[a-z]{2}_)?mitv_/i;
 const MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]+$/;
-const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|Status: timeout\b|No activities found\b)/im;
+const ADB_SHELL_FAILURE_RE = /^\s*(?:\*+\s*)?(?:Error\b|Exception\b|SecurityException\b|(?:java\.lang\.)?IllegalStateException\b|Status: timeout\b|No activities found\b)/im;
+const ADB_SERVICE_NOT_FOUND_RE = /^\s*(?:Error:\s*)?Not found; no service started\b/im;
 
 export const MAX_TV_ENTITY_ID_LENGTH = MAX_HA_ENTITY_ID_LEN;
 export const TV_MEDIA_ENTITY_OPTIONS = Object.freeze({
   domain: 'media_player', includeSensors: false, includeMediaCapabilities: true, limit: 50,
 });
 
+export function stripUnsafeAdbQueryChars(query) {
+  return query.replace(UNSAFE_QUERY_RE, '');
+}
+
 export function safeAdbQuery(query, { rejectUnsafe = false } = {}) {
   const raw = String(query || '');
-  const clean = raw.replace(UNSAFE_QUERY_RE, '');
+  const clean = stripUnsafeAdbQueryChars(raw);
   if (rejectUnsafe && clean !== raw) return null;
   return [...clean.trim()].slice(0, 120).join('');
 }
@@ -111,10 +116,12 @@ export async function sendAcknowledgedAdbCommand(homeAssistant, entityId, comman
   const output = legacy ? target?.attributes?.adb_response : data?.service_response?.[entityId]?.adb_response;
   const text = typeof output === 'string' ? output.trimEnd() : '';
   const lastLine = text.slice(text.lastIndexOf('\n') + 1);
-  const status = lastLine.startsWith(receipt) ? lastLine.slice(receipt.length) : '';
-  if (!/^\d{1,3}$/.test(status)) return { error: '电视未返回本次 ADB 执行结果。' };
-  if (status !== '0' || ADB_SHELL_FAILURE_RE.test(text)) {
-    return { rejected: true, error: '电视未能执行请求的 ADB 操作。' };
+  if (!lastLine.startsWith(receipt)) return { missingReceipt: true, error: '电视未返回本次 ADB 执行结果。' };
+  const status = lastLine.slice(receipt.length);
+  if (!/^\d{1,3}$/.test(status)) return { error: '电视返回了无效的 ADB 执行结果。' };
+  const serviceNotFound = ADB_SERVICE_NOT_FOUND_RE.test(text);
+  if (status !== '0' || serviceNotFound || ADB_SHELL_FAILURE_RE.test(text)) {
+    return { rejected: true, serviceNotFound, error: '电视未能执行请求的 ADB 操作。' };
   }
   return { ok: true };
 }

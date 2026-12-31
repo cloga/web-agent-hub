@@ -68,6 +68,34 @@ test('getConfig allowlists local metadata and getWeatherForecast accepts respons
   assert.equal(calls.length, 2);
 });
 
+test('callService caches only explicit response-mode rejections for the affected service', async () => {
+  const calls = [];
+  const client = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123', token: 'test-token',
+    fetchImpl: async (url) => {
+      const { pathname, search } = new URL(url);
+      calls.push(pathname + search);
+      if (search && pathname.endsWith('/adb_command')) {
+        return { ok: false, status: 400, text: async () => JSON.stringify({
+          message: 'Service does not support responses. Remove return_response from request.',
+        }) };
+      }
+      if (pathname.endsWith('/play_media')) {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ message: 'Invalid media' }) };
+      }
+      return { ok: true, status: 200, text: async () => '[]' };
+    },
+  });
+  const opts = { returnResponse: true };
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await client.callService('androidtv', 'adb_command', {}, opts)).ok, true);
+    assert.equal((await client.callService('media_player', 'play_media', {}, opts)).status, 400);
+  }
+  const adbPath = '/api/services/androidtv/adb_command';
+  const mediaPath = '/api/services/media_player/play_media?return_response';
+  assert.deepEqual(calls, [`${adbPath}?return_response`, adbPath, mediaPath, adbPath, mediaPath]);
+});
+
 test('evaluateSmartHomeSafety allows all controllable HA devices by default while blocking host-system domains and custom denyKeywords', () => {
   // All normal & Xiaomi domains allowed out of the box (including switches, locks, alarm_control_panel, fridge/gateway/router)
   assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[0], 'turn_on').allowed, true);

@@ -792,13 +792,15 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
       commandResults: [{
         commandId: tvCmdId,
         action: 'tv_play_video',
-        ok: true,
+        ok: false,
+        error: 'No ADB receipt',
         route: 'adb',
         entityId: 'media_player.android_tv_living',
         title: '芒果TV',
         app: 'mango',
         searchSupported: false,
         manualStepHint: '请用遥控器搜索并点选《航拍中国》',
+        doNotRetryOtherApps: true,
         fallbackFrom: '未找到 DLNA 播放器',
         hint: '已通过 ADB 启动',
         token: 'SHOULD_STRIP',
@@ -811,11 +813,14 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
     headers: { cookie: cookieFor('family1', 'family') },
   }));
   assert.equal(tvRes.status, 200);
+  assert.equal(tvRes.jsonBody.result.ok, false);
+  assert.equal(tvRes.jsonBody.result.error, 'No ADB receipt');
   assert.equal(tvRes.jsonBody.result.route, 'adb');
   assert.equal(tvRes.jsonBody.result.entityId, 'media_player.android_tv_living');
   assert.equal(tvRes.jsonBody.result.app, 'mango');
   assert.equal(tvRes.jsonBody.result.searchSupported, false);
   assert.equal(tvRes.jsonBody.result.manualStepHint, '请用遥控器搜索并点选《航拍中国》');
+  assert.equal(tvRes.jsonBody.result.doNotRetryOtherApps, true);
   assert.equal(tvRes.jsonBody.result.fallbackFrom, '未找到 DLNA 播放器');
   assert.equal(tvRes.jsonBody.result.token, undefined);
 });

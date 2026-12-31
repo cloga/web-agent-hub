@@ -302,6 +302,7 @@ export function createHomeAssistantClient({
   const cleanBaseUrl = validateHomeAssistantUrl(baseUrl);
   const resolvedAuthFile = String(authFile || DEFAULT_HA_AUTH_FILE).trim() || DEFAULT_HA_AUTH_FILE;
   const extraDenyList = parseCsvList(denyKeywords);
+  const servicesWithoutResponses = new Set();
 
   function loadToken() {
     const envTok = String(token || '').trim();
@@ -532,9 +533,11 @@ export function createHomeAssistantClient({
     const safeData = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
     const endpoint = `/api/services/${encodeURIComponent(cleanDomain)}/${encodeURIComponent(cleanService)}`;
     const request = { method: 'POST', body: safeData };
-    let callRes = await haRequest(returnResponse ? `${endpoint}?return_response` : endpoint, request);
-    if (returnResponse && callRes.status === 400 && callRes.error.endsWith('Service does not support responses. Remove return_response from request.')) {
-      // Older HA releases reject return_response before executing the action.
+    const requestResponse = returnResponse && !servicesWithoutResponses.has(endpoint);
+    let callRes = await haRequest(requestResponse ? `${endpoint}?return_response` : endpoint, request);
+    if (requestResponse && callRes.status === 400 && callRes.error.endsWith('Service does not support responses. Remove return_response from request.')) {
+      // HA rejects unsupported response mode before executing the service.
+      servicesWithoutResponses.add(endpoint);
       callRes = await haRequest(endpoint, request);
     }
     if (!callRes.ok) return callRes;

@@ -243,6 +243,7 @@ export function projectConnectorCommandResult(action, result) {
       ...(result.title ? { title: truncateText(String(result.title), 160) } : {}),
       ...(result.app ? { app: truncateText(String(result.app), 32) } : {}),
       ...(typeof result.searchSupported === 'boolean' ? { searchSupported: result.searchSupported } : {}),
+      ...(result.doNotRetryOtherApps === true ? { doNotRetryOtherApps: true } : {}),
       ...(typeof result.manualStepHint === 'string' ? { manualStepHint: truncateText(result.manualStepHint, 240) } : {}),
       ...(result.fallbackFrom ? { fallbackFrom: truncateText(String(result.fallbackFrom), 240) } : {}),
       ...(result.hint ? { hint: truncateText(String(result.hint), 240) } : {}),
