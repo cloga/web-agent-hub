@@ -5,7 +5,8 @@
   const MAX_SESSIONS = 30;
   const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
-  let isOpen = false, isBusy = false, sectionCollapsed = false, focusSetupOnOpen = false;
+  let isOpen = false, isBusy = false, focusSetupOnOpen = false;
+  let sectionCollapsed = window.HubWorkspaceShell?.initialSectionCollapsed?.('devices', true) ?? true;
   let activeFilterKind = '', activeFilterDeviceId = '', pendingDeleteDeviceId = '';
   let activeChatSessionId = null, selectedDeviceId = '', sessionDrawerDeviceId = '';
   const collapsedTypes = new Set(), draftBindings = new Map(), activeDeviceTabs = new Map();
@@ -601,20 +602,14 @@
   }
 
   function syncWorkspaceVisibility() {
+    if (window.HubWorkspaceShell) { window.HubWorkspaceShell.syncMainChrome(); return; }
     const { workspace, messagesStage, composerWrap, composer, gameRoomView } = getEls();
     if (!workspace) return;
     workspace.classList.toggle('hidden', !isOpen);
     workspace.closest('.chat-main')?.classList.toggle('is-device-workspace', isOpen);
-    if (isOpen) {
-      messagesStage?.classList.add('hidden');
-      composerWrap?.classList.add('hidden');
-      composer?.classList.add('hidden');
-      gameRoomView?.classList.add('hidden');
-    } else if (gameRoomView?.classList.contains('hidden') !== false) {
-      messagesStage?.classList.remove('hidden');
-      composerWrap?.classList.remove('hidden');
-      composer?.classList.remove('hidden');
-    }
+    const hideChat = isOpen || gameRoomView?.classList.contains('hidden') === false;
+    messagesStage?.classList.toggle('hidden', hideChat); composerWrap?.classList.toggle('hidden', hideChat); composer?.classList.toggle('hidden', hideChat);
+    if (isOpen) gameRoomView?.classList.add('hidden');
   }
 
   function findBoundDeviceForSession(sessionId) {
@@ -754,6 +749,7 @@
     isOpen = true; focusSetupOnOpen = Boolean(opts?.focusSetup);
     activeFilterKind = typeof opts?.kind === 'string' ? opts.kind.trim().toLowerCase() : '';
     activeFilterDeviceId = typeof opts?.deviceId === 'string' ? opts.deviceId.trim() : '';
+    window.HubWorkspaceShell?.activatePane?.('device', { skipRender: true });
     renderViews(); updateSidebarTrigger(); refresh();
   }
 
@@ -762,21 +758,33 @@
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
+    if (!opts?.fromShell) window.HubWorkspaceShell?.closeToChat?.('device', { skipRender: Boolean(opts?.skipSidebar) });
     renderViews();
-    if (!opts?.skipSidebar) updateSidebarTrigger();
+    if (!opts?.skipSidebar && !opts?.fromShell && !window.HubWorkspaceShell) updateSidebarTrigger();
   }
 
   const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
 
   function init() {
+    window.HubWorkspaceShell?.registerPane?.('device', {
+      elementId: 'device-workspace-view',
+      onDeactivate: () => close({ fromShell: true, skipSidebar: true }),
+    });
     document.getElementById('session-list')?.addEventListener('click', (e) => { if (isOpen && e.target && !e.target.closest?.('.devices-section')) close(); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen) close({ preserveSelection: true }); });
+    document.addEventListener('keydown', (e) => {
+      const ignoreEsc = window.HubWorkspaceShell?.shouldIgnoreEscape ? window.HubWorkspaceShell.shouldIgnoreEscape(e) : Boolean(e.defaultPrevented || document.querySelector('dialog[open], .modal-backdrop:not(.hidden), [role="dialog"][aria-modal="true"]:not(.hidden)'));
+      if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
+    });
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, hasActiveDevice, clearSelectedDevice, isWorkspaceOpen: () => isOpen, getDevices: () => devices.slice(),
+    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, hasActiveDevice, clearSelectedDevice,
+    isWorkspaceOpen: () => isOpen,
+    isCollapsed: () => sectionCollapsed,
+    setCollapsed: (v) => { sectionCollapsed = Boolean(v); },
+    getDevices: () => devices.slice(),
     buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '',
     buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
   };

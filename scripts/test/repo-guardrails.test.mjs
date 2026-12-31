@@ -549,11 +549,12 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 13);
+  assert.equal(output.length, 14);
   assert.ok(output.some((line) => line.includes('scheduled patrol opt-in guard')));
   assert.ok(output.some((line) => line.includes('capability architecture guardrails')));
   assert.ok(output.some((line) => line.includes('source file line ratchet')));
   assert.ok(output.some((line) => line.includes('doc path references')));
+  assert.ok(output.some((line) => line.includes('UI shell contract')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
   assert.ok(output.some((line) => line.includes('A2A large payload protocol')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
@@ -739,4 +740,63 @@ test('capability architecture guardrails enforce SSOT voice parity, domain impor
   const ssrfDrop = cloneMinimal();
   write(ssrfDrop, 'adapters/stackchan-gateway/src/volcengineStreamingAsr.mjs', 'export const ok = true;\n');
   assert.throws(() => verifyCapabilityArchitectureGuardrails(ssrfDrop), /parseTrustedVolcengineRealtimeUrl/);
+});
+
+test('UI shell contract guardrail enforces right-pane workspace shell, bans modal regressions, and enforces single-expand accordion', async (t) => {
+  const { verifyUiShellGuardrails } = await import('../lib/ui-shell-guardrails.mjs');
+
+  const summary = verifyUiShellGuardrails(ROOT);
+  assert.deepEqual(summary.panes.sort(), ['device', 'game-room', 'integrations']);
+
+  const cloneMinimal = () => {
+    const root = fixture(t);
+    for (const rel of [
+      'web/index.html',
+      'web/workspace-shell.js',
+      'web/workspace-shell.css',
+      'web/integrations-ui.js',
+      'web/device-control.js',
+      'web/game-room.js',
+      'web/app.js',
+      'docs/ui-shell-contract.md',
+    ]) {
+      write(root, rel, fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    }
+    return root;
+  };
+
+  // 1. Reintroducing #integrations-modal-backdrop fails loudly
+  const modalRegression = cloneMinimal();
+  write(
+    modalRegression,
+    'web/index.html',
+    fs.readFileSync(path.join(modalRegression, 'web/index.html'), 'utf8') + '\n<div id="integrations-modal-backdrop"></div>\n',
+  );
+  assert.throws(() => verifyUiShellGuardrails(modalRegression), /integrations-modal-backdrop/);
+
+  // 2. Adding aria-haspopup="dialog" back on a sidebar module entry fails loudly
+  const dialogEntryRegression = cloneMinimal();
+  write(
+    dialogEntryRegression,
+    'web/index.html',
+    fs.readFileSync(path.join(dialogEntryRegression, 'web/index.html'), 'utf8').replace(
+      'id="integrations-entry-btn"',
+      'id="integrations-entry-btn" aria-haspopup="dialog"',
+    ),
+  );
+  assert.throws(() => verifyUiShellGuardrails(dialogEntryRegression), /aria-haspopup="dialog"/);
+
+  // 3. Removing single-expand wiring from web/app.js fails loudly
+  const accordionDrop = cloneMinimal();
+  write(accordionDrop, 'web/app.js', 'console.log("no accordion");\n');
+  assert.throws(() => verifyUiShellGuardrails(accordionDrop), /single-expand/i);
+
+  // 4. Adding an unregistered data-workspace-pane outside <main class="chat-main"> fails loudly
+  const orphanPane = cloneMinimal();
+  write(
+    orphanPane,
+    'web/index.html',
+    fs.readFileSync(path.join(orphanPane, 'web/index.html'), 'utf8') + '\n<section id="orphan-view" data-workspace-pane="orphan"></section>\n',
+  );
+  assert.throws(() => verifyUiShellGuardrails(orphanPane), /data-workspace-pane="orphan"/);
 });

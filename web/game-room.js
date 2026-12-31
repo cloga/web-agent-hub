@@ -530,19 +530,31 @@
       if (els.composerWrap) els.composerWrap.classList.add('hidden');
       if (els.composer) els.composer.classList.add('hidden');
       if (els.gameRoomView) els.gameRoomView.classList.remove('hidden');
-      window.DeviceControlUi?.close?.();
+      window.HubWorkspaceShell?.registerPane?.('game-room', {
+        elementId: 'game-room-view',
+        isLegacyManaged: true,
+        onDeactivate: () => exitGameRoomView({ fromShell: true }),
+      });
+      window.HubWorkspaceShell?.activatePane?.('game-room', { skipRender: true });
+      window.DeviceControlUi?.close?.({ fromShell: true, skipSidebar: true });
     }
 
-    function exitGameRoomView() {
+    function exitGameRoomView(opts = {}) {
       if (!state.gameRoom || !state.gameRoom.active) return;
       window.WerewolfStage.cleanup(state.gameRoom, { reset: true });
       pauseGameAutoPlay();
       stopGameTts({ clearCache: true });
       state.gameRoom.active = false;
-      if (els.gameRoomView) els.gameRoomView.classList.add('hidden');
-      if (els.messagesStage) els.messagesStage.classList.remove('hidden');
-      if (els.composerWrap) els.composerWrap.classList.remove('hidden');
-      if (els.composer) els.composer.classList.remove('hidden');
+      if (els.gameRoomView) {
+        els.gameRoomView.classList.add('hidden');
+        els.gameRoomView.classList.remove('is-active');
+      }
+      if (!opts?.fromShell) {
+        window.HubWorkspaceShell?.closeToChat?.('game-room', { skipRender: true });
+        if (els.messagesStage) els.messagesStage.classList.remove('hidden');
+        if (els.composerWrap) els.composerWrap.classList.remove('hidden');
+        if (els.composer) els.composer.classList.remove('hidden');
+      }
     }
 
     function extractGameAgentModels(agent) {

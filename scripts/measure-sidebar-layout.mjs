@@ -6,98 +6,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-
-async function measureSessionActionRows({ send, evaluate, viewport, touch }) {
-  const one = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button:only-child)';
-  const two = '.workspace-sessions .tree-session-item:has(.tree-session-actions > button + button)';
-  const room = '.room-list .tree-session-item:has(.tree-session-actions > button + button)';
-  const cases = [
-    [one, 'current', 1], [two, 'current', 2], [room, 'current', 2],
-    [one, 'wrapper-active', 1], [two, 'attention', 2], [two, 'idle', 2],
-  ];
-  if (touch) cases.push([two, 'narrow', 2]);
-  const { root } = await send('DOM.getDocument');
-  const originalTheme = await evaluate('document.documentElement.getAttribute("data-theme")');
-  const results = [];
-  for (const theme of ['tech', 'business', 'playful']) {
-    await evaluate(`document.documentElement.dataset.theme = '${theme}'`);
-    for (const [selector, state, count] of cases) {
-      const item = `document.querySelector(${JSON.stringify(selector)})`;
-      const label = `${viewport}px ${touch ? 'touch' : 'mouse'} ${theme} ${selector === room ? 'room' : 'workspace'} ${state} ${count}-action`;
-      const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector });
-      assert.ok(nodeId, `${label}: the real sidebar must render this fixture.`);
-      const original = await evaluate(`(() => {
-        const item = ${item};
-        const row = item.querySelector('.tree-session-row');
-        const original = [item.className, row.className, row.getAttribute('aria-current'), item.parentElement.style.inlineSize];
-        item.classList.toggle('active', '${state}' === 'wrapper-active');
-        item.classList.toggle('state-attention', '${state}' === 'attention');
-        row.classList.toggle('state-attention', '${state}' === 'attention');
-        if ('${state}' === 'current') row.setAttribute('aria-current', 'true');
-        else row.removeAttribute('aria-current');
-        if ('${state}' === 'narrow') item.parentElement.style.inlineSize = '180px';
-        return original;
-      })()`);
-      const measure = () => evaluate(`(() => {
-        const item = ${item};
-        const row = item.querySelector('.tree-session-row');
-        const title = row.querySelector('.tree-session-title').getBoundingClientRect();
-        const actions = item.querySelector('.tree-session-actions');
-        const box = actions.getBoundingClientRect();
-        const fade = getComputedStyle(actions, '::before');
-        const star = item.querySelector('.favorite-star')?.getBoundingClientRect();
-        const buttons = [...actions.querySelectorAll('button')];
-        const rowBox = row.getBoundingClientRect();
-        const itemStyle = getComputedStyle(item);
-        const rowStyle = getComputedStyle(row);
-        const actionStyle = getComputedStyle(actions);
-        const separate = (a, b) => a.right <= b.left + 0.1 || b.right <= a.left + 0.1
-          || a.bottom <= b.top + 0.1 || b.bottom <= a.top + 0.1;
-        const centered = (a, b) => Math.abs(a.top + a.bottom - b.top - b.bottom) <= 2;
-        return {
-          itemBackground: itemStyle.backgroundColor, rowBackground: rowStyle.backgroundColor,
-          marked: itemStyle.boxShadow !== 'none' || rowStyle.boxShadow !== 'none',
-          actionBackground: actionStyle.backgroundColor, actionImage: actionStyle.backgroundImage,
-          fadeBackground: fade.backgroundColor, fadeImage: fade.backgroundImage,
-          actionsVisible: actionStyle.opacity === '1' && actionStyle.pointerEvents === 'auto',
-          count: buttons.length,
-          fitsButtons: Math.abs(box.width - buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0)) <= 0.1,
-          rowHeight: rowBox.height, titleWidth: title.width,
-          clearOfTitle: separate({ ...box.toJSON(), left: box.left - parseFloat(fade.width) }, title),
-          hasStar: Boolean(star),
-          starClear: !star || (separate(star, title) && separate(star, box)),
-          starAlignedWithActions: !star || centered(star, box),
-          singleRow: centered(title, box) && centered(title, rowBox),
-          fallbackSpaced: title.top - rowBox.top >= 4 && box.top > title.bottom && rowBox.bottom - box.bottom >= 4,
-        };
-      })()`);
-      const idle = await measure();
-      await send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: ['hover'] });
-      const hover = await measure();
-      await send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses: [] });
-      await evaluate(`${item}.querySelector('.room-edit-btn').focus({ preventScroll: true })`);
-      const focus = await measure();
-      await evaluate(`(() => {
-        document.activeElement.blur();
-        const item = ${item};
-        const row = item.querySelector('.tree-session-row');
-        const [className, rowClassName, current, inlineSize] = ${JSON.stringify(original)};
-        item.className = className;
-        row.className = rowClassName;
-        if (current === null) row.removeAttribute('aria-current');
-        else row.setAttribute('aria-current', current);
-        item.parentElement.style.inlineSize = inlineSize;
-      })()`);
-      results.push({ label, state, count, star: selector !== room, mobile: touch || viewport <= 768, idle, hover, focus });
-    }
-  }
-  await evaluate(`(() => {
-    const theme = ${JSON.stringify(originalTheme)};
-    if (theme === null) document.documentElement.removeAttribute('data-theme');
-    else document.documentElement.dataset.theme = theme;
-  })()`);
-  return results;
-}
+import { measureSessionActionRows } from './lib/sidebar-action-rows.mjs';
 
 // Native Chromium/CDP keeps the rendered-layout gate dependency-free.
 // Contract: https://learn.microsoft.com/microsoft-edge/devtools/protocol/
@@ -105,6 +14,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
   const readWeb = (name) => fs.readFileSync(new URL(`../web/${name}`, import.meta.url), 'utf8');
   const domHelpersJs = readWeb('dom-helpers.js');
   const fixtureScripts = [
+    'workspace-shell.js',
     'queue-collapse.js', 'composer-menus.js', 'live-stream-timeline.js', 'execution-trace.js', 'direct-history.js',
     'favorites.js', 'lazy-loader.js', 'code-highlight.js', 'cloud-agent-selectors.js',
     'cloud-agent-ui.js', 'host-switcher.js', 'sidebar-collapse.js',
@@ -343,27 +253,51 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
           .map((el) => el.getBoundingClientRect())
           .filter((rect) => rect.width > 0)
           .map((rect) => rect.right);
-        const topIcons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon')].map((el) => el.getBoundingClientRect().x);
-        const topLabels = [...document.querySelectorAll('.sm-entry-label, .sidebar-section-title')].map((el) => el.getBoundingClientRect().x);
+        const topIcons = [...document.querySelectorAll('.sm-entry-icon, .sidebar-section-icon, .integrations-entry-icon')].map((el) => el.getBoundingClientRect().x);
+        const topLabels = [...document.querySelectorAll('.sm-entry-label, .sidebar-section-title, .integrations-entry-label')].map((el) => el.getBoundingClientRect().x);
         const guidesMatch = (selectors, expected) => selectors.every((selector) => {
           const lists = [...document.querySelectorAll(selector)].filter((el) => el.getBoundingClientRect().height > 0);
           return lists.length > 0 && lists.every((el) => (parseFloat(getComputedStyle(el).borderLeftWidth) > 0) === expected);
         });
+        const expandedTopCount = () => document.querySelectorAll('.sidebar-section-title-wrap[aria-expanded="true"]').length;
+        const clickSection = (key) => {
+          const btn = document.querySelector('[data-sidebar-disclosure="' + key + '"]');
+          if (btn && btn.getAttribute('aria-expanded') !== 'true') btn.click();
+        };
+        let singleExpandAccordion = expandedTopCount() === 1;
+        let noTopGuides = guidesMatch(['.machine-list'], false);
+        let nestedGuides = guidesMatch(['.machine-children', '.agent-children', '.workspace-sessions'], true);
+        clickSection('rooms');
+        singleExpandAccordion = singleExpandAccordion && expandedTopCount() === 1;
+        noTopGuides = noTopGuides && guidesMatch(['.room-list'], false);
+        clickSection('games');
+        singleExpandAccordion = singleExpandAccordion && expandedTopCount() === 1;
+        noTopGuides = noTopGuides && guidesMatch(['.game-entity-list'], false);
+        nestedGuides = nestedGuides && guidesMatch(['.game-match-sublist'], true);
+        clickSection('machines');
+        singleExpandAccordion = singleExpandAccordion && expandedTopCount() === 1;
+        const rowsAfter = [...document.querySelectorAll('.workspace-sessions .tree-session-row')];
+        const titleAfter = rowsAfter[0].querySelector('.tree-session-title');
         return {
           viewport: innerWidth, sidebar: q('.sidebar').getBoundingClientRect().width, touch: ${touch},
-          widths: rows.map((row) => row.querySelector('.tree-session-title').getBoundingClientRect().width),
-          titleX: title.getBoundingClientRect().x,
+          widths: rowsAfter.map((row) => row.querySelector('.tree-session-title').getBoundingClientRect().width),
+          titleX: titleAfter.getBoundingClientRect().x,
           wsCounts,
           topIcons, topLabels,
           sectionDividers: [...document.querySelectorAll('.session-list > .sidebar-section')]
             .map((el) => parseFloat(getComputedStyle(el).borderBottomWidth)),
           offlineDivider: getComputedStyle(q('.offline-agents-section')).borderTopStyle,
-          noTopGuides: guidesMatch(['.game-entity-list', '.room-list', '.machine-list'], false),
-          nestedGuides: guidesMatch(['.machine-children', '.agent-children', '.workspace-sessions', '.game-match-sublist'], true),
+          noTopGuides,
+          nestedGuides,
+          singleExpandAccordion,
           sidebarVisible: Math.abs(q('.sidebar').getBoundingClientRect().x) < 0.1,
-          leadingDisclosures: ['.sidebar-section-title-wrap', '.machine-toggle', '.agent-toggle', '.workspace-toggle'].every((selector) => {
+          topTrailingDisclosures: (() => {
+            const toggles = [...document.querySelectorAll('button.sidebar-section-title-wrap[aria-expanded]')];
+            return toggles.length >= 4 && toggles.every((toggle) => toggle.lastElementChild?.matches('svg.sidebar-section-chev'));
+          })(),
+          leadingDisclosures: ['.machine-toggle', '.agent-toggle', '.workspace-toggle'].every((selector) => {
             const toggles = [...document.querySelectorAll('button' + selector + '[aria-expanded]')];
-            return toggles.length > 0 && toggles.every((toggle) => toggle.firstElementChild?.matches('svg.sidebar-section-chev, svg.machine-chevron, svg.tree-chevron'));
+            return toggles.length > 0 && toggles.every((toggle) => toggle.firstElementChild?.matches('svg.machine-chevron, svg.tree-chevron'));
           }),
           overflow: [...document.querySelectorAll('.session-list, .machine-list, .machine-children, .agent-children, .workspace-sessions, .tree-session-item, .tree-session-row')]
             .some((el) => el.scrollWidth > el.clientWidth + 1),

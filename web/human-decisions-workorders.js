@@ -643,8 +643,10 @@
       const prevMessages = Array.isArray(appState.messages) ? appState.messages.slice() : [];
       const wasSameSession = prevSessionId === sid;
       const deviceWs = typeof document !== 'undefined' ? document.getElementById('device-workspace-view') : null;
+      const integrationsWs = typeof document !== 'undefined' ? document.getElementById('integrations-view') : null;
       const hadOverlay = Boolean(appState.gameRoom?.active || (wasSameSession && appState.roomActiveTab === 'workorders')
         || (deviceWs && !deviceWs.classList.contains('hidden'))
+        || (integrationsWs && !integrationsWs.classList.contains('hidden'))
         || (els?.smLedgerModal && !els.smLedgerModal.classList.contains('hidden'))
         || (els?.adminModal && !els.adminModal.classList.contains('hidden')));
       toggleSidebar?.(false);

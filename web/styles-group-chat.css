@@ -88,27 +88,36 @@
   /* Reserve the same trailing action slot, even in sections with no action. */
   grid-template-columns: minmax(0, 1fr) 22px;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 2px 8px;
+  gap: 4px;
+  min-height: 36px;
+  padding: 0 4px 0 0;
+  border-radius: var(--radius-sm);
+  min-width: 0;
+  box-sizing: border-box;
+  transition: background-color 0.14s ease;
+}
+
+.sidebar-section-header:hover {
+  background: var(--surface-muted);
 }
 
 .sidebar-section-title-wrap,
 .room-section-title-wrap {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 32px;
+  min-height: 36px;
   white-space: nowrap;
   border: none;
   background: transparent;
-  padding: 2px 4px 2px 0;
+  padding: 6px 4px 6px 10px;
   cursor: pointer;
   color: inherit;
   font: inherit;
   text-align: left;
+  box-sizing: border-box;
 }
 
 .sidebar-section-icon {
@@ -133,6 +142,7 @@
 
 .sidebar-section-chev,
 .room-section-chev {
+  order: 3;
   width: 14px;
   height: 14px;
   display: inline-flex;
@@ -218,7 +228,7 @@
 
 .sidebar-section-count,
 .room-section-count {
-  order: 1;
+  order: 2;
   font-size: 11px;
   line-height: 1;
   color: var(--text-muted);

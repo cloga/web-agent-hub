@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 
 // Exercise the real main engine at an embed URL, never a parallel chat fixture.
 export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timelineJs, brandingJs) {
+  const workspaceShellJs = readFileSync(new URL('../web/workspace-shell.js', import.meta.url), 'utf8');
   const queueCollapseJs = readFileSync(new URL('../web/queue-collapse.js', import.meta.url), 'utf8');
   const composerMenusJs = readFileSync(new URL('../web/composer-menus.js', import.meta.url), 'utf8');
   const traceJs = readFileSync(new URL('../web/execution-trace.js', import.meta.url), 'utf8');
@@ -128,6 +129,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.alert = (message) => { throw new Error(message); };
       win.eval(${JSON.stringify(i18nJs)});
       win.eval(${JSON.stringify(brandingJs)});
+      win.eval(${JSON.stringify(workspaceShellJs)});
       win.eval(${JSON.stringify(queueJs)});
       win.eval(${JSON.stringify(queueCollapseJs)});
       win.eval(${JSON.stringify(timelineJs)});
@@ -169,7 +171,9 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       check(doc.title.startsWith('Embed brand'), 'brand is inherited from the authenticated embed config');
       check(doc.body.classList.contains('embed-mode'), 'embed URL activates shared engine');
       check(!doc.getElementById('sidebar').classList.contains('open'), 'sidebar starts closed');
+      doc.querySelector('[data-sidebar-disclosure="rooms"]').click();
       check(doc.querySelectorAll('.room-list .tree-session-row').length === 1, 'project room uses main sidebar');
+      doc.querySelector('[data-sidebar-disclosure="machines"]').click();
       check(win.getComputedStyle(doc.querySelector('.room-section')).borderBottomWidth === '0px', 'no trailing room divider');
       check(doc.getElementById('model-select').options.length >= 2, 'host models inherited');
       for (const selector of ['.super-master-section', '.game-room-nav-section', '#devices-btn', '#logout-btn']) {

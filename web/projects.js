@@ -99,15 +99,15 @@
   }
 
   function loadCollapsed() {
-    try { return localStorage.getItem(foldStorageKey) !== 'false'; }
+    try { const a = localStorage.getItem('hub_sidebar_expanded_section_v1'); return a ? a !== 'projects' : localStorage.getItem(foldStorageKey) !== 'false'; }
     catch { return true; }
   }
 
   function setCollapsed(value) {
-    if (!view || view.collapsed === value) return;
-    view.collapsed = value;
-    try { localStorage.setItem(foldStorageKey, String(value)); }
-    catch { /* The disclosure still works with storage disabled. */ }
+    const next = Boolean(value);
+    if (view?.collapsed === next) return;
+    if (view) view.collapsed = next;
+    try { localStorage.setItem(foldStorageKey, String(next)); } catch { /* ignore */ }
   }
 
   function displayRepo(repo) {
@@ -189,9 +189,6 @@
       document.body.append(dialog);
     }
     const current = view;
-    if (activeSession?.sessionRole === 'project_coordinator' && activeSession.sessionId !== current.activeSession?.sessionId) {
-      setCollapsed(false);
-    }
     current.activeSession = activeSession;
     const { section, header, disclosure } = createSidebarSection({
       key: 'projects', className: 'project-section', icon: icon(), collapsed: current.collapsed,
@@ -830,7 +827,7 @@
     controls[key]?.addEventListener('click', () => { if (view?.active) open(view, view.active); });
   }
   window.HubProjects = {
-    section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => view?.collapsed ?? true, evaluateHostExecutionHealth,
+    section, reset, refreshLedger, renderManaged, setCollapsed, isCollapsed: () => (view ? view.collapsed : loadCollapsed()), evaluateHostExecutionHealth,
     takeLocalEditOverride: localEditOverride.take, updateBadge: () => view && updateBadge(view),
     remember(project) { if (view && project) rememberProject(view, project); },
   };

@@ -10,6 +10,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
       'pendingApproval', 'pendingQuestion', 'syncingSessionState', 'streamingTurnId', 'streamingText',
       'streamingTool', 'streamingTools', 'streamingToolTotalCount', 'messagePaging', 'sessions',
       'messages', 'sessionStreams', 'roomStreams', 'roomActiveTab', 'pendingReplyPollUntil', 'pendingReplyTo',
+      'roomsCollapsed', 'machinesSectionCollapsed', 'gameRoomsCollapsed',
     ].map((key) => [key, state[key]]));
     for (const adapter of ['copilot-cli', 'dsh']) {
       for (const mode of ['single', 'super-master', 'room']) {
@@ -44,6 +45,7 @@ export async function verifyLiveTurnProgress(evaluate, viewport) {
         };
         Object.assign(state, {
           member: null, activeSessionId: sessionId, autoScrollPinned: false, loadingSession: false,
+          roomsCollapsed: !room, machinesSectionCollapsed: room, gameRoomsCollapsed: true,
           pendingApproval: null, pendingQuestion: null, pendingReplyTo: null, syncingSessionState: false,
           sessionStreams: new Map(), roomStreams: new Map(), roomActiveTab: 'discussion', pendingReplyPollUntil: 0,
           streamingTurnId: null, streamingText: '', streamingTool: '', streamingTools: [],

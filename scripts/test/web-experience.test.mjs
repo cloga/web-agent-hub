@@ -509,6 +509,7 @@ test('favorites section sorts items by most recently updated first using live se
       { key: 'fav-none-2', sessionId: 's-none-2', hostId: 'h1', title: 'NoTimeB', online: true },
     ],
   };
+  ctrl.setCollapsed(false);
   const section = ctrl.renderSection(null);
   const renderedTitles = section.children
     .filter((el) => el.className === 'favorite-item')

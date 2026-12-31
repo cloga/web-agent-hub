@@ -398,9 +398,10 @@
     defaultExecutionMode: 'autopilot',
     collapsedAgents: new Set(),
     collapsedMachines: loadCollapsedMachines(),
-    roomsCollapsed: false,
-    gameRoomsCollapsed: false,
-    machinesSectionCollapsed: false,
+    roomsCollapsed: window.HubWorkspaceShell?.initialSectionCollapsed?.('rooms', true) ?? true,
+    gameRoomsCollapsed: window.HubWorkspaceShell?.initialSectionCollapsed?.('games', true) ?? true,
+    machinesSectionCollapsed: window.HubWorkspaceShell?.initialSectionCollapsed?.('machines', false) ?? false,
+    hasFoldableDevices: false,
     activeSidebarDrag: null,
     sidebarReorderMode: false,
     canReorderSidebar: false,
@@ -1456,6 +1457,8 @@
     currentFavorites: () => currentFavorites(),
     hubFavorites: { setCollapsed: (v) => hubFavorites.setCollapsed(v) },
     getHubProjects: () => window.HubProjects,
+    getDeviceControlUi: () => window.DeviceControlUi,
+    expandSidebarSection: (sectionKey, opts) => expandSidebarSection(sectionKey, opts),
     hasFoldableSidebarSections: () => hasFoldableSidebarSections(),
     saveCollapsedMachines: () => saveCollapsedMachines(),
     saveWorkspaceExpandPref: () => saveWorkspaceExpandPref(),
@@ -2823,7 +2826,7 @@
 
   function uncollapseMachineForHost(hostId) {
     if (!hostId) return;
-    state.machinesSectionCollapsed = false;
+    expandSidebarSection('machines');
     const host = state.hosts.find((h) => h.hostId === hostId);
     if (!host) return;
     const mKey = String(host.machine || '').trim().toLowerCase();
@@ -2858,14 +2861,16 @@
   }
 
   function hasFoldableSidebarSections() {
-    return state.foldableWorkspaceKeys.length > 0
-      || state.foldableMachineKeys.length > 0
-      || state.foldableAgentIds.length > 0
-      || state.hasFoldableFavorites
-      || state.hasFoldableProjects
-      || state.hasFoldableRooms
-      || state.hasFoldableGameRooms;
+    return state.foldableWorkspaceKeys.length > 0 || state.foldableMachineKeys.length > 0 || state.foldableAgentIds.length > 0
+      || state.hasFoldableFavorites || state.hasFoldableProjects || state.hasFoldableRooms || state.hasFoldableGameRooms || state.hasFoldableDevices;
   }
+
+  const sidebarAccordion = window.HubWorkspaceShell?.createSidebarAccordion?.({
+    state, getHubProjects: () => window.HubProjects, getDeviceControlUi: () => window.DeviceControlUi,
+    getFavorites: () => ({ current: () => currentFavorites(), setCollapsed: (v) => hubFavorites.setCollapsed(v) }),
+  });
+  const expandSidebarSection = (sectionKey, opts) => sidebarAccordion?.expandOnly(sectionKey, opts);
+  let lastAutoExpandedCoordinatorId = '';
 
   function sliceVisibleWorkspaceSessions(wsKey, items, isItemActive) {
     const isListExpanded = state.expandedSessionLists.has(wsKey);
@@ -2906,7 +2911,7 @@
   function findActiveSessionLocation() {
     if ((state.gameRoom && state.gameRoom.active) || !state.activeSessionId) return null;
     const activeSession = state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
-    if (activeSession?.isSuperMaster || isWorkOrderExecutionSession(activeSession)) return null;
+    if (activeSession?.isSuperMaster || activeSession?.sessionRole === 'project_coordinator' || isWorkOrderExecutionSession(activeSession)) return null;
     if (isRoomSession(activeSession)) {
       return { isRoom: true, hostId: '', wsKey: '', isOffline: false };
     }
@@ -2935,10 +2940,10 @@
     if (!loc) return;
     hubFavorites.clearSelectedKey(); window.DeviceControlUi?.clearSelectedDevice?.();
     if (loc.isRoom) {
-      state.roomsCollapsed = false;
+      expandSidebarSection('rooms');
       renderSessions();
     } else {
-      state.machinesSectionCollapsed = false;
+      expandSidebarSection('machines');
       uncollapseMachineForHost(loc.hostId);
       if (loc.isOffline) {
         state.collapsedAgents.delete(`offline:${loc.hostId}`);
@@ -2978,6 +2983,7 @@
     createActionSvg: (...a) => createActionSvg(...a),
     renderSidebarDisclosure: (...a) => renderSidebarDisclosure(...a),
     getHubFavorites: () => hubFavorites, getChiefLabel: () => branding.displayRole('chief'),
+    onToggleSection: (key, nextCollapsed, setCollapsed) => (sidebarAccordion ? sidebarAccordion.toggle(key, nextCollapsed, setCollapsed) : setCollapsed(nextCollapsed)),
   });
   const {
     computeReorderedList, sortMachineGroups, captureSidebarSectionFocus, mountSidebarSections,
@@ -2987,7 +2993,7 @@
     createSidebarAddButton,
   } = sidebarReorder;
 
-  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, onBeginFavoriteLoading: () => { exitGameRoomView(); window.DeviceControlUi?.close?.(); }, setSessionLoading: (...a) => setSessionLoading(...a), renderMessages: (...a) => renderMessages(...a), createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
+  const hubFavorites = window.HubFavorites.createFavoritesController({ state, els, embedMode, api: (...a) => api(...a), nav, renderSessions, refreshSessionsStatus, selectSession: (...a) => selectSession(...a), createNewSession: (...a) => createNewSession(...a), toggleSidebar, onBeginFavoriteLoading: () => { window.HubWorkspaceShell?.closeToChat?.(); exitGameRoomView(); window.DeviceControlUi?.close?.(); }, setSessionLoading: (...a) => setSessionLoading(...a), renderMessages: (...a) => renderMessages(...a), createSidebarSection, createSidebarSessionMeta, createSidebarLeadingIcon: (...a) => createSidebarLeadingIcon(...a), createActionSvg: (...a) => createActionSvg(...a), resolveUnifiedSessionStatus, formatRelativeTime, createDragHandleIcon, bindSidebarReorder, getPendingModelPreference: (sessionId) => savingComposerPreferences.get(`${sessionId}:model`) || null });
   const currentFavorites = () => hubFavorites.currentFavorites();
   const fetchSidebarSessions = () => hubFavorites.fetchSidebarSessions();
 
@@ -3018,6 +3024,7 @@
       state.hasFoldableProjects = false;
       state.hasFoldableRooms = false;
       state.hasFoldableGameRooms = false;
+      state.hasFoldableDevices = false;
       state.anyWorkspaceExpanded = false;
       state.expandedWorkspaceKeys = [];
       state.activeSidebarPath = null;
@@ -3037,9 +3044,13 @@
     }
 
     const activeSession = state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
-    const isDeviceWorkspaceOpen = Boolean(window.DeviceControlUi?.isWorkspaceOpen?.());
-    const isGameRoomActive = !isDeviceWorkspaceOpen && Boolean(state.gameRoom && state.gameRoom.active);
-    const isChatViewActive = !isGameRoomActive && !isDeviceWorkspaceOpen;
+    if (!embedMode && state.member?.role === 'owner' && activeSession?.sessionRole === 'project_coordinator' && activeSession.sessionId !== lastAutoExpandedCoordinatorId) { lastAutoExpandedCoordinatorId = activeSession.sessionId; expandSidebarSection('projects'); }
+    else if (activeSession?.sessionRole !== 'project_coordinator') lastAutoExpandedCoordinatorId = '';
+    sidebarAccordion?.reconcile({ preferredKey: 'machines' });
+    const isIntegrationsOpen = Boolean(window.IntegrationsUi?.isWorkspaceOpen?.());
+    const isDeviceWorkspaceOpen = !isIntegrationsOpen && Boolean(window.DeviceControlUi?.isWorkspaceOpen?.());
+    const isGameRoomActive = !isIntegrationsOpen && !isDeviceWorkspaceOpen && Boolean(state.gameRoom && state.gameRoom.active);
+    const isChatViewActive = !isIntegrationsOpen && !isGameRoomActive && !isDeviceWorkspaceOpen;
     const hasActiveDevice = isDeviceWorkspaceOpen || Boolean(window.DeviceControlUi?.hasActiveDevice?.(isChatViewActive, activeSession));
     const isRoomActive = isChatViewActive && !hasActiveDevice && Boolean(activeSession && activeSession.kind === 'room');
     const isSuperMasterActive = isChatViewActive && !hasActiveDevice && Boolean(activeSession && activeSession.isSuperMaster);
@@ -3324,7 +3335,7 @@
       if (highestRoomStatus.state !== 'idle') {
         const indicator = createSessionStatusIndicator(highestRoomStatus, { compact: true });
         indicator.classList.add('sidebar-collapsed-status');
-        roomTitleWrap.appendChild(indicator);
+        roomTitleWrap.insertBefore(indicator, roomTitleWrap.querySelector('.sidebar-section-chev'));
       }
     }
     roomHead.appendChild(createSidebarAddButton(nav('newRoom'), () => openRoomModal(null)));
@@ -4362,7 +4373,7 @@
       machinesSec.appendChild(machinesList);
     }
     const projectSection = window.HubProjects?.section({
-      member: embedMode ? null : state.member, activeSession: (isGameRoomActive || hasActiveDevice) ? null : activeSession,
+      member: embedMode ? null : state.member, activeSession: (isIntegrationsOpen || isGameRoomActive || hasActiveDevice) ? null : activeSession,
       hasActive: isProjectActive,
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
@@ -4419,7 +4430,8 @@
     state.hasFoldableProjects = Boolean(projectSection);
     state.hasFoldableRooms = hasFoldableRooms;
     state.hasFoldableGameRooms = hasFoldableGameRooms;
-    state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed());
+    state.hasFoldableDevices = Boolean(els.sessionList.querySelector('.devices-section'));
+    state.anyWorkspaceExpanded = anyWorkspaceExpanded || (state.hasFoldableProjects && !window.HubProjects.isCollapsed()) || (state.hasFoldableDevices && Boolean(window.DeviceControlUi && !window.DeviceControlUi.isCollapsed()));
     state.canReorderSidebar = canReorderSections || onlineMachineKeys.length > 1 || offlineMachineKeys.length > 1 || orderedMachineGroups.some((g) => g.hosts.length > 1);
     updateSidebarFoldAllButton();
     updateSidebarReorderButton();
@@ -10994,7 +11006,7 @@
     if (embedMode && !state.sessions.some((session) => session.sessionId === sessionId)) {
       throw new Error('此会话不属于当前站点仓库。');
     }
-    exitGameRoomView(); window.DeviceControlUi?.close?.({ skipSidebar: true }); window.DeviceControlUi?.syncActiveSession?.(sessionId, { deviceSource });
+    exitGameRoomView(); window.DeviceControlUi?.close?.({ skipSidebar: true }); window.IntegrationsUi?.close?.(); window.DeviceControlUi?.syncActiveSession?.(sessionId, { deviceSource });
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
     if (changed) {
@@ -11065,11 +11077,8 @@
       const loc = findActiveSessionLocation();
       if (loc && !loc.isRoom) {
         uncollapseMachineForHost(loc.hostId);
-        if (!loc.isOffline && loc.wsKey) {
-          state.collapsedAgents.delete(loc.hostId);
-          setWorkspaceExpanded(loc.wsKey, true);
-          renderSessions();
-        }
+        if (!loc.isOffline && loc.wsKey) { state.collapsedAgents.delete(loc.hostId); setWorkspaceExpanded(loc.wsKey, true); }
+        renderSessions();
       }
     }
     syncSessionQuery(sessionId);
@@ -13441,6 +13450,10 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
+  window.HubWorkspaceShell?.setRenderCallback?.(({ prevPaneId, nextPaneId } = {}) => {
+    if (nextPaneId === 'chat' && prevPaneId && prevPaneId !== 'chat') { const s = getActiveSession(); if (els.chatTitle && s && !isRoomSession(s)) els.chatTitle.textContent = s.title || (s.isSuperMaster ? branding.displayRole('chief') : nav('newChat')); renderHosts(); syncRoomSubviewUI(); renderReadonlyWatchBanner(); renderApproval(); renderQuestion(); }
+    if (els.sessionList) renderSessions();
+  });
   window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, loadEarlierMessages, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, openSuperMasterLedgerModal, openWorkOrderDetail, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();

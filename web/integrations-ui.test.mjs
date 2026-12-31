@@ -65,6 +65,7 @@ function createMockDom() {
       if (name === 'class') this.className = value;
       this.attributes.set(name, String(value));
     }
+    removeAttribute(name) { this.attributes.delete(name); }
     getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -101,18 +102,25 @@ function createMockDom() {
   makeId('app-view', 'div', 'app-shell');
   makeId('integrations-entry-btn', 'button', 'integrations-entry-btn');
   makeId('integrations-entry-dot', 'span', 'integrations-entry-dot hidden');
-  makeId('integrations-modal-backdrop', 'div', 'modal-backdrop hidden');
-  makeId('integrations-modal', 'section', 'modal-card');
-  makeId('integrations-modal-subtitle', 'p', 'integrations-modal-subtitle');
+  makeId('integrations-view', 'section', 'workspace-pane integrations-view hidden');
+  makeId('integrations-view-subtitle', 'p', 'workspace-pane-subtitle');
   makeId('integrations-refresh-btn', 'button', 'integrations-icon-btn');
   makeId('integrations-close-btn', 'button', 'integrations-icon-btn');
-  makeId('integrations-modal-body', 'div', 'integrations-modal-body');
+  makeId('integrations-view-body', 'div', 'workspace-pane-body integrations-pane-body');
+  makeId('messages-stage', 'div', 'messages-stage');
+  makeId('composer-wrap', 'div', 'composer-wrap');
+  const chatMain = makeId('chat-main', 'main', 'chat-main');
+  chatMain.dataset = {};
 
   const docListeners = new Map();
   const doc = {
     visibilityState: 'visible',
     activeElement: null,
     getElementById(id) { return byId.get(id) || null; },
+    querySelector(sel) {
+      if (sel === '.chat-main') return chatMain;
+      return null;
+    },
     createElement(tag) { return new MockElement(tag); },
     createElementNS(ns, tag) { return new MockElement(tag, ns); },
     addEventListener(type, fn) {
@@ -237,7 +245,7 @@ test('renders Xiaomi Home devices, toggles via async command polling, and disabl
   ctrl.open();
   await ctrl.refresh();
 
-  const body = byId.get('integrations-modal-body');
+  const body = byId.get('integrations-view-body');
   const rows = findAll(body, (n) => n.classList.contains('integration-device-row'));
   assert.equal(rows.length, 2);
 
@@ -312,14 +320,14 @@ test('Netease QR login validates data:image/, updates on confirmed, and cleans u
   badQrMode = true;
   await ctrl.startQrLogin();
   assert.equal(ctrl.hasActiveQrTimer(), false);
-  assert.equal(findAll(byId.get('integrations-modal-body'), (n) => n.tagName === 'IMG').length, 0);
+  assert.equal(findAll(byId.get('integrations-view-body'), (n) => n.tagName === 'IMG').length, 0);
 
   // Accept valid data:image/ QR URL and clean up timer on close
   badQrMode = false;
   await ctrl.startQrLogin();
   assert.equal(ctrl.hasActiveQrTimer(), true);
   assert.equal(activeTimers.size, 1);
-  const imgs = findAll(byId.get('integrations-modal-body'), (n) => n.tagName === 'IMG');
+  const imgs = findAll(byId.get('integrations-view-body'), (n) => n.tagName === 'IMG');
   assert.equal(imgs.length, 1);
   assert.equal(imgs[0].src, 'data:image/png;base64,iVBORw0KGgo=');
 
@@ -336,11 +344,11 @@ test('Netease QR login validates data:image/, updates on confirmed, and cleans u
   await ctrl.pollQrOnce();
   assert.equal(ctrl.hasActiveQrTimer(), false);
   assert.equal(ctrl.getState().netease.loggedIn, true);
-  assert.ok(byId.get('integrations-modal-body').textContent.includes('已登录：小栈主人 (VIP)'));
+  assert.ok(byId.get('integrations-view-body').textContent.includes('已登录：小栈主人 (VIP)'));
   ctrl.destroy();
 });
 
-test('extracts object-shaped music_control track.name cleanly and does not leak qrTimer if modal closes while netease_qr_start is pending', async () => {
+test('extracts object-shaped music_control track.name cleanly and does not leak qrTimer if workspace closes while netease_qr_start is pending', async () => {
   const { doc, byId } = createMockDom();
   const activeTimers = new Map();
   let intervalId = 0;
@@ -372,14 +380,14 @@ test('extracts object-shaped music_control track.name cleanly and does not leak 
   ctrl.open();
   await ctrl.refresh();
   assert.equal(ctrl.getState().music.track, '晴天 - 周杰伦');
-  assert.ok(byId.get('integrations-modal-body').textContent.includes('晴天 - 周杰伦'));
-  assert.equal(byId.get('integrations-modal-body').textContent.includes('[object Object]'), false);
+  assert.ok(byId.get('integrations-view-body').textContent.includes('晴天 - 周杰伦'));
+  assert.equal(byId.get('integrations-view-body').textContent.includes('[object Object]'), false);
 
   await ctrl.runMusicAction('play', '晴天');
   assert.equal(ctrl.getState().music.track, '晴天 - 周杰伦');
-  assert.equal(byId.get('integrations-modal-body').textContent.includes('[object Object]'), false);
+  assert.equal(byId.get('integrations-view-body').textContent.includes('[object Object]'), false);
 
-  // Start QR login, close modal BEFORE RPC resolves, then resolve RPC -> zero leaked timer!
+  // Start QR login, close workspace BEFORE RPC resolves, then resolve RPC -> zero leaked timer!
   const pendingQr = ctrl.startQrLogin();
   ctrl.close();
   resolveQrStart();
@@ -399,7 +407,7 @@ test('degrades gracefully when no gateway is online or RPC is unsupported', asyn
   });
   offlineCtrl.open();
   await offlineCtrl.refresh();
-  assert.ok(byId.get('integrations-modal-body').textContent.includes('暂无在线家庭网关设备'));
+  assert.ok(byId.get('integrations-view-body').textContent.includes('暂无在线家庭网关设备'));
   offlineCtrl.destroy();
 
   const unsupportedCtrl = ui.createIntegrationsController({
@@ -415,7 +423,7 @@ test('degrades gracefully when no gateway is online or RPC is unsupported', asyn
   });
   unsupportedCtrl.open();
   await unsupportedCtrl.refresh();
-  assert.ok(byId.get('integrations-modal-body').textContent.includes('暂不支持'));
+  assert.ok(byId.get('integrations-view-body').textContent.includes('暂不支持'));
   unsupportedCtrl.destroy();
 });
 
@@ -499,7 +507,7 @@ test('renders Music Assistant status, player selector, play/control RPCs, and yt
   ctrl.open();
   await ctrl.refresh();
 
-  const body = byId.get('integrations-modal-body');
+  const body = byId.get('integrations-view-body');
   const maCard = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
   assert.ok(maCard, 'Music Assistant card should render');
   assert.ok(maCard.textContent.includes('已连接'));
@@ -530,7 +538,7 @@ test('renders Music Assistant status, player selector, play/control RPCs, and yt
   await ctrl.playMusicAssistant('夜曲');
   const playCall = rpcCalls.find((c) => c.action === 'music_assistant_play');
   assert.deepEqual(playCall, { action: 'music_assistant_play', payload: { query: '夜曲', playerId: 'player_sc' } });
-  assert.ok(byId.get('integrations-modal-body').textContent.includes('已聚合播放：夜曲 - 周杰伦（StackChan）'));
+  assert.ok(byId.get('integrations-view-body').textContent.includes('已聚合播放：夜曲 - 周杰伦（StackChan）'));
 
   await ctrl.controlMusicAssistant('pause');
   await ctrl.controlMusicAssistant('next');
@@ -574,7 +582,7 @@ test('Music Assistant card degrades gracefully when unconfigured or unsupported 
   ctrl.open();
   await ctrl.refresh();
 
-  const body = byId.get('integrations-modal-body');
+  const body = byId.get('integrations-view-body');
   const maCardUnconf = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
   assert.ok(maCardUnconf.textContent.includes('未配置'));
   assert.ok(maCardUnconf.textContent.includes(':8095'));
@@ -590,5 +598,57 @@ test('Music Assistant card degrades gracefully when unconfigured or unsupported 
   await ctrl.refresh();
   const maCardUnsup = findAll(body, (n) => n.getAttribute('data-connector') === 'music-assistant')[0];
   assert.ok(maCardUnsup.textContent.includes('暂不支持 Music Assistant'));
+  ctrl.destroy();
+});
+
+test('Integrations mounts in right-pane HubWorkspaceShell, toggles aria-current, and deactivates cleanly on pane switch', async () => {
+  const workspaceShell = require('./workspace-shell.js');
+  const { doc, byId } = createMockDom();
+  const shell = workspaceShell.createWorkspaceShell({ doc });
+  let otherDeactivated = 0;
+  shell.registerPane('device', {
+    elementId: 'device-workspace-view',
+    onDeactivate: () => { otherDeactivated += 1; },
+  });
+  const ctrl = ui.createIntegrationsController({
+    doc,
+    workspaceShell: shell,
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ devices: [] }) }),
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  ctrl.init();
+  shell.activatePane('device');
+  assert.equal(shell.getActivePane(), 'device');
+
+  ctrl.open();
+  assert.equal(otherDeactivated, 1, 'activating Integrations must deactivate previous workspace pane');
+  assert.equal(shell.getActivePane(), 'integrations');
+  assert.equal(byId.get('integrations-entry-btn').getAttribute('aria-current'), 'true');
+  assert.equal(byId.get('chat-main').classList.contains('is-workspace-pane'), true);
+  assert.equal(byId.get('integrations-view').classList.contains('hidden'), false);
+  assert.equal(byId.get('messages-stage').classList.contains('hidden'), true);
+
+  shell.activatePane('device');
+  assert.equal(ctrl.isWorkspaceOpen(), false, 'switching to another workspace pane must close Integrations');
+  assert.equal(byId.get('integrations-entry-btn').getAttribute('aria-current'), null);
+  assert.equal(byId.get('integrations-view').classList.contains('hidden'), true);
+
+  // Single-expand accordion helpers keep <= 1 section expanded
+  const sections = Object.fromEntries(
+    workspaceShell.SIDEBAR_COLLAPSIBLE_SECTIONS.map((k) => [k, { collapsed: k === 'rooms' || k === 'machines' ? false : true }]),
+  );
+  const accessors = Object.fromEntries(
+    Object.entries(sections).map(([k, st]) => [k, { isCollapsed: () => st.collapsed, setCollapsed: (v) => { st.collapsed = v; } }]),
+  );
+  const winner = workspaceShell.reconcileSingleExpand(accessors, { preferredKey: 'machines' });
+  assert.equal(winner, 'machines');
+  assert.equal(Object.values(sections).filter((s) => !s.collapsed).length, 1);
+
+  workspaceShell.expandOnlySection('devices', accessors, { persist: false });
+  assert.deepEqual(
+    Object.entries(sections).filter(([, s]) => !s.collapsed).map(([k]) => k),
+    ['devices'],
+  );
   ctrl.destroy();
 });
