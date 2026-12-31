@@ -1,4 +1,5 @@
 import { prepareToolImageOutput, renderToolImageOutput, supportsToolImages } from './toolImageOutput.mjs';
+import { isHubImageTool } from '../../shared/tool-image-files.mjs';
 
 export const SHARED_HUB_TOOLS_BY_SERVICE_KEY = Symbol.for('web-agent-hub.dsh.registeredHubToolsByService');
 const CORDIS_ORIGINAL_KEY = Symbol.for('cordis.original');
@@ -177,7 +178,7 @@ export function createHubToolRegistry({
                 console.warn(`[dsh-web-agent-hub] image route resolution failed: ${capabilityError}`);
                 return false;
               }));
-              const supported = toolName === 'device_take_photo' ? await resolveImageSupport() : false;
+              const supported = isHubImageTool(toolName) ? await resolveImageSupport() : false;
               let prepared = false;
               const prepareImageOutput = async (result) => {
                 prepared = true;

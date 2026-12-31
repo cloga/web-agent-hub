@@ -1,10 +1,18 @@
-import { buildDevicePhotoTool } from './device-photo.mjs';
+import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
+
+const TV_REMOTE_ACTIONS = Object.freeze([
+  'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
+  'mute', 'play', 'pause', 'play_pause', 'next', 'prev', 'power_off', 'speaker_mode_on', 'speaker_mode_off',
+]);
+const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'smart_home_list',
   'smart_home_control',
   'music_control',
   'tv_play_video',
+  'tv_capture_screen',
+  'tv_remote_control',
 ]);
 
 export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
@@ -436,7 +444,7 @@ export function buildDeviceSensoryTools(bridge, {
         return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'unbind_werewolf', payload: {} });
       },
     },
-    ...buildGlobalConnectorTools(bridge, { sessionId: sid, signal, onTool }),
+    ...buildGlobalConnectorTools(bridge, { sessionId: sid, turnId, memberId, workspaceDir, onToolAttachments, signal, onTool }),
   ];
 }
 
@@ -512,6 +520,10 @@ async function dispatchAndWaitConnectorCommand(bridge, {
 
 export function buildGlobalConnectorTools(bridge, {
   sessionId,
+  turnId = '',
+  memberId = '',
+  workspaceDir = '',
+  onToolAttachments = null,
   signal = null,
   onTool = null,
   commandWaitTimeoutMs = 12_000,
@@ -520,8 +532,59 @@ export function buildGlobalConnectorTools(bridge, {
   const sid = String(sessionId || '').trim();
   if (!sid) return [];
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+  const runTvCommand = (action, deviceId, payload) => dispatchAndWaitConnectorCommand(bridge, {
+    sessionId: sid, deviceId, action, payload, signal,
+    timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,
+  });
+  const tvTargetProperties = {
+    adbEntityId: { type: 'string', description: 'Optional Home Assistant Android Debug Bridge media_player entity ID.' },
+    deviceId: { type: 'string', description: 'Optional target StackChan gateway deviceId.' },
+  };
 
   return [
+    {
+      name: 'tv_capture_screen',
+      description: 'Read one cached Android Debug Bridge TV frame into this private session, without controlling the TV. If unavailable or suspected blank, follow the camera hint only with an authorized camera aimed at the TV. Never guess unseen content or claim the frame is live.',
+      parameters: { type: 'object', additionalProperties: false, properties: {
+        ...tvTargetProperties,
+        question: { type: 'string', maxLength: 1000, description: 'Question for optional cloud vision analysis.' },
+        analyzeIfNeeded: { type: 'boolean', default: true, description: 'Set false to disable cloud vision fallback.' },
+      } },
+      async execute({ adbEntityId, deviceId = '', question = '', analyzeIfNeeded = true, ...unused } = {}, execution = {}) {
+        if (Object.keys(unused).length || typeof analyzeIfNeeded !== 'boolean' || typeof question !== 'string' || question.length > 1000) {
+          return { ok: false, code: 'INVALID_TV_CAPTURE', error: 'Invalid TV capture parameters.' };
+        }
+        notify('读取 Home Assistant 的电视缓存画面…');
+        const result = await runTvCommand('tv_capture_screen', deviceId, { ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
+        if (!result.ok || !result.commandId) return result;
+        if (result.sessionId !== sid) {
+          return { ok: false, code: 'TV_CAPTURE_SESSION_MISMATCH', error: 'TV image was not returned for this session.' };
+        }
+        return presentDeviceImages(bridge, result, {
+          name: 'tv_capture_screen', turnId, memberId, workspaceDir, signal, onToolAttachments,
+          maxFrames: 1, question, analyzeIfNeeded, execution,
+        });
+      },
+    },
+    {
+      name: 'tv_remote_control',
+      description: 'Press a whitelisted TV remote key via Home Assistant ADB or Xiaomi Home. Speaker mode uses Xiaomi Home only. Never retry an unconfirmed press without checking the TV state.',
+      parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
+        ...tvTargetProperties,
+        action: { type: 'string', enum: TV_REMOTE_ACTIONS },
+        repeat: { type: 'integer', minimum: 1, maximum: 5, default: 1, description: 'Repeat only direction or volume keys.' },
+      } },
+      async execute({ action, repeat = 1, adbEntityId, deviceId = '', ...unused } = {}) {
+        if (!TV_REMOTE_ACTIONS.includes(action) || Object.keys(unused).length) {
+          return { ok: false, code: 'INVALID_TV_ACTION', error: 'Only whitelisted TV keys are accepted.' };
+        }
+        if (!Number.isInteger(repeat) || repeat < 1 || repeat > 5 || (repeat !== 1 && !REPEATABLE_TV_ACTIONS.has(action))) {
+          return { ok: false, code: 'INVALID_TV_REPEAT', error: 'Repeat requires an integer from 1 to 5 and a repeatable TV key.' };
+        }
+        notify('发送电视遥控按键…');
+        return runTvCommand('tv_remote_control', deviceId, { action, repeat, ...(adbEntityId !== undefined ? { adbEntityId } : {}) });
+      },
+    },
     {
       name: 'smart_home_list',
       description: 'List Xiaomi / Home Assistant smart-home devices and sensors via the connected Hub gateway, with optional domain and keyword filters.',

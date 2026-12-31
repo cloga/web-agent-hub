@@ -27,6 +27,8 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
     music_assistant_play: 'musicAssistantPlay',
     music_assistant_control: 'musicAssistantControl',
     tv_play_video: 'tvPlayVideo',
+    tv_capture_screen: 'tvCaptureScreen',
+    tv_remote_control: 'tvRemoteControl',
   };
   const sensoryActions = ['device_take_photo', 'capture_photo', 'device_get_diagnostics', 'get_diagnostics'];
   assert.deepEqual([...advertised].sort(), [...Object.keys(connectorMethods), ...sensoryActions].sort());
@@ -42,6 +44,8 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   assert.equal(typeof gw.smartHomeList, 'function');
   assert.equal(typeof gw.smartHomeControl, 'function');
   assert.equal(typeof gw.musicControl, 'function');
+  assert.equal(typeof gw.tvCaptureScreen, 'function');
+  assert.equal(typeof gw.tvRemoteControl, 'function');
   assert.equal(typeof gw.neteaseStatus, 'function');
   assert.equal(typeof gw.neteaseQrStart, 'function');
   assert.equal(typeof gw.neteaseQrCheck, 'function');
@@ -56,6 +60,8 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   assert.equal(ne.ok, true);
   assert.equal(typeof ne.auth.enabled, 'boolean');
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/hubConnectorCommands.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/tvScreenRemote.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/tvScreenImage.mjs'));
 });
 
 test('hubDeviceSync executes all 8 connector actions and projects smartHome & netease in heartbeat diagnostics without secrets', async () => {

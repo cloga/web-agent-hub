@@ -188,7 +188,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -463,6 +463,8 @@ export function createStackChanGateway(options = {}) {
     musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     tvPlayVideo: tvVideoRouter.playVideo,
+    tvCaptureScreen: tvScreenRemote.captureScreen,
+    tvRemoteControl: tvScreenRemote.remoteControl,
     musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,
     musicAssistantPlay: musicAssistant.playMedia, musicAssistantControl: musicAssistant.controlPlayer,
     neteaseStatus: () => ({ ok: true, auth: neteaseMusic.getAuthStatus() }),

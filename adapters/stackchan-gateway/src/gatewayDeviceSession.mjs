@@ -27,6 +27,7 @@ import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
 import { createTvVideoRouter } from './tvVideoRouter.mjs';
 import { createTvMusicRouter } from './tvMusicRouter.mjs';
+import { createTvScreenRemote } from './tvScreenRemote.mjs';
 import { createMusicOutputControl } from './musicOutputControl.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
@@ -383,6 +384,7 @@ export function createGatewayDeviceSession({
   const tvMusicRouter = options.tvMusicRouter || createTvMusicRouter({
     homeAssistant, neteaseMusic, ytdlpMedia, lookupImpl: options.musicLookupImpl,
   });
+  const tvScreenRemote = createTvScreenRemote({ homeAssistant, hubClient, logger });
   const musicOutput = createMusicOutputControl(musicPlayer, tvMusicRouter);
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
@@ -697,7 +699,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

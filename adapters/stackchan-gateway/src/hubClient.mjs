@@ -244,13 +244,14 @@ export function createHubClient({
     return trimmed;
   }
 
-  async function uploadAttachment(sessionId, { buffer, filename = 'frame.jpg', mime = 'image/jpeg' } = {}) {
+  async function uploadAttachment(sessionId, { buffer, filename = 'frame.jpg', mime = 'image/jpeg', sessionScoped = false } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
     if (buf.length === 0) {
       throw new Error('Attachment buffer must not be empty.');
     }
-    const data = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/attachments`, {
+    const resource = sessionScoped ? 'tv-attachments' : 'attachments';
+    const data = await requestJson(`/api/sessions/${encodeURIComponent(safeId)}/${resource}`, {
       method: 'POST',
       body: {
         filename,
@@ -258,6 +259,9 @@ export function createHubClient({
         dataBase64: buf.toString('base64'),
       },
     });
+    if (sessionScoped && !data?.attachmentId?.startsWith('tv_')) {
+      throw new Error('Hub did not confirm a session-scoped TV attachment.');
+    }
     return {
       filename,
       mime,

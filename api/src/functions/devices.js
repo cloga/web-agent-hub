@@ -28,6 +28,7 @@ const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
   'music_assistant_status', 'music_assistant_players', 'music_assistant_play', 'music_assistant_control',
   'tv_play_video',
+  'tv_capture_screen', 'tv_remote_control',
 ]);
 
 function readQuerySessionId(request) {
@@ -188,6 +189,17 @@ async function handlePostDeviceCommand(request) {
     const { prompt: _blockedPrompt, ...rest } = rawPayload;
     effectivePayload = { ...rest, sessionId: caller.sessionId, uploadToHub: true };
   }
+  if (body.action === 'tv_capture_screen') {
+    const raw = body.payload === undefined ? {} : body.payload;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid TV capture payload.' } };
+    }
+    const sid = viaHost ? caller.sessionId : sanitizeSafeId(body.sessionId || raw.sessionId);
+    if (raw.sessionId !== undefined && sanitizeSafeId(raw.sessionId) !== sid) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture cannot target another session.' } };
+    }
+    effectivePayload = { ...raw, sessionId: sid };
+  }
   const deviceId = request.params?.deviceId || '';
   if (!sanitizeDeviceId(deviceId)) {
     return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid deviceId.' } };
@@ -254,17 +266,21 @@ async function handlePostDeviceCommand(request) {
   }
 
   let captureUploadGrant;
-  if (body.action === 'capture_photo') {
+  if (body.action === 'capture_photo' || body.action === 'tv_capture_screen') {
+    const tvCapture = body.action === 'tv_capture_screen';
     const captureSid = sanitizeId(effectivePayload?.sessionId || '');
     if (captureSid) {
       const targetSess = typeof store.getSession === 'function' ? await store.getSession(captureSid).catch(() => null) : null;
-      if (targetSess && !targetSess.archivedAt && (member.role === ROLES.OWNER || targetSess.memberId === member.memberId)) {
+      if (targetSess && !targetSess.archivedAt && (targetSess.memberId === member.memberId || (!tvCapture && member.role === ROLES.OWNER))) {
         captureUploadGrant = {
           memberId: targetSess.memberId || member.memberId,
           sessionId: captureSid,
           expiresAt: new Date(Date.now() + CAPTURE_UPLOAD_GRANT_TTL_MS).toISOString(),
         };
       }
+    }
+    if (tvCapture && !captureUploadGrant) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture requires an authorized active session.' } };
     }
   }
 
@@ -331,6 +347,13 @@ async function handleGetDeviceCommandResult(request) {
   );
   const res = await getDeviceCommandResult(store, { deviceId, commandId, accessibleRelayIds });
   if (!res.ok) return { status: res.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: res.error } };
+  if (res.result?.action === 'tv_capture_screen') {
+    const sid = readQuerySessionId(request);
+    const session = sid && sid === res.result.sessionId ? await store.getSession(sid) : null;
+    if (!session || session.archivedAt || session.memberId !== member.memberId || (caller.viaHost && caller.sessionId !== sid)) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'TV capture belongs to another session.' } };
+    }
+  }
   return { status: 200, headers: NO_STORE_HEADERS, jsonBody: res };
 }
 

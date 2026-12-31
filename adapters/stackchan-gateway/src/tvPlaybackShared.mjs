@@ -29,9 +29,28 @@ export function globalSearchCommand(query) {
   return `am start -a android.search.action.GLOBAL_SEARCH${query ? ` --es query '${query}'` : ''}`;
 }
 
-function isUsableEntity(entity) {
+export function isUsableEntity(entity) {
   const st = String(entity?.state || '').trim().toLowerCase();
   return Boolean(st && st !== 'unavailable' && st !== 'unknown');
+}
+
+export function findMiotTvControls(devices, controls) {
+  const groups = new Map();
+  for (const device of devices || []) {
+    const { entityId, state } = device;
+    if (typeof entityId !== 'string' || entityId.length > MAX_TV_ENTITY_ID_LENGTH || state === 'unavailable') continue;
+    for (const [control, domain, suffix] of controls) {
+      const ending = `_${suffix}`;
+      if (!entityId.startsWith(`${domain}.`) || !entityId.endsWith(ending)) continue;
+      const stem = entityId.slice(domain.length + 1, -ending.length);
+      if (!/^xiaomi_(?:[a-z]{2}_)?mitv_[a-z0-9_]+$/.test(stem)) continue;
+      const group = groups.get(stem) || {};
+      group[control] = device;
+      groups.set(stem, group);
+      break;
+    }
+  }
+  return { ambiguous: groups.size > 1, controls: groups.values().next().value || {} };
 }
 
 function isMediaPlayerId(id) {

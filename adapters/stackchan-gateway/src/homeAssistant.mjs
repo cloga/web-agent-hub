@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fetchTvPicture } from './tvScreenImage.mjs';
 
 export const DEFAULT_HA_AUTH_FILE = path.join(os.homedir(), '.web-agent-hub', 'home-assistant-auth.json');
 export const MAX_HA_ENTITY_ID_LEN = 255;
@@ -380,6 +381,10 @@ export function createHomeAssistantClient({
     return single.ok ? { ok: true, entity: single.data } : single;
   }
 
+  function fetchTvEntityPicture(entityId, picture) {
+    return fetchTvPicture({ baseUrl: cleanBaseUrl, token: loadToken(), fetchImpl, timeoutMs }, entityId, picture);
+  }
+
   async function resolveEntity({ entityId = '', query = '', domain = '' } = {}) {
     const cleanId = String(entityId || '').trim().toLowerCase();
     if (cleanId) return getEntityState(cleanId);
@@ -540,6 +545,7 @@ export function createHomeAssistantClient({
     getStatus,
     listDevices,
     getEntityState,
+    fetchTvEntityPicture,
     controlDevice,
     callService,
     handleHttpRequest,

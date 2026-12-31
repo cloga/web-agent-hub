@@ -9,7 +9,9 @@ import {
 import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
 test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and allowed in readonly policy', () => {
-  assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], ['smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video']);
+  assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], [
+    'smart_home_list', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
+  ]);
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) {
     assert.ok(DEVICE_SENSORY_TOOL_NAMES.includes(name));
     assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'readonly'), true);

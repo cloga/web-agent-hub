@@ -12,7 +12,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
 
-async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, workspaceAlias = false } = {}) {
+async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, workspaceAlias = false, tv = false } = {}) {
   const realWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-photo-vision-'));
   t.after(() => fs.rm(realWorkspace, { recursive: true, force: true }));
   const workspaceDir = workspaceAlias ? path.join(realWorkspace, 'workspace-alias') : realWorkspace;
@@ -22,16 +22,21 @@ async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, work
   const apiRequests = [];
   const warnings = [];
   const signal = new AbortController().signal;
-  const attachments = Array.from({ length: frameCount }, (_, i) => ({ attachmentId: `photo-${i}`,
-    filename: `photo-${i}.jpg`, mime: 'image/jpeg', size: image.length, url: `/api/attachments/owner/photo-${i}` }));
+  const attachments = Array.from({ length: frameCount }, (_, i) => {
+    const attachmentId = tv ? `tv_screen_${i}.jpg` : `photo-${i}`;
+    return { attachmentId, filename: `photo-${i}.jpg`, mime: 'image/jpeg', size: image.length, url: `/api/attachments/owner/${attachmentId}` };
+  });
   const bridge = new WebAgentHubBridge({
     hubUrl: 'https://hub.example.test', hostToken: 'fixture', logger: { warn(message) { warnings.push(message); } },
     async fetchImpl(url, options) {
       const pathname = new URL(url).pathname;
       requests.push({ pathname, ...options });
       if (pathname.startsWith('/api/attachments/')) return new Response(image);
+      if (tv && pathname === '/api/devices') return Response.json({ ok: true, devices: [{ deviceId: 'camera', online: true }] });
       if (pathname === '/api/devices/camera/command') return Response.json({ ok: true, deviceOnline: true, command: { commandId: 'capture' } });
-      if (pathname.includes('/commands/capture')) return Response.json({ ok: true, status: 'completed', result: { ok: true, frameCount, attachments } });
+      if (pathname.includes('/commands/capture')) return Response.json({
+        ok: true, status: 'completed', result: { ok: true, sessionId: 'session', frameCount, attachments },
+      });
       if (pathname === '/api/capabilities/vision/analyze') return Response.json(visionError
         ? { ok: false, code: 'VISION_NOT_CONFIGURED', error: visionError }
         : { ok: true, text: '桌面上有一只红杯子。', provider: 'vision', model: 'fast-vision' }, { status: visionError ? 503 : 200 });
@@ -45,7 +50,7 @@ async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, work
     return hubRequest(method, url, body, options);
   };
   const tool = buildDeviceSensoryTools(bridge, { sessionId: 'session', memberId: 'owner', workspaceDir, signal })
-    .find((spec) => spec.name === 'device_take_photo');
+    .find((spec) => spec.name === (tv ? 'tv_capture_screen' : 'device_take_photo'));
   return { tool, requests, apiRequests, warnings, workspaceDir, signal };
 }
 
@@ -107,6 +112,25 @@ test('native DSH image output crosses the interactive wrapper with no extra visi
     assert.equal(h.requests.filter((r) => r.pathname === '/api/capabilities/vision/analyze').length, Number(saveFails));
     assert.equal(lookups.length, 1);
     if (saveFails) assert.equal(JSON.parse(blocks[0].text).visualSummary.text, '桌面上有一只红杯子。');
+  }
+});
+
+test('TV screen tool provides native DSH image output or a text-only vision description', async (t) => {
+  for (const modalities of [['text', 'image'], ['text']]) {
+    const h = await fixture(t, { tv: true });
+    const { registered, saves } = registerPhotoTool(t, h, { modalities });
+    const output = await registered.execute({ deviceId: 'camera' });
+    assert.equal(JSON.parse(output).ok, true);
+    const vision = h.requests.find((r) => r.pathname === '/api/capabilities/vision/analyze');
+    if (modalities.includes('image')) {
+      assert.equal(saves.length, 1);
+      assert.ok(registered.output.render({}, output).some((block) => block.type === 'image'));
+      assert.equal(vision, undefined);
+    } else {
+      assert.equal(saves.length, 0);
+      assert.equal(JSON.parse(vision.body).featureTag, 'tv_capture_screen');
+      assert.match(JSON.parse(output).hint, /缓存电视画面/);
+    }
   }
 });
 

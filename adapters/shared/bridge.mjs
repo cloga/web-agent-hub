@@ -2869,6 +2869,10 @@ export class WebAgentHubBridge {
         && ['implementation', 'refactor'].includes(payload.taskType || 'implementation')
         ? createPrReadyTool(deliveryBinding) : null;
       const { projectId, sourceMessageId } = payload;
+      const toolOutputAttachments = [];
+      const onToolAttachments = isRelayOnly ? null : (attachments) => {
+        collectToolPhotoAttachments(toolOutputAttachments, attachments, member?.memberId);
+      };
       const hubTools = watchBatchReport ? [] : isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
@@ -2902,7 +2906,9 @@ export class WebAgentHubBridge {
       if (!watchBatchReport && executionMode !== 'no_tools'
         && isSuperMasterTurn && !isLeadTriageTurn && !scopedFollowupRunner) {
         hubTools.push(buildGetHostTelemetryTool(this, { sessionId, onTool: emitTool }));
-        hubTools.push(...buildGlobalConnectorTools(this, { sessionId, signal: abortController.signal, onTool: emitTool }));
+        hubTools.push(...buildGlobalConnectorTools(this, {
+          sessionId, turnId, memberId: member?.memberId, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments,
+        }));
         if (env[TRUSTED_SUPER_MASTER_START] === true && !isRelayOnly
           && (!payload.sessionRole || payload.sessionRole === 'super_master')
           && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
@@ -2914,10 +2920,6 @@ export class WebAgentHubBridge {
         && !payload.isRoom && !payload.isPeerMessage && !deliveryBinding.workOrderId) {
         hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'project_lead' }));
       }
-      const toolOutputAttachments = [];
-      const onToolAttachments = isRelayOnly ? null : (attachments) => {
-        collectToolPhotoAttachments(toolOutputAttachments, attachments, member?.memberId);
-      };
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
       }
