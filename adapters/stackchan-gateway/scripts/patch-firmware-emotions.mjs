@@ -383,20 +383,22 @@ export function patchEmotionsDisplaySource(source) {
     'ClearChatMessages() clearSpeech() in stackchan_display.cc',
   );
 
-  for (const [label, pattern, guarded] of [
-    ['SetStatus() LISTENING RGB anchor in stackchan_display.cc', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*50,\s*0\);)/m, true],
-    ['SetStatus() STANDBY RGB anchor in stackchan_display.cc', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*0\);)/m, false],
-    ['SetStatus() SPEAKING RGB anchor in stackchan_display.cc', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, true],
+  const thinkingActive = 'thinking_modifier_id_ >= 0 || thinking_bubble_active_';
+  for (const [label, pattern, condition] of [
+    ['LISTENING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*50,\s*0\);)/m, `${thinkingActive} || custom_overlay_`],
+    ['STANDBY', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*0\);)/m, ''],
+    // The deferred SPEAKING status can arrive after SetEmotion(photo_*).
+    ['SPEAKING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, thinkingActive],
   ]) {
     patched = replaceOnce(
       patched,
       pattern,
       (_match, fullLine, indent) => (
-        guarded
-          ? `${indent}if (thinking_modifier_id_ >= 0 || thinking_bubble_active_ || custom_overlay_) {\n${indent}    StopCustomEmotionVisuals();\n${indent}}\n${fullLine}`
+        condition
+          ? `${indent}if (${condition}) {\n${indent}    StopCustomEmotionVisuals();\n${indent}}\n${fullLine}`
           : `${indent}StopCustomEmotionVisuals();\n${fullLine}`
       ),
-      label,
+      `SetStatus() ${label} RGB anchor in stackchan_display.cc`,
     );
   }
 

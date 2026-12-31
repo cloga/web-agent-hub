@@ -347,36 +347,39 @@ test('gateway integration (legacy device): MCP initialize without capabilities.e
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('结果已经查好了'));
 });
 
-test('gateway preserves the native photo pose across tts:stop auto-listen, but not a new conversation', async (t) => {
+test('gateway reasserts the native pose on late auto/realtime acknowledgments, but not a new conversation', async (t) => {
   const { gateway, releaseTurn } = createTestGatewayWithToolHook();
   const { port } = await gateway.start();
   t.after(async () => { releaseTurn(); await gateway.stop(); });
-  const dev = await connectMockDevice({ port, deviceId: 'sc-photo-rearm' });
-  t.after(() => dev.close());
-  dev.sendJson({
-    type: 'hello', version: 1, features: { emotions: PHOTO_POSE_CATALOG.map(({ emotion }) => emotion) },
-  });
-  await dev.waitForJson((msg) => msg.type === 'hello');
-  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await dev.waitForJson((msg) => msg.type === 'llm' && msg.emotion === 'curious');
-  dev.reset();
-  dev.sendJson({ type: 'listen', state: 'stop', text: '一起拍照' });
-  const isPose = (msg) => msg.type === 'llm' && msg.emotion.startsWith('photo_');
-  const shown = await dev.waitForJson(isPose);
-  const stop = await dev.waitForJson((msg) => msg.type === 'tts' && msg.state === 'stop');
-  dev.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
-  await waitForCondition(() => gateway.getStatus().connectedDevices[0]?.listening);
-  const stopIndex = dev.textMessages.indexOf(stop);
-  await dev.waitForJson((msg) => isPose(msg) && dev.textMessages.indexOf(msg) > stopIndex);
-  assert.deepEqual(
-    dev.textMessages.slice(stopIndex + 1).filter((msg) => msg.type === 'llm').map(({ emotion }) => emotion),
-    [shown.emotion],
-  );
-  dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
-  await dev.waitForJson((msg) => msg.type === 'llm' && msg.emotion === 'curious');
-  dev.sendJson({ type: 'listen', state: 'stop', text: '笑一个' });
-  const next = await dev.waitForJson((msg) => isPose(msg) && msg.emotion !== shown.emotion);
-  assert.notEqual(next.emotion, shown.emotion);
+  for (const mode of ['auto', 'realtime']) {
+    const deviceId = `sc-photo-rearm-${mode}`;
+    const dev = await connectMockDevice({ port, deviceId });
+    t.after(() => dev.close());
+    dev.sendJson({
+      type: 'hello', version: 1, features: { emotions: PHOTO_POSE_CATALOG.map(({ emotion }) => emotion) },
+    });
+    await dev.waitForJson((msg) => msg.type === 'hello');
+    dev.sendJson({ type: 'listen', state: 'start', mode });
+    await dev.waitForJson((msg) => msg.type === 'llm' && msg.emotion === 'curious');
+    dev.reset();
+    dev.sendJson({ type: 'listen', state: 'stop', text: '一起拍照' });
+    const isPose = (msg) => msg.type === 'llm' && msg.emotion.startsWith('photo_');
+    const shown = await dev.waitForJson(isPose);
+    const stop = await dev.waitForJson((msg) => msg.type === 'tts' && msg.state === 'stop');
+    const stopIndex = dev.textMessages.indexOf(stop);
+    await dev.waitForJson((msg) => isPose(msg) && dev.textMessages.indexOf(msg) > stopIndex);
+    const beforeAck = dev.textMessages.length;
+    dev.sendJson({ type: 'listen', state: 'start', mode });
+    const refreshed = await dev.waitForJson((msg) => isPose(msg) && dev.textMessages.indexOf(msg) >= beforeAck, 1000);
+    assert.equal(refreshed.emotion, shown.emotion, mode);
+    await waitForCondition(() => gateway.getStatus().connectedDevices.find((d) => d.deviceId === deviceId)?.listening);
+    dev.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    await dev.waitForJson((msg) => msg.type === 'llm' && msg.emotion === 'curious');
+    dev.sendJson({ type: 'listen', state: 'stop', text: '笑一个' });
+    const next = await dev.waitForJson((msg) => isPose(msg) && msg.emotion !== shown.emotion);
+    assert.notEqual(next.emotion, shown.emotion);
+    dev.close();
+  }
 });
 
 test('gateway integration (upgraded device): MCP initialize capabilities.emotions enables native thinking on listen:stop and tool cue', async (t) => {

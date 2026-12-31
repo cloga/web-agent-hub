@@ -14,6 +14,7 @@ export const PHOTO_POSE_CATALOG = Object.freeze([
 
 const PHOTO_COMMAND = /^(?:(?:我们|咱们)?一起拍(?:一?[个张])?照|来?拍(?:一?[个张])?照|摆(?:个)?(?:姿势|pose)|(?:(?:摆|换)个)?拍照表情|笑一个|看镜头|茄子)[呀啊吧哦啦呢嘛]{0,2}[。！？!?.]*$/iu;
 const CAMERA_INTENT = /看看|是什么|检查|作业|发给|识别|摄像头|副屏|观察|保存|相册/u;
+const POST_TTS_VISUAL_SETTLE_MS = 200;
 const lastPoseByDevice = new Map();
 const activePoseByDevice = new Map();
 
@@ -47,13 +48,14 @@ export function cancelPhotoPose(device) {
 
 export function notePhotoPosePlaybackStop(device, signal) {
   const pose = getActivePose(device);
-  if (pose && pose.signal === signal && isContinuousListen(device.mode)) pose.rearmMode = device.mode;
+  if (pose && pose.signal === signal) pose.onPlaybackStop();
 }
 
 export function consumePhotoPoseListenRearm(device, mode) {
   const pose = getActivePose(device);
   if (!pose?.rearmMode || pose.rearmMode !== mode) return false;
   pose.rearmMode = null;
+  pose.present();
   return true;
 }
 
@@ -77,16 +79,44 @@ export async function executePhotoPoseCommand({
   const emotion = resolvePhotoEmotion(device, pose);
   const spokenLine = pose.spokenLines[Math.floor(rng() * pose.spokenLines.length)];
   const playback = new AbortController();
-  const state = { device, signal: playback.signal, rearmMode: null, cancel };
-  let timer;
+  const state = { device, signal: playback.signal, rearmMode: null, cancel, onPlaybackStop, present };
+  let settleTimer, restoreTimer;
+  let playbackStopped = false;
   let screenBubble = false;
   function cancel() {
     if (activePoseByDevice.get(device.id) !== state) return;
     activePoseByDevice.delete(device.id);
-    clearTimeout(timer);
+    clearTimeout(settleTimer);
+    clearTimeout(restoreTimer);
     signal?.removeEventListener('abort', cancel);
     playback.abort();
     if (screenBubble && connected()) device.conn.sendJson(buildTtsState('sentence_start', ' '));
+  }
+  function onPlaybackStop() {
+    if (playbackStopped) return;
+    playbackStopped = true;
+    if (isContinuousListen(device.mode)) state.rearmMode = device.mode;
+    // Manual and some realtime transitions send no listen:start after resetting the display.
+    settleTimer = setTimeout(present, POST_TTS_VISUAL_SETTLE_MS);
+    settleTimer.unref?.();
+  }
+  function present() {
+    clearTimeout(settleTimer);
+    if (getActivePose(device) !== state) return;
+    if (!connected()) { cancel(); return; }
+    device.conn.sendJson(buildEmotionMessage(emotion));
+    if (emotion !== pose.emotion && hardwareCtrl?.showScreenBubble?.(device, `${pose.label} · ${spokenLine}`)) {
+      screenBubble = true;
+    }
+    // A late firmware acknowledgment may repaint, but must not extend the hold.
+    restoreTimer ??= setTimeout(() => {
+      if (getActivePose(device) !== state) return;
+      cancel();
+      if (!connected()) return;
+      if (setIdle) setIdle();
+      else device.conn.sendJson(buildEmotionMessage('neutral'));
+    }, holdMs);
+    restoreTimer.unref?.();
   }
   activePoseByDevice.set(device.id, state);
   signal?.addEventListener('abort', cancel, { once: true });
@@ -97,24 +127,6 @@ export async function executePhotoPoseCommand({
   } catch (err) {
     if (!playback.signal.aborted) logger.warn?.(`[stackchan-gateway] photo pose cue failed (${device.id}): ${err?.message || err}`);
   }
-  if (getActivePose(device) !== state) return true;
-  if (!connected()) {
-    cancel();
-    return true;
-  }
-
-  // Firmware may set a default face while processing tts:stop.
-  device.conn.sendJson(buildEmotionMessage(emotion));
-  if (emotion !== pose.emotion) {
-    screenBubble = Boolean(hardwareCtrl?.showScreenBubble?.(device, `${pose.label} · ${spokenLine}`));
-  }
-  timer = setTimeout(() => {
-    if (getActivePose(device) !== state) return;
-    cancel();
-    if (!connected()) return;
-    if (setIdle) setIdle();
-    else device.conn.sendJson(buildEmotionMessage('neutral'));
-  }, holdMs);
-  timer.unref?.();
+  if (!playbackStopped) present();
   return true;
 }

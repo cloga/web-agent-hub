@@ -364,10 +364,10 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
     /ClearChatMessages\(\)[\s\S]*?stackchan\.avatar\(\)\.clearSpeech\(\);\s*thinking_bubble_active_ = false;/,
   );
 
-  // Keep the curious face on listening/speaking; standby clears all custom visuals.
+  // Xiaozhi can deliver SPEAKING after the pose packet in the same scheduled batch.
   assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| custom_overlay_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
   assert.match(first.source, /StopCustomEmotionVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
-  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| custom_overlay_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
+  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
 
   const second = patchEmotionsDisplaySource(first.source);
   assert.equal(second.changed, false);

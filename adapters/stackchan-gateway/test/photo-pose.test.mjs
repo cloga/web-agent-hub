@@ -3,8 +3,10 @@ import test from 'node:test';
 import { buildEmotionMessage } from '../src/protocol.mjs';
 import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 import { createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
+import { createStreamingSpeaker } from '../src/streamingSpeaker.mjs';
+import { createThinkingCueController } from '../src/thinkingCue.mjs';
 import {
-  cancelPhotoPose, executePhotoPoseCommand, PHOTO_POSE_CATALOG, pickNextPhotoPose,
+  cancelPhotoPose, consumePhotoPoseListenRearm, executePhotoPoseCommand, PHOTO_POSE_CATALOG, pickNextPhotoPose,
 } from '../src/photoPose.mjs';
 
 const positives = [
@@ -125,4 +127,129 @@ test('real device speaker does not send its usual neutral/listening emotion afte
   assert.ok(sent.find((msg) => msg.type === 'tts' && msg.state === 'stop'));
   assert.deepEqual(new Set(sent.filter((msg) => msg.type === 'llm').map((msg) => msg.emotion)), new Set(['photo_sunglasses']));
   cancelPhotoPose(device);
+});
+
+function deferredFirmware(id, { mode = 'manual', legacy = false } = {}) {
+  const { device, opts, sent, idle } = harness(id, legacy ? new Set() : null);
+  const hardwareCtrl = createHardwareController();
+  const display = { emotion: 'neutral', text: '' };
+  device.mode = mode;
+  const reset = () => { display.emotion = 'neutral'; display.text = ''; };
+  device.conn.sendJson = (msg) => {
+    sent.push(msg);
+    if (msg.type === 'llm') display.emotion = msg.emotion;
+    if (msg.type === 'tts' && msg.state === 'sentence_start') display.text = msg.text;
+    // XiaoZhi processes STATE_CHANGED after the scheduled tts:stop task.
+    if (msg.type === 'tts' && msg.state === 'stop') setTimeout(reset, 25);
+  };
+  const run = (signal) => executePhotoPoseCommand({
+    ...opts, signal, hardwareCtrl,
+    speakToDevice: (d, text, options) => speakToDevice(d, text, {
+      ...options, ttsStartSubtitleDelayMs: 0, hardwareCtrl,
+    }),
+    setIdle: () => { opts.setIdle(); hardwareCtrl.setFeedbackState(device, 'idle'); },
+  });
+  return { device, sent, idle, display, reset, run };
+}
+
+for (const legacy of [false, true]) {
+  test(`manual ${legacy ? 'legacy' : 'native'} firmware keeps the face after deferred standby`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { display, sent, idle, run } = deferredFirmware(`manual-${legacy}`, { legacy });
+    await run();
+    const stopIndex = sent.findIndex((msg) => msg.type === 'tts' && msg.state === 'stop');
+    assert.ok(stopIndex >= 0);
+    t.mock.timers.tick(25);
+    assert.deepEqual(display, { emotion: 'neutral', text: '' });
+    t.mock.timers.tick(175);
+    assert.equal(display.emotion, legacy ? 'happy' : 'photo_sunglasses');
+    if (legacy) assert.match(display.text, /酷酷墨镜 · 茄子/u);
+    assert.ok(sent.slice(stopIndex + 1).some((msg) => msg.type === 'llm'));
+    t.mock.timers.tick(4999);
+    assert.deepEqual(idle, []);
+    t.mock.timers.tick(1);
+    assert.equal(display.emotion, 'neutral');
+    if (legacy) assert.equal(display.text.trim(), '');
+    assert.equal(idle.length, 1);
+  });
+}
+
+test('a late firmware listen rearm reasserts the pose once without restarting its hold', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { device, sent, display, reset, idle, run } = deferredFirmware('late-ack', { mode: 'auto', legacy: true });
+  await run();
+  t.mock.timers.tick(25);
+  t.mock.timers.tick(175);
+  t.mock.timers.tick(750);
+  reset();
+  assert.equal(consumePhotoPoseListenRearm(device, 'realtime'), false);
+  assert.equal(consumePhotoPoseListenRearm(device, 'auto'), true);
+  assert.equal(display.emotion, 'happy');
+  assert.match(display.text, /酷酷墨镜 · 茄子/u);
+  const snapshot = sent.length;
+  assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false);
+  assert.equal(sent.length, snapshot);
+  t.mock.timers.tick(4249);
+  assert.deepEqual(idle, []);
+  t.mock.timers.tick(1);
+  assert.equal(idle.length, 1);
+});
+
+test('an early firmware listen rearm owns the hold and skips the fallback repaint', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { device, display, sent, idle, run } = deferredFirmware('early-ack', { mode: 'auto' });
+  await run();
+  t.mock.timers.tick(25);
+  assert.equal(consumePhotoPoseListenRearm(device, 'auto'), true);
+  assert.equal(display.emotion, 'photo_sunglasses');
+  const snapshot = sent.length;
+  t.mock.timers.tick(4999);
+  assert.equal(sent.length, snapshot);
+  assert.deepEqual(idle, []);
+  t.mock.timers.tick(1);
+  assert.equal(display.emotion, 'neutral');
+  assert.equal(idle.length, 1);
+});
+
+for (const replacement of ['streamed reply', 'thinking cue']) {
+  test(`a ${replacement} supersedes a pending pose even without shared feedback`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { device, sent, idle, run } = deferredFirmware(replacement, { mode: 'auto' });
+    await run();
+    t.mock.timers.tick(25);
+    if (replacement === 'streamed reply') {
+      const speaker = createStreamingSpeaker({ device, ttsStartAudioDelayMs: 0 });
+      speaker.pushDelta({ delta: '这是下一轮回复。' });
+      assert.equal((await speaker.finish('这是下一轮回复。')).streamed, true);
+    } else {
+      const cue = createThinkingCueController({ toolCueEnabled: true }).startTurnCue({ device });
+      assert.equal(cue.triggerToolCue({ tool: 'web_search', phase: 'start' }), true);
+      await cue.waitForIdle();
+    }
+    assert.ok(sent.filter(({ type }) => type === 'llm').length >= 2);
+    const snapshot = sent.length;
+    assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false);
+    t.mock.timers.tick(5000);
+    assert.equal(sent.length, snapshot);
+    assert.deepEqual(idle, []);
+  });
+}
+
+test('the deferred visual and its rearm cannot outlive an interruption, replacement or disconnect', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reason of ['abort', 'replace', 'disconnect']) {
+    const { device, sent, display, idle, run } = deferredFirmware(`settling-${reason}`, { mode: 'auto' });
+    const abort = new AbortController();
+    await run(abort.signal);
+    t.mock.timers.tick(25);
+    if (reason === 'abort') abort.abort();
+    if (reason === 'disconnect') { device.conn.readyState = 'closed'; cancelPhotoPose(device); }
+    if (reason === 'replace') createHardwareController().setFeedbackState(device, 'listening');
+    const count = sent.length;
+    assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false, reason);
+    t.mock.timers.tick(5000);
+    assert.equal(sent.length, count, reason);
+    assert.deepEqual(idle, [], reason);
+    assert.equal(display.emotion, reason === 'replace' ? 'curious' : 'neutral');
+  }
 });

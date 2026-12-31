@@ -1,6 +1,7 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
+import { cancelPhotoPose } from './photoPose.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
 export const DEFAULT_SLOW_PROGRESS_CUE_MS = 30_000;
@@ -281,6 +282,7 @@ export function createThinkingCueController({
           if (cancelled || cueAbort.signal.aborted || signal?.aborted || device?.conn?.readyState !== 'open') {
             return;
           }
+          cancelPhotoPose(device);
           device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
           if (Array.isArray(packets) && packets.length > 0) {
             try {

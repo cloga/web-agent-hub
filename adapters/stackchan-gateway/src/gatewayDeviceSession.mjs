@@ -508,12 +508,13 @@ export function createGatewayDeviceSession({
       }
       const mode = msg.mode || device.mode;
       const continuous = isContinuousListen(mode);
-      const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (device.replyPlayback || device.continuationWatch || (device.listening && device.mode === mode)) return;
+        if (device.replyPlayback || device.continuationWatch) return;
       }
+      const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
+      if (continuous && device.listening && device.mode === mode) return;
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
