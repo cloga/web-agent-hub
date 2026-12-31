@@ -344,3 +344,61 @@ test('silent speaker gaze and homework share a stream, cancel independently and 
   cam.disconnect(dev);
   assert.equal((await pending).reason, 'capture_cancelled');
 });
+
+test('createSpeakerGazeController: circuit-breaker backs off after consecutive silent_capture_timeout and resets on cooldown expiry or success', async () => {
+  let nowMs = 100_000;
+  let captureCalls = 0;
+  let shouldTimeout = true;
+  const dev = { id: 'dev-backoff', mcpSupported: true, conn: { readyState: 'open' } };
+
+  const ctrl = createSpeakerGazeController({
+    captureSilentFrame: async () => {
+      captureCalls += 1;
+      if (shouldTimeout) return { jpeg: null, reason: 'silent_capture_timeout' };
+      return { jpeg: Buffer.from([0xff, 0xd8, 0xff]), reason: 'ok' };
+    },
+    decodeJpeg: async () => makeRgbFrame(64, 48, [{ x: 0.72, y: 0.1, w: 0.2, h: 0.22 }]),
+    scanCooldownMs: 0,
+    captureFailureThreshold: 2,
+    captureBackoffMs: 90_000,
+    nowImpl: () => nowMs,
+    logger: { warn() {} },
+  });
+
+  // 1st and 2nd consecutive silent_capture_timeout failures open the circuit breaker
+  const r1 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r1.reason, 'silent_capture_timeout');
+  assert.equal(captureCalls, 1);
+
+  nowMs += 1_000;
+  const r2 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r2.reason, 'silent_capture_timeout');
+  assert.equal(captureCalls, 2);
+
+  // 3rd call during 90s backoff returns immediately without invoking captureSilentFrame
+  nowMs += 10_000;
+  const r3 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r3.ok, false);
+  assert.equal(r3.reason, 'capture_backoff');
+  assert.equal(captureCalls, 2, 'must fall back immediately to DOA-only during backoff');
+  assert.equal(ctrl.getTurnSnapshot('dev-backoff').visual.attempted, false);
+  assert.equal(ctrl.getTurnSnapshot('dev-backoff').visual.reason, 'capture_backoff');
+
+  // After 90s cooldown expiry, probe resumes and resets circuit breaker on success
+  nowMs += 85_000;
+  shouldTimeout = false;
+  const r4 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r4.ok, true);
+  assert.equal(r4.found, true);
+  assert.equal(captureCalls, 3);
+
+  // A single subsequent timeout does NOT immediately re-open backoff (counter was reset)
+  shouldTimeout = true;
+  nowMs += 1_000;
+  const r5 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r5.reason, 'silent_capture_timeout');
+  nowMs += 1_000;
+  const r6 = await ctrl.trackSpeakerVisually(dev);
+  assert.equal(r6.reason, 'silent_capture_timeout');
+  assert.equal(captureCalls, 5);
+});

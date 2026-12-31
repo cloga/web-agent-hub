@@ -624,7 +624,7 @@ export function createGatewayDeviceSession({
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
       listening: false, audioChunks: [], audioBytes: 0, uplinkFrames: 0, downlinkPackets: 0,
       lastVadReason: '', vad: null, asrSession: null, asrDeferred: false, idleFramesSinceNoSpeech: 0, lastPartialTranscript: '', lastPartialAt: 0,
-      continuationWatch: null, continuationPrefix: '', continuationCount: 0, continuationMode: false,
+      continuationWatch: null, continuationPrefix: '', continuationPrefixAt: 0, continuationCount: 0, continuationMode: false,
       dialogFocus: null, activeTurnAbort: null, activeTurnSessionId: '', activeTurnId: '', capturingPhotoCount: 0,
       lastAssistantReply: '', pendingPowerOff: null, pendingReboot: null, powerTransitionUntil: 0, sleepTransition: null, mcpTools: null,
       lastSeenAt: new Date().toISOString(),

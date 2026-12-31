@@ -77,6 +77,38 @@ test('over-attenuated speech uses high-pass PCM for both utterance and streaming
   assert.equal(frontend.processUtterancePcm16(Buffer.alloc(pcm.length)).denoised, true);
 });
 
+test('room-noise pre-roll and short flush tails do not falsely trip over_attenuated', (t) => {
+  const model = makeTempModelFile('gtcrn.onnx');
+  t.after(model.cleanup);
+  let chunkIndex = 0;
+  const frontend = createAudioFrontend({
+    denoiseModelPath: model.file, sileroVadEnabled: false, logger: { warn() {} },
+    loader: () => ({ OfflineSpeechDenoiser: class {
+      sampleRate = 16000;
+      run({ samples, sampleRate }) {
+        chunkIndex += 1;
+        // Chunk 1 simulates GTCRN suppressing stationary room-noise pre-roll to near-zero;
+        // Chunk 2 simulates normal speech denoising (preserving speech energy).
+        if (chunkIndex === 1) return { samples: new Float32Array(samples.length), sampleRate };
+        return { samples: samples.map((s) => s * 0.8), sampleRate };
+      }
+    } }),
+  });
+  // Amplitude 400 -> RMS ≈ 283 (-41.3 dBFS): typical room-noise pre-roll suppressed by GTCRN.
+  const roomNoisePreRoll = makeSinePcm16(300, 0.24, { amplitude: 400 });
+  const speechChunk = makeSinePcm16(500, 0.24, { amplitude: 4000 });
+  const stream = frontend.createStreamingDenoiseSession();
+  stream.process(roomNoisePreRoll, { sampleRate: 16000 });
+  assert.equal(stream.getMetrics().denoiseDegraded, '', 'suppressing room-noise pre-roll must not degrade GTCRN');
+  stream.process(speechChunk, { sampleRate: 16000 });
+  assert.equal(stream.getMetrics().denoiseApplied, true);
+  assert.equal(stream.getMetrics().denoiseDegraded, '');
+  // Short (<50ms) flush tail at speech amplitude must also not falsely trip over_attenuated.
+  const tinyTail = makeSinePcm16(400, 0.016, { amplitude: 8000 });
+  assert.equal(frontend.processUtterancePcm16(tinyTail).denoiseDegraded || '', '');
+  stream.release();
+});
+
 test('applyHighpassPcm16 with continuous state matches whole-buffer filtering', () => {
   const sig = makeSinePcm16(400, 0.2, { amplitude: 8000 });
   const whole = applyHighpassPcm16(sig, { sampleRate: 16000, cutoffHz: 80 });

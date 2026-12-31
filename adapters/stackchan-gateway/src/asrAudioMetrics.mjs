@@ -15,12 +15,18 @@ export function computePcm16Rms(pcmBuffer) {
 
 const db = (ratio) => Math.round(200 * Math.log10(ratio)) / 10;
 
+export const MIN_OVER_ATTENUATED_BYTES = 1600;
+export const MIN_OVER_ATTENUATED_INPUT_RMS = 1000;
+export const MAX_OVER_ATTENUATED_OUTPUT_RMS = 15;
+export const OVER_ATTENUATED_MIN_RATIO = 10 ** 1.5;
+
 export function isOverAttenuated(input, output) {
-  if (!input.length || !output.length) return false;
+  if (!input?.length || !output?.length) return false;
+  if (input.length < MIN_OVER_ATTENUATED_BYTES || output.length < MIN_OVER_ATTENUATED_BYTES) return false;
   const outRms = computePcm16Rms(output);
-  if (outRms >= 15) return false;
+  if (outRms >= MAX_OVER_ATTENUATED_OUTPUT_RMS) return false;
   const inRms = computePcm16Rms(input);
-  return inRms >= 180 && inRms / Math.max(1, outRms) > 10 ** 1.5;
+  return inRms >= MIN_OVER_ATTENUATED_INPUT_RMS && inRms / Math.max(1, outRms) > OVER_ATTENUATED_MIN_RATIO;
 }
 
 export function createAsrAudioMeter() {

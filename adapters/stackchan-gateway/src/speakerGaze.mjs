@@ -14,6 +14,8 @@ export { GAZE_ARBITRATION_MODES, DEFAULT_GAZE_ARBITRATION_MODE, normalizeGazeArb
 export const DEFAULT_GAZE_PITCH = 22;
 export const DEFAULT_IDLE_PITCH = 8;
 export const DEFAULT_DOA_VISUAL_MIN_DELTA_DEG = 6;
+export const DEFAULT_CAPTURE_FAILURE_THRESHOLD = 2;
+export const DEFAULT_CAPTURE_BACKOFF_MS = 90_000;
 
 const GRID_COLS = 8;
 const GRID_ROWS = 6;
@@ -143,6 +145,9 @@ export function createSpeakerGazeController({
   idlePitch = DEFAULT_IDLE_PITCH,
   scanCooldownMs = 15_000,
   scanTimeoutMs = 3_500,
+  captureFailureThreshold = DEFAULT_CAPTURE_FAILURE_THRESHOLD,
+  captureBackoffMs = DEFAULT_CAPTURE_BACKOFF_MS,
+  nowImpl = Date.now,
   logger = console,
 } = {}) {
   const parseFiniteOr = (raw, fallback) => (
@@ -152,6 +157,9 @@ export function createSpeakerGazeController({
   const clampedDefaultPitch = clamp(Math.round(parseFiniteOr(defaultPitch, DEFAULT_GAZE_PITCH)), 8, 45);
   const clampedIdlePitch = clamp(Math.round(parseFiniteOr(idlePitch, DEFAULT_IDLE_PITCH)), 0, 45);
   const minVisualOverrideDeltaDeg = clamp(Math.round(parseFiniteOr(doaVisualMinDeltaDeg, DEFAULT_DOA_VISUAL_MIN_DELTA_DEG)), 0, 45);
+  const failureThreshold = clamp(Math.round(parseFiniteOr(captureFailureThreshold, DEFAULT_CAPTURE_FAILURE_THRESHOLD)), 1, 20);
+  const failureBackoffMs = Math.max(0, Math.round(parseFiniteOr(captureBackoffMs, DEFAULT_CAPTURE_BACKOFF_MS)));
+  const now = typeof nowImpl === 'function' ? nowImpl : Date.now;
   const initialExplicitMode = normalizeGazeArbitrationMode(arbitrationMode);
   let currentArbitrationMode = initialExplicitMode || (visualTrackingEnabled ? DEFAULT_GAZE_ARBITRATION_MODE : 'doa_only');
   let runtimeArbitrationOverride = Boolean(initialExplicitMode);
@@ -164,6 +172,7 @@ export function createSpeakerGazeController({
     lastVisualScan: null, turnVisualScan: null, turnVisualOverrodeDoa: false,
     turnHead: null, turnYawSynced: false,
     turnStartedAt: 0, visualOverrideCount: 0, pendingLeadTimer: null,
+    consecutiveCaptureTimeouts: 0, visualBackoffUntil: 0,
   });
 
   const getOrCreate = (deviceId) => {
@@ -432,7 +441,15 @@ export function createSpeakerGazeController({
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'scan_in_progress' };
     }
 
-    const nowMs = Date.now();
+    const nowMs = now();
+    if (!force && st.visualBackoffUntil > 0) {
+      if (nowMs < st.visualBackoffUntil) {
+        recordScan({ attempted: false, found: false, reason: 'capture_backoff' });
+        return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'capture_backoff' };
+      }
+      st.visualBackoffUntil = 0;
+      st.consecutiveCaptureTimeouts = 0;
+    }
     if (!force && st.lastVisualScanAt > 0 && nowMs - st.lastVisualScanAt < scanCooldownMs) {
       recordScan({ attempted: false, found: false, reason: 'cooldown' });
       return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason: 'cooldown' };
@@ -472,9 +489,18 @@ export function createSpeakerGazeController({
         const result = await captureSilentFrame(device, { timeoutMs: scanTimeoutMs });
         if (!result.jpeg) {
           const reason = result.reason || 'no_frame';
+          if (reason === 'silent_capture_timeout' && failureBackoffMs > 0) {
+            st.consecutiveCaptureTimeouts += 1;
+            if (st.consecutiveCaptureTimeouts >= failureThreshold) {
+              st.visualBackoffUntil = now() + failureBackoffMs;
+              logger?.warn?.(`[speaker-gaze] ${key}: ${st.consecutiveCaptureTimeouts} consecutive silent_capture_timeout failures; backing off visual gaze for ${Math.round(failureBackoffMs / 1000)}s`);
+            }
+          }
           recordScan({ attempted: true, found: false, reason });
           return { ok: false, found: false, yaw: st.yaw, pitch: st.pitch, reason };
         }
+        st.consecutiveCaptureTimeouts = 0;
+        st.visualBackoffUntil = 0;
         jpeg = result.jpeg;
       } else if (hasLegacyStream) {
         const alreadyStreaming = Boolean(typeof isCameraStreaming === 'function' && isCameraStreaming());
