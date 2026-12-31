@@ -7,6 +7,7 @@ const START = /^(?:我们来[玩打]游戏|一起玩游戏|陪我[玩看]游戏|
 const STOP = /^(?:(?:退出|关闭|停止|结束)(?:游戏)?陪玩|(?:关闭|退出)吐槽模式|别看我玩了)$/u;
 const SHORT_STOP = /^(?:不玩了|结束吧|关掉吧)$/u;
 const BADGE = 'game_companion_idle';
+const RESTING_FEEDBACK = new Set(['idle', 'listening', 'silent', 'passive']);
 const HOLD_MS = 4500;
 const COOLDOWN_MS = 19_000;
 const FATAL_VISION_CODES = new Set(['HUB_NOT_CONFIGURED', 'VISION_NOT_CONFIGURED', 'CAPABILITY_BUDGET_EXCEEDED']);
@@ -66,12 +67,16 @@ export function createGameCompanion({
     s.fallbackBubble = !native && hardwareCtrl.showScreenBubble(s.device, '🎮 陪玩中');
   }
 
-  function busy(s) {
-    return isBusy(s.device) || hasActivePhotoPose(s.device);
+  function busy(s, opts) {
+    return isBusy(s.device, opts) || hasActivePhotoPose(s.device);
+  }
+
+  function canRestoreIdle(s) {
+    return !s.reacting && !busy(s, { display: true }) && !hasPendingPhotoPose(s.device);
   }
 
   function restoreIdle(s) {
-    if (active === s && s.needsIdle && !s.reacting && !busy(s) && !hasPendingPhotoPose(s.device)) paintIdle(s);
+    if (active === s && s.needsIdle && canRestoreIdle(s)) paintIdle(s);
   }
 
   function noteDisplayChanged(device) {
@@ -81,6 +86,21 @@ export function createGameCompanion({
     cancel(s.repaint);
     s.repaint = schedule(() => restoreIdle(s), 250);
     s.repaint?.unref?.();
+  }
+
+  function onFeedbackEmotion(device, state) {
+    const s = active;
+    if (s?.device !== device || !s.displayed || state === 'standby') return false;
+    if (RESTING_FEEDBACK.has(state) && deviceSupportsEmotion(device, BADGE) && canRestoreIdle(s)) {
+      paintIdle(s);
+      return true;
+    }
+    noteDisplayChanged(device);
+    return false;
+  }
+
+  function onDisplayAvailable(device) {
+    if (active?.device === device && active.needsIdle) noteDisplayChanged(device);
   }
 
   function stop(device = active?.device) {
@@ -207,5 +227,6 @@ export function createGameCompanion({
     }
   }
 
-  return { start, stop, isActive, noteDisplayChanged, disconnect: stop, destroy() { destroyed = true; stop(); } };
+  return { start, stop, isActive, noteDisplayChanged, onFeedbackEmotion, onDisplayAvailable,
+    disconnect: stop, destroy() { destroyed = true; stop(); } };
 }

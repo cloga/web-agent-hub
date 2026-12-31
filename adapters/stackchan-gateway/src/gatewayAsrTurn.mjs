@@ -503,15 +503,27 @@ export function createGatewayAsrTurnHandler({
       if (abortController.signal.aborted || continuationTriggered) return;
       device.conn.sendJson(buildSttMessage(transcript));
 
-      const effectivePipelineMode = getDevicePipelineMode(device);
-      if (effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo') device.pendingReboot = null;
-      if (effectivePipelineMode === 'stt_only') {
+      const effectivePipelineMode = getDevicePipelineMode(device), companionActive = gameCompanion?.isActive(device);
+      const diagnosticMode = effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo';
+      const pendingPowerOffActive = Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now());
+      const parseCommand = (pendingRebootActive) => parseLayer1VoiceCommand(transcript, {
+        sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
+        homeworkActive: Boolean(homework?.isActive?.()),
+        werewolfActive: Boolean(werewolf?.isActive?.()),
+        gameCompanionActive: companionActive,
+        pendingPowerOffActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
+      });
+      const layer1Cmd = !diagnosticMode ? resolveRebootConfirmation(device, parseCommand)
+        : (companionActive ? parseCommand(false) : { matched: false });
+      const gameCompanionStop = companionActive && layer1Cmd.command === 'game_companion' && layer1Cmd.action === 'stop';
+      if (diagnosticMode) device.pendingReboot = null;
+      if (effectivePipelineMode === 'stt_only' && !gameCompanionStop) {
         logTrace('stt_only');
         resetIfOwner();
         hardwareCtrl.setFeedbackState(device, 'idle');
         return;
       }
-      if (effectivePipelineMode === 'echo') {
+      if (effectivePipelineMode === 'echo' && !gameCompanionStop) {
         resetIfOwner();
         const echoText = `听到你说：${transcript}`;
         if (!device.pipelineModeOverride) {
@@ -523,14 +535,6 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      const pendingPowerOffActive = Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now());
-      const layer1Cmd = resolveRebootConfirmation(device, (pendingRebootActive) => parseLayer1VoiceCommand(transcript, {
-        sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
-        homeworkActive: Boolean(homework?.isActive?.()),
-        werewolfActive: Boolean(werewolf?.isActive?.()),
-        gameCompanionActive: gameCompanion?.isActive(device),
-        pendingPowerOffActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
-      }));
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
       }
@@ -559,7 +563,7 @@ export function createGatewayAsrTurnHandler({
         resetIfOwner();
         applySilentVisualCue(kind, { reason });
       };
-      const privacyStop = layer1Cmd.command === 'vision_watch' && ['pause', 'stop'].includes(layer1Cmd.action);
+      const privacyStop = gameCompanionStop || (layer1Cmd.command === 'vision_watch' && ['pause', 'stop'].includes(layer1Cmd.action));
       if (speakerMatch?.shouldDrop && !privacyStop && layer1Cmd.type !== 'voiceprint' && !isActionableRebootVoiceCommand(layer1Cmd)) {
         finishFiltered('voiceprint_drop', 'voiceprint_dropped', speakerMatch.reason || 'unmatched_speaker', { minScore: Number.isFinite(speakerMatch.minScore) ? speakerMatch.minScore : null });
         return;
@@ -568,6 +572,7 @@ export function createGatewayAsrTurnHandler({
       const isPreemptingLayer1 = Boolean(
         layer1Cmd.matched && (
           (layer1Cmd.command === 'werewolf_control' && layer1Cmd.action === 'stop')
+          || gameCompanionStop
           || layer1Cmd.command === 'vision_watch'
           || layer1Cmd.command === 'stop_speaking'
           || (layer1Cmd.command === 'media' && (layer1Cmd.action === 'pause' || layer1Cmd.action === 'skip'))
@@ -768,6 +773,7 @@ export function createGatewayAsrTurnHandler({
             schedulePostTurn('post_turn');
             if (device.mode === 'realtime') resumeAutoListening(device);
           }
+          device.onDisplayAvailable?.();
         }
       }
     }

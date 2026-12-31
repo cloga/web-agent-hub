@@ -179,6 +179,7 @@ export function createUplinkListenController({
           device.asrDeferred = true;
         }
         device.idleFramesSinceNoSpeech = 0;
+        device.onDisplayAvailable?.();
       },
       onSpeechEnd: (reason, meta) => {
         if (typeof meta?.silenceThresholdMs === 'number') {

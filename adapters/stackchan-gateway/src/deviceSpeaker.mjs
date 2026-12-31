@@ -94,7 +94,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
     if (device.sleepTransition?.closing && state !== 'standby') return false;
     stopPulse(device);
     if (state === 'thinking') {
-      if (emitEmotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
+      if (emitEmotion && !device.onFeedbackEmotion?.(state)) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion('thinking', device)));
       let step = 0;
       sendMcpToolCall(device, 'self.robot.set_led_color', THINKING_PULSE_COLORS[0]);
       if (device.mcpSupported) {
@@ -111,7 +111,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
       return true;
     }
     const spec = LED_STATES[state] || LED_STATES.idle;
-    if (emitEmotion && spec.emotion) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spec.emotion, device)));
+    if (emitEmotion && spec.emotion && !device.onFeedbackEmotion?.(state)) device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(spec.emotion, device)));
     sendMcpToolCall(device, 'self.robot.set_led_color', { red: spec.red, green: spec.green, blue: spec.blue });
     if (canApplyGaze(device, skipGaze)) gazeCtrl?.applyStatePosture?.(device, state);
     return true;

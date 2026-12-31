@@ -402,9 +402,9 @@ export function createGatewayDeviceSession({
     speakToDevice: audioRuntime.speakToDevice,
     indicate: (device, enabled, signal) => hardwareCtrl.setVisionWatchIndicator(device, enabled, null, signal),
     blockingMode: () => visionWatch.isActive() ? '视觉观察' : homework.isActive() ? '陪写作业' : null,
-    isBusy: (device) => Boolean(isListeningForTurn(device) || device.activeTurnAbort || device.continuationWatch
+    isBusy: (device, { display = false } = {}) => Boolean(isListeningForTurn(device) || device.activeTurnAbort || device.continuationWatch
       || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
-      || listenMode.getState(device.id).mode === 'passive'
+      || (!display && listenMode.getState(device.id).mode === 'passive')
       || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
       || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive()),
   });
@@ -543,7 +543,6 @@ export function createGatewayDeviceSession({
       lastDiagnostics.peakVadRms = null;
       speakerGaze.beginTurn(device.id);
       hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: !poseRearm, preservePendingPose: sameReplyEnded });
-      if (!poseRearm) gameCompanion.noteDisplayChanged(device);
       if (shouldTriggerVisualOnListen() && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) {
         speakerGaze.scheduleTurnVisualTrack(device, {
           delayMs: doaLeadDelayMs,
@@ -634,6 +633,8 @@ export function createGatewayDeviceSession({
     if (replaced) { gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
+      onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
+      onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
       onReplyPlayback: (started) => {
         if (started) { device._musicPlayToken = null; stopContinuationWatch(device); playback.start(device); }
         else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }

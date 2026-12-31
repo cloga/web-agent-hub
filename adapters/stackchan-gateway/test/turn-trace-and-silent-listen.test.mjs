@@ -514,6 +514,7 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
   // 2. gatewayAsrTurnHandler lets Layer-1 exit preempt werewolf.handleVoiceInput even when isHumanTurn=true
   let unbound = 0;
   let wwHandleCalls = 0;
+  let gameCompanionActive = true;
   const handler = createGatewayAsrTurnHandler({
     captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
     downlinkPacing: false, downlinkPrebufferFrames: 0,
@@ -539,6 +540,7 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
       handleVoiceInput: async () => { wwHandleCalls += 1; return { ok: true }; },
     },
     unbindWerewolf: () => { unbound += 1; },
+    gameCompanion: { isActive: () => gameCompanionActive, stop: () => { gameCompanionActive = false; return true; } },
     homework: null, clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
     audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
     resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
@@ -548,8 +550,11 @@ test('Werewolf exit/interrupt Layer-1 commands preempt isHumanTurn and auto-unbi
     logger: { info() {}, warn() {}, error() {} },
   });
   const dev = { id: 'dev-ww', mode: 'auto', listening: true, audioChunks: [], audioBytes: 0, conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
-  await handler(dev, { vadReason: 'silence', text: '小智，不玩狼人杀' });
+  await handler(dev, { vadReason: 'silence', text: '不玩了' });
   assert.equal(unbound, 1, 'Layer-1 werewolf stop must unbind even during isHumanTurn');
+  assert.equal(gameCompanionActive, true, 'the short exit belongs to Werewolf when both games are active');
+  await handler(dev, { vadReason: 'silence', text: '退出陪玩' });
+  assert.equal(gameCompanionActive, false, 'a specific privacy stop still reaches the companion during Werewolf');
   assert.equal(wwHandleCalls, 0, 'werewolf.handleVoiceInput must not swallow Layer-1 exit command');
 
   // 3. werewolfBridge auto-unbinds after 3 consecutive 401/403/404 fatal API errors and invokes onAutoUnbind
