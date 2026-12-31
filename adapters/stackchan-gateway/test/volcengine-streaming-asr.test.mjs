@@ -389,6 +389,7 @@ test('createStreamingAsrManager routes volcengine vs azure cleanly and records t
     assert.equal(volcStats.ttftMs.p50, 140);
     assert.equal(volcStats.avgFlickerRate, 0.25);
 
+    await store.flush();
     const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n');
     assert.equal(lines.length, 2);
     assert.equal(JSON.parse(lines[0]).vadMethod, 'silero-onnx');

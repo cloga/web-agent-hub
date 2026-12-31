@@ -717,7 +717,9 @@ test('flash-prebuilt helper and build-stackchan-firmware workflow contract', asy
   assert.match(wfText, /enable_ota_auto_retry:/);
   const buildJobOnly = wfText.split(/\r?\n  publish-release:/)[0];
   assert.equal(buildJobOnly.includes('secrets.'), false);
-  assert.match(wfText, /enable_voice_barge_in:[\s\S]*?default: false/);
+  assert.match(wfText, /enable_voice_barge_in:\s*\r?\n[^\r\n]*\r?\n\s+required: false\s*\r?\n\s+default: true/);
+  assert.equal(wfText.match(/\$\{ENABLE_VOICE_BARGE_IN:-true\}/g)?.length, 2);
+  assert.match(wfText, /"voiceBargeIn": env_bool\("ENABLE_VOICE_BARGE_IN", True\)/);
   assert.match(wfText, /patch-firmware-voice-barge-in\.py" \./);
   assert.match(wfText, /grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig/);
 
@@ -892,6 +894,9 @@ test('createHubDeviceSync forwards gateway telemetry in heartbeat payload', asyn
     stopTurnErrors: 0,
     stopTurnFailureRate: 0,
     postCueSuppressed: 0,
+    playbackSuppressedFrames: 0,
+    playbackSuppressedEvents: 0,
+    suspectedTruncations: 0,
   });
 });
 

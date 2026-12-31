@@ -14,7 +14,7 @@ export function isListeningForTurn(device) {
   ));
 }
 
-export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetry, logger, onSpeech }) {
+export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry, lastDiagnostics, logger, onSpeech }) {
   function stop(device) {
     device.playbackWatch?.vad.stop();
     device.playbackWatch = null;
@@ -25,12 +25,27 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetr
     stop(device);
     device.replyPlayback = true;
     device.replyStartedFor = device.activeTurnAbort;
+    device.playbackSuppressionReported = false;
   }
 
   function push(device, payload) {
     if (!device.replyPlayback) return false;
     // Energy and VAD cannot tell a speaker from its own TTS without an echo reference.
-    if (!device.voiceBargeIn || device.mode !== 'realtime' || device.sleepTransition) return true;
+    const reason = !device.voiceBargeIn ? 'device_aec_unavailable' : device.mode !== 'realtime' ? 'not_realtime' : device.sleepTransition ? 'sleep_transition' : '';
+    if (reason) {
+      device.playbackSuppressedFrames = (device.playbackSuppressedFrames || 0) + 1;
+      if (telemetry) telemetry.playbackSuppressedFrames = (telemetry.playbackSuppressedFrames || 0) + 1;
+      if (lastDiagnostics && (!device.playbackSuppressionReported || lastDiagnostics.lastPlaybackSuppressedReason !== reason)) {
+        lastDiagnostics.lastPlaybackSuppressedAt = new Date().toISOString();
+        lastDiagnostics.lastPlaybackSuppressedReason = reason;
+      }
+      if (!device.playbackSuppressionReported) {
+        device.playbackSuppressionReported = true;
+        if (telemetry) telemetry.playbackSuppressedEvents = (telemetry.playbackSuppressedEvents || 0) + 1;
+        logger?.warn?.(`[stackchan-gateway] playback uplink suppressed: ${reason}`);
+      }
+      return true;
+    }
     if (!device.playbackWatch) {
       const input = {
         audioFormat: device.audioFormat,
@@ -68,6 +83,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, vad, telemetr
     }
     const watch = device.playbackWatch;
     const chunk = Buffer.from(payload);
+    asrAudioCapture?.noteChunk(chunk);
     watch.times.set(chunk, Date.now());
     watch.input.audioChunks.push(chunk);
     // Discard an unbounded decode backlog instead of triggering from stale audio.

@@ -732,7 +732,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
   fs.writeFileSync(path.join(distDir, 'stackchan-app.bin'), appBytes);
   fs.writeFileSync(path.join(distDir, 'upstream-sha.txt'), 'fedcba9876543210fedcba9876543210fedcba98\n', 'utf8');
 
-  // 1. Default push event (empty workflow_dispatch inputs) -> dualMicDoa=true, voiceBargeIn=false, wifiNoSleep=true
+  // 1. Default push event (empty workflow_dispatch inputs) enables device AEC.
   const runDefault = spawnSync(pyBin, ['-c', pyScript], {
     env: {
       ...process.env,
@@ -754,7 +754,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
   assert.equal(manifestDefault.enabledPatches.wsReconnect, true);
   assert.equal(manifestDefault.enabledPatches.wifiNoSleep, true);
   assert.equal(manifestDefault.enabledPatches.wifiBadge, true);
-  assert.equal(manifestDefault.enabledPatches.voiceBargeIn, false);
+  assert.equal(manifestDefault.enabledPatches.voiceBargeIn, true);
   const roundTripped = sanitizeFirmwareManifest(manifestDefault, 'https://example.test/firmware-manifest.json');
   assert.equal(roundTripped.sourceCommit, manifestDefault.sourceCommit);
   assert.deepEqual(roundTripped.enabledPatches, manifestDefault.enabledPatches);
@@ -767,7 +767,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
       FW_VERSION: '1.6.2.27',
       SOURCE_COMMIT: '2ab74d165fc9424c83354a90178cb958b0a7af8a',
       ENABLE_DUAL_MIC_DOA: 'false',
-      ENABLE_VOICE_BARGE_IN: 'true',
+      ENABLE_VOICE_BARGE_IN: 'false',
       ENABLE_WIFI_NO_SLEEP: 'false',
       ENABLE_WIFI_BADGE: 'false',
     },
@@ -776,7 +776,7 @@ test('build-stackchan-firmware.yml writes sourceCommit and enabledPatches into f
   assert.equal(runOverride.status, 0, runOverride.stderr);
   const manifestOverride = JSON.parse(fs.readFileSync(path.join(distDir, 'firmware-manifest.json'), 'utf8'));
   assert.equal(manifestOverride.enabledPatches.dualMicDoa, false);
-  assert.equal(manifestOverride.enabledPatches.voiceBargeIn, true);
+  assert.equal(manifestOverride.enabledPatches.voiceBargeIn, false);
   assert.equal(manifestOverride.enabledPatches.wifiNoSleep, false);
   assert.equal(manifestOverride.enabledPatches.wifiBadge, false);
 });

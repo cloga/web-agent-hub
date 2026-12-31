@@ -1,19 +1,6 @@
 import { transcodeOpusPacketsToPcm16 } from './audioCodec.mjs';
-
-/**
- * Compute root-mean-square amplitude (0..32768) of signed 16-bit little-endian PCM audio.
- */
-export function computePcm16Rms(pcmBuffer) {
-  const buf = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer || []);
-  const sampleCount = Math.floor(buf.length / 2);
-  if (sampleCount === 0) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < sampleCount; i += 1) {
-    const sample = buf.readInt16LE(i * 2);
-    sumSq += sample * sample;
-  }
-  return Math.sqrt(sumSq / sampleCount);
-}
+import { computePcm16Rms } from './asrAudioMetrics.mjs';
+export { computePcm16Rms };
 
 export const DEFAULT_SPEECH_RMS_THRESHOLD = 180;
 export const DEFAULT_PRE_ROLL_FRAMES = 10;
@@ -41,6 +28,7 @@ const INCOMPLETE_BARE_NUMERAL_RE = /[零〇一二两三四五六七八九十百�
 const COMPLETE_NUMERAL_CONTEXT_RE = /(?:调到|调成|设为|调至|设置为|开到|等于|一共|总共|大概|约|差|到)[零〇一二两三四五六七八九十百千万几]+$/;
 const INCOMPLETE_DETERMINER_RE = /(?:这个|那个|这些|那些|每个|各个|某个|几个|多少个|一个|两个|三个|一些|一点|这种|那种|这类|那类)$/;
 const INCOMPLETE_TRUNCATED_MODIFIER_RE = /[的得地](?![吗呢吧呀啊嘛哦啦咯么了着过人车家书水饭钱门灯猫狗话事])[\u4e00-\u9fff]$/;
+const INCOMPLETE_REQUEST_RE = /(?:给我|帮我|告诉我|[查找看问讲说放播]一下|打开一下)$/;
 const INCOMPLETE_WORD_RE =
   /(?:但是|不过|而且|所以|因为|如果|虽然|然而|然后|既然|只要|除非|哪怕|即使|不管|无论|不仅|不但|并且|同时|另外|此外|接着|于是|因此|总之|就是|那个|这个|我觉得|我想|比如说|例如|像是|或者|还是|还有|以及|关于|对于|针对|为了|通过|按照|根据|除了|相比|比起|其实|好像|似乎|大概|也许|可能|应该|需要|想要|打算|准备|正在|刚想|刚才|刚刚|一直|总是|经常|有点|有些|比较|非常|特别|是不是|能不能|要不要|怎么|什么|为什么|不是|没有|不要|不能|不会|不想|还没|已经|以为|发现|感觉|认为|希望|担心|记得|忘了|知道|明白|意思是|意思|在于|属于|导致|造成|影响|用来|摸了|说了|买了|看了|听了|写了|做了|去了|来了|给了|拿了|用了|开了|关了|发了|到了|出了|进了|找了|问了|讲了|但|的|得|地|叫|想|说|看|是|在|和|跟|与|把|被|将|给|让|向|往|朝|从|到|没|别|太|很|挺|更|最|也|还|又|再|就|都|才|只|仅|连)$/;
 const EXPLICIT_QUESTION_END_RE = /(?:[？?]|(?:吗|对吧|对不对|是不是|可以吗|行吗|好吗|怎么样|你说呢|你觉得呢)[？?]?)$/;
@@ -131,19 +119,21 @@ export function computeSemanticSilenceMs(
   }
 
   const effectiveIncomplete = isLong ? safeLongIncomplete : safeIncomplete;
-  const isIncompleteBareNumeral = INCOMPLETE_BARE_NUMERAL_RE.test(text) && !COMPLETE_NUMERAL_CONTEXT_RE.test(text);
-  const isTruncatedModifier = text.length >= 6 && INCOMPLETE_TRUNCATED_MODIFIER_RE.test(text);
-  const isStutter = text.length >= 3 && INCOMPLETE_STUTTER_RE.test(text);
+  const coreText = text.replace(/。+$/, '').trimEnd();
+  const isIncompleteBareNumeral = INCOMPLETE_BARE_NUMERAL_RE.test(coreText) && !COMPLETE_NUMERAL_CONTEXT_RE.test(coreText);
+  const isTruncatedModifier = coreText.length >= 6 && INCOMPLETE_TRUNCATED_MODIFIER_RE.test(coreText);
+  const isStutter = coreText.length >= 3 && INCOMPLETE_STUTTER_RE.test(coreText);
 
   if (
-    INCOMPLETE_PUNCT_RE.test(text)
+    INCOMPLETE_PUNCT_RE.test(coreText)
     || isStutter
-    || INCOMPLETE_FILLER_RE.test(text)
-    || INCOMPLETE_ORDINAL_RE.test(text)
+    || INCOMPLETE_FILLER_RE.test(coreText)
+    || INCOMPLETE_ORDINAL_RE.test(coreText)
     || isIncompleteBareNumeral
-    || INCOMPLETE_DETERMINER_RE.test(text)
+    || INCOMPLETE_DETERMINER_RE.test(coreText)
     || isTruncatedModifier
-    || INCOMPLETE_WORD_RE.test(text)
+    || INCOMPLETE_WORD_RE.test(coreText)
+    || INCOMPLETE_REQUEST_RE.test(coreText)
   ) {
     return effectiveIncomplete;
   }

@@ -192,6 +192,7 @@ export function startVolcengineRealtimeSession({
   preprocessPcm16 = null,
   createChunkPreprocessState = null,
   createStreamingDenoiseSession = null,
+  capture = null,
   WebSocketImpl = globalThis.WebSocket,
   batchFrames = 4,
   finishTimeoutMs = 2500,
@@ -239,7 +240,7 @@ export function startVolcengineRealtimeSession({
   const outboundEvents = [];
   const completedParts = [];
   const smartEditedParts = [];
-  const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, logger });
+  const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, capture, logger });
 
   const resolveWaiter = () => {
     if (!finishWaiter) return;

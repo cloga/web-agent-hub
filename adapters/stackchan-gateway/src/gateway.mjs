@@ -177,7 +177,7 @@ export function createStackChanGateway(options = {}) {
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
     lastDiagnostics, recentFiltered, recordFiltered, snapshotLastDiagnostics,
-    telemetry, stopVoiceTurn, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, turnTrace, listenMode, ambientGate,
+    telemetry, stopVoiceTurn, audioFrontend, asrTelemetry, audioDiagSampler, asrAudioCapture, e2eTelemetry, turnTrace, listenMode, ambientGate,
     speakerProfiles, manageVoiceprints, getVoiceprintSnapshot, uplink,
     getSpeechProvider, getAsrProvider, getTtsProvider, getSpeechVoice, getSpeechSpeed, getSpeechPitch, setSpeechProvider, getAsrCircuit,
     getSpeedPreset, setSpeedPreset, thinkingCue, warmThinkingCues, networkAlert, warmOfflineAlertCues,
@@ -265,6 +265,7 @@ export function createStackChanGateway(options = {}) {
     ...(options.timezone !== undefined ? { timezone: options.timezone } : {}),
     supportsStackChanFrames,
     stopDeviceVad: uplink.stopDeviceVad, abortDeviceAsr: uplink.abortDeviceAsr, createDeferredAsrSession: uplink.createDeferredAsrSession,
+    getTurnCapture: uplink.getTurnCapture,
     acquireDialogFocus, releaseDialogFocus, resumeAutoListening: (...args) => { if (!draining) uplink.resumeAutoListening(...args); },
     startContinuationWatch: uplink.startContinuationWatch, stopContinuationWatch: uplink.stopContinuationWatch,
     resetContinuationState: uplink.resetContinuationState, computePreSttMergePlan: uplink.computePreSttMergePlan,
@@ -358,7 +359,7 @@ export function createStackChanGateway(options = {}) {
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
-    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, e2eTelemetry, cameraStream, doaControl, visionWatch,
+    capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
       visionBuffer.push(jpeg, { deviceId: meta.deviceId || 'mcp-camera', isStreamFrame: Boolean(meta.isStreamFrame) });
@@ -415,6 +416,7 @@ export function createStackChanGateway(options = {}) {
   });
   const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
     draining = true;
+    asrAudioCapture.close();
     if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
       const deadline = performance.now() + drainTimeoutMs;
       while (getActivityState().busy) {
@@ -427,10 +429,12 @@ export function createStackChanGateway(options = {}) {
       }
     }
     await closeGateway(reason);
+    await Promise.all([asrTelemetry.flush?.(), asrAudioCapture.flush()]);
   })());
 
   return {
     start, stop, getStatus,
+    closeAsrAudioCapture: asrAudioCapture.close,
     getLocalAudioSettings: () => ({ ...speakerProfiles.getPersistedSettings(), volume: sessionRouter.getVolume?.() != null }),
     getActivityState,
     getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({

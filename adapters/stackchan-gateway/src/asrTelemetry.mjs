@@ -1,7 +1,11 @@
-import fs from 'node:fs';
+import fsSync, { constants } from 'node:fs';
+import fs from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 const DEFAULT_MAX_ENTRIES = 100;
+const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
+const DISK_REASONS = /^(?:fallback:)?(?:empty|empty_transcript|no_final_phrase|aborted|ws_error|ws_closed|ws_timeout|timeout|finish_timeout)$/;
 
 /**
  * Detect whether a streaming partial transcript revised/retracted earlier text
@@ -49,6 +53,9 @@ export function normalizeDenoiseMetrics(raw = {}) {
     ...(raw.denoiseBackend ? { denoiseBackend: String(raw.denoiseBackend).slice(0, 40) } : {}),
     ...(raw.denoiseMode ? { denoiseMode: String(raw.denoiseMode).slice(0, 40) } : {}),
     ...(typeof raw.denoiseDegraded === 'string' ? { denoiseDegraded: raw.denoiseDegraded.slice(0, 40) } : {}),
+    ...Object.fromEntries(['rawRmsDb', 'denoisedRmsDb', 'denoiseAttenuationDb'].flatMap((key) => (
+      Number.isFinite(raw[key]) ? [[key, raw[key]]] : []
+    ))),
   };
 }
 
@@ -118,39 +125,41 @@ const MAX_ASR_RELOAD_BYTES = 2 * 1024 * 1024;
 
 /**
  * Rolling ASR telemetry collector with per-provider/model P50/P90 aggregation
- * and append-only 0600 JSONL persistence that survives gateway restarts.
+ * and optional private, bounded JSONL persistence that reloads across restarts.
  */
 export function createAsrTelemetryStore({
   maxEntries = DEFAULT_MAX_ENTRIES,
   logFile = '',
+  maxLogBytes = DEFAULT_MAX_LOG_BYTES,
   logger = console,
   nowImpl = Date.now,
 } = {}) {
   const cap = Math.max(10, Math.min(2000, Math.floor(Number(maxEntries) || DEFAULT_MAX_ENTRIES)));
   const resolvedLogFile = String(logFile || '').trim();
   const entries = [];
-  let dirReady = false;
+  const pending = [];
+  let writeQueue = null;
   let logWarned = false;
 
   function loadPersistedEntries() {
     if (!resolvedLogFile) return;
     try {
-      if (!fs.existsSync(resolvedLogFile)) return;
-      const stat = fs.statSync(resolvedLogFile);
+      if (!fsSync.existsSync(resolvedLogFile)) return;
+      const stat = fsSync.statSync(resolvedLogFile);
       if (!stat.isFile() || stat.size <= 0) return;
       let rawText = '';
       let truncatedHead = false;
       if (stat.size <= MAX_ASR_RELOAD_BYTES) {
-        rawText = fs.readFileSync(resolvedLogFile, 'utf8');
+        rawText = fsSync.readFileSync(resolvedLogFile, 'utf8');
       } else {
         truncatedHead = true;
-        const fd = fs.openSync(resolvedLogFile, 'r');
+        const fd = fsSync.openSync(resolvedLogFile, 'r');
         try {
           const buf = Buffer.allocUnsafe(MAX_ASR_RELOAD_BYTES);
-          const bytesRead = fs.readSync(fd, buf, 0, MAX_ASR_RELOAD_BYTES, stat.size - MAX_ASR_RELOAD_BYTES);
+          const bytesRead = fsSync.readSync(fd, buf, 0, MAX_ASR_RELOAD_BYTES, stat.size - MAX_ASR_RELOAD_BYTES);
           rawText = buf.subarray(0, bytesRead).toString('utf8');
         } finally {
-          fs.closeSync(fd);
+          fsSync.closeSync(fd);
         }
       }
       const lines = rawText.split(/\r?\n/);
@@ -173,20 +182,75 @@ export function createAsrTelemetryStore({
     }
   }
 
+  function warnOnce(err) {
+    if (logWarned) return;
+    logWarned = true;
+    logger?.warn?.(`[asr-telemetry] local JSONL persistence failed (${err?.code || 'write_failed'})`);
+  }
+  function diskLine({ reason, errorCode, lastPartial: _omittedPartial, ...record }) {
+    return `${JSON.stringify({
+      ...record,
+      ...(reason ? { reason: DISK_REASONS.test(reason) ? reason : record.ok ? 'provider_status' : 'asr_error' } : {}),
+      ...(errorCode ? { errorCode: /^[A-Z][A-Z_0-9]{0,63}$/.test(errorCode) ? errorCode : 'provider_error' } : {}),
+    })}\n`;
+  }
+  async function writeBatch(lines) {
+    await fs.mkdir(path.dirname(resolvedLogFile), { recursive: true, mode: 0o700 });
+    const handle = await fs.open(resolvedLogFile, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let tail;
+    try {
+      const { size, mode, nlink } = await handle.stat();
+      if (nlink !== 1 || (mode & constants.S_IFMT) !== constants.S_IFREG) throw new Error('Unsafe telemetry file');
+      if (process.platform !== 'win32' && (mode & 0o777) !== 0o600) await handle.chmod(0o600);
+      if (size + Buffer.byteLength(lines) <= maxLogBytes) {
+        await handle.appendFile(lines);
+        return;
+      }
+      const suffix = Buffer.alloc(Math.min(size, maxLogBytes));
+      const { bytesRead } = await handle.read(suffix, 0, suffix.length, size - suffix.length);
+      tail = suffix.subarray(0, bytesRead).toString('utf8').split('\n').filter(Boolean);
+      if (size > suffix.length) tail.shift();
+    } finally {
+      await handle.close();
+    }
+    const keep = [];
+    let bytes = 0;
+    const previous = tail.flatMap((line) => {
+      try {
+        const row = JSON.parse(line);
+        return row && typeof row === 'object' && !Array.isArray(row) ? [diskLine(normalizeAsrTelemetryRecord(row, nowImpl)).trimEnd()] : [];
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        return [];
+      }
+    });
+    for (const line of [...previous, ...lines.trimEnd().split('\n')].slice(-cap).reverse()) {
+      const len = Buffer.byteLength(line) + 1;
+      if (bytes + len > maxLogBytes) break;
+      keep.push(line);
+      bytes += len;
+    }
+    const temp = `${resolvedLogFile}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temp, keep.length ? `${keep.reverse().join('\n')}\n` : '', { mode: 0o600, flag: 'wx' });
+      await fs.rename(temp, resolvedLogFile);
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+  }
   function persistLine(record) {
     if (!resolvedLogFile) return;
-    try {
-      if (!dirReady) {
-        fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
-        dirReady = true;
-      }
-      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
-    } catch (err) {
-      if (!logWarned) {
-        logWarned = true;
-        logger?.warn?.(`[asr-telemetry] failed to write JSONL log (${resolvedLogFile}): ${err?.message || err}`);
-      }
+    if (pending.length >= cap) {
+      pending.shift();
+      warnOnce({ code: 'queue_full' });
     }
+    pending.push(record);
+    writeQueue ??= Promise.resolve().then(async () => {
+      while (pending.length) {
+        try { await writeBatch(pending.splice(0).map(diskLine).join('')); } catch (err) { warnOnce(err); }
+      }
+      writeQueue = null;
+    });
   }
 
   loadPersistedEntries();
@@ -290,7 +354,7 @@ export function createAsrTelemetryStore({
     entries.length = 0;
   }
 
-  return { record, getSummary, getRecent, reset };
+  return { record, getSummary, getRecent, reset, flush: () => writeQueue ?? Promise.resolve() };
 }
 
 const SILENCE_ASR_REASONS = new Set(['empty', 'empty_transcript', 'no_final_phrase']);
@@ -312,6 +376,7 @@ export function recordGatewayAsrTurn(store, {
   denoise = null,
   preDenoiseRmsDb = null,
   postDenoiseRmsDb = null,
+  audioDurationMs = null,
   error = null,
 } = {}) {
   if (!store || typeof store.record !== 'function') return null;
@@ -348,7 +413,7 @@ export function recordGatewayAsrTurn(store, {
     e2fMs: base?.e2fMs ?? (usedFallback || !base ? sttMs : null),
     totalMs: base?.totalMs ?? sttMs,
     audioBytes: base?.audioBytes || Math.max(0, wavLen - 44),
-    audioDurationMs: base?.audioDurationMs ?? null,
+    audioDurationMs: audioDurationMs ?? base?.audioDurationMs ?? null,
     partialsCount: base?.partialsCount ?? streamRes?.partialsCount ?? 0,
     partialFlickerCount: base?.partialFlickerCount ?? 0,
     ...(lastPartial ? { lastPartial } : {}),
@@ -364,9 +429,10 @@ export function recordGatewayAsrTurn(store, {
     asrModel: rec.model,
     asrUsedStreaming: rec.usedStreaming,
     asrFallback: rec.fallbackUsed,
-    reason: rec.reason || '',
     audioDurationMs: rec.audioDurationMs,
     sttMs: rec.totalMs,
+    asrDurationMs: rec.totalMs,
+    reason: rec.ok ? rec.reason || '' : 'asr_error',
     partialsCount: rec.partialsCount,
     ...(rec.lastPartial ? { lastPartial: rec.lastPartial } : {}),
     ...(rec.preDenoiseRmsDb !== undefined ? { preDenoiseRmsDb: rec.preDenoiseRmsDb } : {}),

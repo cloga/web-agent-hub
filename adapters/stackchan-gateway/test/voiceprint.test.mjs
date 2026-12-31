@@ -76,8 +76,59 @@ test('speakerProfile supports gatePolicy "off" and setMinScore validation/clampi
   assert.equal(reloaded.getInfo().profileCount, 1);
 });
 
+test('multi-profile voiceprints reject a low, narrow lead without assigning a speaker', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stackchan-vp-margin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vec = (score, sign = 1) => [score, sign * Math.sqrt(1 - score ** 2)];
+  const store = createSpeakerProfileStore({
+    storePath: join(dir, 'voiceprints.json'), minScore: 0.48,
+    externalExtractor: makeStubExtractor({ 1: vec(0.505), 2: vec(0.475, -1), 3: [1, 0] }),
+  });
+  assert.equal((await store.enroll('A', Buffer.from([1]))).ok, true);
+  assert.equal((await store.enroll('B', Buffer.from([2]))).ok, true);
+  const audio = Buffer.alloc(96_000, 3);
+  const match = await store.identify(audio);
+  assert.equal(match.reason, 'ambiguous_speaker');
+  assert.equal(match.matched, false);
+  assert.equal(match.speakerName, '');
+  assert.equal(match.shouldDrop, false);
+  assert.equal(match.secondBestScore, 0.475);
+  assert.equal(match.margin, 0.03);
+  assert.equal((await store.identify(audio, { minMargin: 0.02 })).speakerName, 'A');
+});
+
+test('below-threshold voiceprints keep their sticky follow-up rules instead of becoming ambiguous', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stackchan-vp-sticky-margin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let time = 20_000;
+  const store = createSpeakerProfileStore({
+    storePath: join(dir, 'voiceprints.json'), minScore: 0.48, now: () => time, autoAdapt: false,
+    externalExtractor: makeStubExtractor({
+      1: [1, 0, 0], 2: [0, 1, 0], 3: [0.38, 0.34, Math.sqrt(1 - 0.38 ** 2 - 0.34 ** 2)],
+      4: [0.38, 0.36, Math.sqrt(1 - 0.38 ** 2 - 0.36 ** 2)],
+    }),
+  });
+  assert.equal((await store.enroll('A', Buffer.from([1]))).ok, true);
+  assert.equal((await store.enroll('B', Buffer.from([2]))).ok, true);
+  const stickyKey = 'same-device';
+  const short = Buffer.alloc(32_000, 3);
+  assert.equal((await store.identify(short)).reason, 'below_threshold');
+  assert.equal((await store.identify(Buffer.alloc(96_000, 1), { stickyKey })).speakerName, 'A');
+  const tight = await store.identify(Buffer.alloc(32_000, 4), { stickyKey });
+  assert.equal(tight.reason, 'below_threshold');
+  assert.equal(tight.matched, false);
+  const followup = await store.identify(short, { stickyKey });
+  assert.equal(followup.reason, 'sticky_followup');
+  assert.equal(followup.margin, 0.04);
+  assert.equal(followup.speakerName, 'A');
+  time += 15_001;
+  assert.equal((await store.identify(short, { stickyKey })).reason, 'below_threshold');
+});
+
 test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voiceprint_drop and noise_filter', async () => {
   const recentFiltered = [];
+  const traces = [];
+  const warnings = [];
   const recordFiltered = (entry) => {
     recentFiltered.unshift(entry);
     if (recentFiltered.length > 15) recentFiltered.length = 15;
@@ -127,6 +178,7 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
     audioCodec: null,
     audioFrontend: { processUtterancePcm16: (pcm) => ({ pcm, latencyMs: 1 }) },
     asrTelemetry: createAsrTelemetryStore(),
+    turnTrace: { record: (trace) => traces.push(trace) },
     speakerProfiles,
     speakerGaze: {},
     hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 60 },
@@ -144,7 +196,7 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
     recordFiltered,
     lastDiagnostics,
     telemetry,
-    logger: { info() {}, warn() {} },
+    logger: { info() {}, warn: (line) => warnings.push(line) },
   });
 
   const makeDevice = () => ({
@@ -194,6 +246,22 @@ test('gatewayAsrTurn records lastSpeaker and bounded recentFiltered for voicepri
   assert.equal(recentFiltered[0].kind, 'noise_filter');
   assert.equal(recentFiltered[0].reason, 'background_noise');
   assert.equal(recentFiltered[0].transcriptPreview, 'a.');
+
+  for (const [ms, text, suspected] of [[3500, '你再给我。', true], [1999, '', false], [2000, '', true], [2500, '开门然后关灯', false]]) {
+    nextTranscript = text;
+    nextIdentify = { matched: false, shouldDrop: true, reason: 'ambiguous_speaker', secondBestScore: 0.475, margin: 0.03 };
+    const device = makeDevice();
+    device.audioChunks = [Buffer.alloc(ms * 32, 1)];
+    await handleListenStop(device, { vadReason: 'silence' });
+    const trace = traces.at(-1);
+    assert.equal(trace.audio.durationMs, ms);
+    assert.equal(Boolean(trace.audio.suspectedTruncation), suspected);
+    assert.equal(trace.audio.vadReason, 'silence');
+    if (text) assert.equal(trace.speaker.margin, 0.03);
+  }
+  assert.equal(telemetry.suspectedTruncations, 2);
+  assert.equal(warnings.filter((line) => line.includes('suspected_truncation')).length, 2);
+  assert.ok(warnings.every((line) => !line.includes('你再给我')));
 
   for (const [phrase, pending] of [['确认重启', null], ['别重启', { expiresAt: Date.now() - 1 }]]) {
     nextTranscript = phrase;

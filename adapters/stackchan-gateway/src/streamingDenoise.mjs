@@ -1,4 +1,5 @@
 import { pcm16ToFloat32 } from './onnxVoiceprint.mjs';
+import { isOverAttenuated } from './asrAudioMetrics.mjs';
 
 const EMPTY = Buffer.alloc(0);
 const LOOKBACK_MS = 120;
@@ -128,7 +129,8 @@ export function createStreamingDenoiseSession({
         else if (!Number.isFinite(bytes) || outstanding < 0 || outstanding >= lease.instance.frameShiftInSamples * 4) reason = 'invalid_output_length';
         else {
           output = toPcm16(res.samples);
-          nextPending = Buffer.from(offered.subarray(bytes));
+          if (isOverAttenuated(offered.subarray(0, bytes), output)) reason = 'over_attenuated';
+          else nextPending = Buffer.from(offered.subarray(bytes));
         }
       } else {
         const input = lookback.length ? Buffer.concat([lookback, filtered]) : filtered;
@@ -141,6 +143,7 @@ export function createStreamingDenoiseSession({
         else if (res.pcm.length < input.length || res.pcm.length > padded.length) reason = 'invalid_output_length';
         else {
           output = res.pcm.subarray(lookback.length, input.length);
+          if (isOverAttenuated(filtered, output)) reason = 'over_attenuated';
           if (lookback.length) {
             // Both values describe the same sample, immediately before this
             // batch. Fade out their difference instead of replaying history.
@@ -185,6 +188,7 @@ export function createStreamingDenoiseSession({
       const elapsed = spend(startedAt);
       if (reason) return degrade(reason, EMPTY, fault);
       if (elapsed >= HARD_BUDGET_MS) return degrade('realtime_budget', EMPTY);
+      if (isOverAttenuated(pending, output)) return degrade('over_attenuated', EMPTY);
       return applied(output, 'online');
     } finally {
       release();

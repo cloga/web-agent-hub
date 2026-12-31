@@ -496,7 +496,7 @@ export function createGatewayDeviceSession({
       const sameReplyEnded = continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort;
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
-      device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true;
+      device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
       lastDiagnostics.peakVadRms = null;
       speakerGaze.beginTurn(device.id);
       hardwareCtrl.setFeedbackState(device, 'listening');

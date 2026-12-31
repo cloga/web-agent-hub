@@ -244,6 +244,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       keywords: env.STACKCHAN_VOLCENGINE_ASR_KEYWORDS || '',
     },
     asrTelemetryFile,
+    asrDebugCapture: String(env.STACKCHAN_ASR_DEBUG_CAPTURE || '').trim().toLowerCase() === 'true',
     audioDiagDir,
     audioDiagMode,
     e2eTelemetryFile,
@@ -365,6 +366,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     audioFrontendConfig: config.audioFrontendConfig,
     volcengineAsr: config.volcengineAsr,
     asrTelemetryFile: config.asrTelemetryFile,
+    asrDebugCapture: config.asrDebugCapture,
     audioDiagDir: config.audioDiagDir,
     audioDiagMode: config.audioDiagMode,
     e2eTelemetryFile: config.e2eTelemetryFile,
@@ -481,6 +483,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
         void shutdown('rolling_drain', msg.drainTimeoutMs);
       } else if (msg.type === 'begin_retirement') {
         activated = false;
+        gateway.closeAsrAudioCapture();
         try { firmwareCache.stop(); } catch { /* ignore */ }
         try { deviceSync.stop(); } catch { /* ignore */ }
       } else if (msg.type === 'rolling_state') {

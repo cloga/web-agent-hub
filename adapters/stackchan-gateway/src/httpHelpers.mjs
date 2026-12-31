@@ -598,6 +598,7 @@ export function createGatewayHttpHandler({
   setLed, controlDeviceReboot,
   speakerProfiles = null,
   asrTelemetry = null,
+  asrAudioCapture = null,
   e2eTelemetry = null,
   cameraStream = null,
   doaControl = null,
@@ -689,6 +690,14 @@ export function createGatewayHttpHandler({
       if (!checkControlAuth(req, res)) return;
       try {
         if (method === 'POST' && isDraining()) return sendJson(res, 503, { ok: false, error: 'Gateway is draining' });
+        if (pathname === '/control/asr-capture' && asrAudioCapture) {
+          const noCache = { 'Cache-Control': 'no-store' };
+          if (method === 'GET') return sendJson(res, 200, asrAudioCapture.status(), noCache);
+          if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method not allowed' }, { ...noCache, Allow: 'GET, POST' });
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { ok: false, error: 'Expected application/json' }, noCache);
+          const { statusCode, ...result } = await asrAudioCapture.control(await readJsonBody(req));
+          return sendJson(res, statusCode ?? (result.ok ? 200 : 400), result, noCache);
+        }
         const drainForwarded = isDirectLoopbackRequest(req) && req.headers['x-stackchan-drain-forward'] === '1';
         const deviceStateRoute = DEVICE_STATE_CONTROL_PATHS.has(pathname) && (pathname !== '/control/tv/play' || method === 'POST');
         const stateBody = deviceStateRoute && method === 'POST' ? await readJsonBody(req) : undefined;

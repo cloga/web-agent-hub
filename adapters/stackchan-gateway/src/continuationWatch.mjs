@@ -1,5 +1,6 @@
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
+import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import {
   createAutoListenVad,
@@ -16,6 +17,7 @@ export function createUplinkListenController({
   audioCodec = null,
   audioFrontend,
   streamingAsr,
+  asrAudioCapture = null,
   vad = null,
   continuationCaptureEnabled = true,
   maxContinuationMerges = 3,
@@ -72,10 +74,11 @@ export function createUplinkListenController({
     }
   }
 
-  function createDeferredAsrSession(device, chunks = []) {
+  function createDeferredAsrSession(device, chunks = [], capture = device?.asrDebugTurn) {
     if (!device || !streamingAsr?.isAvailable?.()) return null;
     const session = streamingAsr.startSession(device, {
-      onPartial: (t) => {
+      capture, onPartial: (t) => {
+        capture?.partial(t);
         const next = String(t || '');
         const full = device.continuationPrefix ? joinContinuationTranscript(device.continuationPrefix, next) : next;
         if (full !== device.lastPartialTranscript) {
@@ -94,13 +97,15 @@ export function createUplinkListenController({
 
   function startDeviceAsr(device, { preservePartial = '' } = {}) {
     abortDeviceAsr(device);
+    const capture = device.asrDebugTurn = asrAudioCapture?.beginForChunks(device.audioChunks);
     if (preservePartial) {
       device.lastPartialTranscript = String(preservePartial);
       device.lastPartialAt = Date.now();
     }
     if (streamingAsr.isAvailable()) {
       device.asrSession = streamingAsr.startSession(device, {
-        onPartial: (t) => {
+        capture, onPartial: (t) => {
+          capture?.partial(t);
           const next = String(t || '');
           const full = device.continuationPrefix ? joinContinuationTranscript(device.continuationPrefix, next) : next;
           if (full !== device.lastPartialTranscript) {
@@ -118,6 +123,15 @@ export function createUplinkListenController({
     }
   }
 
+  function getTurnCapture(device, chunks, streaming) {
+    if (!asrAudioCapture) return null;
+    const { audioFormat, audioSampleRate, audioChannels, audioFrameDurationMs } = device;
+    const format = { audioFormat, audioSampleRate, audioChannels, audioFrameDurationMs };
+    return asrAudioCapture.forTurn(chunks, device.asrDebugTurn, {
+      streaming, prepareReplay: (eligible) => prepareCaptureReplay(eligible, format, { codec: audioCodec, audioFrontend, logger }),
+    });
+  }
+
   function startAutoVad(device, vadOverrides = null) {
     stopDeviceVad(device);
     const vadHpState = createHighpassState();
@@ -133,7 +147,7 @@ export function createUplinkListenController({
       ...(vadOverrides && typeof vadOverrides === 'object' ? vadOverrides : {}),
       logger,
       onWindowMetrics: ({ rms, method }) => {
-        if (method) lastDiagnostics.lastVadMethod = String(method);
+        if (method) device.lastVadMethod = lastDiagnostics.lastVadMethod = String(method);
         if (typeof rms === 'number' && Number.isFinite(rms)) {
           const rounded = Math.round(rms * 10) / 10;
           lastDiagnostics.lastVadRms = rounded;
@@ -149,12 +163,11 @@ export function createUplinkListenController({
           device.asrDeferred = false;
           device.idleFramesSinceNoSpeech = 0;
           startDeviceAsr(device, { preservePartial: device.continuationPrefix || '' });
-          if (device.asrSession && Array.isArray(device.audioChunks)) {
-            for (const chunk of device.audioChunks) device.asrSession.pushChunk(chunk);
-          }
+          for (const chunk of device.audioChunks) device.asrSession?.pushChunk(chunk);
         }
       },
       onNoSpeech: () => {
+        device.asrDebugTurn = null;
         device.lastVadReason = 'no_speech';
         lastDiagnostics.lastVadReason = 'no_speech';
         releaseDialogFocus?.(device, 'no_speech');
@@ -341,6 +354,7 @@ export function createUplinkListenController({
     if (device.sleepTransition || !isContinuousListen(device.mode) || device.conn.readyState !== 'open' || device.listening) return;
     resetContinuationState(device);
     device.audioChunks = [];
+    device.lastVadMethod = '';
     device.audioBytes = 0;
     for (const chunk of carriedChunks) {
       if (device.audioBytes + chunk.length > maxAudioBytesPerUtterance) break;
@@ -368,6 +382,7 @@ export function createUplinkListenController({
   function pushUplinkAudio(device, payload) {
     if (device.listening && device.audioBytes + payload.length <= maxAudioBytesPerUtterance) {
       const copy = Buffer.from(payload);
+      asrAudioCapture?.noteChunk(copy);
       device.audioChunks.push(copy);
       device.audioBytes += copy.length;
       device.uplinkFrames = (device.uplinkFrames || 0) + 1;
@@ -385,6 +400,7 @@ export function createUplinkListenController({
         return;
       }
       const copy = Buffer.from(payload);
+      asrAudioCapture?.noteChunk(copy);
       watch.device.audioChunks.push(copy);
       watch.device.audioBytes += copy.length;
       device.uplinkFrames = (device.uplinkFrames || 0) + 1;
@@ -398,6 +414,7 @@ export function createUplinkListenController({
     resetContinuationState,
     abortDeviceAsr,
     startDeviceAsr,
+    getTurnCapture,
     createDeferredAsrSession,
     startAutoVad,
     startContinuationWatch,

@@ -26,9 +26,9 @@ on:
         default: true
         type: boolean
       enable_voice_barge_in:
-        description: "Opt-in: StackChan device AEC and playback queue flush for voice interruptions"
+        description: "Enable StackChan device AEC and playback queue flush for voice interruptions"
         required: false
-        default: false
+        default: true
         type: boolean
       disable_idle_sway:
         description: "Disable random idle servo head swaying (keeps blinking, expressions, and explicit motion)"
@@ -264,7 +264,7 @@ jobs:
           set -euo pipefail
           cd /tmp/stackchan/firmware
           : > sdkconfig.defaults.local
-          if [ "${ENABLE_VOICE_BARGE_IN:-false}" = "true" ]; then
+          if [ "${ENABLE_VOICE_BARGE_IN:-true}" = "true" ]; then
             python3 "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-voice-barge-in.py" .
             printf '%s\n' 'CONFIG_USE_DEVICE_AEC=y' >> sdkconfig.defaults.local
           fi
@@ -325,7 +325,7 @@ jobs:
           echo "Building StackChan firmware version: ${FW_VERSION}"
           idf.py set-target esp32s3
           idf.py build
-          if [ "${ENABLE_VOICE_BARGE_IN:-false}" = "true" ]; then
+          if [ "${ENABLE_VOICE_BARGE_IN:-true}" = "true" ]; then
             grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig
           fi
           idf.py merge-bin -o stackchan-merged.bin
@@ -359,7 +359,7 @@ jobs:
               "builtAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
               "enabledPatches": {
                   "aiAudioTrial": env_bool("ENABLE_AI_AUDIO_TRIAL", True),
-                  "voiceBargeIn": env_bool("ENABLE_VOICE_BARGE_IN", False),
+                  "voiceBargeIn": env_bool("ENABLE_VOICE_BARGE_IN", True),
                   "disableIdleSway": env_bool("DISABLE_IDLE_SWAY", True),
                   "otaAutoRetry": env_bool("ENABLE_OTA_AUTO_RETRY", True),
                   "werewolfHud": env_bool("ENABLE_WEREWOLF_HUD", True),

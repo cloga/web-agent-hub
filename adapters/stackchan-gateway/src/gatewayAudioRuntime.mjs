@@ -3,6 +3,7 @@ import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
 import { createAudioDiagSampler } from './audioDiagSampler.mjs';
+import { createAsrAudioCapture } from './asrAudioCapture.mjs';
 import { createE2eTelemetryStore } from './e2eTelemetry.mjs';
 import { createListenModeController, createTurnTraceStore } from './turnTrace.mjs';
 import { createAmbientGate } from './ambientGate.mjs';
@@ -68,7 +69,7 @@ export function createGatewayAudioRuntime({
     lastVadMethod: '', lastVadSilenceMs: null, lastDenoiseMs: null, lastDenoiseChunks: 0,
     lastDenoiseApplied: false, lastDenoiseBackend: '', lastDenoiseMode: '', lastDenoiseDegraded: '', lastError: '',
     lastAbortReason: '', lastAbortAt: null,
-    lastContinuationAt: null,
+    lastContinuationAt: null, lastPlaybackSuppressedAt: null, lastPlaybackSuppressedReason: '',
     lastNoiseDroppedText: '', lastNoiseDroppedAt: null, lastSpeaker: null,
     lastSttError: null, lastTtsError: null, lastTurnError: null,
   };
@@ -88,6 +89,7 @@ export function createGatewayAudioRuntime({
   const telemetry = {
     turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null,
     bargeIns: 0, lastBargeInStopMs: null, stopTurnRequests: 0, stopTurnErrors: 0, stopTurnFailureRate: 0, postCueSuppressed: 0,
+    playbackSuppressedFrames: 0, playbackSuppressedEvents: 0, suspectedTruncations: 0,
   };
   const stopVoiceTurn = createVoiceTurnStop({ hubClient, telemetry, logger });
 
@@ -100,6 +102,11 @@ export function createGatewayAudioRuntime({
     : 3;
 
   const audioFrontend = createAudioFrontendFromOptions(options, env, logger);
+  const asrAudioCapture = options.asrAudioCapture || createAsrAudioCapture({
+    enabled: options.asrDebugCapture ?? (String(env.STACKCHAN_ASR_DEBUG_CAPTURE || '').trim().toLowerCase() === 'true'),
+    maintain: options.asrDebugCapture !== undefined,
+    logger,
+  });
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({
     logFile: options.asrTelemetryFile ?? env.STACKCHAN_ASR_TELEMETRY_FILE ?? '',
     logger,
@@ -152,6 +159,7 @@ export function createGatewayAudioRuntime({
     storePath: options.voiceprintStorePath ?? env.STACKCHAN_VOICEPRINT_PATH ?? '',
     gatePolicy: options.speakerGate ?? env.STACKCHAN_SPEAKER_GATE,
     minScore: onnxVp.available ? onnxVp.minScore : DEFAULT_VOICEPRINT_MIN_SCORE,
+    minMargin: options.voiceprintMinMargin ?? (env.STACKCHAN_VOICEPRINT_MIN_MARGIN !== undefined ? Number(env.STACKCHAN_VOICEPRINT_MIN_MARGIN) : undefined),
     externalExtractor: onnxVp.available ? onnxVp.extract : null,
     backend: onnxVp.backend,
     logger,
@@ -163,6 +171,7 @@ export function createGatewayAudioRuntime({
     audioCodec,
     audioFrontend,
     streamingAsr,
+    asrAudioCapture,
     vad,
     continuationCaptureEnabled,
     maxContinuationMerges,
@@ -182,8 +191,10 @@ export function createGatewayAudioRuntime({
   const playback = createPlaybackBargeIn({
     audioCodec,
     audioFrontend,
+    asrAudioCapture,
     vad,
     telemetry,
+    lastDiagnostics,
     logger,
     onSpeech(device, carriedChunks, onsetAt) {
       onBargeInAbort(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
@@ -330,7 +341,7 @@ export function createGatewayAudioRuntime({
     lastDiagnostics, recentFiltered, recordFiltered, snapshotLastDiagnostics,
     telemetry, stopVoiceTurn,
     audioFrontend, playback,
-    asrTelemetry, audioDiagSampler, e2eTelemetry, turnTrace, listenMode, ambientGate,
+    asrTelemetry, audioDiagSampler, asrAudioCapture, e2eTelemetry, turnTrace, listenMode, ambientGate,
     streamingAsr,
     speakerProfiles, manageVoiceprints, getVoiceprintSnapshot,
     uplink,
