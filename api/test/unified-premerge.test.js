@@ -1885,3 +1885,314 @@ test('buildVerificationPacket and buildVerifierSystemPrompt wire hub_unified_pre
   assert.match(prompt, /P0\/P1\/P2/);
   assert.match(prompt, /zero-LLM host merge/i);
 });
+
+test('pending verificationBaseRetry reconciles externally merged PR (even with rebased head SHA) to merged_externally without bogus rework (#1419)', async (t) => {
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner_test', displayName: 'Owner', role: 'owner', pin: '1234' },
+  ]);
+  const rebasedHeadSha = 'd'.repeat(40);
+  const store = storeModule.getStore();
+  const createdAt = '2026-12-31T00:00:00.000Z';
+  const mergedAt = '2026-12-31T02:34:38.000Z';
+  const nowMs = Date.parse('2026-12-31T04:00:00.000Z');
+  const githubReads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const parsed = new URL(url);
+    if (parsed.origin === 'https://api.github.com') {
+      githubReads.push(parsed.pathname);
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/pulls/1376') {
+        return Response.json({
+          number: 1376,
+          html_url: 'https://github.com/cloga/web-agent-hub/pull/1376',
+          state: 'closed',
+          draft: false,
+          merged: true,
+          merged_at: mergedAt,
+          merge_commit_sha: MERGE_SHA,
+          head: { sha: rebasedHeadSha },
+          base: { ref: 'main', sha: SHA_B, repo: { full_name: PREMERGE_REPO } },
+        });
+      }
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  try {
+    await store.createSession({
+      sessionId: 'sm_ext_merge_retry',
+      memberId: 'owner_test',
+      hostId: 'host-a',
+      title: 'Chief',
+      isSuperMaster: true,
+    });
+    await store.upsertHost({
+      ...makeMergeHost('host-a'),
+      displayName: 'Host A',
+      adapterType: 'copilot-cli',
+      status: 'online',
+      lastSeenAt: new Date(nowMs).toISOString(),
+    });
+    const order = makeUnifiedOrder({
+      workOrderId: 'wo_1376_stuck',
+      roomId: 'sm_ext_merge_retry',
+      dispatchedBySuperMasterSessionId: 'sm_ext_merge_retry',
+      ownerKind: 'super_master',
+      orchestrationEngine: 'durable_v1',
+      durableShadowMode: false,
+      status: 'completed',
+      createdAt,
+      updatedAt: '2026-12-31T01:00:58.285Z',
+      headSha: '',
+      verificationStatus: 'pending_verification',
+      verificationPrecheck: null,
+      mergeState: null,
+      acceptedDelivery: null,
+      escalationMeta: { blockerCategory: 'l3_human_approval' },
+      verificationBaseRetry: {
+        forceFull: true,
+        scopeChanged: false,
+        notBefore: Date.parse('2026-12-31T01:00:58.285Z'),
+        previousBase: {
+          repo: 'cloga/web-agent-hub',
+          prNumber: 1376,
+          ref: 'main',
+          sha: '1'.repeat(40),
+          mergeBaseSha: '1'.repeat(40),
+        },
+      },
+      appends: [{
+        appendId: 'app_r1',
+        status: 'completed',
+        deliveryEvidence: {
+          repo: 'cloga/web-agent-hub',
+          prNumber: 1376,
+          prUrl: 'https://github.com/cloga/web-agent-hub/pull/1376',
+          headSha: SHA_A,
+        },
+      }],
+    });
+    await store.createWorkOrder('sm_ext_merge_retry', order);
+
+    const res = await sessions.triggerSuperMasterWorkOrderVerification(store, 'sm_ext_merge_retry', order, { nowMs });
+    assert.equal(res?.reconciledExternalMerge, true);
+    const saved = await store.getWorkOrder('sm_ext_merge_retry', 'wo_1376_stuck');
+    assert.equal(saved.verificationStatus, 'merged_externally');
+    assert.equal(saved.verificationBaseRetry, null);
+    assert.equal(saved.verificationReworkPending, false);
+    assert.equal(saved.mergeState?.status, 'merged');
+    assert.equal(saved.mergeState?.mergeCommitSha, MERGE_SHA);
+    assert.equal(saved.mergeState?.headSha, rebasedHeadSha);
+    assert.equal(saved.appends.length, 1, 'must NOT append a bogus rework turn for an already-merged PR');
+    assert.deepEqual(githubReads, ['/repos/cloga/web-agent-hub/pulls/1376']);
+  } finally {
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+  }
+});
+
+test('L3 Decision Inbox approve immediately reconciles already-merged PR or triggers re-verification on stale_review_base (#1419)', async (t) => {
+  const auth = require('../src/lib/auth');
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevPubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  process.env.HUB_SESSION_SECRET = 'stale-base-decision-secret';
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://pubsub.example.test;AccessKey=test-key';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([
+    { memberId: 'owner_test', displayName: 'Owner', role: 'owner', pin: '1234' },
+  ]);
+  const mergedAt = new Date().toISOString();
+  const rebasedHeadSha = 'e'.repeat(40);
+  const newMainSha = 'f'.repeat(40);
+  let scenario = 'merged';
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const parsed = new URL(url);
+    if (parsed.origin === 'https://api.github.com') {
+      if (scenario === 'merged') {
+        if (parsed.pathname === '/repos/cloga/web-agent-hub/pulls/145') {
+          return Response.json({
+            number: 145,
+            html_url: 'https://github.com/cloga/web-agent-hub/pull/145',
+            state: 'closed',
+            draft: false,
+            merged: true,
+            merged_at: mergedAt,
+            merge_commit_sha: MERGE_SHA,
+            head: { sha: rebasedHeadSha },
+            base: { ref: 'main', sha: SHA_B, repo: { full_name: PREMERGE_REPO } },
+          });
+        }
+        return Response.json({});
+      }
+      // Open PR where main moved ahead with overlapping files (stale_review_base)
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/pulls/145') {
+        return Response.json({
+          number: 145,
+          html_url: 'https://github.com/cloga/web-agent-hub/pull/145',
+          state: 'open',
+          draft: false,
+          merged: false,
+          changed_files: 1,
+          head: { sha: SHA_A },
+          base: { ref: 'main', sha: newMainSha, repo: { full_name: PREMERGE_REPO } },
+        });
+      }
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/pulls/145/files') {
+        return Response.json([{ filename: 'api/pr.js', status: 'modified' }]);
+      }
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/git/ref/heads/main') {
+        return Response.json(branchRef(newMainSha, 'main'));
+      }
+      if (parsed.pathname.includes('/compare/')) {
+        return Response.json({
+          status: 'ahead', behind_by: 0, total_commits: 1,
+          commits: [{ sha: newMainSha }],
+          merge_base_commit: { sha: SHA_B },
+          files: [{ filename: 'api/pr.js', status: 'modified' }],
+        });
+      }
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/actions/workflows/ci.yml/runs') {
+        return Response.json({
+          total_count: 1,
+          workflow_runs: [{
+            id: 9001, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: SHA_A,
+            status: 'completed', conclusion: 'success', check_suite_id: 9002,
+            pull_requests: [{ number: 145, head: { sha: SHA_A } }],
+          }],
+        });
+      }
+      if (parsed.pathname === '/repos/cloga/web-agent-hub/check-suites/9002/check-runs') {
+        return Response.json({
+          total_count: PREMERGE_REQUIRED_CHECKS.length,
+          check_runs: PREMERGE_REQUIRED_CHECKS.map((name) => ({
+            name, status: 'completed', conclusion: 'success', head_sha: SHA_A, app: { id: 15368 },
+          })),
+        });
+      }
+      return Response.json({});
+    }
+    if (parsed.origin === 'https://pubsub.example.test') return { ok: true, status: 202 };
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  try {
+    const store = storeModule.getStore();
+    const now = new Date(Date.now() - 60_000).toISOString();
+    await store.createSession({
+      sessionId: 'sm_l3_stale_ext',
+      memberId: 'owner_test',
+      hostId: 'host-a',
+      title: 'Chief',
+      isSuperMaster: true,
+    });
+    await store.upsertHost({
+      ...makeMergeHost('host-a'),
+      displayName: 'Host A',
+      adapterType: 'copilot-cli',
+      status: 'online',
+      lastSeenAt: new Date().toISOString(),
+      capabilities: { unifiedPremerge: true, unifiedPremergeContractVersion: 3 },
+    });
+    await store.upsertHost({
+      ...makeMergeHost('host-b'),
+      displayName: 'Host B',
+      adapterType: 'copilot-cli',
+      status: 'online',
+      lastSeenAt: new Date().toISOString(),
+      capabilities: { sdkAvailable: true, readonlyCapable: true, unifiedPremerge: true, unifiedPremergeContractVersion: 3 },
+      controlPlane: { sdkAvailable: true, readonlyCapable: true, unifiedPremerge: true, unifiedPremergeContractVersion: 3 },
+    });
+    const buildL3Order = (workOrderId) => makeUnifiedOrder({
+      workOrderId,
+      roomId: 'sm_l3_stale_ext',
+      dispatchedBySuperMasterSessionId: 'sm_l3_stale_ext',
+      ownerKind: 'super_master',
+      orchestrationEngine: 'durable_v1',
+      durableShadowMode: false,
+      createdAt: now,
+      updatedAt: now,
+      riskTier: 'L3',
+      verificationPrecheck: {
+        ...passingStage1({ riskTier: 'L3' }),
+        reviewBase: REVIEW_BASE,
+      },
+      verificationStatus: 'escalated',
+      escalationTier: 'needs_human_decision',
+      pendingHumanApproval: true,
+      pendingApproval: true,
+      escalationMeta: { blockerCategory: 'l3_human_approval' },
+      humanDecisionVersion: 0,
+      mergeState: {
+        status: 'awaiting_l3_approval',
+        repo: 'cloga/web-agent-hub',
+        prNumber: 145,
+        prUrl: 'https://github.com/cloga/web-agent-hub/pull/145',
+        headSha: SHA_A,
+        reviewedHeadSha: SHA_A,
+        reviewerVerified: true,
+        riskTier: 'L3',
+      },
+      verificationHistory: [{
+        verdict: 'verified',
+        isolatedVerifier: true,
+        reviewedSha: SHA_A,
+        reviewedBase: REVIEW_BASE,
+        verificationRunId: 'sm_verify_wo_unified_1_r1',
+        evidence: `VERDICT: PASS on ${SHA_A}`,
+        at: now,
+      }],
+    });
+    const cookie = auth.buildSessionCookie(auth.signSessionToken('owner_test'), { secure: false }).split(';')[0];
+
+    // Case A: PR already merged externally on GitHub -> reconciled immediately to merged_externally
+    scenario = 'merged';
+    const savedMerged = await store.createWorkOrder('sm_l3_stale_ext', buildL3Order('wo_l3_stale_merged'));
+    const resMerged = await superMaster.handleSuperMasterWorkOrderDecision({
+      params: { workOrderId: 'wo_l3_stale_merged' },
+      headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : '') },
+      json: async () => ({
+        action: 'approve',
+        roomId: 'sm_l3_stale_ext',
+        idempotencyKey: 'dec_stale_ext_merged_1',
+        expectedUpdatedAt: savedMerged.updatedAt,
+        expectedDecisionVersion: 0,
+        approvedHeadSha: SHA_A,
+      }),
+    }, { log() {}, warn() {}, error() {} });
+
+    assert.equal(resMerged.status, 200);
+    assert.equal(resMerged.jsonBody.mergeDispatch?.dispatched, false);
+    assert.equal(resMerged.jsonBody.mergeDispatch?.reason, 'already_merged');
+    assert.equal(resMerged.jsonBody.mergeDispatch?.reconciledExternalMerge, true);
+    assert.equal(resMerged.jsonBody.workOrder?.verificationStatus, 'merged_externally');
+    assert.equal(resMerged.jsonBody.workOrder?.verificationBaseRetry, null);
+
+    // Case B: PR open with overlapping main drift -> stale_review_base triggers immediate fresh Critic review
+    scenario = 'open_drifted';
+    const savedOpen = await store.createWorkOrder('sm_l3_stale_ext', buildL3Order('wo_l3_stale_open'));
+    const resOpen = await superMaster.handleSuperMasterWorkOrderDecision({
+      params: { workOrderId: 'wo_l3_stale_open' },
+      headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : '') },
+      json: async () => ({
+        action: 'approve',
+        roomId: 'sm_l3_stale_ext',
+        idempotencyKey: 'dec_stale_open_1',
+        expectedUpdatedAt: savedOpen.updatedAt,
+        expectedDecisionVersion: 0,
+        approvedHeadSha: SHA_A,
+      }),
+    }, { log() {}, warn() {}, error() {} });
+
+    assert.equal(resOpen.status, 200);
+    assert.equal(resOpen.jsonBody.mergeDispatch?.dispatched, false);
+    assert.equal(resOpen.jsonBody.mergeDispatch?.reason, 'stale_review_base');
+    assert.equal(resOpen.jsonBody.mergeDispatch?.reverificationTriggered, true);
+    assert.equal(resOpen.jsonBody.workOrder?.verificationStatus, 'verifying');
+  } finally {
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevPubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = prevPubSub;
+  }
+});
+

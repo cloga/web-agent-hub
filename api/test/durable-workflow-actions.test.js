@@ -663,3 +663,55 @@ test('EmitFollowupWake wakes an already wake_pending hook (marked inline by rout
   assert.equal(leasedRes.jsonBody.wakeupTriggered, false);
   assert.equal(leasedWakeCalls, 0);
 });
+
+test('DispatchZeroLlmMerge exposes stale_review_base reason and triggers immediate bounded re-verification (#1419)', async () => {
+  const env = { HUB_DURABLE_BRIDGE_SECRET: SECRET, HUB_PUBLIC_URL: 'https://ai.cloga.cc' };
+  const store = createMemoryStore({
+    roomId: 'room-stale',
+    workOrderId: 'wo-stale',
+    status: 'completed',
+    verificationStatus: 'verified',
+    orchestrationEngine: 'durable_v1',
+    durableShadowMode: false,
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'room-stale',
+    mergeState: { status: 'merge_eligible', repo: 'cloga/web-agent-hub', prNumber: 1376, headSha: 'a'.repeat(40) },
+  });
+  let triggerCalls = 0;
+  const res = await handleDurableWorkflowAction(
+    makeRequest(makeSignedBody({
+      roomId: 'room-stale',
+      workOrderId: 'wo-stale',
+      action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
+      idempotencyKey: 'k-stale-merge-1',
+    })),
+    {
+      store,
+      env,
+      nowMs: NOW_MS,
+      authorizedMergeOwner: async () => ({ memberId: 'owner-1', sessionId: 'room-stale' }),
+      loadMembers: () => [{ memberId: 'owner-1', role: 'owner' }],
+      dispatchHostPrMerge: async () => ({
+        dispatched: false,
+        reason: 'stale_review_base',
+        workOrder: {
+          ...store.getCurrent(),
+          verificationStatus: 'pending_verification',
+          mergeState: null,
+          verificationBaseRetry: { forceFull: true, scopeChanged: false, notBefore: NOW_MS },
+        },
+      }),
+      triggerSuperMasterWorkOrderVerification: async (_s, _r, wo) => {
+        triggerCalls += 1;
+        return { workOrder: { ...wo, verificationStatus: 'verifying', verificationBaseRetry: null } };
+      },
+    },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.jsonBody.dispatched, false);
+  assert.equal(res.jsonBody.reason, 'stale_review_base');
+  assert.equal(res.jsonBody.reverificationTriggered, true);
+  assert.equal(res.jsonBody.verificationStatus, 'verifying');
+  assert.equal(triggerCalls, 1);
+});
+

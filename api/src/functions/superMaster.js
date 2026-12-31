@@ -940,14 +940,9 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       && normalizeFullSha(order.approvedHeadSha)
       && normalizeFullSha(order.approvedHeadSha) === normalizeFullSha(order.headSha)
       && normalizeFullSha(order.mergeState.reviewedHeadSha) === normalizeFullSha(order.headSha)) {
-      mergeDispatch = await dispatchHostPrMerge({
-        store,
-        workOrder: order,
-        nodeMap,
-        member,
-        sendToUser,
-      });
+      mergeDispatch = await dispatchHostPrMerge({ store, workOrder: order, nodeMap, member, sendToUser });
       if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;
+      ({ workOrder: order, mergeDispatch } = await require('../lib/workOrderMergeReconciliation').triggerImmediateStaleBaseReverification({ store, roomId: order.roomId, workOrder: order, mergeDispatch, triggerVerification: require('./workOrders').triggerSuperMasterWorkOrderVerification, logger: context }));
     }
     const projection = await contextualInboxOrder(store, member, nodeMap, session, order, { others: cachedPeerOrders });
     order = { ...order, ...workOrderInboxState(order, Date.now(), projection) };
@@ -959,7 +954,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       jsonBody: {
         ...(decision.error || {}), workOrder: order,
         decision, deduplicated: claim.result.deduplicated === true, syncPending,
-        ...(mergeDispatch ? { mergeDispatch: { dispatched: mergeDispatch.dispatched === true, reason: mergeDispatch.reason || '', requestId: mergeDispatch.requestId || '', hostId: mergeDispatch.hostId || '' } } : {}),
+        ...(mergeDispatch ? { mergeDispatch: require('../lib/workOrderMergeReconciliation').serializeMergeDispatch(mergeDispatch) } : {}),
       },
     };
   } catch (error) {

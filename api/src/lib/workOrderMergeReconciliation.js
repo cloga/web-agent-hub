@@ -5,21 +5,25 @@ const { isDurableManagedWorkOrder } = require('./durableWorkflowBridge');
 const { normalizeRepo } = require('./githubAuth');
 const { createGitHubIssueReader } = require('./githubIssueEvidence');
 const { HOST_ONLINE_TTL_MS } = require('./hostCapacity');
-const { roomSweepSignal } = require('./roomSweepDeadline');
+const { roomSweepRemainingMs, roomSweepSignal, withRoomSweepDeadline } = require('./roomSweepDeadline');
 const { authorizedMergeOwner, confirmedMergePatch, notifyMergeResult, dispatchHostPrMerge,
-  reconcileTier1BranchUpdate, branchSyncFallback } = require('./superMasterVerifier');
+  reconcileTier1BranchUpdate, branchSyncFallback, isUnifiedPremergeOrder } = require('./superMasterVerifier');
 const { appendTarget, executionReceiptId, isActiveAppend } = require('./workOrderAppendLifecycle');
 const {
   boundWorkOrderPr, matchesExecutionReceipt, isTerminalExecutionReceipt, extractWorkOrderDeliveryEvidence,
 } = require('./workOrderDeliveryEvidence');
+const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { TERMINAL_NODE_STATUSES, deliveryAppends } = require('./workOrders');
-const { mergeReconciliationGeneration } = require('./workOrderMergeState');
+const { isExternallyMergedDelivery, mergeReconciliationGeneration } = require('./workOrderMergeState');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
+const { hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
 const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
 const READ_WINDOW_MS = 15 * 60_000;
 const READ_TIMEOUT_MS = 1500;
+const MIN_BASE_RETRY_EXTERNAL_MERGE_BUDGET_MS = 4000;
+const IMMEDIATE_STALE_BASE_REVERIFY_MS = 10_000;
 const MERGED_TURN_GRACE_MS = 5 * 60_000;
 const STALE_EXECUTION_MS = 30 * 60_000;
 
@@ -285,4 +289,147 @@ async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, 
   return saved.result === 'execution_unsettled' ? stall : null;
 }
 
-module.exports = { reconcileMergeReceipt, runningMergeScope, reconcileRunningMergedOrder };
+async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Date.now(), send }) {
+  if (!order || order.status !== 'completed' || order.stoppedAt || order.supersededBy
+    || isExternallyMergedDelivery(order) || !hasPendingVerificationBaseRetry(order)
+    || !isUnifiedPremergeOrder(order)
+    || order.configSnapshot?.executionMode === 'readonly'
+    || order.configSnapshot?.deliveryContract?.state === 'issue_created'
+    || workOrderGitProvider(order).provider === 'ado') {
+    return { reconciled: false, workOrder: order };
+  }
+  const remaining = roomSweepRemainingMs();
+  if (Number.isFinite(remaining) && Math.floor(remaining / 2) < MIN_BASE_RETRY_EXTERNAL_MERGE_BUDGET_MS) {
+    return { reconciled: false, workOrder: order };
+  }
+  const project = order.configSnapshot?.projectRepo || order.projectRepo;
+  const boundRepo = normalizeRepo(project?.repo || project);
+  const candidate = boundWorkOrderPr(order);
+  const prevBase = order.verificationBaseRetry?.previousBase;
+  const prevRepo = normalizeRepo(prevBase?.repo);
+  const prevPr = Number(prevBase?.prNumber);
+  const hasPrev = Boolean(prevRepo && Number.isSafeInteger(prevPr) && prevPr > 0);
+  if (candidate && hasPrev && (candidate.repo !== prevRepo || candidate.prNumber !== prevPr)) {
+    return { reconciled: false, workOrder: order };
+  }
+  const repo = candidate?.repo || prevRepo;
+  const prNumber = candidate?.prNumber || prevPr;
+  if (!repo || (boundRepo && repo !== boundRepo) || !Number.isSafeInteger(prNumber) || prNumber < 1) {
+    return { reconciled: false, workOrder: order };
+  }
+  const expectedBaseRef = String(prevBase?.ref || project?.baseBranch || '').trim();
+  const dispatchedAt = order.createdAt || order.startedAt || '';
+  if (!dispatchedAt) return { reconciled: false, workOrder: order };
+
+  const readTimeoutMs = Number.isFinite(remaining)
+    ? Math.min(READ_TIMEOUT_MS, Math.max(400, Math.floor(remaining / 6)))
+    : READ_TIMEOUT_MS;
+  const signal = roomSweepSignal(AbortSignal.timeout(readTimeoutMs));
+  let receipt;
+  try {
+    receipt = await createGitHubIssueReader(repo, { signal })
+      .readMergeReceipt({ prNumber, headSha: '', dispatchedAt, expectedBaseRef }, nowMs, { allowLegacyBinding: true });
+  } catch (error) {
+    if (roomSweepSignal()?.aborted) throw error;
+    return { reconciled: false, workOrder: order };
+  }
+  roomSweepSignal()?.throwIfAborted();
+  if (!receipt?.mergeCommitSha) return { reconciled: false, workOrder: order };
+
+  const at = new Date(nowMs).toISOString();
+  const expectedGen = mergeReconciliationGeneration(order);
+  const saved = await store.mutateWorkOrder(order.roomId, order.workOrderId, (latest) => {
+    if (!latest || latest.status !== 'completed' || latest.stoppedAt || latest.supersededBy
+      || isExternallyMergedDelivery(latest) || !hasPendingVerificationBaseRetry(latest)
+      || !isDeepStrictEqual(latest.verificationBaseRetry, order.verificationBaseRetry)
+      || mergeReconciliationGeneration(latest) !== expectedGen) {
+      return { abort: true };
+    }
+    const mergeState = {
+      repo, prNumber, headSha: receipt.headSha,
+      ...(expectedBaseRef ? { expectedBaseRef } : {}),
+      prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+      reconciliation: { externalGeneration: expectedGen },
+    };
+    // A GitHub receipt confirms the merge, not a Hub review or human approval.
+    const confirmed = confirmedMergePatch({ ...latest, mergeState, verificationPrecheck: null }, {
+      ...receipt, verifiedAt: at, source: 'github_pull_request',
+    });
+    return {
+      patch: {
+        verificationStatus: 'merged_externally',
+        verificationReworkPending: false, verificationAutoRestartPending: false, verificationAlertPending: false,
+        verificationSerial: null, verificationSerialRework: null, verificationBaseRetry: null, triageState: '',
+        mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus,
+      },
+      result: 'reconciled',
+    };
+  });
+  if (saved?.result === 'reconciled') {
+    if (typeof send === 'function') await notifyMergeResult(saved.workOrder, send);
+    return { reconciled: true, workOrder: saved.workOrder };
+  }
+  return { reconciled: false, workOrder: saved?.workOrder || order };
+}
+
+async function triggerImmediateStaleBaseReverification({
+  store, roomId, workOrder, mergeDispatch, triggerVerification, nowMs = Date.now(), logger,
+}) {
+  if (!mergeDispatch || mergeDispatch.dispatched !== false
+    || !['stale_review_base', 'missing_independent_review_for_base'].includes(mergeDispatch.reason)
+    || !isVerificationBaseRetryDue(workOrder, nowMs) || typeof triggerVerification !== 'function') {
+    return { workOrder, mergeDispatch };
+  }
+  try {
+    const reverify = await withRoomSweepDeadline(Date.now() + IMMEDIATE_STALE_BASE_REVERIFY_MS, () =>
+      triggerVerification(store, roomId, workOrder, { nowMs }));
+    if (reverify?.reconciledExternalMerge && reverify.workOrder) {
+      return {
+        workOrder: reverify.workOrder,
+        mergeDispatch: {
+          ...mergeDispatch,
+          dispatched: false,
+          reason: 'already_merged',
+          reconciledExternalMerge: true,
+          verificationStatus: reverify.workOrder.verificationStatus || 'merged_externally',
+        },
+      };
+    }
+    if (reverify?.workOrder && reverify.workOrder.verificationStatus !== 'pending_verification') {
+      return {
+        workOrder: reverify.workOrder,
+        mergeDispatch: {
+          ...mergeDispatch,
+          reverificationTriggered: true,
+          verificationStatus: reverify.workOrder.verificationStatus || '',
+        },
+      };
+    }
+    return { workOrder: reverify?.workOrder || workOrder, mergeDispatch };
+  } catch (error) {
+    (logger?.warn || console.warn)('[work-orders] Immediate stale_review_base reverification deferred to sweep:', error?.message || error);
+    return { workOrder, mergeDispatch };
+  }
+}
+
+function serializeMergeDispatch(mergeDispatch) {
+  if (!mergeDispatch) return undefined;
+  return {
+    dispatched: mergeDispatch.dispatched === true,
+    reason: mergeDispatch.reason || '',
+    requestId: mergeDispatch.requestId || '',
+    hostId: mergeDispatch.hostId || '',
+    ...(mergeDispatch.reverificationTriggered ? { reverificationTriggered: true } : {}),
+    ...(mergeDispatch.reconciledExternalMerge ? { reconciledExternalMerge: true } : {}),
+    ...(mergeDispatch.verificationStatus ? { verificationStatus: mergeDispatch.verificationStatus } : {}),
+  };
+}
+
+module.exports = {
+  reconcileMergeReceipt,
+  runningMergeScope,
+  reconcileRunningMergedOrder,
+  reconcilePendingBaseRetryExternalMerge,
+  triggerImmediateStaleBaseReverification,
+  serializeMergeDispatch,
+};

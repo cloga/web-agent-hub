@@ -344,11 +344,84 @@
     return false;
   }
 
+  const MERGE_DISPATCH_REASON_FEEDBACK = Object.freeze({
+    already_merged: { tone: 'success', text: '该 PR 已在 GitHub 合并，已自动同步工单状态，无需重复合并' },
+    merge_in_flight: { tone: 'success', text: '该 PR 的合并任务已在执行中，无需重复触发' },
+    review_base_unavailable: { tone: 'warning', text: '暂时无法从 GitHub 确认目标分支基线，已自动排入重试队列，稍后将继续处理' },
+    missing_independent_review_for_base: { tone: 'warning', text: '当前提交缺少对应最新基线的独立审校记录，已自动排入重审队列，审校通过后需重新确认' },
+    missing_independent_review: { tone: 'warning', text: '当前提交缺少独立审校记录，请等待审校完成后再确认合并' },
+    no_capable_merge_host: { tone: 'warning', text: '已批准 L3 合并，但当前暂无在线且具备合并权限的宿主机，宿主机恢复在线后可继续合并' },
+    ci_in_flight: { tone: 'warning', text: '已批准 L3 合并，当前 PR 的 CI 检查仍在运行中，待 CI 通过后将继续合并' },
+    stale_head: { tone: 'warning', text: 'PR 最新提交已变更，原审批 SHA 已失效，请刷新查看最新审校后再批准' },
+    l3_approval_head_mismatch: { tone: 'warning', text: 'PR 最新提交与本次审批 SHA 不一致，请刷新查看最新审校后再批准' },
+    merge_unconfirmed: { tone: 'warning', text: '上次合并结果尚未确认，系统正在核对 GitHub 合并状态，请稍后刷新查看' },
+    merge_owner_unauthorized: { tone: 'error', text: '已批准 L3 合并，但当前会话缺少自动合并授权，请前往原会话处理' },
+    merge_failed: { tone: 'error', text: '已批准 L3 合并，但上次自动合并失败，请前往原会话查看原因' },
+    merge_hosts_exhausted: { tone: 'error', text: '已批准 L3 合并，但可用宿主机合并重试已耗尽，请前往原会话处理' },
+    dispatch_failed: { tone: 'error', text: '已批准 L3 合并，但向宿主机派发合并指令失败，请前往原会话重试' },
+    work_order_stopped: { tone: 'warning', text: '该工单已停止，未触发自动合并' },
+    work_order_superseded: { tone: 'warning', text: '该工单已被后续工单替代，未触发自动合并' },
+    work_order_active: { tone: 'warning', text: '该工单仍在执行中，暂未触发自动合并' },
+    stage1_not_passed: { tone: 'warning', text: '当前交付尚未通过前置检查，暂未触发自动合并' },
+    github_premerge_unverified: { tone: 'warning', text: '尚未确认该 PR 的 GitHub 合入前置检查，请稍后刷新查看' },
+    invalid_pr_ready_evidence: { tone: 'error', text: '工单缺少完整的 PR 合入证据，请前往原会话核对' },
+  });
+
+  function formatMergeDispatchFeedback(mergeDispatch, workOrder, { isL3 = false } = {}) {
+    const md = mergeDispatch && typeof mergeDispatch === 'object' ? mergeDispatch : null;
+    if (md && md.dispatched === true) {
+      return {
+        tone: 'success',
+        text: md.hostId
+          ? `已批准 L3 合并，已自动派发宿主机（${md.hostId}）执行 PR 合并`
+          : '已批准 L3 合并，已自动派发宿主机执行 PR 合并',
+      };
+    }
+    if (workOrder?.mergeState?.status === 'awaiting_ado_completion') {
+      return { tone: 'success', text: '已批准 ADO L3 合并，已自动路由继续完成合并' };
+    }
+    if (md && md.dispatched === false) {
+      const reason = String(md.reason || '').trim().toLowerCase();
+      const verificationStatus = String(md.verificationStatus || workOrder?.verificationStatus || '').trim().toLowerCase();
+      if (reason === 'already_merged' || md.reconciledExternalMerge === true || verificationStatus === 'merged_externally') {
+        return MERGE_DISPATCH_REASON_FEEDBACK.already_merged;
+      }
+      if (reason === 'stale_review_base') {
+        if (md.reverificationTriggered === true || verificationStatus === 'verifying' || verificationStatus === 'preparing') {
+          return {
+            tone: 'warning',
+            text: '目标分支已有新提交，原 L3 审校基线已过期；已自动重新发起基于最新基线的独立审校，审校通过后将重新生成 L3 合并确认',
+          };
+        }
+        if (verificationStatus === 'rejected') {
+          return {
+            tone: 'warning',
+            text: '目标分支已有新提交，原 L3 审校基线已过期；已自动核查最新 PR 状态并转入返工处理',
+          };
+        }
+        return {
+          tone: 'warning',
+          text: '目标分支已有新提交，原 L3 审校基线已过期；已自动排入最新基线重审队列，审校通过后将重新生成 L3 合并确认',
+        };
+      }
+      if (MERGE_DISPATCH_REASON_FEEDBACK[reason]) {
+        return MERGE_DISPATCH_REASON_FEEDBACK[reason];
+      }
+      return {
+        tone: 'error',
+        text: '已批准 L3 合并，但自动合并暂未派发，请前往原会话查看处理',
+      };
+    }
+    if (isL3) return { tone: 'success', text: '已批准 L3 合并（SHA 校验通过）' };
+    return { tone: 'success', text: '已批准放行' };
+  }
+
   root.HumanDecisionsFilters = {
     CATEGORY_LABELS,
     describeWakeChip,
     canRetryDecisionWake,
     hasActionRowJump,
+    formatMergeDispatchFeedback,
     isDecisionStale,
     decisionMatchesFilter,
     isBulkClosable,

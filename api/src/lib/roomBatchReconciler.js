@@ -1030,14 +1030,12 @@ function createRoomBatchReconciler({
       }
     };
     async function reconcileOrder(room, wo, { appendOnly = false } = {}) {
-      if (wo.stoppedAt || wo.verificationStatus === 'stopped' || (wo.orchestrationEngine === 'durable_v1' && wo.durableShadowMode !== true)) return;
-      if (isRetiredWorkOrder(wo)) {
-        await runFollowupReconcile(wo);
-        return;
-      }
-      queuePostMerge(wo);
-      const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs)
-        && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master');
+      if (wo.stoppedAt || wo.verificationStatus === 'stopped') return;
+      const isDurableV1 = wo.orchestrationEngine === 'durable_v1' && wo.durableShadowMode !== true;
+      const baseRetry = !appendOnly && isVerificationBaseRetryDue(wo, nowMs) && (wo.dispatchedBySuperMasterSessionId || wo.ownerKind === 'super_master' || wo.projectId);
+      if (isDurableV1 && !baseRetry) return;
+      if (isRetiredWorkOrder(wo)) { await runFollowupReconcile(wo); return; }
+      if (!isDurableV1) queuePostMerge(wo);
       const failureKey = `${room.sessionId}:${wo.workOrderId || ''}`;
       const woVersion = String(wo.updatedAt || '');
       const priorFailure = failureMap.get(failureKey);
@@ -1689,9 +1687,12 @@ function createRoomBatchReconciler({
           checkDeadline();
           if (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true) {
             regularCursor = checkpoint.afterOrderId = order.workOrderId;
-            if (!order.stoppedAt && order.verificationStatus !== 'stopped' && ['wake_pending', 'enqueued', 'received'].includes(order.followupHook?.status)) {
-              await runFollowupReconcile(order);
-              if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+            if (!order.stoppedAt && order.verificationStatus !== 'stopped') {
+              if (['wake_pending', 'enqueued', 'received'].includes(order.followupHook?.status)) {
+                await runFollowupReconcile(order);
+                if (checkpoint.followups.length >= ROOM_SWEEP_MAX_FOLLOWUPS) await flushCheckpointedFollowups();
+              }
+              if (!allDueIds.has(order.workOrderId) && isVerificationBaseRetryDue(order, nowMs) && (order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master' || order.projectId)) await reconcileOrder(room, order);
             }
             continue;
           }
@@ -1954,21 +1955,19 @@ function createRoomBatchReconciler({
     const requestDeadline = Math.min(deadlineAtMs ?? Infinity, leaseUntil);
     const workDeadline = requestDeadline - ROOM_SWEEP_CHECKPOINT_MS;
     if (Date.now() >= workDeadline) return;
-    const claim = await withRoomSweepDeadline(workDeadline, () =>
-      store.claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly: true }));
+    const claim = await withRoomSweepDeadline(workDeadline, () => store.claimRoomBatchSweep(nowMs, leaseUntil, { baseRetryOnly: true }));
     if (!claim) return;
     const { baseRetries: [ref, ...remaining], ...cursor } = claim.cursor;
-    let settled = false;
+    let settled = false, saved = false;
     try {
-      settled = await withRoomSweepDeadline(workDeadline, () =>
-        dispatchRememberedVerificationBaseRetry(store, ref, nowMs, triggerSuperMasterWorkOrderVerification));
+      settled = await withRoomSweepDeadline(workDeadline, () => dispatchRememberedVerificationBaseRetry(store, ref, nowMs, triggerSuperMasterWorkOrderVerification));
     } finally {
       if (!settled) remaining.push(ref);
       if (remaining.length) cursor.baseRetries = remaining;
-      const saved = await withRoomSweepDeadline(requestDeadline, () =>
-        store.finishRoomBatchSweep(leaseUntil, claim.nextScanAt, cursor));
+      saved = await withRoomSweepDeadline(requestDeadline, () => store.finishRoomBatchSweep(leaseUntil, claim.nextScanAt, cursor));
       if (!saved) throw new Error('Verification base retry lost its sweep lease before saving.');
     }
+    return { verificationBaseRetryPending: saved && remaining.length > 0 };
   }
 
   return {

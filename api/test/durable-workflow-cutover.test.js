@@ -674,3 +674,155 @@ test('roomBatchReconciler flushes wake_pending follow-up hooks on durable_v1 ord
   assert.deepEqual(lifecycleReconciled, []);
   assert.deepEqual(flushedIds, ['wo-001-durable-wake']);
 });
+
+test('roomBatchReconciler and dueWorkOrderSweep execute verificationBaseRetry on durable_v1 orders without leaking regular lifecycle sweeps (#1419)', async () => {
+  const { createRoomBatchReconciler } = require('../src/lib/roomBatchReconciler');
+  const { collectDuePriorityCandidates } = require('../src/lib/dueWorkOrderSweep/reconcile');
+  const nowMs = Date.now();
+  const room = { sessionId: 'room-durable-base-retry', kind: 'room', memberId: 'owner-1', isSuperMaster: true };
+  const orders = [
+    {
+      workOrderId: 'wo-001-durable-base-retry',
+      roomId: room.sessionId,
+      orchestrationEngine: 'durable_v1',
+      durableShadowMode: false,
+      ownerKind: 'super_master',
+      dispatchedBySuperMasterSessionId: room.sessionId,
+      status: 'completed',
+      verificationStatus: 'pending_verification',
+      verificationBaseRetry: {
+        forceFull: true,
+        scopeChanged: false,
+        notBefore: nowMs - 60_000,
+        previousBase: { repo: 'cloga/web-agent-hub', prNumber: 1376, ref: 'main', sha: 'a'.repeat(40), mergeBaseSha: 'a'.repeat(40) },
+      },
+      escalationMeta: { blockerCategory: 'l3_human_approval' },
+      createdAt: new Date(nowMs - 3600_000).toISOString(),
+      updatedAt: new Date(nowMs - 60_000).toISOString(),
+      nodes: { 'host-1': { status: 'completed', completedAt: new Date(nowMs - 300_000).toISOString() } },
+    },
+    {
+      workOrderId: 'wo-002-durable-running',
+      roomId: room.sessionId,
+      orchestrationEngine: 'durable_v1',
+      durableShadowMode: false,
+      ownerKind: 'super_master',
+      dispatchedBySuperMasterSessionId: room.sessionId,
+      status: 'running',
+      verificationStatus: '',
+      createdAt: new Date(nowMs - 120_000).toISOString(),
+      updatedAt: new Date(nowMs - 120_000).toISOString(),
+      nodes: { 'host-1': { status: 'running', startedAt: new Date(nowMs - 120_000).toISOString() } },
+    },
+  ];
+  const orderMap = new Map(orders.map((o) => [o.workOrderId, o]));
+  const store = {
+    async listSessions() { return [room]; },
+    async listSessionsForMember() { return [room]; },
+    async listHosts() { return []; },
+    async listAgentNodes() { return []; },
+    async listWorkOrders() { return orders; },
+    async listWorkOrdersPage() { return { orders, hasMore: false, lastId: 'wo-002-durable-running' }; },
+    async getWorkOrder(_roomId, wid) { return orderMap.get(wid) || null; },
+    async getSession() { return room; },
+    async updateSession() { return room; },
+    async mutateSession() { return { session: room, result: null }; },
+  };
+
+  // 1. Discovery includes durable_v1 verificationBaseRetry as due while still excluding durable_v1 running orders
+  const discovery = await collectDuePriorityCandidates({
+    store,
+    room,
+    nowMs,
+    hostMap: new Map(),
+    isHostOnline: () => true,
+  });
+  assert.deepEqual(discovery.dueCandidates.map((item) => item.order.workOrderId), ['wo-001-durable-base-retry']);
+
+  // 2. Reconciler triggers verification only for the baseRetry order, never liveness for durable_v1 running
+  const livenessCalls = [];
+  const baseRetryTriggers = [];
+  const reconciler = createRoomBatchReconciler({
+    getStore: () => store,
+    loadNodeAndHostMaps: async () => ({ hostMap: new Map(), nodeMap: new Map() }),
+    reconcileWorkOrderLiveness: async (_store, _roomId, wo) => {
+      livenessCalls.push(wo.workOrderId);
+      return wo;
+    },
+    reconcileWorkOrderTimeout: async (_store, _roomId, wo) => wo,
+    triggerSuperMasterWorkOrderVerification: async (_store, _roomId, wo) => {
+      baseRetryTriggers.push(wo.workOrderId);
+      return { workOrder: { ...wo, verificationStatus: 'verifying', verificationBaseRetry: null } };
+    },
+    detectMissedFollowups: async () => ({ scanned: 0, redelivered: 0, exhausted: 0 }),
+  });
+
+  await reconciler.reconcileAllExpiredRoomBatches(store, nowMs, { allowEmptyCursor: true });
+  assert.deepEqual(baseRetryTriggers, ['wo-001-durable-base-retry']);
+  assert.deepEqual(livenessCalls, []);
+});
+
+test('runRoomBatchSweepTick baseRetryOnly returns verificationBaseRetryPending until all queued retries drain (#1419)', async () => {
+  const { createRoomBatchReconciler } = require('../src/lib/roomBatchReconciler');
+  const { workOrderGeneration } = require('../src/lib/dueWorkOrderSweep/classify');
+  const nowMs = Date.now();
+  const makeRetryOrder = (id) => ({
+    workOrderId: id,
+    roomId: 'room-drain',
+    orchestrationEngine: 'durable_v1',
+    durableShadowMode: false,
+    ownerKind: 'super_master',
+    dispatchedBySuperMasterSessionId: 'room-drain',
+    status: 'completed',
+    verificationStatus: 'pending_verification',
+    verificationBaseRetry: { forceFull: true, notBefore: nowMs - 1000 },
+    nodes: { 'host-1': { status: 'completed' } },
+  });
+  const o1 = makeRetryOrder('wo-r1');
+  const o2 = makeRetryOrder('wo-r2');
+  const orderMap = new Map([
+    ['wo-r1', o1],
+    ['wo-r2', o2],
+  ]);
+  let cursor = {
+    baseRetries: [
+      { roomId: 'room-drain', workOrderId: 'wo-r1', generation: workOrderGeneration(o1).key, notBefore: nowMs - 1000 },
+      { roomId: 'room-drain', workOrderId: 'wo-r2', generation: workOrderGeneration(o2).key, notBefore: nowMs - 1000 },
+    ],
+  };
+  const store = {
+    async claimRoomBatchSweep() {
+      return cursor.baseRetries?.length ? { cursor: structuredClone(cursor), nextScanAt: nowMs + 60_000 } : false;
+    },
+    async finishRoomBatchSweep(_leaseUntil, _nextScanAt, nextCursor) {
+      cursor = nextCursor || {};
+      return true;
+    },
+    async getWorkOrder(_roomId, id) { return orderMap.get(id) || null; },
+  };
+  const processed = [];
+  const reconciler = createRoomBatchReconciler({
+    getStore: () => store,
+    triggerSuperMasterWorkOrderVerification: async (_store, _roomId, wo) => {
+      processed.push(wo.workOrderId);
+      const settled = { ...wo, verificationStatus: 'verifying', verificationBaseRetry: null };
+      orderMap.set(wo.workOrderId, settled);
+      return { workOrder: settled };
+    },
+  });
+
+  const first = await reconciler.runRoomBatchSweepTick(store, nowMs, {
+    deadlineAtMs: nowMs + 15_000,
+    baseRetryOnly: true,
+  });
+  assert.deepEqual(first, { verificationBaseRetryPending: true });
+  assert.deepEqual(processed, ['wo-r1']);
+
+  const second = await reconciler.runRoomBatchSweepTick(store, nowMs + 1000, {
+    deadlineAtMs: nowMs + 16_000,
+    baseRetryOnly: true,
+  });
+  assert.deepEqual(second, { verificationBaseRetryPending: false });
+  assert.deepEqual(processed, ['wo-r1', 'wo-r2']);
+});
+
