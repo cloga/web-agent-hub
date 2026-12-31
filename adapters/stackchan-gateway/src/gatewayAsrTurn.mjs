@@ -14,6 +14,7 @@ import { createThinkingProgressTracker } from './thinkingProgress.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
+import { getPendingFoodChoice, clearPendingFoodChoice } from './miniGames.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -547,7 +548,7 @@ export function createGatewayAsrTurnHandler({
         sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
         homeworkActive: Boolean(homework?.isActive?.()),
         werewolfActive: Boolean(werewolf?.isActive?.()),
-        pendingPowerOffActive, pendingRebootActive,
+        pendingPowerOffActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
       }));
       if (device.pendingPowerOff && !(layer1Cmd.matched && layer1Cmd.type === 'power' && (layer1Cmd.action === 'power_off_confirm' || layer1Cmd.action === 'power_off_cancel'))) {
         device.pendingPowerOff = null;
@@ -595,6 +596,7 @@ export function createGatewayAsrTurnHandler({
         ),
       );
       if (werewolf.isActive() && !isPreemptingLayer1 && (werewolf.getState().isHumanTurn || /^(?:请|帮我)?(?:退出|结束|停止|关闭|不玩|别玩)\s*(?:狼人杀|游戏|播报)/i.test(transcript))) {
+        clearPendingFoodChoice(device);
         device.pendingPowerOff = null; resetIfOwner();
         const wwRes = await werewolf.handleVoiceInput(transcript);
         logTrace('werewolf_turn', 'werewolf_active');
@@ -603,6 +605,7 @@ export function createGatewayAsrTurnHandler({
       }
 
       if (layer1Cmd.matched) {
+        clearPendingFoodChoice(device);
         resetIfOwner();
         ambientGate?.clearPendingDefer?.(device.id);
         if (layer1Cmd.type === 'power' && layer1Cmd.action === 'sleep') abortDeviceAsr(device);
@@ -641,6 +644,7 @@ export function createGatewayAsrTurnHandler({
         }
       }
 
+      clearPendingFoodChoice(device);
       const resolved = await resolveTargetSession();
       if (!resolved.ok) {
         resetIfOwner();

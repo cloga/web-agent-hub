@@ -62,6 +62,18 @@ Say `你休息`, `去休息吧`, `先休息`, `休眠`, or `退下` as a standal
 
 The gateway finishes the farewell, turns off the status LED, resets the head, and closes the audio connection without requesting another listen cycle. Say the device's wake word to start a new conversation and restore the screen brightness if it was turned off.
 
+## Feeding and playful voice interactions
+
+Say `吃点东西`, `吃点饭`, `我饿了`, `饿了`, `吃饭`, `吃饭啦`, or `喂你吃饭` to open the five-food picker. For 20 seconds, say `辣条`, `面包`, `蛋糕`, `辣椒`, or `苦瓜` (also `给你吃苦瓜`), or tap a large on-device card. `取消`, `不吃了`, `算了`, timeout, or unrelated conversation clears the voice choice. Direct commands such as `喂你吃辣条`, `吃面包`, and `变小面包` skip the picker. The first three foods end in smiles/hearts/blush; chili and bitter melon end in a playful grimace/sweat, with matching short speech.
+
+Other exact short commands: `喝点水 / 喝水 / 喝口水 / 我渴了 / 渴了`, `打个盹 / 假装睡觉 / 眯一会儿`, and `变个魔术 / 变魔术 / 变身 / 变魔法`. Pretend napping never sleeps or powers off hardware. `我们先吃饭` still enters passive listening; `晚安 / 去睡觉 / 休眠 / 退下 / 息屏` retain their power behavior. Normal questions such as `今天晚饭吃什么` go to the agent.
+
+`miniGames.mjs` reuses the photo-pose playback generation and all its interruption/music/disconnect boundaries, including deferred firmware standby/listen rearm. Performances hold for about 5.6 seconds after the cue; expiry restores only the face, not LED or gaze. Canceling the picker restores idle/listening feedback and resumes continuous `auto`/`realtime` listening. Touch selection owns a fresh turn before aborting the guide, closes only the guide's audio epoch with `tts:stop`, and ignores stale continuous listen acknowledgments while the reaction is queued. The old guide's completion cannot drain the touch turn or close newer audio. The gateway release automatically includes both modules, with no semver bump. Layer-1 interactions are gateway-local and identical regardless of the bound DSH or Copilot compute adapter; neither runner needs a new seam.
+
+Food-choice parsing is read-only. Choice state is cleared only by an accepted command/conversation after voiceprint and applicable passive/ambient filters, an explicit touch/interrupt, timeout, or disconnect. Voiceprint-rejected speech and ambient `DROP`/`DEFER`/passive filtering leave the choice available for the next authorized voice or touch.
+
+The unified `patch-firmware-emotions.mjs` advertises the nine `game_*` emotions via MCP and uses only LVGL geometry/native decorators, with shared cleanup on transitions and destruction. Menu cards consume touch events instead of toggling chat. A `notifications/stackchan/mini_game` MCP notification accompanies immediate local selection/cancel so the gateway cancels its menu generation and speaks the selected reaction. Without a gateway, local touch animations still finish automatically. Known older firmware receives `happy`/`sad`/`curious`, a screen bubble, and companion subtitles instead of unsupported overlays; screen touch selection requires the new firmware. Unknown capability sets optimistically try the new emotions. Apply the V3 patch to pristine upstream sources (older applied patch versions fail explicitly); a second V3 run changes nothing. No firmware workflow or live host files are changed.
+
 ## Configuration (Environment Variables)
 
 | Variable | Default | Description |

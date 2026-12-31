@@ -12,7 +12,8 @@ import { createCameraStreamHub } from './cameraStream.mjs';
 import { createSilentCamera } from './silentCamera.mjs';
 import { createVisionWatch } from './visionWatch.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
-import { cancelPhotoPose, consumePhotoPoseListenRearm } from './photoPose.mjs';
+import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
+import { clearPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
@@ -401,6 +402,7 @@ export function createGatewayDeviceSession({
   });
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
+    clearPendingFoodChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
@@ -515,7 +517,7 @@ export function createGatewayDeviceSession({
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (device.replyPlayback || device.continuationWatch) return;
+        if (device.replyPlayback || device.continuationWatch || hasPendingPhotoPose(device)) return;
       }
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && device.mode === mode) return;
@@ -538,6 +540,14 @@ export function createGatewayDeviceSession({
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
     } else if (msg.type === 'mcp' && msg.payload) {
+      if (!isDraining() && handleMiniGameNotification(device, msg.payload, {
+        speakToDevice: audioRuntime.speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger,
+        resumeAutoListening: audioRuntime.uplink.resumeAutoListening,
+        onTouchStart: () => { stopDeviceVad(device); abortDeviceAsr(device); resetContinuationState(device); acquireDialogFocus(device); },
+        onTouchFinish: () => {
+          if (!device.listening) { releaseDialogFocus(device, 'mini_game'); relayHandoff.schedulePostTurn('mini_game'); }
+        },
+      })) return;
       const handled = hardwareCtrl.handleMcpResponse?.(device, msg.payload);
       if (!handled) { const mcpErr = formatUnhandledMcpError(msg.payload); if (mcpErr) logger.warn?.(`[stackchan-gateway] device MCP error (${device.id}): ${mcpErr}`); }
       const result = msg.payload.result;
@@ -640,6 +650,7 @@ export function createGatewayDeviceSession({
       );
     });
     conn.on('close', (ev = {}) => {
+      clearPendingFoodChoice(device);
       cancelPhotoPose(device);
       visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;

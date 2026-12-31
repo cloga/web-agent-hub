@@ -2,8 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { MINI_GAME_EMOTIONS, MINI_GAME_HELPERS, APPLY_MINI_GAME_IMPL } from './firmware-mini-games.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V3_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -89,11 +90,22 @@ void PoseSparkle(lv_obj_t* parent, int x, int y, int size, uint32_t color)
     PoseShape(parent, x, y, size / 2, size / 2, 2, color, 450);
 }
 
+${MINI_GAME_HELPERS}
+
 }  // namespace
 
 void StackChanAvatarDisplay::StopCustomEmotionVisuals()
 {
     auto& stackchan = GetStackChan();
+    if (game_timer_) {
+        lv_timer_delete(game_timer_);
+        game_timer_ = nullptr;
+    }
+    if (game_modifier_id_ >= 0) {
+        stackchan.removeModifier(game_modifier_id_);
+        game_modifier_id_ = -1;
+    }
+    custom_emotion_.clear();
     if (thinking_modifier_id_ >= 0) {
         stackchan.removeModifier(thinking_modifier_id_);
         thinking_modifier_id_ = -1;
@@ -234,6 +246,8 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
     return false;
 }
 
+${APPLY_MINI_GAME_IMPL}
+
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
 
 const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 || thinking_modifier_id_ < 0) {
@@ -264,6 +278,8 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 |
         avatar.rightEye().setWeight(100);
         avatar.leftEye().setPosition({0, -18});
         avatar.rightEye().setPosition({0, -18});
+    } else if (ApplyMiniGame(emotion)) {
+        return;
     } else if (ApplyPhotoPose(emotion)) {
         return;
     } else if (strcmp(emotion, "neutral") == 0) {`;
@@ -272,7 +288,7 @@ const MCP_INIT_CAPABILITIES_RAW =
   '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"';
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
-    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
+    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`), ...MINI_GAME_EMOTIONS,
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -290,7 +306,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || text.includes('STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED')) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -315,13 +331,21 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}lv_obj_t* custom_overlay_           = nullptr;\n`
       + `${indent}std::vector<int> custom_decorator_ids_;\n`
       + `${indent}bool photo_owns_modify_lock_        = false;\n`
+      + `${indent}int game_modifier_id_              = -1;\n`
+      + `${indent}lv_timer_t* game_timer_            = nullptr;\n`
+      + `${indent}std::string custom_emotion_;\n`
       + `${indent}void StopCustomEmotionVisuals();\n`
+      + `${indent}bool ApplyMiniGame(const char* emotion);\n`
       + `${indent}bool ApplyPhotoPose(const char* emotion);`,
     'blink_modifier_id_ in stackchan_display.h',
   );
+  let withIncludes = replaceOnce(patched, '#pragma once', '#pragma once\n#include <vector>', 'pragma in stackchan_display.h');
+  if (!withIncludes.includes('#include <string>')) {
+    withIncludes = replaceOnce(withIncludes, '#include <memory>', '#include <memory>\n#include <string>', 'memory include in stackchan_display.h');
+  }
   return {
     changed: true,
-    source: replaceOnce(patched, '#pragma once', '#pragma once\n#include <vector>', 'pragma in stackchan_display.h'),
+    source: withIncludes,
   };
 }
 
@@ -348,6 +372,9 @@ export function patchEmotionsDisplaySource(source) {
       + `${indent}}`,
     '~StackChanAvatarDisplay() resetAvatar() cleanup in stackchan_display.cc',
   );
+  patched = replaceOnce(patched, '#include "stackchan_display.h"', '#include "stackchan_display.h"\n#include <application.h>', 'display include');
+  patched = replaceOnce(patched, 'auto lvgl_theme = static_cast<LvglTheme*>(theme);',
+    'current_theme_ = theme;\n    auto lvgl_theme = static_cast<LvglTheme*>(theme);', 'SetTheme current font');
 
   patched = replaceOnce(
     patched,
@@ -359,7 +386,7 @@ export function patchEmotionsDisplaySource(source) {
   patched = replaceOnce(
     patched,
     /^[ \t]*if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"neutral"\s*\)\s*==\s*0\s*\)\s*\{/m,
-    () => SET_EMOTION_OPEN_REPLACEMENT,
+    () => `    if (custom_overlay_ && custom_emotion_ == emotion) return;\n${SET_EMOTION_OPEN_REPLACEMENT}`,
     'SetEmotion() neutral dispatch start in stackchan_display.cc',
   );
 
