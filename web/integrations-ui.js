@@ -16,6 +16,8 @@
     || (typeof require === 'function' ? require('./integrations-media-card.js') : null);
   const bilibiliCardApi = (root && root.IntegrationsBilibiliCard)
     || (typeof require === 'function' ? require('./integrations-bilibili-card.js') : null);
+  const smartHomeCardApi = (root && root.IntegrationsSmartHomeCard)
+    || (typeof require === 'function' ? require('./integrations-smart-home-card.js') : null);
 
   function selectTargetDevice(devices) {
     const list = Array.isArray(devices) ? devices : [];
@@ -51,14 +53,9 @@
 
   const makeEl = mediaCardApi.makeEl;
   const makeSvg = mediaCardApi.makeSvg;
-
-  function formatSmartHomeState(state) {
-    const s = String(state || '').trim().toLowerCase();
-    if (s === 'on') return { text: '已开启', cls: 'is-on', isOn: true, unavailable: false };
-    if (s === 'off') return { text: '已关闭', cls: '', isOn: false, unavailable: false };
-    if (!s || s === 'unavailable' || s === 'unknown') return { text: '不可用', cls: 'is-unavailable', isOn: false, unavailable: true };
-    return { text: state, cls: '', isOn: false, unavailable: false };
-  }
+  const formatSmartHomeState = smartHomeCardApi.formatSmartHomeState;
+  const resolveSmartHomeAction = smartHomeCardApi.resolveSmartHomeAction;
+  const cleanSmartHomeName = smartHomeCardApi.cleanDisplayName;
 
   function createIntegrationsController(opts = {}) {
     const doc = opts.doc || (typeof document !== 'undefined' ? document : null);
@@ -73,7 +70,7 @@
 
     const state = {
       open: false, loading: false, devices: [], targetDevice: null, rpcUnsupported: false, feedback: null,
-      smartHome: { configured: false, enabled: false, devices: [], pendingEntityIds: new Set() },
+      smartHome: { configured: false, enabled: false, devices: [], pendingEntityIds: new Set(), filter: 'all', query: '', showOffline: false },
       netease: { enabled: false, loggedIn: false, nickname: '', isVip: false, expiresHint: '', busy: false },
       ytdlp: { enabled: false, available: true },
       qr: { active: false, key: '', qrimg: '', status: '', message: '' },
@@ -292,7 +289,7 @@
         }
       };
       const shListTask = eagerSmartHome
-        ? sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 60 }, signal).then((r) => { applyListRes(r); return r; })
+        ? sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 100 }, signal).then((r) => { applyListRes(r); return r; })
         : null;
       const shStatusTask = sendConnectorRpc('smart_home_status', {}, signal).then(async (shStatus) => {
         if (signal?.aborted) return shStatus;
@@ -302,7 +299,7 @@
           if (!state.smartHome.configured || !state.smartHome.enabled) {
             state.smartHome.devices = [];
           } else if (!shListTask) {
-            applyListRes(await sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 60 }, signal));
+            applyListRes(await sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 100 }, signal));
           }
           render();
         }
@@ -340,17 +337,20 @@
 
     async function toggleSmartHomeDevice(dev) {
       if (!dev?.entityId || state.smartHome.pendingEntityIds.has(dev.entityId)) return;
-      const st = formatSmartHomeState(dev.state);
+      const st = formatSmartHomeState(dev.state, dev);
       if (st.unavailable || dev.protected) return;
-      const action = st.isOn ? 'turn_off' : 'turn_on';
+      const actionSpec = resolveSmartHomeAction(dev, st);
+      if (!actionSpec) return;
       state.smartHome.pendingEntityIds.add(dev.entityId);
       setFeedback('info', '');
       render();
-      const res = await sendConnectorRpc('smart_home_control', { entityId: dev.entityId, action });
+      const res = await sendConnectorRpc('smart_home_control', { entityId: dev.entityId, action: actionSpec.action });
       state.smartHome.pendingEntityIds.delete(dev.entityId);
+      const label = cleanSmartHomeName(dev.name, dev.entityId) || dev.entityId;
       if (res.ok) {
-        dev.state = st.isOn ? 'off' : 'on';
-        setFeedback('ok', `${st.isOn ? '已关闭' : '已开启'}「${dev.name || dev.entityId}」`);
+        if (actionSpec.nextState !== null) dev.state = actionSpec.nextState;
+        else if (actionSpec.action === 'press') dev.state = new Date().toISOString();
+        setFeedback('ok', `${actionSpec.successVerb}「${label}」`);
       } else {
         setFeedback('error', `控制失败：${res.error || '未知错误'}`);
       }
@@ -478,82 +478,16 @@
     }
 
     function renderSmartHomeCard() {
-      const card = makeEl(doc, 'section', 'integration-card');
-      card.setAttribute('data-connector', 'smart-home');
-
-      const head = makeEl(doc, 'div', 'integration-card-head');
-      const titleGroup = makeEl(doc, 'div', 'integration-card-title-group');
-      titleGroup.append(
-        makeSvg(doc, ['M3 10.5 12 3l9 7.5', 'M5 9.5V20h14V9.5', 'M9 20v-6h6v6'], 'integration-card-icon'),
-        makeEl(doc, 'h3', 'integration-card-title', '小米家居（Home Assistant）'),
-      );
-
-      const meta = makeEl(doc, 'div', 'integration-card-meta');
-      let badgeText = '离线';
-      let badgeCls = 'is-offline';
-      if (state.targetDevice?.online) {
-        if (state.smartHome.configured && state.smartHome.enabled) {
-          badgeText = '已连接';
-          badgeCls = 'is-online';
-        } else if (state.smartHome.configured) {
-          badgeText = '未启用';
-          badgeCls = 'is-attention';
-        } else {
-          badgeText = '未配置';
-          badgeCls = '';
-        }
-      }
-      meta.appendChild(makeEl(doc, 'span', `integration-badge ${badgeCls}`.trim(), badgeText));
-      if (state.targetDevice?.online && state.smartHome.configured && state.smartHome.enabled) {
-        meta.appendChild(makeEl(doc, 'span', 'integration-badge', `${state.smartHome.devices.length} 台设备`));
-      }
-      head.append(titleGroup, meta);
-      card.appendChild(head);
-
-      if (!state.targetDevice?.online) {
-        card.appendChild(makeEl(doc, 'p', 'integration-empty', '暂无在线家庭网关设备，请确认网关在线后点击右上角刷新。'));
-        return card;
-      }
-      if (state.rpcUnsupported) {
-        card.appendChild(makeEl(doc, 'p', 'integration-empty', '当前网关版本暂不支持集成控制接口，升级网关后即可管理小米家居设备。'));
-        return card;
-      }
-      if (!state.smartHome.configured || !state.smartHome.enabled) {
-        card.appendChild(makeEl(doc, 'p', 'integration-empty', '尚未配置或启用 Home Assistant 集成。'));
-        return card;
-      }
-      if (state.smartHome.devices.length === 0) {
-        card.appendChild(makeEl(doc, 'p', 'integration-empty', state.loading ? '正在加载设备列表…' : '暂未发现可控制的家居设备。'));
-        return card;
-      }
-
-      const list = makeEl(doc, 'div', 'integration-device-list');
-      for (const dev of state.smartHome.devices) {
-        const row = makeEl(doc, 'div', 'integration-device-row');
-        row.setAttribute('data-entity-id', String(dev.entityId || ''));
-        const info = makeEl(doc, 'div', 'integration-device-info');
-        info.append(
-          makeEl(doc, 'span', 'integration-device-name', dev.name || dev.entityId),
-          makeEl(doc, 'span', 'integration-device-sub', [dev.domain, dev.entityId].filter(Boolean).join(' · ')),
-        );
-
-        const st = formatSmartHomeState(dev.state);
-        const controls = makeEl(doc, 'div', 'integration-device-controls');
-        controls.appendChild(makeEl(doc, 'span', `integration-state-pill ${st.cls}`.trim(), st.text));
-
-        const inFlight = state.smartHome.pendingEntityIds.has(dev.entityId);
-        const toggleBtn = makeEl(doc, 'button', `integration-btn${st.isOn ? '' : ' is-primary'}`, inFlight ? '处理中…' : (st.isOn ? '关' : '开'));
-        toggleBtn.type = 'button';
-        toggleBtn.disabled = inFlight || st.unavailable || Boolean(dev.protected);
-        toggleBtn.setAttribute('aria-label', `${st.isOn ? '关闭' : '开启'} ${dev.name || dev.entityId}`);
-        toggleBtn.addEventListener('click', () => { void toggleSmartHomeDevice(dev); });
-        controls.appendChild(toggleBtn);
-
-        row.append(info, controls);
-        list.appendChild(row);
-      }
-      card.appendChild(list);
-      return card;
+      return smartHomeCardApi.renderSmartHomeCard({
+        doc,
+        makeEl,
+        makeSvg,
+        targetDevice: state.targetDevice,
+        rpcUnsupported: state.rpcUnsupported,
+        loading: state.loading,
+        smartHome: state.smartHome,
+        onControlDevice: toggleSmartHomeDevice,
+      });
     }
 
     function renderNeteaseCard() {
@@ -713,6 +647,7 @@
       const fromShell = Boolean(closeOpts?.fromShell);
       if (!state.open && qrTimer === null) { if (!fromShell) shell?.closeToChat?.('integrations'); return; }
       state.open = false;
+      state.smartHome.query = '';
       clearQrState();
       if (bilibiliCtrl) bilibiliCtrl.clearQrState();
       if (activeAbort) { activeAbort.abort(); activeAbort = null; }
