@@ -16,7 +16,7 @@ const text = (s, limit) => typeof s === 'string' && s.length <= limit && !/[\x00
 
 function parseTimestamp(value) {
   if (Number.isSafeInteger(value)) return Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : '';
-  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)) return '';
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return '';
   const ms = Date.parse(value);
   return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : '';
 }
