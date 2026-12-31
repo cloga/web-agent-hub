@@ -643,6 +643,7 @@ function sanitizeConnectorResultFields(action, inner) {
       ...(inner.title ? { title: cleanText(inner.title, 160) } : {}),
       ...(ALLOWED_TV_APPS.has(app) ? { app } : {}),
       ...(typeof inner.searchSupported === 'boolean' ? { searchSupported: inner.searchSupported } : {}),
+      ...(inner.doNotRetryOtherApps === true ? { doNotRetryOtherApps: true } : {}),
       ...(typeof inner.manualStepHint === 'string' ? { manualStepHint: cleanText(inner.manualStepHint, 240) } : {}),
       ...(inner.fallbackFrom ? { fallbackFrom: cleanText(inner.fallbackFrom, 240) } : {}),
       ...(inner.hint ? { hint: cleanText(inner.hint, 240) } : {}),

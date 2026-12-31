@@ -17,6 +17,14 @@ const privateLookup = async () => [{ address: '127.0.0.1', family: 4 }];
 const dlna = { entityId: 'media_player.xiaomi_tv_dlna', name: '小米电视 DLNA', state: 'idle' };
 const adb = { entityId: 'media_player.android_tv_living', name: '客厅 Android TV', state: 'idle' };
 const miot = { entityId: 'media_player.xiaomi_cn_mitv_living', name: '客厅小米电视', state: 'idle' };
+const xiaomiVoiceSearch = 'am startservice -n com.xiaomi.voicecontrol/.VoiceControlService -a com.xiaomi.mitv.voice.EXTERNAL_TEXT_STOP --es query';
+const xiaomiGlobalSearch = 'am start -a android.search.action.GLOBAL_SEARCH --es query';
+const xiaomiHome = 'am start -n com.mitv.tvhome/.MainActivity';
+const xiaomiLegacyHome = 'monkey -p com.mitv.video -c android.intent.category.LAUNCHER 1';
+
+function adbCommands(ha) {
+  return ha.serviceCalls.map(({ data }) => data.command.split('; printf ')[0]);
+}
 
 function adbOutput(command, output = 'Starting: Intent {}', exitCode = 0) {
   const receipt = /wah-tv:[a-f0-9-]+:/.exec(command)?.[0];
@@ -56,6 +64,9 @@ test('Both tool schemas advertise the native application catalog', () => {
   const hub = buildGlobalConnectorTools({}, { sessionId: 's_tv' }).find(({ name }) => name === 'tv_play_video');
   assert.deepEqual(mcp.inputSchema.properties.app.enum, Object.keys(TV_APP_CATALOG));
   assert.deepEqual(hub.parameters.properties.app.enum, Object.keys(TV_APP_CATALOG));
+  for (const tool of [mcp, hub]) {
+    assert.match(tool.description, /Xiaomi.*manualStepHint.*other apps/);
+  }
 });
 
 test('ytdlpMedia.resolveVideo uses DLNA-friendly mp4 format, -- separator, and SSRF validation', async () => {
@@ -150,8 +161,9 @@ test('HA capability discovery finds a renamed ADB TV and an unnamed PLAY_MEDIA r
   ]);
 });
 
-test('Legacy HA confirms repeated launches even when the second call returns no changed states', async () => {
+test('Legacy HA reads back unreported state changes and retries a stale receipt once', async () => {
   const requests = [];
+  const commands = [];
   let launches = 0;
   let published;
   const homeAssistant = createHomeAssistantClient({
@@ -168,7 +180,9 @@ test('Legacy HA confirms repeated launches even when the second call returns no 
       if (search) return { ok: false, status: 400, text: async () => JSON.stringify({
         message: 'Service does not support responses. Remove return_response from request.',
       }) };
-      const output = adbOutput(JSON.parse(init.body).command, 'Events injected: 1');
+      const { command } = JSON.parse(init.body);
+      commands.push(command);
+      const output = adbOutput(command, 'Events injected: 1');
       if (++launches === 3) return { ok: true, text: async () => '[]' }; // Action skipped; previous result remains.
       published = { entity_id: adb.entityId, state: 'idle', attributes: { adb_response: output } };
       return { ok: true, text: async () => JSON.stringify(launches === 1 ? [published] : []) };
@@ -180,15 +194,15 @@ test('Legacy HA confirms repeated launches even when the second call returns no 
     assert.equal(res.route, 'adb');
     assert.equal(res.searchSupported, false);
   }
-  const skipped = await router.playVideo({ app: 'mango' });
-  assert.equal(skipped.ok, false);
-  assert.match(skipped.error, /ADB 执行结果/);
+  const recovered = await router.playVideo({ app: 'mango' });
+  assert.equal(recovered.route, 'adb');
+  assert.equal(recovered.searchSupported, false);
+  assert.notEqual(commands[2], commands[3], 'retry must use a fresh receipt');
   const action = '/api/services/androidtv/adb_command';
-  const discoveryAndLaunch = ['/api/states', `${action}?return_response`, action];
   assert.deepEqual(requests, [
-    ...discoveryAndLaunch,
-    ...discoveryAndLaunch, `/api/states/${adb.entityId}`,
-    ...discoveryAndLaunch, `/api/states/${adb.entityId}`,
+    '/api/states', `${action}?return_response`, action,
+    '/api/states', action, `/api/states/${adb.entityId}`,
+    '/api/states', action, `/api/states/${adb.entityId}`, action, `/api/states/${adb.entityId}`,
   ]);
 });
 
@@ -214,20 +228,25 @@ test('An unavailable ADB target cannot report success from either HA response sh
       ytdlpMedia: { resolveVideo: async () => ({ ok: true, video: { url: 'https://cdn.example.com/public.mp4' } }) },
     });
     const res = await router.playVideo({ query: '航拍中国' });
-    assert.equal(res.route, 'dlna', legacy ? 'legacy response' : 'structured response');
-    assert.match(res.fallbackFrom, /ADB.*离线/);
-    assert.deepEqual(calls, ['adb_command', 'play_media']);
+    assert.equal(res.ok, false, legacy ? 'legacy response' : 'structured response');
+    assert.match(res.error, /ADB.*离线/);
+    assert.deepEqual(calls, ['adb_command']);
   }
 });
 
 test('An uncorrelated modern ADB response never claims the app opened', async () => {
   const homeAssistant = makeMockHa({ devices: [adb], adbResponse: () => 'Starting: Intent {}' });
   const router = createTvVideoRouter({ homeAssistant });
-  const res = await router.playVideo({ app: 'xiaomi' });
+  const res = await router.playVideo({ app: 'xiaomi', query: '航拍中国' });
   assert.equal(res.ok, false);
   assert.match(res.error, /ADB 执行结果/);
-  assert.equal(res.manualStepHint, undefined);
-  assert.equal(homeAssistant.serviceCalls.length, 1);
+  assert.match(res.manualStepHint, /请用遥控器.*航拍中国/);
+  assert.doesNotMatch(res.manualStepHint, /已打开/);
+  assert.equal(res.doNotRetryOtherApps, true);
+  assert.equal(res.searchSupported, false);
+  assert.deepEqual(adbCommands(homeAssistant), [
+    `${xiaomiVoiceSearch} '搜索航拍中国'`, `${xiaomiVoiceSearch} '搜索航拍中国'`,
+  ]);
 });
 
 test('TV target overrides accept only a single media_player entity', async () => {
@@ -277,11 +296,11 @@ test('Explicit DLNA mode resolves a public video even when ADB is available', as
 });
 
 test('TV app commands drop shell metacharacters and report when remote selection is needed', () => {
-  const query = '三体 (HD);&|`$<>\\\'"\r\n\0\t\u001b\u007f\u0085';
-  const sanitized = '三体 (HD)';
-  const encoded = '%E4%B8%89%E4%BD%93%20%28HD%29';
+  const query = '三体 \u3000 (HD);&|`$<>\\\'"\r\n\0\t\u001b\u007f\u0085\u2028\u2029\u202e\u200b[]';
+  const sanitized = '三体 HD';
+  const encoded = '%E4%B8%89%E4%BD%93%20HD';
   const cases = [
-    ['xiaomi', 'com.mitv.video', true, `am start -a android.search.action.GLOBAL_SEARCH --es query '${sanitized}'`],
+    ['xiaomi', 'com.mitv.tvhome', true, `${xiaomiVoiceSearch} '搜索${sanitized}'`],
     ['mango', 'com.hunantv.license', true, `am start -a android.intent.action.SEARCH --es query '${sanitized}' com.hunantv.license`],
     ['tencent', 'com.ktcp.video', true, `am start -a android.intent.action.VIEW -d 'tenvideo2://?action=9&search_key=${encoded}' com.ktcp.video`],
     ['youtube', 'com.google.android.youtube.tv', true, `am start -a android.intent.action.VIEW -d 'https://www.youtube.com/results?search_query=${encoded}' com.google.android.youtube.tv`],
@@ -292,19 +311,28 @@ test('TV app commands drop shell metacharacters and report when remote selection
     assert.equal(built.query, sanitized, app);
     assert.equal(built.command, command, app);
     assert.equal(built.searchSupported, supported, app);
-    assert.match(built.manualStepHint, supported ? /遥控器确认选片/ : /遥控器搜索并点选《三体 \(HD\)》/, app);
+    assert.match(built.manualStepHint, /遥控器确认选片/, app);
     const home = buildSafeAdbLaunchCommand({ app, query: '\ud800;&' });
-    assert.equal(home.command, `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`);
+    assert.equal(home.command, app === 'xiaomi' ? xiaomiHome : `monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`);
     assert.equal(home.searchSupported, false);
   }
 });
 
-test('Auto uses native ADB before public search, honoring defaults, keywords and explicit app', async () => {
+test('Xiaomi sends one search prefix with raw UTF-8 and at most 80 title characters', () => {
+  const longTitle = '影'.repeat(79) + '🎬';
+  for (const query of [`搜索${longTitle}尾`, `${longTitle}尾`]) {
+    const built = buildSafeAdbLaunchCommand({ app: 'xiaomi', query });
+    assert.equal(built.command, `${xiaomiVoiceSearch} '搜索${longTitle}'`);
+  }
+  assert.equal(buildSafeAdbLaunchCommand({ app: 'xiaomi', query: '--user 0' }).command, `${xiaomiVoiceSearch} '搜索--user 0'`);
+});
+
+test('Auto uses Xiaomi unless the request names a platform or explicitly selects an app', async () => {
   const ha = makeMockHa({ devices: [dlna, adb] });
   const ytdlpMedia = { resolveVideo: () => assert.fail('native-first route must skip public search') };
-  const router = createTvVideoRouter({ homeAssistant: ha, ytdlpMedia, defaultApp: '' });
+  const router = createTvVideoRouter({ homeAssistant: ha, ytdlpMedia, defaultApp: 'youtube' });
   for (const [query, app, expected] of [
-    ['航拍中国', '', 'xiaomi'], ['后会友期', '', 'mango'], ['后会有期', '', 'mango'], ['腾讯 三体', '', 'tencent'],
+    ['航拍中国', '', 'xiaomi'], ['后会友期', '', 'xiaomi'], ['芒果TV 后会有期', '', 'mango'], ['腾讯 三体', '', 'tencent'],
     ['银河奇异果', '', 'iqiyi'], ['酷喵', '', 'youku'], ['B站', '', 'bilibili'],
     ['YouTube', '', 'youtube'], ['小米影视', '', 'xiaomi'], ['后会友期', 'tencent', 'tencent'],
   ]) {
@@ -315,18 +343,7 @@ test('Auto uses native ADB before public search, honoring defaults, keywords and
   }
   assert.equal(ha.serviceCalls.length, 10);
   assert.ok(ha.serviceCalls.every((call) => call.service === 'adb_command' && call.data.entity_id === adb.entityId));
-});
-
-test('Auto validates the default app and retains keyword precedence', async () => {
-  const homeAssistant = makeMockHa({ devices: [adb] });
-  const warnings = [];
-  const logger = { warn: (msg) => warnings.push(msg) };
-  const invalid = createTvVideoRouter({ homeAssistant, defaultApp: '__proto__', logger });
-  assert.equal((await invalid.playVideo({ query: '航拍中国' })).app, 'xiaomi');
-  assert.match(warnings[0], /STACKCHAN_TV_DEFAULT_APP/);
-  const configured = createTvVideoRouter({ homeAssistant, defaultApp: ' YOUTUBE ' });
-  assert.equal((await configured.playVideo({ query: '航拍中国' })).app, 'youtube');
-  assert.equal((await configured.playVideo({ query: '芒果' })).app, 'mango');
+  assert.equal(adbCommands(ha)[0], `${xiaomiVoiceSearch} '搜索航拍中国'`);
 });
 
 test('An explicit public URL takes DLNA priority, even with an explicit app', async () => {
@@ -353,36 +370,45 @@ test('Failed explicit URL casting falls back to ADB without treating the URL as 
   assert.deepEqual(ha.serviceCalls.map((call) => call.service), ['play_media', 'adb_command']);
 });
 
-test('Auto tries public DLNA only when the ADB entity is missing, offline, or fails', async () => {
-  for (const [devices, adbOk, services] of [
-    [[dlna], true, ['play_media']],
-    [[dlna, { ...adb, state: 'unavailable' }], true, ['play_media']],
-    [[dlna, adb], false, ['adb_command', 'play_media']],
-  ]) {
-    const ha = makeMockHa({ devices, adbOk });
+test('Auto tries public DLNA for a title only when no ADB entity is online', async () => {
+  for (const devices of [[dlna], [dlna, { ...adb, state: 'unavailable' }]]) {
+    const ha = makeMockHa({ devices });
     const router = createTvVideoRouter({
       homeAssistant: ha, lookupImpl: publicLookup, logger: {},
       ytdlpMedia: { resolveVideo: async () => ({ ok: true, video: { url: 'https://cdn.example.com/public.mp4' } }) },
     });
     const res = await router.playVideo({ query: '航拍中国' });
     assert.equal(res.route, 'dlna');
-    assert.match(res.fallbackFrom, adbOk ? /ADB.*实体/ : /ADB offline/);
-    assert.deepEqual(ha.serviceCalls.map((call) => call.service), services);
+    assert.match(res.fallbackFrom, /ADB.*实体/);
+    assert.deepEqual(ha.serviceCalls.map((call) => call.service), ['play_media']);
   }
 });
 
-test('HA accepting a command does not hide an Android search rejection', async () => {
-  const ha = makeMockHa({
-    devices: [adb],
-    adbResponse: (cmd) => cmd.startsWith('am ')
-      ? adbOutput(cmd, 'Error: Activity not started, unable to resolve Intent {}')
-      : adbOutput(cmd, 'Events injected: 1'),
+test('Auto does not resolve a public video or retry HTTP errors after an online ADB attempt', async () => {
+  const homeAssistant = makeMockHa({ devices: [adb, dlna], adbOk: false });
+  const router = createTvVideoRouter({
+    homeAssistant,
+    ytdlpMedia: { resolveVideo: () => assert.fail('online ADB failure must not fall through to public search') },
   });
-  const router = createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} });
   const res = await router.playVideo({ query: '航拍中国' });
   assert.equal(res.searchSupported, false);
-  assert.match(res.manualStepHint, /遥控器搜索并点选《航拍中国》/);
-  assert.match(ha.serviceCalls[1].data.command, /^monkey -p com\.mitv\.video /);
+  assert.equal(res.doNotRetryOtherApps, true);
+  assert.equal(res.error, 'ADB offline');
+  assert.match(res.manualStepHint, /遥控器.*航拍中国/);
+  assert.deepEqual(adbCommands(homeAssistant), [`${xiaomiVoiceSearch} '搜索航拍中国'`]);
+});
+
+test('An offline ADB override does not cast a title when another ADB entity is online', async () => {
+  const offline = { ...adb, entityId: 'media_player.android_tv_bedroom', state: 'unavailable' };
+  const homeAssistant = makeMockHa({ devices: [offline, adb, dlna] });
+  const router = createTvVideoRouter({
+    homeAssistant,
+    ytdlpMedia: { resolveVideo: () => assert.fail('the selected TV being offline must not switch routes') },
+  });
+  const result = await router.playVideo({ query: '航拍中国', adbEntityId: offline.entityId });
+  assert.equal(result.ok, false);
+  assert.match(result.manualStepHint, /遥控器.*航拍中国/);
+  assert.deepEqual(homeAssistant.serviceCalls, []);
 });
 
 test('Tencent retries its vendor search action before opening the app home', async () => {
@@ -399,54 +425,66 @@ test('Tencent retries its vendor search action before opening the app home', asy
   assert.match(ha.serviceCalls[1].data.command, /^am start -a com\.tencent\.qqlivetv\.open -d 'tenvideo2:/);
 });
 
-test('Xiaomi PatchWall falls back to installed searchable native app when GLOBAL_SEARCH and com.mitv.video are absent (#1428)', async () => {
+test('Xiaomi only tries legacy global search when VoiceControl is not installed', async () => {
   const ha = makeMockHa({
     devices: [adb],
-    adbResponse: (cmd) => {
-      if (cmd.includes('GLOBAL_SEARCH') || cmd.includes('com.mitv.video')) {
-        return adbOutput(cmd, 'Error: Activity not started, No activities found', 1);
-      }
-      return adbOutput(cmd);
-    },
+    adbResponse: (cmd) => cmd.startsWith(xiaomiVoiceSearch)
+      ? adbOutput(cmd, 'Not found; no service started.')
+      : adbOutput(cmd),
   });
-  const router = createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} });
-  const autoRes = await router.playVideo({ query: '航拍中国' });
-  assert.equal(autoRes.ok, true);
-  assert.equal(autoRes.app, 'tencent');
-  assert.equal(autoRes.searchSupported, true);
-  assert.match(ha.serviceCalls[2].data.command, /^am start -a android\.intent\.action\.VIEW -d 'tenvideo2:/);
-
-  const explicitRes = await router.playVideo({ app: 'xiaomi', query: '航拍中国', mode: 'adb' });
-  assert.equal(explicitRes.ok, true);
-  assert.equal(explicitRes.app, 'xiaomi');
-  assert.equal(explicitRes.searchSupported, false);
-  assert.match(ha.serviceCalls.at(-1).data.command, /^monkey -p com\.mitv\.tvhome /);
+  const result = await createTvVideoRouter({ homeAssistant: ha, logger: {} }).playVideo({ query: '航拍中国' });
+  assert.equal(result.app, 'xiaomi');
+  assert.equal(result.searchSupported, true);
+  assert.deepEqual(adbCommands(ha), [`${xiaomiVoiceSearch} '搜索航拍中国'`, `${xiaomiGlobalSearch} '航拍中国'`]);
 });
 
-test('Xiaomi tries Mango search after Tencent rejects, but stops on a missing fallback receipt', async () => {
-  for (const stale of [false, true]) {
+test('Xiaomi search and home rejections never switch apps or fall through to DLNA', async () => {
+  for (const app of ['', 'xiaomi']) {
     const ha = makeMockHa({
-      devices: [adb],
-      adbResponse: (command) => {
-        if (command.includes('com.hunantv.license')) return adbOutput(command);
-        if (stale && command.includes('com.ktcp.video')) return 'cached ADB output';
-        return adbOutput(command, 'Error: Activity not started, No activities found', 1);
+      devices: [adb, dlna],
+      adbResponse: (cmd) => {
+        if (cmd.startsWith(xiaomiVoiceSearch)) {
+          const reason = app ? 'java.lang.IllegalStateException: not allowed' : 'Error: Not found; no service started.';
+          return adbOutput(cmd, reason);
+        }
+        return adbOutput(cmd, 'No activities found', 1);
       },
     });
-    const result = await createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} })
-      .playVideo({ query: '航拍中国', mode: 'adb' });
-    if (stale) {
-      assert.equal(result.ok, false);
-      assert.match(result.error, /本次 ADB/);
-      assert.equal(ha.serviceCalls.length, 3);
-    } else {
-      assert.equal(result.app, 'mango');
-      assert.equal(result.searchSupported, true);
-      assert.match(ha.serviceCalls.at(-1).data.command, /^am start -a android\.intent\.action\.SEARCH --es query '航拍中国' com\.hunantv\.license; printf /);
-    }
+    const result = await createTvVideoRouter({
+      homeAssistant: ha, logger: {},
+      ytdlpMedia: { resolveVideo: () => assert.fail('online ADB failure must not resolve a public video') },
+    }).playVideo({ query: '航拍中国', app });
+    assert.equal(result.ok, false);
+    assert.equal(result.searchSupported, false);
+    assert.equal(result.doNotRetryOtherApps, true);
+    assert.match(result.manualStepHint, /遥控器.*航拍中国/);
+    assert.deepEqual(adbCommands(ha), [
+      `${xiaomiVoiceSearch} '搜索航拍中国'`,
+      ...(!app ? [`${xiaomiGlobalSearch} '航拍中国'`] : []),
+      xiaomiHome, xiaomiLegacyHome,
+    ]);
   }
 });
 
+test('Xiaomi opens only native home for an app-only request or a rejected search', async () => {
+  for (const [query, legacyHome] of [['', true], ['航拍中国', false]]) {
+    const ha = makeMockHa({
+      devices: [adb],
+      adbResponse: (cmd) => cmd.startsWith(xiaomiVoiceSearch) || (legacyHome && cmd.startsWith(xiaomiHome))
+        ? adbOutput(cmd, 'Error: permission denied', 1)
+        : adbOutput(cmd),
+    });
+    const result = await createTvVideoRouter({ homeAssistant: ha, logger: {} }).playVideo({ app: 'xiaomi', query });
+    assert.equal(result.ok, true);
+    assert.equal(result.searchSupported, false);
+    assert.equal(result.doNotRetryOtherApps, true);
+    assert.match(result.manualStepHint, /已打开.*遥控器/);
+    assert.deepEqual(adbCommands(ha), [
+      ...(query ? [`${xiaomiVoiceSearch} '搜索航拍中国'`] : []),
+      xiaomiHome, ...(legacyHome ? [xiaomiLegacyHome] : []),
+    ]);
+  }
+});
 test('MIoT-only setup gives a Chinese ADB setup hint without starting public search', async () => {
   const ha = makeMockHa({ devices: [{ ...miot, supportsPlayMedia: true }] });
   const ytdlpMedia = { resolveVideo: () => assert.fail('MIoT is not a DLNA renderer') };
@@ -488,18 +526,19 @@ test('Rejects private/loopback video URLs (SSRF protection) without calling Home
 test('hubConnectorCommands dispatches and projects tv_play_video cleanly', async () => {
   const res = await executeConnectorCommand('tv_play_video', { query: '航拍中国' }, {
     tvPlayVideo: async (p) => ({
-      ok: true,
+      ok: false,
       route: 'adb',
       entityId: adb.entityId,
       title: p.query,
       app: 'mango',
       searchSupported: false,
+      doNotRetryOtherApps: true,
       manualStepHint: '请用遥控器搜索并点选《航拍中国》',
       url: 'https://cdn.example.com/a.mp4',
       secret: 'DROP',
     }),
   });
-  assert.equal(res.ok, true);
+  assert.equal(res.ok, false);
   const projected = projectConnectorCommandResult('tv_play_video', res);
   assert.deepEqual(projected, {
     route: 'adb',
@@ -507,6 +546,7 @@ test('hubConnectorCommands dispatches and projects tv_play_video cleanly', async
     title: '航拍中国',
     app: 'mango',
     searchSupported: false,
+    doNotRetryOtherApps: true,
     manualStepHint: '请用遥控器搜索并点选《航拍中国》',
   });
 });
