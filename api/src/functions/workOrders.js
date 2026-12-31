@@ -2472,7 +2472,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       inferredCommit = String(wsCheck.matchedGit.commit).slice(0, 64);
     }
 
-    const explicitNodeModel = resolveWorkOrderNodeModel({ hostId: hid, modelOverride: body.modelOverride, modelOverrides });
+    const rawExplicitModel = resolveWorkOrderNodeModel({ hostId: hid, modelOverride: body.modelOverride, modelOverrides });
+    const explicitNodeModel = (candidateHostIds && rawExplicitModel)
+      ? (matchHostModel(hostRecord, rawExplicitModel, { allowSuffixMatch: true, emptyCatalogPolicy: 'fail_open' }).modelId || '')
+      : rawExplicitModel;
     const nodeModelRouting = resolveTaskModelRouting({
       role: 'dispatch_task', reasoningEffort: workOrderReasoningEffort, hostRecord,
       explicitModel: explicitNodeModel, participantModel: pInfo.model, policy: superMasterPolicy,
@@ -4826,9 +4829,11 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       if (!access.ok) return { changed: false, state: `continuation_${access.reason}` };
       continuationSource = access.sourceOrder;
     }
-    const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
-    const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
-      && matchHostModel(chosen.host, spec.modelOverride, { emptyCatalogPolicy: 'fail_closed' }).matched);
+    const preferredAdapter = preferredHostId ? (maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType) : '';
+    const candidateOverride = (!preferredHostId && spec.modelOverride) ? matchHostModel(chosen.host, spec.modelOverride, { allowSuffixMatch: true, emptyCatalogPolicy: 'fail_open' }) : null;
+    const explicitDequeueModel = !preferredHostId
+      ? (candidateOverride?.matched ? candidateOverride.modelId : '')
+      : ((!rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType && matchHostModel(chosen.host, spec.modelOverride, { emptyCatalogPolicy: 'fail_closed' }).matched)) ? spec.modelOverride : '');
 
     await store.createSession({
       sessionId: execSessionId,
@@ -4849,7 +4854,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
 
     const dequeueModelRouting = resolveTaskModelRouting({
       role: 'dispatch_task', reasoningEffort, hostRecord: chosen.host,
-      explicitModel: keepModel ? spec.modelOverride : '', participantModel: roomSession?.participantConfigs?.[chosenHostId]?.model || '', policy: dequeuePolicy,
+      explicitModel: explicitDequeueModel, participantModel: roomSession?.participantConfigs?.[chosenHostId]?.model || '', policy: dequeuePolicy,
     });
     const nodeSnap = {
       hostId: chosenHostId,

@@ -688,3 +688,226 @@ test('Stage 2 end-to-end: workOrders, singleton followup, and ask_agents route t
     resetStoreForTest(null);
   }
 });
+
+test('Stage 2 Critic regressions: queued candidateHostIds keeps modelOverride, singleton wake blocks high-risk downgrade, wakeLeadTriage strips policy, and PUT policy preserves modelRoutingMode (#1462)', async () => {
+  const { wakeWorkOrderFollowup } = require('../src/lib/workOrderFollowup');
+  const { wakeLeadTriage, LEAD_TRIAGE } = require('../src/lib/leadTriage');
+  const { handleSuperMasterPolicyPut } = require('../src/functions/superMaster');
+  const { handleCreateWorkOrder, promoteQueuedBlockedWorkOrder } = require('../src/functions/workOrders');
+  const { resetStoreForTest } = require('../src/lib/store');
+  const { buildSessionCookie, signSessionToken, sha256Hex } = require('../src/lib/auth');
+
+  const store = new MemoryStore();
+  await store.saveAgentNode({ agentId: 'host-q', displayName: 'Queued Host', adapterType: 'copilot-cli', allowedMembers: ['*'], tokenHash: `sha256:${sha256Hex('tok-q')}` });
+  await store.upsertHost({
+    hostId: 'host-q',
+    adapterType: 'copilot-cli',
+    online: true,
+    busy: true,
+    activeTurnsCount: 8,
+    maxConcurrentTurns: 1,
+    controlPlane: {
+      sdkAvailable: true,
+      readonlyCapable: true,
+      canCreatePr: true,
+      toolchains: { node: '22.0', git: '2.47', gh: 'auth:owner' },
+      ghPrOwners: ['owner'],
+    },
+    modelsSource: 'live',
+    models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon'],
+    workspaceTree: [{
+      workspaceId: 'ws_q',
+      title: 'repo',
+      path: 'C:/repo',
+      git: { repo: 'owner/repo', remoteHost: 'github.com', branch: 'main', commit: 'abc1234', pushHealth: 'ok', canGitPush: true, canCreatePr: true },
+      sessions: [],
+    }],
+  });
+  await store.saveAgentNode({ agentId: 'host-light', displayName: 'Light Host', adapterType: 'copilot-cli', allowedMembers: ['*'] });
+  await store.upsertHost({
+    hostId: 'host-light',
+    adapterType: 'copilot-cli',
+    online: true,
+    controlPlane: { sdkAvailable: true },
+    modelsSource: 'live',
+    models: ['gemini-4-neon'],
+  });
+
+  const sm = await store.createSession({
+    sessionId: 'sm_reg_1462',
+    memberId: 'owner',
+    hostId: 'host-q',
+    title: 'Chief',
+    isSuperMaster: true,
+  });
+  const smLight = await store.createSession({
+    sessionId: 'sm_light_1462',
+    memberId: 'owner',
+    hostId: 'host-light',
+    title: 'Chief Light',
+    isSuperMaster: true,
+  });
+  const srcMsg = await store.appendMessage(sm.sessionId, {
+    messageId: 'm_reg_src', role: 'user', senderType: 'member', senderId: 'owner', content: 'run queued order',
+  });
+
+  const prevPubSub = process.env.WEB_PUBSUB_CONNECTION_STRING;
+  const prevMembers = process.env.HUB_MEMBERS_JSON;
+  const prevSecret = process.env.HUB_SESSION_SECRET;
+  const origFetch = globalThis.fetch;
+  resetStoreForTest(store);
+  process.env.WEB_PUBSUB_CONNECTION_STRING = 'Endpoint=https://unit-test.webpubsub.azure.com;AccessKey=unit-test-secret-key;Version=1.0;';
+  process.env.HUB_MEMBERS_JSON = JSON.stringify([{ memberId: 'owner', displayName: 'Owner', role: 'owner' }]);
+  process.env.HUB_SESSION_SECRET = 'stage2-reg-secret-0123456789abcdef';
+  globalThis.fetch = async () => ({ ok: true, status: 202, text: async () => '' });
+  try {
+    // P1-1: candidateHostIds + singular modelOverride enters queued_blocked via unmet dependency, then preserves explicit_override on dequeue.
+    const prereqIso = new Date().toISOString();
+    const prereqOrder = await store.createWorkOrder(sm.sessionId, {
+      roomId: sm.sessionId,
+      workOrderId: 'wo_prereq_1462',
+      title: 'Prereq order',
+      status: 'running',
+      verificationStatus: 'pending',
+      createdAt: prereqIso,
+      updatedAt: prereqIso,
+    });
+    const hostReq = (body, params = {}) => ({
+      headers: {
+        get: (k) => {
+          const lk = String(k).toLowerCase();
+          if (lk === 'x-hub-host-token') return 'tok-q';
+          if (lk === 'x-hub-host-id') return 'host-q';
+          return '';
+        },
+      },
+      params,
+      json: async () => body,
+    });
+    const queuedRes = await handleCreateWorkOrder(hostReq({
+      superMasterSessionId: sm.sessionId,
+      sourceMessageId: srcMsg.messageId,
+      candidateHostIds: ['host-q'],
+      projectRepo: 'owner/repo',
+      taskType: 'implementation',
+      title: 'Queued candidate override',
+      prompt: 'Implement queued feature with explicit override',
+      modelOverride: 'gemini-4-neon',
+      dependsOn: [{ kind: 'terminal', workOrderId: prereqOrder.workOrderId }],
+      acceptanceCriteria: ['works after dequeue'],
+      independentTask: true,
+    }, { sessionId: sm.sessionId }));
+    assert.equal(queuedRes.status, 201);
+    assert.equal(queuedRes.jsonBody.workOrder.status, 'queued_blocked');
+    assert.equal(queuedRes.jsonBody.workOrder.queuedDispatchSpec.modelOverride, 'gemini-4-neon');
+
+    await store.mutateWorkOrder(sm.sessionId, prereqOrder.workOrderId, () => ({ patch: { status: 'completed', updatedAt: new Date().toISOString() } }));
+    const promoted = await promoteQueuedBlockedWorkOrder(store, sm.sessionId, queuedRes.jsonBody.workOrder.workOrderId, { nowMs: Date.now() });
+    assert.equal(promoted.changed, true);
+    assert.equal(promoted.workOrder.configSnapshot.nodes['host-q'].model, 'gemini-4-neon');
+    assert.equal(promoted.workOrder.configSnapshot.modelRouting.source, 'explicit_override');
+
+    // P1-2: singleton high-risk auto-wake blocks when live host has no strong models (HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE).
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const woNoStrong = await store.createWorkOrder(smLight.sessionId, {
+      roomId: smLight.sessionId,
+      workOrderId: 'wo_no_strong',
+      title: 'High risk wake on light-only host',
+      status: 'completed',
+      verificationStatus: 'verified',
+      sourceSessionId: smLight.sessionId,
+      superMasterSessionId: smLight.sessionId,
+      createdAt: pastIso,
+      updatedAt: pastIso,
+      followupHook: {
+        followupId: 'fu_no_strong',
+        ownerSuperMasterSessionId: smLight.sessionId,
+        ownerMemberId: 'owner',
+        status: FOLLOWUP_STATUSES.WAKE_PENDING,
+        precondition: { kind: 'pr_merged', repo: 'owner/repo', prNumber: 99 },
+        preconditionSatisfied: true,
+        nextGoal: 'verify release',
+        registeredAt: pastIso,
+        triggeredAt: pastIso,
+        updatedAt: pastIso,
+        wakeTrigger: 'pr_merged',
+        wakeEventKey: 'ev_no_strong',
+        wakeAttempts: 0,
+        wakeLeaseSeq: 0,
+        wakeLeaseUntil: 0,
+        riskClass: 'high',
+      },
+    });
+    let downgradedDispatched = false;
+    await wakeWorkOrderFollowup({
+      store,
+      order: woNoStrong,
+      nowMs: Date.now(),
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({ policy: {}, member: { memberId: 'owner', role: 'owner' } }),
+      dispatch: async () => { downgradedDispatched = true; return { ok: true, delivered: true }; },
+    });
+    assert.equal(downgradedDispatched, false, 'singleton high-risk wake must block on HIGH_RISK_MODEL_UNENTITLED_NO_DOWNGRADE');
+
+    // P1-3: wakeLeadTriage routes model & modelRouting and NEVER leaks policy into TURN_START payload.
+    const triageOrder = await store.createWorkOrder(sm.sessionId, {
+      roomId: sm.sessionId,
+      workOrderId: 'wo_triage_1462',
+      title: 'Triage order',
+      status: 'failed',
+      triageState: LEAD_TRIAGE,
+      verificationStatus: LEAD_TRIAGE,
+      verificationAttempts: 1,
+      triageReason: 'worker failed tests',
+      triageAttempts: 1,
+      triageSessionId: 'sm_triage_1462',
+      triageTurnId: 't_triage_1462',
+      lastTriagedAt: new Date().toISOString(),
+      sourceSessionId: sm.sessionId,
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      ownerKind: 'super_master',
+      createdAt: pastIso,
+      updatedAt: pastIso,
+    });
+    let triageEnv = null;
+    await wakeLeadTriage({
+      store,
+      order: triageOrder,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async () => ({
+        member: { memberId: 'owner', role: 'owner' },
+        policy: { modelRoutingMode: 'tiered', customGuards: ['secret-guard'], capabilityPacks: [{ repo: 'org/priv' }] },
+        superMasterSystemPrompt: 'triage prompt',
+        recoveryCandidates: [],
+      }),
+      dispatch: async (_s, _h, env) => { triageEnv = env; return { ok: true, delivered: true }; },
+    });
+    assert.ok(triageEnv, 'wakeLeadTriage should dispatch TURN_START');
+    assert.equal(triageEnv.payload.model, 'gpt-6.3-astra');
+    assert.equal(triageEnv.payload.modelRouting.tier, 'strong');
+    assert.equal(Object.hasOwn(triageEnv.payload, 'policy'), false, 'TURN_START payload must NOT leak global policy object');
+
+    // P2-1: PUT /api/super-master/policy without modelRoutingMode preserves previously saved host_default rollback switch.
+    const cookie = buildSessionCookie(signSessionToken('owner'), { secure: false }).split(';')[0];
+    const putPolicy = (body) => handleSuperMasterPolicyPut({
+      headers: { get: (k) => (String(k).toLowerCase() === 'cookie' ? cookie : '') },
+      json: async () => body,
+    });
+    const setRollback = await putPolicy({ modelRoutingMode: 'host_default', reasoningEffort: 'high' });
+    assert.equal(setRollback.status, 200);
+    assert.equal(setRollback.jsonBody.policy.modelRoutingMode, 'host_default');
+
+    const unrelatedWebSave = await putPolicy({ reasoningEffort: 'adaptive', parallelVerification: true });
+    assert.equal(unrelatedWebSave.status, 200);
+    assert.equal(unrelatedWebSave.jsonBody.policy.modelRoutingMode, 'host_default');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevPubSub === undefined) delete process.env.WEB_PUBSUB_CONNECTION_STRING;
+    else process.env.WEB_PUBSUB_CONNECTION_STRING = prevPubSub;
+    if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
+    else process.env.HUB_MEMBERS_JSON = prevMembers;
+    if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
+    else process.env.HUB_SESSION_SECRET = prevSecret;
+    resetStoreForTest(null);
+  }
+});

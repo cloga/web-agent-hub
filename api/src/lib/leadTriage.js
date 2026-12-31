@@ -844,7 +844,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     }
     const context = await buildRunnerContext(session);
     if (!context) return await closeOwned('无法解析拥有分诊授权的 Super Master 成员。');
-    const { recoveryCandidates = [], ...runnerContext } = context;
+    const { recoveryCandidates = [], policy, ...runnerContext } = context;
 
     const authorizeDispatch = async () => {
       if (!leaseStillValid()) return false;
@@ -885,7 +885,7 @@ async function wakeLeadTriage({ store, order, dispatch, buildRunnerContext, buil
     });
     const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
     const triageReasoningEffort = resolveDerivedRoleReasoningEffort('lead_triage', { title: order.title, prompt: order.triageReason });
-    const triageModel = resolveTaskModelRouting({ role: 'lead_triage', reasoningEffort: triageReasoningEffort, isHighRisk: Number(order.verificationAttempts || 0) >= 1 || Number(order.triageAttempts || 0) >= 1, hostRecord: typeof store.getHost === 'function' ? await store.getHost(child.hostId) : null, session, policy: runnerContext.policy, preferSessionPinned: true });
+    const triageModel = resolveTaskModelRouting({ role: 'lead_triage', reasoningEffort: triageReasoningEffort, isHighRisk: Number(order.verificationAttempts || 0) >= 1 || Number(order.triageAttempts || 0) >= 1, hostRecord: typeof store.getHost === 'function' ? await store.getHost(child.hostId) : null, session, policy, preferSessionPinned: true });
     const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
       ...runnerContext, ...(triageModel.model ? { model: triageModel.model } : {}), ...(triageModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}), modelRouting: summarizeModelRouting(triageModel), isSuperMaster: true, sessionRole: LEAD_TRIAGE_ROLE, sourceMessageId: source.messageId, reportFailureToHub: true,
       executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, localEditPolicy: 'orchestrate_only',

@@ -1418,7 +1418,7 @@ async function wakeWorkOrderFollowup({
       riskClass: followupBatch.classifyFollowupRiskClass(current, curHook),
       hostRecord, session: runner, policy: policy || {},
     });
-    if (wakeRouting.source === 'explicit_lock' && !wakeRouting.allowed) return {};
+    if (!wakeRouting.allowed && (wakeRouting.source === 'explicit_lock' || wakeRouting.code !== 'MODEL_ENTITLEMENT_UNCONFIRMED')) return {};
     const wakeModel = (wakeRouting.allowed && wakeRouting.confirmedModel) || '';
     const trigger = existingTrigger || await store.appendMessage(parent.sessionId, {
       messageId,

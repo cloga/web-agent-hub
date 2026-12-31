@@ -2400,14 +2400,17 @@ async function handleSuperMasterPolicyPut(request) {
     return { status: caller.status, jsonBody: { error: caller.error, code: caller.code } };
   }
   const packs = body?.capabilityPacks;
+  const existingPolicy = (body && typeof body === 'object' && !Array.isArray(body) && body.modelRoutingMode === undefined && typeof store.getSuperMasterPolicy === 'function')
+    ? await store.getSuperMasterPolicy(caller.member.memberId).catch(() => null) : null;
+  const basePolicyInput = existingPolicy?.modelRoutingMode && body && typeof body === 'object' && !Array.isArray(body) ? { ...body, modelRoutingMode: existingPolicy.modelRoutingMode } : body;
   const policyInput = Array.isArray(packs) && packs.length <= MAX_CAPABILITY_PACKS ? {
-    ...body,
+    ...basePolicyInput,
     capabilityPacks: packs.map((pack) => {
       if (!pack || typeof pack !== 'object' || Array.isArray(pack)) return pack;
       const { repo, url, ...settings } = pack;
       return { ...settings, repo: normalizeRepo(repo || url) };
     }),
-  } : body;
+  } : basePolicyInput;
   const validated = validateSuperMasterPolicyInput(policyInput);
   if (!validated.ok) {
     return { status: validated.status, jsonBody: { error: validated.error, code: validated.code } };
