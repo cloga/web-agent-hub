@@ -37,13 +37,20 @@ function getActivePose(device) {
 }
 
 export function hasActivePhotoPose(device) {
-  return Boolean(getActivePose(device));
+  return Boolean(getActivePose(device)?.started);
 }
 
-export function cancelPhotoPose(device) {
+export function cancelPhotoPose(device, { includePending = true, clearEmotion = false } = {}) {
   const pose = getActivePose(device);
-  pose?.cancel();
-  return Boolean(pose);
+  if (!pose || (!includePending && !pose.started)) return false;
+  pose.cancel({ clearEmotion });
+  return true;
+}
+
+export function prepareQueuedPhotoPosePlayback(device, signal) {
+  const pose = getActivePose(device);
+  if (pose && pose.signal === signal) pose.start();
+  else cancelPhotoPose(device, { includePending: false });
 }
 
 export function notePhotoPosePlaybackStop(device, signal) {
@@ -69,7 +76,7 @@ function resolvePhotoEmotion(device, pose) {
 
 export async function executePhotoPoseCommand({
   device, signal, speakToDevice, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
-  setIdle, holdMs = 5000, rng = Math.random, logger = console,
+  holdMs = 5000, rng = Math.random, logger = console,
 }) {
   const connected = () => device?.conn?.readyState === 'open';
   if (signal?.aborted || !connected()) return true;
@@ -79,18 +86,25 @@ export async function executePhotoPoseCommand({
   const emotion = resolvePhotoEmotion(device, pose);
   const spokenLine = pose.spokenLines[Math.floor(rng() * pose.spokenLines.length)];
   const playback = new AbortController();
-  const state = { device, signal: playback.signal, rearmMode: null, cancel, onPlaybackStop, present };
+  const state = { device, signal: playback.signal, started: false, rearmMode: null, start, cancel, onPlaybackStop, present };
   let settleTimer, restoreTimer;
   let playbackStopped = false;
   let screenBubble = false;
-  function cancel() {
+  function start() {
+    if (state.started) return;
+    state.started = true;
+    stage?.updateSubtitle?.({ author: 'StackChan', text: `${pose.bubble} · ${spokenLine}`, emotion });
+  }
+  function cancel({ clearEmotion = false } = {}) {
     if (activePoseByDevice.get(device.id) !== state) return;
     activePoseByDevice.delete(device.id);
     clearTimeout(settleTimer);
     clearTimeout(restoreTimer);
     signal?.removeEventListener('abort', cancel);
     playback.abort();
-    if (screenBubble && connected()) device.conn.sendJson(buildTtsState('sentence_start', ' '));
+    if (!connected()) return;
+    if (screenBubble) device.conn.sendJson(buildTtsState('sentence_start', ' '));
+    if (clearEmotion && state.started) device.conn.sendJson(buildEmotionMessage('neutral'));
   }
   function onPlaybackStop() {
     if (playbackStopped) return;
@@ -104,6 +118,7 @@ export async function executePhotoPoseCommand({
     clearTimeout(settleTimer);
     if (getActivePose(device) !== state) return;
     if (!connected()) { cancel(); return; }
+    start();
     device.conn.sendJson(buildEmotionMessage(emotion));
     if (emotion !== pose.emotion && hardwareCtrl?.showScreenBubble?.(device, `${pose.label} · ${spokenLine}`)) {
       screenBubble = true;
@@ -112,16 +127,13 @@ export async function executePhotoPoseCommand({
     restoreTimer ??= setTimeout(() => {
       if (getActivePose(device) !== state) return;
       cancel();
-      if (!connected()) return;
-      if (setIdle) setIdle();
-      else device.conn.sendJson(buildEmotionMessage('neutral'));
+      if (connected()) device.conn.sendJson(buildEmotionMessage(device.listening ? 'curious' : 'neutral'));
     }, holdMs);
     restoreTimer.unref?.();
   }
   activePoseByDevice.set(device.id, state);
   signal?.addEventListener('abort', cancel, { once: true });
 
-  stage?.updateSubtitle?.({ author: 'StackChan', text: `${pose.bubble} · ${spokenLine}`, emotion });
   try {
     await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true });
   } catch (err) {

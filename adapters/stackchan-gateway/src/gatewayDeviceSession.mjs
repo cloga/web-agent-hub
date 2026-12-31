@@ -397,7 +397,7 @@ export function createGatewayDeviceSession({
   });
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
-    cancelPhotoPose(device);
+    cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
     if (reason === 'voice_barge_in' && audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
@@ -521,7 +521,7 @@ export function createGatewayDeviceSession({
       device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
       lastDiagnostics.peakVadRms = null;
       speakerGaze.beginTurn(device.id);
-      hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: !poseRearm });
+      hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: !poseRearm, preservePendingPose: sameReplyEnded });
       if (shouldTriggerVisualOnListen() && device.mcpSupported && !werewolf.isActive() && !homework.isActive()) {
         speakerGaze.scheduleTurnVisualTrack(device, {
           delayMs: doaLeadDelayMs,

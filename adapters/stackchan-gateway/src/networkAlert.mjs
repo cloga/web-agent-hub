@@ -263,7 +263,6 @@ export function createNetworkAlertController({
       if (led) applyLed(led, device.id);
       if (emotion) {
         try {
-          cancelPhotoPose(device);
           device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(emotion, device)));
         } catch { /* ignore */ }
       }
@@ -275,6 +274,7 @@ export function createNetworkAlertController({
       else if (kind === 'recovered' && led && device?.conn?.readyState === 'open') applyLed(led, device.id);
     };
 
+    cancelPhotoPose(device);
     applyVisuals();
 
     const busy = Boolean(device._speakingNow || device.listening);

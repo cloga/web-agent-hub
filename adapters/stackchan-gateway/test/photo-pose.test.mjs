@@ -5,6 +5,7 @@ import { parseLayer1VoiceCommand, executeLayer1VoiceCommand } from '../src/voice
 import { createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
 import { createStreamingSpeaker } from '../src/streamingSpeaker.mjs';
 import { createThinkingCueController } from '../src/thinkingCue.mjs';
+import { createGatewayAudioRuntime } from '../src/gatewayAudioRuntime.mjs';
 import {
   cancelPhotoPose, consumePhotoPoseListenRearm, executePhotoPoseCommand, PHOTO_POSE_CATALOG, pickNextPhotoPose,
 } from '../src/photoPose.mjs';
@@ -36,39 +37,39 @@ test('every pose can be picked and no device repeats a pose immediately', () => 
 });
 
 function harness(id, supportedEmotions = null) {
-  const sent = [], spoken = [], subtitles = [], bubbles = [], idle = [];
+  const sent = [], spoken = [], subtitles = [], bubbles = [];
   const device = { id, supportedEmotions, conn: { readyState: 'open', sendJson: (msg) => sent.push(msg) } };
   const opts = {
     device, rng: () => 0, buildEmotionMessage,
     speakToDevice: async (_device, text, { emotion }) => spoken.push({ text, emotion }),
     hardwareCtrl: { showScreenBubble: (_device, text) => bubbles.push(text) },
     stage: { updateSubtitle: (subtitle) => subtitles.push(subtitle) },
-    setIdle: () => idle.push(device.id),
   };
-  return { device, opts, sent, spoken, subtitles, bubbles, idle };
+  const neutralCount = () => sent.filter(({ type, emotion }) => type === 'llm' && emotion === 'neutral').length;
+  return { device, opts, sent, spoken, subtitles, bubbles, neutralCount };
 }
 
 test('hold starts after the cue, restores on the 5000ms boundary, and only the newest pose owns it', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { opts, sent, idle, subtitles } = harness('hold');
+  const { opts, sent, neutralCount, subtitles } = harness('hold');
   let finishSpeech;
   const cue = executePhotoPoseCommand({ ...opts, speakToDevice: () => new Promise((resolve) => { finishSpeech = resolve; }) });
   t.mock.timers.tick(5000);
-  assert.deepEqual(idle, []);
+  assert.equal(neutralCount(), 0);
   finishSpeech();
   await cue;
   t.mock.timers.tick(4999);
-  assert.deepEqual(idle, []);
+  assert.equal(neutralCount(), 0);
   await executePhotoPoseCommand(opts);
   assert.notEqual(sent.at(-1).emotion, sent[0].emotion);
   assert.match(subtitles.at(-1).text, /📸/u);
   t.mock.timers.tick(4999);
-  assert.deepEqual(idle, []);
+  assert.equal(neutralCount(), 0);
   t.mock.timers.tick(1);
-  assert.deepEqual(idle, ['hold']);
+  assert.equal(neutralCount(), 1);
 });
 
-test('abort, disconnect, or another feedback emotion cancels the hold without a stale idle', async (t) => {
+test('abort, disconnect, or another feedback emotion cancels the hold without a stale reset', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const reasons = {
     abort: (_device, abort) => abort.abort(),
@@ -76,18 +77,19 @@ test('abort, disconnect, or another feedback emotion cancels the hold without a 
     feedback: (device) => createHardwareController().setFeedbackState(device, 'listening'),
   };
   for (const [reason, interrupt] of Object.entries(reasons)) {
-    const { opts, device, idle } = harness(reason);
+    const { opts, device, sent } = harness(reason);
     const abort = new AbortController();
     await executePhotoPoseCommand({ ...opts, signal: abort.signal });
     interrupt(device, abort);
+    const snapshot = sent.length;
     t.mock.timers.tick(5000);
-    assert.deepEqual(idle, [], reason);
+    assert.equal(sent.length, snapshot, reason);
   }
 });
 
 test('cancelled speech cannot reclaim the display after a new command', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { opts, idle, sent } = harness('in-flight');
+  const { opts, neutralCount, sent } = harness('in-flight');
   let finishSpeech, signal;
   const old = executePhotoPoseCommand({
     ...opts, speakToDevice: (_device, _text, options) => {
@@ -101,7 +103,7 @@ test('cancelled speech cannot reclaim the display after a new command', async (t
   await old;
   assert.equal(sent.at(-1).emotion, 'photo_heart');
   t.mock.timers.tick(5000);
-  assert.deepEqual(idle, ['in-flight']);
+  assert.equal(neutralCount(), 1);
 });
 
 test('known legacy firmware receives a supported smile and screen cue; unknown firmware tries the pose', async (t) => {
@@ -129,8 +131,59 @@ test('real device speaker does not send its usual neutral/listening emotion afte
   cancelPhotoPose(device);
 });
 
+test('a preceding queued reply can finish without cancelling the next photo cue', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { device, opts, sent, subtitles, neutralCount } = harness('queued-cue');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const hardwareCtrl = createHardwareController();
+  const runtime = createGatewayAudioRuntime({
+    env: {}, sessionRouter: {}, devices: new Map([[device.id, device]]), downlinkPacing: false,
+    options: { streamingAsr: false, onnxVoiceprint: false, asrTelemetryFile: 'off', asrDebugCapture: false },
+    getHardwareCtrl: () => hardwareCtrl, getVolume: () => 50,
+    speechProvider: { configured: true, async synthesize(text) {
+      if (text === '上一段。') { entered.resolve(); await release.promise; }
+      return { audio: null };
+    } },
+  });
+  const prior = runtime.speakToDevice(device, '上一段。', { ttsStartSubtitleDelayMs: 0 });
+  await entered.promise;
+  const pose = executePhotoPoseCommand({
+    ...opts, hardwareCtrl,
+    speakToDevice: (d, text, options) => runtime.speakToDevice(d, text, { ...options, ttsStartSubtitleDelayMs: 0 }),
+  });
+  assert.deepEqual(subtitles, [], 'queued cues must not claim the display before starting');
+  release.resolve();
+  await prior;
+  await pose;
+  assert.deepEqual(sent.filter((msg) => msg.type === 'llm').map(({ emotion }) => emotion), [
+    'happy', 'neutral', 'photo_sunglasses',
+  ]);
+  t.mock.timers.tick(200);
+  assert.equal(sent.at(-1).emotion, 'photo_sunglasses');
+  t.mock.timers.tick(5000);
+  assert.equal(neutralCount(), 2);
+});
+
+test('pose expiry restores only the listening face, leaving LED and gaze unchanged', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { device, opts, sent } = harness('listening-expiry');
+  device.mcpSupported = true;
+  const gazeStates = [];
+  const hardwareCtrl = createHardwareController({ gazeCtrl: { applyStatePosture: (_, state) => gazeStates.push(state) } });
+  await executeLayer1VoiceCommand({ command: 'photo_pose' }, {
+    ...opts, hardwareCtrl, setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'),
+  });
+  device.listening = true;
+  hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: false });
+  const snapshot = sent.length;
+  t.mock.timers.tick(5000);
+  assert.deepEqual(sent.slice(snapshot), [buildEmotionMessage('curious')]);
+  assert.deepEqual(device.requestedLed, { red: 0, green: 110, blue: 168 });
+  assert.deepEqual(gazeStates, ['listening']);
+});
+
 function deferredFirmware(id, { mode = 'manual', legacy = false } = {}) {
-  const { device, opts, sent, idle } = harness(id, legacy ? new Set() : null);
+  const { device, opts, sent, neutralCount } = harness(id, legacy ? new Set() : null);
   const hardwareCtrl = createHardwareController();
   const display = { emotion: 'neutral', text: '' };
   device.mode = mode;
@@ -147,15 +200,14 @@ function deferredFirmware(id, { mode = 'manual', legacy = false } = {}) {
     speakToDevice: (d, text, options) => speakToDevice(d, text, {
       ...options, ttsStartSubtitleDelayMs: 0, hardwareCtrl,
     }),
-    setIdle: () => { opts.setIdle(); hardwareCtrl.setFeedbackState(device, 'idle'); },
   });
-  return { device, sent, idle, display, reset, run };
+  return { device, sent, neutralCount, display, reset, run };
 }
 
 for (const legacy of [false, true]) {
   test(`manual ${legacy ? 'legacy' : 'native'} firmware keeps the face after deferred standby`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { display, sent, idle, run } = deferredFirmware(`manual-${legacy}`, { legacy });
+    const { display, sent, neutralCount, run } = deferredFirmware(`manual-${legacy}`, { legacy });
     await run();
     const stopIndex = sent.findIndex((msg) => msg.type === 'tts' && msg.state === 'stop');
     assert.ok(stopIndex >= 0);
@@ -166,17 +218,17 @@ for (const legacy of [false, true]) {
     if (legacy) assert.match(display.text, /酷酷墨镜 · 茄子/u);
     assert.ok(sent.slice(stopIndex + 1).some((msg) => msg.type === 'llm'));
     t.mock.timers.tick(4999);
-    assert.deepEqual(idle, []);
+    assert.equal(neutralCount(), 0);
     t.mock.timers.tick(1);
     assert.equal(display.emotion, 'neutral');
     if (legacy) assert.equal(display.text.trim(), '');
-    assert.equal(idle.length, 1);
+    assert.equal(neutralCount(), 1);
   });
 }
 
 test('a late firmware listen rearm reasserts the pose once without restarting its hold', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { device, sent, display, reset, idle, run } = deferredFirmware('late-ack', { mode: 'auto', legacy: true });
+  const { device, sent, display, reset, neutralCount, run } = deferredFirmware('late-ack', { mode: 'auto', legacy: true });
   await run();
   t.mock.timers.tick(25);
   t.mock.timers.tick(175);
@@ -190,14 +242,14 @@ test('a late firmware listen rearm reasserts the pose once without restarting it
   assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false);
   assert.equal(sent.length, snapshot);
   t.mock.timers.tick(4249);
-  assert.deepEqual(idle, []);
+  assert.equal(neutralCount(), 0);
   t.mock.timers.tick(1);
-  assert.equal(idle.length, 1);
+  assert.equal(neutralCount(), 1);
 });
 
 test('an early firmware listen rearm owns the hold and skips the fallback repaint', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { device, display, sent, idle, run } = deferredFirmware('early-ack', { mode: 'auto' });
+  const { device, display, sent, neutralCount, run } = deferredFirmware('early-ack', { mode: 'auto' });
   await run();
   t.mock.timers.tick(25);
   assert.equal(consumePhotoPoseListenRearm(device, 'auto'), true);
@@ -205,16 +257,16 @@ test('an early firmware listen rearm owns the hold and skips the fallback repain
   const snapshot = sent.length;
   t.mock.timers.tick(4999);
   assert.equal(sent.length, snapshot);
-  assert.deepEqual(idle, []);
+  assert.equal(neutralCount(), 0);
   t.mock.timers.tick(1);
   assert.equal(display.emotion, 'neutral');
-  assert.equal(idle.length, 1);
+  assert.equal(neutralCount(), 1);
 });
 
 for (const replacement of ['streamed reply', 'thinking cue']) {
   test(`a ${replacement} supersedes a pending pose even without shared feedback`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const { device, sent, idle, run } = deferredFirmware(replacement, { mode: 'auto' });
+    const { device, sent, run } = deferredFirmware(replacement, { mode: 'auto' });
     await run();
     t.mock.timers.tick(25);
     if (replacement === 'streamed reply') {
@@ -231,14 +283,13 @@ for (const replacement of ['streamed reply', 'thinking cue']) {
     assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false);
     t.mock.timers.tick(5000);
     assert.equal(sent.length, snapshot);
-    assert.deepEqual(idle, []);
   });
 }
 
 test('the deferred visual and its rearm cannot outlive an interruption, replacement or disconnect', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const reason of ['abort', 'replace', 'disconnect']) {
-    const { device, sent, display, idle, run } = deferredFirmware(`settling-${reason}`, { mode: 'auto' });
+    const { device, sent, display, run } = deferredFirmware(`settling-${reason}`, { mode: 'auto' });
     const abort = new AbortController();
     await run(abort.signal);
     t.mock.timers.tick(25);
@@ -249,7 +300,6 @@ test('the deferred visual and its rearm cannot outlive an interruption, replacem
     assert.equal(consumePhotoPoseListenRearm(device, 'auto'), false, reason);
     t.mock.timers.tick(5000);
     assert.equal(sent.length, count, reason);
-    assert.deepEqual(idle, [], reason);
     assert.equal(display.emotion, reason === 'replace' ? 'curious' : 'neutral');
   }
 });

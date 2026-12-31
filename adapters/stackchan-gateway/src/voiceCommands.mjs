@@ -318,7 +318,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     else device.conn.sendJson(buildEmotionMessage('neutral'));
   };
   switch (cmd.command || cmd.type) {
-    case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, setIdle, logger });
+    case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'smart_home':
       return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });
     case 'vision_watch': {

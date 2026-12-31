@@ -428,7 +428,7 @@ sudo loginctl enable-linger "$USER"
 
 **Voice photo poses**: Say `一起拍照`, `摆个姿势`, `看镜头`, or `茄子` to pose without taking a picture. The robot picks a different pose each time, says a short cue, and holds the face for five seconds unless new speech or device activity replaces it. Firmware known to lack the requested pose shows a supported smile or curious face with a text cue. Camera requests such as `帮我拍张照` and `拍张照发给我` keep their existing routing.
 
-Xiaozhi updates the display after processing `tts:stop`. The gateway reapplies the pose and any legacy bubble on the firmware's automatic `listen:start`, or after a short settling window when no acknowledgment is sent. A late acknowledgment does not extend the hold.
+Xiaozhi updates the display after processing `tts:stop`. The gateway reapplies the pose and any legacy bubble on the firmware's automatic `listen:start`, or after a short settling window when no acknowledgment is sent. Music replaces the pose when its first audio packet is ready. A late acknowledgment does not extend the hold, and expiry resets only the face and pose text, leaving listening lights and gaze unchanged.
 
 The compatibility anchors are [StackChan's default avatar and Blink modifier](https://github.com/m5stack/StackChan/tree/5832c4816a51861735958ec8332057be32db6083/firmware/main/stackchan) and [Xiaozhi v2.5.2's TTS and MCP handlers](https://github.com/78/xiaozhi-esp32/tree/v2.5.2/main). Recheck the patch and listen rearm tests when either upstream changes. The gateway bundle discovers `src/photoPose.mjs` automatically.
 
