@@ -40,6 +40,11 @@ export function hasActivePhotoPose(device) {
   return Boolean(getActivePose(device)?.started);
 }
 
+export function hasPendingPhotoPose(device) {
+  const pose = getActivePose(device);
+  return Boolean(pose && !pose.started);
+}
+
 // These existing lifecycle hooks also own mini-games: one display generation per device.
 export function cancelPhotoPose(device, { includePending = true, clearEmotion = false, onlyEmotion = null } = {}) {
   const pose = getActivePose(device);
@@ -50,8 +55,9 @@ export function cancelPhotoPose(device, { includePending = true, clearEmotion = 
 
 export function prepareQueuedPhotoPosePlayback(device, signal) {
   const pose = getActivePose(device);
-  if (pose && pose.signal === signal) pose.start();
-  else cancelPhotoPose(device, { includePending: false });
+  if (!pose || pose.signal !== signal) { cancelPhotoPose(device, { includePending: false }); return; }
+  pose.start();
+  return pose.onPlaybackStart;
 }
 
 export function notePhotoPosePlaybackStop(device, signal) {
@@ -97,10 +103,13 @@ export async function executeEmotionPerformance({
 
   const emotion = resolvePhotoEmotion(device, pose);
   const playback = new AbortController();
-  const state = { device, emotion: pose.emotion, signal: playback.signal, started: false, rearmMode: null, start, cancel, onPlaybackStop, present };
+  const state = { device, emotion: pose.emotion, signal: playback.signal, started: false, rearmMode: null,
+    start, cancel, onPlaybackStart: (epoch) => { playbackEpoch = epoch; }, onPlaybackStop, present };
   let settleTimer, restoreTimer;
+  let playbackEpoch = null;
   let playbackStopped = false;
   let screenBubble = false;
+  const ownsAudioEpoch = () => playbackEpoch === null || device.audioEpoch === playbackEpoch;
   function start() {
     if (state.started) return;
     state.started = true;
@@ -115,11 +124,18 @@ export async function executeEmotionPerformance({
     signal?.removeEventListener('abort', cancel);
     playback.abort();
     onCancel?.({ clearEmotion });
-    if (!connected()) return;
+    if (!connected() || !ownsAudioEpoch()) return;
+    // Only the cancelled cue may close its audio channel, never a newer reply/music epoch.
+    if (!playbackStopped && playbackEpoch !== null && device.audioEpoch === playbackEpoch && !device.sleepTransition) {
+      device.audioEpoch += 1;
+      device.conn.sendJson({ ...buildTtsState('stop'), ...(device.voiceBargeIn ? { interrupt: true } : {}) });
+      device.onReplyPlayback?.(false);
+    }
     if (screenBubble) device.conn.sendJson(buildTtsState('sentence_start', ' '));
     if (clearEmotion && state.started) device.conn.sendJson(buildEmotionMessage('neutral'));
   }
   function onPlaybackStop() {
+    if (getActivePose(device) !== state) return;
     if (playbackStopped) return;
     playbackStopped = true;
     if (isContinuousListen(device.mode)) state.rearmMode = device.mode;
@@ -130,7 +146,7 @@ export async function executeEmotionPerformance({
   function present() {
     clearTimeout(settleTimer);
     if (getActivePose(device) !== state) return;
-    if (!connected()) { cancel(); return; }
+    if (!connected() || !ownsAudioEpoch()) { cancel(); return; }
     start();
     device.conn.sendJson(buildEmotionMessage(emotion));
     if (emotion !== pose.emotion && hardwareCtrl?.showScreenBubble?.(device, `${pose.label} · ${spokenLine}`)) {
@@ -139,8 +155,9 @@ export async function executeEmotionPerformance({
     // A late firmware acknowledgment may repaint, but must not extend the hold.
     restoreTimer ??= setTimeout(() => {
       if (getActivePose(device) !== state) return;
+      const restore = connected() && ownsAudioEpoch();
       cancel();
-      if (connected()) device.conn.sendJson(buildEmotionMessage(device.listening ? 'curious' : 'neutral'));
+      if (restore) device.conn.sendJson(buildEmotionMessage(device.listening ? 'curious' : 'neutral'));
     }, holdMs);
     restoreTimer.unref?.();
   }

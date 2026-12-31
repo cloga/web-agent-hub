@@ -497,7 +497,7 @@ export async function speakToDevice(
   const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
-  prepareQueuedPhotoPosePlayback(device, signal);
+  const markPerformancePlayback = prepareQueuedPhotoPosePlayback(device, signal);
 
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
@@ -520,6 +520,7 @@ export async function speakToDevice(
   }
   const myEpoch = (Number(device.audioEpoch) || 0) + 1;
   device.audioEpoch = myEpoch;
+  markPerformancePlayback?.(myEpoch);
   const isAborted = () => Boolean(signal?.aborted) || Number(device?.audioEpoch || 0) !== myEpoch;
 
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';

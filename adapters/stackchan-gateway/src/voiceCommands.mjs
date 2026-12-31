@@ -115,7 +115,7 @@ export function parseLayer1VoiceCommand(transcript, {
   if (!cleaned) return { matched: false };
   if (pendingPowerOffActive || pendingRebootActive) {
     const confirmCmd = parseSmartSpeakerCommand(cleaned, { homeworkActive, pendingPowerOffActive, pendingRebootActive });
-    if (confirmCmd.matched) { pendingFoodChoice?.clear?.(); return confirmCmd; }
+    if (confirmCmd.matched) return confirmCmd;
   }
   const miniGame = parseMiniGameVoiceCommand(cleaned, pendingFoodChoice);
   if (miniGame.matched) return miniGame;
@@ -319,7 +319,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   };
   switch (cmd.command || cmd.type) {
     case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
-    case 'mini_game': return executeMiniGameCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
+    case 'mini_game': return executeMiniGameCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, resumeAutoListening, logger });
     case 'smart_home':
       return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });
     case 'vision_watch': {
