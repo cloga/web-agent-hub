@@ -2546,14 +2546,20 @@ test('HumanDecisionsUi localizes stale_review_base and already_merged mergeDispa
   assert.equal(/no_capable_merge_host/.test(hostUnavailable.text), false);
 
   for (const reason of ['stale_review_base', 'missing_independent_review_for_base']) {
-    const rejectedFb = h.filterApi.formatMergeDispatchFeedback(
+    for (const payload of [
       { dispatched: false, reason, verificationStatus: 'rejected' },
-      { verificationStatus: 'rejected' },
-      { isL3: true },
-    );
-    assert.equal(rejectedFb.tone, 'warning');
-    assert.match(rejectedFb.text, /转入返工处理/);
-    assert.equal(/重新发起.*独立审校/.test(rejectedFb.text), false);
+      { dispatched: false, reason, reworkTriggered: true, verificationStatus: 'pending_delivery' },
+      { dispatched: false, reason, reworkTriggered: true },
+    ]) {
+      const rejectedFb = h.filterApi.formatMergeDispatchFeedback(
+        payload,
+        { verificationStatus: payload.verificationStatus || '' },
+        { isL3: true },
+      );
+      assert.equal(rejectedFb.tone, 'warning');
+      assert.match(rejectedFb.text, /转入返工处理/);
+      assert.equal(/重新发起.*独立审校|排入最新基线重审队列/.test(rejectedFb.text), false);
+    }
 
     const triageFb = h.filterApi.formatMergeDispatchFeedback(
       { dispatched: false, reason, verificationStatus: 'needs_lead_triage' },

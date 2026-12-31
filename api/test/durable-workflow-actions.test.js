@@ -714,31 +714,36 @@ test('DispatchZeroLlmMerge exposes stale_review_base reason and triggers immedia
   assert.equal(res.jsonBody.verificationStatus, 'verifying');
   assert.equal(triggerCalls, 1);
 
-  // P1-2 regression: rejected / needs_lead_triage outcomes must NOT falsely report reverificationTriggered: true
-  for (const terminalStatus of ['rejected', 'needs_lead_triage']) {
+  // P1-2 regression: rejected / needs_lead_triage / Stage-1 auto-rework (pending_delivery or '') must NOT falsely report reverificationTriggered: true
+  for (const [label, reverifyOut, expectRework, expectStatus] of [
+    ['rejected', { verificationStatus: 'rejected' }, true, 'rejected'],
+    ['needs_lead_triage', { verificationStatus: 'needs_lead_triage' }, undefined, 'needs_lead_triage'],
+    ['stage1_pending_delivery', { verificationStatus: 'pending_delivery', stage1ShortCircuited: true }, true, 'pending_delivery'],
+    ['stage1_empty_status', { verificationStatus: '', stage1ShortCircuited: true }, true, 'rejected'],
+  ]) {
     const store2 = createMemoryStore({
-      roomId: `room-${terminalStatus}`,
-      workOrderId: `wo-${terminalStatus}`,
+      roomId: `room-${label}`,
+      workOrderId: `wo-${label}`,
       status: 'completed',
       verificationStatus: 'verified',
       orchestrationEngine: 'durable_v1',
       durableShadowMode: false,
       ownerKind: 'super_master',
-      dispatchedBySuperMasterSessionId: `room-${terminalStatus}`,
+      dispatchedBySuperMasterSessionId: `room-${label}`,
       mergeState: { status: 'merge_eligible', repo: 'cloga/web-agent-hub', prNumber: 1376, headSha: 'a'.repeat(40) },
     });
     const r2 = await handleDurableWorkflowAction(
       makeRequest(makeSignedBody({
-        roomId: `room-${terminalStatus}`,
-        workOrderId: `wo-${terminalStatus}`,
+        roomId: `room-${label}`,
+        workOrderId: `wo-${label}`,
         action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
-        idempotencyKey: `k-stale-${terminalStatus}`,
+        idempotencyKey: `k-stale-${label}`,
       })),
       {
         store: store2,
         env,
         nowMs: NOW_MS,
-        authorizedMergeOwner: async () => ({ memberId: 'owner-1', sessionId: `room-${terminalStatus}` }),
+        authorizedMergeOwner: async () => ({ memberId: 'owner-1', sessionId: `room-${label}` }),
         loadMembers: () => [{ memberId: 'owner-1', role: 'owner' }],
         dispatchHostPrMerge: async () => ({
           dispatched: false,
@@ -751,14 +756,16 @@ test('DispatchZeroLlmMerge exposes stale_review_base reason and triggers immedia
           },
         }),
         triggerSuperMasterWorkOrderVerification: async (_s, _r, wo) => ({
-          workOrder: { ...wo, verificationStatus: terminalStatus, verificationBaseRetry: null },
+          stage1ShortCircuited: Boolean(reverifyOut.stage1ShortCircuited),
+          workOrder: { ...wo, verificationStatus: reverifyOut.verificationStatus, verificationBaseRetry: null },
         }),
       },
     );
     assert.equal(r2.status, 200);
     assert.equal(r2.jsonBody.reason, 'stale_review_base');
     assert.equal(r2.jsonBody.reverificationTriggered, undefined);
-    assert.equal(r2.jsonBody.verificationStatus, terminalStatus);
+    assert.equal(r2.jsonBody.reworkTriggered, expectRework);
+    assert.equal(r2.jsonBody.verificationStatus, expectStatus);
   }
 });
 

@@ -408,6 +408,7 @@ async function runDispatchZeroLlmMerge({ store, roomId, workOrderId, workOrder, 
       mergeStatus: mergedOrder?.mergeState?.status || null,
       ...(mergeResult?.reason ? { reason: mergeResult.reason } : {}),
       ...(mergeResult?.reverificationTriggered ? { reverificationTriggered: true } : {}),
+      ...(mergeResult?.reworkTriggered ? { reworkTriggered: true } : {}),
       ...(mergeResult?.reconciledExternalMerge ? { reconciledExternalMerge: true } : {}),
       ...(mergeResult?.verificationStatus ? { verificationStatus: mergeResult.verificationStatus } : {}),
     };

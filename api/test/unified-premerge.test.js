@@ -1982,6 +1982,10 @@ test('pending verificationBaseRetry reconciles externally merged PR (even with r
     assert.equal(saved.mergeState?.status, 'merged');
     assert.equal(saved.mergeState?.mergeCommitSha, MERGE_SHA);
     assert.equal(saved.mergeState?.headSha, rebasedHeadSha);
+    assert.equal(saved.escalationMeta, null, 'stale l3_human_approval escalationMeta must be cleared on external merge');
+    const { evaluateFactoryHealth } = require('../src/lib/factoryMetamonitor');
+    const health = await evaluateFactoryHealth({ workOrders: [saved], nowMs });
+    assert.equal(health.incompleteGoals.total, 0, 'externally merged L3 order must not remain an incomplete L3-gated goal');
     assert.equal(saved.appends.length, 1, 'must NOT append a bogus rework turn for an already-merged PR');
     assert.deepEqual(githubReads, ['/repos/cloga/web-agent-hub/pulls/1376']);
 
@@ -2108,11 +2112,12 @@ test('L3 Decision Inbox approve immediately reconciles already-merged PR or trig
         });
       }
       if (parsed.pathname === '/repos/cloga/web-agent-hub/actions/workflows/ci.yml/runs') {
+        const ciConclusion = scenario === 'open_ci_failed' ? 'failure' : 'success';
         return Response.json({
           total_count: 1,
           workflow_runs: [{
             id: 9001, path: '.github/workflows/ci.yml', event: 'pull_request', head_sha: SHA_A,
-            status: 'completed', conclusion: 'success', check_suite_id: 9002,
+            status: 'completed', conclusion: ciConclusion, check_suite_id: 9002,
             pull_requests: [{ number: 145, head: { sha: SHA_A } }],
           }],
         });
@@ -2243,6 +2248,52 @@ test('L3 Decision Inbox approve immediately reconciles already-merged PR or trig
     assert.equal(resOpen.jsonBody.mergeDispatch?.reason, 'stale_review_base');
     assert.equal(resOpen.jsonBody.mergeDispatch?.reverificationTriggered, true);
     assert.equal(resOpen.jsonBody.workOrder?.verificationStatus, 'verifying');
+
+    // Case C: PR open with overlapping main drift + failed CI -> Stage-1 short-circuit auto-rework (never reverificationTriggered: true)
+    scenario = 'open_ci_failed';
+    await store.createSession({
+      sessionId: 'exec_rework_sess',
+      memberId: 'owner_test',
+      hostId: 'host-a',
+      parentSessionId: 'sm_l3_stale_ext',
+      title: 'Exec Worker',
+      workspacePath: '/repos/hub',
+    });
+    const ciFailOrder = {
+      ...buildL3Order('wo_l3_stale_ci_fail'),
+      targetHostId: 'host-a',
+      targetHostIds: ['host-a'],
+      targetSessionId: 'exec_rework_sess',
+      nodes: {
+        'host-a': {
+          hostId: 'host-a',
+          execSessionId: 'exec_rework_sess',
+          status: 'completed',
+          completedAt: now,
+          workspacePath: '/repos/hub',
+        },
+      },
+    };
+    const savedCiFail = await store.createWorkOrder('sm_l3_stale_ext', ciFailOrder);
+    const resCiFail = await superMaster.handleSuperMasterWorkOrderDecision({
+      params: { workOrderId: 'wo_l3_stale_ci_fail' },
+      headers: { get: (k) => (k.toLowerCase() === 'cookie' ? cookie : '') },
+      json: async () => ({
+        action: 'approve',
+        roomId: 'sm_l3_stale_ext',
+        idempotencyKey: 'dec_stale_ci_fail_1',
+        expectedUpdatedAt: savedCiFail.updatedAt,
+        expectedDecisionVersion: 0,
+        approvedHeadSha: SHA_A,
+      }),
+    }, { log() {}, warn() {}, error() {} });
+
+    assert.equal(resCiFail.status, 200);
+    assert.equal(resCiFail.jsonBody.mergeDispatch?.dispatched, false);
+    assert.equal(resCiFail.jsonBody.mergeDispatch?.reason, 'stale_review_base');
+    assert.equal(resCiFail.jsonBody.mergeDispatch?.reverificationTriggered, undefined);
+    assert.equal(resCiFail.jsonBody.mergeDispatch?.reworkTriggered, true);
+    assert.equal(resCiFail.jsonBody.mergeDispatch?.verificationStatus, 'pending_delivery');
   } finally {
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
     else process.env.HUB_SESSION_SECRET = prevSecret;

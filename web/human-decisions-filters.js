@@ -390,7 +390,7 @@
         const prefix = reason === 'stale_review_base'
           ? '目标分支已有新提交，原 L3 审校基线已过期；'
           : '当前提交缺少对应最新基线的独立审校记录；';
-        if (verificationStatus === 'rejected') {
+        if (md.reworkTriggered === true || verificationStatus === 'rejected' || verificationStatus === 'pending_delivery') {
           return {
             tone: 'warning',
             text: `${prefix}已自动核查最新 PR 状态并转入返工处理`,

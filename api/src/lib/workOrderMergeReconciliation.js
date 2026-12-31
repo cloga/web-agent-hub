@@ -373,6 +373,7 @@ async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Da
         verificationStatus: 'merged_externally',
         verificationReworkPending: false, verificationAutoRestartPending: false, verificationAlertPending: false,
         verificationSerial: null, verificationSerialRework: null, verificationBaseRetry: null, triageState: '',
+        ...(latest.escalationMeta?.blockerCategory === 'l3_human_approval' ? { escalationMeta: null } : {}),
         mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus,
       },
       result: 'reconciled',
@@ -409,14 +410,18 @@ async function triggerImmediateStaleBaseReverification({
       };
     }
     const nextStatus = String(reverify?.workOrder?.verificationStatus || '').trim();
-    if (nextStatus && nextStatus !== 'pending_verification') {
-      const startedVerification = nextStatus === 'preparing' || nextStatus === 'verifying';
+    const isTriageOrEscalated = ['needs_lead_triage', 'needs_lead_triage_incomplete', 'escalated'].includes(nextStatus);
+    const startedVerification = nextStatus === 'preparing' || nextStatus === 'verifying';
+    const reworkTriggered = !isTriageOrEscalated && !startedVerification
+      && (nextStatus === 'rejected' || nextStatus === 'pending_delivery' || reverify?.stage1ShortCircuited === true);
+    if (startedVerification || reworkTriggered || isTriageOrEscalated || (nextStatus && nextStatus !== 'pending_verification')) {
       return {
         workOrder: reverify.workOrder,
         mergeDispatch: {
           ...mergeDispatch,
           ...(startedVerification ? { reverificationTriggered: true } : {}),
-          verificationStatus: nextStatus,
+          ...(reworkTriggered ? { reworkTriggered: true } : {}),
+          verificationStatus: nextStatus || (reworkTriggered ? 'rejected' : ''),
         },
       };
     }
@@ -435,6 +440,7 @@ function serializeMergeDispatch(mergeDispatch) {
     requestId: mergeDispatch.requestId || '',
     hostId: mergeDispatch.hostId || '',
     ...(mergeDispatch.reverificationTriggered ? { reverificationTriggered: true } : {}),
+    ...(mergeDispatch.reworkTriggered ? { reworkTriggered: true } : {}),
     ...(mergeDispatch.reconciledExternalMerge ? { reconciledExternalMerge: true } : {}),
     ...(mergeDispatch.verificationStatus ? { verificationStatus: mergeDispatch.verificationStatus } : {}),
   };
