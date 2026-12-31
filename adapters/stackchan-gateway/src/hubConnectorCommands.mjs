@@ -1,3 +1,5 @@
+import { MAX_HA_ENTITY_ID_LEN } from './homeAssistant.mjs';
+
 const connectorHandlers = new Map([
   ['smart_home_status', { method: 'smartHomeStatus', wrapStatus: true }],
   ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
@@ -135,7 +137,9 @@ export function projectConnectorCommandResult(action, result) {
   if (action === 'smart_home_control') {
     return {
       ...(result.code ? { code: String(result.code).slice(0, 64) } : {}),
-      ...(result.entityId ? { entityId: String(result.entityId).slice(0, 120) } : {}),
+      ...(result.entityId ? { entityId: String(result.entityId).slice(0, MAX_HA_ENTITY_ID_LEN) } : {}),
+      ...(result.route === 'adb_volume_fallback' ? { route: result.route } : {}),
+      ...(result.originalEntityId ? { originalEntityId: truncateText(String(result.originalEntityId), MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(result.name ? { name: String(result.name).slice(0, 120) } : {}),
       ...(result.domain ? { domain: String(result.domain).slice(0, 48) } : {}),
       ...(result.service ? { service: String(result.service).slice(0, 48) } : {}),
@@ -158,7 +162,7 @@ export function projectConnectorCommandResult(action, result) {
       ...Object.fromEntries(
         ['output', 'activeOutput', 'route', 'entityId', 'app', 'manualStepHint', 'fallbackFrom', 'hint', 'code']
           .filter((key) => typeof result[key] === 'string' && result[key])
-          .map((key) => [key, truncateText(result[key], 240)]),
+          .map((key) => [key, truncateText(result[key], key === 'entityId' ? MAX_HA_ENTITY_ID_LEN : 240)]),
       ),
       ...(typeof result.searchSupported === 'boolean' ? { searchSupported: result.searchSupported } : {}),
       ...(result.speakerMode === null || typeof result.speakerMode === 'boolean' ? { speakerMode: result.speakerMode } : {}),
@@ -166,7 +170,7 @@ export function projectConnectorCommandResult(action, result) {
         state: truncateText(result.tv.state, 32),
         active: Boolean(result.tv.active),
         route: truncateText(result.tv.route, 16) || null,
-        entityId: truncateText(result.tv.entityId, 200) || null,
+        entityId: truncateText(result.tv.entityId, MAX_HA_ENTITY_ID_LEN) || null,
         track: result.tv.track ?? null,
         speakerMode: typeof result.tv.speakerMode === 'boolean' ? result.tv.speakerMode : null,
         lastError: truncateText(result.tv.lastError, 200) || null,
@@ -199,7 +203,7 @@ export function projectConnectorCommandResult(action, result) {
   if (action === 'tv_play_video') {
     return {
       ...(result.route ? { route: truncateText(String(result.route), 16) } : {}),
-      ...(result.entityId ? { entityId: truncateText(String(result.entityId), 120) } : {}),
+      ...(result.entityId ? { entityId: truncateText(String(result.entityId), MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(result.title ? { title: truncateText(String(result.title), 160) } : {}),
       ...(result.app ? { app: truncateText(String(result.app), 32) } : {}),
       ...(typeof result.searchSupported === 'boolean' ? { searchSupported: result.searchSupported } : {}),

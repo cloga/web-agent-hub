@@ -301,3 +301,168 @@ test('Home Assistant media_player supports volume_up, volume_down, volume_mute, 
     { path: '/api/services/media_player/volume_mute', body: { entity_id: tvState.entity_id, is_volume_muted: true } },
   ]);
 });
+
+function volumeFixture({ entityId = 'media_player.xiaomi_cn_mitv_living', states, directStatus = 200, failAt = 1, adbStatus = 200, adbData = [], listStatus = 200, denyKeywords = '' } = {}) {
+  const entity = { entity_id: entityId, state: 'playing', attributes: { friendly_name: 'Living room TV' } };
+  const calls = [];
+  let directCalls = 0;
+  const client = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123', token: 'fixture-only', denyKeywords,
+    logger: { warn() {} },
+    fetchImpl: async (url, init) => {
+      const { pathname, search } = new URL(url);
+      if (pathname === `/api/states/${entityId}`) return { ok: true, text: async () => JSON.stringify(entity) };
+      if (pathname === '/api/states') {
+        calls.push({ pathname });
+        return { ok: listStatus === 200, status: listStatus, text: async () => JSON.stringify(states ?? [
+          { entity_id: 'media_player.android_tv_living', state: 'idle', attributes: { adb_response: null } },
+        ]) };
+      }
+      const body = JSON.parse(init.body);
+      calls.push({ pathname, search, body });
+      const isDirect = pathname.startsWith('/api/services/media_player/');
+      const status = isDirect
+        ? (++directCalls >= failAt ? directStatus : 200) : adbStatus;
+      return { ok: status === 200, status, text: async () => JSON.stringify(status === 200 ? (isDirect ? [] : adbData) : { message: `failed ${status}` }) };
+    },
+  });
+  return { client, calls, entity };
+}
+
+test('volume_set normalizes all aliases, percentage units, boundaries and precedence', async () => {
+  const { client, calls, entity } = volumeFixture();
+  for (const [params, expected] of [
+    [{ volume_level: 0 }, 0], [{ volume_level: 1 }, 1], [{ volumeLevel: 0.4567 }, 0.457],
+    [{ volume: 0.5 }, 0.5], [{ volume: 45 }, 0.45], [{ volume_level: 75 }, 0.75],
+    [{ volumePct: 1 }, 0.01], [{ volume_pct: '60' }, 0.6], [{ volumePct: 100 }, 1],
+    [{ volume_level: 0.4, volumeLevel: 0.8, volume: 90 }, 0.4],
+    [{ volume: 30, volumePct: 80 }, 0.3], [{ volume_level: null, volumeLevel: 0.6 }, 0.6],
+  ]) {
+    const result = await client.controlDevice({ entityId: entity.entity_id, action: 'volume_set', params });
+    assert.equal(result.ok, true, JSON.stringify(params));
+    assert.deepEqual(calls.at(-1).body, { entity_id: entity.entity_id, volume_level: expected });
+  }
+});
+
+test('invalid volume and step parameters fail before any HA service call or ADB discovery', async () => {
+  const { client, calls, entity } = volumeFixture({ directStatus: 500 });
+  for (const params of [
+    {}, null, [], { undefined: 50 }, { volume_level: '' }, { volume_level: ' ' }, { volume_level: false },
+    { volume: [] }, { volume: {} }, { volume: NaN }, { volume: Infinity }, { volume: -1 },
+    { volume: 101 }, { volume: 'bad' }, { volume_level: 'bad', volumePct: 50 },
+  ]) {
+    const result = await client.controlDevice({ entityId: entity.entity_id, action: 'volume_set', params });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'INVALID_PARAMS', JSON.stringify(params));
+    assert.ok(result.error);
+  }
+  for (const params of [{}, { mute: 'bad' }, { muted: 2 }, { muted: '' }]) {
+    assert.equal((await client.controlDevice({ entityId: entity.entity_id, action: 'volume_mute', params })).code, 'INVALID_PARAMS');
+  }
+  for (const steps of [0, 6, 1.5, -1, '', false, Infinity, 'bad', []]) {
+    for (const key of ['steps', 'repeat']) {
+      assert.equal((await client.controlDevice({ entityId: entity.entity_id, action: 'volume_up', params: { [key]: steps } })).code, 'INVALID_PARAMS');
+    }
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('volume_mute maps boolean aliases without treating false strings as true', async () => {
+  const { client, calls, entity } = volumeFixture();
+  for (const [params, muted] of [
+    [{ is_volume_muted: true }, true], [{ isVolumeMuted: false }, false],
+    [{ muted: 'false' }, false], [{ mute: 'true' }, true], [{ mute: 0 }, false],
+    [{ muted: '1' }, true], [{ is_volume_muted: false, mute: true }, false],
+  ]) {
+    assert.equal((await client.controlDevice({ entityId: entity.entity_id, action: 'volume_mute', params })).ok, true);
+    assert.deepEqual(calls.at(-1).body, { entity_id: entity.entity_id, is_volume_muted: muted });
+  }
+});
+
+test('volume_up/down perform bounded direct steps without discovery when HA succeeds', async () => {
+  for (const [action, params, count] of [['volume_up', { steps: 5 }, 5], ['volume_down', { repeat: '2' }, 2]]) {
+    const { client, calls, entity } = volumeFixture();
+    assert.equal(evaluateSmartHomeSafety(entity, action).allowed, true);
+    assert.equal((await client.controlDevice({ entityId: entity.entity_id, action, params })).ok, true);
+    assert.equal(calls.length, count);
+    assert.ok(calls.every(({ pathname, body }) => pathname.endsWith(`/${action}`) && Object.keys(body).length === 1));
+  }
+});
+
+test('MIoT volume failures use only hardcoded ADB keyevent 24/25 and preserve route evidence', async () => {
+  for (const [action, status, keyevent] of [['volume_up', 400, 24], ['volume_down', 500, 25]]) {
+    const { client, calls, entity } = volumeFixture({ directStatus: status });
+    const result = await client.controlDevice({
+      entityId: entity.entity_id, action, params: { steps: 5, command: 'input keyevent 26; reboot', keyevent: 26, adbEntityId: 'media_player.evil' },
+    });
+    assert.deepEqual(result, {
+      ok: true, entityId: 'media_player.android_tv_living', originalEntityId: entity.entity_id,
+      name: 'Living room TV', domain: 'media_player', service: action,
+      route: 'adb_volume_fallback', params: { keyevent, steps: 5 },
+    });
+    const adbCalls = calls.filter(({ pathname }) => pathname === '/api/services/androidtv/adb_command');
+    assert.equal(adbCalls.length, 5);
+    assert.ok(adbCalls.every(({ search, body }) => search === '?return_response'
+      && body.entity_id === 'media_player.android_tv_living' && body.command === `input keyevent ${keyevent}`));
+  }
+});
+
+test('fallback does not replay successful direct steps and stops at first ADB failure', async () => {
+  const mixed = volumeFixture({ directStatus: 500, failAt: 3 });
+  const result = await mixed.client.controlDevice({ entityId: mixed.entity.entity_id, action: 'volume_up', params: { steps: 5 } });
+  assert.equal(result.ok, true);
+  assert.equal(mixed.calls.filter(({ pathname }) => pathname.endsWith('/adb_command')).length, 3);
+  const failed = volumeFixture({ directStatus: 500, adbStatus: 500 });
+  const failure = await failed.client.controlDevice({ entityId: failed.entity.entity_id, action: 'volume_down', params: { repeat: 5 } });
+  assert.equal(failure.ok, false);
+  assert.match(failure.error, /500/);
+  assert.equal(failed.calls.filter(({ pathname }) => pathname.endsWith('/adb_command')).length, 1);
+});
+
+test('fallback surfaces discovery and ADB shell errors instead of reporting success', async () => {
+  const failed = volumeFixture({ directStatus: 500, listStatus: 503 });
+  const failure = await failed.client.controlDevice({ entityId: failed.entity.entity_id, action: 'volume_up' });
+  assert.equal(failure.ok, false);
+  assert.match(failure.error, /503/);
+  const entityId = 'media_player.android_tv_living';
+  for (const adbData of [
+    { service_response: { [entityId]: { adb_response: 'Error: device offline' } } },
+    [{ entity_id: entityId, attributes: { adb_response: 'SecurityException: permission denied' } }],
+  ]) {
+    const { client, calls, entity } = volumeFixture({ directStatus: 400, adbData });
+    const result = await client.controlDevice({ entityId: entity.entity_id, action: 'volume_down', params: { steps: 5 } });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'ADB_VOLUME_FAILED');
+    assert.equal(calls.filter(({ pathname }) => pathname.endsWith('/adb_command')).length, 1);
+  }
+});
+
+test('non-volume actions, non-TV targets, protected and unavailable ADB entities never trigger fallback', async () => {
+  for (const [action, params] of [['turn_off', {}], ['volume_set', { volume: 50 }], ['volume_mute', { mute: true }], ['adb_command', {}]]) {
+    const { client, calls, entity } = volumeFixture({ directStatus: 500 });
+    assert.equal((await client.controlDevice({ entityId: entity.entity_id, action, params })).ok, false);
+    assert.ok(calls.every(({ pathname }) => pathname !== '/api/states' && !pathname.endsWith('/adb_command')));
+  }
+  const speaker = volumeFixture({ entityId: 'media_player.speaker', directStatus: 400 });
+  // The ID and friendly name must both be non-TV for this boundary.
+  speaker.entity.attributes.friendly_name = 'Kitchen speaker';
+  assert.equal((await speaker.client.controlDevice({ entityId: speaker.entity.entity_id, action: 'volume_up' })).ok, false);
+  assert.equal(speaker.calls.length, 1);
+  for (const [states, denyKeywords] of [
+    [[], ''],
+    [[{ entity_id: 'media_player.android_tv_offline', state: 'unavailable', attributes: { adb_response: '' } }], ''],
+    [[{ entity_id: 'media_player.android_tv_unknown', state: 'unknown', attributes: { adb_response: '' } }], ''],
+    [[{ entity_id: 'media_player.android_tv_blank', state: ' ', attributes: { adb_response: '' } }], ''],
+    [[{ entity_id: 'media_player.android_tv_fake', state: 'idle', attributes: {} }], ''],
+    [[{ entity_id: 'media_player.android_tv_denied', state: 'idle', attributes: { adb_response: '' } }], 'denied'],
+    [[{ entity_id: 'media_player.android_tv_a', state: 'idle', attributes: { adb_response: '' } },
+      { entity_id: 'media_player.android_tv_b', state: 'idle', attributes: { adb_response: '' } }], ''],
+  ]) {
+    const { client, calls, entity } = volumeFixture({ directStatus: 500, states, denyKeywords });
+    assert.equal((await client.controlDevice({ entityId: entity.entity_id, action: 'volume_down' })).ok, false);
+    assert.equal(calls.filter(({ pathname }) => pathname.endsWith('/adb_command')).length, 0);
+  }
+  const denied = volumeFixture({ directStatus: 500, denyKeywords: 'xiaomi' });
+  assert.equal((await denied.client.controlDevice({ entityId: denied.entity.entity_id, action: 'volume_up' })).code, 'PROTECTED_ENTITY');
+  assert.deepEqual(denied.calls, []);
+});

@@ -168,6 +168,16 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `tv_play_video` | Search native TV apps for titles or cast explicit public URLs; returns a remote-control hint when selection is needed |
 | `music_control` | Play on StackChan or a Home Assistant TV; control playback and Xiaomi Home speaker mode |
 
+### Home Assistant TV volume
+
+`smart_home_list` and `smart_home_control` preserve Home Assistant entity IDs up to 255 characters, including long Xiaomi Home `button` IDs. The same bound applies to `tv_play_video` and TV music entity selectors and receipts.
+
+`media_player` permits `volume_up`, `volume_down`, `volume_set`, and `volume_mute` alongside power and play/pause. `volume_set` reads the first non-null parameter in order: `volume_level`, `volumeLevel`, `volume`, `volumePct`, `volume_pct`. Values in `0..1` are levels; values above `1` through `100` are percentages, and the two explicit percentage aliases always use `0..100`. Levels are rounded to three decimals. Missing, nonnumeric or out-of-range values return `INVALID_PARAMS` without sending a Home Assistant service request. `volume_mute` reads `is_volume_muted`, `isVolumeMuted`, `muted`, then `mute`, accepting booleans or explicit `true`/`false` and `1`/`0` values.
+
+`volume_up`/`volume_down` accept integer `steps` or `repeat` in `1..5` (default `1`). If the direct service fails for a TV media player, the gateway discovers at most 50 media players and requires exactly one online, unprotected entity with the HA `adb_response` capability. It sends only hardcoded `input keyevent 24` or `input keyevent 25` via `androidtv.adb_command`; user command text is never used. Successful direct steps are not replayed, and the first ADB failure stops execution. Other actions never trigger this fallback. Success reports `route: "adb_volume_fallback"`, the ADB `entityId`, `originalEntityId`, and `{ keyevent, steps }`. Multiple eligible ADB TVs are ambiguous and retain the original failure rather than controlling an arbitrary TV.
+
+This gateway behavior is shared by DSH Desktop and Copilot CLI/SDK through the existing connector RPC; neither runner seam nor tool schema changes. Unit tests mock HA, so they do not confirm real TV execution or host rollout.
+
 ### Music on Xiaomi TV
 
 `music_control` (Hub, local MCP, and `POST /control/music`) still plays on StackChan by default. To use the TV:
