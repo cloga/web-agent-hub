@@ -309,7 +309,7 @@ test('createGatewayAsrTurnHandler resumes auto listening and resets manual idle 
   assert.equal(manualRes.recentTrace?.decision, 'silent');
 });
 
-test('createGatewayAsrTurnHandler runs GTCRN denoise + voiceprint in parallel with streaming ASR finish and caps long utterances to 6s', async () => {
+test('createGatewayAsrTurnHandler prepares voiceprint audio during streaming ASR and caps long utterances to 12s', async () => {
   const events = [];
   let denoisedBytes = 0;
   let identifiedBytes = 0;
@@ -373,7 +373,7 @@ test('createGatewayAsrTurnHandler runs GTCRN denoise + voiceprint in parallel wi
     logger: { info() {}, warn() {}, error() {} },
   });
 
-  // 250 x 60ms Opus packets = 15s utterance; voiceprint pipeline must cap to 100 packets (6s)
+  // 250 x 60ms Opus packets = 15s utterance; voiceprint input must stop at 200 packets.
   const rawChunks = Array.from({ length: 250 }, () => Buffer.from([0x01, 0x02, 0x03]));
   const device = {
     id: 'dev-vp', mode: 'auto', listening: true, audioFormat: 'opus', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
@@ -392,9 +392,9 @@ test('createGatewayAsrTurnHandler runs GTCRN denoise + voiceprint in parallel wi
   };
 
   await handler(device, { vadReason: 'silence' });
-  assert.equal(decodedOpusPackets, 100, 'long utterance Opus decode for voiceprint must be capped at 6s (100 x 60ms)');
-  assert.equal(denoisedBytes, 100 * 1920, 'GTCRN denoise must receive only the capped 6s PCM');
-  assert.equal(identifiedBytes, 100 * 1920 + 44, 'voiceprint identify must receive the capped 6s WAV');
+  assert.equal(decodedOpusPackets, 200, 'long utterance Opus decode for voiceprint must be capped at 12s (200 x 60ms)');
+  assert.equal(denoisedBytes, 200 * 1920, 'GTCRN denoise must receive only the capped 12s PCM');
+  assert.equal(identifiedBytes, 200 * 1920 + 44, 'voiceprint identify must receive the capped 12s WAV');
   assert.ok(events.indexOf('asr_finish_start') < events.indexOf('decode_end'), 'asrSession.finish must start before local decode/denoise completes');
 });
 
