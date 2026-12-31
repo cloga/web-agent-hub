@@ -116,6 +116,18 @@
     const state = createMusicAssistantState();
 
     async function refresh(signal) {
+      const eagerPlayers = state.configured && state.enabled;
+      const applyPlayers = (playersRes) => {
+        if (!signal?.aborted && playersRes?.ok && Array.isArray(playersRes.players)) {
+          state.players = normalizePlayers(playersRes.players);
+          reconcileSelectedPlayer(state);
+          if (typeof onStatusChange === 'function') onStatusChange();
+          if (typeof render === 'function') render();
+        }
+      };
+      const playersTask = eagerPlayers
+        ? sendConnectorRpc('music_assistant_players', {}, signal).then((r) => { applyPlayers(r); return r; })
+        : null;
       const statusRes = await sendConnectorRpc('music_assistant_status', {}, signal);
       if (signal?.aborted) return;
       if (statusRes.unsupported) {
@@ -127,6 +139,7 @@
       }
       state.unsupported = false;
       if (!statusRes.ok) {
+        if (playersTask) await playersTask;
         if (typeof onStatusChange === 'function') onStatusChange();
         return;
       }
@@ -135,12 +148,8 @@
       state.baseUrl = String(statusRes.baseUrl || '').trim();
 
       if (state.configured && state.enabled) {
-        const playersRes = await sendConnectorRpc('music_assistant_players', {}, signal);
-        if (signal?.aborted) return;
-        if (playersRes.ok && Array.isArray(playersRes.players)) {
-          state.players = normalizePlayers(playersRes.players);
-          reconcileSelectedPlayer(state);
-        }
+        if (playersTask) await playersTask;
+        else applyPlayers(await sendConnectorRpc('music_assistant_players', {}, signal));
       } else {
         state.players = [];
         state.selectedPlayerId = '';
