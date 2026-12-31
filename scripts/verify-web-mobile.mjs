@@ -37,7 +37,7 @@ const MAX_APP_JS_LINES = 19700;
 
 const html = fs.readFileSync(htmlPath, 'utf8');
 const baseCss = fs.readFileSync(cssPath, 'utf8');
-const linkedStyleFiles = [...html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
+const linkedStyleFiles = [...html.matchAll(/<link\b[^>]*rel=["'](?:stylesheet|x-lazy-stylesheet)["'][^>]*href=["']\/(styles(?:-[a-z0-9-]+)?\.css)["'][^>]*>/gi)]
   .map((m) => m[1]);
 const styleEntries = (linkedStyleFiles.length > 0 ? linkedStyleFiles : ['styles.css'])
   .map((file) => [`web/${file}`, file === 'styles.css' ? baseCss : fs.readFileSync(path.join(root, 'web', file), 'utf8')]);
