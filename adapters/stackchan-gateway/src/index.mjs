@@ -87,8 +87,19 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
   const defaultTurnTraceFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-turn-trace.jsonl');
+  const defaultAsrTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-asr-telemetry.jsonl');
+  const defaultAudioDiagDir = path.join(os.homedir(), '.web-agent-hub', 'stackchan-audio-diag');
   const defaultDeviceHealthFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-device-health.jsonl');
   const defaultVoiceprintFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-voiceprints.json');
+  const rawAsrFile = env.STACKCHAN_ASR_TELEMETRY_FILE;
+  const asrTelemetryFile = rawAsrFile === undefined
+    ? defaultAsrTelemetryFile
+    : (['0', 'false', 'off', 'none', 'no'].includes(String(rawAsrFile).trim().toLowerCase()) ? '' : String(rawAsrFile).trim());
+  const rawAudioDiagDir = env.STACKCHAN_AUDIO_DIAG_DIR;
+  const audioDiagDir = rawAudioDiagDir === undefined
+    ? defaultAudioDiagDir
+    : (['0', 'false', 'off', 'none', 'no'].includes(String(rawAudioDiagDir).trim().toLowerCase()) ? '' : String(rawAudioDiagDir).trim());
+  const audioDiagMode = String(env.STACKCHAN_AUDIO_DIAG_MODE || 'anomalies').trim().toLowerCase();
   const rawE2eFile = env.STACKCHAN_E2E_TELEMETRY_FILE;
   const e2eTelemetryFile = rawE2eFile === undefined
     ? defaultE2eTelemetryFile
@@ -230,7 +241,9 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       noiseSuppression: env.STACKCHAN_VOLCENGINE_ASR_NOISE_SUPPRESSION,
       keywords: env.STACKCHAN_VOLCENGINE_ASR_KEYWORDS || '',
     },
-    asrTelemetryFile: env.STACKCHAN_ASR_TELEMETRY_FILE || '',
+    asrTelemetryFile,
+    audioDiagDir,
+    audioDiagMode,
     e2eTelemetryFile,
     turnTraceFile,
     deviceHealthFile,
@@ -341,6 +354,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     audioFrontendConfig: config.audioFrontendConfig,
     volcengineAsr: config.volcengineAsr,
     asrTelemetryFile: config.asrTelemetryFile,
+    audioDiagDir: config.audioDiagDir,
+    audioDiagMode: config.audioDiagMode,
     e2eTelemetryFile: config.e2eTelemetryFile,
     turnTraceFile: config.turnTraceFile,
     deviceHealthFile: config.deviceHealthFile,

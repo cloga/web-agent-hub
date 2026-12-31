@@ -297,6 +297,22 @@ export function formatTurnError(err, { sessionId = '', hostId = '' } = {}) {
   };
 }
 
+export function isEmptyStreamSilence(res, err) {
+  if (err || !res) return false;
+  if (res.ok && !String(res.text || '').trim()) return true;
+  const r = String(res.reason || '').trim();
+  return !res.ok && !res.error && !res.errorCode && !res.code && res.status == null && res.upstreamStatus == null
+    && (r === 'empty' || r === 'empty_transcript' || r === 'no_final_phrase');
+}
+
+export function isNonRetriableAsrError(err, res) {
+  const st = Number(err?.status ?? res?.status);
+  const up = Number(err?.upstreamStatus ?? res?.upstreamStatus);
+  const code = String(err?.code || err?.errorCode || res?.code || res?.errorCode || '').trim().toUpperCase();
+  if (st === 401 || st === 403 || st === 503 || up === 401 || up === 403) return true;
+  return code === 'SPEECH_NOT_CONFIGURED' || code === 'SPEECH_CAPABILITY_UNAVAILABLE' || code.startsWith('VAULT_');
+}
+
 export function toStreamError(err, res, fallbackProvider) {
   if (err instanceof Error) {
     if (!err.provider && fallbackProvider) err.provider = fallbackProvider;

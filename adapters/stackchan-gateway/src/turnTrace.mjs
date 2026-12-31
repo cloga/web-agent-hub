@@ -327,6 +327,20 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
   const gaze = normalizeCompactGaze(raw.gaze, clip);
   const rawGt = clip(raw.groundTruth, 24).toLowerCase();
   const groundTruth = VALID_GROUND_TRUTH.has(rawGt) ? rawGt : '';
+  const preDenoiseRmsDb = toFiniteNumberOrNull(raw.audio?.preDenoiseRmsDb, 1);
+  const postDenoiseRmsDb = toFiniteNumberOrNull(raw.audio?.postDenoiseRmsDb, 1);
+  const denoiseMs = toFiniteNumberOrNull(raw.audio?.denoiseMs, 3);
+  const denoiseBackend = clip(raw.audio?.denoiseBackend, 40);
+  const denoiseMode = clip(raw.audio?.denoiseMode, 40);
+  const denoiseDegraded = clip(raw.audio?.denoiseDegraded, 40);
+  const diagAudio = raw.audio?.diagAudio && typeof raw.audio.diagAudio === 'object' && raw.audio.diagAudio.id
+    ? { id: clip(raw.audio.diagAudio.id, 40), preWav: clip(raw.audio.diagAudio.preWav, 80), postWav: clip(raw.audio.diagAudio.postWav, 80) }
+    : null;
+  const asrProvider = clip(raw.asr?.provider, 40);
+  const asrModel = clip(raw.asr?.model, 64);
+  const sttMs = toNonNegIntOrNull(raw.asr?.sttMs);
+  const partialsCount = toNonNegIntOrNull(raw.asr?.partialsCount);
+  const lastPartial = clip(raw.asr?.lastPartial, 160);
   return {
     ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
     turnId: clip(raw.turnId, 80),
@@ -337,6 +351,14 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
       durationMs: toFiniteNumberOrNull(raw.audio?.durationMs),
       vadMethod: clip(raw.audio?.vadMethod, 40),
       peakRmsDb,
+      ...(preDenoiseRmsDb !== null ? { preDenoiseRmsDb } : {}),
+      ...(postDenoiseRmsDb !== null ? { postDenoiseRmsDb } : {}),
+      ...(denoiseMs !== null ? { denoiseMs } : {}),
+      ...(typeof raw.audio?.denoiseApplied === 'boolean' ? { denoiseApplied: raw.audio.denoiseApplied } : {}),
+      ...(denoiseBackend ? { denoiseBackend } : {}),
+      ...(denoiseMode ? { denoiseMode } : {}),
+      ...(denoiseDegraded ? { denoiseDegraded } : {}),
+      ...(diagAudio ? { diagAudio } : {}),
     },
     speaker: {
       name: clip(raw.speaker?.name, 60),
@@ -348,6 +370,13 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
       transcript: clip(raw.asr?.transcript, 600),
       mergedPrefix: clip(raw.asr?.mergedPrefix, 300),
       reason: clip(raw.asr?.reason, 80),
+      ...(asrProvider ? { provider: asrProvider } : {}),
+      ...(asrModel ? { model: asrModel } : {}),
+      ...(sttMs !== null ? { sttMs } : {}),
+      ...(typeof raw.asr?.usedStreaming === 'boolean' ? { usedStreaming: raw.asr.usedStreaming } : {}),
+      ...(typeof raw.asr?.fallbackUsed === 'boolean' ? { fallbackUsed: raw.asr.fallbackUsed } : {}),
+      ...(partialsCount !== null ? { partialsCount } : {}),
+      ...(lastPartial ? { lastPartial } : {}),
     },
     decision: clip(raw.decision, 40) || 'unknown',
     decisionReason: clip(raw.decisionReason, 120),

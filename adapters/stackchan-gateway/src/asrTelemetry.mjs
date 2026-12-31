@@ -62,6 +62,14 @@ export function updateLastDenoiseDiagnostics(diagnostics, raw) {
   return metrics;
 }
 
+function toFiniteNumberOrNull(value, digits = 1) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const factor = 10 ** digits;
+  return Math.round(n * factor) / factor;
+}
+
 /**
  * Normalize a single ASR turn telemetry record into a safe, serializable shape.
  */
@@ -73,6 +81,9 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
   const audioBytes = toFiniteNonNeg(raw.audioBytes) ?? 0;
   const estimatedAudioMs = audioBytes > 0 ? Math.round((audioBytes / 32000) * 1000) : null;
   const audioDurationMs = toFiniteNonNeg(raw.audioDurationMs) ?? estimatedAudioMs;
+  const preDenoiseRmsDb = toFiniteNumberOrNull(raw.preDenoiseRmsDb, 1);
+  const postDenoiseRmsDb = toFiniteNumberOrNull(raw.postDenoiseRmsDb, 1);
+  const lastPartial = raw.lastPartial ? String(raw.lastPartial).replace(/[\r\n]+/g, ' ').trim().slice(0, 160) : '';
   return {
     ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
     provider,
@@ -93,16 +104,21 @@ export function normalizeAsrTelemetryRecord(raw = {}, nowImpl = Date.now) {
     audioDurationMs,
     partialsCount,
     partialFlickerCount,
+    ...(lastPartial ? { lastPartial } : {}),
     textChars: toFiniteNonNeg(raw.textChars) ?? 0,
     ...(raw.vadMethod ? { vadMethod: String(raw.vadMethod) } : {}),
+    ...(preDenoiseRmsDb !== null ? { preDenoiseRmsDb } : {}),
+    ...(postDenoiseRmsDb !== null ? { postDenoiseRmsDb } : {}),
     ...normalizeDenoiseMetrics(raw),
     ...(raw.streamingDenoise ? { streamingDenoise: normalizeDenoiseMetrics(raw.streamingDenoise) } : {}),
   };
 }
 
+const MAX_ASR_RELOAD_BYTES = 2 * 1024 * 1024;
+
 /**
  * Rolling ASR telemetry collector with per-provider/model P50/P90 aggregation
- * and optional append-only JSONL persistence for offline A/B analysis.
+ * and append-only 0600 JSONL persistence that survives gateway restarts.
  */
 export function createAsrTelemetryStore({
   maxEntries = DEFAULT_MAX_ENTRIES,
@@ -116,6 +132,47 @@ export function createAsrTelemetryStore({
   let dirReady = false;
   let logWarned = false;
 
+  function loadPersistedEntries() {
+    if (!resolvedLogFile) return;
+    try {
+      if (!fs.existsSync(resolvedLogFile)) return;
+      const stat = fs.statSync(resolvedLogFile);
+      if (!stat.isFile() || stat.size <= 0) return;
+      let rawText = '';
+      let truncatedHead = false;
+      if (stat.size <= MAX_ASR_RELOAD_BYTES) {
+        rawText = fs.readFileSync(resolvedLogFile, 'utf8');
+      } else {
+        truncatedHead = true;
+        const fd = fs.openSync(resolvedLogFile, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(MAX_ASR_RELOAD_BYTES);
+          const bytesRead = fs.readSync(fd, buf, 0, MAX_ASR_RELOAD_BYTES, stat.size - MAX_ASR_RELOAD_BYTES);
+          rawText = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+      const lines = rawText.split(/\r?\n/);
+      if (truncatedHead && lines.length > 0) lines.shift();
+      const loaded = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            loaded.push(normalizeAsrTelemetryRecord(parsed, nowImpl));
+          }
+        } catch { /* skip malformed line */ }
+      }
+      const tail = loaded.length > cap ? loaded.slice(-cap) : loaded;
+      entries.push(...tail);
+    } catch (err) {
+      logger?.warn?.(`[asr-telemetry] failed to reload JSONL log (${resolvedLogFile}): ${err?.message || err}`);
+    }
+  }
+
   function persistLine(record) {
     if (!resolvedLogFile) return;
     try {
@@ -123,7 +180,7 @@ export function createAsrTelemetryStore({
         fs.mkdirSync(path.dirname(resolvedLogFile), { recursive: true });
         dirReady = true;
       }
-      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, 'utf8');
+      fs.appendFileSync(resolvedLogFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
     } catch (err) {
       if (!logWarned) {
         logWarned = true;
@@ -131,6 +188,8 @@ export function createAsrTelemetryStore({
       }
     }
   }
+
+  loadPersistedEntries();
 
   function record(raw) {
     const item = normalizeAsrTelemetryRecord(raw, nowImpl);
@@ -251,6 +310,8 @@ export function recordGatewayAsrTurn(store, {
   vadMethod = '',
   denoiseMs = null,
   denoise = null,
+  preDenoiseRmsDb = null,
+  postDenoiseRmsDb = null,
   error = null,
 } = {}) {
   if (!store || typeof store.record !== 'function') return null;
@@ -270,6 +331,7 @@ export function recordGatewayAsrTurn(store, {
   const denoiseMetrics = normalizeDenoiseMetrics(denoise ?? { ...base, denoiseMs: denoiseMs ?? base?.denoiseMs });
   const streamingDenoise = denoiseMetrics.denoiseMode === 'utterance' && streamRes?.metrics?.denoiseMode
     ? normalizeDenoiseMetrics(streamRes.metrics) : null;
+  const lastPartial = String(streamRes?.lastPartial || base?.lastPartial || '').trim();
   const rec = store.record({
     provider,
     model,
@@ -289,8 +351,11 @@ export function recordGatewayAsrTurn(store, {
     audioDurationMs: base?.audioDurationMs ?? null,
     partialsCount: base?.partialsCount ?? streamRes?.partialsCount ?? 0,
     partialFlickerCount: base?.partialFlickerCount ?? 0,
+    ...(lastPartial ? { lastPartial } : {}),
     textChars: String(transcript || '').length,
     vadMethod,
+    ...(preDenoiseRmsDb !== null && preDenoiseRmsDb !== undefined ? { preDenoiseRmsDb } : {}),
+    ...(postDenoiseRmsDb !== null && postDenoiseRmsDb !== undefined ? { postDenoiseRmsDb } : {}),
     ...denoiseMetrics,
     ...(streamingDenoise ? { streamingDenoise } : {}),
   });
@@ -299,6 +364,13 @@ export function recordGatewayAsrTurn(store, {
     asrModel: rec.model,
     asrUsedStreaming: rec.usedStreaming,
     asrFallback: rec.fallbackUsed,
+    reason: rec.reason || '',
+    audioDurationMs: rec.audioDurationMs,
+    sttMs: rec.totalMs,
+    partialsCount: rec.partialsCount,
+    ...(rec.lastPartial ? { lastPartial: rec.lastPartial } : {}),
+    ...(rec.preDenoiseRmsDb !== undefined ? { preDenoiseRmsDb: rec.preDenoiseRmsDb } : {}),
+    ...(rec.postDenoiseRmsDb !== undefined ? { postDenoiseRmsDb: rec.postDenoiseRmsDb } : {}),
     ...denoiseMetrics,
     ...(streamingDenoise ? { streamingDenoise } : {}),
     ...(rec.connectMs !== null ? { asrConnectMs: rec.connectMs } : {}),

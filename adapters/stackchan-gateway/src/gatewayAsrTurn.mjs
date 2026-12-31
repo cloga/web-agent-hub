@@ -1,11 +1,12 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
 import { parseSpeechVoiceCommand } from './speech.mjs';
-import { classifySpeechError, formatTurnError, syncDiagnosticsLastError, toStreamError } from './speechErrors.mjs';
+import { classifySpeechError, formatTurnError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
+import { computePcm16RmsDb, buildEnrichedTurnTraceFields } from './audioDiagSampler.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
 import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from './speedPresets.mjs';
 import { rmsToDbfs, formatSilentStatusSummary } from './turnTrace.mjs';
@@ -19,22 +20,6 @@ import {
   dispatchTurnWithPhaseFollow,
   maybeAutoRolloverAfterTurn,
 } from './voiceCommands.mjs';
-
-function isEmptyStreamSilence(res, err) {
-  if (err || !res) return false;
-  if (res.ok && !String(res.text || '').trim()) return true;
-  const r = String(res.reason || '').trim();
-  return !res.ok && !res.error && !res.errorCode && !res.code && res.status == null && res.upstreamStatus == null
-    && (r === 'empty' || r === 'empty_transcript' || r === 'no_final_phrase');
-}
-
-function isNonRetriableAsrError(err, res) {
-  const st = Number(err?.status ?? res?.status);
-  const up = Number(err?.upstreamStatus ?? res?.upstreamStatus);
-  const code = String(err?.code || err?.errorCode || res?.code || res?.errorCode || '').trim().toUpperCase();
-  if (st === 401 || st === 403 || st === 503 || up === 401 || up === 403) return true;
-  return code === 'SPEECH_NOT_CONFIGURED' || code === 'SPEECH_CAPABILITY_UNAVAILABLE' || code.startsWith('VAULT_');
-}
 
 const FULL_VOICE_PROMPT_EVERY_N_TURNS = 20;
 const MAX_TRACKED_PROMPT_SESSIONS = 64;
@@ -64,7 +49,7 @@ export function createGatewayAsrTurnHandler({
   computePreSttMergePlan = null, resumeContinuationListening = null, schedulePostTurn,
   getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider,
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
-  speechProvider, audioCodec, audioFrontend, asrTelemetry, e2eTelemetry = null, recordGatewayE2eTurn = null,
+  speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler = null, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch,
   werewolf, unbindWerewolf, homework = null, musicPlayer = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
@@ -106,8 +91,13 @@ export function createGatewayAsrTurnHandler({
 
       let preparedWavResult = null;
       let wavPromise = null;
+      const audioStats = { preDenoisePcm: null, postDenoisePcm: null, preDenoiseRmsDb: null, postDenoiseRmsDb: null };
       const runDenoisePcm16 = (pcm, opts) => {
+        audioStats.preDenoisePcm = Buffer.from(pcm);
+        audioStats.preDenoiseRmsDb = computePcm16RmsDb(pcm);
         const res = audioFrontend.processUtterancePcm16(pcm, opts);
+        audioStats.postDenoisePcm = Buffer.from(res.pcm);
+        audioStats.postDenoiseRmsDb = computePcm16RmsDb(res.pcm);
         denoise = updateLastDenoiseDiagnostics(lastDiagnostics, { denoiseMs: res.latencyMs, denoiseBackend: res.backend, denoiseApplied: Boolean(res.denoised), denoiseChunks: res.denoised ? 1 : 0, denoiseMode: 'utterance' });
         return res.pcm;
       };
@@ -257,13 +247,13 @@ export function createGatewayAsrTurnHandler({
       const sttMs = Date.now() - sttStart;
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
-        vadMethod: lastDiagnostics.lastVadMethod, denoise,
+        vadMethod: lastDiagnostics.lastVadMethod, denoise, preDenoiseRmsDb: audioStats.preDenoiseRmsDb, postDenoiseRmsDb: audioStats.postDenoiseRmsDb,
       });
       lastDiagnostics.lastSttText = transcript.slice(0, 200);
       lastDiagnostics.lastSttAt = new Date().toISOString();
       lastDiagnostics.lastSttError = null;
       syncDiagnosticsLastError(lastDiagnostics);
-      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary };
+      return { aborted: false, failed: false, transcript, sttResult, sttMs, wavLen, uplinkWav: wav, ensureUplinkWav, speakerMatch: idRes, asrTurnSummary, audioStats };
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
@@ -375,7 +365,7 @@ export function createGatewayAsrTurnHandler({
     const priorAudioMs = Math.max(Number(msg?.vadMeta?.speechDurationMs) || 0, rawChunks.length * frameMs);
     const livenessProbePromise = startInactivityProbe({ device, vadReason, timeoutMs: inactivityProbeTimeoutMs,
       attempts: inactivityProbeAttempts, signal: abortController.signal, logger });
-    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null;
+    let sttMs = 0, wavLen = 0, uplinkWav = null, ensureUplinkWav = null, speakerMatch = null, asrTurnSummary = null, audioStats = null;
     let currentTurnSessionId = '', currentTurnHostId = '', currentTurnId = '';
     let resolvedTranscript = '';
     let continuationTriggered = false;
@@ -479,7 +469,7 @@ export function createGatewayAsrTurnHandler({
       if (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession)) {
         const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, abortController, turnStartedAt, livenessProbePromise });
         if (sttOut.aborted || sttOut.failed || continuationTriggered) return;
-        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary } = sttOut);
+        ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary, audioStats } = sttOut);
       } else {
         effectiveAsrSession?.abort?.();
       }
@@ -495,12 +485,33 @@ export function createGatewayAsrTurnHandler({
 
       const peakRmsDb = rmsToDbfs(lastDiagnostics?.peakVadRms);
       const recordTrace = (baseRecord) => (doaTelemetry ? doaTelemetry.recordTurnTraceAsync({ device, turnTrace, baseRecord, speakerGaze, hardwareCtrl }) : turnTrace?.record?.(baseRecord));
-      const logTrace = (decision, decisionReason = '', agent = null) => recordTrace({
-        turnId: currentTurnId, sessionId: currentTurnSessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
-        audio: { durationMs: asrTurnSummary?.audioDurationMs ?? (wavLen > 0 ? Math.round((wavLen / 32000) * 1000) : null), vadMethod: lastDiagnostics?.lastVadMethod || '', peakRmsDb },
-        speaker: { name: speakerMatch?.speakerName || '', score: speakerMatch?.score ?? null, minScore: speakerMatch?.minScore ?? null, gatePolicy: speakerProfiles?.getStatus?.()?.gatePolicy || '' },
-        asr: { transcript, mergedPrefix: savedPrefix, reason: asrTurnSummary?.reason || '' }, decision, decisionReason, ...(agent ? { agent } : {}),
-      });
+      const diagChunksSnapshot = (!audioStats?.preDenoisePcm && rawChunks.length > 0) ? rawChunks.slice() : null;
+      const prepareDiagPcm = diagChunksSnapshot
+        ? async () => {
+          let prePcm = null, postPcm = null;
+          const devSnap = { audioFormat: device.audioFormat, audioSampleRate: device.audioSampleRate, audioChannels: device.audioChannels, audioFrameDurationMs: device.audioFrameDurationMs };
+          await prepareUplinkWav(diagChunksSnapshot, devSnap, {
+            codec: audioCodec, logger,
+            preprocessPcm16: (pcm, opts) => { prePcm = Buffer.from(pcm); const res = audioFrontend.processUtterancePcm16(pcm, opts); postPcm = Buffer.from(res.pcm); return res.pcm; },
+          });
+          return { prePcm, postPcm };
+        }
+        : null;
+      const logTrace = (decision, decisionReason = '', agent = null) => {
+        const durMs = asrTurnSummary?.audioDurationMs ?? (wavLen > 0 ? Math.round((wavLen / 32000) * 1000) : 0);
+        const diagAudio = audioDiagSampler?.enqueueCapture?.({
+          decision, reason: decisionReason, durationMs: durMs, transcript,
+          prePcm: audioStats?.preDenoisePcm, postPcm: audioStats?.postDenoisePcm, preparePcm: prepareDiagPcm,
+          sampleRate: device?.audioSampleRate || 16000, channels: device?.audioChannels || 1,
+          meta: { deviceId: device.id, vadMethod: lastDiagnostics?.lastVadMethod || '', asrProvider: asrTurnSummary?.asrProvider || '', lastPartial: asrTurnSummary?.lastPartial || '' },
+        }) || null;
+        return recordTrace({
+          turnId: currentTurnId, sessionId: currentTurnSessionId, deviceId: device.id, listenState: listenMode?.getState?.(device.id)?.mode || 'ambient',
+          ...buildEnrichedTurnTraceFields({ asrTurnSummary, lastDiagnostics, wavLen, sttMs, peakRmsDb, transcript, savedPrefix, diagAudio, audioStats }),
+          speaker: { name: speakerMatch?.speakerName || '', score: speakerMatch?.score ?? null, minScore: speakerMatch?.minScore ?? null, gatePolicy: speakerProfiles?.getStatus?.()?.gatePolicy || '' },
+          decision, decisionReason, ...(agent ? { agent } : {}),
+        });
+      };
       const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
       if (isNoiseOrEmpty && savedPrefix) {
         transcript = savedPrefix;
