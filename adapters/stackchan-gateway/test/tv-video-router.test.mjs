@@ -282,7 +282,7 @@ test('TV app commands drop shell metacharacters and report when remote selection
   const encoded = '%E4%B8%89%E4%BD%93%20%28HD%29';
   const cases = [
     ['xiaomi', 'com.mitv.video', true, `am start -a android.search.action.GLOBAL_SEARCH --es query '${sanitized}'`],
-    ['mango', 'com.hunantv.license', false, 'monkey -p com.hunantv.license -c android.intent.category.LAUNCHER 1'],
+    ['mango', 'com.hunantv.license', true, `am start -a android.intent.action.SEARCH --es query '${sanitized}' com.hunantv.license`],
     ['tencent', 'com.ktcp.video', true, `am start -a android.intent.action.VIEW -d 'tenvideo2://?action=9&search_key=${encoded}' com.ktcp.video`],
     ['youtube', 'com.google.android.youtube.tv', true, `am start -a android.intent.action.VIEW -d 'https://www.youtube.com/results?search_query=${encoded}' com.google.android.youtube.tv`],
   ];
@@ -304,16 +304,16 @@ test('Auto uses native ADB before public search, honoring defaults, keywords and
   const ytdlpMedia = { resolveVideo: () => assert.fail('native-first route must skip public search') };
   const router = createTvVideoRouter({ homeAssistant: ha, ytdlpMedia, defaultApp: '' });
   for (const [query, app, expected] of [
-    ['航拍中国', '', 'xiaomi'], ['后会友期', '', 'mango'], ['腾讯 三体', '', 'tencent'],
+    ['航拍中国', '', 'xiaomi'], ['后会友期', '', 'mango'], ['后会有期', '', 'mango'], ['腾讯 三体', '', 'tencent'],
     ['银河奇异果', '', 'iqiyi'], ['酷喵', '', 'youku'], ['B站', '', 'bilibili'],
     ['YouTube', '', 'youtube'], ['小米影视', '', 'xiaomi'], ['后会友期', 'tencent', 'tencent'],
   ]) {
     const res = await router.playVideo({ query, app });
     assert.equal(res.route, 'adb', query);
     assert.equal(res.app, expected, query);
-    assert.equal(res.searchSupported, ['xiaomi', 'tencent', 'youtube'].includes(expected), query);
+    assert.equal(res.searchSupported, ['xiaomi', 'mango', 'tencent', 'youtube'].includes(expected), query);
   }
-  assert.equal(ha.serviceCalls.length, 9);
+  assert.equal(ha.serviceCalls.length, 10);
   assert.ok(ha.serviceCalls.every((call) => call.service === 'adb_command' && call.data.entity_id === adb.entityId));
 });
 
@@ -397,6 +397,30 @@ test('Tencent retries its vendor search action before opening the app home', asy
   assert.equal(res.searchSupported, true);
   assert.equal(ha.serviceCalls.length, 2);
   assert.match(ha.serviceCalls[1].data.command, /^am start -a com\.tencent\.qqlivetv\.open -d 'tenvideo2:/);
+});
+
+test('Xiaomi PatchWall falls back to installed searchable native app when GLOBAL_SEARCH and com.mitv.video are absent (#1428)', async () => {
+  const ha = makeMockHa({
+    devices: [adb],
+    adbResponse: (cmd) => {
+      if (cmd.includes('GLOBAL_SEARCH') || cmd.includes('com.mitv.video')) {
+        return adbOutput(cmd, 'Error: Activity not started, No activities found', 1);
+      }
+      return adbOutput(cmd);
+    },
+  });
+  const router = createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} });
+  const autoRes = await router.playVideo({ query: '航拍中国' });
+  assert.equal(autoRes.ok, true);
+  assert.equal(autoRes.app, 'tencent');
+  assert.equal(autoRes.searchSupported, true);
+  assert.match(ha.serviceCalls[2].data.command, /^am start -a android\.intent\.action\.VIEW -d 'tenvideo2:/);
+
+  const explicitRes = await router.playVideo({ app: 'xiaomi', query: '航拍中国', mode: 'adb' });
+  assert.equal(explicitRes.ok, true);
+  assert.equal(explicitRes.app, 'xiaomi');
+  assert.equal(explicitRes.searchSupported, false);
+  assert.match(ha.serviceCalls.at(-1).data.command, /^monkey -p com\.mitv\.tvhome /);
 });
 
 test('MIoT-only setup gives a Chinese ADB setup hint without starting public search', async () => {

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 
 export const TV_APP_CATALOG = Object.freeze(Object.assign(Object.create(null), {
-  xiaomi: Object.freeze({ label: '小米影视 / 全局搜索', pkg: 'com.mitv.video' }),
+  xiaomi: Object.freeze({ label: '小米影视 / 全局搜索', pkg: 'com.mitv.video', fallbackPkgs: Object.freeze(['com.mitv.tvhome']) }),
   mango: Object.freeze({ label: '芒果TV', pkg: 'com.hunantv.license' }),
   bilibili: Object.freeze({ label: '云视听小电视 (B站)', pkg: 'com.xiaodianshi.tv.yst' }),
   tencent: Object.freeze({ label: '云视听极光 (腾讯视频)', pkg: 'com.ktcp.video' }),
@@ -51,6 +51,8 @@ export function buildSafeAdbLaunchCommand({ app, query = '' } = {}) {
   if (safeQuery && key === 'xiaomi') {
     // Android expects plain text in --es, unlike percent-encoded URI parameters.
     searchCommand = `am start -a android.search.action.GLOBAL_SEARCH --es query '${safeQuery}'`;
+  } else if (safeQuery && key === 'mango') {
+    searchCommand = `am start -a android.intent.action.SEARCH --es query '${safeQuery}' ${entry.pkg}`;
   } else if (safeQuery && (key === 'tencent' || key === 'youtube')) {
     const encoded = strictEncodeUriComponent(safeQuery);
     const uri = key === 'tencent'
@@ -113,7 +115,7 @@ function discoverTvEntities(devices, { playerEntityId = '', adbEntityId = '' } =
 
 function inferPreferredApp(query, explicitApp, defaultApp) {
   if (explicitApp) return explicitApp;
-  if (/芒果|后会友期/u.test(query)) return 'mango';
+  if (/芒果|后会友期|后会有期/u.test(query)) return 'mango';
   if (/爱奇艺|奇异果/u.test(query)) return 'iqiyi';
   if (/腾讯|极光/u.test(query)) return 'tencent';
   if (/优酷|酷喵/u.test(query)) return 'youku';
@@ -167,14 +169,30 @@ export function createTvVideoRouter({
     return { ok: true };
   }
 
-  async function runRouteB({ adbTarget, app, query, fallbackFrom }) {
+  async function trySearchableFallbackApps(adbTarget, query) {
+    for (const candidate of ['tencent', 'mango']) {
+      const alt = buildSafeAdbLaunchCommand({ app: candidate, query });
+      if (!alt.ok || !alt.searchSupported) continue;
+      let res = await sendAdbCommand(adbTarget, alt.command);
+      if (res.rejected && candidate === 'tencent') {
+        res = await sendAdbCommand(adbTarget, alt.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
+      }
+      if (res.ok) return { built: alt, result: res };
+    }
+    return null;
+  }
+
+  async function runRouteB({ adbTarget, app, query, explicitApp = false, fallbackFrom }) {
     if (!adbTarget) return { ok: false, error: NO_ADB_TARGET, hint: ADB_SETUP_HINT };
-    const built = buildSafeAdbLaunchCommand({ app, query });
+    let built = buildSafeAdbLaunchCommand({ app, query });
     if (!built.ok) return built;
     let result = await sendAdbCommand(adbTarget, built.command);
     if (result.rejected && app === 'tencent' && built.searchSupported) {
       // Some Tencent TV releases register the vendor action instead of ACTION_VIEW.
       result = await sendAdbCommand(adbTarget, built.command.replace('android.intent.action.VIEW', 'com.tencent.qqlivetv.open'));
+      if (result.rejected) {
+        result = await sendAdbCommand(adbTarget, `am start -a android.intent.action.SEARCH --es query '${built.query}' ${built.pkg}`);
+      }
     }
     let { searchSupported, manualStepHint } = built;
     if (result.rejected && searchSupported) {
@@ -182,6 +200,26 @@ export function createTvVideoRouter({
       result = await sendAdbCommand(adbTarget, appHomeCommand(built.pkg));
       searchSupported = false;
       manualStepHint = manualSearchHint(built.label, built.query);
+    }
+    if (result.rejected && app === 'xiaomi' && !explicitApp && built.query) {
+      const altHit = await trySearchableFallbackApps(adbTarget, built.query);
+      if (altHit) {
+        built = altHit.built;
+        result = altHit.result;
+        searchSupported = true;
+        manualStepHint = built.manualStepHint;
+      }
+    }
+    if (result.rejected) {
+      const fallbackPkgs = TV_APP_CATALOG[built.app]?.fallbackPkgs || [];
+      for (const fallbackPkg of fallbackPkgs) {
+        result = await sendAdbCommand(adbTarget, appHomeCommand(fallbackPkg));
+        if (result.ok) {
+          searchSupported = false;
+          manualStepHint = manualSearchHint(built.label, built.query);
+          break;
+        }
+      }
     }
     if (!result.ok) {
       return {
@@ -294,7 +332,7 @@ export function createTvVideoRouter({
     }
     const { dlnaTarget, adbTarget } = discoverTvEntities(listed.devices, targets);
 
-    const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp, nativeDefault), query: cleanQuery };
+    const adbArgs = { adbTarget, app: inferPreferredApp(cleanQuery, cleanApp, nativeDefault), query: cleanQuery, explicitApp: Boolean(cleanApp) };
     const dlnaArgs = { dlnaTarget, query: cleanQuery, publicUrl, source: cleanSource };
     if (cleanMode === 'adb') return runRouteB(adbArgs);
     if (cleanMode === 'dlna') return runRouteA(dlnaArgs);
