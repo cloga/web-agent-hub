@@ -16,6 +16,7 @@ import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpErr
 import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
 import { clearPendingFoodChoice, getPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
 import { clearPendingPlaceChoice, getPendingPlaceChoice } from './placeScenery.mjs';
+import { clearRiddleMode } from './stumpedReaction.mjs';
 import { createPhysicalInteraction } from './physicalInteraction.mjs';
 import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './speakerGaze.mjs';
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
@@ -61,7 +62,7 @@ function applyDeviceEmotions(device, rawList) {
   if (!device || !Array.isArray(rawList)) return;
   const normalized = new Set();
   const limit = Math.min(rawList.length, 128);
-  for (let i = 0; i < limit && normalized.size < 32; i += 1) {
+  for (let i = 0; i < limit && normalized.size < 64; i += 1) {
     const item = rawList[i];
     if (typeof item !== 'string') continue;
     const clean = item.trim().toLowerCase().slice(0, 32);
@@ -652,6 +653,8 @@ export function createGatewayDeviceSession({
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const replaced = devices.get(id);
     if (replaced) {
+      clearRiddleMode(replaced);
+      cancelPhotoPose(replaced, { onlyEmotion: 'stumped_dizzy' });
       physicalInteraction.disconnect(replaced);
       musicPlayer.handleDeviceDisconnect(id);
       gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced);
@@ -709,6 +712,7 @@ export function createGatewayDeviceSession({
       );
     });
     conn.on('close', (ev = {}) => {
+      clearRiddleMode(device);
       clearPendingFoodChoice(device);
       clearPendingPlaceChoice(device);
       cancelPhotoPose(device);

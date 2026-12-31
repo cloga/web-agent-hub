@@ -16,6 +16,7 @@ import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
 import { getPendingFoodChoice, clearPendingFoodChoice } from './miniGames.mjs';
 import { getPendingPlaceChoice, clearPendingPlaceChoice } from './placeScenery.mjs';
+import { getRiddlePromptHint } from './stumpedReaction.mjs';
 import {
   parseLayer1VoiceCommand,
   executeLayer1VoiceCommand,
@@ -665,7 +666,7 @@ export function createGatewayAsrTurnHandler({
       }) || null;
       const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
       if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
-      const combinedPresetHint = [turnExec.promptHint, hwPromptHint].filter(Boolean).join('\n');
+      const combinedPresetHint = [turnExec.promptHint, hwPromptHint, getRiddlePromptHint(device.id)].filter(Boolean).join('\n');
       const prevPromptTurns = sessionPromptTurns.get(resolved.sessionId) || 0;
       const useCompactPrompt = prevPromptTurns > 0 && (prevPromptTurns % FULL_VOICE_PROMPT_EVERY_N_TURNS) !== 0;
       const effectiveBindingForTelemetry = turnExec.model ? { ...(cb || {}), model: turnExec.model } : cb;

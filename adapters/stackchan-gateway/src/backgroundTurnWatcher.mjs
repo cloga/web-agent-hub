@@ -1,4 +1,5 @@
 import { parseAgentReplyDirective } from './turnTrace.mjs';
+import { stripStumpedMarkers } from './stumpedReaction.mjs';
 import { extractSpokenSentences } from './spokenFilter.mjs';
 
 export const BACKGROUND_HANDOFF_PHRASE = '查询时间较长，已转后台继续处理，查好后告诉你。';
@@ -18,6 +19,7 @@ export function isDeviceIdleForAnnouncement(device) {
 }
 
 export function buildBackgroundAnnouncement(rawContent, { maxChars = 160 } = {}) {
+  rawContent = stripStumpedMarkers(rawContent);
   const directive = parseAgentReplyDirective(rawContent);
   if (directive.silent) return '';
   const body = String(directive.spokenText || rawContent || '').trim();

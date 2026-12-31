@@ -299,6 +299,29 @@ test('native photo geometry and decorator ownership are present for all advertis
   assert.match(source, /lv_obj_delete\(custom_overlay_\)/);
 });
 
+test('stumped keeps native rotating eyes visible in clear round glasses and owns the wave, sweat and bubble', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  const glasses = source.split('void DrawRoundGlasses')[1].split('class StumpedMouthModifier')[0];
+  assert.match(glasses, /PoseShape\(overlay, 0, -16, 60, 6/);
+  assert.match(glasses, /for \(int x : \{-70, 70\}\)[\s\S]*x, -16, 86, 86, LV_RADIUS_CIRCLE/);
+  assert.match(glasses, /lv_obj_set_style_bg_opa\(rim, LV_OPA_TRANSP, 0\)/);
+  assert.match(glasses, /lv_obj_set_style_border_width\(rim, 5, 0\)/);
+  assert.match(glasses, /x < 0 \? -126 : 126/);
+  assert.match(glasses, /x - 19, -42, 7, 7, LV_RADIUS_CIRCLE, 0xFFFFFF/);
+  assert.match(source, /class StumpedMouthModifier : public Modifier[\s\S]*PoseLine\(overlay, wave,[\s\S]*lv_obj_set_x\(mouth_, offsets\[GetHAL\(\).millis/);
+  const apply = source.split('strcmp(emotion, "stumped_dizzy") == 0')[1].split('return;')[0];
+  assert.match(apply, /custom_emotion_ = emotion;[\s\S]*custom_overlay_ = CreateCustomOverlay/);
+  for (const part of ['leftEye', 'rightEye', 'mouth']) assert.ok(apply.includes(`avatar.${part}().setVisible(false);`));
+  assert.match(apply, /custom_decorator_ids_\.push_back\(avatar.addDecorator\(std::make_unique<DizzyDecorator>\(overlay, 0, 90\)\)\);[\s\S]*DrawRoundGlasses\(overlay\);/);
+  assert.match(apply, /custom_decorator_ids_\.push_back\(avatar.addDecorator\(std::make_unique<SweatDecorator>\(overlay, 0, 180\)\)\);/);
+  assert.match(apply, /game_modifier_id_ = stackchan.addModifier\(std::make_unique<StumpedMouthModifier>\(overlay\)\)/);
+  assert.match(apply, /avatar.setSpeech\("难住我了…"\);\s*thinking_bubble_active_ = true/);
+  assert.match(source, /custom_emotion_ == "stumped_dizzy" && !thinking_bubble_active_[\s\S]*?avatar.setSpeech\("难住我了…"\)/);
+  assert.match(source, /removeModifier\(game_modifier_id_\)[\s\S]*avatar.removeDecorator\(id\)[\s\S]*avatar.clearSpeech\(\)[\s\S]*lv_obj_delete\(custom_overlay_\)/);
+  assert.deepEqual(patchEmotionsDisplaySource(source), { source, changed: false });
+  assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V6_PATCHED */`), /original upstream/);
+});
+
 test('game companion adds corner-only controller and wolf art and reuses the glasses and cleanup', () => {
   const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
   assert.match(source, /"game_companion_idle", GameCompanionPose::Idle/);
@@ -406,7 +429,7 @@ test('water, pretend nap and magic are geometric animations in the same cleanup 
   assert.match(cleanup, /removeModifier\(game_modifier_id_\);[\s\S]*game_modifier_id_ = -1/);
   assert.ok(cleanup.indexOf('removeModifier(game_modifier_id_)') < cleanup.indexOf('avatar.removeDecorator(id)'));
   assert.ok(cleanup.indexOf('avatar.removeDecorator(id)') < cleanup.indexOf('lv_obj_delete(custom_overlay_)'));
-  assert.match(source, /if \(custom_overlay_ && custom_emotion_ == emotion\) return/);
+  assert.match(source, /if \(custom_overlay_ && custom_emotion_ == emotion\) \{[\s\S]*?return;\s*\}\s*if \(PhysicalUiCovered\(\)/);
   assert.deepEqual(patchEmotionsDisplaySource(source), { changed: false, source });
   assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED */`), /original upstream/);
 });
@@ -522,7 +545,7 @@ test('patchEmotionsDisplaySource adds ThinkingExpressionModifier, native thinkin
   // Xiaozhi can deliver SPEAKING after the pose packet in the same scheduled batch.
   assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| custom_overlay_\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 50, 0\);/);
   assert.match(first.source, /StopCustomEmotionVisuals\(\);\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 0\);/);
-  assert.match(first.source, /if \(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| IsPhysicalEmotion\(\)\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
+  assert.match(first.source, /if \(\(thinking_modifier_id_ >= 0 \|\| thinking_bubble_active_ \|\| IsPhysicalEmotion\(\)\) && custom_emotion_ != "stumped_dizzy"\) \{\s*StopCustomEmotionVisuals\(\);\s*\}\s*GetHAL\(\)\.setRgbColor\(0, 0, 0, 50\);/);
 
   const second = patchEmotionsDisplaySource(first.source);
   assert.equal(second.changed, false);
@@ -553,9 +576,9 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
     ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock', 'poke_angry', 'fall_cry',
-    ...postcards.map((theme) => `place_${theme.toLowerCase()}`),
+    ...postcards.map((theme) => `place_${theme.toLowerCase()}`), 'stumped_dizzy',
   ] });
-  assert.ok(parsed.capabilities.emotions.length <= 32, 'gateway only consumes the first 32 capabilities');
+  assert.ok(parsed.capabilities.emotions.length <= 64, 'gateway only consumes the first 64 capabilities');
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
   const second = patchEmotionsMcpServerSource(first.source);

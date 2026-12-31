@@ -73,7 +73,7 @@ export function consumePhotoPoseListenRearm(device, mode) {
   return true;
 }
 
-function resolvePhotoEmotion(device, pose) {
+export function resolvePhotoEmotion(device, pose) {
   const supported = device.supportedEmotions ?? device.mcpCapabilities?.emotions;
   if (!(supported instanceof Set) && !Array.isArray(supported)) return pose.requiresCapability ? pose.fallbackEmotion : pose.emotion;
   const has = (emotion) => supported instanceof Set ? supported.has(emotion) : supported.includes(emotion);
@@ -93,12 +93,12 @@ export async function executePhotoPoseCommand({
   });
 }
 
-export async function executeEmotionPerformance({
-  device, signal, speakToDevice, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
-  holdMs = 5600, logger = console, pose, spokenLine, onStart, onCancel, onRestore, shouldStart,
+function beginPerformance({
+  device, signal, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
+  holdMs = 5600, pose, spokenLine, onStart, onCancel, onRestore,
 }) {
   const connected = () => device?.conn?.readyState === 'open';
-  if (signal?.aborted || !connected()) return true;
+  if (signal?.aborted || !connected()) return null;
   activePoseByDevice.get(device.id)?.cancel();
 
   const emotion = resolvePhotoEmotion(device, pose);
@@ -150,7 +150,7 @@ export async function executeEmotionPerformance({
     if (!connected() || !ownsAudioEpoch()) { cancel(); return; }
     start();
     device.conn.sendJson(buildEmotionMessage(emotion));
-    if (emotion !== pose.emotion && hardwareCtrl?.showScreenBubble?.(device, `${pose.label} · ${spokenLine}`)) {
+    if (emotion !== pose.emotion && hardwareCtrl?.showScreenBubble?.(device, pose.fallbackBubble ?? `${pose.label} · ${spokenLine}`)) {
       screenBubble = true;
     }
     // A late firmware acknowledgment may repaint, but must not extend the hold.
@@ -167,13 +167,32 @@ export async function executeEmotionPerformance({
   }
   activePoseByDevice.set(device.id, state);
   signal?.addEventListener('abort', onAbort, { once: true });
+  return { state, emotion, finish: () => { if (!playbackStopped) present(); } };
+}
 
+// A streaming reply already owns the audio channel. Join the same post-stop
+// rearm/settle lifecycle without queueing another utterance.
+export function holdStreamedEmotion(options, audioEpoch) {
+  if (options.device?.audioEpoch !== audioEpoch) return;
+  const performance = beginPerformance(options);
+  if (!performance) return;
+  const { state } = performance;
+  state.start();
+  state.onPlaybackStart(audioEpoch);
+  state.onPlaybackStop();
+}
+
+export async function executeEmotionPerformance(options) {
+  const performance = beginPerformance(options);
+  if (!performance) return true;
+  const { device, speakToDevice, spokenLine, shouldStart, logger = console } = options;
+  const { state, emotion } = performance;
   try {
-    const result = await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true, shouldStart });
-    if (result?.skipped) { cancel(); return true; }
+    const result = await speakToDevice(device, spokenLine, { emotion, signal: state.signal, preserveEmotion: true, shouldStart });
+    if (result?.skipped) { state.cancel(); return true; }
   } catch (err) {
-    if (!playback.signal.aborted) logger.warn?.(`[stackchan-gateway] emotion cue failed (${device.id}): ${err?.message || err}`);
+    if (!state.signal.aborted) logger.warn?.(`[stackchan-gateway] emotion cue failed (${device.id}): ${err?.message || err}`);
   }
-  if (!playbackStopped) present();
+  performance.finish();
   return true;
 }

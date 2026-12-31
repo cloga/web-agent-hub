@@ -8,7 +8,7 @@ import { PLACE_EMOTIONS, PLACE_HELPERS, APPLY_PLACE_IMPL } from './firmware-plac
 import { PHYSICAL_EMOTIONS, PHYSICAL_FIELDS, PHYSICAL_HELPERS, PHYSICAL_DISPLAY_IMPL } from './firmware-physical-interaction.mjs';
 import { physicalFirmwareTargets } from './firmware-physical-wire.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V6_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V7_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -76,7 +76,7 @@ lv_obj_t* PoseShape(lv_obj_t* parent, int x, int y, int width, int height, int r
 }
 
 template <size_t N>
-void PoseLine(lv_obj_t* parent, const lv_point_precise_t (&points)[N], int x, int y, int width, uint32_t color)
+lv_obj_t* PoseLine(lv_obj_t* parent, const lv_point_precise_t (&points)[N], int x, int y, int width, uint32_t color)
 {
     auto* line = lv_line_create(parent);
     lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
@@ -85,6 +85,7 @@ void PoseLine(lv_obj_t* parent, const lv_point_precise_t (&points)[N], int x, in
     lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
     lv_obj_set_style_line_rounded(line, true, 0);
     lv_obj_align(line, LV_ALIGN_CENTER, x, y);
+    return line;
 }
 
 void PoseSparkle(lv_obj_t* parent, int x, int y, int size, uint32_t color)
@@ -115,6 +116,40 @@ void DrawSunglasses(lv_obj_t* overlay)
         PoseShape(overlay, x + 7, -15, 12, 3, 2, 0xFFF3E7, -350);
     }
 }
+
+void DrawRoundGlasses(lv_obj_t* overlay)
+{
+    // DizzyDecorator rotates two 33x36 images around (+/-70, -16).
+    constexpr uint32_t frame = 0x70D5FF;
+    PoseShape(overlay, 0, -16, 60, 6, 3, frame);
+    for (int x : {-70, 70}) {
+        auto* rim = PoseShape(overlay, x, -16, 86, 86, LV_RADIUS_CIRCLE, frame);
+        lv_obj_set_style_bg_opa(rim, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(rim, 5, 0);
+        lv_obj_set_style_border_color(rim, lv_color_hex(frame), 0);
+        PoseShape(overlay, x < 0 ? -126 : 126, -20, 34, 6, 3, frame, x < 0 ? 150 : -150);
+        PoseShape(overlay, x - 19, -42, 7, 7, LV_RADIUS_CIRCLE, 0xFFFFFF);
+        PoseShape(overlay, x - 10, -47, 4, 4, LV_RADIUS_CIRCLE, 0xFFFFFF);
+    }
+}
+
+class StumpedMouthModifier : public Modifier {
+public:
+    explicit StumpedMouthModifier(lv_obj_t* overlay)
+    {
+        static constexpr lv_point_precise_t wave[] = {{0, 10}, {9, 2}, {18, 8}, {27, 0}, {36, 8}, {45, 2}, {54, 10}};
+        mouth_ = PoseLine(overlay, wave, 0, 44, 5, 0xFFF3E7);
+    }
+
+    void _update(Modifiable&) override
+    {
+        static constexpr int offsets[] = {-4, 0, 4, 0};
+        lv_obj_set_x(mouth_, offsets[GetHAL().millis() / 90 % 4]);
+    }
+
+private:
+    lv_obj_t* mouth_;
+};
 
 ${MINI_GAME_HELPERS}
 ${GAME_COMPANION_HELPERS}
@@ -299,6 +334,22 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (PhysicalUiCovered() && (strcmp(emo
         avatar.rightEye().setWeight(100);
         avatar.leftEye().setPosition({0, -18});
         avatar.rightEye().setPosition({0, -18});
+    } else if (strcmp(emotion, "stumped_dizzy") == 0) {
+        custom_emotion_ = emotion;
+        auto* overlay = custom_overlay_ = CreateCustomOverlay(static_cast<DefaultAvatar&>(avatar).getPanel()->get());
+        photo_owns_modify_lock_ = !avatar.isModifyLocked();
+        avatar.setModifyLock(true);
+        avatar.setEmotion(Emotion::Doubt);
+        avatar.leftEye().setVisible(false);
+        avatar.rightEye().setVisible(false);
+        avatar.mouth().setVisible(false);
+        custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<DizzyDecorator>(overlay, 0, 90)));
+        DrawRoundGlasses(overlay);
+        custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<SweatDecorator>(overlay, 0, 180)));
+        game_modifier_id_ = stackchan.addModifier(std::make_unique<StumpedMouthModifier>(overlay));
+        avatar.setSpeech("难住我了…");
+        thinking_bubble_active_ = true;
+        return;
     } else if (ApplyPhysicalEmotion(emotion)) {
         return;
     } else if (ApplyMiniGame(emotion)) {
@@ -316,7 +367,7 @@ const MCP_INIT_CAPABILITIES_RAW =
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
     'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
-    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS, ...PLACE_EMOTIONS,
+    ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS, ...PHYSICAL_EMOTIONS, ...PLACE_EMOTIONS, 'stumped_dizzy',
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -334,7 +385,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[2345]_PATCHED/.test(text)) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[23456]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -423,7 +474,15 @@ export function patchEmotionsDisplaySource(source) {
   patched = replaceOnce(
     patched,
     /^[ \t]*if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"neutral"\s*\)\s*==\s*0\s*\)\s*\{/m,
-    () => `    if (custom_overlay_ && custom_emotion_ == emotion) return;\n${SET_EMOTION_OPEN_REPLACEMENT}`,
+    () => `    if (custom_overlay_ && custom_emotion_ == emotion) {
+        // TTS captions may have replaced the bubble without resetting the overlay.
+        if (custom_emotion_ == "stumped_dizzy" && !thinking_bubble_active_) {
+            avatar.setSpeech("难住我了…");
+            thinking_bubble_active_ = true;
+        }
+        return;
+    }
+${SET_EMOTION_OPEN_REPLACEMENT}`,
     'SetEmotion() neutral dispatch start in stackchan_display.cc',
   );
 
@@ -452,7 +511,7 @@ export function patchEmotionsDisplaySource(source) {
     ['LISTENING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*50,\s*0\);)/m, `${thinkingActive} || custom_overlay_`],
     ['STANDBY', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*0\);)/m, ''],
     // The deferred SPEAKING status can arrive after SetEmotion(photo_*).
-    ['SPEAKING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, `${thinkingActive} || IsPhysicalEmotion()`],
+    ['SPEAKING', /^(([ \t]*)GetHAL\(\)\.setRgbColor\(0,\s*0,\s*0,\s*50\);)/m, `(${thinkingActive} || IsPhysicalEmotion()) && custom_emotion_ != "stumped_dizzy"`],
   ]) {
     patched = replaceOnce(
       patched,

@@ -469,6 +469,8 @@ sudo loginctl enable-linger "$USER"
 - `scripts/patch-firmware-camera-stream.mjs` — Adds continuous camera streaming via MCP `self.camera.set_stream`.
 - `scripts/patch-firmware-emotions.mjs` — Adds native `thinking`, `curious`, and six photo poses advertised in MCP `initialize` `result.capabilities.emotions`. Apply it to a clean upstream firmware tree, not a tree patched by the older script.
 
+**Riddles**: Say `考考你` or `玩脑筋急转弯` to start a three-minute quiz on this device, and `不考了` or `退出脑筋急转弯` to finish early. The existing voice turn can signal a missed answer with `[STUMPED]`; the gateway removes the cue before speech and captions. `做个被难住的表情` demos the glasses, spinning eyes and wobbly mouth locally. The face holds for five seconds after speech, falling back to `doubtful` and a bubble on firmware without `stumped_dizzy`.
+
 **Automatic Emotion Capability Negotiation**:
 - During device handshake, the gateway reads `result.capabilities.emotions` (and `result.serverInfo.version`) from the device's MCP `initialize` response, or `features.emotions` from `hello` for non-MCP devices, and surfaces `firmwareVersion` and `supportedEmotions` in `getStatus().connectedDevices`.
 - On patched firmware advertising `thinking`, thinking states and tool/thinking cues emit `{ type: "llm", emotion: "thinking" }` (and `curious` during listening).
