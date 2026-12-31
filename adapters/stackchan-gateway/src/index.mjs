@@ -6,6 +6,7 @@ import { createStackChanGateway } from './gateway.mjs';
 import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
+import { resolveSlowProgressCueMs } from './thinkingCue.mjs';
 import { createHubDeviceSync } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
@@ -201,6 +202,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     ...(env.STACKCHAN_THINKING_CUE_DELAY_MS !== undefined && String(env.STACKCHAN_THINKING_CUE_DELAY_MS).trim() !== ''
       ? { thinkingCueDelayMs: Number(env.STACKCHAN_THINKING_CUE_DELAY_MS) }
       : {}),
+    slowProgressCueMs: resolveSlowProgressCueMs(env.STACKCHAN_SLOW_PROGRESS_CUE_MS),
     vad: {
       ...(env.STACKCHAN_VAD_SILENCE_MS ? { silenceDurationMs: Number(env.STACKCHAN_VAD_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_COMPLETE_SILENCE_MS ? { completeSilenceMs: Number(env.STACKCHAN_VAD_COMPLETE_SILENCE_MS) } : {}),
@@ -357,6 +359,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     thinkingCue: config.thinkingCue,
     toolCue: config.toolCue,
     ...(config.thinkingCueDelayMs !== undefined ? { thinkingCueDelayMs: config.thinkingCueDelayMs } : {}),
+    slowProgressCueMs: config.slowProgressCueMs,
     vad: config.vad,
     continuationCapture: config.continuationCapture,
     audioFrontendConfig: config.audioFrontendConfig,

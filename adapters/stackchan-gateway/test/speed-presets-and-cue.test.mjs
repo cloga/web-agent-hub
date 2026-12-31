@@ -19,9 +19,12 @@ import {
 } from '../src/speedPresets.mjs';
 import {
   DEFAULT_THINKING_CUE_DELAY_MS,
+  DEFAULT_SLOW_PROGRESS_CUE_MS,
+  SLOW_PROGRESS_CUE_PHRASE,
   THINKING_CUE_PHRASES,
   TOOL_CUE_PHRASES,
   classifyToolCueCategory,
+  resolveSlowProgressCueMs,
   createThinkingCueController,
 } from '../src/thinkingCue.mjs';
 import { resolveFirmwareEmotion, createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
@@ -1175,4 +1178,82 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
 
   await gateway.stop();
   assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');
+});
+
+test('slow progress cue defaults to 30s, fires once during slow tool calls, ignores silent tools, and cancels cleanly', async () => {
+  assert.equal(DEFAULT_SLOW_PROGRESS_CUE_MS, 30_000);
+  assert.equal(resolveSlowProgressCueMs(undefined), 30_000);
+  assert.equal(resolveSlowProgressCueMs('off'), 0);
+  assert.equal(resolveSlowProgressCueMs('60000'), 60_000);
+  assert.equal(loadConfigFromEnv({}).slowProgressCueMs, 30_000);
+  assert.equal(loadConfigFromEnv({ STACKCHAN_SLOW_PROGRESS_CUE_MS: '60000' }).slowProgressCueMs, 60_000);
+  assert.equal(loadConfigFromEnv({ STACKCHAN_SLOW_PROGRESS_CUE_MS: 'off' }).slowProgressCueMs, 0);
+
+  const sentJson = [];
+  const dev = {
+    id: 'sc-slow-cue',
+    audioFormat: 'opus',
+    audioSampleRate: 16000,
+    audioChannels: 1,
+    audioFrameDurationMs: 60,
+    mcpSupported: true,
+    audioEpoch: 0,
+    conn: {
+      readyState: 'open',
+      sendJson: (m) => sentJson.push(m),
+      sendBinary: () => {},
+    },
+  };
+  let synthCount = 0;
+  const cue = createThinkingCueController({
+    enabled: false,
+    toolCueEnabled: false,
+    slowProgressCueMs: 60,
+    downlinkPacing: false,
+    speechProvider: {
+      configured: true,
+      getTtsProvider: () => 'volcengine',
+      synthesize: async () => {
+        synthCount += 1;
+        return { audio: wrapPcm16AsWav(Buffer.alloc(320)), contentType: 'audio/wav' };
+      },
+    },
+    audioCodec: {
+      encodeAudioToOpus: async () => [Buffer.from([0xaa, 0xbb])],
+    },
+  });
+
+  // 1. No tool event -> never fires even past slowProgressCueMs.
+  const noToolTurn = cue.startTurnCue({ device: dev });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(noToolTurn.fired(), false);
+  noToolTurn.cancel();
+
+  // 2. Silent tool (handoff_to_chief) -> never fires.
+  const silentTurn = cue.startTurnCue({ device: dev });
+  assert.equal(silentTurn.triggerToolCue({ name: 'handoff_to_chief', phase: 'start' }), false);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(silentTurn.fired(), false);
+  silentTurn.cancel();
+
+  // 3. Real tool call cancelled before threshold -> never fires.
+  const fastToolTurn = cue.startTurnCue({ device: dev });
+  assert.equal(fastToolTurn.triggerToolCue({ name: 'ask_host_readonly', phase: 'start' }), false);
+  await new Promise((r) => setTimeout(r, 20));
+  fastToolTurn.cancel();
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(fastToolTurn.fired(), false);
+  assert.equal(synthCount, 0);
+
+  // 4. Slow real tool call exceeding threshold -> fires once with SLOW_PROGRESS_CUE_PHRASE.
+  const slowToolTurn = cue.startTurnCue({ device: dev });
+  assert.equal(slowToolTurn.triggerToolCue({ name: 'ask_host_readonly', phase: 'start' }), false);
+  assert.equal(slowToolTurn.triggerToolCue({ name: 'device_get_diagnostics', phase: 'start' }), false);
+  await new Promise((r) => setTimeout(r, 95));
+  await slowToolTurn.waitForIdle();
+  assert.equal(slowToolTurn.fired(), true);
+  assert.equal(synthCount, 1);
+  assert.ok(sentJson.some((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text === SLOW_PROGRESS_CUE_PHRASE));
+  assert.equal(sentJson.at(-1)?.state, 'stop');
+  slowToolTurn.cancel();
 });

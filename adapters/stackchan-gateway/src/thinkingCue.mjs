@@ -3,8 +3,11 @@ import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
 
 export const DEFAULT_THINKING_CUE_DELAY_MS = 750;
+export const DEFAULT_SLOW_PROGRESS_CUE_MS = 30_000;
 export const DEFAULT_AUTO_LISTEN_SUPPRESS_MS = 120;
 const MAX_CACHE_ENTRIES = 12;
+
+export const SLOW_PROGRESS_CUE_PHRASE = '还在帮你查，稍等一下。';
 
 export const THINKING_CUE_PHRASES = Object.freeze({
   normal: Object.freeze(['嗯，我想想。', '让我想一想。']),
@@ -44,6 +47,22 @@ function resolveDelayMs(raw) {
   return num <= 0 ? 0 : Math.round(num);
 }
 
+export function resolveSlowProgressCueMs(raw) {
+  if (raw === '' || raw === null || raw === undefined) {
+    return DEFAULT_SLOW_PROGRESS_CUE_MS;
+  }
+  if (typeof raw === 'boolean') {
+    return raw ? DEFAULT_SLOW_PROGRESS_CUE_MS : 0;
+  }
+  const trimmed = String(raw).trim().toLowerCase();
+  if (!trimmed) return DEFAULT_SLOW_PROGRESS_CUE_MS;
+  if (['0', 'false', 'off', 'none', 'no'].includes(trimmed)) return 0;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return DEFAULT_SLOW_PROGRESS_CUE_MS;
+  if (num <= 0) return 0;
+  return Math.max(50, Math.min(180_000, Math.round(num)));
+}
+
 function normalizePhraseList(list, fallback) {
   const arr = Array.isArray(list)
     ? list.map((s) => String(s || '').trim()).filter(Boolean)
@@ -57,6 +76,7 @@ export function createThinkingCueController({
   downlinkPacing = true,
   downlinkPrebufferFrames = 5,
   delayMs = DEFAULT_THINKING_CUE_DELAY_MS,
+  slowProgressCueMs = DEFAULT_SLOW_PROGRESS_CUE_MS,
   enabled = false,
   toolCueEnabled = false,
   autoListenSuppressMs = DEFAULT_AUTO_LISTEN_SUPPRESS_MS,
@@ -66,6 +86,7 @@ export function createThinkingCueController({
   const isEnabled = Boolean(enabled);
   const isToolCueEnabled = Boolean(toolCueEnabled);
   const effectiveDelayMs = resolveDelayMs(delayMs);
+  const effectiveSlowCueMs = resolveSlowProgressCueMs(slowProgressCueMs);
   const parsedSuppress = Number(autoListenSuppressMs);
   const safeSuppressMs = Number.isFinite(parsedSuppress) && parsedSuppress >= 0
     ? Math.min(DEFAULT_AUTO_LISTEN_SUPPRESS_MS, Math.round(parsedSuppress))
@@ -121,7 +142,7 @@ export function createThinkingCueController({
 
   function warmPhrase(phrase, { device = null, volume = null } = {}) {
     const clean = String(phrase || '').trim();
-    const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled;
+    const allowWarm = (isEnabled && effectiveDelayMs > 0) || isToolCueEnabled || effectiveSlowCueMs > 0;
     if (!clean || !allowWarm || !speechProvider?.configured || typeof speechProvider.synthesize !== 'function') {
       return Promise.resolve(null);
     }
@@ -202,7 +223,8 @@ export function createThinkingCueController({
     allowPlayback = true,
   } = {}) {
     const timerActive = isEnabled && effectiveDelayMs > 0;
-    if (!allowPlayback || (!timerActive && !isToolCueEnabled) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
+    const slowCueActive = effectiveSlowCueMs > 0;
+    if (!allowPlayback || (!timerActive && !isToolCueEnabled && !slowCueActive) || !device || device?.conn?.readyState !== 'open' || signal?.aborted) {
       return {
         cancel() {},
         triggerToolCue() { return false; },
@@ -218,6 +240,7 @@ export function createThinkingCueController({
     let cueEpoch = null;
     let playingPromise = null;
     let timer = null;
+    let slowTimer = null;
     const cueAbort = new AbortController();
 
     const cleanupTurnSignal = () => {
@@ -294,7 +317,9 @@ export function createThinkingCueController({
             device.conn.sendJson(buildTtsState('start'));
             device.conn.sendJson(buildTtsState('sentence_start', bubbleText));
             device.conn.sendJson(buildTtsState('stop'));
-            void warmPhrase(phrase, { device, volume });
+            if (!allowOnDemandSynth) {
+              void warmPhrase(phrase, { device, volume });
+            }
           }
         } catch (err) {
           logger?.debug?.(`[stackchan-gateway] thinking cue skipped: ${err?.message || err}`);
@@ -311,6 +336,10 @@ export function createThinkingCueController({
         clearTimeout(timer);
         timer = null;
       }
+      if (slowTimer) {
+        clearTimeout(slowTimer);
+        slowTimer = null;
+      }
       cleanupTurnSignal();
       if (!cueAbort.signal.aborted) {
         cueAbort.abort(new Error('Thinking cue cancelled'));
@@ -319,21 +348,40 @@ export function createThinkingCueController({
     };
 
     const triggerToolCue = (ev) => {
-      if (!isToolCueEnabled || cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+      if (cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
         return false;
       }
       const phase = String(ev?.phase || '').trim().toLowerCase();
       if (phase === 'finish') return false;
       const category = classifyToolCueCategory(ev);
       if (!category || category === 'silent') return false;
-      fired = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
+      if (isToolCueEnabled) {
+        fired = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (slowTimer) {
+          clearTimeout(slowTimer);
+          slowTimer = null;
+        }
+        const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
+        playPhrase(phrase, { allowOnDemandSynth: true });
+        return true;
       }
-      const phrase = TOOL_CUE_PHRASES[category] || TOOL_CUE_PHRASES.generic;
-      playPhrase(phrase, { allowOnDemandSynth: true });
-      return true;
+      if (slowCueActive && !slowTimer) {
+        slowTimer = setTimeout(() => {
+          slowTimer = null;
+          if (cancelled || fired || signal?.aborted || shouldCancel?.() || device?.conn?.readyState !== 'open') {
+            cleanupTurnSignal();
+            return;
+          }
+          fired = true;
+          playPhrase(SLOW_PROGRESS_CUE_PHRASE, { allowOnDemandSynth: true, bubbleText: '还在帮你查，稍等…' });
+        }, effectiveSlowCueMs);
+        slowTimer.unref?.();
+      }
+      return false;
     };
 
     const onTurnAbort = () => cancel();
