@@ -4,7 +4,7 @@ import { classifySpeechError, formatTurnError, syncDiagnosticsLastError, toStrea
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
 import { prepareUplinkWav } from './audioCodec.mjs';
-import { isContinuousListen } from './playbackBargeIn.mjs';
+import { isContinuousListen, isPlaybackActive } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { createAsrDecisionTrace, createUtteranceAudioPrep, prepareTurnVoiceprint, recordSpeakerDiagnostics } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
@@ -769,7 +769,7 @@ export function createGatewayAsrTurnHandler({
           if (!device.listening) {
             releaseDialogFocus(device, 'turn_end');
             schedulePostTurn('post_turn');
-            if (device.mode === 'realtime') resumeAutoListening(device);
+            if (device.mode === 'realtime' && !isPlaybackActive(device)) resumeAutoListening(device);
           }
           device.onDisplayAvailable?.();
         }

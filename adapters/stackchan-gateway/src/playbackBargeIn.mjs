@@ -5,6 +5,14 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
+// A music run spans first-packet preparation, retries and automatic track selection.
+// Preemption aborts its signal synchronously, before the new utterance is replayed.
+export const isPlaybackActive = (device) => device.replyPlayback || device.musicStreamSignal?.aborted === false;
+
+const ROTATE_AFTER_MS = 45_000;
+const MAX_BACKLOG_MS = 1500;
+const REPLAY_MS = 960;
+
 export function isListeningForTurn(device) {
   return Boolean(device.listening && (
     !isContinuousListen(device.mode)
@@ -14,10 +22,14 @@ export function isListeningForTurn(device) {
   ));
 }
 
-export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry, lastDiagnostics, logger, onSpeech }) {
-  function stop(device) {
+export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry = {}, lastDiagnostics = {}, logger, onSpeech }) {
+  function clearWatch(device) {
     device.playbackWatch?.vad.stop();
     device.playbackWatch = null;
+  }
+
+  function stop(device) {
+    clearWatch(device);
     device.replyPlayback = false;
   }
 
@@ -28,11 +40,86 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     device.playbackSuppressionReported = false;
   }
 
+  function recordReset(reason) {
+    lastDiagnostics.lastPlaybackResetAt = new Date().toISOString();
+    lastDiagnostics.lastPlaybackResetReason = reason;
+    logger?.info?.(`[stackchan-gateway] playback VAD reset: ${reason}`);
+  }
+
+  function arm(device, audioChunks = [], times = new WeakMap()) {
+    const input = {
+      audioFormat: device.audioFormat,
+      audioSampleRate: device.audioSampleRate,
+      audioChannels: device.audioChannels,
+      audioFrameDurationMs: device.audioFrameDurationMs,
+      audioChunks,
+    };
+    const frameMs = Math.max(10, Number(input.audioFrameDurationMs) || 60);
+    const frames = (ms) => Math.ceil(ms / frameMs);
+    const hp = createHighpassState();
+    const detector = audioFrontend.createVadSession();
+    const music = Boolean(device._musicPlayToken);
+    // Silero already needs ~250 ms before declaring speech. Keep two full
+    // positive windows for music, but don't relax TTS or energy-only fallback.
+    const windowFrames = frames(120);
+    const minSpeechFrames = music && detector ? 2 * windowFrames : frames(360);
+    const onsetFrames = frames(music ? 360 : 120);
+    const watch = { times, input, frameMs, pendingFrames: audioChunks.length };
+    let rms = null;
+    watch.vad = createAutoListenVad({
+      device: input,
+      audioCodec,
+      speechDetector: detector,
+      preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: hp }),
+      speechRmsThreshold: Math.max(350, 2 * (Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD)),
+      enforceMinRmsWithNeuralVad: true,
+      strictSpeech: true,
+      windowFrames, minSpeechFrames,
+      preRollFrames: onsetFrames + minSpeechFrames,
+      keepListeningOnNoSpeech: true,
+      detectorResetMs: ROTATE_AFTER_MS,
+      onDetectorReset() {
+        telemetry.playbackVadRotations = (telemetry.playbackVadRotations || 0) + 1;
+        recordReset('idle_rotation');
+      },
+      onWindowMetrics(metrics) {
+        watch.pendingFrames -= windowFrames;
+        rms = metrics.rms == null ? null : Math.round(metrics.rms);
+        if (metrics.isSpeech) return;
+        const reason = metrics.method === 'dtx' || rms === null || metrics.method === 'neural_unavailable'
+          ? metrics.method : rms < metrics.threshold ? 'below_rms' : 'not_speech';
+        const counts = telemetry.playbackRejectedWindows ??= {};
+        counts[reason] = (counts[reason] || 0) + 1;
+      },
+      logger,
+      onSpeechStart: ({ firstSpeechChunk }) => {
+        if (device.playbackWatch !== watch || !device.replyPlayback || !device.voiceBargeIn || device.mode !== 'realtime' || device.sleepTransition) return;
+        const first = audioChunks.indexOf(firstSpeechChunk);
+        const carried = audioChunks.slice(Math.max(0, first - onsetFrames));
+        lastDiagnostics.lastBargeInRms = rms;
+        const levels = telemetry.bargeInRmsBuckets ??= {};
+        const bucket = rms < 600 ? 'below600' : rms < 1200 ? '600to1199' : '1200plus';
+        levels[bucket] = (levels[bucket] || 0) + 1;
+        logger?.info?.(`[stackchan-gateway] playback speech music=${music} rms=${rms} carriedFrames=${carried.length}`);
+        onSpeech(device, carried, times.get(firstSpeechChunk) ?? Date.now());
+      },
+      onSpeechEnd(reason) {
+        if (device.playbackWatch !== watch) return;
+        device.playbackWatch = null;
+        recordReset(reason);
+      },
+    });
+    device.playbackWatch = watch;
+    watch.vad.start();
+    return watch;
+  }
+
   function push(device, payload) {
     if (!device.replyPlayback) return false;
     // Energy and VAD cannot tell a speaker from its own TTS without an echo reference.
     const reason = !device.voiceBargeIn ? 'device_aec_unavailable' : device.mode !== 'realtime' ? 'not_realtime' : device.sleepTransition ? 'sleep_transition' : '';
     if (reason) {
+      if (device.playbackWatch) clearWatch(device);
       device.playbackSuppressedFrames = (device.playbackSuppressedFrames || 0) + 1;
       if (telemetry) telemetry.playbackSuppressedFrames = (telemetry.playbackSuppressedFrames || 0) + 1;
       if (lastDiagnostics && (!device.playbackSuppressionReported || lastDiagnostics.lastPlaybackSuppressedReason !== reason)) {
@@ -46,53 +133,20 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
       }
       return true;
     }
-    if (!device.playbackWatch) {
-      const input = {
-        audioFormat: device.audioFormat,
-        audioSampleRate: device.audioSampleRate,
-        audioChannels: device.audioChannels,
-        audioFrameDurationMs: device.audioFrameDurationMs,
-        audioChunks: [],
-      };
-      const frameMs = Math.max(10, Number(input.audioFrameDurationMs) || 60);
-      const hp = createHighpassState();
-      const watch = { times: new WeakMap(), input };
-      watch.vad = createAutoListenVad({
-        device: input,
-        audioCodec,
-        speechDetector: audioFrontend.createVadSession(),
-        preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: hp }),
-        speechRmsThreshold: Math.max(350, 2 * (Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD)),
-        enforceMinRmsWithNeuralVad: true,
-        strictSpeech: true,
-        windowFrames: Math.ceil(120 / frameMs),
-        minSpeechFrames: Math.ceil(360 / frameMs),
-        preRollFrames: Math.ceil(500 / frameMs),
-        keepListeningOnNoSpeech: true,
-        logger,
-        onSpeechStart: ({ firstSpeechChunk }) => {
-          if (device.playbackWatch !== watch || !device.replyPlayback) return;
-          const first = input.audioChunks.indexOf(firstSpeechChunk);
-          const carried = input.audioChunks.slice(Math.max(0, first - Math.ceil(120 / frameMs)));
-          onSpeech(device, carried, watch.times.get(firstSpeechChunk) ?? Date.now());
-        },
-        onSpeechEnd() {},
-      });
-      device.playbackWatch = watch;
-      watch.vad.start();
-    }
-    const watch = device.playbackWatch;
+    let watch = device.playbackWatch || arm(device);
     const chunk = Buffer.from(payload);
     asrAudioCapture?.noteChunk(chunk);
     watch.times.set(chunk, Date.now());
     watch.input.audioChunks.push(chunk);
-    // Discard an unbounded decode backlog instead of triggering from stale audio.
-    if (watch.input.audioChunks.length > Math.ceil(1500 / Math.max(10, Number(device.audioFrameDurationMs) || 60))) {
-      watch.vad.stop();
-      device.playbackWatch = null;
-    } else {
-      watch.vad.onFrame();
+    watch.pendingFrames++;
+    // Retire a stalled decode, but replay the recent tail with original receipt times.
+    if (watch.pendingFrames * watch.frameMs > MAX_BACKLOG_MS) {
+      clearWatch(device);
+      telemetry.playbackBacklogRebuilds = (telemetry.playbackBacklogRebuilds || 0) + 1;
+      recordReset('decode_backlog');
+      watch = arm(device, watch.input.audioChunks.slice(-Math.ceil(REPLAY_MS / watch.frameMs)), watch.times);
     }
+    watch.vad.onFrame();
     return true;
   }
 

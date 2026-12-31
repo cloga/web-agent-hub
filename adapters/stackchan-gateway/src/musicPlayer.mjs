@@ -343,7 +343,7 @@ export function createMusicPlayer({
   };
 
   const disarmMusicPlayback = (device) => {
-    if (!device || !device._musicPlayToken) return false;
+    if (!device?._musicPlayToken || device._musicPlayToken !== device.audioEpoch) return false;
     device._musicPlayToken = null;
     device.onReplyPlayback?.(false);
     return true;
@@ -394,6 +394,7 @@ export function createMusicPlayer({
     const abortController = new AbortController();
     activeAbort = abortController;
     const { signal } = abortController;
+    device.musicStreamSignal = signal;
     const isCurrent = () => !signal.aborted && runId === activeRunId;
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
@@ -422,8 +423,7 @@ export function createMusicPlayer({
       const stderrChunks = [];
       child.stderr?.on?.('data', (c) => { if (stderrChunks.length < 8) stderrChunks.push(c); });
       child.stdin?.on?.('error', () => { /* ignore EPIPE when ffmpeg exits early */ });
-      const musicPlayToken = Symbol('music_playback');
-      let ttsStarted = false, runPackets = 0, streamError = null, disconnected = false, runUpstream = null, input = null;
+      let musicPlayToken = null, runPackets = 0, streamError = null, disconnected = false, runUpstream = null, input = null;
       try {
         if (isRemote) {
           let streamUrl = trackSnapshot.input;
@@ -466,9 +466,9 @@ export function createMusicPlayer({
             for (const pkt of demuxer.push(chunk)) {
               if (!isCurrent()) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
-              if (!ttsStarted) {
-                ttsStarted = true;
+              if (!musicPlayToken) {
                 cancelPhotoPose(device, { clearEmotion: true });
+                musicPlayToken = device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
                 device.onReplyPlayback?.(true);
                 device._musicPlayToken = musicPlayToken;
                 device.conn.sendJson(buildTtsState('start'));
@@ -488,7 +488,7 @@ export function createMusicPlayer({
             disconnected = true;
           }
           if (isCurrent() && !disconnected) streamError = await childResult;
-          if (isCurrent() && !disconnected && ttsStarted && device.conn?.readyState === 'open') {
+          if (isCurrent() && !disconnected && musicPlayToken && device.conn?.readyState === 'open') {
             await pacer.drain(signal);
           }
         }
@@ -500,8 +500,7 @@ export function createMusicPlayer({
         input?.dispose();
         if (!input) runUpstream?.destroy();
         killChild(child);
-        if (device._musicPlayToken === musicPlayToken) {
-          disarmMusicPlayback(device);
+        if (device._musicPlayToken === musicPlayToken && disarmMusicPlayback(device)) {
           if (device.conn?.readyState === 'open' && isCurrent()) device.conn.sendJson(buildTtsState('stop'));
         }
       }
@@ -548,6 +547,7 @@ export function createMusicPlayer({
         }
         resetToIdle('track_complete', { resetPosition: true });
       } finally {
+        if (device.musicStreamSignal === signal) device.musicStreamSignal = null;
         if (activeAbort === abortController) activeAbort = null;
       }
     })();

@@ -19,7 +19,7 @@ import { createSpeakerGazeController, normalizeGazeArbitrationMode } from './spe
 import { createDoaTelemetryStore } from './doaTelemetry.mjs';
 import { createDoaControlHandler } from './doaControl.mjs';
 import { createDeviceHealthSampler } from './deviceHealth.mjs';
-import { isContinuousListen, isListeningForTurn } from './playbackBargeIn.mjs';
+import { isContinuousListen, isListeningForTurn, isPlaybackActive } from './playbackBargeIn.mjs';
 import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
@@ -84,7 +84,7 @@ export function createGatewayDeviceSession({
     uplink, getTtsProvider, networkAlert, speakDirect, speak,
   } = audioRuntime;
   const {
-    stopDeviceVad, stopContinuationWatch, resetContinuationState, abortDeviceAsr,
+    stopDeviceVad, resetContinuationState, abortDeviceAsr,
     startDeviceAsr, startAutoVad, pushUplinkAudio,
   } = uplink;
 
@@ -527,19 +527,22 @@ export function createGatewayDeviceSession({
         logger.info?.('[stackchan-gateway] ignoring spurious listen:start during active capturePhoto');
         return;
       }
-      const mode = msg.mode || device.mode;
+      const mode = msg.mode === 'manual' || isContinuousListen(msg.mode) ? msg.mode : device.mode;
       const continuous = isContinuousListen(mode);
+      const sameMode = device.mode === mode;
+      device.mode = mode;
+      if (msg.mode !== 'manual' && isPlaybackActive(device)) return;
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (device.replyPlayback || device.continuationWatch || hasPendingPhotoPose(device)) return;
+        if (device.continuationWatch || hasPendingPhotoPose(device)) return;
       }
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
-      if (continuous && device.listening && device.mode === mode) return;
+      if (continuous && device.listening && sameMode) return;
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
-      device.mode = mode; device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
+      device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
       lastDiagnostics.peakVadRms = null;
       speakerGaze.beginTurn(device.id);
       hardwareCtrl.setFeedbackState(device, 'listening', { emitEmotion: !poseRearm, preservePendingPose: sameReplyEnded });
@@ -630,14 +633,24 @@ export function createGatewayDeviceSession({
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const replaced = devices.get(id);
-    if (replaced) { gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
+    if (replaced) {
+      musicPlayer.handleDeviceDisconnect(id);
+      gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced);
+    }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
       onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
       onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
       onReplyPlayback: (started) => {
-        if (started) { device._musicPlayToken = null; stopContinuationWatch(device); playback.start(device); }
-        else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }
+        if (started) {
+          device._musicPlayToken = null;
+          device.listening = false;
+          stopDeviceVad(device);
+          abortDeviceAsr(device);
+          resetContinuationState(device);
+          device.audioChunks = []; device.audioBytes = 0; device.asrDebugTurn = null;
+          playback.start(device);
+        } else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }
       },
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       firmwareVersion: '', supportedEmotions: null,
@@ -659,8 +672,8 @@ export function createGatewayDeviceSession({
     deviceHealth.resetLanPing?.();
     updateStageHardware(health);
     clearStaleWerewolfUi();
-    conn.on('text', (text) => handleDeviceText(device, text));
-    conn.on('binary', (buf) => handleDeviceBinary(device, buf));
+    conn.on('text', (text) => { if (devices.get(id) === device) handleDeviceText(device, text); });
+    conn.on('binary', (buf) => { if (devices.get(id) === device) handleDeviceBinary(device, buf); });
     conn.on('error', (err) => {
       const safeConnId = cleanWsLogField(conn.id, 32);
       const safeDeviceId = cleanWsLogField(id, 64);
@@ -708,10 +721,12 @@ export function createGatewayDeviceSession({
       });
       playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
       hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); silentCamera.disconnect(device);
-      speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id); releaseDialogFocus(device, 'disconnect'); musicPlayer.handleDeviceDisconnect(id);
+      releaseDialogFocus(device, 'disconnect');
       device.listening = false; device.pipelineModeOverride = null;
       device.activeTurnAbort?.abort(new Error('Device disconnected'));
       if (current) {
+        speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id);
+        musicPlayer.handleDeviceDisconnect(id);
         visionBuffer.cancelWaiters?.(id);
         devices.delete(id);
         lastStageDeviceId = id;

@@ -147,7 +147,7 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:继续|继续播放|继续播报|接着播|接着说|恢复播放)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'resume' };
     }
-    if (/^(?:跳过|下一位|下一个|下一首|切歌|跳过这段|换下一位)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
+    if (/^(?:跳过|下一位|下一个|下一首|切歌|再?换一?首歌?|跳过这段|换下一位)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
       return { matched: true, command: 'media', type: 'media', action: 'skip' };
     }
     if (/^(?:停下来|别说了|不要说了|停止播报|停止|stop|shut\s*up)$/iu.test(cleaned)) {
