@@ -498,6 +498,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
             messagesOverflowX: getComputedStyle(messagesEl).overflowX, messagesTouchAction: getComputedStyle(messagesEl).touchAction, pendingChipFits,
             textareaAbove: !textarea.width || textarea.bottom <= toolbar.top + 1, textareaFont: getComputedStyle(document.getElementById('prompt-input')).fontSize,
             steerVisible: visible(document.getElementById('steer-btn')), stopVisible: visible(document.getElementById('stop-btn')),
+            sendRightOfStop: !visible(document.getElementById('stop-btn')) || !visible(document.getElementById('send-btn')) || document.getElementById('stop-btn').getBoundingClientRect().right <= document.getElementById('send-btn').getBoundingClientRect().left + 1,
             watchVisible: visible(document.getElementById('readonly-watch-banner')), approvalVisible: visible(document.getElementById('approval-banner')),
           };
         })()`);
