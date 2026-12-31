@@ -7,6 +7,32 @@ const VOLATILE_KEY = /^(?:(?:tool_?)?call_?id|request_?id|timestamp|traceparent|
 const FILE_MUTATING_TOOL_RE = /^(?:edit|create|apply_patch|patch|write|write_file|create_file|delete_file|str_replace|str_replace_editor|replace_string_in_file|multi_replace_string_in_file|insert_edit_into_file|edit_file|update_file)$/;
 export const VERIFICATION_TOOL_RE = /^(?:powershell|pwsh|bash|shell|sh|zsh|cmd|terminal|run_in_terminal|run_command|exec|execute|run_tests|test|build|lint)$/;
 const MILESTONE_TOOL_RE = /^(?:create_pull_request|create_issue|merge_pull_request|git_commit|git_push)$/;
+const ORCHESTRATION_TOOL_RE = /^(?:ask_agents|ask_host_readonly|get_global_directory|get_project_directory|get_host_telemetry|get_task_status|list_repo_pull_requests|get_github_auth_status|read_session_reference|read_a2a_payload|manage_watch_batch|manage_task_followup|dispatch_task|handoff_to_chief|run_host_action|list_devices|device_get_diagnostics)$/;
+export const SUBAGENT_ROLES = Object.freeze(['critic', 'explore', 'implementation', 'general']);
+const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?|rubber[-_ ]?duck)(?:[^a-z]|$)/i;
+const EXPLORE_SUBAGENT_RE = /(?:^|[^a-z])(?:explore|research|investigat(?:e|or|ion)?|audit)(?:[^a-z]|$)/i;
+const IMPLEMENTATION_SUBAGENT_RE = /(?:^|[^a-z])(?:general[-_ ]?purpose|impl(?:ement(?:ation)?)?|refactor|cleanup|pr\d+)(?:[^a-z]|$)/i;
+
+export function isCriticSubagentLabel(label) {
+  return CRITIC_SUBAGENT_RE.test(String(label || '').trim());
+}
+
+function matchSubagentRole(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  if (CRITIC_SUBAGENT_RE.test(s)) return 'critic';
+  if (EXPLORE_SUBAGENT_RE.test(s)) return 'explore';
+  if (IMPLEMENTATION_SUBAGENT_RE.test(s)) return 'implementation';
+  return '';
+}
+
+export function classifySubagentRole(label, agentType = '') {
+  return matchSubagentRole(agentType) || matchSubagentRole(label) || 'general';
+}
+
+export function sanitizeSubagentLabel(label) {
+  return String(label || 'subagent').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48) || 'subagent';
+}
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
 const FAILURE_LINE_RE = /\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error|FAIL|FAILED|ERR_[A-Z0-9_]+|error TS\d+|not ok \d+|expected|received|Traceback|Exception|panic:)\b/i;
 const GIT_COMMIT_OUT_RE = /\[[\w/.-]+\s+[0-9a-f]{7,40}\]/;
@@ -188,6 +214,8 @@ export function extractRunawayProgressSignal({ toolName, success, result, error 
       }
     } else if (FILE_MUTATING_TOOL_RE.test(normalizedTool)) {
       signal.progressKind = 'file_change';
+    } else if (ORCHESTRATION_TOOL_RE.test(normalizedTool)) {
+      signal.progressKind = 'orchestration_query';
     }
     return signal;
   }

@@ -364,3 +364,29 @@ test('host load diagnostics preserve bounded loadHistory, offline lastKnownLoad,
   }), 'suspected_overload_crash');
 });
 
+test('memory_high and memoryPct >= 90 hosts are deprioritized behind healthy hosts with fallback when all pressured', () => {
+  const now = Date.now();
+  const isoNow = new Date(now).toISOString();
+
+  // compareHostCapacity deprioritizes memory_high and memoryPct >= 90 even if idle vs busy healthy host.
+  const memHighIdle = { hostId: 'mem-high-idle', activeTurnsCount: 0, resourcePressure: 'memory_high' };
+  const mem90Idle = { hostId: 'mem-90-idle', activeTurnsCount: 0, lastSeenAt: isoNow, loadSummary: { cpuPct: 10, memoryPct: 90, sampledAtMs: now } };
+  const healthyBusy = { hostId: 'healthy-busy', activeTurnsCount: 3, lastSeenAt: isoNow, loadSummary: { cpuPct: 40, memoryPct: 60, sampledAtMs: now } };
+  assert.ok(compareHostCapacity(healthyBusy, memHighIdle) < 0);
+  assert.ok(compareHostCapacity(healthyBusy, mem90Idle) < 0);
+  // Fallback when all hosts are pressured: still ranks by active turns.
+  const memHighBusy = { hostId: 'mem-high-busy', activeTurnsCount: 2, resourcePressure: 'memory_high' };
+  assert.ok(compareHostCapacity(memHighIdle, memHighBusy) < 0);
+
+  // createHostLoadComparator deprioritizes explicit resourcePressure === 'memory_high' even without fresh loadSummary.
+  const hosts = [
+    { hostId: 'pressured', activeTurnsCount: 0, queuedTurnsCount: 0, resourcePressure: 'memory_high', lastSeenAt: isoNow },
+    { hostId: 'healthy', activeTurnsCount: 2, queuedTurnsCount: 1, lastSeenAt: isoNow, loadSummary: { cpuPct: 50, memoryPct: 70, sampledAtMs: now } },
+  ];
+  const cmp = createHostLoadComparator(hosts, now);
+  assert.ok(cmp(hosts[1], hosts[0]) < 0, 'healthy host must rank ahead of resourcePressure=memory_high host');
+  // Even if comparePriority prefers the pressured host, saturated backpressure still wins.
+  assert.ok(cmp(hosts[1], hosts[0], () => 1) < 0);
+});
+
+

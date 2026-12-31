@@ -2739,6 +2739,7 @@ export class WebAgentHubBridge {
     activeState.runawayBreachError = null;
     const runawayGuard = (!ordinaryDirectChat || Object.keys(this.runawayBudgets).length > 0) ? createTurnRunawayGuard({
       ...this.runawayBudgets,
+      executionMode,
       onWarn: (alert) => {
         const rank = (s) => (s === 'error' ? 2 : s === 'info' ? 0 : 1);
         if (!activeState.runawayAlert || rank(alert.severity) >= rank(activeState.runawayAlert.severity)) activeState.runawayAlert = alert;

@@ -1053,3 +1053,101 @@ test('WebAgentHubBridge + processCopilotJsonlEvent: persists unconditional stepS
   }
 });
 
+test('runawayGuard: readonly & orchestration progress lease renews on distinct targets without bypassing loop or write-mode guards', () => {
+  // 1. Productive readonly exploration of distinct files renews lease up to maxReadonlyLeaseRenewals without false nudge.
+  const readonlyAlerts = [];
+  const readonlyGuard = createTurnRunawayGuard({
+    env: {},
+    executionMode: 'readonly',
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 4,
+    progressLeaseMaxZeroWindows: 3,
+    maxReadonlyLeaseRenewals: 2,
+    onWarn: (a) => readonlyAlerts.push(a),
+  });
+  for (let i = 1; i <= 12; i += 1) {
+    const id = `ro-${i}`;
+    readonlyGuard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `src/distinct-${i}.mjs` }));
+    readonlyGuard.observeToolFinish({
+      callId: id,
+      toolName: 'view',
+      ...fingerprintRunawayOutcome(true, `content-${i}`, undefined, { toolName: 'view' }),
+    });
+  }
+  assert.equal(readonlyAlerts.length, 0);
+  assert.equal(readonlyGuard.snapshot().stats.leaseRenewals, 2);
+
+  // 2. Revisiting already-seen files (period 5 > loop detector period 4) does NOT renew lease and triggers soft-brake.
+  const revisitAlerts = [];
+  const revisitGuard = createTurnRunawayGuard({
+    env: {},
+    executionMode: 'readonly',
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 5,
+    progressLeaseMaxZeroWindows: 2,
+    maxReadonlyLeaseRenewals: 4,
+    onWarn: (a) => revisitAlerts.push(a),
+  });
+  // First 5 distinct reads renew once.
+  for (let i = 1; i <= 5; i += 1) {
+    const id = `first-${i}`;
+    revisitGuard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `src/seen-${i}.mjs` }));
+    revisitGuard.observeToolFinish({
+      callId: id,
+      toolName: 'view',
+      ...fingerprintRunawayOutcome(true, `data-${i}`, undefined, { toolName: 'view' }),
+    });
+  }
+  assert.equal(revisitGuard.snapshot().stats.leaseRenewals, 1);
+  // Repeating the same 5 files for 2 windows must NOT renew lease and must fire nudge + wrapup.
+  for (let round = 1; round <= 2; round += 1) {
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `rep-${round}-${i}`;
+      revisitGuard.observeRootToolStart('view', id, fingerprintRunawayArgs({ path: `src/seen-${i}.mjs` }));
+      revisitGuard.observeToolFinish({
+        callId: id,
+        toolName: 'view',
+        ...fingerprintRunawayOutcome(true, `data-${i}`, undefined, { toolName: 'view' }),
+      });
+    }
+  }
+  assert.deepEqual(revisitAlerts.map((a) => a.code), ['progress_lease_nudge', 'progress_lease_wrapup']);
+
+  // 3. Repeated identical calls in readonly mode still trip the loop detector immediately.
+  const loopGuard = createTurnRunawayGuard({ env: {}, executionMode: 'ask', toolCallWarn: 0, toolCallCap: 0 });
+  const sameArgs = fingerprintRunawayArgs({ path: 'same.mjs' });
+  const sameOut = fingerprintRunawayOutcome(true, 'same', undefined, { toolName: 'view' });
+  for (let i = 1; i <= 4; i += 1) {
+    loopGuard.observeRootToolStart('view', `dup-${i}`, sameArgs);
+    loopGuard.observeToolFinish({ callId: `dup-${i}`, toolName: 'view', ...sameOut });
+  }
+  assert.equal(loopGuard.getLatestAlert()?.code, 'doom_loop_identical_observation_wrapup');
+
+  // 4. Orchestration queries on distinct targets renew lease even in default/autopilot mode.
+  const orchAlerts = [];
+  const orchGuard = createTurnRunawayGuard({
+    env: {},
+    executionMode: 'autopilot',
+    toolCallWarn: 0,
+    toolCallCap: 0,
+    progressLeaseWindow: 4,
+    progressLeaseMaxZeroWindows: 2,
+    maxReadonlyLeaseRenewals: 2,
+    onWarn: (a) => orchAlerts.push(a),
+  });
+  for (let i = 1; i <= 8; i += 1) {
+    const id = `orch-${i}`;
+    orchGuard.observeRootToolStart('ask_host_readonly', id, fingerprintRunawayArgs({ hostId: `host-${i}` }));
+    orchGuard.observeToolFinish({
+      callId: id,
+      toolName: 'ask_host_readonly',
+      ...fingerprintRunawayOutcome(true, `ok-${i}`, undefined, { toolName: 'ask_host_readonly' }),
+    });
+  }
+  assert.equal(orchAlerts.length, 0);
+  assert.equal(orchGuard.snapshot().stats.leaseRenewals, 2);
+});
+
+

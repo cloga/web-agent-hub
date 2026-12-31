@@ -147,9 +147,10 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
   const byLoad = createHostLoadComparator(hosts.filter((host) => host.online === true), nowMs);
   const checkpointHost = isWriteTask ? localCheckpointHost(workOrder) : '';
   const chosen = candidates.sort((a, b) => (
-    (isWriteTask ? capabilityRank(a) - capabilityRank(b) || gitPushRank(a) - gitPushRank(b) : 0)
-    || Number(b.hostId === checkpointHost) - Number(a.hostId === checkpointHost)
-    || byLoad(a, b)
+    byLoad(a, b, () => (
+      (isWriteTask ? capabilityRank(a) - capabilityRank(b) || gitPushRank(a) - gitPushRank(b) : 0)
+      || Number(b.hostId === checkpointHost) - Number(a.hostId === checkpointHost)
+    ))
     || a.hostId.localeCompare(b.hostId)
   ))[0];
   if (!chosen) return leadTriageSessionId ? {

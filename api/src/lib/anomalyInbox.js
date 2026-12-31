@@ -333,8 +333,36 @@ async function recordHostUpgradeAnomaly(store, before, after) {
   });
 }
 
+async function recordAskAgentsFailure(store, run, failure) {
+  if (!store || !failure || typeof failure !== 'object') return;
+  const status = String(failure.status || 'error').trim();
+  const rawCode = String(
+    failure.preflightFailure || failure.failureReason || failure.code || failure.reason || '',
+  ).trim();
+  const safeCode = rawCode ? redact(rawCode, 80) : '';
+  const safeReason = failure.reason && String(failure.reason).trim() !== rawCode ? redact(failure.reason, 200) : '';
+  const safeError = failure.error ? redact(failure.error, 400) : '';
+  const detailTag = safeCode || (['timeout', 'timed_out'].includes(status) ? 'timeout' : 'runtime_error');
+  await recordAnomaly(store, {
+    category: 'ask_agents_error',
+    source: 'ask_agents',
+    memberId: run?.memberId,
+    hostId: failure.hostId,
+    sessionId: run?.superMasterSessionId,
+    signalKey: `ask_agents:${status}:${detailTag}`,
+    message: safeCode ? `ask_agents ${status} (${safeCode})` : `ask_agents ${status}`,
+    sample: {
+      status,
+      ...(safeCode ? { code: safeCode } : {}),
+      ...(safeReason ? { reason: safeReason } : {}),
+      ...(safeError ? { error: safeError } : {}),
+    },
+  });
+}
+
 module.exports = {
   CATEGORIES, ISSUE_PATROL_CATEGORY, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
-  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder, recordHostUpgradeAnomaly,
-  recordUnifiedPremergeDegradation, recordHostGhPushContradiction, recordRunawayTurn, prepareRunawayTurnRecorder,
+  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder, recordAskAgentsFailure,
+  recordHostUpgradeAnomaly, recordUnifiedPremergeDegradation, recordHostGhPushContradiction,
+  recordRunawayTurn, prepareRunawayTurnRecorder,
 };

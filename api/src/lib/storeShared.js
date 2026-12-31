@@ -1261,11 +1261,7 @@ function observeCommittedOperations(Store, { skipMutateSuperMasterRun = false } 
             const key = `${failure.hostId}:${failure.status}`;
             if (oldFailures.has(key) || observed.has(key)) continue;
             observed.add(key);
-            await anomalyInbox.recordAnomaly(this, {
-              category: 'ask_agents_error', source: 'ask_agents', memberId: result.memberId,
-              hostId: failure.hostId, sessionId: result.superMasterSessionId,
-              message: `ask_agents ${failure.status}`,
-            });
+            await anomalyInbox.recordAskAgentsFailure(this, result, failure);
           }
         }
       } catch {}

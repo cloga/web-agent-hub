@@ -266,7 +266,18 @@ function isHostExecutionHealthy(host = {}, { requireSdk = false } = {}) {
     && !['missing', 'unavailable', 'not-installed'].includes(host.controlPlane?.sdkStatus)));
 }
 
+function isHostMemoryPressured(host, nowMs = Date.now()) {
+  if (!host || typeof host !== 'object') return false;
+  if (host.resourcePressure === 'memory_high' || host.resourcePressure === 'critical') return true;
+  const load = host.loadSummary?.freshness === 'fresh'
+    ? host.loadSummary
+    : (host.lastSeenAt ? projectHostTelemetry(host, nowMs).loadSummary : host.loadSummary);
+  return typeof load?.memoryPct === 'number' && load.memoryPct >= 90;
+}
+
 function compareHostCapacity(a, b) {
+  const memDiff = Number(isHostMemoryPressured(a)) - Number(isHostMemoryPressured(b));
+  if (memDiff !== 0) return memDiff;
   const left = normalizeHostCapacity(a);
   const right = normalizeHostCapacity(b);
   return (left.activeTurnsCount ?? Number(left.busy)) - (right.activeTurnsCount ?? Number(right.busy));
@@ -285,7 +296,7 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
   for (const host of hosts) {
     const telemetry = host.loadSummary?.freshness === 'fresh' ? host : projectHostTelemetry(host, nowMs);
     const groupKey = opaqueMachineGroupId(telemetry.machineGroupId) || host;
-    const machine = machines.get(groupKey) || { demand: 0, cpu: null, memory: null, unknownQueues: 0 };
+    const machine = machines.get(groupKey) || { demand: 0, cpu: null, memory: null, unknownQueues: 0, reportedPressure: false };
     const { activeTurnsCount, busy } = normalizeHostCapacity(host);
     const queue = measuredQueue(telemetry.queuedTurnsCount);
     const demand = (activeTurnsCount || Number(busy)) + (queue ?? 1);
@@ -295,12 +306,14 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
     machine.unknownQueues += Number(queue === null);
     if (typeof load.cpuPct === 'number') machine.cpu = Math.max(machine.cpu ?? 0, load.cpuPct);
     if (typeof load.memoryPct === 'number') machine.memory = Math.max(machine.memory ?? 0, load.memoryPct);
+    if (['memory_high', 'disk_low', 'critical'].includes(host.resourcePressure)) machine.reportedPressure = true;
     machines.set(groupKey, machine);
     nodes.set(host, { machine, demand, queue, load });
   }
   const pressure = ({ cpu, memory }) => Math.max(cpu ?? 50, memory ?? 50);
   const missingMetrics = ({ cpu, memory }) => Number(cpu === null) + Number(memory === null);
-  const saturated = ({ machine, load }) => resourcePressure({ ...load, memoryPct: machine.memory }) !== 'none';
+  const saturated = ({ machine, load }) => machine.reportedPressure
+    || resourcePressure({ ...load, memoryPct: machine.memory }) !== 'none';
   return (a, b, comparePriority) => {
     const left = nodes.get(a);
     const right = nodes.get(b);
@@ -321,7 +334,7 @@ function createHostLoadComparator(hosts, nowMs = Date.now()) {
 
 module.exports = {
   HOST_ONLINE_TTL_MS, HOST_TELEMETRY_CLOCK_SKEW_MS, HOST_LOAD_HISTORY_MAX, HOST_RECOVERY_TTL_MS,
-  isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostExecutionHealthy,
+  isHostOnline, normalizeHostCapacity, compareHostCapacity, isHostMemoryPressured, isHostExecutionHealthy,
   normalizeHostHeartbeatTelemetry, normalizeStoredHostTelemetry, mergeStoredHostTelemetry,
   classifyDisconnectReason, fleetHeartbeatEvidence, projectHostTelemetry, projectHostLoadDiagnostics,
   normalizeLoadHistory, createHostLoadComparator, hasRepoWriteToolchains, opaqueMachineGroupId,

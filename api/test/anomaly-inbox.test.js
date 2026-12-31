@@ -144,6 +144,54 @@ test('ask_agents and host upgrade observations are edge-triggered and ignore bus
   assert.equal(summary.byCategory.host_upgrade_issue, 2);
 });
 
+test('ask_agents_error preserves redacted code, reason, and error in sample and distinguishes root causes', async () => {
+  const store = new MemoryStore();
+  const run = await store.saveSuperMasterRun({
+    runId: 'run-detail',
+    memberId: 'owner',
+    superMasterSessionId: 'sm-1',
+    results: [
+      { hostId: 'h-ro', status: 'pending' },
+      { hostId: 'h-ws', status: 'pending' },
+      { hostId: 'h-to', status: 'pending' },
+      { hostId: 'h-rt', status: 'pending' },
+    ],
+  });
+  await store.mutateSuperMasterRun(run.runId, (r) => ({
+    ...r,
+    results: [
+      { hostId: 'h-ro', status: 'failed', preflightFailure: 'readonly_unsupported', error: 'Host does not support readonly Bearer secret-tok-123' },
+      { hostId: 'h-ws', status: 'failed', failureReason: 'workspace_unavailable', reason: 'repo missing', error: 'Workspace not found' },
+      { hostId: 'h-to', status: 'timeout', error: 'Timed out after 25s' },
+      { hostId: 'h-rt', status: 'error', error: 'Runtime crash token=supersecret' },
+    ],
+  }));
+
+  const anomalies = (await store.listAnomalies()).filter((a) => a.category === 'ask_agents_error');
+  assert.equal(anomalies.length, 4);
+  const byHost = Object.fromEntries(anomalies.map((a) => [a.hostId, a]));
+
+  assert.equal(byHost['h-ro'].message, 'ask_agents failed (readonly_unsupported)');
+  assert.match(byHost['h-ro'].sample, /"code":"readonly_unsupported"/);
+  assert.doesNotMatch(byHost['h-ro'].sample, /secret-tok-123/);
+  assert.match(byHost['h-ro'].sample, /Bearer \[redacted\]/);
+
+  assert.equal(byHost['h-ws'].message, 'ask_agents failed (workspace_unavailable)');
+  assert.match(byHost['h-ws'].sample, /"code":"workspace_unavailable"/);
+  assert.match(byHost['h-ws'].sample, /"reason":"repo missing"/);
+
+  assert.equal(byHost['h-to'].message, 'ask_agents timeout');
+  assert.match(byHost['h-to'].sample, /"error":"Timed out after 25s"/);
+
+  assert.equal(byHost['h-rt'].message, 'ask_agents error');
+  assert.doesNotMatch(byHost['h-rt'].sample, /supersecret/);
+  assert.match(byHost['h-rt'].sample, /token=\[redacted\]/);
+
+  // Distinct root causes produce distinct fingerprints so they do not collapse into one bucket.
+  const fps = new Set(anomalies.map((a) => a.fingerprint));
+  assert.equal(fps.size, 4);
+});
+
 function request(path = '', memberId = 'owner', method = 'GET', body = {}) {
   const cookie = memberId ? buildSessionCookie(signSessionToken(memberId), { secure: false }).split(';')[0] : '';
   return { url: `http://localhost/api/super-master/${path}`, method, headers: { cookie }, async json() { return body; } };
