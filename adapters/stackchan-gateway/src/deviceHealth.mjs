@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { applyBatteryPowerDiagnosis, batteryStatusChanged, normalizeBattery, toFiniteInt } from './deviceHealthFields.mjs';
 import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
@@ -63,28 +64,6 @@ function computeMaxBurstInWindow(timestamps, windowMs) {
     if (span > maxBurst) maxBurst = span;
   }
   return maxBurst;
-}
-
-function toFiniteInt(value, min, max) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  const r = Math.round(n);
-  if (r < min || r > max) return null;
-  return r;
-}
-
-function normalizeBattery(battery) {
-  if (!battery || typeof battery !== 'object' || Array.isArray(battery)) return null;
-  const vbusGood = battery.vbus_good ?? battery.vbusGood;
-  const voltageMv = battery.voltage_mv ?? battery.voltageMv;
-  return {
-    level: toFiniteInt(battery.level, 0, 100),
-    charging: typeof battery.charging === 'boolean' ? battery.charging : null,
-    discharging: typeof battery.discharging === 'boolean' ? battery.discharging : null,
-    vbusGood: typeof vbusGood === 'boolean' ? vbusGood : null,
-    voltageMv: Number.isInteger(voltageMv) && voltageMv >= 2500 && voltageMv <= 5000 ? voltageMv : null,
-  };
 }
 
 export function normalizeResetReason(rawName = '', rawCode = null) {
@@ -160,20 +139,7 @@ export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
 }
 
 export function classifyHardwareHealthDiagnosis(metrics = {}) {
-  const diagnosis = classifyPrimaryHardwareHealth(metrics);
-  const battery = metrics.battery;
-  if (battery?.level >= 95 && battery.vbusGood !== true &&
-      (battery.vbusGood === false || (battery.charging === false && battery.discharging === true))) {
-    const powerNote = battery.vbusGood === false
-      ? '外接 5V 供电未检测到'
-      : '电池正在放电，可能已断开外接 5V 供电';
-    const summary = `电量 ${battery.level}%：${powerNote}；若仍插线，充电头或底座可能在接近满电时停止输出`;
-    if (diagnosis.status === 'ok' || diagnosis.status === 'unknown') {
-      return { status: 'warn', code: 'external_power_lost_at_full_charge', label: '高电量下外接供电中断', summary };
-    }
-    return { ...diagnosis, summary: `${diagnosis.summary} · ${summary}` };
-  }
-  return diagnosis;
+  return applyBatteryPowerDiagnosis(classifyPrimaryHardwareHealth(metrics), metrics.battery);
 }
 
 function classifyPrimaryHardwareHealth(metrics) {
@@ -360,14 +326,7 @@ export function createDeviceHealthStore({
     if (entry.ts - lastPersistedStatus.ts >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
     if (entry.resetReason !== lastPersistedStatus.resetReason) return true;
     if (entry.signal !== lastPersistedStatus.signal) return true;
-    if ((entry.battery?.level ?? null) !== (lastPersistedStatus.battery?.level ?? null)) return true;
-    if ((entry.battery?.charging ?? null) !== (lastPersistedStatus.battery?.charging ?? null)) return true;
-    if ((entry.battery?.discharging ?? null) !== (lastPersistedStatus.battery?.discharging ?? null)) return true;
-    if ((entry.battery?.vbusGood ?? null) !== (lastPersistedStatus.battery?.vbusGood ?? null)) return true;
-    const voltage = entry.battery?.voltageMv ?? null;
-    const lastVoltage = lastPersistedStatus.battery?.voltageMv ?? null;
-    if ((voltage === null) !== (lastVoltage === null)) return true;
-    if (voltage !== null && lastVoltage !== null && Math.abs(voltage - lastVoltage) >= 25) return true;
+    if (batteryStatusChanged(entry.battery, lastPersistedStatus.battery)) return true;
     if (entry.rssi !== null && lastPersistedStatus.rssi !== null && Math.abs(entry.rssi - lastPersistedStatus.rssi) >= 3) return true;
     if ((entry.rssi === null) !== (lastPersistedStatus.rssi === null)) return true;
     return false;
