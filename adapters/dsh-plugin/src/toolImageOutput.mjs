@@ -4,29 +4,26 @@ const IMAGE_REFS = '_dshImageAttachments';
 const getService = (ctx, key) => ctx?.get?.(key) || ctx?.[key];
 
 export async function supportsToolImages(ctx, exec = {}) {
-  try {
-    const routed = exec.agent?.session?.requestHeader?.()?.config;
-    const provider = routed?.provider ?? exec.agent?.options?.provider;
-    const model = routed?.model ?? exec.agent?.options?.model;
-    const llm = getService(ctx, 'llm');
-    if (provider === undefined || model === undefined || typeof llm?.resolveModelInfo !== 'function') return false;
-    const info = await llm.resolveModelInfo(provider, model, exec.signal);
-    return info?.inputModalities?.includes('image') === true
-      && typeof getService(ctx, 'attachments')?.saveImages === 'function';
-  } catch (err) {
-    console.warn(`[dsh-web-agent-hub] image route resolution failed: ${err?.message || err}`);
-    return false;
-  }
+  const routed = exec.agent?.session?.requestHeader?.()?.config;
+  const provider = routed?.provider ?? exec.agent?.options?.provider;
+  const model = routed?.model ?? exec.agent?.options?.model;
+  const llm = getService(ctx, 'llm');
+  if (provider === undefined || model === undefined || typeof llm?.resolveModelInfo !== 'function') return false;
+  const info = await llm.resolveModelInfo(provider, model, exec.signal);
+  return info?.inputModalities?.includes('image') === true
+    && typeof getService(ctx, 'attachments')?.saveImages === 'function';
 }
 
-export async function prepareToolImageOutput(ctx, result, { workspaceDir, supported, signal } = {}) {
+export async function prepareToolImageOutput(ctx, result, { workspaceDir, supported, capabilityError, signal } = {}) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
   const clean = { ...result };
   delete clean[IMAGE_REFS];
   delete clean.imageInjected;
   if (!clean.localPath && !clean.localPaths?.length) return clean;
-  if (!supported || signal?.aborted) return { ...clean, imageOutputError: 'Native image input or attachment store unavailable.' };
+  if (capabilityError) return { ...clean, imageOutputError: capabilityError };
+  if (!supported) return clean;
   try {
+    signal?.throwIfAborted();
     const store = getService(ctx, 'attachments');
     const images = await readToolImageFiles(clean, workspaceDir, {
       maxImageBytes: store.imageLimits?.maxImageBytes,

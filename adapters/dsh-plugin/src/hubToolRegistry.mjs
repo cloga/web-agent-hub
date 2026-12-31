@@ -171,13 +171,20 @@ export function createHubToolRegistry({
               : null) || spec;
             try {
               const imageExec = { agent: exec.agent || active?.agent, signal: exec.signal || active?.signal };
-              let supported = toolName === 'device_take_photo' ? await supportsToolImages(ctx, imageExec) : false;
+              let supportPromise, capabilityError;
+              const resolveImageSupport = () => (supportPromise ??= supportsToolImages(ctx, imageExec).catch((err) => {
+                capabilityError = String(err?.message || err);
+                console.warn(`[dsh-web-agent-hub] image route resolution failed: ${capabilityError}`);
+                return false;
+              }));
+              const supported = toolName === 'device_take_photo' ? await resolveImageSupport() : false;
               let prepared = false;
               const prepareImageOutput = async (result) => {
                 prepared = true;
-                if (result?.localPath || result?.localPaths?.length) supported = await supportsToolImages(ctx, imageExec);
+                const imageSupported = result?.localPath || result?.localPaths?.length
+                  ? await resolveImageSupport() : supported;
                 return prepareToolImageOutput(ctx, result, {
-                  workspaceDir: active?.workspaceDir, supported, signal: imageExec.signal,
+                  workspaceDir: active?.workspaceDir, supported: imageSupported, capabilityError, signal: imageExec.signal,
                 });
               };
               let res = await liveSpec.execute(args || {}, { imageInputSupported: supported, prepareImageOutput });

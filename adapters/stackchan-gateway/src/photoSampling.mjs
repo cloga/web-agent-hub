@@ -1,7 +1,14 @@
+export function normalizePhotoSamplingOptions({ maxFrames, sourceMode } = {}) {
+  return {
+    maxFrames: Math.max(1, Math.min(3, Math.floor(Number(maxFrames) || 1))),
+    sourceMode: ['auto', 'single', 'stream_sample'].includes(sourceMode) ? sourceMode : 'auto',
+  };
+}
+
 export async function samplePhotoFrames({
   visionBuffer, silentCamera, cameraStream, device, deviceId = '', maxFrames, sourceMode, timeoutMs, signal,
 }) {
-  if (signal?.aborted) return [];
+  if (signal?.aborted || sourceMode === 'single') return [];
   const state = cameraStream.getState();
   const recentStream = state.active && state.streaming && Date.now() - Date.parse(state.lastFrameAt) <= 3000;
   if (sourceMode !== 'stream_sample' && maxFrames === 1 && !(sourceMode === 'auto' && recentStream)) return [];

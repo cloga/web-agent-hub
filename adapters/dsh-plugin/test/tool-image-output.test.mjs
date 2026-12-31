@@ -9,7 +9,7 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
 
-async function fixture(t, { modalities = ['text', 'image'], saveError, noStore = false, paths, imageLimits } = {}) {
+async function fixture(t, { modalities = ['text', 'image'], saveError, resolveError, noStore = false, paths, imageLimits } = {}) {
   const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-tool-image-'));
   t.after(() => fs.rm(workspaceDir, { recursive: true, force: true }));
   await fs.mkdir(path.join(workspaceDir, '.hub-uploads'));
@@ -20,7 +20,11 @@ async function fixture(t, { modalities = ['text', 'image'], saveError, noStore =
   const saved = { attachmentId: 'durable-photo', mediaType: 'image/jpeg', width: 1, height: 1, bytes: JPEG.length };
   let outputPaths = paths || [localPath];
   const ctx = { get(key) {
-    if (key === 'llm') return { async resolveModelInfo(...args) { lookups.push(args); return { inputModalities: modalities }; } };
+    if (key === 'llm') return { async resolveModelInfo(...args) {
+      lookups.push(args);
+      if (resolveError) throw new Error(resolveError);
+      return { inputModalities: modalities };
+    } };
     if (key === 'attachments' && !noStore) return { imageLimits, async saveImages(images) {
       saves.push(images);
       if (saveError) throw new Error(saveError);
@@ -55,6 +59,7 @@ test('Hub tools emit durable image blocks for the exact routed image model and r
   assert.equal(typeof result, 'string');
   const blocks = h.spec.output.render({}, result);
   assert.deepEqual(h.lookups[0], ['deepseek-official', 'deepseek-flash', h.signal]);
+  assert.equal(h.lookups.length, 1, 'one exact-route decision per execution');
   assert.deepEqual(h.saves[0], [{ data: JPEG, mediaType: 'image/jpeg', name: 'photo.jpg' }]);
   assert.equal(JSON.parse(blocks[0].text).imageInjected, true);
   assert.equal(Object.hasOwn(JSON.parse(blocks[0].text), '_dshImageAttachments'), false);
@@ -69,9 +74,50 @@ test('text models, missing metadata/store, and attachment save failures never em
     const result = await h.spec.execute({});
     assert.deepEqual(h.spec.output.render({}, result).map((b) => b.type), ['text']);
     assert.equal(JSON.parse(result).imageInjected, undefined);
-    if (!options.saveError) assert.equal(h.saves.length, 0);
+    if (!options.saveError) {
+      assert.equal(h.saves.length, 0);
+      assert.equal(JSON.parse(result).imageOutputError, undefined, 'unsupported images are not an output error');
+    }
     else assert.match(JSON.parse(result).imageOutputError, /disk full/);
   }
+});
+
+test('route resolution errors remain explicit and fail closed without retrying the same decision', async (t) => {
+  const h = await fixture(t, { resolveError: 'model registry unavailable' });
+  const result = await h.spec.execute({});
+  assert.match(JSON.parse(result).imageOutputError, /model registry unavailable/);
+  assert.equal(h.lookups.length, 1);
+  assert.equal(h.saves.length, 0);
+  assert.deepEqual(h.spec.output.render({}, result).map((b) => b.type), ['text']);
+});
+
+test('workspace symlink or junction accepts alias, canonical and relative uploads but rejects escapes', async (t) => {
+  const h = await fixture(t);
+  const realWorkspace = await fs.realpath(h.workspaceDir);
+  const alias = path.join(h.workspaceDir, 'workspace-alias');
+  await fs.symlink(realWorkspace, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  h.active.workspaceDir = alias;
+  for (const candidate of [path.join(alias, '.hub-uploads', 'photo.jpg'),
+    path.join(realWorkspace, '.hub-uploads', 'photo.jpg'), '.hub-uploads/photo.jpg']) {
+    h.setPaths([candidate]);
+    const output = await h.spec.execute({});
+    assert.equal(JSON.parse(output).imageInjected, true, candidate);
+    assert.equal(h.spec.output.render({}, output)[1].type, 'image');
+  }
+  const prefix = path.join(alias, '.hub-uploads-other');
+  await fs.mkdir(prefix);
+  await fs.writeFile(path.join(prefix, 'photo.jpg'), JPEG);
+  const outside = path.join(alias, 'outside.jpg');
+  await fs.writeFile(outside, JPEG);
+  const escapingLink = path.join(alias, '.hub-uploads', 'escape.jpg');
+  await fs.symlink(await fs.realpath(outside), escapingLink);
+  for (const [candidate, expected] of [[path.join(prefix, 'photo.jpg'), /escapes/],
+    [outside, /escapes/], [alias + '-other/.hub-uploads/photo.jpg', /escapes/],
+    ['.hub-uploads/../outside.jpg', /traversal/], [escapingLink, /symlink/]]) {
+    h.setPaths([candidate]);
+    assert.match(JSON.parse(await h.spec.execute({})).imageOutputError, expected);
+  }
+  assert.equal(h.saves.length, 3, 'no escaped image is stored');
 });
 
 test('route lookup falls back to agent options only when header config is absent', async (t) => {

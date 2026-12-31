@@ -5,6 +5,7 @@ import { createSilentCamera } from '../src/silentCamera.mjs';
 import { createVisionRingBuffer } from '../src/visionBuffer.mjs';
 import { samplePhotoFrames } from '../src/photoSampling.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
 
@@ -45,6 +46,16 @@ test('recent active stream frames are reused without camera commands; sampling i
   assert.deepEqual(h.controls, []);
   const three = await samplePhotoFrames(h);
   assert.equal(three.length, 3);
+  assert.deepEqual(h.controls, []);
+});
+
+test('explicit single mode never samples or starts a stream even when multiple frames are requested', async (t) => {
+  const h = fixture(t);
+  for (let i = 0; i < 3; i += 1) h.visionBuffer.push(JPEG, { deviceId: 'robot', isStreamFrame: true });
+  h.cameraStream.getState = () => ({ active: true, streaming: true, lastFrameAt: new Date().toISOString() });
+  for (const maxFrames of [1, 3]) {
+    assert.deepEqual(await samplePhotoFrames({ ...h, sourceMode: 'single', maxFrames }), []);
+  }
   assert.deepEqual(h.controls, []);
 });
 
@@ -101,5 +112,50 @@ test('capturePhoto clamps frame count to three and uploads all requested samples
   assert.equal(result.sourceMode, 'stream_sample');
   assert.equal(uploads.length, 3);
   assert.ok(uploads.every((image) => image.sessionId === 'session' && image.buffer.equals(JPEG)));
+  const single = await gateway.capturePhoto({ deviceId: 'camera', maxFrames: 3, sourceMode: 'single' });
+  assert.equal(single.frameCount, 3, 'single mode retains the bounded legacy multi-frame fallback');
+  assert.equal(single.sourceMode, 'single', 'buffer fallback is not reported as stream sampling');
   assert.equal((await gateway.capturePhoto({ deviceId: 'other', maxFrames: 3 })).frameCount, 0);
+});
+
+test('concurrent photo commands separate effective sampling parameters and merge equivalent requests', async (t) => {
+  const variants = [{}, { maxFrames: 1, sourceMode: 'auto' }, { maxFrames: 2 },
+    { maxFrames: '2.9', sourceMode: 'auto' }, { maxFrames: 2, sourceMode: 'single' },
+    { maxFrames: 3, sourceMode: 'stream_sample' }, { maxFrames: 99, sourceMode: 'stream_sample' },
+    { maxFrames: 2, sourceMode: 'invalid' }];
+  const commands = variants.map((variant, index) => ({ commandId: `photo-${index}`, action: 'capture_photo',
+    payload: { deviceId: 'robot', sessionId: 'session', uploadToHub: true, ...variant } }));
+  const captures = [], bodies = [];
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test', hostToken: 'fixture', deviceId: 'relay',
+    gateway: {
+      getStatus: () => ({ connectedDevices: [] }),
+      capturePhoto(payload) {
+        return new Promise((resolve) => captures.push({ payload, resolve }));
+      },
+    },
+    async fetchImpl(_url, init) {
+      bodies.push(JSON.parse(init.body));
+      return Response.json({ ok: true, commands: bodies.length === 1 ? commands : [] });
+    },
+  });
+  t.after(() => sync.stop());
+  await sync.beat();
+  assert.equal(captures.length, 4, 'auto counts 1/2, single count 2 and stream count 3 are independent');
+  assert.deepEqual(captures.map((c) => [c.payload.maxFrames ?? 1, c.payload.sourceMode ?? 'auto']),
+    [[1, 'auto'], [2, 'auto'], [2, 'single'], [3, 'stream_sample']]);
+  for (let index = captures.length - 1; index >= 0; index -= 1) {
+    captures[index].resolve({ ok: true, frameCount: [1, 2, 2, 3][index],
+      attachments: [{ attachmentId: `capture-${index}` }] });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  await sync.beat();
+  const results = bodies.flatMap((body) => body.commandResults || []);
+  assert.equal(results.length, variants.length);
+  const expectedCapture = [0, 0, 1, 1, 2, 3, 3, 1];
+  for (let index = 0; index < variants.length; index += 1) {
+    const result = results.find((r) => r.commandId === `photo-${index}`);
+    assert.equal(result.attachments[0].attachmentId, `capture-${expectedCapture[index]}`);
+    assert.equal(result.frameCount, [1, 2, 2, 3][expectedCapture[index]]);
+  }
 });

@@ -31,15 +31,20 @@ export async function readToolImageFiles(result, workspaceDir, {
   if (!paths.length) return [];
   if (!workspaceDir) throw new Error('Image output requires the active session workspace.');
   if (paths.length > 3) throw new Error('Image output supports at most 3 images.');
-  const workspace = await fs.realpath(workspaceDir);
+  const workspaceAlias = path.resolve(workspaceDir);
+  const workspace = await fs.realpath(workspaceAlias);
   const root = path.join(workspace, '.hub-uploads');
+  const aliasRoot = path.join(workspaceAlias, '.hub-uploads');
   if (path.relative(root, await fs.realpath(root)) !== '') throw new Error('Image upload root must not be a symlink.');
   const images = [];
   let totalBytes = 0;
   for (const candidate of paths) {
     if (typeof candidate !== 'string' || !candidate || candidate.includes('\0')
       || candidate.split(/[\\/]/).includes('..')) throw new Error('Invalid image path or path traversal.');
-    const target = path.resolve(workspace, candidate);
+    const aliasTarget = path.resolve(workspaceAlias, candidate);
+    // Materialized paths may use the session's symlink/junction alias rather than its real workspace.
+    const target = isInside(aliasRoot, aliasTarget)
+      ? path.resolve(root, path.relative(aliasRoot, aliasTarget)) : aliasTarget;
     if (!isInside(root, target)) throw new Error('Image path escapes session uploads.');
     const real = await fs.realpath(target);
     if (!isInside(root, real)) throw new Error('Image symlink escapes session uploads.');

@@ -4,7 +4,7 @@ import { createWebSocketServer } from './wsServer.mjs';
 import { resolveGatewayLivenessOptions, ROLLING_DRAIN_CLOSE_REASON } from './wsLiveness.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
-import { samplePhotoFrames } from './photoSampling.mjs';
+import { normalizePhotoSamplingOptions, samplePhotoFrames } from './photoSampling.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
@@ -201,8 +201,7 @@ export function createStackChanGateway(options = {}) {
 
   async function capturePhoto(args = {}) {
     const { seconds = 15, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', signal } = args;
-    const maxFrames = Math.max(1, Math.min(3, Math.floor(Number(args.maxFrames) || 1)));
-    const sourceMode = ['auto', 'single', 'stream_sample'].includes(args.sourceMode) ? args.sourceMode : 'auto';
+    const { maxFrames, sourceMode } = normalizePhotoSamplingOptions(args);
     const timeoutMs = Math.max(200, Math.min(12_000, Number(args.timeoutMs) || 12_000));
     let frames = [], triggeredDeviceCapture = false;
     const targets = selectTargetDevices(deviceId);

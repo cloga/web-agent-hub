@@ -12,9 +12,12 @@ import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
 
-async function fixture(t, { visionError = '', image = JPEG, frameCount = 1 } = {}) {
-  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-photo-vision-'));
-  t.after(() => fs.rm(workspaceDir, { recursive: true, force: true }));
+async function fixture(t, { visionError = '', image = JPEG, frameCount = 1, workspaceAlias = false } = {}) {
+  const realWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-photo-vision-'));
+  t.after(() => fs.rm(realWorkspace, { recursive: true, force: true }));
+  const workspaceDir = workspaceAlias ? path.join(realWorkspace, 'workspace-alias') : realWorkspace;
+  if (workspaceAlias) await fs.symlink(await fs.realpath(realWorkspace), workspaceDir,
+    process.platform === 'win32' ? 'junction' : 'dir');
   const requests = [];
   const apiRequests = [];
   const warnings = [];
@@ -46,6 +49,33 @@ async function fixture(t, { visionError = '', image = JPEG, frameCount = 1 } = {
   return { tool, requests, apiRequests, warnings, workspaceDir, signal };
 }
 
+function registerPhotoTool(t, h, { modalities = ['text', 'image'], noStore = false, saveFails = false } = {}) {
+  const wrap = createInteractiveWrap({ turnId: 'turn', sessionId: 'session', signal: h.signal, onRequest() {} });
+  t.after(() => wrap.stop());
+  wrap.start();
+  const lookups = [], saves = [];
+  const agent = { session: { requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-flash' } }) } };
+  const ctx = { get(key) {
+    if (key === 'llm') return { async resolveModelInfo(...args) {
+      lookups.push(args);
+      return { inputModalities: modalities };
+    } };
+    if (key === 'attachments' && !noStore) return { async saveImages(images) {
+      saves.push(images);
+      if (saveFails) throw new Error('store failed');
+      return images.map(() => ({ attachmentId: 'saved-image' }));
+    } };
+  } };
+  const registry = createHubToolRegistry({ ctx, activeByDshSession: new Map([['session', {
+    agent, workspaceDir: h.workspaceDir, signal: h.signal, executionMode: 'readonly', ownsTool: () => true,
+  }]]), isReadonlyDiagnosticTool, isRestrictedToolMode, formatHubToolError,
+  isDshReadonlyTool: (name) => isToolAllowedUnderLocalEditPolicy(name, 'readonly') });
+  t.after(() => registry.disposeAll());
+  let registered;
+  registry.register({ register(spec) { registered = spec; } }, 'session', [wrap.wrapTool(h.tool)], false);
+  return { registered, lookups, saves };
+}
+
 test('text-only routes analyze the newest frame once with host auth, question, and a 12s bound', async (t) => {
   const h = await fixture(t, { frameCount: 3 });
   const question = '杯子是什么颜色？';
@@ -70,29 +100,71 @@ test('text-only routes analyze the newest frame once with host auth, question, a
 test('native DSH image output crosses the interactive wrapper with no extra vision request; save failures fall back', async (t) => {
   for (const saveFails of [false, true]) {
     const h = await fixture(t);
-    const wrap = createInteractiveWrap({ turnId: 'turn', sessionId: 'session', signal: h.signal, onRequest() {} });
-    t.after(() => wrap.stop());
-    wrap.start();
-    const agent = { session: { requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-flash' } }) } };
-    const ctx = { get(key) {
-      if (key === 'llm') return { async resolveModelInfo() { return { inputModalities: ['text', 'image'] }; } };
-      if (key === 'attachments') return { async saveImages() {
-        if (saveFails) throw new Error('store failed');
-        return [{ attachmentId: 'saved-image' }];
-      } };
-    } };
-    const registry = createHubToolRegistry({ ctx, activeByDshSession: new Map([['session', {
-      agent, workspaceDir: h.workspaceDir, signal: h.signal, executionMode: 'readonly', ownsTool: () => true,
-    }]]), isReadonlyDiagnosticTool, isRestrictedToolMode, formatHubToolError,
-    isDshReadonlyTool: (name) => isToolAllowedUnderLocalEditPolicy(name, 'readonly') });
-    t.after(() => registry.disposeAll());
-    let registered;
-    registry.register({ register(spec) { registered = spec; } }, 'session', [wrap.wrapTool(h.tool)], false);
+    const { registered, lookups } = registerPhotoTool(t, h, { saveFails });
     const output = await registered.execute({ deviceId: 'camera' });
     const blocks = registered.output.render({}, output);
     assert.equal(blocks.some((b) => b.type === 'image'), !saveFails);
     assert.equal(h.requests.filter((r) => r.pathname === '/api/capabilities/vision/analyze').length, Number(saveFails));
+    assert.equal(lookups.length, 1);
     if (saveFails) assert.equal(JSON.parse(blocks[0].text).visualSummary.text, '桌面上有一只红杯子。');
+  }
+});
+
+test('materialized workspace-alias photos reach native DSH and text fallback without spurious errors', async (t) => {
+  for (const options of [{}, { modalities: ['text'] }, { noStore: true },
+    { modalities: ['text'], analyzeIfNeeded: false }]) {
+    const h = await fixture(t, { workspaceAlias: true });
+    const { registered, lookups, saves } = registerPhotoTool(t, h, options);
+    const output = await registered.execute({ deviceId: 'camera',
+      ...(options.analyzeIfNeeded === false ? { analyzeIfNeeded: false } : {}) });
+    const result = JSON.parse(output);
+    const native = !options.modalities && !options.noStore;
+    const fallback = !native && options.analyzeIfNeeded !== false;
+    assert.equal(result.ok, true);
+    assert.ok(result.localPaths.every((file) => file.startsWith(h.workspaceDir + path.sep)));
+    assert.equal(result.imageInjected === true, native);
+    assert.equal(result.imageOutputError, undefined);
+    assert.equal(result.visionFallbackError, undefined);
+    assert.equal(Boolean(result.visualSummary), fallback);
+    if (fallback) assert.equal(result.visualSummary.text, '桌面上有一只红杯子。');
+    assert.equal(registered.output.render({}, output).some((b) => b.type === 'image'), native);
+    assert.equal(saves.length, Number(native));
+    assert.equal(lookups.length, 1);
+    assert.equal(h.requests.filter((r) => r.pathname.includes('/vision/analyze')).length, Number(fallback));
+  }
+});
+
+test('Vision Broker rejects traversal, prefix collisions and upload/image symlink escapes in alias workspaces', async (t) => {
+  for (const kind of ['traversal', 'prefix', 'image-link', 'upload-link']) {
+    const h = await fixture(t, { workspaceAlias: true });
+    const result = await h.tool.execute({ deviceId: 'camera' }, {
+      imageInputSupported: false,
+      async prepareImageOutput(photo) {
+        const uploads = path.join(h.workspaceDir, '.hub-uploads');
+        const outside = path.join(h.workspaceDir, 'outside.jpg');
+        await fs.writeFile(outside, JPEG);
+        let candidate = photo.localPath;
+        if (kind === 'traversal') candidate = '.hub-uploads/../outside.jpg';
+        if (kind === 'prefix') {
+          await fs.mkdir(uploads + '-other');
+          candidate = path.join(uploads + '-other', 'photo.jpg');
+          await fs.writeFile(candidate, JPEG);
+        }
+        if (kind === 'image-link') {
+          candidate = path.join(uploads, 'escape.jpg');
+          await fs.symlink(await fs.realpath(outside), candidate);
+        }
+        if (kind === 'upload-link') {
+          await fs.rename(uploads, uploads + '-other');
+          await fs.symlink(await fs.realpath(uploads + '-other'), uploads,
+            process.platform === 'win32' ? 'junction' : 'dir');
+        }
+        return { ...photo, localPath: candidate, localPaths: [candidate] };
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.match(result.visionFallbackError, /traversal|escapes|symlink/);
+    assert.equal(h.requests.some((r) => r.pathname.includes('/vision/analyze')), false);
   }
 });
 
