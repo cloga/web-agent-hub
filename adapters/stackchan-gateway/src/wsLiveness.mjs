@@ -1,7 +1,7 @@
 export const DEFAULT_WS_PING_INTERVAL_MS = 10_000;
 export const DEFAULT_WS_MAX_MISSED_PONGS = 3;
-export const DEFAULT_INACTIVITY_PROBE_TIMEOUT_MS = 4_000;
-export const DEFAULT_INACTIVITY_PROBE_ATTEMPTS = 2;
+export const DEFAULT_INACTIVITY_PROBE_TIMEOUT_MS = 9_000;
+export const DEFAULT_INACTIVITY_PROBE_ATTEMPTS = 3;
 export const ROLLING_DRAIN_CLOSE_REASON = 'Rolling update drain';
 
 function boundedInteger(value, fallback, min, max) {
@@ -12,7 +12,7 @@ function boundedInteger(value, fallback, min, max) {
 }
 
 export function normalizeLivenessProbe(timeoutMs, attempts) {
-  const timeout = boundedInteger(timeoutMs, DEFAULT_INACTIVITY_PROBE_TIMEOUT_MS, 1, 10_000);
+  const timeout = boundedInteger(timeoutMs, DEFAULT_INACTIVITY_PROBE_TIMEOUT_MS, 1, 30_000);
   return {
     timeoutMs: timeout,
     attempts: boundedInteger(attempts, DEFAULT_INACTIVITY_PROBE_ATTEMPTS, 1, 10),

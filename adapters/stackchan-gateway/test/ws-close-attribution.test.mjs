@@ -199,7 +199,7 @@ test('exhausted WS probe has a separate reason and reports its retry budget', as
   assert.equal(ev.code, 1001);
   assert.equal(ev.reason, 'Liveness probe timeout');
   assert.equal(ev.initiator, 'local_ping_timeout');
-  assert.equal(ev.probeAttempts, 2);
+  assert.equal(ev.probeAttempts, 3);
   assert.equal(ev.probeTimeoutMs, 120);
 });
 

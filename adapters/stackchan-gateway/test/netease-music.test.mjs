@@ -73,6 +73,7 @@ function makeFakeSpawn() {
       if (!child.killed) {
         child.stdout.write(buildOggPage([Buffer.from('OpusHead00'), Buffer.from([1, 2, 3, 4])]));
         child.stdout.end();
+        child.emit('close', 0);
       }
     });
     return child;
