@@ -768,6 +768,7 @@ if (!staticOnly) {
       if (layout.touch) assert.equal(chatState.textareaFont, '16px', `${label}: mobile textarea must prevent iOS zoom.`);
       assert.equal(chatState.steerVisible, chatState.mode === 'streaming', `${label}: exercise streaming Steer.`);
       assert.equal(chatState.stopVisible, chatState.mode === 'streaming', `${label}: exercise streaming Stop.`);
+      assert.equal(chatState.sendRightOfStop, true, `${label}: send button must stay to the right of stop button.`);
       assert.equal(chatState.watchVisible, chatState.mode === 'readonly', `${label}: exercise watch banner.`);
       assert.equal(chatState.approvalVisible, chatState.mode === 'approval', `${label}: exercise approval banner.`);
     }
