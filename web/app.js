@@ -6557,6 +6557,7 @@
       card.appendChild(details);
     }
 
+    window.HubDispatchSessionLinks?.append(card, msg.dispatchedSessions);
     row.appendChild(card);
     return row;
   }
@@ -7313,6 +7314,7 @@
           openWorkOrderDetail(meta.workOrderId);
         });
         card.appendChild(buildDispatchNoticeActions(jumpBtn, m, activeRoomForOrder));
+        window.HubDispatchSessionLinks?.append(card, m.dispatchedSessions);
         noticeRow.appendChild(card);
         noticeRow.dataset.workOrderId = meta.workOrderId;
         appendRow(noticeRow);
@@ -7561,6 +7563,7 @@
       } else {
         row.appendChild(bubble);
       }
+      window.HubDispatchSessionLinks?.append(row, m.dispatchedSessions);
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
       if (!isUser) window.CloudAgentUi.appendMessageRichMetadata(row, m);
@@ -9530,6 +9533,7 @@
       if (!next) next = { ...target };
       return next;
     };
+    if (!Array.isArray(target.dispatchedSessions) && Array.isArray(source.dispatchedSessions)) ensureNext().dispatchedSessions = source.dispatchedSessions;
     const tAtt = Array.isArray(target.attachments) ? target.attachments : [];
     const sAtt = Array.isArray(source.attachments) ? source.attachments : [];
     if (tAtt.length === 0 && sAtt.length > 0) {
@@ -10521,7 +10525,7 @@
           if (dupIdx >= 0) {
             const before = state.messages[dupIdx];
             state.messages[dupIdx] = msg.superMasterRun ? mergeSuperMasterRunMessage(before, msg)
-              : msg.messageId && !before.messageId ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
+              : msg.dispatchedSessions || (msg.messageId && !before.messageId) ? mergeAttachmentFields(msg, before) : mergeAttachmentFields(before, msg);
           } else if (state.messagePaging.viewingOlder) {
             state.messagePaging.hasNewer = true;
             if (isSuperMasterReceiptMessage(msg)) cacheHiddenSuperMasterRuns(state.messagePaging, [msg]);
@@ -10549,6 +10553,9 @@
         if (previous !== computeMessagesRenderSignature(state.messages) || hadNewer !== state.messagePaging.hasNewer
           || (hadStream && !state.sessionStreams.has(targetSid))) {
           renderMessages();
+        }
+        if (!msg.dispatchedSessions && (msg.workOrderMeta || msg.dispatchMeta || msg.superMasterVerificationMeta)?.workOrderId) {
+          loadMessages(targetSid, { isPoll: true }).catch(() => {});
         }
       }
       return;

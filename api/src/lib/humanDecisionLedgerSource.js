@@ -5,6 +5,7 @@ const { canMemberAccessAgentNode } = require('./auth');
 const { PROJECT_COORDINATOR_ROLE } = require('./protocol');
 const { workOrderStaleAfter } = require('./workOrderInbox');
 const { extractWorkOrderPromptPreview } = require('./workOrderLedgerEvidence');
+const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('./dispatchSessionLinks');
 const {
   canMemberAccessSessionRecord,
   isVisibleWorkOrderOwner,
@@ -218,7 +219,13 @@ async function hydrateMissingPromptPreviews(store, candidates, signal) {
   }));
 }
 
+function createDecisionDispatchProjector(store, member) {
+  const resolver = createDispatchSessionLinkResolver(store, member);
+  return (item) => withDispatchSessionLinks(item, () => resolver.forDecision(item));
+}
+
 module.exports = {
+  createDecisionDispatchProjector,
   buildScopeDigest,
   computeCacheExpiryMs,
   hydrateMissingPromptPreviews,

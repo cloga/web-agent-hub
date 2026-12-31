@@ -1,23 +1,16 @@
 'use strict';
 
 const { canMemberAccessSession } = require('./auth');
-const { PROJECT_COORDINATOR_ROLE, ROLES, ROUTED_FOLLOWUP_ROLE } = require('./protocol');
+const { PROJECT_COORDINATOR_ROLE, ROLES } = require('./protocol');
 const { isRelayOnlyTarget } = require('./cloudAgentSanitizers');
-const { VERIFIER_ROLE } = require('./superMasterVerifier');
-const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const { activeProjectForLead, isProjectCoordinator } = require('./projects');
+const { MAX_ROLLOVER_HOPS, READONLY_INTERNAL_ROLES, matchesRolloverLineage } = require('./sessionRolloverLineage');
 
 const HARD_DENIAL_CODES = new Set([
   'DIRECT_PHASE_ARCHIVED',
   'SUPER_MASTER_ARCHIVED',
   'VERIFIER_READONLY_ARCHIVE',
   'PROJECT_SESSION_UNAVAILABLE',
-]);
-
-const READONLY_INTERNAL_ROLES = new Set([
-  VERIFIER_ROLE,
-  LEAD_TRIAGE_ROLE,
-  ROUTED_FOLLOWUP_ROLE,
 ]);
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -152,30 +145,6 @@ async function detectQueuedOrDispatched(store, sessionId, memberId, clientItemId
   return null;
 }
 
-const MAX_ROLLOVER_HOPS = 8;
-
-function normalizedRolloverRole(session) {
-  const role = String(session?.sessionRole || '').trim();
-  if (role) return role;
-  return session?.isSuperMaster ? 'super_master' : '';
-}
-
-function matchesRolloverLineage(origin, candidate) {
-  if (!origin || !candidate || candidate.hidden) return false;
-  if (!origin.memberId || candidate.memberId !== origin.memberId) return false;
-  if (Boolean(origin.isSuperMaster) !== Boolean(candidate.isSuperMaster)) return false;
-  const originRole = normalizedRolloverRole(origin);
-  const candidateRole = normalizedRolloverRole(candidate);
-  if (originRole !== candidateRole || READONLY_INTERNAL_ROLES.has(originRole)) return false;
-  if ((origin.projectId || '') !== (candidate.projectId || '')) return false;
-  if (!origin.isSuperMaster && originRole !== PROJECT_COORDINATOR_ROLE) {
-    const originRoot = origin.phaseRootSessionId || origin.sessionId;
-    const candidateRoot = candidate.phaseRootSessionId || candidate.sessionId;
-    if (!originRoot || originRoot !== candidateRoot) return false;
-  }
-  return true;
-}
-
 async function resolveLiveWakeTarget(store, sourceSessionId, initialSession) {
   if (!initialSession) return { session: null, sessionId: sourceSessionId, rolledOver: false };
   if (!initialSession.archivedAt && !initialSession.rolloverTargetId) {
@@ -232,7 +201,7 @@ async function detectAcrossSourceAndSuccessor(store, sourceSessionId, latestSour
   return null;
 }
 
-async function appendPassiveWriteBack(store, session, member, sourceSessionId, content) {
+async function appendPassiveWriteBack(store, session, member, sourceSessionId, content, item) {
   if (!session || session.archivedAt || session.rolloverTargetId) return false;
   if (READONLY_INTERNAL_ROLES.has(session.sessionRole)) return false;
   if ((session.isSuperMaster || session.sessionRole === PROJECT_COORDINATOR_ROLE) && session.memberId !== member.memberId) {
@@ -255,6 +224,7 @@ async function appendPassiveWriteBack(store, session, member, sourceSessionId, c
       content,
       senderId: member.memberId,
       senderName: member.displayName || member.memberId,
+      ...(item.workOrderId || item.chiefHandoffRunId || item.sourceTurnId ? { dispatchDecisionId: item.decisionId } : {}),
     });
     return true;
   } catch {
@@ -294,7 +264,7 @@ async function wakeOrWriteBackDecisionSource({
       : null;
     const passiveContent = formatDecisionWriteBackContent(item, { passive: true });
     const writeBackOk = (!skipPassiveFallback && session && !session.archivedAt)
-      ? await appendPassiveWriteBack(store, session, member, item.sourceSessionId, passiveContent)
+      ? await appendPassiveWriteBack(store, session, member, item.sourceSessionId, passiveContent, item)
       : false;
     return {
       writeBackOk,
@@ -357,7 +327,7 @@ async function wakeOrWriteBackDecisionSource({
   if (item.approvalId || isLiveQuestionHandled || item.status === 'dismissed') {
     const writeBackOk = skipPassiveFallback
       ? false
-      : await appendPassiveWriteBack(store, session, member, wakeSessionId, passiveContent);
+      : await appendPassiveWriteBack(store, session, member, wakeSessionId, passiveContent, item);
     const sessionWakeStatus = item.approvalId
       ? (approvalDispatched ? 'approval_dispatched' : (approvalAuthorized ? 'dispatch_failed' : 'forbidden'))
       : (isLiveQuestionHandled ? 'question_dispatched' : (writeBackOk ? 'dismissed' : 'skipped'));
@@ -459,7 +429,7 @@ async function wakeOrWriteBackDecisionSource({
       : null;
     const writeBackOk = skipPassiveFallback
       ? true
-      : await appendPassiveWriteBack(store, latestTargetOnOk, member, wakeSessionId, passiveContent);
+      : await appendPassiveWriteBack(store, latestTargetOnOk, member, wakeSessionId, passiveContent, item);
     return {
       writeBackOk,
       turnDispatched: false,
@@ -533,7 +503,7 @@ async function wakeOrWriteBackDecisionSource({
 
   const writeBackOk = skipPassiveFallback
     ? true
-    : await appendPassiveWriteBack(store, latestTarget, member, wakeSessionId, passiveContent);
+    : await appendPassiveWriteBack(store, latestTarget, member, wakeSessionId, passiveContent, item);
   return {
     writeBackOk,
     turnDispatched: false,

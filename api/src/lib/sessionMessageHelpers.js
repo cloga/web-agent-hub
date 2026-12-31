@@ -26,6 +26,9 @@ const { sendToGroup } = require('./webPubSub');
 const { isLeadTriageHandbackMessage } = require('./leadTriage');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { sanitizeClientMessageId } = require('./cloudAgentSanitizers');
+const {
+  createDispatchSessionLinkResolver, isDispatchSessionReceipt, withDispatchSessionLinks, withoutDispatchSessionLinks,
+} = require('./dispatchSessionLinks');
 
 function buildGroupTimelinePayload(ctx, participantId) {
   if (!ctx || typeof ctx !== 'object') return null;
@@ -173,6 +176,9 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     let nodeMap = null;
     if (member) {
       if (session.sessionRole === ROUTED_FOLLOWUP_ROLE) return { status: 404, jsonBody: { error: 'Session not found' } };
+      if (session.workOrderId && session.memberId !== member.memberId && member.role !== 'owner') {
+        return { status: 403, jsonBody: { error: '无权访问该会话。' } };
+      }
       ({ hostMap, nodeMap } = await loadNodeAndHostMaps(store));
       if (!canMemberAccessSession(member, session, nodeMap.get(session.hostId) || null, nodeMap)) {
         return { status: 403, jsonBody: { error: '无权访问该会话。' } };
@@ -195,7 +201,7 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
     const dshFallbackSid = session.kind === 'room'
       ? `hub-${crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 32)}`
       : '';
-    const messages = session.kind === 'room'
+    let messages = session.kind === 'room'
       ? rawMessages.map((m) => {
           if (m && m.role === 'assistant' && !m.externalSessionId && String(m.senderAdapterType || '').toLowerCase() === 'dsh') {
             return { ...m, externalSessionId: dshFallbackSid };
@@ -207,6 +213,13 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
           const content = stripProjectContextFromHistory(message.content);
           return content === message.content ? message : { ...message, content };
         });
+    const dispatchLinks = member && createDispatchSessionLinkResolver(store, member, { nodeMap, hostMap });
+    messages = await Promise.all(messages.map((message) => {
+      const clean = withoutDispatchSessionLinks(message);
+      return dispatchLinks && isDispatchSessionReceipt(session, message)
+        ? withDispatchSessionLinks(clean, () => dispatchLinks.forMessage(session, message), { includeEmpty: true })
+        : clean;
+    }));
     let syncRequested = false;
     let liveSyncRequested = false;
     let hostSessionActive = false;

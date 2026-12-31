@@ -948,12 +948,15 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
     order = { ...order, ...workOrderInboxState(order, Date.now(), projection) };
     const recipients = decisionRecipients(order, session, member, nodeMap);
     const syncPending = await broadcastHumanDecision(order, context, recipients);
+    const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
+    const links = await withDispatchSessionLinks({}, () => createDispatchSessionLinkResolver(store, member).forOrder(body.roomId, workOrderId));
     return {
       status: decision.error?.status || 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
         ...(decision.error || {}), workOrder: order,
         decision, deduplicated: claim.result.deduplicated === true, syncPending,
+        ...links,
         ...(mergeDispatch ? { mergeDispatch: require('../lib/workOrderMergeReconciliation').serializeMergeDispatch(mergeDispatch) } : {}),
       },
     };
