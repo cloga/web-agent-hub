@@ -40,6 +40,27 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
 
+    void InitializePowerSaveTimer()
+    {
+        xiaozhi_config_ = hal_bridge::get_xiaozhi_config();
+
+        const int seconds_to_shutdown = xiaozhi_config_.idleShutdownTimeSeconds > 0
+                                            ? static_cast<int>(xiaozhi_config_.idleShutdownTimeSeconds)
+                                            : -1;
+        const int seconds_to_sleep    = seconds_to_shutdown == -1
+                                            ? kPowerSaveSleepDelaySeconds
+                                            : std::min(kPowerSaveSleepDelaySeconds, seconds_to_shutdown);
+
+        ESP_LOGI(TAG, "Init power save timer: sleep=%d s, shutdown=%d s, allow_shutdown_when_charging=%d",
+                 seconds_to_sleep, seconds_to_shutdown, xiaozhi_config_.allowShutdownWhenCharging);
+
+        power_save_timer_ = new PowerSaveTimer(-1, seconds_to_sleep, seconds_to_shutdown);
+        power_save_timer_->OnEnterSleepMode([this]() { GetDisplay()->SetPowerSaveMode(true); });
+        power_save_timer_->OnExitSleepMode([this]() { GetDisplay()->SetPowerSaveMode(false); });
+        power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
+        RefreshPowerState();
+    }
+
 public:
     i2c_master_bus_handle_t GetI2cBus()
     {
@@ -115,6 +136,19 @@ test('patchStackChanBoardSource adds PowerOff() and scheduled hal_bridge::board_
   const second = patchStackChanBoardSource(first.source);
   assert.equal(second.changed, false);
   assert.equal(second.source, first.source);
+});
+
+test('idle hard shutdown is disabled even if explicit MCP power-off was already installed', () => {
+  const legacy = `${UPSTREAM_STACKCHAN_CC}\n/* ${POWER_OFF_MARKER} */\n`;
+  const first = patchStackChanBoardSource(legacy);
+  assert.equal(first.changed, true);
+  assert.match(first.source, /new PowerSaveTimer\(-1, kPowerSaveSleepDelaySeconds, -1\)/);
+  assert.match(first.source, /ESP_LOGI\(TAG, ".*idle shutdown disabled/i);
+  assert.doesNotMatch(first.source, /OnShutdownRequest|idleShutdownTimeSeconds/);
+  assert.match(first.source, /OnEnterSleepMode[\s\S]*SetPowerSaveMode\(true\)/);
+  assert.match(first.source, /OnExitSleepMode[\s\S]*SetPowerSaveMode\(false\)/);
+  assert.deepEqual(patchStackChanBoardSource(first.source), { changed: false, source: first.source });
+  assert.throws(() => patchStackChanBoardSource(legacy.replace('OnShutdownRequest', 'UnexpectedShutdown')), /OnShutdownRequest/);
 });
 
 test('patchHalMcpPowerOffSource includes hal_bridge.h and registers self.system.power_off idempotently', () => {
@@ -198,7 +232,7 @@ test('patchPowerOffFiles patches all 3 firmware files on disk idempotently and t
     /missing DECLARE_BOARD\(M5StackCoreS3Board\)/,
   );
   assert.throws(
-    () => patchStackChanBoardSource('class M5StackCoreS3Board {};\nDECLARE_BOARD(M5StackCoreS3Board);'),
+    () => patchStackChanBoardSource(UPSTREAM_STACKCHAN_CC.replace('GetI2cBus', 'UnexpectedI2cAccessor')),
     /Could not locate GetI2cBus\(\)/,
   );
   assert.throws(() => patchHalMcpPowerOffSource('int x;'), /missing Hal::xiaozhi_mcp_init/);

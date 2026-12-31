@@ -4,6 +4,25 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const POWER_OFF_MARKER = 'STACKCHAN_POWER_OFF_PATCHED';
+const IDLE_SHUTDOWN_MARKER = 'STACKCHAN_IDLE_SHUTDOWN_DISABLED';
+
+const IDLE_SHUTDOWN_TIMER = `        const int seconds_to_shutdown = xiaozhi_config_.idleShutdownTimeSeconds > 0
+                                            ? static_cast<int>(xiaozhi_config_.idleShutdownTimeSeconds)
+                                            : -1;
+        const int seconds_to_sleep    = seconds_to_shutdown == -1
+                                            ? kPowerSaveSleepDelaySeconds
+                                            : std::min(kPowerSaveSleepDelaySeconds, seconds_to_shutdown);
+
+        ESP_LOGI(TAG, "Init power save timer: sleep=%d s, shutdown=%d s, allow_shutdown_when_charging=%d",
+                 seconds_to_sleep, seconds_to_shutdown, xiaozhi_config_.allowShutdownWhenCharging);
+
+        power_save_timer_ = new PowerSaveTimer(-1, seconds_to_sleep, seconds_to_shutdown);`;
+
+const DISPLAY_ONLY_TIMER = `        /* ${IDLE_SHUTDOWN_MARKER} */
+        ESP_LOGI(TAG, "Init power save timer: idle shutdown disabled, display sleep=%d s, allow sleep when charging=%d",
+                 kPowerSaveSleepDelaySeconds, xiaozhi_config_.allowShutdownWhenCharging);
+
+        power_save_timer_ = new PowerSaveTimer(-1, kPowerSaveSleepDelaySeconds, -1);`;
 
 const HAL_BRIDGE_HEADER_DECL = `uint8_t board_get_speaker_volume();
 /* ${POWER_OFF_MARKER} */
@@ -92,17 +111,26 @@ export function patchStackChanBoardSource(source) {
   if (!text.includes('DECLARE_BOARD(M5StackCoreS3Board);')) {
     throw new Error('Unexpected stackchan.cc: missing DECLARE_BOARD(M5StackCoreS3Board).');
   }
-  if (text.includes(POWER_OFF_MARKER)) {
-    return { changed: false, source: text };
+  let patched = text;
+  if (!patched.includes(IDLE_SHUTDOWN_MARKER)) {
+    patched = replaceOnce(patched, IDLE_SHUTDOWN_TIMER, DISPLAY_ONLY_TIMER, 'power save timer setup in stackchan.cc');
+    patched = replaceOnce(
+      patched,
+      '        power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });\n',
+      '',
+      'PowerSaveTimer OnShutdownRequest in stackchan.cc',
+    );
   }
-  let patched = replaceOnce(
-    text,
-    BOARD_GET_I2C_ANCHOR,
-    BOARD_POWER_OFF_METHOD,
-    'GetI2cBus() closing in stackchan.cc',
-  );
-  patched = `${patched.trimEnd()}\n${BOARD_POWER_OFF_BRIDGE_IMPL}`;
-  return { changed: true, source: patched };
+  if (!patched.includes(POWER_OFF_MARKER)) {
+    patched = replaceOnce(
+      patched,
+      BOARD_GET_I2C_ANCHOR,
+      BOARD_POWER_OFF_METHOD,
+      'GetI2cBus() closing in stackchan.cc',
+    );
+    patched = `${patched.trimEnd()}\n${BOARD_POWER_OFF_BRIDGE_IMPL}`;
+  }
+  return { changed: patched !== text, source: patched };
 }
 
 export function patchHalMcpPowerOffSource(source) {

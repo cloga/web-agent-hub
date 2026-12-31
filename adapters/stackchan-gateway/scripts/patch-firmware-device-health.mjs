@@ -8,6 +8,7 @@
  *     adds battery.discharging, numeric network.rssi & network.channel,
  *     and "system": { reset_reason, reset_reason_code, uptime_s, free_heap, min_free_heap }.
  *
+ * Both battery objects also include optional AXP2101 vbus_good and voltage_mv samples.
  * Allows gateway heartbeat diagnostics and the Hub telemetry UI to distinguish weak 2.4GHz Wi-Fi
  * from AXP2101 / ESP32 brownout or watchdog resets at a glance.
  */
@@ -16,6 +17,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const DEVICE_HEALTH_MARKER = 'STACKCHAN_DEVICE_HEALTH_PATCHED';
+const BATTERY_POWER_MARKER = 'STACKCHAN_BATTERY_POWER_PATCHED';
 
 function replaceOnce(source, needle, replacement, label) {
   if (!source.includes(needle)) {
@@ -30,9 +32,9 @@ function ensureIncludes(source, anchor, includes, label) {
   return replaceOnce(source, anchor, `${anchor}\n${missing.join('\n')}`, label);
 }
 
-export function patchBoardSystemInfoSource(source) {
+function addBoardSystemHealth(source) {
   if (source.includes(DEVICE_HEALTH_MARKER)) {
-    return { source, changed: false };
+    return source;
   }
   if (!source.includes('Board::GetSystemInfoJson()')) {
     throw new Error('Unexpected board.cc: missing Board::GetSystemInfoJson().');
@@ -85,13 +87,12 @@ export function patchBoardSystemInfoSource(source) {
     boardAnchor,
   ].join('\n');
 
-  next = replaceOnce(next, boardAnchor, injection, 'board.cc GetSystemInfoJson board anchor');
-  return { source: next, changed: true };
+  return replaceOnce(next, boardAnchor, injection, 'board.cc GetSystemInfoJson board anchor');
 }
 
-export function patchWifiBoardStatusSource(source) {
+function addWifiBoardSystemHealth(source) {
   if (source.includes(DEVICE_HEALTH_MARKER)) {
-    return { source, changed: false };
+    return source;
   }
   if (!source.includes('WifiBoard::GetDeviceStatusJson()')) {
     throw new Error('Unexpected wifi_board.cc: missing WifiBoard::GetDeviceStatusJson().');
@@ -149,20 +150,140 @@ export function patchWifiBoardStatusSource(source) {
     printAnchor,
   ].join('\n');
 
-  next = replaceOnce(next, printAnchor, sysBlock, 'wifi_board.cc cJSON_PrintUnformatted anchor');
+  return replaceOnce(next, printAnchor, sysBlock, 'wifi_board.cc cJSON_PrintUnformatted anchor');
+}
+
+export function patchBoardSystemInfoSource(source) {
+  if (source.includes(BATTERY_POWER_MARKER)) return { source, changed: false };
+  const discharging = '                    R"(,"discharging":)" + std::string(bat_discharging ? "true" : "false")';
+  const next = replaceOnce(
+    addBoardSystemHealth(source),
+    `${discharging} +\n                    R"(},)";`,
+    `${discharging};
+            /* ${BATTERY_POWER_MARKER} */
+            const auto power = GetBatteryPowerTelemetry();
+            if (power.vbus_valid) {
+                json += R"(,"vbus_good":)" + std::string(power.vbus_good ? "true" : "false");
+            }
+            if (power.voltage_mv > 0) {
+                json += R"(,"voltage_mv":)" + std::to_string(power.voltage_mv);
+            }
+            json += R"(},)";`,
+    'board.cc battery serialization',
+  );
+  return { source: next, changed: true };
+}
+
+export function patchWifiBoardStatusSource(source) {
+  if (source.includes(BATTERY_POWER_MARKER)) return { source, changed: false };
+  const discharging = '        cJSON_AddBoolToObject(battery, "discharging", discharging);';
+  const next = replaceOnce(
+    addWifiBoardSystemHealth(source),
+    discharging,
+    `${discharging}
+        /* ${BATTERY_POWER_MARKER} */
+        const auto power = board.GetBatteryPowerTelemetry();
+        if (power.vbus_valid) {
+            cJSON_AddBoolToObject(battery, "vbus_good", power.vbus_good);
+        }
+        if (power.voltage_mv > 0) {
+            cJSON_AddNumberToObject(battery, "voltage_mv", power.voltage_mv);
+        }`,
+    'wifi_board.cc battery serialization',
+  );
+  return { source: next, changed: true };
+}
+
+function patchBoardBatteryPowerHeader(source) {
+  if (source.includes(BATTERY_POWER_MARKER)) return { source, changed: false };
+  const battery = '    virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);';
+  const next = replaceOnce(
+    source,
+    battery,
+    `${battery}
+    /* ${BATTERY_POWER_MARKER} */
+    struct BatteryPowerTelemetry {
+        bool vbus_valid = false;
+        bool vbus_good = false;
+        int voltage_mv = 0;
+    };
+    virtual BatteryPowerTelemetry GetBatteryPowerTelemetry() { return {}; }`,
+    'board.h GetBatteryLevel declaration',
+  );
+  return { source: next, changed: true };
+}
+
+function patchStackChanBatteryPower(source) {
+  if (source.includes(BATTERY_POWER_MARKER)) return { source, changed: false };
+  const pmicAnchor = '    esp_err_t TryReadBatteryLevel(int& level)';
+  let next = replaceOnce(
+    source,
+    pmicAnchor,
+    `    /* ${BATTERY_POWER_MARKER} */
+    Board::BatteryPowerTelemetry ReadBatteryPowerTelemetry()
+    {
+        Board::BatteryPowerTelemetry power{};
+        uint8_t status = 0;
+        if (TryReadRegs(0x00, &status, 1) != ESP_OK) {
+            return power;
+        }
+        power.vbus_valid = true;
+        power.vbus_good = (status & 0x20) != 0;  // VBUS_GOOD, independent of charging.
+
+        uint8_t voltage[2] = {};
+        if ((status & 0x08) != 0 && TryReadRegs(0x34, voltage, sizeof(voltage)) == ESP_OK) {
+            const int mv = ((voltage[0] & 0x1F) << 8) | voltage[1];
+            if (mv >= 2500 && mv <= 5000) {
+                power.voltage_mv = mv;
+            }
+        }
+        return power;
+    }
+
+${pmicAnchor}`,
+    'stackchan.cc Pmic::TryReadBatteryLevel',
+  );
+  const state = '    PowerState power_state_;';
+  next = replaceOnce(next, state, `${state}\n    BatteryPowerTelemetry battery_power_;`, 'stackchan.cc power state');
+  const poll = '        last_power_state_check_ms_ = now_ms;\n        RefreshPowerState();';
+  next = replaceOnce(
+    next,
+    poll,
+    `${poll}
+        const auto power = pmic_->ReadBatteryPowerTelemetry();
+        std::lock_guard<std::mutex> lock(power_state_mutex_);
+        battery_power_ = power;`,
+    'stackchan.cc PollPowerSaveState',
+  );
+  const battery = '    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override';
+  next = replaceOnce(
+    next,
+    battery,
+    `    BatteryPowerTelemetry GetBatteryPowerTelemetry() override
+    {
+        std::lock_guard<std::mutex> lock(power_state_mutex_);
+        return battery_power_;
+    }
+
+${battery}`,
+    'stackchan.cc M5StackCoreS3Board::GetBatteryLevel',
+  );
   return { source: next, changed: true };
 }
 
 export function patchDeviceHealthFiles(firmwareDir) {
   const targets = [
+    { rel: path.join('xiaozhi-esp32', 'main', 'boards', 'common', 'board.h'), fn: patchBoardBatteryPowerHeader },
     { rel: path.join('xiaozhi-esp32', 'main', 'boards', 'common', 'board.cc'), fn: patchBoardSystemInfoSource },
     { rel: path.join('xiaozhi-esp32', 'main', 'boards', 'common', 'wifi_board.cc'), fn: patchWifiBoardStatusSource },
+    { rel: path.join('main', 'hal', 'board', 'stackchan.cc'), fn: patchStackChanBatteryPower },
   ];
-  return targets.map(({ rel, fn }) => {
+  const results = targets.map(({ rel, fn }) => {
     const filePath = path.join(firmwareDir, rel);
-    const before = fs.readFileSync(filePath, 'utf8');
-    const { source: after, changed } = fn(before);
-    if (changed) fs.writeFileSync(filePath, after, 'utf8');
+    return { filePath, ...fn(fs.readFileSync(filePath, 'utf8')) };
+  });
+  return results.map(({ filePath, source, changed }) => {
+    if (changed) fs.writeFileSync(filePath, source, 'utf8');
     return { filePath, changed };
   });
 }
