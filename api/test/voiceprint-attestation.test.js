@@ -125,6 +125,11 @@ test('owner commands do not fan out to another relay; local removal revokes the 
   }
   await beat();
   assert.equal((await turn(gateway)).entry.verifiedOwner, true);
+  await heartbeat('new-relay', [profile]);
+  const coldRelay = (await store.getDeviceRegistry()).value.devices['new-relay'];
+  assert.equal(coldRelay.desiredConfig?.ownerProfileId, undefined);
+  assert.equal(coldRelay.desiredConfig?.voiceprintAutoReadonlyHandoff, undefined);
+  assert.equal(coldRelay.authorizedGrant, null);
   await handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
     deviceId, diagnostics: { voiceprints: { ...config, profiles: [profile], voiceprintAutoReadonlyHandoff: false } },
   }) });

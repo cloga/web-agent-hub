@@ -32,6 +32,19 @@ function sanitizeVoiceprintSettings(raw) {
   };
 }
 
+// Only non-privileged preferences may follow a sibling relay. Never copy a grant or owner consent.
+function relayPreferences(config) {
+  if (!config) return null;
+  const {
+    speechProvider, asrProvider, ttsProvider, speechVoice, speechSpeed, speechPitch,
+    volume, relayMode, preferredRelayHostId, voiceprintGatePolicy, voiceprintMinScore,
+  } = config;
+  return {
+    speechProvider, asrProvider, ttsProvider, speechVoice, speechSpeed, speechPitch,
+    volume, relayMode, preferredRelayHostId, voiceprintGatePolicy, voiceprintMinScore,
+  };
+}
+
 function createCommandPayloadSanitizer({
   isPlainObject,
   cleanText,
@@ -335,4 +348,4 @@ function createCommandPayloadSanitizer({
   };
 }
 
-module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore, sanitizeVoiceprintSettings };
+module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore, sanitizeVoiceprintSettings, relayPreferences };

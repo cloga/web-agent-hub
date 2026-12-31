@@ -7,7 +7,7 @@ const {
   isStackChanKind, isEdgeRelayDevice, isStackChanRelayDevice, cleanRelayDisplayName,
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
-const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSettings } = require('./deviceCommandSanitizer');
+const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSettings, relayPreferences } = require('./deviceCommandSanitizer');
 const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
@@ -431,25 +431,12 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const wantsRestore = body?.needsConfigRestore === true;
     let restoreConfig = wantsRestore ? resolveRestoreConfig(existing)
       : body?.needsVoiceprintRestore === true ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
-    // Security: never copy authorizedGrant or grant-backed bindings on unauthenticated host heartbeat.
-    // Only inherit non-privileged UX preferences (speech/volume/relayMode) on cold-start relay boot.
     if (isRelay && !inheritedDesired) {
       const canonical = Object.values(registry.devices).find(
         (r) => r && r.deviceId !== deviceId && isStackChanKind(r.kind) && !isStackChanRelayDevice(r),
       );
-      const canonicalRestore = canonical ? resolveRestoreConfig(canonical) : null;
-      if (canonicalRestore) {
-        const nonPrivileged = sanitizeDesiredConfig({
-          speechProvider: canonicalRestore.speechProvider, asrProvider: canonicalRestore.asrProvider, ttsProvider: canonicalRestore.ttsProvider,
-          speechVoice: canonicalRestore.speechVoice, speechSpeed: canonicalRestore.speechSpeed, speechPitch: canonicalRestore.speechPitch,
-          volume: canonicalRestore.volume, relayMode: canonicalRestore.relayMode, preferredRelayHostId: canonicalRestore.preferredRelayHostId,
-          voiceprintGatePolicy: canonicalRestore.voiceprintGatePolicy, voiceprintMinScore: canonicalRestore.voiceprintMinScore,
-        });
-        if (nonPrivileged) {
-          inheritedDesired = nonPrivileged;
-          if (wantsRestore && !restoreConfig) restoreConfig = nonPrivileged;
-        }
-      }
+      inheritedDesired = sanitizeDesiredConfig(relayPreferences(resolveRestoreConfig(canonical)));
+      if (wantsRestore && !restoreConfig) restoreConfig = inheritedDesired;
     }
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     if (!wantsRestore && !body?.needsVoiceprintRestore) {
