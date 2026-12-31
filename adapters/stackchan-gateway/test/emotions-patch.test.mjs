@@ -263,7 +263,12 @@ test('feeding patch isolates six big touch cards and starts each food locally be
   const menu = source.slice(source.indexOf('bool StackChanAvatarDisplay::ApplyMiniGame'), source.indexOf('void StackChanAvatarDisplay::SetEmotion'));
   assert.match(menu, /GameGroup\(avatar\.getPanel\(\)->get\(\), 320, 240\)/);
   assert.match(menu, /LV_OBJ_FLAG_CLICKABLE/);
-  assert.match(menu, /LV_OBJ_FLAG_EVENT_BUBBLE \| LV_OBJ_FLAG_GESTURE_BUBBLE/);
+  for (const object of ['overlay', 'card']) {
+    for (const flag of ['EVENT_BUBBLE', 'GESTURE_BUBBLE']) {
+      assert.ok(menu.includes(`lv_obj_remove_flag(${object}, LV_OBJ_FLAG_${flag});`));
+    }
+  }
+  assert.doesNotMatch(source, /lv_obj_(?:add|remove)_flag\([^;\n]*\|/, 'LVGL C++ APIs require typed individual enum flags');
   assert.match(menu, /lv_event_stop_bubbling\(event\)/);
   assert.match(menu, /lv_event_stop_processing\(event\)/);
   assert.match(menu, /i < 6/);
@@ -272,7 +277,7 @@ test('feeding patch isolates six big touch cards and starts each food locally be
   assert.match(menu, /lv_obj_set_style_text_font\(label, font, 0\)/);
   assert.match(menu, /display->StopCustomEmotionVisuals\(\);[\s\S]*display->ApplyMiniGame\(name\);[\s\S]*notifications\/stackchan\/mini_game/);
   assert.match(menu, /menu \? 20000 : 5600/);
-  assert.doesNotMatch(menu, /ToggleChatState|onClick\(\)|LV_OBJ_FLAG_EVENT_BUBBLE\);/);
+  assert.doesNotMatch(menu, /ToggleChatState|onClick\(\)|lv_obj_add_flag\([^;\n]*LV_OBJ_FLAG_EVENT_BUBBLE/);
 });
 
 test('all foods share hand travel and chewing, then branch into hearts/blush or squint/sweat/shake', () => {

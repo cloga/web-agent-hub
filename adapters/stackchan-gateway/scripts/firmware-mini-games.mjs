@@ -22,7 +22,8 @@ lv_obj_t* GameGroup(lv_obj_t* parent, int width, int height, int x = 0, int y = 
 {
     auto* group = lv_obj_create(parent);
     lv_obj_remove_style_all(group);
-    lv_obj_remove_flag(group, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(group, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(group, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_size(group, width, height);
     lv_obj_align(group, LV_ALIGN_CENTER, x, y);
     return group;
@@ -199,7 +200,8 @@ bool StackChanAvatarDisplay::ApplyMiniGame(const char* emotion)
             lv_obj_set_style_bg_color(overlay, lv_color_hex(0x152338), 0);
             lv_obj_set_style_bg_opa(overlay, LV_OPA_COVER, 0);
             lv_obj_add_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_remove_flag(overlay, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_remove_flag(overlay, LV_OBJ_FLAG_EVENT_BUBBLE);
+            lv_obj_remove_flag(overlay, LV_OBJ_FLAG_GESTURE_BUBBLE);
             lv_obj_add_event_cb(overlay, [](lv_event_t* event) { lv_event_stop_bubbling(event); }, LV_EVENT_ALL, nullptr);
             const auto* font = static_cast<LvglTheme*>(current_theme_)->text_font()->font();
             auto* title = lv_label_create(overlay);
@@ -210,7 +212,8 @@ bool StackChanAvatarDisplay::ApplyMiniGame(const char* emotion)
             for (int i = 0; i < 6; ++i) {
                 auto* card = PoseShape(overlay, (i % 3 - 1) * 104, i < 3 ? -35 : 49, 94, 76, 16, 0x2C405A);
                 lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-                lv_obj_remove_flag(card, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_EVENT_BUBBLE);
+                lv_obj_remove_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
                 lv_obj_set_user_data(card, const_cast<char*>(i < 5 ? kMiniGames[i + 1].name : "neutral"));
                 auto* icon = GameGroup(card, 50, 45, 0, -12);
                 if (i < 5) GameFood(icon, kMiniGames[i + 1].game);
