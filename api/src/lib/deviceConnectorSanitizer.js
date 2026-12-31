@@ -390,7 +390,7 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     const clean = {};
     if (src.adbEntityId !== undefined) {
       const id = typeof src.adbEntityId === 'string' ? src.adbEntityId.trim().toLowerCase() : '';
-      if (id.length > MAX_ENTITY_ID_LEN || !SAFE_MEDIA_PLAYER_ID_RE.test(id)) {
+      if (id.length > MAX_HA_ENTITY_ID_LEN || !SAFE_MEDIA_PLAYER_ID_RE.test(id)) {
         return { ok: false, error: 'Invalid adbEntityId.' };
       }
       clean.adbEntityId = id;
@@ -587,7 +587,7 @@ function sanitizeConnectorResultFields(action, inner) {
   } else if (action === 'tv_capture_screen' || action === 'tv_remote_control') {
     out = {
       ...(TV_CONTROL_ROUTES.has(inner.route) ? { route: inner.route } : {}),
-      ...(inner.entityId ? { entityId: cleanText(inner.entityId, MAX_ENTITY_ID_LEN) } : {}),
+      ...(inner.entityId ? { entityId: cleanText(inner.entityId, MAX_HA_ENTITY_ID_LEN) } : {}),
       ...(TV_REMOTE_ACTIONS.has(inner.remoteAction) ? { remoteAction: inner.remoteAction } : {}),
       ...(Number.isInteger(inner.repeat) && inner.repeat >= 1 && inner.repeat <= 5 ? { repeat: inner.repeat } : {}),
       ...(typeof inner.suspectedDrmBlank === 'boolean' ? { suspectedDrmBlank: inner.suspectedDrmBlank } : {}),
