@@ -1,0 +1,227 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { BlockList, isIP } from 'node:net';
+import { parseMcpJsonResult } from './deviceMcpClient.mjs';
+import { isDirectPrivateLanRequest, isPrivateOrLoopbackAddress, resolveClientRemoteAddress, resolveDeviceVisionUrl } from './httpSecurity.mjs';
+
+const TOOL = 'self.screen.show_image';
+const MAX_BYTES = 8 * 1024 * 1024;
+const PIXELS = 320 * 240;
+const attachment = /^\/api\/attachments\/([a-zA-Z0-9_-][\w.:-]{0,119})\/([a-zA-Z0-9_-][\w.-]{0,119})$/;
+const blocked = new BlockList();
+for (const [address, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3], ['168.63.129.16', 32],
+]) blocked.addSubnet(address, bits);
+for (const [address, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]]) {
+  blocked.addSubnet(address, bits, 'ipv6');
+}
+
+export function publicAddress(address) {
+  if (isIP(address) === 4) return !blocked.check(address);
+  // Only global unicast; excludes IPv4-mapped, link-local, NAT64, ULA and multicast.
+  return isIP(address) === 6 && /^[23]/i.test(address) && !address.includes('%') && !blocked.check(address, 'ipv6');
+}
+
+function fail(code) {
+  throw Object.assign(new Error(code), { code });
+}
+
+function publicUrl(raw) {
+  if (typeof raw !== 'string' || raw.length > 2048 || !/^https?:\/\/[^/?#]+/i.test(raw)
+    || /[\s\x00-\x1f\x7f-\x9f\\#]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(raw)
+    || /^https?:\/\/[^/?#]*@/i.test(raw) || !URL.canParse(raw)) fail('IMAGE_INVALID_URL');
+  const url = new URL(raw);
+  if (url.username || url.password || !url.hostname || /(?:^|\.)(?:localhost|local|internal)\.?$/i.test(url.hostname)) fail('IMAGE_INVALID_URL');
+  return url;
+}
+
+function requestImage(url, address, signal) {
+  // A new socket per hop, pinned to the vetted IP. Keep the URL host for TLS/SNI.
+  const family = isIP(address);
+  return new Promise((resolve, reject) => {
+    (url.protocol === 'https:' ? https : http).get(url, {
+      agent: false, signal, family, lookup: (_host, _opts, cb) => cb(null, address, family),
+      headers: { Accept: 'image/jpeg,image/png,image/webp,image/gif' },
+    }, resolve).once('error', reject);
+  });
+}
+
+async function readImage(res, signal) {
+  const declared = res.headers.get?.('content-length') ?? res.headers['content-length'];
+  const body = res.body ?? res;
+  try {
+    if ((res.statusCode ?? res.status) !== 200) fail('IMAGE_FETCH_FAILED');
+    if (Number(declared) > MAX_BYTES) fail('IMAGE_TOO_LARGE');
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of body) {
+      signal.throwIfAborted();
+      size += chunk.length;
+      if (size > MAX_BYTES) fail('IMAGE_TOO_LARGE');
+      chunks.push(chunk);
+    }
+    if (declared != null && Number(declared) !== size) fail('IMAGE_INVALID_DATA');
+    return Buffer.concat(chunks, size);
+  } finally {
+    res.destroy?.();
+    if (res.body && !res.body.locked) await res.body.cancel?.();
+  }
+}
+
+function codec(data) {
+  if (data.subarray(0, 3).toString('hex') === 'ffd8ff') return 'mjpeg';
+  if (data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return 'png';
+  if (/^GIF8[79]a$/.test(data.toString('latin1', 0, 6))) return 'gif';
+  if (data.toString('latin1', 0, 4) === 'RIFF' && data.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  fail('IMAGE_INVALID_DATA');
+}
+
+async function download(raw, sessionId, signal, { resolve = lookup, request = requestImage, fetchAttachment }) {
+  if (attachment.test(raw)) {
+    if (!sessionId || !fetchAttachment) fail('IMAGE_ATTACHMENT_DENIED');
+    const res = await fetchAttachment(raw, sessionId, signal);
+    if (!res?.ok || res.headers.get('x-hub-screen-session') !== sessionId) {
+      await res?.body?.cancel();
+      fail('IMAGE_ATTACHMENT_DENIED');
+    }
+    return readImage(res, signal);
+  }
+  let url = publicUrl(raw);
+  for (let hop = 0; hop <= 3; hop++) {
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    const addresses = isIP(host) ? [{ address: host }] : await resolve(host, { all: true });
+    signal.throwIfAborted();
+    if (!addresses.length || !addresses.every(({ address }) => publicAddress(address))) fail('IMAGE_BLOCKED_ADDRESS');
+    const res = await request(url, addresses[0].address, signal);
+    if (![301, 302, 303, 307, 308].includes(res.statusCode)) return readImage(res, signal);
+    res.destroy();
+    const next = res.headers.location;
+    if (!next || /[\x00-\x1f\x7f\\]/.test(next)) fail('IMAGE_INVALID_URL');
+    url = publicUrl(new URL(next, url).href);
+  }
+  fail('IMAGE_TOO_MANY_REDIRECTS');
+}
+
+export async function loadImage(url, sessionId, deps = {}) {
+  const signal = AbortSignal.timeout(10_000);
+  // System DNS lookup itself isn't abortable. Never open a socket after the deadline.
+  const data = await Promise.race([
+    download(url, sessionId, signal, deps),
+    new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('IMAGE_TIMEOUT')), { once: true })),
+  ]);
+  codec(data);
+  return data;
+}
+
+export function encodeFrame(rgba) {
+  if (rgba.length !== PIXELS * 4) fail('IMAGE_TRANSCODE_FAILED');
+  const frame = Buffer.alloc(12 + PIXELS * 2);
+  frame.write('SCIM');
+  frame.writeUInt16LE(1, 4);
+  frame.writeUInt16LE(320, 6);
+  frame.writeUInt16LE(240, 8);
+  // Flags = 0. LVGL consumes native RGB565; the LCD driver swaps on flush.
+  for (let i = 0; i < rgba.length; i += 4) {
+    const a = rgba[i + 3] / 255;
+    const pixel = (rgba[i] * a >> 3) << 11 | (rgba[i + 1] * a >> 2) << 5 | (rgba[i + 2] * a >> 3);
+    frame.writeUInt16LE(pixel, 12 + i / 2);
+  }
+  return frame;
+}
+
+export async function convertImage(data, run = execFile) {
+  const input = codec(data);
+  const rgba = await new Promise((resolve, reject) => {
+    const child = run('ffmpeg', [
+      '-nostdin', '-v', 'error', '-xerror', '-max_alloc', '134217728', '-protocol_whitelist', 'pipe',
+      '-threads', '1', '-max_pixels', '25000000', '-f', 'image2pipe', '-c:v', input, '-i', 'pipe:0',
+      '-frames:v', '1', '-filter_threads', '1', '-vf',
+      'scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2:black',
+      '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1',
+    ], { encoding: 'buffer', timeout: 8000, killSignal: 'SIGKILL', maxBuffer: PIXELS * 4, windowsHide: true },
+    (err, stdout) => err ? reject(err) : resolve(stdout));
+    child.stdin.on('error', reject);
+    child.stdin.end(data);
+  }).catch(() => fail('IMAGE_TRANSCODE_FAILED'));
+  return encodeFrame(rgba);
+}
+
+const peer = (req) => resolveClientRemoteAddress(req).replace(/^::ffff:/, '');
+const lanIp = (ip) => isIP(ip) === 4 && !ip.startsWith('127.') && isPrivateOrLoopbackAddress(ip);
+
+export function createFrameStore(now = Date.now) {
+  const frames = new Map();
+  function remove(id) {
+    clearTimeout(frames.get(id)?.expiry);
+    frames.delete(id);
+  }
+  function put(data, ip) {
+    if (frames.size >= 4) fail('IMAGE_BUSY');
+    const id = randomBytes(24).toString('hex');
+    const expiry = setTimeout(() => remove(id), 60_000);
+    expiry.unref();
+    frames.set(id, { data, ip, expiry, until: now() + 60_000 });
+    return id;
+  }
+  function serve(req, res) {
+    const id = /^\/screen-image\/([a-f0-9]{48})$/.exec(req.url)?.[1];
+    const frame = frames.get(id);
+    if (!frame || req.method !== 'GET' || !isDirectPrivateLanRequest(req) || !lanIp(peer(req))
+      || frame.ip !== peer(req) || now() >= frame.until) {
+      res.writeHead(404).end();
+      return;
+    }
+    remove(id);
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': frame.data.length, 'Cache-Control': 'no-store' });
+    res.end(frame.data);
+  }
+  return { put, remove, serve, close: () => { for (const id of frames.keys()) remove(id); } };
+}
+
+export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, externalPort, fetchAttachment, load = loadImage, convert = convertImage }) {
+  const frames = createFrameStore();
+  const busy = new Set();
+  async function showImage({ url, deviceId, durationSec = 15, clear = false, sessionId } = {}) {
+    if (typeof clear !== 'boolean' || !Number.isInteger(durationSec) || durationSec < 3 || durationSec > 120
+      || (!clear && typeof url !== 'string') || (clear && url !== undefined)) return { ok: false, code: 'IMAGE_INVALID_PARAMS' };
+    const targets = selectTargetDevices(deviceId);
+    if (targets.length > 1) return { ok: false, code: 'IMAGE_INVALID_PARAMS', error: 'Specify one deviceId.' };
+    const [device] = targets;
+    if (!device) return { ok: false, code: 'IMAGE_DEVICE_OFFLINE' };
+    if (!device.mcpTools?.has(TOOL)) return { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'Firmware update required.' };
+    if (busy.has(device) || busy.size >= 4) return { ok: false, code: 'IMAGE_BUSY' };
+    busy.add(device);
+    let id;
+    let stage = 'IMAGE_FETCH_FAILED';
+    try {
+      const args = { clear, duration_ms: durationSec * 1000 };
+      if (!clear) {
+        const req = device.conn.req;
+        if (!isDirectPrivateLanRequest(req) || !lanIp(peer(req))) fail('IMAGE_LAN_REQUIRED');
+        const origin = new URL(resolveDeviceVisionUrl(req, lanUrl, { lanUrl, externalPort }));
+        const ip = lanIp(origin.hostname) ? origin.hostname : req.socket?.localAddress?.replace(/^::ffff:/, '');
+        if (!lanIp(ip) || origin.protocol !== 'http:') fail('IMAGE_LAN_REQUIRED');
+        const data = await load(url, sessionId, { fetchAttachment });
+        const frame = await convert(data);
+        id = frames.put(frame, peer(req));
+        args.url = `http://${ip}:${origin.port || 80}/screen-image/${id}`;
+      }
+      stage = 'IMAGE_DEVICE_FAILED';
+      const result = await callDeviceMcp(device, TOOL, args, { timeoutMs: 12_000 });
+      if (result?.isError || parseMcpJsonResult(result) !== true) fail(stage);
+      return { ok: true, displayed: !clear, cleared: clear, ...(clear ? {} : { durationSec }) };
+    } catch (err) {
+      const code = /^IMAGE_[A-Z_]+$/.test(err?.message) ? err.message : stage;
+      return { ok: false, code, error: code };
+    } finally {
+      if (id) frames.remove(id);
+      busy.delete(device);
+    }
+  }
+  return { showImage, serve: frames.serve, close: frames.close };
+}

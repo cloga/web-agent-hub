@@ -1,9 +1,11 @@
 'use strict';
+const { screenPayload, screenResult } = require('./deviceScreenImage');
 
 const CONNECTOR_COMMAND_ACTIONS = new Set([
   'smart_home_status',
   'smart_home_list',
   'weather_get',
+  'device_show_image',
   'smart_home_control',
   'music_control',
   'netease_status',
@@ -213,6 +215,7 @@ function sanitizePrimitiveMap(raw, maxKeys = 8) {
 
 function sanitizeConnectorCommandPayload(action, out, rawPayload) {
   const src = isPlainObject(rawPayload) ? rawPayload : {};
+  if (action === 'device_show_image') return screenPayload(src);
   if (action === 'weather_get') {
     if (Object.keys(src).some((key) => !['city', 'days', 'relayId'].includes(key))) {
       return { ok: false, error: 'weather_get only accepts city, days and relayId.' };
@@ -524,6 +527,7 @@ function sanitizeTvMusicFields(raw) {
 
 function sanitizeConnectorResultFields(action, inner) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !isPlainObject(inner)) return {};
+  if (action === 'device_show_image') return screenResult(inner);
   let out = {};
   if (action === 'smart_home_status') {
     out = sanitizeSmartHomeDiagnostics(inner) || {};

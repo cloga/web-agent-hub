@@ -515,6 +515,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       authorizedGrant: existingGrant,
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
       captureUploadGrant: sanitizeCaptureUploadGrant(existing?.captureUploadGrant, now),
+      ...(existing?.screenImageGrant?.until > now ? { screenImageGrant: existing.screenImageGrant } : {}),
       commandResults: mergeCommandResults(existing?.commandResults, body?.commandResults, now),
       desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
@@ -624,6 +625,9 @@ async function dispatchDeviceCommand(store, {
         authorizedGrant: nextGrant,
         authorizedGame: nextGame,
         captureUploadGrant: nextCaptureGrant,
+        ...(action === 'device_show_image' && checked.payload.sessionId ? { screenImageGrant: {
+          memberId: requestedBy, sessionId: checked.payload.sessionId, url: checked.payload.url, until: now + 120_000,
+        } } : {}),
         desiredConfig: nextDesiredConfig,
         pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };

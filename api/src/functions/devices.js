@@ -16,6 +16,7 @@ const {
   normalizeBoardId, normalizeOtaChannel, selectEdgeRelayTarget, resolveRelayRoutingForDevice, buildHubOtaResponse,
 } = require('../lib/deviceOtaRouter');
 const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
+const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { NETEASE_AUTH_MUTATION_ACTIONS, BILIBILI_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
@@ -26,7 +27,7 @@ const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
-  'weather_get',
+  'weather_get', 'device_show_image',
   'music_assistant_status', 'music_assistant_players', 'music_assistant_play', 'music_assistant_control',
   'tv_play_video',
   'tv_capture_screen', 'tv_remote_control',
@@ -231,6 +232,19 @@ async function handlePostDeviceCommand(request) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden: kid role cannot control restricted smart-home domains.' } };
   }
 
+  if (body.action === 'device_show_image' && (effectivePayload?.sessionId !== undefined
+    || (typeof effectivePayload?.url === 'string' && effectivePayload.url.startsWith('/api/attachments/')))) {
+    const sid = viaHost ? caller.sessionId : sanitizeSafeId(body.sessionId);
+    if (effectivePayload.sessionId !== undefined && effectivePayload.sessionId !== sid) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Screen attachment session mismatch.' } };
+    }
+    effectivePayload = { ...effectivePayload, sessionId: sid };
+    const checked = sanitizeCommandPayload(body.action, effectivePayload);
+    if (!checked.ok) return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: checked.error } };
+    if (!await sessionHasImage(store, sid, checked.payload.url, member.memberId)) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Image not attached to this session.' } };
+    }
+  }
   let authorizedGrant;
   if (body.action === 'bind_session' || body.action === 'bind_compute') {
     const checkedPayload = sanitizeCommandPayload(body.action, body.payload);

@@ -3929,6 +3929,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'append_task',
         'ask_agents',
         'create_project',
+        'device_show_image',
         'dispatch_task',
         'get_github_auth_status',
         'get_global_directory',

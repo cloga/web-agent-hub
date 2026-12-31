@@ -591,6 +591,15 @@ export function createHubClient({
     configured,
     createSession,
     rolloverSession,
+    fetchScreenAttachment(path, sessionId, signal) {
+      if (!base || !/^\/api\/attachments\/[\w-][\w.:-]{0,119}\/[\w-][\w.-]{0,119}$/.test(path)) {
+        throw new Error('IMAGE_ATTACHMENT_DENIED');
+      }
+      return fetchImpl(`${base}${path}`, {
+        headers: buildHeaders({ Accept: 'image/*', 'X-Hub-Screen-Session': assertSafeSessionId(sessionId) }),
+        redirect: 'error', signal,
+      });
+    },
     uploadAttachment,
     sendTurn,
     stopTurn,

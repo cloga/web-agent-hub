@@ -190,6 +190,7 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.bind_session` | Bind/switch target Hub session (`sessionId`, optional `alias`) |
 | `robot.speak` | Proactively speak text on connected device(s) (`text`, `emotion`, `style`, `deviceId`) |
 | `robot.capture_photo` | Sample/trigger camera frames and optionally upload/send turn (`seconds`, `maxFrames`, `sessionId`, `uploadToHub`, `prompt`) |
+| `robot.show_image` | `POST /control/show-image`: preview a public HTTP(S) image or an authorized active-session `/api/attachments/member/id`. `durationSec` 3–120 (default 15), or `{ "clear": true }`. |
 | `robot.emote_move` | Update avatar emotion and pan/tilt servos (`emotion`, `pan`, `tilt`, `deviceId`) |
 | `robot.bind_werewolf` | Bind to a Hub Werewolf game (`gameId`, optional `autoStep`, `seedExisting`, `preferHubTts`) |
 | `robot.unbind_werewolf` | Unbind from the active Werewolf game and stop polling |
@@ -203,6 +204,8 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 | `robot.vision_watch_control` | `pause`, `resume`, `stop`, `report`, or a one-frame `probe` |
 | `tv_play_video` | Search Xiaomi native video by default or cast public URLs; returns remote-control guidance instead of switching apps |
 | `music_control` | Play on StackChan or a Home Assistant TV; control playback and Xiaomi Home speaker mode |
+
+Hub `device_show_image` waits for firmware confirmation. Keep the original Markdown image/link in the web reply; the preview is temporary. Requires a direct LAN gateway, ffmpeg and firmware with `self.screen.show_image` (built with the HUD patch). Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
 
 ### Home Assistant TV volume
 

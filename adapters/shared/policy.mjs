@@ -109,6 +109,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'list_devices',
   'device_get_diagnostics',
   'device_take_photo',
+  'device_show_image',
   'device_move_head',
   'device_set_led',
   'device_set_volume',

@@ -129,6 +129,11 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const ok = inner.ok !== false && entry.ok !== false;
     const error = cleanText(inner.error || entry.error || '', 240);
     const action = cleanText(entry.action || entry.type || '', 40);
+    if (action === 'device_show_image') {
+      const fields = sanitizeConnectorResultFields(action, entry.ok === false ? { ...inner, ok: false } : inner);
+      out.push({ commandId, action, ...fields, completedAt: sanitizeIso(entry.completedAt) || new Date(now).toISOString() });
+      continue;
+    }
     const sessionId = sanitizeSafeId(inner.sessionId || entry.sessionId || '');
     const frameCountRaw = Number(inner.frameCount);
     const frameCount = Number.isFinite(frameCountRaw) && frameCountRaw >= 0 ? Math.round(frameCountRaw) : undefined;
