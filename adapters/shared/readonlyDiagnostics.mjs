@@ -2,6 +2,7 @@ import { execFile as nodeExecFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runJsonlQueryDiagnostic, runFileTailDiagnostic } from './readonlyFileDiagnostics.mjs';
 
 export const READONLY_DIAGNOSTIC_TOOL_NAME = 'inspect_host_readonly';
 
@@ -14,6 +15,8 @@ export const READONLY_DIAGNOSTIC_ACTIONS = Object.freeze([
   'listening_ports',
   'process_list',
   'host_resources',
+  'jsonl_query',
+  'file_tail',
 ]);
 
 const DEFAULT_CMD_TIMEOUT_MS = 5000;
@@ -641,6 +644,11 @@ export async function runReadonlyHostDiagnostic(input = {}, {
     return { ok: true, action, platform, count: processes.length, processes };
   }
 
+  if (action === 'jsonl_query' || action === 'file_tail') {
+    const fileCtx = { homeDir, workspaceDir, platform, fsImpl, expandHome, safeRealpath, resolveContainmentPath, isInsideRoot, redactDiagnosticText };
+    return action === 'jsonl_query' ? runJsonlQueryDiagnostic(input, fileCtx) : runFileTailDiagnostic(input, fileCtx);
+  }
+
   // host_resources (pure Node stdlib)
   const ipv4Interfaces = [];
   try {
@@ -694,49 +702,28 @@ export function buildHostReadonlyDiagnosticsTool({
 } = {}) {
   return {
     name: READONLY_DIAGNOSTIC_TOOL_NAME,
-    description: 'Run safe, zero-shell, read-only local host diagnostics during a direct ask_host_readonly inspection. Supports: binary_version (allowlisted binaries like cloudflared/node/git/ffmpeg/docker/gh/az/tailscale/frpc), service_status (systemd/sc/launchctl without Environment secrets), service_logs (redacted journalctl tail), env_keys (variable NAMES + lengths only from allowlisted *.env files — NEVER values), list_path (metadata/permissions only in allowlisted diagnostic dirs), listening_ports, process_list (redacted), and host_resources.',
+    description: 'Run safe, zero-shell, read-only local host diagnostics during a direct ask_host_readonly inspection. Supports: binary_version, service_status, service_logs (redacted), env_keys (names+lengths only), list_path, listening_ports, process_list (redacted), host_resources, jsonl_query (time-window filter, groupBy, P50/P75/P90/P95 percentiles & tail on ~/.web-agent-hub/*.jsonl), and file_tail (redacted log/jsonl tail).',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: {
-          type: 'string',
-          enum: [...READONLY_DIAGNOSTIC_ACTIONS],
-          description: 'Read-only diagnostic operation to perform.',
-        },
-        binary: {
-          type: 'string',
-          description: 'For binary_version: allowlisted binary name (e.g. cloudflared, node, git, ffmpeg, docker, gh, az, tailscale, frpc).',
-        },
-        service: {
-          type: 'string',
-          description: 'For service_status or service_logs: systemd/service unit name (e.g. stackchan-gateway, cloudflared).',
-        },
-        scope: {
-          type: 'string',
-          enum: ['auto', 'user', 'system'],
-          description: 'For Linux systemd service_status/service_logs: user, system, or auto (default).',
-        },
-        filter: {
-          type: 'string',
-          description: 'For service_status (list) or process_list: pipe-separated substring filter (e.g. "stackchan|cloudflared").',
-        },
-        lines: {
-          type: 'integer',
-          minimum: 1,
-          maximum: 80,
-          description: 'For service_logs: number of recent journal lines (1-80, default 30).',
-        },
-        target: {
-          type: 'string',
-          description: 'For env_keys (allowlisted *.env file) or list_path (allowlisted diagnostic dir such as ~/.cloudflared, ~/.web-agent-hub, /etc/cloudflared, ~/.config/systemd/user, ~/.local/bin).',
-        },
-        port: {
-          type: 'integer',
-          minimum: 1,
-          maximum: 65535,
-          description: 'For listening_ports: optional TCP port filter.',
-        },
+        action: { type: 'string', enum: [...READONLY_DIAGNOSTIC_ACTIONS], description: 'Read-only diagnostic operation to perform.' },
+        binary: { type: 'string', description: 'For binary_version: allowlisted binary name.' },
+        service: { type: 'string', description: 'For service_status or service_logs: unit name.' },
+        scope: { type: 'string', enum: ['auto', 'user', 'system'], description: 'For Linux systemd: user, system, or auto.' },
+        filter: { type: 'string', description: 'For service_status, process_list, or file_tail: pipe-separated substring filter.' },
+        lines: { type: 'integer', minimum: 1, maximum: 120, description: 'For service_logs (1-80) or file_tail (1-120).' },
+        target: { type: 'string', description: 'Allowlisted file or directory path for env_keys, list_path, jsonl_query, or file_tail.' },
+        port: { type: 'integer', minimum: 1, maximum: 65535, description: 'For listening_ports: optional TCP port filter.' },
+        since: { type: 'string', description: 'For jsonl_query: optional ISO start timestamp.' },
+        until: { type: 'string', description: 'For jsonl_query: optional ISO end timestamp.' },
+        filterField: { type: 'string', description: 'For jsonl_query: dot-path field to filter on.' },
+        filterEquals: { type: 'string', description: 'For jsonl_query: string equality match on filterField.' },
+        filterGt: { type: 'number', description: 'For jsonl_query: numeric > filter on filterField.' },
+        filterLt: { type: 'number', description: 'For jsonl_query: numeric < filter on filterField.' },
+        groupBy: { type: 'string', description: 'For jsonl_query: dot-path field to group counts by.' },
+        metricFields: { type: 'array', items: { type: 'string' }, description: 'For jsonl_query: numeric dot-path fields for min/P50/P75/P90/P95/max/avg.' },
+        tail: { type: 'integer', minimum: 0, maximum: 50, description: 'For jsonl_query: number of matching tail rows to return (default 10, max 50).' },
       },
       required: ['action'],
     },

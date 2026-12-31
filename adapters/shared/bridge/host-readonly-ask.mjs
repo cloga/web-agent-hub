@@ -2,6 +2,8 @@ import { extractA2aPayloadFields } from './a2a-payload.mjs';
 
 const DEFAULT_WAIT_SECONDS = 45;
 const MAX_WAIT_SECONDS = 90;
+const FAST_POLL_INTERVAL_MS = 250;
+const FAST_POLL_WINDOW_MS = 5000;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'timeout', 'cancelled', 'error']);
 
@@ -35,7 +37,7 @@ export function buildAskHostReadonlyTool(bridge, {
 
   return {
     name: 'ask_host_readonly',
-    description: 'Directly ask another accessible online host a read-only question (1-hop peer-to-peer, strictly readonly & zero write permissions, bypassing Chief). The target host can read files and run safe allowlisted zero-shell diagnostics (inspect_host_readonly: binary versions, systemd/service status & redacted logs, allowlisted .env key names without values, directory metadata, listening ports, redacted process list, host resources). Prefer device_get_diagnostics or get_host_telemetry for structured telemetry/logs first; use ask_host_readonly when deeper read-only host inspection is needed.',
+    description: 'Directly ask another accessible online host a read-only question (1-hop peer-to-peer, strictly readonly & zero write permissions, bypassing Chief). For fast zero-LLM inspection (0.2-2s), pass structured `diagnostic` (action: binary_version, service_status, service_logs, env_keys, list_path, listening_ports, process_list, host_resources, jsonl_query with time-window/groupBy/P50-P95 percentiles, or file_tail) to skip the remote LLM completely; omit `diagnostic` and pass `question` when remote LLM reasoning is needed.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -49,7 +51,11 @@ export function buildAskHostReadonlyTool(bridge, {
           type: 'string',
           minLength: 1,
           maxLength: 4000,
-          description: 'Concise read-only diagnostic or inspection question for the target host.',
+          description: 'Concise read-only diagnostic or inspection question for the target host (optional when diagnostic is provided).',
+        },
+        diagnostic: {
+          type: 'object',
+          description: 'Optional zero-LLM structured inspect_host_readonly payload (e.g. { action: "jsonl_query", target: "~/.web-agent-hub/stackchan-e2e-telemetry.jsonl", metricFields: ["agentTtftMs"] } or { action: "service_logs", service: "stackchan-gateway", lines: 40 }). Bypasses remote LLM for sub-second execution.',
         },
         timeoutSeconds: {
           type: 'number',
@@ -58,13 +64,14 @@ export function buildAskHostReadonlyTool(bridge, {
           description: 'Max seconds to wait synchronously for the target host reply (default 45, max 90).',
         },
       },
-      required: ['hostId', 'question'],
+      required: ['hostId'],
     },
-    async execute({ hostId = '', question = '', timeoutSeconds = DEFAULT_WAIT_SECONDS } = {}) {
+    async execute({ hostId = '', question = '', diagnostic = null, timeoutSeconds = DEFAULT_WAIT_SECONDS } = {}) {
       const targetHost = String(hostId || '').trim();
-      const cleanQuestion = String(question || '').trim().slice(0, 4000);
+      const validDiag = diagnostic && typeof diagnostic === 'object' && !Array.isArray(diagnostic) && String(diagnostic.action || '').trim() ? diagnostic : null;
+      const cleanQuestion = String(question || (validDiag ? `[direct_diagnostic:${String(validDiag.action).trim()}]` : '')).trim().slice(0, 4000);
       if (!targetHost || !cleanQuestion) {
-        return { ok: false, error: 'hostId and question are required.' };
+        return { ok: false, error: 'hostId and question (or diagnostic) are required.' };
       }
       if (!sid) {
         return { ok: false, error: 'Active sessionId is required for direct readonly ask.' };
@@ -74,13 +81,14 @@ export function buildAskHostReadonlyTool(bridge, {
         ? Math.max(5, Math.min(MAX_WAIT_SECONDS, Math.floor(rawSec)))
         : DEFAULT_WAIT_SECONDS;
 
-      notify(`直连向 ${targetHost} 发起只读问询（跳过 Chief）…`);
+      notify(validDiag ? `零 LLM 直查 ${targetHost} (${validDiag.action})…` : `直连向 ${targetHost} 发起只读问询（跳过 Chief）…`);
       const started = await bridge._hubApiRequest(
         'POST',
         `/api/hosts/${encodeURIComponent(targetHost)}/readonly-ask`,
         {
           sourceSessionId: sid,
           question: cleanQuestion,
+          ...(validDiag ? { diagnostic: validDiag } : {}),
           timeoutSeconds: waitSec,
           hopCount: 0,
         },
@@ -96,8 +104,10 @@ export function buildAskHostReadonlyTool(bridge, {
       }
 
       const runId = String(started.data.runId);
-      const deadline = Date.now() + waitSec * 1000;
-      const interval = Math.max(50, Number(pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS);
+      const startedAt = Date.now();
+      const deadline = startedAt + waitSec * 1000;
+      const baseInterval = Math.max(50, Number(pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS);
+      const fastInterval = Math.min(baseInterval, FAST_POLL_INTERVAL_MS);
       const pollPath = `/api/hosts/readonly-ask/${encodeURIComponent(runId)}?sourceSessionId=${encodeURIComponent(sid)}`;
 
       while (true) {
@@ -139,7 +149,8 @@ export function buildAskHostReadonlyTool(bridge, {
             error: `Timed out after ${waitSec}s waiting for ${targetHost} readonly reply.`,
           };
         }
-        await sleepAbortable(Math.min(interval, remaining), signal);
+        const nextInterval = (Date.now() - startedAt) < FAST_POLL_WINDOW_MS ? fastInterval : baseInterval;
+        await sleepAbortable(Math.min(nextInterval, remaining), signal);
       }
     },
   };
