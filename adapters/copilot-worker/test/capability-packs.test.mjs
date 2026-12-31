@@ -590,21 +590,16 @@ test('HTTP status classification ignores URL host ports such as :503 when respon
 });
 
 test('isSameCanonicalPath normalizes Windows 8.3 short paths, drive casing, and slash styles', () => {
-  const shortToLong = (p) => (p.includes('RUNNER~1') ? p.replace('RUNNER~1', 'runneradmin') : p);
+  const shortToLong = (p) => (p.includes('SHORT~1') ? p.replace('SHORT~1', 'longfolder') : p);
+  const shortWinPath = path.win32.join('X:', 'Work', 'SHORT~1', 'Temp', 'pack');
+  const longSlashPath = ['x:', 'Work', 'longfolder', 'Temp', 'pack'].join('/');
+  const otherWinPath = path.win32.join('X:', 'Work', 'longfolder', 'Temp', 'other');
   assert.equal(
-    isSameCanonicalPath(
-      'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pack',
-      'c:/Users/runneradmin/AppData/Local/Temp/pack',
-      { platform: 'win32', realpath: shortToLong },
-    ),
+    isSameCanonicalPath(shortWinPath, longSlashPath, { platform: 'win32', realpath: shortToLong }),
     true,
   );
   assert.equal(
-    isSameCanonicalPath(
-      'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pack',
-      'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\other',
-      { platform: 'win32', realpath: shortToLong },
-    ),
+    isSameCanonicalPath(shortWinPath, otherWinPath, { platform: 'win32', realpath: shortToLong }),
     false,
   );
   assert.equal(
