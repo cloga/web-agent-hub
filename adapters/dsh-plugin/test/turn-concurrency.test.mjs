@@ -103,7 +103,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     await start('untrusted', '', { ...payload, localEditPolicy: 'allow_local_edit', foregroundInteractive: undefined }, undefined, 'untrusted-project-lead');
     const [trusted, allowed, defaulted, untrusted] = calls;
     assert.match(trusted.prompt, /<capability_packs_runtime_status>/);
-    assert.match(trusted.prompt, /\.hub-capabilities\/toolkit/);
+    assert.match(trusted.prompt, /\.hub-capabilities[\\/]toolkit/);
     assert.match(trusted.prompt, /已缓存/);
     assert.equal(trusted.nativeContextSessionId, adapterType === 'copilot-cli' ? 'native-lead' : undefined);
     assert.equal(trusted.executionMode, 'readonly');
