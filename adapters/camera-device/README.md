@@ -6,6 +6,7 @@ Zero-dependency, privacy-first camera adapter for Web Agent Hub. Connects USB UV
 
 - **Zero background capture or streaming**: The adapter never captures, buffers, or uploads frames on a timer.
 - **On-demand only**: A single JPEG frame is captured via `ffmpeg` (`execFile`, never a shell) **only** when the Hub delivers an explicit `capture_photo` remote command.
+- **Chat echo**: `device_take_photo` reuses the uploaded JPEG in the active assistant reply. A capture that already posted a separate image-bearing prompt is not echoed again. As of 2026-12-31, the camera agent sends command results in batches of at most eight per heartbeat, retrying unacknowledged results.
 
 ## Prerequisites
 
@@ -77,5 +78,6 @@ node adapters/camera-device/src/index.mjs
 | `CAMERA_DISPLAY_NAME` | `USB Camera` | Friendly name shown in Hub Devices UI |
 | `CAMERA_SOURCE` | Platform default (`/dev/video0` on Linux, `0` on macOS) | V4L2 path, DirectShow name, AVFoundation index, or `rtsp://` URL |
 | `CAMERA_RESOLUTION` | `1280x720` | Capture resolution (`<width>x<height>`) |
+| `CAMERA_WARMUP_FRAMES` | `8` for local Linux V4L2, `0` otherwise | Discard 0–60 frames during an on-demand capture before uploading the single JPEG; set `0` to disable. |
 | `CAMERA_DEFAULT_SESSION_ID` | *(empty)* | Optional initial Hub session ID (can be changed remotely via `bind_session`) |
 | `CAMERA_POLL_INTERVAL_MS` | `5000` | Heartbeat & command poll interval in milliseconds (minimum `1000`) |

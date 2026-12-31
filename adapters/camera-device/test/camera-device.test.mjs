@@ -18,11 +18,22 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.deepEqual(args, [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'v4l2', '-video_size', '1280x720', '-i', '/dev/video0',
-      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+      '-vf', 'select=gte(n\\,8)', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
     ]);
 
     const defaultArgs = buildFfmpegCaptureArgs({ platform: 'linux' });
     assert.equal(defaultArgs[defaultArgs.indexOf('-i') + 1], '/dev/video0');
+    assert.equal(defaultArgs[defaultArgs.indexOf('-vf') + 1], 'select=gte(n\\,8)');
+  });
+
+  it('allows explicit warmup including zero, and rejects values outside 0..60', () => {
+    const disabled = buildFfmpegCaptureArgs({ platform: 'linux', warmupFrames: 0 });
+    assert.equal(disabled.includes('-vf'), false);
+    const explicit = buildFfmpegCaptureArgs({ platform: 'linux', warmupFrames: 60 });
+    assert.deepEqual(explicit.slice(explicit.indexOf('-vf'), explicit.indexOf('-frames:v')), ['-vf', 'select=gte(n\\,60)']);
+    for (const warmupFrames of [-1, 2.5, 61, NaN, '8']) {
+      assert.throws(() => buildFfmpegCaptureArgs({ platform: 'linux', warmupFrames }), /warmupFrames/i);
+    }
   });
 
   it('builds Windows DirectShow args for camera names', () => {
@@ -77,10 +88,12 @@ describe('captureSingleFrame', () => {
       source: '/dev/video0',
       platform: 'linux',
       resolution: '1280x720',
+      warmupFrames: 3,
       execFileImpl: mockExecFile,
     });
 
     assert.equal(seenCall.bin, 'ffmpeg');
+    assert.equal(seenCall.args[seenCall.args.indexOf('-vf') + 1], 'select=gte(n\\,3)');
     assert.equal(seenCall.opts.encoding, 'buffer');
     assert.equal(seenCall.opts.maxBuffer, 8 * 1024 * 1024);
     assert.equal(result.mime, 'image/jpeg');
@@ -124,6 +137,71 @@ describe('createCameraDeviceClient', () => {
     assert.equal(cfg.resolution, '1280x720');
     assert.equal(cfg.intervalMs, 5000);
     assert.ok(cfg.deviceId.startsWith('camera-'));
+  });
+
+  it('loads explicit warmup counts including zero without accepting partial or out-of-range values', () => {
+    assert.equal(loadCameraConfig({}).warmupFrames, undefined);
+    assert.equal(loadCameraConfig({ CAMERA_WARMUP_FRAMES: '0' }).warmupFrames, 0);
+    assert.equal(loadCameraConfig({ CAMERA_WARMUP_FRAMES: '60' }).warmupFrames, 60);
+    for (const value of ['-1', '1.5', '9frames', '61']) {
+      assert.throws(() => loadCameraConfig({ CAMERA_WARMUP_FRAMES: value }), /CAMERA_WARMUP_FRAMES/);
+    }
+  });
+
+  it('retries results and acknowledges at most eight per beat without losing the unsent tail', async () => {
+    const sent = [];
+    const commands = Array.from({ length: 16 }, (_, i) => ({
+      commandId: `cmd_${i}`, action: 'bind_session', payload: { sessionId: `sess_${i}` },
+    }));
+    commands[0] = { commandId: 'cmd_0', action: 'capture_photo', requestedBy: 'owner', payload: { prompt: 'Describe it' } };
+    commands[1] = { commandId: 'cmd_1', action: 'capture_photo', requestedBy: 'owner' };
+    const next = { commandId: 'cmd_next', action: 'bind_session', payload: { sessionId: 'sess_next' } };
+    const attachment = { attachmentId: 'att_1', url: '/api/attachments/owner/att_1', filename: 'frame.jpg', mime: 'image/jpeg', size: VALID_JPEG.length };
+    const capturedWith = [];
+    const client = createCameraDeviceClient({
+      hubUrl: 'https://hub.example.test', hostToken: 'placeholder', authHeader: 'Bearer placeholder',
+      defaultSessionId: 'sess_original', platform: 'linux', warmupFrames: 0,
+      logger: { warn() {} },
+      async captureFrame(options) {
+        capturedWith.push(options);
+        return { buffer: VALID_JPEG, size: VALID_JPEG.length };
+      },
+      async fetchImpl(url, init) {
+        if (url.endsWith('/attachments')) return Response.json(attachment);
+        if (url.endsWith('/turns')) return Response.json({ turnId: 'new_turn' });
+        assert.ok(url.endsWith('/api/devices/heartbeat'));
+        sent.push(JSON.parse(init.body).commandResults);
+        if (sent.length === 1) return Response.json({ ok: true, commands });
+        if (sent.length === 2) return Response.json({ ok: false }, { status: 503 });
+        if (sent.length === 3) return Response.json({ ok: false });
+        if (sent.length === 4) return Response.json({ ok: true, commands: [next] });
+        return Response.json({ ok: true });
+      },
+    });
+    const first = await client.beat();
+    assert.equal(first.results[0].result.turn?.ok, true);
+    assert.deepEqual(first.results[0].result.attachment, attachment);
+    assert.equal(first.results[0].result.turnPosted, true);
+    assert.equal(first.results[1].result.turnPosted, false);
+    assert.deepEqual(capturedWith.map(({ platform, warmupFrames }) => [platform, warmupFrames]), [['linux', 0], ['linux', 0]]);
+    assert.equal((await client.beat()).ok, false);
+    assert.equal((await client.beat()).ok, false);
+    for (let i = 0; i < 4; i++) assert.equal((await client.beat()).ok, true);
+    assert.deepEqual(sent.map((batch) => batch?.map(({ commandId }) => commandId)), [
+      undefined, commands.slice(0, 8).map(({ commandId }) => commandId),
+      commands.slice(0, 8).map(({ commandId }) => commandId),
+      commands.slice(0, 8).map(({ commandId }) => commandId),
+      commands.slice(8).map(({ commandId }) => commandId), [next.commandId], undefined,
+    ]);
+    assert.deepEqual(sent[1], sent[2], 'retry the exact failed batch including original timestamps');
+    assert.deepEqual(sent[2], sent[3], 'an HTTP 200 without acknowledgement must not dequeue');
+    const { completedAt, ...captureResult } = sent[1][0];
+    assert.ok(Number.isFinite(Date.parse(completedAt)));
+    assert.deepEqual(captureResult, {
+      commandId: 'cmd_0', action: 'capture_photo', ok: true, sessionId: 'sess_original',
+      frameCount: 1, attachments: [attachment], turnPosted: true,
+    });
+    assert.equal(sent[1][1].turnPosted, false);
   });
 
   it('sends camera heartbeat with X-Hub-Host-Token and never captures without capture_photo', async () => {

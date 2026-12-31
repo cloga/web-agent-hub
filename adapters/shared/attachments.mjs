@@ -19,7 +19,7 @@ export function decodeInlineImageAttachments(attachments, { logger = console } =
 
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024; // 250 MB zip-bomb ceiling
-const MAX_AUTO_DELIVERABLES = 10;
+export const MAX_AUTO_DELIVERABLES = 10;
 const MAX_DELIVERABLE_BYTES = 100 * 1024 * 1024; // 100 MB (matches Blob SAS cap)
 
 const IGNORED_SCAN_DIRS = new Set([

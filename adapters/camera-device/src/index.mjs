@@ -1,10 +1,11 @@
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { captureSingleFrame } from './capture.mjs';
+import { captureSingleFrame, validateWarmupFrames } from './capture.mjs';
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const VERSION = '0.1.0';
+const MAX_PENDING_COMMAND_RESULTS = 16;
 
 function defaultDeviceId() {
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
@@ -34,6 +35,7 @@ function resolveCameraSourceType(source, platform = process.platform) {
 
 export function loadCameraConfig(env = process.env) {
   const parsedInterval = Number.parseInt(String(env.CAMERA_POLL_INTERVAL_MS || '5000'), 10);
+  const warmupFrames = String(env.CAMERA_WARMUP_FRAMES ?? '').trim();
   return {
     hubUrl: String(env.HUB_URL || '').trim().replace(/\/+$/, ''),
     hostToken: String(env.HUB_HOST_TOKEN || '').trim(),
@@ -43,6 +45,9 @@ export function loadCameraConfig(env = process.env) {
     displayName: String(env.CAMERA_DISPLAY_NAME || '').trim() || 'USB Camera',
     source: String(env.CAMERA_SOURCE || '').trim(),
     resolution: String(env.CAMERA_RESOLUTION || '').trim() || '1280x720',
+    ...(warmupFrames ? {
+      warmupFrames: validateWarmupFrames(/^\d+$/.test(warmupFrames) ? Number(warmupFrames) : NaN, 'CAMERA_WARMUP_FRAMES'),
+    } : {}),
     defaultSessionId: sanitizeSessionId(env.CAMERA_DEFAULT_SESSION_ID || ''),
     intervalMs: Number.isFinite(parsedInterval) && parsedInterval >= 1000 ? parsedInterval : 5000,
   };
@@ -57,6 +62,7 @@ export function createCameraDeviceClient({
   displayName = 'USB Camera',
   source = '',
   resolution = '1280x720',
+  warmupFrames,
   defaultSessionId = '',
   intervalMs = 5000,
   timeoutMs = 10_000,
@@ -73,6 +79,7 @@ export function createCameraDeviceClient({
   const resolvedDisplayName = String(displayName || '').trim() || 'USB Camera';
   const resolvedSource = String(source || '').trim();
   const resolvedResolution = String(resolution || '').trim() || '1280x720';
+  if (warmupFrames !== undefined) validateWarmupFrames(warmupFrames);
   const resolvedIntervalMs = Math.max(1000, Number(intervalMs) || 5000);
   const resolvedTimeoutMs = Math.max(1000, Number(timeoutMs) || 10_000);
   const startedAtMs = Date.now();
@@ -149,7 +156,9 @@ export function createCameraDeviceClient({
 
     const frame = await captureFrame({
       source: resolvedSource,
+      platform,
       resolution: String(payload.resolution || '').trim() || resolvedResolution,
+      warmupFrames,
     });
     const fallbackName = `camera-${resolvedDeviceId.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.jpg`;
     const filename = sanitizeFilename(payload.filename, fallbackName);
@@ -217,6 +226,7 @@ export function createCameraDeviceClient({
       frameCount: 1,
       attachment: uploadRes.data,
       attachments: [attachment],
+      turnPosted: Boolean(turnResult?.ok),
       ...(turnResult ? { turn: turnResult } : {}),
       ...(prompt && !cleanAuthHeader ? { turnSkipped: 'member_auth_required' } : {}),
     };
@@ -273,8 +283,8 @@ export function createCameraDeviceClient({
       };
 
       const res = await postJson('/api/devices/heartbeat', body);
-      if (!res.ok) {
-        logger.warn?.(`[camera-device] heartbeat rejected with HTTP ${res.status}`);
+      if (!res.ok || res.data?.ok !== true) {
+        logger.warn?.(`[camera-device] heartbeat not acknowledged (HTTP ${res.status})`);
         return { ok: false, status: res.status };
       }
       if (commandResults.length > 0) {
@@ -303,9 +313,13 @@ export function createCameraDeviceClient({
             ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
             ...(Number.isFinite(Number(result?.frameCount)) ? { frameCount: Number(result.frameCount) } : {}),
             ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
+            ...(typeof result?.turnPosted === 'boolean' ? { turnPosted: result.turnPosted } : {}),
             completedAt: new Date().toISOString(),
           });
-          if (pendingCommandResults.length > 16) pendingCommandResults = pendingCommandResults.slice(-16);
+          if (pendingCommandResults.length > MAX_PENDING_COMMAND_RESULTS) {
+            logger.warn?.(`[camera-device] command result queue full; dropping ${pendingCommandResults[0].commandId}`);
+            pendingCommandResults = pendingCommandResults.slice(-MAX_PENDING_COMMAND_RESULTS);
+          }
         }
       }
       return { ok: true, executedCount: results.length, results };

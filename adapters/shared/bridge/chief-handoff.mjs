@@ -376,6 +376,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   workspaceDir = '',
   signal = null,
   onTool = null,
+  onToolAttachments = null,
   buildGetHostTelemetryTool = null,
 } = {}) {
   const tools = [];
@@ -385,7 +386,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(buildAskHostReadonlyTool(bridge, { sessionId, signal, onTool }));
     tools.push(buildRunHostActionTool(bridge, { sessionId, turnId, executionMode, signal, onTool }));
     tools.push(buildReadHostActionResultTool(bridge, { sessionId, signal, onTool }));
-    tools.push(...buildDeviceSensoryTools(bridge, { sessionId, turnId, workspaceDir, signal, onTool }));
+    tools.push(...buildDeviceSensoryTools(bridge, { sessionId, turnId, memberId: member?.memberId, workspaceDir, signal, onTool, onToolAttachments }));
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));

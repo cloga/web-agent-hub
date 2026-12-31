@@ -1,4 +1,5 @@
 import { materializeAttachments } from '../attachments.mjs';
+import { collectToolPhotoAttachments } from './tool-attachments.mjs';
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
   'smart_home_list',
@@ -151,9 +152,11 @@ async function waitForDeviceCommandResult(bridge, {
 export function buildDeviceSensoryTools(bridge, {
   sessionId,
   turnId = '',
+  memberId = '',
   workspaceDir = '',
   signal = null,
   onTool = null,
+  onToolAttachments = null,
   photoWaitTimeoutMs = 18_000,
   photoPollIntervalMs = 400,
 } = {}) {
@@ -308,7 +311,7 @@ export function buildDeviceSensoryTools(bridge, {
           };
         }
         const cmdRes = waited.result || {};
-        const attachments = Array.isArray(cmdRes.attachments) ? cmdRes.attachments : [];
+        const attachments = collectToolPhotoAttachments([], cmdRes.attachments, memberId);
         const frameCount = typeof cmdRes.frameCount === 'number' ? cmdRes.frameCount : attachments.length;
         if (cmdRes.ok === false || frameCount === 0 || attachments.length === 0) {
           return {
@@ -316,10 +319,11 @@ export function buildDeviceSensoryTools(bridge, {
             deviceId: dispatched.deviceId,
             commandId: dispatched.commandId,
             frameCount,
-            error: cmdRes.error || 'Camera did not return a JPEG frame. Ensure the StackChan hardware is connected and camera is enabled.',
+            error: cmdRes.error || 'Camera did not return an authorized image attachment.',
           };
         }
 
+        if (cmdRes.turnPosted !== true && cmdRes.turn?.ok !== true) onToolAttachments?.(attachments);
         let staged = [];
         if (workspaceDir && bridge?.hubUrl && bridge?.hostToken) {
           try {

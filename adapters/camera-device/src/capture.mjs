@@ -9,6 +9,13 @@ const WIN_DEVICE_RE = /^[a-zA-Z0-9 _().:#+/,-]{1,128}$/;
 const ALLOWED_RTSP_TRANSPORTS = new Set(['tcp', 'udp']);
 const MAX_CAPTURE_BUFFER = 8 * 1024 * 1024;
 
+export function validateWarmupFrames(value, label = 'warmupFrames') {
+  if (!Number.isInteger(value) || value < 0 || value > 60) {
+    throw new Error(`Invalid ${label}: expected an integer between 0 and 60.`);
+  }
+  return value;
+}
+
 function validateCommonString(raw, label) {
   const value = String(raw ?? '').trim();
   if (CONTROL_CHAR_RE.test(value)) {
@@ -57,6 +64,7 @@ export function buildFfmpegCaptureArgs({
   platform = process.platform,
   resolution = '1280x720',
   rtspTransport = 'tcp',
+  warmupFrames,
 } = {}) {
   const cleanSource = validateCommonString(source, 'source');
   if (cleanSource.startsWith('-')) {
@@ -65,9 +73,16 @@ export function buildFfmpegCaptureArgs({
   const cleanResolution = validateResolution(resolution);
   const cleanTransport = validateRtspTransport(rtspTransport);
 
-  const outputArgs = ['-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1'];
+  const isNetworkSource = cleanSource.includes('://');
+  const skipFrames = warmupFrames === undefined
+    ? (platform === 'linux' && !isNetworkSource ? 8 : 0)
+    : validateWarmupFrames(warmupFrames);
+  const outputArgs = [
+    ...(skipFrames > 0 ? ['-vf', `select=gte(n\\,${skipFrames})`] : []),
+    '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+  ];
 
-  if (cleanSource.includes('://')) {
+  if (isNetworkSource) {
     const rtspUrl = parseRtspSource(cleanSource);
     return [
       '-hide_banner', '-loglevel', 'error',
@@ -159,11 +174,12 @@ export async function captureSingleFrame({
   platform = process.platform,
   resolution = '1280x720',
   rtspTransport = 'tcp',
+  warmupFrames,
   ffmpegBin = 'ffmpeg',
   timeoutMs = 10_000,
   execFileImpl = null,
 } = {}) {
-  const args = buildFfmpegCaptureArgs({ source, platform, resolution, rtspTransport });
+  const args = buildFfmpegCaptureArgs({ source, platform, resolution, rtspTransport, warmupFrames });
   const options = {
     encoding: 'buffer',
     maxBuffer: MAX_CAPTURE_BUFFER,

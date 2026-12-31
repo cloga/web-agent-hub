@@ -54,12 +54,13 @@ function sanitizeCommandResultAttachments(raw) {
     const attachmentId = sanitizeSafeId(item.attachmentId || '');
     const filename = cleanText(item.filename || item.name || 'photo.jpg', 120) || 'photo.jpg';
     const mime = cleanText(item.mime || item.contentType || 'image/jpeg', 80) || 'image/jpeg';
-    const sizeNum = Number(item.size);
+    const { size } = item;
+    if (size !== undefined && (!Number.isFinite(size) || size < 0)) continue;
     out.push({
       ...(attachmentId ? { attachmentId } : {}),
       filename,
       mime,
-      ...(Number.isFinite(sizeNum) && sizeNum >= 0 ? { size: Math.round(sizeNum) } : {}),
+      ...(size !== undefined ? { size: Math.round(size) } : {}),
       url,
     });
   }
@@ -141,6 +142,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
       ...(error ? { error } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(frameCount !== undefined ? { frameCount } : {}),
+      ...(typeof inner.turnPosted === 'boolean' ? { turnPosted: inner.turnPosted } : {}),
       ...(typeof inner.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: inner.triggeredDeviceCapture } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(diagnostics ? { diagnostics } : {}),
