@@ -7,6 +7,11 @@ const connectorHandlers = new Map([
   ['netease_qr_start', { method: 'neteaseQrStart' }],
   ['netease_qr_check', { method: 'neteaseQrCheck', withPayload: true }],
   ['netease_logout', { method: 'neteaseLogout' }],
+  ['bilibili_status', { method: 'bilibiliStatus' }],
+  ['bilibili_qr_start', { method: 'bilibiliQrStart' }],
+  ['bilibili_qr_check', { method: 'bilibiliQrCheck', withPayload: true }],
+  ['bilibili_cookie_set', { method: 'bilibiliCookieSet', withPayload: true }],
+  ['bilibili_logout', { method: 'bilibiliLogout' }],
   ['music_assistant_status', { method: 'musicAssistantStatus', wrapStatus: true }],
   ['music_assistant_players', { method: 'musicAssistantPlayers' }],
   ['music_assistant_play', { method: 'musicAssistantPlay', withPayload: true }],
@@ -57,6 +62,20 @@ function sanitizeNeteaseAuthSummary(raw) {
   };
 }
 
+function sanitizeBilibiliAuthSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    enabled: Boolean(raw.enabled),
+    loggedIn: Boolean(raw.loggedIn),
+    nickname: truncateText(String(raw.nickname || ''), 64),
+    isVip: Boolean(raw.isVip),
+    source: truncateText(String(raw.source || ''), 16),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? truncateText(raw.updatedAt, 40) : null,
+    expiresHint: truncateText(String(raw.expiresHint || ''), 120),
+    cookieFilePresent: Boolean(raw.cookieFilePresent),
+  };
+}
+
 function sanitizeMusicAssistantSummary(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   return {
@@ -71,6 +90,7 @@ function sanitizeYtdlpSummary(raw) {
   return {
     enabled: Boolean(raw.enabled),
     ...(typeof raw.available === 'boolean' ? { available: raw.available } : {}),
+    ...(typeof raw.bilibiliLoggedIn === 'boolean' ? { bilibiliLoggedIn: raw.bilibiliLoggedIn } : {}),
     bin: truncateText(String(raw.bin || ''), 120),
   };
 }
@@ -78,11 +98,13 @@ function sanitizeYtdlpSummary(raw) {
 export function buildConnectorDiagnosticsSnapshot(status) {
   const smartHome = sanitizeSmartHomeSummary(status?.smartHome);
   const netease = sanitizeNeteaseAuthSummary(status?.music?.netease);
+  const bilibili = sanitizeBilibiliAuthSummary(status?.bilibili);
   const musicAssistant = sanitizeMusicAssistantSummary(status?.musicAssistant);
   const ytdlp = sanitizeYtdlpSummary(status?.ytdlp || status?.music?.ytdlp);
   return {
     ...(smartHome ? { smartHome } : {}),
     ...(netease ? { netease } : {}),
+    ...(bilibili ? { bilibili } : {}),
     ...(musicAssistant ? { musicAssistant } : {}),
     ...(ytdlp ? { ytdlp } : {}),
   };
@@ -199,6 +221,25 @@ export function projectConnectorCommandResult(action, result) {
   }
   if (action === 'netease_qr_check') {
     const auth = sanitizeNeteaseAuthSummary(result.auth);
+    return {
+      ...(typeof result.code === 'number' ? { code: result.code } : {}),
+      ...(result.status ? { status: String(result.status).slice(0, 32) } : {}),
+      ...(result.message ? { message: String(result.message).slice(0, 200) } : {}),
+      ...(auth ? { auth } : {}),
+    };
+  }
+  if (action === 'bilibili_status' || action === 'bilibili_logout' || action === 'bilibili_cookie_set') {
+    const auth = sanitizeBilibiliAuthSummary(result.auth);
+    return auth ? { auth } : {};
+  }
+  if (action === 'bilibili_qr_start') {
+    return {
+      ...(result.key ? { key: String(result.key).slice(0, 128) } : {}),
+      ...(typeof result.qrurl === 'string' ? { qrurl: result.qrurl.slice(0, 1024) } : {}),
+    };
+  }
+  if (action === 'bilibili_qr_check') {
+    const auth = sanitizeBilibiliAuthSummary(result.auth);
     return {
       ...(typeof result.code === 'number' ? { code: result.code } : {}),
       ...(result.status ? { status: String(result.status).slice(0, 32) } : {}),

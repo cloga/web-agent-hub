@@ -616,3 +616,68 @@ test('POST /api/devices/{deviceId}/command validates tv_play_video payloads and 
   assert.equal(tvRes.jsonBody.result.fallbackFrom, '未找到 DLNA 播放器');
   assert.equal(tvRes.jsonBody.result.token, undefined);
 });
+
+test('bilibili QR login and cookie import enforce RBAC and sanitize diagnostics/results', async (t) => {
+  const store = setupEnv(t);
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      displayName: '客厅小机器人',
+    },
+  });
+
+  // Kid cannot mutate Bilibili auth
+  const kidQr = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('kid1', 'kid') },
+    body: { action: 'bilibili_qr_start', payload: {} },
+  }));
+  assert.equal(kidQr.status, 403);
+
+  // Family member cannot import raw cookies (owner only)
+  const famCookie = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('family1', 'family') },
+    body: { action: 'bilibili_cookie_set', payload: { cookieText: 'SESSDATA=abc' } },
+  }));
+  assert.equal(famCookie.status, 403);
+
+  const ownerCookie = await handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'bilibili_cookie_set', payload: { cookieText: 'SESSDATA=abc123; bili_jct=jct' } },
+  }));
+  assert.equal(ownerCookie.status, 202);
+  const cmdId = ownerCookie.jsonBody.command.commandId;
+
+  await recordDeviceHeartbeat(store, {
+    hostId: 'stackchan-dell-7400',
+    body: {
+      deviceId: 'stackchan-dell-7400',
+      kind: 'stackchan',
+      diagnostics: {
+        bilibili: { enabled: true, loggedIn: true, nickname: '小智B站', isVip: true, cookieFilePresent: true, cookie: 'LEAK' },
+      },
+      commandResults: [{
+        commandId: cmdId,
+        action: 'bilibili_cookie_set',
+        ok: true,
+        auth: { enabled: true, loggedIn: true, nickname: '小智B站', isVip: true, source: 'cookie', cookieFilePresent: true, cookie: 'LEAK' },
+      }],
+    },
+  });
+
+  const res = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: cmdId },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+  }));
+  assert.equal(res.status, 200);
+  assert.equal(res.jsonBody.result.auth.loggedIn, true);
+  assert.equal(res.jsonBody.result.auth.nickname, '小智B站');
+  assert.equal(res.jsonBody.result.auth.cookie, undefined);
+});

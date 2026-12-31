@@ -21,6 +21,7 @@ import { AUDIO_CHANNELS, releaseDialogAfterAbort } from './audioFocus.mjs';
 import { createGatewayHomeworkIntegration } from './homeworkWiring.mjs';
 import { createMusicPlayer } from './musicPlayer.mjs';
 import { createNeteaseMusicClient } from './neteaseMusic.mjs';
+import { createBilibiliAuthClient } from './bilibiliAuth.mjs';
 import { createYtdlpMediaClient } from './ytdlpMedia.mjs';
 import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
@@ -342,9 +343,16 @@ export function createGatewayDeviceSession({
       if (results.some((r) => r?.ok === false)) throw new Error('Vision Watch summary delivery failed');
     },
   });
+  const bilibiliAuth = options.bilibiliAuth || createBilibiliAuthClient({
+    ...(options.bilibiliCookiesFile || env.STACKCHAN_BILIBILI_COOKIES_FILE ? { cookiesFile: options.bilibiliCookiesFile || env.STACKCHAN_BILIBILI_COOKIES_FILE } : {}),
+    ...(options.bilibiliAuthFile || env.STACKCHAN_BILIBILI_AUTH_FILE ? { authFile: options.bilibiliAuthFile || env.STACKCHAN_BILIBILI_AUTH_FILE } : {}),
+    ...(options.bilibiliFetchImpl ? { fetchImpl: options.bilibiliFetchImpl } : {}),
+    logger,
+  });
   const ytdlpMedia = options.ytdlpMedia || createYtdlpMediaClient({
     bin: options.ytdlpBin !== undefined ? options.ytdlpBin : env.STACKCHAN_YTDLP_BIN,
     enabled: options.ytdlpEnabled !== undefined ? options.ytdlpEnabled : env.STACKCHAN_YTDLP_ENABLED,
+    getBilibiliCookiesFile: () => bilibiliAuth.getCookieFilePath(),
     ...(options.ytdlpExecFileImpl ? { execFileImpl: options.ytdlpExecFileImpl } : {}),
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
@@ -689,7 +697,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,
