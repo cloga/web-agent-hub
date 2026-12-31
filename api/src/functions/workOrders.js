@@ -1960,7 +1960,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     mergeAgentWithHeartbeat(nodeMap.get(hid) || null, hostMap.get(hid) || null, at, member)
   ));
   const verificationForTargets = (targetHosts) => isSuperMasterDispatch ? explainVerificationStrategy({
-    isSuperMasterWorkOrder: true, taskType, executionMode, deliveryContract, targetHosts,
+    isSuperMasterWorkOrder: true, taskType, title, prompt, executionMode, deliveryContract, targetHosts,
     projectRepo: effectiveProjectRepo?.repo,
     parallelVerification: superMasterPolicy?.parallelVerification !== false,
   }) : {};
@@ -2825,7 +2825,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     ? actor.superMasterSessionId
     : (session.isSuperMaster ? session.sessionId : '');
   isSuperMasterWorkOrder = Boolean(dispatchedBySuperMasterSessionId || session.isSuperMaster);
-  if (isSuperMasterWorkOrder && verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL && !deliveryContract) {
+  if (isSuperMasterWorkOrder && verificationStrategy === VERIFICATION_STRATEGIES.LEGACY_DUAL && !deliveryContract && verification.verificationFallbackReason !== 'host_ops_order') {
     await recordUnifiedPremergeDegradation(store, {
       verificationStrategy,
       isSuperMasterWorkOrder,
@@ -4802,7 +4802,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     const execSessionId = `exec_${crypto.randomUUID().slice(0, 12)}`;
     const turnId = `t_wo_${workOrderId}_${chosenHostId}`.slice(0, 80);
     const verification = smOrder ? explainVerificationStrategy({
-      isSuperMasterWorkOrder: true, taskType, executionMode: execMode, targetHosts: [chosen.host],
+      isSuperMasterWorkOrder: true, taskType, title: wo.title, prompt: wo.prompt, executionMode: execMode, targetHosts: [chosen.host],
       deliveryContract: wo.configSnapshot?.deliveryContract,
       projectRepo: targetRepo?.repo,
       parallelVerification: (checked?.policy || await loadSuperMasterPolicy(store, member)).parallelVerification !== false,

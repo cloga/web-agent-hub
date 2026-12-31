@@ -141,7 +141,7 @@ function repository(order) {
 const TITLE_CJK_RE = /[\u3400-\u9fff]/u;
 const TITLE_WORD_RE = /[a-z]{3,}/gi;
 const TITLE_NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
-const TITLE_PREFIX_ONE_RE = /^\[(自治改派|故障改派|超时续跑|接力合入|Host Ops|派单|重试|续跑)\]\s*/i;
+const TITLE_PREFIX_ONE_RE = /^\[(自治改派|故障改派|超时续跑|接力合入|Host Ops|Readonly Audit|派单|重试|续跑)\]\s*/i;
 
 function parseWorkOrderTitlePrefixes(value) {
   let rest = String(value || '').trim();

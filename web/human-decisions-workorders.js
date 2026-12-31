@@ -265,6 +265,25 @@
     return typeof url === 'string' && /^https:\/\/[^\s]+$/i.test(url.trim());
   }
 
+  function humanizeBriefText(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    if (/hub_unified_premerge|pr_ready/i.test(text) && /(?:禁止修改|运维|宿主机|Host\s+Ops|只读)/i.test(text)) {
+      return '该运维/只读任务无需修改代码或提 PR，但旧工单误套用了代码 PR 验收门禁，直接关闭即可。';
+    }
+    return text.replace(/\bhub_unified_premerge\b/g, 'PR 合前审校门禁').replace(/\bpr_ready\b/g, 'PR 交付凭证');
+  }
+
+  function shouldPreferCloseAction(decision) {
+    if (!decision || decision.category === 'l3_merge') return false;
+    if (Number.isSafeInteger(Number(decision.relatedMergedPr?.prNumber)) && Number(decision.relatedMergedPr.prNumber) > 0) return true;
+    const tags = Array.isArray(decision.titleTags) ? decision.titleTags : [];
+    const isNonCode = tags.some((t) => /^(?:Host Ops|Readonly Audit)$/i.test(String(t || '')))
+      || /^\[(?:Host Ops|Readonly Audit)\]/i.test(String(decision.title || ''));
+    const reason = `${decision.decisionBrief?.whyNeedYou || ''} ${(decision.evidenceLines || []).join(' ')}`;
+    return isNonCode && /hub_unified_premerge|pr_ready|未被持久化|未落盘|内存缓冲|物理.{0,8}(?:离线|不可达)|证据缺口/i.test(reason);
+  }
+
   function renderWorkOrderCardBody(decision, { makeNode, isSubmitting }) {
     const nodes = [];
     const merged = decision?.relatedMergedPr;
@@ -298,8 +317,8 @@
       if (brief.whatHappened && String(brief.whatHappened).trim() !== String(decision.summary || '').trim()) {
         box.appendChild(makeNode('p', 'hd-brief-outcome', String(brief.whatHappened)));
       }
-      addLine('卡在哪里：', brief.whyNeedYou);
-      addLine('需要你做什么：', brief.whatToDo);
+      addLine('卡在哪里：', humanizeBriefText(brief.whyNeedYou));
+      addLine('需要你做什么：', humanizeBriefText(brief.whatToDo));
       if (box.childNodes.length > 0) nodes.push(box);
     }
 
@@ -389,6 +408,7 @@
     const alreadyRechecked = recheckedVersions.has(verKey);
     const alreadyContinued = continuedVersions.has(verKey);
     const showContinue = target.canContinue !== undefined ? Boolean(target.canContinue) : Boolean(target.canChatRetry);
+    const preferClose = shouldPreferCloseAction(decision) && Boolean(target.canResolve) && !draft?.open;
 
     if (target.canRecheck) {
       actions.appendChild(ctx.createBtn({
@@ -402,7 +422,7 @@
       if (showContinue) {
         actions.appendChild(ctx.createBtn({
           text: alreadyContinued ? '已提交继续（后台推进中）' : '一键继续',
-          className: 'hd-btn hd-btn-primary',
+          className: preferClose ? 'hd-btn' : 'hd-btn hd-btn-primary',
           disabled: isSubmitting || alreadyContinued,
           attrs: { 'data-action': 'wo-continue' },
           onClick: () => submitWorkOrderContinue(decision, ctx),
@@ -411,7 +431,7 @@
       if (target.canChatRetry) {
         actions.appendChild(ctx.createBtn({
           text: kind === 'timeout_retry' ? '去聊天重派/拆单' : '去聊天重检续跑',
-          className: showContinue ? 'hd-btn' : 'hd-btn hd-btn-primary',
+          className: (showContinue || preferClose) ? 'hd-btn' : 'hd-btn hd-btn-primary',
           disabled: isSubmitting,
           attrs: { 'data-action': 'wo-chat-retry' },
           onClick: () => submitWorkOrderChatRetry(decision, ctx, null),
@@ -443,7 +463,7 @@
     } else if (target.canRework && !draft?.open) {
       actions.appendChild(ctx.createBtn({
         text: '写一句方向重做',
-        className: 'hd-btn hd-btn-primary',
+        className: preferClose ? 'hd-btn' : 'hd-btn hd-btn-primary',
         disabled: isSubmitting,
         attrs: { 'data-action': 'wo-write-direction' },
         onClick: () => {
@@ -499,10 +519,12 @@
     }
 
     if (target.canResolve) {
-      const resolveLabel = kind === 'auth_or_credential' ? '暂不配置，忽略' : '忽略并关闭';
+      const resolveLabel = preferClose
+        ? (decision?.relatedMergedPr?.prNumber ? '确认已完结并关闭' : '确认结论并关闭')
+        : (kind === 'auth_or_credential' ? '暂不配置，忽略' : '忽略并关闭');
       actions.appendChild(ctx.createBtn({
         text: resolveLabel,
-        className: 'hd-btn hd-btn-ghost',
+        className: preferClose ? 'hd-btn hd-btn-primary' : 'hd-btn hd-btn-ghost',
         disabled: isSubmitting,
         attrs: { 'data-action': 'wo-resolve' },
         onClick: () => resolveWorkOrderDecision(decision, 'resolve', { note: '' }, ctx),

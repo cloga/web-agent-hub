@@ -8,6 +8,7 @@ const { canMemberAccessSession } = require('./auth');
 const { canAccessContinuation } = require('./workOrderContinuation');
 const { requiresRepoWrite } = require('./workOrderDequeueRouting');
 const { requiredToolchainTaints } = require('./clusterModel');
+const { isUnfulfillableReadonlyGap } = require('./workOrderOpsClassification');
 
 const TIMEOUT_SUGGESTION = '自动超时续跑额度已用尽。任务体量可能过大，建议拆成 2 个独立 PR，先核查残留 worktree 与已交付证据，再处理剩余缺口。';
 const reference = (order) => ({ roomId: order.roomId, workOrderId: order.workOrderId });
@@ -87,6 +88,9 @@ async function recoverTimedOutWorkOrder({ store, workOrder, ownerSession, member
     || workOrder.pendingHumanApproval || workOrder.pendingApproval || workOrder.humanResolvedAt
     || workOrder.humanApprovedAt || (workOrder.humanDecisions || []).some((decision) => decision.status === 'pending')
     || active(workOrder)) return { handled: false };
+  if (!isWriteTask && leadTriageSessionId && isUnfulfillableReadonlyGap(workOrder)) {
+    return { handled: false, reason: 'readonly_unfulfillable_evidence_gap' };
+  }
   if (workOrder.supersededBy) return { handled: true, workOrder };
   const root = await loadBoundedPivotRoot(store, workOrder);
   const source = reference(workOrder);
