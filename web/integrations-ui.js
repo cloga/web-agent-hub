@@ -284,47 +284,55 @@
         return;
       }
 
-      const [shStatus, neStatus, musicStatus] = await Promise.all([
-        sendConnectorRpc('smart_home_status', {}, signal),
-        sendConnectorRpc('netease_status', {}, signal),
-        sendConnectorRpc('music_control', { action: 'status' }, signal),
-        bilibiliCtrl ? bilibiliCtrl.refresh(signal) : Promise.resolve(),
-        musicAssistantCtrl ? musicAssistantCtrl.refresh(signal) : Promise.resolve(),
+      const eagerSmartHome = state.smartHome.configured && state.smartHome.enabled;
+      const applyListRes = (listRes) => {
+        if (!signal?.aborted && listRes?.ok && Array.isArray(listRes.devices)) {
+          state.smartHome.devices = listRes.devices;
+          render();
+        }
+      };
+      const shListTask = eagerSmartHome
+        ? sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 60 }, signal).then((r) => { applyListRes(r); return r; })
+        : null;
+      const shStatusTask = sendConnectorRpc('smart_home_status', {}, signal).then(async (shStatus) => {
+        if (signal?.aborted) return shStatus;
+        if (shStatus.ok) {
+          state.smartHome.configured = Boolean(shStatus.configured);
+          state.smartHome.enabled = Boolean(shStatus.enabled);
+          if (!state.smartHome.configured || !state.smartHome.enabled) {
+            state.smartHome.devices = [];
+          } else if (!shListTask) {
+            applyListRes(await sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 60 }, signal));
+          }
+          render();
+        }
+        return shStatus;
+      });
+      const neStatusTask = sendConnectorRpc('netease_status', {}, signal).then((neStatus) => {
+        if (!signal?.aborted && neStatus.ok && isPlainObject(neStatus.auth)) { applyNeteaseAuth(neStatus.auth); render(); }
+        return neStatus;
+      });
+      const musicStatusTask = sendConnectorRpc('music_control', { action: 'status' }, signal).then((musicStatus) => {
+        if (!signal?.aborted && musicStatus.ok) {
+          state.music.state = String(musicStatus.state || 'idle');
+          state.music.track = extractTrackName(musicStatus.track);
+          if (isPlainObject(musicStatus.netease)) applyNeteaseAuth(musicStatus.netease);
+          applyYtdlpStatus(musicStatus.ytdlp);
+          render();
+        }
+        return musicStatus;
+      });
+
+      const [shStatus, neStatus] = await Promise.all([
+        shStatusTask,
+        neStatusTask,
+        musicStatusTask,
+        shListTask || Promise.resolve(),
+        bilibiliCtrl ? bilibiliCtrl.refresh(signal).then(() => { if (!signal?.aborted) render(); }) : Promise.resolve(),
+        musicAssistantCtrl ? musicAssistantCtrl.refresh(signal).then(() => { if (!signal?.aborted) render(); }) : Promise.resolve(),
       ]);
       if (signal?.aborted) return;
-
-      if (shStatus.unsupported && neStatus.unsupported) {
-        state.rpcUnsupported = true;
-        state.loading = false;
-        render();
-        return;
-      }
-
-      if (shStatus.ok) {
-        state.smartHome.configured = Boolean(shStatus.configured);
-        state.smartHome.enabled = Boolean(shStatus.enabled);
-        if (state.smartHome.configured && state.smartHome.enabled) {
-          const listRes = await sendConnectorRpc('smart_home_list', { includeSensors: false, limit: 60 }, signal);
-          if (signal?.aborted) return;
-          if (listRes.ok && Array.isArray(listRes.devices)) {
-            state.smartHome.devices = listRes.devices;
-          }
-        } else {
-          state.smartHome.devices = [];
-        }
-      }
-
-      if (neStatus.ok && isPlainObject(neStatus.auth)) {
-        applyNeteaseAuth(neStatus.auth);
-      }
-
-      if (musicStatus.ok) {
-        state.music.state = String(musicStatus.state || 'idle');
-        state.music.track = extractTrackName(musicStatus.track);
-        if (isPlainObject(musicStatus.netease)) applyNeteaseAuth(musicStatus.netease);
-        applyYtdlpStatus(musicStatus.ytdlp);
-      }
-
+      if (shStatus.unsupported && neStatus.unsupported) state.rpcUnsupported = true;
       updateSidebarDot();
       state.loading = false;
       render();

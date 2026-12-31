@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -68,6 +68,35 @@ test('workspace free space uses available blocks and preserves percent and GiB t
     { diskFreePct: null, diskFreeGb: null });
 });
 
+test('orphan probe reports zero for readable workspaces with no Git checkouts', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wah-orphan-empty-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  assert.equal(await countOrphanWorktrees({ workspaces: [root] }), 0);
+  await mkdir(path.join(root, 'not-a-repo', 'nested'), { recursive: true });
+  assert.equal(await countOrphanWorktrees({ roots: [root] }), 0);
+});
+
+test('orphan probe keeps invalid paths, read errors and Git errors distinct from zero', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wah-orphan-unavailable-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const invalid = path.join(root, 'file');
+  await writeFile(invalid, '');
+  assert.equal(await countOrphanWorktrees({ roots: [invalid], workspaces: [path.join(root, 'missing')] }), null);
+  if (process.getuid?.() > 0) {
+    const unreadable = path.join(root, 'unreadable');
+    await mkdir(unreadable);
+    await chmod(unreadable, 0o000);
+    try {
+      await assert.rejects(countOrphanWorktrees({ roots: [unreadable] }), { code: 'EACCES' });
+    } finally {
+      await chmod(unreadable, 0o700);
+    }
+  }
+  await mkdir(path.join(root, '.git'));
+  assert.equal(await countOrphanWorktrees({ roots: [root], git: resolveGitExecutable() }), null);
+  await assert.rejects(countOrphanWorktrees({ roots: [root], git: path.join(root, 'missing-git') }), { code: 'ENOENT' });
+});
+
 test('orphan probe counts only Git-prunable entries within its bounded worktree roots', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'wah-orphan-probe-'));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -112,10 +141,12 @@ test('machine grouping is stable across concurrent starts and isolated by instal
 for (const fallback of ['workspace', 'home']) {
   test(`host telemetry publishes disk load from ${fallback} when the first workspace is missing`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'wah-telemetry-worker-'));
+    const warnings = [];
     const telemetry = createHostTelemetry({
       hubUrl: 'https://hub.example', seedFile: path.join(root, 'machine.seed'),
       workspaces: [path.join(root, 'deleted', 'worktree'), path.join(root, fallback === 'workspace' ? 'existing' : 'missing')],
-      workspaceBase: path.join(root, 'uncreated'), home: path.join(root, 'home'), logger: console,
+      workspaceBase: path.join(root, 'uncreated'), home: path.join(root, 'home'),
+      logger: { warn: (line) => warnings.push(line) },
     });
     try {
       await mkdir(path.join(root, fallback === 'workspace' ? 'existing' : 'home'));
@@ -134,6 +165,13 @@ for (const fallback of ['workspace', 'home']) {
       assert.ok(result.loadSummary.diskFreePct >= 0 && result.loadSummary.diskFreePct <= 100);
       assert.ok(Number.isFinite(result.loadSummary.diskFreeGb));
       assert.ok(!JSON.stringify(result).includes(root));
+      if (fallback === 'workspace') {
+        assert.equal(result.loadSummary.orphanWorktreesCount, 0);
+        assert.deepEqual(warnings, []);
+      } else {
+        assert.equal(result.loadSummary.orphanWorktreesCount, null);
+        assert.match(warnings.join('\n'), /Some host load measurements are unavailable/);
+      }
     } finally {
       await telemetry.stop();
       await rm(root, { force: true, recursive: true });
