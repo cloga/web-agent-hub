@@ -153,15 +153,10 @@ export function createWeatherLocation({
     const hasLon = env.STACKCHAN_LOCATION_LON !== undefined && env.STACKCHAN_LOCATION_LON !== '';
     let coords = hasLat || hasLon ? coordinates(env.STACKCHAN_LOCATION_LAT, env.STACKCHAN_LOCATION_LON) : null;
     if ((hasLat || hasLon) && !coords) return failure('INVALID_HOME_LOCATION', '家庭位置配置需要有效的纬度和经度');
-    if (configuredCity && !coords) {
-      const resolved = await geocode(configuredCity);
-      return resolved.ok ? { ...resolved, city: configuredCity, isHome: true, source: 'environment', config } : resolved;
-    }
     coords ||= coordinates(config?.latitude, config?.longitude);
-    if (!coords) return failure('HOME_LOCATION_UNAVAILABLE', '请配置家庭城市或启用 Home Assistant 家庭位置');
     return {
       ok: true, coords, config, isHome: true,
-      city: configuredCity || nearestCity(coords) || '所在城市',
+      city: configuredCity || nearestCity(coords),
       country: cleanText(config?.country), source: hasLat || hasLon || configuredCity ? 'environment' : 'home_assistant',
     };
   }
@@ -252,10 +247,22 @@ export function createWeatherLocation({
     const resolved = await resolveLocation(cleanCity);
     if (!resolved.ok) return resolved;
     const local = resolved.isHome ? await localWeather(resolved.config) : null;
-    const remote = !local || local.forecast.length < days ? await openMeteo(resolved.coords, days) : null;
-    if (remote && !remote.ok) return remote;
+    let remote = null;
+    if (!local || local.forecast.length < days) {
+      if (!resolved.coords) {
+        if (!resolved.city) return failure('HOME_LOCATION_UNAVAILABLE', '请配置家庭城市或启用 Home Assistant 家庭位置');
+        const fallback = await geocode(resolved.city);
+        if (!fallback.ok) return fallback;
+        resolved.coords = fallback.coords;
+        resolved.region = fallback.region;
+        resolved.country ||= fallback.country;
+      }
+      remote = await openMeteo(resolved.coords, days);
+      if (!remote.ok) return remote;
+    }
+    const cityLabel = resolved.city || '所在城市';
     const location = {
-      city: resolved.city, label: resolved.city,
+      city: cityLabel, label: cityLabel,
       ...(resolved.region ? { region: resolved.region } : {}), ...(resolved.country ? { country: resolved.country } : {}),
       source: resolved.source, isHome: resolved.isHome,
     };

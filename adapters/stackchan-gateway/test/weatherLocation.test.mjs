@@ -33,22 +33,27 @@ function remoteData(days = 5, code = 0) {
     },
   };
 }
-function setup({ state = STATE, forecast = FORECAST, config = CONFIG, forecastFails = false, noEntities = false, remote = remoteData(), env = {} } = {}) {
+function setup({
+  state = STATE, forecast = FORECAST, config = CONFIG, configFails = false, forecastFails = false,
+  noEntities = false, remote = remoteData(), env = {}, geocodingError = null,
+  geocoding = { results: [{ name: '北京', admin1: '北京市', country: '中国', latitude: LAT, longitude: LON }] },
+} = {}) {
   const calls = [], logs = [];
   const fetchImpl = async (rawUrl, init) => {
     const url = new URL(rawUrl);
     calls.push({ url, init });
     if (url.hostname === '127.0.0.1') {
-      if (url.pathname === '/api/config') return json(config);
+      if (url.pathname === '/api/config') return configFails ? json({}, false) : json(config);
       if (url.pathname === '/api/states') return json(noEntities ? [] : [state]);
       if (url.pathname === `/api/states/${ENTITY_ID}`) return json(state);
       if (url.pathname === '/api/services/weather/get_forecasts') {
         return forecastFails ? json({ message: `failed ${LAT} ${LON}` }, false) : json({ service_response: { [ENTITY_ID]: { forecast } } });
       }
     }
-    if (url.hostname === 'geocoding-api.open-meteo.com') return json({
-      results: [{ name: '北京', admin1: '北京市', country: '中国', latitude: LAT, longitude: LON }],
-    });
+    if (url.hostname === 'geocoding-api.open-meteo.com') {
+      if (geocodingError) throw geocodingError;
+      return json(geocoding);
+    }
     if (url.hostname === 'api.open-meteo.com') return json(remote);
     throw new Error(`Unexpected test request: ${rawUrl}`);
   };
@@ -80,6 +85,117 @@ test('home weather prefers HA, normalizes 20°F to -6.7°C and mph to km/h, and 
   assert.deepEqual(JSON.parse(posted.init.body), { entity_id: ENTITY_ID, type: 'daily' });
   assertPrivate(result);
   assertPrivate(logs);
+});
+
+test('home city label never makes complete HA weather depend on external geocoding', async () => {
+  for (const geocodingOptions of [
+    {}, { geocodingError: new Error(`unreachable ${LAT} ${LON}`) },
+    { geocodingError: new DOMException('timeout', 'TimeoutError') }, { geocoding: { results: [] } },
+  ]) {
+    const { service, calls, logs } = setup({ env: { STACKCHAN_LOCATION_CITY: '北京' }, ...geocodingOptions });
+    const result = await service.weatherGet();
+    assert.equal(result.ok, true);
+    assert.equal(result.source, 'home_assistant');
+    assert.equal(result.location.city, '北京');
+    assert.equal(result.location.source, 'environment');
+    assert.equal(result.current.temperatureC, -6.7);
+    assert.equal(result.forecast.length, 3);
+    assert.equal(calls.some(({ url }) => url.protocol === 'https:'), false);
+    const callCount = calls.length;
+    await service.weatherGet();
+    assert.equal(calls.length, callCount);
+    assertPrivate(result);
+    assertPrivate(logs);
+  }
+});
+
+test('complete local HA weather needs neither coordinates nor a working config or geocoder', async () => {
+  for (const configOptions of [{ config: { country: 'CN' } }, { configFails: true }]) {
+    for (const env of [{ STACKCHAN_LOCATION_CITY: '北京' }, {}]) {
+      const { service, calls, logs } = setup({ ...configOptions, env, geocodingError: new Error(`offline ${LAT} ${LON}`) });
+      const result = await service.weatherGet();
+      assert.equal(result.ok, true);
+      assert.equal(result.source, 'home_assistant');
+      assert.equal(result.location.city, env.STACKCHAN_LOCATION_CITY || '所在城市');
+      assert.equal(result.current.temperatureC, -6.7);
+      assert.equal(result.forecast.length, 3);
+      assert.equal(calls.some(({ url }) => url.protocol === 'https:'), false);
+      assertPrivate(result);
+      assertPrivate(logs);
+    }
+  }
+});
+
+test('home forecast fallback reuses coarse HA or env coordinates without geocoding the city label', async () => {
+  for (const weatherOptions of [{ forecast: FORECAST.slice(0, 1) }, { forecastFails: true }, { noEntities: true }]) {
+    for (const coordinateEnv of [{}, { STACKCHAN_LOCATION_LAT: '31.234567', STACKCHAN_LOCATION_LON: '121.512345' }]) {
+      const { service, calls, logs } = setup({
+        ...weatherOptions, env: { STACKCHAN_LOCATION_CITY: '北京', ...coordinateEnv },
+        geocodingError: new Error(`unreachable ${LAT} ${LON}`),
+      });
+      const result = await service.weatherGet();
+      assert.equal(result.ok, true);
+      assert.equal(result.source, weatherOptions.noEntities ? 'open_meteo' : 'home_assistant+open_meteo');
+      assert.equal(result.location.city, '北京');
+      assert.equal(result.forecast.length, 3);
+      if (!weatherOptions.noEntities) assert.equal(result.current.temperatureC, -6.7);
+      const external = calls.filter(({ url }) => url.protocol === 'https:');
+      assert.equal(external.length, 1);
+      assert.equal(external[0].url.hostname, 'api.open-meteo.com');
+      assert.equal(external[0].url.searchParams.get('latitude'), coordinateEnv.STACKCHAN_LOCATION_LAT ? '31.2' : '39.9');
+      assert.equal(external[0].url.searchParams.get('longitude'), coordinateEnv.STACKCHAN_LOCATION_LON ? '121.5' : '116.4');
+      assert.doesNotMatch(external[0].url.href, /39\.912345|116\.412345|31\.234567|121\.512345/);
+      assertPrivate(result);
+      assertPrivate(logs);
+    }
+  }
+});
+
+test('home city geocoding is deferred until local weather needs remote forecasts and coordinates are missing', async () => {
+  const { service, calls, logs } = setup({
+    config: {}, forecast: FORECAST.slice(0, 1), env: { STACKCHAN_LOCATION_CITY: '北京' },
+  });
+  const result = await service.weatherGet();
+  assert.equal(result.ok, true);
+  assert.equal(result.source, 'home_assistant+open_meteo');
+  assert.equal(result.current.temperatureC, -6.7);
+  assert.deepEqual(calls.map(({ url }) => url.pathname), [
+    '/api/config', '/api/states', `/api/states/${ENTITY_ID}`,
+    '/api/services/weather/get_forecasts', '/v1/search', '/v1/forecast',
+  ]);
+  const external = calls.filter(({ url }) => url.protocol === 'https:');
+  assert.equal(external[0].url.searchParams.get('name'), '北京');
+  assert.equal(external[1].url.searchParams.get('latitude'), '39.9');
+  assert.equal(external[1].url.searchParams.get('longitude'), '116.4');
+  assertPrivate(result);
+  assertPrivate(logs);
+});
+
+test('necessary geocoding failures remain explicit and uncached but cannot block a shorter complete HA forecast', async () => {
+  for (const [options, code] of [
+    [{ geocodingError: new Error(`unreachable ${LAT} ${LON}`) }, 'GEOCODING_UNAVAILABLE'],
+    [{ geocodingError: new DOMException('timeout', 'TimeoutError') }, 'GEOCODING_UNAVAILABLE'],
+    [{ geocoding: { results: [] } }, 'CITY_NOT_FOUND'],
+  ]) {
+    const { service, calls, logs } = setup({
+      config: {}, forecast: FORECAST.slice(0, 1), env: { STACKCHAN_LOCATION_CITY: '北京' }, ...options,
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await service.weatherGet();
+      assert.equal(result.ok, false);
+      assert.equal(result.code, code);
+      assertPrivate(result);
+    }
+    assert.equal(calls.filter(({ url }) => url.hostname === 'geocoding-api.open-meteo.com').length, 2);
+    assert.equal(calls.some(({ url }) => url.hostname === 'api.open-meteo.com'), false);
+    const callCount = calls.length;
+    const local = await service.weatherGet({ days: 1 });
+    assert.equal(local.ok, true);
+    assert.equal(local.source, 'home_assistant');
+    assert.equal(local.current.temperatureC, -6.7);
+    assert.equal(calls.slice(callCount).some(({ url }) => url.protocol === 'https:'), false);
+    assertPrivate(logs);
+  }
 });
 
 test('weather smart_home_list preserves raw unit and Celsius, not climate targetTemperature', async () => {
