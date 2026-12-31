@@ -1,0 +1,101 @@
+import { materializeAttachments } from '../attachments.mjs';
+import { readToolImageFiles } from '../tool-image-files.mjs';
+import { collectToolPhotoAttachments } from './tool-attachments.mjs';
+
+async function analyzePhoto(bridge, result, { workspaceDir, question, signal }) {
+  try {
+    const images = await readToolImageFiles(result, workspaceDir);
+    if (!images.length) throw new Error('没有可用于视觉分析的本地图片。');
+    const image = images.at(-1);
+    const response = await bridge._hubApiRequest('POST', '/api/capabilities/vision/analyze', {
+      imageBase64: image.data.toString('base64'), mimeType: image.mediaType,
+      prompt: question || '请简要描述摄像头画面中的内容，不要猜测看不到的细节。',
+      responseFormat: 'text', maxTokens: 384, featureTag: 'device_take_photo',
+    }, { timeoutMs: 12_000, signal });
+    if (!response?.ok || response.data?.ok !== true || !response.data.text?.trim()) {
+      throw new Error(response?.data?.code === 'VISION_NOT_CONFIGURED'
+        ? '视觉理解模型尚未配置，请在「设置 → 云能力密钥」配置 vision_model。'
+        : response?.error || response?.data?.error || '云端视觉分析未返回有效内容。');
+    }
+    return { ...result, visualSummary: {
+      text: response.data.text, question, frameIndex: images.length - 1,
+      provider: response.data.provider || '', model: response.data.model || '',
+    }, hint: '请根据 visualSummary 回答；这是最新一帧的云端视觉描述，不要声称直接看到了图片。' };
+  } catch (err) {
+    const error = String(err?.message || err);
+    bridge.logger?.warn?.(`[device_take_photo] vision fallback failed: ${error}`);
+    return { ...result, visionFallbackError: error,
+      hint: `拍照成功，但当前模型无法直接看图，视觉降级不可用：${error} 请勿猜测画面内容。` };
+  }
+}
+
+export function buildDevicePhotoTool({
+  bridge, sessionId, turnId, memberId, workspaceDir, signal, onToolAttachments,
+  photoWaitTimeoutMs, photoPollIntervalMs, notify, dispatchDeviceCommand, waitForDeviceCommandResult,
+}) {
+  return {
+    name: 'device_take_photo',
+    description: 'Capture 1–3 camera frames on demand. Answer directly if inline images are present; otherwise inspect localPath with read_image (DSH) or view (Copilot). Text-only routes can use visualSummary from the Hub Vision Broker. Never guess unseen image content.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        deviceId: { type: 'string', description: 'Optional target deviceId; defaults to the device bound to this session.' },
+        question: { type: 'string', maxLength: 1000, description: 'Visual question forwarded to capture and any cloud vision fallback.' },
+        maxFrames: { type: 'integer', minimum: 1, maximum: 3, default: 1 },
+        sourceMode: { type: 'string', enum: ['auto', 'single', 'stream_sample'], default: 'auto' },
+        analyzeIfNeeded: { type: 'boolean', default: true, description: 'Allow bounded cloud vision fallback when native image input is unavailable. Set false to avoid cloud analysis.' },
+      },
+    },
+    async execute({ deviceId = '', question = '', maxFrames = 1, sourceMode = 'auto', analyzeIfNeeded = true } = {}, execution = {}) {
+      if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > 3
+        || !['auto', 'single', 'stream_sample'].includes(sourceMode) || typeof analyzeIfNeeded !== 'boolean'
+        || typeof question !== 'string' || question.length > 1000) {
+        return { ok: false, code: 'INVALID_PHOTO_PARAMETERS', error: 'maxFrames must be 1..3, sourceMode auto/single/stream_sample, analyzeIfNeeded boolean, and question at most 1000 characters.' };
+      }
+      notify('触发外设摄像头按需拍照并等待画面回传…');
+      const dispatched = await dispatchDeviceCommand(bridge, {
+        sessionId, deviceId, action: 'capture_photo',
+        payload: { sessionId, uploadToHub: true, maxFrames, sourceMode,
+          ...(question ? { question: question.slice(0, 120) } : {}) },
+      });
+      if (!dispatched.ok || !dispatched.commandId) return dispatched;
+      if (!dispatched.deviceOnline) return { ...dispatched, ok: false, error: 'Target camera device is currently offline.' };
+      const waited = await waitForDeviceCommandResult(bridge, {
+        sessionId, deviceId: dispatched.deviceId, commandId: dispatched.commandId,
+        timeoutMs: photoWaitTimeoutMs, pollIntervalMs: photoPollIntervalMs, signal,
+      });
+      if (!waited.ok) return { ok: false, deviceId: dispatched.deviceId,
+        commandId: dispatched.commandId, status: waited.status, error: waited.error };
+      const cmdRes = waited.result || {};
+      const attachments = collectToolPhotoAttachments([], cmdRes.attachments, memberId).slice(0, maxFrames);
+      if (cmdRes.ok === false || cmdRes.frameCount === 0 || !attachments.length) {
+        return { ok: false, deviceId: dispatched.deviceId, commandId: dispatched.commandId,
+          frameCount: 0, error: cmdRes.error || 'Camera did not return an authorized image attachment.' };
+      }
+      if (cmdRes.turnPosted !== true && cmdRes.turn?.ok !== true) onToolAttachments?.(attachments);
+      let staged = [];
+      if (workspaceDir && bridge.hubUrl && bridge.hostToken) {
+        try {
+          staged = await materializeAttachments({
+            attachments, hubUrl: bridge.hubUrl, authHeaders: { 'X-Hub-Host-Token': bridge.hostToken },
+            workspaceDir, turnId: turnId || `photo_${Date.now()}`,
+            ...(typeof bridge.fetchImpl === 'function' ? { fetchImpl: bridge.fetchImpl } : {}),
+            logger: bridge.logger || console,
+          });
+        } catch (err) {
+          bridge.logger?.warn?.(`[device_take_photo] local staging failed: ${err?.message || err}`);
+        }
+      }
+      const localPaths = staged.map((s) => s.localPath).filter(Boolean);
+      let result = { ok: true, deviceId: dispatched.deviceId, commandId: dispatched.commandId,
+        frameCount: attachments.length, attachments,
+        ...(localPaths.length ? { localPath: localPaths[0], localPaths } : {}),
+        hint: '若收到内联图片，请直接看图回答；否则用 read_image（DSH）或 view（Copilot）检查 localPath，或依据 visualSummary 回答。' };
+      if (typeof execution.prepareImageOutput === 'function') result = await execution.prepareImageOutput(result);
+      if (analyzeIfNeeded && (execution.imageInputSupported === false || result.imageOutputError)) {
+        result = await analyzePhoto(bridge, result, { workspaceDir, question, signal });
+      }
+      return result;
+    },
+  };
+}

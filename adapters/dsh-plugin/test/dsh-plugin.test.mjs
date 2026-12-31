@@ -1425,7 +1425,7 @@ test('DSH: missing scoped filtering fails closed before sending a restricted pro
 
 test('DSH 0.3.0+: readonly and no_tools modes work with getAll/restrict/guard without presentAs and still fail closed on unsafe local tools', async () => {
   const ctx = createFakeCordisContext();
-  const inherited = ['view', 'glob', 'web_fetch', 'bash', 'edit', 'write_file'];
+  const inherited = ['view', 'read_image', 'glob', 'web_fetch', 'bash', 'edit', 'write_file'];
   const local = new Map();
   let allow;
   let guard;
@@ -1450,6 +1450,7 @@ test('DSH 0.3.0+: readonly and no_tools modes work with getAll/restrict/guard wi
     followup() {
       const visible = scopedTools.getAll(agent).map((spec) => spec.name);
       assert.ok(visible.includes('view'));
+      assert.ok(visible.includes('read_image'));
       assert.ok(visible.includes('glob'));
       assert.ok(visible.includes('web_fetch'));
       assert.ok(!visible.includes('bash'));
@@ -1457,6 +1458,7 @@ test('DSH 0.3.0+: readonly and no_tools modes work with getAll/restrict/guard wi
       assert.ok(!visible.includes('write_file'));
       assert.match(guard({ name: 'bash' }), /Read-only/);
       assert.equal(guard({ name: 'view' }), undefined);
+      assert.equal(guard({ name: 'read_image' }), undefined);
       ctx.emit('agent/assistant-stream', {
         agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'DSH 0.3.0 readonly OK.' } },
       });

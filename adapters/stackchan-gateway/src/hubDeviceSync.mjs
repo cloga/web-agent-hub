@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { normalizePhotoSamplingOptions } from './photoSampling.mjs';
 import { sanitizeRollingUpdateSnapshot } from './supervisorDrain.mjs';
 import { sanitizeUpgradeHealthSnapshot } from './upgradeHealth.mjs';
 import {
@@ -200,7 +201,8 @@ function capturePhotoCoalesceKey(payload) {
   const sessionId = String(p.sessionId || '').trim();
   const uploadToHub = Boolean(p.uploadToHub);
   const hasPrompt = Boolean(p.prompt);
-  return `${deviceId}|${sessionId}|${uploadToHub ? '1' : '0'}|${hasPrompt ? '1' : '0'}`;
+  const { maxFrames, sourceMode } = normalizePhotoSamplingOptions(p);
+  return JSON.stringify([deviceId, sessionId, uploadToHub, hasPrompt, maxFrames, sourceMode]);
 }
 const ALLOWED_BOOT_REASONS = new Set(['cold_start', 'hot_update', 'crash_restart', 'rollback_restart', 'process_restarted']);
 

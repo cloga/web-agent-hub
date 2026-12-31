@@ -4,6 +4,7 @@ import { createWebSocketServer } from './wsServer.mjs';
 import { resolveGatewayLivenessOptions, ROLLING_DRAIN_CLOSE_REASON } from './wsLiveness.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
+import { normalizePhotoSamplingOptions, samplePhotoFrames } from './photoSampling.mjs';
 import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
@@ -199,37 +200,42 @@ export function createStackChanGateway(options = {}) {
   }
 
   async function capturePhoto(args = {}) {
-    const { seconds = 15, maxFrames = maxKeyframesPerTurn, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', timeoutMs = 12_000 } = args;
+    const { seconds = 15, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', signal } = args;
+    const { maxFrames, sourceMode } = normalizePhotoSamplingOptions(args);
+    const timeoutMs = Math.max(200, Math.min(12_000, Number(args.timeoutMs) || 12_000));
     let frames = [], triggeredDeviceCapture = false;
     const targets = selectTargetDevices(deviceId);
     if (targets.length === 0 && typeof options.forwardToDraining === 'function' && !args.__drainForwarded) {
       const fwd = await forwardDraining('/control/photo', args);
       if (fwd) return fwd;
     }
-    if (targets.length > 0 && targets[0].mcpSupported) {
+    frames = await samplePhotoFrames({ visionBuffer, silentCamera, cameraStream, device: targets[0], deviceId, maxFrames, sourceMode, timeoutMs, signal });
+    const sampledStream = frames.length > 0;
+    if (frames.length === 0 && targets.length > 0 && targets[0].mcpSupported && !signal?.aborted) {
       const startedAt = Date.now();
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         triggeredDeviceCapture = hardwareCtrl.requestMcpPhoto(targets[0], question || prompt);
-        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs, deviceId: targets[0].id });
+        if (triggeredDeviceCapture) frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs, deviceId: targets[0].id, signal });
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
       }
     }
-    if (frames.length === 0) frames = visionBuffer.sampleFrames({ seconds, maxFrames });
-    if (frames.length === 0 && targets.length > 0 && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
+    if (frames.length === 0 && !signal?.aborted) frames = visionBuffer.sampleFrames({ seconds, maxFrames, deviceId: targets[0]?.id || deviceId });
+    if (frames.length === 0 && targets.length > 0 && !signal?.aborted && !targets[0].mcpSupported && supportsStackChanFrames(targets[0])) {
       const startedAt = Date.now();
       triggeredDeviceCapture = true;
       targets[0].capturingPhotoCount = (targets[0].capturingPhotoCount || 0) + 1;
       try {
         targets[0].conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.AIMED_TAKE_PHOTO));
-        frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000), deviceId: targets[0].id });
+        frames = await visionBuffer.waitForFrame(startedAt, { seconds, maxFrames, timeoutMs: Math.min(timeoutMs, 3000), deviceId: targets[0].id, signal });
       } finally {
         targets[0].capturingPhotoCount = Math.max(0, (targets[0].capturingPhotoCount || 1) - 1);
       }
     }
     const result = {
-      ok: true, frameCount: frames.length, triggeredDeviceCapture,
+      ok: !signal?.aborted, frameCount: frames.length, triggeredDeviceCapture, sourceMode: sampledStream ? 'stream_sample' : 'single',
+      ...(signal?.aborted ? { error: 'Camera capture aborted.' } : {}),
       frames: frames.map((f, index) => ({ index, ts: f.ts, size: f.size, changeScore: f.changeScore })),
     };
     if (uploadToHub || prompt) {

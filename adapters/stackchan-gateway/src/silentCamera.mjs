@@ -87,7 +87,7 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
         const startedAt = Date.now();
         const [frame] = await visionBuffer.waitForFrame(startedAt, { timeoutMs, deviceId: device.id, signal: captureSignal, transientKey: STREAM_KEY });
         if (captureSignal.aborted) return { reason: 'capture_cancelled' };
-        return frame ? { jpeg: frame.data } : { reason: 'silent_capture_timeout' };
+        return frame ? { jpeg: frame.data, frame } : { reason: 'silent_capture_timeout' };
       },
       release() {
         if (released) return;

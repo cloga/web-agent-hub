@@ -5,6 +5,7 @@ const SAFE_READ_TOOLS = new Set([
   'view',
   'read',
   'read_file',
+  'read_image',
   'glob',
   'grep',
   'list',
@@ -182,7 +183,7 @@ export function toolPolicyPrompt({ executionMode, localEditPolicy, allowReadonly
     return 'No-tools game isolation: no tools, skills, agents, shell commands, or file access are available. Answer directly.';
   }
   if (!isRestrictedToolMode({ executionMode, localEditPolicy })) return '';
-  const base = 'Read-only local tool boundary: use view/read/grep/glob/list/search/web_fetch/web_search'
+  const base = 'Read-only local tool boundary: use view/read/read_image/grep/glob/list/search/web_fetch/web_search'
     + (allowReadonlyDiagnostics ? ', inspect_host_readonly (allowlisted zero-shell host diagnostics), ' : ' ')
     + 'or read-only MCP tools. '
     + 'Do not execute shell commands, edit files, run code, or delegate to unrestricted local agents. '

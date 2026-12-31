@@ -133,7 +133,7 @@ export function createVisionRingBuffer({
     };
   };
 
-  const sampleFrames = ({ seconds = 15, maxFrames: limit = 4 } = {}) => {
+  const sampleFrames = ({ seconds = 15, maxFrames: limit = 4, deviceId = '' } = {}) => {
     const currentTs = now();
     prune(currentTs);
 
@@ -142,7 +142,8 @@ export function createVisionRingBuffer({
     }
 
     const cutoff = currentTs - seconds * 1000;
-    const eligible = frames.filter((f) => f.ts >= cutoff && f.ts <= currentTs);
+    const eligible = frames.filter((f) => f.ts >= cutoff && f.ts <= currentTs
+      && (!deviceId || f.meta.deviceId === deviceId));
     if (eligible.length === 0) {
       return [];
     }
@@ -202,7 +203,7 @@ export function createVisionRingBuffer({
   };
 
   const waitForFrame = (sinceTs, { seconds = 15, maxFrames: limit = 4, timeoutMs = 12_000, deviceId = '', signal = null, transientKey = '' } = {}) => {
-    const check = () => transientKey ? [] : sampleFrames({ seconds, maxFrames: limit }).filter((f) => f.ts >= sinceTs);
+    const check = () => transientKey ? [] : sampleFrames({ seconds, maxFrames: limit, deviceId }).filter((f) => f.ts >= sinceTs);
     if (signal?.aborted) return Promise.resolve([]);
     const immediate = check();
     if (immediate.length > 0) return Promise.resolve(immediate);

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SHELL_META_RE = /[;&|`$><\\!\n\r]/;
@@ -229,4 +230,16 @@ export async function captureSingleFrame({
     size: buffer.length,
     capturedAt: new Date().toISOString(),
   };
+}
+
+export async function captureFrames({ maxFrames = 1, ...options } = {}, {
+  captureFrame = captureSingleFrame, delay = sleep,
+} = {}) {
+  const count = Math.max(1, Math.min(3, Math.floor(Number(maxFrames) || 1)));
+  const frames = [];
+  for (let index = 0; index < count; index += 1) {
+    if (index > 0) await delay(500);
+    frames.push(await captureFrame(options));
+  }
+  return frames;
 }

@@ -145,7 +145,7 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
   assert.equal(hubSchemaTurn.record.toolCalls, 3);
   assert.equal(hubSchemaTurn.record.agentTtftMs, 290);
 
-  const gw = createStackChanGateway({ lanPresenceProbe: false, e2eTelemetry: store, controlToken: 'ctrl-tok' });
+  const gw = createStackChanGateway({ port: 0, lanPresenceProbe: false, e2eTelemetry: store, controlToken: 'ctrl-tok' });
   const addr = await gw.start();
   try {
     const res = await fetch(`http://127.0.0.1:${addr.port}/control/telemetry/e2e?limit=1`, {

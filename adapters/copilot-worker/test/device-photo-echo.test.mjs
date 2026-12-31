@@ -43,7 +43,7 @@ async function runPhotoTurn(t, {
         for (let i = 0; i < receipts.length; i += 1) {
           const lifecycle = { id: `photo_${i}`, name: tool.name };
           opts.onTool(tool.name, { ...lifecycle, phase: 'start' });
-          assert.equal((await tool.execute({ deviceId })).ok, true);
+          assert.equal((await tool.execute({ deviceId, maxFrames: 3 })).ok, true);
           opts.onTool(tool.name, { ...lifecycle, phase: 'finish', status: 'completed' });
         }
         return { text: '', attachments: explicit };
@@ -54,7 +54,7 @@ async function runPhotoTurn(t, {
   const hubApiRequest = bridge._hubApiRequest.bind(bridge);
   bridge._hubApiRequest = async (method, url, body, opts) => {
     if (method === 'POST' && url === `/api/devices/${deviceId}/command`) {
-      assert.deepEqual(body, { sessionId: 's_current', action: 'capture_photo', payload: { sessionId: 's_current', uploadToHub: true } });
+      assert.deepEqual(body, { sessionId: 's_current', action: 'capture_photo', payload: { sessionId: 's_current', uploadToHub: true, maxFrames: 3, sourceMode: 'auto' } });
       captures += 1;
       return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: `cmd_${captures}` } } };
     }
@@ -121,7 +121,7 @@ test('tool output rejects unauthorized/malformed and non-image references, dedup
   assert.deepEqual(done.attachments.map(({ attachmentId }) => attachmentId), ['first', 'second', 'third', 'fourth']);
   assert.equal(done.attachments[1].mime, 'image/jpeg');
   assert.equal(Object.hasOwn(done.attachments[1], 'size'), false);
-  assert.deepEqual(downloaded, ['first', 'second', 'first', 'third', 'fourth', 'fifth'].map((id) => `/api/attachments/owner/${id}`));
+  assert.deepEqual(downloaded, ['first', 'second', 'first', 'third', 'fourth'].map((id) => `/api/attachments/owner/${id}`));
 
   const explicit = [
     photo('first', { url: '/api/attachments/owner/explicit-first' }),

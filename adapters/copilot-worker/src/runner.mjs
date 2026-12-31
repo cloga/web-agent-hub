@@ -2289,9 +2289,22 @@ export function createCopilotRunner({
         return (modifiedResult || additionalContext) ? { ...(modifiedResult ? { modifiedResult } : {}), ...(additionalContext ? { additionalContext } : {}) } : undefined;
       };
       const turnBindings = {
-        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, (args) => {
+        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, async (args) => {
           ctx.signal?.throwIfAborted();
           ctx.onToolInvocation?.();
+          if (spec.name === 'device_take_photo') {
+            let imageInputSupported;
+            if (typeof client.listModels === 'function' && model && model !== 'auto') {
+              try {
+                const models = await withBoundedTimeout(client.listModels(), 3000, 'Image capability lookup timed out');
+                const exact = models.find((info) => info.id === model);
+                if (typeof exact?.capabilities?.supports?.vision === 'boolean') imageInputSupported = exact.capabilities.supports.vision;
+              } catch (err) {
+                logger.warn(`[copilot-worker] image capability lookup failed: ${err?.message || err}`);
+              }
+            }
+            return spec.execute(args, { imageInputSupported });
+          }
           return spec.execute(args);
         }])),
         onUserInputRequest: hasUserInputHandler ? async (request) => {
