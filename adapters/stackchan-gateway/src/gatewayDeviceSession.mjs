@@ -427,6 +427,7 @@ export function createGatewayDeviceSession({
 
   function abortDeviceTurn(device, { setIdle = true, reason, onsetAt = null } = {}) {
     device.musicListenPending = false;
+    physicalInteraction.interrupt(device);
     clearPendingFoodChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort } = device;
@@ -550,6 +551,7 @@ export function createGatewayDeviceSession({
       device.musicListenPending = false;
       const poseRearm = continuous && consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && sameMode) return;
+      physicalInteraction.interrupt(device);
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
@@ -654,6 +656,7 @@ export function createGatewayDeviceSession({
     }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
+      interruptPhysicalFeedback: () => physicalInteraction.interrupt(device),
       onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
       onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
       onMusicListenReady: () => {

@@ -9,6 +9,7 @@ import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createDeviceRebootHardware, DEVICE_REBOOT_TOOL } from './deviceReboot.mjs';
 import { cancelPhotoPose, notePhotoPosePlaybackStop, prepareQueuedPhotoPosePlayback } from './photoPose.mjs';
+import { startPhysicalFeedback } from './physicalInteraction.mjs';
 export { formatUnhandledMcpError };
 
 const LED_STATES = Object.freeze({
@@ -498,9 +499,8 @@ export async function speakToDevice(
   const coalesced = hasPreAudio ? [] : coalesceSpokenSentences(sentences);
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
-  const markPerformancePlayback = prepareQueuedPhotoPosePlayback(device, signal);
-  const sendTts = (state, text) => !physicalFeedback ? device.conn.sendJson(buildTtsState(state, text))
-    : (state === 'start' || state === 'stop') && device.conn.sendJson({ ...buildTtsState(state), physical_feedback: true });
+  const markPerformancePlayback = physicalFeedback ? null : prepareQueuedPhotoPosePlayback(device, signal);
+  const sendTts = (state, text) => !physicalFeedback && device.conn.sendJson(buildTtsState(state, text));
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
     const body = String(chunk || '').trim();
@@ -524,9 +524,9 @@ export async function speakToDevice(
   markPerformancePlayback?.(myEpoch);
   const isAborted = () => Boolean(signal?.aborted) || Number(device?.audioEpoch || 0) !== myEpoch;
   const spokenEmotion = emotion && emotion !== 'neutral' ? emotion : 'happy';
-  // Send tts:start FIRST so firmware enters Speaking + ResetDecoder() before LVGL lock contention.
-  device.onReplyPlayback?.(true);
-  sendTts('start');
+  const endPhysicalFeedback = physicalFeedback ? startPhysicalFeedback(device, myEpoch, signal) : null;
+  // Send tts:start before touching LVGL so firmware can prepare its decoder.
+  if (!physicalFeedback) { device.onReplyPlayback?.(true); sendTts('start'); }
   const startDelay = createSubtitleDelay(ttsStartSubtitleDelayMs, signal);
   const startDelayPromise = startDelay.promise;
   try {
@@ -783,9 +783,9 @@ export async function speakToDevice(
         }
       }
     }
-    startDelay.cancel();
+    endPhysicalFeedback?.(isAborted()); startDelay.cancel();
     signal?.removeEventListener?.('abort', onSignalAbort);
-    if (device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
+    if (!physicalFeedback && device.audioEpoch === myEpoch) device.onReplyPlayback?.(false);
   }
   return {
     spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, firstSubtitleAt, ttsErrors,

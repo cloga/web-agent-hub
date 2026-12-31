@@ -52,35 +52,61 @@ void Servo::update_angle_anim_target(int angle)
     if (_physical_hold) return;`],
     ]),
     patch(xiaozhi('application.h'), [
-      ['#define _APPLICATION_H_', '#define _APPLICATION_H_\n#include <atomic>'],
+      ['#define _APPLICATION_H_', '#define _APPLICATION_H_\n#include <mutex>'],
       ['    void SendMcpMessage(const std::string& payload);', '    void SendMcpMessage(const std::string& payload);\n'
         + '    void SendStackChanDeviceEvent(const char* event);'],
       ['    std::unique_ptr<Protocol> protocol_;', '    std::unique_ptr<Protocol> protocol_;\n'
-        + '    std::atomic<bool> physical_feedback_{false};'],
+        + '    std::mutex physical_feedback_mutex_;\n    bool physical_feedback_ = false;\n'
+        + '    void ClearPhysicalFeedbackLocked(bool interrupt);\n    void StopPhysicalFeedback();'],
     ]),
     patch(xiaozhi('application.cc'), [
+      ['bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }',
+        `bool Application::SetDeviceState(DeviceState state) {
+    std::lock_guard<std::mutex> lock(physical_feedback_mutex_);
+    if (!state_machine_.TransitionTo(state)) return false;
+    if (state != kDeviceStateIdle) ClearPhysicalFeedbackLocked(true);
+    return true;
+}
+
+void Application::ClearPhysicalFeedbackLocked(bool interrupt) {
+    if (!physical_feedback_) return;
+    physical_feedback_ = false;
+    if (interrupt) audio_service_.ResetDecoder();
+}
+
+void Application::StopPhysicalFeedback() {
+    std::lock_guard<std::mutex> lock(physical_feedback_mutex_);
+    ClearPhysicalFeedbackLocked(true);
+}`],
       ['        const bool speaking = GetDeviceState() == kDeviceStateSpeaking;',
-        '        const bool physical = physical_feedback_.load();\n'
-        + '        const bool speaking = GetDeviceState() == (physical ? kDeviceStateIdle : kDeviceStateSpeaking);'],
+        `        bool speaking;
+        {
+            std::lock_guard<std::mutex> lock(physical_feedback_mutex_);
+            const auto device_state = GetDeviceState();
+            if (device_state == kDeviceStateIdle && physical_feedback_) {
+                audio_service_.PushPacketToDecodeQueue(std::move(packet), false);
+                return;
+            }
+            speaking = device_state == kDeviceStateSpeaking;
+        }`],
       ['    protocol_->OnAudioChannelClosed([this, &board]() {',
-        '    protocol_->OnAudioChannelClosed([this, &board]() {\n        physical_feedback_.store(false);'],
+        '    protocol_->OnAudioChannelClosed([this, &board]() {\n        StopPhysicalFeedback();'],
       ['            if (strcmp(state->valuestring, "start") == 0) {',
-        `            if (cJSON_IsTrue(cJSON_GetObjectItem(root, "physical_feedback"))) {
-                if (strcmp(state->valuestring, "start") == 0) {
-                    Schedule([this]() {
-                        if (GetDeviceState() == kDeviceStateIdle) audio_service_.ResetDecoder();
-                        physical_feedback_.store(true);
-                    });
-                } else if (strcmp(state->valuestring, "stop") == 0) {
-                    Schedule([this]() { physical_feedback_.store(false); });
+        `            const bool start = strcmp(state->valuestring, "start") == 0;
+            const bool stop = strcmp(state->valuestring, "stop") == 0;
+            if (cJSON_IsTrue(cJSON_GetObjectItem(root, "physical_feedback"))) {
+                // Apply the envelope in WebSocket order, before its binary packets.
+                std::lock_guard<std::mutex> lock(physical_feedback_mutex_);
+                if (start && GetDeviceState() == kDeviceStateIdle && !physical_feedback_) {
+                    audio_service_.ResetDecoder();
+                    physical_feedback_ = true;
+                } else if (stop) {
+                    ClearPhysicalFeedbackLocked(cJSON_IsTrue(cJSON_GetObjectItem(root, "interrupt")));
                 }
                 return;
             }
+            if (start || stop) StopPhysicalFeedback();
             if (strcmp(state->valuestring, "start") == 0) {`],
-      ['                Schedule([this]() {\n                    aborted_ = false;\n                    SetDeviceState(kDeviceStateSpeaking);',
-        '                Schedule([this]() {\n                    physical_feedback_.store(false);\n'
-        + '                    aborted_ = false;\n                    SetDeviceState(kDeviceStateSpeaking);'],
-      ['        audio_service_.ObserveReplyPacket(*packet, speaking);', '        if (!physical) audio_service_.ObserveReplyPacket(*packet, speaking);'],
       ['void Application::SendMcpMessage(const std::string& payload) {', `void Application::SendStackChanDeviceEvent(const char* event) {
     Schedule([this, event = std::string(event)]() {
         if (protocol_) protocol_->SendStackChanDeviceEvent(event);

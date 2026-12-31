@@ -1,9 +1,28 @@
+import { buildTtsState } from './protocol.mjs';
+
 const FEEDBACK = new Map([
   ['screen_poke', { cooldown: 5000, emotion: 'poke_angry', text: '哼！轻一点嘛，别弹我！' }],
   ['fall_tipped', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，我倒啦！帮我扶起来好吗？' }],
   ['fall_recovered', { cooldown: 3000, emotion: 'neutral', text: '谢谢你扶我起来，我好啦！' }],
   ['hard_shake', { cooldown: 6000, emotion: 'fall_cry', text: '呜呜，晃得我头晕啦，轻一点哦！' }],
 ]);
+
+export function startPhysicalFeedback(device, epoch, signal) {
+  device.conn.sendJson({ ...buildTtsState('start'), physical_feedback: true });
+  let stopped = false;
+  const stop = (interrupt = false) => {
+    if (stopped) return;
+    stopped = true;
+    signal?.removeEventListener('abort', onAbort);
+    if (device.audioEpoch === epoch && device.conn.readyState === 'open') {
+      device.conn.sendJson({ ...buildTtsState('stop'), physical_feedback: true, ...(interrupt ? { interrupt } : {}) });
+    }
+  };
+  const onAbort = () => stop(true);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  return stop;
+}
 
 export function createPhysicalInteraction({ speakToDevice, isBusy, stage, now = Date.now, logger = console }) {
   const devices = new Map();
@@ -44,12 +63,16 @@ export function createPhysicalInteraction({ speakToDevice, isBusy, stage, now = 
     return true;
   }
 
-  function disconnect(device) {
+  function interrupt(device) {
     const state = devices.get(device.id);
-    if (state?.device !== device) return;
-    state.pending?.abort();
+    if (state?.device === device) state.pending?.abort();
+  }
+
+  function disconnect(device) {
+    if (devices.get(device.id)?.device !== device) return;
+    interrupt(device);
     devices.delete(device.id);
   }
 
-  return { handle, disconnect };
+  return { handle, interrupt, disconnect };
 }

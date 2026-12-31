@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { buildGatewayBundle } from '../scripts/build-release.mjs';
 import { packOpusPacketsToOgg } from '../src/audioCodec.mjs';
@@ -24,8 +24,10 @@ test('device events are allowlisted and carry no caller-supplied speech or ident
 
 test('physical feedback plays without sending conversation, avatar or on-device subtitle updates', async () => {
   const frames = [];
+  const replyPlayback = [];
   const packet = Buffer.from([0x78, 0xaa]);
-  const device = { audioFormat: 'opus', audioFrameDurationMs: 20, usesStackChanFrames: false, conn: {
+  const device = { onReplyPlayback: (started) => replyPlayback.push(started),
+    audioFormat: 'opus', audioFrameDurationMs: 20, usesStackChanFrames: false, conn: {
     readyState: 'open', sendJson: (msg) => frames.push(msg), sendBinary: (data) => frames.push(data),
   } };
   await speakToDevice(device, '哼！别弹我！', {
@@ -37,6 +39,7 @@ test('physical feedback plays without sending conversation, avatar or on-device 
     packet,
     { type: 'tts', state: 'stop', physical_feedback: true },
   ]);
+  assert.deepEqual(replyPlayback, [], 'physical feedback must not suppress normal listen:start');
 });
 
 test('all four responses are distinct, with independent cooldowns per event and connected device', async () => {
@@ -101,14 +104,12 @@ test('busy, no-longer-current and stale queued feedback cannot claim the speaker
   assert.equal(starts[2].claim(), false, 'expired packet did not produce delayed speech');
 });
 
-test('the device WebSocket advertises and routes physical events only after hello and outside dictation', { timeout: 5000 }, async (t) => {
-  const utterances = [];
+async function openPhysicalGateway(t, synthesize) {
   const gateway = createStackChanGateway({
     env: {}, host: '127.0.0.1', port: 0, defaultSessionId: 'physical',
     streamingAsr: false, lanPresenceProbe: false, onnxVoiceprint: false, thinkingCue: false,
     asrTelemetryFile: 'off', sessionStateFile: '', downlinkPacing: false,
-    speechProvider: { configured: true, getProvider: () => 'azure', getTtsProvider: () => 'azure',
-      async synthesize(text) { utterances.push(text); return { audio: null }; } },
+    speechProvider: { configured: true, getProvider: () => 'azure', getTtsProvider: () => 'azure', synthesize },
     logger: { info() {}, warn() {}, error() {} },
   });
   const address = await gateway.start();
@@ -118,16 +119,27 @@ test('the device WebSocket advertises and routes physical events only after hell
   await once(ws, 'open');
   const received = new Map();
   const waiters = new Map();
+  const frames = [];
   ws.addEventListener('message', ({ data }) => {
-    if (typeof data !== 'string') return;
+    if (typeof data !== 'string') { frames.push(data); return; }
     const frame = JSON.parse(data);
-    const key = frame.physical_feedback ? `physical:${frame.state}` : frame.type;
+    frames.push(frame);
+    const key = frame.type === 'tts' ? `${frame.physical_feedback ? 'physical' : 'tts'}:${frame.state}` : frame.type;
     received.set(key, frame);
     waiters.get(key)?.(frame);
   });
   const waitFor = (key) => received.has(key) ? Promise.resolve(received.get(key))
     : new Promise((resolve) => waiters.set(key, resolve));
   const send = (payload) => ws.send(JSON.stringify(payload));
+  return { gateway, frames, waitFor, send };
+}
+
+test('the device WebSocket advertises and routes physical events only after hello and outside dictation', { timeout: 5000 }, async (t) => {
+  const utterances = [];
+  const { waitFor, send } = await openPhysicalGateway(t, async (text) => {
+    utterances.push(text);
+    return { audio: null };
+  });
   send({ type: 'device_event', event: 'screen_poke' });
   send({ type: 'hello', version: 2 });
   assert.equal((await waitFor('hello')).features.stackchan_device_events, true);
@@ -137,6 +149,72 @@ test('the device WebSocket advertises and routes physical events only after hell
   send({ type: 'device_event', event: 'fall_recovered' });
   assert.equal((await waitFor('physical:stop')).physical_feedback, true);
   assert.deepEqual(utterances, ['谢谢你扶我起来，我好啦！']);
+});
+
+for (const mode of ['auto', 'realtime', 'manual', 'abort', 'alert']) {
+  test(`physical feedback yields to ${mode} while its synthesis is still pending`, { timeout: 5000 }, async (t) => {
+    const pending = Promise.withResolvers();
+    const synthStarted = Promise.withResolvers();
+    const packet = Buffer.from([0x78, 0xaa]);
+    const audio = packOpusPacketsToOgg([packet], { frameDurationMs: 20 });
+    t.after(() => pending.resolve({ audio }));
+    const { gateway, frames, waitFor, send } = await openPhysicalGateway(t, (text) => {
+      if (text.startsWith('哼')) { synthStarted.resolve(); return pending.promise; }
+      return Promise.resolve({ audio: null });
+    });
+    send({ type: 'hello', version: 1, audio_params: { frame_duration: 20 } });
+    await waitFor('hello');
+    send({ type: 'device_event', event: 'screen_poke' });
+    await Promise.all([waitFor('physical:start'), synthStarted.promise]);
+
+    if (mode === 'abort') send({ type: 'abort' });
+    else if (mode !== 'alert') send({ type: 'listen', state: 'start', mode });
+    if (mode !== 'alert') {
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline) {
+        const status = gateway.getStatus();
+        if (mode === 'abort' ? status.lastDiagnostics.lastAbortReason === 'device_abort'
+          : status.connectedDevices[0]?.listening && status.connectedDevices[0]?.mode === mode) break;
+        await delay(10);
+      }
+      assert.equal(mode === 'abort' ? gateway.getStatus().lastDiagnostics.lastAbortReason
+        : gateway.getStatus().connectedDevices[0]?.listening, mode === 'abort' ? 'device_abort' : true);
+    }
+
+    let next;
+    if (mode === 'alert') next = gateway.speak({ text: '下一句。', physicalFeedback: true });
+    assert.equal((await waitFor('physical:stop')).interrupt, true);
+    if (!next) {
+      if (mode !== 'abort') send({ type: 'abort' }); // End dialog focus before requesting an alert.
+      next = gateway.speak({ text: '下一句。' });
+    }
+    assert.equal((await next).spokenSentences, 1, 'the next utterance did not wait for cancelled synthesis');
+    await waitFor('tts:stop');
+    assert.ok(frames.some((frame) => frame.type === 'tts' && frame.state === 'start' && !frame.physical_feedback));
+    pending.resolve({ audio });
+    for (let i = 0; i < 3; i++) await setImmediate();
+    assert.equal(frames.filter((frame) => frame.physical_feedback && frame.state === 'stop').length, 1);
+    assert.ok(frames.every((frame) => !(frame instanceof Blob) && !(frame instanceof ArrayBuffer)), 'no late physical packets');
+  });
+}
+
+test('interrupting active physical audio stops once and drops the remaining Opus packets', async () => {
+  const frames = [];
+  const controller = new AbortController();
+  const packet = Buffer.from([0x78, 0xaa]);
+  const device = { audioFormat: 'opus', audioFrameDurationMs: 20, usesStackChanFrames: false, conn: {
+    readyState: 'open', sendJson: (msg) => frames.push(msg),
+    sendBinary: (data) => { frames.push(data); controller.abort(); },
+  } };
+  await speakToDevice(device, '哼！', {
+    audio: packOpusPacketsToOgg([packet, packet, packet], { frameDurationMs: 20 }),
+    signal: controller.signal, physicalFeedback: true, downlinkPacing: false, ttsStartSubtitleDelayMs: 0,
+  });
+  assert.deepEqual(frames, [
+    { type: 'tts', state: 'start', physical_feedback: true },
+    packet,
+    { type: 'tts', state: 'stop', physical_feedback: true, interrupt: true },
+  ]);
 });
 
 test('the gateway build includes the physical event handler', () => {

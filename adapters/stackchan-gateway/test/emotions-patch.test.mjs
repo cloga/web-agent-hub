@@ -589,7 +589,6 @@ test('patchNativeEmotionFiles and patchWerewolfHudFiles compose cleanly in BOTH 
       assert.match(ws, /!stackchan_device_events_\.load\(\) \|\| !IsAudioChannelOpened\(\)/);
       assert.match(ws, /\\\"type\\\":\\\"device_event\\\"/);
       const app = read('xiaozhi-esp32', 'main', 'application.cc');
-      assert.match(app, /GetDeviceState\(\) == \(physical \? kDeviceStateIdle : kDeviceStateSpeaking\)/);
       assert.match(app, /Schedule\(\[this, event = std::string\(event\)\]\(\) \{/);
       const pet = read('main', 'stackchan', 'modifiers', 'head_pet.h');
       assert.match(pet, /_physical_suppressed\(\)[\s\S]*removeDecorator\(_heart_decorator_id\)[\s\S]*return;/);

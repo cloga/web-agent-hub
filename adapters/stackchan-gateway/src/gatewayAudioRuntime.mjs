@@ -47,6 +47,7 @@ export function createGatewayAudioRuntime({
     onPreempt: () => {
       for (const dev of devices.values()) {
         if (!dev.sleepTransition && dev.conn?.readyState === 'open') {
+          dev.interruptPhysicalFeedback?.();
           cancelPhotoPose(dev, { includePending: false, clearEmotion: true });
           dev.conn.sendJson(buildTtsState('stop'));
         }
@@ -287,17 +288,23 @@ export function createGatewayAudioRuntime({
         await device.activeStreamSpeaker.abort?.().catch(() => {});
       }
       device._speakingNow = true;
+      // An interrupted physical cue must not hold the speech queue behind a slow provider.
+      const interruption = opts.physicalFeedback && opts.signal ? Promise.withResolvers() : null;
+      const onInterrupt = () => interruption.resolve({ spokenSentences: 0, sentPackets: 0, ttsErrors: 0 });
+      if (interruption) opts.signal.addEventListener('abort', onInterrupt, { once: true });
       try {
-        const res = await deliverSpeechToDevice(device, text, {
+        const delivery = deliverSpeechToDevice(device, text, {
           ...opts, volume: getVolume(), speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames,
           hardwareCtrl: getHardwareCtrl(), lastDiagnostics, logger,
         });
+        const res = await (interruption ? Promise.race([delivery, interruption.promise]) : delivery);
         if (res?.ttsErrors > 0) telemetry.ttsErrors += res.ttsErrors;
         return res;
       } catch (err) {
         telemetry.ttsErrors += 1;
         throw err;
       } finally {
+        if (interruption) opts.signal.removeEventListener('abort', onInterrupt);
         device._speakingNow = false;
       }
     };
@@ -321,11 +328,14 @@ export function createGatewayAudioRuntime({
       return fwd || { ok: false, error: deviceId ? `Device not connected: ${deviceId}` : 'No connected StackChan devices' };
     }
     const execute = async (effectiveSignal) => {
+      if (useAlertFocus) for (const device of targets) device.interruptPhysicalFeedback?.();
       if (!args.skipStageSubtitle && cleanText) {
         clearStaleWerewolfUi();
         stage.updateSubtitle({ author: 'StackChan', text: cleanText, emotion: args.emotion || 'neutral', session: sessionRouter.getActiveSession() });
       }
-      const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, { ...args, signal: effectiveSignal })));
+      const results = await Promise.all(targets.map((d) => speakToDevice(d, cleanText, {
+        ...args, signal: effectiveSignal, physicalFeedback: false,
+      })));
       return {
         ok: true,
         deviceCount: targets.length,

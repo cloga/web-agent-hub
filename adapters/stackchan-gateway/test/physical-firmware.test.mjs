@@ -5,18 +5,51 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { PHYSICAL_STATE } from '../scripts/firmware-physical-interaction.mjs';
-import { HAL_IMU } from './fixtures/physical-firmware.mjs';
+import { physicalFirmwareTargets } from '../scripts/firmware-physical-wire.mjs';
+import { HAL_IMU, physicalAudioProgram, writePhysicalFirmwareAnchors } from './fixtures/physical-firmware.mjs';
 
 const compiler = process.env.CXX || 'c++';
 const hasCompiler = spawnSync(compiler, ['--version']).status === 0;
+
+function compileAndRun(dir, source) {
+  const input = path.join(dir, 'physical.cpp'), binary = path.join(dir, process.platform === 'win32' ? 'physical.exe' : 'physical');
+  fs.writeFileSync(input, source);
+  const build = spawnSync(compiler, ['-std=c++17', input, '-o', binary], { encoding: 'utf8' });
+  assert.ifError(build.error);
+  assert.equal(build.status, 0, build.stderr);
+  const run = spawnSync(binary, [], { encoding: 'utf8' });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr || run.signal);
+}
+
+test('firmware idle-only feedback owns neither conversation packets nor a future idle state', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-physical-wire-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  writePhysicalFirmwareAnchors(dir);
+  const targets = physicalFirmwareTargets((source, anchor, replacement) => {
+    assert.ok(typeof anchor === 'string' ? source.includes(anchor) : anchor.test(source), String(anchor));
+    return source.replace(anchor, replacement);
+  }, 'TEST_PHYSICAL_WIRE');
+  const patched = (name) => {
+    const target = targets.find(({ file }) => file.at(-1) === name);
+    return target.fn(fs.readFileSync(path.join(dir, ...target.file), 'utf8')).source;
+  };
+  const source = patched('application.cc');
+  assert.match(source, /if \(start && GetDeviceState\(\) == kDeviceStateIdle && !physical_feedback_\) \{\s*audio_service_\.ResetDecoder\(\);\s*physical_feedback_ = true;/);
+  assert.match(source, /if \(state != kDeviceStateIdle\) ClearPhysicalFeedbackLocked\(true\);/);
+  assert.match(source, /OnAudioChannelClosed\(\[this, &board\]\(\) \{\s*StopPhysicalFeedback\(\);/);
+  assert.match(source, /if \(start \|\| stop\) StopPhysicalFeedback\(\);/);
+  assert.match(source, /if \(device_state == kDeviceStateIdle && physical_feedback_\) \{\s*audio_service_\.PushPacketToDecodeQueue\(std::move\(packet\), false\);\s*return;/);
+  assert.match(source, /speaking = device_state == kDeviceStateSpeaking;/);
+  if (process.platform !== 'win32' || hasCompiler) compileAndRun(dir, physicalAudioProgram(patched('application.h'), source));
+});
 
 test('compiled firmware state rejects stale/invalid samples and exercises hysteresis, timeouts and cooldowns', {
   skip: process.platform === 'win32' && !hasCompiler ? 'runs with the host C++ compiler in Linux CI' : false,
 }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-physical-state-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const input = path.join(dir, 'physical.cpp'), binary = path.join(dir, process.platform === 'win32' ? 'physical.exe' : 'physical');
-  fs.writeFileSync(input, `#include <cassert>
+  compileAndRun(dir, `#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -74,10 +107,4 @@ int main()
     assert(!wrap.poke(first + 4999) && wrap.poke(first + 5000));
 }
 `);
-  const build = spawnSync(compiler, ['-std=c++17', input, '-o', binary], { encoding: 'utf8' });
-  assert.ifError(build.error);
-  assert.equal(build.status, 0, build.stderr);
-  const run = spawnSync(binary, [], { encoding: 'utf8' });
-  assert.ifError(run.error);
-  assert.equal(run.status, 0, run.stderr || run.signal);
 });
