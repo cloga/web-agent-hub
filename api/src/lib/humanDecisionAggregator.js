@@ -27,10 +27,18 @@ const {
   buildWorkOrderEvidenceLines,
   resolveRelatedMergedPr,
 } = require('./humanDecisionEvidence');
-const { canAccessWorkOrder, workOrderTargetIds } = require('./workOrderVisibility');
+const {
+  canAccessWorkOrder,
+  canMemberAccessSessionRecord,
+  humanLedgerContainsOrder,
+  isVisibleWorkOrderOwner,
+  resolveHumanWorkOrderLedger,
+  workOrderTargetIds,
+} = require('./workOrderVisibility');
 
-const MAX_WO_CONTAINERS = 30;
-const WO_PER_CONTAINER_LIMIT = 60;
+const LEDGER_LOAD_ATTEMPTS = 3;
+const LEDGER_FALLBACK_BATCH_SIZE = 8;
+const LEDGER_FALLBACK_TIMEOUT_MS = 20_000;
 const INTERNAL_SESSION_ROLES = new Set([VERIFIER_ROLE, LEAD_TRIAGE_ROLE, ROUTED_FOLLOWUP_ROLE]);
 const NON_L3_POLICY_BOUNDARIES = new Set(['cost_or_cloud_resource', 'product_or_safety_policy']);
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -584,6 +592,55 @@ function projectSessionPendingDecision(session, nowIso, member = null) {
   };
 }
 
+async function resolveLedgerOwners(store, member, allSessions, nodeMap) {
+  const hasProjectStore = typeof store.getProject === 'function';
+  const resolved = await Promise.all(allSessions.map(async (s) => {
+    if (!s || s.hidden || INTERNAL_SESSION_ROLES.has(s.sessionRole)) return null;
+    if (s.sessionRole === PROJECT_COORDINATOR_ROLE) {
+      if (hasProjectStore) return resolveHumanWorkOrderLedger(store, member, s, nodeMap);
+      return canMemberAccessSessionRecord(member, s, nodeMap)
+        ? { session: s, project: null, mockProject: true }
+        : null;
+    }
+    return isVisibleWorkOrderOwner(member, s, nodeMap) ? { session: s, project: null } : null;
+  }));
+  return resolved.filter(Boolean);
+}
+
+async function loadLedgerWorkOrderLists(store, owners, signal) {
+  if (!owners.length) return [];
+  if (typeof store.getWorkOrderLedgerSources === 'function') {
+    const roomIds = owners.map(({ session }) => session.sessionId);
+    for (let attempt = 0; attempt < LEDGER_LOAD_ATTEMPTS; attempt += 1) {
+      try {
+        const source = await store.getWorkOrderLedgerSources(roomIds);
+        const lists = await source?.load?.();
+        if (Array.isArray(lists) && lists.length === owners.length) return lists;
+      } catch {
+        break;
+      }
+    }
+  }
+  if (typeof store.listWorkOrders !== 'function') return null;
+  const out = [];
+  try {
+    for (let i = 0; i < owners.length; i += LEDGER_FALLBACK_BATCH_SIZE) {
+      const batch = owners.slice(i, i + LEDGER_FALLBACK_BATCH_SIZE);
+      const lists = await Promise.all(batch.map(({ session }) => (
+        store.listWorkOrders(session.sessionId, 200, {
+          includeAll: true,
+          projection: 'summary',
+          ...(signal ? { abortSignal: signal } : {}),
+        })
+      )));
+      out.push(...lists);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Aggregate live pending decisions from accessible WorkOrders and Sessions so the
  * global Decision Inbox reflects real actionable items beyond standalone request_human_decision calls.
@@ -591,13 +648,15 @@ function projectSessionPendingDecision(session, nowIso, member = null) {
 async function collectDerivedPendingDecisions(store, member, { now = Date.now(), abortSignal = null } = {}) {
   if (!store || !member || typeof store.listSessionsForMember !== 'function') return [];
   const nowIso = new Date(now).toISOString();
-  const signal = abortSignal || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(8_000) : undefined);
+  const includeAllForMember = member.role === 'owner';
+  const signal = abortSignal
+    || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(LEDGER_FALLBACK_TIMEOUT_MS) : undefined);
 
   let allSessions = [];
   let nodeMap = new Map();
   try {
     const [sessionsRes, maps] = await Promise.all([
-      store.listSessionsForMember(member.memberId, false, signal ? { abortSignal: signal } : undefined),
+      store.listSessionsForMember(member.memberId, includeAllForMember, signal ? { abortSignal: signal } : undefined),
       typeof loadNodeAndHostMaps === 'function' ? loadNodeAndHostMaps(store) : { nodeMap: new Map() },
     ]);
     allSessions = Array.isArray(sessionsRes) ? sessionsRes : [];
@@ -606,70 +665,75 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
     return [];
   }
 
-  const baseAccessible = allSessions.filter((s) => (
+  const isOwnSession = (s) => (includeAllForMember ? (!s.memberId || s.memberId === member.memberId) : (!s.isSuperMaster || s.memberId === member.memberId));
+  const ownBaseAccessible = allSessions.filter((s) => (
     s
     && !s.hidden
     && !INTERNAL_SESSION_ROLES.has(s.sessionRole)
-    && (!s.isSuperMaster || s.memberId === member.memberId || member.role === 'owner')
+    && isOwnSession(s)
     && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
   ));
-  const accessible = baseAccessible.filter((s) => !s.archivedAt);
+  const ownAccessible = ownBaseAccessible.filter((s) => !s.archivedAt);
 
   const derived = [];
-  for (const s of accessible) {
+  for (const s of ownAccessible) {
     const sessItem = projectSessionPendingDecision(s, nowIso, member);
     if (sessItem) derived.push(sessItem);
   }
 
-  if (typeof store.listWorkOrders === 'function') {
-    const hasLiveSuperMaster = accessible.some((s) => s.isSuperMaster && isWritableCoordinatorSession(s));
-    const liveProjectIds = new Set(
-      accessible
-        .filter((s) => s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && isWritableCoordinatorSession(s))
-        .map((s) => s.projectId),
-    );
-    const isReadableRolledOverPhase = (s) => Boolean(
-      s.archivedAt
-      && (s.nextSessionId || s.rolloverTargetId)
-      && ((s.isSuperMaster && hasLiveSuperMaster)
-        || (s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && liveProjectIds.has(s.projectId))),
-    );
-    const containers = baseAccessible
-      .filter((s) => (
-        (!s.archivedAt && (s.kind === 'room' || s.isSuperMaster || s.sessionRole === PROJECT_COORDINATOR_ROLE))
-        || isReadableRolledOverPhase(s)
-      ))
-      .sort((a, b) => Number(Boolean(a.archivedAt)) - Number(Boolean(b.archivedAt))
-        || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-      .slice(0, MAX_WO_CONTAINERS);
+  if (typeof store.listWorkOrders === 'function' || typeof store.getWorkOrderLedgerSources === 'function') {
+    const allLedgerOwners = await resolveLedgerOwners(store, member, allSessions, nodeMap);
+    const lists = await loadLedgerWorkOrderLists(store, allLedgerOwners, signal);
+    if (Array.isArray(lists) && lists.length === allLedgerOwners.length) {
+      const hasLiveSuperMaster = ownAccessible.some((s) => s.isSuperMaster && isWritableCoordinatorSession(s));
+      const liveProjectIds = new Set(
+        ownAccessible
+          .filter((s) => s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && isWritableCoordinatorSession(s))
+          .map((s) => s.projectId),
+      );
+      const isReadableRolledOverPhase = (s) => Boolean(
+        s.archivedAt
+        && (s.nextSessionId || s.rolloverTargetId)
+        && ((s.isSuperMaster && hasLiveSuperMaster)
+          || (s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && liveProjectIds.has(s.projectId))),
+      );
+      const surfaceableSessionIds = new Set(
+        allLedgerOwners
+          .map(({ session }) => session)
+          .filter((s) => (
+            isOwnSession(s)
+            && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
+            && (!s.archivedAt || isReadableRolledOverPhase(s))
+          ))
+          .map((s) => s.sessionId),
+      );
 
-    const visibleRecords = [];
-    for (let i = 0; i < containers.length; i += 6) {
-      const batch = containers.slice(i, i + 6);
-      const lists = await Promise.all(batch.map((parent) => (
-        store.listWorkOrders(parent.sessionId, WO_PER_CONTAINER_LIMIT, {
-          includeAll: true,
-          projection: 'summary',
-          ...(signal ? { abortSignal: signal } : {}),
-        }).catch(() => [])
-      )));
-      for (let j = 0; j < lists.length; j += 1) {
-        const parent = batch[j];
-        for (const wo of (Array.isArray(lists[j]) ? lists[j] : [])) {
+      const visibleRecords = [];
+      const seenKeys = new Set();
+      for (let i = 0; i < allLedgerOwners.length; i += 1) {
+        const owner = allLedgerOwners[i];
+        const parent = owner.session;
+        for (const wo of (Array.isArray(lists[i]) ? lists[i] : [])) {
+          if (!wo?.workOrderId) continue;
+          const dedupKey = `${parent.sessionId}/${wo.workOrderId}`;
+          if (seenKeys.has(dedupKey)) continue;
+          if (!owner.mockProject && !humanLedgerContainsOrder(owner, wo)) continue;
           if (!canSeeWorkOrder(member, wo, nodeMap)) continue;
+          seenKeys.add(dedupKey);
           visibleRecords.push({ parent, order: normalizeContextualOrder(parent, wo) });
         }
       }
-    }
 
-    if (visibleRecords.length > 0) {
-      const projected = createWorkOrderInboxProjector(
-        visibleRecords.map((entry) => entry.order),
-        { includeBrief: false },
-      ).projectAll(now);
-      const mergedByIssue = buildMergedIssueIndex(projected, extractPrMeta);
-      for (let i = 0; i < visibleRecords.length; i += 1) {
-        derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, accessible, mergedByIssue));
+      if (visibleRecords.length > 0) {
+        const projected = createWorkOrderInboxProjector(
+          visibleRecords.map((entry) => entry.order),
+          { includeBrief: false },
+        ).projectAll(now);
+        const mergedByIssue = buildMergedIssueIndex(projected, extractPrMeta);
+        for (let i = 0; i < visibleRecords.length; i += 1) {
+          if (!surfaceableSessionIds.has(visibleRecords[i].parent.sessionId)) continue;
+          derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, ownAccessible, mergedByIssue));
+        }
       }
     }
   }

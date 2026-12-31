@@ -92,6 +92,13 @@
         if (data?.continuation?.required === true) {
           getDraft(decisionId).continuation = { note: trimmedNote };
         }
+        if (action === 'resolve' && res?.status === 409 && data?.code === 'DECISION_NOT_REQUIRED') {
+          drafts.delete(decisionId);
+          ctx.setFeedback('warning', '该工单已无需拍板（可能已被后续工单替代或已完结），已刷新列表');
+          if (data?.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder);
+          await ctx.refresh({ silent: true });
+          return null;
+        }
         const fallbackErr = isL3 ? '提交 L3 工单决策失败，请稍后重试' : '提交工单决策失败，请稍后重试';
         ctx.setFeedback('error', (data && data.error) || fallbackErr);
         if (data?.workOrder) ctx.onWorkOrderUpdated?.(data.workOrder);
