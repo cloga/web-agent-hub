@@ -18,8 +18,12 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.deepEqual(args, [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'v4l2', '-video_size', '1280x720', '-i', '/dev/video0',
-      '-vf', 'select=gte(n\\,8)', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+      '-vf', 'select=gte(n\\,8)', '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
     ]);
+
+    const mjpegArgs = buildFfmpegCaptureArgs({ source: '/dev/video0', platform: 'linux', resolution: '1280x720', inputFormat: 'mjpeg' });
+    assert.deepEqual(mjpegArgs.slice(3, 9), ['-f', 'v4l2', '-input_format', 'mjpeg', '-video_size', '1280x720']);
+    assert.throws(() => buildFfmpegCaptureArgs({ platform: 'linux', inputFormat: 'bad format' }), /Invalid inputFormat/i);
 
     const defaultArgs = buildFfmpegCaptureArgs({ platform: 'linux' });
     assert.equal(defaultArgs[defaultArgs.indexOf('-i') + 1], '/dev/video0');
@@ -41,7 +45,7 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.deepEqual(args, [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'dshow', '-video_size', '1920x1080', '-i', 'video=Integrated Camera',
-      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
     ]);
   });
 
@@ -50,7 +54,7 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.deepEqual(args, [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'avfoundation', '-framerate', '30', '-video_size', '1280x720', '-i', '0',
-      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
     ]);
   });
 
@@ -59,7 +63,7 @@ describe('buildFfmpegCaptureArgs', () => {
     assert.deepEqual(args, [
       '-hide_banner', '-loglevel', 'error',
       '-rtsp_transport', 'tcp', '-i', 'rtsp://camera.local:554/stream1',
-      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
     ]);
 
     const tlsArgs = buildFfmpegCaptureArgs({ source: 'rtsps://camera.local:322/live', rtspTransport: 'udp' });
@@ -93,6 +97,7 @@ describe('captureSingleFrame', () => {
     });
 
     assert.equal(seenCall.bin, 'ffmpeg');
+    assert.equal(seenCall.args[seenCall.args.indexOf('-input_format') + 1], 'mjpeg');
     assert.equal(seenCall.args[seenCall.args.indexOf('-vf') + 1], 'select=gte(n\\,3)');
     assert.equal(seenCall.opts.encoding, 'buffer');
     assert.equal(seenCall.opts.maxBuffer, 8 * 1024 * 1024);
@@ -100,6 +105,27 @@ describe('captureSingleFrame', () => {
     assert.equal(result.size, VALID_JPEG.length);
     assert.deepEqual(result.buffer, VALID_JPEG);
     assert.ok(Number.isFinite(Date.parse(result.capturedAt)));
+  });
+
+  it('falls back to default V4L2 format when MJPEG input fails on Linux', async () => {
+    const calls = [];
+    const result = await captureSingleFrame({
+      source: '/dev/video2',
+      platform: 'linux',
+      resolution: '1280x720',
+      execFileImpl: (_bin, args, _opts, cb) => {
+        calls.push(args);
+        if (args.includes('-input_format')) {
+          cb(new Error('mjpeg unsupported'), Buffer.alloc(0), Buffer.from('Cannot find a proper format'));
+          return;
+        }
+        cb(null, VALID_JPEG, Buffer.alloc(0));
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].includes('-input_format'), true);
+    assert.equal(calls[1].includes('-input_format'), false);
+    assert.deepEqual(result.buffer, VALID_JPEG);
   });
 
   it('rejects non-JPEG and empty buffers', async () => {
