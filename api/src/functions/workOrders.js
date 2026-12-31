@@ -72,6 +72,7 @@ const {
   resolveDerivedRoleReasoningEffort,
 } = require('../lib/superMasterReasoning');
 const { loadGithubReadinessBindings, mergeAgentWithHeartbeat, RECOMMENDED_ADAPTER_VERSIONS } = require('./hosts');
+const { matchHostModel, resolveWorkOrderNodeModel, sanitizeModelId } = require('../lib/modelPolicy');
 const { VERIFIER_ROLE, verifiedPremergePr, resetHumanDecisionState } = require('../lib/superMasterVerifier');
 const { createWorkOrderInboxProjector, hasLiveWork, isFailedHistory, isInternalWorkOrder, normalizeContextualOrder } = require('../lib/workOrderInbox');
 const { isVisibleWorkOrderOwner, canAccessWorkOrder } = require('../lib/workOrderVisibility');
@@ -2134,7 +2135,7 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
         workspaceId: workspaceOverrides[pinnedHostId] || '',
         executionMode,
         taskType,
-        modelOverride: modelOverrides[pinnedHostId] || (typeof body.modelOverride === 'string' ? body.modelOverride.trim() : ''),
+        modelOverride: resolveWorkOrderNodeModel({ hostId: pinnedHostId, modelOverride: body.modelOverride, modelOverrides }),
         reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() : '',
         acceptanceCriteria,
         followup: rawFollowupInput || null,
@@ -2467,15 +2468,12 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
       inferredCommit = String(wsCheck.matchedGit.commit).slice(0, 64);
     }
 
-    const overrideModel = typeof modelOverrides[hid] === 'string'
-      ? modelOverrides[hid].trim().slice(0, 120)
-      : '';
     const nodeSnap = {
       hostId: hid,
       displayName: pInfo.displayName || hid,
       adapterType: pInfo.adapterType || 'dsh',
       machine: pInfo.machine || '',
-      model: overrideModel || pInfo.model || '',
+      model: resolveWorkOrderNodeModel({ hostId: hid, modelOverride: body.modelOverride, modelOverrides, participantModel: pInfo.model }),
       rolePrompt: pInfo.rolePrompt || '',
       workspaceId: wsCheck.workspaceId,
       workspaceTitle: wsCheck.workspaceTitle,
@@ -4827,7 +4825,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
     }
     const preferredAdapter = maps.nodeMap.get(preferredHostId)?.adapterType || maps.hostMap.get(preferredHostId)?.adapterType;
     const keepModel = !rerouted || (preferredAdapter && preferredAdapter === chosen.host.adapterType
-      && Array.isArray(chosen.host.models) && chosen.host.models.some((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim()) === spec.modelOverride));
+      && matchHostModel(chosen.host, spec.modelOverride, { emptyCatalogPolicy: 'fail_closed' }).matched);
 
     await store.createSession({
       sessionId: execSessionId,
@@ -4851,7 +4849,7 @@ async function promoteQueuedBlockedWorkOrder(store, roomId, workOrderId, {
       displayName: chosen.host.displayName || chosenHostId,
       adapterType: chosen.host.adapterType || 'copilot-cli',
       machine: chosen.host.machine || '',
-      model: (keepModel && spec.modelOverride) || '',
+      model: (keepModel && sanitizeModelId(spec.modelOverride, { rejectAuto: true })) || sanitizeModelId(roomSession?.participantConfigs?.[chosenHostId]?.model, { rejectAuto: true }) || '',
       workspaceId: wsId,
       workspaceTitle: wsTitle,
       workspacePath: wsPath,

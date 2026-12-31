@@ -21,6 +21,7 @@ const {
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { maybeSpillA2aReplyBody } = require('../lib/a2aPayload');
+const { extractHostModelIds } = require('../lib/modelPolicy');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
 const {
@@ -1251,9 +1252,7 @@ async function handleSuperMasterDirectory(request) {
       ...(member.role === 'owner' && merged.githubAuth ? { githubAuth: githubDirectorySummary(merged.githubAuth) } : {}),
       workspaces,
       mcpServers: merged.mcpServers || [],
-      models: Array.isArray(merged.models)
-        ? merged.models.slice(0, 20).map((m) => (typeof m === 'string' ? m : (m && (m.id || m.name)) || '')).filter(Boolean)
-        : [],
+      models: extractHostModelIds(merged, { limit: 20 }),
     });
 
     if (Array.isArray(merged.scheduledTasks)) {

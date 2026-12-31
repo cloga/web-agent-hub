@@ -175,6 +175,7 @@ async function handleRelayOnlyQueueCommand({
       prompt,
       ...(inlineAttachments.length > 0 ? { attachments: inlineAttachments } : {}),
       ...(model ? { model } : {}),
+      ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(contextTier ? { contextTier } : {}),

@@ -8,6 +8,7 @@ const { superMasterRunnerPayload, hasUserRecovery, shouldDeferBackgroundWake, is
 const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
 const { queueRoutingBinding } = require('./sessionQueue');
 const { isHostOnline } = require('./hostCapacity');
+const { extractHostModelIds, readSessionConfiguredModel } = require('./modelPolicy');
 const {
   FOLLOWUP_STATUSES,
   TERMINAL_FOLLOWUP_STATUSES,
@@ -54,10 +55,7 @@ function classifyFollowupRiskClass(order, hook) {
 }
 
 function liveEntitledModelsOf(hostRecord) {
-  if (!hostRecord || typeof hostRecord !== 'object') return [];
-  if (hostRecord.modelsSource !== 'live') return [];
-  const list = Array.isArray(hostRecord.models) ? hostRecord.models : [];
-  return [...new Set(list.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean))];
+  return extractHostModelIds(hostRecord, { liveOnly: true });
 }
 
 function findLiveEntitledModel(liveModels, target) {
@@ -84,7 +82,8 @@ function resolveAutoWakeModelRouting({
   const isHighRisk = riskClass === 'high';
   const liveModels = liveEntitledModelsOf(hostRecord);
   const policyLock = String(policy?.lockedAutoWakeModel || '').trim();
-  const lockedModel = String((session?.modelLocked && session?.preferredModel) || policyLock || '').trim();
+  const configuredSessionModel = readSessionConfiguredModel(session);
+  const lockedModel = String((session?.modelLocked && configuredSessionModel.model) || policyLock || '').trim();
   const rerouteFor = (model) => {
     const candidate = candidateHosts.find((host) => host?.hostId && host.hostId !== hostRecord?.hostId
       && host.online === true && isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
@@ -133,7 +132,7 @@ function resolveAutoWakeModelRouting({
     };
   }
 
-  const configured = String(session?.preferredModel || '').trim();
+  const configured = configuredSessionModel.mode === 'pinned' ? configuredSessionModel.model : '';
   const preferences = !isHighRisk ? [preferred]
     : HIGH_RISK_MODEL_PREFERENCES.includes(configured.split('/').pop())
       ? [configured, ...HIGH_RISK_MODEL_PREFERENCES] : HIGH_RISK_MODEL_PREFERENCES;
@@ -423,8 +422,10 @@ async function dispatchBatchBucket({
   const authorizeDispatch = async (expected = claimedOrders, { ignoreTurnId = '' } = {}) => {
     if (expected.length !== claimedOrders.length) return false;
     const resolved = await resolveFollowupOwnerSession(store, claimedOrders[0]);
+    const resolvedModel = readSessionConfiguredModel(resolved);
+    const parentModel = readSessionConfiguredModel(parent);
     if (!resolved || resolved.sessionId !== parent.sessionId || resolved.hostId !== parent.hostId
-      || (resolved.modelLocked && (!parent.modelLocked || resolved.preferredModel !== parent.preferredModel))
+      || (resolved.modelLocked && (!parent.modelLocked || resolvedModel.mode !== parentModel.mode || resolvedModel.model !== parentModel.model))
       || deferBackgroundWakeForHuman(resolved, {
         ignoreTurnId: ignoreTurnId || (destination === parent ? turnId : ''), nowMs, urgent,
       })) return false;

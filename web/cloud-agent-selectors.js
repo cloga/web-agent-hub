@@ -35,7 +35,7 @@
           if (filtered.length) subModes = Array.from(new Set(filtered));
         }
       }
-      if (!id || id === 'auto' || seen.has(id)) continue;
+      if (!id || id.toLowerCase() === 'auto' || seen.has(id)) continue;
       seen.add(id);
       if (!group) {
         const slash = id.indexOf('/');
@@ -197,8 +197,49 @@
     return { selectedModel, validIds, status };
   }
 
+  function extractHostModelIds(host, { includeAvailableModels = false } = {}) {
+    if (!host || typeof host !== 'object') return [];
+    const rawList = includeAvailableModels
+      ? [
+        ...(Array.isArray(host.availableModels) ? host.availableModels : []),
+        ...(Array.isArray(host.models) ? host.models : []),
+      ]
+      : (Array.isArray(host.models) ? host.models : []);
+    const ids = normalizeHostModels(rawList).map((item) => item.id);
+    if (includeAvailableModels) {
+      const def = resolveHostDefaultModel(host);
+      if (def && !ids.includes(def)) ids.unshift(def);
+    }
+    return ids;
+  }
+
+  function resolveHostDefaultModel(host) {
+    const explicit = trimString(host && typeof host === 'object' ? host.defaultModel : '', 160);
+    if (!explicit || explicit.toLowerCase() === 'auto') return '';
+    return explicit;
+  }
+
+  function readSessionModelPreference(session) {
+    const pref = session && typeof session === 'object' ? session.chatPreferences?.model?.value : null;
+    if (pref && typeof pref === 'object') {
+      if (pref.mode === 'automatic') return { mode: 'automatic', id: '' };
+      if (pref.mode === 'pinned') {
+        const id = trimString(pref.id, 160);
+        if (id && id.toLowerCase() !== 'auto') return { mode: 'pinned', id };
+        if (id) return { mode: 'automatic', id: '' };
+      }
+    }
+    const legacy = trimString(session && typeof session === 'object' ? session.preferredModel : '', 160);
+    if (legacy && legacy.toLowerCase() !== 'auto') return { mode: 'pinned', id: legacy };
+    if (legacy) return { mode: 'automatic', id: '' };
+    return { mode: 'unset', id: '' };
+  }
+
   const exported = {
     normalizeHostModels,
+    extractHostModelIds,
+    resolveHostDefaultModel,
+    readSessionModelPreference,
     filterModelsForSubMode,
     partitionHostModels,
     populateSubModeSelect,

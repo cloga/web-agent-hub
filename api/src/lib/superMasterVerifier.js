@@ -7,10 +7,11 @@ const { matchWorkspaceForRepo } = require('./groupChat');
 const { loadSuperMasterMemoryBlock } = require('./superMasterMemory');
 const { sanitizeId, buildEnvelope, EVENT_TYPES, ROLES, PROJECT_COORDINATOR_ROLE, sessionGroup, hostGroup } = require('./protocol');
 const {
-  LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy, resolveSuperMasterEffectiveModel,
+  LOSSLESS_INTERNAL_REFACTOR_POLICY, MAX_VERIFICATION_REJECTIONS, normalizeSuperMasterPolicy,
   resolveReadonlyCapability, loadReadonlyCapabilityFailures, loadBoundedPivotRoot, resolveSuperMasterTurnEffort,
   escapeXmlText,
 } = require('./superMaster');
+const { resolveSessionModel } = require('./modelPolicy');
 const { hasHumanBoundary } = require('./humanBoundaryGate');
 const { LEAD_TRIAGE, MAX_HOST_RESTART_RECOVERIES, isHostRestartInterruption, planLeadTriage, recordLeadTriage, leadTriageFailureKey,
   canAccessLeadTriage, resolveLeadTriageParent } = require('./leadTriage');
@@ -1603,7 +1604,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
   const systemPrompt = buildVerifierSystemPrompt(policy,
     marked.projectId ? '' : await loadSuperMasterMemoryBlock(store, smSession.memberId),
     { verificationStrategy: marked.verificationStrategy || VERIFICATION_STRATEGIES.LEGACY_DUAL, ado });
-  const model = resolveSuperMasterEffectiveModel(smSession.preferredModel || '', chosenHost);
+  const model = resolveSessionModel({ session: smSession, host: chosenHost, validateAgainstHost: true });
   const { reasoningEffortSource } = resolveSuperMasterTurnEffort(policy, { isVerification: true });
   const safePacketJson = JSON.stringify(packet).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const structured = structuredDeliveryEvidence(marked);
@@ -1687,7 +1688,7 @@ async function startIsolatedVerification({ store, roomId, workOrder, smSession, 
     localEditPolicy: 'orchestrate_only', member,
     reasoningEffort: verifierReasoningEffort,
     ...(reasoningEffortSource ? { reasoningEffortSource } : {}),
-    ...(model.effectiveModel ? { model: model.effectiveModel } : {}),
+    ...(model.effectiveModel ? { model: model.effectiveModel } : {}), ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
   }, {
     sessionId: verifierId, turnId: sanitizeId(`t_${marked.verificationRunId}`),
     hostId: marked.verifierHostId, sessionGroup: sessionGroup(verifierId),

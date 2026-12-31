@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { sanitizeId } = require('./protocol');
 const { isAdoGitHost, parseAdoGitRepo } = require('./adoGit.cjs');
 const { REPO_CONTROL, parseGithubRepo } = require('./githubRepoAddress');
+const { extractHostModelIds, sanitizeModelId } = require('./modelPolicy');
 
 const MAX_ROOM_PARTICIPANTS = 8;
 const MAX_ALL_FANOUT = MAX_ROOM_PARTICIPANTS;
@@ -352,8 +353,8 @@ function normalizeParticipantConfigs(rawConfigs, participants = [], {
     const displayName = typeof raw.displayName === 'string' ? raw.displayName.trim().slice(0, 60) : '';
 
     // 1. Model: validate against backing host's reported models if available
-    let model = typeof raw.model === 'string' ? raw.model.trim().slice(0, 80) : '';
-    const hostModelIds = Array.isArray(host?.models) ? host.models.map((m) => (typeof m === 'string' ? m.trim() : String((m && (m.id || m.name)) || '').trim())).filter(Boolean) : [];
+    let model = sanitizeModelId(raw.model, { rejectAuto: true });
+    const hostModelIds = extractHostModelIds(host);
     if (model && hostModelIds.length > 0 && !hostModelIds.includes(model)) {
       throw new Error(`节点「${(node && node.displayName) || hostId}」不支持所选模型：${model}`);
     }

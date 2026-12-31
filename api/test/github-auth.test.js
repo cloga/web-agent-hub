@@ -615,9 +615,9 @@ test('heartbeat inventory is bounded, allowlisted, persisted and owner-only with
   const dirty = github.sanitizeGithubAuth({ profiles: [{ ...profile(), login: 'ghp_secret', host: 'evil.test' }] });
   assert.notEqual(dirty.profiles[0]?.status, 'authenticated');
   const live = 'x'.repeat(27500);
-  await store.upsertHost({ hostId: 'large', models: [live], githubAuth: raw });
+  await store.upsertHost({ hostId: 'large', workspaces: [live], githubAuth: raw });
   const large = (await store.listHosts()).find((h) => h.hostId === 'large');
-  assert.equal(large.models[0], live);
+  assert.equal(large.workspaces[0], live);
   assert.ok(JSON.stringify(large).length <= 28000);
 });
 
@@ -677,14 +677,14 @@ test('host storage sheds older auth events before dropping profiles or live stat
       reason: 'github_unauthorized', tokenFingerprint: 'abc123ab',
     })),
   });
-  const models = ['x'.repeat(22000)];
-  await store.upsertHost({ hostId: 'pc', models, githubAuth: { profiles: Array.from({ length: 16 }, (_, i) => makeProfile(`p${i}`)) } });
+  const workspaces = ['x'.repeat(22000)];
+  await store.upsertHost({ hostId: 'pc', workspaces, githubAuth: { profiles: Array.from({ length: 16 }, (_, i) => makeProfile(`p${i}`)) } });
   const before = await store.getHost('pc');
   assert.ok(before.githubAuth.profiles.every(({ recentEvents }) => recentEvents.length < 10 && recentEvents.at(-1).durationMs === 9));
   assert.equal(await store.updateGithubProfile('pc', makeProfile('p0', new Date().toISOString())), true);
   const after = await store.getHost('pc');
   assert.ok(JSON.stringify(after).length <= 28000);
-  assert.deepEqual(after.models, models);
+  assert.deepEqual(after.workspaces, workspaces);
   assert.equal(after.githubAuth.profiles.length, 16);
   assert.equal(after.githubAuth.profiles.find(({ profileId }) => profileId === 'p0').recentEvents.at(-1).durationMs, 9);
 });

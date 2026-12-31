@@ -284,7 +284,7 @@ export const transportMethods = {
           ? modelsResult
           : (Array.isArray(modelsResult?.models) ? modelsResult.models : []),
         ...(modelsResult && !Array.isArray(modelsResult) && (modelsResult.modelsSource === 'live' || modelsResult.modelsSource === 'fallback')
-          ? { modelsSource: modelsResult.modelsSource } : {}),
+          ? { modelsSource: modelsResult.modelsSource } : {}), ...(modelsResult && !Array.isArray(modelsResult) && typeof modelsResult.defaultModel === 'string' && modelsResult.defaultModel.trim() ? { defaultModel: modelsResult.defaultModel.trim().slice(0, 120) } : {}),
         workspaces: Object.keys(this.workspacesMap),
         ...(mcpServers.length > 0 ? { mcpServers } : {}),
         ...(Array.isArray(scheduledResult) && scheduledResult.length > 0 ? { scheduledTasks: scheduledResult } : {}),

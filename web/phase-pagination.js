@@ -500,6 +500,12 @@
     const startFreshDirect = async (active = deps.getActiveSession()) => {
       if (!active || deps.isRoomSession(active) || active.isSuperMaster || deps.isProjectLead(active)) return;
       try {
+        const modelPref = globalThis.CloudAgentSelectors
+          ? globalThis.CloudAgentSelectors.readSessionModelPreference(active)
+          : { mode: active.preferredModel ? 'pinned' : 'unset', id: active.preferredModel || '' };
+        const initialModelValue = modelPref.mode === 'automatic'
+          ? { mode: 'automatic' }
+          : (modelPref.mode === 'pinned' ? { mode: 'pinned', id: modelPref.id } : null);
         const data = await deps.api('/api/sessions', {
           method: 'POST',
           body: JSON.stringify({
@@ -507,7 +513,7 @@
             workspaceId: active.workspaceId || '',
             workspaceTitle: active.workspaceTitle || '',
             workspacePath: active.workspacePath || '',
-            ...(active.preferredModel ? { preferredModel: active.preferredModel } : {}),
+            ...(initialModelValue ? { chatPreferences: { model: { expectedRevision: 0, value: initialModelValue } } } : {}),
           }),
         });
         if (data?.session?.sessionId) {

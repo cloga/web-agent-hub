@@ -1097,7 +1097,8 @@ async function authorizeFollowupReplay(store, session, member, nodeMap, source, 
 }
 
 async function authorizeFollowupWake(store, session, member, nodeMap, source, wakeTurnId) {
-  const { ROUTED_FOLLOWUP_ROLE, liveEntitledModelsOf } = require('./workOrderFollowupBatch');
+  const { ROUTED_FOLLOWUP_ROLE } = require('./protocol');
+  const { extractHostModelIds } = require('./modelPolicy');
   const { activeCoordinatorProject, isInteractiveProjectLead } = require('./projects');
   const routed = session.sessionRole === ROUTED_FOLLOWUP_ROLE && session.hidden && !session.archivedAt
     && source?.superMasterVerificationMeta?.routedOwnerSessionId === session.parentSuperMasterSessionId;
@@ -1121,7 +1122,7 @@ async function authorizeFollowupWake(store, session, member, nodeMap, source, wa
     if (routed) {
       const host = (await store.listHosts()).find((entry) => entry.hostId === session.hostId);
       if (!isHostOnline(host) || !isSuperMasterHostCapable(host, { requireConfirmedSdk: true })
-        || !liveEntitledModelsOf(host).includes(hook.modelRouting?.confirmedModel)
+        || !extractHostModelIds(host, { liveOnly: true }).includes(hook.modelRouting?.confirmedModel)
         || !await canAccessLeadTriage(store, member, owner, order, nodeMap)) return false;
     }
   }

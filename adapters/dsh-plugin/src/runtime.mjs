@@ -22,7 +22,7 @@ import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.144';
+export const RUNTIME_VERSION = '0.2.145';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -376,6 +376,23 @@ export function collectWorkspaceTree(ctx, {
   }).catch(() => []);
 }
 
+export function readDshDefaultModel(ctx) {
+  if (!ctx || typeof ctx !== 'object') return '';
+  const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
+  const defaultModelSvc = getService('agentDefaultModel');
+  try {
+    const def = defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function'
+      ? defaultModelSvc.currentSelection()
+      : null;
+    const p = String(def?.provider || '').trim();
+    const m = String(def?.model || '').trim();
+    if (!m || m.toLowerCase() === 'auto') return '';
+    return p ? `${p}/${m}` : m;
+  } catch {
+    return '';
+  }
+}
+
 export async function collectAvailableModels(ctx, { maxModels = 50, contextLimits = null } = {}) {
   if (!ctx || typeof ctx !== 'object') return [];
   const getService = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : undefined) || ctx[key];
@@ -603,18 +620,21 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
       : undefined;
     const requestedReasoningEffort = normalizeReasoningEffort(options.reasoningEffort);
     const permissionPolicy = options.permissionPolicy || null;
-    const resetToDefault = !requestedModel && options.useHostDefaultModel === true;
-    const effectiveSelection = parseModelSelection(requestedModel, defaultSelection, requestedReasoningEffort);
+    const rawRequested = typeof requestedModel === 'string' ? requestedModel.trim() : '';
+    const isAutoRequest = rawRequested.toLowerCase() === 'auto';
+    const normalizedRequestedModel = isAutoRequest ? '' : rawRequested;
+    const resetToDefault = isAutoRequest || (!normalizedRequestedModel && options.useHostDefaultModel === true);
+    const effectiveSelection = parseModelSelection(normalizedRequestedModel, defaultSelection, requestedReasoningEffort);
 
     if (resetToDefault && (!defaultSelection?.provider || !defaultSelection.model)) {
       throw new Error('DSH 未配置默认模型。');
     }
-    if (requestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
-      throw new Error(`无法解析指定模型 "${requestedModel}"，请选择节点上报的完整 provider/model。`);
+    if (normalizedRequestedModel && (!effectiveSelection || !effectiveSelection.provider || !effectiveSelection.model)) {
+      throw new Error(`无法解析指定模型 "${normalizedRequestedModel}"，请选择节点上报的完整 provider/model。`);
     }
 
     const applyModelSelection = (agent) => applyDshAgentModelSelection({
-      agent, requestedModel, requestedReasoningEffort, resetToDefault, isExternalSession: options.isExternalSession,
+      agent, requestedModel: normalizedRequestedModel, requestedReasoningEffort, resetToDefault, isExternalSession: options.isExternalSession,
       defaultSelection, effectiveSelection, parseModelSelection, logger: ctx.logger,
     });
 
@@ -1357,7 +1377,8 @@ export function startRuntime(ctx, opts = {}) {
     managedReposRoot,
     getModels: async () => {
       const models = await collectAvailableModels(ctx, { contextLimits: modelContextLimits });
-      return { models, modelsSource: models.length > 0 ? 'live' : 'fallback' };
+      const defaultModel = readDshDefaultModel(ctx);
+      return { models, modelsSource: models.length > 0 ? 'live' : 'fallback', ...(defaultModel ? { defaultModel } : {}) };
     },
     getWorkspaceTree: () => collectWorkspaceTree(ctx, { managedReposRoot }),
     getMcpServers: async () => {

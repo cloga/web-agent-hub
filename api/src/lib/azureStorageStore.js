@@ -387,7 +387,7 @@ class AzureStorageStore {
       const now = new Date(nowMs).toISOString();
       const parsed = existing ? readPersistedHost(JSON.parse(existing.payloadJson || '{}')) : {};
       const cordon = readHostCordon(existing);
-      const { adapterType, adapterLabelField } = hostUpsertCloudFields(host, parsed);
+      const { adapterType, adapterLabelField, modelCatalogFields } = hostUpsertCloudFields(host, parsed);
       const auth = adapterType === 'copilot-cli' ? nextCopilotAuth(parsed, host.copilotAuthStatus, authObservedAtMs) : null;
       if (authOnly) {
         if (!auth || !existing) return null;
@@ -446,8 +446,7 @@ class AzureStorageStore {
         turnInventoryComplete: typeof host.turnInventoryComplete === 'boolean' ? host.turnInventoryComplete : null,
         turnInventory: nextTurnInventory(host, parsed, nowMs),
         turnActivity: host.turnActivity ?? null,
-        models: Array.isArray(host.models) ? sanitizeHostModels(host.models) : (Array.isArray(parsed.models) ? sanitizeHostModels(parsed.models) : []),
-        ...(host.modelsSource || parsed.modelsSource ? { modelsSource: String(host.modelsSource || parsed.modelsSource).slice(0, 24) } : {}),
+        ...modelCatalogFields,
         workspaces: Array.isArray(host.workspaces) ? host.workspaces : (Array.isArray(parsed.workspaces) ? parsed.workspaces : []),
         workspaceTree,
         mcpServers,

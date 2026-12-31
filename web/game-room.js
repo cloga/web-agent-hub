@@ -559,36 +559,16 @@
 
     function extractGameAgentModels(agent) {
       if (!agent) return [];
-      let rawList = Array.isArray(agent.availableModels) && agent.availableModels.length > 0
-        ? agent.availableModels
-        : (Array.isArray(agent.models) && agent.models.length > 0 ? agent.models : []);
-      let def = String(agent.defaultModel || '').trim();
-      if (rawList.length === 0 && agent.hostId && Array.isArray(state.hosts)) {
-        const matchedHost = state.hosts.find((h) => h && (h.hostId === agent.hostId || h.agentId === agent.hostId));
-        if (matchedHost) {
-          if (Array.isArray(matchedHost.models) && matchedHost.models.length > 0) {
-            rawList = matchedHost.models;
-          } else if (Array.isArray(matchedHost.availableModels) && matchedHost.availableModels.length > 0) {
-            rawList = matchedHost.availableModels;
-          }
-          if (!def && matchedHost.defaultModel) {
-            def = String(matchedHost.defaultModel || '').trim();
-          }
-        }
-      }
-      const seen = new Set();
-      const out = [];
-      for (const item of rawList) {
-        const id = String(item && typeof item === 'object' ? (item.id || item.name || '') : (item || '')).trim();
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          out.push(id);
-        }
-      }
-      if (def && !seen.has(def)) {
-        out.unshift(def);
-      }
-      return out;
+      const selectors = globalThis.CloudAgentSelectors;
+      const matchedHost = (agent.hostId && Array.isArray(state.hosts))
+        ? state.hosts.find((h) => h && (h.hostId === agent.hostId || h.agentId === agent.hostId))
+        : null;
+      const hasOwnModels = (Array.isArray(agent.availableModels) && agent.availableModels.length > 0)
+        || (Array.isArray(agent.models) && agent.models.length > 0);
+      const source = hasOwnModels
+        ? { ...agent, defaultModel: agent.defaultModel || matchedHost?.defaultModel || '' }
+        : (matchedHost || agent);
+      return selectors ? selectors.extractHostModelIds(source, { includeAvailableModels: true }) : [];
     }
 
     function formatGameAdapterLabel(seat) {

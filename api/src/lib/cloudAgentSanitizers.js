@@ -1,4 +1,5 @@
 const { sanitizeId } = require('./protocol');
+const { sanitizeModelId } = require('./modelPolicy');
 
 const HOST_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const ADAPTER_TYPE_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
@@ -232,7 +233,8 @@ function sanitizeHostModels(raw) {
   const out = [];
   for (const item of raw.slice(0, 50)) {
     if (typeof item === 'string') {
-      if (item.trim()) out.push(item);
+      const clean = cleanSingleLineText(item, 120);
+      if (clean) out.push(clean);
       continue;
     }
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
@@ -241,6 +243,7 @@ function sanitizeHostModels(raw) {
     if (!hasId && !hasName) continue;
     const next = { ...item };
     if (hasId) next.id = cleanSingleLineText(item.id, 120);
+    if (hasName) next.name = cleanSingleLineText(item.name, 120);
     if (Object.hasOwn(item, 'group')) {
       const group = cleanSingleLineText(item.group, 64);
       if (group) next.group = group;
@@ -431,14 +434,39 @@ function hostUpsertCloudFields(host, prev = null) {
   const adapterLabel = host && Object.hasOwn(host, 'adapterLabel')
     ? sanitizeAdapterLabel(host.adapterLabel)
     : sanitizeAdapterLabel(prev?.adapterLabel);
+  const hasIncomingModels = Array.isArray(host?.models);
+  const models = hasIncomingModels
+    ? sanitizeHostModels(host.models)
+    : (Array.isArray(prev?.models) ? sanitizeHostModels(prev.models) : []);
+  const rawModelsSource = Object.hasOwn(host || {}, 'modelsSource')
+    ? host.modelsSource
+    : (hasIncomingModels ? '' : prev?.modelsSource);
+  const modelsSource = typeof rawModelsSource === 'string' ? rawModelsSource.trim().slice(0, 24) : '';
+  const rawDefaultModel = Object.hasOwn(host || {}, 'defaultModel')
+    ? host.defaultModel
+    : (hasIncomingModels ? '' : prev?.defaultModel);
+  const defaultModel = sanitizeModelId(rawDefaultModel, { rejectAuto: true });
+  const modelsTruncated = Object.hasOwn(host || {}, 'modelsTruncated')
+    ? host.modelsTruncated === true
+    : (hasIncomingModels ? false : prev?.modelsTruncated === true);
+  const modelCatalogFields = {
+    models,
+    ...(modelsSource ? { modelsSource } : {}),
+    ...(defaultModel ? { defaultModel } : {}),
+    ...(modelsTruncated ? { modelsTruncated: true } : {}),
+  };
   return {
     adapterType,
     adapterLabel,
     ...(adapterLabel ? { adapterLabelField: { adapterLabel } } : { adapterLabelField: {} }),
+    modelCatalogFields,
     memoryPatch: {
       adapterType,
       adapterLabel: adapterLabel || undefined,
-      ...(Array.isArray(host?.models) ? { models: sanitizeHostModels(host.models) } : {}),
+      models,
+      modelsSource: modelsSource || undefined,
+      defaultModel: defaultModel || undefined,
+      modelsTruncated: modelsTruncated ? true : undefined,
     },
   };
 }

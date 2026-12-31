@@ -19,7 +19,7 @@ function readWorkerPackageVersion() {
       return pkg.version.trim();
     }
   } catch {}
-  return '0.2.155';
+  return '0.2.156';
 }
 
 export const COPILOT_WORKER_VERSION = readWorkerPackageVersion();
@@ -414,7 +414,16 @@ export function createCopilotHubBridge(rawEnv = process.env, overrides = {}) {
     workspacesMap,
     workspacesBaseRoot,
     managedReposRoot,
-    getModels: () => ({ models: [...DEFAULT_COPILOT_MODELS], modelsSource: 'fallback' }),
+    getModels: () => {
+      const live = runner && typeof runner.getLiveModels === 'function' ? runner.getLiveModels() : null;
+      const liveList = Array.isArray(live?.models) && live.models.length > 0 ? live.models : null;
+      const dm = runner && typeof runner.getDefaultModel === 'function' ? runner.getDefaultModel() : '';
+      return {
+        models: liveList ? [...liveList] : [...DEFAULT_COPILOT_MODELS],
+        modelsSource: liveList ? 'live' : 'fallback',
+        ...(dm ? { defaultModel: dm } : {}),
+      };
+    },
     onActiveSessions: sendActiveSessionsSnapshot,
     getControlPlaneInfo: () => {
       const skillBudget = typeof runner.getSkillBudgetInfo === 'function' ? runner.getSkillBudgetInfo() : null;

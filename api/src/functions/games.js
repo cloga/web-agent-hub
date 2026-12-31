@@ -20,6 +20,7 @@ const { buildAzureTtsSsml, isGameAzureTtsConfigured, synthesizeGameVaultTts } = 
 const { resolveGameCallerMember } = require('../lib/gameCallerAuth');
 const { sendToGroup } = require('../lib/webPubSub');
 const { mergeAgentWithHeartbeat } = require('./hosts');
+const { extractHostModelIds, resolveHostDefaultModel } = require('../lib/modelPolicy');
 const {
   GAME_PERSONAS,
   GAME_PHASES,
@@ -138,23 +139,7 @@ async function waitForGameTurnReply(store, gameId, turnId, timeoutMs) {
 }
 
 function normalizeAgentModels(merged) {
-  if (!merged) return [];
-  const sources = [
-    ...(Array.isArray(merged.availableModels) ? merged.availableModels : []),
-    ...(Array.isArray(merged.models) ? merged.models : []),
-  ];
-  const seen = new Set();
-  const out = [];
-  for (const item of sources) {
-    const id = String(
-      item && typeof item === 'object' ? (item.id || item.name || '') : (item || ''),
-    ).trim().slice(0, 80);
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
+  return extractHostModelIds(merged, { includeAvailableModels: true, excludeAuto: true, maxLength: 80 });
 }
 
 async function loadAccessibleAgentsForMember(store, member) {
@@ -172,7 +157,7 @@ async function loadAccessibleAgentsForMember(store, member) {
     if (!canMemberAccessAgentNode(member, id, node)) continue;
     const merged = mergeAgentWithHeartbeat(node, hbMap.get(id) || null, now, member);
     const models = normalizeAgentModels(merged);
-    const defaultModel = String(merged.defaultModel || '').trim().slice(0, 80) || models[0] || '';
+    const defaultModel = resolveHostDefaultModel(merged, { allowFirstFallback: true, maxLength: 80 });
     agents.push({
       hostId: merged.hostId,
       displayName: merged.displayName,

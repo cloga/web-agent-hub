@@ -157,11 +157,8 @@
       const osTag = rawOs.includes('win') ? 'Windows' : (rawOs.includes('linux') || rawOs.includes('ubuntu') ? 'Linux' : (rawOs.includes('darwin') || rawOs.includes('mac') ? 'macOS' : ''));
       const displayName = String(h?.displayName || h?.alias || '').trim() || hostId;
       const machine = String(h?.machine || h?.hostname || '').trim();
-      const models = Array.isArray(h?.models)
-        ? h.models.map((m) => (typeof m === 'string'
-          ? { id: m.trim(), label: m.trim() }
-          : { id: String(m?.id || m?.name || '').trim(), label: String(m?.label || m?.name || m?.id || '').trim() }))
-          .filter((m) => m.id)
+      const models = globalThis.CloudAgentSelectors
+        ? globalThis.CloudAgentSelectors.normalizeHostModels(h?.models).map((m) => ({ id: m.id, label: m.label || m.id }))
         : [];
       out.push({ hostId, displayName, machine, runtimeTag, osTag, online: Boolean(h?.online), models });
     }

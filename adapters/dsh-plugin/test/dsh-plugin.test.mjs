@@ -7433,4 +7433,71 @@ test('DSH runner scopes inspect_host_readonly strictly to allowReadonlyDiagnosti
   runner.dispose();
 });
 
+test('issue-1461: DSH reports defaultModel via readDshDefaultModel and maps literal auto to host default selection', async () => {
+  const { readDshDefaultModel, createCordisRunner } = await import('../src/runtime.mjs');
+  const selected = [];
+  const listeners = new Map();
+  const liveAgents = new Map();
+  const ctx = {
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
+      return () => {};
+    },
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'github-copilot', model: 'gpt-6.2-sol' }),
+    },
+    agents: {
+      get: (id) => liveAgents.get(id),
+      create: async (opts) => {
+        let current = opts.agentOptions || { provider: 'github-copilot', model: 'gpt-6.2-sol' };
+        selected.push(current);
+        const agent = {
+          id: opts.sessionId,
+          sessionId: opts.sessionId,
+          model: {
+            current: () => current,
+            select(next) { current = next; selected.push(next); },
+          },
+          session: { id: opts.sessionId, append: async () => {} },
+          followup() {
+            queueMicrotask(() => {
+              for (const fn of listeners.get('session/event') || []) {
+                fn({ id: opts.sessionId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ok' }] } } });
+                fn({ id: opts.sessionId }, { type: 'turn/end', data: { reason: 'completed' } });
+              }
+            });
+          },
+        };
+        liveAgents.set(opts.sessionId, agent);
+        return { agent, dispose: async () => {} };
+      },
+    },
+  };
+
+  assert.equal(readDshDefaultModel(ctx), 'github-copilot/gpt-6.2-sol');
+  assert.equal(readDshDefaultModel({ agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'auto' }) } }), '');
+
+  const runner = createCordisRunner(ctx);
+  await runner.runTurn({
+    sessionId: 's_auto_dsh',
+    turnId: 't_1',
+    model: 'github-copilot/gpt-6.3-astra',
+    prompt: 'pin first',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selected.at(-1), { provider: 'github-copilot', model: 'gpt-6.3-astra' });
+
+  await runner.runTurn({
+    sessionId: 's_auto_dsh',
+    turnId: 't_2',
+    model: 'auto',
+    prompt: 'reset via auto',
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(selected.at(-1), { provider: 'github-copilot', model: 'gpt-6.2-sol' });
+  await runner.dispose();
+});
+
+
 
