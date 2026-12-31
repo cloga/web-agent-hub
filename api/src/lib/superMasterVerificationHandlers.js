@@ -69,6 +69,7 @@ const {
 const { getRoomHostIds, matchWorkspaceForRepo } = require('./groupChat');
 const { summarizeWorkOrder, latestDeliveryAppend, pendingAppendEvidence, isReadOnlyWorkOrder } = require('./workOrders');
 const { isExternallyMergedDelivery } = require('./workOrderMergeState');
+const { reconcilePendingBaseRetryExternalMerge, triggerImmediateStaleBaseReverification, serializeMergeDispatch } = require('./workOrderMergeReconciliation');
 const { verifiedDelivery } = require('./workOrderAppendLifecycle');
 const { workOrderGitProvider } = require('./workOrderGitProvider');
 const { matchesSerialSource, serialDeliveryParts, serialSource,
@@ -744,6 +745,8 @@ function createSuperMasterVerificationHandlers({
           || !await canAccessLeadTriage(store, member, smSession, workOrder, nodeMap)) {
           throw new Error('Verification retry owner or work order scope is no longer authorized.');
         }
+        const externalMerge = await reconcilePendingBaseRetryExternalMerge({ store, order: workOrder, nowMs: opts.nowMs ?? Date.now(), send: sendToGroup, preparationGuard: opts.preparationGuard });
+        if (externalMerge?.reconciled) return { workOrder: externalMerge.workOrder, reconciledExternalMerge: true };
       }
       const hosts = Array.from(hostMap.values()).filter((h) => (
         canMemberAccessAgentNode(member, h.hostId, nodeMap.get(h.hostId) || null)
@@ -1805,13 +1808,9 @@ function createSuperMasterVerificationHandlers({
     }
     let mergeDispatch = null;
     if (verifyResult.applied && verifyResult.unifiedMergeEligible && verifyResult.effectiveVerdict === 'verified') {
-      mergeDispatch = await dispatchHostPrMerge({
-        store,
-        workOrder: updatedWo,
-        member: actor.member,
-        sendToUser,
-      });
+      mergeDispatch = await dispatchHostPrMerge({ store, workOrder: updatedWo, member: actor.member, sendToUser });
       if (mergeDispatch?.workOrder) updatedWo = mergeDispatch.workOrder;
+      ({ workOrder: updatedWo, mergeDispatch } = await triggerImmediateStaleBaseReverification({ store, roomId: updatedWo.roomId, workOrder: updatedWo, mergeDispatch, triggerVerification: wakeLeadOnTerminal }));
     }
     if (actor.verifierSession && verifyResult.effectiveVerdict === 'rejected') {
       updatedWo = await returnVerifierRework(store, updatedWo, actor);
@@ -1905,7 +1904,7 @@ function createSuperMasterVerificationHandlers({
         escalationTier: updatedWo.escalationTier || '',
         verificationAttempts: verifyResult.nextAttempts,
         escalatedByCircuitBreaker: verifyResult.escalatedByCircuitBreaker,
-        ...(mergeDispatch ? { mergeDispatch: { dispatched: mergeDispatch.dispatched === true, reason: mergeDispatch.reason || '', requestId: mergeDispatch.requestId || '', hostId: mergeDispatch.hostId || '' } } : {}),
+        ...(mergeDispatch ? { mergeDispatch: serializeMergeDispatch(mergeDispatch) } : {}),
       },
     };
   }

@@ -378,21 +378,39 @@ async function runDispatchZeroLlmMerge({ store, roomId, workOrderId, workOrder, 
       };
     }
     const mergeFn = deps.dispatchHostPrMerge || dispatchHostPrMerge;
-    const result = await mergeFn({
+    const rawResult = await mergeFn({
       store,
       workOrder: targetOrder,
       member,
       sendToUser: deps.sendToUser || sendToUser,
       nowMs,
     });
+    let mergedOrder = rawResult?.workOrder || targetOrder;
+    let mergeResult = rawResult;
+    if (rawResult?.dispatched === false
+      && ['stale_review_base', 'missing_independent_review_for_base'].includes(rawResult.reason)) {
+      const { triggerImmediateStaleBaseReverification } = require('./workOrderMergeReconciliation');
+      const triggerVerification = deps.triggerSuperMasterWorkOrderVerification
+        || require('../functions/workOrders').triggerSuperMasterWorkOrderVerification;
+      const immediate = await triggerImmediateStaleBaseReverification({
+        store, roomId, workOrder: mergedOrder, mergeDispatch: rawResult, triggerVerification, nowMs,
+      });
+      mergedOrder = immediate.workOrder;
+      mergeResult = immediate.mergeDispatch;
+    }
 
     return {
       ok: true,
       action: DURABLE_LIVE_ACTIONS.DISPATCH_ZERO_LLM_MERGE,
       deduplicated: false,
       sideEffectExecuted: true,
-      dispatched: Boolean(result?.dispatched || result?.ok || result?.workOrder?.mergeState?.status === 'merging'),
-      mergeStatus: result?.workOrder?.mergeState?.status || null,
+      dispatched: Boolean(mergeResult?.dispatched || mergeResult?.ok || mergedOrder?.mergeState?.status === 'merging'),
+      mergeStatus: mergedOrder?.mergeState?.status || null,
+      ...(mergeResult?.reason ? { reason: mergeResult.reason } : {}),
+      ...(mergeResult?.reverificationTriggered ? { reverificationTriggered: true } : {}),
+      ...(mergeResult?.reworkTriggered ? { reworkTriggered: true } : {}),
+      ...(mergeResult?.reconciledExternalMerge ? { reconciledExternalMerge: true } : {}),
+      ...(mergeResult?.verificationStatus ? { verificationStatus: mergeResult.verificationStatus } : {}),
     };
   } catch (err) {
     await releaseActionIdempotency(store, roomId, workOrderId, idempotencyKey);

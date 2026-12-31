@@ -923,7 +923,7 @@ async function collectDuePriorityCandidates({
   let resolvedHostMap = hostMap;
 
   const inspectOrder = async (order) => {
-    if (!order || !order.workOrderId || seenIds.has(order.workOrderId) || (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true)) return;
+    if (!order?.workOrderId || seenIds.has(order.workOrderId) || (order.orchestrationEngine === 'durable_v1' && order.durableShadowMode !== true && !hasPendingVerificationBaseRetry(order))) return;
     if (!resolvedHostMap && typeof getHostMap === 'function' && isHighPriorityWorkOrder(order)
       && !hasPendingVerificationBaseRetry(order) && !isClosedForSweep(order)) {
       resolvedHostMap = await getHostMap();
@@ -1076,15 +1076,15 @@ function rememberVerificationBaseRetry(refs, order) {
 async function dispatchRememberedVerificationBaseRetry(store, ref, nowMs, trigger) {
   const { roomId, workOrderId, generation, notBefore } = ref;
   const matches = (order) => isVerificationBaseRetryDue(order, nowMs)
-    && Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')
+    && Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master' || order.projectId)
     && workOrderGeneration(order).key === generation && order.verificationBaseRetry.notBefore === notBefore;
   const order = await store.getWorkOrder(roomId, workOrderId);
   if (!matches(order)) return true;
   const result = await trigger(store, roomId, order, {
     nowMs,
-    preparationGuard: (latest, leaseUntil) => Boolean(leaseUntil)
-      || (matches(latest) && latest.dispatchedBySuperMasterSessionId === order.dispatchedBySuperMasterSessionId
-        && latest.ownerKind === order.ownerKind && isDeepStrictEqual(latest.verificationBaseRetry, order.verificationBaseRetry)),
+    preparationGuard: (latest, leaseUntil) => Boolean(leaseUntil) || (matches(latest)
+      && latest.dispatchedBySuperMasterSessionId === order.dispatchedBySuperMasterSessionId && latest.ownerKind === order.ownerKind
+      && latest.projectId === order.projectId && isDeepStrictEqual(latest.verificationBaseRetry, order.verificationBaseRetry)),
   });
   return !matches(result?.workOrder || order);
 }

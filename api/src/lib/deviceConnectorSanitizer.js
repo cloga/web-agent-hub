@@ -46,8 +46,9 @@ const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
-const SAFE_MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]{1,107}$/;
+const SAFE_MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]+$/;
 const MAX_CONNECTOR_RESULT_BYTES = 48 * 1024;
+const MAX_ENTITY_ID_LEN = 200;
 
 function sanitizeSupportedCommands(raw) {
   if (!Array.isArray(raw)) return undefined;
@@ -202,7 +203,7 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
   if (action === 'smart_home_control') {
     const clean = {};
     if (typeof src.relayId === 'string' && SAFE_DEVICE_ID_RE.test(src.relayId.trim())) clean.relayId = src.relayId.trim();
-    const entityId = cleanText(src.entityId, 120).toLowerCase();
+    const entityId = cleanText(src.entityId, MAX_ENTITY_ID_LEN).toLowerCase();
     const query = cleanText(src.query, 120);
     if (!entityId && !query) return { ok: false, error: 'smart_home_control requires entityId or query.' };
     const ctrlAction = cleanText(src.action, 48).toLowerCase();
@@ -252,7 +253,9 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     for (const key of ['playerEntityId', 'adbEntityId']) {
       if (src[key] === undefined) continue;
       const id = typeof src[key] === 'string' ? src[key].trim().toLowerCase() : '';
-      if (!SAFE_MEDIA_PLAYER_ID_RE.test(id)) return { ok: false, error: `${key} must be a single media_player entity ID.` };
+      if (id.length > MAX_ENTITY_ID_LEN || !SAFE_MEDIA_PLAYER_ID_RE.test(id)) {
+        return { ok: false, error: `${key} must be a single media_player entity ID.` };
+      }
       clean[key] = id;
     }
     if (clean.output === 'stackchan' && (clean.source === 'tv' || clean.speakerMode !== undefined)) {
@@ -376,7 +379,7 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
 
 function sanitizeSmartHomeDeviceItem(raw) {
   if (!isPlainObject(raw)) return null;
-  const entityId = cleanText(raw.entityId, 120);
+  const entityId = cleanText(raw.entityId, MAX_ENTITY_ID_LEN);
   if (!entityId) return null;
   const item = {
     entityId,
@@ -411,7 +414,7 @@ function sanitizeTvMusicFields(raw) {
     ...(track !== undefined ? { track } : {}),
     ...(raw.lastError !== undefined ? { lastError: raw.lastError ? cleanText(raw.lastError, 200) : null } : {}),
     ...(raw.route === null || ALLOWED_TV_MUSIC_ROUTES.has(raw.route) ? { route: raw.route } : {}),
-    ...(raw.entityId === null || typeof raw.entityId === 'string' ? { entityId: raw.entityId === null ? null : cleanText(raw.entityId, 120) } : {}),
+    ...(raw.entityId === null || typeof raw.entityId === 'string' ? { entityId: raw.entityId === null ? null : cleanText(raw.entityId, MAX_ENTITY_ID_LEN) } : {}),
     ...(raw.speakerMode === null || typeof raw.speakerMode === 'boolean' ? { speakerMode: raw.speakerMode } : {}),
   };
 }
@@ -430,7 +433,7 @@ function sanitizeConnectorResultFields(action, inner) {
   } else if (action === 'smart_home_control') {
     out = {
       ...(typeof inner.code === 'string' && inner.code ? { code: cleanText(inner.code, 64) } : {}),
-      ...(typeof inner.entityId === 'string' && inner.entityId ? { entityId: cleanText(inner.entityId, 120) } : {}),
+      ...(typeof inner.entityId === 'string' && inner.entityId ? { entityId: cleanText(inner.entityId, MAX_ENTITY_ID_LEN) } : {}),
       ...(typeof inner.name === 'string' && inner.name ? { name: cleanText(inner.name, 120) } : {}),
       ...(typeof inner.domain === 'string' && inner.domain ? { domain: cleanText(inner.domain, 48) } : {}),
       ...(typeof inner.service === 'string' && inner.service ? { service: cleanText(inner.service, 48) } : {}),
@@ -501,7 +504,7 @@ function sanitizeConnectorResultFields(action, inner) {
     const app = cleanText(inner.app, 32).toLowerCase();
     out = {
       ...(ALLOWED_TV_ROUTES.has(route) ? { route } : {}),
-      ...(inner.entityId ? { entityId: cleanText(inner.entityId, 120) } : {}),
+      ...(inner.entityId ? { entityId: cleanText(inner.entityId, MAX_ENTITY_ID_LEN) } : {}),
       ...(inner.title ? { title: cleanText(inner.title, 160) } : {}),
       ...(ALLOWED_TV_APPS.has(app) ? { app } : {}),
       ...(typeof inner.searchSupported === 'boolean' ? { searchSupported: inner.searchSupported } : {}),
@@ -546,7 +549,7 @@ function sanitizeConnectorResultFields(action, inner) {
 function isKidBlockedSmartHomeControl(payload) {
   if (!isPlainObject(payload)) return true;
   const domain = cleanText(payload.domain, 48).toLowerCase();
-  const entityId = cleanText(payload.entityId, 120).toLowerCase();
+  const entityId = cleanText(payload.entityId, MAX_ENTITY_ID_LEN).toLowerCase();
   const dot = entityId.indexOf('.');
   const entityDomain = dot > 0 ? entityId.slice(0, dot) : '';
   // Fail closed for kid role: must specify either a valid entityId or explicit domain (no unscoped query-only bypass).

@@ -767,7 +767,7 @@ function classifyDueWorkOrder(order, nowMs, hostMap = null, isHostOnline = null,
   const curRec = order.slaRecovery?.generationKey === genKey ? order.slaRecovery : null;
   if (hasPendingVerificationBaseRetry(order)) {
     const dueAtMs = order.verificationBaseRetry.notBefore;
-    const eligible = Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master')
+    const eligible = Boolean(order.dispatchedBySuperMasterSessionId || order.ownerKind === 'super_master' || order.projectId)
       && canRetryVerificationBase(order);
     const due = eligible && nowMs >= dueAtMs;
     // This is a new review, not recovery of the previous verification turn.

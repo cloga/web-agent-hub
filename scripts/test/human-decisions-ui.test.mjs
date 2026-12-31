@@ -796,12 +796,13 @@ test('HumanDecisionsUi surfaces work_order_l3 mergeDispatch status, persisted ex
   await new Promise((r) => setImmediate(r));
   const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
 
-  // 1. work_order_l3 mergeDispatch.dispatched === false -> error feedback with reason (never false green success)
+  // 1. work_order_l3 mergeDispatch.dispatched === false -> non-success localized warning (never false green success or raw snake_case code)
   backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_l3_disp')[0]
     .findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
   await new Promise((r) => setImmediate(r));
-  assert.equal(h.api.getState().feedback?.type, 'error');
-  assert.match(h.api.getState().feedback?.text || '', /no_capable_merge_host/);
+  assert.equal(h.api.getState().feedback?.type, 'warning');
+  assert.match(h.api.getState().feedback?.text || '', /暂无在线且具备合并权限的宿主机/);
+  assert.equal(/no_capable_merge_host/.test(h.api.getState().feedback?.text || ''), false);
 
   // 2. work_order_l3 mergeDispatch.dispatched === true -> success feedback naming target host
   nextWoResponse = { ok: true, mergeDispatch: { dispatched: true, hostId: 'home-copilot', requestId: 'mr_1' } };
@@ -2471,3 +2472,111 @@ test('executeBulkCleanup surfaces localized warning on 409 DECISION_NOT_REQUIRED
   assert.equal(fb3[0]?.type, 'error');
   assert.match(fb3[0]?.text || '', /状态刚发生变化/);
 });
+
+test('HumanDecisionsUi localizes stale_review_base and already_merged mergeDispatch feedback without leaking raw reason codes (#1419)', async () => {
+  const fullSha = 'a'.repeat(40);
+  const updatedAt = '2026-12-31T01:00:00.000Z';
+  const decisions = [{
+    decisionId: 'wo_l3_stale_1',
+    workOrderId: 'wo_l3_stale_1',
+    status: 'pending',
+    category: 'l3_merge',
+    title: 'L3 Merge PR #1376',
+    summary: 'Approve PR #1376',
+    sourceSessionId: 's_chief',
+    prNumber: 1376,
+    headSha: fullSha,
+    createdAt: updatedAt,
+    updatedAt,
+    options: [{ id: 'approve', label: '批准合并 (绑定 SHA)', style: 'primary' }],
+    actionTarget: {
+      kind: 'work_order_l3',
+      roomId: 's_chief',
+      workOrderId: 'wo_l3_stale_1',
+      headSha: fullSha,
+      expectedUpdatedAt: updatedAt,
+      expectedDecisionVersion: 1,
+      canResolve: true,
+    },
+  }];
+  let nextResponse = {
+    ok: true,
+    workOrder: { roomId: 's_chief', workOrderId: 'wo_l3_stale_1', verificationStatus: 'verifying' },
+    mergeDispatch: { dispatched: false, reason: 'stale_review_base', reverificationTriggered: true, verificationStatus: 'verifying' },
+  };
+  const h = createHarness(async (url) => {
+    if (url === '/api/decisions?status=all') {
+      return { ok: true, status: 200, async json() { return { ok: true, pendingCount: decisions.length, decisions }; } };
+    }
+    if (url === '/api/super-master/work-orders/wo_l3_stale_1/decision') {
+      return { ok: true, status: 200, async json() { return nextResponse; } };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+
+  // 1. stale_review_base with reverificationTriggered -> warning tone, clear Chinese copy, zero raw snake_case code
+  backdrop.findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.type, 'warning');
+  assert.match(h.api.getState().feedback?.text || '', /目标分支已有新提交.*重新发起.*独立审校/);
+  assert.equal(/stale_review_base/.test(h.api.getState().feedback?.text || ''), false);
+
+  // 2. already_merged / reconciledExternalMerge -> success tone
+  nextResponse = {
+    ok: true,
+    workOrder: { roomId: 's_chief', workOrderId: 'wo_l3_stale_1', verificationStatus: 'merged_externally' },
+    mergeDispatch: { dispatched: false, reason: 'already_merged', reconciledExternalMerge: true },
+  };
+  backdrop.findAll((n) => n.getAttribute('data-option-id') === 'approve')[0].click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getState().feedback?.type, 'success');
+  assert.match(h.api.getState().feedback?.text || '', /已在 GitHub 合并.*无需重复合并/);
+  assert.equal(/already_merged/.test(h.api.getState().feedback?.text || ''), false);
+
+  // 3. Direct helper check for other internal reasons and P1-2 non-verifying statuses
+  const hostUnavailable = h.filterApi.formatMergeDispatchFeedback(
+    { dispatched: false, reason: 'no_capable_merge_host' },
+    { verificationStatus: 'escalated' },
+    { isL3: true },
+  );
+  assert.equal(hostUnavailable.tone, 'warning');
+  assert.equal(/no_capable_merge_host/.test(hostUnavailable.text), false);
+
+  for (const reason of ['stale_review_base', 'missing_independent_review_for_base']) {
+    for (const payload of [
+      { dispatched: false, reason, verificationStatus: 'rejected' },
+      { dispatched: false, reason, reworkTriggered: true, verificationStatus: 'pending_delivery' },
+      { dispatched: false, reason, reworkTriggered: true },
+    ]) {
+      const rejectedFb = h.filterApi.formatMergeDispatchFeedback(
+        payload,
+        { verificationStatus: payload.verificationStatus || '' },
+        { isL3: true },
+      );
+      assert.equal(rejectedFb.tone, 'warning');
+      assert.match(rejectedFb.text, /转入返工处理/);
+      assert.equal(/重新发起.*独立审校|排入最新基线重审队列/.test(rejectedFb.text), false);
+    }
+
+    const triageFb = h.filterApi.formatMergeDispatchFeedback(
+      { dispatched: false, reason, verificationStatus: 'needs_lead_triage' },
+      { verificationStatus: 'needs_lead_triage' },
+      { isL3: true },
+    );
+    assert.equal(triageFb.tone, 'warning');
+    assert.match(triageFb.text, /异常排查队列/);
+    assert.equal(/重新发起.*独立审校/.test(triageFb.text), false);
+
+    const verifyingFb = h.filterApi.formatMergeDispatchFeedback(
+      { dispatched: false, reason, reverificationTriggered: true, verificationStatus: 'verifying' },
+      { verificationStatus: 'verifying' },
+      { isL3: true },
+    );
+    assert.equal(verifyingFb.tone, 'warning');
+    assert.match(verifyingFb.text, /重新发起基于最新基线的独立审校/);
+  }
+});
+

@@ -292,6 +292,24 @@ test('POST /api/devices/{deviceId}/command supports member & host-token connecto
   assert.equal(badQrCheck.status, 400);
 });
 
+test('smart_home_control and smart_home_list preserve Xiaomi Home entityIds longer than 120 chars (#1433)', () => {
+  const { sanitizeConnectorCommandPayload, sanitizeConnectorResultFields } = require('../src/lib/deviceConnectorSanitizer');
+  const longId = 'button.xiaomi_cn_mitv_f13b3c2d836739cd5174a29222052cda_fd3e32ae060748f39c33a17e53e1ab98_mitv5proh1_press_volume_down_a_7_11';
+  assert.ok(longId.length > 120, 'fixture must exceed legacy 120-char truncation cap');
+
+  const ctrl = sanitizeConnectorCommandPayload('smart_home_control', {}, { entityId: longId, action: 'press' });
+  assert.equal(ctrl.ok, true);
+  assert.equal(ctrl.payload.entityId, longId);
+
+  const listed = sanitizeConnectorResultFields('smart_home_list', {
+    devices: [{ entityId: longId, domain: 'button', name: '客厅的电视 音量减', state: 'unknown' }],
+  });
+  assert.equal(listed.devices[0].entityId, longId);
+
+  const res = sanitizeConnectorResultFields('smart_home_control', { entityId: longId, domain: 'button', service: 'press' });
+  assert.equal(res.entityId, longId);
+});
+
 test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp and supports music_assistant_* RPCs + music_control.source', async (t) => {
   const store = setupEnv(t);
   await recordDeviceHeartbeat(store, {
@@ -355,7 +373,7 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
 
   const tvPayload = {
     action: 'play', source: 'xiaomi_tv', output: 'tv', query: '稻香', speakerMode: false,
-    tvApp: 'xiaomi', playerEntityId: 'media_player.living_dlna', adbEntityId: 'media_player.living_adb',
+    tvApp: 'xiaomi', adbEntityId: `media_player.living_adb_${'a'.repeat(145)}`,
   };
   const musicCommand = (payload) => handlePostDeviceCommand(makeRequest({
     method: 'POST',
@@ -366,12 +384,19 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   const tvCmd = await musicCommand(tvPayload);
   assert.equal(tvCmd.status, 202);
   assert.deepEqual(tvCmd.jsonBody.command.payload, { ...tvPayload, source: 'tv' });
-  for (const invalid of [{ output: 'all' }, { speakerMode: 'false' }, { tvApp: 'constructor' }, { adbEntityId: 'media_player.a,media_player.b' }]) {
+  const dlnaPayload = { action: 'play', output: 'tv', query: '稻香', playerEntityId: 'media_player.living_dlna' };
+  const dlnaCmd = await musicCommand(dlnaPayload);
+  assert.equal(dlnaCmd.status, 202);
+  assert.deepEqual(dlnaCmd.jsonBody.command.payload, dlnaPayload);
+  for (const invalid of [
+    { output: 'all' }, { speakerMode: 'false' }, { tvApp: 'constructor' }, { adbEntityId: 'media_player.a,media_player.b' },
+    { adbEntityId: ' ' }, { adbEntityId: `media_player.${'a'.repeat(188)}` },
+  ]) {
     assert.equal((await musicCommand({ ...tvPayload, ...invalid })).status, 400);
   }
   assert.equal((await musicCommand({ action: 'play', output: 'stackchan', source: 'xiaomi' })).status, 400);
   for (const name of ['tvApp', 'playerEntityId', 'adbEntityId', 'speakerMode']) {
-    const settings = { [name]: tvPayload[name] };
+    const settings = { [name]: tvPayload[name] ?? dlnaPayload[name] };
     assert.equal((await musicCommand({ action: 'play', output: 'stackchan', ...settings })).status, 400);
     if (name !== 'speakerMode') assert.equal((await musicCommand({ action: 'play', ...settings })).status, 400);
   }
