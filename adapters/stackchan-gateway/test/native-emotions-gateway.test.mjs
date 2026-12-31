@@ -740,10 +740,10 @@ test('gateway integration (non-MCP hello features.emotions fallback): advertises
   ctx.releaseTurn();
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('结果已经查好了'));
 
-  // Verify max 32 entries & max 32 chars cap via a second non-MCP device
+  // Verify max 64 entries & max 32 chars cap via a second non-MCP device
   const devBounded = await connectMockDevice({ port: addr.port, deviceId: 'sc-bounded' });
   t.after(() => devBounded.close());
-  const hugeList = Array.from({ length: 40 }, (_, i) => `  Emotion_${String(i).padStart(2, '0')}_${'x'.repeat(40)}  `);
+  const hugeList = Array.from({ length: 80 }, (_, i) => `  Emotion_${String(i).padStart(2, '0')}_${'x'.repeat(40)}  `);
   devBounded.sendJson({
     type: 'hello',
     version: 2,
@@ -751,8 +751,8 @@ test('gateway integration (non-MCP hello features.emotions fallback): advertises
     audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 },
   });
   await devBounded.waitForJson((m) => m.type === 'hello');
-  await waitForCondition(() => ctx.gateway.getStatus().connectedDevices.some((d) => d.deviceId === 'sc-bounded' && d.supportedEmotions.length === 32));
+  await waitForCondition(() => ctx.gateway.getStatus().connectedDevices.some((d) => d.deviceId === 'sc-bounded' && d.supportedEmotions.length === 64));
   const boundedStatus = ctx.gateway.getStatus().connectedDevices.find((d) => d.deviceId === 'sc-bounded');
-  assert.equal(boundedStatus.supportedEmotions.length, 32);
+  assert.equal(boundedStatus.supportedEmotions.length, 64);
   assert.ok(boundedStatus.supportedEmotions.every((e) => e.length <= 32 && e === e.toLowerCase()));
 });
