@@ -934,7 +934,7 @@ module.exports = {
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   TERMINAL_NODE_STATUSES,
-  RETRYABLE_NODE_STATUSES,
+  RETRYABLE_NODE_STATUSES, ...require('./workOrderStateMachine'),
   isExecutionModeEscalation,
   computeDispatchKey,
   computeAppendKey,

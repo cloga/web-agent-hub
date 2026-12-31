@@ -17,6 +17,11 @@ const { TERMINAL_NODE_STATUSES, deliveryAppends } = require('./workOrders');
 const { isExternallyMergedDelivery, mergeReconciliationGeneration } = require('./workOrderMergeState');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { canRetryVerificationBase, hasPendingVerificationBaseRetry, isVerificationBaseRetryDue } = require('./workOrderSerialVerification');
+const {
+  TERMINAL_MERGE_STATE_STATUSES,
+  assertMergeStateConsistency,
+  normalizeMergeStateTransition,
+} = require('./workOrderStateMachine');
 const { sendToUser } = require('./webPubSub');
 
 const MAX_READS = 3;
@@ -30,6 +35,7 @@ const STALE_EXECUTION_MS = 30 * 60_000;
 function due(order, nowMs) {
   if (!hasPendingMergeReceipt(order)) return false;
   const merge = order.mergeState;
+  if (TERMINAL_MERGE_STATE_STATUSES.has(merge?.status)) return false;
   if (!(Date.parse(merge.dispatchedAt) <= nowMs) || merge.reconciliation?.exhaustedAt) return false;
   if (merge.status === 'merging' || merge.code === 'MERGE_DISPATCH_UNCONFIRMED') return Date.parse(merge.leaseUntil) <= nowMs;
   return !merge.reconciliation || Date.parse(merge.reconciliation.nextCheckAt) <= nowMs;
@@ -87,7 +93,9 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
     if (!parent) return { abort: true };
     const prior = merge.reconciliation;
     if (prior && (prior.attempts >= MAX_READS || nowMs >= Date.parse(prior.deadlineAt))) {
-      return { patch: { mergeState: { ...merge, reconciliation: exhausted(prior, at) } } };
+      return {
+        patch: { mergeState: normalizeMergeStateTransition(merge, { ...merge, reconciliation: exhausted(prior, at) }) },
+      };
     }
     const attempts = (prior?.attempts ?? 0) + 1;
     const deadlineAt = prior?.deadlineAt || new Date(nowMs + READ_WINDOW_MS).toISOString();
@@ -98,7 +106,11 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
       nextAction: 'read_github_merge', reason: 'read_pending',
     };
     return {
-      patch: { mergeState: { ...merge, status: 'inconclusive', code: 'MERGE_UNCONFIRMED', reconciliation } },
+      patch: {
+        mergeState: normalizeMergeStateTransition(merge, {
+          ...merge, status: 'inconclusive', code: 'MERGE_UNCONFIRMED', reconciliation,
+        }),
+      },
       result: { memberId: parent.memberId },
     };
   });
@@ -115,14 +127,19 @@ async function reconcileMergeReceipt({ store, order, nowMs, send, hosts = [] }) 
     const parent = await authorizedMergeOwner(store, latest);
     if (!parent || parent.sessionId !== check.ownerSessionId || parent.memberId !== claim.result.memberId) return { abort: true };
     if (receipt.mergeCommitSha) {
+      const confirmed = confirmedMergePatch(latest, { ...receipt, verifiedAt: at, source: 'github_pull_request' });
+      const nextMergeState = normalizeMergeStateTransition(latest.mergeState, confirmed.mergeState);
+      assertMergeStateConsistency({ ...latest, mergeState: nextMergeState });
       return {
-        patch: confirmedMergePatch(latest, { ...receipt, verifiedAt: at, source: 'github_pull_request' }),
+        patch: { ...confirmed, mergeState: nextMergeState },
         result: { confirmed: true },
       };
     }
     const observed = { ...check, reason: receipt.reason };
     const reconciliation = check.attempts >= MAX_READS ? exhausted(observed, at) : observed;
-    return { patch: { mergeState: { ...merge, reconciliation } } };
+    return {
+      patch: { mergeState: normalizeMergeStateTransition(merge, { ...merge, reconciliation }) },
+    };
   });
   if (saved.result?.confirmed) await notifyMergeResult(saved.workOrder, send);
   return saved.workOrder;
@@ -270,6 +287,11 @@ async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, 
     const confirmed = confirmedMergePatch({ ...latest, mergeState, verificationPrecheck: null }, {
       ...receipt, verifiedAt: at, source: 'github_pull_request',
     });
+    const nextMergeState = normalizeMergeStateTransition(latest.mergeState, confirmed.mergeState);
+    const nextVerificationStatus = latest.verificationStatus === 'escalated' ? 'escalated' : 'merged_externally';
+    assertMergeStateConsistency({
+      ...latest, status: 'completed', verificationStatus: nextVerificationStatus, mergeState: nextMergeState,
+    });
     const settle = (record) => record.status === 'running'
       ? { ...record, status: 'completed', completedAt: at, backgroundWait: null, mergeReconciledAt: at } : record;
     const nodes = Object.fromEntries(Object.entries(latest.nodes).map(([id, node]) => [id, settle(node)]));
@@ -277,10 +299,10 @@ async function reconcileRunningMergedOrder({ store, order, reader, nowMs, send, 
       patch: {
         status: 'completed', completedAt: at, nodes,
         ...(latest.appends?.length ? { appends: latest.appends.map(settle) } : {}),
-        verificationStatus: latest.verificationStatus === 'escalated' ? 'escalated' : 'merged_externally',
+        verificationStatus: nextVerificationStatus,
         verificationReworkPending: false, verificationAutoRestartPending: false, verificationAlertPending: false,
         verificationSerial: null, verificationSerialRework: null, verificationBaseRetry: null, triageState: '',
-        mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus,
+        mergeState: nextMergeState, releaseStatus: confirmed.releaseStatus,
       },
       result: 'reconciled',
     };
@@ -368,13 +390,17 @@ async function reconcilePendingBaseRetryExternalMerge({ store, order, nowMs = Da
     const confirmed = confirmedMergePatch({ ...latest, mergeState, verificationPrecheck: null }, {
       ...receipt, verifiedAt: at, source: 'github_pull_request',
     });
+    const nextMergeState = normalizeMergeStateTransition(latest.mergeState, confirmed.mergeState);
+    assertMergeStateConsistency({
+      ...latest, verificationStatus: 'merged_externally', mergeState: nextMergeState,
+    });
     return {
       patch: {
         verificationStatus: 'merged_externally',
         verificationReworkPending: false, verificationAutoRestartPending: false, verificationAlertPending: false,
         verificationSerial: null, verificationSerialRework: null, verificationBaseRetry: null, triageState: '',
         ...(latest.escalationMeta?.blockerCategory === 'l3_human_approval' ? { escalationMeta: null } : {}),
-        mergeState: confirmed.mergeState, releaseStatus: confirmed.releaseStatus,
+        mergeState: nextMergeState, releaseStatus: confirmed.releaseStatus,
       },
       result: 'reconciled',
     };
