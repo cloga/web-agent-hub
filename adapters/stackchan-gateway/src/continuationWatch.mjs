@@ -2,7 +2,7 @@ import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createHighpassState } from './audioFrontend.mjs';
 import { prepareCaptureReplay } from './asrTurnDiagnostics.mjs';
 import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
-import { cancelPhotoPose, hasActivePhotoPose } from './photoPose.mjs';
+import { cancelPhotoPose, getPoseFollowUp, hasActivePhotoPose } from './photoPose.mjs';
 import {
   createAutoListenVad,
   DEFAULT_MAX_UTTERANCE_MS,
@@ -160,7 +160,7 @@ export function createUplinkListenController({
       },
       onSpeechStart: () => {
         if (!device.listening) return;
-        if (cancelPhotoPose(device)) getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
+        if (!getPoseFollowUp(device) && cancelPhotoPose(device)) getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
         acquireDialogFocus?.(device);
         if (!device.asrSession && device.asrDeferred) {
           device.asrDeferred = false;
@@ -327,7 +327,7 @@ export function createUplinkListenController({
     device.activeTurnId = '';
     device.suppressAutoListenUntil = 0;
     acquireDialogFocus?.(device);
-    getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
+    getHardwareCtrl?.()?.setFeedbackState(device, 'listening', { emitEmotion: !getPoseFollowUp(device) });
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
@@ -372,7 +372,7 @@ export function createUplinkListenController({
     device.listening = true;
     const carried = device.audioChunks.length;
     if (carried) acquireDialogFocus?.(device);
-    getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening', { emitEmotion: carried > 0 || !hasActivePhotoPose(device) });
+    getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening', { emitEmotion: !getPoseFollowUp(device) && (carried > 0 || !hasActivePhotoPose(device)) });
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }

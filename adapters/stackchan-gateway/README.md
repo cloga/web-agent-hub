@@ -80,6 +80,12 @@ Say `我现在来到了北京`, `我在上海外滩`, `带我去海边看风景`
 
 `placeScenery.mjs` matches short commands locally for either compute adapter. No map, camera or image service is involved. The V6 native-emotions patch draws ten animated LVGL scenes in the bottom-right corner; unlisted destinations get a fairy-tale town and keep their spoken name. The postcard stays for seven seconds after speech unless another turn, music, an interruption or disconnection replaces it. Without the advertised emotion the gateway uses `happy`, a screen bubble and the stage subtitle.
 
+## Birthday cake
+
+Say `今天是妹妹的生日`, `小满今天过生日`, `祝小满生日快乐` or `开启生日模式`. Make a wish, then say `吹`, `呼` or `吹蜡烛`, or tap **吹** on the cake. The badge appears after 1.5 seconds. With no input the candles go out 12 seconds after the guide. The robot says a personalized wish, then holds the confetti for six seconds. Say `取消`, `退出生日模式` or `不玩了` while waiting to stop. A new command, conversation, music, interruption or disconnect ends the interaction.
+
+This Layer 1 interaction runs locally for both compute adapters. The V8 native-emotions patch adds `birthday_cake_lit` and `birthday_cake_confetti`. A tap switches scenes locally and sends `notifications/stackchan/birthday_blow` over MCP for the spoken wish. Without the advertised scenes the gateway uses `happy`, a screen bubble and stage subtitles; voice and timeout still work. No microphone-based breath detection is involved.
+
 ## Configuration (Environment Variables)
 
 | Variable | Default | Description |
