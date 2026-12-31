@@ -583,6 +583,7 @@
   }
 
   function buildTelemetrySection(device, ctx = {}) {
+    const playback = window.DevicePlaybackTelemetry;
     const st = getState(device.deviceId);
     const { telemetry = null, diagnostics: diag = null } = device;
     const lt = telemetry?.lastTurn || null;
@@ -634,7 +635,6 @@
     const availSection = window.DeviceVoiceprintUi?.renderAvailabilitySection?.(diag?.availability);
     if (availSection) body.appendChild(availSection);
 
-    // Section A: Latest turn breakdown
     const appendSec = (title, metaText, content) => {
       const block = createEl('div', 'dt-section');
       const secHead = createEl('div', 'dt-section-head');
@@ -656,6 +656,7 @@
         lt.reasoningEffort ? `思考 ${lt.reasoningEffort}` : '',
         lt.model || '',
         lt.streamed === true ? '流式播报' : (lt.streamed === false ? '整句回退' : ''),
+        playback.label(lt.pauseDiagnosis),
         lt.ttsMuted === true ? '播报音量 0% · 无声' : '',
         typeof lt.toolCalls === 'number' && lt.toolCalls > 0 ? `工具 ${lt.toolCalls}` : '',
         lt.updatedAt ? formatShortTime(lt.updatedAt) : '',
@@ -670,6 +671,7 @@
         makeStatTile('首音 TTFA', formatMs(lt.ttfaMs), lt.spokenSentences ? `${lt.spokenSentences} 句` : ''),
         makeStatTile('端到端总计', formatMs(lt.totalMs), lt.ok ? '成功' : '异常'),
       );
+      for (const tile of playback.latestTiles(lt, formatMs)) grid.appendChild(makeStatTile(...tile));
       appendSec('最近一轮全链路拆解', metaBadges.join(' · '), grid);
     }
 
@@ -679,6 +681,7 @@
         ['ASR P50/P90', e2e.series.sttMs], ['Agent 首字', e2e.series.agentTtftMs], ['Agent 总计', e2e.series.agentTotalMs],
         ['TTS 首音', e2e.series.ttsFirstMs], ['首音 TTFA', e2e.series.ttfaMs], ['端到端总计', e2e.series.totalMs],
       ]) grid.appendChild(makeStatTile(label, formatP50P90(series), `n=${series?.count ?? 0}`));
+      for (const tile of playback.summaryTiles(e2e, formatP50P90)) grid.appendChild(makeStatTile(...tile));
       appendSec('全链路统计（P50 / P90）', `成功 ${e2e.ok}/${e2e.total} · 流式 ${e2e.streamedCount || 0} · 工具轮 ${e2e.toolTurnCount || 0}`, grid);
     }
 
@@ -745,6 +748,7 @@
         const presetTag = r.speedPreset ? `[${formatPresetLabel(r.speedPreset)}] ` : '';
         const left = `${formatShortTime(r.ts)} · ${presetTag}${formatEngineLabel(r.asrProvider)} → ${r.model || 'default'} → ${formatEngineLabel(r.ttsProvider)}`;
         list.appendChild(makeRow(left, [
+          ...playback.recentMetrics(r, formatMs),
           `ASR ${formatMs(r.sttMs)}`,
           r.agentTotalMs !== null && r.agentTotalMs !== undefined ? `Agent ${formatMs(r.agentTotalMs)}` : '',
           r.ttfaMs !== null && r.ttfaMs !== undefined ? `TTFA ${formatMs(r.ttfaMs)}` : '',

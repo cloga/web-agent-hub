@@ -70,6 +70,7 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
 test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and exposes /control/telemetry/e2e', async () => {
   const { createE2eTelemetryStore, recordGatewayE2eTurn } = await import('../src/e2eTelemetry.mjs');
   const store = createE2eTelemetryStore({ maxEntries: 20 });
+  const logs = [];
 
   const turn1 = recordGatewayE2eTurn(store, {
     turnStartedAt: 1000,
@@ -104,7 +105,13 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
     speechProvider: { getLastTtsProvider: () => 'azure', getVoice: () => 'zh-CN-XiaoxiaoNeural' },
     reply: { content: '你有两封未读邮件。' },
     completed: true,
-    turnMetrics: { agentTtftMs: 920, agentTotalMs: 2100, ttsFirstMs: 340, ttsTotalMs: 1100, firstAudioAt: 7900, streamed: false, spokenSentences: 1, sentPackets: 12, toolCalls: 2, model: 'claude-sonnet' },
+    turnMetrics: {
+      agentTtftMs: 920, agentTotalMs: 2100, ttsFirstMs: 340, ttsTotalMs: 1100, firstAudioAt: 7900,
+      streamed: false, spokenSentences: 1, sentPackets: 12, toolCalls: 2, model: 'claude-sonnet',
+      preTtsWaitMs: 2440, fallbackSynthWaitMs: 340, streamSuppressed: true, streamSuppressedByTool: true,
+      streamSuppressCount: 2, streamToolSuppressCount: 1, streamSuppressReason: 'tool', sentenceFirstWaitMs: [340], ttsSentenceFirstMaxMs: 340,
+    },
+    logger: { info: (line) => logs.push(line) },
     nowImpl: () => 8900,
   });
 
@@ -113,6 +120,13 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
   assert.equal(summary.ok, 2);
   assert.equal(summary.streamedCount, 1);
   assert.equal(summary.toolTurnCount, 1);
+  assert.equal(summary.streamSuppressedByToolCount, 1);
+  assert.equal(summary.streamSuppressCount, 2);
+  assert.equal(summary.streamToolSuppressCount, 1);
+  assert.deepEqual(summary.pauseBreakdown, { gen_wait_tool: 1 });
+  assert.equal(summary.series.preTtsWaitMs.p90, 2440);
+  assert.equal(summary.lastTurn.pauseDiagnosis, 'gen_wait_tool');
+  assert.match(logs[0], /playback diag: cause=gen_wait_tool streamed=false preTtsWaitMs=2440 .*suppressedByTool=true/);
   assert.equal(summary.series.sttMs.p50, 220);
   assert.equal(summary.series.sttMs.p90, 410);
   assert.equal(summary.series.ttfaMs.p50, 740);
@@ -157,6 +171,9 @@ test('e2eTelemetry store summarizes P50/P90 series, byModel, byTtsProvider, and 
     assert.equal(body.summary.total, 3);
     assert.equal(body.recent.length, 1);
     assert.equal(body.recent[0].model, 'gemini-4-neon');
+    assert.equal(body.summary.recent[1].pauseDiagnosis, 'gen_wait_tool');
+    assert.equal(gw.getDiagnostics().e2eTelemetry.recent[1].fallbackSynthWaitMs, 340);
+    assert.equal(gw.getStatus().e2eTelemetry.recent[1].ttsSentenceFirstMaxMs, 340);
   } finally {
     await gw.stop();
   }
@@ -181,7 +198,12 @@ test('e2eTelemetry persists JSONL, reloads across restarts skipping malformed li
     store1.record({ ts: '2026-12-29T01:01:00.000Z', ok: true, model: 'deepseek-flash', speedPreset: 'fast', ttsProvider: 'volcengine', sttMs: 320, agentTtftMs: 410, ttsFirstMs: 180, ttfaMs: 980, totalMs: 2300, streamed: true });
     // Inject a corrupted partial JSONL line + non-object JSON line as if crashed mid-write
     fs.appendFileSync(logPath, '{truncated-json\n"just-a-string"\n', 'utf8');
-    store1.record({ ts: '2026-12-29T01:02:00.000Z', ok: true, model: 'gemini-4-neon', speedPreset: 'deep', ttsProvider: 'azure', sttMs: 400, agentTtftMs: 900, ttsFirstMs: 260, ttfaMs: 1650, totalMs: 3900, streamed: false });
+    store1.record({
+      ts: '2026-12-29T01:02:00.000Z', ok: true, model: 'gemini-4-neon', speedPreset: 'deep', ttsProvider: 'azure',
+      sttMs: 400, agentTtftMs: 900, ttsFirstMs: 260, ttfaMs: 1650, totalMs: 3900, streamed: false,
+      preTtsWaitMs: 1200, sentPackets: 20, sentenceFirstWaitMs: [260, 'not a timing', ...Array(16).fill(130)],
+      rawReply: 'must not persist',
+    });
 
     const store2 = createE2eTelemetryStore({ maxEntries: 10, logFile: logPath, logger });
     const sum2 = store2.getSummary();
@@ -193,6 +215,9 @@ test('e2eTelemetry persists JSONL, reloads across restarts skipping malformed li
     assert.equal(sum2.byPreset.deep.total, 1);
     assert.equal(sum2.recent.length, 3);
     assert.equal(sum2.recent[0].model, 'gemini-4-neon');
+    assert.equal(sum2.lastTurn.pauseDiagnosis, 'gen_wait_llm');
+    assert.equal(sum2.lastTurn.sentenceFirstWaitMs.length, 11);
+    assert.equal(fs.readFileSync(logPath, 'utf8').includes('must not persist'), false);
     assert.ok(warnings.some((w) => w.includes('skipped 2 malformed')));
 
     // 2. Unterminated partial JSONL line at EOF (mid-write crash) must NOT glue/corrupt the first post-restart turn

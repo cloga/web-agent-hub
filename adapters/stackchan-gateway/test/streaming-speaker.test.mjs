@@ -268,6 +268,9 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   assert.ok(typeof streamOut.metrics.agentTotalMs === 'number' && streamOut.metrics.agentTotalMs >= streamOut.metrics.agentTtftMs);
   assert.ok(typeof streamOut.metrics.ttsFirstMs === 'number' && streamOut.metrics.ttsFirstMs >= 8);
   assert.ok(typeof streamOut.metrics.firstAudioAt === 'number' && streamOut.metrics.firstAudioAt >= dispatchAt1);
+  assert.equal(streamOut.metrics.preTtsWaitMs, streamOut.metrics.firstAudioAt - dispatchAt1);
+  assert.equal(streamOut.metrics.fallbackSynthWaitMs, null);
+  assert.equal(streamOut.metrics.ttsSentenceFirstMaxMs, streamOut.metrics.sentenceFirstWaitMs[0]);
 
   // Case 2: Tool turn suppresses streaming and captures fallbackSpeak metrics
   const dispatchAt2 = Date.now() - 15;
@@ -305,6 +308,12 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   assert.equal(toolOut.metrics.agentTtftMs, 140);
   assert.equal(toolOut.metrics.ttsFirstMs, 88);
   assert.equal(toolOut.metrics.firstAudioAt, fallbackAudioAt);
+  assert.equal(toolOut.metrics.preTtsWaitMs, fallbackAudioAt - dispatchAt2);
+  assert.ok(toolOut.metrics.fallbackSynthWaitMs >= 0);
+  assert.equal(toolOut.metrics.streamSuppressedByTool, true);
+  assert.equal(toolOut.metrics.streamSuppressReason, 'tool');
+  assert.equal(toolOut.metrics.streamSuppressCount, 1);
+  assert.equal(toolOut.metrics.streamToolSuppressCount, 1);
 
   // Case 3: Real Hub persisted message schema (effectiveModel, toolCallCount, reasoningMeta) + null/''/boolean non-coercion
   const hubRealSchema = {
@@ -385,6 +394,32 @@ test('runStreamingTurnReply cleanly aborts in-flight streaming worker on waitFor
   assert.equal(subClosed, true);
   assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'start').length, 1);
   assert.equal(sentJson.filter((m) => m.type === 'tts' && m.state === 'stop').length, 1);
+});
+
+test('runStreamingTurnReply stops partial playback when the delta subscription itself rejects', async () => {
+  const states = [];
+  let sawPacket;
+  const firstPacket = new Promise((resolve) => { sawPacket = resolve; });
+  const failure = new Error('Subscription failed after delivering a delta');
+  const device = {
+    usesStackChanFrames: false,
+    conn: { readyState: 'open', sendJson: (message) => { if (message.type === 'tts') states.push(message.state); }, sendBinary: sawPacket },
+  };
+  const result = runStreamingTurnReply({
+    device, sessionId: 's_1', turnId: 't_subscription_error', downlinkPacing: false,
+    hubClient: {
+      async subscribeTurnDeltas(_sid, _tid, { onDelta }) {
+        onDelta({ delta: '订阅报错之前已经开始播报。' });
+        await firstPacket;
+        throw failure;
+      },
+      async waitForTurnReply() { assert.fail('wait must not run after subscription failure'); },
+    },
+    speechProvider: { configured: true, async synthesize() { return { audio: Buffer.from([1]) }; } },
+  });
+  await assert.rejects(result, (err) => err === failure);
+  assert.equal(states.filter((state) => state === 'stop').length, 1);
+  assert.equal(device.activeStreamSpeaker, null);
 });
 
 test('createStreamingSpeaker keeps sentence 1 instant and coalesces short follow-up fragments', async () => {

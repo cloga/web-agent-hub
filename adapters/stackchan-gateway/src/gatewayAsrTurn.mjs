@@ -738,7 +738,7 @@ export function createGatewayAsrTurnHandler({
           turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
           computeBinding: effectiveBindingForTelemetry, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
           executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
-          speechProvider, reply, completed, turnMetrics,
+          speechProvider, reply, completed, turnMetrics, logger,
         }).lastTurn;
       } else {
         const usedAsr = String(sttResult?.provider || speechProvider?.getLastAsrProvider?.() || '').trim();

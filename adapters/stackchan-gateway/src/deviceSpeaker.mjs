@@ -3,6 +3,7 @@ import { extractSpokenSentences, coalesceSpokenSentences } from './spokenFilter.
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
+import { createPlaybackPauseTracker, createSentencePreparationWindow, PREFETCH_AHEAD } from './playbackPause.mjs';
 import { createDeviceMcpClient, extractMcpToolText, parseMcpJsonResult, formatUnhandledMcpError } from './deviceMcpClient.mjs';
 import { fetchDeviceDoaStatus, applyDeviceDoaTracking } from './doaControl.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
@@ -538,7 +539,7 @@ export async function speakToDevice(
   const speakStartAt = Date.now();
   let spokenSentences = 0;
   let sentPackets = 0;
-  let firstAudioAt = null;
+  let firstAudioAt = null, firstSubtitleAt = null;
   let ttsFirstMs = null;
   let ttsErrors = 0;
   const frameDurationMs = device?.audioFrameDurationMs || 60;
@@ -547,6 +548,8 @@ export async function speakToDevice(
     prebufferFrames: downlinkPrebufferFrames,
     pacing: downlinkPacing,
   });
+  const pauses = createPlaybackPauseTracker(pacer);
+  let ttsPrefetchCount = 0, ttsPrefetchHits = 0;
   const downlinkOpts = {
     encodeFrame: encodeStackChanFrame,
     opusMsgType: STACKCHAN_MSG.OPUS,
@@ -604,11 +607,11 @@ export async function speakToDevice(
             cumWeight += weights[idx];
           }
         }
-        if (firstAudioAt === null) firstAudioAt = Date.now();
         if (ttsFirstMs === null) ttsFirstMs = 0;
         sentPackets += await sendDownlinkAudio(device, preAudio, {
           ...downlinkOpts,
           ...(preparedPackets ? { preparedPackets } : {}),
+          onFirstPacket: (at) => { firstAudioAt = at; },
         });
         spokenSentences = Math.max(1, subtitleChunks.length);
       }
@@ -649,18 +652,16 @@ export async function speakToDevice(
         logger.warn?.(`[stackchan-gateway] TTS synthesis failed (${classified.summary}): ${err?.message || err}`);
       };
 
-      let currentPrep = allowDirectStream ? null : prepareItem(items[0]);
+      const queueAt = Date.now();
+      const { jobs, fill: fillWindow } = createSentencePreparationWindow(items, prepareItem,
+        () => !isAborted() && device.conn.readyState === 'open', () => { if (canSynth) ttsPrefetchCount += 1; });
+      fillWindow(allowDirectStream ? 1 : 0, PREFETCH_AHEAD, 0);
       for (let i = 0; i < items.length; i += 1) {
         if (isAborted() || device.conn.readyState !== 'open') break;
         const sentence = items[i];
         const subtitle = formatSubtitle(sentence);
-        // Prefetch + pre-encode next sentence concurrently while streaming the current sentence
-        let nextPrep = null;
-
         if (i === 0 && allowDirectStream) {
-          if (items.length > 1 && !isAborted() && device.conn.readyState === 'open') {
-            nextPrep = prepareItem(items[1]);
-          }
+          const chunk = pauses.startChunk(queueAt);
           let sentenceStarted = false;
           let handledByStream = false;
           try {
@@ -689,7 +690,9 @@ export async function speakToDevice(
               },
               onFirstPacket: ({ firstPacketMs }) => {
                 if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
-                if (firstAudioAt === null) firstAudioAt = Date.now();
+                const at = Date.now();
+                firstAudioAt ??= at;
+                chunk.firstPacket(at, at - firstPacketMs);
               },
             });
             if (streamOut.handled) {
@@ -714,34 +717,40 @@ export async function speakToDevice(
               device.conn.sendJson(buildTtsState('sentence_end', subtitle));
               spokenSentences += 1;
             }
-          }
+          } finally { chunk.end(); }
           if (handledByStream) {
-            currentPrep = nextPrep;
             continue;
           }
-          currentPrep = prepareItem(sentence);
+          fillWindow(0, 1, 0);
         }
 
-        const prepared = await currentPrep;
+        const job = jobs.get(i);
+        if (!job) break;
+        if (i > 0 && job.hasAudio) ttsPrefetchHits += 1;
+        const prepared = await job.promise;
+        jobs.delete(i);
         if (i === 0 && ttsFirstMs === null && typeof prepared.synthMs === 'number') ttsFirstMs = prepared.synthMs;
         if (i === 0) await startDelayPromise;
         if (isAborted() || device.conn.readyState !== 'open') break;
-        if (!nextPrep && i + 1 < items.length && !isAborted() && device.conn.readyState === 'open') {
-          nextPrep = prepareItem(items[i + 1]);
-        }
+        fillWindow(i + 1, i + 1 + PREFETCH_AHEAD, i);
         device.conn.sendJson(buildTtsState('sentence_start', subtitle));
         if (prepared.error) {
           recordSpeakTtsFailure(prepared.error);
         } else if (prepared.audio?.length > 0) {
-          if (firstAudioAt === null) firstAudioAt = Date.now();
-          sentPackets += await sendDownlinkAudio(device, prepared.audio, { ...downlinkOpts, preparedPackets: prepared.preparedPackets });
-        } else if (!canSynth && firstAudioAt === null) {
-          firstAudioAt = Date.now();
-        }
+          const chunk = pauses.startChunk(queueAt);
+          sentPackets += await sendDownlinkAudio(device, prepared.audio, {
+            ...downlinkOpts,
+            preparedPackets: prepared.preparedPackets,
+            onFirstPacket: (at) => {
+              firstAudioAt ??= at;
+              chunk.firstPacket(at, job.startedAt, job.readyAt);
+            },
+          });
+          chunk.end();
+        } else if (!canSynth) firstSubtitleAt ??= Date.now();
         if (isAborted() || device.conn.readyState !== 'open') break;
         device.conn.sendJson(buildTtsState('sentence_end', subtitle));
         spokenSentences += 1;
-        currentPrep = nextPrep;
       }
     }
   } finally {
@@ -776,10 +785,12 @@ export async function speakToDevice(
   }
   const pacerStats = pacer.getStats?.() || {};
   return {
-    spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, ttsErrors,
+    spokenSentences, sentPackets, ttsFirstMs, firstAudioAt, firstSubtitleAt, ttsErrors,
     ttsTotalMs: Math.max(0, Date.now() - speakStartAt),
     ttsMuted: sentPackets > 0 && volume === 0,
-    ttsUnderruns: pacerStats.underruns ?? 0,
+    ...pauses.getMetrics(),
+    ttsPrefetchCount,
+    ttsPrefetchHits,
     ttsMaxGapMs: pacerStats.maxGapMs ?? 0,
   };
 }
