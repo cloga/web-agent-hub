@@ -5,6 +5,7 @@ import path from 'node:path';
 import { STACKCHAN_MSG, encodeStackChanFrame, buildTtsState, buildEmotionMessage } from './protocol.mjs';
 import { prepareDownlinkPackets, sendDownlinkAudio } from './audioCodec.mjs';
 import { resolveFirmwareEmotion } from './deviceSpeaker.mjs';
+import { cancelPhotoPose } from './photoPose.mjs';
 
 export const OFFLINE_ALERT_PHRASES = Object.freeze({
   offline: '网络断开了，我连不上云端，请检查一下网络。',
@@ -262,6 +263,7 @@ export function createNetworkAlertController({
       if (led) applyLed(led, device.id);
       if (emotion) {
         try {
+          cancelPhotoPose(device);
           device.conn.sendJson(buildEmotionMessage(resolveFirmwareEmotion(emotion, device)));
         } catch { /* ignore */ }
       }

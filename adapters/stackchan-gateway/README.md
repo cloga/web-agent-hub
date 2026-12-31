@@ -419,12 +419,16 @@ sudo loginctl enable-linger "$USER"
 - `scripts/patch-firmware-idle-motion.mjs` — Disables random idle head swaying while preserving blinking, expressions, and explicit servo motion.
 - `scripts/patch-firmware-werewolf-hud.mjs` — Adds on-screen LVGL Werewolf HUD via MCP `self.screen.set_werewolf_hud`.
 - `scripts/patch-firmware-camera-stream.mjs` — Adds continuous camera streaming via MCP `self.camera.set_stream`.
-- `scripts/patch-firmware-emotions.mjs` — Adds native `thinking` / `curious` firmware facial expressions and advertises them in MCP `initialize` `result.capabilities.emotions`.
+- `scripts/patch-firmware-emotions.mjs` — Adds native `thinking`, `curious`, and six photo poses advertised in MCP `initialize` `result.capabilities.emotions`. Apply it to a clean upstream firmware tree, not a tree patched by the older script.
 
 **Automatic Emotion Capability Negotiation**:
 - During device handshake, the gateway reads `result.capabilities.emotions` (and `result.serverInfo.version`) from the device's MCP `initialize` response, or `features.emotions` from `hello` for non-MCP devices, and surfaces `firmwareVersion` and `supportedEmotions` in `getStatus().connectedDevices`.
 - On patched firmware advertising `thinking`, thinking states and tool/thinking cues emit `{ type: "llm", emotion: "thinking" }` (and `curious` during listening).
 - On legacy/unpatched firmware that does not advertise `thinking`, the gateway automatically falls back to `{ type: "llm", emotion: "doubtful" }` with zero breaking changes.
+
+**Voice photo poses**: Say `一起拍照`, `摆个姿势`, `看镜头`, or `茄子` to pose without taking a picture. The robot picks a different pose each time, says a short cue, and holds the face for five seconds unless new speech or device activity replaces it. Firmware known to lack the requested pose shows a supported smile or curious face with a text cue. Camera requests such as `帮我拍张照` and `拍张照发给我` keep their existing routing.
+
+The compatibility anchors are [StackChan's default avatar and Blink modifier](https://github.com/m5stack/StackChan/tree/5832c4816a51861735958ec8332057be32db6083/firmware/main/stackchan) and [Xiaozhi v2.5.2's TTS and MCP handlers](https://github.com/78/xiaozhi-esp32/tree/v2.5.2/main). Recheck the patch and listen rearm tests when either upstream changes. The gateway bundle discovers `src/photoPose.mjs` automatically.
 
 ## Testing
 

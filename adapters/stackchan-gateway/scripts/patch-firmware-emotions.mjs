@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED';
+const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
+const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
-const THINKING_HELPERS_IMPL = `/* ${NATIVE_EMOTIONS_MARKER} */
+const CUSTOM_EMOTIONS_IMPL = `/* ${NATIVE_EMOTIONS_MARKER} */
 namespace {
 
 class ThinkingExpressionModifier : public Modifier {
@@ -44,9 +46,52 @@ private:
     int _step           = 0;
 };
 
+enum class PhotoPose { ${PHOTO_POSES.join(', ')} };
+constexpr struct { const char* name; PhotoPose pose; } kPhotoPoses[] = {
+${PHOTO_POSES.map((pose) => `    {"photo_${pose.toLowerCase()}", PhotoPose::${pose}},`).join('\n')}
+};
+
+lv_obj_t* PoseShape(lv_obj_t* parent, int x, int y, int width, int height, int radius, uint32_t color, int rotation = 0)
+{
+    auto* shape = lv_obj_create(parent);
+    lv_obj_remove_style_all(shape);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(shape, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(shape, width, height);
+    lv_obj_align(shape, LV_ALIGN_CENTER, x, y);
+    lv_obj_set_style_bg_color(shape, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(shape, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(shape, radius, 0);
+    if (rotation != 0) {
+        lv_obj_set_style_transform_pivot_x(shape, width / 2, 0);
+        lv_obj_set_style_transform_pivot_y(shape, height / 2, 0);
+        lv_obj_set_style_transform_rotation(shape, rotation, 0);
+    }
+    return shape;
+}
+
+template <size_t N>
+void PoseLine(lv_obj_t* parent, const lv_point_precise_t (&points)[N], int x, int y, int width, uint32_t color)
+{
+    auto* line = lv_line_create(parent);
+    lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+    lv_line_set_points(line, points, N);
+    lv_obj_set_style_line_width(line, width, 0);
+    lv_obj_set_style_line_color(line, lv_color_hex(color), 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    lv_obj_align(line, LV_ALIGN_CENTER, x, y);
+}
+
+void PoseSparkle(lv_obj_t* parent, int x, int y, int size, uint32_t color)
+{
+    PoseShape(parent, x, y, size, size / 5, LV_RADIUS_CIRCLE, color);
+    PoseShape(parent, x, y, size / 5, size, LV_RADIUS_CIRCLE, color);
+    PoseShape(parent, x, y, size / 2, size / 2, 2, color, 450);
+}
+
 }  // namespace
 
-void StackChanAvatarDisplay::StopThinkingVisuals()
+void StackChanAvatarDisplay::StopCustomEmotionVisuals()
 {
     auto& stackchan = GetStackChan();
     if (thinking_modifier_id_ >= 0) {
@@ -55,11 +100,27 @@ void StackChanAvatarDisplay::StopThinkingVisuals()
     }
     if (stackchan.hasAvatar()) {
         auto& avatar = stackchan.avatar();
+        // Decorators own their LVGL children, so destroy them before the parent overlay.
+        for (auto id : custom_decorator_ids_) {
+            avatar.removeDecorator(id);
+        }
         avatar.leftEye().setPosition({0, 0});
         avatar.rightEye().setPosition({0, 0});
         avatar.leftEye().setSize(0);
         avatar.rightEye().setSize(0);
         avatar.mouth().setRotation(0);
+        if (custom_overlay_) {
+            avatar.leftEye().setVisible(true);
+            avatar.rightEye().setVisible(true);
+            avatar.mouth().setVisible(true);
+            avatar.setEmotion(Emotion::Neutral);
+            if (auto* blink = static_cast<BlinkModifier*>(stackchan.getModifier(blink_modifier_id_))) {
+                blink->resyncEyeWeights();
+            }
+            if (photo_owns_modify_lock_) {
+                avatar.setModifyLock(false);
+            }
+        }
         if (thinking_bubble_active_) {
             thinking_bubble_active_ = false;
             avatar.clearSpeech();
@@ -67,14 +128,120 @@ void StackChanAvatarDisplay::StopThinkingVisuals()
     } else {
         thinking_bubble_active_ = false;
     }
+    custom_decorator_ids_.clear();
+    if (custom_overlay_) {
+        lv_obj_delete(custom_overlay_);
+        custom_overlay_ = nullptr;
+    }
+    photo_owns_modify_lock_ = false;
+}
+
+bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
+{
+    for (const auto& entry : kPhotoPoses) {
+        if (strcmp(emotion, entry.name) != 0) {
+            continue;
+        }
+        auto& avatar = static_cast<DefaultAvatar&>(GetStackChan().avatar());
+        auto* panel = avatar.getPanel()->get();
+        custom_overlay_ = lv_obj_create(panel);
+        auto* overlay = custom_overlay_;
+        lv_obj_remove_style_all(overlay);
+        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(overlay, lv_pct(100), lv_pct(100));
+        lv_obj_center(overlay);
+
+        // The default skin centers its eyes at (+/-70, -16). Freeze modifiers
+        // that honor the avatar lock (including Blink) while using those anchors.
+        photo_owns_modify_lock_ = !avatar.isModifyLocked();
+        avatar.setModifyLock(true);
+        const auto pose = entry.pose;
+        avatar.setEmotion(pose == PhotoPose::Puffy || pose == PhotoPose::Wink ? Emotion::Neutral : Emotion::Happy);
+        const bool overlayEyes = pose == PhotoPose::Sunglasses || pose == PhotoPose::Heart || pose == PhotoPose::Star;
+        avatar.leftEye().setVisible(!overlayEyes);
+        avatar.rightEye().setVisible(!overlayEyes && pose != PhotoPose::Wink);
+        avatar.mouth().setVisible(false);
+
+        constexpr uint32_t white = 0xFFF3E7;
+        constexpr uint32_t pink = 0xFF779D;
+        constexpr uint32_t gold = 0xFFD545;
+        static constexpr lv_point_precise_t smile[] = {{0, 0}, {8, 8}, {20, 12}, {32, 8}, {40, 0}};
+        static constexpr lv_point_precise_t wink[] = {{0, 8}, {7, 2}, {15, 0}, {23, 2}, {30, 8}};
+
+        switch (pose) {
+            case PhotoPose::Sunglasses:
+                PoseShape(overlay, 0, -16, 86, 7, 4, 0x6CE1FF);
+                for (int x : {-70, 70}) {
+                    PoseShape(overlay, x, -16, 73, 43, 13, 0x6CE1FF);
+                    PoseShape(overlay, x, -16, 65, 35, 10, 0x101725);
+                    PoseShape(overlay, x - 9, -17, 26, 4, 2, white, -350);
+                    PoseShape(overlay, x + 7, -15, 12, 3, 2, white, -350);
+                }
+                PoseLine(overlay, smile, 6, 40, 5, white);
+                break;
+            case PhotoPose::Heart:
+                for (int x : {-70, 70}) {
+                    auto heart = std::make_unique<HeartDecorator>(overlay, 0, 0);
+                    heart->setPosition(x, -16);
+                    heart->setRotation(0);
+                    custom_decorator_ids_.push_back(avatar.addDecorator(std::move(heart)));
+                }
+                custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<ShyDecorator>(overlay)));
+                PoseLine(overlay, smile, 0, 40, 7, white);
+                break;
+            case PhotoPose::Wink:
+                avatar.leftEye().setSize(72);
+                PoseShape(overlay, -74, -20, 7, 7, LV_RADIUS_CIRCLE, 0x171C33);
+                PoseLine(overlay, wink, 70, -16, 6, white);
+                custom_decorator_ids_.push_back(avatar.addDecorator(std::make_unique<ShyDecorator>(overlay)));
+                PoseLine(overlay, smile, 0, 40, 7, white);
+                break;
+            case PhotoPose::Peace:
+                for (auto* eye : {&avatar.leftEye(), &avatar.rightEye()}) {
+                    eye->setSize(60);
+                }
+                PoseShape(overlay, 125, 53, 26, 25, 9, gold);
+                PoseShape(overlay, 116, 35, 10, 38, 5, gold, -280);
+                PoseShape(overlay, 134, 33, 10, 42, 5, gold, 230);
+                PoseSparkle(overlay, 120, -6, 16, white);
+                PoseLine(overlay, smile, 0, 40, 8, white);
+                break;
+            case PhotoPose::Puffy:
+                for (auto* eye : {&avatar.leftEye(), &avatar.rightEye()}) {
+                    eye->setSize(88);
+                    eye->setPosition({0, -38});
+                }
+                for (int x : {-85, 85}) {
+                    PoseShape(overlay, x, 28, 46, 34, LV_RADIUS_CIRCLE, pink);
+                    PoseShape(overlay, x - 7, 21, 12, 6, LV_RADIUS_CIRCLE, 0xFFBDCF);
+                }
+                PoseShape(overlay, 0, 45, 16, 12, LV_RADIUS_CIRCLE, pink);
+                PoseShape(overlay, 0, 45, 6, 4, LV_RADIUS_CIRCLE, 0x661A40);
+                break;
+            case PhotoPose::Star:
+                for (int x : {-70, 70}) {
+                    PoseSparkle(overlay, x, -16, 45, gold);
+                    PoseShape(overlay, x - 3, -19, 9, 9, LV_RADIUS_CIRCLE, white);
+                    PoseSparkle(overlay, x + (x < 0 ? -30 : 30), -40, 16, white);
+                }
+                PoseShape(overlay, 0, 42, 39, 20, LV_RADIUS_CIRCLE, white);
+                PoseShape(overlay, 0, 45, 24, 8, LV_RADIUS_CIRCLE, pink);
+                break;
+        }
+        return true;
+    }
+    return false;
 }
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
 
-const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") == 0) {
+const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 || thinking_modifier_id_ < 0) {
+        StopCustomEmotionVisuals();
+    }
+    if (strcmp(emotion, "thinking") == 0) {
         bool started_thinking = false;
         if (thinking_modifier_id_ < 0) {
-            StopThinkingVisuals();
             avatar.setEmotion(Emotion::Doubt);
             avatar.leftEye().setPosition({-55, -68});
             avatar.rightEye().setPosition({-55, -68});
@@ -90,7 +257,6 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") == 0) 
             return;
         }
     } else if (strcmp(emotion, "curious") == 0) {
-        StopThinkingVisuals();
         avatar.setEmotion(Emotion::Neutral);
         avatar.leftEye().setSize(45);
         avatar.rightEye().setSize(45);
@@ -98,14 +264,16 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") == 0) 
         avatar.rightEye().setWeight(100);
         avatar.leftEye().setPosition({0, -18});
         avatar.rightEye().setPosition({0, -18});
-    } else {
-        StopThinkingVisuals();
-        if (strcmp(emotion, "neutral") == 0) {`;
+    } else if (ApplyPhotoPose(emotion)) {
+        return;
+    } else if (strcmp(emotion, "neutral") == 0) {`;
 
 const MCP_INIT_CAPABILITIES_RAW =
   '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"';
 const MCP_INIT_CAPABILITIES_PATCHED =
-  '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{},\\"emotions\\":[\\"thinking\\",\\"curious\\"]},\\"serverInfo\\":{"';
+  MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
+    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`),
+  ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
   if (typeof pattern === 'string') {
@@ -120,12 +288,20 @@ function replaceOnce(text, pattern, replacement, label) {
   return text.replace(pattern, replacement);
 }
 
+function isPatched(text) {
+  if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
+  if (text.includes(LEGACY_EMOTIONS_MARKER)) {
+    throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
+  }
+  return false;
+}
+
 export function patchEmotionsDisplayHeader(source) {
   const text = String(source || '');
   if (!text.includes('class StackChanAvatarDisplay')) {
     throw new Error('Unexpected stackchan_display.h: missing class StackChanAvatarDisplay.');
   }
-  if (text.includes(NATIVE_EMOTIONS_MARKER)) {
+  if (isPatched(text)) {
     return { changed: false, source: text };
   }
   const patched = replaceOnce(
@@ -136,10 +312,17 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}/* ${NATIVE_EMOTIONS_MARKER} */\n`
       + `${indent}int thinking_modifier_id_           = -1;\n`
       + `${indent}bool thinking_bubble_active_        = false;\n`
-      + `${indent}void StopThinkingVisuals();`,
+      + `${indent}lv_obj_t* custom_overlay_           = nullptr;\n`
+      + `${indent}std::vector<int> custom_decorator_ids_;\n`
+      + `${indent}bool photo_owns_modify_lock_        = false;\n`
+      + `${indent}void StopCustomEmotionVisuals();\n`
+      + `${indent}bool ApplyPhotoPose(const char* emotion);`,
     'blink_modifier_id_ in stackchan_display.h',
   );
-  return { changed: true, source: patched };
+  return {
+    changed: true,
+    source: replaceOnce(patched, '#pragma once', '#pragma once\n#include <vector>', 'pragma in stackchan_display.h'),
+  };
 }
 
 export function patchEmotionsDisplaySource(source) {
@@ -147,7 +330,7 @@ export function patchEmotionsDisplaySource(source) {
   if (!text.includes('StackChanAvatarDisplay::SetEmotion(')) {
     throw new Error('Unexpected stackchan_display.cc: missing StackChanAvatarDisplay::SetEmotion().');
   }
-  if (text.includes(NATIVE_EMOTIONS_MARKER)) {
+  if (isPatched(text)) {
     return { changed: false, source: text };
   }
 
@@ -157,12 +340,9 @@ export function patchEmotionsDisplaySource(source) {
     patched,
     /([ \t]*)auto&\s+stackchan\s*=\s*GetStackChan\(\);\r?\n[ \t]*if\s*\(stackchan\.hasAvatar\(\)\)\s*\{\r?\n[ \t]*stackchan\.resetAvatar\(\);\r?\n[ \t]*\}/,
     (_match, indent) =>
-      `${indent}auto& stackchan = GetStackChan();\n`
-      + `${indent}if (thinking_modifier_id_ >= 0) {\n`
-      + `${indent}    stackchan.removeModifier(thinking_modifier_id_);\n`
-      + `${indent}    thinking_modifier_id_ = -1;\n`
-      + `${indent}}\n`
-      + `${indent}thinking_bubble_active_ = false;\n`
+      `${indent}DisplayLockGuard lock(this);\n`
+      + `${indent}StopCustomEmotionVisuals();\n`
+      + `${indent}auto& stackchan = GetStackChan();\n`
       + `${indent}if (stackchan.hasAvatar()) {\n`
       + `${indent}    stackchan.resetAvatar();\n`
       + `${indent}}`,
@@ -172,7 +352,7 @@ export function patchEmotionsDisplaySource(source) {
   patched = replaceOnce(
     patched,
     'void StackChanAvatarDisplay::SetEmotion(const char* emotion)',
-    THINKING_HELPERS_IMPL,
+    CUSTOM_EMOTIONS_IMPL,
     'StackChanAvatarDisplay::SetEmotion() definition in stackchan_display.cc',
   );
 
@@ -181,13 +361,6 @@ export function patchEmotionsDisplaySource(source) {
     /^[ \t]*if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"neutral"\s*\)\s*==\s*0\s*\)\s*\{/m,
     () => SET_EMOTION_OPEN_REPLACEMENT,
     'SetEmotion() neutral dispatch start in stackchan_display.cc',
-  );
-
-  patched = replaceOnce(
-    patched,
-    /(\}\s*else\s+if\s*\(\s*strcmp\s*\(\s*emotion\s*,\s*"doubtful"\s*\)\s*==\s*0\s*\)\s*\{\s*avatar\.setEmotion\s*\(\s*Emotion::Doubt\s*\);\s*\}\s*else\s*\{\s*(?:ESP_LOGW\([^\n]*\);\s*)?avatar\.setEmotion\s*\(\s*Emotion::Neutral\s*\);\s*\})/,
-    (match) => `${match}\n    }`,
-    'SetEmotion() doubtful/else tail in stackchan_display.cc',
   );
 
   patched = replaceOnce(
@@ -220,8 +393,8 @@ export function patchEmotionsDisplaySource(source) {
       pattern,
       (_match, fullLine, indent) => (
         guarded
-          ? `${indent}if (thinking_modifier_id_ >= 0 || thinking_bubble_active_) {\n${indent}    StopThinkingVisuals();\n${indent}}\n${fullLine}`
-          : `${indent}StopThinkingVisuals();\n${fullLine}`
+          ? `${indent}if (thinking_modifier_id_ >= 0 || thinking_bubble_active_ || custom_overlay_) {\n${indent}    StopCustomEmotionVisuals();\n${indent}}\n${fullLine}`
+          : `${indent}StopCustomEmotionVisuals();\n${fullLine}`
       ),
       label,
     );
@@ -235,7 +408,7 @@ export function patchEmotionsMcpServerSource(source) {
   if (!text.includes('McpServer::ParseMessage')) {
     throw new Error('Unexpected mcp_server.cc: missing McpServer::ParseMessage.');
   }
-  if (text.includes(NATIVE_EMOTIONS_MARKER)) {
+  if (isPatched(text)) {
     return { changed: false, source: text };
   }
   const idx = text.indexOf(MCP_INIT_CAPABILITIES_RAW);
