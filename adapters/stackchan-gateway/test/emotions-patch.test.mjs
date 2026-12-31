@@ -385,6 +385,9 @@ test('birthday scenes own the candles, delayed touch prompt, smoke and outward f
   assert.match(apply, /custom_decorator_ids_\.push_back\(avatar.addDecorator/);
   assert.match(apply, /HeartDecorator/);
   assert.match(apply, /game_timer_ = lv_timer_create/);
+  const [, litMs, confettiMs] = apply.match(/lit \? (\d+) : (\d+), this\)/) || [];
+  assert.equal(Number(litMs), 24000);
+  assert.ok(Number(confettiMs) >= 16000 && Number(confettiMs) > 6000, `confetti failsafe ${confettiMs}ms must exceed 6000ms post-TTS hold`);
   assert.match(source, /removeModifier\(game_modifier_id_\)[\s\S]*removeDecorator\(id\)[\s\S]*lv_obj_delete\(custom_overlay_\)/);
   assert.deepEqual(patchEmotionsDisplaySource(source), { changed: false, source });
   assert.throws(() => patchEmotionsDisplaySource(`${UPSTREAM_DISPLAY_CC}\n/* STACKCHAN_NATIVE_EMOTIONS_V7_PATCHED */`), /original upstream/);

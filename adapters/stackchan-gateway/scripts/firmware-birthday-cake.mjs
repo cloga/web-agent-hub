@@ -158,7 +158,7 @@ bool StackChanAvatarDisplay::ApplyBirthdayCake(const char* emotion)
     // Local failsafe if the connection disappears before the gateway restores the face.
     game_timer_ = lv_timer_create([](lv_timer_t* timer) {
         static_cast<StackChanAvatarDisplay*>(lv_timer_get_user_data(timer))->StopCustomEmotionVisuals();
-    }, lit ? 24000 : 6000, this);
+    }, lit ? 24000 : 16000, this);
     return true;
 }
 `;

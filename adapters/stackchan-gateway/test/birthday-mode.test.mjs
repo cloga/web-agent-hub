@@ -10,6 +10,7 @@ import { gunzipSync } from 'node:zlib';
 import { buildGatewayBundle } from '../scripts/build-release.mjs';
 import { packOpusPacketsToOgg } from '../src/audioCodec.mjs';
 import { getPendingBirthdayBlow, executeBirthdayCommand, handleBirthdayNotification } from '../src/birthdayMode.mjs';
+import { createUplinkListenController } from '../src/continuationWatch.mjs';
 import { createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createMusicPlayer } from '../src/musicPlayer.mjs';
@@ -287,6 +288,54 @@ test('gateway routes voice and MCP blows once, and releases unrelated turns to t
     assert.equal(starts(), before + 1);
     assert.deepEqual(prompts, []);
   }
+});
+
+test('continuation merge and carried-chunk auto-listen preserve birthday_cake_lit and pendingBirthdayBlow', async (t) => {
+  const h = harness(t, 'cont-cake');
+  h.device.audioFrameDurationMs = 60;
+  h.device.audioSampleRate = 16000;
+  h.device.audioChannels = 1;
+  h.device.audioFormat = 'pcm';
+  const uplink = createUplinkListenController({
+    audioFrontend: { createHighpassState: () => ({}), createVadSession: () => null },
+    streamingAsr: { enabled: false, isAvailable: () => false },
+    captureCameraOnListen: false,
+    supportsStackChanFrames: () => false,
+    getHardwareCtrl: () => h.options.hardwareCtrl,
+    stage: h.options.stage,
+    sessionRouter: { getActiveSession: () => 'birthday' },
+    lastDiagnostics: {},
+    onVadSpeechEnd: () => {},
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  });
+  t.after(() => uplink.stopDeviceVad(h.device));
+
+  await h.start({ autoBlowMs: 12000 });
+  assert.equal(h.pending(), true);
+  const beforeCount = h.emotions().length;
+
+  const chunk = Buffer.alloc(1920);
+  const resumed = uplink.resumeContinuationListening(h.device, {
+    prefixText: '吹',
+    priorRawChunks: [chunk],
+    priorAudioMs: 60,
+    carriedChunks: [chunk],
+  });
+  assert.equal(resumed, true);
+  assert.equal(h.pending(), true);
+  assert.deepEqual(h.emotions().slice(beforeCount), []);
+
+  uplink.stopDeviceVad(h.device);
+  h.device.listening = false;
+  uplink.resumeAutoListening(h.device, { carriedChunks: [chunk] });
+  assert.equal(h.pending(), true);
+  assert.deepEqual(h.emotions().slice(beforeCount), []);
+
+  uplink.stopDeviceVad(h.device);
+  h.device.listening = false;
+  cancelPhotoPose(h.device);
+  uplink.resumeAutoListening(h.device, { carriedChunks: [chunk] });
+  assert.equal(h.emotions().at(-1), 'curious');
 });
 
 test('release bundle contains birthday command implementation', () => {

@@ -327,7 +327,7 @@ export function createUplinkListenController({
     device.activeTurnId = '';
     device.suppressAutoListenUntil = 0;
     acquireDialogFocus?.(device);
-    getHardwareCtrl?.()?.setFeedbackState(device, 'listening');
+    getHardwareCtrl?.()?.setFeedbackState(device, 'listening', { emitEmotion: !getPoseFollowUp(device) });
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
@@ -372,7 +372,7 @@ export function createUplinkListenController({
     device.listening = true;
     const carried = device.audioChunks.length;
     if (carried) acquireDialogFocus?.(device);
-    getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening', { emitEmotion: carried > 0 || !hasActivePhotoPose(device) });
+    getHardwareCtrl?.()?.setFeedbackState(device, feedbackState || 'listening', { emitEmotion: !getPoseFollowUp(device) && (carried > 0 || !hasActivePhotoPose(device)) });
     if (captureCameraOnListen && supportsStackChanFrames(device)) {
       device.conn.sendBinary(encodeStackChanFrame(STACKCHAN_MSG.ON_CAMERA));
     }
