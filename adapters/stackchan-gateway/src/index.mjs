@@ -86,7 +86,6 @@ function isPrivateLanUrl(rawUrl) {
 export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.networkInterfaces } = {}) {
   const defaultStateFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-session.json');
   const defaultE2eTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-e2e-telemetry.jsonl');
-  const defaultAsrTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-asr-telemetry.jsonl');
   const defaultTurnTraceFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-turn-trace.jsonl');
   const defaultAsrTelemetryFile = path.join(os.homedir(), '.web-agent-hub', 'stackchan-asr-telemetry.jsonl');
   const defaultAudioDiagDir = path.join(os.homedir(), '.web-agent-hub', 'stackchan-audio-diag');

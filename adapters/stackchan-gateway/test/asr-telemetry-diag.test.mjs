@@ -34,7 +34,7 @@ test('loadConfigFromEnv enables default stackchan-asr-telemetry.jsonl and stackc
   assert.equal(offCfg.audioDiagDir, '');
 });
 
-test('createAsrTelemetryStore persists JSONL and reloads entries across restarts', () => {
+test('createAsrTelemetryStore persists JSONL and reloads entries across restarts', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-asr-tel-'));
   const logFile = path.join(tmpDir, 'stackchan-asr-telemetry.jsonl');
   try {
@@ -62,12 +62,14 @@ test('createAsrTelemetryStore persists JSONL and reloads entries across restarts
     assert.equal(summary.postDenoiseRmsDb, -21.2);
     assert.equal(summary.partialsCount, 2);
 
-    // Simulate gateway restart: new store instance reloads persisted JSONL.
+    await store1.flush();
+
+    // Simulate gateway restart: new store instance reloads persisted JSONL (without leaking transcript text to disk).
     const store2 = createAsrTelemetryStore({ logFile });
     const s2 = store2.getSummary();
     assert.equal(s2.total, 1);
     assert.equal(s2.emptyCount, 1);
-    assert.equal(s2.lastAsr.lastPartial, '你再给我');
+    assert.equal(s2.lastAsr.lastPartial, undefined);
     assert.equal(s2.lastAsr.preDenoiseRmsDb, -18.4);
     assert.equal(s2.lastAsr.postDenoiseRmsDb, -21.2);
   } finally {
