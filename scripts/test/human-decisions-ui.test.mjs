@@ -2285,5 +2285,85 @@ test('HumanDecisionsUi humanizes internal PR-gate jargon and promotes close CTA 
   assert.equal(doaClose.textContent, '确认已完结并关闭');
 });
 
-
+test('HumanDecisionsUi renders clear type pills, prioritizes PR/design decisions above stale/merged noise, and marks low-priority cards (#1409)', async () => {
+  const staleIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const nowIso = new Date().toISOString();
+  const h = createHarness(async (url) => {
+    if (url.startsWith('/api/decisions')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            decisions: [
+              {
+                id: 'wo_merged_noise',
+                decisionId: 'wo_merged_noise',
+                status: 'pending',
+                category: 'other',
+                sourceKind: 'work_order',
+                workOrderId: 'wo_n1',
+                title: 'Old DOA attempt',
+                relatedMergedPr: { issueNumber: 1319, prNumber: 1334, workOrderId: 'wo_m1' },
+                updatedAt: nowIso,
+                actionTarget: { kind: 'work_order_decision', workOrderId: 'wo_n1', roomId: 'r1', canResolve: true },
+              },
+              {
+                id: 'wo_audit_card',
+                decisionId: 'wo_audit_card',
+                status: 'pending',
+                category: 'other',
+                sourceKind: 'work_order',
+                workOrderId: 'wo_a1',
+                title: '核查 stackchan 日志',
+                titleTags: ['Readonly Audit'],
+                updatedAt: nowIso,
+                actionTarget: { kind: 'work_order_decision', workOrderId: 'wo_a1', roomId: 'r1', canResolve: true },
+              },
+              {
+                id: 'dec_design_1',
+                decisionId: 'dec_design_1',
+                status: 'pending',
+                category: 'design_choice',
+                title: '选择摄像头 UI 方案',
+                options: [{ id: 'a', label: '方案 A', style: 'primary' }],
+                updatedAt: nowIso,
+              },
+              {
+                id: 'wo_l3_top',
+                decisionId: 'wo_l3_top',
+                status: 'pending',
+                category: 'l3_merge',
+                sourceKind: 'work_order',
+                workOrderId: 'wo_l3',
+                prNumber: 1410,
+                headSha: 'abcdef1234567890',
+                title: 'Approve L3 merge',
+                updatedAt: staleIso,
+                actionTarget: { kind: 'work_order_l3', workOrderId: 'wo_l3', roomId: 'r1', headSha: 'abcdef1234567890', canResolve: true },
+              },
+            ],
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const cards = backdrop.findAll((n) => n.classList.contains('hd-card'));
+  assert.deepEqual(
+    cards.map((c) => c.getAttribute('data-decision-id')),
+    ['wo_l3_top', 'dec_design_1', 'wo_audit_card', 'wo_merged_noise'],
+  );
+  const pillKinds = cards.map((c) => c.findAll((n) => n.classList.contains('hd-type-pill'))[0]?.getAttribute('data-hd-type-kind'));
+  assert.deepEqual(pillKinds, ['pr_merge', 'design', 'readonly_audit', 'work_order']);
+  assert.equal(cards[0].findAll((n) => n.classList.contains('hd-type-pill'))[0].textContent, 'PR 合并 #1410');
+  assert.equal(cards[1].findAll((n) => n.classList.contains('hd-type-pill'))[0].textContent, '方案拍板');
+  assert.equal(cards[2].findAll((n) => n.classList.contains('hd-type-pill'))[0].textContent, '只读审计');
+  assert.equal(cards[0].classList.contains('is-low-priority'), false, 'L3 merge approval must never be marked low-priority even if older than 24h');
+  assert.equal(cards[3].classList.contains('is-low-priority'), true, 'already-merged noise card must be marked low-priority');
+});
 

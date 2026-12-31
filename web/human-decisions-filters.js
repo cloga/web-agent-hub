@@ -39,6 +39,60 @@
     return decision.readOnlyActions !== true && !target;
   }
 
+  function classifyDecisionType(decision) {
+    const cat = String(decision?.category || '').trim().toLowerCase();
+    const target = decision?.actionTarget;
+    const tags = Array.isArray(decision?.titleTags) ? decision.titleTags.map((t) => String(t || '').trim()) : [];
+    const title = String(decision?.title || '').trim();
+    if (cat === 'l3_merge' || target?.kind === 'work_order_l3') {
+      const prNum = Number(decision?.prNumber);
+      return {
+        key: 'pr_merge',
+        label: Number.isSafeInteger(prNum) && prNum > 0 ? `PR 合并 #${prNum}` : 'PR 合并审批',
+        tone: 'pr',
+        priority: 0,
+      };
+    }
+    if (cat === 'host_action' || cat === 'chief_handoff' || target?.canApprove === true
+      || decision?.approvalId || decision?.hostActionRunId || decision?.chiefHandoffRunId) {
+      return {
+        key: 'approval',
+        label: cat === 'chief_handoff' ? 'Chief 审批' : '操作审批',
+        tone: 'approval',
+        priority: 1,
+      };
+    }
+    if (cat === 'design_choice' || decision?.questionId
+      || (decision?.sourceKind !== 'work_order' && Array.isArray(decision?.options) && decision.options.length > 0)) {
+      return { key: 'design', label: '方案拍板', tone: 'design', priority: 1 };
+    }
+    if (tags.some((t) => /^Host Ops$/i.test(t)) || /^\[Host Ops\]/i.test(title)) {
+      return { key: 'host_ops', label: '宿主机运维', tone: 'ops', priority: 2 };
+    }
+    if (tags.some((t) => /^Readonly Audit$/i.test(t)) || /^\[Readonly Audit\]/i.test(title)) {
+      return { key: 'readonly_audit', label: '只读审计', tone: 'audit', priority: 2 };
+    }
+    if (decision?.sourceKind === 'work_order' || decision?.workOrderId) {
+      return { key: 'work_order', label: '工单异常', tone: 'workorder', priority: 2 };
+    }
+    return { key: 'other', label: '待确认', tone: 'other', priority: 2 };
+  }
+
+  function isLowPriorityNoise(decision, nowMs = Date.now()) {
+    return isBulkClosable(decision, nowMs);
+  }
+
+  function sortPendingDecisions(items, nowMs = Date.now()) {
+    if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items : [];
+    return items
+      .map((item, index) => {
+        const tier = isLowPriorityNoise(item, nowMs) ? 3 : classifyDecisionType(item).priority;
+        return { item, index, tier };
+      })
+      .sort((a, b) => (a.tier - b.tier) || (a.index - b.index))
+      .map((entry) => entry.item);
+  }
+
   function renderFilterAndCleanupBar({
     container, pendingItems, activeFilter, bulkConfirmOpen, bulkRunning,
     makeNode, createBtn, onSelectFilter, onToggleBulkConfirm, onRunBulkCleanup, nowMs = Date.now(),
@@ -223,6 +277,9 @@
     isDecisionStale,
     decisionMatchesFilter,
     isBulkClosable,
+    classifyDecisionType,
+    isLowPriorityNoise,
+    sortPendingDecisions,
     renderFilterAndCleanupBar,
     executeBulkCleanup,
   };
