@@ -1,5 +1,7 @@
 'use strict';
 
+const { EXTERNAL_POWER_LOSS_CODE } = require('./deviceHealthProjection');
+
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_RELAY_EVENTS = 64;
@@ -288,7 +290,7 @@ function updateDeviceAvailability(existingRaw, {
 
 function resolvePrimaryAttribution({ relay = null, robot = null, hardwareHealth = null, online = true } = {}) {
   const rCounts = relay?.counts24h || {};
-  const hwCode = cleanText(hardwareHealth?.diagnosis?.code, 32).toLowerCase();
+  const hwCode = hardwareHealth?.diagnosis?.code;
   const rr = cleanText(hardwareHealth?.resetReason, 32).toLowerCase();
   const hwCounts = hardwareHealth?.counts24h || {};
 
@@ -302,8 +304,13 @@ function resolvePrimaryAttribution({ relay = null, robot = null, hardwareHealth 
   if (hwCode === 'power_brownout' || BROWNOUT_RESET_REASONS.has(rr)) {
     return { category: 'power', code: 'power_brownout', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || `ESP32 报告 ${rr || 'brownout'} 欠压重启` };
   }
-  if (hwCode === 'power_reboot_loop' || (Number(hwCounts.powerResetBurst10m) || 0) >= 3) {
-    return { category: 'power', code: 'power_reboot_loop', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || '检测到设备短时间多次上电/掉电复位，建议检查供电线/底座接触' };
+  const burst = hardwareHealth?.recentPowerResetBurst10m ?? null;
+  if (burst >= 3 || (hwCode === 'power_reboot_loop' && (burst === null || burst >= 2))) {
+    const summary = hwCode === 'power_reboot_loop' ? hardwareHealth.diagnosis.summary : '';
+    return { category: 'power', code: 'power_reboot_loop', label: '供电问题', summary: summary || '检测到设备短时间多次上电/掉电复位，建议检查供电线/底座接触' };
+  }
+  if (hwCode === EXTERNAL_POWER_LOSS_CODE) {
+    return { category: 'power', code: hwCode, label: '高电量下外接供电中断', summary: hardwareHealth.diagnosis.summary || '电池接近满电，未检测到外接 5V 供电' };
   }
   if (hwCode === 'battery_low') {
     return { category: 'power', code: 'battery_low', label: '供电问题', summary: hardwareHealth?.diagnosis?.summary || '机器人电池电量偏低' };

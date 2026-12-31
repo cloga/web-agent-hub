@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { MemoryStore } = require('../src/lib/memoryStore');
 const { recordDeviceHeartbeat, getDevice, listDevices } = require('../src/lib/deviceRegistry');
 const { projectLogicalDevices } = require('../src/lib/deviceRelayProjection');
+const { sanitizeHardwareHealth, mergeHardwareHealth, resolveLogicalHardwareHealth } = require('../src/lib/deviceHealthProjection');
 const {
   updateDeviceAvailability,
   projectDeviceAvailability,
@@ -739,4 +740,91 @@ test('Hub deviceHealthProjection & deviceAvailability preserve power_reboot_loop
   assert.equal(strongDropAttr.category, 'network');
   assert.equal(strongDropAttr.code, 'tcp_drop_strong_wifi');
   assert.notEqual(strongDropAttr.code, 'wifi_weak');
+});
+
+test('Hub heartbeats replace a historical reset-loop warning with the current full-charge VBUS diagnosis', async () => {
+  const store = new MemoryStore();
+  const t0 = Date.parse('2026-12-30T12:00:00Z');
+  const deviceId = 'stackchan-power';
+  const hw = {
+    deviceId: 'desk', firmwareVersion: '1', wifiRssi: -50,
+    counts24h: { powerResets: 3, powerResetBurst10m: 3 },
+  };
+  async function beat(now, health) {
+    const res = await recordDeviceHeartbeat(store, {
+      now, hostId: 'home-host',
+      body: { deviceId, role: 'relay', diagnostics: {
+        hardwareHealth: { ...health, updatedAt: new Date(now).toISOString() },
+      } },
+    });
+    assert.equal(res.ok, true);
+    return getDevice(store, deviceId, { now });
+  }
+  const loop = await beat(t0, {
+    ...hw, recentPowerResetBurst10m: 3, diagnosis: { status: 'warn', code: 'power_reboot_loop' },
+  });
+  assert.equal(loop.diagnostics.availability.primaryAttribution.code, 'power_reboot_loop');
+
+  const clearWithoutDiagnosis = await beat(t0 + 1_000, { ...hw, recentPowerResetBurst10m: 0 });
+  assert.notEqual(clearWithoutDiagnosis.diagnostics.hardwareHealth.diagnosis?.code, 'power_reboot_loop');
+  assert.notEqual(clearWithoutDiagnosis.diagnostics.availability.primaryAttribution.code, 'power_reboot_loop');
+
+  const diagnosis = {
+    status: 'warn', code: 'external_power_lost_at_full_charge', label: '高电量下外接供电中断', summary: '未检测到外接 5V',
+  };
+  const battery = { level: 100, charging: false, discharging: true, vbusGood: false, voltageMv: 4180 };
+  const current = await beat(t0 + 2_000, {
+    ...hw, firmwareVersion: '2', recentPowerResetBurst10m: 0, diagnosis, battery,
+  });
+  const health = current.diagnostics.hardwareHealth;
+  assert.deepEqual(health.battery, battery);
+  assert.equal(health.batteryCharging, false);
+  assert.equal(health.batteryLevel, 100);
+  assert.equal(health.recentPowerResetBurst10m, 0);
+  assert.equal(health.counts24h.powerResetBurst10m, 3);
+  assert.deepEqual(health.diagnosis, diagnosis);
+  assert.equal(current.diagnostics.availability.primaryAttribution.code, diagnosis.code);
+  assert.notEqual(resolvePrimaryAttribution({ hardwareHealth: { counts24h: hw.counts24h } }).code, 'power_reboot_loop');
+});
+
+test('Hub power projection bounds fields and preserves sparse or stale observations without mixing scopes', () => {
+  const updatedAt = '2026-12-30T12:00:00.000Z';
+  const later = '2026-12-30T12:01:00.000Z';
+  const code = 'external_power_lost_at_full_charge';
+  const old = {
+    updatedAt, deviceId: 'desk', firmwareVersion: '1',
+    battery: { level: 100, charging: false, discharging: true, vbusGood: false, voltageMv: 4180 },
+    recentPowerResetBurst10m: 2, diagnosis: { status: 'warn', code },
+  };
+  for (const value of [-1, 0.1, true, '3', 100001]) {
+    assert.equal(mergeHardwareHealth(old, { updatedAt: later, recentPowerResetBurst10m: value }).recentPowerResetBurst10m, 2);
+  }
+  assert.deepEqual(mergeHardwareHealth(old, { updatedAt: later, wifiRssi: -51, battery: [] }).battery, old.battery);
+  assert.deepEqual(mergeHardwareHealth(old, {
+    updatedAt: '2026-12-30T11:59:00Z', battery: { vbusGood: true },
+  }).battery, old.battery);
+  const malformed = sanitizeHardwareHealth({
+    updatedAt, battery: { level: [], vbusGood: 'false', voltageMv: 5001, privateField: true },
+    diagnosis: { status: 'warn', code: `${code}_extra` },
+  });
+  assert.equal(malformed.battery, null);
+  assert.equal(malformed.diagnosis, null);
+  assert.deepEqual(sanitizeHardwareHealth({ batteryLevel: 0, batteryCharging: false }).battery, {
+    level: 0, charging: false, discharging: null, vbusGood: null, voltageMv: null,
+  });
+
+  for (const scope of [{ deviceId: 'other' }, { firmwareVersion: '2' }]) {
+    const switched = mergeHardwareHealth(old, { updatedAt: later, ...scope });
+    assert.equal(switched.battery, null);
+    assert.equal(switched.recentPowerResetBurst10m, null);
+    assert.equal(switched.diagnosis, null);
+  }
+  const logical = resolveLogicalHardwareHealth({ hardwareHealth: old }, [{
+    diagnostics: { hardwareHealth: { updatedAt: later, battery: { vbusGood: true, voltageMv: 4190 } } },
+  }]);
+  assert.equal(logical.battery.vbusGood, true);
+  assert.equal(logical.battery.voltageMv, 4190);
+  assert.notEqual(logical.diagnosis?.code, code);
+  const legacyCharging = mergeHardwareHealth(old, { updatedAt: later, batteryCharging: true });
+  assert.notEqual(legacyCharging.diagnosis?.code, code);
 });

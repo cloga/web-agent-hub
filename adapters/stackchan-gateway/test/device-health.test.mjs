@@ -518,6 +518,82 @@ test('power telemetry accepts both wire spellings, records VBUS transitions, and
   assert.doesNotMatch(pluggedIn.diagnosis.summary, /外接 5V/);
 });
 
+test('omitted and malformed battery samples preserve the same-scope reading through JSONL replay', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-sparse-battery-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const logFile = path.join(tmpDir, 'health.jsonl');
+  let now = Date.parse('2026-12-30T12:00:00Z');
+  const options = { logFile, nowImpl: () => now };
+  const store = createDeviceHealthStore(options);
+  const battery = { level: 99, charging: false, discharging: true, vbusGood: false, voltageMv: 4180 };
+  const deviceId = 'desk';
+  store.recordOtaCheck({ deviceId, firmwareVersion: '1', battery });
+
+  const sparseSamples = [
+    () => store.recordOtaCheck(extractOtaSystemInfo({ application: { version: '1' } }, { deviceId })),
+    () => store.recordDeviceStatus(extractMcpDeviceStatus({ network: { rssi: -50 } }, { deviceId })),
+    () => store.recordDeviceStatus({ deviceId, rssi: -54, battery: { level: [], charging: 'true', vbusGood: 0 } }),
+  ];
+  for (const record of sparseSamples) {
+    now += 1_000;
+    const snapshot = record();
+    assert.deepEqual(snapshot.battery, battery);
+    assert.equal(snapshot.batteryLevel, battery.level);
+    assert.equal(snapshot.batteryCharging, battery.charging);
+    assert.equal(snapshot.batteryDischarging, battery.discharging);
+    assert.equal(snapshot.diagnosis.code, 'external_power_lost_at_full_charge');
+  }
+  const entries = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(entries.length, 4);
+  for (const event of entries) assert.deepEqual(event.battery, battery);
+
+  // Old logs can already contain battery: null for health-only samples.
+  now += 1_000;
+  fs.appendFileSync(logFile, `${JSON.stringify({ kind: 'device_status', deviceId, ts: now, battery: null })}\n`);
+  const reloaded = createDeviceHealthStore(options);
+  assert.deepEqual(reloaded.getSnapshot().battery, battery);
+  assert.equal(reloaded.getSnapshot().diagnosis.code, 'external_power_lost_at_full_charge');
+
+  now += 1_000;
+  const partial = reloaded.recordDeviceStatus({ deviceId, battery: { vbusGood: true } });
+  assert.equal(partial.battery.level, partial.batteryLevel);
+  assert.equal(partial.battery.charging, partial.batteryCharging);
+  assert.equal(partial.battery.discharging, partial.batteryDischarging);
+  assert.equal(partial.battery.vbusGood, true);
+  assert.equal(partial.battery.voltageMv, null);
+  assert.notEqual(partial.diagnosis.code, 'external_power_lost_at_full_charge');
+
+  now += 1_000;
+  const updated = reloaded.recordOtaCheck({ deviceId, firmwareVersion: '2' });
+  assert.equal(updated.battery, null);
+  assert.equal(updated.batteryLevel, null);
+  reloaded.recordOtaCheck({ deviceId, firmwareVersion: '2', battery });
+  const other = reloaded.recordDeviceStatus({ deviceId: 'other', rssi: -45 });
+  assert.equal(other.battery, null);
+  assert.equal(other.batteryDischarging, null);
+  assert.equal(createDeviceHealthStore(options).getSnapshot().battery, null);
+});
+
+test('JSONL compaction retains the last valid battery from a legacy sparse status log', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-battery-compaction-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const logFile = path.join(tmpDir, 'health.jsonl');
+  const now = Date.parse('2026-12-30T12:00:00Z');
+  const options = { logFile, nowImpl: () => now };
+  const battery = { level: 99, charging: false, discharging: true, vbusGood: false, voltageMv: 4180 };
+  fs.writeFileSync(logFile, [
+    JSON.stringify({ ts: now - 2_000, kind: 'device_status', deviceId: 'desk', battery }),
+    ...Array(1500).fill('{}'),
+    JSON.stringify({ ts: now - 1_000, kind: 'device_status', deviceId: 'desk', battery: null }),
+    '',
+  ].join('\n'));
+  const store = createDeviceHealthStore(options);
+  assert.deepEqual(store.getSnapshot().battery, battery);
+  store.recordDisconnect({ deviceId: 'desk', code: 1000 });
+  assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
+  assert.deepEqual(createDeviceHealthStore(options).getSnapshot().battery, battery);
+});
+
 test('active reboot bursts require the current device and firmware and decay after 60 minutes', () => {
   const minute = 60_000;
   let clock = Date.parse('2026-12-30T12:00:00Z');

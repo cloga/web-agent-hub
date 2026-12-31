@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { applyBatteryPowerDiagnosis, batteryStatusChanged, normalizeBattery, toFiniteInt } from './deviceHealthFields.mjs';
+import { applyBatteryPowerDiagnosis, batteryStatusChanged, mergeBatterySample, normalizeBattery, toFiniteInt } from './deviceHealthFields.mjs';
 import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
@@ -285,10 +285,8 @@ export function createDeviceHealthStore({
     wifiChannel: null,
     wifiSsid: '',
     deviceIp: '',
-    batteryLevel: null,
-    batteryCharging: null,
-    batteryDischarging: null,
     battery: null,
+    batteryDeviceId: '',
     resetReason: '',
     resetReasonCode: null,
     uptimeS: null,
@@ -324,6 +322,7 @@ export function createDeviceHealthStore({
   function shouldPersistStatus(entry) {
     if (!lastPersistedStatus) return true;
     if (entry.ts - lastPersistedStatus.ts >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
+    if (entry.deviceId !== lastPersistedStatus.deviceId || entry.firmwareVersion !== lastPersistedStatus.firmwareVersion) return true;
     if (entry.resetReason !== lastPersistedStatus.resetReason) return true;
     if (entry.signal !== lastPersistedStatus.signal) return true;
     if (batteryStatusChanged(entry.battery, lastPersistedStatus.battery)) return true;
@@ -335,8 +334,13 @@ export function createDeviceHealthStore({
   function applySampleFields(sample, isoAt) {
     state.updatedAt = isoAt;
     if (sample.deviceId) state.deviceId = cleanStr(sample.deviceId, 48);
-    if (sample.firmwareVersion) {
-      state.firmwareVersion = cleanStr(sample.firmwareVersion, 40);
+    const firmwareVersion = cleanStr(sample.firmwareVersion, 40);
+    const firmwareChanged = firmwareVersion && state.firmwareDeviceId === state.deviceId && firmwareVersion !== state.firmwareVersion;
+    const priorBattery = state.batteryDeviceId === state.deviceId && !firmwareChanged ? state.battery : null;
+    state.battery = mergeBatterySample(priorBattery, sample.battery);
+    state.batteryDeviceId = state.deviceId;
+    if (firmwareVersion) {
+      state.firmwareVersion = firmwareVersion;
       state.firmwareDeviceId = state.deviceId;
     }
     const rssi = toFiniteInt(sample.rssi, -127, -1);
@@ -351,13 +355,6 @@ export function createDeviceHealthStore({
     if (ch !== null) state.wifiChannel = ch;
     if (sample.ssid) state.wifiSsid = cleanStr(sample.ssid, 48);
     if (sample.ip) state.deviceIp = cleanStr(sample.ip, 48);
-    state.battery = normalizeBattery(sample.battery);
-    if (state.battery) {
-      const { level, charging, discharging } = state.battery;
-      if (level !== null) state.batteryLevel = level;
-      if (charging !== null) state.batteryCharging = charging;
-      if (discharging !== null) state.batteryDischarging = discharging;
-    }
     const rrCode = toFiniteInt(sample.resetReasonCode, 0, 32);
     const rr = normalizeResetReason(sample.resetReason, rrCode);
     if (rrCode !== null) state.resetReasonCode = rrCode;
@@ -410,8 +407,8 @@ export function createDeviceHealthStore({
           if (!ts || ts < cutoff) continue;
           const normalized = { ...item, ts, at: item.at || new Date(ts).toISOString() };
           if (normalized.kind === 'device_status') {
-            latestStatusEvent = normalized;
             applySampleFields(normalized, normalized.at);
+            latestStatusEvent = { ...normalized, battery: state.battery };
             recordWifiSample(normalized.deviceId, normalized);
             continue;
           }
@@ -482,6 +479,7 @@ export function createDeviceHealthStore({
       at,
       kind: 'device_status',
       deviceId: state.deviceId,
+      ...(info.firmwareVersion ? { firmwareVersion: cleanStr(info.firmwareVersion, 40) } : {}),
       rssi: toFiniteInt(info.rssi, -127, -1),
       signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
@@ -632,15 +630,16 @@ export function createDeviceHealthStore({
     counts24h.powerResets = powerResetBootTs.length;
     counts24h.powerResetBurst10m = computeMaxBurstInWindow(powerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const recentPowerResetBurst10m = computeMaxBurstInWindow(recentPowerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
+    const battery = state.batteryDeviceId === state.deviceId ? state.battery : null;
     const lanPingLossPct = pingHistory.length >= 2 && pingHistory.some(Boolean)
       ? Math.round((pingHistory.filter((ok) => !ok).length / pingHistory.length) * 100)
       : null;
     const diagnosis = classifyHardwareHealthDiagnosis({
       wifiRssi: state.wifiRssi,
       wifiSignal: state.wifiSignal,
-      batteryLevel: state.batteryLevel,
-      batteryCharging: state.batteryCharging,
-      battery: state.battery,
+      batteryLevel: battery?.level ?? null,
+      batteryCharging: battery?.charging ?? null,
+      battery,
       resetReason: state.resetReason,
       resetReasonCode: state.resetReasonCode,
       minFreeHeap: state.minFreeHeap,
@@ -677,7 +676,7 @@ export function createDeviceHealthStore({
     return {
       updatedAt: state.updatedAt,
       deviceId: state.deviceId,
-      firmwareVersion: state.firmwareVersion,
+      firmwareVersion: state.firmwareDeviceId === state.deviceId ? state.firmwareVersion : '',
       wifiRssi: state.wifiRssi,
       wifiSignal: state.wifiSignal,
       wifiUpdatedAt: state.wifiUpdatedAt,
@@ -685,10 +684,10 @@ export function createDeviceHealthStore({
       wifiChannel: state.wifiChannel,
       wifiSsid: state.wifiSsid,
       deviceIp: state.deviceIp,
-      batteryLevel: state.batteryLevel,
-      batteryCharging: state.batteryCharging,
-      batteryDischarging: state.batteryDischarging,
-      battery: state.battery ? { ...state.battery } : null,
+      batteryLevel: battery?.level ?? null,
+      batteryCharging: battery?.charging ?? null,
+      batteryDischarging: battery?.discharging ?? null,
+      battery: battery ? { ...battery } : null,
       resetReason: state.resetReason,
       resetReasonCode: state.resetReasonCode,
       uptimeS: state.uptimeS,

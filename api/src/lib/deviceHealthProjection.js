@@ -2,9 +2,10 @@
 
 const ALLOWED_SIGNALS = new Set(['strong', 'medium', 'weak']);
 const ALLOWED_DIAG_STATUS = new Set(['ok', 'warn', 'critical', 'unknown']);
+const EXTERNAL_POWER_LOSS_CODE = 'external_power_lost_at_full_charge';
 const ALLOWED_DIAG_CODES = new Set([
   'power_brownout', 'power_reboot_loop', 'firmware_crash', 'wifi_weak',
-  'tcp_drop_strong_wifi', 'relay_unstable', 'battery_low', 'healthy', 'unknown',
+  'tcp_drop_strong_wifi', 'relay_unstable', 'battery_low', EXTERNAL_POWER_LOSS_CODE, 'healthy', 'unknown',
 ]);
 const ALLOWED_DISCONNECT_INITIATORS = new Set([
   'local_ping_timeout', 'local_shutdown', 'local_close', 'remote_close_frame', 'remote_eof', 'tcp_error',
@@ -40,15 +41,57 @@ function sanitizeBoundedInt(raw, min, max) {
   return r >= min && r <= max ? r : null;
 }
 
+function strictInt(raw, min, max) {
+  return Number.isInteger(raw) && raw >= min && raw <= max ? raw : null;
+}
+
+function batteryLevel(raw) {
+  return typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? sanitizeBoundedInt(raw, 0, 100) : null;
+}
+
+function boolOrNull(raw) {
+  return typeof raw === 'boolean' ? raw : null;
+}
+
+function sanitizeBattery(raw) {
+  const nested = isPlainObject(raw.battery) ? raw.battery : {};
+  const battery = {
+    level: batteryLevel(nested.level) ?? batteryLevel(raw.batteryLevel),
+    charging: boolOrNull(nested.charging) ?? boolOrNull(raw.batteryCharging),
+    discharging: boolOrNull(nested.discharging) ?? boolOrNull(raw.batteryDischarging),
+    vbusGood: boolOrNull(nested.vbusGood),
+    voltageMv: strictInt(nested.voltageMv, 2500, 5000),
+  };
+  return Object.values(battery).some((value) => value !== null) ? battery : null;
+}
+
+function batteryProjection(battery) {
+  return {
+    battery,
+    batteryLevel: battery?.level ?? null,
+    batteryCharging: battery?.charging ?? null,
+    batteryDischarging: battery?.discharging ?? null,
+  };
+}
+
+function mergeBattery(existing, incoming) {
+  if (!existing || !incoming) return incoming ?? existing;
+  return {
+    ...incoming,
+    level: incoming.level ?? existing.level,
+    charging: incoming.charging ?? existing.charging,
+    discharging: incoming.discharging ?? existing.discharging,
+  };
+}
+
 function sanitizeHardwareHealth(raw) {
   if (!isPlainObject(raw)) return null;
   const wifiRssi = sanitizeBoundedInt(raw.wifiRssi, -120, 0);
   const rawSig = cleanText(raw.wifiSignal, 16).toLowerCase();
   const wifiSignal = ALLOWED_SIGNALS.has(rawSig) ? rawSig : '';
   const wifiChannel = sanitizeBoundedInt(raw.wifiChannel, 1, 200);
-  const batteryLevel = sanitizeBoundedInt(raw.batteryLevel, 0, 100);
-  const batteryCharging = typeof raw.batteryCharging === 'boolean' ? raw.batteryCharging : null;
-  const batteryDischarging = typeof raw.batteryDischarging === 'boolean' ? raw.batteryDischarging : null;
+  const battery = sanitizeBattery(raw);
+  const recentPowerResetBurst10m = strictInt(raw.recentPowerResetBurst10m, 0, 100_000);
   const rawReset = cleanText(raw.resetReason, 32).toLowerCase();
   const resetReason = ALLOWED_RESET_REASONS.has(rawReset) ? rawReset : '';
   const resetReasonCode = sanitizeBoundedInt(raw.resetReasonCode, 0, 32);
@@ -92,8 +135,9 @@ function sanitizeHardwareHealth(raw) {
   let diagnosis = null;
   if (isPlainObject(raw.diagnosis)) {
     const st = cleanText(raw.diagnosis.status, 16).toLowerCase();
-    const code = cleanText(raw.diagnosis.code, 32).toLowerCase();
-    if (ALLOWED_DIAG_STATUS.has(st) && ALLOWED_DIAG_CODES.has(code)) {
+    const code = typeof raw.diagnosis.code === 'string' ? raw.diagnosis.code.trim().toLowerCase() : '';
+    const contradictsRecentBurst = code === 'power_reboot_loop' && recentPowerResetBurst10m !== null && recentPowerResetBurst10m < 2;
+    if (ALLOWED_DIAG_STATUS.has(st) && ALLOWED_DIAG_CODES.has(code) && !contradictsRecentBurst) {
       diagnosis = {
         status: st,
         code,
@@ -134,11 +178,12 @@ function sanitizeHardwareHealth(raw) {
   const updatedAt = sanitizeIso(raw.updatedAt);
   const relayStartedAt = sanitizeIso(raw.relayStartedAt);
   const hasAny = Boolean(
-    updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || batteryLevel !== null
+    updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || battery || recentPowerResetBurst10m !== null
     || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
     || reconnects24h !== null || lastDisconnectDurationMs !== null
     || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0
-    || counts24h.relayShutdowns > 0 || counts24h.normalDisconnects > 0,
+    || counts24h.relayShutdowns > 0 || counts24h.normalDisconnects > 0
+    || counts24h.powerResets > 0 || counts24h.powerResetBurst10m > 0,
   );
   if (!hasAny) return null;
 
@@ -151,9 +196,7 @@ function sanitizeHardwareHealth(raw) {
     wifiChannel,
     wifiSsid: cleanText(raw.wifiSsid, 48),
     deviceIp: cleanText(raw.deviceIp, 48),
-    batteryLevel,
-    batteryCharging,
-    batteryDischarging,
+    ...batteryProjection(battery),
     resetReason,
     resetReasonCode,
     uptimeS,
@@ -163,6 +206,7 @@ function sanitizeHardwareHealth(raw) {
     lanPingLossPct,
     relayStartedAt,
     counts24h,
+    recentPowerResetBurst10m,
     reconnects24h,
     lastDisconnectDurationMs,
     lastDisconnect,
@@ -174,10 +218,13 @@ function sanitizeHardwareHealth(raw) {
 function hasHardwareHealthObservation(hw) {
   if (!hw) return false;
   return Boolean(
-    hw.wifiRssi !== null || hw.wifiSignal || hw.batteryLevel !== null || hw.resetReason
+    hw.wifiRssi !== null || hw.wifiSignal || hw.battery || hw.resetReason
+    || hw.recentPowerResetBurst10m > 0
+    || (hw.updatedAt && (hw.recentPowerResetBurst10m === 0 || hw.deviceId || hw.firmwareVersion))
+    || (hw.diagnosis && hw.diagnosis.code !== 'unknown')
     || hw.lanPingRttMs !== null || hw.lastDisconnect
     || (hw.reconnects24h !== null && hw.reconnects24h > 0) || hw.lastDisconnectDurationMs !== null
-    || (hw.counts24h && (hw.counts24h.otaChecks > 0 || hw.counts24h.pingTimeouts > 0 || hw.counts24h.abnormalDisconnects > 0 || hw.counts24h.relayShutdowns > 0 || hw.counts24h.normalDisconnects > 0)),
+    || (hw.counts24h && Object.values(hw.counts24h).some((count) => count > 0)),
   );
 }
 
@@ -221,33 +268,42 @@ function mergeHardwareHealth(existingRaw, incomingRaw) {
   const nextLastDisconnectDurationMs = incoming.lastDisconnectDurationMs !== null
     ? incoming.lastDisconnectDurationMs
     : (hasExplicitReconnects && incoming.reconnects24h === 0 ? null : existing.lastDisconnectDurationMs);
+  const deviceChanged = incoming.deviceId && existing.deviceId && incoming.deviceId !== existing.deviceId;
+  const firmwareChanged = incoming.firmwareVersion && existing.firmwareVersion && incoming.firmwareVersion !== existing.firmwareVersion;
+  const sameScope = !deviceChanged && !firmwareChanged;
+  const battery = mergeBattery(sameScope ? existing.battery : null, incoming.battery);
+  const incomingBurst = incoming.recentPowerResetBurst10m;
+  const resolvedLoop = existing.diagnosis?.code === 'power_reboot_loop' && incomingBurst !== null && incomingBurst < 2;
+  const resolvedPowerLoss = existing.diagnosis?.code === EXTERNAL_POWER_LOSS_CODE && incoming.battery
+    && (incoming.battery.vbusGood === true || (incoming.battery.vbusGood === null && incoming.battery.charging === true)
+      || (incoming.battery.level !== null && incoming.battery.level < 95));
+  const priorDiagnosis = sameScope && !resolvedLoop && !resolvedPowerLoss ? existing.diagnosis : null;
   return {
     ...existing,
     ...incoming,
     updatedAt: incoming.updatedAt || existing.updatedAt,
     deviceId: incoming.deviceId || existing.deviceId,
-    firmwareVersion: incoming.firmwareVersion || existing.firmwareVersion,
+    firmwareVersion: incoming.firmwareVersion || (deviceChanged ? '' : existing.firmwareVersion),
     wifiRssi: incoming.wifiRssi !== null ? incoming.wifiRssi : existing.wifiRssi,
     wifiSignal: incoming.wifiSignal || existing.wifiSignal,
     wifiChannel: incoming.wifiChannel !== null ? incoming.wifiChannel : existing.wifiChannel,
     wifiSsid: incoming.wifiSsid || existing.wifiSsid,
     deviceIp: incoming.deviceIp || existing.deviceIp,
-    batteryLevel: incoming.batteryLevel !== null ? incoming.batteryLevel : existing.batteryLevel,
-    batteryCharging: incoming.batteryCharging !== null ? incoming.batteryCharging : existing.batteryCharging,
-    batteryDischarging: incoming.batteryDischarging !== null ? incoming.batteryDischarging : existing.batteryDischarging,
-    resetReason: incoming.resetReason || existing.resetReason,
-    resetReasonCode: incoming.resetReasonCode !== null ? incoming.resetReasonCode : existing.resetReasonCode,
-    uptimeS: incoming.uptimeS !== null ? incoming.uptimeS : existing.uptimeS,
+    ...batteryProjection(battery),
+    resetReason: incoming.resetReason || (sameScope ? existing.resetReason : ''),
+    resetReasonCode: incoming.resetReasonCode ?? (sameScope ? existing.resetReasonCode : null),
+    uptimeS: incoming.uptimeS ?? (sameScope ? existing.uptimeS : null),
     freeHeap: incoming.freeHeap !== null ? incoming.freeHeap : existing.freeHeap,
     minFreeHeap: incoming.minFreeHeap !== null ? incoming.minFreeHeap : existing.minFreeHeap,
     lanPingRttMs: incoming.lanPingRttMs !== null ? incoming.lanPingRttMs : existing.lanPingRttMs,
     lanPingLossPct: incomingHasLanPingLoss ? incoming.lanPingLossPct : existing.lanPingLossPct,
     relayStartedAt: incoming.relayStartedAt || existing.relayStartedAt,
     counts24h: nextCounts24h,
+    recentPowerResetBurst10m: incomingBurst ?? (sameScope ? existing.recentPowerResetBurst10m : null),
     reconnects24h: nextReconnects24h,
     lastDisconnectDurationMs: nextLastDisconnectDurationMs,
     lastDisconnect: incoming.lastDisconnect || existing.lastDisconnect,
-    diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (existing.diagnosis || incoming.diagnosis),
+    diagnosis: (incoming.diagnosis && incoming.diagnosis.code !== 'unknown') ? incoming.diagnosis : (priorDiagnosis || incoming.diagnosis),
     recentEvents: incoming.recentEvents.length > 0 ? incoming.recentEvents : existing.recentEvents,
   };
 }
@@ -267,6 +323,7 @@ function resolveLogicalHardwareHealth(baseDiag, allSources) {
 }
 
 module.exports = {
+  EXTERNAL_POWER_LOSS_CODE,
   sanitizeHardwareHealth,
   hasHardwareHealthObservation,
   mergeHardwareHealth,

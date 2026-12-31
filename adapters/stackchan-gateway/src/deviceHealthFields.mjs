@@ -11,12 +11,26 @@ export function normalizeBattery(battery) {
   if (!battery || typeof battery !== 'object' || Array.isArray(battery)) return null;
   const vbusGood = battery.vbus_good ?? battery.vbusGood;
   const voltageMv = battery.voltage_mv ?? battery.voltageMv;
-  return {
-    level: toFiniteInt(battery.level, 0, 100),
+  const level = typeof battery.level === 'number' || (typeof battery.level === 'string' && battery.level.trim())
+    ? toFiniteInt(battery.level, 0, 100) : null;
+  const sample = {
+    level,
     charging: typeof battery.charging === 'boolean' ? battery.charging : null,
     discharging: typeof battery.discharging === 'boolean' ? battery.discharging : null,
     vbusGood: typeof vbusGood === 'boolean' ? vbusGood : null,
     voltageMv: Number.isInteger(voltageMv) && voltageMv >= 2500 && voltageMv <= 5000 ? voltageMv : null,
+  };
+  return Object.values(sample).some((value) => value !== null) ? sample : null;
+}
+
+export function mergeBatterySample(previous, sample) {
+  const next = normalizeBattery(sample);
+  if (!next || !previous) return next ?? previous;
+  return {
+    ...next,
+    level: next.level ?? previous.level,
+    charging: next.charging ?? previous.charging,
+    discharging: next.discharging ?? previous.discharging,
   };
 }
 
