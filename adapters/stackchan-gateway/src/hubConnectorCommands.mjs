@@ -3,6 +3,7 @@ import { MAX_HA_ENTITY_ID_LEN } from './homeAssistant.mjs';
 const connectorHandlers = new Map([
   ['smart_home_status', { method: 'smartHomeStatus', wrapStatus: true }],
   ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
+  ['weather_get', { method: 'weatherGet', withPayload: true }],
   ['smart_home_control', { method: 'smartHomeControl', withPayload: true }],
   ['music_control', { method: 'musicControl', withPayload: true }],
   ['netease_status', { method: 'neteaseStatus' }],
@@ -125,6 +126,27 @@ export async function executeConnectorCommand(type, payload, gateway) {
 
 export function projectConnectorCommandResult(action, result) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !result || typeof result !== 'object') return {};
+  if (action === 'weather_get') {
+    const weatherFields = (raw, keys) => ({
+      condition: truncateText(raw?.condition, 32), conditionZh: truncateText(raw?.conditionZh, 32),
+      ...Object.fromEntries(keys.filter((key) => typeof raw?.[key] === 'number' && Number.isFinite(raw[key])).map((key) => [key, raw[key]])),
+    });
+    return {
+      ...(['home_assistant', 'open_meteo', 'home_assistant+open_meteo'].includes(result.source) ? { source: result.source } : {}),
+      ...(result.location ? { location: {
+        ...Object.fromEntries(['city', 'label', 'region', 'country', 'source'].filter((key) => typeof result.location[key] === 'string')
+          .map((key) => [key, truncateText(result.location[key], 60)])),
+        isHome: result.location.isHome === true,
+      } } : {}),
+      ...(result.current ? { current: weatherFields(result.current,
+        ['temperatureC', 'apparentTemperatureC', 'humidityPct', 'windSpeedKmh']) } : {}),
+      ...(Array.isArray(result.forecast) ? { forecast: result.forecast.slice(0, 5).map((item) => ({
+        date: truncateText(item?.date, 10), ...weatherFields(item, ['tempMinC', 'tempMaxC', 'precipitationProbabilityPct']),
+      })) } : {}),
+      ...(typeof result.fetchedAt === 'string' ? { fetchedAt: truncateText(result.fetchedAt, 40) } : {}),
+      ...(typeof result.code === 'string' ? { code: truncateText(result.code, 64) } : {}),
+    };
+  }
   if (action === 'smart_home_status') {
     const summary = sanitizeSmartHomeSummary(result);
     return summary || {};

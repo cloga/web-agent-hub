@@ -42,6 +42,32 @@ test('validateHomeAssistantUrl accepts loopback/LAN only and rejects public or m
   assert.equal(validateHomeAssistantUrl(''), '');
 });
 
+test('getConfig allowlists local metadata and getWeatherForecast accepts response envelopes only for daily weather', async () => {
+  const calls = [];
+  const client = createHomeAssistantClient({
+    baseUrl: 'http://127.0.0.1:8123', token: 'test-token',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      const data = url.endsWith('/api/config')
+        ? { location_name: '我的家', latitude: 39.912345, longitude: 116.412345, time_zone: 'Asia/Shanghai', country: 'CN', unit_system: { temperature: '°F' }, internal_url: 'private', token: 'secret' }
+        : { service_response: { 'weather.home': { forecast: [{ temperature: 20 }] } } };
+      return { ok: true, text: async () => JSON.stringify(data) };
+    },
+  });
+  const config = await client.getConfig();
+  assert.equal(config.config.latitude, 39.912345);
+  assert.equal(config.config.token, undefined);
+  assert.equal(config.config.internal_url, undefined);
+  const forecast = await client.getWeatherForecast('weather.home', { type: 'daily' });
+  assert.deepEqual(forecast.forecast, [{ temperature: 20 }]);
+  assert.equal(calls[1].url, 'http://127.0.0.1:8123/api/services/weather/get_forecasts?return_response');
+  assert.deepEqual(JSON.parse(calls[1].init.body), { entity_id: 'weather.home', type: 'daily' });
+  for (const [id, type] of [['light.home', 'daily'], ['weather.home', 'hourly'], ['weather.bad/name', 'daily']]) {
+    assert.equal((await client.getWeatherForecast(id, { type })).ok, false);
+  }
+  assert.equal(calls.length, 2);
+});
+
 test('evaluateSmartHomeSafety allows all controllable HA devices by default while blocking host-system domains and custom denyKeywords', () => {
   // All normal & Xiaomi domains allowed out of the box (including switches, locks, alarm_control_panel, fridge/gateway/router)
   assert.equal(evaluateSmartHomeSafety(SAMPLE_STATES[0], 'turn_on').allowed, true);

@@ -3,6 +3,7 @@
 const CONNECTOR_COMMAND_ACTIONS = new Set([
   'smart_home_status',
   'smart_home_list',
+  'weather_get',
   'smart_home_control',
   'music_control',
   'netease_status',
@@ -212,6 +213,23 @@ function sanitizePrimitiveMap(raw, maxKeys = 8) {
 
 function sanitizeConnectorCommandPayload(action, out, rawPayload) {
   const src = isPlainObject(rawPayload) ? rawPayload : {};
+  if (action === 'weather_get') {
+    if (Object.keys(src).some((key) => !['city', 'days', 'relayId'].includes(key))) {
+      return { ok: false, error: 'weather_get only accepts city, days and relayId.' };
+    }
+    const clean = { days: src.days === undefined ? 3 : src.days };
+    if (!Number.isInteger(clean.days) || clean.days < 1 || clean.days > 5) return { ok: false, error: 'days must be an integer between 1 and 5.' };
+    if (src.city !== undefined) {
+      if (typeof src.city !== 'string') return { ok: false, error: 'city must be a city name.' };
+      clean.city = src.city.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 60);
+      if (!clean.city) return { ok: false, error: 'city must be a city name.' };
+    }
+    if (src.relayId !== undefined) {
+      if (typeof src.relayId !== 'string' || !SAFE_DEVICE_ID_RE.test(src.relayId.trim())) return { ok: false, error: 'Invalid relayId.' };
+      clean.relayId = src.relayId.trim();
+    }
+    return { ok: true, payload: clean };
+  }
   if (
     action === 'smart_home_status'
     || action === 'netease_status'
@@ -472,7 +490,9 @@ function sanitizeSmartHomeDeviceItem(raw) {
     protected: Boolean(raw.protected),
   };
   if (typeof raw.unit === 'string' && raw.unit.trim()) item.unit = cleanText(raw.unit, 24);
-  for (const numKey of ['currentTemperature', 'targetTemperature', 'brightnessPct', 'position']) {
+  if (typeof raw.temperatureUnit === 'string') item.temperatureUnit = cleanText(raw.temperatureUnit, 24);
+  for (const numKey of ['currentTemperature', 'targetTemperature', 'temperature', 'temperatureC', 'humidity', 'brightnessPct', 'position']) {
+    if (item.domain === 'weather' && numKey === 'targetTemperature') continue;
     if (typeof raw[numKey] === 'number' && Number.isFinite(raw[numKey])) item[numKey] = raw[numKey];
   }
   return item;
@@ -507,6 +527,26 @@ function sanitizeConnectorResultFields(action, inner) {
   let out = {};
   if (action === 'smart_home_status') {
     out = sanitizeSmartHomeDiagnostics(inner) || {};
+  } else if (action === 'weather_get') {
+    const weatherFields = (raw, keys) => ({
+      condition: cleanText(raw?.condition, 32), conditionZh: cleanText(raw?.conditionZh, 32),
+      ...Object.fromEntries(keys.filter((key) => typeof raw?.[key] === 'number' && Number.isFinite(raw[key])).map((key) => [key, raw[key]])),
+    });
+    out = {
+      ...(['home_assistant', 'open_meteo', 'home_assistant+open_meteo'].includes(inner.source) ? { source: inner.source } : {}),
+      ...(isPlainObject(inner.location) ? { location: {
+        ...Object.fromEntries(['city', 'label', 'region', 'country', 'source'].filter((key) => typeof inner.location[key] === 'string')
+          .map((key) => [key, cleanText(inner.location[key], 60)])),
+        isHome: inner.location.isHome === true,
+      } } : {}),
+      ...(isPlainObject(inner.current) ? { current: weatherFields(inner.current,
+        ['temperatureC', 'apparentTemperatureC', 'humidityPct', 'windSpeedKmh']) } : {}),
+      ...(Array.isArray(inner.forecast) ? { forecast: inner.forecast.slice(0, 5).filter(isPlainObject).map((item) => ({
+        date: cleanText(item.date, 10), ...weatherFields(item, ['tempMinC', 'tempMaxC', 'precipitationProbabilityPct']),
+      })) } : {}),
+      ...(typeof inner.fetchedAt === 'string' ? { fetchedAt: cleanText(inner.fetchedAt, 40) } : {}),
+      ...(typeof inner.code === 'string' ? { code: cleanText(inner.code, 64) } : {}),
+    };
   } else if (action === 'smart_home_list') {
     const devices = Array.isArray(inner.devices)
       ? inner.devices.slice(0, 100).map(sanitizeSmartHomeDeviceItem).filter(Boolean)

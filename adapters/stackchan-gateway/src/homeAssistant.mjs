@@ -211,6 +211,14 @@ function normalizeServiceCall(domain, action, params = {}) {
   return { service, data };
 }
 
+export function temperatureToCelsius(value, unit) {
+  if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return null;
+  const number = Number(value);
+  const normalizedUnit = String(unit || '').trim().replace('°', '').toUpperCase();
+  if (!Number.isFinite(number) || !['C', 'F'].includes(normalizedUnit)) return null;
+  return Math.round((normalizedUnit === 'F' ? (number - 32) * 5 / 9 : number) * 10) / 10;
+}
+
 function summarizeEntity(raw, { denyKeywords = [], includeMediaCapabilities = false } = {}) {
   const entityId = String(raw?.entity_id || '').trim();
   const domain = getEntityDomain(entityId);
@@ -226,7 +234,15 @@ function summarizeEntity(raw, { denyKeywords = [], includeMediaCapabilities = fa
   };
   if (attrs.unit_of_measurement) out.unit = String(attrs.unit_of_measurement);
   if (attrs.current_temperature !== undefined) out.currentTemperature = Number(attrs.current_temperature);
-  if (attrs.temperature !== undefined) out.targetTemperature = Number(attrs.temperature);
+  if (domain === 'weather') {
+    if (attrs.temperature_unit) out.temperatureUnit = String(attrs.temperature_unit);
+    if (attrs.temperature !== undefined && attrs.temperature !== null && Number.isFinite(Number(attrs.temperature))) {
+      out.temperature = Number(attrs.temperature);
+      const temperatureC = temperatureToCelsius(attrs.temperature, attrs.temperature_unit);
+      if (temperatureC !== null) out.temperatureC = temperatureC;
+    }
+    if (attrs.humidity !== undefined && attrs.humidity !== null && Number.isFinite(Number(attrs.humidity))) out.humidity = Number(attrs.humidity);
+  } else if (attrs.temperature !== undefined) out.targetTemperature = Number(attrs.temperature);
   if (attrs.brightness !== undefined) out.brightnessPct = Math.round((Number(attrs.brightness) / 255) * 100);
   if (attrs.current_position !== undefined) out.position = Number(attrs.current_position);
   if (includeMediaCapabilities && domain === 'media_player') {
@@ -379,6 +395,28 @@ export function createHomeAssistantClient({
   async function getEntityState(entityId) {
     const single = await haRequest(`/api/states/${encodeURIComponent(entityId)}`);
     return single.ok ? { ok: true, entity: single.data } : single;
+  }
+
+  async function getConfig() {
+    const res = await haRequest('/api/config');
+    if (!res.ok) return { ok: false, code: 'HA_CONFIG_UNAVAILABLE', error: '无法读取 Home Assistant 位置配置' };
+    const config = Object.fromEntries(
+      ['location_name', 'latitude', 'longitude', 'time_zone', 'country', 'unit_system']
+        .filter((key) => Object.hasOwn(res.data || {}, key)).map((key) => [key, res.data[key]]),
+    );
+    return { ok: true, config };
+  }
+
+  async function getWeatherForecast(entityId, { type = 'daily' } = {}) {
+    if (typeof entityId !== 'string' || entityId.length > MAX_HA_ENTITY_ID_LEN || !/^weather\.[a-z0-9_]+$/.test(entityId) || type !== 'daily') {
+      return { ok: false, code: 'INVALID_WEATHER_FORECAST', error: '仅支持 weather 实体的每日预报' };
+    }
+    const res = await callService('weather', 'get_forecasts', { entity_id: entityId, type }, { returnResponse: true });
+    if (!res.ok) return { ok: false, code: 'HA_FORECAST_UNAVAILABLE', error: 'Home Assistant 每日天气预报不可用' };
+    const forecast = res.data?.service_response?.[entityId]?.forecast ?? res.data?.[entityId]?.forecast;
+    return Array.isArray(forecast)
+      ? { ok: true, forecast }
+      : { ok: false, code: 'HA_FORECAST_UNAVAILABLE', error: 'Home Assistant 未返回每日天气预报' };
   }
 
   function fetchTvEntityPicture(entityId, picture) {
@@ -545,6 +583,8 @@ export function createHomeAssistantClient({
     getStatus,
     listDevices,
     getEntityState,
+    getConfig,
+    getWeatherForecast,
     fetchTvEntityPicture,
     controlDevice,
     callService,

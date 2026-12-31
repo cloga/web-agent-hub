@@ -26,6 +26,7 @@ import { createBilibiliAuthClient } from './bilibiliAuth.mjs';
 import { createYtdlpMediaClient } from './ytdlpMedia.mjs';
 import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
+import { createWeatherLocation } from './weatherLocation.mjs';
 import { createTvVideoRouter } from './tvVideoRouter.mjs';
 import { createTvMusicRouter } from './tvMusicRouter.mjs';
 import { createTvScreenRemote } from './tvScreenRemote.mjs';
@@ -322,6 +323,9 @@ export function createGatewayDeviceSession({
     allowAll: options.haAllowAll !== undefined ? options.haAllowAll : env.STACKCHAN_HA_ALLOW_ALL,
     ...(options.haFetchImpl ? { fetchImpl: options.haFetchImpl } : {}),
     logger,
+  });
+  const weatherLocation = options.weatherLocation || createWeatherLocation({
+    homeAssistant, env, logger, ...(options.weatherFetchImpl ? { fetchImpl: options.weatherFetchImpl } : {}),
   });
   const detector = homework.postureDetector;
   const visionWatch = createVisionWatch({
@@ -706,7 +710,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

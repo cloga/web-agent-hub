@@ -588,7 +588,7 @@ export function createGatewayHttpHandler({
   bindWerewolf,
   unbindWerewolf,
   homework = null,
-  musicOutput = null, neteaseMusic = null, homeAssistant = null, tvVideoRouter = null,
+  musicOutput = null, neteaseMusic = null, homeAssistant = null, weatherGet = null, tvVideoRouter = null,
   stage,
   speak,
   setSpeechProvider,
@@ -690,6 +690,15 @@ export function createGatewayHttpHandler({
       if (!checkControlAuth(req, res)) return;
       try {
         if (method === 'POST' && isDraining()) return sendJson(res, 503, { ok: false, error: 'Gateway is draining' });
+        if (pathname === '/control/weather' && weatherGet) {
+          const headers = { 'Cache-Control': 'no-store' };
+          if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'Method not allowed' }, { ...headers, Allow: 'GET' });
+          const out = await weatherGet({
+            ...(reqUrl.searchParams.has('city') ? { city: reqUrl.searchParams.get('city') } : {}),
+            ...(reqUrl.searchParams.has('days') ? { days: Number(reqUrl.searchParams.get('days')) } : {}),
+          });
+          return sendJson(res, out.ok ? 200 : 400, out, headers);
+        }
         if (pathname === '/control/asr-capture' && asrAudioCapture) {
           const noCache = { 'Cache-Control': 'no-store' };
           if (method === 'GET') return sendJson(res, 200, asrAudioCapture.status(), noCache);

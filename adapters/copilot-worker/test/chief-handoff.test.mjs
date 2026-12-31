@@ -289,6 +289,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'tv_capture_screen',
     'tv_play_video',
     'tv_remote_control',
+    'weather_get',
     'werewolf_get_status',
     'werewolf_start_game',
     'werewolf_stop_game',

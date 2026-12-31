@@ -11,6 +11,7 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
   const connectorMethods = {
     smart_home_status: 'smartHomeStatus',
     smart_home_list: 'smartHomeList',
+    weather_get: 'weatherGet',
     smart_home_control: 'smartHomeControl',
     music_control: 'musicControl',
     netease_status: 'neteaseStatus',
@@ -42,6 +43,7 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   const gw = createStackChanGateway({ lanPresenceProbe: false });
   assert.equal(typeof gw.smartHomeStatus, 'function');
   assert.equal(typeof gw.smartHomeList, 'function');
+  assert.equal(typeof gw.weatherGet, 'function');
   assert.equal(typeof gw.smartHomeControl, 'function');
   assert.equal(typeof gw.musicControl, 'function');
   assert.equal(typeof gw.tvCaptureScreen, 'function');
@@ -62,6 +64,25 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/hubConnectorCommands.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/tvScreenRemote.mjs'));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/tvScreenImage.mjs'));
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/weatherLocation.mjs'));
+});
+
+test('weather_get dispatch and projection retain weather but drop raw coordinates and provider metadata', async () => {
+  const payload = { city: '北京', days: 3 };
+  const raw = {
+    ok: true, source: 'home_assistant+open_meteo', fetchedAt: '2026-12-31T00:00:00Z',
+    latitude: 39.912345, longitude: 116.412345, token: 'secret',
+    location: { city: '北京', label: '北京', source: 'home_assistant', isHome: true, latitude: 39.912345 },
+    current: { condition: 'sunny', conditionZh: '晴', temperatureC: -6.7, humidityPct: 35, latitude: 39.912345 },
+    forecast: [{ date: '2026-12-31', condition: 'cloudy', conditionZh: '阴天', tempMinC: -10, tempMaxC: -3.3, longitude: 116.412345 }],
+  };
+  const gateway = { weatherGet: (args) => { assert.deepEqual(args, payload); return raw; } };
+  const result = await connectorCommands.executeConnectorCommand('weather_get', payload, gateway);
+  const projected = connectorCommands.projectConnectorCommandResult('weather_get', result);
+  assert.equal(projected.current.temperatureC, -6.7);
+  assert.equal(projected.forecast[0].tempMinC, -10);
+  assert.equal(projected.location.isHome, true);
+  assert.doesNotMatch(JSON.stringify(projected), /latitude|longitude|39\.912345|116\.412345|secret/);
 });
 
 test('hubDeviceSync executes all 8 connector actions and projects smartHome & netease in heartbeat diagnostics without secrets', async () => {

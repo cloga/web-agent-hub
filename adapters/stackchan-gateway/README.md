@@ -88,6 +88,18 @@ The gateway finishes the farewell, turns off the status LED, resets the head, an
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | `""` | Optional local Azure Speech key & region (only for `provider=azure`) |
 | `AZURE_SPEECH_VOICE` / `AZURE_SPEECH_LANGUAGE` | `zh-CN-XiaoxiaoNeural` / `zh-CN` | TTS voice & STT language |
 | `HUB_URL` / `HUB_AUTH_HEADER` / `HUB_HOST_TOKEN` | `""` | Web Agent Hub API endpoint & credentials |
+| `STACKCHAN_LOCATION_CITY` | `""` | Home city override, e.g. `北京`; otherwise use local HA config and approximate major-city matching |
+| `STACKCHAN_LOCATION_LAT` / `STACKCHAN_LOCATION_LON` | `""` | Optional paired home coordinates; rounded to 0.1 degrees before any external weather request |
+
+## Read-only city weather
+
+The Hub tool `weather_get` is available to StackChan's readonly voice frontend and Chief on both DSH Desktop and Copilot CLI/SDK through shared connector tools. It accepts optional `city`, `days` (integer 1–5, default 3), and `deviceId`. The authenticated local endpoint is **GET `/control/weather?days=3`** (optional `city`); other methods are rejected.
+
+Home queries use environment location overrides first, then local HA `GET /api/config`. They prefer a `weather.*` entity and daily `weather.get_forecasts?return_response`, with legacy `attributes.forecast` compatibility. HA temperatures retain their original unit in `smart_home_list`; `temperatureC` is Celsius (20°F becomes -6.7°C), and weather is never described as a climate target temperature. Weather results normalize wind to km/h and include Chinese conditions and daily min/max temperatures.
+
+Specified cities use Open-Meteo's Chinese geocoding and keyless forecast APIs. Missing HA current weather uses Open-Meteo; insufficient HA forecasts use Open-Meteo daily forecasts while retaining HA current weather (`source: home_assistant+open_meteo`). Each external request uses HTTPS, a six-second timeout and no redirects. Successful results cache in memory for ten minutes, at most 32 city/home entries. Errors are explicit and are not cached.
+
+Precise home coordinates remain local: **all outgoing weather coordinates are rounded to 0.1 degrees**, and results, connector projections and logs contain no coordinate fields or HA home name. The returned location contains a city label, optional region/country, source and `isHome`. Where no nearby major Chinese city is known, the label is `所在城市`; configure `STACKCHAN_LOCATION_CITY` for a specific label. No tracker discovery, location write, API key, UI change or runner-specific execution seam is added; gateway bundles discover the new module automatically. Unit tests use mocked HA/providers, not the live household HA or a rollout receipt.
 
 ## Video Ring Buffer
 
