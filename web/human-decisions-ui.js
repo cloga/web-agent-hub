@@ -303,11 +303,19 @@
     const decisionId = getDecisionId(decision);
     const status = decision.status || 'pending';
     const isSubmitting = state.submittingIds.has(decisionId);
-    const card = makeNode('article', `hd-card is-${status}`);
+    const filterUi = root.HumanDecisionsFilters;
+    const lowPriority = status === 'pending' && Boolean(filterUi?.isLowPriorityNoise?.(decision));
+    const card = makeNode('article', `hd-card is-${status}${lowPriority ? ' is-low-priority' : ''}`);
     card.setAttribute('data-decision-id', decisionId);
     const woUi = root.HumanDecisionsWorkOrders;
     const cardHead = woUi?.renderCardHeader?.(decision, { makeNode });
     if (cardHead) card.appendChild(cardHead);
+    if (status === 'pending' && filterUi?.classifyDecisionType) {
+      const typeInfo = filterUi.classifyDecisionType(decision);
+      const typePill = makeNode('span', `hd-type-pill is-${typeInfo.tone}`, typeInfo.label);
+      typePill.setAttribute('data-hd-type-kind', typeInfo.key);
+      card.appendChild(makeNode('div', 'hd-type-row', '')).appendChild(typePill);
+    }
     card.appendChild(makeNode('h3', 'hd-card-title', decision.title || '待确认事项'));
     if (decision.summary) {
       const summaryText = String(decision.summary);
@@ -512,9 +520,10 @@
     clearNode(drawerRefs.list);
     let items = pendingActive ? pendingItems : resolvedItems;
     const filterUi = root.HumanDecisionsFilters;
+    const orderedPending = (pendingActive && filterUi?.sortPendingDecisions) ? filterUi.sortPendingDecisions(pendingItems) : pendingItems;
     if (pendingActive && filterUi?.renderFilterAndCleanupBar) {
       const res = filterUi.renderFilterAndCleanupBar({
-        container: drawerRefs.filterBar, pendingItems, activeFilter: state.activeFilter,
+        container: drawerRefs.filterBar, pendingItems: orderedPending, activeFilter: state.activeFilter,
         bulkConfirmOpen: state.bulkConfirmOpen, bulkRunning: state.bulkRunning, makeNode, createBtn,
         onSelectFilter: (key) => { if (state.bulkRunning) return; state.activeFilter = key; state.bulkConfirmOpen = false; renderDrawer(); },
         onToggleBulkConfirm: (openFlag) => { if (state.bulkRunning) return; state.bulkConfirmOpen = Boolean(openFlag); renderDrawer(); },
