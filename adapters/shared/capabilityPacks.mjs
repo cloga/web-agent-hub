@@ -174,6 +174,19 @@ export function matchesEffectiveSshUrl(stdout, expected) {
   return stdout.replace(/\r?\n$/, '') === expected;
 }
 
+export function isSameCanonicalPath(
+  left,
+  right,
+  { platform = process.platform, realpath = fs.realpathSync.native || fs.realpathSync } = {},
+) {
+  const realLeft = realpath(left);
+  const realRight = realpath(right);
+  if (platform === 'win32') {
+    return path.win32.resolve(realLeft).toLowerCase() === path.win32.resolve(realRight).toLowerCase();
+  }
+  return !path.posix.relative(realLeft, realRight);
+}
+
 async function defaultExecGit(args, {
   cwd, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, env = noninteractiveGitEnv(), verifyWorktreeRoot = false, sshRemote, freshSshCheckout,
 } = {}) {
@@ -202,7 +215,7 @@ async function defaultExecGit(args, {
     const { stdout } = await run(gitArgs);
     if (verifyWorktreeRoot) {
       const [root, sha, ...extra] = stdout.trimEnd().split(/\r?\n/);
-      if (!root || !sha || extra.length || path.relative(fs.realpathSync(cwd), fs.realpathSync(root))) return '';
+      if (!root || !sha || extra.length || !isSameCanonicalPath(cwd, root)) return '';
       const { stdout: statusOut } = await run(['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=no']);
       if (statusOut) return '';
       const { stdout: indexOut } = await run(['ls-files', '-v', '-z']);

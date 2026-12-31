@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { fetchFreshPackRef, formatCapabilityPackSyncError, inspectCapabilityPackDir, matchesEffectiveSshUrl, syncSingleCapabilityPack } from '../../shared/capabilityPacks.mjs';
+import { fetchFreshPackRef, formatCapabilityPackSyncError, inspectCapabilityPackDir, isSameCanonicalPath, matchesEffectiveSshUrl, syncSingleCapabilityPack } from '../../shared/capabilityPacks.mjs';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 
 function fixture(t) {
@@ -587,4 +587,28 @@ test('HTTP status classification ignores URL host ports such as :503 when respon
   ]) {
     assert.match(formatCapabilityPackSyncError(new Error(message)), new RegExp(`\\[${expected}\\]`), message);
   }
+});
+
+test('isSameCanonicalPath normalizes Windows 8.3 short paths, drive casing, and slash styles', () => {
+  const shortToLong = (p) => (p.includes('RUNNER~1') ? p.replace('RUNNER~1', 'runneradmin') : p);
+  assert.equal(
+    isSameCanonicalPath(
+      'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pack',
+      'c:/Users/runneradmin/AppData/Local/Temp/pack',
+      { platform: 'win32', realpath: shortToLong },
+    ),
+    true,
+  );
+  assert.equal(
+    isSameCanonicalPath(
+      'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\pack',
+      'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\other',
+      { platform: 'win32', realpath: shortToLong },
+    ),
+    false,
+  );
+  assert.equal(
+    isSameCanonicalPath('/tmp/Pack', '/tmp/pack', { platform: 'linux', realpath: (p) => p }),
+    false,
+  );
 });
