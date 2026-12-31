@@ -72,6 +72,7 @@ const WORK_ORDER_RECONCILE_MAX_FAILURES = 3;
 const WORK_ORDER_RECONCILE_BACKOFF_BASE_MS = 30 * 1000;
 const WORK_ORDER_RECONCILE_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const ROOM_SWEEP_INTERVAL_MS = 60 * 1000;
+const ROOM_SWEEP_INTERRUPTED_BACKOFF_MS = 5 * 1000;
 const ROOM_SWEEP_LEASE_MS = 2 * ROOM_SWEEP_INTERVAL_MS;
 const ROOM_SWEEP_CHECKPOINT_MS = 1_000;
 const ROOM_SWEEP_PAGE_SIZE = 16;
@@ -1934,7 +1935,7 @@ function createRoomBatchReconciler({
           deadlineAtMs: scanDeadline, cursor, deferredBaseRetries: deferBaseRetries ? baseRetries : undefined,
         });
         cursor = sweep.cursor;
-        if (sweep.interrupted) state.nextAt = Date.now();
+        if (sweep.interrupted) state.nextAt = Math.min(state.nextAt, Date.now() + ROOM_SWEEP_INTERRUPTED_BACKOFF_MS);
       } finally {
         if (baseRetries.length) cursor = { ...cursor, baseRetries };
         const checkpointDeadline = Math.min(leaseUntil, scanDeadline + ROOM_SWEEP_CHECKPOINT_MS);

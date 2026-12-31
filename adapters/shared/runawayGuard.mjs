@@ -1,19 +1,26 @@
 import { isTurnLifecycleToolName } from './policy.mjs';
 import {
+  SUBAGENT_ROLES,
   VERIFICATION_TOOL_RE,
+  classifySubagentRole,
   detectLoop,
   extractRunawayProgressSignal,
   fingerprintRunawayArgs,
   fingerprintRunawayOutcome,
   hasRunawayOutcome,
+  isCriticSubagentLabel,
   normalizeToolName,
+  sanitizeSubagentLabel,
 } from './runawayFingerprints.mjs';
 
 export {
+  SUBAGENT_ROLES,
+  classifySubagentRole,
   extractRunawayProgressSignal,
   fingerprintRunawayArgs,
   fingerprintRunawayOutcome,
   hasRunawayOutcome,
+  isCriticSubagentLabel,
 };
 
 export const DEFAULT_TURN_TOOL_CALL_WARN = 150;
@@ -32,21 +39,18 @@ export const DEFAULT_PROGRESS_LEASE_WINDOW = 50;
 export const DEFAULT_PROGRESS_LEASE_MAX_ZERO_WINDOWS = 3;
 export const DEFAULT_CONVERGENCE_WINDOW_LIMIT = 3;
 export const DEFAULT_MAX_BUDGET_RENEWALS = 3;
-
-export const SUBAGENT_ROLES = Object.freeze(['critic', 'explore', 'implementation', 'general']);
+export const DEFAULT_MAX_READONLY_LEASE_RENEWALS = 6;
 
 const MAX_ALERTS = 8;
 const MAX_TRACKED_SUBAGENTS = 64;
 const MAX_TRACKED_ROOT_TOOL_IDS = 2048;
+const MAX_SEEN_READONLY_TARGETS = 1024;
 const WINDOW_SIZE = 20;
 const MAX_PATTERNS = 64;
 const WRAPUP_GRACE_MS = 15_000;
 const WRAPUP_GRACE_ATTEMPTS = 2;
 const WRAPUP_INSTRUCTION = 'Stop calling exploratory or write tools. Return your final summary or structured verdict now as a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) remaining items or concrete blocker & next step.';
 const CHECKPOINT_WRAPUP_INSTRUCTION = 'Soft-brake checkpoint reached. Stop exploratory or rework tool calls. Preserve or commit verified incremental work if safe, then return a concise Checkpoint handoff with: (1) completed work & verification status, (2) branch/worktree/PR links & key files, and (3) concrete blocker or non-converging failure & next step.';
-const CRITIC_SUBAGENT_RE = /(?:^|[^a-z])(?:critic|code[-_ ]?review(?:er)?|security[-_ ]?review(?:er)?|rubber[-_ ]?duck)(?:[^a-z]|$)/i;
-const EXPLORE_SUBAGENT_RE = /(?:^|[^a-z])(?:explore|research|investigat(?:e|or|ion)?|audit)(?:[^a-z]|$)/i;
-const IMPLEMENTATION_SUBAGENT_RE = /(?:^|[^a-z])(?:general[-_ ]?purpose|impl(?:ement(?:ation)?)?|refactor|cleanup|pr\d+)(?:[^a-z]|$)/i;
 
 function remember(map, key, value, limit) {
   if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
@@ -58,31 +62,6 @@ function parseBudget(raw, fallback) {
   const num = Number(raw);
   if (!Number.isSafeInteger(num) || num < 0) return fallback;
   return num;
-}
-
-export function isCriticSubagentLabel(label) {
-  return CRITIC_SUBAGENT_RE.test(String(label || '').trim());
-}
-
-function matchSubagentRole(text) {
-  const s = String(text || '').trim();
-  if (!s) return '';
-  if (CRITIC_SUBAGENT_RE.test(s)) return 'critic';
-  if (EXPLORE_SUBAGENT_RE.test(s)) return 'explore';
-  if (IMPLEMENTATION_SUBAGENT_RE.test(s)) return 'implementation';
-  return '';
-}
-
-export function classifySubagentRole(label, agentType = '') {
-  return matchSubagentRole(agentType) || matchSubagentRole(label) || 'general';
-}
-
-function sanitizeSubagentLabel(label) {
-  return String(label || 'subagent')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 48) || 'subagent';
 }
 
 export function resolveRunawayBudgets({
@@ -160,10 +139,14 @@ export function createTurnRunawayGuard({
   onBreach,
   now = () => performance.now(),
   maxBudgetRenewals,
+  maxReadonlyLeaseRenewals,
+  executionMode = '',
   ...budgetOverrides
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
   const budgetRenewalCap = parseBudget(maxBudgetRenewals ?? env?.HUB_MAX_BUDGET_RENEWALS, DEFAULT_MAX_BUDGET_RENEWALS);
+  const readonlyLeaseRenewalCap = parseBudget(maxReadonlyLeaseRenewals ?? env?.HUB_MAX_READONLY_LEASE_RENEWALS, DEFAULT_MAX_READONLY_LEASE_RENEWALS);
+  const isReadonlyMode = ['readonly', 'ask'].includes(String(executionMode || '').trim().toLowerCase());
   let rootToolCalls = 0;
   let criticRounds = 0;
   let maxSubagentSteps = 0;
@@ -186,6 +169,7 @@ export function createTurnRunawayGuard({
     label, isSubagent, role, steps: 0, sequence: 0, warned: false, progressInfoEmitted: false, started: false, ids: new Map(),
     waiting: [], window: [], patterns: new Map(), notice: undefined,
     leaseCalls: 0, leaseRenewals: 0, zeroProgressWindows: 0, leaseNudged: false, lastProgressSignature: '',
+    seenReadonlyTargets: new Set(), newReadonlyTargetsInWindow: 0, readonlyLeaseRenewals: 0,
     convergence: { fingerprint: '', minFailureCount: Infinity, streak: 0, nudged: false },
     hasProgressSinceRenew: false, budgetRenewals: 0,
     wrapup: null, wrapupAttempts: 0, wrapupDeadline: 0, wrapupNotice: undefined, graceIds: new Map(),
@@ -327,14 +311,30 @@ export function createTurnRunawayGuard({
     scope.leaseCalls = 0;
     scope.zeroProgressWindows = 0;
     scope.leaseNudged = false;
+    scope.newReadonlyTargetsInWindow = 0;
     scope.hasProgressSinceRenew = true;
     scope.leaseRenewals += 1;
     leaseRenewals += 1;
   };
 
+  const recordReadonlyExploration = (scope, toolName, argsHash, outcomeKind) => {
+    if (outcomeKind !== 'success' || !toolName || !argsHash || scope.seenReadonlyTargets.size >= MAX_SEEN_READONLY_TARGETS) return;
+    const key = `${toolName}:${argsHash}`;
+    if (scope.seenReadonlyTargets.has(key)) return;
+    scope.seenReadonlyTargets.add(key);
+    scope.newReadonlyTargetsInWindow += 1;
+  };
+
   const closeLeaseWindow = (scope) => {
     const { progressLeaseWindow, progressLeaseMaxZeroWindows } = budgets;
     if (activeWrapup(scope) || progressLeaseWindow <= 0 || progressLeaseMaxZeroWindows <= 0) return null;
+    const minNewTargets = Math.max(1, Math.min(3, Math.ceil(progressLeaseWindow * 0.2)));
+    if (scope.newReadonlyTargetsInWindow >= minNewTargets && scope.readonlyLeaseRenewals < readonlyLeaseRenewalCap) {
+      scope.readonlyLeaseRenewals += 1;
+      renewLease(scope);
+      return null;
+    }
+    scope.newReadonlyTargetsInWindow = 0;
     scope.leaseCalls = 0;
     scope.zeroProgressWindows += 1;
     maxZeroProgressWindows = Math.max(maxZeroProgressWindows, scope.zeroProgressWindows);
@@ -373,6 +373,10 @@ export function createTurnRunawayGuard({
       return null;
     }
     if (progressKind) {
+      if (progressKind === 'orchestration_query') {
+        recordReadonlyExploration(scope, toolName, argsHash, outcomeKind);
+        return null;
+      }
       const sig = `${progressKind}:${toolName || ''}:${argsHash || ''}:${outcomeHash || ''}`;
       if (progressKind !== 'file_change' || sig !== scope.lastProgressSignature) {
         scope.lastProgressSignature = sig;
@@ -380,6 +384,7 @@ export function createTurnRunawayGuard({
       }
       return null;
     }
+    if (isReadonlyMode) recordReadonlyExploration(scope, toolName, argsHash, outcomeKind);
     if (failureFingerprint && (outcomeKind === 'error' || (Number.isSafeInteger(failureCount) && failureCount > 0))) {
       const eligible = Boolean(
         explicitConvergence
