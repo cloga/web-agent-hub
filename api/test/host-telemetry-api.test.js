@@ -234,3 +234,34 @@ test('GET /api/hosts/telemetry enforces host session ownership, member host ACL,
   const memberHidden = await handleGetHostTelemetry(makeRequest({ sessionId: 's_member_a', hostId: 'host-b' }, HOST_A_TOKEN));
   assert.equal(memberHidden.status, 404);
 });
+
+test('getHostUpdateReason and GET /api/hosts/telemetry explain same-version digest mismatches and clear ahead-of-release hosts', async (t) => {
+  const { RECOMMENDED_ADAPTER_VERSIONS, getHostUpdateReason, isHostUpdateAvailable } = require('../src/lib/hostUpdates');
+  const nowIso = new Date().toISOString();
+  const releaseSha = '3b5ed34ca03b'.padEnd(64, '0');
+  for (const adapterType of ['copilot-cli', 'dsh']) {
+    const recVer = RECOMMENDED_ADAPTER_VERSIONS[adapterType];
+    const release = { version: recVer, sha: releaseSha };
+    // Same version + matching digest -> up to date
+    assert.equal(getHostUpdateReason(adapterType, { lastSeenAt: nowIso, version: recVer, updateStatus: { mode: 'http', currentSha: '3b5ed34ca03b' } }, release), null);
+    assert.equal(isHostUpdateAvailable(adapterType, { lastSeenAt: nowIso, version: recVer, updateStatus: { mode: 'http', currentSha: '3b5ed34ca03b' } }, release), false);
+    // Same version + mismatched digest -> bundle_digest_mismatch
+    assert.equal(getHostUpdateReason(adapterType, { lastSeenAt: nowIso, version: recVer, updateStatus: { mode: 'http', currentSha: 'c9300403ee0e', lastResult: 'up-to-date' } }, release), 'bundle_digest_mismatch');
+    assert.equal(isHostUpdateAvailable(adapterType, { lastSeenAt: nowIso, version: recVer, updateStatus: { mode: 'http', currentSha: 'c9300403ee0e', lastResult: 'up-to-date' } }, release), true);
+    // Ahead of recommended semver + different digest -> not outdated
+    const [maj, min, patch] = recVer.split('.').map(Number);
+    const aheadVer = `${maj}.${min}.${patch + 1}`;
+    assert.equal(getHostUpdateReason(adapterType, { lastSeenAt: nowIso, version: aheadVer, updateStatus: { mode: 'http', currentSha: 'c9300403ee0e' } }, release), null);
+    assert.equal(isHostUpdateAvailable(adapterType, { lastSeenAt: nowIso, version: aheadVer, updateStatus: { mode: 'http', currentSha: 'c9300403ee0e' } }, release), false);
+    // Older semver -> version_outdated
+    assert.equal(getHostUpdateReason(adapterType, { lastSeenAt: nowIso, version: '0.1.0' }, release), 'version_outdated');
+  }
+
+  // Verify GET /api/hosts/telemetry surfaces updateReason on outdated hosts
+  await setupFixture(t);
+  const res = await handleGetHostTelemetry(makeRequest({ sessionId: 's_owner_a', hostId: 'host-a' }, HOST_A_TOKEN));
+  assert.equal(res.status, 200);
+  const host = res.jsonBody.hosts[0];
+  assert.equal(host.updateAvailable, true);
+  assert.equal(host.updateReason, 'version_outdated');
+});

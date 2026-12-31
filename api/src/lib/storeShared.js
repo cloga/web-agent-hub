@@ -1234,25 +1234,22 @@ function observeCommittedOperations(Store, { skipMutateSuperMasterRun = false } 
     const original = Store.prototype[method];
     Store.prototype[method] = async function (...args) {
       let before;
+      let committed = false;
       if (method === 'mutateWorkOrder' || method === 'mutateSuperMasterRun') {
         const index = method === 'mutateWorkOrder' ? 2 : 1;
         const mutate = args[index];
         args[index] = (current) => { before = structuredClone(current); return mutate(current); };
+      } else if (method === 'upsertHost') {
+        const opts = args[1] && typeof args[1] === 'object' ? args[1] : {};
+        const prevOnCommitted = opts.onCommitted;
+        args[1] = { ...opts, onCommitted: (prev) => { committed = true; before = prev; return prevOnCommitted?.(prev); } };
       }
       const result = await original.apply(this, args);
       try {
         if (method === 'createWorkOrder' || method === 'mutateWorkOrder') {
           await anomalyInbox.recordWorkOrder(this, before, method === 'createWorkOrder' ? result : result.workOrder);
         } else if (method === 'upsertHost') {
-          const host = args[0];
-          const update = host.updateStatus || {};
-          if (['failed', 'error', 'rolled-back', 'deferred', 'deferred-busy'].includes(update.lastResult || update.state || update.status)) {
-            await anomalyInbox.recordAnomaly(this, {
-              category: 'host_upgrade_issue', source: 'heartbeat', hostId: host.hostId,
-              message: `Host upgrade ${update.lastResult || update.state || update.status}`,
-              sample: update.lastError || update.error || update.reason,
-            });
-          }
+          if (committed && !args[1]?.authOnly) await anomalyInbox.recordHostUpgradeAnomaly(this, before, result);
         } else if (result && !result.askWaitMode) {
           const failed = (result.results || []).filter((r) => ['error', 'failed', 'timeout', 'timed_out'].includes(r.status));
           const oldFailures = new Set((before?.results || []).map((r) => `${r.hostId}:${r.status}`));

@@ -306,8 +306,35 @@ async function prepareRunawayTurnRecorder(store, { session, sessionId, hostId = 
   return flush;
 }
 
+const HOST_UPGRADE_FAILURE_STATES = new Set(['failed', 'error', 'rolled-back', 'rolled_back']);
+
+function readHostUpgradeTuple(update) {
+  if (!update || typeof update !== 'object') return { state: '', error: '', target: '', checkedAt: '' };
+  return {
+    state: String(update.lastResult || update.state || update.status || '').trim().toLowerCase(),
+    error: String(update.lastError || update.error || update.reason || '').trim(),
+    target: String(update.latestVersion || update.targetVersion || '').trim(),
+    checkedAt: String(update.lastCheckedAt || update.lastAttemptAt || update.checkedAt || '').trim(),
+  };
+}
+
+async function recordHostUpgradeAnomaly(store, before, after) {
+  if (!after || !after.hostId) return;
+  const next = readHostUpgradeTuple(after.updateStatus);
+  if (!HOST_UPGRADE_FAILURE_STATES.has(next.state)) return;
+  const prev = readHostUpgradeTuple(before?.updateStatus);
+  if (prev.state === next.state && prev.error === next.error && prev.target === next.target && prev.checkedAt === next.checkedAt) return;
+  await recordAnomaly(store, {
+    category: 'host_upgrade_issue',
+    source: 'heartbeat',
+    hostId: after.hostId,
+    message: `Host upgrade ${next.state}`,
+    sample: next.error,
+  });
+}
+
 module.exports = {
   CATEGORIES, ISSUE_PATROL_CATEGORY, TTL_MS, MAX_RECORDS, UNIFIED_PREMERGE_MIN_VERSIONS,
-  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder,
+  redact, normalizeAnomaly, recordAnomaly, summarizeAnomalies, recordWorkOrder, recordHostUpgradeAnomaly,
   recordUnifiedPremergeDegradation, recordHostGhPushContradiction, recordRunawayTurn, prepareRunawayTurnRecorder,
 };

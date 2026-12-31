@@ -393,7 +393,7 @@ class AzureStorageStore {
         if (!auth || !existing) return null;
         if (!supportsCas || !existing.etag || existing.etag === '*') throw new Error('Host auth update requires a storage ETag.');
         const record = fitHostRecordToBudget({ ...parsed, ...auth });
-        return { record: { ...record, ...cordon }, entity: {
+        return { previous: { ...parsed, ...cordon }, record: { ...record, ...cordon }, entity: {
           partitionKey: 'host', rowKey: safeHostId, lastSeenAt: existing.lastSeenAt, ...cordon,
           payloadJson: JSON.stringify(record),
         } };
