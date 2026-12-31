@@ -937,3 +937,46 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.ok(scMsgs[0].content.length < 1500, 'StackChan callback card should stay compact');
 });
 
+test('Consecutive Chief handoffs queue in FIFO session queue when Chief already has an active turn (#1445)', async (t) => {
+  const store = await setupFixture(t);
+
+  const first = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_h_1',
+    summary: '第一个转交任务',
+    prompt: '实现生日蛋糕表情动画',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(first.status, 202);
+  assert.equal(first.jsonBody.queued, false, 'first handoff on idle Chief should dispatch immediately');
+
+  const second = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_h_2',
+    summary: '第二个转交任务',
+    prompt: '实现被难住表情动画',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(second.status, 202);
+  assert.equal(second.jsonBody.queued, true, 'second handoff while Chief is busy must enter session queue');
+
+  const third = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_h_3',
+    summary: '第三个转交任务',
+    prompt: '实现陪玩模式小手柄',
+    scope: 'action',
+    userApproved: true,
+  }));
+  assert.equal(third.status, 202);
+  assert.equal(third.jsonBody.queued, true, 'third handoff while Chief is busy must also enter session queue');
+
+  const chiefAfter = await store.getSession('s_chief');
+  assert.equal((chiefAfter.queuedTurns || []).length, 2, 'Chief queue must hold 2nd and 3rd handoffs in FIFO order');
+  assert.match(chiefAfter.queuedTurns[0].prompt, /第二个转交任务/);
+  assert.match(chiefAfter.queuedTurns[1].prompt, /第三个转交任务/);
+  const chiefMessages = await store.listMessages('s_chief', 20);
+  assert.equal(chiefMessages.length, 1, 'only the active 1st handoff message should be in Chief transcript while 2nd/3rd wait in queue');
+});
