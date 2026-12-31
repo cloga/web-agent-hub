@@ -259,6 +259,7 @@ async function createDeferredChiefHandoffApproval(store, {
     hostId: hostAuth.hostId,
     title,
     summary: approvalSummary,
+    copyText: prompt,
     category: 'chief_handoff',
     options: [
       { id: 'allowed-once', label: '批准转交 Chief', style: 'primary' },

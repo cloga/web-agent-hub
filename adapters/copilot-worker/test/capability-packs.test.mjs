@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { fetchFreshPackRef, formatCapabilityPackSyncError, inspectCapabilityPackDir, matchesEffectiveSshUrl, syncSingleCapabilityPack } from '../../shared/capabilityPacks.mjs';
+import { fetchFreshPackRef, formatCapabilityPackSyncError, inspectCapabilityPackDir, isSameCanonicalPath, matchesEffectiveSshUrl, syncSingleCapabilityPack } from '../../shared/capabilityPacks.mjs';
 import { resolveGitExecutable } from '../../shared/gitExec.mjs';
 
 function fixture(t) {
@@ -587,4 +587,23 @@ test('HTTP status classification ignores URL host ports such as :503 when respon
   ]) {
     assert.match(formatCapabilityPackSyncError(new Error(message)), new RegExp(`\\[${expected}\\]`), message);
   }
+});
+
+test('isSameCanonicalPath normalizes Windows 8.3 short paths, drive casing, and slash styles', () => {
+  const shortToLong = (p) => (p.includes('SHORT~1') ? p.replace('SHORT~1', 'longfolder') : p);
+  const shortWinPath = path.win32.join('X:', 'Work', 'SHORT~1', 'Temp', 'pack');
+  const longSlashPath = ['x:', 'Work', 'longfolder', 'Temp', 'pack'].join('/');
+  const otherWinPath = path.win32.join('X:', 'Work', 'longfolder', 'Temp', 'other');
+  assert.equal(
+    isSameCanonicalPath(shortWinPath, longSlashPath, { platform: 'win32', realpath: shortToLong }),
+    true,
+  );
+  assert.equal(
+    isSameCanonicalPath(shortWinPath, otherWinPath, { platform: 'win32', realpath: shortToLong }),
+    false,
+  );
+  assert.equal(
+    isSameCanonicalPath('/tmp/Pack', '/tmp/pack', { platform: 'linux', realpath: (p) => p }),
+    false,
+  );
 });
