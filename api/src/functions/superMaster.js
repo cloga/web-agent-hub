@@ -109,7 +109,7 @@ const {
   broadcastHumanDecision,
   decisionRecipients,
   broadcastBulkResolutions,
-  contextualInboxOrder,
+  contextualInboxOrder, contextualInboxOrderWithContext, hydrateSelectedWorkOrders,
   bulkStateError,
   bulkReviewedState,
 } = require('../lib/superMasterLedger');
@@ -685,9 +685,11 @@ async function handleSuperMasterWorkOrdersBulkResolve(request, context) {
       if (error) return { status: error.status, jsonBody: error };
     }
     if (!reservation) {
+      const fullSelected = await hydrateSelectedWorkOrders(store, selected);
+      if (fullSelected.some((order) => !order)) return { status: 409, jsonBody: { code: 'STALE_HUMAN_DECISION', error: 'A selected work order disappeared.', refreshRequired: true } };
       reservation = await store.reserveBulkResolveRequest(member.memberId, body.idempotencyKey, {
         fingerprint,
-        selection: selected.map(({ order }) => ({
+        selection: fullSelected.map((order) => ({
           roomId: order.roomId, workOrderId: order.workOrderId,
           reviewedState: bulkReviewedState(order), alreadyResolved: !!order.humanResolvedAt,
         })),
@@ -806,6 +808,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       body.action, (body.note || '').trim(), body.approvedHeadSha || '', body.expectedUpdatedAt, body.expectedDecisionVersion,
     ])).digest('hex');
     const now = new Date().toISOString();
+    let cachedPeerOrders = null;
     const claim = await store.mutateWorkOrder(body.roomId, workOrderId, async (latest) => {
       if (latest.roomId !== body.roomId) return { abort: true, result: { error: { status: 403, code: 'FORBIDDEN', error: 'Forbidden' } } };
       const currentSession = await store.getSession(body.roomId);
@@ -821,8 +824,8 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
           ? { error: { status: 409, code: 'IDEMPOTENCY_CONFLICT', error: 'This idempotency key was already used for a different decision.' } }
           : { decision: previous, deduplicated: true } };
       }
-      const projection = await contextualInboxOrder(store, member, currentNodes, currentSession, latest);
-      const stateError = humanDecisionStateError(latest, body, projection);
+      const { projection, others } = await contextualInboxOrderWithContext(store, member, currentNodes, currentSession, latest);
+      cachedPeerOrders = others; const stateError = humanDecisionStateError(latest, body, projection);
       if (stateError) return { abort: true, result: { error: stateError } };
       let adoApprovalPatch = {};
       if (body.action === 'approve' && isUnifiedPremergeOrder(latest)
@@ -946,7 +949,7 @@ async function handleSuperMasterWorkOrderDecision(request, context) {
       });
       if (mergeDispatch?.workOrder) order = mergeDispatch.workOrder;
     }
-    const projection = await contextualInboxOrder(store, member, nodeMap, session, order);
+    const projection = await contextualInboxOrder(store, member, nodeMap, session, order, { others: cachedPeerOrders });
     order = { ...order, ...workOrderInboxState(order, Date.now(), projection) };
     const recipients = decisionRecipients(order, session, member, nodeMap);
     const syncPending = await broadcastHumanDecision(order, context, recipients);

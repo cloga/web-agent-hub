@@ -2367,3 +2367,62 @@ test('HumanDecisionsUi renders clear type pills, prioritizes PR/design decisions
   assert.equal(cards[3].classList.contains('is-low-priority'), true, 'already-merged noise card must be marked low-priority');
 });
 
+test('executeBulkCleanup surfaces localized warning on 409 DECISION_NOT_REQUIRED and concrete error reasons on 409 STALE/504 timeout (#1413)', async () => {
+  const h = createHarness(async () => ({ ok: true, status: 200, async json() { return { ok: true, decisions: [] }; } }));
+  const staleIso = new Date(Date.now() - 48 * 3600_000).toISOString();
+  const makeCandidate = (id) => ({
+    decisionId: `wo_att_${id}`,
+    workOrderId: id,
+    status: 'pending',
+    category: 'other',
+    createdAt: staleIso,
+    updatedAt: staleIso,
+    actionTarget: {
+      kind: 'work_order_decision',
+      roomId: 's_old',
+      workOrderId: id,
+      expectedUpdatedAt: staleIso,
+      expectedDecisionVersion: 0,
+      canResolve: true,
+    },
+  });
+
+  // 1. 409 DECISION_NOT_REQUIRED -> clear warning (already closed/superseded), not opaque error
+  const fb1 = [];
+  const r1 = await h.filterApi.executeBulkCleanup([makeCandidate('wo_done')], {
+    submittingIds: new Set(),
+    renderDrawer: () => {},
+    postJson: async () => ({ res: { ok: false, status: 409 }, data: { code: 'DECISION_NOT_REQUIRED', error: 'This work order is not awaiting a human decision.' } }),
+    setFeedback: (type, text) => fb1.push({ type, text }),
+    refresh: async () => {},
+  });
+  assert.deepEqual({ ...r1 }, { closed: 0, skipped: 1 });
+  assert.equal(fb1[0]?.type, 'warning');
+  assert.match(fb1[0]?.text || '', /已无需拍板/);
+
+  // 2. 504 timeout -> concrete localized timeout error
+  const fb2 = [];
+  const r2 = await h.filterApi.executeBulkCleanup([makeCandidate('wo_timeout')], {
+    submittingIds: new Set(),
+    renderDrawer: () => {},
+    postJson: async () => ({ res: { ok: false, status: 504 }, data: null }),
+    setFeedback: (type, text) => fb2.push({ type, text }),
+    refresh: async () => {},
+  });
+  assert.deepEqual({ ...r2 }, { closed: 0, skipped: 1 });
+  assert.equal(fb2[0]?.type, 'error');
+  assert.match(fb2[0]?.text || '', /繁忙或超时/);
+
+  // 3. 409 STALE_HUMAN_DECISION -> concrete stale reason
+  const fb3 = [];
+  await h.filterApi.executeBulkCleanup([makeCandidate('wo_stale')], {
+    submittingIds: new Set(),
+    renderDrawer: () => {},
+    postJson: async () => ({ res: { ok: false, status: 409 }, data: { code: 'STALE_HUMAN_DECISION' } }),
+    setFeedback: (type, text) => fb3.push({ type, text }),
+    refresh: async () => {},
+  });
+  assert.equal(fb3[0]?.type, 'error');
+  assert.match(fb3[0]?.text || '', /状态刚发生变化/);
+});
+

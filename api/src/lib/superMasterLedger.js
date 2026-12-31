@@ -69,20 +69,71 @@ async function loadAccessibleWorkOrders(store, member, nodeMap, allSessions, { p
 
 async function loadHumanWorkOrderLedgers(store, member, nodeMap, sessions, scopedProject) {
   sessions ??= await store.listSessionsForMember(member.memberId, member.role === 'owner');
+  const hasProjectStore = typeof store.getProject === 'function';
+  const projectMemo = new Map();
+  const cachedStore = hasProjectStore
+    ? Object.create(store, {
+      getProject: {
+        value(memberId, projectId) {
+          const key = `${String(memberId || '')}\0${String(projectId || '')}`;
+          if (!projectMemo.has(key)) {
+            const req = Promise.resolve()
+              .then(() => store.getProject(memberId, projectId))
+              .catch((err) => {
+                if (err?.code === 'INVALID_PROJECT' || err?.status === 400) return null;
+                throw err;
+              });
+            projectMemo.set(key, req);
+          }
+          return projectMemo.get(key);
+        },
+      },
+    })
+    : store;
   return (await Promise.all(sessions.map((session) => {
     if (scopedProject && session.archivedAt && !session.hidden && matchesProjectPhase(scopedProject, session)
       && canMemberAccessSessionRecord(member, session, nodeMap)) return { session, project: scopedProject };
-    return resolveHumanWorkOrderLedger(store, member, session, nodeMap);
+    return resolveHumanWorkOrderLedger(cachedStore, member, session, nodeMap);
   })))
     .filter(Boolean);
 }
 
-async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources, scopedProject } = {}) {
-  const workOrdersByOwner = sources || await Promise.all(
-    (await loadHumanWorkOrderLedgers(store, member, nodeMap)).map(async ({ session: ownerSession, project }) => ({
-      ownerSession, project,
-      list: await store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true }),
-    })),
+async function loadLedgerOwnerWorkOrders(store, owners, { projection = 'summary' } = {}) {
+  if (!owners.length) return [];
+  if (projection === 'summary' && typeof store.getWorkOrderLedgerSources === 'function') {
+    const roomIds = owners.map(({ session }) => session.sessionId);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const source = await store.getWorkOrderLedgerSources(roomIds);
+        const lists = await source?.load?.();
+        if (Array.isArray(lists) && lists.length === owners.length) {
+          return owners.map(({ session: ownerSession, project }, i) => ({
+            ownerSession, project, list: Array.isArray(lists[i]) ? lists[i] : [],
+          }));
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+  const out = [];
+  for (let i = 0; i < owners.length; i += 8) {
+    const batch = owners.slice(i, i + 8);
+    const lists = await Promise.all(batch.map(({ session: ownerSession }) => (
+      store.listWorkOrders(ownerSession.sessionId, 200, { includeAll: true, projection })
+    )));
+    for (let j = 0; j < batch.length; j += 1) {
+      out.push({ ownerSession: batch[j].session, project: batch[j].project, list: lists[j] });
+    }
+  }
+  return out;
+}
+
+async function loadInboxRecords(store, member, nodeMap, { unavailableIds, sources, scopedProject, projection = 'summary' } = {}) {
+  const workOrdersByOwner = sources || await loadLedgerOwnerWorkOrders(
+    store,
+    await loadHumanWorkOrderLedgers(store, member, nodeMap),
+    { projection },
   );
   const records = [];
   const seen = new Set();
@@ -374,11 +425,20 @@ async function broadcastBulkResolutions(store, member, orders, context) {
   }
 }
 
-async function contextualInboxOrder(store, member, nodeMap, session, latest) {
-  const records = await loadInboxRecords(store, member, nodeMap);
+async function contextualInboxOrderWithContext(store, member, nodeMap, session, latest, { others } = {}) {
   const order = normalizeContextualOrder(session, latest);
-  const others = records.filter((record) => record.order.roomId !== order.roomId || record.order.workOrderId !== order.workOrderId);
-  return createWorkOrderInboxProjector([...others.map((record) => record.order), order]).projectOne(order);
+  const peerOrders = Array.isArray(others)
+    ? others
+    : (await loadInboxRecords(store, member, nodeMap))
+      .filter((record) => record.order.roomId !== order.roomId || record.order.workOrderId !== order.workOrderId)
+      .map((record) => record.order);
+  const projection = createWorkOrderInboxProjector([...peerOrders, order]).projectOne(order);
+  return { projection, others: peerOrders };
+}
+
+async function contextualInboxOrder(store, member, nodeMap, session, latest, options) {
+  const { projection } = await contextualInboxOrderWithContext(store, member, nodeMap, session, latest, options);
+  return projection;
 }
 
 function bulkStateError(order, projection, scope) {
@@ -395,6 +455,18 @@ function bulkStateError(order, projection, scope) {
     return { status: 409, code: 'DECISION_NOT_REQUIRED', error: 'Only unresolved orders awaiting your decision can be abandoned.' };
   }
   return null;
+}
+
+async function hydrateSelectedWorkOrders(store, selected) {
+  if (typeof store.getWorkOrder !== 'function') return selected.map(({ order }) => order);
+  const full = [];
+  for (let i = 0; i < selected.length; i += 8) {
+    const batch = await Promise.all(
+      selected.slice(i, i + 8).map(({ order }) => store.getWorkOrder(order.roomId, order.workOrderId)),
+    );
+    full.push(...batch);
+  }
+  return full;
 }
 
 function bulkReviewedState(order) {
@@ -419,6 +491,8 @@ module.exports = {
   broadcastBulkResolutions,
   sendBulkResolutionNotifications,
   contextualInboxOrder,
+  contextualInboxOrderWithContext,
+  hydrateSelectedWorkOrders,
   bulkStateError,
   bulkReviewedState,
 };

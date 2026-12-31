@@ -639,7 +639,8 @@ function isResolvableAttentionOrder(order, projected = order) {
 }
 
 function humanDecisionStateError(order, body, projected = order) {
-  if (order.updatedAt !== body.expectedUpdatedAt || (order.humanDecisionVersion || 0) !== body.expectedDecisionVersion) {
+  const currentUpdatedAt = order.updatedAt || order.createdAt || '';
+  if (currentUpdatedAt !== body.expectedUpdatedAt || (order.humanDecisionVersion || 0) !== body.expectedDecisionVersion) {
     return { status: 409, code: 'STALE_HUMAN_DECISION', error: 'The work order changed. Refresh and review the current delivery before deciding.' };
   }
   if (body.approvedHeadSha && body.approvedHeadSha !== order.headSha) {
