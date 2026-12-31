@@ -2,6 +2,7 @@ import { buildTtsState } from './protocol.mjs';
 import { speakToDevice as deliverSpeechToDevice } from './deviceSpeaker.mjs';
 import { createStreamingAsrManager } from './streamingAsr.mjs';
 import { createAsrTelemetryStore } from './asrTelemetry.mjs';
+import { createAudioDiagSampler } from './audioDiagSampler.mjs';
 import { createE2eTelemetryStore } from './e2eTelemetry.mjs';
 import { createListenModeController, createTurnTraceStore } from './turnTrace.mjs';
 import { createAmbientGate } from './ambientGate.mjs';
@@ -101,6 +102,11 @@ export function createGatewayAudioRuntime({
   const audioFrontend = createAudioFrontendFromOptions(options, env, logger);
   const asrTelemetry = options.asrTelemetry || createAsrTelemetryStore({
     logFile: options.asrTelemetryFile ?? env.STACKCHAN_ASR_TELEMETRY_FILE ?? '',
+    logger,
+  });
+  const audioDiagSampler = options.audioDiagSampler || createAudioDiagSampler({
+    dir: options.audioDiagDir ?? env.STACKCHAN_AUDIO_DIAG_DIR ?? '',
+    mode: options.audioDiagMode ?? env.STACKCHAN_AUDIO_DIAG_MODE ?? 'anomalies',
     logger,
   });
   const e2eTelemetry = options.e2eTelemetry || createE2eTelemetryStore({
@@ -323,7 +329,7 @@ export function createGatewayAudioRuntime({
     lastDiagnostics, recentFiltered, recordFiltered, snapshotLastDiagnostics,
     telemetry, stopVoiceTurn,
     audioFrontend, playback,
-    asrTelemetry, e2eTelemetry, turnTrace, listenMode, ambientGate,
+    asrTelemetry, audioDiagSampler, e2eTelemetry, turnTrace, listenMode, ambientGate,
     streamingAsr,
     speakerProfiles, manageVoiceprints, getVoiceprintSnapshot,
     uplink,
