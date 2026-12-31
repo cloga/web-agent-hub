@@ -24,6 +24,7 @@ import {
 
 const FULL_VOICE_PROMPT_EVERY_N_TURNS = 20;
 const MAX_TRACKED_PROMPT_SESSIONS = 64;
+const CONTINUATION_PREFIX_TTL_MS = 6_000;
 
 function hasEnrolledSpeakerProfiles(speakerProfiles) {
   if (!speakerProfiles || typeof speakerProfiles.identify !== 'function') return false;
@@ -43,6 +44,7 @@ function hasEnrolledSpeakerProfiles(speakerProfiles) {
 export function createGatewayAsrTurnHandler({
   captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel = '',
   inactivityProbeTimeoutMs, inactivityProbeAttempts, sleepDelayMs = 150, timezone = '',
+  continuationPrefixTtlMs = CONTINUATION_PREFIX_TTL_MS,
   downlinkPacing, downlinkPrebufferFrames, supportsStackChanFrames,
   stopDeviceVad, abortDeviceAsr, createDeferredAsrSession = null, getTurnCapture = null,
   acquireDialogFocus = null, releaseDialogFocus, resumeAutoListening,
@@ -266,16 +268,18 @@ export function createGatewayAsrTurnHandler({
   }
 
   return async function handleListenStop(device, msg) {
+    const turnEntryAt = Date.now();
     const inlineText = String(msg?.text || '').trim();
-    const savedPrefix = String(device.continuationPrefix || '').trim();
-    device.continuationPrefix = '';
-    const vadHadSpeech = Boolean(device.vad?.hasSpeech?.());
-    const wasAsrDeferred = Boolean(device.asrDeferred);
-    const idleFramesSinceNoSpeech = Number(device.idleFramesSinceNoSpeech || 0);
-    device.asrDeferred = false;
-    device.idleFramesSinceNoSpeech = 0;
+    const rawSavedPrefix = String(device.continuationPrefix || '').trim();
+    const savedPrefixAt = Number(device.continuationPrefixAt || 0);
+    device.continuationPrefix = ''; device.continuationPrefixAt = 0;
+    const prefixAgeMs = (rawSavedPrefix && savedPrefixAt > 0) ? (turnEntryAt - savedPrefixAt) : 0;
+    const savedPrefix = prefixAgeMs > Math.max(65_000, continuationPrefixTtlMs) ? '' : rawSavedPrefix;
+    const recoverablePrefix = prefixAgeMs > continuationPrefixTtlMs ? '' : savedPrefix;
+    const vadHadSpeech = Boolean(device.vad?.hasSpeech?.()), wasAsrDeferred = Boolean(device.asrDeferred), idleFramesSinceNoSpeech = Number(device.idleFramesSinceNoSpeech || 0);
+    device.asrDeferred = false; device.idleFramesSinceNoSpeech = 0;
 
-    if (!device.listening && device.audioChunks.length === 0 && !inlineText && !savedPrefix) {
+    if (!device.listening && device.audioChunks.length === 0 && !inlineText && !recoverablePrefix) {
       stopContinuationWatch?.(device);
       abortDeviceAsr(device);
       releaseDialogFocus(device, 'empty');
@@ -471,14 +475,15 @@ export function createGatewayAsrTurnHandler({
       }
 
       const isNoiseOrEmpty = !transcript || (!inlineText && isLikelyBackgroundNoiseTranscript(transcript));
-      if (isNoiseOrEmpty && savedPrefix) {
-        transcript = savedPrefix;
+      const canRecoverSavedPrefix = Boolean(recoverablePrefix && vadReason !== 'inactivity');
+      if (isNoiseOrEmpty && canRecoverSavedPrefix) {
+        transcript = recoverablePrefix;
         disarmOwnWatch();
       } else if (!isNoiseOrEmpty && savedPrefix) {
         transcript = joinContinuationTranscript(savedPrefix, transcript);
       } else if (!transcript) {
         device.conn.sendJson(buildSttMessage('')); disarmOwnWatch();
-        logTrace('empty_asr', asrTurnSummary?.reason || 'empty_transcript');
+        logTrace('empty_asr', (rawSavedPrefix && !canRecoverSavedPrefix) ? 'stale_continuation_prefix' : (asrTurnSummary?.reason || 'empty_transcript'));
         if (isContinuousListen(device.mode) && !explicitStop && device.conn.readyState === 'open') { resumeAutoListening(device); return; }
         hardwareCtrl.setFeedbackState(device, 'idle'); return;
       } else if (!inlineText && isLikelyBackgroundNoiseTranscript(transcript)) {
@@ -603,7 +608,7 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      if (ambientGate) {
+      if (ambientGate && isContinuousListen(device.mode)) {
         const gateRes = ambientGate.evaluate({
           deviceId: device.id, transcript, listenState: entryListenState, speaker: speakerMatch?.speakerName || '',
           rawRmsDb: asrTurnSummary?.rawRmsDb ?? asrTurnSummary?.preDenoiseRmsDb ?? null,

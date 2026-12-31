@@ -60,6 +60,7 @@ export function createUplinkListenController({
     stopContinuationWatch(device);
     if (!device) return;
     device.continuationPrefix = '';
+    device.continuationPrefixAt = 0;
     device.continuationCount = 0;
     device.continuationMode = false;
   }
@@ -317,6 +318,7 @@ export function createUplinkListenController({
     device.continuationCount = (device.continuationCount || 0) + 1;
     device.continuationMode = true;
     device.continuationPrefix = effectivePrefix;
+    device.continuationPrefixAt = effectivePrefix ? Date.now() : 0;
     device.idleFramesSinceNoSpeech = 0;
     device.listening = true;
     device.activeTurnAbort = null;

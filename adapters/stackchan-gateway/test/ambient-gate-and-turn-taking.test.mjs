@@ -423,3 +423,73 @@ test('real-world ambient & active gate optimization: mid-sentence family vocativ
   assert.equal(recorded.at(-1)?.decision, 'replied');
   assert.equal(recorded.at(-1)?.listenState, 'ambient');
 });
+
+test('ambientGate drops ultra-short <=2 CJK non-intent noise in ambient mode while keeping active follow-ups and short questions intact', () => {
+  const gate = createAmbientGate();
+
+  for (const noise of ['我。', '对。', '好。', '不是。', '没有。', '嗯。', '啊。']) {
+    const r = gate.evaluate({ deviceId: 'dev-short', transcript: noise, listenState: 'ambient' });
+    assert.equal(r.action, 'DROP', `expected ambient DROP for "${noise}"`);
+  }
+
+  // Short 2-char explicit questions, explicit wake words, and DEFER starters still work in ambient mode
+  assert.equal(gate.evaluate({ deviceId: 'dev-short', transcript: '天气？', listenState: 'ambient' }).action, 'PASS');
+  assert.equal(gate.evaluate({ deviceId: 'dev-short', transcript: '小智', listenState: 'ambient' }).action, 'PASS');
+  assert.equal(gate.evaluate({ deviceId: 'dev-short', transcript: '那个', listenState: 'ambient' }).action, 'DEFER');
+
+  // Active mode short follow-ups must NEVER be dropped
+  for (const followUp of ['好', '对', '是', '解释。']) {
+    const r = gate.evaluate({ deviceId: 'dev-short', transcript: followUp, listenState: 'active' });
+    assert.equal(r.action, 'PASS', `expected active PASS for "${followUp}"`);
+  }
+});
+
+test('empty_asr never flushes a stale or inactivity continuationPrefix into the LLM', async () => {
+  const recorded = [];
+  const harness = buildTurnHarness({
+    mode: 'auto',
+    turnTrace: { record: (entry) => recorded.push(entry) },
+  });
+
+  // 1. Stale continuationPrefix (12s old, matching real 10:25:18 -> 10:25:30 telemetry) + empty ASR -> dropped, 0 LLM calls
+  harness.device.continuationPrefix = '你告诉我是什么车？警车。';
+  harness.device.continuationPrefixAt = Date.now() - 12_000;
+  await harness.sendUtterance('');
+  assert.equal(harness.getStats().llmCalls, 0, 'stale continuationPrefix must not be flushed to LLM on empty ASR');
+  assert.equal(recorded.at(-1)?.decision, 'empty_asr');
+  assert.equal(recorded.at(-1)?.decisionReason, 'stale_continuation_prefix');
+
+  // 2. Inactivity VAD stop + empty ASR with continuationPrefix -> dropped, 0 LLM calls
+  harness.device.listening = true;
+  harness.device.continuationPrefix = '你告诉我是什么车？警车。';
+  harness.device.continuationPrefixAt = Date.now() - 1_000;
+  const handler = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {}, resumeAutoListening: () => {},
+    startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+    computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {}, schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'agent', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { configured: false }, audioCodec: {}, audioFrontend: {}, asrTelemetry: null,
+    e2eTelemetry: null, recordGatewayE2eTurn: null, thinkingCue: null, networkAlert: null,
+    speakerProfiles: null, speakerGaze: null, listenMode: null, ambientGate: null,
+    turnTrace: { record: (entry) => recorded.push(entry) },
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter: { getActiveSession: () => ({ sessionId: 's1' }), getComputeBinding: () => ({ hostId: 'h1' }) },
+    hubClient: { sendTurn: async () => { throw new Error('inactivity empty ASR must not call LLM'); } },
+    werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+    clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
+    speakToDevice: async () => ({ sentPackets: 1 }), stopVoiceTurn: async () => {},
+    lastDiagnostics: {}, telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  await handler(harness.device, { vadReason: 'inactivity', text: '' });
+  assert.equal(recorded.at(-1)?.decision, 'empty_asr');
+  assert.equal(recorded.at(-1)?.decisionReason, 'stale_continuation_prefix');
+});

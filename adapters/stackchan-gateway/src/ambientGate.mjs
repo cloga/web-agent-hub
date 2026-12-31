@@ -24,6 +24,7 @@ const FAMILY_DOMESTIC_RE = /(?:去接孩子|接娃|给娃|几点放学|回头跟
 const ACTIVE_DOMESTIC_DIRECTIVE_RE = /(?:吃早餐了.*买|买杯奶茶|服务员.*(?:买单|结账|加菜)|老板(?:买单|结账))/u;
 
 const INCOMPLETE_STARTER_RE = /^(?:那个|这个|就是说?|然后|但是|不过|如果|因为|所以|其实|对了|等等|等一下|我想问?|我要|你能|帮我|请问|你说|咱们|我们|还有|顺便|另外|那|这|就|可|但|咦|诶那个)$/u;
+const ULTRA_SHORT_CJK_NOISE_RE = /^[\p{Script=Han}]{1,2}$/u;
 
 /**
  * Pure <5ms local multi-signal negative gate for open-environment (`ambient`)
@@ -87,6 +88,11 @@ export function classifyAmbientUtterance(transcript, {
 
   if (compact.length <= 4 && INCOMPLETE_STARTER_RE.test(compact)) {
     return { action: 'DEFER', reason: 'short_incomplete_fragment', category: 'incomplete_fragment' };
+  }
+
+  if (!hasDirectAssistantIntent && ULTRA_SHORT_CJK_NOISE_RE.test(compact)
+      && !(compact.length === 2 && (/[？?]$/.test(raw) || /^(?:你好|您好|在吗|早安|晚安|谢谢|多谢|再见|拜拜|救命|帮忙)$/u.test(compact)))) {
+    return { action: 'DROP', reason: 'short_ambient_noise', category: 'short_ambient_noise' };
   }
 
   return { action: 'PASS', reason: 'ambient_pass', category: 'pass' };
