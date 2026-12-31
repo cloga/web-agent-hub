@@ -54,6 +54,7 @@
     isRoom = false,
     isArchived = false,
     isReadonly = false,
+    isRelayOnly = false,
     dismissedBySession = null,
   } = {}) {
     if (!session || typeof session !== 'object' || !session.sessionId) return null;
@@ -67,7 +68,7 @@
     if (!serverRec) {
       // Cloud-persisted sessions strictly follow the backend SSOT (rolloverRecommendation).
       // Only Pure Relay sessions (zero cloud storage) fall back to local journalBytes from WS history sync.
-      if (session.relayOnly === true) {
+      if (isRelayOnly || session.relayOnly === true) {
         const bytes = finiteNonNeg(session.journalBytes);
         if (bytes !== null && bytes >= RELAY_ONLY_JOURNAL_WARNING_BYTES) {
           return {
@@ -145,6 +146,7 @@
     isRoom = false,
     isArchived = false,
     isReadonly = false,
+    isRelayOnly = false,
     canStartNewSession = false,
     pending = false,
     dismissedBySession = null,
@@ -153,7 +155,7 @@
     onDismiss = null,
   } = {}) {
     if (!container) return false;
-    const reason = getRolloverWarningReason(session, { recommendation, isRoom, isArchived, isReadonly, dismissedBySession });
+    const reason = getRolloverWarningReason(session, { recommendation, isRoom, isArchived, isReadonly, isRelayOnly, dismissedBySession });
     if (!reason) {
       container.classList.add('hidden');
       container.replaceChildren();
@@ -461,6 +463,7 @@
         isRoom: deps.isRoomSession(active),
         isArchived: deps.isArchivedChatPhase(active),
         isReadonly: deps.isReadonlyWatchSession(active) || isWorkOrderExec,
+        isRelayOnly: typeof deps.isRelayOnlySession === 'function' ? Boolean(deps.isRelayOnlySession(active)) : Boolean(active?.relayOnly),
         canStartNewSession: isDirect,
         pending: directPending || deps.isRolloverBusy(),
         dismissedBySession: dismissed,

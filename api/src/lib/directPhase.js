@@ -5,7 +5,7 @@ const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccess
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
 const { migrateMemberDeviceRolloverGrants } = require('./deviceRegistry');
 const { isStackChanKind } = require('./deviceRelayProjection');
-const { EVENT_TYPES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
+const { EVENT_TYPES, ROUTED_FOLLOWUP_ROLE, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
 const { loadNodeAndHostMaps } = require('./roomParticipants');
 const { getStore } = require('./store');
 const { sendToGroup } = require('./webPubSub');

@@ -484,6 +484,20 @@ test('unified backend SSOT phaseRolloverPolicy evaluates Chief, Project Lead, Di
     assert.equal(projRes.jsonBody.rolloverRecommendation?.sessionKind, 'project_coordinator');
     assert.equal(projRes.jsonBody.rolloverRecommendation?.reason, 'compaction_pressure');
     assert.equal(projRes.jsonBody.rolloverRecommendation?.compactionPct, 85);
+
+    // 3. P0 regression: handleDirectSessionRollover executes cleanly without ReferenceError on ROUTED_FOLLOWUP_ROLE
+    const { handleDirectSessionRollover } = require('../src/lib/directPhase');
+    const directToRoll = { ...direct, sessionId: 's_direct_http_rollover' };
+    await store.createSession(directToRoll);
+    const rolloverRes = await handleDirectSessionRollover({
+      params: { sessionId: directToRoll.sessionId },
+      url: `https://hub.example/api/sessions/${directToRoll.sessionId}/rollover`,
+      headers: { get: (k) => (String(k || '').toLowerCase() === 'cookie' ? cookie : '') },
+      json: async () => ({ reason: 'message_count' }),
+    });
+    assert.equal(rolloverRes.status, 201);
+    assert.ok(rolloverRes.jsonBody.session?.sessionId);
+    assert.equal(rolloverRes.jsonBody.session?.previousSessionId, directToRoll.sessionId);
   } finally {
     if (prevSecret === undefined) delete process.env.HUB_SESSION_SECRET;
     else process.env.HUB_SESSION_SECRET = prevSecret;

@@ -414,6 +414,14 @@ test('web/phase-pagination.js is a pure SSOT consumer of backend rolloverRecomme
   assert.equal(relayReason?.overJournal, true);
   assert.equal(relayReason?.mb, '260');
 
+  // Host-level relayOnly capability (without session.relayOnly stamped on the record) also retains 250MB fallback
+  const hostRelaySession = { sessionId: 's_relay_host', journalBytes: 270 * 1024 * 1024 };
+  assert.equal(PhasePagination.getRolloverWarningReason(hostRelaySession, { recommendation: null }), null);
+  const hostRelayReason = PhasePagination.getRolloverWarningReason(hostRelaySession, { recommendation: null, isRelayOnly: true });
+  assert.equal(hostRelayReason?.reason, 'journal_size');
+  assert.equal(hostRelayReason?.overJournal, true);
+  assert.equal(hostRelayReason?.mb, '270');
+
   // Canonical server recommendation for Chief surfaces exact server fields and suppresses New Session button
   const serverReason = PhasePagination.getRolloverWarningReason(cloudSession, {
     recommendation: {

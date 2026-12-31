@@ -6070,7 +6070,7 @@
     button.textContent = inlineSuperMasterRolloverPending ? '正在开启…' : '开启新阶段';
   }
 
-  const journalBanner = window.HubPhasePagination?.createJournalBannerController?.({ getActiveSession, getMessages: () => state.messages, getContainer: () => els.journalSizeBanner, isRoomSession, isProjectLead, isArchivedChatPhase, isReadonlyWatchSession, isWorkOrderExecutionSession, isRolloverBusy: () => inlineSuperMasterRolloverPending || projectPhaseChanging, rolloverSuperMaster: () => rolloverSuperMasterSession({ inline: true }), rolloverProjectLead: (s) => changeProjectLeadPhase('rollover', s).catch((err) => showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' })), api, loadSessions, selectSession, rememberTransition: (next, prev) => rememberSuperMasterTransition(next, prev, { carryQueue: false }), carryDraft: (nextId) => { const d = els.promptInput.value; if (d && !readDraft(nextId)) saveDraft(nextId, d); }, notify: (t, m, ms) => showTurnRailPreview(t, m, ms), notifyError: (t, err) => showTurnRailPreview(t, formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' }) });
+  const journalBanner = window.HubPhasePagination?.createJournalBannerController?.({ getActiveSession, getMessages: () => state.messages, getContainer: () => els.journalSizeBanner, isRoomSession, isProjectLead, isArchivedChatPhase, isReadonlyWatchSession, isWorkOrderExecutionSession, isRelayOnlySession: (s) => Boolean(s && (s.relayOnly || (typeof getActiveCapabilities === 'function' && getActiveCapabilities(getHostInfo(s.hostId), s).relayOnly))), isRolloverBusy: () => inlineSuperMasterRolloverPending || projectPhaseChanging, rolloverSuperMaster: () => rolloverSuperMasterSession({ inline: true }), rolloverProjectLead: (s) => changeProjectLeadPhase('rollover', s).catch((err) => showTurnRailPreview('开启新阶段失败', formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' })), api, loadSessions, selectSession, rememberTransition: (next, prev) => rememberSuperMasterTransition(next, prev, { carryQueue: false }), carryDraft: (nextId) => { const d = els.promptInput.value; if (d && !readDraft(nextId)) saveDraft(nextId, d); }, notify: (t, m, ms) => showTurnRailPreview(t, m, ms), notifyError: (t, err) => showTurnRailPreview(t, formatSyncNetworkError(err, '请重试。'), 5000, { tone: 'error' }) });
   async function rolloverSuperMasterSession({ inline = false, errorTarget = els.smPolicyError } = {}) {
     const buttons = [els.smRolloverBtn, els.smResetBtn];
     if (inlineSuperMasterRolloverPending || buttons.some((button) => button.disabled)) return;
@@ -11565,6 +11565,7 @@
         if (data.session.leadHostId !== undefined) existing.leadHostId = data.session.leadHostId;
         if (data.session.autoSummarizeAll !== undefined) existing.autoSummarizeAll = data.session.autoSummarizeAll;
         if (typeof data.session.relayOnly === 'boolean') existing.relayOnly = data.session.relayOnly;
+        else if (data.relayOnly === true) existing.relayOnly = true;
         if (data.session.adapterLabel) existing.adapterLabel = data.session.adapterLabel;
         if (data.session.dshSessionId && !existing.dshSessionId) existing.dshSessionId = data.session.dshSessionId;
         existing.activeBatch = data.session.activeBatch || null;
