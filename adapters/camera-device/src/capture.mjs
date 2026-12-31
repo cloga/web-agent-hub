@@ -7,6 +7,7 @@ const LINUX_VIDEO_RE = /^\/dev\/video\d{1,3}$/;
 const MAC_INDEX_RE = /^\d{1,3}(?::(?:\d{1,3}|none))?$/;
 const WIN_DEVICE_RE = /^[a-zA-Z0-9 _().:#+/,-]{1,128}$/;
 const ALLOWED_RTSP_TRANSPORTS = new Set(['tcp', 'udp']);
+const INPUT_FORMAT_RE = /^[a-z0-9_]{1,32}$/i;
 const MAX_CAPTURE_BUFFER = 8 * 1024 * 1024;
 
 export function validateWarmupFrames(value, label = 'warmupFrames') {
@@ -43,6 +44,15 @@ function validateRtspTransport(raw) {
   return value;
 }
 
+function validateInputFormat(raw) {
+  const value = validateCommonString(raw || '', 'inputFormat').toLowerCase();
+  if (!value) return '';
+  if (!INPUT_FORMAT_RE.test(value)) {
+    throw new Error(`Invalid inputFormat "${value}": expected alphanumeric V4L2 pixel format (e.g. mjpeg).`);
+  }
+  return value;
+}
+
 function parseRtspSource(source) {
   let parsed;
   try {
@@ -65,6 +75,7 @@ export function buildFfmpegCaptureArgs({
   resolution = '1280x720',
   rtspTransport = 'tcp',
   warmupFrames,
+  inputFormat = '',
 } = {}) {
   const cleanSource = validateCommonString(source, 'source');
   if (cleanSource.startsWith('-')) {
@@ -72,6 +83,7 @@ export function buildFfmpegCaptureArgs({
   }
   const cleanResolution = validateResolution(resolution);
   const cleanTransport = validateRtspTransport(rtspTransport);
+  const cleanInputFormat = validateInputFormat(inputFormat);
 
   const isNetworkSource = cleanSource.includes('://');
   const skipFrames = warmupFrames === undefined
@@ -79,7 +91,7 @@ export function buildFfmpegCaptureArgs({
     : validateWarmupFrames(warmupFrames);
   const outputArgs = [
     ...(skipFrames > 0 ? ['-vf', `select=gte(n\\,${skipFrames})`] : []),
-    '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '4', 'pipe:1',
+    '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
   ];
 
   if (isNetworkSource) {
@@ -100,6 +112,7 @@ export function buildFfmpegCaptureArgs({
     return [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'v4l2',
+      ...(cleanInputFormat ? ['-input_format', cleanInputFormat] : []),
       '-video_size', cleanResolution,
       '-i', devicePath,
       ...outputArgs,
@@ -175,18 +188,33 @@ export async function captureSingleFrame({
   resolution = '1280x720',
   rtspTransport = 'tcp',
   warmupFrames,
+  inputFormat,
   ffmpegBin = 'ffmpeg',
   timeoutMs = 10_000,
   execFileImpl = null,
 } = {}) {
-  const args = buildFfmpegCaptureArgs({ source, platform, resolution, rtspTransport, warmupFrames });
+  const cleanSource = validateCommonString(source, 'source');
+  const tryMjpegFallback = inputFormat === undefined && platform === 'linux' && !cleanSource.includes('://');
+  const primaryFormat = tryMjpegFallback ? 'mjpeg' : (inputFormat || '');
+  const args = buildFfmpegCaptureArgs({
+    source, platform, resolution, rtspTransport, warmupFrames, inputFormat: primaryFormat,
+  });
   const options = {
     encoding: 'buffer',
     maxBuffer: MAX_CAPTURE_BUFFER,
     timeout: Math.max(1000, Number(timeoutMs) || 10_000),
   };
 
-  const rawOutput = await runExecFile(execFileImpl, ffmpegBin, args, options);
+  let rawOutput;
+  try {
+    rawOutput = await runExecFile(execFileImpl, ffmpegBin, args, options);
+  } catch (err) {
+    if (!tryMjpegFallback) throw err;
+    const fallbackArgs = buildFfmpegCaptureArgs({
+      source, platform, resolution, rtspTransport, warmupFrames, inputFormat: '',
+    });
+    rawOutput = await runExecFile(execFileImpl, ffmpegBin, fallbackArgs, options);
+  }
   const buffer = Buffer.isBuffer(rawOutput)
     ? rawOutput
     : (rawOutput instanceof Uint8Array ? Buffer.from(rawOutput) : Buffer.alloc(0));
