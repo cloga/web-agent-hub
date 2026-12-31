@@ -8,6 +8,7 @@ import { normalizePhotoSamplingOptions, samplePhotoFrames } from './photoSamplin
 import { createSessionRouter } from './sessionRouter.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
+import { createScreenImage } from './screenImage.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { recordGatewayE2eTurn } from './e2eTelemetry.mjs';
 import { createLogRingBuffer } from './logRing.mjs';
@@ -362,7 +363,12 @@ export function createStackChanGateway(options = {}) {
     return musicOutput.control(payload);
   }
 
+  const screenImage = createScreenImage({
+    selectTargetDevices, callDeviceMcp: hardwareCtrl.callDeviceMcp, lanUrl, externalPort,
+    fetchAttachment: hubClient.fetchScreenAttachment,
+  });
   const handleHttpRequest = createGatewayHttpHandler({
+    screenImage,
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, weatherGet: weatherLocation.weatherGet, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
@@ -419,7 +425,7 @@ export function createStackChanGateway(options = {}) {
     }
     wss.close({ reason: closeReason });
     backgroundTurnWatcher.stop();
-    devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
+    devices.clear(); screenImage.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });
@@ -465,6 +471,7 @@ export function createStackChanGateway(options = {}) {
     musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     weatherGet: weatherLocation.weatherGet,
+    showImage: screenImage.showImage,
     tvPlayVideo: tvVideoRouter.playVideo,
     tvCaptureScreen: tvScreenRemote.captureScreen,
     tvRemoteControl: tvScreenRemote.remoteControl,

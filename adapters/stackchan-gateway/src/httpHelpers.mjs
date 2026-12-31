@@ -608,6 +608,7 @@ export function createGatewayHttpHandler({
   onVisionUpload,
   checkStageAuth,
   checkControlAuth,
+  screenImage,
   stageAuthOpts = null,
   otaConfig,
 }) {
@@ -619,6 +620,7 @@ export function createGatewayHttpHandler({
       return sendJson(res, 400, { ok: false, error: 'Bad Request' });
     }
     const { pathname } = reqUrl;
+    if (screenImage && pathname.startsWith('/screen-image/')) return screenImage.serve(req, res);
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) {
       if (isPublicOrProxiedRequest(req)) {
@@ -766,6 +768,7 @@ export function createGatewayHttpHandler({
             '/control/led': () => (typeof setLed === 'function' ? setLed(body) : { ok: false, error: 'Unsupported' }),
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
+            '/control/show-image': () => screenImage.showImage({ ...body, sessionId: sessionRouter.getActiveSession()?.sessionId }),
             '/control/emote': () => emoteMove(body),
             '/control/voiceprints': () => handleControlVoiceprints(speakerProfiles, body),
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {

@@ -273,6 +273,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'device_move_head',
     'device_set_led',
     'device_set_volume',
+    'device_show_image',
     'device_take_photo',
     'get_host_telemetry',
     'handoff_to_chief',

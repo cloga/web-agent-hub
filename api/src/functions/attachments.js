@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, authenticateMemberRequest } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { sanitizeCaptureUploadGrant } = require('../lib/deviceRegistry');
+const { sessionHasImage, hasScreenGrant } = require('../lib/deviceScreenImage');
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const {
   BINARY_FRAME_CONTENT_TYPE,
@@ -318,6 +319,19 @@ async function uploadAttachment(request, sessionScoped) {
 const handleUploadAttachment = (request) => uploadAttachment(request, false);
 const handleUploadTvAttachment = (request) => uploadAttachment(request, true);
 
+async function canReadScreenImage(store, hostAuth, member, sessionId, memberId, attachmentId) {
+  const url = `/api/attachments/${memberId}/${attachmentId}`;
+  if (member && member.memberId !== memberId) return false;
+  if (!await sessionHasImage(store, sessionId, url, memberId)) return false;
+  if (member || await hasScreenGrant(store, hostAuth.hostId, sessionId, memberId, url)) return true;
+  // Local control/stdio has no dispatched command. Require the Hub-authorized binding,
+  // not a gateway's self-reported activeSession or computeBinding.
+  const session = await store.getSession(sessionId);
+  if (!session || session.archivedAt || session.memberId !== memberId) return false;
+  const bound = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session);
+  return bound?.member.memberId === memberId;
+}
+
 async function handleDownloadAttachment(request) {
   const targetMemberId = sanitizeId(request.params && request.params.memberId);
   const attachmentId = sanitizeId(request.params && request.params.attachmentId);
@@ -332,11 +346,16 @@ async function handleDownloadAttachment(request) {
     return { status: 401, jsonBody: { error: 'Unauthorized' } };
   }
 
+  const screenSession = readRequestHeader(request, 'x-hub-screen-session');
+  if (screenSession && (targetMemberId !== request.params.memberId || attachmentId !== request.params.attachmentId
+    || !await canReadScreenImage(store, hostAuth, member, screenSession, targetMemberId, attachmentId))) {
+    return { status: 403, jsonBody: { error: 'Screen image access denied.' } };
+  }
   const queryRedirect = request.query && typeof request.query.get === 'function'
     ? request.query.get('redirect')
     : request.query && request.query.redirect;
   const scoped = attachmentId.startsWith('tv_');
-  const allowRedirect = !scoped && (queryRedirect === '1' || queryRedirect === 'true');
+  const allowRedirect = !screenSession && !scoped && (queryRedirect === '1' || queryRedirect === 'true');
   if (allowRedirect && typeof store.getAttachmentDownloadSas === 'function') {
     // Only rewrite Blob origin (e.g. https://files.example.com) for browser downloads;
     // host adapters fetch directly from Azure Blob without depending on Cloudflare/local DNS.
@@ -358,7 +377,7 @@ async function handleDownloadAttachment(request) {
   if (!found) {
     return { status: 404, jsonBody: { error: 'Attachment not found.' } };
   }
-  if (scoped) {
+  if (scoped && !screenSession) {
     const session = found.sessionScope ? await store.getSession(found.sessionScope) : null;
     if (!session || session.archivedAt || session.memberId !== targetMemberId
       || (hostAuth ? session.hostId !== hostAuth.hostId : member.memberId !== targetMemberId)) {
@@ -374,7 +393,8 @@ async function handleDownloadAttachment(request) {
       'Content-Type': found.mime,
       'Content-Disposition': disposition,
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': scoped ? 'private, no-store' : 'private, max-age=3600',
+      'Cache-Control': scoped || screenSession ? 'private, no-store' : 'private, max-age=3600',
+      ...(screenSession ? { 'X-Hub-Screen-Session': screenSession } : {}),
     },
     body: found.buffer,
   };

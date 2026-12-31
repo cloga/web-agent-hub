@@ -4,6 +4,7 @@ const connectorHandlers = new Map([
   ['smart_home_status', { method: 'smartHomeStatus', wrapStatus: true }],
   ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
   ['weather_get', { method: 'weatherGet', withPayload: true }],
+  ['device_show_image', { method: 'showImage', withPayload: true }],
   ['smart_home_control', { method: 'smartHomeControl', withPayload: true }],
   ['music_control', { method: 'musicControl', withPayload: true }],
   ['netease_status', { method: 'neteaseStatus' }],
@@ -126,6 +127,12 @@ export async function executeConnectorCommand(type, payload, gateway) {
 
 export function projectConnectorCommandResult(action, result) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !result || typeof result !== 'object') return {};
+  if (action === 'device_show_image') {
+    if (result.ok !== true) return { code: /^(IMAGE_[A-Z_]{1,48}|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code) ? result.code : 'IMAGE_DEVICE_FAILED' };
+    if (result.cleared === true) return { cleared: true };
+    return result.displayed === true && Number.isInteger(result.durationSec) && result.durationSec >= 3 && result.durationSec <= 120
+      ? { displayed: true, durationSec: result.durationSec } : { code: 'IMAGE_DEVICE_FAILED' };
+  }
   if (action === 'weather_get') {
     const weatherFields = (raw, keys) => ({
       condition: truncateText(raw?.condition, 32), conditionZh: truncateText(raw?.conditionZh, 32),

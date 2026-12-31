@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { patchScreenImageFiles } from '../scripts/firmware-screen-image.mjs';
 import {
   WEREWOLF_HUD_MARKER,
   patchStackChanDisplayHeader,
@@ -159,6 +160,27 @@ test('patchWerewolfHudFiles patches all 3 firmware files on disk and is idempote
     const secondRun = patchWerewolfHudFiles(tmpRoot);
     assert.equal(secondRun.length, 3);
     assert.ok(secondRun.every((r) => r.changed === false));
+    const display = path.join(boardDir, 'stackchan_display.cc');
+    fs.appendFileSync(display, `
+void StackChanAvatarDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image)
+{
+}
+void OnExpiry() { display->SetPreviewImage(nullptr); }
+`);
+    assert.ok(patchScreenImageFiles(tmpRoot).every((r) => r.changed));
+    assert.ok(patchWerewolfHudFiles(tmpRoot).every((r) => !r.changed));
+    assert.ok(patchScreenImageFiles(tmpRoot).every((r) => !r.changed));
+    const cc = fs.readFileSync(display, 'utf8');
+    assert.match(cc, /GetBodyLength\(\) != sizeof\(expected\) \+ bytes/);
+    assert.match(cc, /memcmp\(header, expected[\s\S]*MALLOC_CAP_SPIRAM[\s\S]*read_exact\(data, bytes\)/);
+    assert.match(cc, /http->Close\(\);[\s\S]*SetTimedPreview\(std::move\(image\), duration_ms\)/);
+    assert.doesNotMatch(cc.slice(cc.indexOf('bool stackchan_show_image')), /DisplayLockGuard/);
+    assert.match(cc, /SetTimedPreview\(nullptr, 0, true\)/);
+    assert.match(cc, /lv_image_set_src\(preview_image_, nullptr\);\s+preview_image_cached_\.reset\(\)/);
+    assert.match(cc, /clamp\(duration_ms, 3000, 120000\)/);
+    const hal = fs.readFileSync(path.join(tmpRoot, 'main/hal/hal_mcp.cpp'), 'utf8');
+    assert.equal(hal.match(/self\.screen\.show_image/g).length, 1);
+    assert.match(hal, /Property\("duration_ms", kPropertyTypeInteger, 15000\)/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

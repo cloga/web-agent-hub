@@ -12,6 +12,7 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
     smart_home_status: 'smartHomeStatus',
     smart_home_list: 'smartHomeList',
     weather_get: 'weatherGet',
+    device_show_image: 'showImage',
     smart_home_control: 'smartHomeControl',
     music_control: 'musicControl',
     netease_status: 'neteaseStatus',
@@ -44,6 +45,8 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   assert.equal(typeof gw.smartHomeStatus, 'function');
   assert.equal(typeof gw.smartHomeList, 'function');
   assert.equal(typeof gw.weatherGet, 'function');
+  assert.equal(typeof gw.showImage, 'function');
+  assert.ok(GATEWAY_BUNDLE_FILES.includes('src/screenImage.mjs'));
   assert.equal(typeof gw.smartHomeControl, 'function');
   assert.equal(typeof gw.musicControl, 'function');
   assert.equal(typeof gw.tvCaptureScreen, 'function');
@@ -107,6 +110,30 @@ test('TV wakeup RPC projects only allowed wake methods and retains offline/capab
     assert.equal(result.state, action === 'smart_home_control' ? 'unavailable' : undefined);
     assert.equal(result.token, undefined);
   }
+});
+
+test('device_show_image runs outside the heartbeat and reports only the confirmed result', async (t) => {
+  const { promise, resolve } = Promise.withResolvers();
+  const confirmed = Promise.withResolvers();
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://hub.example.test', hostToken: 'fixture-only', deviceId: 'gateway',
+    gateway: { getStatus: () => ({ connectedDevices: [] }), showImage: () => confirmed.promise },
+    async fetchImpl(_url, init) {
+      const body = JSON.parse(init.body);
+      if (body.commandResults?.length) {
+        resolve(body.commandResults[0]);
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: true, commands: [{ commandId: 'cmd', action: 'device_show_image', payload: { clear: true } }] });
+    },
+  });
+  t.after(() => sync.stop());
+  await sync.beat();
+  confirmed.resolve({ ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'DROP', url: 'DROP', sessionId: 'DROP' });
+  const result = await promise;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED');
+  assert.doesNotMatch(JSON.stringify(result), /DROP/);
 });
 
 test('hubDeviceSync forwards TV power_on wakeup and deep-standby receipts in heartbeats', async (t) => {

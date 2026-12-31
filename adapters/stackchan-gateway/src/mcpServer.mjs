@@ -53,6 +53,14 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: 'robot.show_image',
+    description: 'Display a public image URL or current-session /api/attachments/member/id on StackChan. Keep the original link in chat; only claim success on confirmation.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      url: { type: 'string', maxLength: 2048 }, deviceId: { type: 'string' },
+      durationSec: { type: 'integer', minimum: 3, maximum: 120, default: 15 }, clear: { type: 'boolean' },
+    } },
+  },
+  {
     name: 'robot.capture_photo',
     description: 'Sample recent keyframes from StackChan camera ring buffer (or trigger capture) and optionally upload/send to Hub.',
     inputSchema: {
@@ -338,6 +346,7 @@ export function createHttpControlClient({
       request('POST', '/control/aliases', { alias, sessionId }),
     speak: ({ text, emotion, style, deviceId } = {}) =>
       request('POST', '/control/speak', { text, emotion, style, deviceId }),
+    showImage: (args) => request('POST', '/control/show-image', args),
     capturePhoto: ({ seconds, maxFrames, sessionId, uploadToHub, prompt } = {}) =>
       request('POST', '/control/photo', { seconds, maxFrames, sessionId, uploadToHub, prompt }),
     emoteMove: ({ emotion, pan, tilt, deviceId } = {}) =>
@@ -416,6 +425,8 @@ export function createStackChanMcpServer({
         return client.speak(args);
       case 'robot.capture_photo':
         return client.capturePhoto(args);
+      case 'robot.show_image':
+        return client.showImage(args);
       case 'robot.emote_move':
         return client.emoteMove(args);
       case 'robot.bind_werewolf':

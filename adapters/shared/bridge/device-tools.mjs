@@ -1,4 +1,5 @@
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
+import { buildScreenImageTool } from './device-screen-image.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
@@ -7,6 +8,7 @@ const TV_REMOTE_ACTIONS = Object.freeze([
 const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
+  'device_show_image',
   'smart_home_list',
   'weather_get',
   'smart_home_control',
@@ -476,8 +478,12 @@ async function dispatchAndWaitConnectorCommand(bridge, {
   if (!resolved.ok) return { ok: false, error: resolved.error };
   const target = listed.devices.find((device) => device?.deviceId === resolved.deviceId)
     || listed.relays.find((relay) => relay?.relayId === resolved.deviceId);
-  const supported = target?.supportedCommands;
-  if (Array.isArray(supported) && supported.length > 0 && !supported.includes(action)) {
+  if (!target) {
+    return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', deviceId: resolved.deviceId, error: '目标设备不存在或当前会话无权访问。' };
+  }
+  const supported = target.supportedCommands;
+  if ((action === 'device_show_image' || (Array.isArray(supported) && supported.length > 0))
+    && !(Array.isArray(supported) && supported.includes(action))) {
     const gatewayVersion = target.connectorGatewayVersion || target.version;
     return {
       ...unsupportedGatewayCommand(resolved.deviceId, action),
@@ -504,7 +510,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
       deviceId: dispatched.deviceId,
       commandId: dispatched.commandId,
       status: waited.status,
-      error: waited.error || timeoutError,
+      error: waited.status === 'timeout' ? timeoutError : waited.error || timeoutError,
     };
   }
   const cmdRes = waited.result || {};
@@ -543,6 +549,11 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    buildScreenImageTool((deviceId, payload) => dispatchAndWaitConnectorCommand(bridge, {
+      sessionId: sid, deviceId, action: 'device_show_image', payload, signal,
+      timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,
+      timeoutError: '等待设备显示图片回执超时。',
+    })),
     {
       name: 'weather_get',
       description: 'Read current weather and 1..5 daily forecasts. Omit city for home weather (local Home Assistant first); specify a city for Open-Meteo. Returns Celsius, km/h and city-level location only, never precise home coordinates.',

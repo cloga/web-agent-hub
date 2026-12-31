@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createHubToolRegistry } from '../src/hubToolRegistry.mjs';
+import { buildDeviceSensoryTools } from '../../shared/bridge/device-tools.mjs';
 import { isBuiltinReadTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy, isReadonlyDiagnosticTool } from '../../shared/policy.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 
@@ -46,6 +47,25 @@ async function fixture(t, { modalities = ['text', 'image'], saveError, resolveEr
   return { workspaceDir, localPath, agent, signal, lookups, saves, saved, spec, active,
     setPaths(value) { outputPaths = value; } };
 }
+
+test('safe_readonly StackChan voice turns can register and execute device_show_image in the DSH registry', async (t) => {
+  const name = 'device_show_image';
+  const bridge = { async _hubApiRequest(method, path) {
+    if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'sc', supportedCommands: [name] }] } };
+    if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd' } } };
+    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 15 } } };
+  } };
+  const agent = {};
+  const registry = createHubToolRegistry({ ctx: {}, activeByDshSession: new Map([['voice', { agent, executionMode: 'readonly' }]]),
+    isReadonlyDiagnosticTool, isRestrictedToolMode, isDshReadonlyTool: (tool) => isToolAllowedUnderLocalEditPolicy(tool, 'readonly'), formatHubToolError });
+  t.after(() => registry.disposeAll());
+  let tool;
+  registry.register({ register(spec) { if (spec.name === name) tool = spec; return () => {}; } },
+    'voice', buildDeviceSensoryTools(bridge, { sessionId: 'current' }), false);
+  const result = JSON.parse(await tool.execute({ url: 'https://img.example/p.png' }, { agent }));
+  assert.equal(result.displayed, true);
+  assert.match(result.hint, /原图/);
+});
 
 test('readonly policy allows read_image without enabling write or execution tools', () => {
   assert.equal(isBuiltinReadTool('read_image'), true);

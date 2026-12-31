@@ -9,6 +9,7 @@ const {
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
+const { screenGrants } = require('./deviceScreenImage');
 const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
@@ -515,6 +516,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       authorizedGrant: existingGrant,
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
       captureUploadGrant: sanitizeCaptureUploadGrant(existing?.captureUploadGrant, now),
+      ...screenGrants(existing, now, null, MAX_PENDING_COMMANDS_PER_DEVICE),
       commandResults: mergeCommandResults(existing?.commandResults, body?.commandResults, now),
       desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
@@ -624,6 +626,7 @@ async function dispatchDeviceCommand(store, {
         authorizedGrant: nextGrant,
         authorizedGame: nextGame,
         captureUploadGrant: nextCaptureGrant,
+        ...screenGrants(rec, now, command, MAX_PENDING_COMMANDS_PER_DEVICE),
         desiredConfig: nextDesiredConfig,
         pendingCommands: [...fresh, command].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
       };

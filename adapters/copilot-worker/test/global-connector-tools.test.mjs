@@ -10,7 +10,7 @@ import { isToolAllowedUnderLocalEditPolicy, isPermissionAllowedUnderLocalEditPol
 
 test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and allowed in readonly policy', () => {
   assert.deepEqual([...GLOBAL_CONNECTOR_TOOL_NAMES], [
-    'smart_home_list', 'weather_get', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
+    'device_show_image', 'smart_home_list', 'weather_get', 'smart_home_control', 'music_control', 'tv_play_video', 'tv_capture_screen', 'tv_remote_control',
   ]);
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) {
     assert.ok(DEVICE_SENSORY_TOOL_NAMES.includes(name));
@@ -19,6 +19,51 @@ test('global connector tools are registered in DEVICE_SENSORY_TOOL_NAMES and all
   const sensoryTools = buildDeviceSensoryTools({ _hubApiRequest: async () => ({ ok: true, data: { ok: true } }) }, { sessionId: 's_1' });
   const names = new Set(sensoryTools.map((t) => t.name));
   for (const name of GLOBAL_CONNECTOR_TOOL_NAMES) assert.ok(names.has(name));
+});
+
+test('screen tool checks the gateway and waits for positive firmware evidence, not merely dispatch', async () => {
+  const name = 'device_show_image';
+  assert.equal(isPermissionAllowedUnderLocalEditPolicy({ kind: 'custom-tool', toolName: name, registeredHubTool: true }, 'readonly'), true);
+  const url = 'https://img.example/photo.png';
+  const supportedCommands = [];
+  const posts = [];
+  let receipt = {};
+  const bridge = { async _hubApiRequest(method, path, body) {
+    if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'sc', supportedCommands }] } };
+    if (method === 'POST') {
+      posts.push(body);
+      return { ok: true, data: { ok: true, command: { commandId: 'cmd' }, deviceOnline: true } };
+    }
+    assert.equal(path, '/api/devices/sc/commands/cmd?sessionId=current');
+    return { ok: true, data: { ok: true, status: 'completed', result: receipt } };
+  } };
+  const tool = buildGlobalConnectorTools(bridge, { sessionId: 'current' }).find((t) => t.name === name);
+  assert.equal((await tool.execute({ url })).code, 'GATEWAY_COMMAND_UNSUPPORTED');
+  assert.equal(posts.length, 0);
+  supportedCommands.push(name);
+  assert.equal((await tool.execute({ url })).ok, false);
+  receipt = { ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED' };
+  assert.match((await tool.execute({ url })).hint, /OTA.*不能声称已上屏/);
+  receipt = { ok: true, displayed: true, durationSec: 15 };
+  assert.match((await tool.execute({ url })).hint, /原图 Markdown/);
+  assert.deepEqual(posts.at(-1), { action: name, sessionId: 'current', payload: { url, durationSec: 15 } });
+  receipt = { ok: true, cleared: true };
+  assert.equal((await tool.execute({ clear: true })).ok, true);
+  assert.deepEqual(posts.at(-1).payload, { clear: true });
+});
+
+test('inaccessible explicit device IDs fail before connector dispatch, distinct from outdated gateways', async () => {
+  const bridge = { async _hubApiRequest(method) {
+    assert.equal(method, 'GET');
+    return { ok: true, data: { ok: true, devices: [null, { deviceId: 'sc', supportedCommands: ['device_show_image'] }] } };
+  } };
+  const tools = buildGlobalConnectorTools(bridge, { sessionId: 'current' });
+  for (const [name, args] of [['device_show_image', { clear: true }], ['weather_get', {}]]) {
+    const result = await tools.find((tool) => tool.name === name).execute({ ...args, deviceId: 'unknown' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'DEVICE_NOT_ACCESSIBLE');
+    assert.doesNotMatch(result.error, /升级/);
+  }
 });
 
 test('weather_get is a registered readonly tool, dispatches city/days and waits for sanitized weather results', async () => {

@@ -12,6 +12,7 @@ const CONNECTOR_DEVICE_COMMANDS = Object.freeze([
   'smart_home_status',
   'smart_home_list',
   'weather_get',
+  'device_show_image',
   'smart_home_control',
   'music_control',
   'netease_status',

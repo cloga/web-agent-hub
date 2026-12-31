@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { patchScreenImageFiles } from './firmware-screen-image.mjs';
 
 export const WEREWOLF_HUD_MARKER = 'STACKCHAN_WEREWOLF_HUD_PATCHED';
 
@@ -393,7 +394,7 @@ export function patchWerewolfHudFiles(firmwareDir) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dir = process.argv[2] || '.';
-  for (const r of patchWerewolfHudFiles(dir)) {
+  for (const r of [...patchWerewolfHudFiles(dir), ...patchScreenImageFiles(dir)]) {
     console.log(`[patch-firmware-werewolf-hud] ${r.changed ? 'patched' : 'already patched'}: ${r.target}`);
   }
 }

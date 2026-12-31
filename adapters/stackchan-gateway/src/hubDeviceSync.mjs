@@ -193,7 +193,7 @@ export function buildAsrHealthSnapshot(status, gateway) {
   };
 }
 
-const ASYNC_COMMANDS = new Set(['capture_photo', 'tv_capture_screen', 'speak']);
+const ASYNC_COMMANDS = new Set(['capture_photo', 'tv_capture_screen', 'device_show_image', 'speak']);
 
 function capturePhotoCoalesceKey(payload) {
   const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
@@ -277,6 +277,8 @@ export function createHubDeviceSync({
 
   function enqueueCommandResult(commandId, action, result) {
     if (!commandId) return;
+    const fields = projectConnectorCommandResult(action, result);
+    if (action === 'device_show_image') result = { ok: fields.displayed === true || fields.cleared === true };
     pendingCommandResults.push({
       commandId,
       action,
@@ -288,7 +290,7 @@ export function createHubDeviceSync({
       ...(Array.isArray(result?.attachments) && result.attachments.length > 0 ? { attachments: result.attachments } : {}),
       ...(result?.diagnostics && typeof result.diagnostics === 'object' ? { diagnostics: result.diagnostics } : {}),
       ...(result?.voiceprints && typeof result.voiceprints === 'object' ? { voiceprints: result.voiceprints } : {}),
-      ...projectConnectorCommandResult(action, result),
+      ...fields,
       completedAt: new Date().toISOString(),
     });
     if (pendingCommandResults.length > 16) {
