@@ -166,6 +166,7 @@ test('idle disconnect and reconnect labels survive the default alert bubble with
         }
       }
     }
+    assert.match(source, /else if \(app\.IsStackChanAudioChannelReady\(\) \|\| state != kDeviceStateIdle\) link = WifiOnline;/);
     assert.match(source, /else if \(app\.IsStackChanAudioChannelReconnecting\(\)\) link = WifiReconnecting;\s*else link = WifiStandby;/);
     assert.match(source, /wifi_badge_link_ == WifiStandby[\s\S]*?"Standby"/);
     assert.match(source, /if \(!visible\) \{\s*lv_obj_add_flag\(wifi_badge_, LV_OBJ_FLAG_HIDDEN\);\s*return;/);
