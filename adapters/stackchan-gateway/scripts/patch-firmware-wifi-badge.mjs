@@ -145,7 +145,7 @@ void StackChanAvatarDisplay::UpdateStatusBar(bool update_all)
     auto link = WifiUnknown;
 #if defined(CONFIG_ESP_WIFI_ENABLED) && __has_include(<wifi_manager.h>)
     if (!WifiManager::GetInstance().IsConnected()) link = WifiOffline;
-    else if (app.IsStackChanAudioChannelReady()) link = WifiOnline;
+    else if (app.IsStackChanAudioChannelReady() || state != kDeviceStateIdle) link = WifiOnline;
     else if (app.IsStackChanAudioChannelReconnecting()) link = WifiReconnecting;
     else link = WifiStandby;
 #endif
