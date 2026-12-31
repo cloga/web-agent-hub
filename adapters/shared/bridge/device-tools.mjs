@@ -595,7 +595,7 @@ export function buildGlobalConnectorTools(bridge, {
     },
     {
       name: 'music_control',
-      description: 'Play music on StackChan (default) or a Home Assistant TV. TV uses DLNA audio casting or native ADB search/apps; follow manualStepHint instead of claiming playback after opening an app.',
+      description: 'Play music on StackChan (default) or a Home Assistant TV via DLNA or ADB. Choose output=tv or source=tv when specifying an app or Home Assistant player. A manualStepHint means playback is unconfirmed.',
       parameters: {
         type: 'object',
         additionalProperties: false,

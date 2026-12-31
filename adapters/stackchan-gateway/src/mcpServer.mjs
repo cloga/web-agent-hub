@@ -190,7 +190,7 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'music_control',
-    description: 'Control music on StackChan (default) or a Home Assistant TV. TV uses DLNA casting or native ADB search/apps; manualStepHint means playback has not been confirmed.',
+    description: 'Control music on StackChan (default) or a Home Assistant TV via DLNA or ADB. Choose output=tv or source=tv when specifying an app or Home Assistant player. A manualStepHint means playback is unconfirmed.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -359,7 +359,8 @@ export function createHttpControlClient({
     visionWatchStatus: () => request('GET', '/control/vision-watch'),
     visionWatchControl: (args = {}) => request('POST', '/control/vision-watch/control', args),
     musicControl: (args = {}) => (
-      String(args?.action || '').trim().toLowerCase() === 'status' && !args.output && !args.source && args.speakerMode === undefined
+      String(args?.action || '').trim().toLowerCase() === 'status'
+        && Object.entries(args).every(([key, value]) => key === 'action' || value === undefined)
         ? request('GET', '/control/music')
         : request('POST', '/control/music', args)
     ),

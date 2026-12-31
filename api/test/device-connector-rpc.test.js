@@ -369,6 +369,14 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   for (const invalid of [{ output: 'all' }, { speakerMode: 'false' }, { tvApp: 'constructor' }, { adbEntityId: 'media_player.a,media_player.b' }]) {
     assert.equal((await musicCommand({ ...tvPayload, ...invalid })).status, 400);
   }
+  assert.equal((await musicCommand({ action: 'play', output: 'stackchan', source: 'xiaomi' })).status, 400);
+  for (const name of ['tvApp', 'playerEntityId', 'adbEntityId', 'speakerMode']) {
+    const settings = { [name]: tvPayload[name] };
+    assert.equal((await musicCommand({ action: 'play', output: 'stackchan', ...settings })).status, 400);
+    if (name !== 'speakerMode') assert.equal((await musicCommand({ action: 'play', ...settings })).status, 400);
+  }
+  assert.equal((await musicCommand({ action: 'status', speakerMode: false })).status, 202);
+  assert.equal((await musicCommand({ action: 'play', source: 'xiaomi', tvApp: 'xiaomi' })).status, 202);
 
   // All 4 music_assistant_* RPCs + result sanitization
   const maStatusCmd = await handlePostDeviceCommand(makeRequest({

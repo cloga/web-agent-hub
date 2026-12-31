@@ -255,6 +255,13 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
       if (!SAFE_MEDIA_PLAYER_ID_RE.test(id)) return { ok: false, error: `${key} must be a single media_player entity ID.` };
       clean[key] = id;
     }
+    if (clean.output === 'stackchan' && (clean.source === 'tv' || clean.speakerMode !== undefined)) {
+      return { ok: false, error: "A native TV source or speakerMode is incompatible with output='stackchan'." };
+    }
+    const tvParam = ['tvApp', 'playerEntityId', 'adbEntityId'].find((key) => clean[key] !== undefined);
+    if (clean.output !== 'tv' && clean.source !== 'tv' && tvParam) {
+      return { ok: false, error: `${tvParam} requires output='tv' or a native TV source.` };
+    }
     if (src.track !== undefined && src.track !== '') clean.track = cleanText(src.track, 200);
     if (src.trackName !== undefined && src.trackName !== '') clean.trackName = cleanText(src.trackName, 120);
     if (src.songId !== undefined && src.songId !== null && String(src.songId).trim() !== '') {

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { executeConnectorCommand, projectConnectorCommandResult } from '../src/hubConnectorCommands.mjs';
 import { createHttpControlClient, MCP_TOOLS } from '../src/mcpServer.mjs';
+import { createMusicOutputControl } from '../src/musicOutputControl.mjs';
 import { createTvMusicRouter } from '../src/tvMusicRouter.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
 
@@ -173,6 +174,64 @@ test('TV rejects unsafe explicit and resolved URLs, destinations, and ADB input 
   assert.equal(ha.serviceCalls.length, 0);
 });
 
+test('all live StackChan sessions hand off to the TV and automatic transport follows the new owner', async () => {
+  for (const initialState of ['playing', 'paused', 'paused_by_focus']) {
+    const events = [];
+    let state = initialState;
+    const local = {
+      isActive: () => state === 'playing' || state === 'paused_by_focus',
+      getStatus: () => ({ ok: true, state }),
+      stop: () => { events.push('local:stop'); state = 'idle'; return { ok: true }; },
+      control: ({ action }) => { events.push(`local:${action}`); return { ok: true }; },
+    };
+    const ha = mockHa([adb], { onCall: (_, service) => { events.push(`tv:${service}`); } });
+    const { control, getStatus } = createMusicOutputControl(local, createTvMusicRouter({ homeAssistant: ha }));
+    assert.equal(getStatus().activeOutput, 'stackchan');
+    assert.equal((await control({ action: 'play', source: 'tv', query: 'music' })).ok, true);
+    assert.deepEqual(events, ['local:stop', 'tv:adb_command'], initialState);
+    assert.equal(getStatus().state, 'idle');
+    assert.equal(getStatus().activeOutput, 'tv');
+    for (const [action, key] of [['pause', 127], ['resume', 126], ['next', 87], ['prev', 88], ['stop', 86]]) {
+      assert.equal((await control({ action })).route, 'adb');
+      assert.match(ha.serviceCalls.at(-1).data.command, new RegExp(`^input keyevent ${key};`));
+    }
+    assert.equal(getStatus().activeOutput, 'idle');
+  }
+});
+
+test('conflicting or unaddressed TV parameters fail without side effects or falling back to a live output', async () => {
+  const calls = [];
+  const local = {
+    isActive: () => false,
+    getStatus: () => ({ ok: true, state: 'idle' }),
+    control: ({ action }) => { calls.push(`local:${action}`); return { ok: true }; },
+  };
+  const tv = {
+    isActive: () => true,
+    getStatus: () => ({ active: true }),
+    control: ({ action }) => { calls.push(`tv:${action}`); return { ok: true }; },
+  };
+  const { control } = createMusicOutputControl(local, tv);
+  for (const source of ['tv', 'xiaomi', 'xiaomi_tv']) {
+    assert.match((await control({ action: 'play', output: 'stackchan', source })).error || '', /output.*stackchan/);
+  }
+  for (const [name, value] of [
+    ['tvApp', 'xiaomi'], ['playerEntityId', dlna.entityId], ['adbEntityId', adb.entityId], ['speakerMode', false],
+  ]) {
+    assert.match((await control({ action: 'pause', output: 'stackchan', [name]: value })).error || '', new RegExp(name));
+    if (name !== 'speakerMode') {
+      for (const action of ['play', 'pause', 'status']) {
+        assert.match((await control({ action, [name]: value })).error || '', new RegExp(name));
+      }
+    }
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await control({ action: 'play', source: 'xiaomi_tv', tvApp: 'xiaomi' })).output, 'tv');
+  assert.equal((await control({ action: 'pause', output: 'tv', playerEntityId: dlna.entityId })).output, 'tv');
+  assert.equal((await control({ action: 'status', speakerMode: false })).activeOutput, 'tv');
+  assert.deepEqual(calls, ['tv:play', 'tv:pause', 'tv:status']);
+});
+
 test('HTTP, MCP and Hub music share routing, output arbitration and TV receipts', async (t) => {
   const events = [];
   let localState = 'idle';
@@ -199,6 +258,7 @@ test('HTTP, MCP and Hub music share routing, output arbitration and TV receipts'
   const baseUrl = `http://127.0.0.1:${port}`;
   const client = createHttpControlClient({ baseUrl });
   const hub = (payload) => executeConnectorCommand('music_control', payload, gateway);
+  assert.match((await client.musicControl({ action: 'status', adbEntityId: adb.entityId })).error || '', /adbEntityId/);
   assert.equal((await client.musicControl({ action: 'play' })).state, 'playing');
   assert.equal((await hub({ action: 'play', output: 'tv', url: 'http://127.0.0.1/private' })).ok, false);
   assert.equal(localState, 'playing');
