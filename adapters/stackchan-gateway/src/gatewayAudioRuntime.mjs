@@ -281,6 +281,7 @@ export function createGatewayAudioRuntime({
     if (device._speakingNow) telemetry.overlaps += 1;
     const run = async () => {
       if (opts?.signal?.aborted) return { spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
+      if (opts?.shouldStart && !opts.shouldStart()) return { skipped: true, spokenSentences: 0, sentPackets: 0, ttsErrors: 0 };
       if (device?.activeStreamSpeaker) {
         device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
         await device.activeStreamSpeaker.abort?.().catch(() => {});

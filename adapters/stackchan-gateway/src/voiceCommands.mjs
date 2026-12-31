@@ -4,6 +4,7 @@ import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
 import { parsePhotoPoseVoiceCommand, executePhotoPoseCommand } from './photoPose.mjs';
 import { parseMiniGameVoiceCommand, executeMiniGameCommand } from './miniGames.mjs';
+import { parseGameCompanionVoiceCommand, executeGameCompanionVoiceCommand } from './gameCompanion.mjs';
 import {
   SMART_SPEAKER_CATALOG_ENTRIES,
   stripWakeWordPrefix,
@@ -52,6 +53,7 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'mini_game', title: '喂食与小互动', examples: Object.freeze(['吃点东西', '喂你吃辣条', '喝点水', '打个盹', '变个魔术']) }),
     Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
+    Object.freeze({ id: 'game_companion', title: '游戏陪玩模式', examples: Object.freeze(['我们来玩游戏', '我们来打游戏', '退出陪玩']) }),
     Object.freeze({ id: 'vision_watch', title: '定时视觉观察', examples: Object.freeze(['开始定时观察', '观察10分钟', '每10秒观察5分钟', '暂停观察', '继续观察', '停止观察', '汇报观察结果']) }),
     Object.freeze({ id: 'werewolf_control', title: '狼人杀模式', examples: Object.freeze(['玩狼人杀', '退出狼人杀']) }),
     ...SMART_SPEAKER_CATALOG_ENTRIES,
@@ -105,8 +107,7 @@ export function parseLayer1VoiceCommand(transcript, {
   sessionRouter = null,
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
-  homeworkActive = false,
-  werewolfActive = false,
+  homeworkActive = false, werewolfActive = false, gameCompanionActive = false,
   pendingPowerOffActive = false,
   pendingRebootActive = false, pendingFoodChoice = null,
 } = {}) {
@@ -185,6 +186,8 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:我们来)?(?:玩|开始|进入|打开)\s*狼人杀$/iu.test(cleaned)) {
       return { matched: true, command: 'werewolf_control', action: 'start' };
     }
+    const companion = parseGameCompanionVoiceCommand(cleaned, { gameCompanionActive, werewolfActive });
+    if (companion) return companion;
     const hwStartMatch = cleaned.match(/^(?:请|帮我)?(?:(?:陪我|开始|进入|打开)(?:写作业|做作业|陪读)(?:模式)?)\s*(?:([0-9一二两三四五六七八九十]{1,3})\s*分钟?)?$/u);
     if (hwStartMatch) {
       const parsedMins = hwStartMatch[1] ? parseVolumeNumber(hwStartMatch[1]) : null;
@@ -282,19 +285,13 @@ export function parseLayer1VoiceCommand(transcript, {
 }
 
 export async function executeLayer1VoiceCommand(cmd, {
-  device,
-  signal,
-  stage,
-  werewolf,
-  unbindWerewolf,
-  homework, visionWatch,
+  device, signal, stage,
+  werewolf, unbindWerewolf, homework, visionWatch, gameCompanion,
   musicOutput = null, homeAssistant = null,
   audioFocus,
   sessionRouter,
   hubClient,
-  speakerGaze,
-  speakerProfiles,
-  speakerMatch,
+  speakerGaze, speakerProfiles, speakerMatch,
   requestDeviceReboot,
   listenMode = null,
   ambientGate = null,
@@ -320,6 +317,7 @@ export async function executeLayer1VoiceCommand(cmd, {
   switch (cmd.command || cmd.type) {
     case 'photo_pose': return executePhotoPoseCommand({ device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, logger });
     case 'mini_game': return executeMiniGameCommand(cmd, { device, signal, speakToDevice, buildEmotionMessage, hardwareCtrl, stage, resumeAutoListening, logger });
+    case 'game_companion': return executeGameCompanionVoiceCommand(cmd, { device, signal, speakToDevice, gameCompanion });
     case 'smart_home':
       return executeSmartHomeVoiceCommand(cmd, { homeAssistant, device, signal, speakToDevice });
     case 'vision_watch': {
@@ -329,7 +327,8 @@ export async function executeLayer1VoiceCommand(cmd, {
         ? await visionWatch.start({ durationSec, intervalSec }, device)
         : await visionWatch.control({ action });
       if (action === 'report' || !result.ok) {
-        const reply = result.ok ? (result.report?.spokenSummary || '目前没有观察报告。') : '暂时无法执行观察指令，请确认机器人支持静默拍摄和观察提示。';
+        const reply = result.ok ? (result.report?.spokenSummary || '目前没有观察报告。')
+          : result.error === 'game_companion_active' ? '请先退出陪玩，再开启视觉观察。' : '暂时无法执行观察指令，请确认机器人支持静默拍摄和观察提示。';
         await speakToDevice(device, reply, { emotion: 'neutral', signal });
       } else toIdle();
       return true;
@@ -626,6 +625,7 @@ export async function executeLayer1VoiceCommand(cmd, {
         return true;
       }
       if (cmd.action === 'start') {
+        if (gameCompanion?.isActive()) { await speakToDevice(device, '请先退出陪玩，再开启陪写作业。', { signal }); return true; }
         if (homework.isActive()) {
           await speakToDevice(device, '已经在陪写作业模式里啦，继续加油哦。', { emotion: 'happy', signal });
           return true;

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -14,6 +17,8 @@ import { TOOL_CUE_PHRASES, createThinkingCueController } from '../src/thinkingCu
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { PHOTO_POSE_CATALOG } from '../src/photoPose.mjs';
+import { createAmbientGate } from '../src/ambientGate.mjs';
+import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
 
 function connectMockDevice({ port, deviceId = 'sc-emotions-test' }) {
   return new Promise((resolve, reject) => {
@@ -88,6 +93,9 @@ function connectMockDevice({ port, deviceId = 'sc-emotions-test' }) {
           sendJson(obj) {
             socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'), { masked: true }));
           },
+          sendAudio(buf) {
+            socket.write(encodeWsFrame(0x2, buf, { masked: true }));
+          },
           waitForJson(predicate, timeoutMs = 4000) {
             const existing = textMessages.find(predicate);
             if (existing) return Promise.resolve(existing);
@@ -132,7 +140,7 @@ async function waitForCondition(predicate, timeoutMs = 2000) {
   assert.ok(predicate(), 'Timed out waiting for condition');
 }
 
-function createTestGatewayWithToolHook() {
+function createTestGatewayWithToolHook(options = {}) {
   let emitTool = null;
   let turnStarted = Promise.withResolvers();
   let releaseTurn = Promise.withResolvers();
@@ -189,6 +197,7 @@ function createTestGatewayWithToolHook() {
       },
     },
     logger: { info() {}, warn() {}, error() {}, debug() {} },
+    ...options,
   });
 
   return {
@@ -203,6 +212,222 @@ function createTestGatewayWithToolHook() {
     },
   };
 }
+
+async function connectCompanionDevice(t, port, deviceId) {
+  const dev = await connectMockDevice({ port, deviceId });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 2, features: { mcp: true, emotions: ['game_companion_idle'] },
+    audio_params: { format: 'pcm', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+  const tools = await dev.waitForJson((m) => m.payload?.method === 'tools/list');
+  const respond = (request, result) => dev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: request.payload.id, result } });
+  respond(tools, { tools: [{ name: 'self.camera.set_stream' }, { name: 'self.robot.set_led_color' }] });
+  const camera = (m) => m.payload?.params?.name === 'self.camera.set_stream';
+  const indicator = (m) => {
+    const rgb = m.payload?.params?.arguments;
+    return m.payload?.params?.name === 'self.robot.set_led_color' && rgb?.red === 168 && rgb?.green === 40 && rgb?.blue === 96;
+  };
+  const ackIndicator = (request) => respond(request, { content: [{ type: 'text', text: 'true' }] });
+  return { dev, camera, indicator, ackIndicator };
+}
+
+async function startCompanionCapture(t) {
+  const timers = new Map();
+  const warnings = [];
+  const { gateway } = createTestGatewayWithToolHook({
+    handoffPostTurnDelayMs: 0,
+    captureCameraOnListen: false,
+    visualGazeTracking: false,
+    logger: { warn: (message) => warnings.push(message) },
+    gameCompanion: {
+      schedule(fn, ms) { timers.set(ms, fn); return ms; },
+      cancel(ms) { timers.delete(ms); },
+    },
+    hubClient: { configured: true, analyzeVision() { assert.fail('no frame was sent'); } },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const { dev, camera, indicator, ackIndicator } = await connectCompanionDevice(t, port, 'companion-lifecycle');
+  dev.sendJson({ type: 'listen', state: 'stop', text: '一起玩游戏' });
+  ackIndicator(await dev.waitForJson(indicator));
+  await waitForCondition(() => timers.has(6000) && !gateway.getActivityState().activeTurns);
+  dev.reset();
+  timers.get(6000)();
+  ackIndicator(await dev.waitForJson(indicator));
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === true);
+  return {
+    gateway, dev, warnings, expire: timers.get(1_200_000),
+    cameraOff: (m) => camera(m) && m.payload.params.arguments.enabled === false,
+  };
+}
+
+test('relay handoff remains pending while the companion is active and reboots after voice exit', { timeout: 6000 }, async (t) => {
+  const { gateway, dev, cameraOff } = await startCompanionCapture(t);
+  const reboot = (m) => m.payload?.params?.name === 'self.reboot';
+  const result = gateway.setRelayRouting({ selected: false }, { triggerHandoffReboot: true });
+  assert.equal(result.rebootedDevices, 0, 'normal handoff must not reboot a device that is watching');
+  assert.equal(result.handoffPending, true);
+  dev.sendJson({ type: 'listen', state: 'stop', text: '退出陪玩' });
+  const released = await dev.waitForJson(cameraOff);
+  const rebooted = await dev.waitForJson(reboot);
+  assert.ok(dev.textMessages.indexOf(released) < dev.textMessages.indexOf(rebooted));
+});
+
+for (const [ending, drainTimeoutMs] of [['expiry', 3000], ['deadline', 100], ['immediate close', 0]]) {
+  test(`rolling drain keeps companion capture until ${ending}, then releases it`, { timeout: 6000 }, async (t) => {
+    const { gateway, dev, warnings, expire, cameraOff } = await startCompanionCapture(t);
+    const before = gateway.getActivityState();
+    const released = dev.waitForJson(cameraOff);
+    const stopping = gateway.stop({ reason: 'rolling_drain', drainTimeoutMs });
+    if (drainTimeoutMs > 0) {
+      const during = gateway.getActivityState();
+      assert.deepEqual([before.reasons, during.reasons], [['game_companion'], ['game_companion']],
+        'the companion alone must keep the gateway busy even after final drain starts');
+      assert.ok(before.busy && during.busy);
+    }
+    if (ending === 'expiry') expire();
+    await Promise.all([stopping, released]);
+    assert.equal(gateway.getActivityState().busy, false);
+    assert.equal(warnings.some((message) => message.includes('rolling drain deadline reached')), ending === 'deadline');
+  });
+}
+
+test('voice companion acknowledges before the badge and camera; persisted speaker gate allows only owner-device privacy stops', { timeout: 15_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stackchan-game-vp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storePath = join(dir, 'voiceprints.json');
+  const seed = createSpeakerProfileStore({ storePath, gatePolicy: 'enrolled_only',
+    externalExtractor: async () => ({ ok: true, rms: 600, voicedFrames: 12, embedding: [1, 0] }) });
+  assert.equal((await seed.enroll('Test profile', Buffer.alloc(3200))).ok, true);
+  let transcript = '';
+  const nextSample = Promise.withResolvers();
+  let visionCalls = 0;
+  const { gateway } = createTestGatewayWithToolHook({
+    voiceprintStorePath: storePath,
+    speakerGate: 'tag', // The reloaded store, not this fallback, must win.
+    captureCameraOnListen: false,
+    visualGazeTracking: false,
+    speechProvider: {
+      configured: true, getProvider: () => 'azure',
+      async synthesize() { return { audio: Buffer.from([1]), mime: 'audio/mpeg' }; },
+      async transcribe() { return { text: transcript, provider: 'azure' }; },
+    },
+    gameCompanion: {
+      schedule: (fn, ms) => { if (ms === 6000) nextSample.resolve(fn); },
+      cancel() {},
+    },
+    hubClient: { configured: true, analyzeVision() { visionCalls += 1; return { ok: true }; } },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const deviceId = 'sc-game-companion';
+  const { dev, camera, indicator, ackIndicator } = await connectCompanionDevice(t, port, deviceId);
+  const { dev: other } = await connectCompanionDevice(t, port, 'other');
+  const sayUnmatched = (target, text) => {
+    transcript = text;
+    target.sendJson({ type: 'listen', state: 'start', mode: 'manual' });
+    target.sendAudio(Buffer.alloc(1920));
+    target.sendJson({ type: 'listen', state: 'stop' });
+  };
+  sayUnmatched(dev, '一起玩游戏');
+  await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision.voiceprint_dropped === 1);
+  assert.equal(dev.textMessages.some(indicator), false);
+
+  dev.sendJson({ type: 'listen', state: 'stop', text: '我们来打游戏' });
+  const ack = await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text === '好的！');
+  const badge = await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'game_companion_idle');
+  assert.ok(dev.textMessages.indexOf(ack) < dev.textMessages.indexOf(badge));
+  const first = await dev.waitForJson(indicator);
+  assert.equal(dev.textMessages.some(camera), false);
+  ackIndicator(first);
+  const sample = await nextSample.promise;
+  await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision.layer1_cmd === 1);
+
+  assert.match((await gateway.startHomework()).error, /先退出陪玩/);
+  const watch = await fetch(`http://127.0.0.1:${port}/control/vision-watch/start`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal((await watch.json()).error, 'game_companion_active');
+  dev.reset();
+  sample();
+  const beforeCapture = await dev.waitForJson(indicator);
+  assert.equal(dev.textMessages.some(camera), false);
+  ackIndicator(beforeCapture);
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === true);
+  sayUnmatched(other, '关闭吐槽模式');
+  await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision.voiceprint_dropped === 2);
+  assert.equal(dev.textMessages.some((m) => camera(m) && m.payload.params.arguments.enabled === false), false);
+  sayUnmatched(dev, '别看我玩了');
+  await waitForCondition(() => {
+    const { byDecision } = gateway.getDiagnostics().turnTrace;
+    return byDecision.layer1_cmd === 2 || byDecision.voiceprint_dropped === 3;
+  });
+  assert.equal(gateway.getDiagnostics().turnTrace.byDecision.layer1_cmd, 2, 'an unmatched speaker can stop the active camera');
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === false);
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  assert.equal(gateway.getDiagnostics().lastDiagnostics.lastSpeaker.shouldDrop, true);
+  sayUnmatched(dev, '退出陪玩');
+  await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision.voiceprint_dropped === 3);
+  assert.equal(visionCalls, 0);
+});
+
+test('realtime companion keeps the startup badge and restores it without a camera tick after silent turns', { timeout: 12_000 }, async (t) => {
+  let transcript = '';
+  const { gateway } = createTestGatewayWithToolHook({
+    captureCameraOnListen: false,
+    visualGazeTracking: false,
+    vad: { noSpeechTimeoutMs: 500 },
+    gameCompanion: { schedule: (fn, ms) => (ms < 5000 ? setTimeout(fn, ms) : null) },
+    hubClient: { configured: true, analyzeVision() { assert.fail('badge must not rely on a camera tick'); } },
+    ambientGate: { ...createAmbientGate(), evaluate: () => ({ action: 'DROP', reason: 'test' }) },
+    speechProvider: {
+      configured: true, getProvider: () => 'azure',
+      async synthesize() { return { audio: Buffer.from([1]), mime: 'audio/mpeg' }; },
+      async transcribe() { return { text: transcript, provider: 'azure' }; },
+    },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const { dev, indicator, ackIndicator } = await connectCompanionDevice(t, port, 'realtime-game');
+  const lastEmotion = () => dev.textMessages.findLast((m) => m.type === 'llm')?.emotion;
+  const isBadge = (m) => m.type === 'llm' && m.emotion === 'game_companion_idle';
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'realtime' });
+  await dev.waitForJson((m) => m.emotion === 'curious');
+  dev.sendJson({ type: 'listen', state: 'stop', text: '我们来玩游戏' });
+  const badge = await dev.waitForJson(isBadge);
+  ackIndicator(await dev.waitForJson(indicator));
+  await waitForCondition(() => gateway.getDiagnostics().lastDiagnostics.lastVadReason === 'no_speech');
+  assert.ok(dev.textMessages.slice(dev.textMessages.indexOf(badge) + 1).filter((m) => m.type === 'llm').every(isBadge),
+    'rearming the idle live mic must not wipe the startup badge');
+
+  dev.reset();
+  dev.sendJson({ type: 'abort' });
+  await dev.waitForJson(isBadge);
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'start', mode: 'realtime' });
+  await dev.waitForJson((m) => m.emotion === 'curious');
+  await dev.waitForJson(isBadge);
+  assert.equal(gateway.getDiagnostics().lastDiagnostics.lastVadReason, 'no_speech');
+
+  for (const [text, decision] of [['', 'empty_asr'], ['a.', 'noise_filtered'], ['背景里的谈话', 'ambient_drop']]) {
+    dev.reset();
+    transcript = text;
+    dev.sendAudio(Buffer.alloc(1920));
+    dev.sendJson({ type: 'listen', state: 'stop' });
+    await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision[decision] === 1);
+    await dev.waitForJson(isBadge);
+    assert.equal(lastEmotion(), 'game_companion_idle', decision);
+  }
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'stop', text: '旁听模式' });
+  await dev.waitForJson(isBadge);
+  assert.equal(lastEmotion(), 'game_companion_idle', 'passive mode mutes reactions, not the running badge');
+
+  assert.equal(gateway.setPipelineMode('stt_only').ok, true);
+  dev.reset();
+  dev.sendJson({ type: 'listen', state: 'stop', text: '关闭吐槽模式' });
+  await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text.includes('陪玩结束'));
+});
 
 test('resolveFirmwareEmotion & deviceSupportsEmotion: legacy fallback vs capability-negotiated thinking', async () => {
   // Without device or with empty/null supportedEmotions -> legacy fallback

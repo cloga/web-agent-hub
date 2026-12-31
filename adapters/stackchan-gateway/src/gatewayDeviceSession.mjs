@@ -11,6 +11,7 @@ import {
 import { createCameraStreamHub } from './cameraStream.mjs';
 import { createSilentCamera } from './silentCamera.mjs';
 import { createVisionWatch } from './visionWatch.mjs';
+import { createGameCompanion } from './gameCompanion.mjs';
 import { createHardwareController, resolveFirmwareEmotion, formatUnhandledMcpError } from './deviceSpeaker.mjs';
 import { cancelPhotoPose, consumePhotoPoseListenRearm, hasPendingPhotoPose } from './photoPose.mjs';
 import { clearPendingFoodChoice, handleMiniGameNotification } from './miniGames.mjs';
@@ -308,6 +309,7 @@ export function createGatewayDeviceSession({
   const homework = createGatewayHomeworkIntegration({
     options, env, devices, visionBuffer, hardwareCtrl, silentCamera, speak: speakDirect, stage, audioFocus, AUDIO_CHANNELS,
     hubClient, sessionRouter, resolveTargetSession, unbindWerewolf, schedulePostTurn: (r) => relayHandoff.schedulePostTurn(r), logger,
+    isGameCompanionActive: () => gameCompanion.isActive(),
   });
   const neteaseMusic = options.neteaseMusic || createNeteaseMusicClient({
     apiBaseUrl: options.neteaseApiUrl !== undefined ? options.neteaseApiUrl : env.STACKCHAN_NETEASE_API_URL,
@@ -331,6 +333,7 @@ export function createGatewayDeviceSession({
   const detector = homework.postureDetector;
   const visionWatch = createVisionWatch({
     camera: silentCamera, logger, analyzeVision: hubClient?.analyzeVision?.bind(hubClient),
+    isGameCompanionActive: () => gameCompanion.isActive(),
     detectPosture: detector?.available && typeof detector.analyzeFrame === 'function' ? async (jpeg, signal) => {
       const { status, ok } = await detector.analyzeFrame(jpeg, { signal });
       if (status === 'away') return 'away';
@@ -393,11 +396,23 @@ export function createGatewayDeviceSession({
   });
   const tvScreenRemote = createTvScreenRemote({ homeAssistant, hubClient, logger });
   const musicOutput = createMusicOutputControl(musicPlayer, tvMusicRouter);
+  const gameCompanion = createGameCompanion({
+    ...options.gameCompanion, camera: silentCamera, hardwareCtrl, logger,
+    analyzeVision: hubClient?.configured === false ? null : hubClient?.analyzeVision?.bind(hubClient),
+    speakToDevice: audioRuntime.speakToDevice,
+    indicate: (device, enabled, signal) => hardwareCtrl.setVisionWatchIndicator(device, enabled, null, signal),
+    blockingMode: () => visionWatch.isActive() ? '视觉观察' : homework.isActive() ? '陪写作业' : null,
+    isBusy: (device, { display = false } = {}) => Boolean(isListeningForTurn(device) || device.activeTurnAbort || device.continuationWatch
+      || device._speakingNow || device.activeStreamSpeaker || device.replyPlayback || device.sleepTransition
+      || (!display && listenMode.getState(device.id).mode === 'passive')
+      || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive
+      || musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive()),
+  });
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   const relayHandoff = createRelayHandoffController({
     devices, rebootDevice: hardwareCtrl.dispatchRelayHandoffReboot,
-    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive(),
+    isBusy: () => werewolf.isActive() || homework.isActive() || musicPlayer.isActive() || visionWatch.isActive() || gameCompanion.isActive(),
     postTurnDelayMs: handoffPostTurnDelayMs, logger,
   });
 
@@ -615,10 +630,15 @@ export function createGatewayDeviceSession({
     const id = String(conn.url.searchParams.get('deviceId') || conn.req.headers['device-id'] || conn.req.headers['x-device-id'] || '').trim() || conn.id;
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const replaced = devices.get(id);
-    if (replaced) { visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
+    if (replaced) { gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced); }
     const device = {
       id, conn, mode: 'manual', pipelineModeOverride, protocolVersion: null, transportRoute: isPublicOrProxiedRequest(conn.req) ? 'tunnel' : 'lan',
-      onReplyPlayback: (started) => { if (started) { device._musicPlayToken = null; stopContinuationWatch(device); playback.start(device); } else playback.stop(device); },
+      onFeedbackEmotion: (state) => gameCompanion.onFeedbackEmotion(device, state),
+      onDisplayAvailable: () => gameCompanion.onDisplayAvailable(device),
+      onReplyPlayback: (started) => {
+        if (started) { device._musicPlayToken = null; stopContinuationWatch(device); playback.start(device); }
+        else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }
+      },
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
       firmwareVersion: '', supportedEmotions: null,
       audioFormat: '', audioSampleRate: 16000, audioChannels: 1, audioFrameDurationMs: 60,
@@ -652,7 +672,7 @@ export function createGatewayDeviceSession({
     conn.on('close', (ev = {}) => {
       clearPendingFoodChoice(device);
       cancelPhotoPose(device);
-      visionWatch.disconnect(device); silentCamera.disconnect(device);
+      gameCompanion.disconnect(device); visionWatch.disconnect(device); silentCamera.disconnect(device);
       telemetry.disconnects += 1;
       device.pendingReboot = null;
       const current = devices.get(id) === device;
@@ -721,7 +741,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, gameCompanion,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

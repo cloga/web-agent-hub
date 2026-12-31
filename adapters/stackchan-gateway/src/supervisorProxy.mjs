@@ -87,6 +87,7 @@ export function computeGatewayActivity({
   werewolfActive = false,
   musicActive = false,
   visionWatchActive = false,
+  gameCompanionActive = false,
   nowMs = Date.now(),
 } = {}) {
   let activeTurns = 0;
@@ -129,6 +130,7 @@ export function computeGatewayActivity({
   if (ww) reasons.push('werewolf');
   if (music) reasons.push('music');
   if (visionWatchActive) reasons.push('vision_watch');
+  if (gameCompanionActive) reasons.push('game_companion');
   return {
     busy: reasons.length > 0,
     reasons,
@@ -140,6 +142,7 @@ export function computeGatewayActivity({
     werewolfActive: ww,
     musicActive: music,
     visionWatchActive: Boolean(visionWatchActive),
+    gameCompanionActive: Boolean(gameCompanionActive),
     connectedDevices,
   };
 }
