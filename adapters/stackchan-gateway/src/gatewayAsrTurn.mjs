@@ -505,13 +505,11 @@ export function createGatewayAsrTurnHandler({
 
       const effectivePipelineMode = getDevicePipelineMode(device), companionActive = gameCompanion?.isActive(device);
       const diagnosticMode = effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo';
-      const pendingPowerOffActive = Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now());
       const parseCommand = (pendingRebootActive) => parseLayer1VoiceCommand(transcript, {
         sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
-        homeworkActive: Boolean(homework?.isActive?.()),
-        werewolfActive: Boolean(werewolf?.isActive?.()),
-        gameCompanionActive: companionActive,
-        pendingPowerOffActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
+        homeworkActive: Boolean(homework?.isActive?.()), werewolfActive: Boolean(werewolf?.isActive?.()),
+        pendingPowerOffActive: Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now()),
+        gameCompanionActive: companionActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
       });
       const layer1Cmd = !diagnosticMode ? resolveRebootConfirmation(device, parseCommand)
         : (companionActive ? parseCommand(false) : { matched: false });
