@@ -68,6 +68,21 @@ function extractIssueNumbers(wo, excludePrNumber = null) {
     const n = Number(m[1]);
     if (Number.isSafeInteger(n) && n > 0 && !skipPr.has(n)) nums.add(n);
   }
+  const secondaryText = [
+    wo?.blockedReason,
+    wo?.failureReason,
+    wo?.promptPreview,
+    typeof wo?.prompt === 'string' ? wo.prompt.slice(0, 800) : '',
+  ].filter((s) => typeof s === 'string' && s.trim()).join('\n');
+  if (secondaryText) {
+    const explicitIssueRe = /\b(?:Tracking\s+Issue|Issue|Fixes|Closes|Refs?)\s*#([1-9]\d{1,6})(?:\s*\/\s*#([1-9]\d{1,6}))?/gi;
+    while ((m = explicitIssueRe.exec(secondaryText)) !== null) {
+      for (const rawNum of [m[1], m[2]]) {
+        const n = Number(rawNum);
+        if (Number.isSafeInteger(n) && n > 0 && !skipPr.has(n)) nums.add(n);
+      }
+    }
+  }
   return [...nums];
 }
 

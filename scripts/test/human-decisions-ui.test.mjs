@@ -2217,9 +2217,73 @@ test('HumanDecisionsUi handles concurrent 409 DECISION_NOT_REQUIRED on wo-resolv
   assert.equal(h.api.getState().pendingCount, 0);
 });
 
+test('HumanDecisionsUi humanizes internal PR-gate jargon and promotes close CTA on merged or non-code gap cards (#1404)', async () => {
+  const h = createHarness(async (url) => {
+      if (url.startsWith('/api/decisions')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              decisions: [
+                {
+                  id: 'wo_att_ops_gate',
+                  decisionId: 'wo_att_ops_gate',
+                  status: 'pending',
+                  category: 'other',
+                  sourceKind: 'work_order',
+                  workOrderId: 'wo_ops_1',
+                  title: '排查恢复 dell-7400 Home Assistant 小米之家集成',
+                  titleTags: ['Host Ops'],
+                  decisionBrief: {
+                    decisionKind: 'timeout_retry',
+                    whyNeedYou: '原工单禁止修改仓库代码，但验收策略为 hub_unified_premerge，因缺少 pr_ready 被拒。',
+                    whatToDo: '不再需要则关闭。',
+                  },
+                  actionTarget: { kind: 'work_order_decision', workOrderId: 'wo_ops_1', roomId: 'r_1', decisionKind: 'timeout_retry', canContinue: true, canChatRetry: true, canResolve: true },
+                },
+                {
+                  id: 'wo_att_merged_doa',
+                  decisionId: 'wo_att_merged_doa',
+                  status: 'pending',
+                  category: 'other',
+                  sourceKind: 'work_order',
+                  workOrderId: 'wo_doa_1',
+                  title: 'feat(stackchan): add dual-mic DOA telemetry',
+                  titleTags: ['自治改派'],
+                  relatedMergedPr: { issueNumber: 1319, prNumber: 1334, prUrl: 'https://github.com/cloga/web-agent-hub/pull/1334', workOrderId: 'wo_m_1334' },
+                  decisionBrief: { decisionKind: 'manual_review', whyNeedYou: '仅本机隔离 worktree 提交', whatToDo: '请核对。' },
+                  actionTarget: { kind: 'work_order_decision', workOrderId: 'wo_doa_1', roomId: 'r_1', decisionKind: 'manual_review', canRework: true, canResolve: true },
+                },
+              ],
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
 
+  const opsCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_ops_gate')[0];
+  const opsText = opsCard.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.equal(/hub_unified_premerge|pr_ready/.test(opsText), false, 'raw internal jargon must be humanized');
+  assert.match(opsText, /无需修改代码或提 PR/);
+  const opsContinue = opsCard.findAll((n) => n.getAttribute('data-action') === 'wo-continue')[0];
+  const opsClose = opsCard.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.equal(opsContinue.classList.contains('hd-btn-primary'), false, 'continue CTA must be demoted on non-code contract gap');
+  assert.equal(opsClose.classList.contains('hd-btn-primary'), true, 'close CTA must be primary on non-code contract gap');
+  assert.equal(opsClose.textContent, '确认结论并关闭');
 
-
+  const doaCard = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_merged_doa')[0];
+  const doaRework = doaCard.findAll((n) => n.getAttribute('data-action') === 'wo-write-direction')[0];
+  const doaClose = doaCard.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.equal(doaRework.classList.contains('hd-btn-primary'), false, 'rework CTA must be demoted when relatedMergedPr exists');
+  assert.equal(doaClose.classList.contains('hd-btn-primary'), true, 'close CTA must be primary when relatedMergedPr exists');
+  assert.equal(doaClose.textContent, '确认已完结并关闭');
+});
 
 
 

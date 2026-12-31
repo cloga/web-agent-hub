@@ -11,10 +11,8 @@ const { buildHandoverInjectionBlock, escapeHandoverTags } = require('./workOrder
 const { sameOrder } = require('./workOrderContinuation');
 const { gitProvider, workOrderGitProvider } = require('./workOrderGitProvider');
 const { normalizeResultArtifactRef, selectLatestResultArtifact } = require('./workOrderResultArtifact');
-
-const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000;
-const MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000;
-const MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
+const { isHostOpsWorkOrder } = require('./workOrderOpsClassification');
+const DEFAULT_WORK_ORDER_OFFLINE_GRACE_MS = 5 * 60 * 1000, MIN_WORK_ORDER_OFFLINE_GRACE_MS = 30 * 1000, MAX_WORK_ORDER_OFFLINE_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUTO_DEDUP_WINDOW_MS = 60 * 1000;
 const WORK_ORDER_DISPATCH_HEADER = '[群聊派单执行指令]';
 const SUPER_MASTER_DISPATCH_HEADER = '[Super Master 直派执行指令]';
@@ -43,7 +41,7 @@ function isHostUnifiedPremergeCapable(host, { minVersion = UNIFIED_PREMERGE_CONT
 
 function explainVerificationStrategy({
   isSuperMasterWorkOrder = false,
-  taskType = '',
+  taskType = '', title = '', prompt = '',
   executionMode = 'hitl',
   deliveryContract = null,
   projectRepo = '',
@@ -56,6 +54,7 @@ function explainVerificationStrategy({
   });
   if (!isSuperMasterWorkOrder) return legacy(null);
   if (isReadOnlyWorkOrder({ taskType }, executionMode)) return legacy('readonly_order');
+  if (isHostOpsWorkOrder({ taskType, title, prompt })) return legacy('host_ops_order');
   if (deliveryContract) return legacy('deterministic_delivery');
   // ADO uses the JSON receipt, not the GitHub-only worker tool; review is never worker-owned.
   if (gitProvider(projectRepo).provider === 'ado') {
@@ -931,7 +930,7 @@ module.exports = {
   isReviewWorkOrder,
   isUnifiedPremergeOrder,
   isDeterministicDeliveryOrder,
-  isReadOnlyWorkOrder,
+  isReadOnlyWorkOrder, isHostOpsWorkOrder,
   WORK_ORDER_NODE_STATUSES,
   WORK_ORDER_APPEND_STATUSES,
   TERMINAL_NODE_STATUSES,
