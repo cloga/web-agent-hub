@@ -423,6 +423,30 @@ test('Xiaomi PatchWall falls back to installed searchable native app when GLOBAL
   assert.match(ha.serviceCalls.at(-1).data.command, /^monkey -p com\.mitv\.tvhome /);
 });
 
+test('Xiaomi tries Mango search after Tencent rejects, but stops on a missing fallback receipt', async () => {
+  for (const stale of [false, true]) {
+    const ha = makeMockHa({
+      devices: [adb],
+      adbResponse: (command) => {
+        if (command.includes('com.hunantv.license')) return adbOutput(command);
+        if (stale && command.includes('com.ktcp.video')) return 'cached ADB output';
+        return adbOutput(command, 'Error: Activity not started, No activities found', 1);
+      },
+    });
+    const result = await createTvVideoRouter({ homeAssistant: ha, defaultApp: '', logger: {} })
+      .playVideo({ query: '航拍中国', mode: 'adb' });
+    if (stale) {
+      assert.equal(result.ok, false);
+      assert.match(result.error, /本次 ADB/);
+      assert.equal(ha.serviceCalls.length, 3);
+    } else {
+      assert.equal(result.app, 'mango');
+      assert.equal(result.searchSupported, true);
+      assert.match(ha.serviceCalls.at(-1).data.command, /^am start -a android\.intent\.action\.SEARCH --es query '航拍中国' com\.hunantv\.license; printf /);
+    }
+  }
+});
+
 test('MIoT-only setup gives a Chinese ADB setup hint without starting public search', async () => {
   const ha = makeMockHa({ devices: [{ ...miot, supportsPlayMedia: true }] });
   const ytdlpMedia = { resolveVideo: () => assert.fail('MIoT is not a DLNA renderer') };

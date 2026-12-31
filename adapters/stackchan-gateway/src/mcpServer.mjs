@@ -190,12 +190,18 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'music_control',
-    description: 'Control host streaming Opus music playback on StackChan (play, pause, resume, next, prev, stop, status). Supports local STACKCHAN_MUSIC_DIR tracks, validated public HTTP(S) audio streams, and Netease Cloud Music search queries when enabled.',
+    description: 'Control music on StackChan (default) or a Home Assistant TV via DLNA or ADB. Choose output=tv or source=tv when specifying an app or Home Assistant player. A manualStepHint means playback is unconfirmed.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', description: 'Action: play, pause, resume, next, prev, stop, or status.' },
-        query: { type: 'string', description: 'Optional song/artist search query for online Netease Cloud Music playback.' },
+        query: { type: 'string', description: 'Optional song/artist search query.' },
+        output: { type: 'string', enum: ['stackchan', 'tv'], description: 'Playback target; defaults to StackChan.' },
+        source: { type: 'string', enum: ['auto', 'netease', 'ytdlp', 'bilibili', 'youtube', 'tv'], description: 'Use tv for native TV search or apps.' },
+        speakerMode: { type: 'boolean', description: 'Set Xiaomi Home speaker mode; action=status changes mode without starting music.' },
+        tvApp: { type: 'string', enum: ['xiaomi', 'qqmusic', 'netease_tv', 'kugou'], description: 'Native TV app or Xiaomi global search, using ADB.' },
+        playerEntityId: { type: 'string', description: 'Optional Home Assistant DLNA player entity ID.' },
+        adbEntityId: { type: 'string', description: 'Optional Home Assistant Android Debug Bridge player entity ID.' },
         songId: { type: 'number', description: 'Optional Netease Cloud Music numeric song ID.' },
         track: { type: 'string', description: 'Optional local track filename or relative path inside STACKCHAN_MUSIC_DIR.' },
         url: { type: 'string', description: 'Optional public HTTP(S) audio stream URL.' },
@@ -354,6 +360,7 @@ export function createHttpControlClient({
     visionWatchControl: (args = {}) => request('POST', '/control/vision-watch/control', args),
     musicControl: (args = {}) => (
       String(args?.action || '').trim().toLowerCase() === 'status'
+        && Object.entries(args).every(([key, value]) => key === 'action' || value === undefined)
         ? request('GET', '/control/music')
         : request('POST', '/control/music', args)
     ),

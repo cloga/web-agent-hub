@@ -52,7 +52,7 @@ export function createGatewayAsrTurnHandler({
   speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler = null, e2eTelemetry = null, recordGatewayE2eTurn = null,
   thinkingCue = null, networkAlert = null, backgroundTurnWatcher = null, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch,
-  werewolf, unbindWerewolf, homework = null, musicPlayer = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
+  werewolf, unbindWerewolf, homework = null, musicOutput = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
   recordFiltered = null, lastDiagnostics, telemetry, logger,
 }) {
@@ -611,7 +611,7 @@ export function createGatewayAsrTurnHandler({
           if (built?.wav?.length) uplinkWav = built.wav;
         }
         const execRes = await executeLayer1VoiceCommand(layer1Cmd, {
-          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicPlayer, homeAssistant, visionWatch, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
+          device, signal: abortController.signal, stage, werewolf, unbindWerewolf, homework, musicOutput, homeAssistant, visionWatch, audioFocus, sessionRouter, hubClient, speakerGaze, speakerProfiles, speakerMatch, listenMode, ambientGate, hardwareCtrl, requestDeviceReboot, resumeAutoListening, timezone, sleepDelayMs, lastUplinkWav: uplinkWav,
           getSpeechProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume, speakToDevice, buildEmotionMessage,
           setIdle: () => hardwareCtrl.setFeedbackState(device, 'idle'), logger,
         });

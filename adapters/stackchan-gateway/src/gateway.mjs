@@ -188,7 +188,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -280,7 +280,7 @@ export function createStackChanGateway(options = {}) {
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert, backgroundTurnWatcher,
     speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch,
-    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant,
+    stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
   });
@@ -315,7 +315,7 @@ export function createStackChanGateway(options = {}) {
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
-      werewolf: werewolf.getState(), homework: homework.getState(), music: musicPlayer.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
+      werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),
@@ -354,18 +354,18 @@ export function createStackChanGateway(options = {}) {
     if (!payload?.__drainForwarded) {
       const deviceId = String(payload?.deviceId || '').trim();
       const action = String(payload?.action || 'status').trim().toLowerCase();
-      if (deviceId || action !== 'status' || musicPlayer.getStatus().state === 'idle') {
+      if (deviceId || action !== 'status' || (!tvMusicRouter.isActive() && musicPlayer.getStatus().state === 'idle')) {
         const result = await forwardDeviceControl('/control/music', deviceId, payload);
         if (result) return result;
       }
     }
-    return musicPlayer.control(payload);
+    return musicOutput.control(payload);
   }
 
   const handleHttpRequest = createGatewayHttpHandler({
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
-    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
+    sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
     capturePhoto, emoteMove, moveHead, setLed, controlDeviceReboot, speakerProfiles, asrTelemetry, asrAudioCapture, e2eTelemetry, cameraStream, doaControl, visionWatch,
     onVisionUpload: (jpeg, meta = {}) => {
       if (!silentCamera.routeUpload(jpeg, meta)) return;
@@ -460,7 +460,7 @@ export function createStackChanGateway(options = {}) {
     setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,
     speak, capturePhoto, emoteMove, moveHead, setLed, bindWerewolf, unbindWerewolf, stepWerewolf: werewolf.stepNow, getWerewolfState: werewolf.getState,
     startHomework: homework.startHomework, stopHomework: homework.stopHomework, controlHomework: homework.controlHomework, getHomeworkState: homework.getState,
-    musicControl, getMusicStatus: musicPlayer.getStatus, stageShow, stageControl, getStageState: stage.getState,
+    musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     tvPlayVideo: tvVideoRouter.playVideo,
     musicAssistantStatus: musicAssistant.getStatus, musicAssistantPlayers: musicAssistant.listPlayers,

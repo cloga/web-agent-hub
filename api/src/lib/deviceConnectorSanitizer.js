@@ -45,7 +45,11 @@ const KID_BLOCKED_SMART_HOME_DOMAINS = new Set([
 ]);
 
 const ALLOWED_MUSIC_ACTIONS = new Set(['play', 'pause', 'resume', 'next', 'prev', 'stop', 'status']);
-const ALLOWED_MUSIC_SOURCES = new Set(['auto', 'netease', 'ytdlp', 'bilibili', 'youtube']);
+const ALLOWED_MUSIC_SOURCES = new Set(['auto', 'netease', 'ytdlp', 'bilibili', 'youtube', 'tv']);
+const ALLOWED_MUSIC_OUTPUTS = new Set(['stackchan', 'tv']);
+const ALLOWED_TV_MUSIC_APPS = new Set(['xiaomi', 'qqmusic', 'netease_tv', 'kugou']);
+const ALLOWED_TV_MUSIC_ROUTES = new Set(['dlna', 'adb', 'miot']);
+const TV_MUSIC_SOURCE_ALIASES = new Set(['xiaomi', 'xiaomi_tv']);
 const ALLOWED_MA_CONTROL_ACTIONS = new Set(['play', 'pause', 'stop', 'next', 'previous']);
 const ALLOWED_TV_MODES = new Set(['auto', 'dlna', 'adb']);
 const ALLOWED_TV_APPS = new Set(['xiaomi', 'mango', 'bilibili', 'tencent', 'iqiyi', 'youku', 'youtube']);
@@ -54,6 +58,7 @@ const ALLOWED_TV_ROUTES = new Set(['dlna', 'adb']);
 const BLOCKED_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey', '__proto__', 'constructor', 'prototype']);
 const SAFE_ACTION_RE = /^[a-z0-9_]{1,48}$/;
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
+const SAFE_MEDIA_PLAYER_ID_RE = /^media_player\.[a-z0-9_]+$/;
 const MAX_CONNECTOR_RESULT_BYTES = 48 * 1024;
 const MAX_ENTITY_ID_LEN = 200;
 
@@ -258,10 +263,39 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
     if (src.query !== undefined && src.query !== '') clean.query = cleanText(src.query, 512);
     if (src.source !== undefined && src.source !== '') {
       const musicSource = cleanText(src.source, 32).toLowerCase();
-      if (!ALLOWED_MUSIC_SOURCES.has(musicSource)) {
-        return { ok: false, error: 'music_control source must be one of: auto, netease, ytdlp, bilibili, youtube.' };
+      clean.source = TV_MUSIC_SOURCE_ALIASES.has(musicSource) ? 'tv' : musicSource;
+      if (!ALLOWED_MUSIC_SOURCES.has(clean.source)) {
+        return { ok: false, error: `music_control source must be one of: ${[...ALLOWED_MUSIC_SOURCES].join(', ')}.` };
       }
-      clean.source = musicSource;
+    }
+    if (src.output !== undefined) {
+      const output = cleanText(src.output, 16).toLowerCase();
+      if (!ALLOWED_MUSIC_OUTPUTS.has(output)) return { ok: false, error: 'Invalid music_control output.' };
+      clean.output = output;
+    }
+    if (src.speakerMode !== undefined) {
+      if (typeof src.speakerMode !== 'boolean') return { ok: false, error: 'speakerMode must be a boolean.' };
+      clean.speakerMode = src.speakerMode;
+    }
+    if (src.tvApp !== undefined) {
+      const app = cleanText(src.tvApp, 32).toLowerCase();
+      if (!ALLOWED_TV_MUSIC_APPS.has(app)) return { ok: false, error: 'Invalid music_control tvApp.' };
+      clean.tvApp = app;
+    }
+    for (const key of ['playerEntityId', 'adbEntityId']) {
+      if (src[key] === undefined) continue;
+      const id = typeof src[key] === 'string' ? src[key].trim().toLowerCase() : '';
+      if (id.length > MAX_ENTITY_ID_LEN || !SAFE_MEDIA_PLAYER_ID_RE.test(id)) {
+        return { ok: false, error: `${key} must be a single media_player entity ID.` };
+      }
+      clean[key] = id;
+    }
+    if (clean.output === 'stackchan' && (clean.source === 'tv' || clean.speakerMode !== undefined)) {
+      return { ok: false, error: "A native TV source or speakerMode is incompatible with output='stackchan'." };
+    }
+    const tvParam = ['tvApp', 'playerEntityId', 'adbEntityId'].find((key) => clean[key] !== undefined);
+    if (clean.output !== 'tv' && clean.source !== 'tv' && tvParam) {
+      return { ok: false, error: `${tvParam} requires output='tv' or a native TV source.` };
     }
     if (src.track !== undefined && src.track !== '') clean.track = cleanText(src.track, 200);
     if (src.trackName !== undefined && src.trackName !== '') clean.trackName = cleanText(src.trackName, 120);
@@ -405,6 +439,30 @@ function sanitizeSmartHomeDeviceItem(raw) {
   return item;
 }
 
+function sanitizeMusicTrack(track) {
+  if (!isPlainObject(track)) return track === null ? null : undefined;
+  return {
+    kind: cleanText(track.kind, 24),
+    name: cleanText(track.name, 160),
+    ...(track.source ? { source: cleanText(track.source, 32) } : {}),
+    ...(Number.isInteger(track.songId) ? { songId: track.songId } : {}),
+    ...(track.relativePath ? { relativePath: cleanText(track.relativePath, 160) } : {}),
+  };
+}
+
+function sanitizeTvMusicFields(raw) {
+  const track = sanitizeMusicTrack(raw.track);
+  return {
+    ...(raw.state ? { state: cleanText(raw.state, 32) } : {}),
+    ...(typeof raw.active === 'boolean' ? { active: raw.active } : {}),
+    ...(track !== undefined ? { track } : {}),
+    ...(raw.lastError !== undefined ? { lastError: raw.lastError ? cleanText(raw.lastError, 200) : null } : {}),
+    ...(raw.route === null || ALLOWED_TV_MUSIC_ROUTES.has(raw.route) ? { route: raw.route } : {}),
+    ...(raw.entityId === null || typeof raw.entityId === 'string' ? { entityId: raw.entityId === null ? null : cleanText(raw.entityId, MAX_ENTITY_ID_LEN) } : {}),
+    ...(raw.speakerMode === null || typeof raw.speakerMode === 'boolean' ? { speakerMode: raw.speakerMode } : {}),
+  };
+}
+
 function sanitizeConnectorResultFields(action, inner) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !isPlainObject(inner)) return {};
   let out = {};
@@ -435,23 +493,20 @@ function sanitizeConnectorResultFields(action, inner) {
         ...(t.relativePath ? { relativePath: cleanText(t.relativePath, 160) } : {}),
       })).filter((t) => t.name)
       : undefined;
-    const track = isPlainObject(inner.track) ? {
-      kind: cleanText(inner.track.kind, 24),
-      name: cleanText(inner.track.name, 160),
-      ...(inner.track.source ? { source: cleanText(inner.track.source, 32) } : {}),
-      ...(Number.isInteger(inner.track.songId) ? { songId: inner.track.songId } : {}),
-      ...(inner.track.relativePath ? { relativePath: cleanText(inner.track.relativePath, 160) } : {}),
-    } : (inner.track === null ? null : undefined);
     out = {
-      ...(inner.state ? { state: cleanText(inner.state, 32) } : {}),
-      ...(typeof inner.active === 'boolean' ? { active: inner.active } : {}),
+      ...sanitizeTvMusicFields(inner),
       ...(typeof inner.userPaused === 'boolean' ? { userPaused: inner.userPaused } : {}),
       ...(typeof inner.positionMs === 'number' && Number.isFinite(inner.positionMs) ? { positionMs: Math.max(0, Math.round(inner.positionMs)) } : {}),
       ...(typeof inner.packetsSent === 'number' && Number.isFinite(inner.packetsSent) ? { packetsSent: Math.max(0, Math.round(inner.packetsSent)) } : {}),
-      ...(track !== undefined ? { track } : {}),
       ...(typeof inner.trackIndex === 'number' && Number.isFinite(inner.trackIndex) ? { trackIndex: Math.floor(inner.trackIndex) } : {}),
       ...(tracks !== undefined ? { tracks } : {}),
-      ...(inner.lastError !== undefined ? { lastError: inner.lastError ? cleanText(inner.lastError, 200) : null } : {}),
+      ...(ALLOWED_MUSIC_OUTPUTS.has(inner.output) ? { output: inner.output } : {}),
+      ...(inner.activeOutput === 'idle' || ALLOWED_MUSIC_OUTPUTS.has(inner.activeOutput) ? { activeOutput: inner.activeOutput } : {}),
+      ...(isPlainObject(inner.tv) ? { tv: sanitizeTvMusicFields(inner.tv) } : {}),
+      ...(ALLOWED_TV_MUSIC_APPS.has(inner.app) ? { app: inner.app } : {}),
+      ...(typeof inner.searchSupported === 'boolean' ? { searchSupported: inner.searchSupported } : {}),
+      ...(inner.fallbackFrom === 'adb' ? { fallbackFrom: inner.fallbackFrom } : {}),
+      ...Object.fromEntries(['manualStepHint', 'hint', 'code'].filter((key) => typeof inner[key] === 'string').map((key) => [key, cleanText(inner[key], 240)])),
       ...(netease ? { netease } : {}),
       ...(ytdlp ? { ytdlp } : {}),
     };

@@ -355,20 +355,21 @@ test('Layer-1 voice commands parse and execute music play/pause/resume/next/prev
 
     const spoken = [];
     const speakStub = async (_dev, text) => { spoken.push(text); };
+    const musicOutput = { control: player.control, getStatus: () => ({ activeOutput: player.getStatus().state === 'idle' ? 'idle' : 'stackchan' }) };
 
     assert.equal(await executeLayer1VoiceCommand(parseLayer1VoiceCommand('放首歌'), {
-      device, audioFocus, musicPlayer: player, speakToDevice: speakStub,
+      device, audioFocus, musicOutput, speakToDevice: speakStub,
     }), true);
     assert.equal(player.getStatus().track?.name, '01-alpha.mp3');
 
     assert.equal(await executeLayer1VoiceCommand(parseLayer1VoiceCommand('下一首'), {
-      device, audioFocus, musicPlayer: player, speakToDevice: speakStub,
+      device, audioFocus, musicOutput, speakToDevice: speakStub,
     }), true);
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(player.getStatus().track?.name, '02-beta.ogg');
 
     assert.equal(await executeLayer1VoiceCommand(parseLayer1VoiceCommand('停止播放'), {
-      device, audioFocus, musicPlayer: player, speakToDevice: speakStub,
+      device, audioFocus, musicOutput, speakToDevice: speakStub,
     }), true);
     assert.equal(player.getStatus().state, 'idle');
     assert.ok(spoken.some((s) => s.includes('01-alpha.mp3')));

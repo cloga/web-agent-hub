@@ -102,6 +102,110 @@ function makeFakeHttp() {
   return { impl, requests };
 }
 
+function makeQueuePlayer(t, { autoComplete = false } = {}) {
+  const musicDir = makeTmpDir();
+  const songs = [1, 2, 3, 4].map((id) => ({ id, name: `Song ${id}` }));
+  const resolved = [];
+  const states = [];
+  let resolveOverride;
+  const fakeSpawn = makeFakeSpawn();
+  const player = createMusicPlayer({
+    musicDir, devices: new Map([['queue-device', makeFakeDevice('queue-device')]]),
+    neteaseMusic: {
+      isEnabled: () => true,
+      searchAndResolve: async (query) => query === 'missing' ? { ok: false, error: 'no results' } : {
+        ok: true, track: { kind: 'url', source: 'netease', songId: 1, name: songs[0].name, input: 'https://audio.example.com/1.mp3', urlExpiresAtMs: Infinity },
+        candidates: query === 'replacement' ? [songs[0], songs[3]] : songs, candidateIndex: 0,
+      },
+      resolveSongUrl: async (id) => {
+        resolved.push(id);
+        return resolveOverride ? resolveOverride(id) : { ok: true, url: `https://audio.example.com/${id}.mp3`, expiresAtMs: Infinity };
+      },
+    },
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    httpsImpl: makeFakeHttp().impl,
+    spawnImpl: autoComplete ? fakeSpawn.spawnImpl : () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+      child.kill = () => { child.stdout.end(); child.emit('close', 0); };
+      return child;
+    },
+    pacing: false, onStateChange: (status) => states.push([status.state, status.track?.songId]),
+    logger: { warn() {} },
+  });
+  t.after(async () => { player.stop(); await player.waitForIdle(); fs.rmSync(musicDir, { recursive: true, force: true }); });
+  return { player, resolved, states, setResolve: (impl) => { resolveOverride = impl; } };
+}
+
+test('NetEase queue survives repeated next/prev and failed requests, and new playback or stop replaces it', async (t) => {
+  const { player, resolved, setResolve } = makeQueuePlayer(t);
+  assert.equal((await player.play({ query: 'queue' })).track.songId, 1);
+  for (const [action, id] of [['next', 2], ['next', 3], ['prev', 2], ['prev', 1], ['prev', 4], ['next', 1]]) {
+    const result = await player[action]();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.track.songId, id);
+    assert.equal(result.track.source, 'netease');
+  }
+  setResolve(() => ({ ok: false, error: 'unavailable' }));
+  assert.equal((await player.next()).ok, false);
+  assert.equal(player.getStatus().track.songId, 1);
+  assert.equal((await player.play({ query: 'missing', source: 'netease' })).ok, false);
+  setResolve((id) => id === 2 ? { ok: false, error: 'unavailable' } : { ok: true, url: `https://audio.example.com/${id}.mp3`, expiresAtMs: Infinity });
+  assert.equal((await player.next()).track.songId, 3);
+  setResolve();
+  assert.equal((await player.prev()).track.songId, 2);
+  const refused = await player.next({}, { beforePlayback: async () => ({ ok: false, code: 'TV_HANDOFF_FAILED', error: 'TV offline' }) });
+  assert.equal(refused.code, 'TV_HANDOFF_FAILED');
+  assert.equal(player.getStatus().track.songId, 2);
+  assert.equal((await player.next()).track.songId, 3);
+  assert.equal((await player.play({ query: 'replacement' })).track.songId, 1);
+  assert.equal((await player.next()).track.songId, 4);
+  assert.equal((await player.next()).track.songId, 1);
+  assert.equal((await player.play({ songId: 3 })).track.songId, 3);
+  const calls = resolved.length;
+  assert.equal((await player.next()).ok, false, 'a direct song request must not inherit the search queue');
+  assert.equal(resolved.length, calls);
+  assert.equal((await player.play({ query: 'queue' })).ok, true);
+  assert.equal((await player.play({ url: 'https://audio.example.com/direct.mp3' })).ok, true);
+  assert.equal((await player.prev()).ok, false, 'a direct stream must not inherit the search queue');
+  assert.equal(resolved.length, calls);
+  assert.equal((await player.play({ query: 'queue' })).ok, true);
+  player.stop();
+  assert.equal((await player.next()).ok, false, 'stop clears the old queue');
+  assert.equal(resolved.length, calls);
+});
+
+test('NetEase continuously auto-advances all remaining tracks without dropping its queue', async (t) => {
+  const { player, states, resolved } = makeQueuePlayer(t, { autoComplete: true });
+  assert.equal((await player.play({ query: 'queue' })).ok, true);
+  for (let attempt = 0; attempt < 8 && player.getStatus().state !== 'idle'; attempt += 1) await player.waitForIdle();
+  assert.equal(player.getStatus().state, 'idle');
+  assert.deepEqual(states.filter(([state]) => state === 'playing').map(([, id]) => id), [1, 2, 3, 4]);
+  assert.deepEqual(resolved, [2, 3, 4]);
+});
+
+test('pending NetEase queue steps cannot overwrite stop or a new request during resolution or handoff', async (t) => {
+  for (const phase of ['resolution', 'handoff']) {
+    await t.test(phase, async (t) => {
+      const { player, setResolve } = makeQueuePlayer(t);
+      const pending = Promise.withResolvers();
+      const entered = Promise.withResolvers();
+      assert.equal((await player.play({ query: 'queue' })).ok, true);
+      const options = phase === 'handoff' ? { beforePlayback: () => { entered.resolve(); return pending.promise; } } : undefined;
+      if (phase === 'resolution') setResolve(() => { entered.resolve(); return pending.promise; });
+      const stale = player.next({}, options);
+      await entered.promise;
+      player.stop();
+      setResolve();
+      assert.equal((await player.play({ songId: 4 })).track.songId, 4);
+      pending.resolve(phase === 'handoff' ? { ok: true } : { ok: true, url: 'https://audio.example.com/2.mp3' });
+      assert.equal((await stale).code, 'PLAYBACK_SUPERSEDED');
+      assert.equal(player.getStatus().track.songId, 4);
+      assert.equal((await player.next()).ok, false);
+    });
+  }
+});
+
 test('validateLoopbackApiUrl accepts loopback only and rejects non-loopback hosts', () => {
   assert.equal(validateLoopbackApiUrl('http://127.0.0.1:18792/'), 'http://127.0.0.1:18792');
   assert.equal(validateLoopbackApiUrl('http://localhost:3000'), 'http://localhost:3000');
@@ -432,7 +536,7 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
   }
 });
 
-test('Layer-1 voice command parses and executes online song query via musicPlayer', async () => {
+test('Layer-1 voice command parses and forwards an online song query to the output controller', async () => {
   const cmd = parseLayer1VoiceCommand('放一首周杰伦的晴天');
   assert.equal(cmd.matched, true);
   assert.equal(cmd.command, 'music');
@@ -443,13 +547,13 @@ test('Layer-1 voice command parses and executes online song query via musicPlaye
   const spoken = [];
   const handled = await executeLayer1VoiceCommand(cmd, {
     device: { id: 'dev-1', conn: { sendJson() {} } },
-    musicPlayer: {
-      play: async (args) => { played.push(args); return { ok: true, track: { name: '晴天 - 周杰伦' } }; },
+    musicOutput: {
+      control: async (args) => { played.push(args); return { ok: true, track: { name: '晴天 - 周杰伦' } }; },
     },
     speakToDevice: async (_dev, text) => { spoken.push(text); },
   });
   assert.equal(handled, true);
-  assert.deepEqual(played, [{ deviceId: 'dev-1', query: '周杰伦的晴天' }]);
+  assert.deepEqual(played, [{ action: 'play', deviceId: 'dev-1', query: '周杰伦的晴天' }]);
   assert.match(spoken[0], /晴天 - 周杰伦/);
 });
 

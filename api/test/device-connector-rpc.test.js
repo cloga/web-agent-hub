@@ -371,6 +371,38 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   }));
   assert.equal(badSource.status, 400);
 
+  const tvPayload = {
+    action: 'play', source: 'xiaomi_tv', output: 'tv', query: '稻香', speakerMode: false,
+    tvApp: 'xiaomi', adbEntityId: `media_player.living_adb_${'a'.repeat(145)}`,
+  };
+  const musicCommand = (payload) => handlePostDeviceCommand(makeRequest({
+    method: 'POST',
+    params: { deviceId: 'stackchan-dell-7400' },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+    body: { action: 'music_control', payload },
+  }));
+  const tvCmd = await musicCommand(tvPayload);
+  assert.equal(tvCmd.status, 202);
+  assert.deepEqual(tvCmd.jsonBody.command.payload, { ...tvPayload, source: 'tv' });
+  const dlnaPayload = { action: 'play', output: 'tv', query: '稻香', playerEntityId: 'media_player.living_dlna' };
+  const dlnaCmd = await musicCommand(dlnaPayload);
+  assert.equal(dlnaCmd.status, 202);
+  assert.deepEqual(dlnaCmd.jsonBody.command.payload, dlnaPayload);
+  for (const invalid of [
+    { output: 'all' }, { speakerMode: 'false' }, { tvApp: 'constructor' }, { adbEntityId: 'media_player.a,media_player.b' },
+    { adbEntityId: ' ' }, { adbEntityId: `media_player.${'a'.repeat(188)}` },
+  ]) {
+    assert.equal((await musicCommand({ ...tvPayload, ...invalid })).status, 400);
+  }
+  assert.equal((await musicCommand({ action: 'play', output: 'stackchan', source: 'xiaomi' })).status, 400);
+  for (const name of ['tvApp', 'playerEntityId', 'adbEntityId', 'speakerMode']) {
+    const settings = { [name]: tvPayload[name] ?? dlnaPayload[name] };
+    assert.equal((await musicCommand({ action: 'play', output: 'stackchan', ...settings })).status, 400);
+    if (name !== 'speakerMode') assert.equal((await musicCommand({ action: 'play', ...settings })).status, 400);
+  }
+  assert.equal((await musicCommand({ action: 'status', speakerMode: false })).status, 202);
+  assert.equal((await musicCommand({ action: 'play', source: 'xiaomi', tvApp: 'xiaomi' })).status, 202);
+
   // All 4 music_assistant_* RPCs + result sanitization
   const maStatusCmd = await handlePostDeviceCommand(makeRequest({
     method: 'POST',
@@ -424,12 +456,21 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
   // Result readback sanitization
   const playersCmdId = maPlayersCmd.jsonBody.command.commandId;
   const playCmdId = maPlayCmd.jsonBody.command.commandId;
+  const tvCmdId = tvCmd.jsonBody.command.commandId;
+  const tvState = {
+    state: 'awaiting_selection', active: true, route: 'adb', entityId: tvPayload.adbEntityId,
+    track: { kind: 'tv', name: '稻香', source: 'tv' }, speakerMode: false, lastError: null,
+  };
   await recordDeviceHeartbeat(store, {
     hostId: 'stackchan-dell-7400',
     body: {
       deviceId: 'stackchan-dell-7400',
       kind: 'stackchan',
       commandResults: [
+        {
+          commandId: tvCmdId, action: 'music_control', ok: true, output: 'tv', activeOutput: 'tv',
+          ...tvState, tv: { ...tvState, token: 'DROP' }, manualStepHint: '请用遥控器选歌', searchSupported: true,
+        },
         {
           commandId: playersCmdId,
           action: 'music_assistant_players',
@@ -448,6 +489,17 @@ test('GET /api/devices preserves diagnostics.musicAssistant & diagnostics.ytdlp 
       ],
     },
   });
+
+  const musicRes = await handleGetDeviceCommandResult(makeRequest({
+    params: { deviceId: 'stackchan-dell-7400', commandId: tvCmdId },
+    headers: { cookie: cookieFor('owner1', 'owner') },
+  }));
+  assert.equal(musicRes.status, 200);
+  assert.equal(musicRes.jsonBody.result.state, 'awaiting_selection');
+  assert.equal(musicRes.jsonBody.result.activeOutput, 'tv');
+  assert.equal(musicRes.jsonBody.result.speakerMode, false);
+  assert.equal(musicRes.jsonBody.result.manualStepHint, '请用遥控器选歌');
+  assert.deepEqual(musicRes.jsonBody.result.tv, tvState);
 
   const playersRes = await handleGetDeviceCommandResult(makeRequest({
     params: { deviceId: 'stackchan-dell-7400', commandId: playersCmdId },

@@ -26,6 +26,8 @@ import { createYtdlpMediaClient } from './ytdlpMedia.mjs';
 import { createMusicAssistantClient } from './musicAssistant.mjs';
 import { createHomeAssistantClient } from './homeAssistant.mjs';
 import { createTvVideoRouter } from './tvVideoRouter.mjs';
+import { createTvMusicRouter } from './tvMusicRouter.mjs';
+import { createMusicOutputControl } from './musicOutputControl.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
 import { redactLogText } from './logRing.mjs';
@@ -378,6 +380,10 @@ export function createGatewayDeviceSession({
     ...(options.musicLookupImpl ? { lookupImpl: options.musicLookupImpl } : {}),
     logger,
   });
+  const tvMusicRouter = options.tvMusicRouter || createTvMusicRouter({
+    homeAssistant, neteaseMusic, ytdlpMedia, lookupImpl: options.musicLookupImpl,
+  });
+  const musicOutput = createMusicOutputControl(musicPlayer, tvMusicRouter);
   hardwareCtrl.setGazeSuppressedCheck(() => homework.isActive());
 
   const relayHandoff = createRelayHandoffController({
@@ -572,7 +578,9 @@ export function createGatewayDeviceSession({
         } else if (msg?.type === 'stage.homework_control' && payload?.action) {
           void homework.controlHomework(payload).catch(() => {});
         } else if (msg?.type === 'stage.music_control' && payload?.action) {
-          void musicPlayer.control({ action: String(payload.action) }).catch(() => {});
+          void Promise.resolve(musicOutput.control({ action: String(payload.action) }))
+            .then((result) => { if (!result.ok) logger?.warn?.(`[stage] music control failed: ${result.error}`); })
+            .catch((error) => logger?.warn?.(`[stage] music control failed: ${error.message}`));
         } else if (msg?.type === 'stage.vision_watch_stop') {
           void visionWatch.control({ action: 'stop' });
         }
@@ -689,7 +697,7 @@ export function createGatewayDeviceSession({
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, tvMusicRouter, visionWatch,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,

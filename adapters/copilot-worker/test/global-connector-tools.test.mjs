@@ -171,7 +171,18 @@ test('buildGlobalConnectorTools dispatches smart_home_list, smart_home_control, 
   assert.equal(ctrlRes.ok, true);
   assert.equal(ctrlRes.service, 'turn_on');
 
-  const musicRes = await tools.get('music_control').execute({ action: 'play', query: '青花瓷' });
+  const music = tools.get('music_control');
+  const { output, source, speakerMode, tvApp } = music.parameters.properties;
+  assert.deepEqual(output.enum, ['stackchan', 'tv']);
+  assert.ok(source.enum.includes('tv'));
+  assert.equal(speakerMode.type, 'boolean');
+  assert.ok(tvApp.enum.includes('xiaomi'));
+  const musicPayload = {
+    action: 'play', query: '青花瓷', output: 'tv', source: 'tv', speakerMode: false, tvApp: 'xiaomi',
+    playerEntityId: 'media_player.tv_dlna', adbEntityId: 'media_player.tv_adb',
+  };
+  const musicRes = await music.execute(musicPayload);
+  assert.deepEqual(apiCalls.find((c) => c.method === 'POST' && c.body.action === 'music_control').body.payload, musicPayload);
   assert.equal(musicRes.ok, true);
   assert.equal(musicRes.state, 'playing');
   assert.equal(musicRes.track.name, '青花瓷 - 周杰伦');
