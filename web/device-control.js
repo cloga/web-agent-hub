@@ -758,9 +758,9 @@
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
-    if (!opts?.fromShell) window.HubWorkspaceShell?.closeToChat?.('device', { skipRender: true });
+    if (!opts?.fromShell) window.HubWorkspaceShell?.closeToChat?.('device', { skipRender: Boolean(opts?.skipSidebar) });
     renderViews();
-    if (!opts?.skipSidebar && !opts?.fromShell) updateSidebarTrigger();
+    if (!opts?.skipSidebar && !opts?.fromShell && !window.HubWorkspaceShell) updateSidebarTrigger();
   }
 
   const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
@@ -771,7 +771,10 @@
       onDeactivate: () => close({ fromShell: true, skipSidebar: true }),
     });
     document.getElementById('session-list')?.addEventListener('click', (e) => { if (isOpen && e.target && !e.target.closest?.('.devices-section')) close(); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen && !isUserEditingDeviceUi()) close({ preserveSelection: true }); });
+    document.addEventListener('keydown', (e) => {
+      const ignoreEsc = window.HubWorkspaceShell?.shouldIgnoreEscape ? window.HubWorkspaceShell.shouldIgnoreEscape(e) : Boolean(e.defaultPrevented || document.querySelector('dialog[open], .modal-backdrop:not(.hidden), [role="dialog"][aria-modal="true"]:not(.hidden)'));
+      if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
+    });
     if (isLoggedIn()) refresh();
     setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }

@@ -59,6 +59,23 @@ export function verifyUiShellGuardrails(repoRoot) {
     }
   }
 
+  // Every data-workspace-pane declared anywhere in web/index.html must live inside <main class="chat-main"> and register on HubWorkspaceShell
+  const allDeclaredPanes = [...html.matchAll(/\bdata-workspace-pane="([^"]+)"/gi)].map((m) => m[1]);
+  const mainDeclaredPanes = new Set([...mainHtml.matchAll(/\bdata-workspace-pane="([^"]+)"/gi)].map((m) => m[1]));
+  const webDir = path.join(repoRoot, 'web');
+  const allWebJs = fs.existsSync(webDir)
+    ? fs.readdirSync(webDir).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js')).map((f) => fs.readFileSync(path.join(webDir, f), 'utf8')).join('\n')
+    : '';
+  for (const paneId of new Set(allDeclaredPanes)) {
+    if (!mainDeclaredPanes.has(paneId)) {
+      errors.push(`web/index.html: data-workspace-pane="${paneId}" must be placed inside <main class="chat-main">.`);
+    }
+    const regRe = new RegExp(`\\bregisterPane(?:\\?\\.)?\\s*\\(\\s*['"]${paneId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`);
+    if (!regRe.test(allWebJs)) {
+      errors.push(`web/: data-workspace-pane="${paneId}" has no matching HubWorkspaceShell.registerPane('${paneId}', ...) registration.`);
+    }
+  }
+
   // Integrations must never regress back into a modal backdrop popup
   if (/id="integrations-modal(?:-backdrop)?"/.test(html)) {
     errors.push('web/index.html: #integrations-modal / #integrations-modal-backdrop is forbidden; Integrations must render in #integrations-view inside <main class="chat-main">.');

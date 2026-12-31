@@ -109,6 +109,23 @@
     let activePaneId = 'chat';
     let renderCallback = null;
     let deactivating = false;
+    let lastOverlayEscapeEvent = null;
+
+    const OVERLAY_SELECTOR = 'dialog[open], .modal-backdrop:not(.hidden), .hd-drawer-backdrop:not(.hidden), [role="dialog"][aria-modal="true"]:not(.hidden)';
+
+    function hasBlockingOverlay() {
+      return Boolean(doc?.querySelector?.(OVERLAY_SELECTOR));
+    }
+
+    if (doc && typeof doc.addEventListener === 'function') {
+      doc.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Escape' && hasBlockingOverlay()) lastOverlayEscapeEvent = e;
+      }, true);
+    }
+
+    function shouldIgnoreEscape(e) {
+      return Boolean(!e || e.defaultPrevented || e === lastOverlayEscapeEvent || hasBlockingOverlay());
+    }
 
     const getMainEls = () => (doc ? {
       chatMain: doc.querySelector('.chat-main'),
@@ -183,7 +200,9 @@
       }
       activePaneId = nextId;
       syncMainChrome();
-      if (!skipRender && typeof renderCallback === 'function') renderCallback();
+      if (!skipRender && typeof renderCallback === 'function') {
+        renderCallback({ prevPaneId: prevId, nextPaneId: nextId });
+      }
       return activePaneId;
     }
 
@@ -215,6 +234,8 @@
       closeToChat,
       syncMainChrome,
       setRenderCallback,
+      hasBlockingOverlay,
+      shouldIgnoreEscape,
       getActivePane,
       isPaneActive,
       listRegisteredPanes,
@@ -238,6 +259,8 @@
     closeToChat: (...a) => shell.closeToChat(...a),
     syncMainChrome: (...a) => shell.syncMainChrome(...a),
     setRenderCallback: (...a) => shell.setRenderCallback(...a),
+    hasBlockingOverlay: () => shell.hasBlockingOverlay(),
+    shouldIgnoreEscape: (e) => shell.shouldIgnoreEscape(e),
     getActivePane: () => shell.getActivePane(),
     isPaneActive: (id) => shell.isPaneActive(id),
     listRegisteredPanes: () => shell.listRegisteredPanes(),

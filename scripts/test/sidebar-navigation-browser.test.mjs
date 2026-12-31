@@ -2407,3 +2407,129 @@ for (const [width, height, touch, locale, initial] of [[1280, 800, false, 'en-US
     assert.deepEqual(site.unexpected, []);
   });
 }
+
+test('real browser: workspace shell transitions, Project Lead single-expand, and overlay Escape isolation (#1383)', { timeout: 60000 }, async (t) => {
+  const site = await serveLocalSite(); t.after(() => site.close());
+  const browser = await launchBrowser(); t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN', reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.stack));
+  await page.route('**/api/**', (route) => {
+    const p = new URL(route.request().url()).pathname;
+    if (p === '/api/projects') return route.fulfill({ json: { projects: [{ projectId: 'p1', name: 'Flight', primaryRepo: 'acme/flight', coordinatorSessionId: 'lead-1' }] } });
+    if (p === '/api/hosts') return route.fulfill({ json: { hosts: [] } });
+    if (p === '/api/devices') return route.fulfill({ json: { devices: [] } });
+    if (p === '/api/decisions') return route.fulfill({ json: { decisions: [], summary: { totalPending: 0 } } });
+    if (p === '/api/pubsub/negotiate') return route.fulfill({ json: { mode: 'polling' } });
+    if (p.endsWith('/messages')) return route.fulfill({ json: { messages: [] } });
+    if (p.endsWith('/queue')) return route.fulfill({ json: { queuedTurns: [], queueVersion: 1 } });
+    if (p.endsWith('/work-orders')) return route.fulfill({ json: { workOrders: [], total: 0 } });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto(site.url);
+  await seed(page, false);
+  const getExpanded = () => page.evaluate(() => [...document.querySelectorAll('.sidebar-section-title-wrap[aria-expanded="true"]')].map((e) => e.dataset.sidebarDisclosure));
+
+  // 1. Activating a Project Lead session while Machines/Rooms/Games is open keeps strictly 1 section expanded (['projects'])
+  await page.evaluate(async () => {
+    const { state, selectSession } = uxFixture;
+    state.sessions.push(
+      { sessionId: 'lead-1', hostId: 'host-0', sessionRole: 'project_coordinator', projectId: 'p1', title: 'Flight Lead', updatedAt: new Date().toISOString() },
+      { sessionId: 'offline-chat', hostId: 'offline-host', title: 'Offline Chat', updatedAt: new Date().toISOString() },
+    );
+    state.hosts.push({ hostId: 'offline-host', displayName: 'Offline Agent', adapterType: 'copilot-cli', machine: 'OFFLINE-BOX', online: false, workspaceTree: [] });
+    await selectSession('lead-1');
+  });
+  assert.deepEqual(await getExpanded(), ['projects'], 'Project Lead activation must collapse previous section before DOM mount');
+
+  // Opening and closing Integrations while Project Lead is active & Machines is manually opened keeps strictly 1 section expanded
+  await page.locator('[data-sidebar-disclosure="machines"]').click();
+  assert.deepEqual(await getExpanded(), ['machines']);
+  await page.locator('#integrations-entry-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'visible' });
+  await page.locator('#integrations-close-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'hidden' });
+  assert.deepEqual(await getExpanded(), ['machines'], 'closing Integrations must not re-expand Projects mid-render');
+
+  // Switching to an offline-host session expands Machines and syncs DOM cleanly
+  await page.locator('[data-sidebar-disclosure="rooms"]').click();
+  assert.deepEqual(await getExpanded(), ['rooms']);
+  await page.evaluate(async () => { await uxFixture.selectSession('offline-chat'); });
+  assert.deepEqual(await getExpanded(), ['machines'], 'offline-host session activation must sync DOM to Machines');
+
+  // 2. Game Room -> Integrations -> Close restores ordinary chat chrome (#chat-title, #model-select)
+  await page.evaluate(async () => { await uxFixture.selectSession('history-1'); });
+  await page.locator('[data-sidebar-disclosure="games"]').click();
+  await page.locator('.game-entity-main').first().click();
+  await page.locator('#game-room-view').waitFor({ state: 'visible' });
+  await page.locator('#integrations-entry-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'visible' });
+  await page.locator('#integrations-close-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'hidden' });
+  const ordinaryRestored = await page.evaluate(() => ({
+    title: document.getElementById('chat-title').textContent,
+    modelHidden: document.getElementById('model-select').classList.contains('hidden'),
+    messagesHidden: document.getElementById('messages-stage').classList.contains('hidden'),
+  }));
+  assert.equal(ordinaryRestored.title, 'Build');
+  assert.equal(ordinaryRestored.modelHidden, false, 'model picker must be restored after Game Room -> Integrations -> Close');
+  assert.equal(ordinaryRestored.messagesHidden, false);
+
+  // Game Room -> Devices -> Close restores ordinary chat chrome too
+  await page.locator('.game-entity-main').first().click();
+  await page.locator('#game-room-view').waitFor({ state: 'visible' });
+  await page.evaluate(() => window.DeviceControlUi.open());
+  await page.locator('#device-workspace-view').waitFor({ state: 'visible' });
+  await page.locator('#device-control-popover').getByRole('button', { name: '关闭外设工作台', exact: true }).click();
+  await page.locator('#device-workspace-view').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#chat-title').textContent(), 'Build');
+  assert.equal(await page.locator('#model-select').evaluate((el) => el.classList.contains('hidden')), false);
+
+  // Group Room -> Game Room -> Integrations -> Close restores room chrome (#room-subview-tabs, #room-members-btn)
+  await page.evaluate(async () => { await uxFixture.selectSession('room'); });
+  await page.locator('.game-entity-main').first().click();
+  await page.locator('#game-room-view').waitFor({ state: 'visible' });
+  await page.locator('#integrations-entry-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'visible' });
+  await page.locator('#integrations-close-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'hidden' });
+  const roomRestored = await page.evaluate(() => ({
+    tabsHidden: document.getElementById('room-subview-tabs').classList.contains('hidden'),
+    membersHidden: document.getElementById('room-members-btn').classList.contains('hidden'),
+  }));
+  assert.equal(roomRestored.tabsHidden, false, 'room subview tabs must be restored after Game Room -> Integrations -> Close');
+  assert.equal(roomRestored.membersHidden, false);
+
+  // 3. Escape closes only foreground native <dialog> or .modal-backdrop overlays while keeping #integrations-view open
+  await page.locator('#integrations-entry-btn').click();
+  await page.locator('#integrations-view').waitFor({ state: 'visible' });
+
+  // 3a. Native <dialog> (New Project) over Integrations
+  await page.locator('.project-section .room-create-btn').click();
+  await page.locator('dialog.project-dialog[open]').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('dialog.project-dialog[open]').count(), 0, 'Escape must close foreground native <dialog>');
+  assert.equal(await page.locator('#integrations-view').isVisible(), true, 'Integrations must remain open when Escape closes <dialog>');
+
+  // 3b. Decision Inbox (.modal-backdrop) over Integrations
+  await page.locator('#human-decisions-btn').click();
+  await page.locator('#human-decisions-drawer-backdrop').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#human-decisions-drawer-backdrop').isVisible(), false, 'Escape must close Decision Inbox drawer');
+  assert.equal(await page.locator('#integrations-view').isVisible(), true, 'Integrations must remain open when Escape closes Decision Inbox');
+
+  // 3c. Admin Settings (.modal-backdrop) over Integrations
+  await page.locator('#devices-btn').click();
+  await page.locator('#admin-modal').waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#admin-modal').isVisible(), false, 'Escape must close Settings modal');
+  assert.equal(await page.locator('#integrations-view').isVisible(), true, 'Integrations must remain open when Escape closes Settings');
+
+  // 3d. Next Escape with no foreground overlay closes Integrations back to chat cleanly
+  await page.keyboard.press('Escape');
+  await page.locator('#integrations-view').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#messages-stage').isVisible(), true);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(site.unexpected, []);
+});

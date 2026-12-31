@@ -189,9 +189,6 @@
       document.body.append(dialog);
     }
     const current = view;
-    if (activeSession?.sessionRole === 'project_coordinator' && activeSession.sessionId !== current.activeSession?.sessionId) {
-      actions.onExpandSection ? actions.onExpandSection('projects') : setCollapsed(false);
-    }
     current.activeSession = activeSession;
     const { section, header, disclosure } = createSidebarSection({
       key: 'projects', className: 'project-section', icon: icon(), collapsed: current.collapsed,

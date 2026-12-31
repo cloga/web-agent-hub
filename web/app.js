@@ -2870,6 +2870,7 @@
     getFavorites: () => ({ current: () => currentFavorites(), setCollapsed: (v) => hubFavorites.setCollapsed(v) }),
   });
   const expandSidebarSection = (sectionKey, opts) => sidebarAccordion?.expandOnly(sectionKey, opts);
+  let lastAutoExpandedCoordinatorId = '';
 
   function sliceVisibleWorkspaceSessions(wsKey, items, isItemActive) {
     const isListExpanded = state.expandedSessionLists.has(wsKey);
@@ -3042,9 +3043,10 @@
       return;
     }
 
-    sidebarAccordion?.reconcile({ preferredKey: 'machines' });
-
     const activeSession = state.sessions.find((s) => s.sessionId === state.activeSessionId) || null;
+    if (!embedMode && state.member?.role === 'owner' && activeSession?.sessionRole === 'project_coordinator' && activeSession.sessionId !== lastAutoExpandedCoordinatorId) { lastAutoExpandedCoordinatorId = activeSession.sessionId; expandSidebarSection('projects'); }
+    else if (activeSession?.sessionRole !== 'project_coordinator') lastAutoExpandedCoordinatorId = '';
+    sidebarAccordion?.reconcile({ preferredKey: 'machines' });
     const isIntegrationsOpen = Boolean(window.IntegrationsUi?.isWorkspaceOpen?.());
     const isDeviceWorkspaceOpen = !isIntegrationsOpen && Boolean(window.DeviceControlUi?.isWorkspaceOpen?.());
     const isGameRoomActive = !isIntegrationsOpen && !isDeviceWorkspaceOpen && Boolean(state.gameRoom && state.gameRoom.active);
@@ -4373,7 +4375,6 @@
     const projectSection = window.HubProjects?.section({
       member: embedMode ? null : state.member, activeSession: (isIntegrationsOpen || isGameRoomActive || hasActiveDevice) ? null : activeSession,
       hasActive: isProjectActive,
-      onExpandSection: (key) => expandSidebarSection(key),
       createSidebarSection, createSidebarAddButton, icon: () => createSidebarSectionIcon('folder'),
       api, loadSessions, getSessions: () => state.sessions, getActiveSessionId: () => state.activeSessionId, selectSession, toggleSidebar,
       readLedger: (projectId) => readWorkOrderLedger(`&projectId=${encodeURIComponent(projectId)}`),
@@ -11076,11 +11077,8 @@
       const loc = findActiveSessionLocation();
       if (loc && !loc.isRoom) {
         uncollapseMachineForHost(loc.hostId);
-        if (!loc.isOffline && loc.wsKey) {
-          state.collapsedAgents.delete(loc.hostId);
-          setWorkspaceExpanded(loc.wsKey, true);
-          renderSessions();
-        }
+        if (!loc.isOffline && loc.wsKey) { state.collapsedAgents.delete(loc.hostId); setWorkspaceExpanded(loc.wsKey, true); }
+        renderSessions();
       }
     }
     syncSessionQuery(sessionId);
@@ -13452,7 +13450,10 @@
 
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
-  window.HubWorkspaceShell?.setRenderCallback?.(() => { if (els.sessionList) renderSessions(); });
+  window.HubWorkspaceShell?.setRenderCallback?.(({ prevPaneId, nextPaneId } = {}) => {
+    if (nextPaneId === 'chat' && prevPaneId && prevPaneId !== 'chat') { const s = getActiveSession(); if (els.chatTitle && s && !isRoomSession(s)) els.chatTitle.textContent = s.title || (s.isSuperMaster ? branding.displayRole('chief') : nav('newChat')); renderHosts(); syncRoomSubviewUI(); renderReadonlyWatchBanner(); renderApproval(); renderQuestion(); }
+    if (els.sessionList) renderSessions();
+  });
   window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, loadEarlierMessages, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, openSuperMasterLedgerModal, openWorkOrderDetail, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });
   window.CloudAgentUi.bindAdminAdapterControls(els);
   startFrontendVersionChecks();

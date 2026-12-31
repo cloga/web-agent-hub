@@ -790,4 +790,13 @@ test('UI shell contract guardrail enforces right-pane workspace shell, bans moda
   const accordionDrop = cloneMinimal();
   write(accordionDrop, 'web/app.js', 'console.log("no accordion");\n');
   assert.throws(() => verifyUiShellGuardrails(accordionDrop), /single-expand/i);
+
+  // 4. Adding an unregistered data-workspace-pane outside <main class="chat-main"> fails loudly
+  const orphanPane = cloneMinimal();
+  write(
+    orphanPane,
+    'web/index.html',
+    fs.readFileSync(path.join(orphanPane, 'web/index.html'), 'utf8') + '\n<section id="orphan-view" data-workspace-pane="orphan"></section>\n',
+  );
+  assert.throws(() => verifyUiShellGuardrails(orphanPane), /data-workspace-pane="orphan"/);
 });

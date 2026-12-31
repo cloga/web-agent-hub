@@ -121,6 +121,7 @@ if (!/\[hidden\][^{]*\{[^}]*display:\s*none\s*!important/i.test(css)) {
 // 1–2. Parse the classic scripts without executing them, and reject HTML sinks.
 for (const [name, src] of [
   ['web/dom-helpers.js', fs.readFileSync(path.join(root, 'web', 'dom-helpers.js'), 'utf8')],
+  ['web/workspace-shell.js', fs.readFileSync(path.join(root, 'web', 'workspace-shell.js'), 'utf8')],
   ['web/app.js', appJs],
   ['web/composer-menus.js', fs.readFileSync(path.join(root, 'web', 'composer-menus.js'), 'utf8')],
   ['web/live-stream-timeline.js', timelineJs],
@@ -282,7 +283,8 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
   const documentPreviewCss = fs.readFileSync(path.join(root, 'web', 'document-preview.css'), 'utf8');
   const routeDiagnosticCss = fs.readFileSync(path.join(root, 'web', 'device-route-diagnostic.css'), 'utf8');
   const integrationsUiCss = fs.readFileSync(path.join(root, 'web', 'integrations-ui.css'), 'utf8');
-  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss], ['web/document-preview.css', documentPreviewCss], ['web/device-route-diagnostic.css', routeDiagnosticCss], ['web/integrations-ui.css', integrationsUiCss]]) {
+  const workspaceShellCss = fs.readFileSync(path.join(root, 'web', 'workspace-shell.css'), 'utf8');
+  for (const [cssName, cssSrc] of [...styleEntries, ['web/favorites.css', favoritesCss], ['web/host-switcher.css', hostSwitcherCss], ['web/cloud-agent-ui.css', cloudAgentUiCss], ['web/today-view.css', todayViewCss], ['web/document-preview.css', documentPreviewCss], ['web/device-route-diagnostic.css', routeDiagnosticCss], ['web/integrations-ui.css', integrationsUiCss], ['web/workspace-shell.css', workspaceShellCss]]) {
     for (const m of cssSrc.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
       if (!definedVars.has(m[1])) {
         errors.push(`${cssName}: undefined CSS custom property ${m[1]} referenced.`);

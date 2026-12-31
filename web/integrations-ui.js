@@ -679,7 +679,10 @@
       doc?.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(doc.activeElement.tagName || ''),
     );
 
-    function onKeyDown(e) { if (e.key === 'Escape' && state.open && !isEditingField()) { e.preventDefault(); close(); } }
+    function onKeyDown(e) {
+      const ignoreEsc = shell?.shouldIgnoreEscape ? shell.shouldIgnoreEscape(e) : Boolean(e.defaultPrevented || doc?.querySelector?.('dialog[open], .modal-backdrop:not(.hidden), [role="dialog"][aria-modal="true"]:not(.hidden)'));
+      if (e.key === 'Escape' && state.open && !ignoreEsc && !isEditingField()) { e.preventDefault(); close(); }
+    }
 
     function open() {
       closeMobileSidebarIfOpen();
