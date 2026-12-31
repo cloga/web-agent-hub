@@ -111,7 +111,9 @@ test('known legacy firmware receives a supported smile and screen cue; unknown f
   const legacy = harness('legacy', new Set());
   assert.equal(await executeLayer1VoiceCommand({ command: 'photo_pose' }, legacy.opts), true);
   assert.equal(legacy.spoken[0].emotion, 'happy');
-  assert.match(legacy.bubbles[0], /茄子|准备|镜头|笑一笑/u);
+  const { text } = legacy.spoken[0];
+  assert.ok(PHOTO_POSE_CATALOG.some(({ label, spokenLines }) => spokenLines.includes(text)
+    && legacy.bubbles[0] === `${label} · ${text}`));
   const unknown = harness('unknown');
   await executePhotoPoseCommand(unknown.opts);
   assert.equal(unknown.spoken[0].emotion, 'photo_sunglasses');
