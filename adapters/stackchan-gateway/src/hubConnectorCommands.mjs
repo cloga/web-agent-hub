@@ -231,7 +231,7 @@ export function projectConnectorCommandResult(action, result) {
       ...Object.fromEntries(
         ['route', 'entityId', 'code', 'hint', 'fallbackCameraHint', 'cameraFallbackHint']
           .filter((key) => typeof result[key] === 'string' && result[key])
-          .map((key) => [key, truncateText(result[key], 240)]),
+          .map((key) => [key, truncateText(result[key], key === 'entityId' ? MAX_HA_ENTITY_ID_LEN : 240)]),
       ),
       ...(typeof result.action === 'string' ? { remoteAction: truncateText(result.action, 32) } : {}),
       ...(['adb_wakeup', 'exit_speaker_mode', 'already_on'].includes(result.wakeupMethod) ? { wakeupMethod: result.wakeupMethod } : {}),
