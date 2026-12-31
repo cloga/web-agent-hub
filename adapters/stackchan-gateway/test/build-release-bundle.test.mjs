@@ -45,6 +45,7 @@ test('GATEWAY_BUNDLE_FILES and buildGatewayBundle auto-discover every src/**/*.m
   assert.deepEqual(Object.keys(payload.files).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), expected);
   assert.match(payload.files['src/photoPose.mjs'] || '', /export const PHOTO_POSE_CATALOG/);
   assert.match(payload.files['src/voiceprintDiarization.mjs'] || '', /export async function extractVoiceprintSegments/);
+  assert.match(payload.files['src/gameCompanion.mjs'] || '', /export function createGameCompanion/);
 });
 
 test('discoverGatewayBundleFiles strictly excludes test/ directories, *.test.mjs, and non-mjs files', () => {

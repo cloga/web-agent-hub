@@ -132,7 +132,7 @@ async function waitForCondition(predicate, timeoutMs = 2000) {
   assert.ok(predicate(), 'Timed out waiting for condition');
 }
 
-function createTestGatewayWithToolHook() {
+function createTestGatewayWithToolHook(options = {}) {
   let emitTool = null;
   let turnStarted = Promise.withResolvers();
   let releaseTurn = Promise.withResolvers();
@@ -189,6 +189,7 @@ function createTestGatewayWithToolHook() {
       },
     },
     logger: { info() {}, warn() {}, error() {}, debug() {} },
+    ...options,
   });
 
   return {
@@ -203,6 +204,60 @@ function createTestGatewayWithToolHook() {
     },
   };
 }
+
+test('voice companion sends acknowledgement before the native badge, requires visible camera indication and excludes other vision modes', { timeout: 10_000 }, async (t) => {
+  const nextSample = Promise.withResolvers();
+  let visionCalls = 0;
+  const { gateway } = createTestGatewayWithToolHook({
+    gameCompanion: {
+      schedule: (fn, ms) => { if (ms === 6000) nextSample.resolve(fn); },
+      cancel() {},
+    },
+    hubClient: { configured: true, analyzeVision() { visionCalls += 1; return { ok: true }; } },
+  });
+  const { port } = await gateway.start();
+  t.after(() => gateway.stop());
+  const dev = await connectMockDevice({ port, deviceId: 'sc-game-companion' });
+  t.after(() => dev.close());
+  dev.sendJson({ type: 'hello', version: 2, features: { mcp: true, emotions: ['game_companion_idle'] },
+    audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
+  await dev.waitForJson((m) => m.type === 'hello');
+  const tools = await dev.waitForJson((m) => m.payload?.method === 'tools/list');
+  const respond = (request, result) => dev.sendJson({ type: 'mcp', payload: { jsonrpc: '2.0', id: request.payload.id, result } });
+  respond(tools, { tools: [{ name: 'self.camera.set_stream' }, { name: 'self.robot.set_led_color' }] });
+  const camera = (m) => m.payload?.params?.name === 'self.camera.set_stream';
+  const indicator = (m) => {
+    const rgb = m.payload?.params?.arguments;
+    return m.payload?.params?.name === 'self.robot.set_led_color' && rgb?.red === 168 && rgb?.green === 40 && rgb?.blue === 96;
+  };
+  const ackIndicator = (request) => respond(request, { content: [{ type: 'text', text: 'true' }] });
+
+  dev.sendJson({ type: 'listen', state: 'stop', text: '我们来打游戏' });
+  const ack = await dev.waitForJson((m) => m.type === 'tts' && m.state === 'sentence_start' && m.text === '好的！');
+  const badge = await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'game_companion_idle');
+  assert.ok(dev.textMessages.indexOf(ack) < dev.textMessages.indexOf(badge));
+  const first = await dev.waitForJson(indicator);
+  assert.equal(dev.textMessages.some(camera), false);
+  ackIndicator(first);
+  const sample = await nextSample.promise;
+  await waitForCondition(() => gateway.getDiagnostics().turnTrace.byDecision.layer1_cmd === 1);
+
+  assert.match((await gateway.startHomework()).error, /先退出陪玩/);
+  const watch = await fetch(`http://127.0.0.1:${port}/control/vision-watch/start`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal((await watch.json()).error, 'game_companion_active');
+  dev.reset();
+  sample();
+  const beforeCapture = await dev.waitForJson(indicator);
+  assert.equal(dev.textMessages.some(camera), false);
+  ackIndicator(beforeCapture);
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === true);
+  dev.sendJson({ type: 'listen', state: 'stop', text: '退出陪玩' });
+  await dev.waitForJson((m) => camera(m) && m.payload.params.arguments.enabled === false);
+  await dev.waitForJson((m) => m.type === 'llm' && m.emotion === 'neutral');
+  assert.equal(visionCalls, 0);
+});
 
 test('resolveFirmwareEmotion & deviceSupportsEmotion: legacy fallback vs capability-negotiated thinking', async () => {
   // Without device or with empty/null supportedEmotions -> legacy fallback

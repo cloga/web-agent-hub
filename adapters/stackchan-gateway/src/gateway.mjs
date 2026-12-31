@@ -188,7 +188,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, gameCompanion, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -279,7 +279,7 @@ export function createStackChanGateway(options = {}) {
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
     speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert, backgroundTurnWatcher,
-    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch,
+    speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch, gameCompanion,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
     resolveTargetSession, speakToDevice, stopVoiceTurn, recordFiltered, lastDiagnostics, telemetry, logger,
@@ -423,6 +423,7 @@ export function createStackChanGateway(options = {}) {
   });
   const stop = ({ reason, drainTimeoutMs = 0 } = {}) => (stopPromise ??= (async () => {
     draining = true;
+    gameCompanion.destroy();
     asrAudioCapture.close();
     if (reason === 'rolling_drain' && Number.isFinite(drainTimeoutMs) && drainTimeoutMs > 0) {
       const deadline = performance.now() + drainTimeoutMs;

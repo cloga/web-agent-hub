@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MINI_GAME_EMOTIONS, MINI_GAME_HELPERS, APPLY_MINI_GAME_IMPL } from './firmware-mini-games.mjs';
+import { GAME_COMPANION_EMOTIONS, GAME_COMPANION_HELPERS, APPLY_GAME_COMPANION_IMPL } from './firmware-game-companion.mjs';
 
-export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V3_PATCHED';
+export const NATIVE_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_V4_PATCHED';
 const LEGACY_EMOTIONS_MARKER = 'STACKCHAN_NATIVE_EMOTIONS_PATCHED';
 const PHOTO_POSES = ['Sunglasses', 'Heart', 'Wink', 'Peace', 'Puffy', 'Star'];
 
@@ -90,7 +91,30 @@ void PoseSparkle(lv_obj_t* parent, int x, int y, int size, uint32_t color)
     PoseShape(parent, x, y, size / 2, size / 2, 2, color, 450);
 }
 
+lv_obj_t* CreateCustomOverlay(lv_obj_t* panel)
+{
+    auto* overlay = lv_obj_create(panel);
+    lv_obj_remove_style_all(overlay);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(overlay, lv_pct(100), lv_pct(100));
+    lv_obj_center(overlay);
+    return overlay;
+}
+
+void DrawSunglasses(lv_obj_t* overlay)
+{
+    PoseShape(overlay, 0, -16, 86, 7, 4, 0x6CE1FF);
+    for (int x : {-70, 70}) {
+        PoseShape(overlay, x, -16, 73, 43, 13, 0x6CE1FF);
+        PoseShape(overlay, x, -16, 65, 35, 10, 0x101725);
+        PoseShape(overlay, x - 9, -17, 26, 4, 2, 0xFFF3E7, -350);
+        PoseShape(overlay, x + 7, -15, 12, 3, 2, 0xFFF3E7, -350);
+    }
+}
+
 ${MINI_GAME_HELPERS}
+${GAME_COMPANION_HELPERS}
 
 }  // namespace
 
@@ -155,14 +179,7 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
             continue;
         }
         auto& avatar = static_cast<DefaultAvatar&>(GetStackChan().avatar());
-        auto* panel = avatar.getPanel()->get();
-        custom_overlay_ = lv_obj_create(panel);
-        auto* overlay = custom_overlay_;
-        lv_obj_remove_style_all(overlay);
-        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_size(overlay, lv_pct(100), lv_pct(100));
-        lv_obj_center(overlay);
+        auto* overlay = custom_overlay_ = CreateCustomOverlay(avatar.getPanel()->get());
 
         // The default skin centers its eyes at (+/-70, -16). Freeze modifiers
         // that honor the avatar lock (including Blink) while using those anchors.
@@ -183,13 +200,7 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
 
         switch (pose) {
             case PhotoPose::Sunglasses:
-                PoseShape(overlay, 0, -16, 86, 7, 4, 0x6CE1FF);
-                for (int x : {-70, 70}) {
-                    PoseShape(overlay, x, -16, 73, 43, 13, 0x6CE1FF);
-                    PoseShape(overlay, x, -16, 65, 35, 10, 0x101725);
-                    PoseShape(overlay, x - 9, -17, 26, 4, 2, white, -350);
-                    PoseShape(overlay, x + 7, -15, 12, 3, 2, white, -350);
-                }
+                DrawSunglasses(overlay);
                 PoseLine(overlay, smile, 6, 40, 5, white);
                 break;
             case PhotoPose::Heart:
@@ -247,6 +258,7 @@ bool StackChanAvatarDisplay::ApplyPhotoPose(const char* emotion)
 }
 
 ${APPLY_MINI_GAME_IMPL}
+${APPLY_GAME_COMPANION_IMPL}
 
 void StackChanAvatarDisplay::SetEmotion(const char* emotion)`;
 
@@ -280,6 +292,8 @@ const SET_EMOTION_OPEN_REPLACEMENT = `    if (strcmp(emotion, "thinking") != 0 |
         avatar.rightEye().setPosition({0, -18});
     } else if (ApplyMiniGame(emotion)) {
         return;
+    } else if (ApplyGameCompanion(emotion)) {
+        return;
     } else if (ApplyPhotoPose(emotion)) {
         return;
     } else if (strcmp(emotion, "neutral") == 0) {`;
@@ -288,7 +302,7 @@ const MCP_INIT_CAPABILITIES_RAW =
   '"{\\"protocolVersion\\":\\"2024-11-05\\",\\"capabilities\\":{\\"tools\\":{}},\\"serverInfo\\":{"';
 const MCP_INIT_CAPABILITIES_PATCHED =
   MCP_INIT_CAPABILITIES_RAW.replace('{}', () => `{},\\"emotions\\":${JSON.stringify([
-    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`), ...MINI_GAME_EMOTIONS,
+    'thinking', 'curious', ...PHOTO_POSES.map((pose) => `photo_${pose.toLowerCase()}`), ...MINI_GAME_EMOTIONS, ...GAME_COMPANION_EMOTIONS,
   ]).replaceAll('"', '\\"')}`);
 
 function replaceOnce(text, pattern, replacement, label) {
@@ -306,7 +320,7 @@ function replaceOnce(text, pattern, replacement, label) {
 
 function isPatched(text) {
   if (text.includes(NATIVE_EMOTIONS_MARKER)) return true;
-  if (text.includes(LEGACY_EMOTIONS_MARKER) || text.includes('STACKCHAN_NATIVE_EMOTIONS_V2_PATCHED')) {
+  if (text.includes(LEGACY_EMOTIONS_MARKER) || /STACKCHAN_NATIVE_EMOTIONS_V[23]_PATCHED/.test(text)) {
     throw new Error('Legacy native emotion patch found; apply this patch to the original upstream files.');
   }
   return false;
@@ -336,6 +350,7 @@ export function patchEmotionsDisplayHeader(source) {
       + `${indent}std::string custom_emotion_;\n`
       + `${indent}void StopCustomEmotionVisuals();\n`
       + `${indent}bool ApplyMiniGame(const char* emotion);\n`
+      + `${indent}bool ApplyGameCompanion(const char* emotion);\n`
       + `${indent}bool ApplyPhotoPose(const char* emotion);`,
     'blink_modifier_id_ in stackchan_display.h',
   );

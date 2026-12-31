@@ -308,7 +308,7 @@ export function createHardwareController({ initialVolume = 70, devices, visionUr
         const result = await mcpClient.callTool(device, 'self.robot.set_led_color', color, { signal, timeoutMs: 1200 }).catch(() => null);
         if (!result || extractMcpToolText(result).trim() === 'false' || signal?.aborted) return false;
       } else if (!sendMcpToolCall(device, 'self.robot.set_led_color', color, true)) return false;
-      device.conn.sendJson(buildTtsState('sentence_start', enabled ? text : ' '));
+      if (text !== null) device.conn.sendJson(buildTtsState('sentence_start', enabled ? text : ' '));
       return true;
     },
     showScreenBubble(device, text) {

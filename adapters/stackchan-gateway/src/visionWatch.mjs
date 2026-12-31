@@ -133,6 +133,7 @@ async function probeClarity(jpeg, signal) {
 
 export function createVisionWatch({
   camera, indicate = () => true, analyzeVision, detectPosture, onState = () => {}, onSummary, getBoundSession,
+  isGameCompanionActive = () => false,
   now = Date.now, schedule = setTimeout, cancel = clearTimeout, logger = console,
 } = {}) {
   let active = null;
@@ -209,6 +210,7 @@ export function createVisionWatch({
   }
   async function open(raw, probe, target) {
     if (destroyed) return fail('vision_watch_closed');
+    if (isGameCompanionActive()) return fail('game_companion_active');
     if (active) return fail('vision_watch_busy');
     let options;
     try { options = validateOptions(raw); } catch (error) { return fail(error.message); }

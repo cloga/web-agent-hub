@@ -75,7 +75,7 @@ export function consumePhotoPoseListenRearm(device, mode) {
 
 function resolvePhotoEmotion(device, pose) {
   const supported = device.supportedEmotions ?? device.mcpCapabilities?.emotions;
-  if (!(supported instanceof Set) && !Array.isArray(supported)) return pose.emotion;
+  if (!(supported instanceof Set) && !Array.isArray(supported)) return pose.requiresCapability ? pose.fallbackEmotion : pose.emotion;
   const has = (emotion) => supported instanceof Set ? supported.has(emotion) : supported.includes(emotion);
   if (has(pose.emotion)) return pose.emotion;
   return pose.nativeFallback || has(pose.fallbackEmotion) ? pose.fallbackEmotion : 'happy';
@@ -95,7 +95,7 @@ export async function executePhotoPoseCommand({
 
 export async function executeEmotionPerformance({
   device, signal, speakToDevice, buildEmotionMessage = defaultEmotionMessage, hardwareCtrl, stage,
-  holdMs = 5600, logger = console, pose, spokenLine, onStart, onCancel,
+  holdMs = 5600, logger = console, pose, spokenLine, onStart, onCancel, onRestore, shouldStart,
 }) {
   const connected = () => device?.conn?.readyState === 'open';
   if (signal?.aborted || !connected()) return true;
@@ -157,7 +157,10 @@ export async function executeEmotionPerformance({
       if (getActivePose(device) !== state) return;
       const restore = connected() && ownsAudioEpoch();
       cancel();
-      if (restore) device.conn.sendJson(buildEmotionMessage(device.listening ? 'curious' : 'neutral'));
+      if (restore) {
+        if (onRestore) onRestore();
+        else device.conn.sendJson(buildEmotionMessage(device.listening ? 'curious' : 'neutral'));
+      }
     }, holdMs);
     restoreTimer.unref?.();
   }
@@ -165,7 +168,8 @@ export async function executeEmotionPerformance({
   signal?.addEventListener('abort', cancel, { once: true });
 
   try {
-    await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true });
+    const result = await speakToDevice(device, spokenLine, { emotion, signal: playback.signal, preserveEmotion: true, shouldStart });
+    if (result?.skipped) { cancel(); return true; }
   } catch (err) {
     if (!playback.signal.aborted) logger.warn?.(`[stackchan-gateway] emotion cue failed (${device.id}): ${err?.message || err}`);
   }

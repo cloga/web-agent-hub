@@ -23,6 +23,7 @@ export function createGatewayHomeworkIntegration({
   resolveTargetSession,
   unbindWerewolf,
   schedulePostTurn,
+  isGameCompanionActive = () => false,
   logger = console,
 } = {}) {
   const postureDetector = options.postureDetector || createOnnxPostureDetector({
@@ -168,6 +169,7 @@ export function createGatewayHomeworkIntegration({
   const getState = () => ({ ...controller.getState(), captureDiagnostic });
 
   async function startHomework(opts = {}) {
+    if (isGameCompanionActive()) return { ok: false, error: '请先退出陪玩，再开启陪写作业。' };
     if (typeof unbindWerewolf === 'function') unbindWerewolf();
     if (!focusHandle && audioFocus && AUDIO_CHANNELS) {
       focusHandle = audioFocus.acquire(AUDIO_CHANNELS.CONTENT, {

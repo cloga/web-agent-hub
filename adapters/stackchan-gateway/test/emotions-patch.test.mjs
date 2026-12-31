@@ -258,6 +258,24 @@ test('native photo geometry and decorator ownership are present for all advertis
   assert.match(source, /lv_obj_delete\(custom_overlay_\)/);
 });
 
+test('game companion adds corner-only controller and wolf art and reuses the glasses and cleanup', () => {
+  const { source } = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC);
+  assert.match(source, /"game_companion_idle", GameCompanionPose::Idle/);
+  assert.match(source, /"game_wolf_clap", GameCompanionPose::WolfClap/);
+  assert.match(source, /"game_sunglasses_mock", GameCompanionPose::SunglassesMock/);
+  assert.match(source, /LV_ALIGN_BOTTOM_RIGHT/);
+  assert.match(source, /DrawGamepad\(corner\)/);
+  assert.match(source, /DrawClappingWolf\(corner\)/);
+  assert.match(source, /0xFF85B3/);
+  assert.match(source, /class WolfClapModifier : public Modifier[\s\S]*?lv_obj_set_x\(_leftPaw,[\s\S]*?lv_obj_set_x\(_rightPaw,[\s\S]*?LV_OBJ_FLAG_HIDDEN/);
+  assert.match(source, /class SunglassesLaughModifier : public Modifier[\s\S]*?lv_obj_set_height\(_mouth,/);
+  assert.match(source, /case PhotoPose::Sunglasses:\s*DrawSunglasses\(overlay\)/);
+  assert.match(source, /ApplyGameCompanion\(emotion\)/);
+  assert.match(source, /stackchan\.removeModifier\(game_modifier_id_\);[\s\S]*?lv_obj_delete\(custom_overlay_\);/);
+  const second = patchEmotionsDisplaySource(source);
+  assert.deepEqual(second, { source, changed: false });
+});
+
 test('feeding patch isolates six big touch cards and starts each food locally before its MCP notification', () => {
   const source = patchEmotionsDisplaySource(UPSTREAM_DISPLAY_CC).source;
   const menu = source.slice(source.indexOf('bool StackChanAvatarDisplay::ApplyMiniGame'), source.indexOf('void StackChanAvatarDisplay::SetEmotion'));
@@ -460,7 +478,7 @@ test('patchEmotionsMcpServerSource advertises native emotions capability as vali
   assert.equal(parsed.protocolVersion, '2024-11-05');
   assert.deepEqual(parsed.capabilities, { tools: {}, emotions: [
     'thinking', 'curious', 'photo_sunglasses', 'photo_heart', 'photo_wink', 'photo_peace', 'photo_puffy', 'photo_star',
-    ...MINI_GAME_EMOTIONS,
+    ...MINI_GAME_EMOTIONS, 'game_companion_idle', 'game_wolf_clap', 'game_sunglasses_mock',
   ] });
   assert.deepEqual(parsed.serverInfo, { name: 'StackChan', version: '1.0.0' });
 
