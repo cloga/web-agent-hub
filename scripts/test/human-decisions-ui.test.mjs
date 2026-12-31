@@ -226,6 +226,7 @@ function createHarness(fetchImpl, { appVisible = true } = {}) {
     badge,
     body,
     documentObj,
+    windowObj,
     dispatchedWindowEvents,
     sidebarSessionClicks,
     intervals,
@@ -2367,6 +2368,51 @@ test('HumanDecisionsUi renders clear type pills, prioritizes PR/design decisions
   assert.equal(cards[3].classList.contains('is-low-priority'), true, 'already-merged noise card must be marked low-priority');
 });
 
+test('HumanDecisionsUi renders 复制内容 button on Chief handoff cards and copies full untruncated prompt (#1430)', async () => {
+  const copied = [];
+  const h = createHarness(async (url) => {
+    if (url.startsWith('/api/decisions')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            decisions: [{
+              id: 'dec_chh_copy',
+              decisionId: 'dec_chh_copy',
+              status: 'pending',
+              category: 'chief_handoff',
+              chiefHandoffRunId: 'chh_demo_1',
+              title: '转交 Chief · 修复电视音量语音控制',
+              summary: '来源：StackChan · 需由已登录 Hub 账号批准后派发给 Chief 执行\n\n截断预览…',
+              copyText: '完整排查上下文：1. smart_home_control 需支持 volume_up/volume_down；2. button.press 校验。',
+              options: [
+                { id: 'allowed-once', label: '批准转交 Chief', style: 'primary' },
+                { id: 'rejected', label: '拒绝', style: 'danger' },
+              ],
+            }],
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.windowObj.navigator = { clipboard: { writeText: async (txt) => { copied.push(txt); } } };
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const copyBtn = backdrop.findAll((n) => n.getAttribute('data-action') === 'copy-decision')[0];
+  assert.ok(copyBtn, '复制内容 button must render on Chief handoff card');
+  assert.equal(copyBtn.textContent, '复制内容');
+  copyBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(copied, ['完整排查上下文：1. smart_home_control 需支持 volume_up/volume_down；2. button.press 校验。']);
+  assert.equal(h.api.getState().feedback?.type, 'success');
+  assert.match(h.api.getState().feedback?.text || '', /已复制内容/);
+  assert.equal(h.api.getState().pendingCount, 1, 'copying must not dismiss or mutate the pending decision');
+});
+
 test('executeBulkCleanup surfaces localized warning on 409 DECISION_NOT_REQUIRED and concrete error reasons on 409 STALE/504 timeout (#1413)', async () => {
   const h = createHarness(async () => ({ ok: true, status: 200, async json() { return { ok: true, decisions: [] }; } }));
   const staleIso = new Date(Date.now() - 48 * 3600_000).toISOString();
@@ -2425,4 +2471,3 @@ test('executeBulkCleanup surfaces localized warning on 409 DECISION_NOT_REQUIRED
   assert.equal(fb3[0]?.type, 'error');
   assert.match(fb3[0]?.text || '', /状态刚发生变化/);
 });
-
