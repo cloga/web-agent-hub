@@ -31,16 +31,22 @@ function validateLoopbackProxyUrl(rawUrl) {
   return parsed && parsed.port !== '0' ? rawUrl : '';
 }
 
-function getNetworkArgs(target, validatedProxy) {
+function getNetworkArgs(target, validatedProxy, bilibiliCookiesFile = '') {
   const text = String(target);
   const hostname = isDirectHttpUrl(text) ? URL.parse(text)?.hostname.replace(/\.$/, '') : '';
   if (/^bilisearch1:/i.test(text) || /(?:^|\.)(?:bilibili\.com|b23\.tv)$/i.test(hostname || '')) {
-    return ['--user-agent', BILIBILI_USER_AGENT, '--add-headers', 'Referer:https://www.bilibili.com/'];
+    return [
+      '--user-agent',
+      BILIBILI_USER_AGENT,
+      '--add-headers',
+      'Referer:https://www.bilibili.com/',
+      ...(bilibiliCookiesFile ? ['--cookies', bilibiliCookiesFile] : []),
+    ];
   }
   return validatedProxy ? ['--proxy', validatedProxy] : [];
 }
 
-export function buildYtdlpArgs(target, validatedProxy = '') {
+export function buildYtdlpArgs(target, validatedProxy = '', { bilibiliCookiesFile = '' } = {}) {
   return [
     '--no-playlist',
     '--no-warnings',
@@ -51,13 +57,13 @@ export function buildYtdlpArgs(target, validatedProxy = '') {
     '%(title)s\t%(uploader)s\t%(url)s',
     '--socket-timeout',
     '10',
-    ...getNetworkArgs(target, validatedProxy),
+    ...getNetworkArgs(target, validatedProxy, bilibiliCookiesFile),
     '--',
     String(target),
   ];
 }
 
-export function buildYtdlpVideoArgs(target, validatedProxy = '') {
+export function buildYtdlpVideoArgs(target, validatedProxy = '', { bilibiliCookiesFile = '' } = {}) {
   return [
     '--no-playlist',
     '--no-warnings',
@@ -68,7 +74,7 @@ export function buildYtdlpVideoArgs(target, validatedProxy = '') {
     '%(title)s\t%(uploader)s\t%(webpage_url)s\t%(url)s',
     '--socket-timeout',
     '10',
-    ...getNetworkArgs(target, validatedProxy),
+    ...getNetworkArgs(target, validatedProxy, bilibiliCookiesFile),
     '--',
     String(target),
   ];
@@ -146,6 +152,8 @@ export function createYtdlpMediaClient({
   bin = process.env.STACKCHAN_YTDLP_BIN || DEFAULT_YTDLP_BIN,
   enabled = process.env.STACKCHAN_YTDLP_ENABLED,
   proxyUrl = process.env.STACKCHAN_YTDLP_PROXY,
+  bilibiliCookiesFile = '',
+  getBilibiliCookiesFile = null,
   timeoutMs = DEFAULT_YTDLP_TIMEOUT_MS,
   maxBuffer = DEFAULT_YTDLP_MAX_BUFFER,
   urlTtlMs = DEFAULT_YTDLP_URL_TTL_MS,
@@ -163,6 +171,11 @@ export function createYtdlpMediaClient({
   let cachedAvailable = isClientEnabled ? null : false;
 
   const isEnabled = () => isClientEnabled;
+  const resolveBilibiliCookiesFile = () => {
+    const raw = typeof getBilibiliCookiesFile === 'function' ? getBilibiliCookiesFile() : bilibiliCookiesFile;
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    return clean && !/[\0\r\n]/.test(clean) ? clean : '';
+  };
 
   async function isAvailable({ force = false } = {}) {
     if (!isClientEnabled) {
@@ -184,11 +197,12 @@ export function createYtdlpMediaClient({
       enabled: isClientEnabled,
       available: cachedAvailable,
       bin: resolvedBin,
+      bilibiliLoggedIn: Boolean(resolveBilibiliCookiesFile()),
     };
   }
 
   async function resolveTarget(target, fallbackTitle = '') {
-    const args = buildYtdlpArgs(target, validatedProxy);
+    const args = buildYtdlpArgs(target, validatedProxy, { bilibiliCookiesFile: resolveBilibiliCookiesFile() });
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
       windowsHide: true,
@@ -274,7 +288,7 @@ export function createYtdlpMediaClient({
   }
 
   async function resolveVideoTarget(target, fallbackTitle = '', resolvedSource = 'ytdlp') {
-    const args = buildYtdlpVideoArgs(target, validatedProxy);
+    const args = buildYtdlpVideoArgs(target, validatedProxy, { bilibiliCookiesFile: resolveBilibiliCookiesFile() });
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
       windowsHide: true,

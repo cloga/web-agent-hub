@@ -188,7 +188,7 @@ export function createStackChanGateway(options = {}) {
     hardwareCtrl, healthSampler, cameraStream, silentCamera, speakerGaze, doaTelemetry, doaControl,
     getVolume, setVolume, moveHead, setLed, emoteMove,
     werewolf, bindWerewolf, unbindWerewolf, clearWerewolfUi, clearStaleWerewolfUi,
-    homework, musicPlayer, neteaseMusic, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
+    homework, musicPlayer, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, tvVideoRouter, visionWatch, stageShow, stageControl, stageFacade, relayHandoff, handleWsConnection,
   } = deviceSession;
   const { requestDeviceReboot, controlDeviceReboot } = createDeviceRebootController({
     devices, getPreservedDevices: options.getPreservedDevices, hardwareCtrl, deviceHealth, speakToDevice, logger,
@@ -320,6 +320,7 @@ export function createStackChanGateway(options = {}) {
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),
       musicAssistant: musicAssistant.getStatus(),
+      bilibili: bilibiliAuth.getAuthStatus(),
       ytdlp: ytdlpMedia.getStatus(),
       cachedFirmware: (() => {
         const c = typeof getCachedFirmware === 'function' ? getCachedFirmware() : null;
@@ -468,6 +469,11 @@ export function createStackChanGateway(options = {}) {
     neteaseQrStart: neteaseMusic.startQrLogin,
     neteaseQrCheck: (args = {}) => neteaseMusic.checkQrLogin(args.key),
     neteaseLogout: neteaseMusic.logout,
+    bilibiliStatus: () => ({ ok: true, auth: bilibiliAuth.getAuthStatus() }),
+    bilibiliQrStart: bilibiliAuth.startQrLogin,
+    bilibiliQrCheck: (args = {}) => bilibiliAuth.checkQrLogin(args.key),
+    bilibiliCookieSet: (args = {}) => bilibiliAuth.importCookies(args.cookieText),
+    bilibiliLogout: bilibiliAuth.logout,
     doaStatus: doaControl.handleGet, doaControl: doaControl.handlePost, flushDoaTelemetry: doaTelemetry.flush,
     address: () => httpServer.address(), handleHttpRequest, httpServer,
   };
