@@ -4,6 +4,7 @@ const { app } = require('@azure/functions');
 const { authenticateHostRequestAsync, findMemberById } = require('../lib/auth');
 const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
 const { consumeSourceCallback } = require('../lib/callbackReceipts');
 const {
@@ -219,8 +220,17 @@ async function handleChiefHandoffReadback(request) {
 
   if (replyMsg) {
     const rawContent = String(replyMsg.content || '');
-    const replyTruncated = rawContent.length > MAX_REPLY_CHARS;
-    const reply = replyTruncated ? rawContent.slice(0, MAX_REPLY_CHARS) : rawContent;
+    const spilled = await spillA2aTextPayload(store, {
+      scopeSessionId: sourceSessionId,
+      text: rawContent,
+      inlineMaxChars: MAX_REPLY_CHARS,
+      inlineMaxBytes: MAX_REPLY_CHARS * 4,
+      kind: 'a2a_chief_handoff',
+      filename: `${turnId}.txt`,
+      createdBy: chiefSession.sessionId,
+    });
+    const replyTruncated = spilled.truncated;
+    const reply = spilled.text;
     const msgStatus = String(replyMsg.status || '').toLowerCase();
     const status = msgStatus === 'cancelled'
       ? 'cancelled'
@@ -244,6 +254,7 @@ async function handleChiefHandoffReadback(request) {
         summary: receipt.summary,
         reply,
         replyTruncated,
+        ...buildA2aPayloadMeta(spilled),
         messageId: replyMsg.messageId || null,
         createdAt: receipt.createdAt || null,
         completedAt: replyMsg.createdAt || null,

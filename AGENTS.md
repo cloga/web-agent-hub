@@ -31,6 +31,13 @@ Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent be
 2. **Audit runner-specific seams on both sides**: Whenever a feature touches runner execution, session history/tree sync, model discovery, approvals, interactive questions, or attachments, explicitly check and update both `adapters/dsh-plugin/src/index.mjs` and `adapters/copilot-worker/src/runner.mjs` / `index.mjs` (and run both `npm run test:dsh` and `npm run test:copilot`).
 3. **Document intentional gaps explicitly**: If an upstream runtime genuinely lacks a seam on one side (e.g., an event not exposed by one SDK), record the exact limitation and fallback rather than silently omitting that adapter.
 
+## A2A Large Payload Protocol (Zero Silent Truncation — Mandatory)
+
+Follow `docs/architecture/a2a-payload-protocol.md` (`a2a-payload-v1`) on every Agent-to-Agent, Host-to-Host, and Chief-to-Host result-return path:
+
+- Every new or modified A2A result-return path MUST spill over-threshold payloads into `a2a_`-prefixed Blob artifacts via `api/src/lib/a2aPayload.js` and return explicit `{ truncated, totalChars, totalBytes, payloadRef }` metadata; never silently `.slice()` answers.
+- Receivers read spilled payloads via the shared `read_a2a_payload` tool in `adapters/shared/bridge/a2a-payload.mjs` (inherited by both `copilot-worker` and `dsh-plugin`).
+
 ## Host changes — version and build gates
 
 Cloud `web/**` and `api/**` changes auto-deploy via `.github/workflows/deploy-swa.yml` when merged to `main`, but local host adapters (`adapters/dsh-plugin/**` and `adapters/copilot-worker/**`) run on user machines and require explicit rollout hygiene:

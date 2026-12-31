@@ -10,6 +10,7 @@ import { loadHumanApprovalPolicy } from './agent-risk-tier.mjs';
 import { verifyCapabilityArchitectureGuardrails } from './lib/capability-guardrails.mjs';
 import { verifyServerFrameDelivery } from './lib/server-frame-delivery.mjs';
 import { verifyDocPathReferences } from './lib/doc-path-guardrails.mjs';
+import { verifyA2aPayloadProtocol } from './lib/verify-a2a-payload-protocol.mjs';
 import { readWebAssetReferences, stampWebAssetHashes } from './configure-swa-deployment.mjs';
 
 export { verifyDocPathReferences };
@@ -624,6 +625,8 @@ export async function verifyRepoGuardrails({ repoRoot = ROOT, baseRef, expectedR
   log(`[verify-repo-guardrails] OK: doc path references (${docs.checkedPaths} paths across ${docs.checkedDocs} docs).`);
   const frames = verifyServerFrameDelivery(repoRoot);
   log(`[verify-repo-guardrails] OK: server-frame routing (${frames.files} API files; ${frames.types.join(', ')}).`);
+  const a2a = verifyA2aPayloadProtocol(repoRoot);
+  log(`[verify-repo-guardrails] OK: A2A large payload protocol (${a2a.coreFiles} core files, ${a2a.endpoints} endpoints, ${a2a.registrations} adapter registrations).`);
   const runtimeFiles = verifyReleaseIncludes(repoRoot);
   log(`[verify-repo-guardrails] OK: ${runtimeFiles.length} runtime .mjs files registered in INCLUDE_FILES.`);
   const versions = verifyAdapterVersions(repoRoot);

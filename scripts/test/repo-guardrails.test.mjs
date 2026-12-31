@@ -549,12 +549,13 @@ nodeTest('normal repository passes dependency, version, actual release build, ca
   assert.equal(result.release.version, result.versions['copilot-cli']);
   const root = verifyPublicRootCommit();
   assert.deepEqual(result.publicRoot, root);
-  assert.equal(output.length, 12);
+  assert.equal(output.length, 13);
   assert.ok(output.some((line) => line.includes('scheduled patrol opt-in guard')));
   assert.ok(output.some((line) => line.includes('capability architecture guardrails')));
   assert.ok(output.some((line) => line.includes('source file line ratchet')));
   assert.ok(output.some((line) => line.includes('doc path references')));
   assert.ok(output.some((line) => line.includes('server-frame routing')));
+  assert.ok(output.some((line) => line.includes('A2A large payload protocol')));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: public root commit ')
     && line.includes(root.mode === 'verified' ? PUBLIC_ROOT_COMMIT : root.reason)));
   assert.ok(output.some((line) => line.startsWith('[verify-repo-guardrails] OK: adapter version floor verified against ')));

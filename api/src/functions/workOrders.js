@@ -809,6 +809,7 @@ async function settleWorkOrderExecutionReceipt({ store, session, sessionId, host
         completedAt: nowIso,
         effectiveModel: receipt.effectiveModel ? String(receipt.effectiveModel).slice(0, 80) : (node.effectiveModel || ''),
         resultPreview: executionFailed ? '' : resultText.trim().slice(0, 2400),
+        ...(!executionFailed && resultText.trim().length > 2400 ? { resultTruncated: true, resultTotalChars: resultText.trim().length } : {}),
         receiptMessageId: executionFailed ? '' : (message.messageId || ''),
         resultArtifact: resultArtifact || null,
         error: resolvedNodeError,

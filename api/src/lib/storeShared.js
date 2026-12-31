@@ -593,10 +593,9 @@ function serializeSuperMasterRunEntity(record) {
     const trim = (r) => ({
       ...r,
       ...(typeof r.answer === 'string' ? { answer: prefix(r.answer, answerLimit) } : {}),
+      ...(typeof r.answer === 'string' && r.answer.length > answerLimit ? { truncated: true, totalChars: Number(r.totalChars) || r.answer.length, totalBytes: Number(r.totalBytes) || Buffer.byteLength(r.answer, 'utf8') } : {}),
       ...(typeof r.error === 'string' ? { error: prefix(r.error, errorLimit) } : {}),
-      ...(Array.isArray(r.sources) ? {
-        sources: sourceLimit ? r.sources.map((s) => prefix(s, sourceLimit)).filter(Boolean) : [],
-      } : {}),
+      ...(Array.isArray(r.sources) ? { sources: sourceLimit ? r.sources.map((s) => prefix(s, sourceLimit)).filter(Boolean) : [] } : {}),
     });
     if (!Array.isArray(record.results)) break;
     record.results = record.results.map((r) => r.pendingReply?.receipt

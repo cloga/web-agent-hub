@@ -102,6 +102,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'stop_task',
   'verify_task',
   'read_session_reference',
+  'read_a2a_payload',
   'read_memory_entries',
   'get_host_telemetry',
   'list_devices',
