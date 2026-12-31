@@ -29,15 +29,18 @@ const {
 } = require('./humanDecisionEvidence');
 const {
   canAccessWorkOrder,
-  canMemberAccessSessionRecord,
   humanLedgerContainsOrder,
-  isVisibleWorkOrderOwner,
-  resolveHumanWorkOrderLedger,
   workOrderTargetIds,
 } = require('./workOrderVisibility');
+const {
+  buildScopeDigest,
+  computeCacheExpiryMs,
+  hydrateMissingPromptPreviews,
+  loadLedgerWorkOrderSnapshot,
+  resolveLedgerOwners,
+  writeCachedDerived,
+} = require('./humanDecisionLedgerSource');
 
-const LEDGER_LOAD_ATTEMPTS = 3;
-const LEDGER_FALLBACK_BATCH_SIZE = 8;
 const LEDGER_FALLBACK_TIMEOUT_MS = 20_000;
 const INTERNAL_SESSION_ROLES = new Set([VERIFIER_ROLE, LEAD_TRIAGE_ROLE, ROUTED_FOLLOWUP_ROLE]);
 const NON_L3_POLICY_BOUNDARIES = new Set(['cost_or_cloud_resource', 'product_or_safety_policy']);
@@ -592,55 +595,6 @@ function projectSessionPendingDecision(session, nowIso, member = null) {
   };
 }
 
-async function resolveLedgerOwners(store, member, allSessions, nodeMap) {
-  const hasProjectStore = typeof store.getProject === 'function';
-  const resolved = await Promise.all(allSessions.map(async (s) => {
-    if (!s || s.hidden || INTERNAL_SESSION_ROLES.has(s.sessionRole)) return null;
-    if (s.sessionRole === PROJECT_COORDINATOR_ROLE) {
-      if (hasProjectStore) return resolveHumanWorkOrderLedger(store, member, s, nodeMap);
-      return canMemberAccessSessionRecord(member, s, nodeMap)
-        ? { session: s, project: null, mockProject: true }
-        : null;
-    }
-    return isVisibleWorkOrderOwner(member, s, nodeMap) ? { session: s, project: null } : null;
-  }));
-  return resolved.filter(Boolean);
-}
-
-async function loadLedgerWorkOrderLists(store, owners, signal) {
-  if (!owners.length) return [];
-  if (typeof store.getWorkOrderLedgerSources === 'function') {
-    const roomIds = owners.map(({ session }) => session.sessionId);
-    for (let attempt = 0; attempt < LEDGER_LOAD_ATTEMPTS; attempt += 1) {
-      try {
-        const source = await store.getWorkOrderLedgerSources(roomIds);
-        const lists = await source?.load?.();
-        if (Array.isArray(lists) && lists.length === owners.length) return lists;
-      } catch {
-        break;
-      }
-    }
-  }
-  if (typeof store.listWorkOrders !== 'function') return null;
-  const out = [];
-  try {
-    for (let i = 0; i < owners.length; i += LEDGER_FALLBACK_BATCH_SIZE) {
-      const batch = owners.slice(i, i + LEDGER_FALLBACK_BATCH_SIZE);
-      const lists = await Promise.all(batch.map(({ session }) => (
-        store.listWorkOrders(session.sessionId, 200, {
-          includeAll: true,
-          projection: 'summary',
-          ...(signal ? { abortSignal: signal } : {}),
-        })
-      )));
-      out.push(...lists);
-    }
-    return out;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Aggregate live pending decisions from accessible WorkOrders and Sessions so the
  * global Decision Inbox reflects real actionable items beyond standalone request_human_decision calls.
@@ -682,32 +636,44 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
   }
 
   if (typeof store.listWorkOrders === 'function' || typeof store.getWorkOrderLedgerSources === 'function') {
-    const allLedgerOwners = await resolveLedgerOwners(store, member, allSessions, nodeMap);
-    const lists = await loadLedgerWorkOrderLists(store, allLedgerOwners, signal);
-    if (Array.isArray(lists) && lists.length === allLedgerOwners.length) {
-      const hasLiveSuperMaster = ownAccessible.some((s) => s.isSuperMaster && isWritableCoordinatorSession(s));
-      const liveProjectIds = new Set(
-        ownAccessible
-          .filter((s) => s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && isWritableCoordinatorSession(s))
-          .map((s) => s.projectId),
-      );
-      const isReadableRolledOverPhase = (s) => Boolean(
-        s.archivedAt
-        && (s.nextSessionId || s.rolloverTargetId)
-        && ((s.isSuperMaster && hasLiveSuperMaster)
-          || (s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && liveProjectIds.has(s.projectId))),
-      );
-      const surfaceableSessionIds = new Set(
-        allLedgerOwners
-          .map(({ session }) => session)
-          .filter((s) => (
-            isOwnSession(s)
-            && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
-            && (!s.archivedAt || isReadableRolledOverPhase(s))
-          ))
-          .map((s) => s.sessionId),
-      );
+    let allLedgerOwners = null;
+    try {
+      allLedgerOwners = await resolveLedgerOwners(store, member, allSessions, nodeMap, INTERNAL_SESSION_ROLES, signal);
+    } catch {
+      allLedgerOwners = null;
+    }
+    if (!Array.isArray(allLedgerOwners) || allLedgerOwners.length === 0) return derived;
 
+    const hasLiveSuperMaster = ownAccessible.some((s) => s.isSuperMaster && isWritableCoordinatorSession(s));
+    const liveProjectIds = new Set(
+      ownAccessible
+        .filter((s) => s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && isWritableCoordinatorSession(s))
+        .map((s) => s.projectId),
+    );
+    const isReadableRolledOverPhase = (s) => Boolean(
+      s.archivedAt
+      && (s.nextSessionId || s.rolloverTargetId)
+      && ((s.isSuperMaster && hasLiveSuperMaster)
+        || (s.sessionRole === PROJECT_COORDINATOR_ROLE && s.projectId && liveProjectIds.has(s.projectId))),
+    );
+    const surfaceableSessionIds = new Set(
+      allLedgerOwners
+        .map(({ session }) => session)
+        .filter((s) => (
+          isOwnSession(s)
+          && canMemberAccessSession(member, s, nodeMap.get(s.hostId) || null, nodeMap)
+          && (!s.archivedAt || isReadableRolledOverPhase(s))
+        ))
+        .map((s) => s.sessionId),
+    );
+    const scopeDigest = buildScopeDigest({ member, nodeMap, owners: allLedgerOwners, surfaceableSessionIds, ownAccessible });
+    const snapshot = await loadLedgerWorkOrderSnapshot(store, allLedgerOwners, { cacheKey: scopeDigest, nowMs: now, signal });
+    if (snapshot.hit) {
+      derived.push(...snapshot.items);
+      return derived;
+    }
+    const { lists, revisionKey } = snapshot;
+    if (Array.isArray(lists) && lists.length === allLedgerOwners.length) {
       const visibleRecords = [];
       const seenKeys = new Set();
       for (let i = 0; i < allLedgerOwners.length; i += 1) {
@@ -724,17 +690,37 @@ async function collectDerivedPendingDecisions(store, member, { now = Date.now(),
         }
       }
 
+      const woDerived = [];
       if (visibleRecords.length > 0) {
         const projected = createWorkOrderInboxProjector(
           visibleRecords.map((entry) => entry.order),
           { includeBrief: false },
         ).projectAll(now);
         const mergedByIssue = buildMergedIssueIndex(projected, extractPrMeta);
+        const surfacedEntries = [];
         for (let i = 0; i < visibleRecords.length; i += 1) {
           if (!surfaceableSessionIds.has(visibleRecords[i].parent.sessionId)) continue;
-          derived.push(...projectWorkOrderDecisions(projected[i], visibleRecords[i].parent, nowIso, ownAccessible, mergedByIssue));
+          const order = projected[i];
+          if (isInactiveWorkOrder(order)) continue;
+          const pendingApproval = hasPendingWorkOrderApproval(order);
+          if (!pendingApproval && order.triageState === 'needs_lead_triage') continue;
+          const hasPendingEmbedded = Array.isArray(order.humanDecisions)
+            && order.humanDecisions.some((d) => d && d.status === 'pending');
+          const needsDecision = hasPendingEmbedded || (!hasLiveWork(order)
+            && (pendingApproval || classifyWorkOrder(order) === 'needs_decision' || isResolvableAttentionOrder(order, order)));
+          if (needsDecision) surfacedEntries.push({ order, parent: visibleRecords[i].parent });
         }
+        await hydrateMissingPromptPreviews(store, surfacedEntries, signal);
+        for (const entry of surfacedEntries) {
+          woDerived.push(...projectWorkOrderDecisions(entry.order, entry.parent, nowIso, ownAccessible, mergedByIssue));
+        }
+        if (revisionKey) {
+          writeCachedDerived(store, scopeDigest, revisionKey, woDerived, computeCacheExpiryMs(projected, now), now);
+        }
+      } else if (revisionKey) {
+        writeCachedDerived(store, scopeDigest, revisionKey, woDerived, now + 15_000, now);
       }
+      derived.push(...woDerived);
     }
   }
 

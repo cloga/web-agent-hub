@@ -3221,6 +3221,188 @@ test('Aggregator matches contextualInboxOrder across >30 containers, archived ro
   }, openProj), null);
 });
 
+test('Aggregator handles INVALID_PROJECT & transient getProject errors safely, deduplicates project reads, preserves promptPreview through Azure WorkOrderLedgerIndex & legacy checkpoints, caches 30s polls, and honors abortSignal (#1377)', async () => {
+  const { gzipSync } = require('node:zlib');
+  const { collectDerivedPendingDecisions } = require('../src/lib/humanDecisionAggregator');
+  const { WORK_ORDER_INBOX_PR_IDENTITY_VERSION } = require('../src/lib/storeShared');
+  const { indexedTable } = require('./helpers/indexed-table');
+
+  const createAzureLedgerTestStore = () => {
+    const metrics = { checkpointDownloads: 0, workOrderDownloads: 0 };
+    const blobs = new Map();
+    const backing = {
+      hostsTable: indexedTable({ emptyPage: true }).table,
+      sessionsTable: indexedTable({ emptyPage: true }).table,
+      messagesTable: indexedTable({ emptyPage: true }).table,
+      authTable: indexedTable({ emptyPage: true }).table,
+      blobContainer: {
+        async createIfNotExists() {},
+        getBlockBlobClient(blobKey) {
+          return {
+            async uploadData(buf) { blobs.set(blobKey, Buffer.from(buf)); return { etag: '1' }; },
+            async downloadToBuffer() {
+              if (blobKey.startsWith('ledger-checkpoints/')) metrics.checkpointDownloads += 1;
+              if (blobKey.startsWith('work-orders/')) metrics.workOrderDownloads += 1;
+              const data = blobs.get(blobKey);
+              if (!data) throw Object.assign(new Error('Blob missing'), { statusCode: 404 });
+              return data;
+            },
+            async deleteIfExists() { blobs.delete(blobKey); },
+          };
+        },
+      },
+    };
+    const store = Object.assign(Object.create(AzureStorageStore.prototype), backing, {
+      _initialized: true,
+      _ledgerRevision: 0,
+    });
+    return { store, blobs, metrics };
+  };
+
+  const owner = { memberId: 'owner', role: 'owner', allowedHosts: ['*'] };
+  const now = Date.parse('2026-12-31T06:30:00.000Z');
+  const freshIso = new Date(now - 60_000).toISOString();
+
+  // 1. Corrupted project_coordinator session (INVALID_PROJECT) + multi-phase getProject deduplication + transient getProject failure fail-closed
+  {
+    const store = new MemoryStore();
+    await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
+    await store.createSession({ sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief' });
+    await store.createSession({ sessionId: 's_chat_appr', memberId: 'owner', hostId: 'host-a', kind: 'direct', title: 'Direct Approval' });
+    await store.updateSession('s_chat_appr', { pendingApproval: true });
+    await store.createSession({ sessionId: 's_proj_bad', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: '', title: 'Corrupt Project' });
+    await store.createSession({ sessionId: 's_proj_p1', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: 'proj_same', title: 'Proj P1' });
+    await store.createSession({ sessionId: 's_proj_p2', memberId: 'owner', hostId: 'host-a', kind: 'direct', sessionRole: 'project_coordinator', projectId: 'proj_same', title: 'Proj P2' });
+    await store.createWorkOrder('s_chief', {
+      workOrderId: 'wo_ok_chief',
+      title: 'Valid Chief order',
+      status: 'blocked',
+      escalationTier: 'needs_human_decision',
+      escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要认证' },
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'blocked' } },
+      createdAt: freshIso,
+      updatedAt: freshIso,
+    });
+
+    let getProjectCalls = 0;
+    const origGetProject = store.getProject.bind(store);
+    store.getProject = async (mid, pid) => {
+      getProjectCalls += 1;
+      return origGetProject(mid, pid);
+    };
+    const res1 = await collectDerivedPendingDecisions(store, owner, { now });
+    assert.ok(res1.some((d) => d.workOrderId === 'wo_ok_chief'), 'corrupted INVALID_PROJECT session must not crash GET /api/decisions');
+    assert.ok(res1.some((d) => d.id === 'sess_att_s_chat_appr'));
+    assert.equal(getProjectCalls, 2, 'getProject must deduplicate across multiple phases of proj_same (1 for "", 1 for proj_same)');
+
+    // Transient storage error in getProject must fail closed for work orders while still returning session pending items (never throw)
+    store.getProject = async () => { throw new Error('Simulated Azure Table outage'); };
+    const res2 = await collectDerivedPendingDecisions(store, owner, { now: now + 120_000 });
+    assert.deepEqual(res2.map((d) => d.id), ['sess_att_s_chat_appr']);
+  }
+
+  // 2. AzureStorageStore + WorkOrderLedgerIndex: inline prompt -> promptPreview preserved, legacy checkpoint hydrated, 40-room 30s poll cache + 256-room LRU
+  {
+    const { store, blobs, metrics } = createAzureLedgerTestStore();
+    await store.saveAgentNode({ agentId: 'host-a', allowedMembers: ['owner'] });
+    await store.createSession({ sessionId: 's_chief_live', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief Live' });
+    for (let i = 1; i <= 39; i += 1) {
+      const sid = `s_room_${String(i).padStart(2, '0')}`;
+      await store.createSession({ sessionId: sid, memberId: 'owner', hostId: 'host-a', kind: 'room', participants: ['host-a'], title: `Room ${i}` });
+      await store.createWorkOrder(sid, {
+        workOrderId: `wo_room_${i}`,
+        title: `Completed room order ${i}`,
+        status: 'completed',
+        verificationStatus: 'verified',
+        targetHostIds: ['host-a'],
+        nodes: { 'host-a': { hostId: 'host-a', status: 'completed' } },
+        createdAt: freshIso,
+        updatedAt: freshIso,
+      });
+    }
+    const inlineWo = await store.createWorkOrder('s_chief_live', {
+      workOrderId: 'wo_inline_prompt',
+      title: 'StackChan 屏幕信号角标',
+      prompt: '为 StackChan 设备屏幕实现低侵入 Wi-Fi 信号强度角标显示。',
+      status: 'blocked',
+      escalationTier: 'needs_human_decision',
+      escalationMeta: { blockerCategory: 'interactive_auth', whyNotSelfHealable: '需要登录 GitHub OAuth' },
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'blocked' } },
+      createdAt: freshIso,
+      updatedAt: freshIso,
+    });
+
+    // Poll #1: builds checkpoints across all 40 rooms and preserves promptPreview from inline prompt
+    const poll1 = await collectDerivedPendingDecisions(store, owner, { now });
+    assert.equal(poll1.length, 1);
+    assert.equal(poll1[0].workOrderId, 'wo_inline_prompt');
+    assert.match(poll1[0].summary, /Wi-Fi 信号强度角标显示/, 'WorkOrderLedgerIndex must preserve promptPreview for inline Azure Table orders');
+
+    // Poll #2 (+30s, unchanged revision): hits WeakMap revision cache -> 0 checkpoint Blob downloads
+    const ckptBeforePoll2 = metrics.checkpointDownloads;
+    const poll2 = await collectDerivedPendingDecisions(store, owner, { now: now + 30_000 });
+    assert.equal(poll2.length, 1);
+    assert.equal(metrics.checkpointDownloads - ckptBeforePoll2, 0, 'unchanged 30s poll must hit revision cache with 0 Blob downloads');
+
+    // Mutate 1 room out of 40 -> revision changes, MAX_ROOM_ENTRIES=256 serves the 39 unchanged rooms from LRU with 0 Blob downloads
+    const ckptBeforeWrite = metrics.checkpointDownloads;
+    await store.createWorkOrder('s_room_01', {
+      workOrderId: 'wo_room_01_extra',
+      title: 'Extra completed order',
+      status: 'completed',
+      verificationStatus: 'verified',
+      targetHostIds: ['host-a'],
+      nodes: { 'host-a': { hostId: 'host-a', status: 'completed' } },
+      createdAt: new Date(now + 35_000).toISOString(),
+      updatedAt: new Date(now + 35_000).toISOString(),
+    });
+    const poll3 = await collectDerivedPendingDecisions(store, owner, { now: now + 40_000 });
+    assert.equal(poll3.length, 1);
+    assert.equal(metrics.checkpointDownloads - ckptBeforeWrite, 0, '40 rooms fit in 256-entry LRU without re-downloading Blob checkpoints');
+
+    // Legacy checkpoint blob written BEFORE this PR (missing prompt & promptPreview) still hydrates promptPreview for surfaced cards
+    const src = await store.getWorkOrderLedgerSources(['s_chief_live']);
+    const [[gen, rev]] = src.revision;
+    const ckptKey = `ledger-checkpoints/v${WORK_ORDER_INBOX_PR_IDENTITY_VERSION}/s_chief_live/${gen}.json.gz`;
+    const legacyRecord = { ...inlineWo };
+    delete legacyRecord.prompt;
+    delete legacyRecord.promptPreview;
+    blobs.set(ckptKey, gzipSync(JSON.stringify({
+      generation: gen,
+      revision: rev,
+      fingerprint: store._workOrderLedgerIndex.rooms.get('s_chief_live').fingerprint.toString(16),
+      records: [['wo_inline_prompt', [rev, legacyRecord]]],
+    })));
+    store._workOrderLedgerIndex.rooms.delete('s_chief_live');
+    const pollLegacy = await collectDerivedPendingDecisions(store, owner, { now: now + 120_000 });
+    assert.equal(pollLegacy.length, 1);
+    assert.match(pollLegacy[0].summary, /Wi-Fi 信号强度角标显示/, 'legacy checkpoint without promptPreview must hydrate task overview for surfaced cards');
+  }
+
+  // 3. Stalled getWorkOrderLedgerSources honors abortSignal and fails closed cleanly
+  {
+    const stalledStore = {
+      async listSessionsForMember() {
+        return [{ sessionId: 's_chief', memberId: 'owner', hostId: 'host-a', isSuperMaster: true, title: 'Chief', updatedAt: freshIso }];
+      },
+      async listHosts() { return []; },
+      async listAgentNodes() { return [{ agentId: 'host-a', allowedMembers: ['owner'] }]; },
+      async getWorkOrderLedgerSources() {
+        return new Promise(() => {}); // intentionally hangs forever
+      },
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('timeout')), 30);
+    const t0 = Date.now();
+    const res = await collectDerivedPendingDecisions(stalledStore, owner, { now, abortSignal: ac.signal });
+    assert.deepEqual(res, []);
+    assert.ok(Date.now() - t0 < 2000, 'stalled getWorkOrderLedgerSources must fail closed promptly on abortSignal');
+  }
+});
+
+
 
 
 
