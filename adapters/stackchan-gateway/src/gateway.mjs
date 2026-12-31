@@ -15,6 +15,7 @@ import { createDeviceHealthStore, extractOtaSystemInfo } from './deviceHealth.mj
 import { createDeviceRebootController } from './deviceReboot.mjs';
 import { getVoiceCommandCatalog } from './voiceCommands.mjs';
 import { createGatewayAsrTurnHandler } from './gatewayAsrTurn.mjs';
+import { createBackgroundTurnWatcher } from './backgroundTurnWatcher.mjs';
 import { createGatewayAudioRuntime } from './gatewayAudioRuntime.mjs';
 import { createGatewayDeviceSession } from './gatewayDeviceSession.mjs';
 import { parseAllowedMacSet, checkStageRequestAuth, checkDeviceWsAuth, checkControlRequestAuth, createGatewayHttpHandler, getActiveOtaDownloads } from './httpHelpers.mjs';
@@ -253,6 +254,10 @@ export function createStackChanGateway(options = {}) {
     return result;
   }
 
+  const backgroundTurnWatcher = createBackgroundTurnWatcher({
+    hubClient, devices, speak, stage: stageFacade, sessionRouter, logger,
+  });
+
   handleListenStop = createGatewayAsrTurnHandler({
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     inactivityProbeTimeoutMs, inactivityProbeAttempts,
@@ -266,7 +271,7 @@ export function createStackChanGateway(options = {}) {
     resumeContinuationListening: uplink.resumeContinuationListening,
     schedulePostTurn: (reason) => relayHandoff.schedulePostTurn(reason),
     getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider, getSpeedPreset, setSpeedPreset, getVolume, setVolume,
-    speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert,
+    speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler, e2eTelemetry, recordGatewayE2eTurn, thinkingCue, networkAlert, backgroundTurnWatcher,
     speakerProfiles, speakerGaze, listenMode, ambientGate, turnTrace, doaTelemetry, hardwareCtrl, requestDeviceReboot, visionWatch,
     stage: stageFacade, sessionRouter, hubClient, werewolf, unbindWerewolf, homework, musicPlayer, neteaseMusic, homeAssistant,
     clearWerewolfUi, clearStaleWerewolfUi, audioFocus, visionBuffer,
@@ -403,6 +408,7 @@ export function createStackChanGateway(options = {}) {
       releaseDialogFocus(dev, 'shutdown');
     }
     wss.close({ reason: closeReason });
+    backgroundTurnWatcher.stop();
     devices.clear(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
