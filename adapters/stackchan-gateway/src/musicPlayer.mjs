@@ -1,14 +1,17 @@
 import { spawn } from 'node:child_process';
 import dns from 'node:dns';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AUDIO_CHANNELS, FOCUS_STATES } from './audioFocus.mjs';
 import { createDownlinkPacer } from './audioCodec.mjs';
 import { createDevicePacketSender } from './downlinkBuffer.mjs';
+import { feedMusicStream, requestMusicStream } from './musicStreamInput.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
 import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
 
@@ -167,7 +170,8 @@ export async function validatePublicStreamUrl(rawUrl, { lookupImpl = dns.promise
 
 export async function openValidatedPublicStream(
   initialUrl,
-  { maxRedirects = 5, lookupImpl = dns.promises.lookup, httpImpl = http, httpsImpl = https, signal = null, timeoutMs = 15000 } = {},
+  { maxRedirects = 5, lookupImpl = dns.promises.lookup, httpImpl = http, httpsImpl = https,
+    signal = null, timeoutMs = 15_000, streamIdleTimeoutMs = 30_000 } = {},
 ) {
   let currentUrl = String(initialUrl || '').trim();
   const limit = Math.max(0, Math.min(10, Math.floor(Number(maxRedirects) || 0)));
@@ -177,63 +181,24 @@ export async function openValidatedPublicStream(
     const validated = await validatePublicStreamUrl(currentUrl, { lookupImpl });
     if (!validated.ok) return { ok: false, error: validated.error };
 
-    const parsed = new URL(validated.url);
-    const pinnedAddress = validated.addresses[0];
-    const pinnedFamily = net.isIP(pinnedAddress) || 4;
-    const client = parsed.protocol === 'https:' ? httpsImpl : httpImpl;
-    const pinnedLookup = (_host, opts, cb) => {
-      const callback = typeof opts === 'function' ? opts : cb;
-      if (typeof opts === 'object' && opts !== null && opts.all) {
-        callback(null, [{ address: pinnedAddress, family: pinnedFamily }]);
-      } else {
-        callback(null, pinnedAddress, pinnedFamily);
+    const step = await requestMusicStream(validated, { httpImpl, httpsImpl, signal, timeoutMs, streamIdleTimeoutMs });
+    if (!step.ok) return step;
+    const statusCode = Number(step.stream.statusCode || 0);
+    if (REDIRECT_STATUSES.has(statusCode)) {
+      const location = step.stream.headers?.location;
+      step.stream.destroy();
+      if (!location) return { ok: false, error: `Redirect (${statusCode}) missing Location header` };
+      if (hop >= limit) return { ok: false, error: `Too many redirects (max ${limit})` };
+      try { currentUrl = new URL(String(location), validated.url).href; } catch {
+        return { ok: false, error: `Invalid redirect Location: ${location}` };
       }
-    };
-
-    const reqOpts = {
-      hostname: validated.hostname,
-      port: parsed.port || undefined,
-      path: `${parsed.pathname}${parsed.search}`,
-      method: 'GET',
-      headers: { 'User-Agent': 'web-agent-hub-music-player/1.0' },
-      lookup: pinnedLookup,
-      ...(parsed.protocol === 'https:' && net.isIP(validated.hostname) === 0 ? { servername: validated.hostname } : {}),
-      ...(signal ? { signal } : {}),
-    };
-
-    const step = await new Promise((resolve) => {
-      let settled = false;
-      const done = (result) => { if (!settled) { settled = true; resolve(result); } };
-      let req;
-      try {
-        req = client.get(reqOpts, (res) => {
-          const status = Number(res?.statusCode || 0);
-          if (REDIRECT_STATUSES.has(status)) {
-            const location = res.headers?.location;
-            try { res.resume?.(); res.destroy?.(); } catch { /* ignore */ }
-            if (!location) return done({ ok: false, error: `Redirect (${status}) missing Location header` });
-            if (hop >= limit) return done({ ok: false, error: `Too many redirects (max ${limit})` });
-            try { return done({ redirect: new URL(String(location), validated.url).href }); } catch {
-              return done({ ok: false, error: `Invalid redirect Location: ${location}` });
-            }
-          }
-          if (status < 200 || status >= 300) {
-            try { res.resume?.(); res.destroy?.(); } catch { /* ignore */ }
-            return done({ ok: false, error: `Upstream HTTP error ${status}` });
-          }
-          done({ ok: true, stream: res, req, url: validated.url, hostname: validated.hostname, address: pinnedAddress, statusCode: status });
-        });
-      } catch (err) {
-        return done({ ok: false, error: `Upstream request failed: ${err?.message || err}` });
-      }
-      if (timeoutMs > 0 && typeof req?.setTimeout === 'function') {
-        req.setTimeout(timeoutMs, () => { try { req.destroy(new Error('Upstream request timeout')); } catch { /* ignore */ } });
-      }
-      req?.on?.('error', (err) => done({ ok: false, error: `Upstream request failed: ${err?.message || err}` }));
-    });
-
-    if (step.redirect) { currentUrl = step.redirect; continue; }
-    return step;
+      continue;
+    }
+    if (statusCode < 200 || statusCode >= 300) {
+      step.stream.destroy();
+      return { ok: false, error: `Upstream HTTP error ${statusCode}` };
+    }
+    return { ...step, url: validated.url, hostname: validated.hostname, address: validated.addresses[0], statusCode };
   }
   return { ok: false, error: `Too many redirects (max ${limit})` };
 }
@@ -334,15 +299,19 @@ export function createMusicPlayer({
   pacing = true,
   prebufferFrames = 5,
   bitrate = '32k',
+  maxBufferedTrackBytes = 20 * 1024 * 1024,
+  maxStreamRetries = 2,
+  streamRetryDelaysMs = [500, 1500],
   sleepImpl = undefined,
   nowImpl = Date.now,
   onStateChange = null,
   logger = console,
 } = {}) {
   const resolvedMusicDir = String(musicDir || DEFAULT_MUSIC_DIR).trim() || DEFAULT_MUSIC_DIR;
+  const retryLimit = Math.max(0, Math.min(2, Math.trunc(maxStreamRetries)));
   let state = 'idle', playlist = [], currentIndex = -1, remotePlaylist = [], remoteIndex = -1, currentTrack = null, targetDeviceId = '', activeDeviceId = '';
   let positionMs = 0, packetsSentTotal = 0, userPaused = false, lastError = '';
-  let focusHandle = null, activeChild = null, activeUpstreamStream = null, activeAbort = null, activeRunId = 0, activeRunPromise = null;
+  let focusHandle = null, activeChild = null, activeAbort = null, activeRunId = 0, activeRunPromise = null;
 
   const notifyState = () => { if (typeof onStateChange === 'function') try { onStateChange(getStatus()); } catch { /* ignore */ } };
 
@@ -358,8 +327,6 @@ export function createMusicPlayer({
     activeRunId += 1;
     const abort = activeAbort; activeAbort = null;
     if (abort && !abort.signal.aborted) abort.abort(new Error(reason));
-    const upstream = activeUpstreamStream; activeUpstreamStream = null;
-    if (upstream) { try { upstream.destroy?.(); } catch { /* ignore */ } }
     const child = activeChild; activeChild = null;
     killChild(child);
   };
@@ -424,42 +391,48 @@ export function createMusicPlayer({
     const abortController = new AbortController();
     activeAbort = abortController;
     const { signal } = abortController;
-    const basePositionMs = positionMs;
+    const isCurrent = () => !signal.aborted && runId === activeRunId;
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
     const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
     const trackSnapshot = currentTrack;
     const isRemote = trackSnapshot.kind === 'url';
-    const args = buildFfmpegMusicArgs({
-      input: isRemote ? 'pipe:0' : trackSnapshot.input,
-      kind: isRemote ? 'pipe' : 'local',
-      seekSec: basePositionMs / 1000, sampleRate, channels, frameDurationMs, bitrate,
-    });
-    const child = spawnImpl(ffmpegBin, args, { stdio: [isRemote ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
-    activeChild = child; activeDeviceId = device.id; state = 'playing'; lastError = ''; notifyState();
-
-    const demuxer = createOggOpusDemuxer();
-    const pacer = createDownlinkPacer({ frameDurationMs, prebufferFrames, pacing, ...(sleepImpl ? { sleepImpl } : {}), nowImpl });
-    const sendPacket = createDevicePacketSender(device, { encodeFrame, opusMsgType });
-    const stderrChunks = [];
-    child.stderr?.on?.('data', (c) => { if (stderrChunks.length < 8) stderrChunks.push(c); });
-    child.stdin?.on?.('error', () => { /* ignore EPIPE when ffmpeg exits early */ });
-
-    const musicPlayToken = Symbol('music_playback');
-    activeRunPromise = (async () => {
-      let ttsStarted = false, runPackets = 0, streamError = null, disconnected = false, runUpstream = null;
-      child.on?.('error', (err) => { streamError = err; });
+    async function streamAttempt(retryCount) {
+      const basePositionMs = positionMs;
+      const args = buildFfmpegMusicArgs({
+        input: isRemote ? 'pipe:0' : trackSnapshot.input,
+        kind: isRemote ? 'pipe' : 'local',
+        seekSec: basePositionMs / 1000, sampleRate, channels, frameDurationMs, bitrate,
+      });
+      const child = spawnImpl(ffmpegBin, args, { stdio: [isRemote ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
+      const childResult = once(child, 'close', { signal }).then(([code, exitSignal]) => {
+        if (exitSignal) return new Error(`ffmpeg exited on signal ${exitSignal}`);
+        return typeof code === 'number' && code !== 0 ? new Error(`ffmpeg exited with code ${code}`) : null;
+      }, (err) => err);
+      activeChild = child;
+      if (retryCount === 0) {
+        activeDeviceId = device.id; state = 'playing'; lastError = ''; notifyState();
+      }
+      const demuxer = createOggOpusDemuxer();
+      const pacer = createDownlinkPacer({ frameDurationMs, prebufferFrames, pacing, ...(sleepImpl ? { sleepImpl } : {}), nowImpl });
+      const sendPacket = createDevicePacketSender(device, { encodeFrame, opusMsgType });
+      const stderrChunks = [];
+      child.stderr?.on?.('data', (c) => { if (stderrChunks.length < 8) stderrChunks.push(c); });
+      child.stdin?.on?.('error', () => { /* ignore EPIPE when ffmpeg exits early */ });
+      const musicPlayToken = Symbol('music_playback');
+      let ttsStarted = false, runPackets = 0, streamError = null, disconnected = false, runUpstream = null, input = null;
       try {
         if (isRemote) {
           let streamUrl = trackSnapshot.input;
-          if (trackSnapshot.source === 'netease' && trackSnapshot.songId && neteaseMusic?.resolveSongUrl && nowImpl() >= (trackSnapshot.urlExpiresAtMs || 0)) {
+          if (trackSnapshot.source === 'netease' && trackSnapshot.songId && neteaseMusic?.resolveSongUrl
+              && (retryCount > 0 || nowImpl() >= (trackSnapshot.urlExpiresAtMs || 0))) {
             const refreshed = await neteaseMusic.resolveSongUrl(trackSnapshot.songId);
-            if (signal.aborted || runId !== activeRunId) return;
+            if (!isCurrent()) return;
             if (!refreshed.ok) {
               streamError = new Error(refreshed.error || '刷新网易云播放链接失败');
             } else {
               const revalidated = await validatePublicStreamUrl(refreshed.url, { lookupImpl });
-              if (signal.aborted || runId !== activeRunId) return;
+              if (!isCurrent()) return;
               if (!revalidated.ok) {
                 streamError = new Error(revalidated.error);
               } else {
@@ -471,30 +444,24 @@ export function createMusicPlayer({
           }
           if (!streamError) {
             const opened = await openValidatedPublicStream(streamUrl, { lookupImpl, httpImpl, httpsImpl, signal });
-            if (signal.aborted || runId !== activeRunId) {
-              if (opened.ok) { try { opened.stream?.destroy?.(); } catch { /* ignore */ } }
+            if (!isCurrent()) {
+              if (opened.ok) opened.stream.destroy();
               return;
             }
             if (!opened.ok) {
               streamError = new Error(opened.error);
             } else {
               runUpstream = opened.stream;
-              activeUpstreamStream = opened.stream;
-              opened.stream.on?.('error', (err) => {
-                if (!signal.aborted && runId === activeRunId) streamError = err;
-                try { child.stdin?.end?.(); } catch { /* ignore */ }
-              });
-              child.once?.('close', () => { try { opened.stream?.destroy?.(); } catch { /* ignore */ } });
-              if (child.stdin) opened.stream.pipe(child.stdin);
+              input = feedMusicStream(opened, child.stdin, { signal, maxBufferedTrackBytes });
             }
           }
         }
         if (!streamError) {
           for await (const chunk of child.stdout) {
-            if (signal.aborted || runId !== activeRunId) break;
+            if (!isCurrent()) break;
             if (device.conn?.readyState !== 'open') { disconnected = true; break; }
             for (const pkt of demuxer.push(chunk)) {
-              if (signal.aborted || runId !== activeRunId) break;
+              if (!isCurrent()) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
               if (!ttsStarted) {
                 ttsStarted = true;
@@ -504,7 +471,7 @@ export function createMusicPlayer({
                 device.conn.sendJson(buildTtsState('sentence_start', formatMusicScreenBanner(trackSnapshot)));
               }
               await pacer.paceNext(signal);
-              if (signal.aborted || runId !== activeRunId) break;
+              if (!isCurrent()) break;
               if (device.conn?.readyState !== 'open') { disconnected = true; break; }
               sendPacket(pkt);
               runPackets += 1; packetsSentTotal += 1;
@@ -513,46 +480,72 @@ export function createMusicPlayer({
             }
             if (disconnected) break;
           }
-          if (!signal.aborted && runId === activeRunId && !disconnected && device.conn?.readyState !== 'open') {
+          if (isCurrent() && !disconnected && device.conn?.readyState !== 'open') {
             disconnected = true;
           }
-          if (!signal.aborted && runId === activeRunId && !disconnected && ttsStarted && device.conn?.readyState === 'open') {
+          if (isCurrent() && !disconnected) streamError = await childResult;
+          if (isCurrent() && !disconnected && ttsStarted && device.conn?.readyState === 'open') {
             await pacer.drain(signal);
           }
         }
       } catch (err) {
-        if (!signal.aborted && runId === activeRunId) streamError = err;
+        if (isCurrent()) streamError = err;
       } finally {
         if (activeChild === child) activeChild = null;
-        if (activeAbort === abortController) activeAbort = null;
-        if (runUpstream) {
-          if (activeUpstreamStream === runUpstream) activeUpstreamStream = null;
-          try { runUpstream.destroy?.(); } catch { /* ignore */ }
-        }
+        streamError = input?.error || streamError;
+        input?.dispose();
+        if (!input) runUpstream?.destroy();
         killChild(child);
-        if (ttsStarted && device._musicPlayToken === musicPlayToken) {
-          device._musicPlayToken = null;
-          device.onReplyPlayback?.(false);
-        }
-        if (ttsStarted && device.conn?.readyState === 'open' && !signal.aborted && runId === activeRunId) {
+        if (device._musicPlayToken === musicPlayToken) disarmMusicPlayback(device);
+        if (ttsStarted && device.conn?.readyState === 'open' && isCurrent()) {
           device.conn.sendJson(buildTtsState('stop'));
         }
       }
-      if (signal.aborted || runId !== activeRunId) return;
-      if (disconnected) { resetToIdle('device_disconnect'); return; }
-      if (streamError) {
-        lastError = Buffer.concat(stderrChunks).toString('utf8').trim().slice(0, 200) || streamError?.message || 'ffmpeg streaming error';
-        logger?.warn?.(`[music-player] stream error: ${lastError}`);
+      return { streamError, disconnected, runPackets, stderrChunks, interrupted: Boolean(input?.error || input?.bytesReceived),
+        upstreamError: Boolean(input?.error || (isRemote && !runUpstream && streamError)) };
+    }
+
+    activeRunPromise = (async () => {
+      let retryCount = 0, firstUpstreamError = '';
+      try {
+        while (isCurrent()) {
+          if (device.conn?.readyState !== 'open') { resetToIdle('device_disconnect'); return; }
+          const attempt = await streamAttempt(retryCount);
+          if (!isCurrent() || !attempt) return;
+          const { streamError, disconnected, runPackets, stderrChunks, interrupted, upstreamError } = attempt;
+          if (disconnected || device.conn?.readyState !== 'open') { resetToIdle('device_disconnect'); return; }
+          if (!streamError) break;
+
+          const retriesUsed = runPackets * frameDurationMs >= 30_000 ? 0 : retryCount;
+          if (retriesUsed === 0) firstUpstreamError = '';
+          if (upstreamError && !firstUpstreamError) firstUpstreamError = streamError.message;
+          if (isRemote && (interrupted || retryCount > 0) && !userPaused && retriesUsed < retryLimit) {
+            retryCount = retriesUsed + 1;
+            await delay(streamRetryDelaysMs?.[retriesUsed] ?? 1500, null, { signal }).catch((err) => {
+              if (isCurrent()) throw err;
+            });
+            continue;
+          }
+          const root = firstUpstreamError || streamError.message;
+          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim().slice(0, 200);
+          lastError = [root, streamError.message !== root ? streamError.message : '', stderr].filter(Boolean).join('; ');
+          logger?.warn?.(`[music-player] stream error: ${lastError}`);
+          resetToIdle('track_complete', { resetPosition: true });
+          return;
+        }
+        if (!isCurrent()) return;
+        if (currentTrack?.kind === 'local' && playlist.length > 1 && currentIndex >= 0 && currentIndex + 1 < playlist.length) {
+          await play({ index: currentIndex + 1, deviceId: targetDeviceId });
+          return;
+        }
+        if (currentTrack?.source === 'netease' && remotePlaylist.length > 1 && remoteIndex >= 0 && remoteIndex + 1 < remotePlaylist.length) {
+          const advanced = await stepRemotePlaylist(1, { deviceId: targetDeviceId, wrap: false });
+          if (advanced?.ok || !isCurrent()) return;
+        }
+        resetToIdle('track_complete', { resetPosition: true });
+      } finally {
+        if (activeAbort === abortController) activeAbort = null;
       }
-      if (!streamError && currentTrack?.kind === 'local' && playlist.length > 1 && currentIndex >= 0 && currentIndex + 1 < playlist.length) {
-        await play({ index: currentIndex + 1, deviceId: targetDeviceId });
-        return;
-      }
-      if (!streamError && currentTrack?.source === 'netease' && remotePlaylist.length > 1 && remoteIndex >= 0 && remoteIndex + 1 < remotePlaylist.length) {
-        const advanced = await stepRemotePlaylist(1, { deviceId: targetDeviceId, wrap: false });
-        if (advanced?.ok) return;
-      }
-      resetToIdle('track_complete', { resetPosition: true });
     })();
     return { ok: true };
   }

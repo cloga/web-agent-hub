@@ -203,6 +203,12 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
     getAuthStatus: () => ({ enabled: true, loggedIn: false }),
     searchAndResolve: async () => ({ ok: false, error: '该歌曲为 VIP 试听，无法播放完整版' }),
   };
+  const httpsImpl = { get(_opts, cb) {
+    const s = new PassThrough();
+    s.statusCode = 200;
+    queueMicrotask(() => { cb(s); s.end(); });
+    return new EventEmitter();
+  } };
 
   const player = createMusicPlayer({
     neteaseMusic: failingNetease,
@@ -210,8 +216,7 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
     devices,
     spawnImpl: makeFakeSpawn(),
     lookupImpl: publicLookup,
-    httpImpl: { get: (_opts, cb) => { const s = new PassThrough(); s.statusCode = 200; cb(s); s.end(); return new EventEmitter(); } },
-    httpsImpl: { get: (_opts, cb) => { const s = new PassThrough(); s.statusCode = 200; cb(s); s.end(); return new EventEmitter(); } },
+    httpsImpl,
     pacing: false,
   });
 

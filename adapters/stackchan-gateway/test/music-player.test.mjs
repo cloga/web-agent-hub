@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
+import { EventEmitter, once } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { createAudioFocusManager, AUDIO_CHANNELS } from '../src/audioFocus.mjs';
 import { packOpusPacketsToOgg } from '../src/audioCodec.mjs';
 import {
@@ -61,6 +63,123 @@ function makeFakeChildProcess() {
   };
   return proc;
 }
+
+function serveRemoteMusic(responses, requests = []) {
+  return {
+    get(options, onResponse) {
+      const req = new EventEmitter();
+      requests.push(options.path);
+      queueMicrotask(() => onResponse(responses.shift()));
+      return req;
+    },
+  };
+}
+
+test('remote HTTP headers end the connect deadline; only read idle can interrupt the body', { timeout: 4_000 }, async (t) => {
+  let response;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/no-headers') return;
+    response = res;
+    res.writeHead(200, { 'Content-Length': '2' }).flushHeaders();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const httpImpl = { get: (opts, callback) => http.get({ ...opts, hostname: '127.0.0.1', port: server.address().port }, callback) };
+  const url = 'http://93.184.216.34/audio.mp3';
+  const opened = await openValidatedPublicStream(url, { httpImpl, timeoutMs: 120, streamIdleTimeoutMs: 1_500 });
+  assert.equal(opened.ok, true);
+  const received = (async () => {
+    const chunks = [];
+    for await (const chunk of opened.stream) chunks.push(chunk);
+    return Buffer.concat(chunks).toString();
+  })();
+  received.catch(() => {}); // Assert the rejection after the connect deadline has elapsed.
+  await delay(180);
+  response.end('ok');
+  assert.equal(await received, 'ok');
+  assert.equal(opened.contentLength, 2);
+
+  const stalled = await openValidatedPublicStream(url, { httpImpl, streamIdleTimeoutMs: 50 });
+  assert.equal(stalled.ok, true);
+  assert.match((await once(stalled.stream, 'error'))[0].message, /upstream stream idle timeout/i);
+  const noHeaders = await openValidatedPublicStream('http://93.184.216.34/no-headers', { httpImpl, timeoutMs: 50 });
+  assert.match(noHeaders.error, /upstream request timeout/i);
+});
+
+test('bounded remote input starts on its first chunk and drains the source while stdin is blocked', { timeout: 2_000 }, async (t) => {
+  const upstream = Object.assign(new PassThrough(), { statusCode: 200, headers: { 'content-length': '3' } });
+  const child = makeFakeChildProcess();
+  const writes = [];
+  let release;
+  child.stdin = new Writable({ highWaterMark: 1, write(chunk, _encoding, done) {
+    writes.push(chunk.toString());
+    if (writes.length === 1) release = done;
+    else done();
+  } });
+  const player = createMusicPlayer({
+    getTargetDevice: () => makeMockDevice(), httpImpl: serveRemoteMusic([upstream]), spawnImpl: () => child,
+  });
+  t.after(() => player.stop());
+  await player.play({ url: 'http://93.184.216.34/audio.mp3' });
+  upstream.write('a');
+  await setImmediate();
+  assert.deepEqual(writes, ['a']);
+  upstream.write('b');
+  upstream.end('c');
+  await setImmediate();
+  assert.equal(upstream.readableEnded, true);
+  assert.deepEqual(writes, ['a']);
+  release();
+  await setImmediate();
+  assert.equal(writes.join(''), 'abc');
+  assert.equal(child.stdin.writableFinished, true);
+});
+
+test('truncated NetEase streams refresh before resuming, then surface the upstream cause at exhaustion', { timeout: 2_000 }, async (t) => {
+  const responses = Array.from({ length: 3 }, () => Object.assign(new PassThrough(), {
+    statusCode: 200, headers: { 'content-length': '8' }, complete: true,
+  }));
+  const requests = [], songIds = [], runs = [], warnings = [], playback = [];
+  const device = Object.assign(makeMockDevice(), { onReplyPlayback: (active) => playback.push(active) });
+  const audioFocus = createAudioFocusManager();
+  const player = createMusicPlayer({
+    getTargetDevice: () => device, audioFocus, httpImpl: serveRemoteMusic([...responses], requests), pacing: false,
+    maxStreamRetries: 2, streamRetryDelaysMs: [0, 0], logger: { warn: (message) => warnings.push(message) },
+    neteaseMusic: { isEnabled: () => true, resolveSongUrl: async (id) => {
+      songIds.push(id);
+      return { ok: true, url: `http://93.184.216.34/audio-${songIds.length}.mp3`, expiresAtMs: Infinity };
+    } },
+    spawnImpl: (_bin, args) => {
+      const child = makeFakeChildProcess();
+      runs.push(args);
+      child.stdout.write(packOpusPacketsToOgg([Buffer.from([0x78, 0xaa])], { frameDurationMs: 60 }));
+      child.stdin.resume();
+      child.stdin.once('finish', () => {
+        child.stderr.end('Invalid data found when processing input');
+        child.stdout.end();
+        setImmediate().then(() => child.emit('close', 9));
+      });
+      return child;
+    },
+  });
+  t.after(() => player.stop());
+  await player.play({ songId: 42 });
+  const finished = player.waitForIdle();
+  for (const [index, response] of responses.entries()) {
+    while (requests.length <= index && player.isActive()) await delay(1);
+    assert.equal(requests.length, index + 1, 'advance to the next request only through retry');
+    assert.equal(player.getStatus().lastError, null);
+    assert.equal(audioFocus.getForeground()?.channel, AUDIO_CHANNELS.CONTENT);
+    response.end(index < 2 ? 'abc' : 'abcdefgh');
+  }
+  await finished;
+  assert.deepEqual(songIds, [42, 42, 42]);
+  assert.deepEqual(requests, ['/audio-1.mp3', '/audio-2.mp3', '/audio-3.mp3']);
+  assert.deepEqual(runs.slice(1).map((args) => args[args.indexOf('-ss') + 1]), ['0.060', '0.120']);
+  assert.deepEqual(playback, [true, false, true, false, true, false]);
+  assert.equal(warnings.length, 1);
+  assert.match(player.getStatus().lastError, /^Upstream stream truncated \(3\/8 bytes\); ffmpeg exited with code 9; Invalid data/);
+});
 
 function makeTempMusicDir() {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-music-test-'));
@@ -142,6 +261,7 @@ test('createMusicPlayer streams Opus packets incrementally before EOF with tts:s
     player.stop();
     await playerSingle.play({ track: '02-beta.ogg' });
     secondChild.stdout.end(packOpusPacketsToOgg([Buffer.from([0x78, 0xcc])], { frameDurationMs: 60 }));
+    secondChild.emit('close', 0);
     await playerSingle.waitForIdle();
     assert.equal(playerSingle.getStatus().state, 'idle');
     assert.ok(device.jsonFrames.some((m) => m.type === 'tts' && m.state === 'stop'));

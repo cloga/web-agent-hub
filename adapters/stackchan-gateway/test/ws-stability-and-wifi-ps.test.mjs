@@ -56,6 +56,50 @@ test('CLI forwards WebSocket timing overrides and explicit gateway opts take pri
   for (const [key, value] of Object.entries(expected)) assert.equal(cfg[key], value, key);
   assert.deepEqual(resolveGatewayLivenessOptions({ wsPingIntervalMs: 0, inactivityProbeAttempts: 1 }, env),
     { ...expected, wsPingIntervalMs: 0, inactivityProbeAttempts: 1 });
+  assert.equal(resolveGatewayLivenessOptions({ inactivityProbeTimeoutMs: 35_000 }, env).inactivityProbeTimeoutMs, 30_000);
+});
+
+test('default WS probe settles on RX without a timer tick, even after 4.5s of jitter', async (t) => {
+  const server = http.createServer();
+  const wss = createWebSocketServer({ httpServer: server, pingIntervalMs: 0 });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const connection = once(wss, 'connection');
+  const sock = await openRawWsClient(server.address().port);
+  t.after(() => { sock.destroy(); wss.close(); server.close(); });
+  const [conn] = await connection;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const pings = t.mock.method(conn, 'ping');
+
+  const healthy = conn.probeAlive();
+  conn._ingest(encodeMaskedClientFrame(0x0a));
+  assert.equal(await healthy, true);
+  assert.equal(pings.mock.callCount(), 1);
+
+  const jitter = conn.probeAlive();
+  t.mock.timers.tick(2_999);
+  assert.equal(pings.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+  assert.equal(pings.mock.callCount(), 3);
+  t.mock.timers.tick(1_500);
+  assert.equal(conn.readyState, 'open');
+  conn._ingest(encodeMaskedClientFrame(0x02, Buffer.from([1])));
+  assert.equal(await jitter, true);
+  assert.equal(pings.mock.callCount(), 3);
+
+  const dead = conn.probeAlive();
+  const closed = once(conn, 'close');
+  t.mock.timers.tick(3_000);
+  t.mock.timers.tick(3_000);
+  t.mock.timers.tick(2_999);
+  assert.equal(conn.readyState, 'open');
+  t.mock.timers.tick(1);
+  assert.equal(await dead, false);
+  const [event] = await closed;
+  assert.equal(event.code, 1001);
+  assert.equal(event.reason, 'Liveness probe timeout');
+  assert.equal(event.probeTimeoutMs, 9_000);
+  assert.equal(event.probeAttempts, 3);
 });
 
 test('wsServer tolerates a single missed pong (maxMissedPongs=2) and closes only after consecutive misses', async (t) => {
