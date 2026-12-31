@@ -97,6 +97,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/toolGuards.mjs',
   'adapters/shared/tool-image-files.mjs',
   'adapters/shared/tool-telemetry.mjs',
+  'adapters/shared/updateManifest.mjs',
   'adapters/shared/upgradeHealth.mjs',
   'adapters/shared/tool-trace.mjs',
   'adapters/shared/turnTrace.mjs',

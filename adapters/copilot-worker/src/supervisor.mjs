@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { execFile as execFileCb, spawn as spawnCb } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +13,14 @@ import {
   scheduleDelayedReleasePrune,
 } from '../../shared/releaseSignature.mjs';
 import { fetchWithRetry, http1Fetch } from '../../shared/http1Fetch.mjs';
+import {
+  isValidSha256Hex,
+  normalizeShaSet,
+  resolveBundleUrl,
+  resolveReleaseManifestUrl,
+  sha256Hex,
+  stageBundleFiles,
+} from '../../shared/updateManifest.mjs';
 import { createUpgradeHealthTracker } from '../../shared/upgradeHealth.mjs';
 import { createSupervisorMemoryWatchdog } from './memoryWatchdog.mjs';
 import { buildCopilotWorkerBundle } from './releaseBundle.mjs';
@@ -48,21 +55,6 @@ function readLocalPackageVersion(repoRoot) {
   } catch {
     return '';
   }
-}
-
-function resolveManifestUrl({ manifestUrl = '', hubUrl = '' } = {}) {
-  const explicit = String(manifestUrl || '').trim();
-  if (explicit) return explicit;
-  const cleanHub = String(hubUrl || '').trim().replace(/\/+$/, '');
-  if (!cleanHub) return '';
-  return `${cleanHub}/releases/copilot-worker/manifest.json`;
-}
-
-function resolveBundleUrl(manifestUrl, manifest) {
-  const raw = String((manifest && (manifest.bundleUrl || manifest.bundlePath)) || '').trim();
-  if (!raw) throw new Error('Release manifest missing bundleUrl/bundlePath');
-  if (/^https?:\/\//i.test(raw)) return raw;
-  return new URL(raw, manifestUrl).toString();
 }
 
 export class CopilotWorkerSupervisor {
@@ -108,7 +100,7 @@ export class CopilotWorkerSupervisor {
   } = {}) {
     this.repoRoot = (env && env.COPILOT_WORKER_REPO_ROOT) || repoRoot;
     this.selfPath = path.resolve(selfPath);
-    this.selfSha256 = crypto.createHash('sha256').update(fs.readFileSync(this.selfPath)).digest('hex');
+    this.selfSha256 = sha256Hex(fs.readFileSync(this.selfPath));
     this.supervisorVersion = readLocalPackageVersion(path.resolve(path.dirname(this.selfPath), '..', '..', '..'));
     this.exitImpl = exitImpl;
     this.workerEntry = workerEntry;
@@ -153,9 +145,10 @@ export class CopilotWorkerSupervisor {
       logger: this.logger,
     });
 
-    const derivedManifest = resolveManifestUrl({
+    const derivedManifest = resolveReleaseManifestUrl({
       manifestUrl: manifestUrl || env?.COPILOT_WORKER_RELEASE_URL || env?.COPILOT_HUB_RELEASE_MANIFEST_URL || '',
       hubUrl: hubUrl || env?.COPILOT_HUB_URL || env?.HUB_URL || env?.DSH_HUB_URL || '',
+      releaseName: 'copilot-worker',
     });
     this.manifestUrl = derivedManifest;
 
@@ -760,7 +753,7 @@ export class CopilotWorkerSupervisor {
     const currentSha = String((ptr && ptr.sha256) || '').trim().toLowerCase();
     const currentVer = String((ptr && ptr.version) || this.updateStatus.currentVersion || '').trim();
     const acceptedSeq = normalizeReleaseSeq(ptr?.acceptedSeq || ptr?.seq) || 0;
-    const failedShas = new Set(Array.isArray(ptr?.failedShas) ? ptr.failedShas.map((s) => String(s || '').toLowerCase()).filter(Boolean) : []);
+    const failedShas = normalizeShaSet(ptr?.failedShas);
 
     const fetched = await pollReleaseManifest({
       fetchImpl: this.fetchImpl,
@@ -843,12 +836,12 @@ export class CopilotWorkerSupervisor {
     const bundleRes = await fetchWithRetry(this.fetchImpl, `${bundleUrl}${bundleUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`, { headers: { 'Accept-Encoding': 'identity' } });
     const rawBuffer = Buffer.from(await bundleRes.arrayBuffer());
     this.upgradeHealth.recordStage('download', 'succeeded'); this._activeUpgradeStage = 'verify';
-    const actualSha = crypto.createHash('sha256').update(rawBuffer).digest('hex');
+    const actualSha = sha256Hex(rawBuffer);
     const isGzip = rawBuffer.length >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b;
     let jsonText = '';
     if (actualSha === remoteSha && isGzip) {
       jsonText = zlib.gunzipSync(rawBuffer).toString('utf8');
-    } else if (!isGzip && /^[0-9a-f]{64}$/.test(remoteUncompressedSha) && actualSha === remoteUncompressedSha) {
+    } else if (!isGzip && isValidSha256Hex(remoteUncompressedSha) && actualSha === remoteUncompressedSha) {
       jsonText = rawBuffer.toString('utf8');
     } else {
       this.upgradeHealth.recordStage('verify', 'failed', { errorCode: 'SHA_MISMATCH' });
@@ -870,16 +863,8 @@ export class CopilotWorkerSupervisor {
     const releaseDir = path.join(releasesRoot, `v${safeVer}-${remoteSha.slice(0, 8)}`);
     if (!fs.existsSync(path.join(releaseDir, bundle.entry))) {
       const tmpDir = path.join(releasesRoot, `.tmp-${process.pid}-${Date.now()}`);
-      fs.mkdirSync(tmpDir, { recursive: true });
       try {
-        for (const [rel, content] of Object.entries(bundle.files)) {
-          if (!isSafeRelativePath(rel) || typeof content !== 'string') {
-            throw new Error(`Unsafe or invalid bundle file entry: ${rel}`);
-          }
-          const dest = path.join(tmpDir, rel);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, content, 'utf8');
-        }
+        stageBundleFiles(tmpDir, bundle.files);
         if (fs.existsSync(releaseDir)) {
           fs.rmSync(releaseDir, { recursive: true, force: true });
         }
@@ -1127,7 +1112,7 @@ export class CopilotWorkerSupervisor {
       this._setPendingSupervisorUpgrade(null);
       return;
     }
-    const targetSha = crypto.createHash('sha256').update(fs.readFileSync(targetPath)).digest('hex');
+    const targetSha = sha256Hex(fs.readFileSync(targetPath));
     this._setPendingSupervisorUpgrade(targetSha === this.selfSha256 ? null : { targetPath, targetVersion, targetSha });
   }
 
