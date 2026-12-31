@@ -3939,6 +3939,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'manage_task_followup',
         'manage_watch_batch',
         'music_control',
+        'read_a2a_payload',
         'read_session_reference',
         'request_human_decision',
         'smart_home_control',

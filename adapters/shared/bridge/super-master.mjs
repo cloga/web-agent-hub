@@ -7,6 +7,7 @@ import { annotateGitHubPrompt, resolveGitHubProfileForRepo } from '../githubAuth
 import { askProjectRepoInput, canonicalAskScope } from '../interactive-wrap.mjs';
 import { ensureWorkspaceDir, resolveMemberWorkspace, validateRequestedWorkspacePath } from '../policy.mjs';
 import { buildHostReadonlyDiagnosticsTool } from '../readonlyDiagnostics.mjs';
+import { buildReadA2aPayloadTool, extractA2aPayloadFields } from './a2a-payload.mjs';
 
 export function isBackgroundProjectLead(payload) {
   return Boolean(payload?.sessionRole === 'project_coordinator' && !payload.isSuperMaster
@@ -437,7 +438,7 @@ export const superMasterMethods = {
       if (res.ok && res.data?.receiptScopeVerified !== true) {
         return { ok: false, code: 'ASK_RECEIPT_SCOPE_UNCONFIRMED', error: '服务端未确认原批次属于当前会话。' };
       }
-      return { ...res.data, ok: res.ok && res.data?.ok !== false, httpStatus: res.httpStatus,
+      return { ...res.data, ...extractA2aPayloadFields(res.data), ok: res.ok && res.data?.ok !== false, httpStatus: res.httpStatus,
         ...(res.error ? { error: res.error } : {}), ...(res.code ? { code: res.code } : {}) };
     }
     const overallTimeoutMs = Number.isFinite(Number(timeoutMs))
@@ -536,6 +537,7 @@ export const superMasterMethods = {
     }
     return {
       ...(res.data && typeof res.data === 'object' ? res.data : {}),
+      ...extractA2aPayloadFields(res.data),
       ok: res.ok && res.data?.ok !== false && !(Number.isFinite(res.data?.run?.elapsedMs) && res.data.run.okCount === 0),
       httpStatus: res.httpStatus,
       ...(res.error ? { error: res.error } : {}),
@@ -597,6 +599,7 @@ export const superMasterMethods = {
       ask_agents: 'Ask online matching hosts for bounded local read-only checks in an explicit Project repository, or read a receipt from this coordinator phase.',
       get_github_auth_status: 'Owner only: Read sanitized auth status for GitHub profiles bound to this Project’s matching host workspaces.',
       read_session_reference: 'List, search or read only this Project Lead’s current and archived phases.',
+      read_a2a_payload: 'Read UTF-8 byte-paged chunks of any large A2A payload returned with a payloadRef.',
       manage_watch_batch: 'Create or manage a durable WatchBatch of work orders from this Project Lead’s current and archived phases.',
       dispatch_task: 'Dispatch to one matching Project host, pinned or selected from candidates. projectRepo defaults to the primary repo; use GitHub owner/repo or the canonical Azure DevOps repo.',
       get_task_status: 'Read one work order or list orders in a phase of this Project Lead ledger.',
@@ -1178,6 +1181,7 @@ export const superMasterMethods = {
           });
         },
       },
+      buildReadA2aPayloadTool(this, { sessionId: smSid, onTool: notify }),
       {
         name: 'manage_watch_batch',
         description: 'Create, list, get, cancel or dispose a durable WatchBatch. It watches only the authorized work orders and reports blockers or final completion without polling by LLM.',

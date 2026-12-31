@@ -1,3 +1,5 @@
+import { extractA2aPayloadFields } from './a2a-payload.mjs';
+
 const DEFAULT_WAIT_SECONDS = 45;
 const MAX_WAIT_SECONDS = 90;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
@@ -122,6 +124,7 @@ export function buildAskHostReadonlyTool(bridge, {
             status,
             answer: String(res.data?.answer || ''),
             sources: Array.isArray(res.data?.sources) ? res.data.sources : [],
+            ...extractA2aPayloadFields(res.data),
             ...(res.data?.error ? { error: String(res.data.error) } : {}),
           };
         }

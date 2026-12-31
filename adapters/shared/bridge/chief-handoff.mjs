@@ -5,6 +5,7 @@ import { buildDeviceSensoryTools } from './device-tools.mjs';
 import { buildHumanDecisionTools } from './decision-tools.mjs';
 import { buildAskHostReadonlyTool } from './host-readonly-ask.mjs';
 import { buildReadHostActionResultTool, buildRunHostActionTool } from './host-action.mjs';
+import { buildReadA2aPayloadTool, extractA2aPayloadFields } from './a2a-payload.mjs';
 
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 60;
 const MAX_WAIT_TIMEOUT_SECONDS = 90;
@@ -66,11 +67,11 @@ export async function pollChiefHandoffResult(bridge, {
     }
     const status = String(res.data?.status || 'pending');
     if (TERMINAL_HANDOFF_STATUSES.has(status)) {
-      return { ok: true, timedOut: false, ...res.data };
+      return { ok: true, timedOut: false, ...res.data, ...extractA2aPayloadFields(res.data) };
     }
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      return { ok: true, timedOut: true, ...res.data };
+      return { ok: true, timedOut: true, ...res.data, ...extractA2aPayloadFields(res.data) };
     }
     await sleepAbortable(Math.min(interval, remaining), signal);
   }
@@ -273,6 +274,7 @@ export function buildHandoffToChiefTool(bridge, {
             status: polled.status,
             reply: polled.reply ?? null,
             replyTruncated: Boolean(polled.replyTruncated),
+            ...extractA2aPayloadFields(polled),
             messageId: polled.messageId || null,
             timedOut: false,
             message: polled.status === 'completed'
@@ -387,6 +389,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }
   tools.push(buildReadSessionReferenceTool(bridge, { sessionId, onTool }));
+  tools.push(buildReadA2aPayloadTool(bridge, { sessionId, signal, onTool }));
   if (typeof buildGetHostTelemetryTool === 'function') {
     tools.push(buildGetHostTelemetryTool(bridge, { sessionId, onTool }));
   }

@@ -1,6 +1,7 @@
 'use strict';
 
 const { sanitizeId } = require('./protocol');
+const { normalizeA2aAnswer } = require('./a2aPayload');
 const { createHostLoadComparator, isHostExecutionHealthy } = require('./hostCapacity');
 const { sourceFailureReason, sourceMcpFailureMessage } = require('./superMasterSourceFailure');
 const { askElapsed } = require('./superMasterSourceAttempt');
@@ -1572,17 +1573,16 @@ function buildSuperMasterAskPrompt({ question = '', purpose = '', requiredMcp = 
 
 function normalizeSuperMasterAskResult(result, target) {
   const valid = result && typeof result === 'object' && !Array.isArray(result);
-  const answer = valid && typeof result.answer === 'string' ? result.answer.trim().slice(0, 4000) : '';
-  const rawStatus = valid ? result.status : '';
+  const answerMeta = normalizeA2aAnswer(result);
   const allowed = ['pending', 'ok', 'failed', 'timeout', 'offline', 'forbidden', 'mcp_unavailable'];
-  const status = allowed.includes(rawStatus) ? rawStatus : 'failed';
+  const status = valid && allowed.includes(result.status) ? result.status : 'failed';
   const error = valid && typeof result.error === 'string' ? result.error.trim().slice(0, 240) : '';
-  const emptyAnswer = status === 'ok' && !answer;
+  const emptyAnswer = status === 'ok' && !answerMeta.answer;
   return {
     hostId: target.hostId,
     displayName: target.displayName || target.hostId,
     status: emptyAnswer ? 'failed' : status,
-    answer,
+    ...answerMeta,
     sources: valid && Array.isArray(result.sources)
       ? result.sources.filter((s) => typeof s === 'string').map((s) => s.trim().slice(0, 120)).filter(Boolean).slice(0, 10)
       : [],
@@ -1672,7 +1672,7 @@ function buildCollabRunSummary(run) {
         ? { preflightFailure: r.preflightFailure } : {}),
       ...(run.requiredMcp && !['ok', 'pending', 'running'].includes(r.status)
         ? { failureReason: sourceFailureReason(r) } : {}),
-      answer: String(r.answer || '').slice(0, 1200),
+      ...normalizeA2aAnswer(r, 1200),
       sources: Array.isArray(r.sources) ? r.sources.slice(0, 10) : [],
       error: String(errorFor(r)).slice(0, 200),
       checkedAt: r.checkedAt || '',

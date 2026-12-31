@@ -16,6 +16,7 @@ const {
   sanitizeId,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { A2A_INLINE_MAX_CHARS, spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { consumeSourceCallback } = require('../lib/callbackReceipts');
 const {
   sendToGroup: defaultSendToGroup,
@@ -38,7 +39,7 @@ const {
 } = require('../lib/hostActionHelpers');
 
 const MAX_SUMMARY_CHARS = 200;
-const MAX_ANSWER_CHARS = 12000;
+const MAX_ANSWER_CHARS = A2A_INLINE_MAX_CHARS;
 const MAX_ERROR_CHARS = 500;
 const DEFAULT_ACTION_TIMEOUT_SECONDS = 180;
 const MIN_ACTION_TIMEOUT_SECONDS = 15;
@@ -584,6 +585,7 @@ async function handleHostActionReadback(request, { store: injectedStore = null }
       summary: run.summary || '',
       status: String(run.status || 'pending_approval'),
       answer: String(entry?.answer || ''),
+      ...buildA2aPayloadMeta(entry),
       error: String(entry?.error || ''),
       callbackMessageId: run.callbackMessageId || '',
       createdAt: run.createdAt || '',
@@ -667,13 +669,23 @@ async function handleHostActionReply(
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { ok: false, code: 'FORBIDDEN', error: 'Host is not the target of this action run.' } };
   }
 
+  const rawAnswer = cleanMultiline(body.answer || '', 10 * 1024 * 1024);
   const outcome = classifyHostActionOutcome(
     body.status,
-    cleanMultiline(body.answer || '', MAX_ANSWER_CHARS),
+    rawAnswer,
     cleanSingleLine(body.error || '', MAX_ERROR_CHARS),
   );
+  const spilled = await spillA2aTextPayload(store, {
+    scopeSessionId: run.sourceSessionId,
+    text: outcome.answer,
+    inlineMaxChars: MAX_ANSWER_CHARS,
+    kind: 'a2a_host_action',
+    filename: `${runId}.txt`,
+    createdBy: hostAuth.hostId,
+  });
   const finalStatus = outcome.status;
-  const answer = outcome.answer;
+  const answer = spilled.text;
+  const payloadMeta = buildA2aPayloadMeta(spilled);
   const error = outcome.error;
   const now = nowImpl();
   const nowIso = new Date(now).toISOString();
@@ -694,6 +706,7 @@ async function handleHostActionReply(
         displayName: latest.targetDisplayName || latest.targetHostId,
         status: finalStatus,
         answer,
+        ...payloadMeta,
         sources: [latest.targetDisplayName || latest.targetHostId],
         error,
         checkedAt: nowIso,

@@ -20,6 +20,7 @@ const {
   memberGroup,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { maybeSpillA2aReplyBody } = require('../lib/a2aPayload');
 const { createHostLoadComparator, opaqueMachineGroupId, projectHostTelemetry } = require('../lib/hostCapacity');
 const { handleSuperMasterMemory } = require('./memory');
 const {
@@ -2178,8 +2179,15 @@ async function handleSuperMasterRunReply(request) {
   }
 
   const receiptId = crypto.randomUUID();
+  const replyBody = await maybeSpillA2aReplyBody(store, body, {
+    scopeSessionId: run.sourceSessionId || run.superMasterSessionId,
+    inlineMaxChars: run.kind === 'host_readonly_ask' ? undefined : 1200,
+    kind: run.kind === 'host_readonly_ask' ? 'a2a_readonly_ask' : 'a2a_agent_ask',
+    filename: `${runId}-${hostId}.txt`,
+    createdBy: hostId,
+  });
   const normalized = normalizeSuperMasterAskResult({
-    ...body,
+    ...replyBody,
     status: body.status === undefined ? 'ok' : body.status === 'pending' ? 'failed' : body.status,
     checkedAt: body.checkedAt || new Date().toISOString(),
   }, existingResults[idx]);

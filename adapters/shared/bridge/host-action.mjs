@@ -1,3 +1,5 @@
+import { extractA2aPayloadFields } from './a2a-payload.mjs';
+
 const DEFAULT_APPROVAL_WAIT_SECONDS = 180;
 const DEFAULT_EXEC_WAIT_SECONDS = 90;
 const MAX_EXEC_WAIT_SECONDS = 180;
@@ -244,6 +246,7 @@ export function buildRunHostActionTool(bridge, {
             targetDisplayName: res.data?.targetDisplayName || targetDisplayName,
             status,
             answer: String(res.data?.answer || ''),
+            ...extractA2aPayloadFields(res.data),
             ...(res.data?.error ? { error: String(res.data.error) } : {}),
             ...(res.data?.callbackMessageId ? { callbackMessageId: String(res.data.callbackMessageId) } : {}),
           };
@@ -361,6 +364,7 @@ export function buildReadHostActionResultTool(bridge, {
             summary: res.data?.summary || '',
             status,
             answer: String(res.data?.answer || ''),
+            ...extractA2aPayloadFields(res.data),
             ...(res.data?.error ? { error: String(res.data.error) } : {}),
             ...(res.data?.callbackMessageId ? { callbackMessageId: String(res.data.callbackMessageId) } : {}),
           };

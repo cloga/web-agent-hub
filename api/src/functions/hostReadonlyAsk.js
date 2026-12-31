@@ -14,6 +14,7 @@ const {
   sanitizeId,
 } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
+const { buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { sendToGroup } = require('../lib/webPubSub');
 const { mergeAgentWithHeartbeat } = require('./hosts');
 const { resolveReadonlyCapability } = require('../lib/superMaster');
@@ -245,6 +246,7 @@ async function handleHostReadonlyAskReadback(request, { store: injectedStore = n
       targetDisplayName: entry?.displayName || '',
       status: terminal ? (mappedEntryStatus === 'pending' ? String(run.status) : mappedEntryStatus) : 'running',
       answer: String(entry?.answer || ''),
+      ...buildA2aPayloadMeta(entry),
       sources: Array.isArray(entry?.sources) ? entry.sources : [],
       error: String(entry?.error || ''),
       createdAt: run.createdAt || '',

@@ -278,6 +278,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'handoff_to_chief',
     'list_devices',
     'music_control',
+    'read_a2a_payload',
     'read_chief_handoff_result',
     'read_host_action_result',
     'read_session_reference',
@@ -291,9 +292,9 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'werewolf_stop_game',
   ]);
 
-  // Pure Relay interactive direct chat: gets get_host_telemetry and read_session_reference (no handoff_to_chief)
+  // Pure Relay interactive direct chat: gets get_host_telemetry, read_a2a_payload, and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });
-  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_session_reference']);
+  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_a2a_payload', 'read_session_reference']);
 
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
