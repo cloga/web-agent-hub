@@ -5,6 +5,7 @@ const { sanitizeDeviceTelemetry, sanitizeE2eTelemetry, sanitizeE2eRecentRecord }
 const { sanitizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
 const { sanitizeConnectorResultFields } = require('./deviceConnectorSanitizer');
+const { validStreamResolution } = require('./deviceCommandSanitizer');
 const { PHONE_COMMANDS } = require('./devicePhoneSanitizer');
 const { safeToolIdentifier } = require('./toolTelemetry');
 const { redact } = require('./anomalyInbox');
@@ -222,6 +223,15 @@ function sanitizeDiagnosticsPayload(raw) {
   return boundDiagnostics(out);
 }
 
+function cameraStatus(action, raw) {
+  if (!['stream_control', 'privacy_mode'].includes(action) || !isPlainObject(raw)) return {};
+  const { streaming, privacyMode, fps, resolution, clients, lastFrameAgeMs, frameSeq, hasActiveSession } = raw;
+  if (![streaming, privacyMode, hasActiveSession].every(value => typeof value === 'boolean')
+    || !Number.isInteger(fps) || fps < 1 || fps > 15 || !validStreamResolution(resolution)
+    || ![clients, frameSeq, lastFrameAgeMs ?? 0].every(value => Number.isSafeInteger(value) && value >= 0)) return {};
+  return { stream: { streaming, privacyMode, fps, resolution, clients, lastFrameAgeMs, frameSeq, hasActiveSession } };
+}
+
 function sanitizeCommandResultsInput(raw, now = Date.now()) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -264,6 +274,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
       ...(typeof inner.triggeredDeviceCapture === 'boolean' ? { triggeredDeviceCapture: inner.triggeredDeviceCapture } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(diagnostics ? { diagnostics } : {}),
+      ...cameraStatus(action, inner.stream),
       ...sanitizeConnectorResultFields(action, inner),
       completedAt,
     });

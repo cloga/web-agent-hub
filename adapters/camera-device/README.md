@@ -4,8 +4,8 @@ Zero-dependency, privacy-first camera adapter for Web Agent Hub. Connects USB UV
 
 ## Privacy-First Design
 
-- **Zero background capture or streaming**: The adapter never captures, buffers, or uploads frames on a timer.
-- **On-demand only**: JPEG frames are captured via `ffmpeg` (`execFile`, never a shell) **only** when the Hub delivers an explicit `capture_photo` remote command. `maxFrames` defaults to 1 and is clamped to 1–3; a burst has 500ms gaps between captures and uploads all frames as `attachments` with `frameCount`. An optional prompt posts one turn with all uploaded frames. There is no background burst or streaming.
+- **Off by default**: No listener or background capture until an explicit stream start. Streaming never uploads frames to the Hub.
+- **On-demand photos**: `capture_photo` is the only upload trigger. With streaming off, the adapter uses the original `ffmpeg` single-shot path (`execFile`, never a shell). `maxFrames` defaults to 1 and is clamped to 1–3; a burst has 500ms gaps and uploads all frames as `attachments` with `frameCount`. An optional prompt posts one turn with all uploaded frames.
 - **Chat echo**: `device_take_photo` reuses the uploaded JPEG in the active assistant reply. A capture that already posted a separate image-bearing prompt is not echoed again. As of 2026-12-31, the camera agent sends command results in batches of at most eight per heartbeat, retrying unacknowledged results.
 
 ## Prerequisites
@@ -81,3 +81,35 @@ node adapters/camera-device/src/index.mjs
 | `CAMERA_WARMUP_FRAMES` | `8` for local Linux V4L2, `0` otherwise | Discard 0–60 frames during an on-demand capture before uploading the single JPEG; set `0` to disable. |
 | `CAMERA_DEFAULT_SESSION_ID` | *(empty)* | Optional initial Hub session ID (can be changed remotely via `bind_session`) |
 | `CAMERA_POLL_INTERVAL_MS` | `5000` | Heartbeat & command poll interval in milliseconds (minimum `1000`) |
+| `CAMERA_STREAM_ENABLED` | `false` | Start continuous capture at process startup (`true` or `1`). A Hub start command also works with this off. |
+| `CAMERA_STREAM_HOST` | `127.0.0.1` | Loopback, `localhost` (pinned to IPv4 loopback), or one literal RFC1918 IPv4 interface. Wildcards, DNS names and public addresses are rejected. |
+| `CAMERA_STREAM_PORT` | `18792` | TCP port, 1–65535. |
+| `CAMERA_STREAM_FPS` | `5` | Integer, clamped to 1–15. |
+| `CAMERA_STREAM_RESOLUTION` | `640x360` | Stream dimensions in pixels, each 10–4096. Use a size supported by your camera. |
+| `CAMERA_STREAM_TOKEN` | `HUB_HOST_TOKEN` | Dedicated Bearer token recommended. Never share the Hub host token with viewers. |
+
+## Local preview and privacy
+
+Keep the loopback default whenever possible. HTTP **does not encrypt** video or credentials. For LAN use, set a separate high-entropy token in a protected environment file, select a trusted private interface and restrict access with a firewall. Do not forward this port to the Internet. There is no cloud proxy or automatic discovery.
+
+Send these commands through the existing Hub device command endpoint for the camera:
+
+```json
+{"action":"stream_control","payload":{"action":"start","fps":5,"resolution":"640x360"}}
+{"action":"stream_control","payload":{"action":"status"}}
+{"action":"stream_control","payload":{"action":"stop"}}
+{"action":"privacy_mode","payload":{"enabled":true}}
+```
+
+`start` explicitly keeps one FFmpeg process running even without viewers. The optional overrides apply to that process; stop before changing settings. `status` reports only stream state, not the source, address, token or session ID. `stop` releases the camera for on-demand photos. On receipt of `privacy_mode` with `enabled: true`, the adapter disconnects viewers, clears frame buffers, terminates FFmpeg and rejects photos and starts. `enabled: false` permits future commands but does not restart capture. Privacy is process-local: leave automatic startup off to avoid capture after a restart.
+
+All three GET endpoints require a Bearer header. Query strings are rejected. If supplied, `X-Hub-Session-Id` must match the bound session. Changing the binding disconnects existing viewers. With the dedicated token already set in the caller's environment, replace `<lan-host>` with the selected address (use `127.0.0.1` locally):
+
+```bash
+base='http://<lan-host>:18792'
+curl -fsS -H "Authorization: Bearer $CAMERA_STREAM_TOKEN" "$base/health"
+curl -fsS -H "Authorization: Bearer $CAMERA_STREAM_TOKEN" "$base/frame.jpg" -o frame.jpg
+curl -fsS -H "Authorization: Bearer $CAMERA_STREAM_TOKEN" "$base/stream.mjpeg" | ffplay -f mpjpeg -
+```
+
+The multipart stream admits four viewers; an extra viewer receives `503`. Slow viewers skip intermediate frames. The adapter keeps only the latest complete JPEG (8 MiB maximum) and a bounded assembly buffer. During streaming, snapshots and `capture_photo` share that frame at stream resolution instead of opening the camera twice. Bursts sample distinct frames at least 500ms apart. Missing or stale frames (older than three seconds) fail the photo or return `503` rather than falling back to a second camera process.

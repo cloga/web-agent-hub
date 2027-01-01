@@ -9,7 +9,15 @@ const MAC_INDEX_RE = /^\d{1,3}(?::(?:\d{1,3}|none))?$/;
 const WIN_DEVICE_RE = /^[a-zA-Z0-9 _().:#+/,-]{1,128}$/;
 const ALLOWED_RTSP_TRANSPORTS = new Set(['tcp', 'udp']);
 const INPUT_FORMAT_RE = /^[a-z0-9_]{1,32}$/i;
-const MAX_CAPTURE_BUFFER = 8 * 1024 * 1024;
+export const MAX_CAPTURE_BUFFER = 8 * 1024 * 1024;
+
+export function validateStreamResolution(value) {
+  if (typeof value !== 'string' || !RESOLUTION_RE.test(value)
+    || value.split('x').some(size => Number(size) < 10 || Number(size) > 4096)) {
+    throw new Error('Invalid stream resolution: expected width x height with each dimension 10-4096.');
+  }
+  return value;
+}
 
 export function validateWarmupFrames(value, label = 'warmupFrames') {
   if (!Number.isInteger(value) || value < 0 || value > 60) {
@@ -77,6 +85,7 @@ export function buildFfmpegCaptureArgs({
   rtspTransport = 'tcp',
   warmupFrames,
   inputFormat = '',
+  streamFps,
 } = {}) {
   const cleanSource = validateCommonString(source, 'source');
   if (cleanSource.startsWith('-')) {
@@ -90,9 +99,15 @@ export function buildFfmpegCaptureArgs({
   const skipFrames = warmupFrames === undefined
     ? (platform === 'linux' && !isNetworkSource ? 8 : 0)
     : validateWarmupFrames(warmupFrames);
+  const filters = skipFrames > 0 ? [`select=gte(n\\,${skipFrames})`] : [];
+  if (streamFps !== undefined) {
+    if (!Number.isInteger(streamFps) || streamFps < 1 || streamFps > 15) throw new Error('Invalid stream fps.');
+    filters.push(`fps=${streamFps}`, `scale=${validateStreamResolution(cleanResolution).replace('x', ':')}`);
+  }
   const outputArgs = [
-    ...(skipFrames > 0 ? ['-vf', `select=gte(n\\,${skipFrames})`] : []),
-    '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
+    ...(filters.length ? ['-vf', filters.join(',')] : []),
+    ...(streamFps === undefined ? ['-frames:v', '1'] : []),
+    '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '2', 'pipe:1',
   ];
 
   if (isNetworkSource) {
@@ -193,6 +208,7 @@ export async function captureSingleFrame({
   ffmpegBin = 'ffmpeg',
   timeoutMs = 10_000,
   execFileImpl = null,
+  signal,
 } = {}) {
   const cleanSource = validateCommonString(source, 'source');
   const tryMjpegFallback = inputFormat === undefined && platform === 'linux' && !cleanSource.includes('://');
@@ -201,6 +217,7 @@ export async function captureSingleFrame({
     source, platform, resolution, rtspTransport, warmupFrames, inputFormat: primaryFormat,
   });
   const options = {
+    ...(signal ? { signal, killSignal: 'SIGKILL' } : {}),
     encoding: 'buffer',
     maxBuffer: MAX_CAPTURE_BUFFER,
     timeout: Math.max(1000, Number(timeoutMs) || 10_000),
@@ -210,7 +227,7 @@ export async function captureSingleFrame({
   try {
     rawOutput = await runExecFile(execFileImpl, ffmpegBin, args, options);
   } catch (err) {
-    if (!tryMjpegFallback) throw err;
+    if (!tryMjpegFallback || signal?.aborted) throw err;
     const fallbackArgs = buildFfmpegCaptureArgs({
       source, platform, resolution, rtspTransport, warmupFrames, inputFormat: '',
     });
@@ -239,6 +256,7 @@ export async function captureFrames({ maxFrames = 1, ...options } = {}, {
   const frames = [];
   for (let index = 0; index < count; index += 1) {
     if (index > 0) await delay(500);
+    options.signal?.throwIfAborted();
     frames.push(await captureFrame(options));
   }
   return frames;
