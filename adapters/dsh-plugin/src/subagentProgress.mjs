@@ -142,8 +142,8 @@ function readProjectedChildIdentity(ctx, childSession) {
   const projections = getService(ctx, 'sessionProjections');
   if (!childSession || !projections || typeof projections.getProjections !== 'function') return null;
   try {
-    const res = projections.getProjections(childSession, ['subagentIdentity']);
-    return res && !('error' in res) ? (res.values?.subagentIdentity || null) : null;
+    const res = projections.getProjections(childSession, ['subagent']);
+    return res && !('error' in res) ? (res.values?.subagent || null) : null;
   } catch {
     return null;
   }
@@ -191,7 +191,23 @@ export function createDshSubagentObserver({
 } = {}) {
   const rootId = String(rootSessionId || '').trim();
   const activeSubagents = new Map();
+  const ignoredLifecycleCallIds = new Set();
   let disposed = false;
+
+  function resolveLiveRootId(sessionId) {
+    const id = String(sessionId || '').trim();
+    if (!id) return '';
+    const agentsSvc = getService(ctx, 'agents');
+    const subagentsSvc = getService(ctx, 'subagents');
+    const liveAgent = agentsSvc && typeof agentsSvc.get === 'function' ? agentsSvc.get(id) : null;
+    if (!liveAgent || !subagentsSvc || typeof subagentsSvc.rootOf !== 'function') return '';
+    try {
+      const liveRoot = subagentsSvc.rootOf(liveAgent);
+      return String(liveRoot?.id || liveRoot?.session?.id || '').trim();
+    } catch {
+      return '';
+    }
+  }
 
   function resolveParentOf(sessionId, sessionObj = null, explicitParentId = '') {
     if (explicitParentId) return explicitParentId;
@@ -211,6 +227,8 @@ export function createDshSubagentObserver({
     let cursor = startId;
     let cursorSession = sessionObj;
     for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+      const liveRootId = resolveLiveRootId(cursor);
+      if (liveRootId) return liveRootId === rootId;
       const parentId = resolveParentOf(cursor, cursorSession);
       if (!parentId || visited.has(parentId)) return false;
       if (parentId === rootId) return true;
@@ -224,11 +242,16 @@ export function createDshSubagentObserver({
   function belongsToRoot(childId, sessionObj = null, explicitParentId = '') {
     const id = String(childId || '').trim();
     if (!rootId || !id || id === rootId) return false;
-    if (explicitParentId) {
-      return explicitParentId === rootId || isSessionOrDescendant(explicitParentId);
-    }
     const header = sessionObj?.header || resolveSessionRecord(ctx, id)?.header || null;
     if (header && header.origin !== 'subagent') return false;
+    const liveRootId = resolveLiveRootId(id);
+    if (liveRootId) return liveRootId === rootId;
+    if (explicitParentId) {
+      if (explicitParentId === rootId) return true;
+      const parentLiveRootId = resolveLiveRootId(explicitParentId);
+      if (parentLiveRootId) return parentLiveRootId === rootId;
+      return isSessionOrDescendant(explicitParentId);
+    }
     return isSessionOrDescendant(id, sessionObj);
   }
 
@@ -431,9 +454,19 @@ export function createDshSubagentObserver({
 
     if (event.type === 'tool/call' && event.data?.name) {
       const rawName = String(event.data.name).trim();
-      if (!rawName || isTurnLifecycleToolName(rawName)) return;
-      const entry = ensureActiveEntry(sid, session);
       const callId = typeof event.data.callId === 'string' && event.data.callId.trim() ? event.data.callId.trim() : '';
+      if (!rawName) return;
+      if (isTurnLifecycleToolName(rawName)) {
+        if (callId) {
+          const ignoredKey = `${sid}:${callId}`;
+          if (ignoredLifecycleCallIds.size >= MAX_ACTIVE_SUBAGENT_TOOLS) {
+            ignoredLifecycleCallIds.delete(ignoredLifecycleCallIds.values().next().value);
+          }
+          ignoredLifecycleCallIds.add(ignoredKey);
+        }
+        return;
+      }
+      const entry = ensureActiveEntry(sid, session);
       if (callId) {
         if (entry.toolIds.has(callId)) return;
         if (entry.toolIds.size >= MAX_ACTIVE_SUBAGENT_TOOLS) {
@@ -468,6 +501,8 @@ export function createDshSubagentObserver({
     if (event.type === 'tool/result') {
       const { message, failed, callId, toolName } = resolveToolResultPayload(event);
       if (!callId) return;
+      const ignoredKey = `${sid}:${callId}`;
+      if (ignoredLifecycleCallIds.delete(ignoredKey) || (toolName && isTurnLifecycleToolName(toolName))) return;
       const entry = activeSubagents.get(sid);
       const subToolName = sanitizeText(toolName || entry?.toolIds?.get(callId) || '', 80);
       const outcome = fingerprintRunawayOutcome(
@@ -521,6 +556,7 @@ export function createDshSubagentObserver({
       if (disposed) return;
       disposed = true;
       activeSubagents.clear();
+      ignoredLifecycleCallIds.clear();
       if (typeof unsubStart === 'function') unsubStart();
       if (typeof unsubEnd === 'function') unsubEnd();
     },

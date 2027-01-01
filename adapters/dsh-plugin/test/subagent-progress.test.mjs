@@ -150,9 +150,12 @@ test('createDshSubagentObserver streams Copilot-parity progress, throttles per-s
   observer.observeSessionEvent(child1Session, {
     type: 'tool/call', seq: 1, time: clock, data: { callId: 'c1', name: 'view', arguments: { path: 'web/app.js' } },
   });
-  // Lifecycle tool (report_intent) must not increment step count
+  // Lifecycle tool (report_intent) and its nameless tool/result must not increment step count or emit orphan tool_finish
   observer.observeSessionEvent(child1Session, {
     type: 'tool/call', seq: 2, time: clock + 50, data: { callId: 'c-intent', name: 'report_intent', arguments: { intent: 'checking' } },
+  });
+  observer.observeSessionEvent(child1Session, {
+    type: 'tool/result', seq: 2, time: clock + 60, data: { message: { toolCallId: 'c-intent', content: [{ type: 'text', text: 'ok' }] } },
   });
   clock += 100;
   observer.observeSessionEvent(child1Session, {
@@ -199,6 +202,7 @@ test('createDshSubagentObserver streams Copilot-parity progress, throttles per-s
   const finishEvent = subEvents.find((e) => e.type === 'tool_finish' && e.callId === 'c2');
   assert.equal(finishEvent?.toolName, 'grep');
   assert.equal(finishEvent?.success, false);
+  assert.equal(subEvents.some((e) => e.type === 'tool_finish' && e.callId === 'c-intent'), false);
 
   // Display lifecycles remain strictly non-authoritative
   assert.equal(lifecycles.length, 4);
@@ -298,6 +302,132 @@ test('createDshSubagentObserver handles nested grandchildren, isolates other ses
   observer.dispose();
 });
 
+test('createDshSubagentObserver resolves cold-resumed grandchild via subagents.rootOf and reads DSH "subagent" / "subagentCatalog" projections', () => {
+  const ctx = createMockCordisCtx();
+  let clock = 30_000;
+  const toolCalls = [];
+  const subEvents = [];
+  const queriedProjectionKeys = [];
+
+  const rootId = 'hub-root-cold';
+  const unloadedParentId = 'sub-unloaded-parent';
+  const grandchildId = 'sub-cold-grandchild';
+  const directChildId = 'sub-catalog-child';
+  const otherRootId = 'hub-other-root';
+  const otherGrandchildId = 'sub-other-grandchild';
+  const userForkId = 'user-fork-cold';
+
+  const rootSession = { id: rootId, header: { id: rootId, origin: 'user' } };
+  const grandchildSession = {
+    id: grandchildId,
+    header: { id: grandchildId, origin: 'subagent', parentSession: unloadedParentId },
+  };
+  const directChildSession = {
+    id: directChildId,
+    header: { id: directChildId, origin: 'subagent', parentSession: rootId },
+  };
+  const otherGrandchildSession = {
+    id: otherGrandchildId,
+    header: { id: otherGrandchildId, origin: 'subagent', parentSession: 'sub-other-parent' },
+  };
+  const userForkSession = {
+    id: userForkId,
+    header: { id: userForkId, origin: 'user', parentSession: rootId },
+  };
+
+  // Note: unloadedParentId is intentionally absent from ctx.sessions, ctx.agents, and catalogCache
+  ctx.sessions._set(rootId, rootSession);
+  ctx.sessions._set(grandchildId, grandchildSession);
+  ctx.sessions._set(directChildId, directChildSession);
+  ctx.sessions._set(otherGrandchildId, otherGrandchildSession);
+  ctx.sessions._set(userForkId, userForkSession);
+
+  const rootAgent = { id: rootId, session: rootSession };
+  const otherRootAgent = { id: otherRootId, session: { id: otherRootId, header: { id: otherRootId, origin: 'user' } } };
+  const grandchildAgent = { id: grandchildId, session: grandchildSession };
+  const directChildAgent = { id: directChildId, session: directChildSession };
+  const otherGrandchildAgent = { id: otherGrandchildId, session: otherGrandchildSession };
+  const userForkAgent = { id: userForkId, session: userForkSession };
+
+  ctx.agents._set(rootId, rootAgent);
+  ctx.agents._set(grandchildId, grandchildAgent);
+  ctx.agents._set(directChildId, directChildAgent);
+  ctx.agents._set(otherGrandchildId, otherGrandchildAgent);
+  ctx.agents._set(userForkId, userForkAgent);
+
+  ctx.subagents.rootOf = (agent) => {
+    if (agent === grandchildAgent || agent === directChildAgent) return rootAgent;
+    if (agent === otherGrandchildAgent) return otherRootAgent;
+    if (agent === userForkAgent) return userForkAgent;
+    return undefined;
+  };
+  ctx.subagents._setName(grandchildId, 'planner/worker');
+
+  // Strict DSH v0.4.0-alpha.1 projection registry contract: only keys 'subagent' and 'subagentCatalog' exist
+  ctx.sessionProjections = {
+    getProjections(session, keys) {
+      queriedProjectionKeys.push({ sessionId: session.id, keys: [...keys] });
+      const values = {};
+      if (session.id === grandchildId && keys.includes('subagent')) {
+        values.subagent = { mode: 'continuable', label: '冷恢复校验差异' };
+      }
+      if (session.id === rootId && keys.includes('subagentCatalog')) {
+        values.subagentCatalog = [{ id: directChildId, name: 'auditor', label: '目录回退标签', mode: 'continuable' }];
+      }
+      return { values };
+    },
+  };
+
+  const observer = createDshSubagentObserver({
+    ctx,
+    rootSessionId: rootId,
+    onTool: (label) => toolCalls.push(label),
+    onSubagentEvent: (ev) => subEvents.push(ev),
+    now: () => clock,
+    throttleMs: 1500,
+    thinkingThrottleMs: 6000,
+  });
+
+  // Cold-resumed grandchild lifecycle with unloaded intermediate parent: admitted via subagents.rootOf
+  ctx.emit('subagent/start', { runId: 'run-cold-1', provider: 'spawn', parentSessionId: unloadedParentId, id: grandchildId, local: true });
+  observer.observeAssistantStream(grandchildAgent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'deep think' } });
+  observer.observeSessionEvent(grandchildSession, {
+    type: 'tool/call', seq: 10, time: clock, data: { callId: 'gc-1', name: 'view', arguments: { path: 'api/src/functions/sessions.js' } },
+  });
+  observer.observeSessionEvent(grandchildSession, {
+    type: 'tool/result', seq: 11, time: clock + 50, data: { message: { toolCallId: 'gc-1', content: [{ type: 'text', text: 'ok' }] } },
+  });
+  ctx.emit('subagent/end', { runId: 'run-cold-1', provider: 'spawn', parentSessionId: unloadedParentId, id: grandchildId, local: true, stopReason: 'completed' });
+
+  // Direct child with empty catalogCache resolves both name & label from parent 'subagentCatalog' projection
+  observer.observeSessionEvent(directChildSession, {
+    type: 'tool/call', seq: 1, time: clock + 100, data: { callId: 'dc-1', name: 'grep', arguments: { pattern: 'subagentCatalog' } },
+  });
+
+  // Unrelated tree grandchild and ordinary user fork remain strictly isolated even with rootOf present
+  ctx.emit('subagent/start', { runId: 'run-other-1', provider: 'spawn', parentSessionId: 'sub-other-parent', id: otherGrandchildId, local: true });
+  observer.observeSessionEvent(otherGrandchildSession, {
+    type: 'tool/call', seq: 1, time: clock + 200, data: { callId: 'og-1', name: 'bash', arguments: { command: 'whoami' } },
+  });
+  observer.observeSessionEvent(userForkSession, {
+    type: 'tool/call', seq: 1, time: clock + 200, data: { callId: 'uf-1', name: 'view', arguments: { path: 'private.txt' } },
+  });
+
+  assert.deepEqual(toolCalls, [
+    '子代理启动：planner/worker · 冷恢复校验差异',
+    '子代理 planner/worker · 冷恢复校验差异：正在深度思考…',
+    '子代理 planner/worker · 冷恢复校验差异（第 1 步）：正在调用 view：api/src/functions/sessions.js',
+    '子代理完成：planner/worker · 冷恢复校验差异（共 1 步）',
+    '子代理 auditor · 目录回退标签（第 1 步）：正在调用 grep：subagentCatalog',
+  ]);
+  assert.ok(queriedProjectionKeys.some((q) => q.sessionId === grandchildId && q.keys.includes('subagent')));
+  assert.ok(queriedProjectionKeys.some((q) => q.sessionId === rootId && q.keys.includes('subagentCatalog')));
+  assert.equal(queriedProjectionKeys.some((q) => q.keys.includes('subagentIdentity')), false);
+  assert.equal(subEvents.some((e) => e.subId === otherGrandchildId || e.subId === userForkId), false);
+
+  observer.dispose();
+});
+
 test('WebAgentHubBridge + createCordisRunner end-to-end: DSH subagent progress populates turn.tool, stepStats, and subagentToolBreakdown without leaking child text', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-subagent-e2e-'));
   try {
@@ -340,10 +470,12 @@ test('WebAgentHubBridge + createCordisRunner end-to-end: DSH subagent progress p
 
             // Child executes tools and streams prose (child prose must NEVER leak into parent!)
             ctx.emit('agent/assistant-stream', { agent: { id: childId, session: childSession }, frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'INTERNAL_CHILD_PROSE_MUST_NOT_LEAK' } } });
-            ctx.emit('session/event', childSession, { type: 'tool/call', seq: 1, time: Date.now(), data: { callId: 'sc-1', name: 'view', arguments: { path: 'adapters/shared/bridge.mjs' } } });
-            ctx.emit('session/event', childSession, { type: 'tool/result', seq: 2, time: Date.now(), data: { message: { toolCallId: 'sc-1', content: [{ type: 'text', text: 'ok' }] } } });
-            ctx.emit('session/event', childSession, { type: 'tool/call', seq: 3, time: Date.now(), data: { callId: 'sc-2', name: 'grep', arguments: { pattern: 'interactiveWrap' } } });
-            ctx.emit('session/event', childSession, { type: 'tool/result', seq: 4, time: Date.now(), data: { message: { toolCallId: 'sc-2', isError: true, content: [{ type: 'text', text: 'failed' }] } } });
+            ctx.emit('session/event', childSession, { type: 'tool/call', seq: 1, time: Date.now(), data: { callId: 'sc-intent', name: 'report_intent', arguments: { intent: 'review' } } });
+            ctx.emit('session/event', childSession, { type: 'tool/result', seq: 2, time: Date.now(), data: { message: { toolCallId: 'sc-intent', content: [{ type: 'text', text: 'ok' }] } } });
+            ctx.emit('session/event', childSession, { type: 'tool/call', seq: 3, time: Date.now(), data: { callId: 'sc-1', name: 'view', arguments: { path: 'adapters/shared/bridge.mjs' } } });
+            ctx.emit('session/event', childSession, { type: 'tool/result', seq: 4, time: Date.now(), data: { message: { toolCallId: 'sc-1', content: [{ type: 'text', text: 'ok' }] } } });
+            ctx.emit('session/event', childSession, { type: 'tool/call', seq: 5, time: Date.now(), data: { callId: 'sc-2', name: 'grep', arguments: { pattern: 'interactiveWrap' } } });
+            ctx.emit('session/event', childSession, { type: 'tool/result', seq: 6, time: Date.now(), data: { message: { toolCallId: 'sc-2', isError: true, content: [{ type: 'text', text: 'failed' }] } } });
             ctx.emit('subagent/end', { runId: 'r-e2e-1', provider: 'spawn', parentSessionId: sid, id: childId, local: true, stopReason: 'completed' });
 
             // Parent wait_agent finishes and parent writes final reply
@@ -404,6 +536,7 @@ test('WebAgentHubBridge + createCordisRunner end-to-end: DSH subagent progress p
     assert.equal(tel?.stepStats?.maxCriticSubagentSteps, 2);
     assert.equal(tel?.stepStats?.criticRounds, 1);
     assert.ok(Array.isArray(tel?.subagentToolBreakdown));
+    assert.equal(tel?.subagentToolBreakdownTruncated, undefined);
     assert.equal(tel.subagentToolBreakdown.find((t) => t.tool === 'view')?.calls, 1);
     assert.equal(tel.subagentToolBreakdown.find((t) => t.tool === 'grep')?.calls, 1);
     assert.equal(ctx.listenerCount('subagent/start'), 0);
