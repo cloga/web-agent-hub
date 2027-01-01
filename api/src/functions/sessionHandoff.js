@@ -5,6 +5,7 @@ const { authenticateMemberRequest } = require('../lib/auth');
 const { ROUTED_FOLLOWUP_ROLE, sanitizeId } = require('../lib/protocol');
 const { createSessionHandoff } = require('../lib/sessionHandoff');
 const { getStore } = require('../lib/store');
+const { voiceResponseForViewer } = require('../lib/sessionVoicePrivacy');
 
 function noStore(status, jsonBody) {
   return { status, headers: { 'Cache-Control': 'no-store' }, jsonBody };
@@ -60,14 +61,14 @@ async function handleSessionHandoff(request) {
     });
   }
 
-  return noStore(outcome.status || 201, {
+  return voiceResponseForViewer(member, noStore(outcome.status || 201, {
     ok: true,
     session: outcome.session,
     sourceSession: outcome.sourceSession,
     handoffFrom: outcome.handoffFrom,
     handoffTo: outcome.handoffTo,
     handoffBrief: outcome.handoffBrief,
-  });
+  }));
 }
 
 app.http('sessionHandoffCreate', {

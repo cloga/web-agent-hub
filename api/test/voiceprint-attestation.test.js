@@ -6,6 +6,11 @@ const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { handleGetDevices, handlePostDeviceHeartbeat, handlePostDeviceCommand } = require('../src/functions/devices');
 const { handleSubmitTurn } = require('../src/functions/sessionTurnIngress');
+const { drainSessionQueue } = require('../src/functions/sessionQueue');
+const { handleListSessions, handleListMessages, handleUpdateSession } = require('../src/functions/sessions');
+const orders = require('../src/functions/workOrders');
+const { handleWatchBatches } = require('../src/functions/watchBatches');
+const { handleCreateHumanDecision } = require('../src/functions/decisions');
 const { handleChiefHandoff } = require('../src/functions/chiefHandoff');
 const { resolveChiefHandoffApproval } = require('../src/lib/chiefHandoffApproval');
 
@@ -22,7 +27,7 @@ const proof = (now = Date.now()) => ({
 async function fixture(t, grantee = 'owner') {
   const env = {
     HUB_SESSION_SECRET: 'test-only-voiceprint-session-secret',
-    HUB_MEMBERS_JSON: JSON.stringify(['owner', 'kid'].map((role) => ({ role, memberId: role, workspaceKey: role, allowedHosts: ['desk', 'compute'] }))),
+    HUB_MEMBERS_JSON: JSON.stringify(['owner', 'family', 'kid'].map((role) => ({ role, memberId: role, workspaceKey: role, allowedHosts: ['desk', 'compute'] }))),
     HUB_HOST_TOKENS_JSON: JSON.stringify({ desk: 'desk-test', compute: 'compute-test' }),
   };
   for (const [k, value] of Object.entries(env)) {
@@ -33,7 +38,7 @@ async function fixture(t, grantee = 'owner') {
   const store = new MemoryStore();
   resetStoreForTest(store);
   t.after(() => resetStoreForTest());
-  for (const agentId of ['desk', 'compute']) await store.saveAgentNode({ agentId, displayName: agentId, allowedMembers: ['owner', 'kid'] });
+  for (const agentId of ['desk', 'compute']) await store.saveAgentNode({ agentId, displayName: agentId, allowedMembers: ['owner', 'family', 'kid'] });
   await store.upsertHost({ hostId: 'compute', adapterType: 'copilot-cli', lastSeen: new Date().toISOString() });
   const owner = { cookie: `hub_session=${signSessionToken('owner')}` };
   const kid = { cookie: `hub_session=${signSessionToken('kid')}` };
@@ -103,9 +108,107 @@ test('voice Chief handoff consumes exact owner evidence once and audits both imm
     });
     const body = i ? target.queuedTurns.at(-1) : (await store.getPendingTurn('compute', result.turnId)).envelope.payload;
     assert.equal(body.executionMode, 'readonly');
+    assert.equal(body.chiefReadonly, true);
+    if (!i) assert.equal(body.member.screenPushEnabled, undefined);
     assert.ok(audit.auditId && body.prompt.includes(audit.auditId));
     assert.match(body.prompt, /Owner 声纹/);
     assert.doesNotMatch(body.prompt, /Alex|verifiedOwner/);
+  }
+  const { queuedTurns: [next] } = await store.getSession(chief.sessionId);
+  await store.updateSession(chief.sessionId, { queueActiveTurns: {}, superMasterActiveTurns: {} });
+  const drained = await drainSessionQueue(store, chief.sessionId);
+  assert.equal(drained.jsonBody.turnId, `t_${next.id}`);
+  const { payload } = (await store.getPendingTurn('compute', drained.jsonBody.turnId)).envelope;
+  assert.equal(payload.chiefReadonly, true);
+  assert.equal(payload.executionMode, 'readonly');
+  assert.equal(payload.superMasterNativeAutopilot, undefined);
+  assert.equal((await store.getMessage(chief.sessionId, payload.sourceMessageId)).chiefReadonly, true);
+});
+
+test('readonly Chief handoff permits ledger reads but refuses every host work-order mutation', async (t) => {
+  const { store, gateway, host, turn, chief, send } = await handoffFixture(t);
+  const { turnId } = await send((await turn(gateway)).turnId);
+  const { sessionId } = chief;
+  const { sourceMessageId } = (await store.getSession(sessionId)).superMasterActiveTurns[turnId];
+  const request = (source = sourceMessageId) => ({
+    headers: host, method: 'POST', params: { sessionId, workOrderId: 'wo_fixture' },
+    json: async () => ({ superMasterSessionId: sessionId, sourceMessageId: source, executionMode: 'autopilot',
+      explicitApproval: true, targetHostId: 'compute', title: 'Fixture', prompt: 'Fixture' }),
+  });
+  assert.equal((await orders.handleListWorkOrders({ ...request(), method: 'GET' })).status, 200);
+  const mutations = [orders.handleCreateWorkOrder, orders.handleAppendWorkOrder, orders.handleStopWorkOrder,
+    orders.handleUpdateWorkOrderDependencies, orders.handleVerifyWorkOrder, orders.handleUpsertWorkOrderFollowup,
+    orders.handleCancelWorkOrderFollowup];
+  const results = [];
+  for (const handler of mutations) {
+    const res = await handler(request());
+    results.push([handler.name, res.status, res.jsonBody.code]);
+  }
+  assert.deepEqual(results, mutations.map((handler) => [handler.name, 403, 'CHIEF_READONLY']));
+  const other = await store.appendMessage(sessionId, { role: 'user', content: 'Other', executionMode: 'autopilot' });
+  assert.equal((await orders.handleCreateWorkOrder(request(other.messageId))).jsonBody.code, 'CHIEF_READONLY');
+  assert.equal((await orders.handleUpdateWorkOrderDependencies(request(''))).status, 403);
+  await store.updateSession(sessionId, { superMasterActiveTurns: {} });
+  assert.equal((await orders.handleCreateWorkOrder(request())).jsonBody.code, 'CHIEF_READONLY');
+});
+
+test('readonly Chief rejects host connector writes, capture, decisions and watches without blocking diagnostics', async (t) => {
+  const { store, gateway, host, turn, chief, send } = await handoffFixture(t);
+  const { turnId } = await send((await turn(gateway)).turnId);
+  const { sessionId } = chief;
+  const { sourceMessageId } = (await store.getSession(sessionId)).superMasterActiveTurns[turnId];
+  const request = (extra = {}) => ({
+    headers: host, method: 'POST', params: { sessionId, deviceId },
+    json: async () => ({ sessionId, sourceMessageId, sourceTurnId: turnId, ...extra }),
+  });
+  const command = (action, payload = {}) => handlePostDeviceCommand(request({ action, payload }));
+  assert.equal((await command('get_diagnostics')).status, 202);
+  for (const action of ['smart_home_control', 'tv_remote_control', 'tv_play_video', 'tv_capture_screen', 'music_control',
+    'screen_push', 'device_show_image', 'move_head', 'capture_photo', 'speak', 'set_led', 'bind_werewolf']) {
+    const res = await command(action);
+    assert.equal(res.status, 403, action);
+    assert.equal(res.jsonBody.code, 'CHIEF_READONLY', action);
+  }
+  assert.equal((await handleCreateHumanDecision(request({ title: 'Fixture', summary: 'Fixture' }))).status, 403);
+  assert.equal((await handleWatchBatches(request())).status, 403);
+  await store.updateSession(sessionId, { superMasterActiveTurns: {}, queueActiveTurns: {}, chiefHandoffs: [] });
+  assert.equal((await command('set_volume', { volume: 20 })).status, 403);
+});
+
+test('session APIs return voice evidence only to the signed-in Owner without changing stored receipts', async (t) => {
+  const { store, host } = await fixture(t);
+  const voiceprintAudit = { auditId: 'vch_audit', profileId: 'owner-private', score: 0.78 };
+  const evidence = { profileId: 'owner-private', verifiedOwner: true };
+  const receipt = { handoffTurnId: 't_chief', scope: 'readonly' };
+  for (const role of ['family', 'kid', 'owner']) {
+    const { sessionId } = await store.createSession({ memberId: role, hostId: 'compute', title: 'Test' });
+    await store.updateSession(sessionId, {
+      turnVoiceprintAttestations: { t_source: evidence }, chiefHandoffs: [{ ...receipt, voiceprintAudit }, receipt],
+      queueDispatch: { turnId: 't_next', voiceprintAttestation: evidence },
+    });
+    const req = { headers: { cookie: `hub_session=${signSessionToken(role)}` }, params: { sessionId }, json: async () => ({ title: 'Updated' }) };
+    const list = await handleListSessions(req);
+    const messages = await handleListMessages(req);
+    const updated = await handleUpdateSession(req);
+    const hostRead = await handleListMessages({ ...req, headers: host });
+    for (const res of [list, messages, updated, hostRead]) assert.equal(res.status, 200);
+    const isOwner = role === 'owner';
+    for (const [s, canView] of [[list.jsonBody.sessions.find((s) => s.sessionId === sessionId), isOwner],
+      [messages.jsonBody.session, isOwner], [updated.jsonBody.session, isOwner], [hostRead.jsonBody.session, false]]) {
+      if (canView) {
+        assert.deepEqual(s.chiefHandoffs[0].voiceprintAudit, voiceprintAudit);
+        assert.deepEqual(s.turnVoiceprintAttestations.t_source, evidence);
+      } else {
+        assert.deepEqual(s.chiefHandoffs, [receipt, receipt]);
+        assert.equal(s.turnVoiceprintAttestations, undefined);
+        assert.equal(s.queueDispatch?.voiceprintAttestation, undefined);
+        assert.doesNotMatch(JSON.stringify(s), /owner-private/);
+      }
+    }
+    const stored = await store.getSession(sessionId);
+    assert.deepEqual(stored.chiefHandoffs[0].voiceprintAudit, voiceprintAudit);
+    assert.deepEqual(stored.queueDispatch.voiceprintAttestation, evidence);
+    assert.deepEqual(stored.turnVoiceprintAttestations.t_source, evidence);
   }
 });
 
@@ -173,7 +276,9 @@ test('manual voice fallback keeps readonly scope through approval; rejection doe
     });
     assert.equal(result.dispatched, decision === 'allowed-once');
     if (result.dispatched) {
-      assert.equal((await store.getPendingTurn('compute', result.turnId)).envelope.payload.executionMode, 'readonly');
+      const { payload } = (await store.getPendingTurn('compute', result.turnId)).envelope;
+      assert.equal(payload.executionMode, 'readonly');
+      assert.equal(payload.chiefReadonly, true);
       const receipt = (await store.getSession(chief.sessionId)).chiefHandoffs[0];
       assert.equal(receipt.voiceprintAudit.fallbackReason, 'voiceprint_unverified');
       assert.equal(receipt.voiceprintAudit.handoffTurnId, result.turnId);

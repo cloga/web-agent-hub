@@ -215,6 +215,7 @@ const { activeCoordinatorProject, authenticateProjectCoordinator, isProjectCoord
   isReadableProjectPhase, matchesProjectPhase, projectLedgerContainsOrder, projectOwnsOrder, projectRepos,
   matchingProjectWorkspaces, resolveProjectOrderCoordinator, resolveProjectPhase } = require('../lib/projects');
 const { authorizeDependencyStallWake, isDependencyStallWakeMessage } = require('../lib/workOrderDependencyWake');
+const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const { ADO_HOST } = require('../lib/adoGit.cjs');
 
 function isWorkOrderOwnerSession(session) {
@@ -551,6 +552,9 @@ async function authenticateWorkOrderActor(request, store, session, {
           error: '执行门禁拦截：sourceMessageId 不存在或并非 Super Master 会话中的人类成员发言，已拒绝代调。',
         };
       }
+    }
+    if (!['read', 'listAgents'].includes(verifierAction) && await deniesChiefMutation(store, superMasterSession, sourceMessage)) {
+      return CHIEF_READONLY;
     }
     const smOwnerId = sanitizeId(superMasterSession.memberId || '');
     effectiveMember = members.find((m) => m && m.memberId === smOwnerId) || null;
@@ -3806,7 +3810,7 @@ async function handleListRoomAgents(request) {
   const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
   const actor = await authenticateWorkOrderActor(request, store, session, {
     requireSourceMessage: false,
-    nodeMap,
+    nodeMap, verifierAction: 'listAgents',
   });
   if (!actor.ok) {
     return { status: actor.status, jsonBody: { error: actor.error, code: actor.code } };

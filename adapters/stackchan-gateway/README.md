@@ -447,6 +447,8 @@ Only an owner-granted device turn can supply `voiceprintAttestation`. The Hub re
 
 For Chief-only diagnostics, `handoff_to_chief` takes `scope="readonly"` and one `readonlyCategory`: `log_inspection` (redacted logs), `host_service_diagnostics`, `device_asr_diagnostics`, `work_order_pr_status` or `code_config_readonly` (no secrets). Both adapters can return verified results inline; `waitForReply=false` requests a background result. The Hub consumes the exact turn once and locks immediate and queued dispatch to read-only. A missing or rejected check returns `pending_approval` with a reason and decision ID; do not poll or retry. Approving a read-only request keeps it read-only. Writes always use `scope="action"` and require **待你拍板**. Review the audit on either session's input message or in the device panel; turning the switch off prevents subsequent automatic dispatch.
 
+Read-only Chief handoffs cannot dispatch or modify work orders, create projects, schedule watches, request decisions, or control devices. This is separate from Chief's normal local-edit policy. Only a signed-in Owner can retrieve voiceprint evidence and handoff audits from session APIs; host and gateway requests do not inherit that visibility.
+
 Within 15 minutes of deployment, use an authorized test device and consenting speaker to verify binding and opt-in across a restart, one clean read-only handoff, matching source/Chief audit IDs, mixed/continued speech fallback and immediate revocation from the Web panel. Reject a write request and confirm no Chief turn starts.
 
 ### Local ASR diagnostics

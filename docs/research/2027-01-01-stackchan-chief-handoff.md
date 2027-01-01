@@ -13,6 +13,8 @@ related_assets: `api/src/lib/voiceChiefHandoff.js`, `api/test/voiceprint-attesta
 
 - Recheck the gateway grant and current binding while claiming the exact server turn with session compare-and-swap. Never accept a speaker label or client approval as proof.
 - Restrict auto-dispatch to the five diagnostic categories, exclude private and write-shaped requests, and pin read-only execution including busy queues. Independent explicit approval is required on fallback.
+- A local edit restriction is not a Hub permission. Preserve the tighter `chiefReadonly` handoff scope across queueing and recovery. Both adapters expose only enumerated reads; Hub mutation handlers check persisted source and active turns, not caller approval flags.
+- Project voice evidence out of member responses unless the viewer is a signed-in Owner. A host acting for an Owner does not inherit audit visibility. Check both list and history responses, including transient queue evidence, without mutating the stored session.
 - Keep matching bounded receipts on both sessions (30 each), separate from transient callbacks. Store only the selected identity, scores, times, IDs, category, summary and short preview for a successful check, not raw audio, embeddings or the full attestation. Display the five latest device receipts to the owner.
 
 ## Rejected / deferred

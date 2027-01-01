@@ -1,5 +1,6 @@
 'use strict';
 
+const { voiceResponseForViewer } = require('./sessionVoicePrivacy');
 const crypto = require('node:crypto');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession } = require('./auth');
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
@@ -294,7 +295,7 @@ async function handleDirectSessionRollover(request) {
         nextSessionId: result.sessionId,
       });
     }
-    return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: result };
+    return voiceResponseForViewer(hostAuth ? null : member, { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: result });
   } catch (error) {
     if (error.status && error.code) {
       return { status: error.status, jsonBody: { error: error.message, code: error.code } };

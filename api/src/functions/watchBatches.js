@@ -6,6 +6,7 @@ const { getStore } = require('../lib/store');
 const { sanitizeId } = require('../lib/protocol');
 const { ROLES } = require('../lib/protocol');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
+const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const {
   activeCoordinatorProject, authorizeProjectCoordinatorTool, isProjectCoordinator, PROJECT_COORDINATOR_SCOPE_DENIED,
 } = require('../lib/projects');
@@ -56,6 +57,7 @@ async function handleWatchBatches(request, store = getStore()) {
     if (source?.role !== 'user' || source.hidden || source.peerMessageMeta
       || !Object.values(session.superMasterActiveTurns || {}).some((turn) => turn.hostId === hostAuth.hostId
         && turn.sourceMessageId === sourceId)) return reply(403, { code: 'WATCH_BATCH_SOURCE_DENIED' });
+    if (method !== 'GET' && await deniesChiefMutation(store, session, source)) return reply(403, CHIEF_READONLY);
   }
 
   const authorizeBatch = projectAuth ? (batch) => canReadProjectWatchBatch(store, session, member, batch, nodeMap) : null;

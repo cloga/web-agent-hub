@@ -279,6 +279,7 @@ function messageExecutionMeta(message) {
     ...(recoveryMeta ? { recoveryMeta } : {}),
     ...(interruption ? { interruption } : {}),
     ...(executionMode ? { executionMode } : {}),
+    ...(message.role === 'user' && message.chiefReadonly === true ? { chiefReadonly: true } : {}),
     ...(message.role === 'user' && message.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
     ...(steeredTurnIds.length > 0 ? { steeredTurnIds } : {}),
     ...(message.workOrderWait === true ? { workOrderWait: true } : {}),

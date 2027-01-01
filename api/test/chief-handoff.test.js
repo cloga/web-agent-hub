@@ -5,9 +5,11 @@ const test = require('node:test');
 const Module = require('node:module');
 
 const origLoad = Module._load;
+const routes = new Map();
 Module._load = function (name, ...args) {
-  return name === '@azure/functions' ? { app: { http() {} } } : origLoad.call(this, name, ...args);
+  return name === '@azure/functions' ? { app: { http(name, route) { routes.set(name, route); } } } : origLoad.call(this, name, ...args);
 };
+require('../src/functions/superMasterProjects');
 const { handleChiefHandoff, handleChiefHandoffReadback } = require('../src/functions/chiefHandoff');
 const { handleListHumanDecisions, handleResolveHumanDecision } = require('../src/functions/decisions');
 const { handlePubsubCommand } = require('../src/functions/pubsub');
@@ -119,6 +121,21 @@ test('handleChiefHandoff enforces host auth, source ownership, session kind, and
   }));
   assert.equal(unapprovedAction.status, 403);
   assert.equal(unapprovedAction.jsonBody.code, 'HANDOFF_APPROVAL_REQUIRED');
+});
+
+test('a readonly Chief source can list projects but cannot create one', async (t) => {
+  const store = await setupFixture(t);
+  const { jsonBody: { turnId } } = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary', sourceTurnId: 't1', summary: 'Status', prompt: 'Check status', scope: 'readonly',
+  }));
+  const { sourceMessageId } = (await store.getSession('s_chief')).superMasterActiveTurns[turnId];
+  const call = (method) => routes.get('superMasterProjects').handler({
+    ...makeRequest({ name: 'Fixture', primaryRepo: 'test/fixture' }, 'synthetic-other-host-token'),
+    method, url: `https://example.test/api/super-master/projects?superMasterSessionId=s_chief&sourceMessageId=${sourceMessageId}`,
+  });
+  assert.equal((await call('GET')).status, 200);
+  assert.equal((await call('POST')).status, 403);
+  assert.deepEqual(await store.listProjects('owner-1'), []);
 });
 
 test('handleChiefHandoff returns 404 when member has no active Chief session', async (t) => {

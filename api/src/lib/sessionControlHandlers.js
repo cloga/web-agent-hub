@@ -1,5 +1,6 @@
 'use strict';
 
+const { voiceResponseForViewer } = require('./sessionVoicePrivacy');
 const crypto = require('node:crypto');
 const { isHostOnline } = require('./hostCapacity');
 const {
@@ -309,7 +310,7 @@ async function handleSuperMasterPhaseAction(request, { compact = false } = {}) {
   if (!isPrimaryPhase(session)) {
     return { status: 400, jsonBody: { error: 'Only a primary Super Master can open a new phase.' } };
   }
-  return withSuperMasterLease(store, session.sessionId, async (latest) => {
+  const response = await withSuperMasterLease(store, session.sessionId, async (latest) => {
     if (latest.memberId !== member.memberId || !isPrimaryPhase(latest)
       || !canMemberAccessSession(member, latest, nodeMap.get(latest.hostId) || null, nodeMap)) {
       return { status: 403, jsonBody: { error: 'Forbidden' } };
@@ -318,6 +319,7 @@ async function handleSuperMasterPhaseAction(request, { compact = false } = {}) {
     if (latest.archivedAt || latest.rolloverTargetId) return archivedSuperMasterResponse(latest);
     return compactSuperMaster(store, latest, member, nodeMap, hostMap);
   });
+  return voiceResponseForViewer(member, response);
 }
 
 const handleSuperMasterRollover = (request) => handleSuperMasterPhaseAction(request);
@@ -372,7 +374,7 @@ async function handleSuperMasterReset(request) {
     }
   }
   const refreshed = (await store.getSession(result.jsonBody.session.sessionId)) || result.jsonBody.session;
-  return {
+  return voiceResponseForViewer(member, {
     status: 201,
     headers: { 'Cache-Control': 'no-store' },
     jsonBody: {
@@ -380,7 +382,7 @@ async function handleSuperMasterReset(request) {
       session: refreshed,
       queue: queueSnapshot(refreshed),
     },
-  };
+  });
 }
 
 async function handleDeleteSession(request) {

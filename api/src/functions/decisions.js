@@ -1,5 +1,6 @@
 'use strict';
 
+const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const { app } = require('@azure/functions');
 const {
   authenticateHostRequestAsync,
@@ -211,6 +212,9 @@ async function handleCreateHumanDecision(request) {
     return { status: caller.status || 403, headers: NO_STORE_HEADERS, jsonBody: { error: caller.error || 'Forbidden' } };
   }
 
+  if (caller.viaHost && await deniesChiefMutation(store, caller.session, null, 'decision')) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: CHIEF_READONLY };
+  }
   const result = await createHumanDecision(store, {
     memberId: caller.member.memberId,
     sourceSessionId: caller.sessionId,

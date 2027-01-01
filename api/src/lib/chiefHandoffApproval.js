@@ -150,7 +150,7 @@ async function dispatchChiefHandoffToChief(store, {
     prompt: formattedPrompt,
     clientItemId: effectiveClientItemId,
     queueWhenBusy: true,
-    ...(scope === 'readonly' ? { executionMode: 'readonly' } : {}),
+    ...(scope === 'readonly' ? { executionMode: 'readonly', chiefReadonly: true } : {}),
   };
 
   const dispatched = await submitTurn(store, chiefSession, member, turnBody);

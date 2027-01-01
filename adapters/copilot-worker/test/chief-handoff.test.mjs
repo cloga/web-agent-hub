@@ -326,6 +326,15 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   await dispatchTurn('chief', 'interactive', { ...chief,
     member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true } });
   assert.deepEqual(capturedTools.at(-1).sort(), [...legacy, 'screen_push'].sort());
+
+  await dispatchTurn('chief', 'handoff', { ...chief, chiefReadonly: true,
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true } });
+  const readonly = capturedTools.at(-1);
+  assert.ok(readonly.includes('get_task_status') && readonly.includes('ask_agents') && readonly.includes('get_host_telemetry'));
+  assert.deepEqual(readonly.filter((name) => ![
+    'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects', 'ask_agents',
+    'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload',
+  ].includes(name)), []);
 });
 
 test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated cleanly instead of approved=true (#1521)', async () => {

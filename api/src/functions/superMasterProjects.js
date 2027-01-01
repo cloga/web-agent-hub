@@ -7,6 +7,7 @@ const { applyProjectInput, loadProjectStatusSnapshots, normalizeRepo, projectErr
 const { ROLES, sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
+const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 
 const CREATE_FIELDS = new Set(['name', 'primaryRepo', 'additionalRepos', 'defaultHostId', 'description', 'instructions']);
 const reply = (status, jsonBody) => ({ status, headers: { 'Cache-Control': 'no-store' }, jsonBody });
@@ -38,6 +39,9 @@ async function authorizeChief(request, store, query) {
     || (source.senderId && source.senderId !== session.memberId)
     || (source.senderType && !['user', 'human', 'member'].includes(source.senderType))) {
     throw projectError(403, 'PROJECT_SOURCE_REQUIRED', 'An active turn bound to a human message from this Owner session is required.');
+  }
+  if (request.method !== 'GET' && await deniesChiefMutation(store, session, source)) {
+    throw projectError(403, 'PROJECT_CHIEF_READONLY', CHIEF_READONLY.error);
   }
   return session.memberId;
 }

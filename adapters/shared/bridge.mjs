@@ -85,6 +85,11 @@ function isSuperMasterMain(payload) {
     && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId;
 }
 
+const READONLY_CHIEF_TOOLS = new Set([
+  'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects',
+  'ask_agents', 'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload',
+]);
+
 function isReadonlySuperMasterContext(payload) {
   return Boolean(
     isSuperMasterMain(payload)
@@ -2876,7 +2881,7 @@ export class WebAgentHubBridge {
       const onToolAttachments = isRelayOnly ? null : (attachments) => {
         collectToolPhotoAttachments(toolOutputAttachments, attachments, member?.memberId);
       };
-      const hubTools = watchBatchReport ? [] : isSuperMasterTurn
+      let hubTools = watchBatchReport ? [] : isSuperMasterTurn
         ? [
           ...this.buildSuperMasterToolSpecs({
             sessionId,
@@ -2925,6 +2930,9 @@ export class WebAgentHubBridge {
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, isVoiceTurn, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
+      }
+      if (isSuperMasterTurn && payload.chiefReadonly === true) {
+        hubTools = executionMode === 'readonly' ? hubTools.filter(({ name }) => READONLY_CHIEF_TOOLS.has(name)) : [];
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';
