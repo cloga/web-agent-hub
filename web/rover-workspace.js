@@ -461,35 +461,40 @@
       }
     }
 
-    async function pollCommandReceipt(commandId, pendingLabel, seq, signal) {
-      if (!fetchFn || !commandId) return;
-      const deadline = Date.now() + receiptTimeoutMs;
-      while (!disposed && !signal?.aborted && Date.now() < deadline) {
-        await delayMs(receiptPollMs, signal);
-        if (disposed || signal?.aborted || seq !== commandSeq) return;
-        try {
-          const res = await fetchFn(
-            `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
-            { method: 'GET', credentials: 'same-origin', ...(signal ? { signal } : {}) },
-          );
-          if (!res || !res.ok) continue;
-          const data = await res.json().catch(() => null);
-          if (data?.status === 'completed') {
-            const result = data.result || {};
-            if (result.ok === false) {
-              const errMsg = result.error || '底盘执行失败';
-              setStatus(`✗ ${errMsg}`, 'error');
-              ctx.setFeedback?.(errMsg, 'error');
-            } else {
-              const okText = pendingLabel.replace(/^已发送[:：]?|^正在/, '✓ 已完成：');
-              setStatus(okText, 'ok');
+    async function pollCommandReceipt(commandId, pendingLabel, seq, controller) {
+      const signal = controller?.signal;
+      if (!fetchFn || !commandId) { if (controller && pollAbort === controller) pollAbort = null; return; }
+      try {
+        const deadline = Date.now() + receiptTimeoutMs;
+        while (!disposed && !signal?.aborted && Date.now() < deadline) {
+          await delayMs(receiptPollMs, signal);
+          if (disposed || signal?.aborted || seq !== commandSeq) return;
+          try {
+            const res = await fetchFn(
+              `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
+              { method: 'GET', credentials: 'same-origin', ...(signal ? { signal } : {}) },
+            );
+            if (!res || !res.ok) continue;
+            const data = await res.json().catch(() => null);
+            if (data?.status === 'completed') {
+              const result = data.result || {};
+              if (result.ok === false) {
+                const errMsg = result.error || '底盘执行失败';
+                setStatus(`✗ ${errMsg}`, 'error');
+                ctx.setFeedback?.(errMsg, 'error');
+              } else {
+                const okText = pendingLabel.replace(/^已发送[:：]?|^正在/, '✓ 已完成：');
+                setStatus(okText, 'ok');
+              }
+              void refreshTelemetryInPlace();
+              return;
             }
-            void refreshTelemetryInPlace();
-            return;
+          } catch {
+            if (signal?.aborted) return;
           }
-        } catch {
-          if (signal?.aborted) return;
         }
+      } finally {
+        if (controller && pollAbort === controller) pollAbort = null;
       }
     }
 
@@ -505,8 +510,9 @@
         return true;
       }
 
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller && !opts.skipReceipt) pollAbort = controller;
+      const controller = !opts.skipReceipt && typeof AbortController === 'function' ? new AbortController() : null;
+      if (controller) pollAbort = controller;
+      let handedOff = false;
 
       try {
         const res = await fetchFn(`/api/devices/${encodeURIComponent(deviceId)}/command`, {
@@ -523,8 +529,10 @@
           return false;
         }
         const cmdId = data?.command?.commandId || '';
-        if (cmdId && !opts.skipReceipt) void pollCommandReceipt(cmdId, label, seq, controller?.signal);
-        else if (action === 'get_diagnostics') void refreshTelemetryInPlace();
+        if (cmdId && !opts.skipReceipt) {
+          handedOff = true;
+          void pollCommandReceipt(cmdId, label, seq, controller);
+        } else if (action === 'get_diagnostics') void refreshTelemetryInPlace();
         return true;
       } catch (err) {
         if (disposed || seq !== commandSeq) return false;
@@ -532,6 +540,8 @@
         setStatus(`✗ ${errText}`, 'error');
         ctx.setFeedback?.(errText, 'error');
         return false;
+      } finally {
+        if (!handedOff && controller && pollAbort === controller) pollAbort = null;
       }
     }
 
@@ -781,16 +791,15 @@
       const dir = KEY_TO_DIRECTION[String(e?.key || '').toLowerCase()];
       if (dir && holdDirection === dir) stopHoldLoop({ sendStop: true });
     };
-    const onBlur = () => stopHoldLoop({ sendStop: true });
-    const onVisibility = () => { if (document.hidden) stopHoldLoop({ sendStop: true }); };
+    const onBlur = () => { if (!disposed) stopHoldLoop({ sendStop: true }); if (typeof card.isConnected === 'boolean' && !card.isConnected) stopDevice(deviceId); };
+    const onVisibility = () => { if (!disposed && document.hidden) stopHoldLoop({ sendStop: true }); if (typeof card.isConnected === 'boolean' && !card.isConnected) stopDevice(deviceId); };
 
-    const bindGlobalListeners = !ctx.embedded && typeof document.addEventListener === 'function';
-    if (bindGlobalListeners) {
-      document.addEventListener('keydown', onKeyDown);
-      document.addEventListener('keyup', onKeyUp);
-      document.addEventListener('visibilitychange', onVisibility);
-      window.addEventListener?.('blur', onBlur);
-    }
+    const bindKeyListeners = !ctx.embedded && typeof document.addEventListener === 'function';
+    const bindVisibilityListener = typeof document.addEventListener === 'function';
+    const bindBlurListener = typeof window.addEventListener === 'function';
+    if (bindKeyListeners) { document.addEventListener('keydown', onKeyDown); document.addEventListener('keyup', onKeyUp); }
+    if (bindVisibilityListener) document.addEventListener('visibilitychange', onVisibility);
+    if (bindBlurListener) window.addEventListener('blur', onBlur);
 
     if (fetchFn && livePollMs > 0 && !ctx.embedded) {
       livePollTimer = setInterval(() => {
@@ -813,12 +822,9 @@
         disposed = true;
         if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
         if (pollAbort) { pollAbort.abort(); pollAbort = null; }
-        if (bindGlobalListeners && typeof document.removeEventListener === 'function') {
-          document.removeEventListener('keydown', onKeyDown);
-          document.removeEventListener('keyup', onKeyUp);
-          document.removeEventListener('visibilitychange', onVisibility);
-          window.removeEventListener?.('blur', onBlur);
-        }
+        if (bindKeyListeners && typeof document.removeEventListener === 'function') { document.removeEventListener('keydown', onKeyDown); document.removeEventListener('keyup', onKeyUp); }
+        if (bindVisibilityListener && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisibility);
+        if (bindBlurListener && typeof window.removeEventListener === 'function') window.removeEventListener('blur', onBlur);
       },
     });
 

@@ -379,3 +379,117 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
   assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
   assert.equal(doc.listenerCount('keydown'), 0);
 });
+
+test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/timeout/failure and binds blur/visibilitychange on embedded cards (#1594)', async () => {
+  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const winListeners = new Map();
+  const win = {
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
+    dispatch(ev) { for (const fn of [...(winListeners.get(ev) || [])]) fn({}); },
+    listenerCount(ev) { return winListeners.get(ev)?.size || 0; },
+  };
+  const doc = createMiniDom();
+  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
+
+  let mode = 'ok';
+  const card = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-busy-reset',
+    displayName: 'Busy Reset Rover',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+    diagnostics: { hardwareHealth: { batteryLevel: 80, packVoltageV: 11.7, tempC: 21, imu: { roll: 0, pitch: 0, yaw: 0 }, moving: false } },
+  }, {
+    fetchImpl: async (url) => {
+      if (url.endsWith('/command')) {
+        if (mode === 'http_403') return { ok: false, status: 403, json: async () => ({ error: 'Owner only' }) };
+        if (mode === 'network_err') throw new Error('offline');
+        if (mode === 'no_cmd_id') return { ok: true, status: 202, json: async () => ({ ok: true }) };
+        return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: `cmd_${mode}` } }) };
+      }
+      if (url.includes('/commands/cmd_ok')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: { ok: true } }) };
+      }
+      if (url.includes('/commands/cmd_timeout')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'pending' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ devices: [] }) };
+    },
+    receiptPollMs: 10,
+    receiptTimeoutMs: 40,
+    livePollMs: 0,
+  });
+
+  const stopBtn = card.querySelectorAll('button').find((b) => b.dataset.roverAction === 'stop');
+
+  // 1) Receipt completion clears isInteractiveBusy() back to false
+  mode = 'ok';
+  stopBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, 'must clear busy after completed receipt');
+
+  // 2) Receipt timeout clears isInteractiveBusy() back to false
+  mode = 'timeout';
+  stopBtn.click();
+  await new Promise((r) => setTimeout(r, 75));
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, 'must clear busy after receipt timeout');
+
+  // 3) Failed POST (403), network error, and missing commandId all clear isInteractiveBusy()
+  for (const m of ['http_403', 'network_err', 'no_cmd_id']) {
+    mode = m;
+    stopBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, `must clear busy after ${m}`);
+  }
+  win.RoverWorkspaceUi.stopDevice('rover-busy-reset');
+
+  // 4) Embedded card skips keydown/keyup, binds blur/visibilitychange to auto-stop hold, and cleans them up on stopDevice
+  const embeddedActions = [];
+  const embCard = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-embedded',
+    displayName: 'Embedded Rover',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+    diagnostics: { hardwareHealth: { batteryLevel: 80, packVoltageV: 11.7, tempC: 21, imu: { roll: 0, pitch: 0, yaw: 0 }, moving: false } },
+  }, {
+    embedded: true,
+    fetchImpl: async (_url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (body?.action) embeddedActions.push(body.action);
+      return { ok: true, status: 202, json: async () => ({ ok: true }) };
+    },
+    livePollMs: 0,
+  });
+
+  assert.equal(doc.listenerCount('keydown'), 0, 'embedded card must not bind global keydown');
+  assert.equal(doc.listenerCount('keyup'), 0, 'embedded card must not bind global keyup');
+  assert.equal(doc.listenerCount('visibilitychange'), 1, 'embedded card must bind visibilitychange safety stop');
+  assert.equal(win.listenerCount('blur'), 1, 'embedded card must bind blur safety stop');
+
+  const embHold = embCard.querySelectorAll('button').find((b) => b.dataset.roverMode === 'hold');
+  const embFwd = embCard.querySelectorAll('button').find((b) => b.dataset.roverAction === 'forward');
+  embHold.click();
+  embFwd.dispatch('pointerdown', { pointerId: 7, preventDefault() {} });
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), true);
+  win.dispatch('blur');
+  assert.ok(embeddedActions.includes('stop'), 'window blur must auto-stop embedded hold-drive');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
+
+  // visibilitychange hidden also auto-stops embedded hold-drive
+  const stopsBeforeVis = embeddedActions.filter((a) => a === 'stop').length;
+  embFwd.dispatch('pointerdown', { pointerId: 8, preventDefault() {} });
+  doc.hidden = true;
+  doc.dispatch('visibilitychange');
+  assert.equal(embeddedActions.filter((a) => a === 'stop').length, stopsBeforeVis + 1, 'visibilitychange hidden must auto-stop embedded hold-drive');
+  doc.hidden = false;
+
+  win.RoverWorkspaceUi.stopDevice('rover-embedded');
+  assert.equal(doc.listenerCount('visibilitychange'), 0, 'stopDevice must remove embedded visibilitychange listener');
+  assert.equal(win.listenerCount('blur'), 0, 'stopDevice must remove embedded blur listener');
+});

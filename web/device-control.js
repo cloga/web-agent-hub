@@ -624,19 +624,17 @@
     const gameOpen = gameRoomView && !gameRoomView.classList.contains('hidden');
     const sid = getActiveSessionId();
     const device = (!isOpen && !gameOpen && sid) ? findBoundDeviceForSession(sid) : null;
+    if (!isOpen && sessionDrawerDeviceId && (!device || device.deviceId !== sessionDrawerDeviceId)) { window.RoverWorkspaceUi?.stopDevice?.(sessionDrawerDeviceId); sessionDrawerDeviceId = ''; }
     if (!device) { sessionBar.classList.add('hidden'); sessionBar.replaceChildren(); return; }
     sessionBar.classList.remove('hidden');
     const isCamera = isCameraDevice(device);
     const drawerOpen = sessionDrawerDeviceId === device.deviceId;
     const prevDrawerScroll = sessionBar.querySelector('.device-session-drawer')?.scrollTop || 0;
     sessionBar.replaceChildren(window.DeviceWorkspaceUi.buildSessionBarFragment(device, {
-      isCamera,
-      drawerOpen,
-      isBusy,
+      isCamera, drawerOpen, isBusy,
       icon: isCamera ? createCameraIcon() : createDeviceIcon(),
       stageUrl: buildSafeStageUrl(device.lanUrl),
-      feedbackText,
-      feedbackKind,
+      feedbackText, feedbackKind,
       onCapture: normalizeKind(device) === 'mobile_robot' ? null : () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
       onSpeak: normalizeKind(device) === 'stackchan' ? () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令') : null,
       onToggleSettings: () => {
