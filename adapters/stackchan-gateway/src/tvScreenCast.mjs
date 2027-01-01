@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { isDirectPrivateLanRequest, resolveClientRemoteAddress } from './httpSecurity.mjs';
 import { lanIp, loadImage } from './screenImage.mjs';
-import { normalizeTvImage, renderCard } from './screenRenderer.mjs';
+import { normalizeTvImage, renderCard, renderWebpage } from './screenRenderer.mjs';
+import { checkSharedText, loadWebpage } from './screenWebpage.mjs';
 import { discoverTvEntities, isUsableEntity, TV_MEDIA_ENTITY_OPTIONS } from './tvPlaybackShared.mjs';
 
 const failure = (code) => ({ ok: false, code, error: code, displayed: false, cleared: false });
@@ -17,7 +18,7 @@ function frameOrigin(lanUrl, externalPort) {
 }
 
 export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchAttachment, logger = console,
-  normalize = normalizeTvImage } = {}) {
+  normalize = normalizeTvImage, webpage } = {}) {
   const origin = frameOrigin(lanUrl, externalPort);
   const frames = new Map();
   const active = new Map();
@@ -101,7 +102,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
   }
 
   async function cast({ target, kind, playerEntityId, durationSec = 60, url, sessionId, ...card }) {
-    if (target !== 'tv' || !['clear', 'image', 'card'].includes(kind)
+    if (target !== 'tv' || !['clear', 'image', 'card', 'webpage'].includes(kind)
       || !Number.isInteger(durationSec) || durationSec < 5 || durationSec > 600) return failure('SCREEN_INVALID_PARAMS');
     if (closed) return failure('TV_OFFLINE');
     // A clear must revoke the known preview even when discovery has since lost its renderer.
@@ -119,8 +120,18 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
         return await stop(player);
       }
       if (!origin) return failure('IMAGE_LAN_REQUIRED');
-      const data = kind === 'card' ? await renderCard(card, 'tv')
-        : await normalize(await loadImage(url, sessionId, { fetchAttachment }));
+      let data;
+      if (kind === 'webpage') {
+        const summary = await loadWebpage({ url, title: card.title, target }, { logger, ...webpage });
+        try {
+          data = await renderWebpage(summary, target);
+        } catch (err) {
+          if (!summary.thumbnail || err.message !== 'IMAGE_TRANSCODE_FAILED') throw err;
+          logger.warn?.('[screen_push] WEBPAGE_THUMBNAIL_OMITTED');
+          data = await renderWebpage({ ...summary, thumbnail: undefined }, target);
+        }
+      } else if (kind === 'card') data = await renderCard(card, target);
+      else data = await normalize(await loadImage(url, sessionId, { fetchAttachment, checkUrl: checkSharedText }));
       if (closed) return failure('TV_OFFLINE');
       if (frames.size >= capacity) return failure('IMAGE_BUSY');
       path = `/tv-screen-image/${randomBytes(24).toString('hex')}.jpg`;
@@ -139,7 +150,7 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
       active.set(player, current);
       return { ok: true, displayed: true, durationSec };
     } catch (err) {
-      return failure(/^IMAGE_[A-Z_]+$/.test(err?.message) ? err.message : error);
+      return failure(/^(?:(?:IMAGE|WEBPAGE)_[A-Z_]+|SCREEN_SHARED_PRIVACY_BLOCKED)$/.test(err?.message) ? err.message : error);
     } finally {
       if (path && active.get(player)?.path !== path) revoke(path);
       busy.delete(player);

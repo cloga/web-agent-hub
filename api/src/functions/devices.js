@@ -343,7 +343,8 @@ async function handlePostDeviceCommand(request) {
     ...(captureUploadGrant !== undefined ? { captureUploadGrant } : {}),
   });
   if (!result.ok) {
-    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
+    const code = body.action === 'screen_push' && result.code;
+    return { status: result.status || 400, headers: NO_STORE_HEADERS, jsonBody: { error: result.error, ...(code && { code }) } };
   }
   return {
     status: 202,
