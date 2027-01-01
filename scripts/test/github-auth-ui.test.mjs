@@ -2801,18 +2801,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               speedPreset: '',
             },
           },
-          {
-            action: 'bind_compute',
-            payload: {
-              hostId: 'home-dsh',
-              sessionId: 's_chief_1',
-              model: 'gemini-4-neon',
-              reasoningEffort: 'none',
-              contextTier: 'long_context',
-              toolPolicy: 'safe_readonly',
-              speedPreset: 'fast',
-            },
-          },
           { action: 'bind_session', payload: { sessionId: 'chat' } },
         ]);
 
