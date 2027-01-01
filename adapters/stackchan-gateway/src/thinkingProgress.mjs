@@ -103,6 +103,7 @@ export function createThinkingProgressTracker({
   intervalMs = DEFAULT_THINKING_PROGRESS_INTERVAL_MS,
   minPushGapMs = DEFAULT_THINKING_PROGRESS_MIN_GAP_MS,
   hardwareInitialDelayMs = DEFAULT_THINKING_HARDWARE_DELAY_MS,
+  slowProgressCueMs = 0,
   shouldSuppressHardware = null,
   now = () => Date.now(),
   logger = console,
@@ -139,7 +140,9 @@ export function createThinkingProgressTracker({
     const elapsedMs = Math.max(0, currentNow - startMs);
     const elapsedSec = formatThinkingElapsedSec(elapsedMs);
 
-    const stageText = formatThinkingStageText({ stepLabel: currentLabel, elapsedSec, stepCount });
+    const slow = slowProgressCueMs > 0 && elapsedMs >= slowProgressCueMs;
+    const stageText = formatThinkingStageText({ stepLabel: currentLabel, elapsedSec, stepCount })
+      + (slow ? ' · 随时可以打断我' : '');
     if (stageText !== lastStageText && typeof stage?.updateSubtitle === 'function') {
       lastStageText = stageText;
       try {
@@ -156,7 +159,8 @@ export function createThinkingProgressTracker({
 
     const hwReady = allowHardware && (stepCount > 0 || elapsedMs >= hwDelayMs);
     if (hwReady && canPushHardware()) {
-      const hwText = formatThinkingHardwareText({ stepLabel: currentLabel, elapsedSec, stepCount });
+      const hwText = slow ? `仍在处理 · 可打断 · ${elapsedSec}s`
+        : formatThinkingHardwareText({ stepLabel: currentLabel, elapsedSec, stepCount });
       const gapOk = force || lastHardwarePushAt === 0 || (currentNow - lastHardwarePushAt >= pushGapMs);
       if (hwText !== lastHardwareText && gapOk) {
         lastHardwareText = hwText;

@@ -173,6 +173,7 @@ export function createAudioFocusManager({ onPreempt = null, logger = console } =
   function pauseContent({ reason = 'user_pause' } = {}) {
     const entry = channels[AUDIO_CHANNELS.CONTENT];
     if (!entry) return { ok: false, reason: 'no_content' };
+    if (entry.userPaused) return { ok: true, owner: entry.owner };
     entry.userPaused = true;
     entry.abortController.abort(new Error(`Content paused (${reason})`));
     entry.abortController = new AbortController();

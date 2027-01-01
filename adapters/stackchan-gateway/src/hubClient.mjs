@@ -293,7 +293,10 @@ export function createHubClient({
   async function stopTurn(sessionId, { reason = '', turnId = '' } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const body = {};
-    const cleanReason = String(reason || '').trim().slice(0, 64);
+    // Hub and both relay adapters only scope these two wire reasons to a turn.
+    // Keep the more specific cause in gateway diagnostics, not on the wire.
+    const localReason = String(reason || '').trim().slice(0, 64);
+    const cleanReason = ['thinking_barge_in', 'device_disconnected'].includes(localReason) ? 'voice_barge_in' : localReason;
     const cleanTurnId = String(turnId || '').trim();
     if ((cleanReason === 'voice_barge_in' || cleanReason === 'continuation_merge') && !/^[a-zA-Z0-9._-]{1,64}$/.test(cleanTurnId)) {
       throw new Error('Voice stop requires a valid turnId.');

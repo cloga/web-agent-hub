@@ -4,6 +4,29 @@ const TRANSPORT_ACTIONS = new Set(['pause', 'resume', 'stop', 'next', 'prev']);
 const START_ACTIONS = new Set(['play', 'resume', 'next', 'prev']);
 const TV_TARGET_PARAMETERS = ['tvApp', 'playerEntityId', 'adbEntityId'];
 
+function hasActiveMusic(output, includePaused = false) {
+  if (!includePaused && output?.isActive) return output.isActive();
+  const status = output?.getStatus?.();
+  return status?.activeOutput === 'tv' || (status?.activeOutput === 'stackchan' && (includePaused || !status.userPaused))
+    || status?.state === 'playing' || status?.state === 'paused_by_focus';
+}
+
+export function isMusicActive(output, audioFocus) {
+  const content = audioFocus?.getState?.()?.content;
+  return Boolean((content && !content.userPaused) || hasActiveMusic(output));
+}
+
+// Latch user intent before yielding to the serialized output queue: a dialog
+// release (including a concurrent abort) must not restart background content.
+export async function stopVoiceContent(output, audioFocus, action, logger) {
+  const active = hasActiveMusic(output, action === 'stop');
+  const paused = audioFocus?.pauseContent?.();
+  if (!active) return paused;
+  const result = await output.control({ action });
+  if (!result.ok) logger?.warn?.(`[stackchan-gateway] music ${action} failed: ${result.error}`);
+  return { ...result, music: true };
+}
+
 export function createMusicOutputControl(musicPlayer, tvMusicRouter) {
   let pending = Promise.resolve();
 
@@ -58,5 +81,5 @@ export function createMusicOutputControl(musicPlayer, tvMusicRouter) {
     return result;
   }
 
-  return { control, getStatus };
+  return { control, getStatus, isActive: () => musicPlayer.isActive() || tvMusicRouter.isActive() };
 }

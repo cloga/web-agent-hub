@@ -5,20 +5,37 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
+function suppressionReason(device) {
+  if (device.voiceBargeIn !== true) return 'device_aec_unavailable';
+  if (!isContinuousListen(device.mode)) return 'not_realtime';
+  return device.sleepTransition ? 'sleep_transition' : '';
+}
+
 export function deferPlaybackListening(device) {
   const musicActive = device.musicStreamSignal?.aborted === false;
   if (musicActive) device.musicListenPending = true;
   return musicActive || device.replyPlayback;
 }
 
+function clearWatch(device) {
+  device.playbackWatch?.vad.stop();
+  device.playbackWatch = null;
+}
+
+function pendingMusic(device) {
+  return device.musicListenPending && device.musicStreamSignal?.aborted === false;
+}
+
 // A run spans first-packet preparation, retries and automatic track selection.
 // A stop can happen while the next URL lookup is still pending, so don't wait
 // for the lookup to settle. Let a synchronous replacement claim ownership first.
 export function bindMusicStream(device, signal) {
+  if (device.playbackWatch?.gapSignal) clearWatch(device);
   device.musicStreamSignal = signal;
   if (device.listening && isContinuousListen(device.mode)) device.musicListenPending = true;
   function finish() {
     if (device.musicStreamSignal !== signal) return;
+    if (device.playbackWatch?.gapSignal === signal) clearWatch(device);
     device.musicStreamSignal = null;
     if (!device.musicListenPending) return;
     device.musicListenPending = false;
@@ -42,18 +59,15 @@ export function isListeningForTurn(device) {
 }
 
 export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry = {}, lastDiagnostics = {}, logger, onSpeech }) {
-  function clearWatch(device) {
-    device.playbackWatch?.vad.stop();
-    device.playbackWatch = null;
-  }
-
   function stop(device) {
     clearWatch(device);
     device.replyPlayback = false;
   }
 
-  function start(device) {
-    stop(device);
+  function start(device, musicSignal) {
+    // Preserve confirmed onset windows across the first packet of this run only.
+    if (musicSignal && device.playbackWatch?.gapSignal === musicSignal) device.playbackWatch.gapSignal = null;
+    else clearWatch(device);
     device.replyPlayback = true;
     device.replyStartedFor = device.activeTurnAbort;
     device.playbackSuppressionReported = false;
@@ -77,13 +91,14 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     const frames = (ms) => Math.ceil(ms / frameMs);
     const hp = createHighpassState();
     const detector = audioFrontend.createVadSession();
-    const music = Boolean(device._musicPlayToken);
+    const gapSignal = !device.replyPlayback && pendingMusic(device) ? device.musicStreamSignal : null;
+    const music = Boolean(device._musicPlayToken || gapSignal);
     // Silero already needs ~250 ms before declaring speech. Keep two full
     // positive windows for music, but don't relax TTS or energy-only fallback.
     const windowFrames = frames(120);
     const minSpeechFrames = music && detector ? 2 * windowFrames : frames(360);
     const onsetFrames = frames(music ? 360 : 120);
-    const watch = { times, input, frameMs, pendingFrames: audioChunks.length };
+    const watch = { times, input, frameMs, pendingFrames: audioChunks.length, gapSignal };
     let rms = null;
     watch.vad = createAutoListenVad({
       device: input,
@@ -112,7 +127,8 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
       },
       logger,
       onSpeechStart: ({ firstSpeechChunk }) => {
-        if (device.playbackWatch !== watch || !device.replyPlayback || !device.voiceBargeIn || device.mode !== 'realtime' || device.sleepTransition) return;
+        if (device.playbackWatch !== watch || suppressionReason(device)) return;
+        if (!device.replyPlayback && !pendingMusic(device)) return;
         const first = audioChunks.indexOf(firstSpeechChunk);
         const carried = audioChunks.slice(Math.max(0, first - onsetFrames));
         lastDiagnostics.lastBargeInRms = rms;
@@ -134,9 +150,9 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
   }
 
   function push(device, payload) {
-    if (!device.replyPlayback) return false;
+    if (!device.replyPlayback && !pendingMusic(device)) return false;
     // Energy and VAD cannot tell a speaker from its own TTS without an echo reference.
-    const reason = !device.voiceBargeIn ? 'device_aec_unavailable' : device.mode !== 'realtime' ? 'not_realtime' : device.sleepTransition ? 'sleep_transition' : '';
+    const reason = suppressionReason(device);
     if (reason) {
       if (device.playbackWatch) clearWatch(device);
       device.playbackSuppressedFrames = (device.playbackSuppressedFrames || 0) + 1;
