@@ -39,24 +39,14 @@ import { createTvScreenRemote } from './tvScreenRemote.mjs';
 import { createMusicOutputControl } from './musicOutputControl.mjs';
 import { createRelayHandoffController, resolveClientRemoteAddress, resolveDeviceVisionUrl, isPublicOrProxiedRequest } from './httpHelpers.mjs';
 import { PIPELINE_MODES, normalizePipelineMode, extractRequestedPipelineMode } from './pipelineMode.mjs';
-import { redactLogText } from './logRing.mjs';
-
-function cleanWsLogField(raw, maxLen = 80) {
-  const cleaned = redactLogText(String(raw ?? '').replace(/[\r\n\t]+/g, ' '), maxLen).trim();
-  return cleaned || '-';
-}
+import { cleanWsLogField, logDeviceClose } from './wsLiveness.mjs';
+import { isExplicitWakeOrDirectCall } from './turnTrace.mjs';
 
 function extractWsErrorCode(err) {
   const raw = typeof err?.code === 'string' && err.code.trim()
     ? err.code.trim()
     : (typeof err?.name === 'string' && err.name.trim() && err.name !== 'Error' ? err.name.trim() : 'SOCKET_ERROR');
   return raw.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48) || 'SOCKET_ERROR';
-}
-
-function formatAgeMs(value) {
-  if (value === null || value === undefined || value === '') return '-';
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? String(Math.round(n)) : '-';
 }
 
 function applyDeviceEmotions(device, rawList) {
@@ -445,7 +435,7 @@ export function createGatewayDeviceSession({
     device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
     playback.interrupt(device, onsetAt);
     void device.activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
-    activeTurnAbort?.abort(new Error('Device barge-in abort'));
+    activeTurnAbort?.abort(Object.assign(new Error('Device barge-in abort'), { code: 'voice_barge_in' }));
     device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
     lastDiagnostics.lastAbortReason = reason; lastDiagnostics.lastAbortAt = new Date().toISOString();
     logger.info?.(`[stackchan-gateway] abortDeviceTurn reason=${reason} session=${activeTurnSessionId || '-'} hadActiveTurn=${Boolean(activeTurnAbort)}`);
@@ -455,6 +445,21 @@ export function createGatewayDeviceSession({
       hardwareCtrl.setFeedbackState(device, 'idle');
       relayHandoff.schedulePostTurn('abort');
     }
+  }
+
+  function disconnectAudio(device, disconnectCode) {
+    const { activeTurnAbort, activeTurnSessionId, activeTurnId } = device;
+    if (activeTurnAbort) {
+      activeTurnAbort.abort(Object.assign(new Error('Device disconnected'), { code: 'device_disconnected', disconnectCode }));
+      if (activeTurnId) void stopVoiceTurn(activeTurnSessionId, activeTurnId, 'device_disconnected');
+    }
+    device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
+    device.musicListenPending = false; device._musicPlayToken = null;
+    device.listening = false; device.pipelineModeOverride = null;
+    playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
+    hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected');
+    musicPlayer.handleDeviceDisconnect(device.id);
+    releaseDialogFocus(device, 'disconnect');
   }
 
   const stageShow = (opts) => {
@@ -574,6 +579,11 @@ export function createGatewayDeviceSession({
       if (continuous) startAutoVad(device);
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       device.musicListenPending = false;
+      if (device.playbackWatch?.gapSignal) playback.stop(device);
+      // Local prompts own their final tts:stop (notably two-step confirmations).
+      if (msg.text && (device._musicPlayToken || device.activeTurnSessionId) && !isDraining()) {
+        abortDeviceTurn(device, { setIdle: false, reason: 'listen_text' });
+      }
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
     } else if (msg.type === 'device_event') {
       physicalInteraction.handle(device, msg.event);
@@ -595,14 +605,12 @@ export function createGatewayDeviceSession({
         if (Array.isArray(result.capabilities?.emotions)) applyDeviceEmotions(device, result.capabilities.emotions);
         else if (result.serverInfo && result.capabilities && device.supportedEmotions === null) applyDeviceEmotions(device, []);
       }
-    } else if (msg.type === 'abort') {
+    } else if (msg.type === 'abort' || (msg.type === 'listen' && msg.state === 'detect' && isExplicitWakeOrDirectCall(msg.text))) {
       device.powerTransitionUntil = 0;
-      const isWakeAbort = msg.reason === 'wake_word_detected';
-      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
-        if (werewolf.isActive()) werewolf.interruptNarration();
-        if (isWakeAbort) acquireDialogFocus(device);
-        else audioFocus.pauseContent();
-      }
+      const isWakeAbort = msg.type === 'listen' || msg.reason === 'wake_word_detected';
+      if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT && werewolf.isActive()) werewolf.interruptNarration();
+      if (isWakeAbort) { acquireDialogFocus(device); listenMode.enterActive(device.id); }
+      else audioFocus.pauseContent();
       releaseDialogAfterAbort(device, isWakeAbort, releaseDialogFocus);
       abortDeviceTurn(device, { reason: 'device_abort' });
     }
@@ -655,7 +663,7 @@ export function createGatewayDeviceSession({
       clearRiddleMode(replaced);
       cancelPhotoPose(replaced, { clearEmotion: true });
       physicalInteraction.disconnect(replaced);
-      musicPlayer.handleDeviceDisconnect(id);
+      disconnectAudio(replaced, null);
       gameCompanion.disconnect(replaced); visionWatch.disconnect(replaced); silentCamera.disconnect(replaced);
     }
     const device = {
@@ -673,7 +681,7 @@ export function createGatewayDeviceSession({
           || device.powerTransitionUntil > Date.now() || device.suppressAutoListenUntil > Date.now()) return;
         uplink.resumeAutoListening(device);
       },
-      onReplyPlayback: (started) => {
+      onReplyPlayback: (started, musicSignal) => {
         if (started) {
           device._musicPlayToken = null;
           device.listening = false;
@@ -681,7 +689,7 @@ export function createGatewayDeviceSession({
           abortDeviceAsr(device);
           resetContinuationState(device);
           device.audioChunks = []; device.audioBytes = 0; device.asrDebugTurn = null;
-          playback.start(device);
+          playback.start(device, musicSignal);
         } else { playback.stop(device); gameCompanion.noteDisplayChanged(device); }
       },
       usesStackChanFrames: conn.url.pathname === '/stackChan/ws' ? true : null,
@@ -696,6 +704,7 @@ export function createGatewayDeviceSession({
     };
     silentCamera.disconnect(devices.get(id));
     devices.set(id, device);
+    if (lastStageDeviceId === id && lastStageDisconnect === 'reconnecting') logger.info?.('[stackchan-gateway] device reconnected');
     lastStageDeviceId = id;
     lastStageDisconnect = '';
     const health = deviceHealth.recordConnect?.({ deviceId: id });
@@ -725,46 +734,15 @@ export function createGatewayDeviceSession({
       const current = devices.get(id) === device;
       const isSleep = Boolean(device.sleepTransition);
       if (current) healthSampler.clearDevice(device);
-      const closeCode = ev?.code ?? null;
-      const closeReason = ev?.reason || '';
-      const closeInitiator = String(ev?.initiator || conn.closeInitiator || '').trim() || 'unknown';
-      const closeErrorCode = String(ev?.errorCode || conn.socketErrorCode || '').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
-      const closeLine = `[stackchan-gateway] ws close connId=${cleanWsLogField(conn.id, 32)}`
-        + ` deviceId=${cleanWsLogField(id, 64)}`
-        + ` code=${closeCode ?? '-'}`
-        + ` reason=${cleanWsLogField(closeReason, 80)}`
-        + ` initiator=${cleanWsLogField(closeInitiator, 32)}`
-        + ` durationMs=${formatAgeMs(ev?.durationMs)}`
-        + ` lastRxAgeMs=${formatAgeMs(ev?.lastRxAgeMs)}`
-        + ` lastPongAgeMs=${formatAgeMs(ev?.lastPongAgeMs)}`
-        + (ev.probeAttempts === undefined ? '' : ` probeAttempts=${ev.probeAttempts} probeTimeoutMs=${ev.probeTimeoutMs}`)
-        + ` errorCode=${closeErrorCode || '-'}`;
-      const isAbnormalClose = closeCode === 1006
-        || closeInitiator === 'local_ping_timeout'
-        || closeInitiator === 'tcp_error'
-        || closeInitiator === 'remote_eof';
-      if (isAbnormalClose) logger.warn?.(closeLine);
-      else logger.info?.(closeLine);
-      const snapshot = deviceHealth.recordDisconnect({
-        deviceId: id,
-        code: closeCode,
-        reason: closeReason,
-        initiator: closeInitiator === 'unknown' ? '' : closeInitiator,
-        errorCode: closeErrorCode,
-        isSleep,
-      });
-      playback.stop(device); stopDeviceVad(device); resetContinuationState(device); abortDeviceAsr(device);
-      hardwareCtrl.stopPulse(device); hardwareCtrl.clearDeviceMcp?.(device, 'Device disconnected'); silentCamera.disconnect(device);
-      releaseDialogFocus(device, 'disconnect');
-      device.listening = false; device.pipelineModeOverride = null;
-      device.activeTurnAbort?.abort(new Error('Device disconnected'));
+      const close = logDeviceClose(device, ev, logger);
+      const snapshot = deviceHealth.recordDisconnect({ deviceId: id, ...close, isSleep });
       if (current) {
+        disconnectAudio(device, close.code);
         speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id);
-        musicPlayer.handleDeviceDisconnect(id);
         visionBuffer.cancelWaiters?.(id);
         devices.delete(id);
         lastStageDeviceId = id;
-        lastStageDisconnect = isSleep ? 'offline' : closeCode !== 1000 ? 'reconnecting' : '';
+        lastStageDisconnect = isSleep ? 'offline' : close.code !== 1000 ? 'reconnecting' : '';
         updateStageHardware(snapshot);
         if (devices.size === 0 && werewolf.isActive()) {
           const wwState = werewolf.getState();

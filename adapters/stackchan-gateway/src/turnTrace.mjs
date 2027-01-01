@@ -110,6 +110,16 @@ export function isExplicitWakeOrDirectCall(transcript) {
   return WAKE_OR_DIRECT_CALL_RE.test(clean);
 }
 
+// Match requests, not mentions (e.g. "播放安静的音乐", "怎么退出旁听模式").
+export function isUserRequestingPassive(transcript) {
+  const text = String(transcript || '').trim().replace(/[。！？!?.,，\s]+$/u, '');
+  const request = text.replace(/^(?:小智|小志|stack\s*chan)[，,\s]*/iu, '');
+  if (/^(?:please\s+)?(?:stop talking|be quiet|quiet mode|don['’]t interrupt(?: me)?|listen only)(?:,? please)?$/iu.test(request)) return true;
+  const zh = request.replace(/[\s，,]/gu, '').replace(/^(?:麻烦|请)?你?(?:先|暂时)?/u, '');
+  return /^(?:安静(?:一?点)?|(?:别|不要)(?:再)?(?:插嘴|说话|出声|搭话|接话|聊|打扰(?:我|我们)?)|(?:进入|开启)?旁听(?:模式)?|只听不说|休息)(?:一下|一会儿?)?[了吧啊哦]*$/u.test(zh)
+    || /^(?:我|我们|你)?先(?:吃饭|忙)[了吧啊哦]*$/u.test(request);
+}
+
 /**
  * Per-device Active / Ambient / Passive listen state machine.
  * - `active`: within `activeWindowMs` of a real conversation turn; smooth multi-turn follow-up.
@@ -349,6 +359,9 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
     sessionId: clip(raw.sessionId, 80),
     deviceId: clip(raw.deviceId, 80),
     listenState: clip(raw.listenState, 24) || 'ambient',
+    ...(raw.deviceMode ? { deviceMode: clip(raw.deviceMode, 16) } : {}),
+    ...(typeof raw.voiceBargeIn === 'boolean' ? { voiceBargeIn: raw.voiceBargeIn } : {}),
+    ...(Number.isInteger(raw.disconnectCode) ? { disconnectCode: raw.disconnectCode } : {}),
     audio: {
       durationMs: toFiniteNumberOrNull(raw.audio?.durationMs),
       vadMethod: clip(raw.audio?.vadMethod, 40),

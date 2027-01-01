@@ -1,8 +1,43 @@
+import { redactLogText } from './logRing.mjs';
+
 export const DEFAULT_WS_PING_INTERVAL_MS = 10_000;
 export const DEFAULT_WS_MAX_MISSED_PONGS = 3;
 export const DEFAULT_INACTIVITY_PROBE_TIMEOUT_MS = 9_000;
 export const DEFAULT_INACTIVITY_PROBE_ATTEMPTS = 3;
 export const ROLLING_DRAIN_CLOSE_REASON = 'Rolling update drain';
+
+export function cleanWsLogField(raw, maxLen = 80) {
+  const cleaned = redactLogText(String(raw ?? '').replace(/[\r\n\t]+/g, ' '), maxLen).trim();
+  return cleaned || '-';
+}
+
+function formatAgeMs(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? String(Math.round(n)) : '-';
+}
+
+export function logDeviceClose(device, ev, logger) {
+  const { conn, id } = device;
+  const code = ev?.code ?? null;
+  const reason = ev?.reason || '';
+  const initiator = String(ev?.initiator || conn.closeInitiator || '').trim();
+  const errorCode = String(ev?.errorCode || conn.socketErrorCode || '').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
+  const line = `[stackchan-gateway] ws close connId=${cleanWsLogField(conn.id, 32)}`
+    + ` deviceId=${cleanWsLogField(id, 64)}`
+    + ` code=${code ?? '-'}`
+    + ` reason=${cleanWsLogField(reason, 80)}`
+    + ` initiator=${cleanWsLogField(initiator || 'unknown', 32)}`
+    + ` durationMs=${formatAgeMs(ev?.durationMs)}`
+    + ` lastRxAgeMs=${formatAgeMs(ev?.lastRxAgeMs)}`
+    + ` lastPongAgeMs=${formatAgeMs(ev?.lastPongAgeMs)}`
+    + (ev.probeAttempts === undefined ? '' : ` probeAttempts=${ev.probeAttempts} probeTimeoutMs=${ev.probeTimeoutMs}`)
+    + ` errorCode=${errorCode || '-'}`
+    + (device.activeTurnAbort ? ' turn=device_disconnected' : '');
+  if (code === 1006 || ['local_ping_timeout', 'tcp_error', 'remote_eof'].includes(initiator)) logger.warn?.(line);
+  else logger.info?.(line);
+  return { code, reason, initiator: initiator === 'unknown' ? '' : initiator, errorCode };
+}
 
 function boundedInteger(value, fallback, min, max) {
   const parsed = Number(value);

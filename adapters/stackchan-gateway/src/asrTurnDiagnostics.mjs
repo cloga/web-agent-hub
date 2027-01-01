@@ -123,15 +123,36 @@ export function recordSpeakerDiagnostics(lastDiagnostics, match, profiles) {
   lastDiagnostics.recentSpeakers = [entry, ...(lastDiagnostics.recentSpeakers || [])].slice(0, 8);
 }
 
+export function hasEnrolledSpeakerProfiles(speakerProfiles) {
+  if (!speakerProfiles || typeof speakerProfiles.identify !== 'function') return false;
+  if (typeof speakerProfiles.getInfo === 'function') {
+    const info = speakerProfiles.getInfo();
+    if (info?.gatePolicy === 'off') return false;
+    return Number(info?.profileCount || 0) > 0;
+  }
+  if (typeof speakerProfiles.getGatePolicy === 'function' && speakerProfiles.getGatePolicy() === 'off') return false;
+  if (typeof speakerProfiles.listProfiles === 'function') {
+    const list = speakerProfiles.listProfiles();
+    return Array.isArray(list) && list.length > 0;
+  }
+  return true;
+}
+
 export function createAsrDecisionTrace({
   capture, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
   speakerProfiles, listenMode, entryListenState = '', turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
   audioDiagSampler = null, prepareDiagPcm = null,
 }) {
+  const deviceMode = device.mode, voiceBargeIn = device.voiceBargeIn === true;
   let reported = false;
-  return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent }) => {
+  return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason }) => {
     if (reported) return;
     reported = true;
+    if (abortReason?.code === 'device_disconnected' || abortReason?.code === 'voice_barge_in') {
+      decision = 'aborted';
+      decisionReason = abortReason.code;
+      agent ??= { dispatched: Boolean(turnId) };
+    }
     const durationMs = summary?.audioDurationMs ?? (priorAudioMs || null);
     const textChars = asrFinal.length;
     const suspectedTruncation = (durationMs >= 2500 && textChars > 0 && textChars < 6)
@@ -174,6 +195,7 @@ export function createAsrDecisionTrace({
       asrUsedStreaming: summary?.asrUsedStreaming ?? false, decision, decisionReason,
     });
     const baseRecord = {
+      deviceMode, voiceBargeIn, ...(abortReason?.disconnectCode != null ? { disconnectCode: abortReason.disconnectCode } : {}),
       turnId, sessionId, deviceId: device.id, listenState: entryListenState || listenMode?.getState?.(device.id)?.mode || 'ambient',
       audio: { ...audio, ...(captureId ? { captureId } : {}) }, speaker,
       asr: {

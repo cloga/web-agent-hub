@@ -216,11 +216,14 @@ export const VOICE_FRONT_DESK_HINT =
 export const VOICE_FRONT_DESK_COMPACT_HINT =
   '只读语音前台：查询直答，改代码/修Bug/运维任务直接调 handoff_to_chief(scope="action") 零阻塞提交「待你拍板」，告知用户点一下批准即由 Chief 安排。';
 
+const PASSIVE_RULE = '仅用户明确要求安静、别插嘴、旁听或暂时休息时，才在开头加 [PASSIVE]；调音量、播放音乐、设备控制和正常问答严禁使用 [PASSIVE]。';
+
 export const VOICE_AMBIENT_SILENT_HINT =
-  '开放环境静默协议：你处于持续收音状态，并非每句话都是在和你说话。遇到旁人聊天、家人/夫妻互聊、点菜买单、打电话/语音消息或电视背景声时，请输出“[SILENT] 原因：<不超过12字>”（如“[SILENT] 原因：旁人闲聊未呼唤我”，仅用于界面透明展示，绝不会播报出声）；当用户明确要求你别插嘴、安静或先吃饭时，请在回复开头加上 [PASSIVE]（如“[PASSIVE] 好，我先不插嘴，叫我再聊。”或仅输出 [PASSIVE]）。只有确认是在向你提问、呼唤你或延续你的话题时才正常回复。';
+  '开放环境静默协议：你处于持续收音状态，并非每句话都是在和你说话。遇到旁人聊天、家人/夫妻互聊、点菜买单、打电话/语音消息或电视背景声时，请输出“[SILENT] 原因：<不超过12字>”（如“[SILENT] 原因：旁人闲聊未呼唤我”，仅用于界面透明展示，绝不会播报出声）。'
+  + PASSIVE_RULE + '只有确认是在向你提问、呼唤你或延续你的话题时才正常回复。';
 
 export const VOICE_AMBIENT_SILENT_COMPACT_HINT =
-  '开放环境监听：旁人聊天/点菜买单/打电话/非对你说话时输出“[SILENT] 原因：<≤12字>”（不播报）；让你别插嘴时开头加 [PASSIVE]；仅对你的提问或呼唤正常简答。';
+  '开放环境监听：旁人聊天/点菜买单/打电话/非对你说话时输出“[SILENT] 原因：<≤12字>”（不播报）；仅对你的提问或呼唤正常简答。' + PASSIVE_RULE;
 
 export function isRealToolExecutionEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;

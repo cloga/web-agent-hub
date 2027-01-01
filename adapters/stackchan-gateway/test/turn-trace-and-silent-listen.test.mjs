@@ -8,6 +8,7 @@ import {
   parseAgentReplyDirective,
   formatSilentStatusSummary,
   isExplicitWakeOrDirectCall,
+  isUserRequestingPassive,
   createListenModeController,
   createTurnTraceStore,
   rmsToDbfs,
@@ -211,6 +212,17 @@ test('isPotentialControlPrefix and parseAgentReplyDirective handle [SILENT], [PA
   assert.deepEqual(parseAgentReplyDirective('今天晴天，适合出门。'), {
     silent: false, enterPassive: false, spokenText: '今天晴天，适合出门。', directive: '', silentReason: '',
   });
+});
+
+test('only explicit quiet requests authorize passive directives, not mentions or commands', () => {
+  for (const text of ['安静', '别插嘴', '不要插嘴', '别说话', '别出声', '别搭话', '旁听', '只听不说', '先吃饭', '先别聊',
+    '别打扰', '先忙', '小智，先休息一下吧', 'stop talking', 'Be quiet!', 'quiet mode', "don't interrupt", 'listen only']) {
+    assert.equal(isUserRequestingPassive(text), true, text);
+  }
+  for (const text of ['我这你学会了吗？', '音量调到100', '关灯', '播放安静的音乐', '不要安静', '退出旁听',
+    '怎么开启旁听模式', '安静是什么意思？', 'please explain quiet mode', 'play Be Quiet by the band']) {
+    assert.equal(isUserRequestingPassive(text), false, text);
+  }
 });
 
 test('createListenModeController manages ambient, active window, passive skip, and wake-word resume', () => {

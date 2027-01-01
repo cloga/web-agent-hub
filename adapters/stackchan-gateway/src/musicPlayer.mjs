@@ -368,12 +368,12 @@ export function createMusicPlayer({
         if (!currentTrack || state === 'idle') return;
         killActiveStream(meta.userPaused ? 'user_pause' : 'focus_preempt');
         disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
-        if (meta.userPaused) { userPaused = true; state = 'paused'; }
+        if (meta.userPaused) { preparationRevision += 1; userPaused = true; state = 'paused'; }
         else if (!userPaused) { state = 'paused_by_focus'; }
         notifyState();
       },
-      onResume: () => {
-        if (!currentTrack || state === 'idle') return;
+      onResume: ({ reason }) => {
+        if (!currentTrack || state === 'idle' || reason === 'music_play') return;
         userPaused = false;
         if (state === 'paused_by_focus' || state === 'paused') startStreamingCurrentTrack();
       },
@@ -476,7 +476,7 @@ export function createMusicPlayer({
               if (!musicPlayToken) {
                 clearPendingPlaceChoice(device); cancelPhotoPose(device, { clearEmotion: true });
                 musicPlayToken = device.audioEpoch = (Number(device.audioEpoch) || 0) + 1;
-                device.onReplyPlayback?.(true);
+                device.onReplyPlayback?.(true, signal);
                 device._musicPlayToken = musicPlayToken;
                 device.conn.sendJson(buildTtsState('start'));
                 device.conn.sendJson(buildTtsState('sentence_start', formatMusicScreenBanner(trackSnapshot)));
@@ -661,8 +661,7 @@ export function createMusicPlayer({
     playlist = tracks; remotePlaylist = candidates; remoteIndex = candidateIndex;
     userPaused = false;
     positionMs = Number.isFinite(Number(seekSec)) && Number(seekSec) > 0 ? Math.round(Number(seekSec) * 1000) : 0;
-    const hasForeground = ensureFocus();
-    if (hasForeground) {
+    if (ensureFocus()) {
       const started = startStreamingCurrentTrack();
       if (!started.ok) return started;
     } else {

@@ -17,6 +17,7 @@ import { createStageHub } from '../src/stageHub.mjs';
 import { renderStageCss, renderStageJs } from '../src/stagePage.mjs';
 import { formatMusicScreenBanner, resolveMusicSourceLabel } from '../src/stageMusicFragment.mjs';
 import { createListenModeController } from '../src/turnTrace.mjs';
+import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 
 function buildMinimalOggOpusPage(packetPayload = Buffer.from([0xf8, 0xff, 0xfe, 0x01])) {
   const segCount = 1;
@@ -117,14 +118,14 @@ async function gatewayFixture(t, overrides = {}) {
     for (const socket of sockets) socket.close();
     await gateway.stop();
   });
-  const connect = async () => {
+  const connect = async (aec = true) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?deviceId=player`);
     sockets.push(ws);
     await once(ws, 'open');
     const send = (msg) => ws.send(JSON.stringify(msg));
     const messages = [];
     ws.addEventListener('message', ({ data }) => { if (typeof data === 'string') messages.push(JSON.parse(data)); });
-    send({ type: 'hello', version: 1, features: { stackchan_barge_in: true }, audio_params: { format: 'pcm', frame_duration: 60 } });
+    send({ type: 'hello', version: 1, features: { stackchan_barge_in: aec }, audio_params: { format: 'pcm', frame_duration: 60 } });
     await until(() => messages.some((m) => m.type === 'hello'), 'hello');
     return { ws, send, messages, listen: (mode) => send({ type: 'listen', state: 'start', mode }) };
   };
@@ -145,8 +146,7 @@ test('reconnect during external playback syncs mode without stealing focus; wake
     await until(() => status().mode === mode, mode);
     assert.equal(status().listening, false);
   }
-  ws.send(Buffer.alloc(1920, 5));
-  await until(() => gateway.getStatus().lastDiagnostics.lastPlaybackSuppressedReason === 'not_realtime', 'auto suppression');
+  ws.send(Buffer.alloc(1920, 5)); // A single auto-mode frame is not a confirmed interruption.
   send({ type: 'abort', reason: 'wake_word_detected' });
   listen('manual');
   await until(() => status().listening, 'manual handoff');
@@ -155,6 +155,169 @@ test('reconnect during external playback syncs mode without stealing focus; wake
   await until(() => status().downlinkPackets === 2, 'resume after empty manual turn');
   send({ type: 'abort' });
   await until(() => gateway.getMusicStatus().state === 'paused', 'explicit abort');
+});
+
+test('Layer 1 accepts direct stops but restricts fragmentary ASR stops to active content', () => {
+  for (const text of ['不要播了', '别播了', '不要再播了', '别再播了', '别放了', '不要放了', '别唱了', '不要唱了',
+    '停掉音乐', '把音乐停了', '把歌停了', '把音乐关了', '关音乐', '停播', '停止唱歌', '不要播放了', '小智不要播了']) {
+    assert.equal(parseLayer1VoiceCommand(text).action, 'stop', text);
+  }
+  for (const text of ['停下来不要播了', '以前下来不要播了。', '先停下', '停下吧', '别放歌了']) {
+    assert.equal(parseLayer1VoiceCommand(text).matched, false, text);
+    assert.equal(parseLayer1VoiceCommand(text, { musicActive: true }).action, 'stop', text);
+  }
+  for (const text of ['他说不要播了', '这首歌叫什么', '不要停下来', '先停下来想一想']) {
+    assert.equal(parseLayer1VoiceCommand(text, { musicActive: true }).matched, false, text);
+  }
+});
+
+test('stop speaking latches background CONTENT before a slow transport can yield to dialog release', async () => {
+  const audioFocus = createAudioFocusManager();
+  let resumed = 0;
+  audioFocus.acquire('content', { owner: 'music', onResume: () => resumed++ });
+  const dialog = audioFocus.acquire('dialog');
+  const transport = Promise.withResolvers(), actions = [];
+  const musicOutput = {
+    getStatus: () => ({ state: 'paused_by_focus' }),
+    control: ({ action }) => { actions.push(action); return transport.promise; },
+  };
+  const cmd = parseLayer1VoiceCommand('stop');
+  const done = executeLayer1VoiceCommand(cmd, { audioFocus, musicOutput, setIdle() {} });
+  dialog.release();
+  assert.equal(audioFocus.getState().content.userPaused, true);
+  assert.equal(resumed, 0);
+  transport.resolve({ ok: true });
+  assert.equal(await done, true);
+  assert.deepEqual(actions, ['pause']);
+});
+
+test('spurious passive acknowledgement is spoken without the tag; only a request locks listening', async (t) => {
+  const listenMode = createListenModeController(), traces = [], spoken = [];
+  const answer = '音量已经调到 100，应该能听见了。';
+  const replies = [`[PASSIVE] ${answer}`, '[PASSIVE]', '[PASSIVE] 好。', '能听到。'];
+  const { connect } = await gatewayFixture(t, {
+    listenMode, turnTrace: { record: (entry) => traces.push(entry) },
+    hubClient: {
+      sendTurn: async () => ({ turnId: `t-${traces.length}` }),
+      waitForTurnReply: async () => ({ status: 'completed', content: replies.shift() }),
+    },
+    speechProvider: { configured: true, synthesize: async (text) => { spoken.push(text); return { audio: Buffer.from('ID3\x03ok') }; } },
+  });
+  const { send } = await connect();
+  const ask = async (text, mode, reason) => {
+    const n = traces.length;
+    send({ type: 'listen', state: 'stop', text });
+    await until(() => traces.length > n, text);
+    assert.equal(traces[n].decisionReason, reason);
+    assert.equal(listenMode.getState('player').mode, mode);
+  };
+  await ask('我这你学会了吗？', 'active', 'passive_directive_ignored');
+  assert.equal(traces[0].agent.spoken, answer);
+  assert.doesNotMatch(spoken.join(''), /PASSIVE/);
+  assert.match(spoken.join(''), /音量已经调到/);
+  await ask('有什么安静的歌推荐吗？', 'active', 'passive_directive_ignored');
+  await ask('请你先别打扰我了。', 'passive', 'passive_ack');
+  await ask('能听到我说话吗？', 'passive', 'passive_listen_mode');
+  await ask('小智，你能听到我说话吗？', 'active', 'ok');
+});
+
+test('passive controls preempt auto-mode music through AEC and never rebound on dialog release', async (t) => {
+  const listenMode = createListenModeController(), traces = [];
+  let transcript, rollovers = 0;
+  const { gateway, connect, status, children } = await gatewayFixture(t, {
+    listenMode, turnTrace: { record: (entry) => traces.push(entry) },
+    hubClient: { async rolloverSession() { rollovers++; return { sessionId: 'next' }; } },
+    speechProvider: {
+      configured: true, transcribe: async () => ({ text: transcript }),
+      synthesize: async () => ({ audio: Buffer.from('ID3\x03ok') }),
+    },
+  });
+  const { ws, listen, send } = await connect();
+  listenMode.enterQuietLock('player');
+  const command = async (text, kind, barge = false) => {
+    const n = traces.length;
+    if (barge) {
+      transcript = text;
+      await until(() => gateway.getMusicStatus().packetsSent === children.length && !status().listening, `music owns playback: ${text}`);
+      listen('auto');
+      for (let i = 0; i < 4; i++) ws.send(Buffer.alloc(1920, 5));
+      await until(() => gateway.getMusicStatus().state === 'paused_by_focus', `barge: ${text}`);
+      for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920));
+    } else send({ type: 'listen', state: 'stop', text });
+    await until(() => traces.length > n, text);
+    assert.equal(traces[n].decision, 'layer1_cmd');
+    assert.equal(traces[n].decisionReason, kind);
+  };
+  for (const [text, kind] of [['以前下来不要播了。', 'music'], ['停下来', 'stop_speaking'], ['小智停一下', 'media'],
+    ['闭嘴', 'quiet_lock'], ['小智不要播了', 'music'], ['停止播放', 'music']]) {
+    listenMode.enterPassive('player');
+    await gateway.musicControl({ action: 'play' });
+    const count = children.length;
+    await command(text, kind, true);
+    await until(() => status().listening, 'next microphone');
+    assert.equal(children.length, count);
+    assert.ok(gateway.getMusicStatus().userPaused || gateway.getMusicStatus().state === 'idle');
+    if (kind === 'media') {
+      await command('继续', 'media');
+      await until(() => children.length === count + 1, 'explicit resume');
+      await command('暂停', 'media', true);
+      assert.equal(gateway.getMusicStatus().userPaused, true);
+    }
+  }
+  await command('音量调到50', 'set_volume');
+  assert.equal(gateway.getStatus().volume, 50);
+  await command('新开对话', 'new_phase');
+  assert.equal(rollovers, 1);
+  listenMode.enterPassive('player');
+  await command('退出旁听', 'listen_mode');
+  assert.equal(listenMode.getState('player').mode, 'active');
+});
+
+test('without AEC auto playback ignores raw audio but accepts wake and explicit abort even behind dialog', async (t) => {
+  const { gateway, connect, status, children } = await gatewayFixture(t);
+  const { ws, listen, send } = await connect(false);
+  await gateway.musicControl({ action: 'play' });
+  await until(() => status().downlinkPackets === 1, 'music');
+  listen('auto');
+  for (let i = 0; i < 10; i++) ws.send(Buffer.alloc(1920, 5));
+  await until(() => gateway.getStatus().telemetry.playbackSuppressedFrames === 10, 'no AEC');
+  assert.equal(gateway.getStatus().telemetry.bargeIns, 0);
+  send({ type: 'listen', state: 'detect', text: '小智' });
+  await until(() => gateway.getMusicStatus().state === 'paused_by_focus', 'wake');
+  listen('auto');
+  await until(() => status().listening, 'wake follow-up');
+  send({ type: 'abort' });
+  await until(() => gateway.getMusicStatus().userPaused, 'explicit abort sticks');
+  assert.equal(children.length, 1);
+});
+
+test('an inline stop cancels the exact Hub dialog and pauses the music behind it', async (t) => {
+  const traces = [], stops = [];
+  let waiting = false;
+  const { gateway, connect, status, children } = await gatewayFixture(t, {
+    turnTrace: { record: (trace) => traces.push(trace) },
+    hubClient: {
+      sendTurn: async () => ({ turnId: 't-dialog' }),
+      waitForTurnReply(_sid, _tid, { signal }) {
+        waiting = true;
+        return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true }));
+      },
+      async stopTurn(sid, options) { stops.push({ sid, ...options }); },
+    },
+  });
+  const { send, listen } = await connect();
+  await gateway.musicControl({ action: 'play' });
+  await until(() => status().downlinkPackets === 1, 'music started');
+  listen('realtime');
+  send({ type: 'listen', state: 'stop', text: '小智，你能听到我说话吗？' });
+  await until(() => waiting, 'dialog started');
+  assert.equal(gateway.getMusicStatus().state, 'paused_by_focus');
+  send({ type: 'listen', state: 'stop', text: '别说了。' });
+  await until(() => traces.length === 2 && status().listening, 'both turns settled');
+  assert.equal(traces.find((trace) => trace.turnId === 't-dialog').decisionReason, 'voice_barge_in');
+  assert.deepEqual(stops, [{ sid: 'barge', turnId: 't-dialog', reason: 'voice_barge_in' }]);
+  assert.equal(gateway.getMusicStatus().userPaused, true);
+  assert.equal(children.length, 1);
 });
 
 test('starting music cancels residual auto VAD and ASR before inactivity can steal the next track', async (t) => {
@@ -233,7 +396,7 @@ test('realtime listen deferred during a retry resumes when all retries fail befo
   await until(() => status().uplinkFrames === 1, 'first post-failure frame reaches listening pipeline');
 });
 
-for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement', 'listen cancelled']) {
+for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement', 'listen cancelled', 'voice stop']) {
   test(`deferred auto listen during async track advance: ${outcome}`, async (t) => {
     const next = Promise.withResolvers();
     t.after(() => next.resolve({ ok: false }));
@@ -261,7 +424,17 @@ for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement'
     listen('auto');
     await until(() => status().mode === 'auto', 'listen received during lookup');
     assert.equal(status().listening, false);
-    if (outcome === 'replacement') {
+    if (outcome === 'voice stop') {
+      for (let i = 0; i < 4; i++) ws.send(Buffer.alloc(1920, 5));
+      await until(() => gateway.getMusicStatus().state === 'paused_by_focus', 'barge in during lookup');
+      send({ type: 'listen', state: 'stop', text: '停止' });
+      await until(() => gateway.getMusicStatus().userPaused, 'voice stop');
+      next.resolve({ ok: true, track: { kind: 'url', input: 'http://93.184.216.34/next.mp3' } });
+      await until(() => status().listening, 'listen again');
+      assert.equal(children.length, 1);
+      assert.equal(gateway.getMusicStatus().state, 'paused');
+      return;
+    } else if (outcome === 'replacement') {
       await gateway.musicControl({ action: 'play', index: 1 });
       await until(() => status().downlinkPackets === 2, 'new owner');
       next.resolve({ ok: false });

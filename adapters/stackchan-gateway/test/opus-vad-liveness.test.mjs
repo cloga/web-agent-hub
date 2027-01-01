@@ -5,6 +5,7 @@ import net from 'node:net';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createTurnTraceStore } from '../src/turnTrace.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 
 async function connectDevice(t, port, onPing) {
@@ -43,13 +44,75 @@ async function connectDevice(t, port, onPing) {
   const key = crypto.randomBytes(16).toString('base64');
   socket.write(`GET /ws?deviceId=liveness-test HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
   await waitFor(() => upgraded, 'WebSocket upgrade');
-  return { messages, send, sendJson, audioFrames: () => audioFrames };
+  return { messages, send, sendJson, audioFrames: () => audioFrames, disconnect: () => socket.end() };
 }
 
 async function waitFor(predicate, label) {
   const deadline = performance.now() + 6_000;
   while (!predicate() && performance.now() < deadline) await delay(15);
   assert.ok(predicate(), `Timed out waiting for ${label}`);
+}
+
+for (const phase of ['probe', 'dispatch', 'reply']) {
+  test(`disconnect during ${phase} is attributed once, cancels only the dispatched turn and reconnects silently`, async (t) => {
+    const turnTrace = createTurnTraceStore(), stops = [];
+    const pcm = Buffer.alloc(1920);
+    for (let i = 0; i < 960; i++) pcm.writeInt16LE(Math.round(4000 * Math.sin(i * 2 * Math.PI * 440 / 16000)), i * 2);
+    const dispatched = Promise.withResolvers();
+    let pending = '', spoken = 0;
+    const gateway = createStackChanGateway({
+      port: 0, defaultSessionId: 's_liveness', wsPingIntervalMs: 0, lanPresenceProbe: false,
+      thinkingCue: false, captureCameraOnListen: false, logger: {}, turnTrace,
+      inactivityProbeTimeoutMs: 100, inactivityProbeAttempts: 1,
+      audioFrontendConfig: { sileroVadEnabled: false, denoiseEnabled: false },
+      audioCodec: { async decodeOpusToPcm16() { return pcm; } },
+      vad: { windowFrames: 2, minSpeechFrames: 2, silenceDurationMs: 2000, inactivityTimeoutMs: 1400 },
+      speechProvider: {
+        configured: true, transcribe: async () => ({ text: '你看一下。' }),
+        synthesize: async () => { spoken++; return { audio: Buffer.alloc(0) }; },
+      },
+      hubClient: {
+        sendTurn() { pending = 'dispatch'; return phase === 'dispatch' ? dispatched.promise : { turnId: 't1' }; },
+        waitForTurnReply(_sid, _tid, { signal }) {
+          pending = 'reply';
+          return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ status: 'aborted' }), { once: true }));
+        },
+        async stopTurn(sid, opts) { stops.push({ sid, ...opts }); },
+      },
+    });
+    const { port } = await gateway.start();
+    t.after(() => gateway.stop());
+    const hello = { type: 'hello', version: 1, audio_params: { format: 'opus', frame_duration: 60 } };
+    const device = await connectDevice(t, port, () => {});
+    device.sendJson(hello);
+    await waitFor(() => device.messages.some((m) => m.type === 'hello'), 'hello');
+    device.sendJson({ type: 'listen', state: 'start', mode: 'auto' });
+    await waitFor(() => gateway.getStatus().connectedDevices[0]?.listening, 'start');
+    if (phase === 'probe') {
+      for (let i = 0; i < 3; i++) device.send(2, Buffer.alloc(32, 0x66));
+    } else {
+      device.sendJson({ type: 'listen', state: 'stop', text: '你看一下。' });
+      await waitFor(() => pending === phase, phase);
+      device.disconnect();
+    }
+    await waitFor(() => gateway.getStatus().telemetry.disconnects === 1, 'device disconnect');
+    assert.equal(gateway.getStageState().hardware.connectionState, 'reconnecting');
+    dispatched.resolve({ turnId: 't1' });
+    await waitFor(() => turnTrace.getSummary().total > 0, 'disconnect trace');
+    const [trace] = turnTrace.getRecent();
+    assert.equal(trace.decision, 'aborted');
+    assert.equal(trace.decisionReason, 'device_disconnected');
+    assert.equal(trace.disconnectCode, phase === 'probe' ? 1001 : 1006);
+    assert.equal(trace.deviceMode, 'auto');
+    assert.equal(trace.voiceBargeIn, false);
+    assert.deepEqual(stops, phase === 'probe' ? [] : [{ sid: 's_liveness', turnId: 't1', reason: 'device_disconnected' }]);
+    const next = await connectDevice(t, port, () => {});
+    next.sendJson(hello);
+    await waitFor(() => next.messages.some((m) => m.type === 'hello'), 'reconnect');
+    assert.equal(gateway.getStageState().hardware.connectionState, 'online');
+    assert.equal(turnTrace.getSummary().total, 1);
+    assert.equal(spoken, 0);
+  });
 }
 
 test('five Opus turns survive 1.5–2s uplink stalls and probe packet loss on one WebSocket', { timeout: 45_000 }, async (t) => {

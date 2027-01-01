@@ -1,6 +1,7 @@
 import { normalizeSpeedPreset } from './speedPresets.mjs';
 import { isContinuousListen } from './playbackBargeIn.mjs';
 import { parseMusicQueryVoiceCommand } from './neteaseMusic.mjs';
+import { stopVoiceContent } from './musicOutputControl.mjs';
 import { parseSmartHomeVoiceCommand, executeSmartHomeVoiceCommand } from './homeAssistant.mjs';
 import { parsePhotoPoseVoiceCommand, executePhotoPoseCommand } from './photoPose.mjs';
 import { parseStumpedVoiceCommand, executeStumpedCommand } from './stumpedReaction.mjs';
@@ -16,6 +17,8 @@ import {
 } from './smartSpeakerCommands.mjs';
 
 const LAYER1_MAX_CHARS = 16;
+const MUSIC_STOP = /^(?:请|帮我)?(?:停止(?:播放|音乐|唱歌)|停播|(?:停掉|关[闭掉]?)音乐|把(?:音乐|歌)(?:停|关)掉?了?|(?:别|不要)再?(?:播放?|放|唱)了|stop\s+music)[呀啊吧吗]*$/iu;
+const PLAYING_STOP = /^(?:(?:停下来|以前下来)[，,\s]*(?:不要|别)再?播了|先?停下|别放歌了?)[呀啊吧]*$/u;
 
 const VOICE_PRESETS = Object.freeze({
   azure: Object.freeze([
@@ -113,7 +116,7 @@ export function parseLayer1VoiceCommand(transcript, {
   sessionRouter = null,
   parseSpeechVoiceCommand = null,
   parseStageVoiceControl = null,
-  homeworkActive = false, werewolfActive = false, gameCompanionActive = false,
+  homeworkActive = false, werewolfActive = false, gameCompanionActive = false, musicActive = false,
   pendingPowerOffActive = false, pendingBirthdayBlow = false,
   pendingRebootActive = false, pendingFoodChoice = null, pendingPlaceChoice = false,
 } = {}) {
@@ -139,7 +142,7 @@ export function parseLayer1VoiceCommand(transcript, {
     if (/^(?:请|帮我)?(?:放首歌|放一首歌|来首歌|来一首歌|播放音乐|放音乐|听音乐|听首歌|听一首歌|play\s+music)[呀啊吧吗。！？!?.]*$/iu.test(cleaned)) {
       return { matched: true, command: 'music', type: 'music', action: 'play' };
     }
-    if (/^(?:停止播放|停止音乐|关闭音乐|关掉音乐|别放歌了?|stop\s+music)[呀啊吧吗。！？!?.]*$/iu.test(cleaned)) {
+    if (MUSIC_STOP.test(cleaned) || (musicActive === true && PLAYING_STOP.test(cleaned))) {
       return { matched: true, command: 'music', type: 'music', action: 'stop' };
     }
     if (/^(?:上一首|上一曲)[呀啊吧吗。！？!?.]*$/u.test(cleaned)) {
@@ -363,11 +366,19 @@ export async function executeLayer1VoiceCommand(cmd, {
       };
       if (!Object.hasOwn(commands, cmd.action)) return false;
       const [action, focusAction, success, unavailable] = commands[cmd.action];
-      const res = musicTransport ? await musicOutput.control({ action }) : audioFocus?.[focusAction]?.();
+      const res = musicTransport && action === 'pause' ? await stopVoiceContent(musicOutput, audioFocus, action, logger)
+        : musicTransport ? await musicOutput.control({ action }) : audioFocus?.[focusAction]?.();
       await speakToDevice(device, res?.ok ? success : unavailable, { emotion: res?.ok && action !== 'pause' ? 'happy' : 'neutral', signal });
       return true;
     }
     case 'music': {
+      if (cmd.action === 'stop') {
+        const res = await stopVoiceContent(musicOutput, audioFocus, 'stop', logger);
+        const msg = res?.music ? (res.ok ? '好的，已停止播放音乐。' : `暂时无法停止播放音乐：${res.error}`)
+          : res?.ok ? '好的，已停止播放。' : '当前没有正在播放的音乐。';
+        await speakToDevice(device, msg, { emotion: 'neutral', signal });
+        return true;
+      }
       if (!musicOutput) {
         await speakToDevice(device, '当前网关未启用本地音乐播放功能。', { emotion: 'neutral', signal });
         return true;
@@ -378,19 +389,6 @@ export async function executeLayer1VoiceCommand(cmd, {
           ? (res.track?.name ? `好的，为你播放 ${res.track.name}。` : '好的，开始播放音乐。')
           : `暂时无法播放音乐：${res?.error || '未找到可播放文件'}`;
         await speakToDevice(device, msg, { emotion: res?.ok ? 'happy' : 'neutral', signal });
-        return true;
-      }
-      if (cmd.action === 'stop') {
-        if (musicOutput.getStatus().activeOutput !== 'idle') {
-          const res = await musicOutput.control({ action: 'stop' });
-          const msg = res.ok ? '好的，已停止播放音乐。' : `暂时无法停止播放音乐：${res.error}`;
-          await speakToDevice(device, msg, { emotion: 'neutral', signal });
-        } else if (audioFocus?.getState?.()?.content) {
-          audioFocus.pauseContent();
-          await speakToDevice(device, '好的，已停止播放。', { emotion: 'neutral', signal });
-        } else {
-          await speakToDevice(device, '当前没有正在播放的音乐。', { emotion: 'neutral', signal });
-        }
         return true;
       }
       if (cmd.action === 'prev') {
@@ -404,7 +402,8 @@ export async function executeLayer1VoiceCommand(cmd, {
       return false;
     }
     case 'stop_speaking':
-      toIdle();
+      await stopVoiceContent(musicOutput, audioFocus, 'pause', logger);
+      if (!signal?.aborted) toIdle();
       return true;
     case 'set_volume': {
       const current = typeof getVolume === 'function' ? getVolume() : 70;
@@ -490,7 +489,8 @@ export async function executeLayer1VoiceCommand(cmd, {
     }
     case 'listen_mode': {
       if (cmd.action === 'quiet_lock') {
-        audioFocus?.pauseContent?.();
+        await stopVoiceContent(musicOutput, audioFocus, 'pause', logger);
+        if (signal?.aborted) return true;
         hardwareCtrl?.stopPulse?.(device);
         if (typeof listenMode?.enterQuietLock === 'function') listenMode.enterQuietLock(device?.id, 'quiet_lock');
         else listenMode?.enterPassive?.(device?.id, 'quiet_lock', { quietUntilWake: true });
@@ -705,7 +705,6 @@ export async function dispatchTurnWithPhaseFollow({
     }
     if (signal?.aborted) return null;
     const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
-    if (!signal?.aborted) device.activeTurnId = turnId || '';
     return { sessionId: sid, turnId };
   };
   try {
