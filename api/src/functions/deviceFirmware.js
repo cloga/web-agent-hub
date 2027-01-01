@@ -14,6 +14,8 @@ const MANIFEST_CACHE_TTL_MS = 300_000;
 const REFRESH_COOLDOWN_MS = 30_000;
 const MANIFEST_FETCH_TIMEOUT_MS = 20_000;
 const BINARY_FETCH_TIMEOUT_MS = 60_000;
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const VERSION_RE = /^\d+(?:\.\d+){1,4}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -180,18 +182,133 @@ function cloneManifest(manifest) {
   };
 }
 
-async function fetchWithTimeout(fetchImpl, url, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`Upstream firmware request timed out after ${timeoutMs}ms`)), timeoutMs);
-  timer.unref?.();
+function getHeader(headers, name) {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') {
+    const direct = headers.get(name);
+    if (direct !== undefined && direct !== null) return String(direct).trim();
+    const lower = headers.get(name.toLowerCase());
+    if (lower !== undefined && lower !== null) return String(lower).trim();
+    const title = headers.get(name[0].toUpperCase() + name.slice(1).toLowerCase());
+    if (title !== undefined && title !== null) return String(title).trim();
+    return '';
+  }
+  if (typeof headers === 'object') {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === lower && v !== undefined && v !== null) {
+        return String(v).trim();
+      }
+    }
+  }
+  return '';
+}
+
+async function cancelResponseBody(res) {
   try {
-    return await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
+    await res?.body?.cancel?.();
+  } catch {
+    // ignore body cancel errors
   }
 }
 
-async function loadManifest({ manifestUrl, forceRefresh = false, fetchImpl = globalThis.fetch, now = Date.now }) {
+async function fetchWithTimeout(url, timeoutMs, fetchImpl, readBody) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let rejectAbort = null;
+  const abortPromise = new Promise((_, reject) => {
+    rejectAbort = reject;
+  });
+  abortPromise.catch(() => {});
+
+  const onAbort = () => {
+    const reason = controller.signal.reason instanceof Error
+      ? controller.signal.reason
+      : new Error(String(controller.signal.reason || `Upstream firmware request timed out after ${timeoutMs}ms`));
+    rejectAbort(reason);
+  };
+  controller.signal.addEventListener('abort', onAbort, { once: true });
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Upstream firmware request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+
+  let activeRes = null;
+  try {
+    const run = async () => {
+      let currentUrl = url;
+      let hops = 0;
+
+      while (true) {
+        if (!isSafeFirmwareUrl(currentUrl)) {
+          throw new Error('Upstream firmware URL is blocked or invalid.');
+        }
+
+        const res = await fetchImpl(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        activeRes = res;
+
+        if (res && REDIRECT_STATUSES.has(res.status)) {
+          const location = getHeader(res.headers, 'location');
+          if (location) {
+            await cancelResponseBody(res);
+            activeRes = null;
+
+            if (hops >= MAX_REDIRECT_HOPS) {
+              throw new Error(`Upstream firmware request exceeded maximum redirects (${MAX_REDIRECT_HOPS}).`);
+            }
+
+            let nextUrl;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              throw new Error('Upstream firmware redirect Location header is invalid.');
+            }
+
+            if (!isSafeFirmwareUrl(nextUrl)) {
+              throw new Error('Upstream firmware redirect target URL is blocked or invalid.');
+            }
+
+            currentUrl = nextUrl;
+            hops += 1;
+            continue;
+          }
+        }
+
+        if (typeof readBody === 'function') {
+          return await readBody(res, currentUrl);
+        }
+        return res;
+      }
+    };
+
+    const runPromise = run();
+    runPromise.catch(() => {});
+    return await Promise.race([runPromise, abortPromise]);
+  } catch (err) {
+    await cancelResponseBody(activeRes);
+    if (timedOut && err?.name === 'AbortError') {
+      throw new Error(`Upstream firmware request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function loadManifest({
+  manifestUrl,
+  forceRefresh = false,
+  fetchImpl = globalThis.fetch,
+  now = Date.now,
+  timeoutMs = MANIFEST_FETCH_TIMEOUT_MS,
+}) {
   if (!isSafeFirmwareUrl(manifestUrl)) {
     return { ok: false, status: 502, error: 'Configured firmware manifest URL is invalid.' };
   }
@@ -219,24 +336,32 @@ async function loadManifest({ manifestUrl, forceRefresh = false, fetchImpl = glo
   }
 
   const promise = (async () => {
-    let res;
+    let fetched;
     try {
-      res = await fetchWithTimeout(fetchImpl, manifestUrl, MANIFEST_FETCH_TIMEOUT_MS);
+      fetched = await fetchWithTimeout(manifestUrl, timeoutMs, fetchImpl, async (res) => {
+        if (!res || !res.ok) {
+          await cancelResponseBody(res);
+          return { ok: false, status: 502, error: `Upstream firmware manifest returned HTTP ${res?.status || 'error'}.` };
+        }
+        let raw;
+        try {
+          raw = await res.json();
+        } catch (err) {
+          if (err?.name === 'AbortError' || /timed out/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+          return { ok: false, status: 502, error: 'Upstream firmware manifest is not valid JSON.' };
+        }
+        return { ok: true, raw };
+      });
     } catch (err) {
       return { ok: false, status: 502, error: `Failed to fetch upstream firmware manifest: ${err?.message || err}` };
     }
-    if (!res || !res.ok) {
-      try { await res?.body?.cancel?.(); } catch { /* ignore */ }
-      return { ok: false, status: 502, error: `Upstream firmware manifest returned HTTP ${res?.status || 'error'}.` };
-    }
-    let raw;
-    try {
-      raw = await res.json();
-    } catch {
-      return { ok: false, status: 502, error: 'Upstream firmware manifest is not valid JSON.' };
+    if (!fetched.ok) {
+      return fetched;
     }
 
-    const validated = validateUpstreamManifest(raw, manifestUrl);
+    const validated = validateUpstreamManifest(fetched.raw, manifestUrl);
     if (!validated.ok) {
       return { ok: false, status: 502, error: validated.error };
     }
@@ -266,7 +391,12 @@ async function loadManifest({ manifestUrl, forceRefresh = false, fetchImpl = glo
   }
 }
 
-async function loadBinary({ manifest, upstreamBinaryUrl, fetchImpl = globalThis.fetch }) {
+async function loadBinary({
+  manifest,
+  upstreamBinaryUrl,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = BINARY_FETCH_TIMEOUT_MS,
+}) {
   if (binaryCache && binaryCache.sha256 === manifest.sha256) {
     return { ok: true, cached: true, buffer: binaryCache.buffer };
   }
@@ -282,31 +412,39 @@ async function loadBinary({ manifest, upstreamBinaryUrl, fetchImpl = globalThis.
   }
 
   const promise = (async () => {
-    let res;
+    let fetched;
     try {
-      res = await fetchWithTimeout(fetchImpl, upstreamBinaryUrl, BINARY_FETCH_TIMEOUT_MS);
+      fetched = await fetchWithTimeout(upstreamBinaryUrl, timeoutMs, fetchImpl, async (res) => {
+        if (!res || !res.ok) {
+          await cancelResponseBody(res);
+          return { ok: false, status: 502, error: `Upstream firmware binary returned HTTP ${res?.status || 'error'}.` };
+        }
+
+        const declaredLength = Number(getHeader(res.headers, 'content-length') || 0);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_FIRMWARE_BYTES) {
+          await cancelResponseBody(res);
+          return { ok: false, status: 502, error: 'Upstream firmware binary exceeds maximum allowed size.' };
+        }
+
+        let arrayBuf;
+        try {
+          arrayBuf = await res.arrayBuffer();
+        } catch (err) {
+          if (err?.name === 'AbortError' || /timed out/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+          return { ok: false, status: 502, error: `Failed to read upstream firmware binary: ${err?.message || err}` };
+        }
+        return { ok: true, arrayBuf };
+      });
     } catch (err) {
       return { ok: false, status: 502, error: `Failed to fetch upstream firmware binary: ${err?.message || err}` };
     }
-    if (!res || !res.ok) {
-      try { await res?.body?.cancel?.(); } catch { /* ignore */ }
-      return { ok: false, status: 502, error: `Upstream firmware binary returned HTTP ${res?.status || 'error'}.` };
+    if (!fetched.ok) {
+      return fetched;
     }
 
-    const declaredLength = Number(res.headers?.get?.('content-length') || 0);
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_FIRMWARE_BYTES) {
-      try { await res?.body?.cancel?.(); } catch { /* ignore */ }
-      return { ok: false, status: 502, error: 'Upstream firmware binary exceeds maximum allowed size.' };
-    }
-
-    let arrayBuf;
-    try {
-      arrayBuf = await res.arrayBuffer();
-    } catch (err) {
-      return { ok: false, status: 502, error: `Failed to read upstream firmware binary: ${err?.message || err}` };
-    }
-
-    const buf = Buffer.from(arrayBuf);
+    const buf = Buffer.from(fetched.arrayBuf);
     if (buf.length < MIN_FIRMWARE_BYTES || buf.length > MAX_FIRMWARE_BYTES) {
       return { ok: false, status: 502, error: 'Upstream firmware binary has invalid size.' };
     }
@@ -354,6 +492,7 @@ async function handleDeviceFirmwareManifest(request, options = {}) {
     forceRefresh,
     fetchImpl: options.fetchImpl || globalThis.fetch,
     now: options.now || Date.now,
+    timeoutMs: options.manifestFetchTimeoutMs ?? options.fetchTimeoutMs ?? MANIFEST_FETCH_TIMEOUT_MS,
   });
   if (!result.ok) {
     return { status: result.status || 502, headers: NO_STORE_HEADERS, jsonBody: { error: result.error } };
@@ -378,7 +517,13 @@ async function handleDeviceFirmwareBinary(request, options = {}) {
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const now = options.now || Date.now;
 
-  const manifestResult = await loadManifest({ manifestUrl, forceRefresh: false, fetchImpl, now });
+  const manifestResult = await loadManifest({
+    manifestUrl,
+    forceRefresh: false,
+    fetchImpl,
+    now,
+    timeoutMs: options.manifestFetchTimeoutMs ?? options.fetchTimeoutMs ?? MANIFEST_FETCH_TIMEOUT_MS,
+  });
   if (!manifestResult.ok) {
     return { status: manifestResult.status || 502, headers: NO_STORE_HEADERS, jsonBody: { error: manifestResult.error } };
   }
@@ -387,6 +532,7 @@ async function handleDeviceFirmwareBinary(request, options = {}) {
     manifest: manifestResult.manifest,
     upstreamBinaryUrl: manifestResult.upstreamBinaryUrl,
     fetchImpl,
+    timeoutMs: options.binaryFetchTimeoutMs ?? options.fetchTimeoutMs ?? BINARY_FETCH_TIMEOUT_MS,
   });
   if (!binResult.ok) {
     return { status: binResult.status || 502, headers: NO_STORE_HEADERS, jsonBody: { error: binResult.error } };
@@ -424,6 +570,7 @@ module.exports = {
   DEFAULT_FIRMWARE_MANIFEST_URL,
   MANIFEST_CACHE_TTL_MS,
   REFRESH_COOLDOWN_MS,
+  MAX_REDIRECT_HOPS,
   isSafeFirmwareUrl,
   validateUpstreamManifest,
   handleDeviceFirmwareManifest,

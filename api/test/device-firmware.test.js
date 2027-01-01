@@ -334,3 +334,188 @@ test('rejects unsafe/private firmware URLs and malformed upstream manifests with
   );
   assert.equal(resBadManifest.status, 502);
 });
+
+test('blocks 302 redirect to private/metadata IP with 502 without fetching target URL', async () => {
+  const store = new MemoryStore();
+  const requestedUrls = [];
+  const redirectModes = [];
+  let redirectBodyCancelled = false;
+
+  const fetchImpl = async (url, init) => {
+    requestedUrls.push(url);
+    redirectModes.push(init?.redirect);
+    if (url === DEFAULT_FIRMWARE_MANIFEST_URL) {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Map([['location', 'http://169.254.169.254/latest/meta-data/']]),
+        body: {
+          cancel: async () => { redirectBodyCancelled = true; },
+        },
+      };
+    }
+    throw new Error(`Unsafe redirect target must never be fetched: ${url}`);
+  };
+
+  const res = await handleDeviceFirmwareManifest(
+    makeRequest({ token: HOST_TOKEN }),
+    { store, env: TEST_ENV, fetchImpl },
+  );
+  assert.equal(res.status, 502);
+  assert.match(res.jsonBody.error, /redirect|blocked|invalid/i);
+  assert.deepEqual(requestedUrls, [DEFAULT_FIRMWARE_MANIFEST_URL]);
+  assert.deepEqual(redirectModes, ['manual']);
+  assert.equal(redirectBodyCancelled, true);
+});
+
+test('follows legitimate HTTPS redirect within hop limit and rejects excessive redirects with 502', async () => {
+  const store = new MemoryStore();
+  const fwBuf = makeValidFirmwareBuffer(512, 0x6b);
+  const sha = sha256Hex(fwBuf);
+  const cdnManifestUrl = 'https://objects.githubusercontent.com/github-production-release-asset/manifest.json';
+  const cdnBinaryUrl = 'https://objects.githubusercontent.com/github-production-release-asset/app.bin';
+  const upstreamBinaryUrl = 'https://github.com/cloga/web-agent-hub/releases/download/stackchan-firmware-latest/app.bin';
+  const requestedUrls = [];
+
+  const fetchImpl = async (url, init) => {
+    assert.equal(init?.redirect, 'manual');
+    requestedUrls.push(url);
+    if (url === DEFAULT_FIRMWARE_MANIFEST_URL) {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Map([['Location', cdnManifestUrl]]),
+        body: { cancel: async () => {} },
+      };
+    }
+    if (url === cdnManifestUrl) {
+      return makeJsonResponse({ version: '3.1.0', sha256: sha, size: fwBuf.length, appFile: 'app.bin' });
+    }
+    if (url === upstreamBinaryUrl) {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Map([['location', cdnBinaryUrl]]),
+        body: { cancel: async () => {} },
+      };
+    }
+    if (url === cdnBinaryUrl) {
+      return makeBinaryResponse(fwBuf);
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const res = await handleDeviceFirmwareBinary(
+    makeRequest({ token: HOST_TOKEN, url: 'https://hub.example/api/devices/firmware/app.bin' }),
+    { store, env: TEST_ENV, fetchImpl },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(Buffer.compare(res.body, fwBuf), 0);
+  assert.deepEqual(requestedUrls, [
+    DEFAULT_FIRMWARE_MANIFEST_URL,
+    cdnManifestUrl,
+    upstreamBinaryUrl,
+    cdnBinaryUrl,
+  ]);
+
+  // Exceeding MAX_REDIRECT_HOPS fails with 502
+  _resetFirmwareProxyCacheForTests();
+  let hopCalls = 0;
+  const loopFetch = async (url) => {
+    hopCalls += 1;
+    return {
+      ok: false,
+      status: 302,
+      headers: new Map([['location', `https://objects.githubusercontent.com/hop-${hopCalls}`]]),
+      body: { cancel: async () => {} },
+    };
+  };
+  const loopRes = await handleDeviceFirmwareManifest(
+    makeRequest({ token: HOST_TOKEN }),
+    { store, env: TEST_ENV, fetchImpl: loopFetch },
+  );
+  assert.equal(loopRes.status, 502);
+  assert.match(loopRes.jsonBody.error, /maximum redirects/i);
+  assert.equal(hopCalls, 6); // initial request + 5 hops; 6th redirect exceeds limit
+});
+
+test('aborts mid-body stall on timeout with 502 and clears inFlight so subsequent request succeeds', async () => {
+  const store = new MemoryStore();
+  const fwBuf = makeValidFirmwareBuffer(1024, 0x77);
+  const sha = sha256Hex(fwBuf);
+  const manifestPayload = { version: '4.0.0', sha256: sha, size: fwBuf.length, appFile: 'app.bin' };
+
+  // 1. Manifest mid-body stall
+  let manifestAttempt = 0;
+  let manifestBodyCancelled = false;
+  let manifestSignalAborted = false;
+  const manifestFetch = async (_url, init) => {
+    manifestAttempt += 1;
+    if (manifestAttempt === 1) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        json: () => new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            manifestSignalAborted = true;
+            reject(init.signal.reason || new Error('aborted'));
+          }, { once: true });
+        }),
+        body: { cancel: async () => { manifestBodyCancelled = true; } },
+      };
+    }
+    return makeJsonResponse(manifestPayload);
+  };
+
+  const stalledManifestRes = await handleDeviceFirmwareManifest(
+    makeRequest({ token: HOST_TOKEN }),
+    { store, env: TEST_ENV, fetchImpl: manifestFetch, fetchTimeoutMs: 40 },
+  );
+  assert.equal(stalledManifestRes.status, 502);
+  assert.match(stalledManifestRes.jsonBody.error, /timed out/i);
+  assert.equal(manifestSignalAborted, true);
+  assert.equal(manifestBodyCancelled, true);
+
+  const recoveredManifestRes = await handleDeviceFirmwareManifest(
+    makeRequest({ token: HOST_TOKEN }),
+    { store, env: TEST_ENV, fetchImpl: manifestFetch, fetchTimeoutMs: 500 },
+  );
+  assert.equal(recoveredManifestRes.status, 200);
+  assert.equal(recoveredManifestRes.jsonBody.version, '4.0.0');
+
+  // 2. Binary mid-body stall (even when arrayBuffer ignores signal)
+  let binaryAttempt = 0;
+  let binaryBodyCancelled = false;
+  const binaryFetch = async (url) => {
+    if (url.endsWith('.json')) {
+      return makeJsonResponse(manifestPayload);
+    }
+    binaryAttempt += 1;
+    if (binaryAttempt === 1) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/octet-stream'], ['content-length', String(fwBuf.length)]]),
+        arrayBuffer: () => new Promise(() => {}), // stalled forever
+        body: { cancel: async () => { binaryBodyCancelled = true; } },
+      };
+    }
+    return makeBinaryResponse(fwBuf);
+  };
+
+  const stalledBinRes = await handleDeviceFirmwareBinary(
+    makeRequest({ token: HOST_TOKEN, url: 'https://hub.example/api/devices/firmware/app.bin' }),
+    { store, env: TEST_ENV, fetchImpl: binaryFetch, binaryFetchTimeoutMs: 40 },
+  );
+  assert.equal(stalledBinRes.status, 502);
+  assert.match(stalledBinRes.jsonBody.error, /timed out/i);
+  assert.equal(binaryBodyCancelled, true);
+
+  const recoveredBinRes = await handleDeviceFirmwareBinary(
+    makeRequest({ token: HOST_TOKEN, url: 'https://hub.example/api/devices/firmware/app.bin' }),
+    { store, env: TEST_ENV, fetchImpl: binaryFetch, binaryFetchTimeoutMs: 500 },
+  );
+  assert.equal(recoveredBinRes.status, 200);
+  assert.equal(Buffer.compare(recoveredBinRes.body, fwBuf), 0);
+});

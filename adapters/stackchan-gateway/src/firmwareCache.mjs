@@ -12,6 +12,8 @@ const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const PATCH_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const STOPPED_REASON = 'Firmware refresh stopped';
 const RECOVERY_LEASE_MS = 5000;
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 function sanitizeCommitSha(raw) {
   const clean = String(raw || '').trim().toLowerCase();
@@ -232,6 +234,19 @@ export function createFirmwareCache({
       : undefined;
   }
 
+  function getRedirectLocation(res) {
+    if (!res?.headers) return '';
+    if (typeof res.headers.get === 'function') {
+      return String(res.headers.get('location') || '').trim();
+    }
+    if (typeof res.headers === 'object') {
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (k.toLowerCase() === 'location') return String(v || '').trim();
+      }
+    }
+    return '';
+  }
+
   async function fetchWithTimeout(url, reqTimeoutMs, readBody) {
     const ms = Math.max(10, Number(reqTimeoutMs) || 60_000);
     const controller = new AbortController();
@@ -239,21 +254,45 @@ export function createFirmwareCache({
     const t = setTimeout(() => controller.abort(new Error(`Firmware fetch timed out after ${ms}ms`)), ms);
     t.unref?.();
     try {
-      const headers = buildRequestHeaders(url);
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        redirect: 'follow',
-        ...(headers ? { headers } : {}),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      let currentUrl = url;
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+        const headers = buildRequestHeaders(currentUrl);
+        const res = await fetchImpl(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          ...(headers ? { headers } : {}),
+          signal: controller.signal,
+        });
+        const status = Number(res?.status);
+        const location = REDIRECT_STATUSES.has(status) ? getRedirectLocation(res) : '';
+        if (location) {
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          controller.signal.throwIfAborted();
+          if (hop >= MAX_REDIRECT_HOPS) {
+            throw new Error(`Too many firmware redirects (>${MAX_REDIRECT_HOPS})`);
+          }
+          let nextUrl = '';
+          try {
+            nextUrl = new URL(location, currentUrl).toString();
+          } catch {
+            nextUrl = '';
+          }
+          if (!isAllowedFirmwareUrl(nextUrl)) {
+            throw new Error(`Disallowed firmware redirect URL: ${location}`);
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        if (!res.ok) {
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          controller.signal.throwIfAborted();
+          return { res, body: null };
+        }
+        const body = await readBody(res);
         controller.signal.throwIfAborted();
-        return { res, body: null };
+        return { res, body };
       }
-      const body = await readBody(res);
-      controller.signal.throwIfAborted();
-      return { res, body };
+      throw new Error(`Too many firmware redirects (>${MAX_REDIRECT_HOPS})`);
     } finally {
       clearTimeout(t);
       controllers.delete(controller);

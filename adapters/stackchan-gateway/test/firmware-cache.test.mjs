@@ -266,8 +266,13 @@ test('Hub primary 502 or timeout falls back to GitHub Release without leaking X-
     requests.push({ url, headers: init.headers || null });
     if (url === hubManifestUrl) {
       if (hubMode === '502') return { ok: false, status: 502 };
+      if (init.signal?.aborted) return Promise.reject(init.signal.reason);
       return new Promise((_resolve, reject) => {
-        init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        const keepAlive = setTimeout(() => reject(new Error('mock timeout keepalive expired')), 5_000);
+        init.signal?.addEventListener('abort', () => {
+          clearTimeout(keepAlive);
+          reject(init.signal.reason);
+        }, { once: true });
       });
     }
     if (url === ghManifestUrl) return { ok: true, json: async () => manifest };
@@ -322,6 +327,87 @@ test('Hub primary 502 or timeout falls back to GitHub Release without leaking X-
     assert.deepEqual(requests[0].headers, { 'X-Hub-Host-Token': 'host-secret-token' });
     assert.equal(requests[1].url, ghManifestUrl);
     assert.equal(requests[1].headers, null, 'must never leak host token on timeout fallback');
+  } finally {
+    cache.stop();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('cross-origin 302 redirect from Hub to external CDN strips X-Hub-Host-Token and rejects disallowed redirect schemes', async () => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-cache-redirect-'));
+  const hubUrl = 'https://hub.example.test';
+  const hubManifestUrl = buildHubFirmwareManifestUrl(hubUrl);
+  const hubBinUrl = 'https://hub.example.test/api/devices/firmware/app.bin';
+  const cdnBinUrl = 'https://cdn.example.net/stackchan-app.bin';
+  const requests = [];
+  let redirectBodyCancelled = 0;
+
+  const cache = createFirmwareCache({
+    cacheDir,
+    manifestUrl: hubManifestUrl,
+    hubUrl,
+    hubHostToken: 'host-secret-token',
+    logger,
+    fetchImpl: async (url, init = {}) => {
+      requests.push({ url, redirect: init.redirect, headers: init.headers || null });
+      if (url === hubManifestUrl) return { ok: true, status: 200, json: async () => manifest };
+      if (url === hubBinUrl) {
+        return {
+          ok: false,
+          status: 302,
+          headers: new Headers({ Location: cdnBinUrl }),
+          body: { cancel: async () => { redirectBodyCancelled += 1; } },
+        };
+      }
+      if (url === cdnBinUrl) return { ok: true, status: 200, arrayBuffer: async () => bin };
+      assert.fail(`unexpected URL requested: ${url}`);
+    },
+  });
+  try {
+    const res = await cache.refresh();
+    assert.equal(res.ok, true);
+    assert.equal(res.updated, true);
+    assert.equal(redirectBodyCancelled, 1, 'redirect response body must be cancelled before following');
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[0], {
+      url: hubManifestUrl,
+      redirect: 'manual',
+      headers: { 'X-Hub-Host-Token': 'host-secret-token' },
+    });
+    assert.deepEqual(requests[1], {
+      url: hubBinUrl,
+      redirect: 'manual',
+      headers: { 'X-Hub-Host-Token': 'host-secret-token' },
+    });
+    assert.deepEqual(requests[2], {
+      url: cdnBinUrl,
+      redirect: 'manual',
+      headers: null,
+    });
+    assert.equal(cache.getCachedFirmware().sha256, manifest.sha256);
+
+    const badCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-cache-bad-redirect-'));
+    try {
+      const badCache = createFirmwareCache({
+        cacheDir: badCacheDir,
+        manifestUrl: hubManifestUrl,
+        hubUrl,
+        hubHostToken: 'host-secret-token',
+        logger,
+        fetchImpl: async (url) => {
+          if (url === hubManifestUrl) {
+            return { ok: false, status: 302, headers: new Headers({ Location: 'file:///etc/passwd' }) };
+          }
+          assert.fail(`must not follow disallowed redirect URL: ${url}`);
+        },
+      });
+      const badRes = await badCache.refresh();
+      assert.equal(badRes.ok, false);
+      assert.match(badRes.error, /Disallowed firmware redirect URL/);
+      badCache.stop();
+    } finally {
+      fs.rmSync(badCacheDir, { recursive: true, force: true });
+    }
   } finally {
     cache.stop();
     fs.rmSync(cacheDir, { recursive: true, force: true });
