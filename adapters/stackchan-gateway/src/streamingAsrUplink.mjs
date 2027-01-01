@@ -12,6 +12,7 @@ export function createStreamingAsrUplink({
   let sampleRate;
   let audioDurationMs = 0;
   let capturePcm = Boolean(capture);
+  let pcmOnly = true;
   function observeOutput(pcm) {
     if (pcm?.length) {
       levels.addDenoised(pcm);
@@ -38,12 +39,14 @@ export function createStreamingAsrUplink({
       });
       if (released || !pcm.length) return null;
       if (!pcmOptions) {
+        pcmOnly = false;
         capturePcm = false;
         capture?.resetAudio(); // An encoded fallback cannot be represented as a PCM capture.
         return session ? session.bypass(pcm) : pcm;
       }
       return observeOutput(session ? session.process(pcm, { ...pcmOptions, channels }) : pcm);
     },
+    get pcmOnly() { return pcmOnly; },
     finish: () => released ? null : observeOutput(session?.finish()),
     getMetrics: () => ({ ...session?.getMetrics(), ...levels.metrics(), rawAudioDurationMs: Math.round(audioDurationMs) || undefined }),
     release() {

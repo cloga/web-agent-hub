@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createStreamingAsrUplink } from './streamingAsrUplink.mjs';
+import { isNonRetriableAsrError } from './speechErrors.mjs';
 import { createVolcengineAsrSegments, stitchTranscripts } from './volcengineAsrSegments.mjs';
 import {
   DEFAULT_VOLCENGINE_REALTIME_URL,
@@ -24,6 +25,16 @@ const NOISE_OFF_VALUES = new Set(['0', 'false', 'off', 'no']);
 const NOISE_ON_VALUES = new Set(['1', 'true', 'on', 'yes']);
 const NOISE_OMIT_VALUES = new Set(['omit', 'none']);
 const MAX_SESSIONS = 8; // Covers a 60s turn even at the minimum 8s segment size.
+const MAX_REPLAY_MS = 25000;
+const REPLAY_BUDGET_MS = 3500;
+
+function replayableFault(error) {
+  if (!error || isNonRetriableAsrError(error)) return '';
+  if (/\b(?:400|401|403|45000030|unauthorized|forbidden|abort(?:ed|error)?|abort_err|invalid_value|invalid_request_error)\b/i
+    .test(`${error.code} ${error.reason}`)) return '';
+  if (/^(timeout|finish_timeout|ws_timeout|ws_error|ws_closed)$/.test(error.reason)) return error.reason;
+  return error.fault || '';
+}
 
 function duration(value, fallback, min, max) {
   if (value == null || !String(value).trim() || !Number.isFinite(Number(value))) return fallback;
@@ -201,6 +212,7 @@ export function startVolcengineRealtimeSession({
   isServerVadDisabled = null,
   onServerVadUnsupported = null,
   resolveRecovery = null,
+  isCircuitTripped = null,
   onRecoveredFailure = null,
   recoverPcm = null,
   audioCodec = null,
@@ -240,12 +252,16 @@ export function startVolcengineRealtimeSession({
   let fallbackUsed = false;
   let delegateRecovery = false;
   let recoveredModel = '';
+  let recoveredTurnText = '';
   let streamEndedAt = null;
   let finishPromise;
   let decodeChain = Promise.resolve();
   const cancellation = Promise.withResolvers();
   const pendingRawChunks = [];
   const pendingPcm = [];
+  const replayChunks = [];
+  let retryPart = null;
+  let retrySucceeded = false;
   const parts = [];
   const uplink = createStreamingAsrUplink({ device, audioCodec, preprocessPcm16, createChunkPreprocessState, createStreamingDenoiseSession, capture, logger });
 
@@ -281,7 +297,7 @@ export function startVolcengineRealtimeSession({
   // Queue PCM rather than wire events: a rejected handshake can change the
   // segmentation strategy before any audio has actually gone over the wire.
   function drainPcm() {
-    let part = parts.at(-1);
+    let part = retryPart ?? parts.at(-1);
     while (pendingPcm.length && !aborted) {
       if (part.closed) {
         if (!part.ready || finishCalledAt !== null || parts.length >= MAX_SESSIONS) return;
@@ -289,7 +305,7 @@ export function startVolcengineRealtimeSession({
       }
       if (!part.ready) return;
       const manual = turnDetection === 'manual';
-      const canSplit = manual || parts.length < MAX_SESSIONS;
+      const canSplit = !retryPart && (manual || parts.length < MAX_SESSIONS);
       const remaining = segmentBytes - part.segments.uncommittedBytes;
       const pcm = pendingPcm[0];
       const chunk = canSplit && pcm.length > remaining ? pcm.subarray(0, remaining) : pcm;
@@ -321,6 +337,8 @@ export function startVolcengineRealtimeSession({
       return;
     }
     audioBytes += pcm.length;
+    if (audioBytes <= sampleRate * channels * 2 * MAX_REPLAY_MS / 1000) replayChunks.push(pcm);
+    else replayChunks.length = 0;
     queuedBytes += pcm.length;
     pendingPcm.push(pcm);
     drainPcm();
@@ -387,9 +405,11 @@ export function startVolcengineRealtimeSession({
           const failed = type === 'session.failed';
           const code = String(msg.error?.code || msg.error?.type || (failed ? 'session_failed' : 'volcengine_error')).trim();
           const detail = String(msg.error?.message || code).trim();
+          const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
+            ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
           const retryVad = turnDetection === 'server_vad' && /turn_detection|server_vad/i.test(`${msg.error?.param} ${detail}`);
           const retryNoise = effectiveNoiseSuppression !== null && isVolcengineNoiseSuppressionError(msg.error);
-          if (failed && !part.ready && (retryVad || retryNoise)) {
+          if (failed && !retryPart && !part.ready && (retryVad || retryNoise) && !isNonRetriableAsrError({ code, upstreamStatus: upStatus })) {
             if (retryVad) {
               turnDetection = 'manual';
               onServerVadUnsupported?.(resolvedModel);
@@ -405,8 +425,6 @@ export function startVolcengineRealtimeSession({
             openSocket(part, { apiKey, endpoint });
             return;
           }
-          const upStatus = toPositiveInt(msg.error?.status ?? msg.status)
-            ?? ((code === '401' || code === '403') ? Number(code) : extractHttpStatusFromText(detail));
           logger?.warn?.(`[stackchan-gateway] volcengine ASR ${type} (${code}): ${detail}`);
           if (upStatus === 401 || upStatus === 403 || code === '45000030') {
             onAuthFailure?.({ code, upstreamStatus: upStatus, message: detail });
@@ -431,14 +449,14 @@ export function startVolcengineRealtimeSession({
         const rawErr = err?.error && typeof err.error === 'object' ? err.error : err;
         const rawMsg = String(rawErr?.message || err?.message || '').trim();
         const errCode = String(rawErr?.code || err?.code || '').trim();
-        const upStatus = toPositiveInt(rawErr?.statusCode ?? rawErr?.status ?? err?.statusCode ?? err?.status)
+        const upStatus = toPositiveInt(rawErr?.upstreamStatus ?? rawErr?.statusCode ?? rawErr?.status ?? err?.statusCode ?? err?.status)
           ?? extractHttpStatusFromText(rawMsg);
         const detail = rawMsg || (errCode ? `ws_error (${errCode})` : 'ws_error');
         logger?.warn?.(`[stackchan-gateway] volcengine ASR WS error: ${detail}`);
         if (upStatus === 401 || upStatus === 403) {
           onAuthFailure?.({ code: errCode, upstreamStatus: upStatus, message: detail });
         }
-        settle(part, detail, { code: errCode, upstreamStatus: upStatus });
+        settle(part, rawErr?.name === 'AbortError' ? 'aborted' : detail, { code: errCode, upstreamStatus: upStatus, fault: 'ws_error' });
       },
       close: (evtOrCode, maybeReason) => {
         if (aborted || part.ws !== currentWs || (part.closed && part.error?.reason !== 'ws_error')) return;
@@ -454,11 +472,13 @@ export function startVolcengineRealtimeSession({
         const reason = info ? `ws_closed (${info})` : 'ws_closed';
         const upstreamStatus = extractHttpStatusFromText(closeReason);
         const code = abnormal ? `ws_${closeCode}` : '';
-        if (info && part.error?.reason === 'ws_error') part.error = { reason, code, upstreamStatus };
+        if (info && part.error?.reason === 'ws_error' && !isNonRetriableAsrError(part.error)) {
+          part.error = { reason, code, upstreamStatus, fault: 'ws_closed' };
+        }
         if ([1008, 4401, 4403].includes(closeCode) || [401, 403].includes(upstreamStatus)) {
           onAuthFailure?.({ code, upstreamStatus: upstreamStatus || closeCode, message: reason });
         }
-        settle(part, reason, { code, upstreamStatus });
+        settle(part, reason, { code, upstreamStatus, fault: 'ws_closed' });
       },
     });
   };
@@ -500,17 +520,38 @@ export function startVolcengineRealtimeSession({
     }
   };
 
-  function startPart() {
+  function startPart(retryReason = '', budgetMs = 0) {
     const part = {
       sentBytes: 0,
       done: Promise.withResolvers(),
       segments: createVolcengineAsrSegments({ sampleRate, channels, smart: cfg.mode === 'smart' }),
     };
-    parts.push(part);
+    if (retryReason) {
+      retryPart = part;
+      part.retryReason = retryReason;
+      part.timer = setTimeout(() => settle(part, 'timeout'), budgetMs);
+    } else parts.push(part);
     void connect(part);
     return part;
   }
   startPart();
+
+  async function replayOnce(waitMs) {
+    const faults = parts.filter((p) => p.error).map((p) => replayableFault(p.error));
+    if (!faults.length || faults.includes('') || parts.some((p) => p.segments.count)) return;
+    if (!uplink.pcmOnly || !replayChunks.length || audioBytes % (channels * 2) || isCircuitTripped?.()) return;
+    if (uplink.getMetrics().rawAudioDurationMs > MAX_REPLAY_MS) return;
+    if (!replayChunks.some((pcm) => pcm.some((byte) => byte !== 0))) return;
+    // Feed the already decoded/denoised frames once. No second capture, VAD
+    // rollover, handshake downgrade, live partial callback or recursive finish.
+    for (const pcm of replayChunks) pendingPcm.push(pcm);
+    queuedBytes = audioBytes;
+    const part = startPart(faults.at(-1), waitMs);
+    await part.done.promise;
+    pendingPcm.length = 0;
+    retrySucceeded = !aborted && part.segments.count > 0;
+    part.elapsedMs = Math.max(0, nowImpl() - streamEndedAt);
+  }
 
   const pushChunk = (rawChunk) => {
     if (aborted || queueFull || finishCalledAt !== null || !rawChunk) return;
@@ -547,12 +588,12 @@ export function startVolcengineRealtimeSession({
 
   function buildResult() {
     const now = nowImpl();
-    const segments = parts.map((p) => p.segments);
+    const segments = retrySucceeded ? [retryPart.segments] : parts.map((p) => p.segments);
     const tail = parts.findLast((part) => part.segments.bytes || part.segments.lastPartial) ?? parts.at(-1);
-    const error = tail.error || parts.find((part) => part.error)?.error;
+    const error = retrySucceeded ? null : tail.error || parts.find((part) => part.error)?.error;
     const lastPartial = tail.segments.lastPartial;
     const finalSegmentsCount = segments.reduce((sum, s) => sum + s.count, 0);
-    const finalText = stitchTranscripts(segments.map((s) => s.render()));
+    const finalText = recoveredTurnText || stitchTranscripts(segments.map((s) => s.render()));
     const partialSafetyNetUsed = !aborted && !delegateRecovery && !finalText && tail.error?.reason === 'timeout' && Boolean(lastPartial);
     const text = aborted ? '' : partialSafetyNetUsed ? lastPartial : finalText;
     const ok = Boolean(text);
@@ -580,6 +621,13 @@ export function startVolcengineRealtimeSession({
       partialSafetyNetUsed,
       usedStreaming: !azureOnly,
       fallbackUsed,
+      retryCount: retryPart ? 1 : 0,
+      retrySucceeded,
+      ...(retryPart ? { retryReason: retryPart.retryReason } : {}),
+      ...(fallbackUsed || delegateRecovery ? {
+        fallbackReason: retryPart ? replayableFault(retryPart.error) || 'retry_failed'
+          : replayableFault(error) || (reason === 'missing_final' ? reason : 'asr_error'),
+      } : {}),
       ok,
       ...(reason ? { reason } : {}),
       ...(error?.code ? { errorCode: error.code } : {}),
@@ -598,10 +646,14 @@ export function startVolcengineRealtimeSession({
       ok, text, metrics, partialsCount, usedStreaming: metrics.usedStreaming, model,
       provider: !ok && error && !aborted ? 'volcengine' : provider,
       streamingUsage: {
-        provider: 'volcengine', model: resolvedModel, ok: !aborted && finalSegmentsCount > 0,
+        provider: 'volcengine', model: resolvedModel, ok: !aborted && !retryPart && finalSegmentsCount > 0,
         audioBytes: parts.reduce((sum, part) => sum + part.sentBytes, 0),
         audioDurationMs, totalMs: Math.max(0, (streamEndedAt ?? now) - startedAt),
       },
+      ...(retryPart ? { retryUsage: {
+        provider: 'volcengine', model: resolvedModel, ok: retrySucceeded,
+        audioBytes: retryPart.sentBytes, audioDurationMs: retryPart.duration, totalMs: retryPart.elapsedMs,
+      } } : {}),
       ...(!ok ? { reason } : {}),
       ...(reason === 'no_final_phrase' ? { lastPartial } : {}),
       ...(!ok && !aborted && error ? {
@@ -620,6 +672,8 @@ export function startVolcengineRealtimeSession({
     cancellation.resolve();
     pendingRawChunks.length = 0;
     pendingPcm.length = 0;
+    replayChunks.length = 0;
+    if (retryPart) settle(retryPart);
     for (const part of parts) settle(part);
     uplink.release();
   };
@@ -644,7 +698,9 @@ export function startVolcengineRealtimeSession({
         ? Math.max(defaultFinishTimeoutMs, Math.min(6000, Math.ceil(tailMs / 4)))
         : defaultFinishTimeoutMs;
       const waitMs = Math.max(10, Math.floor(Number(timeoutMs) || budget));
+      let expired = false;
       timer = setTimeout(() => {
+        expired = true;
         for (const part of parts) settle(part, 'timeout');
       }, waitMs);
       // A pending handshake can still split buffered PCM into additional sessions.
@@ -654,6 +710,11 @@ export function startVolcengineRealtimeSession({
       if (!aborted) {
         for (const pcm of pendingPcm) parts.at(-1).segments.append(pcm);
         pendingPcm.length = 0;
+        // A caller-supplied finish deadline also caps the replay. The normal
+        // gateway drain has its own adaptive timeout, separate from replay.
+        const remaining = timeoutMs == null ? REPLAY_BUDGET_MS : expired ? 0 : waitMs - (streamEndedAt - finishCalledAt);
+        if (remaining > 0) await replayOnce(Math.min(REPLAY_BUDGET_MS, remaining));
+        if (aborted || retrySucceeded) return buildResult();
         const missing = parts.map((part) => {
           const gaps = part.segments.missingAudio(Boolean(part.error));
           if (gaps.length) part.error ??= { reason: 'missing_final' };
@@ -668,12 +729,20 @@ export function startVolcengineRealtimeSession({
             logger?.warn?.(`[stackchan-gateway] Azure ASR recovery lookup failed (${err?.code || 'capabilities_unavailable'})`);
           }
           delegateRecovery = recovery === 'gateway';
-          if (recovery === 'azure' && recoverPcm) await Promise.all(missing.map(recoverMissingAudio));
+          if (recovery === 'azure' && recoverPcm) {
+            if (retryPart) {
+              // No finals: even with several VAD gaps, charge one full-turn recovery.
+              const item = {};
+              await recoverMissingAudio([{ item, pcm: Buffer.concat(replayChunks) }]);
+              recoveredTurnText = item.recoveredText || '';
+            } else await Promise.all(missing.map(recoverMissingAudio));
+          }
         }
       }
       return buildResult();
     } finally {
       clearTimeout(timer);
+      replayChunks.length = 0;
       signal?.removeEventListener?.('abort', abort);
       if (!aborted) uplink.release();
     }

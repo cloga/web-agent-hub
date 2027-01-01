@@ -309,7 +309,8 @@ export function isNonRetriableAsrError(err, res) {
   const st = Number(err?.status ?? res?.status);
   const up = Number(err?.upstreamStatus ?? res?.upstreamStatus);
   const code = String(err?.code || err?.errorCode || res?.code || res?.errorCode || '').trim().toUpperCase();
-  if (st === 401 || st === 403 || st === 503 || up === 401 || up === 403) return true;
+  if ([400, 401, 403, 503].includes(st) || [400, 401, 403].includes(up)) return true;
+  if (/^(?:WS_)?(?:400|401|403|1008|4400|4401|4403|45000030)$/.test(code)) return true;
   return code === 'SPEECH_NOT_CONFIGURED' || code === 'SPEECH_CAPABILITY_UNAVAILABLE' || code.startsWith('VAULT_');
 }
 

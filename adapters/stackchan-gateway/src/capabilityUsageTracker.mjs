@@ -434,29 +434,32 @@ export function wrapStreamingAsrSession(
         const res = await origFinish(opts);
         if (!recorded) {
           recorded = true;
-          // REST recovery has its own accounting; charge only the actual WS attempt here.
-          const attempt = res?.streamingUsage ?? res;
-          const metrics = res?.streamingUsage ?? res?.metrics ?? {};
-          const audioBytes = toNonNegInt(metrics.audioBytes ?? res?.audioBytes);
-          const reportedDur = Number(metrics.audioDurationMs);
-          const audioDurationMs = Number.isFinite(reportedDur) && reportedDur > 0
-            ? Math.round(reportedDur)
-            : (audioBytes > 0 ? Math.round((audioBytes / bytesPerSec) * 1000) : 0);
-          const reportedLatency = Number(metrics.totalMs);
-          const latencyMs = Number.isFinite(reportedLatency) && reportedLatency >= 0
-            ? Math.round(reportedLatency)
-            : Math.max(0, nowImpl() - startedAt);
-          usageTracker.record({
-            capability: 'speech.asr',
-            provider: attempt?.provider || metrics.provider || session.backend || provider,
-            model: attempt?.model || metrics.model || '',
-            featureTag,
-            ok: Boolean(attempt?.ok),
-            fallback: Boolean(res?.metrics?.fallbackUsed || res?.fallbackUsed),
-            units: audioBytes,
-            audioDurationMs,
-            latencyMs,
-          });
+          // REST has separate accounting. Count both WS attempts, but only one fallback.
+          const attempts = [res?.streamingUsage ?? res];
+          if (res?.retryUsage) attempts.push(res.retryUsage);
+          for (const attempt of attempts) {
+            const metrics = attempt?.metrics ?? attempt ?? {};
+            const audioBytes = toNonNegInt(metrics.audioBytes ?? attempt?.audioBytes);
+            const reportedDur = Number(metrics.audioDurationMs);
+            const audioDurationMs = Number.isFinite(reportedDur) && reportedDur > 0
+              ? Math.round(reportedDur)
+              : (audioBytes > 0 ? Math.round((audioBytes / bytesPerSec) * 1000) : 0);
+            const reportedLatency = Number(metrics.totalMs);
+            const latencyMs = Number.isFinite(reportedLatency) && reportedLatency >= 0
+              ? Math.round(reportedLatency)
+              : Math.max(0, nowImpl() - startedAt);
+            usageTracker.record({
+              capability: 'speech.asr',
+              provider: attempt?.provider || metrics.provider || session.backend || provider,
+              model: attempt?.model || metrics.model || '',
+              featureTag,
+              ok: Boolean(attempt?.ok),
+              fallback: attempt === attempts.at(-1) && Boolean(res?.metrics?.fallbackUsed || res?.fallbackUsed),
+              units: audioBytes,
+              audioDurationMs,
+              latencyMs,
+            });
+          }
         }
         return res;
       } catch (err) {
