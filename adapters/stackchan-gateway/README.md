@@ -103,7 +103,7 @@ This Layer 1 interaction runs locally for both compute adapters. The V8 native-e
 | `STACKCHAN_SESSION_STATE_FILE` | `~/.web-agent-hub/stackchan-session.json` | Persisted active session & aliases |
 | `STACKCHAN_MEDIA_DIR` | `""` | Optional local directory served via authenticated `/stage/media/<filename>` |
 | `STACKCHAN_PIPELINE_MODE` | `agent` | Voice pipeline mode for staged troubleshooting: `agent` (full Hub turn), `echo` (STT→TTS loopback, no Hub Agent), `stt_only` (STT only) |
-| `STACKCHAN_VAD_SILENCE_MS` / `STACKCHAN_VAD_RMS_THRESHOLD` | `1100` / `180` | Server-side VAD base silence window (ms) and PCM16 RMS speech threshold for `mode: "auto"` (semantic endpointing dynamically adapts `700`ms short-complete / `1550`ms long-turn / `2100`ms incomplete / `2500`ms long-incomplete, overridable via `STACKCHAN_VAD_*_SILENCE_MS`) |
+| `STACKCHAN_VAD_SILENCE_MS` / `STACKCHAN_VAD_RMS_THRESHOLD` | `1100` / `180` | Server-side VAD base silence window (ms) and PCM16 RMS speech threshold for `mode: "auto"` (semantic endpointing dynamically adapts `700`ms short-complete / `2100`ms long or short-incomplete / `2700`ms monologue / `3300`ms long-incomplete, overridable via `STACKCHAN_VAD_*_SILENCE_MS`) |
 | `STACKCHAN_VAD_MAX_UTTERANCE_MS` / `STACKCHAN_CONTINUATION_CAPTURE` | `60000` / `true` | Maximum single-utterance duration cap (ms) and pre-TTS continuation capture/merge when the user resumes speaking before StackChan starts replying |
 | `STACKCHAN_SPEECH_PROVIDER` | `hub` (when `HUB_URL` set & no `AZURE_SPEECH_KEY`), else `azure` | `hub` (zero-secret edge), `azure` (local fallback), or `mock` |
 | `STACKCHAN_HUB_SPEECH_PROVIDER` | `auto` | Upstream Hub Speech Broker provider (`auto`, `azure`, `volcengine`) |

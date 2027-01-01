@@ -8,6 +8,8 @@ import {
   DEFAULT_MAX_UTTERANCE_MS,
   DEFAULT_SPEECH_RMS_THRESHOLD,
   joinContinuationTranscript,
+  MONOLOGUE_SPEECH_MS,
+  prepareContinuationPrefix,
 } from './vad.mjs';
 
 /**
@@ -30,7 +32,7 @@ export function createUplinkListenController({
   getHardwareCtrl,
   stage,
   sessionRouter,
-  lastDiagnostics,
+  lastDiagnostics = {},
   onVadSpeechEnd,
   logger = console,
 } = {}) {
@@ -206,35 +208,40 @@ export function createUplinkListenController({
       audioBytes: 0,
     };
     const watchHpState = createHighpassState();
+    const detector = audioFrontend.createVadSession();
     const baseRms = Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD;
     const configuredWindow = Number(vad?.windowFrames);
-    const configuredMinSpeech = Number(vad?.minSpeechFrames);
     const explicitContRms = Number(vad?.continuationRmsThreshold);
     const explicitContMinSpeech = Number(vad?.continuationMinSpeechFrames);
     const explicitContIgnore = Number(vad?.continuationIgnoreFrames);
+    // Silero already requires 250ms of speech. Only screen out distant/background
+    // voices here; keep the stronger energy gate when no classifier is available.
+    const defaultFloor = detector ? 120 : Math.max(Math.round(baseRms * 1.5), 270);
     const contRmsThreshold = Number.isFinite(explicitContRms) && explicitContRms > 0
       ? Math.round(explicitContRms)
-      : Math.max(Math.round(baseRms * 1.5), 270);
+      : defaultFloor;
     const contWindowFrames = Number.isFinite(configuredWindow) && configuredWindow >= 1
       ? Math.min(3, Math.floor(configuredWindow))
       : 3;
     const contMinSpeechFrames = Number.isFinite(explicitContMinSpeech) && explicitContMinSpeech >= 1
       ? Math.floor(explicitContMinSpeech)
-      : (Number.isFinite(configuredMinSpeech) && configuredMinSpeech >= 1
-        ? Math.max(3, Math.min(4, Math.floor(configuredMinSpeech) + 1))
-        : 7);
+      : 3;
     const contIgnoreFrames = Number.isFinite(explicitContIgnore) && explicitContIgnore >= 0
       ? Math.floor(explicitContIgnore)
       : 0;
     const watch = { active: true, device: watchDevice, vad: null, ignoreFramesRemaining: contIgnoreFrames };
+    lastDiagnostics.lastContinuationReason = 'armed';
+    lastDiagnostics.lastContinuationRms = null;
+    lastDiagnostics.lastContinuationRmsThreshold = contRmsThreshold;
     watch.vad = createAutoListenVad({
       ...(vad && typeof vad === 'object' ? vad : {}),
       device: watchDevice,
       audioCodec,
-      speechDetector: audioFrontend.createVadSession(),
+      speechDetector: detector,
       preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: watchHpState }),
       speechRmsThreshold: contRmsThreshold,
       enforceMinRmsWithNeuralVad: true,
+      strictSpeech: true,
       windowFrames: contWindowFrames,
       minSpeechFrames: contMinSpeechFrames,
       preRollFrames: Math.max(10, contMinSpeechFrames + 4),
@@ -243,8 +250,15 @@ export function createUplinkListenController({
       inactivityTimeoutMs: 12_000,
       maxUtteranceMs: 30_000,
       logger,
+      onWindowMetrics: ({ rms, method, isSpeech, threshold }) => {
+        lastDiagnostics.lastContinuationRms = rms == null ? null : Math.round(rms);
+        lastDiagnostics.lastContinuationReason = isSpeech ? 'pending_speech'
+          : rms == null || method === 'dtx' ? method
+          : rms < threshold ? 'below_rms' : 'not_speech';
+      },
       onSpeechStart: () => {
         if (!watch.active) return;
+        lastDiagnostics.lastContinuationReason = 'speech_detected';
         const carriedChunks = watchDevice.audioChunks.slice();
         stopContinuationWatch(device);
         try {
@@ -260,24 +274,31 @@ export function createUplinkListenController({
     return watch;
   }
 
-  function computePreSttMergePlan(device, { rawPrefixChunks = null, carriedChunks = [], fallbackPrefixText = '' } = {}) {
+  function computePreSttMergePlan(device, {
+    rawPrefixChunks = null, carriedChunks = [], prefixText = '', fallbackPrefixText = prefixText,
+  } = {}) {
     const frameMs = Math.max(10, Number(device?.audioFrameDurationMs) || 60);
     const configuredMaxUtteranceMs = Math.max(1000, Math.floor(Number(vad?.maxUtteranceMs) || DEFAULT_MAX_UTTERANCE_MS));
     const rawList = Array.isArray(rawPrefixChunks) ? rawPrefixChunks : [];
     const carriedList = Array.isArray(carriedChunks) ? carriedChunks : [];
-    const rawBytes = rawList.reduce((sum, c) => sum + (c?.length || 0), 0);
-    const carriedBytes = carriedList.reduce((sum, c) => sum + (c?.length || 0), 0);
     const combinedMs = (rawList.length + carriedList.length) * frameMs;
+    const byteCount = (chunks) => chunks.reduce((sum, c) => sum + (c?.length || 0), 0);
     const withinRawBudget = rawList.length > 0
       && combinedMs <= configuredMaxUtteranceMs
-      && (rawBytes + carriedBytes) <= maxAudioBytesPerUtterance;
+      && byteCount(rawList) + byteCount(carriedList) <= maxAudioBytesPerUtterance;
+    // During chained pre-STT capture the caller explicitly passes '' if only
+    // an older saved prefix exists. It cannot replace this segment's audio.
     const cleanFallback = String(fallbackPrefixText || '').trim();
+    const preferText = cleanFallback && rawList.length * frameMs >= MONOLOGUE_SPEECH_MS;
+    const canProceed = rawList.length === 0 || withinRawBudget || Boolean(cleanFallback);
+    if (!canProceed) lastDiagnostics.lastContinuationReason = 'over_budget_no_partial';
     return {
       frameMs,
       configuredMaxUtteranceMs,
       combinedMs,
       withinRawBudget,
-      canProceed: rawList.length === 0 || withinRawBudget || Boolean(cleanFallback),
+      useMergedRaw: withinRawBudget && !preferText,
+      canProceed,
       fallbackPrefixText: cleanFallback,
     };
   }
@@ -285,19 +306,19 @@ export function createUplinkListenController({
   function resumeContinuationListening(device, {
     carriedChunks = [],
     prefixText = '',
-    fallbackPrefixText = '',
+    fallbackPrefixText,
     priorAudioMs = 0,
     rawPrefixChunks = null,
   } = {}) {
     if (!device || device.sleepTransition || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return false;
-    const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, fallbackPrefixText });
+    const plan = computePreSttMergePlan(device, { rawPrefixChunks, carriedChunks, prefixText, fallbackPrefixText });
     if (!plan.canProceed) return false;
 
     stopDeviceVad(device);
     stopContinuationWatch(device);
     abortDeviceAsr(device);
 
-    const useMergedRaw = plan.withinRawBudget;
+    const { useMergedRaw } = plan;
     const sourceChunks = useMergedRaw ? [...rawPrefixChunks, ...carriedChunks] : carriedChunks;
     const initialChunks = [];
     let totalBytes = 0;
@@ -306,9 +327,7 @@ export function createUplinkListenController({
       initialChunks.push(chunk);
       totalBytes += chunk.length;
     }
-    const effectivePrefix = useMergedRaw
-      ? String(prefixText || '').trim()
-      : String(plan.fallbackPrefixText || prefixText || '').trim();
+    const effectivePrefix = prepareContinuationPrefix(useMergedRaw ? prefixText : (plan.fallbackPrefixText || prefixText));
     const carriedMs = carriedChunks.length * plan.frameMs;
     const remainingMaxUtteranceMs = useMergedRaw
       ? Math.max(2000, plan.configuredMaxUtteranceMs - plan.combinedMs)
@@ -316,6 +335,7 @@ export function createUplinkListenController({
 
     device.audioChunks = initialChunks;
     device.audioBytes = totalBytes;
+    lastDiagnostics.lastContinuationReason = useMergedRaw ? 'merged_audio' : 'merged_text';
     device.continuationCount = (device.continuationCount || 0) + 1;
     device.continuationMode = true;
     device.continuationPrefix = effectivePrefix;
