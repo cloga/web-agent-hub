@@ -34,9 +34,46 @@ export const DEVICE_SENSORY_TOOL_NAMES = Object.freeze([
   ...GLOBAL_CONNECTOR_TOOL_NAMES,
 ]);
 
-async function fetchAccessibleDevices(bridge, sessionId) {
+const DIAGNOSTIC_FIELDS = {
+  summary: ['volume', 'lastDiagnostics', 'telemetry', 'turnTrace', 'ambientGate', 'cloudConnectivity'],
+  asr: ['asrCircuit', 'asrTelemetry'], e2e: ['e2eTelemetry'], logs: ['recentLogs'], doa: ['doaTelemetry'],
+  hardware: ['hardwareHealth', 'visionWatch'], voiceprints: ['voiceprints', 'recentFiltered'], audio: ['audioFrontend', 'audioDiag'],
+};
+const DIAGNOSTIC_SECTIONS = [...Object.keys(DIAGNOSTIC_FIELDS), 'all'];
+const READ_DEVICE_ACTIONS = new Set(['get_diagnostics', 'smart_home_list', 'weather_get']);
+
+// Older gateways may ignore section filters; the relay can also add empty fields.
+function selectDiagnostics(raw, sections) {
+  if (!raw || !Array.isArray(sections) || sections.includes('all')) return raw ?? null;
+  const keys = ['ok', 'truncated', ...sections.flatMap((section) => DIAGNOSTIC_FIELDS[section])];
+  return Object.fromEntries(keys.filter((key) => Object.hasOwn(raw, key)).map((key) => [key, raw[key]]));
+}
+
+// One session-bound lookup per tool set. Never reuse an ACL snapshot across turns.
+function createDeviceLookup(bridge, sessionId, ttlMs = 8000, signal) {
+  let current;
+  return {
+    signal,
+    list() {
+      if (current && Date.now() < current.expires) return current.promise;
+      const entry = { expires: Infinity };
+      entry.promise = fetchAccessibleDevices(bridge, sessionId, signal).then((result) => {
+        entry.expires = result.ok ? Date.now() + ttlMs : 0;
+        return result;
+      }, (err) => {
+        entry.expires = 0;
+        throw err;
+      });
+      current = entry;
+      return entry.promise;
+    },
+    invalidate() { current = null; },
+  };
+}
+
+async function fetchAccessibleDevices(bridge, sessionId, signal) {
   const query = new URLSearchParams({ sessionId });
-  const res = await bridge._hubApiRequest('GET', `/api/devices?${query.toString()}`, null, { timeoutMs: 10_000 });
+  const res = await bridge._hubApiRequest('GET', `/api/devices?${query.toString()}`, null, { timeoutMs: 10_000, signal });
   if (!res?.ok || res.data?.ok !== true) {
     return {
       ok: false,
@@ -53,10 +90,10 @@ async function fetchAccessibleDevices(bridge, sessionId) {
   };
 }
 
-async function resolveTargetDeviceId(bridge, sessionId, explicitDeviceId = '', preferKind = 'stackchan', listed = null) {
+async function resolveTargetDeviceId(lookup, sessionId, explicitDeviceId = '', preferKind = 'stackchan', listed = null) {
   const cleanId = String(explicitDeviceId || '').trim();
   if (cleanId) return { ok: true, deviceId: cleanId };
-  listed ??= await fetchAccessibleDevices(bridge, sessionId);
+  listed ??= await lookup.list();
   if (!listed.ok) return listed;
   const list = listed.devices;
   const bound = list.find((d) => d?.activeSession?.sessionId === sessionId || d?.computeBinding?.sessionId === sessionId);
@@ -69,15 +106,25 @@ async function resolveTargetDeviceId(bridge, sessionId, explicitDeviceId = '', p
   return { ok: true, deviceId: byKind.deviceId };
 }
 
-async function dispatchDeviceCommand(bridge, { sessionId, deviceId = '', action, payload = {}, preferKind = 'stackchan' }) {
-  const resolved = await resolveTargetDeviceId(bridge, sessionId, deviceId, preferKind);
-  if (!resolved.ok) return { ok: false, error: resolved.error || 'Unable to resolve target device.' };
-  const res = await bridge._hubApiRequest(
-    'POST',
-    `/api/devices/${encodeURIComponent(resolved.deviceId)}/command`,
-    { sessionId, action, payload },
-    { timeoutMs: 12_000 },
-  );
+async function sendDeviceCommand(bridge, lookup, { sessionId, deviceId = '', action, payload = {}, preferKind = 'stackchan' }) {
+  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, preferKind);
+  if (!resolved.ok) {
+    lookup.invalidate();
+    return { ok: false, error: resolved.error || 'Unable to resolve target device.' };
+  }
+  const mutation = !READ_DEVICE_ACTIONS.has(action);
+  if (mutation) lookup.invalidate();
+  let res;
+  try {
+    res = await bridge._hubApiRequest(
+      'POST',
+      `/api/devices/${encodeURIComponent(resolved.deviceId)}/command`,
+      { sessionId, action, payload },
+      { timeoutMs: 12_000, signal: lookup.signal },
+    );
+  } finally {
+    if (mutation || !res?.ok || res.data?.ok !== true || !res.data.deviceOnline) lookup.invalidate();
+  }
   if (!res?.ok || res.data?.ok !== true) {
     return {
       ok: false,
@@ -148,19 +195,29 @@ async function waitForDeviceCommandResult(bridge, {
   timeoutMs = 18_000,
   pollIntervalMs = 400,
   signal = null,
+  lookup,
 }) {
   const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 18_000);
   const query = new URLSearchParams({ sessionId });
   const url = `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}?${query.toString()}`;
+  let interval = Math.min(80, pollIntervalMs);
   while (Date.now() < deadline) {
     if (signal?.aborted) return { ok: false, status: 'aborted', error: 'Capture aborted.' };
-    const res = await bridge._hubApiRequest('GET', url, null, { timeoutMs: 8_000 });
+    let res;
+    try {
+      res = await bridge._hubApiRequest('GET', url, null, { timeoutMs: Math.min(8_000, Math.max(1, deadline - Date.now())), signal });
+    } finally {
+      if (!res?.ok || res.data?.ok !== true || res.data.result?.ok === false) lookup?.invalidate();
+    }
+    if (signal?.aborted) return { ok: false, status: 'aborted', error: 'Capture aborted.' };
     if (res?.ok && res.data?.ok === true && res.data.status === 'completed') {
       return { ok: true, status: 'completed', result: res.data.result || {} };
     }
     if (res?.httpStatus === 403) return { ok: false, status: 'forbidden', code: res.data?.code, error: res.data?.error || 'Forbidden' };
-    await sleepWithAbort(pollIntervalMs, signal);
+    await sleepWithAbort(Math.min(interval, deadline - Date.now()), signal);
+    interval = Math.min(pollIntervalMs, interval * 2);
   }
+  lookup?.invalidate();
   return { ok: false, status: 'timeout', error: 'Timed out waiting for device camera capture result.' };
 }
 
@@ -175,19 +232,24 @@ export function buildDeviceSensoryTools(bridge, {
   onToolAttachments = null,
   photoWaitTimeoutMs = 18_000,
   photoPollIntervalMs = 400,
+  deviceCacheTtlMs,
 } = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return [];
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+  const lookup = createDeviceLookup(bridge, sid, deviceCacheTtlMs, signal);
+  const dispatchDeviceCommand = (client, command) => sendDeviceCommand(client, lookup, command);
 
   return [
     {
       name: 'list_devices',
       description: 'List physical devices (StackChan robots and cameras) accessible to the current user, including online status, connected hardware, volume, and bound session.',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      async execute() {
+      parameters: { type: 'object', additionalProperties: false, properties: {
+        includeDiagnostics: { type: 'boolean', default: false, description: 'Include detailed diagnostics only when needed.' },
+      } },
+      async execute({ includeDiagnostics = false } = {}) {
         notify('查询可用物理外设状态…');
-        const res = await fetchAccessibleDevices(bridge, sid);
+        const res = await lookup.list();
         if (!res.ok) return { ok: false, error: res.error };
         return {
           ok: true,
@@ -201,7 +263,7 @@ export function buildDeviceSensoryTools(bridge, {
             activeSessionId: d.activeSession?.sessionId || '',
             ...(d.activeRelay?.displayName ? { activeRelay: d.activeRelay.displayName } : {}),
             ...(Array.isArray(d.relays) && d.relays.length > 0 ? { relayCount: d.relays.length } : {}),
-            ...(d.diagnostics ? { diagnostics: d.diagnostics } : {}),
+            ...(includeDiagnostics === true && d.diagnostics ? { diagnostics: d.diagnostics } : {}),
           })),
         };
       },
@@ -215,17 +277,23 @@ export function buildDeviceSensoryTools(bridge, {
         properties: {
           deviceId: { type: 'string', description: 'Optional target deviceId (defaults to accessible StackChan).' },
           relayId: { type: 'string', description: 'Optional specific LAN relay deviceId (e.g. stackchan-dell-7400).' },
-          logLimit: { type: 'integer', minimum: 1, maximum: 60, description: 'Number of recent sanitized log lines to return (default 40).' },
-          asrLimit: { type: 'integer', minimum: 1, maximum: 30, description: 'Number of recent ASR telemetry turn records to return (default 20).' },
+          sections: { type: 'array', items: { type: 'string', enum: DIAGNOSTIC_SECTIONS }, minItems: 1, description: 'Request only relevant sections; omit for all.' },
+          logLimit: { type: 'integer', minimum: 1, maximum: 60, default: 15 },
+          asrLimit: { type: 'integer', minimum: 1, maximum: 30, default: 8 },
         },
       },
-      async execute({ deviceId = '', relayId = '', logLimit = 40, asrLimit = 20 } = {}) {
+      async execute({ deviceId = '', relayId = '', sections, logLimit = 15, asrLimit = 8 } = {}) {
+        if (sections !== undefined && sections !== 'all' && (!Array.isArray(sections) || !sections.length
+          || !sections.every((s) => DIAGNOSTIC_SECTIONS.includes(s)))) {
+          return { ok: false, error: 'Invalid diagnostics sections.' };
+        }
         notify('直连拉取设备实时诊断、ASR 遥测与近期日志（零 LLM）…');
-        const safeLogLimit = Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 40)));
-        const safeAsrLimit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 20)));
+        const safeLogLimit = Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 15)));
+        const safeAsrLimit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 8)));
         const payload = {
           logLimit: safeLogLimit,
           asrLimit: safeAsrLimit,
+          ...(Array.isArray(sections) ? { sections: [...new Set(sections)] } : {}),
           ...(relayId ? { relayId: String(relayId).trim() } : {}),
         };
         const dispatched = await dispatchDeviceCommand(bridge, {
@@ -250,6 +318,7 @@ export function buildDeviceSensoryTools(bridge, {
           commandId: dispatched.commandId,
           timeoutMs: 10_000,
           pollIntervalMs: 250,
+          lookup,
           signal,
         });
         if (!waited.ok) {
@@ -273,7 +342,7 @@ export function buildDeviceSensoryTools(bridge, {
         return {
           ok: true,
           deviceId: dispatched.deviceId,
-          diagnostics: cmdRes.diagnostics || null,
+          diagnostics: selectDiagnostics(cmdRes.diagnostics, sections),
           completedAt: cmdRes.completedAt || '',
         };
       },
@@ -410,7 +479,7 @@ export function buildDeviceSensoryTools(bridge, {
         notify('查询狼人杀对局进展…');
         let targetGameId = String(gameId || '').trim();
         if (!targetGameId) {
-          const listed = await fetchAccessibleDevices(bridge, sid);
+          const listed = await lookup.list();
           if (listed.ok) {
             const dev = (deviceId ? listed.devices.find((d) => d.deviceId === deviceId) : null)
               || listed.devices.find((d) => d?.werewolf?.active && d?.werewolf?.gameId)
@@ -453,7 +522,7 @@ export function buildDeviceSensoryTools(bridge, {
         return dispatchDeviceCommand(bridge, { sessionId: sid, deviceId, action: 'unbind_werewolf', payload: {} });
       },
     },
-    ...buildGlobalConnectorTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile, workspaceDir, onToolAttachments, signal, onTool }),
+    ...buildGlobalConnectorTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile, workspaceDir, onToolAttachments, signal, onTool }, lookup),
   ];
 }
 
@@ -468,7 +537,7 @@ function unsupportedGatewayCommand(deviceId, action) {
   };
 }
 
-async function dispatchAndWaitConnectorCommand(bridge, {
+async function sendConnectorCommand(bridge, lookup, {
   sessionId,
   deviceId = '',
   action,
@@ -478,9 +547,9 @@ async function dispatchAndWaitConnectorCommand(bridge, {
   signal = null,
   timeoutError = 'Timed out waiting for connector command result.',
 }) {
-  const listed = await fetchAccessibleDevices(bridge, sessionId);
+  const listed = await lookup.list();
   if (!listed.ok) return { ok: false, httpStatus: listed.httpStatus, error: listed.error };
-  const resolved = await resolveTargetDeviceId(bridge, sessionId, deviceId, 'stackchan', listed);
+  const resolved = await resolveTargetDeviceId(lookup, sessionId, deviceId, 'stackchan', listed);
   if (!resolved.ok) return { ok: false, error: resolved.error };
   const target = listed.devices.find((device) => device?.deviceId === resolved.deviceId)
     || listed.relays.find((relay) => relay?.relayId === resolved.deviceId);
@@ -496,7 +565,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
       ...(gatewayVersion ? { gatewayVersion } : {}),
     };
   }
-  const dispatched = await dispatchDeviceCommand(bridge, { sessionId, deviceId: resolved.deviceId, action, payload });
+  const dispatched = await sendDeviceCommand(bridge, lookup, { sessionId, deviceId: resolved.deviceId, action, payload });
   if (!dispatched.ok) return dispatched;
   if (!dispatched.deviceOnline) {
     return { ok: false, deviceId: dispatched.deviceId, deviceOnline: false, error: 'Target device is currently offline.' };
@@ -508,6 +577,7 @@ async function dispatchAndWaitConnectorCommand(bridge, {
     commandId: dispatched.commandId,
     timeoutMs,
     pollIntervalMs,
+    lookup,
     signal,
   });
   if (!waited.ok) {
@@ -543,10 +613,21 @@ export function buildGlobalConnectorTools(bridge, {
   onTool = null,
   commandWaitTimeoutMs = 12_000,
   commandPollIntervalMs = 250,
-} = {}) {
+  deviceCacheTtlMs,
+} = {}, sharedLookup) {
   const sid = String(sessionId || '').trim();
   if (!sid) return [];
+  const lookup = sharedLookup ?? createDeviceLookup(bridge, sid, deviceCacheTtlMs, signal);
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+  const dispatchAndWaitConnectorCommand = async (client, command) => {
+    let result;
+    try {
+      result = await sendConnectorCommand(client, lookup, command);
+      return result;
+    } finally {
+      if (!result?.ok || !READ_DEVICE_ACTIONS.has(command.action)) lookup.invalidate();
+    }
+  };
   const runConnector = (action, deviceId, payload, timeoutError) => dispatchAndWaitConnectorCommand(bridge, {
     sessionId: sid, deviceId, action, payload, signal, timeoutError,
     timeoutMs: Math.max(45_000, commandWaitTimeoutMs), pollIntervalMs: commandPollIntervalMs,
@@ -628,7 +709,7 @@ export function buildGlobalConnectorTools(bridge, {
     },
     {
       name: 'smart_home_list',
-      description: 'List Xiaomi / Home Assistant smart-home devices and sensors via the connected Hub gateway, with optional domain and keyword filters.',
+      description: 'List Xiaomi / Home Assistant devices and sensors. For voice, target domain and/or query with a small limit instead of listing the whole home.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -642,13 +723,15 @@ export function buildGlobalConnectorTools(bridge, {
       },
       async execute({ domain = '', query = '', includeSensors, limit, deviceId = '' } = {}) {
         notify('查询 Home Assistant 智能家居设备列表…');
+        const cleanDomain = String(domain || '').trim();
+        const cleanQuery = String(query || '').trim();
         const payload = {
-          ...(domain ? { domain: String(domain).trim() } : {}),
-          ...(query ? { query: String(query).trim() } : {}),
+          ...(cleanDomain ? { domain: cleanDomain } : {}),
+          ...(cleanQuery ? { query: cleanQuery } : {}),
           ...(typeof includeSensors === 'boolean' ? { includeSensors } : {}),
           ...(limit !== undefined ? { limit } : {}),
         };
-        return dispatchAndWaitConnectorCommand(bridge, {
+        const result = await dispatchAndWaitConnectorCommand(bridge, {
           sessionId: sid,
           deviceId,
           action: 'smart_home_list',
@@ -658,6 +741,10 @@ export function buildGlobalConnectorTools(bridge, {
           signal,
           timeoutError: 'Timed out waiting for smart_home_list result.',
         });
+        if (!result.ok || !Array.isArray(result.devices)) return result;
+        return { ...result, devices: result.devices.map((device) => Object.fromEntries(
+          Object.entries(device).filter(([key, value]) => value != null && value !== '' && !(key === 'name' && value === device.entityId)),
+        )) };
       },
     },
     {

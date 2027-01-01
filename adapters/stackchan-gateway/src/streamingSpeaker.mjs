@@ -729,12 +729,12 @@ export async function runStreamingTurnReply({
     try { await streamingSpeaker.abort(); } catch { logger?.warn?.('[stackchan-gateway] Failed to stop streaming after voice turn error'); }
     throw err;
   }
-  const { reply, firstRawDeltaAt, observedToolCount } = waitResult;
+  const { reply } = waitResult;
   if (reply?.status === 'timeout') {
     logger?.warn?.(`[stackchan-gateway] Turn reply timed out (reason=${reply.timeoutReason || 'timeout'}, extensions=${reply.leaseExtensions ?? 0}, elapsedMs=${reply.elapsedMs ?? (Date.now() - agentDispatchAt)})`);
   }
   const replyReadyAt = Date.now();
-  const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount });
+  const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { ...waitResult, agentDispatchAt, replyReadyAt });
   if (agentTrace) agentTrace.toolCalls = baseAgentMetrics.toolCalls ?? 0;
   const noSpeechMetrics = { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
   if (signal?.aborted || reply.status === 'aborted') {

@@ -18,6 +18,7 @@ export const THINKING_CUE_PHRASES = Object.freeze({
 export const TOOL_CUE_PHRASES = Object.freeze({
   web: '好，我帮你上网查一下。',
   photo: '好，我拍张照看看。',
+  device: '我查一下设备状态。',
   generic: '稍等，我查一下。',
 });
 
@@ -36,6 +37,7 @@ export function classifyToolCueCategory(ev) {
   if (/(?:device_take_photo|take_photo|capture_photo|拍照|摄像头)/.test(combined)) {
     return 'photo';
   }
+  if (['list_devices', 'smart_home_list', 'device_get_diagnostics'].includes(name)) return 'device';
   return 'generic';
 }
 
@@ -207,7 +209,7 @@ export function createThinkingCueController({
       if (toolPhrases[0]) targets.push(toolPhrases[0]);
     }
     if (isToolCueEnabled) {
-      targets.push(TOOL_CUE_PHRASES.web, TOOL_CUE_PHRASES.photo, TOOL_CUE_PHRASES.generic);
+      targets.push(...Object.values(TOOL_CUE_PHRASES));
     }
     const unique = Array.from(new Set(targets));
     if (unique.length === 0) return Promise.resolve([]);

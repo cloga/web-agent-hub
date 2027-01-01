@@ -1,0 +1,81 @@
+import { withAbortSignal } from './abortable.mjs';
+
+// Scheduling only, never authorization. Unknown tools and side effects are barriers.
+const INDEPENDENT_READS = new Set([
+  'list_devices', 'device_get_diagnostics', 'smart_home_list', 'weather_get', 'werewolf_get_status',
+  'get_host_telemetry', 'list_projects', 'get_project_directory', 'get_global_directory',
+  'list_repo_pull_requests', 'get_task_status', 'read_session_reference', 'read_memory_entries',
+]);
+
+function readKey(name, args) {
+  // Hub arguments are JSON. Avoid collisions for unexpected non-JSON input.
+  try {
+    return JSON.stringify([name, args], (_, value) => {
+      if (value === null || typeof value === 'string' || typeof value === 'boolean'
+        || Number.isFinite(value) || Array.isArray(value)) return value;
+      if (typeof value !== 'object') throw new TypeError('Non-JSON argument');
+      return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READONLY_TOOL_CONCURRENCY, signal } = {}) {
+  const n = Number(concurrency);
+  const cap = Number.isFinite(n) ? Math.max(1, Math.min(8, Math.floor(n))) : 4;
+  const flights = new Map();
+  const queue = [];
+  let running = 0;
+  let exclusive = false;
+
+  function drain() {
+    while (queue.length && !exclusive && running < cap) {
+      if (running && !queue[0].read) return;
+      const { read, run, resolve, reject } = queue.shift();
+      exclusive = !read;
+      running++;
+      Promise.resolve().then(() => withAbortSignal(() => run(signal), signal))
+        .then(resolve, reject).finally(() => {
+          running--;
+          exclusive = false;
+          drain();
+        });
+    }
+  }
+
+  function execute({ name, args = {}, run, dependsOn = [] }) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const read = INDEPENDENT_READS.has(name) && !dependsOn.length;
+    if (!read) flights.clear();
+    const key = read && readKey(name, args);
+    if (key && flights.has(key)) return flights.get(key);
+    const result = new Promise((resolve, reject) => {
+      queue.push({ read, run, resolve, reject });
+      drain();
+    });
+    if (key) {
+      flights.set(key, result);
+      const clear = () => { if (flights.get(key) === result) flights.delete(key); };
+      result.then(clear, clear);
+    }
+    return result;
+  }
+
+  // SDKs submit individual callbacks. For batches, dependencies refer to earlier
+  // call IDs (or input indices); a dependent call fences the preceding group.
+  function executeBatch(calls) {
+    const seen = new Set();
+    return Promise.allSettled(calls.map((call, index) => {
+      const id = call.id ?? index;
+      const deps = call.dependsOn ?? [];
+      if (seen.has(id) || !Array.isArray(deps) || !deps.every((dep) => seen.has(dep))) {
+        return Promise.reject(new Error('Invalid tool dependency order'));
+      }
+      seen.add(id);
+      return execute(call);
+    }));
+  }
+
+  return { execute, executeBatch };
+}

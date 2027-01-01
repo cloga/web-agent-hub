@@ -31,6 +31,34 @@ const SAMPLE_STATES = [
   { entity_id: 'sensor.bedroom_temp', state: '25.4', attributes: { friendly_name: '卧室温度', unit_of_measurement: '°C' } },
 ];
 
+test('state reads share one request before filtering, expire, and invalidate on writes or errors', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  let reads = 0;
+  const client = createHomeAssistantClient({
+    baseUrl: 'http://localhost:8123', token: 'test', statesTtlMs: 50,
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/states')) {
+        reads++;
+        return { ok: reads !== 4, text: async () => JSON.stringify(SAMPLE_STATES) };
+      }
+      return { ok: true, text: async () => '[]' };
+    },
+  });
+  const [lights, covers] = await Promise.all(['light', 'cover'].map((domain) => client.listDevices({ domain })));
+  assert.equal(lights.devices[0].domain, 'light');
+  assert.equal(covers.devices[0].domain, 'cover');
+  await client.listDevices();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(51);
+  await client.listDevices();
+  assert.equal(reads, 2);
+  assert.equal((await client.controlDevice({ query: 'light.living_room', action: 'turn_on' })).ok, true);
+  assert.equal(reads, 3, 'control performs a fresh safety check');
+  assert.equal((await client.listDevices()).ok, false);
+  assert.equal((await client.listDevices()).ok, true);
+  assert.equal(reads, 5);
+});
+
 test('validateHomeAssistantUrl accepts loopback/LAN only and rejects public or malformed URLs', () => {
   assert.equal(validateHomeAssistantUrl('http://127.0.0.1:8123/'), 'http://127.0.0.1:8123');
   assert.equal(validateHomeAssistantUrl('http://localhost:8123'), 'http://localhost:8123');

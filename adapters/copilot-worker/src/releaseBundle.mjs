@@ -87,6 +87,7 @@ export const INCLUDE_FILES = [
   'adapters/shared/policy.mjs',
   'adapters/shared/premerge.mjs',
   'adapters/shared/readonlyDiagnostics.mjs',
+  'adapters/shared/readonlyToolExecutor.mjs',
   'adapters/shared/readonlyFileDiagnostics.mjs',
   'adapters/shared/rearview.mjs',
   'adapters/shared/reasoningFallback.mjs',

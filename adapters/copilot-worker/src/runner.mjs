@@ -19,6 +19,7 @@ import { azureChildEnvironment } from '../../shared/azureProcess.mjs';
 import { headlessGitEnvironment } from '../../shared/gitExec.mjs';
 import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
+import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
 import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
@@ -2296,10 +2297,12 @@ export function createCopilotRunner({
         const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)].filter(Boolean).join('\n\n');
         return (modifiedResult || additionalContext) ? { ...(modifiedResult ? { modifiedResult } : {}), ...(additionalContext ? { additionalContext } : {}) } : undefined;
       };
+      const hubExecutor = createReadonlyToolExecutor({ signal: ctx.signal });
       const turnBindings = {
-        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, async (args) => {
-          ctx.signal?.throwIfAborted();
-          ctx.onToolInvocation?.();
+        toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, async (args, signal) => {
+          if (turnRef && turnRef.current !== turnBindings) {
+            return { ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is no longer active.' };
+          }
           if (isHubImageTool(spec.name)) {
             let imageInputSupported;
             if (typeof client.listModels === 'function' && safeModel && safeModel !== 'auto') {
@@ -2313,10 +2316,15 @@ export function createCopilotRunner({
                 logger.warn(`[copilot-worker] image capability lookup failed: ${err?.message || err}`);
               }
             }
-            return spec.execute(args, { imageInputSupported });
+            return spec.execute(args, { imageInputSupported, signal });
           }
-          return spec.execute(args);
+          return spec.execute(args, { signal });
         }])),
+        executeHubTool(name, args) {
+          ctx.signal?.throwIfAborted();
+          ctx.onToolInvocation?.();
+          return hubExecutor.execute({ name, args, run: (signal) => this.toolHandlers.get(name)(args, signal) });
+        },
         onUserInputRequest: hasUserInputHandler ? async (request) => {
           awaitingQuestionCount += 1; if (session) activeSettleGuards.get(session)?.cancel();
           ctx.onToolInvocation?.();
@@ -2616,12 +2624,12 @@ export function createCopilotRunner({
           skipPermission: true,
           defer: 'never',
           handler: async (args) => {
-            const execute = (turnRef ? turnRef.current : turnBindings)?.toolHandlers.get(spec.name);
-            if (typeof execute !== 'function') {
+            const active = turnRef ? turnRef.current : turnBindings;
+            if (!active?.toolHandlers.has(spec.name)) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound Copilot turn is no longer active.' });
             }
             try {
-              const res = await execute(args || {});
+              const res = await active.executeHubTool(spec.name, args || {});
               return typeof res === 'string' ? res : JSON.stringify(res);
             } catch (err) {
               return formatHubToolError(err);

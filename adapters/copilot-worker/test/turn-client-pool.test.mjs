@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
+import { createCordisRunner } from '../../dsh-plugin/src/runtime.mjs';
+import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { createFleetLifecycleTracker, createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
@@ -148,6 +150,101 @@ function makeSdkFixture(t, {
   });
   t.after(() => runner.stop());
   return { root, clients, runner };
+}
+
+test('read batches enforce dependencies, failure isolation, ordered results, bounded work and abort', async () => {
+  const started = [];
+  const gate = Promise.withResolvers();
+  const executor = createReadonlyToolExecutor({ concurrency: 2 });
+  const third = Promise.withResolvers();
+  const pending = executor.executeBatch([0, 1, 2, 3].map((id) => ({
+    name: 'list_devices', args: { id }, dependsOn: id === 3 ? [2] : [],
+    async run() {
+      started.push(id);
+      if (id < 2) await gate.promise;
+      if (id === 1) throw new Error('failed');
+      if (id === 2) await third.promise;
+      return id;
+    },
+  })));
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [0, 1]);
+  gate.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(started, [0, 1, 2]);
+  third.resolve();
+  const results = await pending;
+  assert.deepEqual(results.map((r) => r.value ?? r.reason.message), [0, 'failed', 2, 3]);
+  assert.deepEqual(started, [0, 1, 2, 3]);
+  const retry = { name: 'weather_get', args: { days: 1 }, run: () => { throw new Error('offline'); } };
+  const failed = await executor.executeBatch([retry, retry]);
+  assert.equal(failed[0].reason, failed[1].reason);
+  assert.equal(await executor.execute({ ...retry, run: () => 'ok' }), 'ok');
+  const ac = new AbortController();
+  const cancelled = createReadonlyToolExecutor({ concurrency: 0, signal: ac.signal });
+  let runs = 0;
+  const abortBatch = cancelled.executeBatch([1, 2].map((id) => ({
+    name: 'weather_get', args: { id }, run() { runs++; return new Promise(() => {}); },
+  })));
+  await new Promise(setImmediate);
+  ac.abort();
+  assert.deepEqual((await abortBatch).map((r) => r.reason.name), ['AbortError', 'AbortError']);
+  assert.equal(runs, 1);
+});
+
+for (const adapter of ['dsh', 'copilot']) {
+  test(`${adapter} Hub handlers overlap independent reads, coalesce duplicates and fence writes`, async (t) => {
+    const gate = Promise.withResolvers();
+    const started = [];
+    const hubTools = ['list_devices', 'smart_home_list', 'device_set_volume'].map((name) => ({
+      name,
+      async execute({ n }) {
+        started.push(n);
+        if (n <= 4) await gate.promise;
+        if (n === 2) throw new Error('test failure');
+        return { n };
+      },
+    }));
+    let observed;
+    const exercise = async (invoke) => {
+      const calls = [1, 1, 2, 3, 4, 5, 6, 1].map((n, i) => invoke(
+        n === 6 ? 'device_set_volume' : n === 2 ? 'smart_home_list' : 'list_devices',
+        i === 1 ? { k: true, n } : { n, k: true },
+      ));
+      await new Promise(setImmediate);
+      observed = started.slice();
+      gate.resolve();
+      const results = (await Promise.all(calls)).map((text) => JSON.parse(text));
+      assert.deepEqual(results.map((r) => r.n ?? r.code), [1, 1, 'TOOL_EXECUTION_ERROR', 3, 4, 5, 6, 1]);
+    };
+    const session = { id: 'parity' };
+    const ctx = {
+      sessionId: session.id, turnId: 'turn', prompt: 'test', executionMode: 'hitl', hubTools,
+      signal: new AbortController().signal, member: { role: 'owner' }, onDelta() {}, onTool() {},
+    };
+    if (adapter === 'copilot') {
+      const { runner, root } = makeSdkFixture(t, {
+        async onSend({ options, emit }) {
+          await exercise((name, args) => options.tools.find((s) => s.name === name).handler(args));
+          emit({ type: 'assistant.message', data: { messageId: 'm', content: 'ok' } });
+          emit({ type: 'session.idle', data: {} });
+        },
+      });
+      await runner.runTurn({ ...ctx, workspaceDir: root });
+    } else {
+      const specs = new Map();
+      let done;
+      const agent = {
+        session, tools: { register(spec) { specs.set(spec.name, spec); } },
+        followup() { done = exercise((name, args) => specs.get(name).execute(args)); },
+        whenIdle() { return done; },
+      };
+      const runner = createCordisRunner({ agents: { get: () => agent, open: async () => agent }, on: () => () => {} });
+      await runner.runTurn({ ...ctx, externalSessionId: session.id, workspaceDir: process.cwd() });
+    }
+    assert.deepEqual(observed, [1, 2, 3, 4]);
+    assert.deepEqual(started, [1, 2, 3, 4, 5, 6, 1]);
+  });
 }
 
 test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub turns and routes per-turn callbacks via activeTurnRef', async (t) => {

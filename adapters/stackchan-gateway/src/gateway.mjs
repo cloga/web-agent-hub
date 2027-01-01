@@ -499,17 +499,31 @@ export function createStackChanGateway(options = {}) {
     closeAsrAudioCapture: asrAudioCapture.close,
     getLocalAudioSettings: () => ({ ...speakerProfiles.getPersistedSettings(), volume: sessionRouter.getVolume?.() != null }),
     getActivityState,
-    getDiagnostics: ({ logLimit = 40, asrLimit = 20 } = {}) => ({
-      ok: true, volume: getVolume(), audioFrontend: audioFrontend.getStatus(), asrCircuit: getAsrCircuit(),
-      voiceprints: getVoiceprintSnapshot(), recentFiltered: recentFiltered.map((e) => ({ ...e })),
-      lastDiagnostics: snapshotLastDiagnostics(), telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
-      asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(asrLimit) },
-      audioDiag: audioDiagSampler.getStatus(),
-      e2eTelemetry: { summary: e2eTelemetry.getSummary(), recent: e2eTelemetry.getRecent(asrLimit) },
-      turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
-      doaTelemetry: { arbitrationMode: speakerGaze.getArbitrationMode(), summary: doaTelemetry.getSummary(), recent: doaTelemetry.getRecent({ limit: asrLimit }) },
-      cloudConnectivity: networkAlert.getState(), recentLogs: logRing.getRecent(logLimit), visionWatch: visionWatch.getState(),
-    }),
+    getDiagnostics({ sections = 'all', logLimit = 15, asrLimit = 8 } = {}) {
+      const want = (key) => sections === 'all' || (Array.isArray(sections) && (sections.includes('all') || sections.includes(key)));
+      const limit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 8)));
+      const result = { ok: true };
+      if (want('summary')) Object.assign(result, {
+        volume: getVolume(), lastDiagnostics: snapshotLastDiagnostics(),
+        telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
+        turnTrace: turnTrace.getSummary(), ambientGate: ambientGate.getSummary(), cloudConnectivity: networkAlert.getState(),
+      });
+      if (want('audio')) Object.assign(result, { audioFrontend: audioFrontend.getStatus(), audioDiag: audioDiagSampler.getStatus() });
+      if (want('asr')) Object.assign(result, {
+        asrCircuit: getAsrCircuit(), asrTelemetry: { summary: asrTelemetry.getSummary(), recent: asrTelemetry.getRecent(limit) },
+      });
+      if (want('e2e')) {
+        const { recent, lastTurn, ...summary } = e2eTelemetry.getSummary();
+        result.e2eTelemetry = { summary, recent: e2eTelemetry.getRecent(limit) };
+      }
+      if (want('doa')) result.doaTelemetry = {
+        arbitrationMode: speakerGaze.getArbitrationMode(), summary: doaTelemetry.getSummary(), recent: doaTelemetry.getRecent({ limit }),
+      };
+      if (want('voiceprints')) Object.assign(result, { voiceprints: getVoiceprintSnapshot(), recentFiltered: recentFiltered.map((e) => ({ ...e })) });
+      if (want('hardware')) Object.assign(result, { hardwareHealth: getHardwareHealthSnapshot(), visionWatch: visionWatch.getState() });
+      if (want('logs')) result.recentLogs = logRing.getRecent(Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 15))));
+      return result;
+    },
     manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, warmOfflineAlertCues,
     recordHubHeartbeatResult: networkAlert.recordHeartbeatResult, getVolume, setVolume: setGatewayVolume, getPipelineMode, setPipelineMode, setDevicePipelineMode,
     setRelayRouting: relayHandoff.setRelayRouting, bindSession, bindCompute,

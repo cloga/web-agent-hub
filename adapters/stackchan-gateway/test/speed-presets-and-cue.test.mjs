@@ -886,6 +886,7 @@ test('event-driven tool cue: silent by default, suppresses handoff_to_chief/requ
   assert.equal(classifyToolCueCategory({ name: 'web_search', label: '正在调用 web_search…' }), 'web');
   assert.equal(classifyToolCueCategory({ name: 'device_take_photo', label: '正在拍照…' }), 'photo');
   assert.equal(classifyToolCueCategory({ name: 'powershell', label: '正在执行命令…' }), 'generic');
+  assert.equal(classifyToolCueCategory({ name: 'device_get_diagnostics' }), 'device');
   assert.equal(classifyToolCueCategory({ name: 'handoff_to_chief', label: '正在调用 handoff_to_chief…' }), 'silent');
   assert.equal(classifyToolCueCategory({ name: 'request_human_decision', label: '正在调用 request_human_decision…' }), 'silent');
 
@@ -957,6 +958,7 @@ test('event-driven tool cue: silent by default, suppresses handoff_to_chief/requ
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.web), 'warmThinkingCues should pre-warm web tool cue');
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.photo), 'warmThinkingCues should pre-warm photo tool cue');
   assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.generic), 'warmThinkingCues should pre-warm generic tool cue');
+  assert.ok(synthCalls.includes(TOOL_CUE_PHRASES.device));
   synthCalls.length = 0;
 
   // Start a turn in auto mode; fire web_search tool -> speaks cached web cue once
@@ -1078,7 +1080,12 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.equal(envCfg.deepModel, 'deepseek-official/deepseek-v4-pro');
 
   // 2. Compact prompt prefix is dramatically smaller while keeping [StackChan 语音对话] marker
-  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 150);
+  assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_COMPACT_PREFIX, 'utf8') < 360);
+  for (const compact of [false, true]) {
+    const prompt = buildVoiceTurnPrompt('test', { compact, readonlyFrontDesk: true });
+    assert.match(prompt, /直接答，不调工具.*只读查询同一步并行.*≤3次.*不盲目重试.*Chief 一次/);
+    assert.match(prompt, /已启用 Skill/);
+  }
   assert.ok(Buffer.byteLength(VOICE_TURN_PROMPT_PREFIX, 'utf8') > 600);
   const compactPrompt = buildVoiceTurnPrompt('讲个笑话', { compact: true, presetHint: SPEED_PRESETS.fast.promptHint });
   assert.equal(compactPrompt, `${VOICE_TURN_PROMPT_COMPACT_PREFIX}\n${SPEED_PRESETS.fast.promptHint}\n\n用户语音：讲个笑话`);

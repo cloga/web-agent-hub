@@ -3,6 +3,7 @@ import { WebAgentHubBridge, buildPeerMessagePrompt } from '../../shared/bridge.m
 import { resolveAdapterRelayOnly } from '../../shared/bridge/relay.mjs';
 import { createTurnRuntimeMetrics, extractDshUsage, normalizeTokenUsage } from '../../shared/bridge/telemetry.mjs';
 import { withAbortSignal } from '../../shared/abortable.mjs';
+import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { defaultManagedReposRoot, inspectGitWorkspace, mapWithConcurrency, mergeManagedWorkspacesIntoTree } from '../../shared/gitRepo.mjs';
 import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.mjs';
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
@@ -1197,6 +1198,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         };
         const activeTurn = {
           agent, workspaceDir, signal,
+          hubExecutor: createReadonlyToolExecutor({ signal }),
           sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, isHostAction: Boolean(isHostAction), allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),

@@ -318,7 +318,12 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   // Case 3: Real Hub persisted message schema (effectiveModel, toolCallCount, reasoningMeta) + null/''/boolean non-coercion
   const hubRealSchema = {
     async subscribeTurnDeltas(_sid, _tid, { onTool }) {
-      setTimeout(() => onTool({ phase: 'start', name: 'web_search', totalCount: 3 }), 5);
+      setTimeout(() => {
+        onTool({ ordinal: 3, revision: 4, phase: 'start', name: 'web_search', totalCount: 3 });
+        const finish = { ordinal: 3, revision: 5, phase: 'finish', name: 'web_search', status: 'failed', durationMs: 42, totalCount: 3 };
+        onTool(finish);
+        onTool(finish);
+      }, 5);
       return { close() {} };
     },
     async waitForTurnReply() {
@@ -353,6 +358,8 @@ test('runStreamingTurnReply returns accurate E2E stage metrics for both streamin
   });
   assert.equal(realOut.metrics.model, 'gpt-5.4-mini');
   assert.equal(realOut.metrics.toolCalls, 3);
+  assert.equal(realOut.metrics.toolWaitMs, 42);
+  assert.deepEqual(realOut.metrics.toolBreakdown, [{ tool: 'web_search', calls: 1, failures: 1, totalMs: 42, maxMs: 42 }]);
   assert.equal(realOut.metrics.agentTtftMs, 215);
 });
 
@@ -1036,6 +1043,11 @@ test('hubClient.subscribeTurnDeltas forwards turn.tool and archivedText filtered
   emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' } });
   emit({ type: 'turn.delta', sessionId: 's_sub', turnId: 't_target', payload: { delta: '最终一句。', textEpoch: 1, textEnd: 5 } });
   assert.deepEqual(gotTools, [{ label: '正在调用 powershell…', totalCount: 2, activeCount: 1, phase: 'start', name: 'powershell' }]);
+  emit({ type: 'turn.tool', sessionId: 's_sub', turnId: 't_target', payload: {
+    totalCount: 2, step: { status: 'success', ordinal: 2, revision: 3, label: 'list_devices', durationMs: 47, args: 'private' },
+  } });
+  assert.deepEqual(gotTools.at(-1), { label: '', totalCount: 2, activeCount: 0, phase: 'finish', name: 'list_devices',
+    ordinal: 2, revision: 3, status: 'success', durationMs: 47 });
   assert.deepEqual(gotDeltas, [
     { delta: '', textEpoch: 1, textEnd: 0, archivedText: '中间说明' },
     { delta: '最终一句。', textEpoch: 1, textEnd: 5 },

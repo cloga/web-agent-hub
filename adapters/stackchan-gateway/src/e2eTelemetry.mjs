@@ -3,6 +3,7 @@ import path from 'node:path';
 import { normalizeDenoiseMetrics } from './asrTelemetry.mjs';
 import { resolveTelemetryPresetKey } from './speedPresets.mjs';
 import { normalizePlaybackPause, PAUSE_SERIES, summarizePlaybackPause } from './playbackPause.mjs';
+import { mergeToolRows, voiceToolMetrics } from './toolTiming.mjs';
 
 const DEFAULT_MAX_ENTRIES = 100;
 const RECENT_SUMMARY_LIMIT = 8;
@@ -48,7 +49,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
   return {
     ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
     ok: Boolean(raw.ok),
-    ...(raw.error ? { error: cleanStr(raw.error, 120) } : {}),
+    ...(raw.error ? { error: 'turn_failed' } : {}),
     vadMethod: cleanStr(raw.vadMethod, 40),
     ...normalizeDenoiseMetrics(raw),
     ...(raw.streamingDenoise ? { streamingDenoise: normalizeDenoiseMetrics(raw.streamingDenoise) } : {}),
@@ -69,7 +70,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     executionMode: cleanStr(raw.executionMode, 32),
     agentTtftMs: toFiniteNonNeg(raw.agentTtftMs),
     agentTotalMs: toFiniteNonNeg(raw.agentTotalMs),
-    toolCalls: toFiniteNonNeg(raw.toolCalls),
+    ...voiceToolMetrics(raw),
     replyChars: toFiniteNonNeg(raw.replyChars) ?? 0,
     ttsProvider: cleanStr(raw.ttsProvider, 40),
     ttsVoice: cleanStr(raw.ttsVoice, 80),
@@ -85,6 +86,44 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     ttfaMs: toFiniteNonNeg(raw.ttfaMs),
     totalMs: toFiniteNonNeg(raw.totalMs),
   };
+}
+
+function summarizeTools(entries) {
+  const ratio = (value, total) => total ? value / total : null;
+  const toolTurnCount = entries.filter((item) => item.toolCalls > 0).length;
+  const rows = mergeToolRows(entries.flatMap((item) => item.toolBreakdown));
+  const sum = (key) => rows.reduce((n, row) => n + row[key], 0);
+  return {
+    toolTurnCount,
+    toolTurnRatio: ratio(toolTurnCount, entries.length),
+    avgToolCalls: ratio(entries.reduce((n, item) => n + (item.toolCalls ?? 0), 0), entries.length),
+    failureRate: ratio(entries.filter((item) => !item.ok).length, entries.length),
+    toolFailureRate: ratio(sum('failures'), sum('calls')),
+    byTool: rows.sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls || a.tool.localeCompare(b.tool))
+      .slice(0, 10).map((row) => ({ ...row, avgMs: row.totalMs === null ? null : Math.round(row.totalMs / row.calls) })),
+  };
+}
+
+export function compareE2eTelemetryWindows(beforeEntries, afterEntries) {
+  function windowSummary(raw) {
+    const entries = raw.map((item) => normalizeE2eTurnRecord(item, () => 0));
+    const ttfa = summarizeLatencySeries(entries.map((item) => item.ttfaMs));
+    return { ...summarizeTools(entries), ttfaP50Ms: ttfa.p50, ttfaP90Ms: ttfa.p90 };
+  }
+  const before = windowSummary(beforeEntries);
+  const after = windowSummary(afterEntries);
+  const diff = (a, b) => a == null || b == null ? null : b - a;
+  const delta = {};
+  for (const key of ['ttfaP50Ms', 'ttfaP90Ms', 'toolTurnRatio', 'avgToolCalls', 'failureRate', 'toolFailureRate']) {
+    delta[key] = diff(before[key], after[key]);
+  }
+  delta.byTool = [...new Set([...after.byTool, ...before.byTool].map((row) => row.tool))].map((tool) => {
+    const a = before.byTool.find((row) => row.tool === tool);
+    const b = after.byTool.find((row) => row.tool === tool);
+    return { tool, calls: (b?.calls ?? 0) - (a?.calls ?? 0), failures: (b?.failures ?? 0) - (a?.failures ?? 0),
+      totalMs: diff(a?.totalMs, b?.totalMs), avgMs: diff(a?.avgMs, b?.avgMs), maxMs: diff(a?.maxMs, b?.maxMs) };
+  });
+  return { before, after, delta };
 }
 
 /**
@@ -225,7 +264,6 @@ export function createE2eTelemetryStore({
     let okCount = 0;
     let failedCount = 0;
     let streamedCount = 0;
-    let toolTurnCount = 0;
     const denoiseList = [];
     const sttList = [];
     const agentTtftList = [];
@@ -241,7 +279,6 @@ export function createE2eTelemetryStore({
       if (item.ok) okCount += 1;
       else failedCount += 1;
       if (item.streamed) streamedCount += 1;
-      if (item.toolCalls && item.toolCalls > 0) toolTurnCount += 1;
 
       if (item.denoiseMs !== null) denoiseList.push(item.denoiseMs);
       if (item.sttMs !== null) sttList.push(item.sttMs);
@@ -343,7 +380,7 @@ export function createE2eTelemetryStore({
       ok: okCount,
       failed: failedCount,
       streamedCount,
-      toolTurnCount,
+      ...summarizeTools(entries),
       ...summarizePlaybackPause(entries),
       logFile: resolvedLogFile || null,
       series: {
@@ -352,6 +389,7 @@ export function createE2eTelemetryStore({
         sttMs: summarizeLatencySeries(sttList),
         agentTtftMs: summarizeLatencySeries(agentTtftList),
         agentTotalMs: summarizeLatencySeries(agentTotalList),
+        toolWaitMs: summarizeLatencySeries(entries.map((item) => item.toolWaitMs)),
         ttsFirstMs: summarizeLatencySeries(ttsFirstList),
         ttfaMs: summarizeLatencySeries(ttfaList),
         totalMs: summarizeLatencySeries(totalList),
@@ -421,12 +459,7 @@ export function recordGatewayE2eTurn(store, {
     || '',
     80,
   );
-  const resolvedToolCalls = turnMetrics?.toolCalls
-    ?? toFiniteNonNeg(rm?.toolCalls)
-    ?? toFiniteNonNeg(msg?.toolCallCount)
-    ?? toFiniteNonNeg(msg?.turnTelemetry?.toolCalls)
-    ?? toFiniteNonNeg(msg?.toolTrace?.totalCount)
-    ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null);
+  const tools = voiceToolMetrics(msg, turnMetrics ?? {});
   const resolvedAgentTtftMs = turnMetrics?.agentTtftMs
     ?? toFiniteNonNeg(rm?.ttftMs)
     ?? toFiniteNonNeg(msg?.turnTelemetry?.ttftMs);
@@ -434,7 +467,7 @@ export function recordGatewayE2eTurn(store, {
   const recInput = {
     ts: new Date(now).toISOString(),
     ok: Boolean(completed && !error),
-    ...(error ? { error: String(error?.message || error).slice(0, 120) } : {}),
+    ...(error ? { error: 'turn_failed' } : {}),
     vadMethod: lastDiagnostics?.lastVadMethod || '',
     ...normalizeDenoiseMetrics(asrTurnSummary?.denoiseMs != null ? asrTurnSummary : { denoiseMs: lastDiagnostics?.lastDenoiseMs }),
     ...(asrTurnSummary?.streamingDenoise ? { streamingDenoise: asrTurnSummary.streamingDenoise } : {}),
@@ -454,7 +487,7 @@ export function recordGatewayE2eTurn(store, {
     executionMode: executionMode || 'readonly',
     agentTtftMs: resolvedAgentTtftMs,
     agentTotalMs: turnMetrics?.agentTotalMs ?? null,
-    toolCalls: resolvedToolCalls,
+    ...tools,
     replyChars: String(reply?.content || '').length,
     ttsProvider: usedTts,
     ttsVoice,
@@ -500,6 +533,8 @@ export function recordGatewayE2eTurn(store, {
     ...(record.ttsUnderruns !== null ? { ttsUnderruns: record.ttsUnderruns } : {}),
     ...(record.ttsMaxGapMs !== null ? { ttsMaxGapMs: record.ttsMaxGapMs } : {}),
     ...(record.toolCalls !== null ? { toolCalls: record.toolCalls } : {}),
+    ...(record.toolWaitMs !== null ? { toolWaitMs: record.toolWaitMs } : {}),
+    ...(record.slowestTool ? { slowestTool: record.slowestTool, slowestToolMs: record.slowestToolMs } : {}),
     streamed: record.streamed,
     spokenSentences: record.spokenSentences,
     ...normalizePlaybackPause(record),

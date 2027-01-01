@@ -37,6 +37,20 @@ test('normalizeTokenUsage extracts cachedInputTokens, reasoningTokens, and compu
   assert.equal(clamped.contextPct, 100);
 });
 
+test('turn beacon retains nested tool latency, sums failure kinds and distinguishes zero from missing timing', () => {
+  const payload = (toolBreakdown) => buildTurnTelemetryPayload({ turnTelemetry: { toolBreakdown } });
+  const result = payload([
+    { tool: 'weather_get', calls: 3, failures: { timeout: 1, tool_error: 1 }, latency: { totalMs: 1500, maxMs: 800 } },
+    { name: 'list_devices', calls: 1, durationMs: 90 },
+  ]);
+  assert.equal(result.latencyBreakdown.toolWaitMs, 1590);
+  assert.equal(result.toolSummary.failures, 2);
+  assert.equal(result.toolSummary.calls, 4);
+  assert.deepEqual(result.toolSummary.topTools[0], { name: 'weather_get', calls: 3, failures: 2, avgMs: 500, totalMs: 1500, maxMs: 800 });
+  assert.equal(payload([{ calls: 1, latency: { totalMs: 0 } }]).latencyBreakdown.toolWaitMs, 0);
+  assert.equal(payload([{ calls: 1 }]).latencyBreakdown.toolWaitMs, null);
+});
+
 test('buildTurnTelemetryPayload is strictly metadata-only and strips prompt, reply, and tool args', () => {
   const secretPrompt = 'TOP_SECRET_USER_PROMPT_12345';
   const secretReply = 'TOP_SECRET_ASSISTANT_REPLY_67890';
@@ -93,7 +107,7 @@ test('buildTurnTelemetryPayload is strictly metadata-only and strips prompt, rep
   assert.equal(payload.latencyBreakdown.toolWaitMs, 1000);
   assert.equal(payload.latencyBreakdown.generationMs, 2500);
   assert.equal(payload.tokenUsage.contextPct, 10);
-  assert.deepEqual(payload.toolSummary.topTools, [{ name: 'bash', calls: 2, failures: 1, avgMs: 500 }]);
+  assert.deepEqual(payload.toolSummary.topTools, [{ name: 'bash', calls: 2, failures: 1, avgMs: 500, totalMs: 1000 }]);
   assert.equal(payload.compactionCount, 1);
   assert.equal(payload.compactionTokensRemoved, 5000);
   assert.equal(payload.subagentCount, 2);

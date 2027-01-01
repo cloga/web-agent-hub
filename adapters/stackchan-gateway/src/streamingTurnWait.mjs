@@ -1,4 +1,5 @@
 import { isRealToolExecutionEvent } from './spokenFilter.mjs';
+import { observeTool, voiceToolMetrics } from './toolTiming.mjs';
 
 function finiteNonNeg(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
@@ -6,19 +7,14 @@ function finiteNonNeg(value) {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
-export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount }) {
+export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount, observedTools }) {
   const rm = msg?.reasoningMeta;
   return {
     agentTtftMs: firstRawDeltaAt !== null
       ? Math.max(0, firstRawDeltaAt - agentDispatchAt)
       : (finiteNonNeg(rm?.ttftMs) ?? finiteNonNeg(msg?.turnTelemetry?.ttftMs)),
     agentTotalMs: Math.max(0, replyReadyAt - agentDispatchAt),
-    toolCalls: finiteNonNeg(rm?.toolCalls)
-      ?? finiteNonNeg(msg?.toolCallCount)
-      ?? finiteNonNeg(msg?.turnTelemetry?.toolCalls)
-      ?? finiteNonNeg(msg?.toolTrace?.totalCount)
-      ?? (Array.isArray(msg?.toolEvents) && msg.toolEvents.length > 0 ? msg.toolEvents.length : null)
-      ?? (observedToolCount > 0 ? observedToolCount : null),
+    ...voiceToolMetrics(msg, { toolCalls: observedToolCount || null, toolBreakdown: observedTools }),
     model: String(
       msg?.effectiveModel
       || rm?.responseEvidence?.model
@@ -32,6 +28,7 @@ export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt,
 
 export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker, onToolEvent, logger }) {
   let firstRawDeltaAt = null, observedToolCount = 0, deltaSub = null, failed = false;
+  const steps = new Map();
   try {
     const activityLease = typeof hubClient.createTurnLease === 'function' ? hubClient.createTurnLease() : null;
     if (typeof hubClient.subscribeTurnDeltas === 'function') {
@@ -47,7 +44,8 @@ export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, sign
           activityLease?.touch('tool');
           if (!signal?.aborted && isRealToolExecutionEvent(ev)) {
             const count = finiteNonNeg(ev?.totalCount);
-            if (count !== null) observedToolCount = Math.max(observedToolCount, count);
+            observeTool(steps, ev);
+            if (count > 0) observedToolCount = Math.max(observedToolCount, count);
             else if (String(ev?.phase || '').trim().toLowerCase() === 'start') observedToolCount += 1;
             try { onToolEvent?.(ev); } catch { logger?.warn?.('[stackchan-gateway] Voice turn tool progress callback failed'); }
           }
@@ -58,7 +56,7 @@ export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, sign
       });
     }
     const reply = await hubClient.waitForTurnReply(sessionId, turnId, { signal, wakeSource: deltaSub, ...(activityLease ? { activityLease } : {}) });
-    return { reply, firstRawDeltaAt, observedToolCount };
+    return { reply, firstRawDeltaAt, observedToolCount, observedTools: [...steps.values()] };
   } catch (err) {
     failed = true;
     throw err;

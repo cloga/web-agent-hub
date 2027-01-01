@@ -519,8 +519,9 @@ export function createHubDeviceSync({
             return {
               ok: true,
               diagnostics: gateway.getDiagnostics({
-                logLimit: payload.logLimit ?? 40,
-                asrLimit: payload.asrLimit ?? 20,
+                sections: payload.sections,
+                logLimit: payload.logLimit,
+                asrLimit: payload.asrLimit,
               }),
             };
           }
