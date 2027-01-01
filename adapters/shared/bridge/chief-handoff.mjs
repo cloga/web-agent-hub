@@ -83,13 +83,15 @@ export function buildHandoffToChiefTool(bridge, {
   participantId = '',
   member = null,
   executionMode = 'hitl',
+  isVoiceTurn = false,
+  submittedTurnIds = null,
   signal = null,
   onTool = null,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief for multi-host orchestration, PR work-order delivery, cross-fleet Chief-only synthesis, or delegating write/engineering work from a read-only front-desk session (in readonly mode, scope="action" automatically submits a zero-blocking approval card to the global Decision Inbox "待你拍板" and returns immediately). Call at most once per turn.',
+    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief for multi-host orchestration, PR work-order delivery, cross-fleet Chief-only synthesis, or delegating write/engineering work from a read-only front-desk session (in readonly mode, scope="action" automatically submits a zero-blocking approval card to the global Decision Inbox "待你拍板" and returns immediately; in voice front-desk turns, scope="readonly" is also strictly non-blocking fire-and-forget and pushes results asynchronously via callback—do NOT poll read_chief_handoff_result in the same turn). Call at most once per turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -132,7 +134,7 @@ export function buildHandoffToChiefTool(bridge, {
       const cleanSummary = String(summary || '').trim().slice(0, MAX_SUMMARY_CHARS);
       const cleanPrompt = String(prompt || '').trim().slice(0, MAX_PROMPT_CHARS);
       const normalizedScope = String(scope || 'action').trim().toLowerCase() === 'readonly' ? 'readonly' : 'action';
-      const shouldWait = normalizedScope === 'readonly' && waitForReply !== false;
+      const shouldWait = normalizedScope === 'readonly' && !isVoiceTurn && waitForReply !== false;
 
       if (!cleanSummary || !cleanPrompt) {
         return { ok: false, error: 'summary and prompt are required.' };
@@ -232,6 +234,7 @@ export function buildHandoffToChiefTool(bridge, {
         prompt: cleanPrompt,
         scope: normalizedScope,
         userApproved: normalizedScope === 'action',
+        ...(normalizedScope === 'readonly' && !shouldWait ? { asyncCallback: true } : {}),
       }, { signal });
 
       if (!res?.ok) {
@@ -247,6 +250,14 @@ export function buildHandoffToChiefTool(bridge, {
       const handoffTurnId = res.data?.turnId || null;
       const queued = Boolean(res.data?.queued);
       const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
+      const hasAsyncCallback = normalizedScope === 'action' || !shouldWait;
+      if (handoffTurnId && submittedTurnIds) {
+        if (typeof submittedTurnIds.set === 'function') {
+          submittedTurnIds.set(String(handoffTurnId), { asyncCallback: hasAsyncCallback });
+        } else if (typeof submittedTurnIds.add === 'function') {
+          submittedTurnIds.add(String(handoffTurnId));
+        }
+      }
 
       if (pendingApproval) {
         const privacyGated = Boolean(res.data?.privacyGated);
@@ -318,9 +329,26 @@ export function buildHandoffToChiefTool(bridge, {
           status: polled?.status || (queued ? 'queued' : 'running'),
           reply: null,
           timedOut: Boolean(polled?.timedOut),
+          doNotPollInSameTurn: true,
           ...(polled?.aborted ? { aborted: true } : {}),
           ...(polled?.ok === false && !polled?.aborted ? { readbackError: polled.error } : {}),
-          message: `Chief 仍在处理该只读查询（turnId=${handoffTurnId}），可稍后调用 read_chief_handoff_result 继续获取结果。`,
+          message: `Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
+        };
+      }
+
+      if (isVoiceTurn && normalizedScope === 'readonly') {
+        return {
+          ok: true,
+          approved: true,
+          chiefSessionId,
+          turnId: handoffTurnId,
+          queued,
+          scope: normalizedScope,
+          summary: cleanSummary,
+          waitForReply: false,
+          asyncCallback: true,
+          doNotPollInSameTurn: true,
+          message: `已零阻塞转交后台 Chief 异步查询（turnId=${handoffTurnId || 'pending'}）：${cleanSummary}。完成后会自动推回本会话；请立即用 1~2 句自然口语告知用户已转后台查并结束本轮，切勿调用 read_chief_handoff_result 等待，以免阻塞后续语音。`,
         };
       }
 
@@ -342,6 +370,8 @@ export function buildHandoffToChiefTool(bridge, {
 
 export function buildReadChiefHandoffResultTool(bridge, {
   sessionId,
+  isVoiceTurn = false,
+  submittedTurnIds = null,
   signal = null,
   onTool = null,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
@@ -349,7 +379,7 @@ export function buildReadChiefHandoffResultTool(bridge, {
   const sid = String(sessionId || '').trim();
   return {
     name: 'read_chief_handoff_result',
-    description: 'Read the status and reply of a previously submitted Chief handoff turn (scope="readonly" or an approved scope="action") from this session. Use this to retrieve a Chief reply without switching to the Chief session.',
+    description: 'Read the status and reply of a previously submitted Chief handoff turn (scope="readonly" or an approved scope="action") from this session without switching to the Chief session. Only use for instant status checks in a later user turn (waitSeconds=0); NEVER loop or wait synchronously in the same turn right after handoff_to_chief, as Chief automatically pushes a completion callback when done.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -364,7 +394,7 @@ export function buildReadChiefHandoffResultTool(bridge, {
           type: 'number',
           minimum: 0,
           maximum: MAX_WAIT_TIMEOUT_SECONDS,
-          description: 'Optional seconds to wait if Chief is still running (default 0 for immediate check, max 90).',
+          description: 'Optional seconds to wait if Chief is still running (default 0 for immediate check, max 90; forced to 0 on voice turns or same-turn handoffs to prevent blocking).',
         },
       },
     },
@@ -376,17 +406,35 @@ export function buildReadChiefHandoffResultTool(bridge, {
       if (typeof onTool === 'function') {
         onTool(`读取 Chief 转交结果（${cleanTurnId}）…`);
       }
+      const sameTurn = Boolean(submittedTurnIds && submittedTurnIds.has(cleanTurnId));
+      const sameTurnEntry = sameTurn && typeof submittedTurnIds.get === 'function'
+        ? submittedTurnIds.get(cleanTurnId)
+        : null;
+      const hasAsyncCallback = isVoiceTurn || (sameTurnEntry ? Boolean(sameTurnEntry.asyncCallback) : false);
+      const disallowWait = isVoiceTurn || sameTurn;
       const rawSec = Number(waitSeconds);
-      const waitMs = Number.isFinite(rawSec) && rawSec > 0
+      const waitMs = (!disallowWait && Number.isFinite(rawSec) && rawSec > 0)
         ? Math.min(MAX_WAIT_TIMEOUT_SECONDS, rawSec) * 1000
         : 0;
-      return pollChiefHandoffResult(bridge, {
+      const result = await pollChiefHandoffResult(bridge, {
         sourceSessionId: sid,
         turnId: cleanTurnId,
         timeoutMs: waitMs,
         pollIntervalMs,
         signal,
       });
+      if (disallowWait && result?.ok && !TERMINAL_HANDOFF_STATUSES.has(String(result.status || ''))) {
+        return {
+          ...result,
+          waitClampedToZero: true,
+          doNotPollInSameTurn: true,
+          ...(hasAsyncCallback ? { asyncCallback: true } : {}),
+          message: hasAsyncCallback
+            ? `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中，完成后会自动推回本会话；请立即先向用户简短说明并结束本轮，切勿继续轮询，以免堵塞后续对话。`
+            : `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中；请立即先向用户简短说明并结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
+        };
+      }
+      return result;
     },
   };
 }
@@ -398,6 +446,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
   member = null,
   executionMode = 'hitl',
   isRelayOnly = false,
+  isVoiceTurn = false,
   workspaceDir = '',
   signal = null,
   onTool = null,
@@ -406,8 +455,9 @@ export function buildOrdinaryDirectChatTools(bridge, {
 } = {}) {
   const tools = [];
   if (!isRelayOnly) {
-    tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, signal, onTool }));
-    tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, signal, onTool }));
+    const submittedTurnIds = new Map();
+    tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, isVoiceTurn, submittedTurnIds, signal, onTool }));
+    tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, isVoiceTurn, submittedTurnIds, signal, onTool }));
     tools.push(buildAskHostReadonlyTool(bridge, { sessionId, signal, onTool }));
     tools.push(buildRunHostActionTool(bridge, { sessionId, turnId, executionMode, signal, onTool }));
     tools.push(buildReadHostActionResultTool(bridge, { sessionId, signal, onTool }));
