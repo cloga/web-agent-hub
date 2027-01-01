@@ -47,7 +47,7 @@ async function registerChiefHandoffCallback(store, chiefSessionId, {
   scope = 'action',
   runId = '',
 } = {}) {
-  if (!store || !chiefSessionId || !turnId || !sourceSessionId || !memberId || scope !== 'action') return false;
+  if (!store || !chiefSessionId || !turnId || !sourceSessionId || !memberId || (scope !== 'action' && scope !== 'readonly')) return false;
   const source = await store.getSession(sourceSessionId);
   if (!source || source.chiefHandoffs?.some((receipt) => receipt?.handoffTurnId === turnId && receipt.consumedAt)) return false;
   const entry = {

@@ -720,7 +720,7 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   const store = await setupFixture(t);
   const { publishChiefHandoffCallbacksIfNeeded } = require('../src/lib/chiefHandoffCallback');
 
-  // 1. Readonly handoff does NOT register an async callback
+  // 1. Synchronous web readonly handoff does NOT register an async callback
   const roRes = await handleChiefHandoff(makeRequest({
     sourceSessionId: 's_ordinary',
     sourceTurnId: 't_ro_cb',
@@ -731,6 +731,34 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.equal(roRes.status, 202);
   const chiefAfterRo = await store.getSession('s_chief');
   assert.equal(chiefAfterRo.chiefHandoffCallbacks?.[roRes.jsonBody.turnId], undefined);
+
+  // 1b. Non-blocking readonly handoff (asyncCallback: true, e.g. voice front-desk) DOES register an async callback and pushes completion card
+  const asyncRoRes = await handleChiefHandoff(makeRequest({
+    sourceSessionId: 's_ordinary',
+    sourceTurnId: 't_ro_async_cb',
+    summary: '语音只读后台查询',
+    prompt: '查询跨机状态',
+    scope: 'readonly',
+    asyncCallback: true,
+  }));
+  assert.equal(asyncRoRes.status, 202);
+  const asyncRoTurnId = asyncRoRes.jsonBody.turnId;
+  const chiefAfterAsyncRo = await store.getSession('s_chief');
+  assert.equal(chiefAfterAsyncRo.chiefHandoffCallbacks?.[asyncRoTurnId]?.sourceSessionId, 's_ordinary');
+  assert.equal(chiefAfterAsyncRo.chiefHandoffCallbacks?.[asyncRoTurnId]?.scope, 'readonly');
+  const asyncRoCb = await publishChiefHandoffCallbacksIfNeeded(store, {
+    chiefSession: chiefAfterAsyncRo,
+    turnIds: [asyncRoTurnId],
+    message: { role: 'assistant', content: '所有宿主机均在线正常。' },
+    sendToGroup: async () => ({ sent: true }),
+    enqueueSessionTurnImpl: async () => ({ status: 202, jsonBody: { ok: true, queued: false } }),
+  });
+  assert.equal(asyncRoCb.length, 1);
+  assert.equal(asyncRoCb[0].posted, true);
+  const ordMsgsAfterAsyncRo = (await store.listMessages('s_ordinary')).filter((m) => m.role === 'assistant');
+  assert.equal(ordMsgsAfterAsyncRo.length, 1);
+  assert.match(ordMsgsAfterAsyncRo[0].content, /✅ Chief 交接已完成/);
+  assert.match(ordMsgsAfterAsyncRo[0].content, /所有宿主机均在线正常/);
 
   // 2. Approved action handoff registers callback on Chief session
   const actRes = await handleChiefHandoff(makeRequest({
@@ -771,8 +799,8 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.match(wakes[0].prompt, /Chief 交接完成回调/);
   assert.match(wakes[0].prompt, /3 张排队单均已关闭/);
   const ordMsgs = (await store.listMessages('s_ordinary')).filter((m) => m.role === 'assistant');
-  assert.equal(ordMsgs.length, 1);
-  assert.match(ordMsgs[0].content, /✅ Chief 交接已完成/);
+  assert.equal(ordMsgs.length, 2);
+  assert.match(ordMsgs[1].content, /✅ Chief 交接已完成/);
   assert.ok(sentGroups.some((g) => g.group === 'session:s_ordinary'));
 
   // Duplicate callback call is a strict no-op (atomically claimed/removed)

@@ -123,6 +123,7 @@ async function handleChiefHandoff(request) {
     });
   }
 
+  const asyncCallback = body?.asyncCallback === true;
   const dispatched = await dispatchChiefHandoffToChief(store, {
     sourceSession,
     sourceSessionId,
@@ -133,6 +134,7 @@ async function handleChiefHandoff(request) {
     prompt,
     scope,
     isVoice,
+    asyncCallback,
   });
   if (!dispatched.ok) {
     return dispatched.response;

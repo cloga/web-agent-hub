@@ -119,6 +119,7 @@ async function dispatchChiefHandoffToChief(store, {
   prompt,
   scope,
   isVoice = null,
+  asyncCallback = false,
   clientItemId,
   submitInteractiveSessionTurnImpl = null,
 }) {
@@ -180,7 +181,7 @@ async function dispatchChiefHandoffToChief(store, {
         chiefHandoffs: appendHandoffReceipt(sourceSession.chiefHandoffs, receipt),
       }).catch(() => {});
     }
-    if (scope === 'action' && resolvedTurnId) {
+    if ((scope === 'action' || (scope === 'readonly' && (isVoice || asyncCallback))) && resolvedTurnId) {
       await registerChiefHandoffCallback(store, targetChiefSessionId, {
         turnId: resolvedTurnId,
         sourceSessionId,

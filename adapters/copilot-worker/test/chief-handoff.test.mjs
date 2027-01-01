@@ -388,6 +388,7 @@ test('voice turns force handoff_to_chief(scope=readonly) fire-and-forget and cla
   assert.equal(hRes.waitForReply, false);
   assert.equal(hRes.asyncCallback, true);
   assert.equal(hRes.doNotPollInSameTurn, true);
+  assert.equal(apiCalls[0].body.asyncCallback, true, 'voice readonly handoff must request Hub asyncCallback');
   assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 0, 'voice readonly handoff must not synchronously poll');
 
   // 2. Calling read_chief_handoff_result(waitSeconds=60) in the same turn is clamped to 0s (single GET, instant return)

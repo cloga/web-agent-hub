@@ -234,6 +234,7 @@ export function buildHandoffToChiefTool(bridge, {
         prompt: cleanPrompt,
         scope: normalizedScope,
         userApproved: normalizedScope === 'action',
+        ...(normalizedScope === 'readonly' && !shouldWait ? { asyncCallback: true } : {}),
       }, { signal });
 
       if (!res?.ok) {
@@ -323,11 +324,10 @@ export function buildHandoffToChiefTool(bridge, {
           status: polled?.status || (queued ? 'queued' : 'running'),
           reply: null,
           timedOut: Boolean(polled?.timedOut),
-          asyncCallback: true,
           doNotPollInSameTurn: true,
           ...(polled?.aborted ? { aborted: true } : {}),
           ...(polled?.ok === false && !polled?.aborted ? { readbackError: polled.error } : {}),
-          message: `Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}），完成后会自动把结果推回本会话；请先向用户简要说明已转后台处理并立即结束本轮，切勿在同一轮内继续调用 read_chief_handoff_result 轮询等待。`,
+          message: `Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
         };
       }
 
