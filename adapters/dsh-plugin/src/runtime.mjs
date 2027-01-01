@@ -803,7 +803,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onSubagentEvent, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], toolContext, onDelta, onReset, onTool, onSubagentEvent, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -845,12 +845,10 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
       let appliedSettings = { effectiveReasoningEffort: '', permissionResult: null };
       const restricted = isRestrictedToolMode({ executionMode, localEditPolicy });
       const allowDiagAsk = isSuperMasterAsk && allowReadonlyDiagnostics === true;
-      const allowedTool = (name) => executionMode !== 'no_tools'
-        && (isSuperMasterAsk ? (isBuiltinReadTool(name) || (allowDiagAsk && isReadonlyDiagnosticTool(name))) : isDshReadonlyTool(name));
+      const allowedDiagnostic = (name) => (allowDiagAsk || name === 'read_tool_output_slice') && isReadonlyDiagnosticTool(name);
       const effectiveHubTools = (executionMode === 'no_tools' || isHostAction) ? []
-        : (isSuperMasterAsk
-          ? (allowDiagAsk ? hubTools.filter((spec) => spec && isReadonlyDiagnosticTool(spec.name)) : [])
-          : (restricted ? hubTools.filter((spec) => allowedTool(spec.name)) : hubTools));
+        : isSuperMasterAsk ? hubTools.filter((spec) => spec && allowedDiagnostic(spec.name))
+        : restricted ? hubTools.filter((spec) => isDshReadonlyTool(spec.name)) : hubTools;
       const boundTools = effectiveHubTools.filter((tool) => tool?.turnBound);
       const trackPrompt = Boolean(interactiveWrap || boundTools.length);
       let askHandle;
@@ -955,7 +953,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         releaseAskTools();
         let askIdle;
         const toolDisposers = [];
-        const runawayHooks = trackPrompt ? runawayGuard : undefined;
+        const runawayHooks = trackPrompt || toolContext ? runawayGuard : undefined;
+        const hubExecutor = createReadonlyToolExecutor({ signal, metrics: toolContext?.metrics });
         const scopedTools = (restricted || interactiveWrap || runawayHooks)
           ? (agent.ctx && (typeof agent.ctx.get === 'function' ? agent.ctx.get('tools') : agent.ctx.tools)) || agent.tools
           : null;
@@ -964,9 +963,12 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         let ownNativeTurn;
         let nativeEnded = false;
         const isOwnTool = (exec) => exec.agent === agent && ownNativeTurn !== undefined && !nativeEnded;
-        const denyWrap = (exec) => isOwnTool(exec)
-          ? interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments)
-            || runawayHooks?.denyToolForWrapup(exec.name, exec.callId) : undefined;
+        const denyWrap = (exec) => {
+          if (!isOwnTool(exec)) return;
+          if (!ownHubNames.has(exec.name)) hubExecutor.invalidate();
+          return interactiveWrap?.denyTool(exec.name, ownHubNames.has(exec.name), exec.arguments)
+            || runawayHooks?.denyToolForWrapup(exec.name, exec.callId);
+        };
         if (restricted) {
           const hasSchemas = typeof scopedTools?.schemas === 'function';
           const hasGetAll = typeof scopedTools?.getAll === 'function';
@@ -980,9 +982,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           }
           const listScopedTools = hasSchemas ? () => scopedTools.schemas(agent) : () => scopedTools.getAll(agent);
           const isAllowedScopedTool = (name) => executionMode !== 'no_tools'
-            && (isSuperMasterAsk
-              ? (isBuiltinReadTool(name) || (allowDiagAsk && isReadonlyDiagnosticTool(name) && ownHubNames.has(name)))
-              : isDshReadonlyTool(name));
+            && (!isReadonlyDiagnosticTool(name) || ownHubNames.has(name))
+            && (isSuperMasterAsk ? (isBuiltinReadTool(name) || allowedDiagnostic(name)) : isDshReadonlyTool(name));
           try {
             if (hasPresentAs) toolDisposers.push(scopedTools.presentAs('native'));
             const allow = listScopedTools().map((spec) => spec.name)
@@ -1009,8 +1010,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         let openNativeTurn;
         let claimedNativeTurn;
         let ownAttemptId;
-        const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn });
-        const hasToolOutputGuard = Boolean((trackPrompt || isVoiceTurn) && (toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0));
+        const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn, toolContext });
+        const hasToolOutputGuard = Boolean((trackPrompt || isVoiceTurn || toolContext) && (toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0));
         if (interactiveWrap || runawayHooks || hasToolOutputGuard) {
           const observeFailure = (exec, result) => {
             if (interactiveWrap && isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
@@ -1026,7 +1027,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
               const outcome = fingerprintRunawayOutcome(!result.isError, result.content ?? result.message?.content,
                 result.error?.message ?? result.error?.info?.message, { toolName: exec.name });
               if (hasRunawayOutcome(outcome)) runawayHooks?.observeToolFinish({ callId: exec.callId, toolName: exec.name, argsHash: fingerprintRunawayArgs(exec.arguments), ...outcome });
-              if (hasToolOutputGuard && !result.isError) guardDshToolResult(result, toolGuardConfig);
+              if (hasToolOutputGuard) guardDshToolResult(result, toolGuardConfig);
             }
             const notice = [interactiveWrap?.takeNotice(), runawayHooks?.takePendingNudge()].filter(Boolean).join('\n\n');
             return notice ? { ...decision, additionalContexts: [...(decision.additionalContexts || []), { ...createUserPromptMessage(notice), source: { kind: 'tool', callId: exec.callId } }] } : decision;
@@ -1086,8 +1087,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           const evUsage = extractDshUsage(event);
           if (evUsage) rt.recordUsage(evUsage);
           if (event.type === 'turn/start') askLifecycle?.started?.();
-          // Scope unbound voice hooks to this native message without changing admission or cancellation.
-          if (isVoiceTurn && !trackPrompt && session === agent.session) {
+          // Scope unbound output hooks without changing admission or cancellation.
+          if ((isVoiceTurn || toolContext) && !trackPrompt && session === agent.session) {
             if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
             if (event.type === 'user/message' && event.data?.id === submittedPromptId) ownNativeTurn = openNativeTurn;
             if (event.type === 'turn/end' && event.data?.turn === ownNativeTurn) ownNativeTurn = undefined;
@@ -1209,7 +1210,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         };
         const activeTurn = {
           agent, workspaceDir, signal,
-          hubExecutor: createReadonlyToolExecutor({ signal }),
+          hubExecutor, imageHashes: toolContext?.imageHashes,
           sessionId: hubSessionId, participantId, turnId, member, executionMode, localEditPolicy, isHostAction: Boolean(isHostAction), allowReadonlyDiagnostics: allowDiagAsk, hubTools: effectiveHubTools, recordApproval: rt.recordApproval,
           ownsRegisteredHubTool: (name) => !signal.aborted && !nativeEnded
             && ownHubNames.has(name) && effectiveHubTools.some((spec) => spec.name === name),
@@ -1234,7 +1235,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           const extraBlocks = await buildDshAttachmentBlocks(ctx, attachments);
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
-          if (isVoiceTurn) submittedPromptId = message.id;
+          if (isVoiceTurn || toolContext) submittedPromptId = message.id;
           if (trackPrompt) {
             if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
               || typeof agent.cancel !== 'function') {
@@ -1493,7 +1494,7 @@ export function startRuntime(ctx, opts = {}) {
     const toolName = req.toolName || '';
     // DSH's ApprovalRequest has a runtime-qualified toolName, but no permission kind.
     const registeredHubTool = ((SUPER_MASTER_PROJECT_TOOLS.has(toolName) && active.member?.role === 'owner')
-      || (active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName)))
+      || toolName === 'read_tool_output_slice' || (active.allowReadonlyDiagnostics === true && isReadonlyDiagnosticTool(toolName)))
       && !req.serverName && (req.kind == null || req.kind === 'custom-tool') && active.ownsRegisteredHubTool(toolName);
     const kind = registeredHubTool ? 'custom-tool'
       : req.kind ?? (isAdoMcpTool(String(toolName).trim().toLowerCase()) ? 'mcp' : undefined);

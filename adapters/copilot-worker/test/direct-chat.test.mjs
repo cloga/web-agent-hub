@@ -435,11 +435,11 @@ test('in-flight Steer stages image-only and text+attachment messages without can
   f.bridge.activeSessionTurns.delete('session');
 });
 
-test('ordinary 1:1 direct chat skips runawayGuard by default on both adapters while orchestrated turns and explicit budgets keep it', async (t) => {
+test('ordinary 1:1 direct chat has advisory-only budgets on both adapters', async (t) => {
   for (const adapterType of ['copilot-cli', 'dsh']) {
     const seen = [];
     const f = fixture(t, adapterType, async (ctx) => {
-      seen.push({ turnId: ctx.turnId, hasGuard: Boolean(ctx.runawayGuard), hasSubagentHook: Boolean(ctx.onSubagentEvent) });
+      seen.push({ turnId: ctx.turnId, hasGuard: Boolean(ctx.runawayGuard), budgets: ctx.runawayGuard.budgets, hasSubagentHook: Boolean(ctx.onSubagentEvent) });
       return { text: 'ok' };
     });
 
@@ -449,17 +449,17 @@ test('ordinary 1:1 direct chat skips runawayGuard by default on both adapters wh
     await f.turn('order-default', { workOrderId: 'wo_1' });
 
     const byId = Object.fromEntries(seen.map((item) => [item.turnId, item]));
-    assert.equal(byId['direct-default'].hasGuard, false);
-    assert.equal(byId['direct-default'].hasSubagentHook, true, `${adapterType} direct-default keeps passive onSubagentEvent for telemetry`);
+    assert.equal(byId['direct-default'].budgets.toolCallCap, 0);
+    assert.equal(byId['direct-default'].budgets.progressLeaseWindow, 0);
+    assert.equal(byId['direct-default'].hasSubagentHook, true);
     for (const id of ['room-default', 'sm-default', 'order-default']) {
       assert.equal(byId[id].hasGuard, true, `${adapterType} ${id} keeps runawayGuard`);
       assert.equal(byId[id].hasSubagentHook, true, `${adapterType} ${id} keeps onSubagentEvent`);
     }
 
-    // Explicit runawayBudgets still enables runawayGuard on direct chat.
-    f.bridge.runawayBudgets = { toolCallWarn: 50 };
+    f.bridge.runawayBudgets = { toolCallCap: 1 };
     await f.turn('direct-explicit-budget');
-    assert.equal(seen.at(-1).hasGuard, true);
+    assert.equal(seen.at(-1).budgets.toolCallCap, 0);
   }
 });
 

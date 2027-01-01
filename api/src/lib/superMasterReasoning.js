@@ -345,6 +345,8 @@ function sanitizeStepStats(raw) {
   return anyNonZero ? out : null;
 }
 
+const TOOL_EFFICIENCY_COUNTS = ['toolSpills', 'toolCharsSaved', 'readCacheHits', 'softBudgetNudges'];
+
 function sanitizeTurnTelemetry(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const out = {};
@@ -360,6 +362,11 @@ function sanitizeTurnTelemetry(raw) {
   if (toolCalls !== null) out.toolCalls = toolCalls;
   const toolFailures = boundedInt(raw.toolFailures, 10000);
   if (toolFailures !== null) out.toolFailures = toolFailures;
+  for (const key of TOOL_EFFICIENCY_COUNTS) {
+    if (!Number.isSafeInteger(raw[key])) continue;
+    const count = boundedInt(raw[key], key === 'toolCharsSaved' ? 1_000_000_000 : 10000);
+    if (count !== null) out[key] = count;
+  }
   Object.assign(out, sanitizeToolExecutionTelemetry(raw, toolFailures ?? 0));
   const stepStats = sanitizeStepStats(raw.stepStats);
   if (stepStats) out.stepStats = stepStats;
@@ -450,7 +457,7 @@ function buildMessageReasoningMeta({ routing = null, turnTelemetry = null, fallb
   if (replyNodeAlias) meta.replyNodeAlias = replyNodeAlias;
   for (const key of ['configuredEffort', 'configuredModel', 'copilotAccount', 'responseEvidence',
     'toolBreakdown', 'failureKinds', 'actionableToolFailures', 'toolBreakdownTruncated',
-    'subagentToolBreakdown', 'subagentToolBreakdownTruncated', 'stepStats']) {
+    'subagentToolBreakdown', 'subagentToolBreakdownTruncated', 'stepStats', ...TOOL_EFFICIENCY_COUNTS]) {
     if (safeTelemetry?.[key] !== undefined) meta[key] = safeTelemetry[key];
   }
   return Object.keys(meta).length > 0 ? meta : null;

@@ -4723,7 +4723,7 @@ test('Phase 1 Master tools (DSH): bridge builds all 6 tools for Lead turns and c
 
     assert.deepEqual(
       Array.from(registeredTools.keys()).sort(),
-      ['hub_append_task', 'hub_dispatch_task', 'hub_get_task_status', 'hub_list_agents', 'hub_read_session_reference', 'hub_stop_task'],
+      ['hub_append_task', 'hub_dispatch_task', 'hub_get_task_status', 'hub_list_agents', 'hub_read_session_reference', 'hub_stop_task', 'read_tool_output_slice'],
     );
     const listCall = apiCalls.find((c) => c.url.includes('/api/sessions/s_room_master/agents'));
     assert.ok(listCall, 'hub_list_agents must call GET /api/sessions/{roomId}/agents');
@@ -4895,6 +4895,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'music_control',
         'read_a2a_payload',
         'read_session_reference',
+        'read_tool_output_slice',
         'request_human_decision',
         'smart_home_control',
         'smart_home_list',
@@ -4956,7 +4957,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
     assert.equal(askRunnerCalls[0].executionMode, 'readonly');
     assert.equal(askRunnerCalls[0].disableMcp, true);
     assert.equal(askRunnerCalls[0].reasoningEffort, 'low');
-    assert.deepEqual(askRunnerCalls[0].hubTools, []);
+    assert.deepEqual(askRunnerCalls[0].hubTools.map(({ name }) => name), ['read_tool_output_slice']);
     assert.equal(approvalAttemptResult && approvalAttemptResult.approved, false);
     const replyCall = apiCalls.find((c) => c.url.endsWith('/api/super-master/runs/smr_test_99/reply'));
     assert.ok(replyCall, 'super_master.ask must post reply back to Hub');
@@ -7079,7 +7080,7 @@ test('WebAgentHubBridge: suppresses unwatched turn.delta and turn.tool WS frames
       },
     });
     const triageEvents = published.filter((e) => e.sid === 'sm_triage_run_2');
-    assert.deepEqual(triageTools, ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
+    assert.deepEqual(triageTools, ['append_task', 'get_global_directory', 'get_task_status', 'read_tool_output_slice', 'triage_reassign', 'triage_report_unresolved']);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.delta').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.tool').length, 0);
     assert.equal(triageEvents.filter((e) => e.type === 'turn.done').length, 1);

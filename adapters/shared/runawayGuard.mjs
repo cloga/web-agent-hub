@@ -10,6 +10,7 @@ import {
   hasRunawayOutcome,
   isCriticSubagentLabel,
   normalizeToolName,
+  repeatedReadOrFailure,
   sanitizeSubagentLabel,
 } from './runawayFingerprints.mjs';
 
@@ -141,9 +142,13 @@ export function createTurnRunawayGuard({
   maxBudgetRenewals,
   maxReadonlyLeaseRenewals,
   executionMode = '',
+  advisory = '',
   ...budgetOverrides
 } = {}) {
   const budgets = resolveRunawayBudgets({ env, ...budgetOverrides });
+  const voice = advisory === 'voice';
+  if (advisory) Object.assign(budgets, { toolCallCap: 0, progressLeaseWindow: 0,
+    toolCallWarn: parseBudget(voice ? env.HUB_VOICE_TOOL_CALL_WARN : env.HUB_DIRECT_TOOL_CALL_WARN, voice ? 8 : 25) });
   const budgetRenewalCap = parseBudget(maxBudgetRenewals ?? env?.HUB_MAX_BUDGET_RENEWALS, DEFAULT_MAX_BUDGET_RENEWALS);
   const readonlyLeaseRenewalCap = parseBudget(maxReadonlyLeaseRenewals ?? env?.HUB_MAX_READONLY_LEASE_RENEWALS, DEFAULT_MAX_READONLY_LEASE_RENEWALS);
   const isReadonlyMode = ['readonly', 'ask'].includes(String(executionMode || '').trim().toLowerCase());
@@ -225,6 +230,7 @@ export function createTurnRunawayGuard({
   };
 
   const enterWrapup = (scope, details, description, abortCode, { loop = false, checkpointReason = '' } = {}) => {
+    if (advisory) return null;
     const isCheckpoint = Boolean(checkpointReason);
     const checkpoint = {
       reason: checkpointReason || (loop ? 'doom_loop' : 'step_budget'),
@@ -497,6 +503,14 @@ export function createTurnRunawayGuard({
       const { toolName, argsHash, outcomeHash, outcomeKind, sequence } = entry;
       scope.window.push({ toolName, argsHash, outcomeKind, outcomeHash });
       if (scope.window.length > WINDOW_SIZE) scope.window.shift();
+      if (advisory) {
+        const key = `${toolName}:${argsHash}`;
+        if (repeatedReadOrFailure(scope.window) && !scope.patterns.has(key)) {
+          remember(scope.patterns, key, sequence, MAX_PATTERNS);
+          alert = emitWarning(scope, { code: 'repeat_tool_nudge', stage: 'nudge', severity: 'info', label: '相同参数重复调用。' }, '请复用已有结果或定向切片；若失败请换策略。');
+        }
+        continue;
+      }
       const loop = detectLoop(scope.window);
       if (loop) {
         const { code, count, limit, description, key } = loop;
@@ -563,6 +577,9 @@ export function createTurnRunawayGuard({
     rootToolCalls += 1;
     if (activeWrapup(root)) return startAlert;
     const { toolCallWarn, toolCallCap } = budgets;
+    if (advisory) return rootToolCalls === toolCallWarn ? emitWarning(root, { code: 'tool_call_warn', stage: 'nudge', severity: 'info',
+      count: rootToolCalls, limit: toolCallWarn, label: `已调用 ${rootToolCalls} 次工具。` },
+    `如证据足够请直接给${voice ? '口语' : ''}结论；若需继续深挖请并行独立只读查询并只读必要片段。`) : startAlert;
     const alert = budgetAlert(root, 'tool_call', rootToolCalls, toolCallWarn, toolCallCap, '本轮工具调用次数',
       rootToolCalls >= toolCallCap, rootToolCalls >= toolCallWarn, !root.warned, { allowRenewal: true });
     if (alert && alert.stage === 'nudge') root.warned = true;

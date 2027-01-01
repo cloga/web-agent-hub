@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import '../../shared/test/context-slimming-ab-eval.test.mjs';
 import {
   DEFAULT_TOOL_OUTPUT_MAX_CHARS,
   resolveToolGuardConfig,

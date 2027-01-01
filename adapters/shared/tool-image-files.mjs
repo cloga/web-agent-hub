@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 export const MAX_TOOL_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_TOOL_IMAGE_TOTAL_BYTES = 3 * MAX_TOOL_IMAGE_BYTES;
@@ -9,6 +10,18 @@ const IMAGE_TYPES = {
   '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
   '.webp': 'image/webp', '.gif': 'image/gif',
 };
+
+export function reserveToolImages(images, seen) {
+  const reserved = [];
+  const fresh = !seen ? images : images.filter(({ data }) => {
+    const hash = createHash('sha256').update(data).digest('hex');
+    if (seen.has(hash)) return false;
+    seen.add(hash);
+    reserved.push(hash);
+    return true;
+  });
+  return { fresh, rollback: () => reserved.forEach((hash) => seen.delete(hash)) };
+}
 
 function isInside(root, target) {
   const relative = path.relative(root, target);

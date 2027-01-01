@@ -155,7 +155,8 @@ export function createHubToolRegistry({
             if (spec.turnBound && !active?.ownsTool?.(spec)) {
               return JSON.stringify({ ok: false, code: 'TURN_INACTIVE', error: 'The bound DSH prompt is not active.' });
             }
-            if (isReadonlyDiagnosticTool(toolName) && (!active || active.allowReadonlyDiagnostics !== true || active.executionMode === 'no_tools')) {
+            const slice = toolName === 'read_tool_output_slice' && active?.ownsRegisteredHubTool?.(toolName);
+            if (isReadonlyDiagnosticTool(toolName) && (!active || (!slice && active.allowReadonlyDiagnostics !== true) || active.executionMode === 'no_tools')) {
               return JSON.stringify({ ok: false, code: 'READONLY_POLICY_DENIED', error: 'Read-only policy denied this tool. Continue using read-only tools.' });
             }
             if (active && isRestrictedToolMode(active)
@@ -185,6 +186,7 @@ export function createHubToolRegistry({
                 const imageSupported = result?.localPath || result?.localPaths?.length
                   ? await resolveImageSupport() : supported;
                 return prepareToolImageOutput(ctx, result, {
+                  imageHashes: active?.imageHashes,
                   workspaceDir: active?.workspaceDir, supported: imageSupported, capabilityError, signal: imageExec.signal,
                 });
               };
