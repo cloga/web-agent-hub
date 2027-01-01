@@ -576,7 +576,7 @@ async function dispatchDeviceCommand(store, {
       const ms = Date.parse(rec?.lastSeenAt || '');
       return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
     };
-    if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(action)) {
+    if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led', 'set_oled'].includes(action)) {
       if (!await permitsRover?.(registry.devices)) return { ok: false, status: 403, code: 'ROVER_VOICEPRINT_REQUIRED' };
       const error = checkAgentRoverCommand(action, payload, existing, isOnline(existing));
       if (error) return { ok: false, status: 400, error };

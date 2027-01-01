@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 async function verifyRover(evaluate, viewport) {
+  await evaluate(readFileSync(new URL('../web/rover-command.js', import.meta.url), 'utf8'));
   await evaluate(readFileSync(new URL('../web/rover-workspace.js', import.meta.url), 'utf8'));
   const state = await evaluate(`(async () => {
     const commandId = 'cmd_0123456789abcdef';
@@ -11,30 +12,31 @@ async function verifyRover(evaluate, viewport) {
         submitted = { action, payload };
         return { ok: true, commandId, deviceOnline: true };
       },
-    });
-    const original = window.fetch;
-    try {
-      window.fetch = async url => {
+      fetchImpl: async url => {
+        if (url === '/api/devices') return Response.json({ devices: [] });
         lookup = url;
-        return Response.json({ status: 'completed', result: { commandId, action: 'set_led', ok: true, data: { io4: 255, io5: 255 } } });
-      };
+        return Response.json({ deviceId: 'fixture', status: 'completed',
+          result: { commandId, action: 'set_led', ok: true, data: { pwm: 255, io4: 255, io5: 255 } } });
+      },
+    });
+    try {
       document.body.appendChild(card);
-      const lamp = card.querySelector('[data-rover-action="toggle-led"]');
+      const lamp = card.querySelector('[data-rover-led="255"]');
       lamp.click();
       await Promise.resolve();
-      const pending = lamp.textContent;
-      for (let i = 0; i < 50 && lamp.disabled; i++) await new Promise(r => setTimeout(r, 20));
-      return { pending, label: lamp.textContent, submitted, lookup,
+      const pending = lamp.classList.contains('rover-ws-chip-active');
+      for (let i = 0; i < 50 && !lamp.classList.contains('rover-ws-chip-active'); i++) await new Promise(r => setTimeout(r, 20));
+      return { pending, confirmed: lamp.classList.contains('rover-ws-chip-active'), submitted, lookup,
         status: card.querySelector('.rover-ws-status').textContent,
         fits: card.scrollWidth <= card.clientWidth && card.clientWidth > 0 && card.clientWidth <= innerWidth };
     } finally {
-      window.fetch = original;
+      RoverWorkspaceUi.stopDevice('fixture');
       card.remove();
     }
   })()`);
   assert.deepEqual(state.submitted, { action: 'set_led', payload: { brightness: 255 } });
   assert.equal(state.lookup, '/api/devices/fixture/commands/cmd_0123456789abcdef');
-  assert.deepEqual([state.pending, state.label, state.fits], ['打开车灯', '关闭车灯', true], `${viewport}px rover receipt`);
+  assert.deepEqual([state.pending, state.confirmed, state.fits], [false, true, true], `${viewport}px rover receipt`);
   assert.match(state.status, /IO4=255 IO5=255.*12V/);
 }
 

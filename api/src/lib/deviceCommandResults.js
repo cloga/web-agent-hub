@@ -237,10 +237,11 @@ function cameraStatus(action, raw) {
 }
 
 function roverData(action, raw) {
-  if (!['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
+  if (!['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
   const data = {};
   if (['t1', 't13', 't132'].includes(raw.protocol)) data.protocol = raw.protocol;
   if (raw.httpStatus === 200) data.httpStatus = 200;
+  if (action === 'set_oled' && Number.isInteger(raw.lineNum) && raw.lineNum >= 0 && raw.lineNum <= 3) data.lineNum = raw.lineNum;
   for (const key of ['io4', 'io5', 'pwm']) {
     if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 255) data[key] = raw[key];
   }
@@ -371,7 +372,7 @@ function enqueueCommandState(record, command, maxPending, now) {
     ? { ...t, status: 'expired' } : t);
   const payloadSummary = {};
   const fields = action === 'drive' ? ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct']
-    : action === 'set_led' ? ['brightness', 'io4', 'io5', 'red', 'green', 'blue'] : [];
+    : action === 'set_led' ? ['brightness', 'io4', 'io5', 'red', 'green', 'blue'] : action === 'set_oled' ? ['lineNum'] : [];
   for (const key of fields) if (Number.isFinite(payload[key])) payloadSummary[key] = payload[key];
   traces.push({
     commandId, deviceId: record.deviceId, action, payloadSummary,

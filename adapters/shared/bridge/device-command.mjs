@@ -1,7 +1,7 @@
 import { withAbortSignal } from '../abortable.mjs';
 
 const kinds = {
-  mobile_robot: ['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'],
+  mobile_robot: ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'],
   camera: ['stream_control', 'privacy_mode', 'get_diagnostics'],
   stackchan: ['move_head', 'set_volume', 'set_led', 'get_diagnostics'],
 };
@@ -17,6 +17,7 @@ const fields = {
   },
   stop: {}, dock: {},
   set_led: { red: channel, green: channel, blue: channel, brightness: integer(0, 255) },
+  set_oled: { lineNum: { ...integer(0, 3), default: 0 }, text: { type: 'string', maxLength: 24 } },
   move_head: { yaw: integer(-128, 128), pitch: integer(0, 90), speed: integer(100, 1000) },
   set_volume: { volume: integer(0, 100) },
   stream_control: {
@@ -47,6 +48,7 @@ function valid(value, rule) {
   if (rule.enum) return rule.enum.includes(value);
   if (rule.pattern) return typeof value === 'string' && new RegExp(rule.pattern).test(value)
     && value.split('x').every(n => Number(n) >= 10 && Number(n) <= 4096);
+  if (rule.type === 'string') return typeof value === 'string' && value.length <= rule.maxLength && !/[\x00-\x1f\x7f]/.test(value);
   return Number.isFinite(value) && value >= rule.minimum && value <= rule.maximum
     && (rule.type !== 'integer' || Number.isInteger(value));
 }
@@ -65,6 +67,10 @@ function parse(args, parameters, driveRules) {
   if (action === 'drive') {
     if (!Object.hasOwn(out, 'velocity')) return null;
     for (const [key, rule] of Object.entries(rules)) out[key] ??= rule.default;
+  }
+  if (action === 'set_oled') {
+    if (typeof out.text !== 'string') return null;
+    out.lineNum ??= 0;
   }
   if ((action === 'move_head' && out.yaw === undefined && out.pitch === undefined)
     || (action === 'set_volume' && out.volume === undefined)
@@ -133,7 +139,7 @@ function receiptData(result) {
   const source = result.data ?? result.stream ?? result.diagnostics ?? {};
   const data = {};
   for (const key of ['velocity', 'angularVelocity', 'durationMs', 'effectiveDurationMs', 'watchdogTimeoutMs',
-    'pwm', 'batteryPct', 'voltage', 'tempC', 'volume', 'fps', 'clients']) {
+    'pwm', 'lineNum', 'batteryPct', 'voltage', 'tempC', 'volume', 'fps', 'clients']) {
     if (Number.isFinite(source[key])) data[key] = source[key];
   }
   for (const key of ['moving', 'reachable', 'stopped', 'streaming', 'privacyMode']) {
@@ -161,7 +167,7 @@ export function buildDeviceCommand(bridge, {
   let motion = new AbortController();
 
   async function send(deviceId, action, payload, guard) {
-    const sourceTurnId = action === 'drive' || action === 'set_led' ? turnId : undefined;
+    const sourceTurnId = ['drive', 'set_led', 'set_oled'].includes(action) ? turnId : undefined;
     const sent = await dispatch(bridge, { sessionId, sourceTurnId, deviceId, action, payload, signal: guard });
     if (sent.code === 'ROVER_VOICEPRINT_REQUIRED') {
       return failure(sent.code, '本轮未通过 Owner 单人声纹核验，请核对声纹绑定，切勿自动重试。急停无需声纹。');
@@ -185,7 +191,7 @@ export function buildDeviceCommand(bridge, {
   return {
     name: 'device_command', parameters, turnBound: true,
     description: 'Use list_devices first. Omit ID only for a unique online match. Payload: drive requires velocity; '
-      + 'set_led RGB or rover brightness alone; move_head yaw or pitch; set_volume volume; stream_control action; '
+      + 'set_led RGB or rover brightness alone; set_oled lineNum 0..3 and text <=24; move_head yaw or pitch; set_volume volume; stream_control action; '
       + 'privacy_mode enabled; otherwise {}. Dock on a rover only stops it. Never repeat unconfirmed motion.'
       + (conservative ? ' Drive limits: ±0.25 m/s, ±1.2 rad/s, 1500 ms. Voice rover writes require a current owner match.' : ''),
     async execute(args) {
@@ -211,7 +217,7 @@ export function buildDeviceCommand(bridge, {
       };
       const [target] = matches;
       const { deviceId } = target;
-      if (!owner && (drive || (action === 'set_led' && target.kind === 'mobile_robot')
+      if (!owner && (drive || (['set_led', 'set_oled'].includes(action) && target.kind === 'mobile_robot')
         || action === 'stream_control' || action === 'privacy_mode')) {
         return failure('DEVICE_FORBIDDEN', 'Owner role required.');
       }

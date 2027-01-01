@@ -64,6 +64,7 @@ const DEVICE_KIND_CAPABILITIES = Object.freeze({
     'dock',
     'capture_photo',
     'set_led',
+    'set_oled',
   ]),
 });
 
@@ -79,12 +80,13 @@ const ALLOWED_CONTEXT_TIERS = Object.freeze(['', 'default', 'long_context']);
 const ALLOWED_TOOL_POLICIES = Object.freeze(['', 'safe_readonly']);
 const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'deep']);
 
-const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock']);
+const MOBILE_ROBOT_COMMAND_ACTIONS = Object.freeze(['drive', 'patrol', 'stop', 'dock', 'set_oled']);
 
 const AGENT_FIELDS = Object.freeze({
   drive: ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'],
   stop: [], dock: [],
   set_led: ['red', 'green', 'blue', 'brightness'],
+  set_oled: ['lineNum', 'text'],
   move_head: ['yaw', 'pitch', 'speed'],
   set_volume: ['volume'],
   stream_control: ['action', 'fps', 'resolution'],
@@ -123,6 +125,12 @@ function agentPayload(kind, action, payload = {}, conservative = false) {
     return drive;
   }
   if (action === 'set_led' && payload.brightness !== undefined && kind !== 'mobile_robot') return null;
+  if (action === 'set_oled') {
+    const lineNum = payload.lineNum === undefined ? 0 : payload.lineNum;
+    if (kind !== 'mobile_robot' || !Number.isInteger(lineNum) || lineNum < 0 || lineNum > 3
+      || typeof payload.text !== 'string' || payload.text.length > 24 || /[\x00-\x1f\x7f]/.test(payload.text)) return null;
+    return { lineNum, text: payload.text };
+  }
   if (['set_led', 'set_volume', 'move_head'].includes(action) && !Object.values(payload).every(Number.isInteger)) return null;
   return payload;
 }
@@ -146,7 +154,7 @@ const PATROL_BOUNDS = Object.freeze({
 function checkAgentRoverCommand(action, payload, device, online) {
   if (!online || device.hardwareReachable === false) return 'Rover is offline or unreachable.';
   if (!agentPayload('mobile_robot', action, payload)) return 'Invalid rover command.';
-  if (action === 'set_led') return null;
+  if (action === 'set_led' || action === 'set_oled') return null;
   const level = device.diagnostics?.hardwareHealth?.battery?.level;
   if (!Number.isFinite(level) || level > 100 || level < (payload.minBatteryPct ?? 15)) return 'Rover battery unknown or below minimum.';
   return null;
@@ -192,7 +200,8 @@ function readBoundedNumber(src, key, { min, max, integer = false, required = tru
 function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
   const src = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload : out;
   if (action === 'stop' || action === 'dock') {
-    return { ok: true, payload: out };
+    if (Object.keys(src).length) return { ok: false, error: `${action} takes no parameters.` };
+    return { ok: true, payload: {} };
   }
   if (action === 'drive') {
     const velocity = readBoundedNumber(src, 'velocity', DRIVE_BOUNDS.velocity);
@@ -230,6 +239,22 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
     out.watchdogTimeoutMs = watchdog.value;
     out.minBatteryPct = minBattery.value;
     return { ok: true, payload: out };
+  }
+  if (action === 'set_oled') {
+    if (Object.keys(src).some(key => !['lineNum', 'text'].includes(key))
+      || (src.lineNum !== undefined && !Number.isInteger(src.lineNum))) {
+      return { ok: false, error: 'set_oled requires only an integer lineNum and text.' };
+    }
+    const lineNum = readBoundedNumber(src, 'lineNum', { min: 0, max: 3, integer: true, required: false, defaultValue: 0 });
+    if (!lineNum.ok) return lineNum;
+    if (typeof src.text !== 'string') {
+      return { ok: false, error: 'text must be a string (0..24 characters).' };
+    }
+    const cleanText = src.text.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    if (cleanText.length > 24) {
+      return { ok: false, error: 'text must be at most 24 characters.' };
+    }
+    return { ok: true, payload: { lineNum: lineNum.value, text: cleanText } };
   }
   return { ok: false, error: `Unsupported mobile_robot command: ${action}.` };
 }

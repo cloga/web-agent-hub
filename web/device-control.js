@@ -266,10 +266,11 @@
     return btn;
   }
 
-  async function sendCommand(device, action, payload, successLabel) {
+  async function sendCommand(device, action, payload, successLabel, opts = {}) {
     const rover = normalizeKind(device) === 'mobile_robot';
     const failure = error => ({ ok: false, status: 0, commandId: '', deviceOnline: device?.online, error, data: null });
-    if (!device?.deviceId || (isBusy && !(rover && action === 'stop'))) return failure('设备不可用或忙碌中');
+    const bypassBusy = rover && (action === 'stop' || opts.bypassBusy === true);
+    if (!device?.deviceId || (isBusy && !bypassBusy)) return failure('设备不可用或忙碌中');
     if (!rover) { isBusy = true; renderViews(); }
     try {
       const res = await fetch(`/api/devices/${encodeURIComponent(device.deviceId)}/command`, {
@@ -331,7 +332,7 @@
         devices = devices.filter((d) => d.deviceId !== device.deviceId);
         draftBindings.delete(device.deviceId);
         window.DeviceTelemetryUi?.stopDevice?.(device.deviceId, { dispose: true });
-        window.CameraWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true, silent: true });
+        window.CameraWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true, silent: true }); window.RoverWorkspaceUi?.stopDevice?.(device.deviceId, { dispose: true });
         if (activeFilterDeviceId === device.deviceId) activeFilterDeviceId = '';
         if (selectedDeviceId === device.deviceId) selectedDeviceId = '';
         if (sessionDrawerDeviceId === device.deviceId) sessionDrawerDeviceId = '';
@@ -548,7 +549,7 @@
       card.append(buildConfigSection(device), actions); return card;
     }
     if (normalizeKind(device) === 'mobile_robot' && window.RoverWorkspaceUi?.renderRoverCard) {
-      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, sendCommand, makeDeleteBtn, setFeedback });
+      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, sendCommand, makeDeleteBtn, setFeedback, onRefresh: refresh });
     }
 
     const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
@@ -623,24 +624,23 @@
     const gameOpen = gameRoomView && !gameRoomView.classList.contains('hidden');
     const sid = getActiveSessionId();
     const device = (!isOpen && !gameOpen && sid) ? findBoundDeviceForSession(sid) : null;
+    if (!isOpen && sessionDrawerDeviceId && (!device || device.deviceId !== sessionDrawerDeviceId)) { window.RoverWorkspaceUi?.stopDevice?.(sessionDrawerDeviceId); sessionDrawerDeviceId = ''; }
     if (!device) { sessionBar.classList.add('hidden'); sessionBar.replaceChildren(); return; }
     sessionBar.classList.remove('hidden');
     const isCamera = isCameraDevice(device);
     const drawerOpen = sessionDrawerDeviceId === device.deviceId;
+    if (drawerOpen && normalizeKind(device) === 'mobile_robot' && sessionBar.querySelector('[data-rover-workspace]') && window.RoverWorkspaceUi?.updateDevice?.(device)) { syncFeedbackNodes(); return; }
     const prevDrawerScroll = sessionBar.querySelector('.device-session-drawer')?.scrollTop || 0;
     sessionBar.replaceChildren(window.DeviceWorkspaceUi.buildSessionBarFragment(device, {
-      isCamera,
-      drawerOpen,
-      isBusy,
+      isCamera, drawerOpen, isBusy,
       icon: isCamera ? createCameraIcon() : createDeviceIcon(),
       stageUrl: buildSafeStageUrl(device.lanUrl),
-      feedbackText,
-      feedbackKind,
-      onCapture: () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
-      onSpeak: () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令'),
+      feedbackText, feedbackKind,
+      onCapture: normalizeKind(device) === 'mobile_robot' ? null : () => sendCommand(device, 'capture_photo', { sessionId: sid, uploadToHub: true }, '已发送拍照指令'),
+      onSpeak: normalizeKind(device) === 'stackchan' ? () => sendCommand(device, 'speak', { text: '你好，StackChan 已连接到 Web Agent Hub。', emotion: 'happy' }, '已发送播报指令') : null,
       onToggleSettings: () => {
         pendingDeleteDeviceId = '';
-        if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); }
+        if (drawerOpen) { window.DeviceTelemetryUi?.stopDevice?.(device.deviceId); window.DeviceRouteDiagnosticUi?.stopAll?.(); window.RoverWorkspaceUi?.stopDevice?.(device.deviceId); }
         sessionDrawerDeviceId = drawerOpen ? '' : device.deviceId;
         renderSessionBar();
       },
@@ -657,7 +657,7 @@
       activeChatSessionId = next;
       sessionDrawerDeviceId = '';
       pendingDeleteDeviceId = '';
-      window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
+      window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.(); window.RoverWorkspaceUi?.stopAll?.();
     }
     renderSessionBar();
   }
@@ -675,13 +675,13 @@
     const visibleDevices = activeFilterDeviceId
       ? devices.filter((d) => d.deviceId === activeFilterDeviceId)
       : (activeFilterKind ? devices.filter((d) => normalizeKind(d) === activeFilterKind) : devices);
-    const titleSuffix = activeFilterDeviceId
-      ? (visibleDevices[0]?.displayName || visibleDevices[0]?.name || activeFilterDeviceId)
-      : (activeFilterKind ? getDeviceTypeLabel(activeFilterKind) : '');
-
+    const titleSuffix = activeFilterDeviceId ? (visibleDevices[0]?.displayName || visibleDevices[0]?.name || activeFilterDeviceId) : (activeFilterKind ? getDeviceTypeLabel(activeFilterKind) : '');
+    const headerTitle = titleSuffix ? `外设设置 · ${titleSuffix}` : '外设管理';
+    window.RoverWorkspaceUi?.syncVisibleDevices?.(visibleDevices.filter((d) => normalizeKind(d) === 'mobile_robot').map((d) => d.deviceId));
+    if (!pendingDeleteDeviceId && visibleDevices.length === 1 && normalizeKind(visibleDevices[0]) === 'mobile_robot' && popover.querySelector('.device-popover-title')?.textContent === headerTitle && popover.querySelectorAll('.device-card, [data-camera-workspace], [data-rover-workspace]').length === 1 && window.RoverWorkspaceUi?.updateDevice?.(visibleDevices[0])) { syncFeedbackNodes(); return; }
     const frag = document.createDocumentFragment();
     const header = createEl('div', 'device-popover-header');
-    header.appendChild(createEl('span', 'device-popover-title', titleSuffix ? `外设设置 · ${titleSuffix}` : '外设管理'));
+    header.appendChild(createEl('span', 'device-popover-title', headerTitle));
 
     const headActions = createEl('div', 'device-popover-head-actions');
     if (activeFilterDeviceId || activeFilterKind) {
@@ -715,7 +715,7 @@
     } else {
       for (const device of visibleDevices) list.appendChild(renderDeviceCard(device));
     }
-    list.appendChild(buildOnboardingSection(onboardingKind));
+    if (onboardingKind !== 'mobile_robot') list.appendChild(buildOnboardingSection(onboardingKind));
     frag.appendChild(list);
     const prevScroll = workspace.scrollTop || 0;
     popover.replaceChildren(frag);
@@ -757,7 +757,7 @@
 
   function close(opts = {}) {
     window.DeviceTelemetryUi?.stopAll?.(); window.DeviceRouteDiagnosticUi?.stopAll?.();
-    window.CameraWorkspaceUi?.stopAll?.();
+    window.CameraWorkspaceUi?.stopAll?.(); window.RoverWorkspaceUi?.stopAll?.();
     if (!opts?.preserveSelection) selectedDeviceId = '';
     if (!isOpen) { sessionDrawerDeviceId = ''; pendingDeleteDeviceId = ''; renderSessionBar(); return; }
     isOpen = false; focusSetupOnOpen = false; activeFilterKind = ''; activeFilterDeviceId = ''; pendingDeleteDeviceId = '';
@@ -779,7 +779,7 @@
       if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
     });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {

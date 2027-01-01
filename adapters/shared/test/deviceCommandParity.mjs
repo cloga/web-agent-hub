@@ -93,12 +93,20 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   const led = { action: 'set_led', deviceId: 'car', payload: { brightness: 10 } };
   assert.equal((await invoke('device_command', led)).ok, true);
   assert.equal(posts[1].sourceTurnId, 'turn');
+  assert.ok(status.devices.find(d => d.deviceId === 'car').capabilities.includes('set_oled'));
+  for (const payload of [{ text: 'x'.repeat(25) }, { lineNum: 4, text: '' }, { lineNum: 1.5, text: '' },
+    { lineNum: null, text: '' }, { text: 'bad\ntext' }, { text: 'ok', extra: true }, {}]) {
+    assert.equal((await invoke('device_command', { action: 'set_oled', deviceId: 'car', payload })).code, 'DEVICE_INVALID_PARAMS');
+  }
+  assert.equal((await invoke('device_command', { action: 'set_oled', deviceId: 'car', payload: { lineNum: 3, text: 'OLED OK' } })).ok, true);
+  assert.deepEqual(posts[2], { path: '/api/devices/car/command', action: 'set_oled', sessionId: 'current', sourceTurnId: 'turn',
+    payload: { lineNum: 3, text: 'OLED OK' } });
   if (conservative) {
     const request = fixture.bridge._hubApiRequest;
-    fixture.bridge._hubApiRequest = (method, path, body) => method === 'POST' && ['drive', 'set_led'].includes(body.action)
+    fixture.bridge._hubApiRequest = (method, path, body) => method === 'POST' && ['drive', 'set_led', 'set_oled'].includes(body.action)
       ? { ok: false, httpStatus: 403, data: { code: 'ROVER_VOICEPRINT_REQUIRED', error: 'omit-me' } }
       : request(method, path, body);
-    for (const args of [led, { action: 'drive', payload: step }]) {
+    for (const args of [led, { action: 'drive', payload: step }, { action: 'set_oled', deviceId: 'car', payload: { text: '' } }]) {
       const blocked = await invoke('device_command', args);
       assert.equal(blocked.code, 'ROVER_VOICEPRINT_REQUIRED');
       assert.equal(blocked.doNotRetry, true);
@@ -109,7 +117,7 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   assert.equal((await invoke('device_command', { action: 'stop' })).ok, true);
   assert.equal((await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' })).ok, true);
   assert.equal(approvals.length, 0);
-  assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'stop', 'get_diagnostics']);
+  assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'set_oled', 'stop', 'get_diagnostics']);
   const escalation = await invoke('request_model_escalation', { reason: '需要排查竞态' });
   assert.equal(escalation.continuationTurnId, 't_next');
   assert.equal(escalation.doNotRetry, true);

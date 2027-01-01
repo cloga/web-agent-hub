@@ -67,12 +67,14 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
     drive: async (p) => { calls.push({ op: 'drive', ...p }); return p; },
     stop: async () => { calls.push({ op: 'stop' }); return { stopped: true }; },
     setLed: async (p) => { calls.push({ op: 'set_led', ...p }); return { pwm: 255 }; },
+    setOled: async (p) => { calls.push({ op: 'set_oled', ...p }); return p; },
   };
 
   const heartbeats = [];
   let nextCommands = [
     { id: 'cmd_drive_1', action: 'drive', payload: { velocity: 0.3, angularVelocity: 0, durationMs: 60, watchdogTimeoutMs: 500 } },
     { id: 'cmd_led_1', action: 'set_led', payload: { brightness: 255 } },
+    { id: 'cmd_oled_1', action: 'set_oled', payload: { lineNum: 1, text: 'ROVER READY' } },
   ];
   const adapter = createRoverDeviceAdapter({
     hubUrl: 'https://hub.example.test',
@@ -90,13 +92,14 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
 
   await adapter.heartbeatOnce();
   assert.equal(heartbeats[0].kind, 'mobile_robot');
-  assert.deepEqual(heartbeats[0].supportedCommands, ['drive', 'stop', 'dock', 'set_led', 'get_diagnostics']);
+  assert.deepEqual(heartbeats[0].supportedCommands, ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics']);
   assert.equal(heartbeats[0].hardwareReachable, true);
   assert.equal(heartbeats[0].hardwareHealth.battery.level, 65);
   assert.equal(heartbeats[0].hardwareHealth.packVoltageV, 11.4);
   assert.equal(heartbeats[0].hardwareHealth.tempC, 21);
   assert.equal(calls.some((c) => c.op === 'drive' && c.velocity === 0.3), true);
   assert.equal(calls.some((c) => c.op === 'set_led'), true);
+  assert.equal(calls.some((c) => c.op === 'set_oled' && c.lineNum === 1 && c.text === 'ROVER READY'), true);
 
   // Wait for durationMs (60ms) auto-stop watchdog
   await new Promise((r) => setTimeout(r, 110));
@@ -104,10 +107,20 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
 
   // Second heartbeat flushes commandResults
   await adapter.heartbeatOnce();
-  assert.equal(heartbeats[1].commandResults.length, 2);
+  assert.equal(heartbeats[1].commandResults.length, 3);
   assert.equal(heartbeats[1].commandResults[0].ok, true);
   assert.equal(heartbeats[1].commandResults[0].action, 'drive');
   assert.equal(heartbeats[1].commandResults[0].data.effectiveDurationMs, 60);
+  assert.equal(heartbeats[1].commandResults[2].ok, true);
+  assert.equal(heartbeats[1].commandResults[2].action, 'set_oled');
+  assert.equal(heartbeats[1].commandResults[2].commandId, 'cmd_oled_1');
+  assert.equal(heartbeats[1].commandResults[2].data.lineNum, 1);
+  for (const payload of [{ lineNum: 4, text: '' }, { lineNum: null, text: '' }, { lineNum: 1.5, text: '' },
+    { text: 'x'.repeat(25) }, { text: 'bad\ntext' }, { text: 'ok', extra: true }]) {
+    const invalid = await adapter.executeCommand({ commandId: 'cmd_invalid_oled', action: 'set_oled', payload });
+    assert.equal(invalid.errorCode, 'ROVER_INVALID_PAYLOAD');
+  }
+  assert.equal(calls.filter(c => c.op === 'set_oled').length, 1, 'invalid OLED payloads must never reach the chassis');
 
   // Low battery blocks drive
   batteryPct = 10;

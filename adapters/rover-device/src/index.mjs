@@ -9,7 +9,7 @@ const MAX_DRIVE_DURATION_MS = 5000;
 const MAX_WATCHDOG_MS = 500;
 const DEFAULT_MIN_BATTERY_PCT = 15;
 const MAX_COMMAND_RESULTS_PER_BEAT = 8;
-const SUPPORTED = ['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'];
+const SUPPORTED = ['drive', 'stop', 'dock', 'set_led', 'set_oled', 'get_diagnostics'];
 
 function chassisFailure(err) {
   if (err?.code === 'ROVER_HTTP_ERROR') return { ok: false, errorCode: err.code, error: '底盘 HTTP 请求失败。' };
@@ -158,6 +158,20 @@ export function createRoverDeviceAdapter({
           green: payload.green,
           blue: payload.blue,
           brightness: payload.brightness,
+        });
+        return { ok: true, data: res };
+      }
+
+      if (action === 'set_oled') {
+        const lineNum = payload.lineNum === undefined ? 0 : payload.lineNum;
+        if (!Number.isInteger(lineNum) || lineNum < 0 || lineNum > 3 || typeof payload.text !== 'string'
+          || payload.text.length > 24 || /[\x00-\x1f\x7f]/.test(payload.text)
+          || Object.keys(payload).some(key => !['lineNum', 'text'].includes(key))) {
+          return { ok: false, errorCode: 'ROVER_INVALID_PAYLOAD', error: 'Invalid OLED payload.' };
+        }
+        const res = await client.setOled({
+          lineNum,
+          text: payload.text,
         });
         return { ok: true, data: res };
       }

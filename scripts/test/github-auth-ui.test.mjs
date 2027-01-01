@@ -2829,7 +2829,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
   });
 
   test('Device Control UI sidebar Devices section opens onboarding and camera device card at 360px without overflow', async () => {
-    for (const width of [360, 1280]) {
+    for (const width of [360, 390, 1280]) {
       const f = await fixture(width), { page } = f;
       try {
         let deviceList = [];
@@ -2917,6 +2917,19 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             displayName: '微雪越野小车',
             online: true,
             hardwareConnected: true,
+            hardwareReachable: true,
+            connectedHardware: [{ id: 'chassis', mode: 'wifi-http' }],
+            diagnostics: {
+              hardwareHealth: {
+                batteryLevel: 62,
+                battery: { level: 62 },
+                packVoltageV: 11.42,
+                tempC: 21.3,
+                uptimeS: 3660,
+                imu: { roll: -18.5, pitch: -21.2, yaw: -120 },
+                moving: false,
+              },
+            },
             version: '0.1.0',
           },
         ];
@@ -2969,6 +2982,81 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await modal.isVisible(), false);
         await camGroup.locator('[data-device-type-trigger="camera"]').click();
         assert.equal(await camGroup.locator('.sidebar-device-row').count(), 1);
+        // Clicking a mobile_robot device row opens the dedicated Rover Cockpit without StackChan tabs or onboarding
+        await roverRow.click();
+        await modal.waitFor({ state: 'visible' });
+        const roverCard = popover.locator('[data-rover-workspace="rover-01"]');
+        await roverCard.waitFor({ state: 'visible' });
+        await roverCard.getByText('微雪越野小车', { exact: true }).waitFor();
+        assert.equal(await roverCard.locator('[data-rover-presence-badge]').textContent(), '在线');
+        assert.equal(await roverCard.locator('[data-rover-battery-bar]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-action="stop"]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-led="170"]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-oled-input]').count(), 1);
+        assert.equal(await popover.locator('[data-device-tab-bar]').count(), 0);
+        assert.equal(await popover.locator('.device-setup-box').count(), 0);
+        const roverLayoutOk = await roverCard.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return document.documentElement.scrollWidth <= window.innerWidth
+            && rect.left >= 0 && rect.right <= window.innerWidth + 0.5
+            && el.scrollWidth <= el.clientWidth + 1;
+        });
+        assert.equal(roverLayoutOk, true, `Rover cockpit must fit without overflow at ${width}px`);
+        const roverPosted = [];
+        let finishDrive, slowDrive = true;
+        await page.route('**/api/devices/rover-01/command', async route => {
+          const body = route.request().postDataJSON();
+          roverPosted.push(body);
+          if (body.action === 'drive' && slowDrive) {
+            await new Promise(resolve => { finishDrive = resolve; });
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'Late drive failure' }) });
+          }
+          return route.fulfill({ status: 202, contentType: 'application/json',
+            body: JSON.stringify({ ok: true, deviceOnline: true, command: { commandId: `cmd_${body.action}` } }) });
+        });
+        await page.route('**/api/devices/rover-01/commands/*', route => {
+          const commandId = new URL(route.request().url()).pathname.split('/').at(-1);
+          const action = commandId.slice(4);
+          return route.fulfill({ status: 200, contentType: 'application/json',
+            body: JSON.stringify({ deviceId: 'rover-01', commandId, action, status: 'completed',
+              result: { commandId, action, ok: true, data: { stopped: true } } }) });
+        });
+        const roverStatus = roverCard.locator('[data-rover-status]');
+        const forward = roverCard.locator('[data-rover-action="forward"]');
+        await forward.click();
+        await page.waitForFunction(() => RoverWorkspaceUi.isInteractiveBusy());
+        await roverCard.locator('[data-rover-action="stop"]').click();
+        await page.waitForFunction(() => !RoverWorkspaceUi.isInteractiveBusy());
+        assert.match(await roverStatus.textContent(), /执行成功.*紧急停止/);
+        finishDrive();
+        await page.waitForTimeout(30);
+        assert.doesNotMatch(await roverStatus.textContent(), /Late drive failure/);
+        assert.equal(await roverStatus.evaluate(el => el.classList.contains('is-error')), false);
+        slowDrive = false;
+        await roverCard.locator('[data-rover-oled-input]').fill('Keep my draft');
+        await roverCard.locator('[data-rover-mode="hold"]').click();
+        const pad = await forward.boundingBox();
+        await page.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2);
+        await page.mouse.down();
+        await page.waitForFunction(() => document.querySelector('[data-rover-action="forward"]').hasPointerCapture(1));
+        await forward.evaluate(el => { window.roverPadIdentity = el; });
+        deviceList.find(d => d.deviceId === 'rover-01').diagnostics.hardwareHealth.batteryLevel = 52;
+        await page.waitForFunction(() => document.querySelector('[data-rover-metric="battery"]')?.textContent.includes('52%'));
+        assert.equal(await forward.evaluate(el => el === window.roverPadIdentity && el.hasPointerCapture(1)), true);
+        assert.equal(await roverCard.locator('[data-rover-oled-input]').inputValue(), 'Keep my draft');
+        await page.mouse.up();
+        await page.waitForFunction(() => !RoverWorkspaceUi.isInteractiveBusy());
+        assert.equal(roverPosted.at(-1).action, 'stop');
+        if (process.env.GITHUB_SCREENSHOT_DIR) {
+          await fs.mkdir(process.env.GITHUB_SCREENSHOT_DIR, { recursive: true });
+          await page.screenshot({ path: path.join(process.env.GITHUB_SCREENSHOT_DIR, `rover-v2-${width}.png`) });
+        }
+        await page.keyboard.press('Escape');
+        await modal.waitFor({ state: 'hidden' });
+        if (width <= 768) {
+          await page.locator('#menu-btn').click();
+          await page.waitForFunction(() => document.querySelector('#sidebar')?.classList.contains('open'));
+        }
         // Clicking a camera device row opens the dedicated Camera Workspace instead of jumping to chat
         await camRow.click();
         await modal.waitFor({ state: 'visible' });
