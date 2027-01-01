@@ -629,14 +629,17 @@ export function createGatewayAsrTurnHandler({
           return;
         }
       }
-      // Capture synchronously: a replacement socket can finish hello while the old dispatch is still settling.
+      // Save before a replacement hello; only an in-flight sendTurn defers tracing until its ID is known.
       const gatedSessionId = recovery?.enabled && sessionRouter.getActiveSession()?.sessionId;
       capturePending = () => {
+        const reason = abortController.signal.reason;
         pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
           turnId: currentTurnId, transcript, gatesPassed: true, ...pendingSpeaker, completed: agentTrace.completed,
-          abortReason: abortController.signal.reason?.code, spokenChunks: agentTrace.spokenChunks,
+          abortReason: reason?.code, disconnect: reason?.disconnect, spokenChunks: agentTrace.spokenChunks,
           replyText: agentTrace.reply, replyReady: agentTrace.replyReady === true });
-        if (pendingRecovery && currentTurnId) logTrace('aborted', pendingRecovery.reason);
+        if (!pendingRecovery || (currentTurnSessionId && !currentTurnId)) return;
+        currentTurnSessionId ||= gatedSessionId;
+        logTrace('aborted', pendingRecovery.reason);
       };
       if (!attempt && recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
       if (probeBeforeDispatch && (!await livenessProbePromise || abortController.signal.aborted || device.conn.readyState !== 'open')) {

@@ -5,7 +5,7 @@ import { redactLogText } from './logRing.mjs';
 import { stripWakeWordPrefix } from './smartSpeakerCommands.mjs';
 import { extractSpokenSentences, splitCompletedStreamingSentences, stripAlreadySpokenPrefix } from './spokenFilter.mjs';
 import { stripStumpedMarkers } from './stumpedReaction.mjs';
-import { isBareWakeWord, isExplicitWakeOrDirectCall, normalizeWakePrefix, parseAgentReplyDirective } from './turnTrace.mjs';
+import { compactDisconnectAttribution, isBareWakeWord, isExplicitWakeOrDirectCall, normalizeWakePrefix, parseAgentReplyDirective } from './turnTrace.mjs';
 import { joinContinuationTranscript } from './vad.mjs';
 
 const MAX_DEVICES = 64;
@@ -81,6 +81,7 @@ function snapshot(p) {
     deviceId: clipped(p.deviceId, 160), sessionId: clipped(p.sessionId, 160), turnId: clipped(p.turnId, 160),
     speakerName: clipped(p.speakerName, 60), speakerMatched: p.speakerMatched === true,
     abortReason: p.abortReason, createdAtMs: p.createdAtMs, expiresAtMs: p.expiresAtMs,
+    ...compactDisconnectAttribution(p.disconnectCode, p.disconnectInitiator),
     transcript: clipped(p.transcript, 1200), remainingReplyText: clipped(p.remainingReplyText, 1200),
     heard: Array.isArray(p.heard) ? p.heard.filter((s) => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)).slice(0, 32) : [],
     hadPartialReply: Boolean(p.hadPartialReply), recoveryAttempts: 0,
@@ -111,7 +112,8 @@ export function createPendingTurnRecovery(options = {}) {
   }
 
   function describe(p, action, reason) {
-    return { action, reason, ageMs: Math.max(0, Date.now() - p.createdAtMs), hadPartialReply: p.hadPartialReply };
+    return { action, reason, ageMs: Math.max(0, Date.now() - p.createdAtMs), hadPartialReply: p.hadPartialReply,
+      ...compactDisconnectAttribution(p.disconnectCode, p.disconnectInitiator) };
   }
 
   function remove(slot) {
@@ -173,6 +175,8 @@ export function createPendingTurnRecovery(options = {}) {
     if (final && spokenChunks.length && !remainingReplyText) return null;
     const createdAtMs = Date.now();
     const entry = { deviceId, sessionId, turnId, transcript, speakerName, speakerMatched, abortReason,
+      ...(abortReason === 'device_disconnected'
+        ? compactDisconnectAttribution(input.disconnect?.closeCode, input.disconnect?.closeInitiator) : {}),
       createdAtMs, expiresAtMs: createdAtMs + ttlMs, replyText, spokenChunks: [...spokenChunks],
       remainingReplyText, heard: sentences(spokenChunks).map(fingerprint),
       hadPartialReply: spokenChunks.length > 0, recoveryAttempts: 0 };
