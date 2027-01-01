@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStackChanGateway } from './gateway.mjs';
-import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
+import { buildHubFirmwareManifestUrl, createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
 import { resolveSlowProgressCueMs, resolveToolWaitCueMs } from './thinkingCue.mjs';
@@ -120,6 +120,15 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     : (['0', 'false', 'off', 'none', 'no'].includes(String(rawVoiceprintFile).trim().toLowerCase()) ? '' : String(rawVoiceprintFile).trim());
   const azureSpeechKey = env.AZURE_SPEECH_KEY || '';
   const hubUrl = env.HUB_URL || '';
+  const hubHostToken = env.HUB_HOST_TOKEN || '';
+  const hasExplicitFirmwareManifestUrl = env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined;
+  const hubFirmwareManifestUrl = (hubUrl && hubHostToken) ? buildHubFirmwareManifestUrl(hubUrl) : '';
+  const firmwareManifestUrl = hasExplicitFirmwareManifestUrl
+    ? env.STACKCHAN_FIRMWARE_MANIFEST_URL
+    : (hubFirmwareManifestUrl || DEFAULT_FIRMWARE_MANIFEST_URL);
+  const firmwareFallbackManifestUrls = (!hasExplicitFirmwareManifestUrl && hubFirmwareManifestUrl)
+    ? [DEFAULT_FIRMWARE_MANIFEST_URL]
+    : [];
   const explicitSpeechProvider = String(env.STACKCHAN_SPEECH_PROVIDER || '').trim();
   const speechProvider = explicitSpeechProvider || (hubUrl ? 'hub' : 'azure');
   const rawPort = env.STACKCHAN_PORT !== undefined && String(env.STACKCHAN_PORT).trim() !== ''
@@ -165,7 +174,8 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     firmwareVersion: env.STACKCHAN_FIRMWARE_VERSION || '',
     firmwareUrl: env.STACKCHAN_FIRMWARE_URL || '',
     firmwareForce: String(env.STACKCHAN_FIRMWARE_FORCE || '').trim().toLowerCase() === 'true' || String(env.STACKCHAN_FIRMWARE_FORCE || '').trim() === '1',
-    firmwareManifestUrl: env.STACKCHAN_FIRMWARE_MANIFEST_URL !== undefined ? env.STACKCHAN_FIRMWARE_MANIFEST_URL : DEFAULT_FIRMWARE_MANIFEST_URL,
+    firmwareManifestUrl,
+    firmwareFallbackManifestUrls,
     firmwareCacheDir: env.STACKCHAN_FIRMWARE_CACHE_DIR || '',
     firmwareTimeoutMs: (() => {
       const n = Number(env.STACKCHAN_FIRMWARE_TIMEOUT_MS);
@@ -278,7 +288,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       turnMaxTimeoutMs: env.STACKCHAN_TURN_MAX_TIMEOUT_MS,
       turnLeaseExtendMs: env.STACKCHAN_TURN_LEASE_EXTEND_MS,
     }),
-    hubHostToken: env.HUB_HOST_TOKEN || '',
+    hubHostToken,
   };
 }
 
@@ -328,6 +338,9 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   const firmwareCache = createFirmwareCache({
     manifestUrl: config.firmwareManifestUrl,
+    fallbackManifestUrls: config.firmwareFallbackManifestUrls,
+    hubUrl: config.hubUrl,
+    hubHostToken: config.hubHostToken,
     timeoutMs: config.firmwareTimeoutMs,
     ...(config.firmwareCacheDir ? { cacheDir: config.firmwareCacheDir } : {}),
   });

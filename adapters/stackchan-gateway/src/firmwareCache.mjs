@@ -12,6 +12,8 @@ const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const PATCH_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,47}$/;
 const STOPPED_REASON = 'Firmware refresh stopped';
 const RECOVERY_LEASE_MS = 5000;
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 function sanitizeCommitSha(raw) {
   const clean = String(raw || '').trim().toLowerCase();
@@ -63,6 +65,22 @@ function isAllowedFirmwareUrl(rawUrl) {
   }
 }
 
+function parseUrlOrigin(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    return (u.protocol === 'https:' || u.protocol === 'http:') ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+export function buildHubFirmwareManifestUrl(hubUrl) {
+  const clean = String(hubUrl ?? '').trim().replace(/\/+$/, '');
+  if (!clean || !isAllowedFirmwareUrl(clean)) return '';
+  return `${clean}/api/devices/firmware/manifest`;
+}
+
 export function sanitizeFirmwareManifest(raw, manifestUrl = '') {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const version = String(raw.version || '').trim();
@@ -89,6 +107,9 @@ export function sanitizeFirmwareManifest(raw, manifestUrl = '') {
 
 export function createFirmwareCache({
   manifestUrl = DEFAULT_FIRMWARE_MANIFEST_URL,
+  fallbackManifestUrls = [],
+  hubUrl = '',
+  hubHostToken = '',
   cacheDir = path.join(os.homedir(), '.web-agent-hub', 'stackchan-firmware'),
   pollIntervalMs = 30 * 60 * 1000,
   retryIntervalMs = 60_000,
@@ -100,6 +121,19 @@ export function createFirmwareCache({
   const rawUrl = String(manifestUrl ?? '').trim();
   const disabled = !rawUrl || rawUrl.toLowerCase() === 'off' || rawUrl.toLowerCase() === 'false' || rawUrl === '0';
   const resolvedUrl = disabled ? '' : rawUrl;
+  const candidateUrls = [];
+  if (!disabled) {
+    const seen = new Set();
+    const rawCandidates = [resolvedUrl, ...(Array.isArray(fallbackManifestUrls) ? fallbackManifestUrls : [])];
+    for (const candidate of rawCandidates) {
+      const clean = String(candidate ?? '').trim();
+      if (!clean || !isAllowedFirmwareUrl(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      candidateUrls.push(clean);
+    }
+  }
+  const hubOrigin = parseUrlOrigin(hubUrl);
+  const cleanHubHostToken = String(hubHostToken || '').trim();
   const binPath = path.join(cacheDir, 'stackchan-app.bin');
   const metaPath = path.join(cacheDir, 'manifest.json');
   const lockPath = path.join(cacheDir, 'refresh.lock');
@@ -193,6 +227,26 @@ export function createFirmwareCache({
 
   cached = loadExistingFromDisk();
 
+  function buildRequestHeaders(url) {
+    if (!hubOrigin || !cleanHubHostToken) return undefined;
+    return parseUrlOrigin(url) === hubOrigin
+      ? { 'X-Hub-Host-Token': cleanHubHostToken }
+      : undefined;
+  }
+
+  function getRedirectLocation(res) {
+    if (!res?.headers) return '';
+    if (typeof res.headers.get === 'function') {
+      return String(res.headers.get('location') || '').trim();
+    }
+    if (typeof res.headers === 'object') {
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (k.toLowerCase() === 'location') return String(v || '').trim();
+      }
+    }
+    return '';
+  }
+
   async function fetchWithTimeout(url, reqTimeoutMs, readBody) {
     const ms = Math.max(10, Number(reqTimeoutMs) || 60_000);
     const controller = new AbortController();
@@ -200,15 +254,45 @@ export function createFirmwareCache({
     const t = setTimeout(() => controller.abort(new Error(`Firmware fetch timed out after ${ms}ms`)), ms);
     t.unref?.();
     try {
-      const res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: controller.signal });
-      if (!res.ok) {
-        try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      let currentUrl = url;
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+        const headers = buildRequestHeaders(currentUrl);
+        const res = await fetchImpl(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          ...(headers ? { headers } : {}),
+          signal: controller.signal,
+        });
+        const status = Number(res?.status);
+        const location = REDIRECT_STATUSES.has(status) ? getRedirectLocation(res) : '';
+        if (location) {
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          controller.signal.throwIfAborted();
+          if (hop >= MAX_REDIRECT_HOPS) {
+            throw new Error(`Too many firmware redirects (>${MAX_REDIRECT_HOPS})`);
+          }
+          let nextUrl = '';
+          try {
+            nextUrl = new URL(location, currentUrl).toString();
+          } catch {
+            nextUrl = '';
+          }
+          if (!isAllowedFirmwareUrl(nextUrl)) {
+            throw new Error(`Disallowed firmware redirect URL: ${location}`);
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        if (!res.ok) {
+          try { await res.body?.cancel?.(); } catch { /* ignore */ }
+          controller.signal.throwIfAborted();
+          return { res, body: null };
+        }
+        const body = await readBody(res);
         controller.signal.throwIfAborted();
-        return { res, body: null };
+        return { res, body };
       }
-      const body = await readBody(res);
-      controller.signal.throwIfAborted();
-      return { res, body };
+      throw new Error(`Too many firmware redirects (>${MAX_REDIRECT_HOPS})`);
     } finally {
       clearTimeout(t);
       controllers.delete(controller);
@@ -290,7 +374,7 @@ export function createFirmwareCache({
     return false;
   }
 
-  function persistCheckedAt(manifest = null) {
+  function persistCheckedAt(manifest = null, sourceUrl = resolvedUrl) {
     try {
       let meta = {};
       try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); }
@@ -299,7 +383,7 @@ export function createFirmwareCache({
       }
       const checkedAt = new Date().toISOString();
       const provenance = manifest ? extractManifestProvenance(manifest) : {};
-      const nextMeta = { ...meta, ...provenance, checkedAt, manifestUrl: resolvedUrl };
+      const nextMeta = { ...meta, ...provenance, checkedAt, manifestUrl: sourceUrl };
       const tmpMeta = `${metaPath}.tmp.${process.pid}`;
       fs.writeFileSync(tmpMeta, JSON.stringify(nextMeta, null, 2));
       fs.renameSync(tmpMeta, metaPath);
@@ -307,7 +391,7 @@ export function createFirmwareCache({
         cached = { ...cached, ...provenance };
       }
       lastFingerprint = statFingerprint();
-      cachedMeta = { checkedAt, manifestUrl: resolvedUrl };
+      cachedMeta = { checkedAt, manifestUrl: sourceUrl };
     } catch (err) {
       logger?.warn?.(`[stackchan-firmware] failed to persist checkedAt: ${err?.message || err}`);
     }
@@ -330,8 +414,61 @@ export function createFirmwareCache({
     retryTimer.unref?.();
   }
 
+  async function refreshFromCandidate(candidateUrl, myEpoch) {
+    const { res: mRes, body: rawManifest } = await fetchWithTimeout(candidateUrl, timeoutMs, (res) => res.json());
+    if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
+    if (!mRes.ok) return { ok: false, status: mRes.status };
+    const manifest = sanitizeFirmwareManifest(rawManifest, candidateUrl);
+    if (!manifest) return { ok: false, error: 'invalid_manifest' };
+
+    if (cached && cached.version === manifest.version && cached.sha256 === manifest.sha256 && fs.existsSync(binPath)) {
+      persistCheckedAt(manifest, candidateUrl);
+      return { ok: true, upToDate: true, cached, manifestUrl: candidateUrl };
+    }
+
+    const { res: bRes, body: bin } = await fetchWithTimeout(manifest.url, downloadTimeoutMs, (res) => res.arrayBuffer());
+    if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
+    if (!bRes.ok) return { ok: false, status: bRes.status, stage: 'download' };
+    const buf = Buffer.from(bin);
+    if (buf.length < 32 || buf.length > MAX_FIRMWARE_BYTES) {
+      return { ok: false, error: 'invalid_firmware_size' };
+    }
+    if (buf[0] !== ESP32_IMAGE_MAGIC) {
+      return { ok: false, error: 'invalid_esp32_magic' };
+    }
+    const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+    if (actualSha !== manifest.sha256) {
+      return { ok: false, error: 'sha256_mismatch' };
+    }
+
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const tmpBin = `${binPath}.tmp.${process.pid}`;
+    const tmpMeta = `${metaPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpBin, buf);
+    fs.renameSync(tmpBin, binPath);
+    const provenance = extractManifestProvenance(manifest);
+    fs.writeFileSync(tmpMeta, JSON.stringify({
+      version: manifest.version,
+      sha256: manifest.sha256,
+      size: buf.length,
+      ...provenance,
+      cachedAt: nowIso,
+      checkedAt: nowIso,
+      manifestUrl: candidateUrl,
+    }, null, 2));
+    fs.renameSync(tmpMeta, metaPath);
+
+    cached = { version: manifest.version, sha256: manifest.sha256, size: buf.length, filePath: binPath, ...provenance };
+    lastFingerprint = statFingerprint();
+    cachedMeta = { checkedAt: nowIso, manifestUrl: candidateUrl };
+    logger?.log?.(`[stackchan-firmware] cached v${cached.version} (${cached.size} bytes, sha256=${cached.sha256.slice(0, 12)})`);
+    return { ok: true, updated: true, cached, manifestUrl: candidateUrl };
+  }
+
   async function refresh() {
     if (disabled || typeof fetchImpl !== 'function') return { ok: false, skipped: true };
+    if (candidateUrls.length === 0) return { ok: false, error: 'invalid_manifest_url' };
     if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
     inFlight = true;
     const myEpoch = stopEpoch;
@@ -342,57 +479,38 @@ export function createFirmwareCache({
       if (!locked) return { ok: false, skipped: true, reason: 'refresh_locked' };
       if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
       cached = loadExistingFromDisk();
-      const { res: mRes, body: rawManifest } = await fetchWithTimeout(resolvedUrl, timeoutMs, (res) => res.json());
-      if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
-      if (!mRes.ok) return { ok: false, status: mRes.status };
-      const manifest = sanitizeFirmwareManifest(rawManifest, resolvedUrl);
-      if (!manifest) return { ok: false, error: 'invalid_manifest' };
 
-      if (cached && cached.version === manifest.version && cached.sha256 === manifest.sha256 && fs.existsSync(binPath)) {
-        persistCheckedAt(manifest);
-        succeeded = true;
-        return { ok: true, upToDate: true, cached };
+      let lastFailure = { ok: false, error: 'refresh_failed' };
+      for (let i = 0; i < candidateUrls.length; i += 1) {
+        if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
+        const candidateUrl = candidateUrls[i];
+        const hasFallback = i < candidateUrls.length - 1;
+        try {
+          const result = await refreshFromCandidate(candidateUrl, myEpoch);
+          if (result.skipped && result.reason === 'stopped') return result;
+          if (result.ok) {
+            succeeded = true;
+            return result;
+          }
+          lastFailure = result;
+          if (hasFallback) {
+            const detail = result.status ? `HTTP ${result.status}${result.stage ? ` (${result.stage})` : ''}` : (result.error || 'failed');
+            logger?.warn?.(`[stackchan-firmware] source failed (${candidateUrl}): ${detail}; trying fallback`);
+          }
+        } catch (err) {
+          if (err?.message === STOPPED_REASON || stopEpoch !== myEpoch) {
+            return { ok: false, skipped: true, reason: 'stopped' };
+          }
+          const message = err?.message || String(err);
+          lastFailure = { ok: false, error: message };
+          if (hasFallback) {
+            logger?.warn?.(`[stackchan-firmware] source failed (${candidateUrl}): ${message}; trying fallback`);
+          } else {
+            logger?.warn?.(`[stackchan-firmware] refresh failed: ${message}`);
+          }
+        }
       }
-
-      const { res: bRes, body: bin } = await fetchWithTimeout(manifest.url, downloadTimeoutMs, (res) => res.arrayBuffer());
-      if (stopEpoch !== myEpoch) return { ok: false, skipped: true, reason: 'stopped' };
-      if (!bRes.ok) return { ok: false, status: bRes.status, stage: 'download' };
-      const buf = Buffer.from(bin);
-      if (buf.length < 32 || buf.length > MAX_FIRMWARE_BYTES) {
-        return { ok: false, error: 'invalid_firmware_size' };
-      }
-      if (buf[0] !== ESP32_IMAGE_MAGIC) {
-        return { ok: false, error: 'invalid_esp32_magic' };
-      }
-      const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
-      if (actualSha !== manifest.sha256) {
-        return { ok: false, error: 'sha256_mismatch' };
-      }
-
-      fs.mkdirSync(cacheDir, { recursive: true });
-      const nowIso = new Date().toISOString();
-      const tmpBin = `${binPath}.tmp.${process.pid}`;
-      const tmpMeta = `${metaPath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmpBin, buf);
-      fs.renameSync(tmpBin, binPath);
-      const provenance = extractManifestProvenance(manifest);
-      fs.writeFileSync(tmpMeta, JSON.stringify({
-        version: manifest.version,
-        sha256: manifest.sha256,
-        size: buf.length,
-        ...provenance,
-        cachedAt: nowIso,
-        checkedAt: nowIso,
-        manifestUrl: resolvedUrl,
-      }, null, 2));
-      fs.renameSync(tmpMeta, metaPath);
-
-      cached = { version: manifest.version, sha256: manifest.sha256, size: buf.length, filePath: binPath, ...provenance };
-      lastFingerprint = statFingerprint();
-      cachedMeta = { checkedAt: nowIso, manifestUrl: resolvedUrl };
-      succeeded = true;
-      logger?.log?.(`[stackchan-firmware] cached v${cached.version} (${cached.size} bytes, sha256=${cached.sha256.slice(0, 12)})`);
-      return { ok: true, updated: true, cached };
+      return lastFailure;
     } catch (err) {
       if (err?.message === STOPPED_REASON) return { ok: false, skipped: true, reason: 'stopped' };
       logger?.warn?.(`[stackchan-firmware] refresh failed: ${err?.message || err}`);
@@ -416,7 +534,7 @@ export function createFirmwareCache({
     if (cached && cachedMeta) {
       const checkedAtMs = Date.parse(cachedMeta.checkedAt || '');
       const ageMs = Date.now() - checkedAtMs;
-      fresh = cachedMeta.manifestUrl === resolvedUrl && Number.isFinite(checkedAtMs) && ageMs >= 0 && ageMs < period;
+      fresh = candidateUrls.includes(cachedMeta.manifestUrl) && Number.isFinite(checkedAtMs) && ageMs >= 0 && ageMs < period;
     }
     if (!deferInitialRefresh && !fresh) void refresh();
     else if (!fresh) scheduleFastRetry();
