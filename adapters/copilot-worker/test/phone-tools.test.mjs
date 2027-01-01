@@ -14,7 +14,8 @@ test('shared ordinary and Chief phone tools require an enabled owner turn, never
   const bridge = { activeTurns: new Map([['turn', { sessionId: 'current', member }]]) };
   assert.deepEqual(list(buildGlobalConnectorTools(bridge, { sessionId: 'current', turnId: 'turn', memberId: 'me' })), names);
   for (const options of [{ member: null }, { member: { ...member, role: 'kid' } }, { executionMode: 'readonly' },
-    { executionMode: 'no_tools' }, { member: { ...member, phoneToolsEnabled: false } }, { phaseProfile: 'stackchan' }]) {
+    { executionMode: 'no_tools' }, { member: { ...member, phoneToolsEnabled: false } }, { phaseProfile: 'stackchan' },
+    { isVoiceTurn: true }]) {
     assert.deepEqual(list(buildOrdinaryDirectChatTools({}, { ...context, ...options })), []);
   }
   assert.deepEqual(list(buildGlobalConnectorTools({}, { sessionId: 'current' })), []);

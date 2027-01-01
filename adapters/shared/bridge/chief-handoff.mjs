@@ -463,7 +463,8 @@ export function buildOrdinaryDirectChatTools(bridge, {
     tools.push(buildRunHostActionTool(bridge, { sessionId, turnId, executionMode, signal, onTool }));
     tools.push(buildReadHostActionResultTool(bridge, { sessionId, signal, onTool }));
     tools.push(...buildDeviceSensoryTools(bridge, {
-      sessionId, turnId, member, executionMode, phaseProfile, memberId: member?.memberId, workspaceDir, signal, onTool, onToolAttachments,
+      sessionId, turnId, member, executionMode, phaseProfile: isVoiceTurn ? 'stackchan' : phaseProfile,
+      memberId: member?.memberId, workspaceDir, signal, onTool, onToolAttachments,
     }));
     tools.push(...buildHumanDecisionTools(bridge, { sessionId, turnId, onTool }));
   }

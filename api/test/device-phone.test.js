@@ -146,13 +146,14 @@ test('only an interactive writable owner turn advertises phone tools; binding ch
   const submit = createDirectTurnSubmitter({});
   const { buildOrdinaryDirectChatTools } = await import('../../adapters/shared/bridge/chief-handoff.mjs');
   for (const [sessionId, executionMode, count] of [
-    ['voice', 'autopilot', 0], ['read', 'readonly', 0], ['kid', 'hitl', 0], ['desktop', 'hitl', 4],
+    ['voice', 'autopilot', 0], ['read', 'readonly', 0], ['kid', 'hitl', 0], ['other', 'hitl', 0], ['desktop', 'hitl', 4],
   ]) {
     const session = await store.getSession(sessionId);
     const member = { memberId: session.memberId, role: session.memberId };
+    const prompt = sessionId === 'other' ? '[StackChan 语音对话] Test' : 'Test';
     let turn;
     const res = await submit({
-      store, session, member, hostMap: new Map(), nodeMap: new Map(), body: {}, prompt: 'Test', attachments: [],
+      store, session, member, hostMap: new Map(), nodeMap: new Map(), body: {}, prompt, attachments: [],
       executionMode, deliveryMode: 'normal', memberPayload: member, options: {}, messageIdentity: {},
       dispatchPreparedTurn: async (_store, _host, envelope) => { turn = envelope; return { sent: true }; },
     });
@@ -161,6 +162,7 @@ test('only an interactive writable owner turn advertises phone tools; binding ch
     assert.equal(tools.filter(tool => tool.name.startsWith('phone_')).length, count);
     if (count) await store.updateSession(sessionId, { queueActiveTurns: { [turn.turnId]: { hostId: 'compute' } } });
   }
+  assert.equal((await post('phone_snapshot', 'other')).status, 403);
   assert.equal((await post('phone_snapshot', 'desktop')).status, 202);
   await heartbeat([], { computeBinding: { hostId: 'compute', sessionId: 'desktop', toolPolicy: 'safe_readonly' } });
   assert.equal((await post('phone_snapshot', 'desktop')).status, 403);

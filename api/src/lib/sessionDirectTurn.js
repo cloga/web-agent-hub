@@ -205,7 +205,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     const superMasterRestrictedEdit = usesRunnerLedger
       && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
     const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
-    const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode);
+    const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode, userMessage);
     const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
     const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
     const handover = isSuperMasterTurn
