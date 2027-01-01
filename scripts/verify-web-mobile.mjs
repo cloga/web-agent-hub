@@ -140,6 +140,7 @@ for (const [name, src] of [
   ['web/host-update-ui.js', fs.readFileSync(path.join(root, 'web', 'host-update-ui.js'), 'utf8')],
   ['web/sidebar-reorder.js', fs.readFileSync(path.join(root, 'web', 'sidebar-reorder.js'), 'utf8')],
   ['web/message-actions-ui.js', fs.readFileSync(path.join(root, 'web', 'message-actions-ui.js'), 'utf8')],
+  ...['pwa-tts.js', 'pwa-tts-ui.js'].map((n) => [`web/${n}`, fs.readFileSync(path.join(root, 'web', n), 'utf8')]),
   ['web/super-master-policy-ui.js', fs.readFileSync(path.join(root, 'web', 'super-master-policy-ui.js'), 'utf8')],
   ['web/peer-controls-ui.js', fs.readFileSync(path.join(root, 'web', 'peer-controls-ui.js'), 'utf8')],
   ['web/favorites.js', fs.readFileSync(path.join(root, 'web', 'favorites.js'), 'utf8')],
@@ -360,7 +361,7 @@ if (/\bfavorite-more\b|\bfavorite-details\b/.test(favoritesJs) || /\bfavorite-mo
     'room-members-ui.js',
     'host-update-ui.js',
     'sidebar-reorder.js',
-    'message-actions-ui.js',
+    'message-actions-ui.js', 'pwa-tts.js', 'pwa-tts-ui.js',
     'super-master-policy-ui.js',
     'peer-controls-ui.js',
   ].map((name) => [`web/${name}`, fs.readFileSync(path.join(root, 'web', name), 'utf8')]);

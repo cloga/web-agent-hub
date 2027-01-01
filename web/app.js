@@ -1166,7 +1166,7 @@
   function showLogin(mode = 'standard') {
     globalThis.HubToolTelemetry?.reset();
     globalThis.HubTodayView?.reset?.();
-    globalThis.HumanDecisionsUi?.reset?.();
+    globalThis.HumanDecisionsUi?.reset?.(); window.PwaTtsUi?.reset?.();
     globalThis.__hubActiveSessionId = '';
     adminConsole.destroyAzureAuthPanel();
     githubAuth?.destroy();
@@ -4502,7 +4502,7 @@
       clearTimeout(state.syncingSessionTimer);
       state.syncingSessionTimer = null;
     }
-    state.syncingSessionState = Boolean(syncing);
+    state.syncingSessionState = Boolean(syncing); if (state.syncingSessionState) pwaTts?.markSyncing?.();
     state.syncingSessionLabel = state.syncingSessionState ? String(label || '正在同步宿主机最新进度…') : '';
     if (state.syncingSessionState && timeoutMs > 0) {
       state.syncingSessionTimer = setTimeout(() => {
@@ -4521,7 +4521,7 @@
       clearTimeout(state.loadingSessionTimer);
       state.loadingSessionTimer = null;
     }
-    state.loadingSession = Boolean(loading);
+    state.loadingSession = Boolean(loading); if (state.loadingSession) pwaTts?.markSyncing?.();
     if (state.loadingSession && timeoutMs > 0) {
       state.loadingSessionTimer = setTimeout(() => {
         state.loadingSessionTimer = null;
@@ -4817,7 +4817,7 @@
   }
 
   const messageActionsUI = window.HubMessageActionsUI.create({
-    state, els,
+    state, els, ttsHooks: { getActiveSession, isHiddenSuperMasterReceipt },
     setRenderedUserTurns: (entries) => { renderedUserTurns = entries; },
     hideTurnRailPreview: (...a) => hideTurnRailPreview(...a),
     showTurnRailPreview: (...a) => showTurnRailPreview(...a),
@@ -4829,7 +4829,7 @@
     renderMessages: (...a) => renderMessages(...a),
   });
   const {
-    renderTurnRail, copyRawText, createActionSvg, createSidebarSectionIcon, createSidebarLeadingIcon,
+    pwaTts, renderTurnRail, copyRawText, createActionSvg, createSidebarSectionIcon, createSidebarLeadingIcon,
     showMsgActionToast, copyTextWithFeedback, flashMsgActionBtnCopied, createMsgIconActionBtn,
     createMessageCopyButton, closeMsgMoreMenu, isMobileActionSheetViewport, openMsgMoreMenu,
     formatThemedUserSenderName, formatTurnMessageHeading, formatTurnBundleForCopy,
@@ -6906,6 +6906,7 @@
   }
 
   function renderMessages({ forceScroll = false } = {}) {
+    pwaTts?.sync();
     if (!forceScroll && hasActiveSelectionInMessages()) {
       state.deferredRenderMessages = true;
       ensureSelectionDeferredRenderListener();
@@ -7586,6 +7587,7 @@
             },
           });
         }
+        const ttsAction = pwaTts?.createReplyAction(m); if (ttsAction) { actions.appendChild(ttsAction.button); primaryItems.push(ttsAction); }
         if (canReplyQuote) {
           const replyQuoteBtn = createMsgIconActionBtn({
             icon: 'reply',
@@ -8839,7 +8841,7 @@
   function renderStreamingControls() {
     syncComposerActionButtons();
     renderExecutionModes();
-    renderReadonlyWatchBanner();
+    renderReadonlyWatchBanner(); pwaTts?.sync();
     renderQueueBanner();
     renderMcpNoticeBar();
   }
@@ -11010,6 +11012,7 @@
     exitGameRoomView(); window.DeviceControlUi?.close?.({ skipSidebar: true }); window.IntegrationsUi?.close?.(); window.DeviceControlUi?.syncActiveSession?.(sessionId, { deviceSource });
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
+    if (changed) pwaTts?.cancel();
     if (changed) {
       pinnedCoordinatorPhase = isArchivedChatPhase(state.sessions.find((s) => s.sessionId === sessionId)) ? sessionId : '';
     }

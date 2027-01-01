@@ -5813,7 +5813,7 @@ button.queue-item-quote:hover {
   inset-inline-start: 0;
   bottom: calc(100% + 8px);
   width: min(17rem, 100%);
-  max-height: min(23rem, 55dvh);
+  max-height: min(26rem, 62dvh);
   overflow: auto;
   overscroll-behavior: contain;
   padding: 5px;

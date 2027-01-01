@@ -21,6 +21,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
     'attachments-preview.js', 'markdown-render.js', 'admin-console.js',
     'work-orders-ui.js', 'work-order-detail.js', 'work-order-dispatch.js',
     'room-members-ui.js', 'host-update-ui.js', 'sidebar-reorder.js',
+    'pwa-tts.js', 'pwa-tts-ui.js',
     'message-actions-ui.js', 'super-master-policy-ui.js', 'peer-controls-ui.js', 'phase-pagination.js',
     'thread-ledger.js', 'phone-alert-gate.js', 'today-view.js', 'device-voiceprint-history.js', 'device-voiceprint-owner-ui.js', 'device-voiceprint-ui.js',
   ].map(readWeb);
@@ -692,7 +693,7 @@ export async function measureSidebarLayout({ html, css, appJs, i18nJs = fs.readF
         const reconnect = await showReplies('reconnect', kind);
         const semantics = (rows) => rows.map(({ fields, tooltip }) => ({ fields, tooltip }));
         assert.deepEqual(semantics(reconnect), semantics(live), `${label} reconnect`);
-        const primary = ['复制', '引用'];
+        const primary = ['复制', '朗读', '引用'];
         const secondary = ['跨会话引用', '复制本轮'];
         assert.deepEqual(reconnect[0].inline, [...primary, '···'], label);
         assert.deepEqual(reconnect[3].inline, [...primary, '···'], label);

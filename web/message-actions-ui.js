@@ -183,6 +183,8 @@
       } else if (name === 'compass') {
         add('circle', { cx: 12, cy: 12, r: 10 });
         add('polygon', { points: '16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76' });
+      } else if (name === 'speaker') {
+        add('path', { d: 'M11 5 6 9H3v6h3l5 4V5ZM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14' });
       }
       return svg;
     }
@@ -664,7 +666,12 @@
       }
     }
 
+    const pwaTts = deps.ttsHooks && window.HubPwaTtsUi ? window.HubPwaTtsUi.create({
+      state, els, createAction: createMsgIconActionBtn, onToast: showMsgActionToast, ...deps.ttsHooks,
+    }) : null;
+
     return {
+      pwaTts,
       renderTurnRail,
       copyRawText,
       createActionSvg,

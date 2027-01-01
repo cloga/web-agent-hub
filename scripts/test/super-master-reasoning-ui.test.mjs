@@ -425,7 +425,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
         await moreMenu.waitFor({ state: 'visible' });
         assert.equal(await page.locator(':focus').getAttribute('data-mode'), 'autopilot');
         assert.equal(await moreMenu.locator('#composer-relay-group').isVisible(), false, 'locked session hides Pure Relay toggle');
-        const moreStyles = await assertMenuTypography(moreMenu, width, 6);
+        const moreStyles = await assertMenuTypography(moreMenu, width, 7);
         assert.ok(await moreMenu.getByRole('group').evaluateAll((groups) => groups.length >= 2
           && parseFloat(getComputedStyle(groups[0]).borderTopWidth) === 0
           && groups.slice(1).every((group) => parseFloat(getComputedStyle(group).borderTopWidth) > 0)),
@@ -596,7 +596,7 @@ test('compact composer: keyboard and touch layout, scoped preferences and legacy
           }
           if (width <= 390) await more.tap();
           else await more.click();
-          await assertMenuTypography(moreMenu, width, 5);
+          await assertMenuTypography(moreMenu, width, 6);
           if (process.env.COMPOSER_SCREENSHOT_DIR) {
             await page.screenshot({ path: path.join(process.env.COMPOSER_SCREENSHOT_DIR, `${theme}-${width}-more.png`) });
           }
@@ -1362,9 +1362,10 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         const row = page.locator('[data-message-id="m_direct_a1"] .msg-actions');
         const labels = (actions, visible = '') => actions.locator(`button${visible} .msg-action-label`).allTextContents();
         const primary = ['复制', '引用'];
+        const assistantPrimary = ['复制', '朗读', '引用'];
         const secondary = ['转交 Chief', '跨会话引用', '复制本轮'];
         const menuLabels = ['转交 Chief', '跨会话引用', '复制本轮对话'];
-        assert.deepEqual(await labels(row), [...primary, ...secondary]);
+        assert.deepEqual(await labels(row), [...assistantPrimary, ...secondary]);
         const userActions = page.locator('[data-message-id="m_direct_footer_prompt"] .msg-actions');
         assert.deepEqual((await labels(userActions)).slice(0, 2), primary);
         const overflow = row.locator('.msg-action-more');
@@ -1394,7 +1395,7 @@ test('single chat reasoning controls: Copilot CLI and DSH support session persis
         } else {
           await overflow.waitFor();
           assert.equal(await overflow.isVisible(), true, 'Secondary actions and full provenance live in the more menu on desktop');
-          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), primary);
+          assert.deepEqual(await labels(row, ':not(.is-overflowed)'), assistantPrimary);
           await assertReplyFooter(footer, directFields, width);
           const diagnostic = await verifyOverflow(menuLabels);
           await page.keyboard.press('Escape');
