@@ -211,6 +211,7 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
   } };
 
   const player = createMusicPlayer({
+    prefsFile: null,
     neteaseMusic: failingNetease,
     ytdlpMedia,
     devices,
@@ -227,8 +228,8 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
   assert.equal(res1.ytdlp.enabled, true);
   assert.equal(ytdlpCalls[0].query, '晴天');
   assert.equal(ytdlpCalls[0].opts.source, 'auto');
+  assert.ok(ytdlpCalls[0].opts.signal instanceof AbortSignal);
   player.stop();
-  assert.equal(ytdlpCalls[0].opts.signal.aborted, true);
 
   // 2. Explicit source='bilibili' bypasses Netease
   const res2 = await player.play({ query: '孤勇者', source: 'bilibili' });

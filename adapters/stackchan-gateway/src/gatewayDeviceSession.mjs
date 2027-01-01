@@ -373,6 +373,7 @@ export function createGatewayDeviceSession({
     logger,
   });
   const musicPlayer = options.musicPlayer || createMusicPlayer({
+    prefsFile: options.musicPrefsFile,
     musicDir: options.musicDir || env.STACKCHAN_MUSIC_DIR, neteaseMusic, ytdlpMedia, audioFocus, devices, pacing: downlinkPacing, prebufferFrames: downlinkPrebufferFrames,
     onStateChange: (musicState) => { stage.updateMusic?.(musicState); },
     ...(options.musicSpawnImpl ? { spawnImpl: options.musicSpawnImpl } : {}),

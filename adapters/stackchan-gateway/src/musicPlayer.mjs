@@ -15,6 +15,7 @@ import { feedMusicStream, requestMusicStream } from './musicStreamInput.mjs';
 import { resolveMusicSources } from './musicSourceResolver.mjs';
 import { createMusicAutoQueue, musicTrackLimit } from './musicAutoQueue.mjs';
 import { createMusicPreferences } from './musicPreferences.mjs';
+import { createMusicPreparation, stepRemotePlaylist, superseded } from './musicPreparation.mjs';
 import { STACKCHAN_MSG, buildTtsState, encodeStackChanFrame } from './protocol.mjs';
 import { formatMusicScreenBanner } from './stageMusicFragment.mjs';
 import { cancelPhotoPose } from './photoPose.mjs';
@@ -319,18 +320,13 @@ export function createMusicPlayer({
   const resolvedMusicDir = String(musicDir || DEFAULT_MUSIC_DIR).trim() || DEFAULT_MUSIC_DIR;
   const retryLimit = Math.max(0, Math.min(2, Math.trunc(maxStreamRetries)));
   const limit = musicTrackLimit(maxAutoTracks);
-  const preferences = createMusicPreferences({ file: prefsFile, logger });
+  const preparation = createMusicPreparation();
+  let preferences;
   let state = 'idle', playlist = [], currentIndex = -1, currentTrack = null, targetDeviceId = '', activeDeviceId = '';
-  let queue = null, sourcePlan = null, preparation = null;
+  let queue = null, sourcePlan = null;
   let positionMs = 0, packetsSentTotal = 0, userPaused = false, lastError = '';
   let focusHandle = null, activeChild = null, activeAbort = null, activeRunId = 0, activeRunPromise = null;
-  function beginPreparation() {
-    preparation?.abort();
-    preparation = new AbortController();
-    return preparation.signal;
-  }
 
-  const superseded = () => ({ ok: false, code: 'PLAYBACK_SUPERSEDED', error: 'Local playback request was superseded' });
   const notifyState = () => { if (typeof onStateChange === 'function') try { onStateChange(getStatus()); } catch { /* ignore */ } };
 
   const resolveDevice = (preferredId = targetDeviceId) => {
@@ -379,7 +375,7 @@ export function createMusicPlayer({
       owner: 'music',
       onPreempt: (meta = {}) => {
         if (!currentTrack || state === 'idle') return;
-        preparation?.abort();
+        preparation.cancel(Boolean(meta.userPaused));
         killActiveStream(meta.userPaused ? 'user_pause' : 'focus_preempt');
         disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
         if (meta.userPaused) { userPaused = true; state = 'paused'; }
@@ -392,8 +388,9 @@ export function createMusicPlayer({
         if (state === 'paused_by_focus' || state === 'paused') startStreamingCurrentTrack();
       },
       onFocusChange: (nextFocus, meta = {}) => {
-        if (nextFocus === FOCUS_STATES.NONE && meta?.reason !== 'user_stop') {
-          preparation?.abort();
+        if (nextFocus === FOCUS_STATES.NONE) {
+          preparation.cancel(meta.reason !== 'track_complete' && meta.reason !== 'user_stop');
+          if (meta.reason === 'user_stop') return;
           killActiveStream(meta?.reason || 'focus_lost');
           disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
           focusHandle = null; state = 'idle'; userPaused = false; activeDeviceId = ''; notifyState();
@@ -418,6 +415,10 @@ export function createMusicPlayer({
     const { signal } = abortController;
     const finishStream = bindMusicStream(device, signal);
     const isCurrent = () => !signal.aborted && runId === activeRunId;
+    const advance = () => preparation.automatic(signal, (autoSignal) => queue
+      ? stepRemotePlaylist(queue, 1, { deviceId: targetDeviceId, automatic: true, signal: autoSignal }, prepareTrack)
+      : prepareTrack({ index: currentIndex + 1, deviceId: targetDeviceId }, { signal: autoSignal }));
+    const finish = () => resetToIdle('track_complete', { resetPosition: true });
     const frameDurationMs = Math.max(10, Math.min(120, Math.floor(Number(device.audioFrameDurationMs) || 60)));
     const sampleRate = Math.max(8000, Math.min(48000, Math.floor(Number(device.audioSampleRate) || 16000)));
     const channels = Math.max(1, Math.min(2, Math.floor(Number(device.audioChannels) || 1)));
@@ -542,8 +543,9 @@ export function createMusicPlayer({
           if (disconnected || device.conn?.readyState !== 'open') { resetToIdle('device_disconnect'); return; }
           if (sourcePlan && !runPackets && !queue.started()) {
             const error = streamError || new Error('No audio packets');
-            const replacement = await sourcePlan.next(signal, trackSnapshot, error);
+            const replacement = await preparation.automatic(signal, (autoSignal) => sourcePlan.next(autoSignal, trackSnapshot, error));
             if (!isCurrent()) return;
+            if (replacement?.code === 'PLAYBACK_SUPERSEDED') return finish();
             if (device.conn?.readyState !== 'open') { resetToIdle('device_disconnect'); return; }
             if (replacement) {
               trackSnapshot = currentTrack = replacement;
@@ -552,8 +554,9 @@ export function createMusicPlayer({
             }
             if (queue.failed({ current: true })) throw new Error('连续 5 首歌曲无法播放');
             if (sourcePlan.queued) {
-              const advanced = await stepRemotePlaylist(1, { automatic: true });
+              const advanced = await advance();
               if (advanced.ok || !isCurrent()) return;
+              if (advanced.code === 'PLAYBACK_SUPERSEDED') return finish();
             }
             throw error;
           }
@@ -574,21 +577,17 @@ export function createMusicPlayer({
           throw new Error([root, streamError.message !== root ? streamError.message : '', stderr].filter(Boolean).join('; '));
         }
         if (!isCurrent()) return;
-        if (currentTrack?.kind === 'local' && playlist.length > 1 && currentIndex >= 0 && currentIndex + 1 < playlist.length) {
-          const advanced = await play({ index: currentIndex + 1, deviceId: targetDeviceId });
+        queue?.complete();
+        if (queue || (currentTrack?.kind === 'local' && currentIndex >= 0 && currentIndex + 1 < playlist.length)) {
+          const advanced = await advance();
           if (advanced.ok || !isCurrent()) return;
         }
-        if (queue) {
-          queue.complete();
-          const advanced = await stepRemotePlaylist(1, { automatic: true });
-          if (advanced?.ok || !isCurrent()) return;
-        }
-        resetToIdle('track_complete', { resetPosition: true });
+        finish();
       } catch (err) {
         if (!isCurrent()) return;
         lastError = err?.message || String(err);
         logger?.warn?.(`[music-player] stream error: ${lastError}`);
-        resetToIdle('track_complete', { resetPosition: true });
+        finish();
       } finally {
         finishStream();
         if (activeAbort === abortController) activeAbort = null;
@@ -597,7 +596,9 @@ export function createMusicPlayer({
     return { ok: true };
   }
 
-  async function play({ track = '', url = '', query = '', source = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}, { beforePlayback, step, signal = beginPreparation() } = {}) {
+  const play = (body, options) => preparation.user((signal) => prepareTrack(body, { beforePlayback: options?.beforePlayback, signal }));
+
+  async function prepareTrack({ track = '', url = '', query = '', source = '', songId = null, trackName = '', index = null, seekSec = 0, deviceId = '' } = {}, { beforePlayback, step, signal }) {
     const preferredId = deviceId ? String(deviceId).trim() : targetDeviceId;
     const ready = () => resolveDevice(preferredId)?.conn?.readyState === 'open';
     if (!ready()) return { ok: false, error: 'No connected StackChan device' };
@@ -614,10 +615,12 @@ export function createMusicPlayer({
       if (!plan.ok) return plan;
       plan.queued = Boolean(step);
       const validated = await validatePublicStreamUrl(plan.track.input, { lookupImpl });
+      if (signal.aborted) return superseded();
       if (!validated.ok) return { ok: false, error: validated.error };
       selectedTrack = { ...plan.track, input: validated.url };
     } else if (url) {
       const validated = await validatePublicStreamUrl(url, { lookupImpl });
+      if (signal.aborted) return superseded();
       if (!validated.ok) return { ok: false, error: validated.error };
       selectedTrack = { kind: 'url', name: String(trackName || '').trim() || validated.hostname, input: validated.url };
     } else if (track) {
@@ -639,12 +642,13 @@ export function createMusicPlayer({
     if (!ready()) return { ok: false, error: 'No connected StackChan device' };
     if (beforePlayback) {
       const prepared = await beforePlayback();
-      if (!prepared.ok) return prepared;
       if (signal.aborted) return superseded();
+      if (!prepared.ok) return prepared;
       if (!ready()) return { ok: false, error: 'No connected StackChan device' };
     }
     targetDeviceId = preferredId; currentTrack = selectedTrack; currentIndex = selectedIndex;
     playlist = tracks; sourcePlan = plan;
+    if (plan) preferences ??= createMusicPreferences({ file: prefsFile, logger });
     if (step) queue.select(step.index, selectedTrack);
     else queue = plan && createMusicAutoQueue({
       query: cleanQuery, seed: plan.seed, track: selectedTrack, candidates: plan.candidates,
@@ -664,7 +668,7 @@ export function createMusicPlayer({
   }
 
   function pause() {
-    preparation?.abort();
+    preparation.cancel();
     if (!currentTrack || state === 'idle') return { ok: false, error: 'Nothing is playing' };
     userPaused = true;
     killActiveStream('user_pause');
@@ -680,7 +684,11 @@ export function createMusicPlayer({
     if (resolveDevice()?.conn?.readyState !== 'open') return { ok: false, error: 'No connected StackChan device' };
     const track = currentTrack.kind === 'local' ? resolveSafeMusicTrackPath(resolvedMusicDir, currentTrack.relativePath) : null;
     if (track && !track.ok) return track;
-    if (beforePlayback) return beforePlayback().then((prepared) => prepared.ok ? resume() : prepared);
+    if (beforePlayback) return preparation.user(async (signal) => {
+      const prepared = await beforePlayback();
+      if (signal.aborted) return superseded();
+      return prepared.ok ? resume() : prepared;
+    });
     userPaused = false;
     if (focusHandle && audioFocus) {
       const res = audioFocus.resumeContent({ reason: 'music_resume' });
@@ -697,41 +705,20 @@ export function createMusicPlayer({
     return started.ok ? { ok: true, ...getStatus() } : started;
   }
 
-  async function stepRemotePlaylist(delta, { deviceId = '', automatic = false } = {}, options) {
-    const signal = beginPreparation();
-    if (!automatic && delta > 0) queue.skip();
-    let steps = await queue.steps(delta, automatic, signal);
-    while (steps.length) {
-      if (signal.aborted) return superseded();
-      const step = steps.shift();
-      const song = step.song;
-      const query = [song.artists, song.title || song.name].filter(Boolean).join(' ');
-      const res = await play({ query, deviceId: deviceId || targetDeviceId }, { ...options, step, signal });
-      if (signal.aborted) return superseded();
-      if (res.ok || res.code === 'TV_HANDOFF_FAILED') return res;
-      if (automatic) {
-        if (queue.failed()) throw new Error('连续 5 首歌曲无法播放');
-        steps = await queue.steps(delta, true, signal);
-      }
-    }
-    if (signal.aborted) return superseded();
-    return { ok: false, error: '列表中的候选歌曲均无法播放' };
-  }
-
-  const stepPlaylist = (delta, { deviceId = '' } = {}, options) => {
+  const stepPlaylist = (delta, { deviceId = '' } = {}, { beforePlayback } = {}) => preparation.user((signal) => {
     if (queue) {
-      return stepRemotePlaylist(delta, { deviceId }, options);
+      return stepRemotePlaylist(queue, delta, { deviceId: deviceId || targetDeviceId, beforePlayback, signal }, prepareTrack);
     }
     const tracks = listLocalTracks(resolvedMusicDir);
     if (tracks.length === 0) return { ok: false, error: `No playable audio files found in ${resolvedMusicDir}` };
     const idx = currentIndex >= 0 ? (currentIndex + delta + tracks.length) % tracks.length : 0;
-    return play({ index: idx, deviceId: deviceId || targetDeviceId }, options);
-  };
+    return prepareTrack({ index: idx, deviceId: deviceId || targetDeviceId }, { beforePlayback, signal });
+  });
   const next = (opts, prepare) => stepPlaylist(1, opts, prepare);
   const prev = (opts, prepare) => stepPlaylist(-1, opts, prepare);
 
   function stop() {
-    preparation?.abort();
+    preparation.cancel();
     queue = sourcePlan = null;
     killActiveStream('user_stop');
     stopMusicPlayback();
@@ -743,7 +730,7 @@ export function createMusicPlayer({
     const cleanId = String(deviceId || '').trim();
     if (cleanId && activeDeviceId && activeDeviceId !== cleanId) return;
     if (cleanId && !activeDeviceId && targetDeviceId && targetDeviceId !== cleanId) return;
-    preparation?.abort();
+    preparation.cancel();
     if (state === 'idle' && !activeChild && !focusHandle) { activeDeviceId = ''; return; }
     killActiveStream('device_disconnect');
     resetToIdle('device_disconnect');

@@ -467,6 +467,8 @@ StackChan song requests prefer the requested singer. If NetEase has only a trial
 
 Online queues refill at two remaining songs using NetEase similar songs, related searches and Bilibili. `STACKCHAN_MUSIC_MAX_AUTO_TRACKS` limits the session including the seed (default 50, range 1–500; set 1 for a single song). Only tracks that send audio count toward this limit. When discovery runs out, completed tracks can repeat in shuffled order. Five consecutive failed songs stop the queue. `music_control` status exposes the queue counters, track source, estimated originality and recent failure categories. Pause or stop cancels pending searches.
 
+Manual song requests and skips take priority over automatic advancement and source switching. A dialog or alert defers playback without discarding the pending selection. Discovery keywords describe a style or era, not a required artist and song title.
+
 Completion or 45 seconds heard increases local preference scores; skipping with `next` before 20 seconds lowers them. Only normalized track and artist scores are stored in `~/.web-agent-hub/stackchan-music-prefs.json` (atomic, mode `0600`, up to 200 tracks and 100 artists). To reset preferences, remove this file while the gateway is stopped.
 
 Optional `STACKCHAN_YTDLP_PROXY` (e.g. `socks5h://127.0.0.1:1080`) applies to yt-dlp audio/video extraction for non-Bilibili targets. Use a trusted, credential-free `http`, `https`, `socks5`, or `socks5h` proxy on `127.0.0.1`, `localhost`, or `[::1]`. Invalid settings are ignored with a warning that omits the configured value. Bilibili extraction instead uses a browser User-Agent and Referer. The setting does not proxy the gateway's subsequent stream fetch.

@@ -215,7 +215,7 @@ test('music preempts the birthday before its first packet and suppresses the tim
   const musicDir = mkdtempSync(join(tmpdir(), 'birthday-track-'));
   t.after(() => rmSync(musicDir, { recursive: true, force: true }));
   writeFileSync(join(musicDir, 'test.mp3'), 'test');
-  const player = createMusicPlayer({ musicDir, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
+  const player = createMusicPlayer({ musicDir, prefsFile: null, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
   t.after(() => player.stop());
   await h.start();
   assert.equal((await player.play({ track: 'test.mp3' })).ok, true);

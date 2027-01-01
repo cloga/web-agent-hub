@@ -415,7 +415,7 @@ describe('Music output boundaries', () => {
 
   test('failed local preflight and voice playback leave a live TV session untouched', async () => {
     const ha = mockHa([adb]);
-    const local = createMusicPlayer({ getTargetDevice: () => null });
+    const local = createMusicPlayer({ prefsFile: null, getTargetDevice: () => null });
     const arbiter = createMusicOutputControl(local, createTvMusicRouter({ homeAssistant: ha }));
     assert.equal((await arbiter.control({ action: 'play', source: 'tv' })).ok, true);
     for (const action of ['play', 'resume', 'next', 'prev']) {
@@ -442,6 +442,7 @@ test('voice hands off to a valid local track, and a delayed local resolution can
   const { promise, resolve } = Promise.withResolvers();
   const ha = mockHa([adb], { onCall: (_domain, _service, data) => { timeline.push(data.command.split(';')[0]); } });
   const local = createMusicPlayer({
+    prefsFile: null,
     musicDir,
     getTargetDevice: () => ({ id: 'stackchan', conn: { readyState: 'open', sendJson() {} } }),
     neteaseMusic: { isEnabled: () => true, searchAndResolve: () => promise },

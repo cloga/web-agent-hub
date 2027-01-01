@@ -26,6 +26,30 @@ function audioClient(execFileImpl) {
   return createYtdlpMediaClient({ enabled: true, lookupImpl, logger, execFileImpl });
 }
 
+for (const term of ['赵雷 民谣', '90年代 经典流行']) {
+  test(`discovery keeps other artists for ${term} but rejects variants and non-songs`, async () => {
+    const [artist, genre] = term.split(' ');
+    const titles = [`${genre} 甲 - 远方`, `${genre} 乙 - 蓝天`, `${genre} 翻唱`, `${genre} 伴奏`, `${genre} 口播`];
+    const media = audioClient((_, args, opts, cb) => cb(null, titles.map((title, i) =>
+      `"${title}"\t"歌手${i}"\t210\t${stream(i)}`).join('\n')));
+    for (const intent of [undefined, { artists: artist, title: genre }]) {
+      const result = await media.searchAndResolve(term, { source: 'bilibili', discovery: true, intent });
+      assert.ok(result.ok);
+      assert.deepEqual([result.track, ...result.alternatives].map((s) => s.isOriginal), ['unknown', 'unknown', false, false]);
+    }
+    const seed = { title: '起点', artists: term };
+    const queue = createMusicAutoQueue({
+      seed, track: seed, candidates: [], query: '起点', ytdlpMedia: media, maxAutoTracks: 6,
+      preferences: createMusicPreferences({ file: null }),
+    });
+    queue.packet(60);
+    queue.complete();
+    const steps = await queue.steps(1, true, new AbortController().signal);
+    assert.deepEqual(steps.map(({ song }) => song.title), titles.slice(0, 2));
+    assert.equal(queue.status().autoRefillCount, 1);
+  });
+}
+
 test('partial yt-dlp exit 1 keeps validated complete search rows but not unsafe or malformed ones', async () => {
   const rows = [
     `"broken\tnull\t182\t${stream(1)}`,
@@ -142,7 +166,7 @@ function fixture(t, options, respond = () => 200) {
   const requests = [], tracks = [];
   const device = { id: 'speaker', conn: { readyState: 'open', sendJson() {}, sendBinary() {} } };
   const player = createMusicPlayer({
-    musicDir: dir, prefsFile: path.join(dir, 'prefs.json'), lookupImpl, pacing: false,
+    musicDir: dir, prefsFile: null, lookupImpl, pacing: false,
     getTargetDevice: () => device, logger, maxAutoTracks: 1,
     onStateChange: ({ state, track }) => { if (state === 'playing') tracks.push(track); },
     httpsImpl: { get(opts, cb) {

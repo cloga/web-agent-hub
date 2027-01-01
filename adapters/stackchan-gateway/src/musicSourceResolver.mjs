@@ -80,7 +80,7 @@ export function rankMusic(songs, intent, { video = false, discovery = false } = 
       : credits(credit || song).some((name) => normalized(name) === artist));
     const variant = VARIANT.test(text) || (video && VARIANT.test(song.artists || ''));
     if (!discovery && artist && !titleMatch) continue;
-    const isOriginal = variant || (titleMatch && artist && !artistMatch) ? false
+    const isOriginal = variant || (!discovery && titleMatch && artist && !artistMatch) ? false
       : titleMatch && (artistMatch || FULL.test(text)) ? true : 'unknown';
     const score = (isOriginal === true ? 100 : isOriginal === false ? -50 : 0)
       + (titleMatch ? 35 : 0) + (artistMatch ? 15 : 0) + (FULL.test(text) ? 8 : 0)

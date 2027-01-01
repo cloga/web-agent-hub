@@ -80,7 +80,7 @@ test('late speakToDevice completion and replaced music attempts cannot disarm th
     conn: { readyState: 'open', sendJson: (msg) => commands.push(msg), sendBinary() {} },
   };
   const { spawnImpl } = createFakeOggSpawn();
-  const player = createMusicPlayer({ musicDir: await localTracks(t), getTargetDevice: () => device, pacing: false, spawnImpl });
+  const player = createMusicPlayer({ prefsFile: null, musicDir: await localTracks(t), getTargetDevice: () => device, pacing: false, spawnImpl });
   t.after(() => player.stop());
   const encoding = Promise.withResolvers(), entered = Promise.withResolvers();
   const speech = speakToDevice(device, '正在播放', {
@@ -106,6 +106,7 @@ async function gatewayFixture(t, overrides = {}) {
   const audioFrontend = createAudioFrontend({ denoiseEnabled: false, sileroVadEnabled: false, highpassHz: 0 });
   audioFrontend.createVadSession = () => ({ acceptPcm16: (pcm) => ({ isSpeech: pcm[0] !== 0 }) });
   const gateway = createStackChanGateway({
+    musicPrefsFile: null,
     host: '127.0.0.1', port: 0, defaultSessionId: 'barge', musicDir: await localTracks(t), musicSpawnImpl: spawnImpl,
     downlinkPacing: false, lanPresenceProbe: false, captureCameraOnListen: false, streamingAsr: false,
     thinkingCue: false, toolCue: false, audioFrontend, logger: {},
@@ -591,6 +592,7 @@ test('musicPlayer arms device.onReplyPlayback for unified barge-in, sends music 
   const { spawnImpl } = createFakeOggSpawn({ keepOpen: true });
 
   const player = createMusicPlayer({
+    prefsFile: null,
     devices,
     audioFocus,
     pacing: false,

@@ -230,7 +230,7 @@ export function createYtdlpMediaClient({
     cachedAvailable = true;
     const parsed = parseYtdlpOutput(res.stdout, fallbackTitle);
     const ranked = isDirectHttpUrl(target) ? parsed
-      : rankMusic(parsed, intent || videoIntent(fallbackTitle, parsed), { video: true, discovery });
+      : rankMusic(parsed, intent || (discovery ? {} : videoIntent(fallbackTitle, parsed)), { video: true, discovery });
     const tracks = [];
     let error = !ranked.length && (res.stderr || res.error) ? `yt-dlp 解析音频失败：${sourceFailure(sourcePlatform, res.stderr || res.error).reason}`
       : 'yt-dlp 未返回可用的音频流地址';
