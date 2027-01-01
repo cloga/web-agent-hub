@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { createWebSocketServer, encodeWsFrame } from '../src/wsServer.mjs';
+import { logDeviceClose } from '../src/wsLiveness.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { createSupervisorEdgeProxy } from '../src/supervisorProxy.mjs';
 
@@ -80,6 +81,54 @@ test('wsServer attributes local_ping_timeout, local_shutdown, local_close, remot
     await new Promise((resolve) => httpServer.close(resolve));
   });
 
+  await t.test('unmasked text closes with a header-only 1002 warning', async () => {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    const payload = Buffer.from('synthetic-payload');
+    const frame = encodeWsFrame(0x1, payload);
+    client.socket.write(frame);
+    const ev = await closePromise;
+    client.socket.destroy();
+
+    assert.equal(ev.code, 1002);
+    assert.equal(ev.reason, 'Client frames must be masked');
+    assert.ok(ev.protocolDiag?.bufferedBytes >= 2 && ev.protocolDiag.bufferedBytes <= frame.length);
+    assert.deepEqual(ev.protocolDiag, {
+      frameHex: frame.subarray(0, 2).toString('hex'), opcode: 1, fin: true, masked: false,
+      payloadLenByte: payload.length, bufferedBytes: ev.protocolDiag.bufferedBytes,
+    });
+    const warn = [], info = [];
+    const close = logDeviceClose({ conn, id: 'sc-test' }, ev, {
+      warn: (line) => warn.push(line), info: (line) => info.push(line),
+    });
+    assert.deepEqual(close.protocolDiag, ev.protocolDiag);
+    assert.equal(info.length, 0);
+    assert.equal(warn.length, 1);
+    assert.ok(warn[0].endsWith(`diag=hex=${ev.protocolDiag.frameHex} op=1 fin=1 mask=0 len=${payload.length} buf=${ev.protocolDiag.bufferedBytes}`));
+    assert.ok(!warn[0].includes(payload.toString()) && !warn[0].includes(payload.subarray(0, 4).toString('hex')));
+  });
+
+  await t.test('buffered continuation reports its own extended header, not the following frame', async () => {
+    const connPromise = waitForEvent(wss, 'connection');
+    const client = await connectRawWs({ port });
+    const conn = await connPromise;
+    const closePromise = waitForEvent(conn, 'close');
+    const frame = encodeWsFrame(0x0, Buffer.alloc(126, 0x58), { masked: true });
+    const following = encodeWsFrame(0x1, Buffer.from('synthetic'), { masked: true });
+    const chunk = Buffer.concat([frame, following]);
+    conn._ingest(chunk);
+    const ev = await closePromise;
+    client.socket.destroy();
+    assert.equal(ev.code, 1002);
+    assert.equal(ev.reason, 'Unexpected continuation frame');
+    assert.deepEqual(ev.protocolDiag, {
+      frameHex: frame.subarray(0, 6).toString('hex'), opcode: 0, fin: true, masked: true,
+      payloadLenByte: 126, bufferedBytes: chunk.length,
+    });
+  });
+
   // 1. local_ping_timeout via pingIntervalMs (also verify diagnostic timestamps & ages)
   {
     const connPromise = waitForEvent(wss, 'connection');
@@ -116,6 +165,7 @@ test('wsServer attributes local_ping_timeout, local_shutdown, local_close, remot
     assert.equal(closeEv.reason, 'bye-device');
     assert.equal(closeEv.initiator, 'remote_close_frame');
     assert.equal(conn.closeInitiator, 'remote_close_frame');
+    assert.ok(!Object.hasOwn(closeEv, 'protocolDiag'));
   }
 
   // 3. remote_eof (TCP FIN without WS Close frame -> 1006)
@@ -176,6 +226,19 @@ test('wsServer attributes local_ping_timeout, local_shutdown, local_close, remot
     assert.equal(closeEv.code, 1001);
     assert.equal(closeEv.initiator, 'local_shutdown');
   }
+});
+
+test('logDeviceClose warns for bare 1002 and for an event carrying protocol diagnostics', () => {
+  const device = { id: 'sc-test', conn: { id: 'conn-test' } };
+  const warn = [], info = [];
+  const logger = { warn: (line) => warn.push(line), info: (line) => info.push(line) };
+  const protocolDiag = { frameHex: '8100', opcode: 1, fin: true, masked: false, payloadLenByte: 0, bufferedBytes: 2 };
+  assert.ok(!Object.hasOwn(logDeviceClose(device, { code: 1002 }, logger), 'protocolDiag'));
+  logDeviceClose(device, { code: 1000, protocolDiag }, logger);
+  assert.equal(info.length, 0);
+  assert.equal(warn.length, 2);
+  assert.doesNotMatch(warn[0], /diag=/);
+  assert.match(warn[1], /diag=hex=8100 op=1 fin=1 mask=0 len=0 buf=2$/);
 });
 
 test('exhausted WS probe has a separate reason and reports its retry budget', async (t) => {

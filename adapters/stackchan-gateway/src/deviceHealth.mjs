@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { applyBatteryPowerDiagnosis, batteryStatusChanged, mergeBatterySample, normalizeBattery, toFiniteInt } from './deviceHealthFields.mjs';
+import {
+  applyAxp2101ResetDiagnosis, applyBatteryPowerDiagnosis, batteryStatusChanged, extractAxp2101ResetStatus,
+  mergeBatterySample, normalizeBattery, toFiniteInt,
+} from './deviceHealthFields.mjs';
 import { createDeviceRebootHealth } from './deviceRebootHealth.mjs';
 
 const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
@@ -83,21 +86,23 @@ export function deriveWifiSignal(rssi, explicitSignal = '') {
   return sig === 'strong' || sig === 'medium' || sig === 'weak' ? sig : '';
 }
 
+function extractSystemFields(sys, battery, minFreeHeapFallback) {
+  const resetReasonCode = toFiniteInt(sys?.reset_reason_code ?? sys?.resetReasonCode, 0, 32);
+  return {
+    resetReason: normalizeResetReason(sys?.reset_reason ?? sys?.resetReason ?? '', resetReasonCode),
+    resetReasonCode,
+    uptimeS: toFiniteInt(sys?.uptime_s ?? sys?.uptimeS, 0, 365 * 86400),
+    freeHeap: toFiniteInt(sys?.free_heap ?? sys?.freeHeap, 0, 64 * 1024 * 1024),
+    minFreeHeap: toFiniteInt(sys?.min_free_heap ?? sys?.minFreeHeap ?? minFreeHeapFallback, 0, 64 * 1024 * 1024),
+    ...extractAxp2101ResetStatus(sys, battery),
+  };
+}
+
 export function extractOtaSystemInfo(parsed, { deviceId = '', ip = '' } = {}) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const board = parsed.board && typeof parsed.board === 'object' ? parsed.board : {};
-  const sys = parsed.system && typeof parsed.system === 'object' ? parsed.system : {};
   const rssi = toFiniteInt(board.rssi, -127, -1);
   const channel = toFiniteInt(board.channel, 1, 200);
-  const resetReasonCode = toFiniteInt(sys.reset_reason_code ?? sys.resetReasonCode, 0, 32);
-  const resetReason = normalizeResetReason(sys.reset_reason ?? sys.resetReason ?? '', resetReasonCode);
-  const uptimeS = toFiniteInt(sys.uptime_s ?? sys.uptimeS, 0, 365 * 86400);
-  const freeHeap = toFiniteInt(sys.free_heap ?? sys.freeHeap, 0, 64 * 1024 * 1024);
-  const minFreeHeap = toFiniteInt(
-    sys.min_free_heap ?? sys.minFreeHeap ?? parsed.minimum_free_heap_size,
-    0,
-    64 * 1024 * 1024,
-  );
   return {
     deviceId: cleanStr(deviceId || board.mac || parsed.mac_address || '', 48),
     firmwareVersion: cleanStr(parsed.application?.version || '', 40),
@@ -107,22 +112,15 @@ export function extractOtaSystemInfo(parsed, { deviceId = '', ip = '' } = {}) {
     ssid: cleanStr(board.ssid || '', 48),
     ip: cleanStr(board.ip || ip || '', 48),
     battery: normalizeBattery(parsed.battery),
-    resetReason,
-    resetReasonCode,
-    uptimeS,
-    freeHeap,
-    minFreeHeap,
+    ...extractSystemFields(parsed.system, parsed.battery, parsed.minimum_free_heap_size),
   };
 }
 
 export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
   if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
   const net = status.network && typeof status.network === 'object' ? status.network : {};
-  const sys = status.system && typeof status.system === 'object' ? status.system : {};
   const rssi = toFiniteInt(net.rssi, -127, -1);
   const channel = toFiniteInt(net.channel, 1, 200);
-  const resetReasonCode = toFiniteInt(sys.reset_reason_code ?? sys.resetReasonCode, 0, 32);
-  const resetReason = normalizeResetReason(sys.reset_reason ?? sys.resetReason ?? '', resetReasonCode);
   return {
     deviceId: cleanStr(deviceId, 48),
     rssi,
@@ -130,11 +128,7 @@ export function extractMcpDeviceStatus(status, { deviceId = '' } = {}) {
     channel,
     ssid: cleanStr(net.ssid || '', 48),
     battery: normalizeBattery(status.battery),
-    resetReason,
-    resetReasonCode,
-    uptimeS: toFiniteInt(sys.uptime_s ?? sys.uptimeS, 0, 365 * 86400),
-    freeHeap: toFiniteInt(sys.free_heap ?? sys.freeHeap, 0, 64 * 1024 * 1024),
-    minFreeHeap: toFiniteInt(sys.min_free_heap ?? sys.minFreeHeap, 0, 64 * 1024 * 1024),
+    ...extractSystemFields(status.system, status.battery),
   };
 }
 
@@ -192,7 +186,9 @@ function classifyPrimaryHardwareHealth(metrics) {
     if (abnormalDisconnects24h > 0) parts.push(`24h 异常断链 ${abnormalDisconnects24h} 次`);
     if (lastDisconnectInitiator) parts.push(`最近断连归因 ${lastDisconnectInitiator}`);
     parts.push('建议检查供电线/底座接触');
-    return { status: 'warn', code: 'power_reboot_loop', label: '高频电源复位', summary: parts.join(' · ') };
+    return applyAxp2101ResetDiagnosis(
+      { status: 'warn', code: 'power_reboot_loop', label: '高频电源复位', summary: parts.join(' · ') }, metrics,
+    );
   }
 
   const weakRssi = wifiRssi !== null && wifiRssi <= -75;
@@ -240,7 +236,8 @@ function classifyPrimaryHardwareHealth(metrics) {
     if (wifiRssi !== null) parts.push(`Wi-Fi ${wifiRssi} dBm`);
     if (batteryLevel !== null) parts.push(`电量 ${batteryLevel}%${batteryCharging ? ' 充电中' : ''}`);
     if (resetReason) parts.push(`复位 ${resetReason}`);
-    return { status: 'ok', code: 'healthy', label: '硬件与网络健康', summary: parts.join(' · ') || '链路与供电正常' };
+    const diagnosis = { status: 'ok', code: 'healthy', label: '硬件与网络健康', summary: parts.join(' · ') || '链路与供电正常' };
+    return resetReason === 'poweron' ? applyAxp2101ResetDiagnosis(diagnosis, metrics) : diagnosis;
   }
 
   return { status: 'unknown', code: 'unknown', label: '待采集', summary: '等待小机器人上报 OTA 或心跳状态' };
@@ -287,6 +284,7 @@ export function createDeviceHealthStore({
     deviceIp: '',
     battery: null,
     batteryDeviceId: '',
+    pmicResetStatus: {},
     resetReason: '',
     resetReasonCode: null,
     uptimeS: null,
@@ -324,6 +322,8 @@ export function createDeviceHealthStore({
     if (entry.ts - lastPersistedStatus.ts >= STATUS_PERSIST_MIN_INTERVAL_MS) return true;
     if (entry.deviceId !== lastPersistedStatus.deviceId || entry.firmwareVersion !== lastPersistedStatus.firmwareVersion) return true;
     if (entry.resetReason !== lastPersistedStatus.resetReason) return true;
+    if (entry.pmicPowerOnStatus !== lastPersistedStatus.pmicPowerOnStatus
+        || entry.pmicPowerOffStatus !== lastPersistedStatus.pmicPowerOffStatus) return true;
     if (entry.signal !== lastPersistedStatus.signal) return true;
     if (batteryStatusChanged(entry.battery, lastPersistedStatus.battery)) return true;
     if (entry.rssi !== null && lastPersistedStatus.rssi !== null && Math.abs(entry.rssi - lastPersistedStatus.rssi) >= 3) return true;
@@ -336,8 +336,8 @@ export function createDeviceHealthStore({
     if (sample.deviceId) state.deviceId = cleanStr(sample.deviceId, 48);
     const firmwareVersion = cleanStr(sample.firmwareVersion, 40);
     const firmwareChanged = firmwareVersion && state.firmwareDeviceId === state.deviceId && firmwareVersion !== state.firmwareVersion;
-    const priorBattery = state.batteryDeviceId === state.deviceId && !firmwareChanged ? state.battery : null;
-    state.battery = mergeBatterySample(priorBattery, sample.battery);
+    const sameSampleScope = state.batteryDeviceId === state.deviceId && !firmwareChanged;
+    state.battery = mergeBatterySample(sameSampleScope ? state.battery : null, sample.battery);
     state.batteryDeviceId = state.deviceId;
     if (firmwareVersion) {
       state.firmwareVersion = firmwareVersion;
@@ -357,9 +357,13 @@ export function createDeviceHealthStore({
     if (sample.ip) state.deviceIp = cleanStr(sample.ip, 48);
     const rrCode = toFiniteInt(sample.resetReasonCode, 0, 32);
     const rr = normalizeResetReason(sample.resetReason, rrCode);
+    const up = toFiniteInt(sample.uptimeS, 0, 365 * 86400);
+    const bootChanged = (rr && state.resetReason && rr !== state.resetReason)
+      || (up !== null && state.uptimeS !== null && up < state.uptimeS);
+    if (!sameSampleScope || bootChanged) state.pmicResetStatus = {};
+    Object.assign(state.pmicResetStatus, extractAxp2101ResetStatus(sample));
     if (rrCode !== null) state.resetReasonCode = rrCode;
     if (rr) state.resetReason = rr;
-    const up = toFiniteInt(sample.uptimeS, 0, 365 * 86400);
     if (up !== null) state.uptimeS = up;
     const fh = toFiniteInt(sample.freeHeap, 0, 64 * 1024 * 1024);
     if (fh !== null) state.freeHeap = fh;
@@ -457,6 +461,7 @@ export function createDeviceHealthStore({
       signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
       battery: state.battery,
+      ...state.pmicResetStatus,
       resetReason: normalizeResetReason(info.resetReason, info.resetReasonCode),
       resetReasonCode: toFiniteInt(info.resetReasonCode, 0, 32),
       uptimeS: toFiniteInt(info.uptimeS, 0, 365 * 86400),
@@ -484,6 +489,7 @@ export function createDeviceHealthStore({
       signal: deriveWifiSignal(info.rssi, info.signal),
       channel: toFiniteInt(info.channel, 1, 200),
       battery: state.battery,
+      ...state.pmicResetStatus,
       resetReason: normalizeResetReason(info.resetReason, info.resetReasonCode),
       resetReasonCode: toFiniteInt(info.resetReasonCode, 0, 32),
       uptimeS: toFiniteInt(info.uptimeS, 0, 365 * 86400),
@@ -631,6 +637,7 @@ export function createDeviceHealthStore({
     counts24h.powerResetBurst10m = computeMaxBurstInWindow(powerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const recentPowerResetBurst10m = computeMaxBurstInWindow(recentPowerResetBootTs, POWER_REBOOT_BURST_WINDOW_MS);
     const battery = state.batteryDeviceId === state.deviceId ? state.battery : null;
+    const pmicResetStatus = state.batteryDeviceId === state.deviceId ? state.pmicResetStatus : {};
     const lanPingLossPct = pingHistory.length >= 2 && pingHistory.some(Boolean)
       ? Math.round((pingHistory.filter((ok) => !ok).length / pingHistory.length) * 100)
       : null;
@@ -640,6 +647,7 @@ export function createDeviceHealthStore({
       batteryLevel: battery?.level ?? null,
       batteryCharging: battery?.charging ?? null,
       battery,
+      ...pmicResetStatus,
       resetReason: state.resetReason,
       resetReasonCode: state.resetReasonCode,
       minFreeHeap: state.minFreeHeap,
@@ -688,6 +696,7 @@ export function createDeviceHealthStore({
       batteryCharging: battery?.charging ?? null,
       batteryDischarging: battery?.discharging ?? null,
       battery: battery ? { ...battery } : null,
+      ...pmicResetStatus,
       resetReason: state.resetReason,
       resetReasonCode: state.resetReasonCode,
       uptimeS: state.uptimeS,

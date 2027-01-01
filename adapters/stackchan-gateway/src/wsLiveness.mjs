@@ -21,6 +21,7 @@ export function logDeviceClose(device, ev, logger) {
   const { conn, id } = device;
   const code = ev?.code ?? null;
   const reason = ev?.reason || '';
+  const protocolDiag = ev?.protocolDiag;
   const initiator = String(ev?.initiator || conn.closeInitiator || '').trim();
   const errorCode = String(ev?.errorCode || conn.socketErrorCode || '').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 48);
   const line = `[stackchan-gateway] ws close connId=${cleanWsLogField(conn.id, 32)}`
@@ -31,12 +32,15 @@ export function logDeviceClose(device, ev, logger) {
     + ` durationMs=${formatAgeMs(ev?.durationMs)}`
     + ` lastRxAgeMs=${formatAgeMs(ev?.lastRxAgeMs)}`
     + ` lastPongAgeMs=${formatAgeMs(ev?.lastPongAgeMs)}`
-    + (ev.probeAttempts === undefined ? '' : ` probeAttempts=${ev.probeAttempts} probeTimeoutMs=${ev.probeTimeoutMs}`)
+    + (ev?.probeAttempts === undefined ? '' : ` probeAttempts=${ev.probeAttempts} probeTimeoutMs=${ev.probeTimeoutMs}`)
     + ` errorCode=${errorCode || '-'}`
-    + (device.activeTurnAbort ? ' turn=device_disconnected' : '');
-  if (code === 1006 || ['local_ping_timeout', 'tcp_error', 'remote_eof'].includes(initiator)) logger.warn?.(line);
+    + (device.activeTurnAbort ? ' turn=device_disconnected' : '')
+    + (protocolDiag
+      ? ` diag=hex=${protocolDiag.frameHex} op=${protocolDiag.opcode} fin=${Number(protocolDiag.fin)} mask=${Number(protocolDiag.masked)} len=${protocolDiag.payloadLenByte} buf=${protocolDiag.bufferedBytes}`
+      : '');
+  if (code === 1002 || protocolDiag || code === 1006 || ['local_ping_timeout', 'tcp_error', 'remote_eof'].includes(initiator)) logger.warn?.(line);
   else logger.info?.(line);
-  return { code, reason, initiator: initiator === 'unknown' ? '' : initiator, errorCode };
+  return { code, reason, initiator: initiator === 'unknown' ? '' : initiator, errorCode, ...(protocolDiag ? { protocolDiag } : {}) };
 }
 
 function boundedInteger(value, fallback, min, max) {

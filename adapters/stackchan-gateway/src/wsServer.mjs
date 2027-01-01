@@ -248,7 +248,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
     notifyLivenessWaiters(true);
   };
 
-  const finalizeClose = (code, reason, { initiator = 'local_close', errorCode = '', probeAttempts, probeTimeoutMs } = {}) => {
+  const finalizeClose = (code, reason, { initiator = 'local_close', errorCode = '', probeAttempts, probeTimeoutMs, protocolDiag } = {}) => {
     if (closed) {
       return;
     }
@@ -274,6 +274,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       lastPongAgeMs,
       errorCode: resolvedErrorCode,
       ...(probeAttempts !== undefined ? { probeAttempts, probeTimeoutMs } : {}),
+      ...(protocolDiag ? { protocolDiag } : {}),
     });
   };
 
@@ -362,7 +363,28 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         socket.end();
       } catch { /* ignore */ }
     }
-    finalizeClose(code, reason, { initiator, probeAttempts: opts?.probeAttempts, probeTimeoutMs: opts?.probeTimeoutMs });
+    finalizeClose(code, reason, {
+      initiator, probeAttempts: opts?.probeAttempts, probeTimeoutMs: opts?.probeTimeoutMs, protocolDiag: opts?.protocolDiag,
+    });
+  };
+
+  const closeProtocolError = (reason, frame = buffer) => {
+    const b0 = frame[0];
+    const b1 = frame[1];
+    const masked = (b1 & 0x80) !== 0;
+    const payloadLenByte = b1 & 0x7f;
+    const extendedLenBytes = payloadLenByte === 126 ? 2 : payloadLenByte === 127 ? 8 : 0;
+    const headerBytes = 2 + extendedLenBytes + (masked ? 4 : 0);
+    conn.close(1002, reason, {
+      protocolDiag: {
+        frameHex: frame.subarray(0, Math.min(frame.length, headerBytes, 6)).toString('hex'),
+        opcode: b0 & 0x0f,
+        fin: (b0 & 0x80) !== 0,
+        masked,
+        payloadLenByte,
+        bufferedBytes: frame.length,
+      },
+    });
   };
 
   const processBuffer = () => {
@@ -376,7 +398,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       let offset = 2;
 
       if (!masked) {
-        conn.close(1002, 'Client frames must be masked');
+        closeProtocolError('Client frames must be masked');
         return;
       }
 
@@ -396,7 +418,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       }
 
       if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
-        conn.close(1002, 'Invalid control frame');
+        closeProtocolError('Invalid control frame');
         return;
       }
       if (payloadLen > maxPayloadBytes) {
@@ -407,9 +429,10 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
       const frameLen = offset + 4 + payloadLen;
       if (buffer.length < frameLen) return;
 
-      const maskKey = buffer.subarray(offset, offset + 4);
-      const rawPayload = buffer.subarray(offset + 4, frameLen);
-      buffer = buffer.subarray(frameLen);
+      const frameStart = buffer;
+      const maskKey = frameStart.subarray(offset, offset + 4);
+      const rawPayload = frameStart.subarray(offset + 4, frameLen);
+      buffer = frameStart.subarray(frameLen);
 
       const payload = Buffer.allocUnsafe(payloadLen);
       for (let i = 0; i < payloadLen; i += 1) {
@@ -442,7 +465,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
 
       if (opcode === OP.TEXT || opcode === OP.BINARY) {
         if (fragOpcode !== null) {
-          conn.close(1002, 'Unexpected new data frame during fragmentation');
+          closeProtocolError('Unexpected new data frame during fragmentation', frameStart);
           return;
         }
         markAlive();
@@ -458,7 +481,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
 
       if (opcode === OP.CONT) {
         if (fragOpcode === null) {
-          conn.close(1002, 'Unexpected continuation frame');
+          closeProtocolError('Unexpected continuation frame', frameStart);
           return;
         }
         fragBytes += payload.length;
@@ -482,7 +505,7 @@ function attachConnection({ wss, req, url, auth, socket, maxPayloadBytes }) {
         continue;
       }
 
-      conn.close(1002, 'Unsupported opcode');
+      closeProtocolError('Unsupported opcode', frameStart);
       return;
     }
   };

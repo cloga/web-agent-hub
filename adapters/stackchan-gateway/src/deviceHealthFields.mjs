@@ -7,6 +7,46 @@ export function toFiniteInt(value, min, max) {
   return r;
 }
 
+const AXP2101_POWER_ON_CAUSES = ['poweron_key', 'irq_pin', 'vbus_insert', 'bat_charge', 'bat_insert', 'en_mode'];
+const AXP2101_POWER_OFF_CAUSES = [
+  'poweroff_key_long', 'sw_poweroff', 'vsys_uvlo', 'bat_over_discharge',
+  'dcdc_ovp_uvp', 'die_over_temp', 'en_low', 'vbus_drop_or_reset',
+];
+
+function parsePmicByte(raw) {
+  const value = typeof raw === 'string' && /^0x[0-9a-f]+$/i.test(raw.trim()) ? Number(raw) : raw;
+  return Number.isInteger(value) && value >= 0 && value <= 255 ? value : null;
+}
+
+export function extractAxp2101ResetStatus(system, battery) {
+  const pmicPowerOnStatus = parsePmicByte(system?.pmic_pwron_status ?? system?.pmicPowerOnStatus)
+    ?? parsePmicByte(battery?.pmic_pwron_status ?? battery?.pmicPowerOnStatus);
+  const pmicPowerOffStatus = parsePmicByte(system?.pmic_pwroff_status ?? system?.pmicPowerOffStatus)
+    ?? parsePmicByte(battery?.pmic_pwroff_status ?? battery?.pmicPowerOffStatus);
+  return {
+    ...(pmicPowerOnStatus !== null ? { pmicPowerOnStatus } : {}),
+    ...(pmicPowerOffStatus !== null ? { pmicPowerOffStatus } : {}),
+  };
+}
+
+export function decodeAxp2101ResetCauses({ powerOnStatus, powerOffStatus } = {}) {
+  const on = parsePmicByte(powerOnStatus);
+  const off = parsePmicByte(powerOffStatus);
+  if (on === null && off === null) return null;
+  return {
+    powerOn: on === null ? null : AXP2101_POWER_ON_CAUSES.filter((_, bit) => on & (1 << bit)),
+    powerOff: off === null ? null : AXP2101_POWER_OFF_CAUSES.filter((_, bit) => off & (1 << bit)),
+  };
+}
+
+export function applyAxp2101ResetDiagnosis(diagnosis, { pmicPowerOnStatus, pmicPowerOffStatus }) {
+  const causes = decodeAxp2101ResetCauses({ powerOnStatus: pmicPowerOnStatus, powerOffStatus: pmicPowerOffStatus });
+  const notes = [];
+  if (causes?.powerOn?.length) notes.push(`AXP2101 上电 ${causes.powerOn.join(', ')}`);
+  if (causes?.powerOff?.length) notes.push(`AXP2101 掉电 ${causes.powerOff.join(', ')}`);
+  return notes.length ? { ...diagnosis, summary: [diagnosis.summary, ...notes].join(' · ') } : diagnosis;
+}
+
 export function normalizeBattery(battery) {
   if (!battery || typeof battery !== 'object' || Array.isArray(battery)) return null;
   const vbusGood = battery.vbus_good ?? battery.vbusGood;
