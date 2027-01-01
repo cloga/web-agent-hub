@@ -101,6 +101,50 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
   }
 });
 
+test('camera pushes bind target-specific limits, permitted heartbeat metadata and honest playback evidence', async (t) => {
+  const check = (payload) => sanitizeCommandPayload('screen_push', payload);
+  const tv = { kind: 'camera', target: 'tv', cameraDeviceId: 'rover', streamFormat: 'mpegts' };
+  assert.deepEqual(check(tv).payload, { ...tv, durationSec: 300 });
+  assert.equal(check({ kind: 'camera', target: 'stage', durationSec: 1800 }).ok, true);
+  assert.equal(check({ kind: 'camera', target: 'stackchan', refreshSec: 3 }).payload.durationSec, 15);
+  for (const patch of [{ target: undefined }, { url }, { durationSec: 14 }, { durationSec: 1801 }, { refreshSec: 3 },
+    { streamFormat: 'dash' }, { target: 'stage' }, { cameraDeviceId: url }, { cameraSources: [] }]) {
+    assert.equal(check({ ...tv, ...patch }).ok, false);
+  }
+  for (const refreshSec of [2, 3.5, 16, '4']) assert.equal(check({ kind: 'camera', target: 'stackchan', refreshSec }).ok, false);
+  const { store, deviceId, heartbeat, headers } = await fixture(t, 'screen_push');
+  const beat = (privacyMode) => recordDeviceHeartbeat(store, { hostId: 'other', body: {
+    kind: 'camera', deviceId: 'lens', health: { privacyMode, streaming: true, streamPort: 1234, url },
+  } });
+  await beat(false);
+  await recordDeviceHeartbeat(store, { hostId: 'other', body: { kind: 'camera', deviceId: 'excluded' } });
+  const { command } = await dispatchDeviceCommand(store, { deviceId, action: 'screen_push', payload: tv,
+    accessibleRelayIds: new Set([deviceId, 'lens']) });
+  await beat(true);
+  const [pending] = (await heartbeat()).commands;
+  assert.equal(pending.cameraSources.length, 1);
+  assert.equal(pending.cameraSources[0].deviceId, 'lens');
+  assert.equal(pending.cameraSources[0].privacyMode, true);
+  assert.doesNotMatch(JSON.stringify(pending), /https:|excluded|streamPort/);
+  const { commandId } = command;
+  const read = async (fields) => {
+    await heartbeat([{ commandId, action: 'screen_push', target: 'tv', route: 'dlna', url, ...fields }]);
+    return (await handleGetDeviceCommandResult({ headers: headers('compute', 'a'),
+      params: { deviceId, commandId }, query: { sessionId: 'a' } })).jsonBody.result;
+  };
+  const evidence = { ok: true, code: 'OK', durationSec: 1800, displayed: true, cleared: false,
+    mode: 'live_mpegts', cameraDeviceId: 'lens', playerState: 'idle', playbackVerified: false };
+  const result = await read(evidence);
+  assert.equal(result.mode, evidence.mode);
+  assert.equal(result.playbackVerified, false);
+  assert.equal(result.cameraDeviceId, 'lens');
+  assert.equal(result.url, undefined);
+  assert.notEqual((await read({ ...evidence, playbackVerified: true })).playbackVerified, true);
+  assert.equal((await read({ ...evidence, mode: 'live_mjpeg' })).ok, false);
+  const ambiguous = await read({ ok: false, code: 'CAMERA_AMBIGUOUS', candidates: ['lens', url, 'other'] });
+  assert.deepEqual(ambiguous.candidates, ['lens', 'other']);
+});
+
 test('webpage sanitizer allows only an explicit public preview and protects shared TV before dispatch', async (t) => {
   const page = { kind: 'webpage', url: 'https://public.example/report', title: 'Report' };
   const check = (payload) => sanitizeCommandPayload('screen_push', payload);

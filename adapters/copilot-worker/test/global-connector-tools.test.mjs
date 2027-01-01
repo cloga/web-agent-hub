@@ -63,6 +63,19 @@ test('readonly screen_push requires an advertised command, an explicit target an
   assert.match(result.hint, /原始公网链接.*口头简短确认/);
   assert.doesNotMatch(JSON.stringify(result), /https:/);
   assert.deepEqual(posts.at(-1).payload, page);
+  const camera = { kind: 'camera', target: 'tv', cameraDeviceId: 'rover' };
+  assert.ok(tool.parameters.properties.kind.enum.includes('camera'));
+  assert.equal((await tool.execute({ ...camera, refreshSec: 4 })).code, 'SCREEN_INVALID_PARAMS');
+  assert.equal((await tool.execute({ ...camera, durationSec: 14 })).code, 'SCREEN_INVALID_PARAMS');
+  Object.assign(receipt, { durationSec: 300, mode: 'live_hls', cameraDeviceId: 'lens', playbackVerified: false, playerState: 'idle' });
+  const cast = await tool.execute(camera);
+  assert.equal(cast.playbackVerified, false);
+  assert.equal(cast.cameraDeviceId, 'lens');
+  assert.match(cast.hint, /未验证/);
+  assert.deepEqual(posts.at(-1).payload, camera);
+  assert.equal((await tool.execute({ ...camera, streamFormat: 'mpegts' })).code, 'SCREEN_UNCONFIRMED');
+  receipt = { ok: false, code: 'CAMERA_AMBIGUOUS', candidates: ['lens', 'other'] };
+  assert.deepEqual((await tool.execute(camera)).candidates, receipt.candidates);
 });
 
 test('screen tool checks the gateway and waits for positive firmware evidence, not merely dispatch', async () => {

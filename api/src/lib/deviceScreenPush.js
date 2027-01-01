@@ -7,6 +7,7 @@ const routes = new Map([['stackchan', 'rgb565'], ['tv', 'dlna'], ['stage', 'stag
 const failures = new Set([
   'SCREEN_INVALID_PARAMS', 'SCREEN_UNCONFIRMED', 'IMAGE_FONT_UNAVAILABLE', 'STAGE_OFFLINE', 'STAGE_FAILED',
   'TV_OFFLINE', 'TV_DLNA_UNAVAILABLE', 'TV_CAST_FAILED', 'TV_STOP_FAILED',
+  'CAMERA_NOT_FOUND', 'CAMERA_AMBIGUOUS', 'CAMERA_OFFLINE', 'CAMERA_PRIVACY_BLOCKED', 'CAMERA_STREAM_UNAVAILABLE', 'TV_STREAM_FAILED',
   'SCREEN_SHARED_PRIVACY_BLOCKED', 'WEBPAGE_BLOCKED_ADDRESS', 'WEBPAGE_INVALID_URL', 'WEBPAGE_TOO_LARGE',
   'WEBPAGE_INVALID_TYPE', 'WEBPAGE_INVALID_DATA', 'WEBPAGE_TIMEOUT', 'WEBPAGE_FETCH_FAILED', 'WEBPAGE_TOO_MANY_REDIRECTS',
 ]);
@@ -14,8 +15,44 @@ const invalid = { ok: false, code: 'SCREEN_INVALID_PARAMS', error: 'Invalid scre
 const blocked = { ok: false, code: 'SCREEN_SHARED_PRIVACY_BLOCKED', error: 'SCREEN_SHARED_PRIVACY_BLOCKED' };
 const limits = { title: 120, subtitle: 160, footer: 160, markdown: 4096, body: 4096 };
 
-function validDuration(target, seconds) {
-  return Number.isInteger(seconds) && (target === 'stackchan' ? seconds >= 3 && seconds <= 120 : seconds >= 5 && seconds <= 600);
+const modes = { stackchan: ['snapshot', 'snapshot_refresh'], stage: ['snapshot', 'live_mjpeg'], tv: ['snapshot', 'live_hls', 'live_mpegts'] };
+const cameraId = (id) => typeof id === 'string' && /^[\w.-]{1,80}$/.test(id) && !isIP(id);
+
+function validDuration(target, seconds, camera = false) {
+  if (!Number.isInteger(seconds)) return false;
+  if (target === 'stackchan') return seconds >= 3 && seconds <= 120;
+  return seconds >= (camera && target === 'tv' ? 15 : 5) && seconds <= (camera ? 1800 : 600);
+}
+
+// Only the gateway has endpoint and credential mappings. Carry the caller's permitted
+// IDs in the queue, then project current camera state at delivery, not dispatch.
+function cameraMetadata(body, kind, sanitizeId) {
+  if (!['camera', 'mobile_robot', 'stackchan'].includes(kind)) return {};
+  const health = body.health || {};
+  const mountedCameraId = sanitizeId(body.mountedCameraId || body.cameraDeviceId || health.mountedCameraId || health.cameraDeviceId);
+  return { camera: {
+    privacyMode: body.privacyMode === true || health.privacyMode === true,
+    ...(typeof health.streaming === 'boolean' && { streaming: health.streaming }),
+    ...(kind === 'mobile_robot' && mountedCameraId && { mountedCameraId }),
+  } };
+}
+
+function scopeCameraCommand(command, devices, allowed) {
+  if (command.action !== 'screen_push' || command.payload.kind !== 'camera') return command;
+  return { ...command, cameraScope: Object.values(devices)
+    .filter(d => ['camera', 'mobile_robot'].includes(d.kind) && allowed?.has(d.deviceId))
+    .map(({ deviceId, hostId }) => ({ deviceId, hostId })) };
+}
+
+function deliverCameraCommand(command, devices, gateway, cutoff) {
+  if (!command.cameraScope) return command;
+  const { cameraScope, ...rest } = command;
+  const cameraSources = cameraScope.flatMap(({ deviceId, hostId }) => {
+    const row = devices[deviceId];
+    if (!row || row.hostId !== hostId || !['camera', 'mobile_robot'].includes(row.kind)) return [];
+    return [{ deviceId, kind: row.kind, displayName: row.displayName, online: Date.parse(row.lastSeenAt) >= cutoff, ...row.camera }];
+  });
+  return { ...rest, cameraSources, cameraPrivacy: gateway.camera?.privacyMode === true };
 }
 
 function validText(value, max) {
@@ -48,9 +85,9 @@ function sensitive(value) {
 
 function screenPushPayload(input) {
   const { target, kind = input.clear === true ? 'clear' : undefined, clear, durationSec, playerEntityId, ...content } = input;
-  if (!routes.has(target) || !['image', 'card', 'webpage', 'clear'].includes(kind)
+  if (!routes.has(target) || !['image', 'card', 'webpage', 'camera', 'clear'].includes(kind)
     || (clear !== undefined && clear !== (kind === 'clear'))
-    || (durationSec !== undefined && !validDuration(target, durationSec))) return invalid;
+    || (durationSec !== undefined && !validDuration(target, durationSec, kind === 'camera'))) return invalid;
   const payload = { target, kind };
   if (playerEntityId !== undefined) {
     if (target !== 'tv' || typeof playerEntityId !== 'string' || playerEntityId.length > 255
@@ -61,7 +98,15 @@ function screenPushPayload(input) {
     if (Object.keys(content).length) return invalid;
     return { ok: true, payload: { ...payload, clear: true } };
   }
-  payload.durationSec = durationSec ?? (target === 'stackchan' ? 15 : 60);
+  payload.durationSec = durationSec ?? (target === 'stackchan' ? 15 : kind === 'camera' ? 300 : 60);
+  if (kind === 'camera') {
+    const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = content;
+    if (Object.keys(extra).length || (id !== undefined && (typeof id !== 'string' || !/^[\p{L}\p{N}_.: -]{1,80}$/u.test(id)
+      || id !== id.trim() || isIP(id) || sensitive(id)))
+      || (refreshSec !== undefined && (target !== 'stackchan' || !Number.isInteger(refreshSec) || refreshSec < 3 || refreshSec > 15))
+      || (streamFormat !== undefined && (target !== 'tv' || !['hls', 'mpegts'].includes(streamFormat)))) return invalid;
+    return { ok: true, payload: { ...payload, ...content } };
+  }
   if (kind === 'image' || kind === 'webpage') {
     const { title, ...source } = content;
     if (kind === 'webpage' && (Object.keys(source).some((key) => key !== 'url')
@@ -89,14 +134,25 @@ function screenPushPayload(input) {
 function screenPushResult(raw) {
   const target = routes.has(raw.target) ? raw.target : '';
   const route = routes.get(target) || '';
-  const displayed = raw.displayed === true && raw.cleared === false && validDuration(target, raw.durationSec);
-  const cleared = raw.cleared === true && raw.displayed === false && raw.durationSec === 0;
-  if (target && route === raw.route && raw.ok === true && raw.code === 'OK' && (displayed || cleared)) {
-    return { ok: true, target, route, displayed, cleared, durationSec: raw.durationSec, code: 'OK' };
+  const camera = raw.mode !== undefined;
+  const submitted = (camera && target === 'tv' ? typeof raw.displayed === 'boolean' : raw.displayed === true)
+    && raw.cleared === false && validDuration(target, raw.durationSec, camera)
+    && (!camera || (modes[target]?.includes(raw.mode) && cameraId(raw.cameraDeviceId)));
+  const cleared = !camera && raw.cleared === true && raw.displayed === false && raw.durationSec === 0;
+  if (target && route === raw.route && raw.ok === true && raw.code === 'OK' && (submitted || cleared)) {
+    const result = { ok: true, target, route, displayed: raw.displayed, cleared, durationSec: raw.durationSec, code: 'OK' };
+    if (camera) Object.assign(result, { mode: raw.mode, cameraDeviceId: raw.cameraDeviceId });
+    if (camera && target === 'tv') {
+      result.playerState = ['on', 'off', 'idle', 'paused', 'unavailable', 'playing', 'buffering'].includes(raw.playerState) ? raw.playerState : 'unknown';
+      result.playbackVerified = raw.playbackVerified === true && ['playing', 'buffering'].includes(result.playerState);
+      result.displayed = raw.displayed && result.playbackVerified && result.playerState === 'playing';
+    }
+    return result;
   }
   const known = failures.has(raw.code) || isScreenImageFailure(raw.code);
   const code = raw.ok === false && known ? raw.code : 'SCREEN_UNCONFIRMED';
-  return { ok: false, target, route, displayed: false, cleared: false, durationSec: 0, code, error: code };
+  const candidates = code === 'CAMERA_AMBIGUOUS' && Array.isArray(raw.candidates) ? raw.candidates.filter(cameraId).slice(0, 32) : null;
+  return { ok: false, target, route, displayed: false, cleared: false, durationSec: 0, code, error: code, ...(candidates && { candidates }) };
 }
 
-module.exports = { screenPushPayload, screenPushResult };
+module.exports = { screenPushPayload, screenPushResult, cameraMetadata, scopeCameraCommand, deliverCameraCommand };

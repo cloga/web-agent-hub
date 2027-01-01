@@ -204,7 +204,7 @@ export function coalesceSpokenSentences(sentences, {
 }
 
 const VOICE_TOOL_DISCIPLINE = '已知直接答，不调工具；grep 定向取片段，不通读大文件；独立只读查询同一步并行，常规≤3次，不重复查同一目标。失败不盲目重试，报错或依权限转 Chief 一次。';
-const SCREEN_HINT = '仅按明确展示请求静默调用 screen_push：图片 image、卡片 card、网页摘要 webpage；机器人小屏 target=stackchan，浏览器副屏 target=stage，仅明确要求共享电视时 target=tv。目标不明先确认，不改投，不展示隐私。清屏或撤下用原目标和 clear=true。网页聊天保留原始公网链接，口头仅简报结果。';
+const SCREEN_HINT = '静默 screen_push：image、card、webpage（保留原始公网链接），摄像头/小车第一视角 kind="camera"：小屏快照/刷新 target=stackchan，副屏实时 target=stage，仅明确要求共享电视才 target=tv。屏或源不明先确认，不改投、不泄密；停播清屏原目标 clear=true。';
 
 export const VOICE_TURN_PROMPT_PREFIX =
   '[StackChan 语音对话] 保持正常思考深度，用自然口语直接给结论（优先 1~3 句，避免长列表、表格和 Markdown）；静默执行工具，不输出中间进度或英文过程说明，只说最终口语结论；长内容简述要点并提示在网页端查看。'
@@ -307,7 +307,7 @@ export function buildVoiceTurnPrompt(
     contextTags.push(`音量：${peakRmsDb} dBFS`);
   }
   const contextLine = contextTags.length > 0 ? `（${contextTags.join('，')}）` : '';
-  const screenHint = /屏|电视|网页|图片|卡片|展示|投放|撤下|收起|显示|screen|display|webpage|stage|\btv\b/i.test(isMultiSpeaker ? cleanFormatted : clean) ? SCREEN_HINT : '';
+  const screenHint = /屏|电视|网页|图片|卡片|展示|投放|撤下|收起|显示|摄像头|第一视角|停播|screen|display|webpage|camera|stage|\btv\b/i.test(isMultiSpeaker ? cleanFormatted : clean) ? SCREEN_HINT : '';
   const prefix = [basePrefix, frontDeskHint, ambientHint, screenHint, cleanCapabilityHint, cleanPresetHint, contextLine].filter(Boolean).join('\n');
   const voiceprintHint = describeVoiceprintTurn(speakerMatch);
   if (voiceprintHint) {

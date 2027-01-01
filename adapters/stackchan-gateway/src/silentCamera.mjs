@@ -67,7 +67,7 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
     return deviceCount;
   }
 
-  function acquire(device, { quality = 45 } = {}) {
+  function acquire(device, { quality = 45, continuous = false } = {}) {
     const reason = check(device);
     if (reason) return { ok: false, reason };
     if (!streams.has(device) && !dispatch(device, true, { intervalMs: 300, quality, maxDurationSec: 10 })) {
@@ -75,6 +75,10 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
     }
     const stream = streamFor(device);
     const lease = new AbortController();
+    const renewal = continuous && setInterval(() => {
+      if (!stream.stage && !dispatch(device, true, { intervalMs: 300, quality, maxDurationSec: 10 })) lease.abort();
+    }, 7000);
+    renewal?.unref?.();
     stream.captures += 1;
     let released = false;
     return {
@@ -92,6 +96,7 @@ export function createSilentCamera({ devices, visionBuffer, hardwareCtrl, logger
       release() {
         if (released) return;
         released = true;
+        clearInterval(renewal);
         lease.abort();
         stream.captures -= 1;
         stopIfUnused(device, stream);

@@ -193,6 +193,7 @@ export function createStackChanGateway(options = {}) {
     setLastHardwareSeenAt: (ts) => { lastHardwareSeenAt = ts; },
     audioRuntime, pendingTurnRecovery,
     onCapturePhoto: (args) => capturePhoto(args),
+    onScreenInterrupt: (id, clear) => screens.interrupt(id, clear),
     onListenStop: (device, msg) => handleListenStop(device, msg),
     isDraining: () => draining,
     logger,
@@ -224,6 +225,7 @@ export function createStackChanGateway(options = {}) {
 
   async function capturePhoto(args = {}) {
     const { seconds = 15, question = '', prompt = '', sessionId = '', uploadToHub = false, deviceId = '', signal } = args;
+    await screens.interrupt(deviceId);
     const { maxFrames, sourceMode } = normalizePhotoSamplingOptions(args);
     const timeoutMs = Math.max(200, Math.min(12_000, Number(args.timeoutMs) || 12_000));
     let frames = [], triggeredDeviceCapture = false;
@@ -311,6 +313,8 @@ export function createStackChanGateway(options = {}) {
   });
 
   function getStatus() {
+    const stageStatus = stage.getState();
+    if (/^\/stage\/(?:camera-feed|media)\/[a-f0-9]{48}\./.test(stageStatus.url)) stageStatus.url = '';
     const localDevices = Array.from(devices.values()).map((d) => ({
       deviceId: d.id, mode: d.mode, pipelineMode: getDevicePipelineMode(d), pipelineModeOverride: d.pipelineModeOverride || null,
       listening: d.listening, protocolVersion: d.protocolVersion ?? null, usesStackChanFrames: d.usesStackChanFrames ?? null,
@@ -340,7 +344,7 @@ export function createStackChanGateway(options = {}) {
       telemetry: { ...telemetry, lastTurn: telemetry.lastTurn ? { ...telemetry.lastTurn } : null },
       asrTelemetry: asrTelemetry.getSummary(), e2eTelemetry: e2eTelemetry.getSummary(), hardwareHealth: getHardwareHealthSnapshot(),
       cloudConnectivity: networkAlert.getState(),
-      werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stage.getState(), cameraStream: cameraStream.getState(),
+      werewolf: werewolf.getState(), homework: homework.getState(), music: musicOutput.getStatus(), stage: stageStatus, cameraStream: cameraStream.getState(),
       doa: doaTelemetry.getHealthSnapshot({ devices, speakerGaze }),
       visionWatch: visionWatch.getState(),
       smartHome: homeAssistant.getStatus(),
@@ -421,6 +425,7 @@ export function createStackChanGateway(options = {}) {
     fetchAttachment: hubClient.fetchScreenAttachment,
   });
   async function showImage({ __drainForwarded, ...payload } = {}) {
+    await screens.interrupt(payload.deviceId, false);
     if (!__drainForwarded && !selectTargetDevices(payload.deviceId).length) {
       try {
         const result = await forwardDeviceControl('/control/show-image', payload.deviceId, payload);
@@ -435,6 +440,8 @@ export function createStackChanGateway(options = {}) {
 
   const screens = createScreenTargets({
     screenImage, showImage, stage: stageFacade, homeAssistant, lanUrl, externalPort, forwardDeviceControl,
+    devices, selectTargetDevices, visionBuffer, cameraStream, silentCamera, cameraSources: options.cameraSources,
+    spawnImpl: options.tvCameraSpawn, verifyDelayMs: options.tvCameraVerifyDelayMs,
     fetchAttachment: hubClient.fetchScreenAttachment, logger,
   });
   const handleHttpRequest = createGatewayHttpHandler({
@@ -511,7 +518,7 @@ export function createStackChanGateway(options = {}) {
     wss.close({ reason: closeReason });
     pendingTurnRecovery.close();
     backgroundTurnWatcher.stop();
-    devices.clear(); screenImage.close(); screens.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
+    devices.clear(); screenImage.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });
@@ -529,7 +536,7 @@ export function createStackChanGateway(options = {}) {
         await delay(Math.min(100, remaining));
       }
     }
-    await closeGateway(reason);
+    await Promise.all([screens.close(), closeGateway(reason)]);
     await Promise.all([asrTelemetry.flush?.(), asrAudioCapture.flush()]);
   })());
 

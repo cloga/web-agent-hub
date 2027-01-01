@@ -4,8 +4,9 @@ import { cardBody, renderCard, renderWebpage, validCard } from './screenRenderer
 import { checkSharedText, loadWebpage } from './screenWebpage.mjs';
 import { createTvScreenCast } from './tvScreenCast.mjs';
 import { normalizeTvEntityOverrides } from './tvPlaybackShared.mjs';
+import { createCameraScreenCast } from './cameraScreenCast.mjs';
 
-const kinds = Object.freeze(['image', 'card', 'webpage', 'clear']);
+const kinds = Object.freeze(['image', 'card', 'webpage', 'camera', 'clear']);
 export const SCREEN_TARGETS = Object.freeze({
   stackchan: Object.freeze({ route: 'rgb565', kinds, min: 3, max: 120, defaultSec: 15 }),
   tv: Object.freeze({ route: 'dlna', kinds, min: 5, max: 600, defaultSec: 60 }),
@@ -13,32 +14,55 @@ export const SCREEN_TARGETS = Object.freeze({
 });
 const formats = { mjpeg: 'jpeg', png: 'png', gif: 'gif', webp: 'webp' };
 const failure = (code) => ({ ok: false, code });
+const modes = { stackchan: ['snapshot', 'snapshot_refresh'], stage: ['snapshot', 'live_mjpeg'], tv: ['snapshot', 'live_hls', 'live_mpegts'] };
+
+function limits(target, camera) {
+  const spec = capability(target);
+  if (!spec || !camera || target === 'stackchan') return spec;
+  return { ...spec, min: target === 'tv' ? 15 : 5, max: 1800, defaultSec: 300 };
+}
 
 function capability(target) {
   return typeof target === 'string' && Object.hasOwn(SCREEN_TARGETS, target) ? SCREEN_TARGETS[target] : null;
 }
 
-function validFields(kind, card) {
+function validFields(kind, card, target) {
+  if (kind === 'camera') {
+    const { cameraDeviceId: id, refreshSec, streamFormat, ...extra } = card;
+    return !Object.keys(extra).length
+      && (id === undefined || (typeof id === 'string' && id.trim() === id && /^[\p{L}\p{N}_.: -]{1,80}$/u.test(id)))
+      && (refreshSec === undefined || (target === 'stackchan' && Number.isInteger(refreshSec) && refreshSec >= 3 && refreshSec <= 15))
+      && (streamFormat === undefined || (target === 'tv' && ['hls', 'mpegts'].includes(streamFormat)));
+  }
   if (kind === 'card') return validCard(card);
   const keys = Object.keys(card);
   return !keys.length || (kind === 'webpage' && keys.length === 1 && keys[0] === 'title' && validCard(card));
 }
 
 export function screenReceipt(target, result) {
-  const spec = capability(target);
-  const displayed = result?.displayed === true;
+  const camera = result?.mode !== undefined;
+  const spec = limits(target, camera);
+  const tvCamera = camera && target === 'tv';
+  const verified = tvCamera && result.playbackVerified === true && ['playing', 'buffering'].includes(result.playerState);
+  const displayed = result?.displayed === true && (!tvCamera || (verified && result.playerState === 'playing'));
+  const submitted = tvCamera ? typeof result.displayed === 'boolean' : displayed;
   const cleared = result?.cleared === true;
   const duration = result?.durationSec;
-  const ok = Boolean(spec && result?.ok === true && displayed !== cleared && (!result.code || result.code === 'OK')
+  const ok = Boolean(spec && result?.ok === true && submitted !== cleared && (!result.code || result.code === 'OK')
+    && (!camera || (submitted && modes[target]?.includes(result.mode) && typeof result.cameraDeviceId === 'string' && /^[\w.-]{1,80}$/.test(result.cameraDeviceId)))
     && (cleared || (Number.isInteger(duration) && duration >= spec.min && duration <= spec.max)));
-  const known = typeof result?.code === 'string' && /^(?:(?:TV|IMAGE|STAGE|WEBPAGE)_[A-Z_]{1,48}|SCREEN_INVALID_PARAMS|SCREEN_SHARED_PRIVACY_BLOCKED|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code);
+  const known = typeof result?.code === 'string' && /^(?:(?:TV|IMAGE|STAGE|WEBPAGE|CAMERA)_[A-Z_]{1,48}|SCREEN_INVALID_PARAMS|SCREEN_SHARED_PRIVACY_BLOCKED|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code);
   const code = ok ? 'OK' : known ? result.code : 'SCREEN_UNCONFIRMED';
   return { ok, target: spec ? target : '', route: spec?.route || '', displayed: ok && displayed, cleared: ok && cleared,
-    durationSec: ok && displayed ? duration : 0, code, ...(!ok ? { error: code } : {}) };
+    ...(ok && camera && { mode: result.mode, cameraDeviceId: result.cameraDeviceId }),
+    ...(ok && tvCamera && { playerState: result.playerState, playbackVerified: verified }),
+    ...(code === 'CAMERA_AMBIGUOUS' && Array.isArray(result.candidates) && { candidates: result.candidates.filter(id => typeof id === 'string' && /^[\w.-]{1,80}$/.test(id)) }),
+    durationSec: ok && submitted ? duration : 0, code, ...(!ok ? { error: code } : {}) };
 }
 
 export function createScreenTargets({ screenImage, showImage, stage, forwardDeviceControl, fetchAttachment, ...options }) {
   const tv = createTvScreenCast({ ...options, fetchAttachment });
+  const camera = createCameraScreenCast({ ...options, stage, screenImage, tv });
   let stageBusy = false;
 
   async function publishStage({ kind, url, sessionId, durationSec, ...card }) {
@@ -75,10 +99,10 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
     }
   }
 
-  async function route(payload, forwarded) {
+  async function route(payload, forwarded, context) {
     const { target, kind = payload.clear === true ? 'clear' : undefined, clear = kind === 'clear',
       deviceId, playerEntityId, url, sessionId, durationSec, ...card } = payload;
-    const spec = capability(target);
+    const spec = limits(target, kind === 'camera');
     const invalid = failure('SCREEN_INVALID_PARAMS');
     const seconds = durationSec === undefined ? spec?.defaultSec : durationSec;
     const webpage = kind === 'webpage';
@@ -87,10 +111,16 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
       || !Number.isInteger(seconds) || seconds < spec.min || seconds > spec.max
       || (deviceId !== undefined && (target !== 'stackchan' || typeof deviceId !== 'string' || !deviceId.trim() || deviceId.length > 128))
       || (playerEntityId !== undefined && (target !== 'tv' || !playerEntityId || normalizeTvEntityOverrides({ playerEntityId }).playerEntityId !== playerEntityId))
-      || !validFields(kind, card)
+      || !validFields(kind, card, target)
       || (needsUrl ? typeof url !== 'string' || !url || url.length > 2048 : url !== undefined)
       || (kind !== 'image' && sessionId !== undefined)) return invalid;
     const args = { kind, durationSec: seconds, ...card, ...(needsUrl ? { url, sessionId } : {}) };
+    if (target === 'stackchan' && kind !== 'camera') await camera.interrupt(deviceId, false);
+    if (target === 'stage' && kind !== 'camera') camera.stopStage();
+    if (kind === 'camera') {
+      if (target === 'stage' && stageBusy) return failure('IMAGE_BUSY');
+      return camera.cast({ ...args, target, deviceId, playerEntityId }, context);
+    }
     if (target === 'tv') {
       for (const field of Object.values(card).flat()) checkSharedText(field);
       if (url && (webpage || !url.startsWith('/'))) checkSharedText(publicUrl(url, webpage ? 'WEBPAGE' : 'IMAGE').href);
@@ -106,14 +136,15 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
       ? renderWebpage(await loadWebpage(payload, options.webpage), target) : renderCard(card, target));
   }
 
-  async function push(payload = {}, forwarded = false) {
+  async function push(payload = {}, forwarded = false, context) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return screenReceipt('', failure('SCREEN_INVALID_PARAMS'));
     try {
-      return screenReceipt(payload.target, await route(payload, forwarded));
+      return screenReceipt(payload.target, await route(payload, forwarded, context));
     } catch (err) {
       const fallback = err?.statusCode === 503 ? 'IMAGE_DEVICE_OFFLINE' : 'IMAGE_FETCH_FAILED';
       return screenReceipt(payload.target, failure(/^(?:(?:IMAGE|WEBPAGE)_[A-Z_]+|SCREEN_SHARED_PRIVACY_BLOCKED)$/.test(err?.message) ? err.message : fallback));
     }
   }
-  return { push, serve: tv.serve, close: tv.close, capabilities: SCREEN_TARGETS, isActive: tv.isActive };
+  return { push, serve: tv.serve, serveStage: camera.serveStage, interrupt: camera.interrupt,
+    close: () => Promise.all([tv.close(), camera.close()]), capabilities: SCREEN_TARGETS, isActive: () => tv.isActive() || camera.isActive() };
 }

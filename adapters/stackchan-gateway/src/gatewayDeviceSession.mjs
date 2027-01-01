@@ -69,7 +69,7 @@ export function createGatewayDeviceSession({
   downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
   supportsStackChanFrames, selectTargetDevices, forwardDraining, resolveTargetSession,
   deviceHealth, lanPresence, getLastHardwareSeenAt, setLastHardwareSeenAt, audioRuntime, onCapturePhoto, onListenStop, logger,
-  isDraining = () => false, pendingTurnRecovery,
+  isDraining = () => false, pendingTurnRecovery, onScreenInterrupt,
 } = {}) {
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
@@ -574,6 +574,7 @@ export function createGatewayDeviceSession({
       device.musicListenPending = false;
       const poseRearm = consumePhotoPoseListenRearm(device, mode);
       if (continuous && device.listening && sameMode) return;
+      void onScreenInterrupt?.(device.id);
       physicalInteraction.interrupt(device);
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
       if (device.bargeInProbe || device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
@@ -623,7 +624,7 @@ export function createGatewayDeviceSession({
       device.powerTransitionUntil = 0;
       const isWakeAbort = msg.type === 'listen' || msg.reason === 'wake_word_detected';
       if (audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT && werewolf.isActive()) werewolf.interruptNarration();
-      if (isWakeAbort) { acquireDialogFocus(device); listenMode.enterActive(device.id); }
+      if (isWakeAbort) { void onScreenInterrupt?.(device.id); acquireDialogFocus(device); listenMode.enterActive(device.id); }
       else audioFocus.pauseContent();
       releaseDialogAfterAbort(device, isWakeAbort, releaseDialogFocus);
       abortDeviceTurn(device, { reason: 'device_abort' });
@@ -674,6 +675,7 @@ export function createGatewayDeviceSession({
     if (devices.get(id)?.sleepTransition) { conn.close(1000, 'sleep_in_progress'); return; }
     const replaced = devices.get(id);
     if (replaced) {
+      void onScreenInterrupt?.(id, false);
       clearRiddleMode(replaced);
       cancelPhotoPose(replaced, { clearEmotion: true });
       physicalInteraction.disconnect(replaced);
@@ -757,7 +759,7 @@ export function createGatewayDeviceSession({
         disconnectAudio(device, { closeCode: close.code, closeInitiator: close.initiator, closeReason: close.reason });
         speakerGaze.clearDevice(id); doaTelemetry.clearDevice(id); listenMode.clearDevice(id); ambientGate.clearDevice(id);
         visionBuffer.cancelWaiters?.(id);
-        devices.delete(id);
+        devices.delete(id); void onScreenInterrupt?.(id, false);
         lastStageDeviceId = id;
         lastStageDisconnect = isSleep ? 'offline' : close.code !== 1000 ? 'reconnecting' : '';
         updateStageHardware(snapshot);
