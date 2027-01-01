@@ -23,6 +23,6 @@ related_assets: `adapters/shared/bridge/rover-tools.mjs`, `api/src/lib/deviceCap
 
 No automatic drive retries, keepalive movement, patrol tool, SDK-specific authorization, ROS dependency or firmware changes. A local software timer is not an independently verified MCU failsafe.
 
-Offline gates: `node --test adapters/copilot-worker/test/rover-tools.test.mjs adapters/dsh-plugin/test/rover-tools.test.mjs adapters/copilot-worker/test/l3-approval-hook.test.mjs api/test/device-phone.test.js` and `npm run verify:fast`.
+Offline gates: `node --test adapters/copilot-worker/test/rover-tools.test.mjs adapters/dsh-plugin/test/rover-tools.test.mjs adapters/copilot-worker/test/l3-approval-hook.test.mjs adapters/rover-device/test/rover-device.test.mjs api/test/device-phone.test.js` and `npm run verify:fast`.
 
 Post-deploy `live_e2e` (authorized stationary test rig only, 60 s per runner): compare heartbeat fields, verify voice tool isolation, reject a drive and observe no queued motion, then confirm a stop receipt. Do not move production hardware.
