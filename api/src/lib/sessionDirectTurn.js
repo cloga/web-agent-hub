@@ -19,7 +19,7 @@ const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
 const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
 const { canUsePhoneTools } = require('./devicePhoneAccess');
-const { resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
+const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
 const { buildPromptWithPageContext } = require('./pageContext');
 const { canMemberAccessSession } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
@@ -178,7 +178,8 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       directChatReasoningEffort = directResolved.reasoningEffort;
     }
 
-    const routing = routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options });
+    const routing = DIRECT_CHAT_REASONING_ADAPTERS.has(turnHostAdapter)
+      ? routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options }) : {};
     // The original request and a reclaiming heartbeat can both reach the first transcript write.
     const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
       ...messageIdentity, ...projectSender,
