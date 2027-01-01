@@ -45,11 +45,15 @@ function reconcileOwnerRemoval(desired, existing, reported) {
   return { ...desired, ownerProfileId: '', ownerProfileName: '' };
 }
 
-function confirmedOwnerSettings(record) {
+function confirmedOwnerProfileId(record) {
   const desired = ownerSettings(record.desiredConfig);
-  const reported = record.diagnostics?.voiceprints;
-  return desired.ownerProfileId && desired.ownerProfileId === reported?.ownerProfileId
-    && reported.voiceprintAutoReadonlyHandoff === true ? desired : null;
+  return desired.ownerProfileId && desired.ownerProfileId === record.diagnostics?.voiceprints?.ownerProfileId
+    ? desired.ownerProfileId : '';
+}
+
+function confirmedOwnerSettings(record) {
+  return confirmedOwnerProfileId(record) && record.diagnostics.voiceprints.voiceprintAutoReadonlyHandoff === true
+    ? ownerSettings(record.desiredConfig) : null;
 }
 
 function voiceprintCommandSettings(current, payload, target) {
@@ -84,5 +88,5 @@ function projectOwnerSettings(vp, record) {
 
 module.exports = {
   OWNER_VOICEPRINT_ACTIONS, sanitizeOwnerCommand, ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval,
-  confirmedOwnerSettings, voiceprintCommandSettings, projectOwnerSettings,
+  confirmedOwnerProfileId, confirmedOwnerSettings, voiceprintCommandSettings, projectOwnerSettings,
 };

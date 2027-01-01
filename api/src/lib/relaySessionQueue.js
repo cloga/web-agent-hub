@@ -12,9 +12,10 @@ const {
 } = require('./protocol');
 const { sendToUser } = require('./webPubSub');
 const { canMemberDispatchHost } = require('./auth');
-const { resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
+const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
 const { sanitizeRelayInlineAttachments } = require('./cloudAgentSanitizers');
 const { sanitizeExternalSessionId, sanitizeTurnOptions } = require('./storeShared');
+const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
 
 function sanitizeRelayReplyTo(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -143,7 +144,7 @@ async function handleRelayOnlyQueueCommand({
     turnId = `t_${generatedItemId}`;
     const resolvedModel = resolveSessionModelPreference({ session, host: hostRecord, bodyModel: payload.model });
     const model = typeof resolvedModel.effectiveModel === 'string' ? resolvedModel.effectiveModel.trim().slice(0, 120) : '';
-    const turnOptions = sanitizeTurnOptions(payload);
+    const turnOptions = sanitizeTurnOptions(payload, { dispatch: true });
     const externalSessionId = sanitizeExternalSessionId(payload.externalSessionId || session.dshSessionId || '');
     const rawExecMode = String(payload.executionMode || '').trim().toLowerCase();
     const executionMode = Object.values(EXECUTION_MODES).includes(rawExecMode)
@@ -151,9 +152,10 @@ async function handleRelayOnlyQueueCommand({
       : resolveDefaultExecutionMode(member.role);
     const replyTo = sanitizeRelayReplyTo(payload.replyTo);
     const reasoningEffort = typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort.trim().slice(0, 32) : '';
+    const hostAdapterType = hostRecord?.adapterType || resolvedNodeMap.get(session.hostId)?.adapterType || session.agentType || '';
     const resolvedContextTier = resolveSessionContextTier({
       session,
-      hostAdapterType: hostRecord?.adapterType || resolvedNodeMap.get(session.hostId)?.adapterType || session.agentType || '',
+      hostAdapterType,
       bodyContextTier: payload.contextTier,
     });
     if (!resolvedContextTier.ok) {
@@ -178,6 +180,8 @@ async function handleRelayOnlyQueueCommand({
       ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...routeAdmittedTurn({ body: payload, session, member, host: hostRecord,
+        supported: DIRECT_CHAT_REASONING_ADAPTERS.has(hostAdapterType) }),
       ...(contextTier ? { contextTier } : {}),
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       ...(replyTo ? { replyTo } : {}),

@@ -21,10 +21,9 @@ function parseTimestamp(value) {
   return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : '';
 }
 
-function rejection(e, auth, now) {
+function identityRejection(e, auth, ownerProfileId, now) {
   if (!e.deviceId || e.deviceId !== auth.deviceId || !isStackChanKind(auth.deviceKind)) return 'device_mismatch';
-  if (e.autoReadonlyEnabled !== true || auth.desiredConfig?.voiceprintAutoReadonlyHandoff !== true) return 'disabled';
-  if (e.boundMemberId !== 'owner' || !e.profileId || e.profileId !== auth.desiredConfig.ownerProfileId) return 'not_bound';
+  if (e.boundMemberId !== 'owner' || !e.profileId || e.profileId !== ownerProfileId) return 'not_bound';
   if (e.matched !== true || e.multiSpeaker !== false || e.stickyUsed !== false || e.complete !== true
     || e.hasEarlierAudio !== false || e.reason !== 'matched' || !e.segmentCount) return 'unsafe_audio';
   if (e.score === null || e.effectiveMinScore === null || e.score < Math.max(0.68, e.effectiveMinScore)) return 'low_score';
@@ -35,6 +34,18 @@ function rejection(e, auth, now) {
   }
   if (!e.verifiedAt || Math.abs(now - Date.parse(e.verifiedAt)) > MAX_AGE_MS) return 'stale';
   return '';
+}
+
+function rejection(e, auth, now) {
+  if (e.autoReadonlyEnabled !== true || auth.desiredConfig?.voiceprintAutoReadonlyHandoff !== true) return 'disabled';
+  return identityRejection(e, auth, auth.desiredConfig.ownerProfileId, now);
+}
+
+// Identity is not consent. This transient result never enters the handoff ledger.
+function routingVoiceprint(evidence, auth, now = Date.now()) {
+  if (!evidence || auth?.member?.role !== ROLES.OWNER) return null;
+  return { verifiedOwner: evidence.rejectionReason !== 'invalid_competitor'
+    && !identityRejection(evidence, auth, auth.routingOwnerProfileId, now) };
 }
 
 function sanitizeVoiceprintAttestation(raw, deviceAuth, now = Date.now()) {
@@ -84,4 +95,4 @@ async function readVerifiedOwnerTurn(store, sourceSessionId, sourceTurnId) {
   return verifiedOwnerTurn(session, sourceTurnId, (await store.getDeviceRegistry())?.value?.devices?.[e.deviceId]);
 }
 
-module.exports = { sanitizeVoiceprintAttestation, voiceprintTurnPatch, readVerifiedOwnerTurn, verifiedOwnerTurn };
+module.exports = { sanitizeVoiceprintAttestation, routingVoiceprint, voiceprintTurnPatch, readVerifiedOwnerTurn, verifiedOwnerTurn };

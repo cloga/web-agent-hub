@@ -17,6 +17,7 @@ function hasKeys(value, ...keys) {
 
 function isPreferenceValue(field, value) {
   if (value === null) return true;
+  if (field === 'adaptiveModelEscalation') return value === 'auto' || value === 'off';
   if (!isPlainObject(value)) return false;
   if (field === 'model') {
     if (value.mode === 'automatic') return hasKeys(value, 'mode');
@@ -36,7 +37,7 @@ function parseChatPreferenceEdits(input) {
   if (!isPlainObject(input)) return null;
   const edits = Object.entries(input);
   return edits.length > 0 && edits.every(([field, edit]) =>
-    (field === 'model' || field === 'reasoning' || field === 'contextTier') && hasKeys(edit, 'expectedRevision', 'value')
+    ['model', 'reasoning', 'contextTier', 'adaptiveModelEscalation'].includes(field) && hasKeys(edit, 'expectedRevision', 'value')
     && Number.isSafeInteger(edit.expectedRevision) && edit.expectedRevision >= 0
     && isPreferenceValue(field, edit.value)) ? edits : null;
 }

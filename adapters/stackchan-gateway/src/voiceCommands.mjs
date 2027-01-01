@@ -705,8 +705,9 @@ export async function dispatchTurnWithPhaseFollow({
       }));
     }
     if (signal?.aborted) return null;
-    const { turnId } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
-    return { sessionId: sid, turnId };
+    const { turnId, raw } = await hubClient.sendTurn(sid, { ...turnOpts, attachments });
+    const escalationMeta = raw?.message?.escalationMeta || raw?.escalationMeta;
+    return { sessionId: sid, turnId, ...(escalationMeta ? { escalationMeta } : {}) };
   };
   try {
     return await runOnce(sessionId);

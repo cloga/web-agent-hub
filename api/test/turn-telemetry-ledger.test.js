@@ -205,6 +205,8 @@ for (const [name, createStore] of [
     }, oldTurnMs);
     await store.appendTelemetryTurn({
       traceId: 'tr_1', sessionId: 's1', turnId: 't1', hostId: 'h1', adapterType: 'dsh', finishReason: 'completed',
+      escalationMeta: { triggered: true, mode: 'automatic', fromModel: 'fast', toModel: 'strong', costTier: 'elevated',
+        classifierMs: 0.012, reasons: ['architecture', 'private text'], rawUserUtterance: 'private text' },
       recordedAt: new Date(recentTurnMs).toISOString(),
     }, NOW_MS);
     await store.appendTelemetryTurn({
@@ -217,6 +219,9 @@ for (const [name, createStore] of [
 
     const filteredTurns = await store.listTelemetryTurns({ windowHours: 24, hostId: 'h1', adapterType: 'dsh', sessionId: 's1', now: NOW_MS });
     assert.deepEqual(filteredTurns.map((t) => t.traceId), ['tr_1']);
+    assert.deepEqual(filteredTurns[0].escalationMeta.reasons, ['architecture']);
+    assert.equal(filteredTurns[0].escalationMeta.classifierMs, 0.012);
+    assert.doesNotMatch(JSON.stringify(filteredTurns), /private text|rawUserUtterance/);
 
     const oldEventMs = NOW_MS - EVENT_RETENTION_MS - 60000;
     await store.appendTelemetryEvents([{ eventId: 'ev_old', type: 'turn.stop_clicked', turnId: 't0', recordedAt: new Date(oldEventMs).toISOString() }], oldEventMs);

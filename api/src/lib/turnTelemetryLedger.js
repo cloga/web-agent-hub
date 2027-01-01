@@ -5,6 +5,7 @@ const { redact } = require('./anomalyInbox');
 const { JOURNAL_WARNING_BYTES } = require('./phaseRolloverPolicy');
 const { sanitizeId } = require('./protocol');
 const { safeToolIdentifier } = require('./toolTelemetry');
+const { sanitizeEscalationMeta } = require('./adaptiveModelEscalation');
 
 const TURN_RETENTION_MS = 30 * 86400000;
 const EVENT_RETENTION_MS = 14 * 86400000;
@@ -186,6 +187,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
   const promptConfigHash = SAFE_HASH_RE.test(rawHash) ? rawHash.toLowerCase() : '';
   const subagentCount = nonNegInt(src.subagentCount, 1000) ?? 0;
   const approvalCount = nonNegInt(src.approvalCount, 1000) ?? 0;
+  const escalationMeta = sanitizeEscalationMeta(src.escalationMeta);
 
   return {
     traceId,
@@ -197,6 +199,7 @@ function sanitizeTurnTelemetryRecord(input, now = Date.now()) {
     storageMode: normalizeStorageMode(src.storageMode),
     modelRequested: safeShortString(src.modelRequested, 80),
     modelObserved: safeShortString(src.modelObserved, 80),
+    ...(escalationMeta ? { escalationMeta } : {}),
     reasoningEffort: safeShortString(src.reasoningEffort, 32),
     agentMode: safeShortString(src.agentMode, 32),
     finishReason: normalizeFinishReason(src.finishReason),
@@ -267,6 +270,7 @@ function sanitizeClientTelemetryEvents(events, now = Date.now()) {
 
 function buildTurnRecordFromMessage({
   body = {},
+  escalationMeta = null,
   entry = {},
   message = null,
   session = null,
@@ -317,6 +321,7 @@ function buildTurnRecordFromMessage({
     storageMode: 'cloud',
     modelRequested: body.requestedModel || msg.requestedModel || session?.model || '',
     modelObserved: body.effectiveModel || msg.effectiveModel || '',
+    escalationMeta: escalationMeta || msg.escalationMeta || tel.escalationMeta,
     reasoningEffort: tel.reasoningEffort || reasoningMeta.effectiveEffort || session?.reasoningEffort || '',
     agentMode: tel.agentMode || reasoningMeta.agentMode || session?.agentMode || '',
     finishReason,
@@ -359,11 +364,18 @@ function buildTurnRecordFromMessage({
   }, now);
 }
 
-function recordCloudTurnTelemetry(store, params) {
+async function recordCloudTurnTelemetry(store, params) {
   if (!store || typeof store.appendTelemetryTurn !== 'function') return Promise.resolve(null);
   if (!params?.body?.turnId && !params?.message?.turnId) return Promise.resolve(null);
   try {
-    const rec = buildTurnRecordFromMessage(params);
+    // Replies may arrive on a different instance. Join by exact user row, off the dispatch path.
+    const turnId = params.body?.turnId || params.message?.turnId;
+    const sessionId = params.session?.sessionId;
+    const source = sessionId && /^t_[\w-]+$/.test(turnId) && store.getMessage
+      ? await store.getMessage(sessionId, `m_${turnId}`).catch(() => null) : null;
+    const rec = buildTurnRecordFromMessage({
+      ...params, escalationMeta: source?.role === 'user' && source.turnId === turnId ? source.escalationMeta : null,
+    });
     return Promise.resolve(store.appendTelemetryTurn(rec)).catch(() => null);
   } catch {
     return Promise.resolve(null);
@@ -385,6 +397,32 @@ function average(values) {
 function rate(numerator, denominator) {
   if (!denominator || denominator <= 0) return 0;
   return Math.round((numerator / denominator) * 10000) / 10000;
+}
+
+function summarizeEscalations(turns) {
+  const byMode = {};
+  const switches = {};
+  const base = [];
+  const elevated = [];
+  let total = 0;
+  let triggered = 0;
+  for (const turn of turns) {
+    const meta = sanitizeEscalationMeta(turn?.escalationMeta);
+    if (!meta) continue;
+    total++;
+    byMode[meta.mode] = (byMode[meta.mode] || 0) + 1;
+    if (meta.triggered) {
+      triggered++;
+      if (meta.fromModel !== meta.toModel) {
+        const key = `${meta.fromModel || 'default'} -> ${meta.toModel}`;
+        switches[key] = (switches[key] || 0) + 1;
+      }
+    }
+    const ms = turn.latencyBreakdown?.totalMs;
+    if (Number.isFinite(ms)) (meta.triggered ? elevated : base).push(ms);
+  }
+  return { total, triggered, hitRate: rate(triggered, total), byMode, switches,
+    baseP50Ms: percentile(base, 50), escalatedP50Ms: percentile(elevated, 50) };
 }
 
 function topFailureKindOf(failureKinds) {
@@ -532,6 +570,7 @@ function buildTelemetrySummary(turns = [], events = [], { windowHours = 24, now 
     generatedAt: new Date(now).toISOString(),
     turns: {
       total: totalTurns,
+      escalation: summarizeEscalations(safeTurns),
       byFinishReason,
       completionRate: rate(completedTurns, totalTurns),
       byStorageMode,

@@ -1,5 +1,6 @@
 const { sanitizeId } = require('./protocol');
 const { sanitizeModelId } = require('./modelPolicy');
+const { QUEUED_INPUT } = require('./adaptiveModelEscalation');
 
 const HOST_WORKSPACE_MODES = new Set(['local', 'cloud', 'none']);
 const ADAPTER_TYPE_SLUG_RE = /^[a-z][a-z0-9-]{1,31}$/;
@@ -317,7 +318,7 @@ function sanitizeExternalArtifacts(raw) {
   return out;
 }
 
-function sanitizeTurnOptions(raw) {
+function sanitizeTurnOptions(raw, { dispatch = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const subMode = cleanSingleLineText(raw.subMode, 64);
   const namedAgentId = cleanSingleLineText(raw.namedAgentId, 128);
@@ -334,6 +335,8 @@ function sanitizeTurnOptions(raw) {
     }
   }
   return {
+    // sessionQueue.mutate keeps only admitted features, never a second copy of speech.
+    ...(!dispatch && raw[QUEUED_INPUT] ? { adaptiveInput: raw[QUEUED_INPUT] } : {}),
     ...(subMode ? { subMode } : {}),
     ...(namedAgentId ? { namedAgentId } : {}),
     ...(timeZone ? { timeZone } : {}),

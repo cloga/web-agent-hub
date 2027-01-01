@@ -16,9 +16,10 @@ const {
 } = require('./projectCoordinator');
 const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
+const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
 const { canUsePhoneTools } = require('./devicePhoneAccess');
-const { resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
+const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
 const { buildPromptWithPageContext } = require('./pageContext');
 const { canMemberAccessSession } = require('./auth');
 const { EVENT_TYPES, buildEnvelope, sanitizeId, sessionGroup } = require('./protocol');
@@ -177,12 +178,17 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       directChatReasoningEffort = directResolved.reasoningEffort;
     }
 
+    const routing = !usesRunnerLedger && !options.nativeReplayMessageId
+      ? routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options,
+        supported: DIRECT_CHAT_REASONING_ADAPTERS.has(turnHostAdapter) })
+      : {};
     // The original request and a reclaiming heartbeat can both reach the first transcript write.
     const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
       ...messageIdentity, ...projectSender,
       turnId,
       role: 'user',
       content: prompt,
+      ...(routing.escalationMeta ? { escalationMeta: routing.escalationMeta } : {}),
       attachments,
       ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
       ...(model.explicitModel ? { requestedModel: model.explicitModel } : {}),
@@ -231,7 +237,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         attachments,
         model: model.effectiveModel || undefined,
         ...(model.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
-        ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}), ...sanitizeTurnOptions(body),
+        ...(effectiveCopilotAccount ? { copilotAccount: effectiveCopilotAccount } : {}), ...sanitizeTurnOptions(body, { dispatch: true }),
         executionMode: effectiveExecutionMode,
         deliveryMode,
         ...((body.fleetMode === true || /^\/(?:fleet|team)(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),
@@ -250,6 +256,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
           && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)
           ? { foregroundInteractive: true } : {}),
         ...(!isSuperMasterTurn && directChatReasoningEffort ? { reasoningEffort: directChatReasoningEffort } : {}),
+        ...routing,
         ...(turnContextTier ? { contextTier: turnContextTier } : {}),
         ...(isProjectLeadTurn ? projectLeadRunnerPayload(session, userMessage.messageId) : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),

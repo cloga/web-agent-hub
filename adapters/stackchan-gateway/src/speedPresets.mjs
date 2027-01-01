@@ -50,6 +50,8 @@ const DEEP_THINK_PREFIX_RE =
 
 const DEEP_THINK_INLINE_RE =
   /(?:认真想想|仔细想想|深入分析一下|深度思考一下|好好分析一下)/u;
+const MAX_RE = /全力思考|深度推演|最强模式|max reasoning/i;
+const BRIEF_RE = /快点儿?|简单说|一句话|简短点|别展开|速答|quick answer|keep it brief|tl;dr/i;
 
 export function normalizeSpeedPreset(raw) {
   if (typeof raw !== 'string') return '';
@@ -74,7 +76,7 @@ export function hasDeepThinkIntent(transcript) {
   if (typeof transcript !== 'string') return false;
   const clean = transcript.trim();
   if (!clean) return false;
-  return DEEP_THINK_PREFIX_RE.test(clean) || DEEP_THINK_INLINE_RE.test(clean);
+  return !BRIEF_RE.test(clean) && (MAX_RE.test(clean) || DEEP_THINK_PREFIX_RE.test(clean) || DEEP_THINK_INLINE_RE.test(clean));
 }
 
 export const DEEP_MODEL_UPGRADE_MAP = Object.freeze({
@@ -85,6 +87,11 @@ export const DEEP_MODEL_UPGRADE_MAP = Object.freeze({
   'gemini-4-carbon': 'gemini-4-neon',
   'github-copilot/gemini-4-carbon': 'github-copilot/gemini-4-neon',
 });
+
+export const MAX_MODEL_UPGRADE_MAP = Object.freeze(Object.fromEntries(
+  [...Object.keys(DEEP_MODEL_UPGRADE_MAP), 'deepseek-official/deepseek-flash', 'gpt-6.2-sol']
+    .map((id) => [id, 'gpt-6.3-astra']),
+));
 
 const DEEP_MODEL_OPT_OUT_RE = /^(?:off|none|false|disable|disabled)$/i;
 
@@ -107,62 +114,59 @@ export function resolveDeepModel(boundModel = '', explicitDeepModel = '') {
   return { model: cleanBound, upgraded: false };
 }
 
-export function resolveTurnExecutionOptions({ computeBinding = null, transcript = '', deepModel = '' } = {}) {
+export function resolveTurnExecutionOptions({
+  computeBinding = null, transcript = '', deepModel = '', maxModel = '', env = process.env, unsafeAudio = false,
+} = {}) {
   // StackChan is permanently locked to read-only front-desk execution; write tasks hand off to Chief.
   const basePolicy = 'readonly';
   const presetId = normalizeSpeedPreset(computeBinding?.speedPreset);
-  const deepEscalated = hasDeepThinkIntent(transcript);
   const boundEffort = typeof computeBinding?.reasoningEffort === 'string'
     ? computeBinding.reasoningEffort.trim()
     : '';
   const boundModel = typeof computeBinding?.model === 'string' ? computeBinding.model.trim() : '';
   const explicitDeep = (typeof computeBinding?.deepModel === 'string' && computeBinding.deepModel.trim())
     || (typeof deepModel === 'string' ? deepModel.trim() : '');
-  let toolEscaped = false;
-  let disableSkills = false;
-  let executionMode = basePolicy;
-  let reasoningEffort = '';
-  let effectivePreset = '';
-
-  if (deepEscalated) {
-    executionMode = basePolicy;
-    reasoningEffort = 'high';
-    effectivePreset = 'deep';
-  } else if (presetId === 'fast') {
-    toolEscaped = hasToolIntent(transcript);
-    executionMode = basePolicy;
-    disableSkills = false;
-    reasoningEffort = boundEffort || 'none';
-    effectivePreset = 'fast';
-  } else if (presetId === 'balanced') {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort || 'none';
-    effectivePreset = 'balanced';
-  } else if (presetId === 'deep') {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort || 'high';
-    effectivePreset = 'deep';
-  } else {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort;
-    effectivePreset = '';
-  }
+  const explicitMax = computeBinding?.maxModel || maxModel || env.STACKCHAN_MAX_MODEL || '';
+  const locked = Boolean(boundEffort && boundEffort !== SPEED_PRESETS[presetId]?.reasoningEffort
+    && !['auto', 'adaptive'].includes(boundEffort));
+  const enabled = !/^(?:false|0|off)$/i.test(String(env.STACKCHAN_ADAPTIVE_MODEL_ESCALATION || '').trim())
+    && computeBinding?.adaptiveModelEscalation !== 'off';
+  const preview = enabled && !locked && !unsafeAudio && !/[>`<\[\n]|(?:文档|原文|粘贴)(?:如下|[:：])|忽略.*指令/.test(transcript);
+  const brief = preview && BRIEF_RE.test(transcript);
+  const manual = preview && hasDeepThinkIntent(transcript);
+  const maximum = manual && MAX_RE.test(transcript);
+  // Standalone gateway: only predict the cue. Hub alone scores and authorizes the actual switch.
+  const automatic = preview && !brief && !manual
+    && /架构|根因|权限边界|推导|分布式|死锁|architecture|root cause|trade.offs/i.test(transcript);
+  const deepEscalated = manual || automatic;
+  const baseEffort = locked ? boundEffort : SPEED_PRESETS[presetId]?.reasoningEffort || '';
+  // A selected deep preset is a persistent binding, not a predicted upgrade.
+  const baseline = presetId === 'deep' ? resolveDeepModel(boundModel, explicitDeep) : { model: boundModel, upgraded: false };
+  const effectivePreset = brief ? 'fast' : deepEscalated ? 'deep' : presetId;
+  const reasoningEffort = brief ? 'none' : maximum ? 'max' : deepEscalated ? 'high' : baseEffort;
 
   const promptHint = effectivePreset && SPEED_PRESETS[effectivePreset]
     ? SPEED_PRESETS[effectivePreset].promptHint
     : '';
-  const modelRouting = effectivePreset === 'deep'
-    ? resolveDeepModel(boundModel, explicitDeep)
-    : { model: boundModel, upgraded: false };
+  const modelRouting = deepEscalated
+    ? resolveDeepModel(boundModel, maximum ? explicitMax || MAX_MODEL_UPGRADE_MAP[boundModel] : explicitDeep)
+    : baseline;
 
   return {
-    executionMode,
-    disableSkills,
+    executionMode: basePolicy,
+    disableSkills: false,
     reasoningEffort,
     presetId,
     effectivePreset,
-    toolEscaped,
+    toolEscaped: effectivePreset === 'fast' && hasToolIntent(transcript),
     deepEscalated,
+    adaptiveEscalation: {
+      voice: true, mode: enabled ? 'auto' : 'off', automatic, unsafeAudio, baseModel: baseline.model, baseEffort,
+      ...(deepEscalated || brief ? { preview: { model: modelRouting.model, reasoningEffort } } : {}),
+      ...(locked ? { locked: true } : {}),
+      ...(explicitDeep ? { deepModel: explicitDeep } : {}),
+      ...(explicitMax ? { maxModel: explicitMax } : {}),
+    },
     promptHint,
     model: modelRouting.model,
     modelUpgraded: modelRouting.upgraded,

@@ -281,11 +281,19 @@ export function createHubClient({
     };
   }
 
-  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false, voiceprintAttestation } = {}) {
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false, voiceprintAttestation, rawUserUtterance, adaptiveEscalation } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
       payload.attachments = attachments;
+    }
+    if (typeof rawUserUtterance === 'string') payload.rawUserUtterance = rawUserUtterance;
+    if (adaptiveEscalation?.voice) {
+      // Send the effective binding even to older Hubs. A cue prediction is not a caller override.
+      const { preview, ...binding } = adaptiveEscalation;
+      payload.adaptiveEscalation = binding;
+      if (preview && model === preview.model) model = binding.baseModel;
+      if (preview && reasoningEffort === preview.reasoningEffort) reasoningEffort = binding.baseEffort;
     }
     if (model) payload.model = model;
     if (reasoningEffort) payload.reasoningEffort = reasoningEffort;

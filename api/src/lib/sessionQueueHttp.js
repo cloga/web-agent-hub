@@ -1,12 +1,13 @@
 'use strict';
 
 const { QueueError } = require('./sessionQueueState');
+const { prepareAdaptiveTurn } = require('./adaptiveModelEscalation');
 
 async function readQueueBody(request, optional = false) {
   try {
     const body = await request.json();
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid object');
-    return body;
+    return request.method === 'POST' ? prepareAdaptiveTurn(body) : body;
   } catch { if (optional && !request.body) return {}; throw new QueueError(400, 'Invalid JSON body.'); }
 }
 

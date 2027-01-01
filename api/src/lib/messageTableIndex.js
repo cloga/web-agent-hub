@@ -1,6 +1,7 @@
 'use strict';
 
 const { getRow, ordinal, readRange, writeConflict } = require('./tablePagination');
+const { sanitizeEscalationMeta } = require('./adaptiveModelEscalation');
 
 const STATE = '!m1';
 const FORWARD = '!m1f';
@@ -29,7 +30,9 @@ function queuedMessageCreatedAt(createdAt, precedingCreatedAt) {
 }
 
 function queuedMessageFields(message) {
+  const escalationMeta = message.role === 'user' && sanitizeEscalationMeta(message.escalationMeta);
   return {
+    ...(escalationMeta ? { escalationMeta } : {}),
     ...(message.enqueuedAt ? { enqueuedAt: message.enqueuedAt } : {}),
     ...(message.hidden === true && message.callbackMeta ? { callbackMeta: message.callbackMeta } : {}),
   };
