@@ -457,7 +457,9 @@ test('aborts mid-body stall on timeout with 502 and clears inFlight so subsequen
         status: 200,
         headers: new Map([['content-type', 'application/json']]),
         json: () => new Promise((_resolve, reject) => {
+          const keepAlive = setTimeout(() => {}, 5000);
           init?.signal?.addEventListener('abort', () => {
+            clearTimeout(keepAlive);
             manifestSignalAborted = true;
             reject(init.signal.reason || new Error('aborted'));
           }, { once: true });
@@ -493,12 +495,20 @@ test('aborts mid-body stall on timeout with 502 and clears inFlight so subsequen
     }
     binaryAttempt += 1;
     if (binaryAttempt === 1) {
+      let keepAlive = null;
       return {
         ok: true,
         status: 200,
         headers: new Map([['content-type', 'application/octet-stream'], ['content-length', String(fwBuf.length)]]),
-        arrayBuffer: () => new Promise(() => {}), // stalled forever
-        body: { cancel: async () => { binaryBodyCancelled = true; } },
+        arrayBuffer: () => new Promise(() => {
+          keepAlive = setTimeout(() => {}, 5000);
+        }), // stalled forever
+        body: {
+          cancel: async () => {
+            if (keepAlive) clearTimeout(keepAlive);
+            binaryBodyCancelled = true;
+          },
+        },
       };
     }
     return makeBinaryResponse(fwBuf);
