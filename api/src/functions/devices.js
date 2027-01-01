@@ -265,7 +265,8 @@ async function handlePostDeviceCommand(request) {
   if (viaHost && GENERIC_DEVICE_ACTIONS.includes(body.action)) {
     const conservative = body.action === 'drive' && await conservativeDrive(store, caller);
     effectivePayload = agentPayload(kind, body.action, effectivePayload, conservative);
-    if (!effectivePayload || Object.keys(body).some(key => !['sessionId', 'action', 'payload'].includes(key))) {
+    const envelopeKeys = ['sessionId', 'action', 'payload', 'sourceMessageId', 'sourceTurnId'];
+    if (!effectivePayload || Object.keys(body).some(key => !envelopeKeys.includes(key))) {
       return { status: 400, headers: NO_STORE_HEADERS, jsonBody: { error: 'Invalid device command payload.' } };
     }
   }
