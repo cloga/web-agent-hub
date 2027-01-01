@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { signSessionToken } = require('../src/lib/auth');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
+const { dispatchDeviceCommand } = require('../src/lib/deviceRegistry');
 const { handleGetDevices, handlePostDeviceHeartbeat, handlePostDeviceCommand } = require('../src/functions/devices');
 const { handleSubmitTurn } = require('../src/functions/sessionTurnIngress');
 const { drainSessionQueue } = require('../src/functions/sessionQueue');
@@ -279,6 +280,21 @@ const intake = { scope: 'action', actionCategory: 'dev_requirement_intake', defe
   summary: '改进测试页面', prompt: '新增分页组件并补充测试，提 PR' };
 const optIn = { action: 'set_auto_dev_intake', enabled: true };
 
+test('server-only consent preserves the gateway queue and traces without waking a host', async t => {
+  const { store, beat } = await handoffFixture(t);
+  const dispatch = payload => dispatchDeviceCommand(store, { deviceId, action: 'manage_voiceprints', payload });
+  const read = async () => (await store.getDeviceRegistry()).value.devices[deviceId];
+  const { command, wakeTargets } = await dispatch({ action: 'set_auto_handoff', enabled: false });
+  const before = await read();
+  for (const enabled of [true, false]) {
+    assert.deepEqual((await dispatch({ ...optIn, enabled })).wakeTargets, []);
+    assert.deepEqual(await read(), { ...before, desiredConfig: { ...before.desiredConfig, voiceprintAutoDevIntakeHandoff: enabled } });
+  }
+  assert.deepEqual(wakeTargets, [{ deviceId, hostId: 'desk' }]);
+  assert.equal(before.commandTraces.find(t => t.commandId === command.commandId)?.status, 'pending');
+  assert.deepEqual((await beat()).jsonBody.commands, [command]);
+});
+
 test('low-risk voice opt-in is owner-only, independent, server-only and compatible with dev intake', async (t) => {
   const { command, store, owner, kid, host, gateway, beat, turn, send, sessionId, chief } = await handoffFixture(t);
   const setting = async () => (await handleGetDevices({ headers: owner })).jsonBody.devices[0].diagnostics.voiceprints.voiceprintAutoDevIntakeHandoff;
@@ -309,9 +325,7 @@ test('low-risk voice opt-in is owner-only, independent, server-only and compatib
   const replay = await send(turnId, { ...intake, prompt: '开发新组件' });
   assert.equal(replay.fallbackReason, 'voiceprint_replayed');
   assert.equal((await send((await turn(gateway)).turnId)).fallbackReason, 'auto_handoff_disabled');
-  const { commands, restoreConfig } = (await beat()).jsonBody;
-  assert.ok(!commands.some(c => c.payload.action === optIn.action));
-  assert.equal(restoreConfig.voiceprintAutoDevIntakeHandoff, undefined);
+  assert.equal((await beat()).jsonBody.restoreConfig.voiceprintAutoDevIntakeHandoff, undefined);
   assert.equal(await setting(), true);
   await command(owner, { action: 'unbind_owner' });
   assert.equal(await setting(), false);
@@ -701,16 +715,17 @@ test('owner commands do not fan out to another relay; local removal revokes the 
     deviceId: id, kind: 'stackchan', role: 'relay', diagnostics: { voiceprints: { profiles } },
   }) });
   await heartbeat('other-relay', [profile]);
-  for (const payload of [{ action: 'bind_owner', id: profile.id }, { action: 'set_auto_handoff', enabled: true }]) {
+  for (const payload of [{ action: 'bind_owner', id: profile.id }, { action: 'set_auto_handoff', enabled: true }, optIn]) {
     assert.deepEqual((await command(owner, payload)).jsonBody.targetDeviceIds, [deviceId]);
   }
   await beat();
   assert.equal((await turn(gateway)).entry.verifiedOwner, true);
   await heartbeat('new-relay', [profile]);
-  const coldRelay = (await store.getDeviceRegistry()).value.devices['new-relay'];
-  assert.equal(coldRelay.desiredConfig?.ownerProfileId, undefined);
-  assert.equal(coldRelay.desiredConfig?.voiceprintAutoReadonlyHandoff, undefined);
-  assert.equal(coldRelay.authorizedGrant, null);
+  const { desiredConfig, authorizedGrant } = (await store.getDeviceRegistry()).value.devices['new-relay'];
+  const privateKeys = ['ownerProfileId', 'ownerProfileName', 'voiceprintAutoReadonlyHandoff', 'voiceprintAutoDevIntakeHandoff'];
+  for (const key of privateKeys) assert.equal(desiredConfig?.[key], undefined, key);
+  assert.equal(authorizedGrant, null);
+  await command(owner, { ...optIn, enabled: false });
   await handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
     deviceId, diagnostics: { voiceprints: { ...config, profiles: [profile], voiceprintAutoReadonlyHandoff: false } },
   }) });
