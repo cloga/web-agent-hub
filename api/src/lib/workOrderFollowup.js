@@ -1393,9 +1393,13 @@ async function wakeWorkOrderFollowup({
       const retry = await store.enqueuePendingTurn(parent.hostId, turnId, existingPending.envelope, dispatchFence());
       if (!retry) return {};
       const payload = retry.envelope.payload;
+      const retireOrphanRetry = () => withRoomSweepCleanup(async () => {
+        const latest = await store.getSession(parent.sessionId);
+        if (latest && !latest.superMasterActiveTurns?.[turnId] && !latest.queueActiveTurns?.[turnId]) await retireUnsent(retry);
+      }).catch(() => {});
       let saved;
-      try { saved = await activate(existingTrigger, payload, payload.prompt); } catch (err) { await withRoomSweepCleanup(() => retireUnsent(retry)).catch(() => {}); throw err; }
-      if (!saved) await withRoomSweepCleanup(() => retireUnsent(retry)).catch(() => {});
+      try { saved = await activate(existingTrigger, payload, payload.prompt); } catch (err) { await retireOrphanRetry(); throw err; }
+      if (!saved) await retireOrphanRetry();
       return { saved };
     }
     if (existingPending && !await retireUnsent(existingPending)) return {};
@@ -1541,7 +1545,7 @@ async function wakeWorkOrderFollowup({
   }
   const delivered = leaseResult?.saved;
   if (delivered?.result) return delivered.workOrder;
-  return releaseClaimedWakeLease(!deferredByBusyRunner);
+  return withRoomSweepCleanup(() => releaseClaimedWakeLease(!deferredByBusyRunner));
 }
 
 async function reconcileFollowupTurnCompleted(store, meta, sessionId, turnId, message = {}, { retireActiveTurn = true } = {}) {

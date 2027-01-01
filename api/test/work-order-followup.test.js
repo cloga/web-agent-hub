@@ -52,9 +52,9 @@ const {
 } = require('../src/lib/workOrderFollowup');
 const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_HANDBACK, handbackIncompleteLeadTriage, handbackIds } = require('../src/lib/leadTriage');
 const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
-const { pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('../src/lib/backgroundWakePriority');
+const { pendingWakeYieldPatch, reconcileDeferredBackgroundWake, rollbackUnactivatedHandback } = require('../src/lib/backgroundWakePriority');
 const { dispatchTurnStartReliably } = require('../src/lib/sessionTurnDispatch');
-const { buildEnvelope, EVENT_TYPES } = require('../src/lib/protocol');
+const { buildEnvelope, EVENT_TYPES, ROUTED_FOLLOWUP_ROLE } = require('../src/lib/protocol');
 const { followupWakeIds } = require('../src/lib/workOrderFollowup');
 
 test('quiet follow-up assistant receipts are durable but do not replace the chat preview', async () => {
@@ -1506,12 +1506,197 @@ test('filterQueuePendingTurns and pendingWakeYieldPatch reclaim dead unactivated
   assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
   assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId]);
 
-  // Expire handback lease: filterQueuePendingTurns reclaims immediately
+  // Expire handback lease: pendingWakeYieldPatch & filterQueuePendingTurns both reclaim cleanly
   await store.mutateWorkOrder(sm.sessionId, 'wo_triage_zombie', () => ({
     patch: { triageParentHandbackLeaseUntil: nowMs - 1000 },
   }));
-  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  const yieldPatch = await pendingWakeYieldPatch(store, await store.getSession(sm.sessionId), { nowMs });
+  assert.ok(yieldPatch, 'dead unactivated triage handback must yield to human input');
+  assert.deepEqual(yieldPatch.superMasterActiveTurns, {});
+  assert.deepEqual(yieldPatch.queueActiveTurns, {});
+  await store.updateSession(sm.sessionId, yieldPatch);
+  await reconcileDeferredBackgroundWake(store, await store.getSession(sm.sessionId));
+  assert.equal((await store.getSession(sm.sessionId)).deferredBackgroundWake, null);
+  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
+
+  // Re-seed with hostRestartRecoveryAttempts > 0 (handbackAttempt=2 != triageAttempts=1) and verify filterQueuePendingTurns reclaims (does NOT expose!)
+  const orderRestart = await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_triage_restart_zombie',
+    title: 'Dead triage handback after host restart recovery',
+    status: 'failed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    hostRestartRecoveryAttempts: 1,
+    triageParentHandbackLeaseUntil: nowMs - 1000,
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+  });
+  const restartIds = handbackIds(orderRestart);
+  const restartTrigger = await store.appendMessage(sm.sessionId, {
+    messageId: restartIds.messageId, role: 'system', hidden: true, content: '内部自治分诊接管',
+    superMasterVerificationMeta: {
+      kind: LEAD_TRIAGE_HANDBACK, roomId: sm.sessionId, workOrderId: 'wo_triage_restart_zombie', triageAttempts: 2,
+    },
+  });
+  const restartEnv = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: restartTrigger.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId: restartIds.turnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  const restartPending = await store.enqueuePendingTurn(sm.hostId, restartIds.turnId, restartEnv);
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [restartIds.turnId]: { hostId: sm.hostId, sourceMessageId: restartTrigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [restartIds.turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+  assert.deepEqual(await filterQueuePendingTurns(store, [restartPending], { forHostPoll: true }), [], 'must not expose uncharged restart-recovery handback');
   assert.deepEqual((await store.getSession(sm.sessionId)).superMasterActiveTurns, {});
   assert.deepEqual((await store.getSession(sm.sessionId)).queueActiveTurns, {});
-  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
+  assert.equal(await store.getPendingTurn(sm.hostId, restartIds.turnId), null);
+
+  // Stale-attempt handback (attempt=1) while order moved to attempt=2 with live lease must still yield via pendingWakeYieldPatch
+  await store.mutateWorkOrder(sm.sessionId, 'wo_triage_restart_zombie', () => ({
+    patch: { triageParentHandbackLeaseUntil: nowMs + 60_000 },
+  }));
+  const staleTurnId = 't_triage_handback_111122223333444455556666';
+  const staleMsg = await store.appendMessage(sm.sessionId, {
+    messageId: 'm_triage_handback_111122223333444455556666', role: 'system', hidden: true, content: 'stale attempt 1',
+    superMasterVerificationMeta: {
+      kind: LEAD_TRIAGE_HANDBACK, roomId: sm.sessionId, workOrderId: 'wo_triage_restart_zombie', triageAttempts: 1,
+    },
+  });
+  const staleEnv = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: staleMsg.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId: staleTurnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  await store.enqueuePendingTurn(sm.hostId, staleTurnId, staleEnv);
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [staleTurnId]: { hostId: sm.hostId, sourceMessageId: staleMsg.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [staleTurnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+  const staleYield = await pendingWakeYieldPatch(store, await store.getSession(sm.sessionId), { nowMs });
+  assert.ok(staleYield, 'stale-attempt triage handback must be reclaimed even while newer attempt holds lease');
+  await store.updateSession(sm.sessionId, staleYield);
+  await reconcileDeferredBackgroundWake(store, await store.getSession(sm.sessionId));
+  assert.equal(await store.getPendingTurn(sm.hostId, staleTurnId), null);
+});
+
+test('rollbackUnactivatedHandback refuses to delete committed handbacks or newer attempts after lease loss', async () => {
+  const { store, sm } = await seedFixture();
+  const nowMs = Date.now();
+  const order = await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_triage_safe_rb',
+    title: 'Handback rollback safety',
+    status: 'failed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    triageParentHandbackLeaseUntil: 0,
+    triageParentHandbackAttempt: 1,
+    triageParentHandbackAt: new Date(nowMs).toISOString(),
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+  });
+  const { messageId, turnId } = handbackIds(order);
+  await store.mutateWorkOrder(sm.sessionId, 'wo_triage_safe_rb', () => ({
+    patch: { triageParentTurnId: turnId, triageParentSessionId: sm.sessionId, triageParentHostId: sm.hostId },
+  }));
+  const trigger = await store.appendMessage(sm.sessionId, {
+    messageId, role: 'system', hidden: true, content: '内部自治分诊接管',
+    superMasterVerificationMeta: {
+      kind: LEAD_TRIAGE_HANDBACK, roomId: sm.sessionId, workOrderId: 'wo_triage_safe_rb', triageAttempts: 1,
+    },
+  });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: trigger.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  await store.enqueuePendingTurn(sm.hostId, turnId, envelope);
+  await store.updateSession(sm.sessionId, {
+    superMasterLease: { token: 'lease_active_1', expiresAt: nowMs + 60_000 },
+    superMasterActiveTurns: { [turnId]: { hostId: sm.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+
+  // Case 1A: Even with valid active lease, if recordDelivery ALREADY committed on work order, MUST NOT roll back!
+  const runnerActive = await store.getSession(sm.sessionId);
+  assert.equal(await rollbackUnactivatedHandback(store, runnerActive, turnId, messageId, { roomId: sm.sessionId, workOrderId: 'wo_triage_safe_rb' }), false);
+  assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId], 'committed handback active turn must survive');
+  assert.ok(await store.getPendingTurn(sm.hostId, turnId), 'committed handback pendingTurn must survive');
+
+  // Case 1B: Stale Attempt 1 with old/expired lease token MUST NOT delete Attempt 2's active handback!
+  const staleRunner = { ...runnerActive, superMasterLease: { token: 'lease_stale_0', expiresAt: nowMs + 60_000 } };
+  await store.mutateWorkOrder(sm.sessionId, 'wo_triage_safe_rb', () => ({
+    patch: { triageParentHandbackAttempt: 0, triageParentHandbackAt: '', triageParentTurnId: '' },
+  }));
+  assert.equal(await rollbackUnactivatedHandback(store, staleRunner, turnId, messageId, { roomId: sm.sessionId, workOrderId: 'wo_triage_safe_rb' }), false);
+  assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId], 'stale lease token must not wipe newer attempt');
+  assert.ok(await store.getPendingTurn(sm.hostId, turnId), 'stale lease token must not ack newer pendingTurn');
+});
+
+test('filterQueuePendingTurns preserves live ENQUEUED follow-up wake on a transiently offline routed host', async () => {
+  const { store, sm } = await seedFixture();
+  const nowMs = Date.now();
+  await store.saveAgentNode({ agentId: 'host_routed_offline', allowedMembers: ['owner'], displayName: 'Routed Host' });
+  await store.upsertHost({
+    hostId: 'host_routed_offline', adapterType: 'copilot-cli', status: 'offline',
+    lastSeenAt: new Date(nowMs - 600_000).toISOString(), // transiently offline!
+    modelsSource: 'live', models: ['gpt-6.3-astra'], controlPlane: { sdkAvailable: true },
+  });
+  const turnId = 't_followup_batch_999988887777666655554444';
+  const msgId = 'm_followup_batch_999988887777666655554444';
+  const runner = await store.createSession({
+    sessionId: 'sm_wake_routed_offline', memberId: 'owner', hostId: 'host_routed_offline', title: 'Scoped follow-up',
+    isSuperMaster: true, hidden: true, sessionRole: ROUTED_FOLLOWUP_ROLE, parentSuperMasterSessionId: sm.sessionId,
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_routed_live',
+    title: 'Routed live wake',
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    followupHook: {
+      followupId: 'fu_routed_live',
+      ownerSuperMasterSessionId: sm.sessionId,
+      status: FOLLOWUP_STATUSES.ENQUEUED,
+      wakeTrigger: 'terminal_completed',
+      wakeEventKey: 'terminal:routed',
+      wakeAttempts: 1,
+      maxWakeAttempts: 3,
+      wakeLeaseUntil: 0,
+      wakeLeaseSeq: 1,
+      wakeTurnId: turnId,
+      wakeMessageId: msgId,
+      wakeSessionId: runner.sessionId,
+      wakeHostId: runner.hostId,
+      modelRouting: { confirmedModel: 'gpt-6.3-astra' },
+      registeredAt: '2027-01-01T00:00:00.000Z',
+    },
+  });
+  const trigger = await store.appendMessage(runner.sessionId, {
+    messageId: msgId, role: 'system', hidden: true, content: 'routed batch wake',
+    superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, roomId: sm.sessionId, workOrderId: 'wo_routed_live',
+      followupId: 'fu_routed_live', routedOwnerSessionId: sm.sessionId,
+      batchItems: [{ roomId: sm.sessionId, workOrderId: 'wo_routed_live', followupId: 'fu_routed_live' }],
+      quietPolicy: { hidden: true, redDotAllowed: false },
+    },
+  });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: trigger.messageId,
+    scopedFollowupRunner: true, routedOwnerSessionId: sm.sessionId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: runner.sessionId, turnId, hostId: runner.hostId, sessionGroup: sessionGroup(runner.sessionId) });
+  const pending = await store.enqueuePendingTurn(runner.hostId, turnId, envelope);
+  await store.updateSession(runner.sessionId, {
+    superMasterActiveTurns: { [turnId]: { hostId: runner.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [turnId]: { hostId: runner.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+
+  // Host is transiently offline -> poll hides it, MUST NOT reclaim!
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending], { forHostPoll: true }), []);
+  const runnerAfter = await store.getSession(runner.sessionId);
+  assert.ok(runnerAfter.superMasterActiveTurns[turnId], 'live routed wake must stay active while routed host is transiently offline');
+  assert.ok(runnerAfter.queueActiveTurns[turnId]);
+  assert.ok(await store.getPendingTurn(runner.hostId, turnId));
+  assert.equal((await store.getWorkOrder(sm.sessionId, 'wo_routed_live')).followupHook.status, FOLLOWUP_STATUSES.ENQUEUED);
 });

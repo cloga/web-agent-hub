@@ -540,7 +540,7 @@ async function pendingWakeRegistration(store, session, record) {
 }
 
 async function filterQueuePendingTurns(store, records, { forHostPoll = false } = {}) {
-  const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('../lib/leadTriage');
+  const { isLeadTriageHandbackMessage, needsLeadTriageHandback, handbackAttempt } = require('../lib/leadTriage');
   const { filterProjectPatrolPendingTurn, isProjectPatrolTurn } = require('../lib/projectPatrolWake');
   const allowed = [];
   for (const record of records) {
@@ -578,7 +578,7 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
         const meta = source.superMasterVerificationMeta;
         const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
         // Do not let polling acknowledge an enqueue before the durable handback receipt exists.
-        if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) { await reclaimDeadBackgroundWake(store, session, record); continue; }
+        if (needsLeadTriageHandback(order) && handbackAttempt(order) === meta.triageAttempts) { await reclaimDeadBackgroundWake(store, session, record); continue; }
       }
     }
     if (bound.append && await findStoredAppendReceipt(store, bound.order, bound.append)) continue;

@@ -72,7 +72,7 @@ async function deadBackgroundWakeReclaimPlan(store, session, pending, { source =
   const { findWakeReceipt } = require('./sessionQueue');
   if (await findWakeReceipt(store, sessionId, turnId, msg.messageId)) return null;
 
-  const { isLeadTriageHandbackMessage, needsLeadTriageHandback } = require('./leadTriage');
+  const { isLeadTriageHandbackMessage, needsLeadTriageHandback, handbackAttempt, handbackDelivery } = require('./leadTriage');
   const {
     isFollowupWakeMessage, followupWakeTargets, ownsFollowupDelivery, isOrderStoppedOrSuperseded,
   } = require('./workOrderFollowup');
@@ -84,10 +84,12 @@ async function deadBackgroundWakeReclaimPlan(store, session, pending, { source =
       order.triageParentHandbackAt && order.triageParentTurnId === turnId
       && order.triageParentSessionId === sessionId && order.triageParentHostId === hostId,
     );
-    const blockedUncharged = needsLeadTriageHandback(order)
-      && Number(order.triageAttempts || 1) === meta.triageAttempts
+    const currentAttemptMatches = handbackAttempt(order) === meta.triageAttempts
+      && (order.handoffRecovery?.count || 0) === (meta.recoveryCount || 0)
+      && (!meta.delivery || meta.delivery === handbackDelivery(order));
+    const blockedUncharged = needsLeadTriageHandback(order) && currentAttemptMatches
       && !(Number(order.triageParentHandbackLeaseUntil || 0) > nowMs);
-    if (blockedUncharged || (!needsLeadTriageHandback(order) && !handbackRecorded)) {
+    if (!currentAttemptMatches || blockedUncharged || (!needsLeadTriageHandback(order) && !handbackRecorded)) {
       return { dead: true, rearmTargets: [] };
     }
     return null;
@@ -224,24 +226,42 @@ async function reclaimDeadBackgroundWake(store, session, record, { nowMs = Date.
   return true;
 }
 
-async function rollbackUnactivatedHandback(store, parent, turnId, messageId) {
+async function rollbackUnactivatedHandback(store, runner, turnId, messageId, { roomId = '', workOrderId = '' } = {}) {
   return withRoomSweepCleanup(async () => {
-    const pending = await store.getPendingTurn(parent.hostId, turnId);
-    if (pending && (pending.sessionId !== parent.sessionId || pending.envelope?.payload?.sourceMessageId !== messageId)) return false;
-    const { result } = await store.mutateSession(parent.sessionId, (latest) => {
+    const { runnerEpoch } = require('./superMaster');
+    const { needsLeadTriageHandback } = require('./leadTriage');
+    const expectedToken = runner?.superMasterLease?.token;
+    if (!expectedToken) return false;
+    const expectedEpoch = runnerEpoch(runner);
+    const pending = await store.getPendingTurn(runner.hostId, turnId);
+    if (pending && (pending.sessionId !== runner.sessionId || pending.envelope?.payload?.sourceMessageId !== messageId)) return false;
+    const { result } = await store.mutateSession(runner.sessionId, async (latest) => {
+      const lease = latest.superMasterLease;
+      if (!lease || lease.token !== expectedToken || !(lease.expiresAt > Date.now())
+        || latest.hostId !== runner.hostId || runnerEpoch(latest) !== expectedEpoch) return { abort: true };
       const queued = latest.queueActiveTurns?.[turnId];
       const active = latest.superMasterActiveTurns?.[turnId];
       if (!queued && !active) return { abort: true };
-      if ((active && (active.hostId !== parent.hostId || active.sourceMessageId !== messageId || active.deliveredAt || active.pollExposedAt))
-        || (queued && (queued.hostId !== parent.hostId || queued.deliveredAt || queued.pollExposedAt))
+      if ((active && (active.hostId !== runner.hostId || active.runnerEpoch !== expectedEpoch
+        || active.sourceMessageId !== messageId || active.deliveredAt || active.pollExposedAt))
+        || (queued && (queued.hostId !== runner.hostId || queued.deliveredAt || queued.pollExposedAt))
         || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
+      if (roomId && workOrderId) {
+        const order = await store.getWorkOrder(roomId, workOrderId);
+        const committed = Boolean(
+          order?.triageParentHandbackAt && order.triageParentTurnId === turnId
+          && order.triageParentSessionId === runner.sessionId && order.triageParentHostId === runner.hostId
+          && !needsLeadTriageHandback(order),
+        );
+        if (committed) return { abort: true };
+      }
       const { [turnId]: _q, ...queueActiveTurns } = latest.queueActiveTurns || {};
       const { [turnId]: _a, ...superMasterActiveTurns } = latest.superMasterActiveTurns || {};
       return { patch: { queueActiveTurns, superMasterActiveTurns }, result: true };
     });
     if (!result) return false;
     if (pending) {
-      await store.ackPendingTurn(parent.hostId, turnId, { expectedDigest: pendingTurnDigest(pending), retireUnsent: true }).catch(() => {});
+      await store.ackPendingTurn(runner.hostId, turnId, { expectedDigest: pendingTurnDigest(pending), retireUnsent: true }).catch(() => {});
     }
     return true;
   }).catch(() => false);

@@ -580,9 +580,10 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     const activate = async (trigger) => {
       if (!await authorizeDispatch()) return null;
       await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
+      const rollback = () => rollbackUnactivatedHandback(store, runner, turnId, messageId, { roomId, workOrderId });
       let saved;
-      try { saved = await recordDelivery(); } catch (err) { await rollbackUnactivatedHandback(store, parent, turnId, messageId); throw err; }
-      if (!saved.result) await rollbackUnactivatedHandback(store, parent, turnId, messageId);
+      try { saved = await recordDelivery(); } catch (err) { await rollback(); throw err; }
+      if (!saved.result) await rollback();
       return saved;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
@@ -674,11 +675,9 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   const delivered = leaseResult?.saved;
   if (delivered?.result) return delivered.workOrder;
   const failedAtMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const saved = await store.mutateWorkOrder(roomId, workOrderId, (current) => {
+  const saved = await withRoomSweepCleanup(() => store.mutateWorkOrder(roomId, workOrderId, (current) => {
     if (!ownsLease(current)) return { abort: true };
-    if (deferredByBusyRunner) {
-      return { patch: { triageParentHandbackLeaseUntil: 0 } };
-    }
+    if (deferredByBusyRunner) return { patch: { triageParentHandbackLeaseUntil: 0 } };
     const prev = current.handoffRecovery || {};
     const retryCount = Number(prev.retryCount || 0) + 1;
     const exhausted = retryCount >= MAX_HANDBACK_RETRIES;
@@ -697,7 +696,7 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
         },
       },
     };
-  });
+  }));
   return saved.workOrder;
 }
 
