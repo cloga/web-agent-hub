@@ -98,6 +98,13 @@ export function classifyAmbientUtterance(transcript, {
   return { action: 'PASS', reason: 'ambient_pass', category: 'pass' };
 }
 
+// An ambient PASS alone is not a positive request for the floor.
+export function isDirectedInterruption(text) {
+  const request = text.replace(/^(?:请你?|麻烦你?)/u, '');
+  return DIRECT_ASSISTANT_INTENT_RE.exec(request)?.index === 0
+    || /^(?:(?:这是|换一?个)?新的?(?:一个)?(?:问题|话题|请求|指令|一句话[。！？!?]?$)|new (?:topic|request|question)\b)/iu.test(request);
+}
+
 /**
  * Per-device local ambient gate with DEFER fragment merging, bounded rolling
  * ambient context buffer, and drop/false-trigger telemetry counters.
@@ -331,6 +338,7 @@ export function createAmbientGate({
 
   return {
     evaluate,
+    preview: (context) => classifyAmbientUtterance(context.transcript, context),
     recordAmbientContext,
     recordAgentSilent,
     recordQuietLock,

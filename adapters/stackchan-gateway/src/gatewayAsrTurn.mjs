@@ -1,11 +1,10 @@
 import { STACKCHAN_MSG, encodeStackChanFrame, buildSttMessage, buildEmotionMessage } from './protocol.mjs';
-import { parseSpeechVoiceCommand } from './speech.mjs';
+import { createTurnCommandParser } from './bargeInGate.mjs';
 import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
-import { parseStageVoiceControl } from './stageHub.mjs';
 import { isPendingRecallAlias, speakPendingRemainder, unspokenText } from './pendingTurnRecovery.mjs';
-import { isContinuousListen, deferPlaybackListening, getBargeInCapture } from './playbackBargeIn.mjs';
+import { isContinuousListen, deferPlaybackListening } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
 import { buildGatewayCapabilityHint, buildVoiceTurnPrompt, runStreamingTurnReply } from './streamingSpeaker.mjs';
@@ -17,12 +16,12 @@ import { isCompleteLongRequest, joinContinuationTranscript } from './vad.mjs';
 import { resolveContinuationInput, takeContinuationPrefix } from './continuationWatch.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
 import { isActionableRebootVoiceCommand, resolveRebootConfirmation } from './deviceReboot.mjs';
-import { getPendingFoodChoice, clearPendingFoodChoice } from './miniGames.mjs';
+import { clearPendingFoodChoice } from './miniGames.mjs';
 import { getPendingBirthdayBlow, clearBirthdayMode } from './birthdayMode.mjs';
-import { getPendingPlaceChoice, clearPendingPlaceChoice } from './placeScenery.mjs';
+import { clearPendingPlaceChoice } from './placeScenery.mjs';
 import { getRiddlePromptHint } from './stumpedReaction.mjs';
 import { evaluatePreemptingCommandGate, finishRejectedCommand, isPreemptingCommand } from './preemptingCommandGate.mjs';
-import { parseLayer1VoiceCommand, executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
+import { executeLayer1VoiceCommand, dispatchTurnWithPhaseFollow, maybeAutoRolloverAfterTurn } from './voiceCommands.mjs';
 
 const FULL_VOICE_PROMPT_EVERY_N_TURNS = 20;
 const MAX_TRACKED_PROMPT_SESSIONS = 64;
@@ -44,7 +43,7 @@ export function createGatewayAsrTurnHandler({
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch, gameCompanion,
   werewolf, unbindWerewolf, homework = null, musicOutput = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
-  recordFiltered = null, lastDiagnostics, telemetry, logger, pendingTurnRecovery: recovery,
+  recordFiltered = null, lastDiagnostics, telemetry, logger, pendingTurnRecovery: recovery, bargeInGate,
 }) {
   const continuationPrefixTtlMs = Math.max(30_000, mergeWindowMs);
   const sessionPromptTurns = new Map();
@@ -59,7 +58,10 @@ export function createGatewayAsrTurnHandler({
     }
   };
 
-  async function runUtteranceStt({ device, rawChunks, asrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise = null }) {
+  const musicActive = () => isMusicActive(musicOutput, audioFocus);
+  const parseTurnCommand = createTurnCommandParser({ musicActive, sessionRouter, homework, werewolf, gameCompanion });
+  bargeInGate?.configure({ recognize: runUtteranceStt, parseCommand: parseTurnCommand, musicActive });
+  async function runUtteranceStt({ device, rawChunks, asrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise = null, accept }) {
     let lastAttemptedAsr = String(asrSession?.backend || getAsrProvider() || '').trim().toLowerCase().replace(/-ws$/, '');
     let lastStreamRes = null;
     let usedFallback = false;
@@ -137,7 +139,7 @@ export function createGatewayAsrTurnHandler({
       };
 
       const recordNoFinalFiltered = (res) => {
-        if (res?.reason === 'no_final_phrase') recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(res.lastPartial || '').slice(0, 60) });
+        if (!accept && res?.reason === 'no_final_phrase') recordFiltered?.({ at: new Date().toISOString(), kind: 'noise_filter', speakerName: '', score: null, minScore: null, reason: 'no_final_phrase', transcriptPreview: String(res.lastPartial || '').slice(0, 60) });
       };
       if (activeAsr === 'volcengine') {
         if (streamOk) {
@@ -184,6 +186,7 @@ export function createGatewayAsrTurnHandler({
       const sttMs = Date.now() - sttStart;
       const identify = await voiceprint;
       const idRes = identify ? await identify(sttResult) : null;
+      if (accept && !accept({ transcript, sttResult, speakerMatch: idRes, audioMetrics: denoise })) return { aborted: true };
       recordSpeakerDiagnostics(lastDiagnostics, idRes, speakerProfiles);
       const asrTurnSummary = recordGatewayAsrTurn(asrTelemetry, {
         streamRes, sttResult, usedFallback, sttMs, wavLen, transcript, speechProvider,
@@ -200,6 +203,7 @@ export function createGatewayAsrTurnHandler({
     } catch (err) {
       asrSession?.abort?.();
       if (abortController.signal.aborted) return { aborted: true };
+      if (accept) { telemetry.sttErrors += 1; return { failed: true }; }
       if (livenessProbePromise) {
         const alive = await livenessProbePromise;
         if (!alive || abortController.signal.aborted || device.conn.readyState !== 'open') return { aborted: true };
@@ -227,7 +231,7 @@ export function createGatewayAsrTurnHandler({
     }
   }
 
-  return async function handleListenStop(device, msg, attempt = null) {
+  return async function handleListenStop(device, msg, attempt = null, verified = null) {
     const turnEntryAt = Date.now();
     const inlineText = attempt?.pending.transcript || String(msg?.text || '').trim();
     const { rawSavedPrefix, prefixAgeMs, prefixDispatched } = takeContinuationPrefix(device, turnEntryAt);
@@ -262,7 +266,7 @@ export function createGatewayAsrTurnHandler({
     }
 
     const rawChunks = attempt ? [] : device.audioChunks;
-    const capture = attempt ? null : getTurnCapture?.(device, rawChunks, Boolean(asrSession));
+    const capture = verified ? verified.capture : attempt ? null : getTurnCapture?.(device, rawChunks, Boolean(asrSession));
     device.asrDebugTurn = null;
     device.audioChunks = [];
     device.audioBytes = 0;
@@ -282,8 +286,7 @@ export function createGatewayAsrTurnHandler({
 
     const pending = !attempt && recovery?.beginIncoming(device);
     let pendingRecovery = attempt?.trace;
-    const bargeIn = getBargeInCapture(rawChunks);
-    let entryListenState = bargeIn?.kind === 'tts' && bargeIn.dialog !== false ? 'active' : (listenMode?.getState?.(device.id)?.mode || 'ambient');
+    let entryListenState = listenMode?.getState?.(device.id)?.mode || 'ambient';
     acquireDialogFocus?.(device);
     device.activeTurnAbort?.abort(new Error('Superseded by new turn'));
     const abortController = new AbortController();
@@ -349,6 +352,8 @@ export function createGatewayAsrTurnHandler({
           if (abortController.signal.aborted || device.activeTurnAbort !== abortController) return;
           const merge = !attempt && allowMerge && !toolStarted && !mergeLimitReached && !isCompleteLongRequest(resolvedTranscript)
             && Date.now() - turnEntryAt <= mergeWindowMs;
+          if (!merge && resolvedTranscript && (attempt || Date.now() - turnEntryAt > mergeWindowMs)
+              && bargeInGate?.start(device, carriedChunks, { rearm: () => armWatch(false) })) return;
           const reason = merge ? 'continuation_merge' : 'thinking_barge_in';
           const livePartial = String(device.lastPartialTranscript || '').trim();
           const hasSegmentPartial = Boolean(livePartial && livePartial !== savedPrefix);
@@ -423,8 +428,8 @@ export function createGatewayAsrTurnHandler({
           effectiveAsrSession = createDeferredAsrSession(device, rawChunks, capture);
         }
       }
-      if (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession)) {
-        const sttOut = await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise });
+      if (verified || (!transcript && !skipIdleDeferredStt && !(vadReason === 'no_speech' && savedPrefix) && rawChunks.length > 0 && (speechProvider?.configured || effectiveAsrSession))) {
+        const sttOut = verified?.result ?? await runUtteranceStt({ device, rawChunks, asrSession: effectiveAsrSession, capture, abortController, turnStartedAt, vadMethod, priorAudioMs, livenessProbePromise });
         if (sttOut.aborted || abortController.signal.aborted) return;
         if (sttOut.failed) { asrTurnSummary = sttOut.asrTurnSummary; logTrace('asr_error', 'asr_error'); return; }
         ({ transcript, sttResult, sttMs, wavLen, uplinkWav, ensureUplinkWav, speakerMatch, asrTurnSummary, audioMetrics } = sttOut);
@@ -436,14 +441,7 @@ export function createGatewayAsrTurnHandler({
 
       const effectivePipelineMode = getDevicePipelineMode(device), companionActive = gameCompanion?.isActive(device);
       const diagnosticMode = effectivePipelineMode === 'stt_only' || effectivePipelineMode === 'echo';
-      const parseCommand = (pendingRebootActive) => parseLayer1VoiceCommand(transcript, {
-        musicActive: isMusicActive(musicOutput, audioFocus),
-        sessionRouter, parseSpeechVoiceCommand, parseStageVoiceControl,
-        homeworkActive: Boolean(homework?.isActive?.()), werewolfActive: Boolean(werewolf?.isActive?.()),
-        pendingPowerOffActive: Boolean(device.pendingPowerOff && Number(device.pendingPowerOff.expiresAt || 0) > Date.now()),
-        gameCompanionActive: companionActive, pendingRebootActive, pendingFoodChoice: getPendingFoodChoice(device),
-        pendingPlaceChoice: getPendingPlaceChoice(device), pendingBirthdayBlow: getPendingBirthdayBlow(device),
-      });
+      const parseCommand = (reboot) => parseTurnCommand(device, transcript, reboot);
       const isNoiseOrEmpty = !transcript || ((!inlineText || savedPrefix) && isLikelyBackgroundNoiseTranscript(transcript));
       const input = resolveContinuationInput({ transcript, savedPrefix, recoverablePrefix, isNoiseOrEmpty, overdue: prefixAgeMs > mergeWindowMs, parseCommand });
       ({ transcript, savedPrefix } = input);
@@ -553,7 +551,7 @@ export function createGatewayAsrTurnHandler({
         return;
       }
 
-      const recall = pending && isPendingRecallAlias(transcript, layer1Cmd, isMusicActive(musicOutput, audioFocus));
+      const recall = pending && isPendingRecallAlias(transcript, layer1Cmd, musicActive());
       if (layer1Cmd.matched && !recall) {
         if (pending) pendingRecovery = recovery.resolveIncomingAgainstPending({ deviceId: device.id,
           sessionId: sessionRouter.getActiveSession()?.sessionId, command: layer1Cmd.command || layer1Cmd.type, transcript }).trace;
@@ -623,25 +621,27 @@ export function createGatewayAsrTurnHandler({
         speakerMatch = { matched: p.speakerMatched, speakerName: p.speakerName };
         sttResult = null;
         if (p.hadPartialReply) agentTrace.filterReplay = (reply) => unspokenText(reply, p);
-        if (attempt.action !== 'merge' && p.remainingReplyText) {
-          disarmOwnWatch();
-          await speakPendingRemainder(device, p.remainingReplyText, { speakToDevice, signal: abortController.signal, listenMode, logTrace });
-          return;
-        }
       }
       // Save before a replacement hello; only an in-flight sendTurn defers tracing until its ID is known.
       const gatedSessionId = recovery?.enabled && sessionRouter.getActiveSession()?.sessionId;
       capturePending = () => {
         const reason = abortController.signal.reason;
-        pendingRecovery = recovery.savePending({ deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
+        pendingRecovery = recovery.savePending({ device, previous: attempt?.pending, provisional: pending,
+          deviceId: device.id, sessionId: currentTurnSessionId || gatedSessionId,
           turnId: currentTurnId, transcript, gatesPassed: true, ...pendingSpeaker, completed: agentTrace.completed,
           abortReason: reason?.code, disconnect: reason?.disconnect, spokenChunks: agentTrace.spokenChunks,
-          replyText: agentTrace.reply, replyReady: agentTrace.replyReady === true });
-        if (!pendingRecovery || (currentTurnSessionId && !currentTurnId)) return;
+          replyText: agentTrace.reply, replyReady: agentTrace.replyReady === true }) ?? pendingRecovery;
+        if (!pendingRecovery || (currentTurnSessionId && !currentTurnId && !attempt)) return;
         currentTurnSessionId ||= gatedSessionId;
-        logTrace('aborted', pendingRecovery.reason);
+        const { dispatched, reply, spoken, toolCalls } = agentTrace;
+        logTrace('aborted', reason?.code, currentTurnId ? { dispatched, reply, spoken, toolCalls } : undefined);
       };
-      if (!attempt && recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
+      if (recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
+      if (attempt?.pending.remainingReplyText && attempt.action !== 'merge') {
+        disarmOwnWatch();
+        await speakPendingRemainder(device, attempt.pending.remainingReplyText, { speakToDevice, signal: abortController.signal, listenMode, logTrace, agentTrace });
+        return;
+      }
       if (probeBeforeDispatch && (!await livenessProbePromise || abortController.signal.aborted || device.conn.readyState !== 'open')) {
         resetIfOwner(); return;
       }

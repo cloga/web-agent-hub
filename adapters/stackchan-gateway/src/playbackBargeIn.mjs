@@ -19,7 +19,7 @@ function suppressionReason(device) {
 export function deferPlaybackListening(device) {
   const musicActive = device.musicStreamSignal?.aborted === false;
   if (musicActive) device.musicListenPending = true;
-  return musicActive || device.replyPlayback;
+  return musicActive || device.replyPlayback || Boolean(device.bargeInProbe);
 }
 
 function clearWatch(device) {
@@ -200,6 +200,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
         countByKind(telemetry, 'bargeInRmsBuckets', kind, bucket);
         logger?.info?.(`[stackchan-gateway] playback speech music=${music} rms=${rms} carriedFrames=${carried.length} threshold=${threshold} echoFloorRms=${detail.echoFloorRms} volume=${volume} windowCount=${detail.windowCount}`);
         onSpeech(device, carried, times.get(firstSpeechChunk) ?? Date.now(), detail);
+        if (device.bargeInProbe && device.playbackWatch === watch) clearWatch(device);
       },
       onSpeechEnd(reason) {
         if (device.playbackWatch !== watch) return;
@@ -213,6 +214,10 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
   }
 
   function push(device, payload) {
+    if (device.bargeInProbe) {
+      device.bargeInProbe.push(payload);
+      return true;
+    }
     if (!device.replyPlayback && !pendingMusic(device)) return false;
     // Energy and VAD cannot tell a speaker from its own TTS without an echo reference.
     const reason = suppressionReason(device);

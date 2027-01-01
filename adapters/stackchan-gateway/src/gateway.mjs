@@ -169,8 +169,8 @@ export function createStackChanGateway(options = {}) {
     setLed: (args) => deviceSession.setLed(args),
     clearStaleWerewolfUi: () => deviceSession.clearStaleWerewolfUi(),
     onBargeInAbort: (device, opts) => deviceSession.abortDeviceTurn(device, opts),
-    onVadSpeechEnd: (device, reason, meta) => {
-      if (device.listening) void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason, vadMeta: meta });
+    onVadSpeechEnd: (device, reason, meta, verified) => {
+      if (device.listening) void handleListenStop(device, { type: 'listen', state: 'stop', vadReason: reason, vadMeta: meta }, null, verified);
     },
     logger,
   });
@@ -288,7 +288,7 @@ export function createStackChanGateway(options = {}) {
   });
 
   handleListenStop = createGatewayAsrTurnHandler({
-    pendingTurnRecovery,
+    pendingTurnRecovery, bargeInGate: audioRuntime.bargeInGate,
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     inactivityProbeTimeoutMs, inactivityProbeAttempts,
     ...(options.sleepDelayMs !== undefined ? { sleepDelayMs: options.sleepDelayMs } : {}),

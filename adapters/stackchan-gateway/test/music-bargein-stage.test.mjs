@@ -150,7 +150,7 @@ test('active expiry defers timer and lazy transitions while a dialog owns the de
   assert.deepEqual(expired, ['idle', 'dialog']);
 });
 
-test('dialog TTS interruption carries a single-character confirmation through late playback cleanup', async (t) => {
+test('a verified wake carries a single-character confirmation through late playback cleanup', async (t) => {
   const traces = [], stops = [], prompts = [];
   const confirmation = String.fromCodePoint(0x8981);
   const first = 'Synthetic response segment alpha。';
@@ -159,6 +159,13 @@ test('dialog TTS interruption carries a single-character confirmation through la
   const listenMode = createListenModeController();
   const { connect, status } = await gatewayFixture(t, {
     listenMode, voicePromptHint: false, turnTrace: { record: (entry) => traces.push(entry) },
+    streamingAsrManager: {
+      isAvailable: () => true,
+      startSession: (_, { onPartial }) => ({
+        pushChunk() { onPartial('StackChan'); }, abort() {},
+        finish: async () => ({ ok: true, text: confirmation }),
+      }),
+    },
     hubClient: {
       sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: `turn-${prompts.length}` }; },
       waitForTurnReply: async (_sid, id) => ({ status: 'completed', content: id === 'turn-1' ? response : 'Result。', message: { toolCallCount: 2 } }),
@@ -174,8 +181,7 @@ test('dialog TTS interruption carries a single-character confirmation through la
   listen('auto');
   send({ type: 'listen', state: 'stop', text: 'INITIAL_REQUEST' });
   await until(() => messages.some((m) => m.state === 'sentence_start'), 'initial playback');
-  assert.equal(listenMode.getState('player').mode, 'active');
-  listenMode.exitActive('player');
+  assert.equal(listenMode.getState('player').mode, 'ambient');
   for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 5));
   await until(() => messages.some((m) => m.interrupt) && status().listening, 'capture handoff');
   assert.equal(listenMode.getState('player').mode, 'active');
@@ -376,7 +382,7 @@ test('an inline stop cancels the exact Hub dialog and pauses the music behind it
   assert.equal(gateway.getMusicStatus().state, 'paused_by_focus');
   send({ type: 'listen', state: 'stop', text: '别说了。' });
   await until(() => traces.length === 2 && status().listening, 'both turns settled');
-  assert.equal(traces.find((trace) => trace.turnId === 't-dialog').decisionReason, 'voice_barge_in');
+  assert.equal(traces.find((trace) => trace.turnId === 't-dialog').decisionReason, 'listen_text');
   assert.deepEqual(stops, [{ sid: 'barge', turnId: 't-dialog', reason: 'voice_barge_in' }]);
   assert.equal(gateway.getMusicStatus().userPaused, true);
   assert.equal(children.length, 1);
