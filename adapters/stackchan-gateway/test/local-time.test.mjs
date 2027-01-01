@@ -41,7 +41,8 @@ for (const fallback of [false, true]) {
 test('Ubuntu installer writes Shanghai defaults and preserves explicit and saved timezone overrides', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'stage-install-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const bash = process.platform === 'win32' ? join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
+  const bash = process.platform === 'win32'
+    ? join(process.env.ProgramW6432 || process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : 'bash';
   const script = fileURLToPath(new URL('../scripts/install-ubuntu-systemd.sh', import.meta.url));
   assert.doesNotMatch(readFileSync(script, 'utf8'), /\r/);
   const install = (TZ = '', STACKCHAN_TIMEZONE = '') => {
