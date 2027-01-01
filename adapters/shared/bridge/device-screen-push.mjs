@@ -21,8 +21,14 @@ function validContent(kind, content) {
   });
 }
 
-export function buildScreenPushTool(dispatch) {
-  return {
+export function buildScreenPushTools(bridge, { sessionId, turnId, member, dispatch }) {
+  // Direct sensory turns carry the member. Chief tools also run in background turns:
+  // mount this shared-screen action only for a matching interactive Hub envelope.
+  if (turnId && !member) {
+    const active = bridge.activeTurns?.get(turnId);
+    if (active?.sessionId !== sessionId || active.member?.screenPushEnabled !== true) return [];
+  }
+  return [{
     name: 'screen_push',
     description: '向指定屏幕临时推送图片或卡片。只有用户明确指定共享电视时才用 tv，禁止失败后改投电视。图片限公网 HTTP(S) 或当前会话附件，网页保留原图。清屏传 kind=clear 或 clear=true。电视和副屏回执不证明用户看到画面。',
     parameters: { type: 'object', required: ['target'], additionalProperties: false, properties: {
@@ -63,5 +69,5 @@ export function buildScreenPushTool(dispatch) {
       return { ok: true, target, route, displayed: !clear, cleared: clear, durationSec: receipt.durationSec, code: 'OK',
         hint: evidence + (kind === 'image' ? '请在网页回复保留原图。' : '') };
     },
-  };
+  }];
 }

@@ -4895,7 +4895,7 @@ test('Super Master v1 (DSH): registers get_global_directory, ask_agents + Phase 
         'music_control',
         'read_a2a_payload',
         'read_session_reference',
-        'request_human_decision', 'screen_push',
+        'request_human_decision',
         'smart_home_control',
         'smart_home_list',
         'stop_task',

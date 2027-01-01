@@ -315,6 +315,17 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     assert.equal(capturedTools.length, previous + 1);
     assert.equal(capturedTools.at(-1).includes('cloud_cost_get'), role === 'owner');
   }
+
+  const chief = {
+    prompt: 'Preview', isSuperMaster: true, turnProfile: 'super_master_interactive',
+    executionMode: 'readonly', localEditPolicy: 'orchestrate_only', sourceMessageId: 'source',
+  };
+  await dispatchTurn('chief', 'legacy', chief);
+  const legacy = capturedTools.at(-1);
+  assert.ok(legacy.includes('device_show_image') && !legacy.includes('screen_push'));
+  await dispatchTurn('chief', 'interactive', { ...chief,
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true } });
+  assert.deepEqual(capturedTools.at(-1).sort(), [...legacy, 'screen_push'].sort());
 });
 
 test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated cleanly instead of approved=true (#1521)', async () => {

@@ -59,6 +59,8 @@ test('explicit routes only; unsupported hardware, offline Stage, unavailable DLN
   assert.equal((await registry.push({ target: 'stackchan', kind: 'card', title: 'Status' })).code, 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED');
   devices[0].state = 'unavailable';
   assert.equal((await push({ target: 'tv', ...image })).code, 'TV_OFFLINE');
+  devices[0].state = 'off';
+  assert.equal((await push({ target: 'tv', ...image })).code, 'TV_OFFLINE');
   Object.assign(devices[0], { state: 'idle', isAdb: true });
   assert.equal((await push({ target: 'tv', ...image })).code, 'TV_DLNA_UNAVAILABLE');
   devices[0].isAdb = false;
@@ -106,6 +108,16 @@ test('Stage uses authenticated in-memory media, replaces it with Markdown and cl
   assert.equal(stage.getState().kind, 'idle');
 });
 
+test('Stage drops an undelivered preview when the last client disconnects during broadcast', async (t) => {
+  const { stage, push } = fixture(t);
+  stage.attachClient({ readyState: 'open', sendJson({ state }) {
+    if (state.kind === 'image') throw new Error('Disconnected');
+  } });
+  assert.equal((await push({ target: 'stage', ...image })).code, 'STAGE_FAILED');
+  assert.equal(stage.getState().kind, 'idle');
+  assert.equal(stage.getState().url, '');
+});
+
 test('DLNA frame supports bounded LAN re-reads, replacement, timed and explicit stop, and failed playback cleanup', async (t) => {
   const { homeAssistant, calls } = fixture(t);
   const { createTvScreenCast } = await import('../src/tvScreenCast.mjs');
@@ -146,6 +158,11 @@ test('DLNA frame supports bounded LAN re-reads, replacement, timed and explicit 
   t.mock.timers.tick(5000);
   await new Promise(setImmediate);
   assert.equal(calls.length, 6, 'a later media source must not be stopped');
+  await push(5);
+  homeAssistant.getEntityState = async () => ({ ok: false });
+  t.mock.timers.tick(5000);
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 7, 'a failed state refresh must not stop unverified playback');
   await push(60);
   const revoked = frame();
   assert.equal((await tv.cast({ target: 'tv', kind: 'clear' })).cleared, true);

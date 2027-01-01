@@ -206,6 +206,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
     const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
     const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode, userMessage);
+    const screenPushEnabled = !options.internalCallback && isInteractiveSuperMasterSession(session) && effectiveExecutionMode !== 'no_tools';
     const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
     const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
     const handover = isSuperMasterTurn
@@ -235,7 +236,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         autoApprove: effectiveExecutionMode === 'autopilot',
         dshSessionId: session.dshSessionId || undefined,
         workspacePath: session.workspacePath || undefined,
-        member: phoneToolsEnabled ? { ...memberPayload, phoneToolsEnabled } : memberPayload,
+        member: { ...memberPayload, ...(phoneToolsEnabled && { phoneToolsEnabled }), ...(screenPushEnabled && { screenPushEnabled }) },
         ...(isInteractiveSuperMasterSession(session) || isProjectCoordinator(session) ? { hubMemoryContext: true } : {}),
         ...(!isSuperMasterTurn && session.kind !== 'room' && !session.workOrderId && !session.targetWorkOrderId
           && !session.hidden && (!session.sessionRole || isProjectCoordinator(session)) && isInteractiveHumanSession(session)

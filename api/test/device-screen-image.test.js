@@ -25,10 +25,11 @@ test('screen image payload accepts only a bounded URL/duration or a boolean clea
   }
 });
 
-async function fixture(t, action = 'device_show_image') {
+async function fixture(t, action = 'device_show_image', environment = {}) {
   const store = new MemoryStore();
   resetStoreForTest(store);
   const env = {
+    ...environment,
     HUB_HOST_TOKENS_JSON: JSON.stringify({ compute: 'test-compute', robot: 'test-robot', other: 'test-other' }),
     HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'me', displayName: 'Me', role: 'owner', allowedHosts: ['*'], passcode: '1111' }]),
   };
@@ -57,6 +58,28 @@ async function fixture(t, action = 'device_show_image') {
   return { store, saved, path, headers, send, download, deviceId, heartbeat };
 }
 
+test('both adapters receive screen_push capability for interactive readonly Chief turns', async (t) => {
+  const { handleSubmitTurn } = require('../src/functions/sessions');
+  const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
+  const { store } = await fixture(t, 'screen_push', {
+    HUB_SESSION_SECRET: require('node:crypto').randomUUID(), WEB_PUBSUB_CONNECTION_STRING: '',
+  });
+  const cookie = buildSessionCookie(signSessionToken('me'), { secure: false }).split(';')[0];
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const hostId = adapterType;
+    const sessionId = `chief-${adapterType}`;
+    await store.saveAgentNode({ agentId: hostId, adapterType, allowedMembers: ['me'] });
+    await store.upsertHost({ hostId, adapterType });
+    await store.createSession({ sessionId, hostId, memberId: 'me', isSuperMaster: true, sessionRole: 'super_master' });
+    const response = await handleSubmitTurn({ method: 'POST', params: { sessionId }, headers: { cookie },
+      json: async () => ({ prompt: 'Preview', executionMode: 'readonly' }) });
+    assert.equal(response.status, 202);
+    const { payload } = (await store.listPendingTurns(hostId)).find((p) => p.turnId === response.jsonBody.turnId).envelope;
+    assert.equal(payload.executionMode, 'readonly');
+    assert.equal(payload.member.screenPushEnabled, true);
+  }
+});
+
 test('screen_push accepts exactly one bounded target and input, with target-specific duration and selectors', () => {
   const check = (payload) => sanitizeCommandPayload('screen_push', payload);
   const tv = { target: 'tv', kind: 'image', url };
@@ -69,6 +92,7 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
     { ...tv, kind: 'clear' }, { ...tv, clear: true }, { ...tv, __drainForwarded: true },
     { ...tv, playerEntityId: 'all' }, { ...tv, target: 'stage', playerEntityId: `media_player.${'a'.repeat(8)}` },
     { ...tv, target: 'stackchan', durationSec: 121 }, { ...tv, url: 'file:///image' },
+    { ...tv, url: 'http://[::1]/image' }, { ...tv, url: `http://${[10, 0, 0, 1].join('.')}/image` },
     ...[4, 601, 6.5, '60', null].map((durationSec) => ({ ...tv, durationSec })),
     ...[{}, { title: ' ' }, { title: 'a'.repeat(121) }, { markdown: 'a'.repeat(4097) }, { body: 'a', markdown: 'b' },
       { title: 'Status', theme: 'bad' }, { bullets: [false] }, { bullets: Array(13).fill('a') },

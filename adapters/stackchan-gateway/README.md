@@ -226,6 +226,8 @@ Hub `device_show_image` waits for firmware confirmation. Keep the original Markd
 
 **Unified previews (`screen_push`).** DSH and Copilot can request `{"target":"stage","kind":"card","title":"Status","bullets":["Ready"]}`. Always choose one target explicitly; never redirect a failed request to `tv`. Use `kind: "image"` with `url` (public image or current-session attachment), `kind: "card"` with title, subtitle, `markdown` or `body`, bullets, footer and optional `light`/`dark` theme, or `kind: "clear"` / `clear: true`. `deviceId` selects the gateway. Only TV accepts `playerEntityId`.
 
+Both adapters expose the tool on direct sensory turns (including readonly). For Super Master, the Hub sets `member.screenPushEnabled` on interactive turns only. Background and legacy Chief envelopes retain the previous tool list. Dispatch also requires the gateway to advertise `screen_push`.
+
 | Target | Duration (seconds) | Delivery evidence |
 | --- | --- | --- |
 | `stackchan` | 3–120, default 15 | Firmware acknowledges the same single-use RGB565 frame or clear as `device_show_image`. |

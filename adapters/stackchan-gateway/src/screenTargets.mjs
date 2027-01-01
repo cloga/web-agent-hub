@@ -51,7 +51,12 @@ export function createScreenTargets({ screenImage, showImage, stage, forwardDevi
         const text = [card.subtitle, cardBody(card), card.footer].filter(Boolean).join('\n\n');
         result = stage.show({ kind: 'markdown', title: card.title, text }, { durationSec });
       }
-      return result?.ok && stage.getState().connectedClients ? { ok: true, displayed: true, durationSec } : failure('STAGE_FAILED');
+      if (!result?.ok) return failure('STAGE_FAILED');
+      if (!stage.getState().connectedClients) {
+        stage.control({ action: 'clear' });
+        return failure('STAGE_FAILED');
+      }
+      return { ok: true, displayed: true, durationSec };
     } finally {
       stageBusy = false;
     }

@@ -3,7 +3,7 @@ import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
-import { buildScreenPushTool } from './device-screen-push.mjs';
+import { buildScreenPushTools } from './device-screen-push.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
@@ -555,7 +555,7 @@ export function buildGlobalConnectorTools(bridge, {
   return [
     buildCloudCostTool(bridge, { sessionId: sid, onTool }),
     buildScreenImageTool((deviceId, payload) => runConnector('device_show_image', deviceId, payload, '等待设备显示图片回执超时。')),
-    buildScreenPushTool(runConnector),
+    ...buildScreenPushTools(bridge, { sessionId: sid, turnId, member, dispatch: runConnector }),
     ...buildPhoneTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile,
       workspaceDir, signal, onToolAttachments, dispatch: runConnector }),
     {

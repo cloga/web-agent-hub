@@ -66,6 +66,10 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
     try {
       // A different media source may have taken over since the preview was sent.
       const state = await homeAssistant.getEntityState?.(player);
+      if (state?.ok === false) {
+        logger.warn?.('[screen_push] TV_STATE_UNAVAILABLE');
+        return;
+      }
       const url = state?.entity?.attributes?.media_content_id;
       if (closed || (url && url !== origin + current.path)) return;
       if (!(await stop(player)).ok) logger.warn?.('[screen_push] TV_STOP_FAILED');
@@ -85,9 +89,11 @@ export function createTvScreenCast({ homeAssistant, lanUrl, externalPort, fetchA
       return failure('TV_OFFLINE');
     }
     if (listed?.ok !== true || closed) return failure('TV_OFFLINE');
-    const { dlnaTarget: player } = discoverTvEntities(listed.devices, { playerEntityId }, { strictOverrides: true });
+    const devices = Array.isArray(listed.devices) ? listed.devices : [];
+    const online = (item) => isUsableEntity(item) && item.state !== 'off';
+    const { dlnaTarget: player } = discoverTvEntities(devices.filter(online), { playerEntityId }, { strictOverrides: true });
     if (!player) {
-      const offline = listed.devices?.some((item) => !isUsableEntity(item)
+      const offline = devices.some((item) => item && !online(item)
         && (playerEntityId ? item.entityId === playerEntityId : /dlna|dmr/i.test(`${item.entityId} ${item.name}`)));
       return failure(offline ? 'TV_OFFLINE' : 'TV_DLNA_UNAVAILABLE');
     }
