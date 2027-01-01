@@ -1,0 +1,14 @@
+{
+  "name": "web-agent-hub-rover-device",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Waveshare WAVE ROVER mobile_robot adapter for Web Agent Hub",
+  "engines": {
+    "node": ">=22.1.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
