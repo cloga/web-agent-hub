@@ -66,6 +66,11 @@ for (const name of ['device_show_image', 'screen_push']) test(`safe_readonly DSH
     ...(name === 'screen_push' ? { target: 'stackchan', kind: 'image' } : {}) }, { agent }));
   assert.equal(result.displayed, true);
   assert.match(result.hint, /原图/);
+  if (name === 'screen_push') {
+    const page = JSON.parse(await tool.execute({ kind: 'webpage', target: 'stackchan', url: 'https://public.example/' }, { agent }));
+    assert.equal(page.displayed, true);
+    assert.match(page.hint, /原始公网链接/);
+  }
 });
 
 test('readonly policy allows read_image without enabling write or execution tools', () => {

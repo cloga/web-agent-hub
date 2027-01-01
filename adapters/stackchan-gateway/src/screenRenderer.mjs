@@ -68,7 +68,11 @@ export function normalizeTvImage(data) {
   return jpeg(data, 'scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=1');
 }
 
-export async function renderCard(card, target) {
+export function renderWebpage({ title, subtitle, body, thumbnail }, target) {
+  return renderCard({ title, subtitle, ...(body ? { body } : {}) }, target, { webpage: true, thumbnail });
+}
+
+export async function renderCard(card, target, { webpage = false, thumbnail } = {}) {
   if (!validCard(card) || !['tv', 'stackchan'].includes(target)) throw new Error('SCREEN_INVALID_PARAMS');
   const small = target === 'stackchan';
   const [width, height, inset, title, body, detail] = small ? [320, 240, 14, 24, 18, 14] : [1920, 1080, 100, 88, 60, 44];
@@ -81,18 +85,30 @@ export async function renderCard(card, target) {
   const cwd = await mkdtemp(join(tmpdir(), 'screen-card-'));
   try {
     const filters = [];
-    const columns = (size) => (width - 2 * inset) / size;
+    const textWidth = width - 2 * inset - (thumbnail ? 660 : 0);
+    const columns = (size) => textWidth / size;
+    if (thumbnail) {
+      filters.push('scale=600:600:force_original_aspect_ratio=decrease:force_divisible_by=2',
+        `pad=1920:1080:1820-iw:(oh-ih)/2:0x${background}`, 'setsar=1');
+    }
     const fontPath = font.replaceAll('\\', '/').replace(':', '\\:');
     // Keep user text out of the filter language (including percent expansion).
-    async function line(text, y, size, color) {
+    async function line(text, y, size, color, x = inset) {
       const name = `line-${filters.length}.txt`;
       await writeFile(join(cwd, name), text, { mode: 0o600 });
-      filters.push(`drawtext=fontfile='${fontPath}':textfile=${name}:expansion=none:fontsize=${size}:fontcolor=0x${color}:x=${inset}:y=${y}`);
+      filters.push(`drawtext=fontfile='${fontPath}':textfile=${name}:expansion=none:fontsize=${size}:fontcolor=0x${color}:x=${x}:y=${y}`);
     }
     let y = inset;
     for (const [text, size, color] of [[card.title, title, accent], [card.subtitle, detail, foreground]]) {
       if (!text) continue;
-      await line(wrap(text, columns(size), 1)[0], y, size, color);
+      if (webpage && size === detail) {
+        const pad = small ? 4 : 14;
+        const label = wrap(text, columns(size) - 1, 1)[0];
+        const badge = Math.min(textWidth, Math.ceil(label.length * size * 1.05) + 2 * pad);
+        filters.push(`drawbox=x=${inset}:y=${y}:w=${badge}:h=${size + 2 * pad}:color=0x${accent}:t=fill`);
+        await line(label, y + pad, size, background, inset + pad);
+        y += 2 * pad;
+      } else await line(wrap(text, columns(size), 1)[0], y, size, color);
       y += Math.ceil(size * 1.45);
     }
     if (y > inset) y += small ? 6 : 36;
@@ -103,7 +119,8 @@ export async function renderCard(card, target) {
       y += step;
     }
     if (card.footer) await line(wrap(card.footer, columns(detail), 1)[0], height - inset - detail, detail, accent);
-    return await jpeg(undefined, filters.join(','), { cwd, canvas: `color=c=0x${background}:s=${width}x${height}` });
+    const canvas = thumbnail ? undefined : `color=c=0x${background}:s=${width}x${height}`;
+    return await jpeg(thumbnail, filters.join(','), { cwd, canvas });
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

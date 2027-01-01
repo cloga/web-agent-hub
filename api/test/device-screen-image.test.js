@@ -101,6 +101,29 @@ test('screen_push accepts exactly one bounded target and input, with target-spec
   }
 });
 
+test('webpage sanitizer allows only an explicit public preview and protects shared TV before dispatch', async (t) => {
+  const page = { kind: 'webpage', url: 'https://public.example/report', title: 'Report' };
+  const check = (payload) => sanitizeCommandPayload('screen_push', payload);
+  for (const target of ['stackchan', 'stage', 'tv']) {
+    const input = { ...page, target, durationSec: 30 };
+    assert.deepEqual(check(input).payload, input);
+  }
+  for (const bad of [{ target: undefined }, { title: ' ' }, { title: 'x'.repeat(121) }, { theme: 'light' },
+    { url: '/api/attachments/a/b' }, { url: 'https://invalid@public.example' }, { url: 'http://localhost/' },
+    { sessionId: 'extra' }, { clear: true }]) assert.equal(check({ target: 'stage', ...page, ...bad }).ok, false);
+  const { send, heartbeat } = await fixture(t, 'screen_push');
+  for (const args of [{ ...page, url: `${page.url}?%74oken=fixture` }, { kind: 'card', bullets: ['Bearer fixture'] },
+    { kind: 'card', body: 'http://status.internal/' }, { kind: 'card', markdown: 'password: fixture' }]) {
+    const payload = { ...args, target: 'tv' };
+    assert.equal(check(payload).code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+    const result = await send('a', payload);
+    assert.equal(result.status, 400);
+    assert.equal(result.jsonBody.code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+    assert.doesNotMatch(JSON.stringify(result.jsonBody), /fixture/);
+  }
+  assert.equal((await heartbeat()).commands.length, 0);
+});
+
 test('screen_push grants only the session attachment and rejects mismatched or unconfirmed receipts', async (t) => {
   const action = 'screen_push';
   const { store, saved, path, headers, send, download, deviceId, heartbeat } = await fixture(t, action);
@@ -122,6 +145,9 @@ test('screen_push grants only the session attachment and rejects mismatched or u
   };
   const valid = { ok: true, code: 'OK', target: 'stage', route: 'stage', durationSec: 60, displayed: true, cleared: false };
   assert.equal((await read(valid)).displayed, true);
+  for (const code of ['WEBPAGE_BLOCKED_ADDRESS', 'WEBPAGE_TOO_LARGE', 'SCREEN_SHARED_PRIVACY_BLOCKED']) {
+    assert.equal((await read({ ...valid, ok: false, code })).code, code);
+  }
   for (const patch of [{ route: 'dlna' }, { cleared: true }, { durationSec: 601 }, { ok: false, code: 'IMAGE_ATTACHMENT_DENIED' }]) {
     const result = await read({ ...valid, ...patch });
     assert.equal(result.ok, false);

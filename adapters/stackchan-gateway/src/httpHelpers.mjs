@@ -767,7 +767,7 @@ export function createGatewayHttpHandler({
             ...(drainForwarded && { '/control/volume': () => setVolume(body.volume, body) }),
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
-            '/control/show-image': () => drainForwarded && body.target === 'stackchan' && body.kind === 'card'
+            '/control/show-image': () => drainForwarded && body.target === 'stackchan' && ['card', 'webpage'].includes(body.kind)
               ? screens.push(body, true) : screenImage.showImage({ ...body, sessionId: (drainForwarded ? body.sessionId : null) ?? sessionRouter.getActiveSession()?.sessionId }),
             '/control/emote': () => emoteMove(body),
             '/control/voiceprints': () => handleControlVoiceprints(speakerProfiles, body),

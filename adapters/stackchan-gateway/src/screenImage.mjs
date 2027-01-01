@@ -33,41 +33,48 @@ function fail(code) {
   throw Object.assign(new Error(code), { code });
 }
 
-function publicUrl(raw) {
+export function publicUrl(raw, kind) {
   if (typeof raw !== 'string' || raw.length > 2048 || !/^https?:\/\/[^/?#]+/i.test(raw)
     || /[\s\x00-\x1f\x7f-\x9f\\#]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(raw)
-    || /^https?:\/\/[^/?#]*@/i.test(raw) || !URL.canParse(raw)) fail('IMAGE_INVALID_URL');
+    || /^https?:\/\/[^/?#]*@/i.test(raw) || !URL.canParse(raw)) fail(`${kind}_INVALID_URL`);
   const url = new URL(raw);
-  if (url.username || url.password || !url.hostname || /(?:^|\.)(?:localhost|local|internal)\.?$/i.test(url.hostname)) fail('IMAGE_INVALID_URL');
+  if (url.username || url.password || !url.hostname || /(?:^|\.)(?:localhost|local|internal)\.?$/i.test(url.hostname)) fail(`${kind}_INVALID_URL`);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host) && !publicAddress(host)) fail(`${kind}_BLOCKED_ADDRESS`);
   return url;
 }
 
-function requestImage(url, address, signal) {
+function requestPublic(url, address, signal, accept) {
   // A new socket per hop, pinned to the vetted IP. Keep the URL host for TLS/SNI.
   const family = isIP(address);
   return new Promise((resolve, reject) => {
     (url.protocol === 'https:' ? https : http).get(url, {
       agent: false, signal, family, lookup: (_host, _opts, cb) => cb(null, address, family),
-      headers: { Accept: 'image/jpeg,image/png,image/webp,image/gif' },
+      headers: { Accept: accept },
     }, resolve).once('error', reject);
   });
 }
 
-async function readImage(res, signal) {
+async function readBytes(res, signal, kind = 'IMAGE') {
   const declared = res.headers.get?.('content-length') ?? res.headers['content-length'];
   const body = res.body ?? res;
+  const limit = kind === 'WEBPAGE' ? 1024 * 1024 : MAX_BYTES;
   try {
-    if ((res.statusCode ?? res.status) !== 200) fail('IMAGE_FETCH_FAILED');
-    if (Number(declared) > MAX_BYTES) fail('IMAGE_TOO_LARGE');
+    if ((res.statusCode ?? res.status) !== 200) fail(`${kind}_FETCH_FAILED`);
+    if (kind === 'WEBPAGE') {
+      const type = res.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+      if (!['text/html', 'text/plain'].includes(type)) fail('WEBPAGE_INVALID_TYPE');
+    }
+    if (Number(declared) > limit) fail(`${kind}_TOO_LARGE`);
     const chunks = [];
     let size = 0;
     for await (const chunk of body) {
       signal.throwIfAborted();
       size += chunk.length;
-      if (size > MAX_BYTES) fail('IMAGE_TOO_LARGE');
+      if (size > limit) fail(`${kind}_TOO_LARGE`);
       chunks.push(chunk);
     }
-    if (declared != null && Number(declared) !== size) fail('IMAGE_INVALID_DATA');
+    if (declared != null && Number(declared) !== size) fail(`${kind}_INVALID_DATA`);
     return Buffer.concat(chunks, size);
   } finally {
     res.destroy?.();
@@ -83,39 +90,51 @@ export function codec(data) {
   fail('IMAGE_INVALID_DATA');
 }
 
-async function download(raw, sessionId, signal, { resolve = lookup, request = requestImage, fetchAttachment }) {
+export async function downloadPublic(raw, kind, signal, { resolve = lookup, request = requestPublic, checkUrl } = {}) {
+  const accept = kind === 'WEBPAGE' ? 'text/html,text/plain' : 'image/jpeg,image/png,image/webp,image/gif';
+  let url = publicUrl(raw, kind);
+  for (let hop = 0; hop <= 3; hop++) {
+    signal.throwIfAborted();
+    checkUrl?.(url.href);
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    const addresses = isIP(host) ? [{ address: host }] : await resolve(host, { all: true });
+    signal.throwIfAborted();
+    if (!addresses.length || !addresses.every(({ address }) => publicAddress(address))) fail(`${kind}_BLOCKED_ADDRESS`);
+    const res = await request(url, addresses[0].address, signal, accept);
+    if (![301, 302, 303, 307, 308].includes(res.statusCode)) return { url, data: await readBytes(res, signal, kind) };
+    res.destroy();
+    const next = res.headers.location;
+    if (!next || /[\x00-\x1f\x7f\\]/.test(next) || !URL.canParse(next, url)) fail(`${kind}_INVALID_URL`);
+    url = publicUrl(new URL(next, url).href, kind);
+  }
+  fail(`${kind}_TOO_MANY_REDIRECTS`);
+}
+
+async function download(raw, sessionId, signal, deps) {
   if (attachment.test(raw)) {
+    const { fetchAttachment } = deps;
     if (typeof sessionId !== 'string' || !/^[\w-][\w.-]{0,63}$/.test(sessionId) || !fetchAttachment) fail('IMAGE_ATTACHMENT_DENIED');
     const res = await fetchAttachment(raw, sessionId, signal);
     if (!res?.ok || res.headers.get('x-hub-screen-session') !== sessionId) {
       await res?.body?.cancel();
       fail('IMAGE_ATTACHMENT_DENIED');
     }
-    return readImage(res, signal);
+    return readBytes(res, signal);
   }
-  let url = publicUrl(raw);
-  for (let hop = 0; hop <= 3; hop++) {
-    const host = url.hostname.replace(/^\[|\]$/g, '');
-    const addresses = isIP(host) ? [{ address: host }] : await resolve(host, { all: true });
-    signal.throwIfAborted();
-    if (!addresses.length || !addresses.every(({ address }) => publicAddress(address))) fail('IMAGE_BLOCKED_ADDRESS');
-    const res = await request(url, addresses[0].address, signal);
-    if (![301, 302, 303, 307, 308].includes(res.statusCode)) return readImage(res, signal);
-    res.destroy();
-    const next = res.headers.location;
-    if (!next || /[\x00-\x1f\x7f\\]/.test(next)) fail('IMAGE_INVALID_URL');
-    url = publicUrl(new URL(next, url).href);
-  }
-  fail('IMAGE_TOO_MANY_REDIRECTS');
+  return (await downloadPublic(raw, 'IMAGE', signal, deps)).data;
+}
+
+export function withDownloadDeadline(kind, run) {
+  const signal = AbortSignal.timeout(10_000);
+  // System DNS lookup itself isn't abortable. Never open a socket after the deadline.
+  return Promise.race([
+    run(signal),
+    new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error(`${kind}_TIMEOUT`)), { once: true })),
+  ]);
 }
 
 export async function loadImage(url, sessionId, deps = {}) {
-  const signal = AbortSignal.timeout(10_000);
-  // System DNS lookup itself isn't abortable. Never open a socket after the deadline.
-  const data = await Promise.race([
-    download(url, sessionId, signal, deps),
-    new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('IMAGE_TIMEOUT')), { once: true })),
-  ]);
+  const data = await withDownloadDeadline('IMAGE', (signal) => download(url, sessionId, signal, deps));
   codec(data);
   return data;
 }
@@ -243,7 +262,7 @@ export function createScreenImage({ selectTargetDevices, callDeviceMcp, lanUrl, 
       if (result?.isError || parseMcpJsonResult(result) !== true) fail(stage);
       return { ok: true, displayed: !clear, cleared: clear, ...(clear ? {} : { durationSec }) };
     } catch (err) {
-      const code = /^IMAGE_[A-Z_]+$/.test(err?.message) ? err.message : stage;
+      const code = /^(?:IMAGE|WEBPAGE)_[A-Z_]+$/.test(err?.message) ? err.message : stage;
       return { ok: false, code, error: code };
     } finally {
       if (id) frames.remove(id);

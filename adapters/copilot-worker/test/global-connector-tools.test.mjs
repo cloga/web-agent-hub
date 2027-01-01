@@ -48,6 +48,21 @@ test('readonly screen_push requires an advertised command, an explicit target an
   Object.assign(receipt, { target: 'tv', route: 'dlna' });
   assert.equal((await tool.execute({ ...args, deviceId })).displayed, true);
   assert.deepEqual(posts.at(-1), { sessionId: 'current', action: name, payload: args });
+  assert.ok(tool.parameters.properties.kind.enum.includes('webpage'));
+  const page = { target: 'tv', kind: 'webpage', url: 'https://public.example/report', title: 'Report' };
+  const before = posts.length;
+  for (const fields of [{ target: undefined }, { body: 'extra' }, { url: '/api/attachments/a/b' }, { title: '  ' }]) {
+    assert.equal((await tool.execute({ ...page, ...fields })).code, 'SCREEN_INVALID_PARAMS');
+  }
+  for (const fields of [{ ...page, url: `${page.url}?%74oken=fixture` }, { ...args, bullets: ['Bearer fixture'] },
+    { ...args, footer: 'http://status.internal/' }, { ...args, body: `ghp_${'x'.repeat(24)}` }]) {
+    assert.equal((await tool.execute(fields)).code, 'SCREEN_SHARED_PRIVACY_BLOCKED');
+  }
+  assert.equal(posts.length, before);
+  const result = await tool.execute(page);
+  assert.match(result.hint, /原始公网链接.*口头简短确认/);
+  assert.doesNotMatch(JSON.stringify(result), /https:/);
+  assert.deepEqual(posts.at(-1).payload, page);
 });
 
 test('screen tool checks the gateway and waits for positive firmware evidence, not merely dispatch', async () => {

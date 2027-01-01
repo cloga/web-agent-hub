@@ -252,8 +252,14 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
   await connect('green');
   const publicUrl = `https://${address}/preview.png`;
   t.mock.method(https, 'get', (target, options, done) => {
-    assert.equal(target.href, publicUrl);
-    done(response([png]));
+    if (target.pathname === '/report') {
+      assert.equal(options.agent, false);
+      assert.equal(options.headers.Accept, 'text/html,text/plain');
+      done(response([Buffer.from('<p>Report</p>')], { 'content-type': 'text/html' }));
+    } else {
+      assert.equal(target.href, publicUrl);
+      done(response([png]));
+    }
     return new EventEmitter();
   });
   assert.deepEqual(await show({ url: publicUrl, durationSec: 37, deviceId: 'blue' }),
@@ -277,6 +283,7 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
   }, green);
   assert.equal((await push({ kind: 'image', ...body })).displayed, true);
   assert.equal((await push({ kind: 'card', title: 'Status', bullets: ['Ready'] })).displayed, true);
+  assert.equal((await push({ kind: 'webpage', url: `https://${address}/report` })).displayed, true);
   assert.equal((await push({ clear: true })).cleared, true);
   assert.deepEqual(frames.slice(-8).map((f) => f.status), [404, 404, 200, 404, 404, 404, 200, 404]);
   assert.equal(frames.at(-2).bytes.toString('ascii', 0, 4), 'SCIM');

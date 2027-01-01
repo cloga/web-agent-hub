@@ -552,7 +552,7 @@ async function dispatchDeviceCommand(store, {
     return { ok: false, status: 400, error: 'Unsupported device command action.' };
   }
   const checked = sanitizeCommandPayload(action, payload);
-  if (!checked.ok) return { ok: false, status: 400, error: checked.error };
+  if (!checked.ok) return { ok: false, status: 400, error: checked.error, ...(action === 'screen_push' && { code: checked.code }) };
   const allowSet = accessibleRelayIds instanceof Set ? accessibleRelayIds : null;
 
   for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {

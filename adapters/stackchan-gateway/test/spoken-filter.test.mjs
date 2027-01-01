@@ -24,6 +24,19 @@ import {
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 
+test('full and compact voice screen requests route explicitly and retain tool discipline', () => {
+  for (const compact of [false, true]) {
+    for (const transcript of ['网页摘要投屏', '机器人小屏图片', '电视清屏', '浏览器副屏卡片']) {
+      const prompt = buildVoiceTurnPrompt(transcript, { compact });
+      assert.match(prompt, /screen_push.*image.*card.*webpage/);
+      assert.match(prompt, /小屏.*target=stackchan.*副屏.*target=stage.*明确.*电视.*target=tv/);
+      assert.match(prompt, /clear=true/);
+      assert.match(prompt, /不盲目重试/);
+      assert.match(prompt, /原始公网链接/);
+    }
+  }
+});
+
 test('voice prompt includes time-bounded labels for multi-speaker turns and never labels mixed speech as one person', () => {
   const prompt = buildVoiceTurnPrompt('Hi there. Hello.', { speakerMatch: {
     multiSpeaker: true, speakerName: 'Dad', segments: [

@@ -229,6 +229,10 @@ Hub `device_show_image` waits for firmware confirmation. Keep the original Markd
 
 **Unified previews (`screen_push`).** DSH and Copilot can request `{"target":"stage","kind":"card","title":"Status","bullets":["Ready"]}`. Always choose one target explicitly; never redirect a failed request to `tv`. Use `kind: "image"` with `url` (public image or current-session attachment), `kind: "card"` with title, subtitle, `markdown` or `body`, bullets, footer and optional `light`/`dark` theme, or `kind: "clear"` / `clear: true`. `deviceId` selects the gateway. Only TV accepts `playerEntityId`.
 
+For a public summary use `{"target":"stage","kind":"webpage","url":"https://public.example/report"}` with optional `title` and `durationSec`. The gateway accepts only public HTTP(S) HTML or plain text (1 MiB, three redirects, ten seconds including the optional TV thumbnail). It extracts a title, final domain and up to 480 characters of description or lead text. Stage keeps the original public link as text. TV receives only a locally rendered JPEG; it never opens the page. A blocked or unusable thumbnail is omitted.
+
+Use `tv` only on explicit request. Credential patterns and internal links in shared text, source URLs or fetched summaries are rejected before display (`SCREEN_SHARED_PRIVACY_BLOCKED`); nonpublic addresses are blocked at every hop. These checks do not interpret text in image pixels. Keep the original public link in web chat and speak only a short confirmation. To dismiss a preview, use the same target and `clear: true`.
+
 Both adapters expose the tool on direct sensory turns (including readonly). For Super Master, the Hub sets `member.screenPushEnabled` on interactive turns only. Background and legacy Chief envelopes retain the previous tool list. Dispatch also requires the gateway to advertise `screen_push`.
 
 | Target | Duration (seconds) | Delivery evidence |
@@ -240,6 +244,8 @@ Both adapters expose the tool on direct sensory turns (including readonly). For 
 TV and Stage receipts do not verify physical display. Rendering uses local ffmpeg with `drawtext`; install a supported system font (Noto Sans CJK, WenQuanYi Zen Hei, Microsoft YaHei, SimHei or PingFang for CJK). No font download or cloud rendering. See [delivery constraints](../../docs/research/2027-01-screen-push.md).
 
 **Live acceptance (`canary_observation`):** Within 24 hours of authorized API, adapter and gateway rollout, correlate deployed revisions and readonly receipts from both adapters with the paired test screens. Verify a public image, a session image, a card, replacement, timed clearing and explicit clearing on each; observe actual pixels, no cross-target fallback, and successful LAN fetch during a rolling handover. Do not count an unobserved case as a pass.
+
+For webpage previews, allow ten minutes per authorized canary session. From both hosts, request a public summary on each named target by voice, check the final domain and excerpt, original link in chat, concise speech and same-target clear. Confirm no TV browser opens and a synthetic credential marker is rejected without changing the display.
 
 Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Animated images display their first frame. Local control and stdio can read attachments only from the active Hub-authorized session. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
 
