@@ -550,18 +550,21 @@
     controls.appendChild(durBuilt.row);
     syncDurationChipsMode();
 
-    const ledBuilt = buildChipRow({
-      label: '车灯 PWM',
-      items: LED_PRESETS.map((p) => ({ value: p.brightness, label: p.label })),
-      activeValue: prefs.ledBrightness,
-      dataKey: 'roverLed',
-      onSelect: (item) => {
-        const msg = item.value === 0 ? '关闭车灯' : `车灯调至「${item.label}」`;
-        void sendAction('set_led', { brightness: item.value }, msg);
-      },
-    });
-    ledButtons.push(...ledBuilt.chips);
-    controls.appendChild(ledBuilt.row);
+    const hasExternalLed = device.hasExternalLed === true || device.diagnostics?.hardwareHealth?.hasExternalLed === true;
+    if (hasExternalLed) {
+      const ledBuilt = buildChipRow({
+        label: '车灯 PWM',
+        items: LED_PRESETS.map((p) => ({ value: p.brightness, label: p.label })),
+        activeValue: prefs.ledBrightness,
+        dataKey: 'roverLed',
+        onSelect: (item) => {
+          const msg = item.value === 0 ? '关闭车灯' : `车灯调至「${item.label}」`;
+          void sendAction('set_led', { brightness: item.value }, msg);
+        },
+      });
+      ledButtons.push(...ledBuilt.chips);
+      controls.appendChild(ledBuilt.row);
+    }
 
     // OLED 4-Line Screen Panel
     const oledRow = createEl('div', 'rover-ws-oled');

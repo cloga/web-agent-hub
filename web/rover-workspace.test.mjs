@@ -108,6 +108,7 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
     displayName: '微雪越野小车',
     kind: 'mobile_robot',
     online: true,
+    hasExternalLed: true,
     hardwareReachable: true,
     connectedHardware: [{ id: 'chassis', mode: 'wifi-http' }],
     diagnostics: {
@@ -213,6 +214,18 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
   win.RoverWorkspaceUi.stopAll();
   assert.equal(doc.listenerCount('keydown'), 0);
   assert.equal(doc.listenerCount('keyup'), 0);
+
+  // Bare WAVE ROVER without external 12V LED hides the unused headlight PWM row by default (#1611)
+  const bareCard = win.RoverWorkspaceUi.renderRoverCard({
+    deviceId: 'rover-bare',
+    displayName: '裸车',
+    kind: 'mobile_robot',
+    online: true,
+    hardwareReachable: true,
+  }, { livePollMs: 0 });
+  assert.equal(bareCard.querySelectorAll('button').some((b) => b.dataset.roverLed !== undefined), false);
+  assert.equal(bareCard.querySelectorAll('button').some((b) => b.dataset.roverAction === 'set-oled'), true);
+  win.RoverWorkspaceUi.stopAll();
 });
 
 function roverFixture(t) {
@@ -622,7 +635,7 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
 test('rover verifies receipt identity and actual failures before changing PWM, and retains five traces', async t => {
   const { win, advance } = roverFixture(t);
   let number = 0, receipt = {}, postMode = 'ok', lookupMode = 'ok';
-  const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId: 'car', kind: 'mobile_robot', online: true }, {
+  const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId: 'car', kind: 'mobile_robot', online: true, hasExternalLed: true }, {
     livePollMs: 0, receiptPollMs: 2, receiptTimeoutMs: 20,
     fetchImpl: async (url, init = {}) => {
       if (url.endsWith('/command')) {
@@ -703,7 +716,7 @@ test('reopening and in-place telemetry retain the last confirmed PWM, not a pend
   vm.runInNewContext(readRoverSource(), {
     window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
   });
-  const device = { deviceId: 'car', kind: 'mobile_robot', online: true, commandTraces: [
+  const device = { deviceId: 'car', kind: 'mobile_robot', online: true, hasExternalLed: true, commandTraces: [
     { commandId: 'cmd_1', deviceId: 'car', action: 'set_led', status: 'completed', ok: true, data: { pwm: 170 }, createdAt: new Date(1).toISOString() },
     { commandId: 'cmd_2', deviceId: 'car', action: 'set_led', status: 'pending', ok: null, payloadSummary: { brightness: 0 }, createdAt: new Date(2).toISOString() },
   ] };
