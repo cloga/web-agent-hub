@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import dns from 'node:dns';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
+import { BILIBILI_USER_AGENT } from './musicStreamInput.mjs';
+import { musicIntent, rankMusic, sourceFailure } from './musicSourceResolver.mjs';
 
 export const DEFAULT_YTDLP_BIN = 'yt-dlp';
 export const DEFAULT_YTDLP_TIMEOUT_MS = 15_000;
@@ -9,7 +11,6 @@ export const DEFAULT_YTDLP_URL_TTL_MS = 10 * 60 * 1000;
 
 const ALLOWED_SOURCES = new Set(['auto', 'ytdlp', 'bilibili', 'youtube']);
 const HAS_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/u;
-const BILIBILI_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function parseEnabledFlag(raw, fallback = true) {
   if (raw === undefined || raw === null || raw === '') return fallback;
@@ -34,7 +35,7 @@ function validateLoopbackProxyUrl(rawUrl) {
 function getNetworkArgs(target, validatedProxy, bilibiliCookiesFile = '') {
   const text = String(target);
   const hostname = isDirectHttpUrl(text) ? URL.parse(text)?.hostname.replace(/\.$/, '') : '';
-  if (/^bilisearch1:/i.test(text) || /(?:^|\.)(?:bilibili\.com|b23\.tv)$/i.test(hostname || '')) {
+  if (/^bilisearch\d+:/i.test(text) || /(?:^|\.)(?:bilibili\.com|b23\.tv)$/i.test(hostname || '')) {
     return [
       '--user-agent',
       BILIBILI_USER_AGENT,
@@ -51,10 +52,11 @@ export function buildYtdlpArgs(target, validatedProxy = '', { bilibiliCookiesFil
     '--no-playlist',
     '--no-warnings',
     '--skip-download',
+    '--ignore-errors',
     '-f',
     'bestaudio/best',
     '--print',
-    '%(title)s\t%(uploader)s\t%(url)s',
+    '%(title)j\t%(uploader)j\t%(duration)s\t%(url)s',
     '--socket-timeout',
     '10',
     ...getNetworkArgs(target, validatedProxy, bilibiliCookiesFile),
@@ -80,23 +82,26 @@ export function buildYtdlpVideoArgs(target, validatedProxy = '', { bilibiliCooki
   ];
 }
 
-function parseYtdlpOutput(stdout, fallbackTitle = '') {
+function parseYtdlpOutput(stdout, fallbackTitle) {
+  const tracks = [];
   const lines = String(stdout || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  for (const line of lines) {
+  for (const line of lines.slice(0, 5)) {
     const parts = line.split('\t');
-    if (parts.length < 3) continue;
-    const rawTitle = parts[0] === 'NA' ? '' : parts[0].trim();
-    const rawUploader = parts[1] === 'NA' ? '' : parts[1].trim();
-    const streamUrl = parts.slice(2).join('\t').trim();
-    if (!streamUrl) continue;
-    const title = rawTitle || fallbackTitle || '未知音频';
-    const name = rawUploader && !title.includes(rawUploader) ? `${title} - ${rawUploader}` : title;
-    return { title, uploader: rawUploader, name: name.slice(0, 160), url: streamUrl };
+    if (parts.length < 3 || parts.length > 4) continue;
+    const read = (value) => value === 'NA' ? '' : value.startsWith('"') ? String(JSON.parse(value) || '') : value;
+    try {
+      const title = read(parts[0]) || fallbackTitle || '未知音频';
+      const artists = read(parts[1]);
+      const name = artists && !title.includes(artists) ? `${title} - ${artists}` : title;
+      tracks.push({ title, artists, name: name.slice(0, 160), input: parts.at(-1), durationMs: Number(parts[2]) * 1000 || 0 });
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+    }
   }
-  return null;
+  return tracks;
 }
 
 function parseYtdlpVideoOutput(stdout, fallbackTitle = '') {
@@ -201,50 +206,38 @@ export function createYtdlpMediaClient({
     };
   }
 
-  async function resolveTarget(target, fallbackTitle = '') {
+  async function resolveTarget(target, fallbackTitle, sourcePlatform, { intent, discovery, signal }) {
     const args = buildYtdlpArgs(target, validatedProxy, { bilibiliCookiesFile: resolveBilibiliCookiesFile() });
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
       windowsHide: true,
       maxBuffer: safeMaxBuffer,
+      signal,
     });
     if (!res.ok) {
       if (res.code === 'ENOENT') {
         cachedAvailable = false;
         return { ok: false, missingBin: true, error: `yt-dlp 未安装或不可用（${resolvedBin}）` };
       }
-      const msg = res.killed ? 'yt-dlp 解析音频超时' : (res.error || 'yt-dlp 解析音频失败');
+      const msg = res.killed ? 'yt-dlp 解析音频超时' : `yt-dlp 解析音频失败：${sourceFailure(sourcePlatform, res).reason}`;
       return { ok: false, error: msg };
     }
     cachedAvailable = true;
     const parsed = parseYtdlpOutput(res.stdout, fallbackTitle);
-    if (!parsed) {
-      return { ok: false, error: 'yt-dlp 未返回可用的音频流地址' };
+    const ranked = intent ? rankMusic(parsed, intent, { video: true, discovery }) : parsed;
+    const tracks = [];
+    let error = !parsed.length && res.stderr ? `yt-dlp 解析音频失败：${sourceFailure(sourcePlatform, res.stderr).reason}`
+      : 'yt-dlp 未返回可用的音频流地址';
+    for (const song of ranked) {
+      if (signal?.aborted) break;
+      const validated = await validatePublicStreamUrl(song.input, { lookupImpl });
+      if (!validated.ok) { error = validated.error; continue; }
+      tracks.push({ ...song, kind: 'url', source: 'ytdlp', sourcePlatform, input: validated.url, urlExpiresAtMs: nowImpl() + urlTtlMs });
     }
-    const validated = await validatePublicStreamUrl(parsed.url, { lookupImpl });
-    if (!validated.ok) {
-      return { ok: false, error: validated.error };
-    }
-    const rawTarget = String(target || '').toLowerCase();
-    const sourcePlatform = rawTarget.startsWith('bilisearch') || rawTarget.includes('bilibili.com') || rawTarget.includes('b23.tv')
-      ? 'bilibili'
-      : (rawTarget.startsWith('ytsearch') || rawTarget.includes('youtube.com') || rawTarget.includes('youtu.be') ? 'youtube' : 'ytdlp');
-    return {
-      ok: true,
-      track: {
-        kind: 'url',
-        source: 'ytdlp',
-        sourcePlatform,
-        title: parsed.title,
-        artists: parsed.uploader || '',
-        name: parsed.name,
-        input: validated.url,
-        urlExpiresAtMs: nowImpl() + urlTtlMs,
-      },
-    };
+    return tracks.length ? { ok: true, track: tracks[0], alternatives: tracks.slice(1) } : { ok: false, error };
   }
 
-  async function searchAndResolve(query, { source = 'auto' } = {}) {
+  async function searchAndResolve(query, { source = 'auto', intent, discovery = false, signal } = {}) {
     if (!isClientEnabled) {
       return { ok: false, error: 'yt-dlp 通用音频解析服务未启用' };
     }
@@ -262,29 +255,30 @@ export function createYtdlpMediaClient({
       if (!validatedInput.ok) {
         return { ok: false, error: validatedInput.error };
       }
-      return resolveTarget(validatedInput.url, validatedInput.hostname);
+      const platform = /(?:^|\.)(?:bilibili\.com|b23\.tv)$/.test(validatedInput.hostname) ? 'bilibili'
+        : /(?:^|\.)(?:youtube\.com|youtu\.be)$/.test(validatedInput.hostname) ? 'youtube' : 'ytdlp';
+      return resolveTarget(validatedInput.url, validatedInput.hostname, platform, { signal });
     }
 
-    let targets;
-    if (cleanSource === 'bilibili') {
-      targets = [`bilisearch1:${cleanQuery}`];
-    } else if (cleanSource === 'youtube') {
-      targets = [`ytsearch1:${cleanQuery}`];
-    } else if (HAS_CJK_RE.test(cleanQuery)) {
-      targets = [`bilisearch1:${cleanQuery}`, `ytsearch1:${cleanQuery}`];
-    } else {
-      targets = [`ytsearch1:${cleanQuery}`, `bilisearch1:${cleanQuery}`];
-    }
-
-    let lastError = '未找到可播放音频';
-    for (const target of targets) {
-      const res = await resolveTarget(target, cleanQuery);
-      if (res.ok) return res;
+    const platforms = ['youtube', 'bilibili'].includes(cleanSource) ? [cleanSource]
+      : HAS_CJK_RE.test(cleanQuery) ? ['bilibili', 'youtube'] : ['youtube', 'bilibili'];
+    const sourceFailures = [];
+    let lastError = '未找到可播放音频', substitute;
+    for (const [index, platform] of platforms.entries()) {
+      if (signal?.aborted) return { ok: false, error: '已取消' };
+      const target = `${platform === 'bilibili' ? 'bilisearch5' : 'ytsearch1'}:${cleanQuery}`;
+      const res = await resolveTarget(target, cleanQuery, platform, { intent: intent || musicIntent(cleanQuery), discovery, signal });
+      if (res.ok) {
+        if (res.track.isOriginal !== false) return { ...res, sourceFailures, nextSource: platforms[index + 1] };
+        substitute ||= res;
+        continue;
+      }
       lastError = res.error || lastError;
-      if (res.missingBin) return { ok: false, error: lastError };
-      logger?.warn?.(`[ytdlp-media] target ${target.slice(0, 48)} failed: ${lastError}`);
+      sourceFailures.push(sourceFailure(platform, res));
+      if (res.missingBin) break;
+      logger?.warn?.(`[ytdlp-media] ${platform} failed: ${sourceFailures.at(-1).reason}`);
     }
-    return { ok: false, error: lastError };
+    return substitute ? { ...substitute, sourceFailures } : { ok: false, error: lastError, sourceFailures };
   }
 
   async function resolveVideoTarget(target, fallbackTitle = '', resolvedSource = 'ytdlp') {

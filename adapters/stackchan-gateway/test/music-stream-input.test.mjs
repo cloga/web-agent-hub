@@ -3,8 +3,42 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
-import { createMusicPlayer } from '../src/musicPlayer.mjs';
-import { feedMusicStream } from '../src/musicStreamInput.mjs';
+import { createMusicPlayer, openValidatedPublicStream } from '../src/musicPlayer.mjs';
+import { feedMusicStream, isBilibiliMediaHost } from '../src/musicStreamInput.mjs';
+
+test('Bilibili CDN avoids 403; each redirect rebuilds headers and pins a newly validated address', async () => {
+  for (const domain of ['bilivideo.com', 'bilivideo.cn', 'hdslb.com', 'akamaized.net', 'bilibili.com', 'b23.tv']) {
+    assert.ok(isBilibiliMediaHost(domain) && isBilibiliMediaHost(`a.b.${domain}`));
+    assert.ok(!isBilibiliMediaHost(`not${domain}`) && !isBilibiliMediaHost(`${domain}.example.org`));
+  }
+  const hosts = ['a.bilivideo.com', 'bilivideo.com.example.org', 'b.hdslb.com'];
+  const seen = [];
+  const opened = await openValidatedPublicStream(`https://${hosts[0]}/song`, {
+    lookupImpl: async (host) => [{ address: `93.184.216.${hosts.indexOf(host) + 1}` }],
+    httpsImpl: { get({ hostname, headers, lookup }, cb) {
+      const i = seen.length;
+      seen.push({ hostname, headers });
+      lookup(hostname, {}, (_, ip) => { seen[i].ip = ip; });
+      const statusCode = i !== 1 && !headers.Referer ? 403 : i === 2 ? 200 : 302;
+      queueMicrotask(() => cb(Object.assign(new PassThrough(), { statusCode, headers: {
+        location: `https://${hosts[i + 1]}/song`, 'set-cookie': 'private',
+      } })));
+      return new EventEmitter();
+    } },
+  });
+  assert.equal(opened.statusCode, 200);
+  opened.stream.destroy();
+  assert.deepEqual(seen.map((r) => r.hostname), hosts);
+  assert.deepEqual(seen.map((r) => r.ip), ['93.184.216.1', '93.184.216.2', '93.184.216.3']);
+  for (const { headers } of [seen[0], seen[2]]) {
+    assert.match(headers['User-Agent'], /^Mozilla\//);
+    assert.equal(headers.Referer, 'https://www.bilibili.com/');
+    assert.equal(headers.Origin, 'https://www.bilibili.com');
+    assert.equal(headers.Accept, '*/*');
+  }
+  assert.deepEqual(Object.keys(seen[1].headers), ['User-Agent']);
+  assert.doesNotMatch(JSON.stringify(seen), /cookie|authorization/i);
+});
 
 test('remote input uses backpressure for unknown, oversized, and understated responses', async () => {
   for (const contentLength of [null, 3, 2]) {

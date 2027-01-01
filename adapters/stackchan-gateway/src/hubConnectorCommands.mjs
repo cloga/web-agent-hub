@@ -41,6 +41,22 @@ function truncateText(value, maxLen = 200) {
   return value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen);
 }
 
+function musicTrackSummary(track) {
+  if (!track) return null;
+  const summary = {};
+  for (const key of ['name', 'title', 'artists', 'album', 'relativePath', 'kind', 'source', 'sourcePlatform']) {
+    if (typeof track[key] === 'string') summary[key] = truncateText(track[key], 160);
+  }
+  for (const key of ['durationMs', 'songId']) if (Number.isFinite(track[key])) summary[key] = track[key];
+  if ([true, false, 'unknown'].includes(track.isOriginal)) summary.isOriginal = track.isOriginal;
+  if (Array.isArray(track.sourceFailures)) {
+    summary.sourceFailures = track.sourceFailures.slice(-5).map((item) => ({
+      source: truncateText(item?.source, 16), reason: truncateText(item?.reason, 32),
+    }));
+  }
+  return summary;
+}
+
 function sanitizeSmartHomeSummary(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const blockedDomains = Array.isArray(raw.blockedDomains)
@@ -188,7 +204,13 @@ export function projectConnectorCommandResult(action, result) {
       ...(typeof result.userPaused === 'boolean' ? { userPaused: result.userPaused } : {}),
       ...(typeof result.positionMs === 'number' ? { positionMs: result.positionMs } : {}),
       ...(typeof result.packetsSent === 'number' ? { packetsSent: result.packetsSent } : {}),
-      ...(result.track !== undefined ? { track: result.track } : {}),
+      ...(result.track !== undefined ? { track: musicTrackSummary(result.track) } : {}),
+      ...(result.queue ? { queue: {
+        ...Object.fromEntries(['remaining', 'total', 'autoRefillCount', 'playedCount', 'maxAutoTracks']
+          .filter((key) => Number.isSafeInteger(result.queue[key])).map((key) => [key, result.queue[key]])),
+        seedQuery: truncateText(result.queue.seedQuery, 120),
+        lastRefillReason: truncateText(result.queue.lastRefillReason, 32),
+      } } : {}),
       ...(typeof result.trackIndex === 'number' ? { trackIndex: result.trackIndex } : {}),
       ...(Array.isArray(result.tracks) ? { tracks: result.tracks.slice(0, 100) } : {}),
       ...(result.lastError !== undefined ? { lastError: result.lastError ? String(result.lastError).slice(0, 200) : null } : {}),

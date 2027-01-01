@@ -1,5 +1,11 @@
 import net from 'node:net';
 
+export const BILIBILI_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function isBilibiliMediaHost(hostname) {
+  return /(?:^|\.)(?:bilibili\.com|b23\.tv|bilivideo\.com|bilivideo\.cn|hdslb\.com|akamaized\.net)$/i.test(hostname);
+}
+
 function parseContentLength(value) {
   const length = /^\d+$/.test(String(value)) ? Number(value) : 0;
   return Number.isSafeInteger(length) && length > 0 ? length : null;
@@ -14,7 +20,13 @@ export function requestMusicStream({ url, hostname, addresses: [address] }, { ht
     port: parsed.port || undefined,
     path: `${parsed.pathname}${parsed.search}`,
     method: 'GET',
-    headers: { 'User-Agent': 'web-agent-hub-music-player/1.0' },
+    // Build from scratch for each validated hop, never from extractor or redirect headers.
+    headers: isBilibiliMediaHost(hostname) ? {
+      'User-Agent': BILIBILI_USER_AGENT,
+      Referer: 'https://www.bilibili.com/',
+      Origin: 'https://www.bilibili.com',
+      Accept: '*/*',
+    } : { 'User-Agent': 'web-agent-hub-music-player/1.0' },
     lookup(_host, opts, cb) {
       const callback = typeof opts === 'function' ? opts : cb;
       if (opts?.all) callback(null, [{ address, family }]);
