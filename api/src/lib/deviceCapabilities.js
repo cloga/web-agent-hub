@@ -154,7 +154,7 @@ const PATROL_BOUNDS = Object.freeze({
 function checkAgentRoverCommand(action, payload, device, online) {
   if (!online || device.hardwareReachable === false) return 'Rover is offline or unreachable.';
   if (!agentPayload('mobile_robot', action, payload)) return 'Invalid rover command.';
-  if (action === 'set_led') return null;
+  if (action === 'set_led' || action === 'set_oled') return null;
   const level = device.diagnostics?.hardwareHealth?.battery?.level;
   if (!Number.isFinite(level) || level > 100 || level < (payload.minBatteryPct ?? 15)) return 'Rover battery unknown or below minimum.';
   return null;

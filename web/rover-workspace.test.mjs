@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { createRoverDeviceAdapter } from '../adapters/rover-device/src/index.mjs';
 
 function readRoverSource() {
   return ['rover-command.js', 'rover-workspace.js']
@@ -77,7 +78,7 @@ function createMiniDom() {
   };
 }
 
-test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls (LED PWM, OLED, tap/hold, keyboard, lock-free stop) (#1594)', () => {
+test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls (LED PWM, OLED, tap/hold, keyboard, lock-free stop) (#1594)', async () => {
   const src = readRoverSource();
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|style=/.test(src), false, 'strict CSP: zero HTML sinks or inline styles');
 
@@ -193,6 +194,7 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
   assert.equal(sent.length, 2);
 
   // Keyboard shortcuts: W drives in hold mode, Space emergency-stops, editing input ignores keys
+  await new Promise(setImmediate);
   sent.length = 0;
   doc.dispatch('keydown', { key: 'w', preventDefault() {} });
   assert.equal(sent[0].action, 'drive');
@@ -211,6 +213,130 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
   win.RoverWorkspaceUi.stopAll();
   assert.equal(doc.listenerCount('keydown'), 0);
   assert.equal(doc.listenerCount('keyup'), 0);
+});
+
+function roverFixture(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+  const win = createMiniDom(), doc = createMiniDom();
+  vm.runInNewContext(readRoverSource(), {
+    window: win, document: doc, Date, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  });
+  t.after(() => win.RoverWorkspaceUi.stopAll());
+  const mount = (deviceId, ctx) => {
+    const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId, kind: 'mobile_robot', online: true }, { livePollMs: 0, ...ctx });
+    const buttons = card.querySelectorAll('button');
+    return { card, hold: buttons.find(b => b.dataset.roverMode === 'hold'), forward: buttons.find(b => b.dataset.roverAction === 'forward') };
+  };
+  const advance = async (ms, step = 50) => {
+    await new Promise(setImmediate);
+    for (let elapsed = 0; elapsed < ms; elapsed += step) {
+      t.mock.timers.tick(Math.min(step, ms - elapsed));
+      await new Promise(setImmediate);
+    }
+  };
+  return { win, doc, mount, advance };
+}
+
+test('multi-rover keyboard refuses ambiguity, transfers a hold safely and targets only the selected cockpit', async t => {
+  const { doc, mount, advance } = roverFixture(t);
+  const sent = [];
+  const sendCommand = ({ deviceId }, action) => {
+    sent.push(`${deviceId}:${action}`);
+    return { ok: true, commandId: `cmd_${sent.length}` };
+  };
+  const a = mount('A', { sendCommand }), b = mount('B', { sendCommand });
+  mount('drawer', { sendCommand, embedded: true });
+  const press = key => doc.dispatch('keydown', { key });
+  press('w');
+  press('ArrowUp');
+  press(' ');
+  assert.deepEqual(sent, []);
+
+  a.hold.click();
+  a.card.dispatch('focusin');
+  press('W');
+  assert.deepEqual(sent, ['A:drive']);
+  b.card.dispatch('pointerdown');
+  assert.deepEqual(sent, ['A:drive', 'A:stop']);
+  b.hold.click();
+  press('w');
+  press(' ');
+  await advance(1000);
+  assert.deepEqual(sent, ['A:drive', 'A:stop', 'B:drive', 'B:stop']);
+  doc.dispatch('keyup', { key: 'w' });
+  b.card.isConnected = false;
+  press('ArrowLeft');
+  doc.dispatch('keyup', { key: 'ArrowLeft', target: doc.createElement('input') });
+  assert.deepEqual(sent.slice(4), ['A:drive', 'A:stop']);
+});
+
+test('continuous hold renews before the real 500ms rover watchdog and pointerup cancels renewals', async t => {
+  const { mount, advance } = roverFixture(t);
+  const events = [];
+  const adapter = createRoverDeviceAdapter({
+    hubUrl: 'https://hub.example', hostToken: 'test-only', logger: {},
+    roverClient: {
+      fetchTelemetry: async () => ({ batteryPct: 70 }),
+      drive: async () => events.push('drive'), stop: async () => events.push('stop'),
+    },
+  });
+  await adapter.refreshTelemetry();
+  const { hold, forward } = mount('A', {
+    sendCommand: async (_, action, payload) => {
+      const commandId = `cmd_${events.length + 1}`;
+      const result = await adapter.executeCommand({ action, payload });
+      if (action === 'drive') await new Promise(resolve => setTimeout(resolve, 300));
+      return { ...result, commandId };
+    },
+  });
+  hold.click();
+  forward.dispatch('pointerdown');
+  await advance(1300);
+  assert.equal(events.includes('stop'), false, 'watchdog fired mid-hold');
+  assert.ok(events.length >= 5);
+  forward.dispatch('pointerup');
+  assert.equal(events.at(-1), 'stop');
+  const count = events.length;
+  await advance(1000);
+  assert.equal(events.length, count);
+  await adapter.executeCommand({ action: 'drive', payload: { velocity: 0.1, durationMs: 1200 } });
+  await advance(450);
+  assert.equal(events.at(-1), 'drive');
+  await advance(50);
+  assert.equal(events.at(-1), 'stop', 'the unrenewed adapter must still time out at 500ms');
+});
+
+test('slow hold POSTs never overlap or delay release, blur, hiding or Space; late responses cannot restart motion', async t => {
+  const { win, doc, mount, advance } = roverFixture(t);
+  const pending = [], posted = [];
+  const { hold, forward } = mount('A', {
+    fetchImpl: async (url, init) => {
+      if (url === '/api/devices') return Response.json({ devices: [] });
+      if (url.includes('/commands/')) return Response.json({ deviceId: 'A', status: 'completed',
+        result: { action: 'stop', commandId: 'cmd_stop', ok: true } });
+      const { action } = JSON.parse(init.body);
+      posted.push(action);
+      if (action === 'drive') await new Promise(resolve => pending.push(resolve));
+      return Response.json({ ok: true, command: { commandId: `cmd_${action}` } });
+    },
+  });
+  hold.click();
+  for (const release of ['pointerup', 'keyup', 'blur', 'visibilitychange', 'Space']) {
+    posted.length = 0;
+    if (release === 'pointerup') forward.dispatch('pointerdown');
+    else doc.dispatch('keydown', { key: 'w' });
+    await advance(1500);
+    assert.deepEqual(posted, ['drive'], release);
+    if (release === 'pointerup') forward.dispatch(release);
+    if (release === 'keyup') doc.dispatch(release, { key: 'w' });
+    if (release === 'blur') win.dispatch(release);
+    if (release === 'visibilitychange') { doc.hidden = true; doc.dispatch(release); doc.hidden = false; }
+    if (release === 'Space') doc.dispatch('keydown', { key: ' ' });
+    assert.deepEqual(posted, ['drive', 'stop'], release);
+    pending.shift()();
+    await advance(1000);
+    assert.deepEqual(posted, ['drive', 'stop'], release);
+  }
 });
 
 test('web/rover-workspace.js direct fetch pipeline polls real command receipts, surfaces errors, and updates telemetry in place (#1594)', async () => {
@@ -390,20 +516,8 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
   assert.equal(doc.listenerCount('keydown'), 0);
 });
 
-test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/timeout/failure and binds blur/visibilitychange on embedded cards (#1594)', async () => {
-  const src = readRoverSource();
-  const winListeners = new Map();
-  const win = {
-    addEventListener(ev, fn) {
-      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
-      winListeners.get(ev).add(fn);
-    },
-    removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
-    dispatch(ev) { for (const fn of [...(winListeners.get(ev) || [])]) fn({}); },
-    listenerCount(ev) { return winListeners.get(ev)?.size || 0; },
-  };
-  const doc = createMiniDom();
-  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
+test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/timeout/failure and binds blur/visibilitychange on embedded cards (#1594)', async t => {
+  const { win, doc, advance } = roverFixture(t);
 
   let mode = 'ok';
   const card = win.RoverWorkspaceUi.renderRoverCard({
@@ -440,20 +554,20 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
   // 1) Receipt completion clears isInteractiveBusy() back to false
   mode = 'ok';
   stopBtn.click();
-  await new Promise((r) => setTimeout(r, 40));
+  await advance(10);
   assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, 'must clear busy after completed receipt');
 
   // 2) Receipt timeout clears isInteractiveBusy() back to false
   mode = 'timeout';
   stopBtn.click();
-  await new Promise((r) => setTimeout(r, 75));
+  await advance(40, 10);
   assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, 'must clear busy after receipt timeout');
 
   // 3) Failed POST (403), network error, and missing commandId all clear isInteractiveBusy()
   for (const m of ['http_403', 'network_err', 'no_cmd_id']) {
     mode = m;
     stopBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
+    await advance(0);
     assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, `must clear busy after ${m}`);
   }
   win.RoverWorkspaceUi.stopDevice('rover-busy-reset');
@@ -489,7 +603,7 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
   assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), true);
   win.dispatch('blur');
   assert.ok(embeddedActions.includes('stop'), 'window blur must auto-stop embedded hold-drive');
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await advance(0);
   assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
 
   // visibilitychange hidden also auto-stops embedded hold-drive
@@ -505,11 +619,8 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
   assert.equal(win.listenerCount('blur'), 0, 'stopDevice must remove embedded blur listener');
 });
 
-test('rover verifies receipt identity and actual failures before changing PWM, and retains five traces', async () => {
-  const win = {}, doc = createMiniDom();
-  vm.runInNewContext(readRoverSource(), {
-    window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
-  });
+test('rover verifies receipt identity and actual failures before changing PWM, and retains five traces', async t => {
+  const { win, advance } = roverFixture(t);
   let number = 0, receipt = {}, postMode = 'ok', lookupMode = 'ok';
   const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId: 'car', kind: 'mobile_robot', online: true }, {
     livePollMs: 0, receiptPollMs: 2, receiptTimeoutMs: 20,
@@ -537,7 +648,7 @@ test('rover verifies receipt identity and actual failures before changing PWM, a
   const button = key => card.querySelectorAll('button').find(b => b.dataset.roverAction === key);
   const led = value => card.querySelectorAll('button').find(b => b.dataset.roverLed === String(value));
   const status = () => nodes().find(n => n.dataset.roverStatus === '1');
-  const tick = () => new Promise(resolve => setTimeout(resolve, 35));
+  const tick = () => advance(20, 2);
   try {
     receipt = { result: { commandId: 'cmd_other' } };
     led(170).click();

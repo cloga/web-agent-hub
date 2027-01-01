@@ -146,6 +146,61 @@ test('rover RPC gates motion by owner, rejects excessive readonly motion and pre
   assert.equal((await beat(65, Date.now() + 10001)).commands.length, 0, 'never replay expired motion on reconnect');
 });
 
+test('bound StackChan set_oled rechecks single-speaker owner and reachability on registry retries, not drive battery', async t => {
+  const { store, host } = await setup(t);
+  const sessionId = 'voice', sourceTurnId = 't_voice', deviceId = 'phone-gateway';
+  const proof = {
+    sourceSessionId: sessionId, sourceTurnId, deviceId, profileId: 'p1', boundMemberId: 'owner',
+    matched: true, multiSpeaker: false, stickyUsed: false, complete: true, hasEarlierAudio: false,
+    reason: 'matched', rejectionReason: '', segmentCount: 1, verifiedAt: new Date().toISOString(),
+    score: 0.9, effectiveMinScore: 0.7, secondBestScore: null, minMargin: 0.08,
+  };
+  const registry = await store.getDeviceRegistry();
+  Object.assign(registry.value.devices[deviceId], {
+    authorizedGrant: { memberId: 'owner', allowedHostId: 'compute', allowedSessionId: sessionId },
+    desiredConfig: { ownerProfileId: proof.profileId },
+    diagnostics: { voiceprints: { ownerProfileId: proof.profileId } },
+  });
+  await store.saveDeviceRegistry(registry.etag, registry.value);
+  await store.appendMessage(sessionId, { role: 'user', turnId: sourceTurnId, executionMode: 'hitl' });
+  await store.updateSession(sessionId, { queueActiveTurns: { [sourceTurnId]: { hostId: 'compute' } } });
+  const attest = entry => store.updateSession(sessionId, { turnVoiceprintAttestations: { [sourceTurnId]: entry } });
+  const beat = (hardwareReachable = true, now = Date.now()) => recordDeviceHeartbeat(store, { hostId: 'gateway', now, body: {
+    deviceId: 'car', kind: 'mobile_robot', hardwareReachable, hardwareHealth: { battery: { level: 5 } },
+  } });
+  const send = (action = 'set_oled', payload = { lineNum: 1, text: 'OK' }) => handlePostDeviceCommand({
+    headers: host('compute'), params: { deviceId: 'car' }, json: async () => ({ sessionId, sourceTurnId, action, payload }),
+  });
+  const denied = response => {
+    assert.equal(response.status, 403);
+    assert.equal(response.jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
+  };
+  await beat();
+  for (const entry of [null, { ...proof, matched: false }, { ...proof, profileId: 'other' }, { ...proof, multiSpeaker: true }]) {
+    await attest(entry);
+    denied(await send('set_led', { brightness: 5 }));
+    denied(await send());
+  }
+  await attest(proof);
+  assert.equal((await send()).status, 202);
+  assert.equal((await send('drive', { velocity: 0.1 })).status, 400);
+  assert.deepEqual((await beat(false)).commands.map(c => c.action), ['set_oled']);
+  assert.equal((await send()).status, 400);
+  await beat(true, Date.now() - 60_000);
+  assert.equal((await send()).status, 400);
+  await beat();
+
+  const save = store.saveDeviceRegistry.bind(store);
+  t.mock.method(store, 'saveDeviceRegistry', async () => {
+    const current = await store.getDeviceRegistry();
+    current.value.devices[deviceId].diagnostics.voiceprints.ownerProfileId = '';
+    await save(current.etag, current.value);
+    return false;
+  }, { times: 1 });
+  denied(await send());
+  assert.deepEqual((await beat()).commands, []);
+});
+
 test('device discovery and generic dispatch honor capabilities, Chief, host session and owner ACL', async t => {
   const { store, host, member, post } = await setup(t);
   const beat = (deviceId, kind, extra) => recordDeviceHeartbeat(store, { hostId: 'gateway', body: { deviceId, kind, ...extra } });

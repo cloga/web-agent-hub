@@ -15,7 +15,7 @@
   const DEFAULT_WATCHDOG_MS = 500;
   const DEFAULT_MIN_BATTERY_PCT = 15;
   const HOLD_DRIVE_DURATION_MS = 1200;
-  const HOLD_RENEW_INTERVAL_MS = 700;
+  const HOLD_RENEW_INTERVAL_MS = 250;
   const LIVE_TELEMETRY_POLL_MS = 3000;
   const RECEIPT_POLL_INTERVAL_MS = 150;
   const RECEIPT_TIMEOUT_MS = 10000;
@@ -23,6 +23,14 @@
 
   const uiPrefs = new Map();
   const activeControllers = new Map();
+  let selectedCard = null;
+
+  function keyboardTarget() {
+    const cards = [...activeControllers.values()].map(ctrl => ctrl.keyboardCard)
+      .filter(card => card && card.isConnected !== false);
+    if (cards.includes(selectedCard)) return selectedCard;
+    return cards.length === 1 ? cards[0] : null;
+  }
 
   function getPrefs(deviceId) {
     if (!uiPrefs.has(deviceId)) uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, controlMode: 'tap', ledBrightness: 0, ledAt: 0, traces: [], oledLine: 0, oledText: '', statusText: '', statusTone: '' });
@@ -232,7 +240,9 @@
     let tel = extractRoverTelemetry(currentDevice);
     let disposed = false;
     let holdDirection = '';
+    let holdKey = '';
     let holdTimer = null;
+    let pulseInFlight = false;
     let livePollTimer = null;
     let livePollInFlight = false;
 
@@ -420,7 +430,8 @@
 
     function stopHoldLoop({ sendStop = true } = {}) {
       const wasHolding = Boolean(holdDirection || holdTimer);
-      if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+      if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; }
+      holdKey = '';
       if (holdDirection) {
         dirButtons.get(holdDirection)?.classList?.toggle('is-pressed', false);
         holdDirection = '';
@@ -428,25 +439,32 @@
       if (wasHolding && sendStop && tel.online) void sendAction('stop', {}, '已松手急停', { bypassBusy: true });
     }
 
-    function startHoldLoop(direction) {
+    async function sendPulse() {
+      holdTimer = null;
+      if (disposed || !holdDirection) return;
+      if (!tel.canDrive || document.hidden || card.isConnected === false) { stopHoldLoop(); return; }
+      if (pulseInFlight) return;
+      pulseInFlight = true;
+      holdTimer = setTimeout(sendPulse, HOLD_RENEW_INTERVAL_MS);
+      try {
+        await sendAction('drive', buildDrivePayload(holdDirection, prefs, HOLD_DRIVE_DURATION_MS),
+          `按住行驶：${DIRECTION_LABELS[holdDirection]}`, { skipReceipt: true });
+      } finally {
+        pulseInFlight = false;
+        // Coalesce a missed deadline, but never restart after release or emergency stop.
+        if (holdDirection && holdTimer === null) void sendPulse();
+      }
+    }
+
+    function startHoldLoop(direction, key = '') {
       if (!tel.canDrive) return;
       if (holdDirection === direction) return;
       stopHoldLoop({ sendStop: false });
       holdDirection = direction;
+      holdKey = key;
       const activeBtn = dirButtons.get(direction);
       activeBtn?.classList?.toggle('is-pressed', true);
-      const dirName = DIRECTION_LABELS[direction] || direction;
-      const sendPulse = () => {
-        if (disposed || holdDirection !== direction) return;
-        void sendAction(
-          'drive',
-          buildDrivePayload(direction, prefs, HOLD_DRIVE_DURATION_MS),
-          `按住行驶：${dirName}`,
-          { skipReceipt: true },
-        );
-      };
-      sendPulse();
-      holdTimer = setInterval(sendPulse, HOLD_RENEW_INTERVAL_MS);
+      void sendPulse();
     }
 
     // Driving Controls Deck
@@ -644,9 +662,17 @@
     applyTelemetryToDom(currentDevice);
 
     // Global keyboard & focus/visibility safety bindings
+    const selectCard = () => {
+      if (disposed || card.isConnected === false || selectedCard === card) return;
+      selectedCard = card;
+      for (const ctrl of activeControllers.values()) {
+        if (ctrl.keyboardCard && ctrl.keyboardCard !== card) ctrl.releaseHold();
+      }
+    };
     const onKeyDown = (e) => {
       if (disposed || !e || e.ctrlKey || e.metaKey || e.altKey) return;
       if (typeof card.isConnected === 'boolean' && !card.isConnected) { stopDevice(deviceId); return; }
+      if (keyboardTarget() !== card || document.hidden) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       const key = String(e.key || '').toLowerCase();
       if (key === ' ' || e.code === 'Space') {
@@ -659,14 +685,12 @@
       if (!dir || !tel.canDrive) return;
       e.preventDefault?.();
       if (e.repeat) return;
-      if (prefs.controlMode === 'hold') startHoldLoop(dir);
+      if (prefs.controlMode === 'hold') startHoldLoop(dir, key);
       else void sendAction('drive', buildDrivePayload(dir, prefs), `键盘驾驶：${DIRECTION_LABELS[dir]}`);
     };
 
     const onKeyUp = (e) => {
-      if (disposed || prefs.controlMode !== 'hold') return;
-      const dir = KEY_TO_DIRECTION[String(e?.key || '').toLowerCase()];
-      if (dir && holdDirection === dir) stopHoldLoop({ sendStop: true });
+      if (!disposed && holdKey && holdKey === String(e?.key || '').toLowerCase()) stopHoldLoop();
     };
     const onBlur = () => { if (!disposed) stopHoldLoop({ sendStop: true }); if (typeof card.isConnected === 'boolean' && !card.isConnected) stopDevice(deviceId); };
     const onVisibility = () => { if (!disposed && document.hidden) stopHoldLoop({ sendStop: true }); if (typeof card.isConnected === 'boolean' && !card.isConnected) stopDevice(deviceId); };
@@ -674,7 +698,11 @@
     const bindKeyListeners = !ctx.embedded && typeof document.addEventListener === 'function';
     const bindVisibilityListener = typeof document.addEventListener === 'function';
     const bindBlurListener = typeof window.addEventListener === 'function';
-    if (bindKeyListeners) { document.addEventListener('keydown', onKeyDown); document.addEventListener('keyup', onKeyUp); }
+    if (bindKeyListeners) {
+      for (const event of ['pointerdown', 'click', 'focusin']) card.addEventListener(event, selectCard, true);
+      document.addEventListener('keydown', onKeyDown);
+      document.addEventListener('keyup', onKeyUp);
+    }
     if (bindVisibilityListener) document.addEventListener('visibilitychange', onVisibility);
     if (bindBlurListener) window.addEventListener('blur', onBlur);
 
@@ -687,6 +715,8 @@
     }
 
     activeControllers.set(deviceId, {
+      keyboardCard: bindKeyListeners ? card : null,
+      releaseHold: stopHoldLoop,
       isBusy: () => Boolean(!disposed && (holdDirection || commands.isBusy())),
       update: (nextDevice) => {
         if (disposed || (typeof card.isConnected === 'boolean' && !card.isConnected)) return false;
@@ -695,6 +725,7 @@
       },
       dispose() {
         if (disposed) return;
+        if (selectedCard === card) selectedCard = null;
         stopHoldLoop({ sendStop: true });
         disposed = true;
         if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }

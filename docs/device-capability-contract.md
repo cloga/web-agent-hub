@@ -24,6 +24,8 @@
 
 The Rover V2 cockpit delegates dispatch/receipt correlation and its five recent traces to `web/rover-command.js`, loaded before `rover-workspace.js`. Telemetry updates controls and trace nodes in place; emergency stop bypasses the command busy state. LED chips use native PWM 0/85/170/255 and reflect only confirmed receipts or completed traces. OLED accepts line 0–3 and up to 24 characters via the Web and shared `device_command` tool; owner/session and voice-attestation gates apply. Durable traces retain the OLED line number, not display text.
 
+For host-issued `drive`, `set_led` and `set_oled`, each registry retry rechecks the session binding, required voice proof and reachability. The minimum battery check applies only to driving. Keyboard shortcuts target the only mounted non-embedded cockpit or the one selected by pointer or focus; switching cockpits stops the previous hold. Hold pulses renew every 250 ms with at most one drive request in flight. Release and emergency stop never wait for that request. If renewals cannot arrive in time, the adapter's 500 ms watchdog still stops motion.
+
 ## Exceptions
 
 Only management/privacy-only actions or planned actions not implemented by hardware may omit Agent exposure. Record the exact pair, category and written `reason` in `AGENT_EXEMPTIONS` in `scripts/lib/device-capability-guardrails.mjs`. Review in the PR and remove when implemented or exposed. No wildcard, silent gap, Hub validation waiver or advertising planned commands.
