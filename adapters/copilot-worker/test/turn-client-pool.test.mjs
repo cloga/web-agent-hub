@@ -366,7 +366,7 @@ for (const executionMode of ['hitl', 'readonly']) {
     assert.equal(reused.telemetry.sessionReused, true, 'different guards with the same hooks reuse the warm session');
     assert.deepEqual(seen[2], { deny: undefined, notice: undefined, failureHook: 'function' });
     assert.equal(unguarded.telemetry.sessionReused, false, 'resume without the now-unused hooks');
-    assert.equal(seen[3].failureHook, 'undefined');
+    assert.equal(seen[3].failureHook, 'function', 'failure output guards also apply without runaway tracking');
     assert.equal(clients[0].creates.length, 1);
     assert.equal(clients[0].resumes.length, 2);
   });

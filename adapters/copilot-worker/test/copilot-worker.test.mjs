@@ -3061,7 +3061,7 @@ test('Phase 1 Master tools (Copilot): bridge passes all 6 tools on Lead turns an
     assert.ok(capturedSessionOpts && Array.isArray(capturedSessionOpts.tools));
     assert.deepEqual(
       capturedSessionOpts.tools.map((t) => t.name).sort(),
-      ['hub_append_task', 'hub_dispatch_task', 'hub_get_task_status', 'hub_list_agents', 'hub_read_session_reference', 'hub_stop_task'],
+      ['hub_append_task', 'hub_dispatch_task', 'hub_get_task_status', 'hub_list_agents', 'hub_read_session_reference', 'hub_stop_task', 'read_tool_output_slice'],
     );
     assert.ok(capturedSessionOpts.tools.every((t) => t.defer === 'never'));
     const appendCall = apiCalls.find((c) => c.url.includes('/api/sessions/s_room_cp_master/work-orders/wo_cp_1/append'));
@@ -3942,6 +3942,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
         'music_control',
         'read_a2a_payload',
         'read_session_reference',
+        'read_tool_output_slice',
         'request_human_decision',
         'smart_home_control',
         'smart_home_list',
@@ -3980,7 +3981,7 @@ test('Super Master v1 (Copilot): registers get_global_directory, ask_agents + Ph
       },
     });
     assert.deepEqual(capturedSessionOpts.tools.map(({ name }) => name).sort(),
-      ['append_task', 'get_global_directory', 'get_task_status', 'triage_reassign', 'triage_report_unresolved']);
+      ['append_task', 'get_global_directory', 'get_task_status', 'read_tool_output_slice', 'triage_reassign', 'triage_report_unresolved']);
     for (const [index, fields] of [
       { prompt: 'Normal chat' },
       { prompt: 'Project Lead', sessionRole: 'project_coordinator' },

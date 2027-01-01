@@ -135,7 +135,7 @@ test('orchestrate_only allows get_project_directory and Project Lead background 
     // Spoofed non-Hub frame must NEVER receive Project Lead tools or request_human_decision!
     await bridge.handleEnvelope({ ...bgEnvelope, turnId: 't_followup_spoof' }, { fromHub: false });
     assert.equal(seenHubTools.length, 2);
-    assert.deepEqual(seenHubTools[1].names, []);
+    assert.deepEqual(seenHubTools[1].names, ['read_tool_output_slice']);
 
     // Scoped followup runner & verifier must NEVER receive request_human_decision
     await bridge.handleEnvelope({

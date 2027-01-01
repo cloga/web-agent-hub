@@ -84,7 +84,12 @@ export function isAdoMcpServer(name) {
 
 export const SUPER_MASTER_PROJECT_TOOLS = new Set(['list_projects', 'create_project']);
 
-export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly']);
+export const READONLY_DIAGNOSTIC_TOOLS = new Set(['inspect_host_readonly', 'read_tool_output_slice']);
+export const READONLY_CHIEF_TOOLS = new Set([
+  'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects',
+  'ask_agents', 'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries',
+  'read_a2a_payload', 'read_tool_output_slice',
+]);
 
 export function isReadonlyDiagnosticTool(name) {
   return READONLY_DIAGNOSTIC_TOOLS.has(String(name || '').trim().toLowerCase());
@@ -173,6 +178,7 @@ export function isToolAllowedUnderLocalEditPolicy(toolName, localEditPolicy, { s
     return !serverName && (!requestKind || requestKind === 'hook');
   }
   if (SUPER_MASTER_HUB_ORCHESTRATION_TOOLS.has(name)) return !serverName;
+  if (name === 'read_tool_output_slice') return !serverName && (!kind || kind === 'custom-tool' || kind === 'hook');
   if (UNSAFE_READONLY_TOOL_RE.test(name) || ACTIONS_MUTATION_RE.test(name) || READONLY_EXCLUDED_TOOLS.includes(name)) return false;
   if (SAFE_READ_TOOLS.has(name)) return true;
   if (isAdoMcpTool(name)) return ADO_MCP_READ_TOOLS.has(name.replace(ADO_MCP_PREFIX_RE, ''));

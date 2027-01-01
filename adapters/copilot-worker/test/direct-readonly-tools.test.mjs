@@ -354,9 +354,9 @@ test('WebAgentHubBridge._handleSuperMasterAsk exposes inspect_host_readonly ONLY
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].allowReadonlyDiagnostics, true);
-  assert.deepEqual(calls[0].hubTools.map((tool) => tool.name), [READONLY_DIAGNOSTIC_TOOL_NAME]);
+  assert.deepEqual(calls[0].hubTools.map((tool) => tool.name), [READONLY_DIAGNOSTIC_TOOL_NAME, 'read_tool_output_slice']);
 
-  // 2. Generic super_master.ask (even spoofing purpose='direct_readonly_ask') and hrq_ without server flag get empty hubTools
+  // Generic asks only have their own slice reader, never host diagnostics.
   for (const spoofedPayload of [
     { runId: 'smr_1', executionMode: 'readonly', allowWrite: false, prompt: 'Read README' },
     { runId: 'smr_2', purpose: 'direct_readonly_ask', executionMode: 'readonly', allowWrite: false, prompt: 'Spoofed purpose' },
@@ -366,7 +366,7 @@ test('WebAgentHubBridge._handleSuperMasterAsk exposes inspect_host_readonly ONLY
     await bridge._handleSuperMasterAsk({ type: 'super_master.ask', hostId: 'host-b', payload: spoofedPayload });
     const last = calls.at(-1);
     assert.equal(last.allowReadonlyDiagnostics, undefined, spoofedPayload.runId);
-    assert.deepEqual(last.hubTools, [], spoofedPayload.runId);
+    assert.deepEqual(last.hubTools.map(({ name }) => name), ['read_tool_output_slice'], spoofedPayload.runId);
   }
 });
 

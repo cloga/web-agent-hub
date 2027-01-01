@@ -285,6 +285,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'read_chief_handoff_result',
     'read_host_action_result',
     'read_session_reference',
+    'read_tool_output_slice',
     'request_human_decision',
     'run_host_action',
     'screen_push',
@@ -301,7 +302,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
 
   // Pure Relay interactive direct chat: gets get_host_telemetry, read_a2a_payload, and read_session_reference (no handoff_to_chief)
   await dispatchTurn('s_relay_1', 't_relay_1', { prompt: 'Take over s_old', executionMode: 'autopilot', relayOnly: true });
-  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_a2a_payload', 'read_session_reference']);
+  assert.deepEqual(capturedTools[1].sort(), ['get_host_telemetry', 'read_a2a_payload', 'read_session_reference', 'read_tool_output_slice']);
 
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
@@ -333,7 +334,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   assert.ok(readonly.includes('get_task_status') && readonly.includes('ask_agents') && readonly.includes('get_host_telemetry'));
   assert.deepEqual(readonly.filter((name) => ![
     'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects', 'ask_agents',
-    'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload',
+    'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload', 'read_tool_output_slice',
   ].includes(name)), []);
 });
 

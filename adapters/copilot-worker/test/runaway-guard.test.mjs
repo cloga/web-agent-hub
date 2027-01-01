@@ -461,6 +461,7 @@ test('WebAgentHubBridge: warns without faking activity, replays alert on turn.st
       sessionId: 's-runaway',
       turnId: 't-runaway',
       payload: {
+        isRoom: true,
         prompt: 'Review PR #1170',
         reportFailureToHub: true,
         executionMode: 'readonly',
@@ -525,6 +526,7 @@ test('WebAgentHubBridge: uses root fingerprints and persists loop wrap-up withou
       sessionId: 's-warn-ok',
       turnId: 't-warn-ok',
       payload: {
+        isRoom: true,
         prompt: 'Check status',
         reportFailureToHub: true,
         executionMode: 'readonly',

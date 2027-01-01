@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto';
 import { safeToolIdentifier } from './tool-telemetry.mjs';
+import { isBuiltinReadTool, isReadonlyDiagnosticTool } from './policy.mjs';
+import { isIndependentRead } from './readonlyToolExecutor.mjs';
+
+export function repeatedReadOrFailure(window) {
+  const { toolName, argsHash, outcomeKind } = window.at(-1);
+  if (!argsHash || !(outcomeKind === 'error' || isIndependentRead(toolName)
+    || isBuiltinReadTool(toolName) || isReadonlyDiagnosticTool(toolName))) return false;
+  return window.slice(-8, -1).some((p) => p.toolName === toolName && p.argsHash === argsHash);
+}
 
 const MAX_FINGERPRINT_CHARS = 32_768;
 const MAX_OUTCOME_TEXT_CHARS = 16_384;

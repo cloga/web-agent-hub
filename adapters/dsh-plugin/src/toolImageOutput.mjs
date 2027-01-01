@@ -1,4 +1,4 @@
-import { readToolImageFiles } from '../../shared/tool-image-files.mjs';
+import { readToolImageFiles, reserveToolImages } from '../../shared/tool-image-files.mjs';
 
 const IMAGE_REFS = '_dshImageAttachments';
 const getService = (ctx, key) => ctx?.get?.(key) || ctx?.[key];
@@ -14,7 +14,7 @@ export async function supportsToolImages(ctx, exec = {}) {
     && typeof getService(ctx, 'attachments')?.saveImages === 'function';
 }
 
-export async function prepareToolImageOutput(ctx, result, { workspaceDir, supported, capabilityError, signal } = {}) {
+export async function prepareToolImageOutput(ctx, result, { workspaceDir, supported, capabilityError, signal, imageHashes } = {}) {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
   const clean = { ...result };
   delete clean[IMAGE_REFS];
@@ -22,6 +22,7 @@ export async function prepareToolImageOutput(ctx, result, { workspaceDir, suppor
   if (!clean.localPath && !clean.localPaths?.length) return clean;
   if (capabilityError) return { ...clean, imageOutputError: capabilityError };
   if (!supported) return clean;
+  let reservation;
   try {
     signal?.throwIfAborted();
     const store = getService(ctx, 'attachments');
@@ -30,13 +31,16 @@ export async function prepareToolImageOutput(ctx, result, { workspaceDir, suppor
       maxTotalBytes: store.imageLimits?.maxMessageImageBytes,
     });
     signal?.throwIfAborted();
-    const saved = await store.saveImages(images);
+    reservation = reserveToolImages(images, imageHashes);
+    if (!reservation.fresh.length) return { ...clean, imageReused: true, hint: '本轮已有相同图片，请复用之前的图片。' };
+    const saved = await store.saveImages(reservation.fresh);
     signal?.throwIfAborted();
-    if (!Array.isArray(saved) || saved.length !== images.length || saved.some((ref) => !ref?.attachmentId)) {
+    if (!Array.isArray(saved) || saved.length !== reservation.fresh.length || saved.some((ref) => !ref?.attachmentId)) {
       throw new Error('Attachment store did not save all images.');
     }
     return { ...clean, imageInjected: true, [IMAGE_REFS]: saved };
   } catch (err) {
+    reservation?.rollback();
     const error = String(err?.message || err);
     console.warn(`[dsh-web-agent-hub] native tool image output failed: ${error}`);
     return { ...clean, imageOutputError: error };

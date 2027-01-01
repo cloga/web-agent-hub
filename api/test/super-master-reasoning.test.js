@@ -283,6 +283,9 @@ test('delivery reminders do not inflate effort or hide actual requirements in th
 });
 
 test('sanitizeTurnTelemetry & buildMessageReasoningMeta strictly whitelist fields (< 400 bytes, zero private text)', () => {
+  const counts = { toolSpills: 2, toolCharsSaved: 160000, readCacheHits: 1, softBudgetNudges: 3 };
+  assert.deepEqual(buildMessageReasoningMeta({ turnTelemetry: { ...counts, spillId: 'not-persisted' } }), counts);
+  assert.equal(sanitizeTurnTelemetry({ readCacheHits: -1, toolSpills: 'text', toolCharsSaved: 1e12 }), null);
   const sanitized = sanitizeTurnTelemetry({
     ttftMs: 1234.6,
     durationMs: 4567,

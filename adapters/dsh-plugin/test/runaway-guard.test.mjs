@@ -51,6 +51,7 @@ test('DSH bridge: enforces shared root tool-call warning and circuit breaker eve
       sessionId: 's-dsh-runaway',
       turnId: 't-dsh-runaway',
       payload: {
+        isRoom: true,
         prompt: 'Inspect repo',
         reportFailureToHub: true,
         executionMode: 'readonly',
@@ -130,6 +131,7 @@ test('DSH bridge: emits soft-brake checkpoint on non-converging rework and compl
       sessionId: 's-dsh-conv',
       turnId: 't-dsh-conv',
       payload: {
+        isRoom: true,
         prompt: 'Fix flaky tests',
         reportFailureToHub: true,
         executionMode: 'readonly',
@@ -196,7 +198,7 @@ test('DSH bridge: auto-renews root tool budget when objective progress occurs', 
     await bridge._runTurn({
       sessionId: 's-dsh-renew',
       turnId: 't-dsh-renew',
-      payload: { prompt: 'Implement feature', reportFailureToHub: true, executionMode: 'readonly' },
+      payload: { isRoom: true, prompt: 'Implement feature', reportFailureToHub: true, executionMode: 'readonly' },
     });
 
     assert.ok(published.some((e) => e.payload?.runawayAlert?.code === 'tool_call_budget_renewed'));

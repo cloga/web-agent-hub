@@ -2072,7 +2072,7 @@ export function createCopilotRunner({
     const allowReadonlyDiagnostics = isAsk && ctx.allowReadonlyDiagnostics === true;
     const allowedHubToolSpecs = (!isNoTools && !isHostAction && Array.isArray(ctx.hubTools) && ctx.hubTools.length > 0)
       ? ctx.hubTools.filter(({ name }) => (isAsk
-        ? (allowReadonlyDiagnostics && isReadonlyDiagnosticTool(name))
+        ? ((allowReadonlyDiagnostics || name === 'read_tool_output_slice') && isReadonlyDiagnosticTool(name))
         : ((ownerChief || !SUPER_MASTER_PROJECT_TOOLS.has(name))
           && (!readonly || isToolAllowedUnderLocalEditPolicy(name, 'readonly', { kind: 'custom-tool' })))))
       : [];
@@ -2091,7 +2091,7 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
-    const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn: ctx.isVoiceTurn ?? isStackChanVoicePrompt(ctx.prompt) });
+    const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn: ctx.isVoiceTurn ?? isStackChanVoicePrompt(ctx.prompt), toolContext: ctx.toolContext });
     const hasToolOutputGuard = Boolean(toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
     const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
@@ -2286,7 +2286,7 @@ export function createCopilotRunner({
       const canInvokeProjectTool = (req, name, kind) => registeredProjectTools.has(name)
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
-      const canInvokeDiagnosticTool = (req, name, kind) => allowReadonlyDiagnostics
+      const canInvokeDiagnosticTool = (req, name, kind) => (allowReadonlyDiagnostics || name === 'read_tool_output_slice')
         && registeredDiagnosticTools.has(String(name || '').trim().toLowerCase())
         && (kind === 'custom-tool' || kind === 'hook') && !req.serverName && req.readOnly !== false
         && req.managedApprovalRequired !== true && req.requestSandboxBypass !== true && !ctx.signal?.aborted;
@@ -2294,11 +2294,14 @@ export function createCopilotRunner({
         const { toolName, toolResult, toolCallId, agentId, toolArgs } = req;
         const outcome = fingerprintRunawayOutcome(!failed, toolResult?.textResultForLlm, req.error, { toolName });
         if (toolCallId && hasRunawayOutcome(outcome)) runawayGuard?.observeToolFinish({ callId: toolCallId, toolName, subId: agentId, argsHash: fingerprintRunawayArgs(toolArgs), ...outcome });
-        const modifiedResult = !failed ? guardCopilotToolResult(toolResult, toolGuardConfig)?.modifiedResult : undefined;
+        const failureText = typeof req.error === 'string' ? req.error : req.error?.message;
+        const raw = failed && !toolResult?.textResultForLlm && failureText
+          ? { ...toolResult, resultType: 'failure', textResultForLlm: failureText } : toolResult;
+        const modifiedResult = guardCopilotToolResult(raw, toolGuardConfig)?.modifiedResult;
         const additionalContext = [interactiveWrap?.takeNotice(), runawayGuard?.takePendingNudge(agentId)].filter(Boolean).join('\n\n');
         return (modifiedResult || additionalContext) ? { ...(modifiedResult ? { modifiedResult } : {}), ...(additionalContext ? { additionalContext } : {}) } : undefined;
       };
-      const hubExecutor = createReadonlyToolExecutor({ signal: ctx.signal });
+      const hubExecutor = createReadonlyToolExecutor({ signal: ctx.signal, metrics: ctx.toolContext?.metrics });
       const turnBindings = {
         toolHandlers: new Map(allowedHubToolSpecs.map((spec) => [spec.name, async (args, signal) => {
           if (turnRef && turnRef.current !== turnBindings) {
@@ -2346,6 +2349,7 @@ export function createCopilotRunner({
           activity.touch();
           const rawToolName = String(toolName || '').trim();
           const lowerToolName = rawToolName.toLowerCase();
+          if (req.serverName || !turnBindings.toolHandlers.has(rawToolName)) hubExecutor.invalidate();
           const wrapDenial = interactiveWrap?.denyTool(rawToolName, handoffTools.has(rawToolName), toolArgs);
           if (wrapDenial) return { permissionDecision: 'deny', permissionDecisionReason: wrapDenial };
           const policyDecision = turnBindings.readonlyPreToolUse(req, rawToolName, lowerToolName);
@@ -2669,7 +2673,7 @@ export function createCopilotRunner({
                   : turnBindings.onPreToolUse,
               } : {}),
               ...(hasPostToolHooks || hasToolOutputGuard ? { onPostToolUse: turnRef ? (args) => turnRef.current?.onPostToolUse?.(args) : turnBindings.onPostToolUse } : {}),
-              ...(hasPostToolHooks ? { onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure } : {}),
+              ...(hasPostToolHooks || hasToolOutputGuard ? { onPostToolUseFailure: turnRef ? (args) => turnRef.current?.onPostToolUseFailure?.(args) : turnBindings.onPostToolUseFailure } : {}),
               ...(superMasterMain ? { onUserPromptSubmitted: () => turnRef.current?.onUserPromptSubmitted?.() } : {}),
             },
           } : {}),

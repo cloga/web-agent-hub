@@ -127,7 +127,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     const scopedTools = ['append_task', 'ask_agents', 'dispatch_task', 'get_github_auth_status', 'get_project_directory',
       'get_task_status', 'list_repo_pull_requests', 'manage_task_followup', 'manage_watch_batch',
       'read_a2a_payload', 'read_session_reference', 'request_human_decision', 'stop_task'];
-    assert.deepEqual(trusted.hubTools.map((tool) => tool.name).sort(), scopedTools);
+    assert.deepEqual(trusted.hubTools.map((tool) => tool.name).sort(), [...scopedTools, 'read_tool_output_slice'].sort());
     assert.ok(!untrusted.hubTools.some((tool) => scopedTools.includes(tool.name)));
     assert.doesNotMatch(untrusted.prompt, /capability_packs_runtime_status/);
     assert.equal(untrusted.nativeContextSessionId, undefined);
@@ -564,6 +564,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
                 .filter(Boolean).join('\n\n'),
               tool: (name) => tools.find((tool) => tool.name === name).handler,
               guardOutput: (text) => hooks.onPostToolUse({ toolName: 'view', toolResult: { textResultForLlm: text } })?.modifiedResult?.textResultForLlm ?? text,
+              guardError: (error) => hooks.onPostToolUseFailure({ toolName: 'view', error })?.modifiedResult?.textResultForLlm,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
               boundary: (name = 'view', args = {}, code) => code
                 ? hooks.onPostToolUseFailure({ toolName: name, toolArgs: args, error: 'MCP error -32601: Method not found' })?.additionalContext
@@ -621,6 +622,13 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
         prompt: content[0].text, instructions: content[0].text,
         hasTool: (name) => registry.has(name),
         tool: (name) => registry.get(name).execute,
+        async guardError(content) {
+          const result = { content, isError: true };
+          const handler = [...listeners.get('tools/post-execute')][0];
+          await handler({ name: 'view', agent }, result, async () => ({ kind: 'accept' }));
+          assert.equal(result.isError, true);
+          return result.content;
+        },
         async guardOutput(content) {
           const result = { content, isError: false };
           const handler = [...listeners.get('tools/post-execute')][0];
@@ -673,7 +681,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
-  test(`${adapterType}: native post-tool hook caps only voice turns and redacts before truncation`, async (t) => {
+  test(`${adapterType}: native hooks spill failures and allow scoped readonly recovery`, async (t) => {
     const turns = [];
     t.after(() => turns.forEach((turn) => turn.finish()));
     const h = harness(t, adapterType, { runner: interactiveRunner(adapterType, (turn) => turns.push(turn)) });
@@ -683,6 +691,7 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       { prompt: 'unprefixed turn', voiceTurn: true, voice: true },
       { prompt: 'ordinary turn', voice: false },
     ];
+    let previousId;
     for (const [i, { prompt, voiceTurn, voice }] of cases.entries()) {
       const pending = h.start(`guard-${i}`, '', {
         prompt, voiceTurn, isSuperMaster: true, executionMode: 'readonly', member: { role: 'owner', workspaceKey: 'family' },
@@ -694,10 +703,19 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
       turn.admit?.();
       const output = await turn.guardOutput(text);
       if (voice) {
-        assert.ok(output.length <= 12_000);
+        assert.ok(output.length <= 6000);
         assert.match(output, /^head [\s\S]*truncated[\s\S]* tail$/);
         assert.match(await turn.guardOutput(['ghp', 'z'.repeat(36)].join('_')), /REDACTED:GITHUB_TOKEN/);
       } else assert.equal(output, text);
+      const error = await turn.guardError(`${text} failure-cause ${text}`);
+      const spillId = error.match(/spill_[a-f0-9]{32}/)?.[0];
+      assert.ok(spillId);
+      assert.equal(turn.deny('read_tool_output_slice', { spillId }), undefined);
+      const read = turn.tool('read_tool_output_slice');
+      const recovered = JSON.parse(await read({ spillId, query: 'failure-cause' }));
+      assert.match(recovered.text, /failure-cause/);
+      if (previousId) assert.equal(JSON.parse(await read({ spillId: previousId })).code, 'SPILL_UNAVAILABLE');
+      previousId = spillId;
       turn.finish();
       await pending;
     }

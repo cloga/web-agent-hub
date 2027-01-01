@@ -17,7 +17,7 @@ import { createHostTelemetry } from './hostTelemetry.mjs';
 import { createHostRuntimeMetrics } from './runtimeMetrics.mjs';
 import { getCachedHostToolchains } from './toolchains.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEditPolicy, isSuperMasterRestrictedLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy, needsSeparateProjectLeadTurn, resolveMemberWorkspace, resolveTurnExecutionMode, resolveTurnLocalEditPolicy, validateRequestedWorkspacePath } from './policy.mjs';
+import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEditPolicy, isSuperMasterRestrictedLocalEditPolicy, isPermissionAllowedUnderLocalEditPolicy, needsSeparateProjectLeadTurn, READONLY_CHIEF_TOOLS, resolveMemberWorkspace, resolveTurnExecutionMode, resolveTurnLocalEditPolicy, validateRequestedWorkspacePath } from './policy.mjs';
 import { classifyL3ToolApproval } from './l3ToolRisk.mjs';
 import { collectNewDeliverables, extractReferencedDeliverables, formatAttachmentPromptPrefix, uploadDeliverables } from './attachments.mjs';
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
@@ -31,7 +31,8 @@ import {
   observeRearviewToolLifecycle,
 } from './rearview.mjs';
 import { createTurnRunawayGuard } from './runawayGuard.mjs';
-import { buildTurnStepTelemetry, createSubagentStepCounter, recordSubagentToolTrace } from './stepTelemetry.mjs';
+import { buildTurnStepTelemetry, recordSubagentToolTrace } from './stepTelemetry.mjs';
+import { buildToolOutputSlice, createTurnToolContext } from './bridge/tool-output-slice.mjs';
 import { createInteractiveWrap, newerQueuePressure } from './interactive-wrap.mjs';
 import { VERIFICATION_STRATEGIES, createPrReadyTool, executeHostPrMerge } from './premerge.mjs';
 import { createDeliveryLifecycleTracker, normalizeDeliveryBinding } from './deliveryLifecycle.mjs';
@@ -84,11 +85,6 @@ function isSuperMasterMain(payload) {
   return payload?.isSuperMaster && (!payload.sessionRole || payload.sessionRole === 'super_master')
     && !payload.isPeerMessage && !payload.isRoom && !payload.workOrderId;
 }
-
-const READONLY_CHIEF_TOOLS = new Set([
-  'get_global_directory', 'list_repo_pull_requests', 'get_github_auth_status', 'list_projects',
-  'ask_agents', 'get_task_status', 'read_session_reference', 'get_host_telemetry', 'read_memory_entries', 'read_a2a_payload',
-]);
 
 function isReadonlySuperMasterContext(payload) {
   return Boolean(
@@ -2743,10 +2739,16 @@ export class WebAgentHubBridge {
     activeState.runawayAlert = null;
     activeState.runawayBreach = null;
     activeState.runawayBreachError = null;
-    const runawayGuard = (!ordinaryDirectChat || Object.keys(this.runawayBudgets).length > 0) ? createTurnRunawayGuard({
+    const userPrompt = String(payload.prompt || '');
+    const isVoiceTurn = payload.voiceTurn === true || isStackChanVoicePrompt(userPrompt);
+    const toolContext = createTurnToolContext(sessionId);
+    const runawayGuard = createTurnRunawayGuard({
       ...this.runawayBudgets,
+      advisory: isVoiceTurn ? 'voice' : ordinaryDirectChat ? 'direct' : '',
+      onNudge: () => { toolContext.metrics.softBudgetNudges++; },
       executionMode,
       onWarn: (alert) => {
+        if (ordinaryDirectChat || isVoiceTurn) return;
         const rank = (s) => (s === 'error' ? 2 : s === 'info' ? 0 : 1);
         if (!activeState.runawayAlert || rank(alert.severity) >= rank(activeState.runawayAlert.severity)) activeState.runawayAlert = alert;
         this._publishToolProgress(sessionId, turnId, alert.label, {
@@ -2769,9 +2771,8 @@ export class WebAgentHubBridge {
           abortController.abort(breachErr);
         }
       },
-    }) : null;
+    });
     const subagentToolTrace = new ToolTrace();
-    const passiveStepCounter = runawayGuard ? null : createSubagentStepCounter();
     const emitTool = (label, lifecycle) => {
       if (!mayProduceFiles && (lifecycle?.phase === 'start' || lifecycle?.phase === 'finish')) {
         const name = String(lifecycle.name || '').trim().toLowerCase();
@@ -2817,8 +2818,6 @@ export class WebAgentHubBridge {
       });
       touchActivity();
       const attachmentPrefix = formatAttachmentPromptPrefix(downloaded);
-      const userPrompt = String(payload.prompt || '');
-      const isVoiceTurn = payload.voiceTurn === true || isStackChanVoicePrompt(userPrompt);
       const basePromptText = attachmentPrefix
         ? `${attachmentPrefix}${userPrompt || '请查看并处理以上上传的文件。'}`
         : userPrompt;
@@ -2931,6 +2930,7 @@ export class WebAgentHubBridge {
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, isVoiceTurn, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
       }
+      if (toolContext.spill && executionMode !== 'no_tools') hubTools.push(buildToolOutputSlice(toolContext));
       if (isSuperMasterTurn && payload.chiefReadonly === true) {
         hubTools = executionMode === 'readonly' ? hubTools.filter(({ name }) => READONLY_CHIEF_TOOLS.has(name)) : [];
       }
@@ -3020,6 +3020,7 @@ export class WebAgentHubBridge {
         member,
         workspaceDir,
         signal: abortController.signal,
+        toolContext,
         hubTools: interactiveWrap ? hubTools.map(interactiveWrap.wrapTool) : hubTools,
         ...(interactiveWrap ? { interactiveWrap } : {}),
         sendPeerMessage: ({ targetSessionId, text: peerText, replyToMessageId = '' }) => {
@@ -3075,8 +3076,8 @@ export class WebAgentHubBridge {
           emitTool(label, lifecycle);
         },
         ...(projectId ? { projectId } : {}), hostId: this.hostId, onWorkflowUpdate: (p) => this.reportWorkflowUpdate(p),
-        ...(runawayGuard ? { runawayGuard } : {}),
-        onSubagentEvent: (event) => { observeRearviewSubagentEvent(rearviewChain, event); recordSubagentToolTrace(subagentToolTrace, event, passiveStepCounter); return runawayGuard?.observeSubagentEvent(event); },
+        runawayGuard,
+        onSubagentEvent: (event) => { observeRearviewSubagentEvent(rearviewChain, event); recordSubagentToolTrace(subagentToolTrace, event); return runawayGuard.observeSubagentEvent(event); },
         ...((copilotDirectChat || (this.capabilities?.supportsQuestions === true && !payload.isRoom && !payload.isSuperMaster)) && !activeState.suppressStreamPublish && executionMode !== 'no_tools' ? {
           onQuestion: (request) => this._requestCopilotQuestion(request, {
             sessionId, participantId, turnId, signal: abortController.signal,
@@ -3215,7 +3216,8 @@ export class WebAgentHubBridge {
           ...(rawTel && rawTel.agentModeFallback === true ? { agentModeFallback: true } : {}),
           ...(rawTel?.copilotAccount?.trim?.() ? { copilotAccount: rawTel.copilotAccount.trim() } : {}),
           ...(mergedDelegatedEffort ? { delegatedMaxEffort: mergedDelegatedEffort } : {}),
-          ...buildTurnStepTelemetry(runawayGuard, subagentToolTrace, { passiveCounter: passiveStepCounter, rootToolCalls: toolTrace.totalCount }),
+          ...buildTurnStepTelemetry(runawayGuard, subagentToolTrace),
+          ...toolContext.metrics,
           ...interactiveTelemetry(Math.max(0, runnerCompletedAt - startedAt)),
         },
         result, rawTel, adapterType: this.adapterType, adapterVersion: this.version,
@@ -3264,7 +3266,8 @@ export class WebAgentHubBridge {
       }
       const durationMs = Math.max(0, Date.now() - startedAt);
       const baseTurnTelemetry = interactiveTelemetry(durationMs);
-      const stepTelemetry = buildTurnStepTelemetry(runawayGuard, subagentToolTrace, { passiveCounter: passiveStepCounter, rootToolCalls: activeState.trace.summary().totalCount });
+      const stepTelemetry = buildTurnStepTelemetry(runawayGuard, subagentToolTrace);
+      if (Object.values(toolContext.metrics).some(Boolean)) Object.assign(stepTelemetry, toolContext.metrics);
       const hasFailBase = Boolean(baseTurnTelemetry || Object.keys(stepTelemetry).length || err?.telemetry);
       const turnTelemetry = hasFailBase
         ? enrichTurnTelemetry({ baseTelemetry: { ...(baseTurnTelemetry || {}), ...stepTelemetry }, result: err, rawTel: err?.telemetry, adapterType: this.adapterType, adapterVersion: this.version, finishReason, runawaySnap: runawayGuard?.snapshot() })
@@ -3322,6 +3325,7 @@ export class WebAgentHubBridge {
         });
       }
     } finally {
+      toolContext.spill?.close();
       for (const pending of this.pendingQuestions.values()) {
         if (pending.sessionId === sessionId && pending.turnId === turnId) {
           pending.reject(new Error('Turn ended before the user answered.'));

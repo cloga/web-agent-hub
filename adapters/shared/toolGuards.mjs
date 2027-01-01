@@ -1,4 +1,4 @@
-// Shared in-memory PreToolUse / PostToolUse guards (<5ms, zero external deps).
+// Shared PreToolUse / PostToolUse guards.
 // - PostToolUse: secret redaction + head/tail truncation for oversized tool output.
 // - PreToolUse: conservative anti-pager rewrite for shell `git` read commands.
 // Shared host adapters import this module; see each runner for runtime-specific hook seams.
@@ -61,7 +61,7 @@ const SECRET_RULES = [
   },
   {
     category: 'ENV_SECRET',
-    re: /(\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|AZURE_CLIENT_SECRET|AZURE_STORAGE_KEY|WEB_PUBSUB_CONNECTION_STRING|DATABASE_URL|API_SECRET|CLIENT_SECRET)\s*[:=]\s*["']?)([^\s"'`;]{12,})(["']?)/g,
+    re: /(\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|AZURE_CLIENT_SECRET|AZURE_STORAGE_KEY|WEB_PUBSUB_CONNECTION_STRING|DATABASE_URL|API_SECRET|CLIENT_SECRET|API_KEY|ACCESS_TOKEN|PASSWORD)["']?\s*[:=]\s*["']?)([^\s"'`;]{12,})(["']?)/gi,
     replace: '$1[REDACTED:ENV_SECRET]$3',
   },
 ];
@@ -86,11 +86,13 @@ export function isStackChanVoicePrompt(prompt) {
   return typeof prompt === 'string' && prompt.trimStart().startsWith('[StackChan 语音对话]');
 }
 
-export function resolveToolGuardConfig(env = process.env, { isVoiceTurn = false } = {}) {
-  const maxChars = parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, DEFAULT_TOOL_OUTPUT_MAX_CHARS);
-  const voiceMax = parseMaxCharsEnv(env?.WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS, VOICE_TOOL_OUTPUT_MAX_CHARS);
+export function resolveToolGuardConfig(env = process.env, { isVoiceTurn = false, toolContext } = {}) {
+  const spill = toolContext?.spill && parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_SPILL, true) ? toolContext.spill : null;
+  const maxChars = parseMaxCharsEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_MAX_CHARS, spill ? 16_000 : DEFAULT_TOOL_OUTPUT_MAX_CHARS);
+  const voiceMax = parseMaxCharsEnv(env?.WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS, spill ? 6000 : VOICE_TOOL_OUTPUT_MAX_CHARS);
   return {
-    redactOutput: isVoiceTurn || parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
+    ...(spill ? { spill, metrics: toolContext.metrics } : {}),
+    redactOutput: Boolean(toolContext || isVoiceTurn) || parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_OUTPUT_REDACT, false),
     maxOutputChars: isVoiceTurn && voiceMax ? Math.min(voiceMax, maxChars || Infinity) : maxChars,
     ...(isVoiceTurn ? { isVoiceTurn: true } : {}),
     inputGuard: parseBoolEnv(env?.WEB_AGENT_HUB_TOOL_INPUT_GUARD, true),
@@ -121,7 +123,7 @@ export function redactToolOutputSecrets(text) {
   return { text: out, redacted: count > 0, count, categories: [...categories] };
 }
 
-export function truncateToolOutput(text, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHARS) {
+export function truncateToolOutput(text, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHARS, spill) {
   if (typeof text !== 'string' || !maxChars || maxChars <= 0 || text.length <= maxChars) {
     return {
       text: typeof text === 'string' ? text : '',
@@ -137,7 +139,7 @@ export function truncateToolOutput(text, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHAR
   }
 
   // Reserve room for the truncation marker so total length stays near `budget`.
-  const markerReserve = 220;
+  const markerReserve = spill ? 320 : 220;
   const usable = Math.max(1000, budget - markerReserve);
   let headLen = Math.floor(usable * HEAD_RATIO);
   let tailLen = usable - headLen;
@@ -162,7 +164,10 @@ export function truncateToolOutput(text, maxChars = DEFAULT_TOOL_OUTPUT_MAX_CHAR
   for (let i = 0; i < omittedSlice.length; i += 1) {
     if (omittedSlice.charCodeAt(i) === 10) omittedLines += 1;
   }
-  const marker = `\n\n...[web-agent-hub truncated ${omittedChars} chars (~${omittedLines} lines) of ${originalChars} total; head & tail preserved — narrow your command/view_range if you need the middle]...\n\n`;
+  const hint = spill?.spillId
+    ? `${spill.lines} lines, ${spill.bytes} bytes; read_tool_output_slice({"spillId":"${spill.spillId}","offsetChars":${headLen},"limitChars":2000}) or use query`
+    : `${spill?.error ? `NOT recoverable: ${spill.error}; ` : ''}head & tail preserved — narrow your command/view_range if you need the middle`;
+  const marker = `\n\n...[web-agent-hub truncated ${omittedChars} chars (~${omittedLines} lines) of ${originalChars} total; ${hint}]...\n\n`;
   return {
     text: text.slice(0, headLen) + marker + text.slice(tailStart),
     truncated: true,
@@ -178,7 +183,7 @@ export function guardToolOutput(text, config = resolveToolGuardConfig()) {
   let current = text;
   let redactedCount = 0;
   let categories = [];
-  if (config?.redactOutput !== false) {
+  if (config?.spill || config?.redactOutput !== false) {
     const r = redactToolOutputSecrets(current);
     current = r.text;
     redactedCount = r.count;
@@ -187,8 +192,14 @@ export function guardToolOutput(text, config = resolveToolGuardConfig()) {
   let truncated = false;
   let omittedChars = 0;
   const maxChars = config?.maxOutputChars ?? DEFAULT_TOOL_OUTPUT_MAX_CHARS;
-  if (maxChars > 0 && current.length > maxChars) {
-    const t = truncateToolOutput(current, maxChars);
+  let spill;
+  if (maxChars > 0 && current.length > Math.max(maxChars, MIN_POSITIVE_OUTPUT_MAX_CHARS)) {
+    spill = config?.spill?.saveRedacted(current);
+    const t = truncateToolOutput(current, maxChars, spill);
+    if (config?.metrics) {
+      if (spill?.spillId) config.metrics.toolSpills++;
+      config.metrics.toolCharsSaved += current.length - t.text.length;
+    }
     current = t.text;
     truncated = t.truncated;
     omittedChars = t.omittedChars;
@@ -200,6 +211,7 @@ export function guardToolOutput(text, config = resolveToolGuardConfig()) {
     categories,
     truncated,
     omittedChars,
+    ...(spill?.spillId ? { spill } : {}),
   };
 }
 
@@ -228,7 +240,7 @@ function sanitizeDshContentField(value, config) {
     return g.changed ? { value: g.text, changed: true, redactedCount: g.redactedCount, truncated: g.truncated } : null;
   }
   if (Array.isArray(value)) {
-    if (config.isVoiceTurn && config.maxOutputChars) {
+    if ((config.isVoiceTurn || config.spill) && config.maxOutputChars) {
       const blocks = value.filter((item) => item?.type === 'text' && typeof item.text === 'string');
       if (blocks.length > 1 && blocks.reduce((n, item) => n + item.text.length, 0) > config.maxOutputChars) {
         const g = guardToolOutput(blocks.map((item) => item.text).join('\n'), config);
@@ -275,18 +287,18 @@ export function guardDshToolResult(result, config = resolveToolGuardConfig()) {
     }
   };
 
-  const c1 = sanitizeDshContentField(result.content, config);
-  if (c1 && tryAssign(result, 'content', c1.value)) {
-    changed = true;
-    redactedCount += c1.redactedCount;
-    truncated = truncated || c1.truncated;
-  }
-  if (result.message && typeof result.message === 'object') {
-    const c2 = sanitizeDshContentField(result.message.content, config);
-    if (c2 && tryAssign(result.message, 'content', c2.value)) {
+  const fields = [[result, 'content'], [result.message, 'content']];
+  if (result.isError) fields.push([result, 'message'], [result, 'error'], [result.error, 'message'], [result.error?.info, 'message']);
+  const sanitized = new Map();
+  for (const [target, key] of fields) {
+    const raw = target?.[key];
+    if (typeof raw !== 'string' && !Array.isArray(raw)) continue;
+    if (!sanitized.has(raw)) sanitized.set(raw, sanitizeDshContentField(raw, config));
+    const guarded = sanitized.get(raw);
+    if (guarded && tryAssign(target, key, guarded.value)) {
       changed = true;
-      redactedCount += c2.redactedCount;
-      truncated = truncated || c2.truncated;
+      redactedCount += guarded.redactedCount;
+      truncated ||= guarded.truncated;
     }
   }
   return changed ? { changed: true, redactedCount, truncated } : null;

@@ -5,7 +5,18 @@ const INDEPENDENT_READS = new Set([
   'list_devices', 'device_get_diagnostics', 'smart_home_list', 'weather_get', 'werewolf_get_status',
   'get_host_telemetry', 'list_projects', 'get_project_directory', 'get_global_directory',
   'list_repo_pull_requests', 'get_task_status', 'read_session_reference', 'read_memory_entries',
+  'read_tool_output_slice',
 ]);
+
+export const isIndependentRead = (name) => INDEPENDENT_READS.has(name);
+
+function reusable(value) {
+  if (typeof value === 'string' && /^\s*\{/.test(value)) {
+    try { value = JSON.parse(value); } catch { return false; }
+  }
+  return value != null && value.ok !== false && value.success !== false && !value.isError
+    && !value.error && value.resultType !== 'failure' && !value.localPath && !value.localPaths;
+}
 
 function readKey(name, args) {
   // Hub arguments are JSON. Avoid collisions for unexpected non-JSON input.
@@ -21,10 +32,12 @@ function readKey(name, args) {
   }
 }
 
-export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READONLY_TOOL_CONCURRENCY, signal } = {}) {
+export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READONLY_TOOL_CONCURRENCY, signal, metrics } = {}) {
   const n = typeof concurrency === 'string' && concurrency.trim() ? Number(concurrency) : concurrency;
   const cap = Number.isFinite(n) ? Math.max(1, Math.min(8, Math.floor(n))) : 4;
   const flights = new Map();
+  const completed = new Map();
+  let readCacheHits = 0;
   const queue = [];
   let running = 0;
   let exclusive = false;
@@ -44,12 +57,25 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
     }
   }
 
+  function invalidate() {
+    flights.clear();
+    completed.clear();
+  }
+
   function execute({ name, args = {}, run, dependsOn = [] }) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const read = INDEPENDENT_READS.has(name) && !dependsOn.length;
-    if (!read) flights.clear();
+    if (!read) invalidate();
     const key = read && readKey(name, args);
     if (key && flights.has(key)) return flights.get(key);
+    if (key && completed.has(key)) {
+      const value = completed.get(key);
+      completed.delete(key);
+      completed.set(key, value);
+      readCacheHits++;
+      if (metrics) metrics.readCacheHits++;
+      return Promise.resolve(value);
+    }
     const result = new Promise((resolve, reject) => {
       queue.push({ read, run, resolve, reject });
       drain();
@@ -57,7 +83,15 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
     if (key) {
       flights.set(key, result);
       const clear = () => { if (flights.get(key) === result) flights.delete(key); };
-      result.then(clear, clear);
+      result.then((value) => {
+        // A queued barrier may already have invalidated this flight. Slice
+        // reads must always revalidate ownership/eviction after completion.
+        if (flights.get(key) !== result) return;
+        clear();
+        if (name === 'read_tool_output_slice' || !reusable(value)) return;
+        completed.set(key, value);
+        if (completed.size > 64) completed.delete(completed.keys().next().value);
+      }, clear);
     }
     return result;
   }
@@ -77,5 +111,5 @@ export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READO
     }));
   }
 
-  return { execute, executeBatch };
+  return { execute, executeBatch, invalidate, get readCacheHits() { return readCacheHits; } };
 }

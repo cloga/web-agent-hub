@@ -7,6 +7,7 @@ import { annotateGitHubPrompt, resolveGitHubProfileForRepo } from '../githubAuth
 import { askProjectRepoInput, canonicalAskScope } from '../interactive-wrap.mjs';
 import { ensureWorkspaceDir, resolveMemberWorkspace, validateRequestedWorkspacePath } from '../policy.mjs';
 import { buildHostReadonlyDiagnosticsTool, runReadonlyHostDiagnostic } from '../readonlyDiagnostics.mjs';
+import { buildToolOutputSlice, createTurnToolContext } from './tool-output-slice.mjs';
 import { executeDirectReadonlyDiagnostic } from '../readonlyFileDiagnostics.mjs';
 import { buildReadA2aPayloadTool, extractA2aPayloadFields } from './a2a-payload.mjs';
 
@@ -1570,6 +1571,7 @@ export const superMasterMethods = {
     let outcome = '';
     let replyBody;
     let telemetry;
+    const toolContext = createTurnToolContext(askSessionId);
     try {
       if (isExpired()) return;
       if (attempt) {
@@ -1589,6 +1591,8 @@ export const superMasterMethods = {
       if (isExpired()) return;
       const allowReadonlyDiagnostics = runId.startsWith('hrq_') && payload.purpose === 'direct_readonly_ask' && payload.allowReadonlyDiagnostics === true && !attempt && payload.allowWrite !== true;
       if (allowReadonlyDiagnostics && payload.diagnostic && typeof payload.diagnostic === 'object') { replyBody = await executeDirectReadonlyDiagnostic(payload.diagnostic, { runDiagnostic: runReadonlyHostDiagnostic, workspaceDir, signal: abortController.signal, sourceName: this.displayName || this.hostId }); return; }
+      const hubTools = allowReadonlyDiagnostics ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : [];
+      if (toolContext.spill) hubTools.push(buildToolOutputSlice(toolContext));
       const result = await this.runner.runTurn({
         sessionId: askSessionId, hubSessionId: askSessionId, turnId: askTurnId,
         prompt: annotateGitHubPrompt(annotateAzurePrompt(prompt, payload.azureContext, this.azurePromptOptions), githubContext, { ...this.githubPromptOptions, readOnly: true }),
@@ -1605,7 +1609,7 @@ export const superMasterMethods = {
             terminal: (value) => { if (submitted && !outcome) outcome = value; },
           },
         } : {}),
-        hubTools: allowReadonlyDiagnostics ? [buildHostReadonlyDiagnosticsTool({ workspaceDir, signal: abortController.signal })] : [],
+        toolContext, hubTools,
         onDelta: (chunk) => { answerText += String(chunk || ''); },
         onTool: () => {},
         onMcpStatus: (statusPayload) => { this._recordMcpStatusCache(statusPayload); },
@@ -1635,6 +1639,7 @@ export const superMasterMethods = {
         checkedAt: checkedAt,
       };
     } finally {
+      toolContext.spill?.close();
       let observation;
       try {
         if (replyBody) observation = await this._postSuperMasterAnswer(replyPath, replyBody, {
