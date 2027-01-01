@@ -3194,7 +3194,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await roverCard.locator('[data-rover-presence-badge]').textContent(), '在线');
         assert.equal(await roverCard.locator('[data-rover-battery-bar]').count(), 1);
         assert.equal(await roverCard.locator('[data-rover-action="stop"]').count(), 1);
-        assert.equal(await roverCard.locator('[data-rover-led="170"]').count(), 1);
+        assert.equal(await roverCard.locator('[data-rover-led]').count(), 0);
         assert.equal(await roverCard.locator('[data-rover-oled-input]').count(), 1);
         assert.equal(await popover.locator('[data-device-tab-bar]').count(), 0);
         assert.equal(await popover.locator('.device-setup-box').count(), 0);

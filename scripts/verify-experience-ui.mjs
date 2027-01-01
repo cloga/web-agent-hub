@@ -7,7 +7,7 @@ async function verifyRover(evaluate, viewport) {
   const state = await evaluate(`(async () => {
     const commandId = 'cmd_0123456789abcdef';
     let submitted, lookup;
-    const card = RoverWorkspaceUi.renderRoverCard({ deviceId: 'fixture', online: true }, {
+    const card = RoverWorkspaceUi.renderRoverCard({ deviceId: 'fixture', online: true, hasExternalLed: true }, {
       sendCommand: async (_, action, payload) => {
         submitted = { action, payload };
         return { ok: true, commandId, deviceOnline: true };
