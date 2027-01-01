@@ -8,6 +8,8 @@ on:
       - ".github/workflows/build-stackchan-firmware.yml"
       - "adapters/stackchan-gateway/scripts/patch-firmware-*.mjs"
       - "adapters/stackchan-gateway/scripts/patch-firmware-voice-barge-in.py"
+      - "adapters/stackchan-gateway/scripts/firmware-ws-hardening.mjs"
+      - "adapters/stackchan-gateway/scripts/firmware-pmic-reset-cause.mjs"
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -87,6 +89,16 @@ on:
         type: boolean
       enable_wifi_badge:
         description: "Show local Wi-Fi signal and audio connection state on the StackChan screen"
+        required: false
+        default: true
+        type: boolean
+      enable_ws_hardening:
+        description: "Harden WebSocket ownership, defer Pong, and fail-fast EspTcp::Send to prevent 1002 frame corruption"
+        required: false
+        default: true
+        type: boolean
+      enable_pmic_reset_cause:
+        description: "Report AXP2101 PMIC power-on/power-off status registers (0x20/0x21) in battery telemetry (requires enable_device_health)"
         required: false
         default: true
         type: boolean
@@ -204,10 +216,14 @@ jobs:
       - name: Apply optional device health telemetry patch
         env:
           ENABLE_DEVICE_HEALTH: ${{ github.event.inputs.enable_device_health }}
+          ENABLE_PMIC_RESET_CAUSE: ${{ github.event.inputs.enable_pmic_reset_cause }}
         run: |
           set -euo pipefail
           if [ "${ENABLE_DEVICE_HEALTH:-true}" = "true" ]; then
             node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/patch-firmware-device-health.mjs" /tmp/stackchan/firmware
+            if [ "${ENABLE_PMIC_RESET_CAUSE:-true}" = "true" ]; then
+              node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/firmware-pmic-reset-cause.mjs" /tmp/stackchan/firmware
+            fi
           fi
 
       - name: Apply optional dual-mic coarse DOA head tracking patch
@@ -304,6 +320,8 @@ jobs:
           ENABLE_WS_RECONNECT: ${{ github.event.inputs.enable_ws_reconnect }}
           ENABLE_WIFI_NO_SLEEP: ${{ github.event.inputs.enable_wifi_no_sleep }}
           ENABLE_WIFI_BADGE: ${{ github.event.inputs.enable_wifi_badge }}
+          ENABLE_WS_HARDENING: ${{ github.event.inputs.enable_ws_hardening }}
+          ENABLE_PMIC_RESET_CAUSE: ${{ github.event.inputs.enable_pmic_reset_cause }}
         run: |
           set -euo pipefail
           . "${IDF_PATH:-/opt/esp/idf}/export.sh"
@@ -324,6 +342,9 @@ jobs:
           )"
           echo "Building StackChan firmware version: ${FW_VERSION}"
           idf.py set-target esp32s3
+          if [ "${ENABLE_WS_HARDENING:-true}" = "true" ]; then
+            node "$GITHUB_WORKSPACE/adapters/stackchan-gateway/scripts/firmware-ws-hardening.mjs" /tmp/stackchan/firmware --require-managed-component
+          fi
           idf.py build
           if [ "${ENABLE_VOICE_BARGE_IN:-true}" = "true" ]; then
             grep -qx 'CONFIG_USE_DEVICE_AEC=y' sdkconfig
@@ -372,6 +393,8 @@ jobs:
                   "wsReconnect": env_bool("ENABLE_WS_RECONNECT", True),
                   "wifiNoSleep": env_bool("ENABLE_WIFI_NO_SLEEP", True),
                   "wifiBadge": env_bool("ENABLE_WIFI_BADGE", True),
+                  "wsHardening": env_bool("ENABLE_WS_HARDENING", True),
+                  "pmicResetCause": env_bool("ENABLE_DEVICE_HEALTH", True) and env_bool("ENABLE_PMIC_RESET_CAUSE", True),
               },
           }
           (dist / "firmware-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

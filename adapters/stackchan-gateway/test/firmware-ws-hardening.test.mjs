@@ -338,3 +338,26 @@ int main() {
   assert.ifError(run.error);
   assert.equal(run.status, 0, run.stderr.toString());
 });
+
+test('build-stackchan-firmware workflow wires PMIC reset cause after device health and WS hardening after idf.py set-target (#1563)', () => {
+  const workflowPath = path.resolve(import.meta.dirname, '..', '..', '..', '.github', 'workflows', 'build-stackchan-firmware.yml');
+  const yml = fs.readFileSync(workflowPath, 'utf8');
+  assert.match(yml, /adapters\/stackchan-gateway\/scripts\/firmware-ws-hardening\.mjs/);
+  assert.match(yml, /adapters\/stackchan-gateway\/scripts\/firmware-pmic-reset-cause\.mjs/);
+  assert.match(yml, /enable_ws_hardening:/);
+  assert.match(yml, /enable_pmic_reset_cause:/);
+  assert.match(yml, /"wsHardening":\s*env_bool\("ENABLE_WS_HARDENING",\s*True\)/);
+  assert.match(yml, /"pmicResetCause":\s*env_bool\("ENABLE_DEVICE_HEALTH",\s*True\)\s+and\s+env_bool\("ENABLE_PMIC_RESET_CAUSE",\s*True\)/);
+
+  const healthIdx = yml.indexOf('patch-firmware-device-health.mjs');
+  const pmicIdx = yml.indexOf('firmware-pmic-reset-cause.mjs', healthIdx);
+  assert.ok(healthIdx > 0 && pmicIdx > healthIdx, 'firmware-pmic-reset-cause.mjs must run after patch-firmware-device-health.mjs');
+
+  const setTargetIdx = yml.indexOf('idf.py set-target esp32s3');
+  const wsHardeningCmd = 'firmware-ws-hardening.mjs" /tmp/stackchan/firmware --require-managed-component';
+  const wsIdx = yml.indexOf(wsHardeningCmd);
+  const buildIdx = yml.indexOf('idf.py build');
+  assert.ok(setTargetIdx > 0 && wsIdx > setTargetIdx && buildIdx > wsIdx,
+    'firmware-ws-hardening.mjs --require-managed-component must run after idf.py set-target esp32s3 and before idf.py build');
+});
+
