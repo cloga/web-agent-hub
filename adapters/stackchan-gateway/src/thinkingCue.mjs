@@ -375,7 +375,11 @@ export function createThinkingCueController({
           const remaining = activeTools.get(key) - 1;
           if (remaining) activeTools.set(key, remaining);
           else activeTools.delete(key);
-          if (!activeTools.size) clearTimers();
+          // Only the short cue tracks active tools. The turn can still be waiting for a reply.
+          if (!activeTools.size) {
+            clearTimeout(waitTimer);
+            waitTimer = null;
+          }
         }
         return false;
       }

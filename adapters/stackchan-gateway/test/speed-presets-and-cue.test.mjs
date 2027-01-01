@@ -1204,6 +1204,33 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');
 });
 
+for (const calls of [1, 14]) {
+  test(`tool wait: ${calls} fast call(s) preserve the original 30s turn deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { toolWaitCueMs, slowProgressCueMs } = loadConfigFromEnv({ STACKCHAN_TOOL_WAIT_CUE_MS: '2500' });
+    const phrases = [];
+    const device = { conn: { readyState: 'open', sendJson() {} } };
+    const handle = createThinkingCueController({
+      toolWaitCueMs, slowProgressCueMs,
+      speechProvider: { configured: true, async synthesize(phrase) { phrases.push(phrase); return null; } },
+    }).startTurnCue({ device });
+    for (let ordinal = 1; ordinal <= calls; ordinal++) {
+      const tool = { name: 'list_devices', ordinal };
+      handle.triggerToolCue({ ...tool, phase: 'start' });
+      t.mock.timers.tick(2000);
+      handle.triggerToolCue({ ...tool, phase: 'finish' });
+    }
+    t.mock.timers.tick(29_999 - calls * 2000);
+    assert.equal(handle.fired(), false);
+    t.mock.timers.tick(1);
+    await handle.waitForIdle();
+    assert.deepEqual(phrases, [SLOW_PROGRESS_CUE_PHRASE]);
+    handle.triggerToolCue({ name: 'smart_home_list', phase: 'start' });
+    t.mock.timers.tick(30_000);
+    assert.equal(phrases.length, 1);
+  });
+}
+
 test('delayed tool transition is opt-in, ignores fast and silent tools, and drains on the first reply delta', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   assert.equal(loadConfigFromEnv({}).toolWaitCueMs, 0);
@@ -1239,7 +1266,7 @@ test('delayed tool transition is opt-in, ignores fast and silent tools, and drai
   assert.equal(events.filter((m) => m.state === 'sentence_start').length, 1);
   assert.equal(events.filter((m) => m.state === 'stop').length, 1);
 
-  const fast = cue.startTurnCue({ device });
+  const fast = createThinkingCueController({ toolWaitCueMs: 2500 }).startTurnCue({ device });
   let firstDeltas = 0;
   await waitForVoiceTurnReply({
     speaker: { notifyTool() {}, pushDelta() {} },
@@ -1251,7 +1278,7 @@ test('delayed tool transition is opt-in, ignores fast and silent tools, and drai
         assert.equal(firstDeltas, 0);
         onDelta({ delta: 'reply' });
         onDelta({ delta: ' continued' });
-        t.mock.timers.tick(3000);
+        t.mock.timers.tick(30_000);
       },
       waitForTurnReply() { return { status: 'completed' }; },
     },
