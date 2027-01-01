@@ -84,7 +84,7 @@ not an invitation to use coordinates, another app or another method. Stop and as
   Use 1–256 ASCII letters, digits, spaces or `._@-`, with no leading hyphen. Never
   supply secrets: errors omit input, but local processes may see command arguments.
 - `captureScreenshot()` returns an in-memory PNG `buffer` on demand only, at most 8 MiB.
-  All operations except status accept an explicit local `serial`. Treat snapshots, diffs
+  All operations accept an explicit local `serial`. Treat snapshots, diffs
   and images as private; do not log, redistribute or attach them to issues.
 
 ## Hard stops and recovery

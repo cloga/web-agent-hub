@@ -128,6 +128,19 @@ test('Chief must have writable policy; missing mode or ambiguous active turns ne
   assert.equal((await snapshot()).status, 403);
 });
 
+test('phone ACL honors a server rebind over stale heartbeats and denies unknown bindings', async t => {
+  const { store, post } = await setup(t);
+  const current = await store.getDeviceRegistry();
+  const device = current.value.devices['phone-gateway'];
+  device.activeSession = { sessionId: 'desktop' };
+  device.authorizedGrant = { allowedSessionId: 'bound' };
+  await store.saveDeviceRegistry(current.etag, current.value);
+  assert.equal((await post('phone_snapshot', 'bound')).status, 403);
+  assert.equal((await post('phone_snapshot', 'desktop')).status, 202);
+  store.getDeviceRegistry = async () => null;
+  assert.equal((await post('phone_snapshot', 'desktop')).status, 403);
+});
+
 test('only an interactive writable owner turn advertises phone tools; binding changes revoke access', async t => {
   const { store, post, heartbeat } = await setup(t);
   const submit = createDirectTurnSubmitter({});

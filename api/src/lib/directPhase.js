@@ -45,7 +45,7 @@ async function isSessionBoundToStackChan(store, sessionId, { failClosed = false 
         ) {
           return true;
         }
-        if (!failClosed) continue;
+        continue;
       }
       if (
         rec.activeSession?.sessionId === safeSid
