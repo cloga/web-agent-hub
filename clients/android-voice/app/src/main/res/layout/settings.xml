@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:padding="20dp" android:orientation="vertical" android:importantForAutofill="noExcludeDescendants">
+        <EditText android:id="@+id/gateway" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:hint="@string/gateway"
+            android:saveEnabled="false" android:inputType="textUri" android:imeOptions="flagNoPersonalizedLearning" />
+        <EditText android:id="@+id/token" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:hint="@string/token"
+            android:saveEnabled="false" android:inputType="textPassword" android:imeOptions="flagNoPersonalizedLearning" />
+        <CheckBox android:id="@+id/bluetooth" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/bluetooth_mic" />
+        <CheckBox android:id="@+id/hfp" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/hfp" />
+        <CheckBox android:id="@+id/tap" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:minHeight="48dp" android:text="@string/tap_mode" />
+        <Button android:id="@+id/test" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/test" />
+        <TextView android:id="@+id/result" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:accessibilityLiveRegion="polite" />
+    </LinearLayout>
+</ScrollView>
