@@ -14,6 +14,29 @@ const {
 const { buildSessionCompactionStatePatch } = require('../src/lib/compactionDecide');
 const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
 
+test('direct turn.start forwards only the stored phase profile for typed turns', async () => {
+  const store = new MemoryStore();
+  const member = { memberId: 'owner', role: 'owner' };
+  const submit = createDirectTurnSubmitter({});
+  for (const phaseProfile of ['stackchan', '']) {
+    const session = await store.createSession({
+      sessionId: phaseProfile || 'ordinary', memberId: member.memberId, kind: 'direct', hostId: 'host', phaseProfile,
+    });
+    let turn;
+    const result = await submit({
+      store, session, member, hostMap: new Map(), nodeMap: new Map(), body: { phaseProfile: 'stackchan' },
+      prompt: 'status', attachments: [], executionMode: 'readonly', deliveryMode: 'normal',
+      memberPayload: member, options: {}, messageIdentity: {},
+      dispatchPreparedTurn: async (_store, _host, envelope) => { turn = envelope; return { sent: true }; },
+    });
+    assert.equal(result.status, 202);
+    assert.equal(turn.type, 'turn.start');
+    assert.equal(turn.payload.phaseProfile, phaseProfile || undefined);
+    assert.equal(turn.payload.prompt, 'status');
+    assert.equal(result.jsonBody.message.content, 'status');
+  }
+});
+
 test('normalizeJournalBytes accepts non-negative integers and rejects invalid values', () => {
   assert.equal(normalizeJournalBytes(0), 0);
   assert.equal(normalizeJournalBytes(JOURNAL_WARNING_BYTES), 262144000);
