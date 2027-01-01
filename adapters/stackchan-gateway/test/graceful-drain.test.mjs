@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -8,7 +9,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createStackChanGateway } from '../src/gateway.mjs';
-import { createGatewayRetirement } from '../src/supervisorDrain.mjs';
+import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
+import { createGatewayRetirement, forwardControlToDrainingChild } from '../src/supervisorDrain.mjs';
+import { createVisionRingBuffer } from '../src/visionBuffer.mjs';
 
 const logger = { info() {}, log() {}, warn() {} };
 
@@ -82,6 +85,100 @@ test('final rolling drain refuses new upgrades and finishes in-flight TTS before
   assert.deepEqual({ code, reason }, { code: 1001, reason: 'Rolling update drain' });
   assert.ok(events.some((msg) => msg.type === 'tts' && msg.state === 'stop'));
   assert.ok(!standbyEvents.some((msg) => msg.type === 'stt'), 'idle standby cannot start a turn during final drain');
+});
+
+test('Hub hardware commands reach preserved sockets and respect explicit targets after cutover', { timeout: 10000 }, async (t) => {
+  const options = {
+    port: 0, logger, lanPresenceProbe: false, downlinkPacing: false,
+    speechProvider: { configured: true, synthesize: async () => ({ audio: Buffer.alloc(8) }) },
+    audioCodec: { encodeAudioToOpus: async () => [Buffer.from([0xf8, 0x21, 0x22])] },
+  };
+  const visionBuffer = createVisionRingBuffer();
+  const blue = createStackChanGateway({ ...options, visionBuffer });
+  const blueAddr = await blue.start();
+  t.after(() => blue.stop());
+  const forwarded = [];
+  const green = createStackChanGateway({
+    ...options,
+    getPreservedDevices: () => blue.getStatus().connectedDevices.map(({ deviceId }) => ({ deviceId, connected: true, status: 'preserved' })),
+    forwardToDraining: (controlPath, payload) => {
+      forwarded.push([controlPath, payload.deviceId]);
+      return forwardControlToDrainingChild({ drainingBackend: blueAddr, controlPath, payload });
+    },
+  });
+  const greenAddr = await green.start();
+  t.after(() => green.stop());
+
+  const connect = async (port, id) => {
+    const ws = await openDevice(port, id);
+    t.after(() => ws.close());
+    const ready = Promise.withResolvers();
+    const calls = [];
+    ws.onmessage = ({ data }) => {
+      if (typeof data !== 'string') return;
+      const { type, payload } = JSON.parse(data);
+      if (type !== 'mcp') return;
+      if (payload.method === 'tools/list') {
+        ws.send(JSON.stringify({ type, payload: { jsonrpc: '2.0', id: payload.id, result: { tools: [] } } }));
+        ready.resolve();
+      }
+      if (payload.method === 'tools/call') calls.push(payload.params);
+    };
+    ws.send(JSON.stringify({ type: 'hello', version: 2, features: { mcp: true } }));
+    await ready.promise;
+    return { ws, calls };
+  };
+  const preserved = await connect(blueAddr.port, 'blue');
+  const direct = await fetch(`http://${blueAddr.address}:${blueAddr.port}/control/volume`, {
+    method: 'POST', body: JSON.stringify({ volume: 19, __drainForwarded: true }),
+  });
+  assert.equal(direct.status, 404);
+  await direct.body.cancel();
+  const run = async (commands) => {
+    const sync = createHubDeviceSync({
+      gateway: green, hubUrl: 'https://hub.example', hostToken: randomUUID(), deviceId: 'relay', logger,
+      fetchImpl: async () => Response.json({ commands }),
+    });
+    try {
+      const beat = await sync.beat();
+      assert.equal(beat.ok, true);
+      return beat.results.map(({ result }) => result);
+    } finally { sync.stop(); }
+  };
+  const [globalVolume] = await run([{ action: 'set_volume', payload: { volume: 42 } }]);
+  assert.deepEqual(globalVolume, { ok: true, volume: 42, syncedDevices: 1 });
+  assert.equal(blue.getVolume(), 42);
+  assert.equal(green.getVolume(), 42);
+  const current = await connect(greenAddr.port, 'green');
+  const deviceId = 'blue';
+  const results = await run([
+    { action: 'move_head', payload: { deviceId, yaw: 33 } },
+    { action: 'set_led', payload: { deviceId, red: 55, green: 21, blue: 13 } },
+    { action: 'set_pipeline_mode', payload: { deviceId, mode: 'echo' } },
+    { action: 'set_volume', payload: { deviceId, volume: 0 } },
+    { action: 'set_volume', payload: { deviceId: 'green', volume: 61 } },
+    { action: 'set_volume', payload: { deviceId: 'absent', volume: 99 } },
+  ]);
+  assert.deepEqual(results.map((r) => r.ok), [true, true, true, true, true, false]);
+  assert.equal(blue.getStatus().connectedDevices[0].pipelineModeOverride, 'echo');
+  assert.equal(green.getPipelineMode(), 'agent');
+  visionBuffer.push(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), { deviceId });
+  assert.equal((await green.capturePhoto({ deviceId, sourceMode: 'stream_sample' })).frameCount, 1);
+  assert.equal((await green.speak({ deviceId, text: 'fixture' })).sentPackets, 1);
+  assert.deepEqual(forwarded, [
+    ['/control/volume', undefined], ['/control/move-head', deviceId], ['/control/led', deviceId],
+    ['/control/mode', deviceId], ['/control/volume', deviceId], ['/control/photo', deviceId], ['/control/speak', deviceId],
+  ]);
+  const volumes = (dev) => dev.calls.filter(({ name }) => name === 'self.audio_speaker.set_volume').map((call) => call.arguments.volume);
+  assert.deepEqual(volumes(preserved).slice(-2), [42, 0]);
+  assert.deepEqual(volumes(current), [42, 61]);
+  assert.ok(preserved.calls.some((call) => call.name === 'self.robot.set_head_angles' && call.arguments.yaw === 33));
+  assert.ok(preserved.calls.some((call) => call.name === 'self.robot.set_led_color' && call.arguments.red === 55));
+  assert.equal(blue.getVolume(), 42);
+  assert.equal(green.getVolume(), 42);
+  assert.equal((await green.setVolume(25)).syncedDevices, 2);
+  assert.equal(preserved.ws.readyState, WebSocket.OPEN);
+  assert.equal(current.ws.readyState, WebSocket.OPEN);
 });
 
 test('expired preserve retirement defers busy Blue instead of terminating it', async (t) => {

@@ -120,8 +120,10 @@ export const DEVICE_STATE_CONTROL_PATHS = new Set([
 export const FORWARDABLE_CONTROL_PATHS = new Set([
   '/control/speak',
   '/control/photo',
+  '/control/show-image',
   '/control/move-head',
   '/control/led',
+  '/control/volume',
   '/control/emote',
   '/control/mode',
   '/control/camera/stream',

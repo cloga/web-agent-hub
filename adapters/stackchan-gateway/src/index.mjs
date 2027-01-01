@@ -394,7 +394,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       controlPath,
       payload,
       controlToken: config.controlToken,
-      timeoutMs: controlPath === '/control/photo' ? 15_000 : 25_000,
+      // Image download (10s), conversion (8s) and firmware acknowledgement (12s).
+      timeoutMs: controlPath === '/control/show-image' ? 35_000 : controlPath === '/control/photo' ? 15_000 : 25_000,
     }),
     speechProvider,
     hubClient,

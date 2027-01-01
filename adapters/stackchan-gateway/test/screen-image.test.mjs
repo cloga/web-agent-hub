@@ -1,12 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
 import { Readable } from 'node:stream';
 import { createFrameStore, createScreenImage, encodeFrame, convertImage, loadImage, publicAddress } from '../src/screenImage.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 import { createGatewayHttpHandler } from '../src/httpHelpers.mjs';
 import { createHttpControlClient, MCP_TOOLS } from '../src/mcpServer.mjs';
+import { createStackChanGateway } from '../src/gateway.mjs';
+import { executeConnectorCommand, projectConnectorCommandResult } from '../src/hubConnectorCommands.mjs';
+import { forwardControlToDrainingChild } from '../src/supervisorDrain.mjs';
+import { createSupervisorEdgeProxy } from '../src/supervisorProxy.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAKklEQVR4nO3NQQ0AAAjEMEjw75gEE9yvE7D2VrYJ/wEAAAAAAAAAAMBbBwOEAXu0pSyZAAAAAElFTkSuQmCC', 'base64');
 const url = 'https://img.example/pic.png';
@@ -106,6 +113,165 @@ test('local control pins attachment downloads to the active session even if the 
   assert.equal((await client.showImage({ url: path, sessionId: 'other' })).displayed, true);
   active = '';
   assert.equal((await client.showImage({ url: path, sessionId: 'bound' })).code, 'IMAGE_ATTACHMENT_DENIED');
+});
+
+test('image commands only forward to a matching preserved device and survive a lost child', async (t) => {
+  const preserved = [];
+  const attempts = [];
+  const green = createStackChanGateway({
+    port: 0, logger: {}, lanPresenceProbe: false, getPreservedDevices: () => preserved,
+    forwardToDraining: async (path, body) => {
+      attempts.push({ path, body });
+      if (attempts.length === 1) return { ok: true, cleared: true };
+      if (attempts.length === 2) return null;
+      if (attempts.length === 3) throw Object.assign(new Error('Unavailable'), { statusCode: 503 });
+      return { ok: false, error: 'Gateway is draining' };
+    },
+  });
+  t.after(() => green.stop());
+  const run = async (payload) => projectConnectorCommandResult('device_show_image',
+    await executeConnectorCommand('device_show_image', payload, green));
+  const offline = { code: 'IMAGE_DEVICE_OFFLINE' };
+  assert.deepEqual(await run({ clear: true }), offline);
+  preserved.push({ deviceId: 'blue', status: 'preserved', connected: true });
+  assert.deepEqual(await run({ clear: true, deviceId: 'other' }), offline);
+  assert.deepEqual(await run({ clear: true, __drainForwarded: true }), offline);
+  const body = { clear: true, deviceId: 'blue' };
+  assert.deepEqual(await run(body), { cleared: true });
+  assert.deepEqual(attempts, [{ path: '/control/show-image', body }]);
+  assert.deepEqual(await run(body), offline);
+  assert.deepEqual(await run(body), offline);
+  assert.deepEqual(await green.showImage(body), { ok: false, code: 'IMAGE_DEVICE_FAILED' });
+});
+
+test('rolling image preview uses the preserved WebSocket and its one-use LAN frame through the edge', {
+  timeout: 15_000, skip: spawnSync('ffmpeg', ['-version']).status !== 0,
+}, async (t) => {
+  const prior = process.env.STACKCHAN_PROXY_SECRET;
+  const proxySecret = randomUUID();
+  process.env.STACKCHAN_PROXY_SECRET = proxySecret;
+  t.after(() => { if (prior === undefined) delete process.env.STACKCHAN_PROXY_SECRET; else process.env.STACKCHAN_PROXY_SECRET = prior; });
+
+  // Only the edge sees synthetic LAN peers. All traffic stays on loopback.
+  const host = '127.0.0.1';
+  const bluePeer = req.socket.remoteAddress;
+  const greenPeer = req.headers.host.split(':')[0];
+  let peer = bluePeer;
+  const createServer = http.createServer;
+  const edgeServer = t.mock.method(http, 'createServer', (...args) => createServer(...args).on('connection', (socket) => {
+    Object.defineProperty(socket, 'remoteAddress', { value: peer });
+  }));
+  const edge = createSupervisorEdgeProxy({ port: 0, proxySecret, logger: {} });
+  edgeServer.mock.restore();
+  const { port } = await edge.start();
+  t.after(() => edge.close());
+  const controlToken = randomUUID();
+  const options = { port: 0, logger: {}, lanPresenceProbe: false, controlToken, lanUrl: `http://${greenPeer}:${port}` };
+  const sessions = [];
+  const blue = createStackChanGateway({
+    ...options, defaultSessionId: 'active',
+    hubClient: { fetchScreenAttachment: async (_path, sessionId) => {
+      sessions.push(sessionId);
+      return new Response(png, { headers: { 'x-hub-screen-session': 'authorized' } });
+    } },
+  });
+  const blueAddr = await blue.start();
+  t.after(() => blue.stop());
+  edge.setTarget(blueAddr);
+  const connect = async (deviceId) => {
+    const ws = new WebSocket(`ws://${host}:${port}/ws?deviceId=${deviceId}&token=${controlToken}`);
+    t.after(() => ws.close());
+    await once(ws, 'open');
+    return ws;
+  };
+  const device = await connect('blue');
+  const discovered = Promise.withResolvers();
+  const frames = [];
+  const previews = [];
+  const read = async (path, headers = {}) => {
+    const request = http.get({ host, port, path, headers, agent: false });
+    const [res] = await once(request, 'response');
+    const bytes = Buffer.concat(await res.toArray());
+    frames.push({ status: res.statusCode, bytes });
+  };
+  device.onmessage = async ({ data }) => {
+    const { type, payload } = JSON.parse(data);
+    if (type !== 'mcp') return;
+    const reply = (result) => device.send(JSON.stringify({ type, payload: { jsonrpc: '2.0', id: payload.id, result } }));
+    if (payload.method === 'tools/list') {
+      reply({ tools: [{ name: 'self.screen.show_image' }] });
+      discovered.resolve();
+    } else if (payload.method === 'tools/call' && payload.params.name === 'self.screen.show_image') {
+      const args = payload.params.arguments;
+      previews.push({ clear: args.clear, duration: args.duration_ms, hasFrame: Boolean(args.url) });
+      const acknowledge = () => reply({ content: [{ type: 'text', text: 'true' }] });
+      if (args.clear) return acknowledge();
+      const frame = new URL(args.url);
+      assert.equal(frame.port, String(port));
+      assert.match(frame.pathname, /^\/screen-image\/[a-f0-9]{48}$/);
+      peer = greenPeer;
+      await read(frame.pathname, { 'x-stackchan-client-ip': bluePeer });
+      peer = bluePeer;
+      await read(frame.pathname, { 'x-forwarded-for': bluePeer });
+      await read(frame.pathname);
+      await read(frame.pathname);
+      acknowledge();
+    }
+  };
+  device.send(JSON.stringify({ type: 'hello', version: 2, features: { mcp: true } }));
+  await discovered.promise;
+  const green = createStackChanGateway({
+    ...options, getPreservedDevices: () => edge.getStats().devices.filter((d) => d.status === 'preserved'),
+    forwardToDraining: (controlPath, payload) => forwardControlToDrainingChild({
+      drainingBackend: edge.getDrainingTarget(), controlPath, payload, controlToken,
+    }),
+  });
+  const greenAddr = await green.start();
+  t.after(() => green.stop());
+  const backends = [];
+  for (const [name, gateway] of Object.entries({ blue, green })) {
+    gateway.httpServer.on('request', (request) => {
+      if (request.url.startsWith('/screen-image/')) backends.push(name);
+    });
+  }
+  edge.setTarget(greenAddr);
+  edge.setDrainingTarget(blueAddr);
+  assert.equal(green.getActivityState().connectedDevices, 0);
+  assert.equal(green.getStatus().connectedDevices[0].preservedOnDrainingChild, true);
+  const body = { url: '/api/attachments/fixture/preview.png', sessionId: 'authorized' };
+  peer = host;
+  const external = await fetch(`http://${host}:${port}/control/show-image`, {
+    method: 'POST', headers: { connection: 'close', authorization: `Bearer ${controlToken}`, 'x-stackchan-drain-forward': '1' },
+    body: JSON.stringify({ ...body, __drainForwarded: true }),
+  });
+  assert.equal((await external.json()).code, 'IMAGE_ATTACHMENT_DENIED');
+  const show = (payload) => executeConnectorCommand('device_show_image', payload, green);
+  assert.equal((await show({ url: body.url })).code, 'IMAGE_ATTACHMENT_DENIED');
+  assert.equal((await show(body)).displayed, true);
+  peer = greenPeer;
+  await connect('green');
+  const publicUrl = `https://${address}/preview.png`;
+  t.mock.method(https, 'get', (target, options, done) => {
+    assert.equal(target.href, publicUrl);
+    done(response([png]));
+    return new EventEmitter();
+  });
+  assert.deepEqual(await show({ url: publicUrl, durationSec: 37, deviceId: 'blue' }),
+    { ok: true, displayed: true, cleared: false, durationSec: 37 });
+  assert.equal((await show({ clear: true, deviceId: 'blue' })).cleared, true);
+  assert.deepEqual(previews, [
+    { clear: false, duration: 15000, hasFrame: true },
+    { clear: false, duration: 37000, hasFrame: true },
+    { clear: true, duration: 15000, hasFrame: false },
+  ]);
+  assert.deepEqual(sessions, ['active', 'active', 'authorized']);
+  assert.deepEqual(backends, ['blue', 'blue', 'blue', 'blue', 'green', 'blue', 'blue', 'blue']);
+  assert.deepEqual(frames.map((f) => f.status), [404, 404, 200, 404, 404, 404, 200, 404]);
+  for (const { bytes } of frames.filter((f) => f.status === 200)) {
+    assert.equal(bytes.length, 153612);
+    assert.equal(bytes.toString('ascii', 0, 4), 'SCIM');
+    assert.equal(bytes.readUInt16LE(12 + (120 * 320 + 160) * 2), 0xf800);
+  }
 });
 
 test('SCIM header, RGB565 native byte order, transparency and exact length', () => {

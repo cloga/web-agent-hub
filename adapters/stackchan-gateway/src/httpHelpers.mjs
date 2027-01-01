@@ -594,8 +594,7 @@ export function createGatewayHttpHandler({
   setSpeechProvider,
   capturePhoto,
   emoteMove,
-  moveHead,
-  setLed, controlDeviceReboot,
+  moveHead, setLed, setVolume, controlDeviceReboot,
   speakerProfiles = null,
   asrTelemetry = null,
   asrAudioCapture = null,
@@ -753,7 +752,8 @@ export function createGatewayHttpHandler({
         }
         if (method === 'POST') {
           const body = stateBody ?? await readJsonBody(req);
-          if (drainForwarded) body.__drainForwarded = true;
+          if (pathname === '/control/show-image') delete body.__drainForwarded;
+          else if (drainForwarded) body.__drainForwarded = true;
           const handlers = {
             '/control/session': () => sessionRouter.bindSession(body.sessionId, { alias: body.alias || '', reason: body.reason || 'control_api' }),
             '/control/aliases': () => sessionRouter.setAlias(body.alias, body.sessionId),
@@ -766,9 +766,10 @@ export function createGatewayHttpHandler({
             '/control/reboot': () => controlDeviceReboot(body, req.headers['x-stackchan-control-source'] === 'mcp' ? 'mcp' : 'http'),
             '/control/move-head': () => (typeof moveHead === 'function' ? moveHead(body) : { ok: false, error: 'Unsupported' }),
             '/control/led': () => (typeof setLed === 'function' ? setLed(body) : { ok: false, error: 'Unsupported' }),
+            ...(drainForwarded && { '/control/volume': () => setVolume(body.volume, body) }),
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
-            '/control/show-image': () => screenImage.showImage({ ...body, sessionId: sessionRouter.getActiveSession()?.sessionId }),
+            '/control/show-image': () => screenImage.showImage({ ...body, sessionId: (drainForwarded ? body.sessionId : null) ?? sessionRouter.getActiveSession()?.sessionId }),
             '/control/emote': () => emoteMove(body),
             '/control/voiceprints': () => handleControlVoiceprints(speakerProfiles, body),
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {
