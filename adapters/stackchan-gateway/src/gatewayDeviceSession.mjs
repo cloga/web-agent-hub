@@ -69,7 +69,7 @@ export function createGatewayDeviceSession({
   downlinkPacing = true, downlinkPrebufferFrames = 5, handoffPostTurnDelayMs = 800,
   supportsStackChanFrames, selectTargetDevices, forwardDraining, resolveTargetSession,
   deviceHealth, lanPresence, getLastHardwareSeenAt, setLastHardwareSeenAt, audioRuntime, onCapturePhoto, onListenStop, logger,
-  isDraining = () => false,
+  isDraining = () => false, pendingTurnRecovery,
 } = {}) {
   const {
     audioFocus, acquireDialogFocus, releaseDialogFocus,
@@ -458,6 +458,7 @@ export function createGatewayDeviceSession({
       activeTurnAbort.abort(Object.assign(new Error('Device disconnected'), { code: 'device_disconnected', disconnectCode }));
       if (activeTurnId) void stopVoiceTurn(activeTurnSessionId, activeTurnId, 'device_disconnected');
     }
+    pendingTurnRecovery?.onDisconnect(device);
     device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
     device.musicListenPending = false; device._musicPlayToken = null;
     device.listening = false; device.pipelineModeOverride = null;
@@ -520,7 +521,10 @@ export function createGatewayDeviceSession({
           frame_duration: device.audioFrameDurationMs || 60,
         },
       }));
-      if (firstHello && helloSent !== false && devices.get(device.id) === device) deviceHealth.recordHello?.({ deviceId: device.id });
+      if (firstHello && helloSent !== false && devices.get(device.id) === device) {
+        deviceHealth.recordHello?.({ deviceId: device.id });
+        pendingTurnRecovery?.onHello(device);
+      }
       if (device.mcpSupported) {
         hardwareCtrl.initMcp(device, resolveDeviceVisionUrl(device.conn?.req, visionUrl, { lanUrl, externalPort }));
         hardwareCtrl.syncDevice(device); hardwareCtrl.restoreScreenOnWake?.(device);
@@ -783,6 +787,10 @@ export function createGatewayDeviceSession({
     homework, musicPlayer, musicOutput, neteaseMusic, bilibiliAuth, ytdlpMedia, musicAssistant, homeAssistant, weatherLocation, tvVideoRouter, tvMusicRouter, tvScreenRemote, visionWatch, gameCompanion,
     stageShow, stageControl, stageFacade,
     relayHandoff, abortDeviceTurn,
+    isBusyForRecovery: (device) => musicPlayer.isActive() || tvMusicRouter.getStatus().active || werewolf.isActive()
+      || gameCompanion.isActive(device) || homework.isActive() || getPendingFoodChoice(device) || getPendingPlaceChoice(device)
+      || getPendingBirthdayBlow(device) || hasPendingPhotoPose(device) || device.powerTransitionUntil > Date.now()
+      || audioFocus.getForeground()?.channel === AUDIO_CHANNELS.ALERT || networkAlert.getState().alertActive,
     handleDeviceText, handleDeviceBinary, handleWsConnection, updateStageHardware,
   };
 }

@@ -424,6 +424,10 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
     },
     decision: clip(raw.decision, 40) || 'unknown',
     decisionReason: clip(raw.decisionReason, 120),
+    ...(raw.pendingRecovery?.action ? { pendingRecovery: {
+      action: clip(raw.pendingRecovery.action, 32), reason: clip(raw.pendingRecovery.reason, 48),
+      ageMs: toNonNegIntOrNull(raw.pendingRecovery.ageMs), hadPartialReply: raw.pendingRecovery.hadPartialReply === true,
+    } } : {}),
     agent: {
       dispatched: Boolean(raw.agent?.dispatched),
       reply: clip(raw.agent?.reply, 600),

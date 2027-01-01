@@ -37,6 +37,7 @@ export function createStreamingSpeaker({
   const enqueuedChunkTexts = [];
   const startSentence = (text) => {
     if (agentTrace) agentTrace.spoken += text;
+    if (!canSynth) agentTrace?.spokenChunks?.push(text);
     device.conn.sendJson(buildTtsState('sentence_start', text));
   };
   const queue = [];
@@ -89,18 +90,12 @@ export function createStreamingSpeaker({
   let enqueuedSentences = 0;
   let coalesceBuf = '';
   let activeStreamAbort = null;
-  let bidiSentences = [];
-  let bidiSubtitle = '';
-  let bidiHandedOff = false;
-  let bidiWaitBeforeWorker = null;
+  let bidiSentences = [], bidiSubtitle = '', bidiHandedOff = false, bidiWaitBeforeWorker = null;
+  const trackBidi = agentTrace?.spokenChunks;
   const allowDirectStream = canUseDirectStreamingTts({ device, speechProvider, audioCodec });
-  const bidi = canSynth && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
+  const bidi = canSynth && !agentTrace?.filterReplay && canUseBidirectionalTts({ device, speechProvider, audioCodec, voice })
     ? createBidirectionalTtsDownlinkSession({
-        ...downlinkOpts,
-        device,
-        synthOpts,
-        speechProvider,
-        audioCodec,
+        ...downlinkOpts, device, synthOpts, speechProvider, audioCodec,
         expectedAudioEpoch: () => audioEpoch,
         onBeforeFirstPacket: async () => {
           if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
@@ -108,11 +103,21 @@ export function createStreamingSpeaker({
           if (bidiHandedOff || suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
           ensureTtsStarted();
           if (isStaleEpoch()) return false;
-          bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
+          bidiSubtitle = bidiSentences[trackBidi ? 0 : bidiSentences.length - 1] || '';
           if (bidiSubtitle) startSentence(bidiSubtitle);
           await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
           return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
         },
+        onChunkStarted: trackBidi ? (index) => {
+          const text = bidiSentences[index];
+          if (!text) return;
+          trackBidi.push(text);
+          if (index > 0) {
+            device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+            bidiSubtitle = text;
+            startSentence(text);
+          }
+        } : null,
         onFirstPacket: ({ firstPacketMs }) => {
           if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
           const at = Date.now();
@@ -283,11 +288,7 @@ export function createStreamingSpeaker({
                 const streamOut = await streamDirectTtsToDevice({
                   ...downlinkOpts,
                   ...(firstAudioAt !== null ? { leadInSilenceMs: 0 } : {}),
-                  device,
-                  text: item.sentence,
-                  synthOpts,
-                  speechProvider,
-                  audioCodec,
+                  device, text: item.sentence, synthOpts, speechProvider, audioCodec,
                   expectedAudioEpoch: () => audioEpoch,
                   signal: streamCtrl.signal,
                   onBeforeFirstPacket: async () => {
@@ -301,6 +302,7 @@ export function createStreamingSpeaker({
                     await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, streamCtrl.signal);
                     return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
                   },
+                  onChunkStarted: () => agentTrace?.spokenChunks?.push(item.sentence),
                   onFirstPacket: ({ firstPacketMs }) => {
                     if (ttsFirstMs === null && typeof firstPacketMs === 'number') ttsFirstMs = firstPacketMs;
                     const at = Date.now();
@@ -361,9 +363,9 @@ export function createStreamingSpeaker({
               if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
               const pktCount = await sendDownlinkAudio(device, prepared.audio, {
                 ...downlinkOpts,
-                expectedAudioEpoch: audioEpoch,
-                preparedPackets: prepared.preparedPackets,
+                expectedAudioEpoch: audioEpoch, preparedPackets: prepared.preparedPackets,
                 onFirstPacket: (at) => {
+                  agentTrace?.spokenChunks?.push(item.sentence);
                   firstAudioAt ??= at;
                   chunk.firstPacket(at, job.startedAt, job.readyAt);
                 },
@@ -409,22 +411,24 @@ export function createStreamingSpeaker({
     fillPrefetchWindow();
   }
 
+  function finishBidiPlayback(result) {
+    sentPackets += result.sentPackets;
+    if (typeof device.downlinkPackets === 'number') device.downlinkPackets += result.sentPackets;
+    if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+      device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
+      bidiSubtitle = '';
+      spokenSentences += bidiSentences.length;
+      bidiSentences = [];
+    }
+  }
+
   function schedulePostStartBidiDrain() {
     if (bidiHandedOff || !bidi) return;
     bidiHandedOff = true;
     bidiWaitBeforeWorker = (async () => {
       const r = await bidi.finish();
       bidiChunk?.end();
-      sentPackets += r.sentPackets;
-      if (typeof device.downlinkPackets === 'number') device.downlinkPackets += r.sentPackets;
-      if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-        device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-        bidiSubtitle = '';
-      }
-      if (bidiSentences.length > 0) {
-        spokenSentences += bidiSentences.length;
-        bidiSentences = [];
-      }
+      finishBidiPlayback(r);
     })();
   }
 
@@ -444,7 +448,7 @@ export function createStreamingSpeaker({
     if (bidi && !bidiHandedOff && !bidi.isUnavailable() && queue.length === 0 && inFlightCount === 0 && bidi.pushText(clean)) {
       bidiChunk ??= pauses.startChunk(enqueuedAt);
       bidiSentences.push(clean);
-      if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
+      if (!trackBidi && startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
         if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
         bidiSubtitle = clean;
         startSentence(clean);
@@ -530,6 +534,7 @@ export function createStreamingSpeaker({
     noteSuppression(reason);
     if (suppressMidTurnStreaming) return;
     suppressMidTurnStreaming = true;
+    if (agentTrace && !agentTrace.replyReady) agentTrace.reply = '';
     pendingRaw = '';
     coalesceBuf = '';
     queue.length = 0;
@@ -548,7 +553,7 @@ export function createStreamingSpeaker({
   }
 
   function pushDelta({ delta = '', textEpoch = activeEpoch, textEnd = null, archivedText = undefined } = {}) {
-    if (finishing || missedPrefix || suppressMidTurnStreaming || effectiveSignal.aborted) return;
+    if (finishing || missedPrefix || suppressMidTurnStreaming || effectiveSignal.aborted || agentTrace?.filterReplay) return;
     const nextEpoch = Number.isFinite(Number(textEpoch)) ? Number(textEpoch) : activeEpoch;
     if (nextEpoch !== activeEpoch || archivedText !== undefined) {
       // A textEpoch advance / archivedText reset signals multi-step tool commentary;
@@ -571,7 +576,7 @@ export function createStreamingSpeaker({
     }
     epochRawReceived += delta.length;
     epochFullText += delta;
-    if (agentTrace) agentTrace.reply = epochFullText;
+    if (agentTrace) agentTrace.reply = stripStumpedMarkers(epochFullText);
     pendingRaw += delta;
     if (!startedTts && countAllocatedSentences() === 0 && isPotentialControlPrefix(stripStumpedMarkers(epochFullText))) return;
     const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, { earlySplit: countAllocatedSentences() === 0 });
@@ -636,15 +641,8 @@ export function createStreamingSpeaker({
           handoffBidiPreAudio();
           startWorkerIfNeeded();
         } else {
-          sentPackets += bidiRes.sentPackets;
-          if (typeof device.downlinkPackets === 'number') device.downlinkPackets += bidiRes.sentPackets;
+          finishBidiPlayback(bidiRes);
           if (bidiRes.error) recordTtsFailure(bidiRes.error);
-          if (bidiSubtitle && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
-            device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
-            bidiSubtitle = '';
-            spokenSentences += bidiSentences.length;
-            bidiSentences = [];
-          }
           if (startedTts && !workerPromise && queue.length === 0 && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
             await pacer.drain(effectiveSignal);
           }
@@ -742,6 +740,7 @@ export async function runStreamingTurnReply({
     return { reply, completed: false, metrics: noSpeechMetrics };
   }
   if (reply.status !== 'completed' || !reply.content) {
+    if (agentTrace) agentTrace.completed = true;
     await streamingSpeaker.abort();
     const alreadySpoke = streamingSpeaker.hasSentReplyAudio();
     const handedOff = reply.status === 'timeout' && !signal?.aborted && !alreadySpoke && typeof onBackgroundTimeout === 'function'
@@ -758,37 +757,35 @@ export async function runStreamingTurnReply({
         }
       }
     }
-    return {
-      reply,
-      completed: false,
-      ...(handedOff ? { backgrounded: true } : {}),
-      metrics: noSpeechMetrics,
-    };
+    return { reply, completed: false, ...(handedOff ? { backgrounded: true } : {}), metrics: noSpeechMetrics };
   }
   const { text, stumped } = analyzeStumpedReply(reply.content);
   const directive = parseAgentReplyDirective(text);
   if (directive.silent) {
+    if (agentTrace) agentTrace.completed = true;
     await streamingSpeaker.abort();
-    return {
-      reply, completed: true, silent: true, enterPassive: directive.enterPassive, silentReason: directive.silentReason || '', spokenText: '',
-      metrics: noSpeechMetrics,
-    };
+    return { reply, completed: true, silent: true, enterPassive: directive.enterPassive,
+      silentReason: directive.silentReason || '', spokenText: '', metrics: noSpeechMetrics };
   }
-  const effectiveReplyText = directive.spokenText || (stumped ? STUMPED_LINE : text);
-  if (agentTrace) agentTrace.reply = text || effectiveReplyText;
+  const spoken = directive.spokenText || (stumped ? STUMPED_LINE : text);
+  const effectiveReplyText = agentTrace?.filterReplay ? agentTrace.filterReplay(spoken) : spoken;
+  if (!effectiveReplyText) {
+    await streamingSpeaker.abort();
+    return { reply: { ...reply, content: '' }, completed: true, spokenText: '', metrics: noSpeechMetrics };
+  }
+  if (agentTrace) { agentTrace.reply = effectiveReplyText; agentTrace.replyReady = true; }
   const voice = { ...(rate ? { rate } : {}), ...(speed != null ? { speed } : {}), ...(pitch != null && pitch !== '' ? { pitch } : {}) };
   stage.updateSubtitle({ author: 'StackChan', text: effectiveReplyText, emotion: stumped ? stumpedEmotion(device) : 'happy', session: sessionRouter.getActiveSession() });
   const speakResult = await streamingSpeaker.finish(reply.content, {
     stumped,
     fallbackSpeak: () => stumped
-      ? speakStumpedReply(device, effectiveReplyText, { signal, hardwareCtrl, speakToDevice, logger, ...voice })
+      ? speakStumpedReply(device, effectiveReplyText, { signal, hardwareCtrl, speakToDevice, logger, agentTrace, ...voice })
       : speakToDevice(device, effectiveReplyText, { emotion: 'happy', ...voice, signal, agentTrace }),
   });
   return {
     reply: { ...reply, content: text || effectiveReplyText }, completed: true, silent: false, enterPassive: directive.enterPassive, spokenText: effectiveReplyText,
     metrics: {
-      ...speakResult,
-      ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
+      ...speakResult, ...baseAgentMetrics, streamed: Boolean(speakResult?.streamed), spokenSentences: speakResult?.spokenSentences ?? 0,
       sentPackets: speakResult?.sentPackets ?? 0, ttsFirstMs: speakResult?.ttsFirstMs ?? null, ttsTotalMs: speakResult?.ttsTotalMs ?? null,
       ttsMuted: speakResult?.ttsMuted === true,
       ttsUnderruns: speakResult?.ttsUnderruns ?? null, ttsMaxGapMs: speakResult?.ttsMaxGapMs ?? null, firstAudioAt: speakResult?.firstAudioAt ?? null,
