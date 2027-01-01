@@ -8,8 +8,45 @@ export const DEFAULT_BG_POLL_INTERVAL_MS = 3000;
 export const DEFAULT_BG_MAX_WAIT_MS = 10 * 60 * 1000;
 export const DEFAULT_BG_MAX_PENDING_PER_DEVICE = 3;
 
-export function isDeviceIdleForAnnouncement(device) {
+export function backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch }) {
+  if (!backgroundTurnWatcher?.track) return {};
+  const synchronous = /waitForReply\s*=\s*true|同步(?:等待|回复)|(?:不要|别|不许)转(?:到)?后台|(?:等到|等你|等着)(?:查完|查好|出结果)|当场(?:回答|回复)/i.test(transcript);
+  return {
+    voiceBgHandoffMs: synchronous ? 0 : voiceBgHandoffMs,
+    onBackgroundTimeout({ deviceId, sessionId, turnId }) {
+      if (!backgroundTurnWatcher.track({ deviceId, sessionId, turnId })) return false;
+      // An interruption of the notice must not stop the now background-owned turn.
+      disarmOwnWatch();
+      device.activeTurnId = '';
+      device.activeTurnSessionId = '';
+      return true;
+    },
+  };
+}
+
+export async function handleUnansweredTurn({
+  reply, sessionId, turnId, device, signal, speaker, onBackgroundTimeout, beforeSpeech, stage, sessionRouter, speakToDevice,
+}) {
+  await speaker.abort();
+  if (signal?.aborted || speaker.hasSentReplyAudio()) return false;
+  const eligible = reply.status === 'background_handoff' || reply.status === 'timeout';
+  const handedOff = eligible && Boolean(onBackgroundTimeout?.({ sessionId, turnId, deviceId: device?.id || '', reply }));
+  await beforeSpeech?.();
+  if (!signal?.aborted) {
+    if (handedOff) {
+      stage?.updateSubtitle?.({ author: 'StackChan', text: BACKGROUND_HANDOFF_PHRASE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
+      await speakToDevice(device, BACKGROUND_HANDOFF_PHRASE, { emotion: 'neutral', signal });
+    } else {
+      await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
+    }
+  }
+  return handedOff;
+}
+
+export function isDeviceIdleForAnnouncement(device, listenMode = null) {
   if (!device || device.conn?.readyState !== 'open') return false;
+  const state = listenMode?.getState?.(device.id);
+  if (state?.mode === 'passive' || state?.mode === 'quiet_lock' || state?.quietUntilWake) return false;
   if (device.activeTurnAbort || device._speakingNow || device.replyPlayback || device.sleepTransition) return false;
   if (device.activeStreamSpeaker || device.continuationWatch) return false;
   if (device.vad?.hasSpeech?.()) return false;
@@ -55,6 +92,7 @@ function findTerminalBackgroundReply(messages, turnId) {
 export function createBackgroundTurnWatcher({
   hubClient = null,
   devices = null,
+  listenMode = null,
   speak = null,
   stage = null,
   sessionRouter = null,
@@ -68,7 +106,8 @@ export function createBackgroundTurnWatcher({
   const waitCapMs = Math.max(1000, Math.round(Number(maxWaitMs) || DEFAULT_BG_MAX_WAIT_MS));
   const perDeviceCap = Math.max(1, Math.min(10, Math.floor(Number(maxPendingPerDevice) || DEFAULT_BG_MAX_PENDING_PER_DEVICE)));
 
-  const items = new Map(); // key = `${deviceId}:${turnId}`
+  const items = new Map();
+  const announced = new Set(); // Only turn IDs, never device identifiers, transcripts or replies.
   const stopController = new AbortController();
   let timer = null;
   let ticking = false;
@@ -87,75 +126,76 @@ export function createBackgroundTurnWatcher({
     timer.unref?.();
   };
 
-  function track({ deviceId = '', sessionId = '', turnId = '', transcript = '' } = {}) {
+  function track({ deviceId = '', sessionId = '', turnId = '' } = {}) {
     if (stopped) return false;
     const did = String(deviceId || '').trim();
     const sid = String(sessionId || '').trim();
     const tid = String(turnId || '').trim();
     if (!did || !sid || !tid || typeof hubClient?.listMessages !== 'function') return false;
 
-    const key = `${did}:${tid}`;
-    if (items.has(key)) return true;
+    if (announced.has(tid)) return false;
+    if (items.has(tid)) return true;
 
     const deviceItems = [...items.values()].filter((it) => it.deviceId === did);
     while (deviceItems.length >= perDeviceCap) {
       const oldest = deviceItems.shift();
-      if (oldest) items.delete(oldest.key);
+      if (oldest) items.delete(oldest.turnId);
     }
 
-    items.set(key, {
-      key,
+    items.set(tid, {
       deviceId: did,
       sessionId: sid,
       turnId: tid,
-      transcript: String(transcript || '').slice(0, 80),
       createdAt: nowImpl(),
       state: 'waiting', // 'waiting' | 'ready' | 'announcing'
       announcement: '',
     });
-    logger?.info?.(`[stackchan-gateway] Turn ${tid} moved to background watcher (device=${did})`);
+    logger?.info?.('[stackchan-gateway] Turn moved to background watcher');
     ensureTimer();
     return true;
+  }
+
+  function pending(item) {
+    if (items.get(item.turnId) !== item) return false;
+    if (nowImpl() - item.createdAt < waitCapMs) return true;
+    items.delete(item.turnId);
+    return false;
   }
 
   async function tick() {
     if (stopped || ticking || items.size === 0) return;
     ticking = true;
     try {
-      const now = nowImpl();
       for (const item of [...items.values()]) {
         if (stopped) break;
-        if (now - item.createdAt >= waitCapMs) {
-          items.delete(item.key);
-          logger?.info?.(`[stackchan-gateway] Background turn ${item.turnId} expired after ${Math.round(waitCapMs / 1000)}s`);
-          continue;
-        }
+        if (!pending(item)) continue;
         if (item.state === 'waiting') {
           let messages = null;
           try {
             messages = await hubClient.listMessages(item.sessionId, { limit: 20, signal: stopController.signal });
-          } catch (err) {
-            if (!stopped) logger?.debug?.(`[stackchan-gateway] Background poll for ${item.turnId} failed: ${err?.message || err}`);
+          } catch {
+            if (!stopped) logger?.debug?.('[stackchan-gateway] Background poll failed');
             continue;
           }
           if (stopped) break;
+          if (!pending(item)) continue;
           const reply = findTerminalBackgroundReply(messages, item.turnId);
           if (!reply) continue;
           if (reply.status !== 'completed' || !reply.content) {
-            items.delete(item.key);
+            items.delete(item.turnId);
             continue;
           }
           const announcement = buildBackgroundAnnouncement(reply.content);
           if (!announcement) {
-            items.delete(item.key);
+            items.delete(item.turnId);
             continue;
           }
           item.announcement = announcement;
           item.state = 'ready';
         }
         if (item.state === 'ready') {
-          const device = devices?.get?.(item.deviceId);
-          if (!isDeviceIdleForAnnouncement(device)) continue;
+          const idle = () => isDeviceIdleForAnnouncement(devices?.get?.(item.deviceId), listenMode);
+          if (!idle()) continue;
           item.state = 'announcing';
           try {
             stage?.updateSubtitle?.({
@@ -165,12 +205,25 @@ export function createBackgroundTurnWatcher({
               session: typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null,
             });
             if (typeof speak === 'function') {
-              await speak({ deviceId: item.deviceId, text: item.announcement, emotion: 'happy', signal: stopController.signal });
+              await speak({
+                deviceId: item.deviceId, text: item.announcement, emotion: 'happy', signal: stopController.signal,
+                skipStageSubtitle: true,
+                // Focus or the speech queue can delay playback past a new turn or a quiet lock.
+                shouldStart: () => {
+                  if (!pending(item)) return false;
+                  if (idle()) return true;
+                  item.state = 'ready';
+                  return false;
+                },
+              });
             }
-          } catch (err) {
-            if (!stopped) logger?.warn?.(`[stackchan-gateway] Background announcement for ${item.turnId} failed: ${err?.message || err}`);
+          } catch {
+            if (!stopped) logger?.warn?.('[stackchan-gateway] Background announcement failed');
           } finally {
-            items.delete(item.key);
+            if (item.state === 'announcing' && items.get(item.turnId) === item) {
+              announced.add(item.turnId);
+              items.delete(item.turnId);
+            }
           }
         }
       }
@@ -188,6 +241,7 @@ export function createBackgroundTurnWatcher({
       timer = null;
     }
     items.clear();
+    announced.clear();
   }
 
   function getStatus() {

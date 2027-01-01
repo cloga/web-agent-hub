@@ -8,6 +8,8 @@ import {
   DETAIL_HINT,
   DEFAULT_SPOKEN_MAX_CHARS,
   DEFAULT_SPOKEN_MAX_SENTENCES,
+  VOICE_TURN_PROMPT_PREFIX, VOICE_TURN_PROMPT_COMPACT_PREFIX,
+  VOICE_FRONT_DESK_HINT, VOICE_FRONT_DESK_COMPACT_HINT,
   buildVoiceTurnPrompt,
   extractSpokenSentences,
   stripAlreadySpokenPrefix,
@@ -34,6 +36,19 @@ test('full and compact voice screen requests route explicitly and retain tool di
       assert.match(prompt, /不盲目重试/);
       assert.match(prompt, /原始公网链接/);
     }
+  }
+});
+
+test('both voice prompts target fragments and delegate heavy research without growing the prompt', () => {
+  for (const [prefix, desk, budget] of [
+    [VOICE_TURN_PROMPT_PREFIX, VOICE_FRONT_DESK_HINT, 378 + 594],
+    [VOICE_TURN_PROMPT_COMPACT_PREFIX, VOICE_FRONT_DESK_COMPACT_HINT, 130 + 461],
+  ]) {
+    assert.match(prefix, /grep.*片段/);
+    assert.match(prefix, /独立只读查询同一步并行/);
+    assert.match(prefix, /不重复查同一目标/);
+    assert.match(desk, /重研究.*waitForReply=false.*后台.*(?:不轮询|严禁在同一轮调用)/);
+    assert.ok(prefix.length + desk.length <= budget);
   }
 });
 

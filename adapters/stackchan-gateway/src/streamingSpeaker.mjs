@@ -5,7 +5,8 @@ import {
   buildGatewayCapabilityHint, buildVoiceTurnPrompt, splitCompletedStreamingSentences, stripAlreadySpokenPrefix, computeStreamingFinalTail,
 } from './spokenFilter.mjs';
 import { isPotentialControlPrefix, parseAgentReplyDirective } from './turnTrace.mjs';
-import { BACKGROUND_HANDOFF_PHRASE } from './backgroundTurnWatcher.mjs';
+import { handleUnansweredTurn } from './backgroundTurnWatcher.mjs';
+import { DEFAULT_VOICE_BG_HANDOFF_MS } from './hubClient.mjs';
 import { createDownlinkPacer, prepareDownlinkPackets, sendDownlinkAudio, DEFAULT_TTS_START_AUDIO_DELAY_MS, waitForTtsStartSettle } from './audioCodec.mjs';
 import { canUseDirectStreamingTts, streamDirectTtsToDevice, canUseBidirectionalTts, createBidirectionalTtsDownlinkSession } from './streamingTtsPipe.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, buildTtsSynthOpts } from './speechErrors.mjs';
@@ -694,7 +695,8 @@ export function createStreamingSpeaker({
     detachExternalAbort();
   }
 
-  speakerApi = { pushDelta, notifyTool, finish, abort, hasSentReplyAudio: () => firstAudioAt !== null };
+  speakerApi = { pushDelta, notifyTool, finish, abort,
+    hasSentReplyAudio: () => firstAudioAt !== null, hasStartedReply: () => startedTts || enqueuedSentences > 0 };
   return speakerApi;
 }
 
@@ -702,7 +704,8 @@ export async function runStreamingTurnReply({
   hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
   speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
   downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, agentTrace = null,
-  telemetry = null, onBeforeFirstSpeech = null, onFirstReplyDelta = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
+  telemetry = null, onBeforeFirstSpeech = null, onFirstReplyDelta = null, onToolEvent = null, logger, agentDispatchAt = Date.now(),
+  onBackgroundTimeout = null, voiceBgHandoffMs = DEFAULT_VOICE_BG_HANDOFF_MS,
 }) {
   let beforeFirstSpeechCalled = false;
   const ensureBeforeFirstSpeech = typeof onBeforeFirstSpeech === 'function'
@@ -722,7 +725,8 @@ export async function runStreamingTurnReply({
   });
   let waitResult;
   try {
-    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onFirstReplyDelta, onToolEvent, logger });
+    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onFirstReplyDelta, onToolEvent, logger,
+      agentDispatchAt, voiceBgHandoffMs: onBackgroundTimeout ? voiceBgHandoffMs : 0 });
   } catch (err) {
     try { await streamingSpeaker.abort(); } catch { logger?.warn?.('[stackchan-gateway] Failed to stop streaming after voice turn error'); }
     throw err;
@@ -741,22 +745,11 @@ export async function runStreamingTurnReply({
   }
   if (reply.status !== 'completed' || !reply.content) {
     if (agentTrace) agentTrace.completed = true;
-    await streamingSpeaker.abort();
-    const alreadySpoke = streamingSpeaker.hasSentReplyAudio();
-    const handedOff = reply.status === 'timeout' && !signal?.aborted && !alreadySpoke && typeof onBackgroundTimeout === 'function'
-      ? Boolean(onBackgroundTimeout({ sessionId, turnId, deviceId: device?.id || '', reply }))
-      : false;
-    if (!alreadySpoke && !signal?.aborted) {
-      if (ensureBeforeFirstSpeech) await ensureBeforeFirstSpeech();
-      if (!signal?.aborted) {
-        if (handedOff) {
-          stage?.updateSubtitle?.({ author: 'StackChan', text: BACKGROUND_HANDOFF_PHRASE, emotion: 'neutral', session: sessionRouter?.getActiveSession?.() });
-          await speakToDevice(device, BACKGROUND_HANDOFF_PHRASE, { emotion: 'neutral', signal });
-        } else {
-          await speakToDevice(device, '抱歉，助手暂时没有返回结果。', { emotion: 'sad', signal });
-        }
-      }
-    }
+    const handedOff = await handleUnansweredTurn({
+      reply, sessionId, turnId, device, signal, speaker: streamingSpeaker, onBackgroundTimeout,
+      beforeSpeech: ensureBeforeFirstSpeech, stage, sessionRouter, speakToDevice,
+    });
+    if (handedOff) noSpeechMetrics.backgrounded = true;
     return { reply, completed: false, ...(handedOff ? { backgrounded: true } : {}), metrics: noSpeechMetrics };
   }
   const { text, stumped } = analyzeStumpedReply(reply.content);

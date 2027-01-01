@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStackChanGateway } from './gateway.mjs';
 import { buildHubFirmwareManifestUrl, createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
-import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
+import { createHubClient, resolveTurnLeaseConfig, resolveVoiceBgHandoffMs } from './hubClient.mjs';
 import { resolveSlowProgressCueMs, resolveToolWaitCueMs } from './thinkingCue.mjs';
 import { createHubDeviceSync, resolveGatewayDeviceId } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
@@ -273,6 +273,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
     e2eTelemetryFile,
     turnTraceFile,
     pendingTurnRecovery: resolvePendingTurnOptions({}, env),
+    voiceBgHandoffMs: resolveVoiceBgHandoffMs(env.STACKCHAN_VOICE_BG_HANDOFF_MS),
     deviceHealthFile,
     onnxPosture: !['0', 'false', 'off', 'no'].includes(String(env.STACKCHAN_ONNX_POSTURE ?? 'true').trim().toLowerCase()),
     postureModelPath: env.STACKCHAN_POSTURE_MODEL || '',
@@ -403,6 +404,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     e2eTelemetryFile: config.e2eTelemetryFile,
     turnTraceFile: config.turnTraceFile,
     pendingTurnRecovery: config.pendingTurnRecovery,
+    voiceBgHandoffMs: config.voiceBgHandoffMs,
     deviceHealthFile: config.deviceHealthFile,
     onnxPosture: config.onnxPosture,
     ...(config.postureModelPath ? { postureModelPath: config.postureModelPath } : {}),

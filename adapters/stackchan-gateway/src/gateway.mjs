@@ -284,10 +284,11 @@ export function createStackChanGateway(options = {}) {
   }
 
   const backgroundTurnWatcher = createBackgroundTurnWatcher({
-    hubClient, devices, speak, stage: stageFacade, sessionRouter, logger,
+    hubClient, devices, speak, stage: stageFacade, sessionRouter, listenMode, logger,
   });
 
   handleListenStop = createGatewayAsrTurnHandler({
+    voiceBgHandoffMs: options.voiceBgHandoffMs,
     pendingTurnRecovery, bargeInGate: audioRuntime.bargeInGate,
     captureCameraOnListen, maxKeyframesPerTurn, voicePromptHint, deepModel, downlinkPacing, downlinkPrebufferFrames,
     inactivityProbeTimeoutMs, inactivityProbeAttempts,

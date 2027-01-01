@@ -5,9 +5,11 @@ import { createGatewayAsrTurnHandler } from '../src/gatewayAsrTurn.mjs';
 import { createListenModeController, createTurnTraceStore } from '../src/turnTrace.mjs';
 import { createThinkingCueController } from '../src/thinkingCue.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
+import { BACKGROUND_HANDOFF_PHRASE, createBackgroundTurnWatcher } from '../src/backgroundTurnWatcher.mjs';
+import { recordGatewayE2eTurn } from '../src/e2eTelemetry.mjs';
 
-function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true } = {}) {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100_000 });
+function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true, voiceBgHandoffMs } = {}) {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100_000 });
   const device = {
     id: 'waiting', mode: 'auto', listening: true, audioFormat: 'pcm', audioFrameDurationMs: 60,
     audioChunks: [], continuationCount: count, conn: { readyState: 'open', sendJson() {} },
@@ -33,6 +35,12 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
     },
   };
   const lastDiagnostics = {}, turnTrace = createTurnTraceStore(), listenMode = createListenModeController();
+  const telemetry = { turns: 0 }, spoken = [], releases = [];
+  const watcher = createBackgroundTurnWatcher({
+    hubClient, listenMode, devices: new Map([[device.id, device]]), logger: {},
+    speak: ({ text }) => spoken.push(text),
+  });
+  t.after(() => watcher.stop());
   const uplink = createUplinkListenController({
     captureCameraOnListen: false, lastDiagnostics, stage, sessionRouter, getHardwareCtrl: () => hardwareCtrl,
     streamingAsr: {
@@ -43,12 +51,13 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
   });
   const handler = createGatewayAsrTurnHandler({
     ...uplink, hubClient, sessionRouter, stage, hardwareCtrl, lastDiagnostics, turnTrace, listenMode, voicePromptHint,
-    telemetry: { turns: 0 }, logger: {}, werewolf: { isActive: () => false },
+    telemetry, recordGatewayE2eTurn, backgroundTurnWatcher: watcher, voiceBgHandoffMs, logger: {}, werewolf: { isActive: () => false },
     getDevicePipelineMode: () => 'agent', getAsrProvider: () => 'volcengine',
     resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
-    visionBuffer: { sampleFrames: () => [] }, clearStaleWerewolfUi() {}, releaseDialogFocus() {}, schedulePostTurn() {},
+    visionBuffer: { sampleFrames: () => [] }, clearStaleWerewolfUi() {}, releaseDialogFocus: (_, reason) => releases.push(reason), schedulePostTurn() {},
     thinkingCue: createThinkingCueController({ slowProgressCueMs: 5000 }),
-    stopVoiceTurn: (sid, tid, reason) => stops.push([sid, tid, reason]), speakToDevice: async () => {},
+    stopVoiceTurn: (sid, tid, reason) => stops.push([sid, tid, reason]),
+    speakToDevice: async (_, text) => { spoken.push(text); if (text === BACKGROUND_HANDOFF_PHRASE) assert.equal(device.activeTurnId, ''); },
   });
   t.after(() => {
     device.activeTurnAbort?.abort();
@@ -56,7 +65,7 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
     uplink.stopContinuationWatch(device);
   });
   return {
-    device, stops, prompts, subtitles, bubbles, pushed, turnTrace, listenMode, dispatch,
+    device, stops, prompts, subtitles, bubbles, pushed, turnTrace, listenMode, dispatch, hubClient, watcher, spoken, releases, telemetry,
     say: (text, vadReason = 'silence') => handler(device, { vadReason, text }),
     tool: (event) => tool(event),
     async speakAgain() {
@@ -65,6 +74,62 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
     },
   };
 }
+
+test('heavy tools release foreground without stopping the Hub turn; quiet completion waits for idle', async (t) => {
+  const f = fixture(t, { voiceBgHandoffMs: 25 });
+  const messages = [];
+  f.hubClient.listMessages = async () => messages;
+  const turn = f.say('QUERY');
+  await new Promise(setImmediate);
+  const controller = f.device.activeTurnAbort;
+  f.tool({ phase: 'start', totalCount: 3, activeCount: 1, name: 'search' });
+  t.mock.timers.tick(24);
+  await new Promise(setImmediate);
+  assert.equal(f.device.activeTurnAbort, controller);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.spoken, [BACKGROUND_HANDOFF_PHRASE]);
+  await turn;
+  assert.equal(controller.signal.aborted, false);
+  assert.deepEqual(f.stops, []);
+  assert.equal(f.device.activeTurnAbort, null);
+  assert.equal(f.device.activeTurnId, '');
+  assert.deepEqual(f.releases, ['turn_end']);
+  assert.equal(f.telemetry.lastTurn.backgrounded, true);
+  assert.equal(f.telemetry.lastTurn.handoffReason, 'heavy_tools');
+  const [tracked] = f.watcher.getStatus().items;
+  assert.equal(tracked.turnId, 't1');
+  f.device.listening = true;
+  await f.say('NEXT_QUERY');
+  assert.equal(f.prompts.length, 2);
+  f.listenMode.enterPassive(f.device.id, 'quiet_lock', { quietUntilWake: true });
+  messages.push({ turnId: tracked.turnId, role: 'assistant', status: 'completed', content: 'RESULT' });
+  await f.watcher.tick();
+  assert.equal(f.spoken.length, 1);
+  f.listenMode.enterActive(f.device.id);
+  await f.watcher.tick();
+  f.watcher.track(tracked);
+  await f.watcher.tick();
+  assert.equal(f.spoken.length, 2);
+  assert.match(f.spoken[1], /RESULT/);
+  assert.equal(f.watcher.getStatus().pendingCount, 0);
+  assert.deepEqual(f.stops, []);
+});
+
+test('explicit synchronous wait keeps heavy tools in the foreground until user cancellation', async (t) => {
+  const f = fixture(t, { voiceBgHandoffMs: 10 });
+  f.hubClient.listMessages = async () => [];
+  const pending = f.say('QUERY waitForReply=true');
+  await new Promise(setImmediate);
+  f.tool({ phase: 'start', totalCount: 3, activeCount: 1 });
+  t.mock.timers.tick(100);
+  await new Promise(setImmediate);
+  assert.ok(f.device.activeTurnAbort);
+  f.device.activeTurnAbort.abort();
+  await pending;
+  assert.deepEqual(f.spoken, []);
+  assert.equal(f.watcher.getStatus().pendingCount, 0);
+});
 
 for (const [scenario, elapsed, count] of [
   ['six-second boundary', 6000, 0], ['past deadline', 6001, 0], ['tool', 500, 0],
