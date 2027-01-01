@@ -200,6 +200,9 @@
       }
       activePaneId = nextId;
       syncMainChrome();
+      if (prevId !== nextId && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('hub:workspace-pane-change', { detail: { prevPaneId: prevId, nextPaneId: nextId } }));
+      }
       if (!skipRender && typeof renderCallback === 'function') {
         renderCallback({ prevPaneId: prevId, nextPaneId: nextId });
       }

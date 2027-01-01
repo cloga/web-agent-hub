@@ -1,6 +1,19 @@
 (() => {
   'use strict';
 
+  const LABELS = Object.freeze({
+    read: '朗读',
+    stop: '停止语音',
+    play: '播放语音',
+    autoTitle: '自动朗读新回复',
+    autoDesc: 'Azure TTS · 默认关闭',
+    privacy: '使用 Azure TTS 朗读正文，不朗读代码块和链接。',
+    idle: '',
+    preparing: '正在合成 Azure 语音…',
+    playing: '正在朗读…',
+    blocked: '请点击播放语音',
+  });
+
   function create(options) {
     const {
       state, els, createAction, onToast,
@@ -8,7 +21,6 @@
     } = options;
     const toolbar = document.querySelector('.composer-toolbar');
     const menu = document.getElementById('composer-more-menu');
-    const t = (key) => window.SidebarI18n.t(key);
 
     const notice = document.createElement('div');
     notice.className = 'pwa-tts-notice hidden';
@@ -54,7 +66,12 @@
     const getContext = () => ({
       memberId: state.member?.memberId || '',
       sessionId: state.activeSessionId || '',
-      canRead: Boolean(state.member && !state.gameRoom?.active && !document.hidden),
+      canRead: Boolean(
+        state.member
+        && !state.gameRoom?.active
+        && !document.hidden
+        && (window.HubWorkspaceShell?.getActivePane?.() || 'chat') === 'chat',
+      ),
     });
 
     const getObservedMessages = () => {
@@ -68,6 +85,7 @@
       ));
       const ready = Boolean(
         active
+        && getContext().canRead
         && !state.loadingSession
         && !state.syncingSessionState
         && !state.messagePaging?.viewingOlder,
@@ -82,7 +100,7 @@
       if (!controller) return;
       const s = controller.getState();
       const ctx = getContext();
-      const phaseLabel = t(`tts_${s.phase}`);
+      const phaseLabel = LABELS[s.phase] || '';
       status.textContent = s.error || (s.phase !== 'idle' ? phaseLabel : '');
       notice.classList.toggle('hidden', !status.textContent);
       notice.classList.toggle('is-error', Boolean(s.error));
@@ -92,22 +110,22 @@
       }
       lastToastError = s.error;
 
-      playBtn.textContent = t('ttsPlay');
+      playBtn.textContent = LABELS.play;
       playBtn.classList.toggle('hidden', s.phase !== 'blocked');
-      stopBtn.textContent = t('ttsStop');
+      stopBtn.textContent = LABELS.stop;
       stopBtn.classList.toggle('hidden', s.phase === 'idle');
 
       if (autoBtn) {
-        if (autoTitleEl) autoTitleEl.textContent = t('ttsAutoTitle');
-        autoBtn.title = t('ttsAutoDesc');
+        if (autoTitleEl) autoTitleEl.textContent = LABELS.autoTitle;
+        autoBtn.title = LABELS.autoDesc;
         autoBtn.setAttribute('aria-checked', String(s.autoRead));
         autoBtn.disabled = !ctx.canRead;
       }
 
       for (const btn of document.querySelectorAll('[data-pwa-speak]')) {
         const active = btn.dataset.pwaSpeak === s.messageId && ['preparing', 'playing', 'blocked'].includes(s.phase);
-        const label = active && s.phase === 'blocked' ? t('ttsPlay') : (active ? t('ttsStop') : t('ttsRead'));
-        const nextTitle = active ? label : t('ttsPrivacy');
+        const label = active && s.phase === 'blocked' ? LABELS.play : (active ? LABELS.stop : LABELS.read);
+        const nextTitle = active ? label : LABELS.privacy;
         const nextPressed = String(active);
         if (btn.getAttribute('aria-pressed') !== nextPressed) btn.setAttribute('aria-pressed', nextPressed);
         if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
@@ -141,18 +159,21 @@
     document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
     window.addEventListener('pagehide', cancel);
     window.addEventListener('offline', cancel);
+    window.addEventListener('hub:workspace-pane-change', (ev) => {
+      if ((ev?.detail?.nextPaneId || 'chat') !== 'chat') cancel();
+      else sync();
+    });
     document.getElementById('logout-btn')?.addEventListener('click', reset);
-    window.addEventListener('hub:language-change', render);
 
     function createReplyAction(message) {
       if (!message || message.role !== 'assistant' || message.hidden || !message.content || !message.messageId) return null;
       const cur = controller.getState();
       const active = cur.messageId === message.messageId && ['preparing', 'playing', 'blocked'].includes(cur.phase);
-      const initLabel = active && cur.phase === 'blocked' ? t('ttsPlay') : (active ? t('ttsStop') : t('ttsRead'));
+      const initLabel = active && cur.phase === 'blocked' ? LABELS.play : (active ? LABELS.stop : LABELS.read);
       const btn = createAction({
         icon: 'speaker',
         label: initLabel,
-        title: active ? initLabel : t('ttsPrivacy'),
+        title: active ? initLabel : LABELS.privacy,
         ariaLabel: initLabel,
         extraClass: 'msg-action-voice',
       });
@@ -171,8 +192,8 @@
       return {
         button: btn,
         icon: 'speaker',
-        get title() { return btn.getAttribute('aria-label') || t('ttsRead'); },
-        get desc() { return t('ttsPrivacy'); },
+        get title() { return btn.getAttribute('aria-label') || LABELS.read; },
+        get desc() { return LABELS.privacy; },
         onSelect,
       };
     }

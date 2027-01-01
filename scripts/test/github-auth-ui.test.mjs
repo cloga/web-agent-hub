@@ -157,32 +157,42 @@ test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects 
         assert.equal(layout.inputAboveToolbar, true, `textarea stays above toolbar at ${width}px (${adapter})`);
       }
 
-      // Readonly watch view (hidden composer): reply button & overflow sheet reflect Play / Stop dynamically
+      // Readonly watch view (hidden composer): reply button & overflow menu reflect Play / Stop dynamically
       await page.evaluate(renderLocalState, 'readonly');
       await page.evaluate(() => { window.__ttsAllowed = false; window.PwaTtsUi.sync(); });
       const watchBtn = page.locator('[data-pwa-speak="two"]');
       await watchBtn.click();
       await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'blocked');
       assert.equal(await watchBtn.getAttribute('aria-label'), '播放语音');
-      const watchMore = watchBtn.locator('..').locator('.msg-action-more');
-      if (await watchMore.isVisible()) {
+      if (width <= 390) {
+        const watchMore = watchBtn.locator('..').locator('.msg-action-more');
         await watchMore.click();
-        const sheetItems = page.locator('.msg-action-sheet-item, .msg-action-menu-item');
-        if (await sheetItems.filter({ hasText: '播放语音' }).count() > 0) {
-          assert.equal(await sheetItems.filter({ hasText: '播放语音' }).count() >= 1, true);
-        }
+        const menuTitles = await page.locator('.msg-action-sheet-item-title, .msg-more-popover-title').allTextContents();
+        assert.ok(menuTitles.includes('播放语音'), `overflow menu must expose live Play label while blocked at ${width}px, got: ${JSON.stringify(menuTitles)}`);
         await page.keyboard.press('Escape');
       }
       await watchBtn.click();
       await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
       assert.equal(await watchBtn.getAttribute('aria-label'), '停止语音');
 
-      // Switching to a non-chat pane cancels active playback; showLogin resets autoRead across SPA re-login
+      // Switching to a non-chat pane WITH { skipRender: true } (like DeviceControlUi.open / Game Room) must cancel playback
+      // AND suppress background autoRead for incoming chat replies until returning to 'chat'
+      const callsBeforePane = ttsCalls.length;
       await page.evaluate(() => {
         window.PwaTtsUi.controller.setAutoRead(true);
-        window.HubWorkspaceShell?.activatePane?.('device');
+        window.HubWorkspaceShell?.activatePane?.('device', { skipRender: true });
       });
       assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().phase), 'idle');
+      await page.evaluate(() => {
+        const app = window.uxFixture;
+        app.state.messages.push({ messageId: 'bg-while-device', role: 'assistant', turnId: 'bg-dev-t', content: '后台外设页到达的新回复。' });
+        app.renderMessages();
+      });
+      assert.equal(ttsCalls.length, callsBeforePane, 'must not auto-read hidden chat replies while on a non-chat pane');
+      await page.evaluate(() => {
+        window.HubWorkspaceShell?.activatePane?.('chat', { skipRender: true });
+      });
+      assert.equal(ttsCalls.length, callsBeforePane, 'returning to chat must not replay messages that arrived while away');
       await page.evaluate(() => {
         window.uxFixture.showLogin(false);
         window.uxFixture.showApp();

@@ -217,7 +217,9 @@
       }
       if (audio) {
         audio.pause();
-        audio.src = '';
+        if (typeof audio.removeAttribute === 'function') audio.removeAttribute('src');
+        else audio.src = '';
+        if (typeof audio.load === 'function') audio.load();
         if (!keepElement) audio = null;
       }
       if (audioUrl) { revokeUrl(audioUrl); audioUrl = ''; }
