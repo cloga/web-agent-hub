@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
 const { JOURNAL_WARNING_BYTES } = require('./phaseRolloverPolicy');
 const { sanitizeId } = require('./protocol');
+const { safeToolIdentifier } = require('./toolTelemetry');
 
 const TURN_RETENTION_MS = 30 * 86400000;
 const EVENT_RETENTION_MS = 14 * 86400000;
@@ -26,8 +27,6 @@ const CLIENT_EVENT_TYPES = Object.freeze([
 
 const SENSITIVE_META_KEY_RE = /(?:prompt|reply|content|body|message|arg|input|output|text|secret|token|password|cookie|auth|email|user)/i;
 const SAFE_META_KEY_RE = /^[a-zA-Z0-9_.-]{1,40}$/;
-const SAFE_TOOL_RE = /^[a-z][\w.:-]{0,63}$/i;
-const SECRET_LIKE_TOOL_RE = /(?:^|[:._-])(?:gh[pousr]_|github_pat_|sk[-_]|akia[0-9a-z]{16}|eyJ[a-z0-9_-]+\.)/i;
 const SAFE_HASH_RE = /^[a-f0-9]{8,64}$/i;
 
 function safeShortString(value, limit = 80) {
@@ -45,16 +44,8 @@ function safeIdField(value, maxLen = 128) {
   return trimmed.replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, maxLen);
 }
 
-function safeToolName(value) {
-  if (typeof value !== 'string') return '';
-  const trimmed = value.trim();
-  if (!SAFE_TOOL_RE.test(trimmed) || SECRET_LIKE_TOOL_RE.test(trimmed)) return '';
-  return trimmed;
-}
-
 function nonNegInt(value, max = MAX_COUNT) {
-  if (value === null || value === undefined || value === '') return null;
-  const n = Number(value);
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.min(Math.round(n), max);
 }
@@ -157,13 +148,19 @@ function sanitizeTopTools(raw) {
   for (const item of raw) {
     if (rows.length >= 10) break;
     if (!item || typeof item !== 'object') continue;
-    const tool = safeToolName(item.tool || item.name);
+    const name = item.tool || item.name;
+    const tool = safeToolIdentifier(typeof name === 'string' ? name.trim() : '');
     if (!tool || seen.has(tool)) continue;
     const calls = nonNegInt(item.calls, MAX_COUNT) ?? 0;
     if (calls <= 0) continue;
     const failures = Math.min(nonNegInt(item.failures, MAX_COUNT) ?? 0, calls);
     seen.add(tool);
-    rows.push({ tool, calls, failures });
+    const row = { tool, calls, failures };
+    for (const key of ['totalMs', 'maxMs', 'avgMs']) {
+      const ms = nonNegInt(item[key], MAX_MS);
+      if (ms !== null) row[key] = ms;
+    }
+    rows.push(row);
   }
   return rows;
 }
@@ -288,16 +285,22 @@ function buildTurnRecordFromMessage({
 
   const reasoningMeta = msg.reasoningMeta && typeof msg.reasoningMeta === 'object' ? msg.reasoningMeta : {};
   const breakdown = Array.isArray(reasoningMeta.toolBreakdown) ? reasoningMeta.toolBreakdown : [];
-  const topTools = breakdown.slice(0, 10).map((row) => ({
-    tool: row.tool,
-    calls: row.calls,
-    failures: row.failures && typeof row.failures === 'object'
-      ? Object.values(row.failures).reduce((sum, n) => sum + (Number(n) || 0), 0)
-      : 0,
+  const summary = tel.toolSummary ?? {};
+  const topTools = sanitizeTopTools(summary.topTools ?? tel.topTools ?? breakdown.slice(0, 10).filter(Boolean).map((row) => {
+    const totalMs = nonNegInt(row.latency?.totalMs ?? row.totalMs, MAX_MS);
+    const calls = nonNegInt(row.calls);
+    return {
+      tool: row.tool || row.name, calls, totalMs, maxMs: row.latency?.maxMs ?? row.maxMs,
+      avgMs: row.avgMs ?? (totalMs !== null && calls ? Math.round(totalMs / calls) : null),
+      failures: row.failures && typeof row.failures === 'object'
+        ? Object.values(row.failures).reduce((sum, n) => sum + (nonNegInt(n) ?? 0), 0)
+        : row.failures,
+    };
   }));
-
-  const toolCalls = nonNegInt(tel.toolCalls ?? msg.toolCallCount ?? body.toolCallCount, MAX_COUNT) ?? 0;
-  const toolFailures = nonNegInt(tel.toolFailures, MAX_COUNT) ?? 0;
+  const toolCalls = nonNegInt(summary.calls ?? tel.toolCalls ?? msg.toolCallCount ?? body.toolCallCount, MAX_COUNT)
+    ?? topTools.reduce((sum, row) => sum + row.calls, 0);
+  const toolFailures = nonNegInt(summary.failures ?? tel.toolFailures, MAX_COUNT)
+    ?? topTools.reduce((sum, row) => sum + row.failures, 0);
   const usageSrc = (tel.tokenUsage && typeof tel.tokenUsage === 'object' ? tel.tokenUsage : null)
     || (body.tokenUsage && typeof body.tokenUsage === 'object' ? body.tokenUsage : null)
     || (body.usage && typeof body.usage === 'object' ? body.usage : null)
@@ -323,7 +326,8 @@ function buildTurnRecordFromMessage({
       prepareMs: latencySrc.prepareMs ?? latencySrc.sessionOpenMs,
       ttftMs: latencySrc.ttftMs,
       generationMs: latencySrc.generationMs,
-      toolWaitMs: latencySrc.toolWaitMs,
+      toolWaitMs: nonNegInt(latencySrc.toolWaitMs, MAX_MS)
+        ?? topTools.reduce((sum, row) => row.totalMs === undefined ? sum : (sum ?? 0) + row.totalMs, null),
       approvalWaitMs: latencySrc.approvalWaitMs,
       totalMs: latencySrc.totalMs ?? durationMs ?? msg.durationMs,
     },
@@ -338,10 +342,10 @@ function buildTurnRecordFromMessage({
     toolSummary: {
       calls: toolCalls,
       failures: toolFailures,
-      failureKinds: tel.failureKinds || reasoningMeta.failureKinds || {},
-      loopDetections: tel.loopDetections ?? 0,
-      traceIncomplete: tel.traceIncomplete === true,
-      topTools: tel.topTools || topTools,
+      failureKinds: summary.failureKinds || tel.failureKinds || reasoningMeta.failureKinds || {},
+      loopDetections: summary.loopDetections ?? tel.loopDetections ?? 0,
+      traceIncomplete: (summary.traceIncomplete ?? tel.traceIncomplete) === true,
+      topTools,
     },
     journalBytes: body.journalBytes ?? tel.journalBytes ?? session?.journalBytes,
     compactionCount: tel.compactionCount ?? (body.nativeCompaction?.count || 0),

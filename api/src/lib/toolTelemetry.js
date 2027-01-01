@@ -13,6 +13,7 @@ const count = (values) => Object.values(values).reduce((sum, value) => sum + val
 
 function safeToolIdentifier(value) {
   return typeof value === 'string' && /^[a-z][\w.:-]{0,63}$/i.test(value)
+    && value !== 'constructor' && value !== 'prototype'
     && !/(?:^|[:._-])(?:gh[pousr]_|github_pat_|sk[-_]|akia[0-9a-z]{16}|eyJ[a-z0-9_-]+\.)/i.test(value)
     ? value : '';
 }
@@ -213,6 +214,7 @@ function summarizeToolTelemetry(projections) {
 }
 
 module.exports = {
+  safeToolIdentifier,
   FAILURE_KINDS, LATENCY_BOUNDS_MS, MAX_REPORT_BYTES, sanitizeToolEvents, sanitizeToolExecutionTelemetry,
   toolTelemetryProjection, summarizeToolTelemetry,
 };

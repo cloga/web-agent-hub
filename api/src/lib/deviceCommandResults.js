@@ -1,9 +1,12 @@
 'use strict';
 
-const { sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
+const { sanitizeDeviceTelemetry, sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
+const { sanitizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
 const { sanitizeConnectorResultFields } = require('./deviceConnectorSanitizer');
 const { PHONE_COMMANDS } = require('./devicePhoneSanitizer');
+const { safeToolIdentifier } = require('./toolTelemetry');
+const { redact } = require('./anomalyInbox');
 
 const COMMAND_RESULT_TTL_MS = 5 * 60 * 1000;
 const MAX_COMMAND_RESULTS_PER_DEVICE = 16;
@@ -70,52 +73,141 @@ function sanitizeCommandResultAttachments(raw) {
 
 const MAX_DIAGNOSTICS_JSON_BYTES = 24 * 1024;
 
-function sanitizeDiagnosticsPayload(raw) {
-  if (!isPlainObject(raw)) return null;
-  const recentLogs = Array.isArray(raw.recentLogs)
-    ? raw.recentLogs.slice(-60).filter((l) => isPlainObject(l)).map((l) => ({
-      ts: sanitizeIso(l.ts) || '',
-      level: cleanText(l.level, 16) || 'info',
-      message: cleanText(l.message, 360),
-    })).filter((l) => l.message)
-    : [];
-  const out = {
-    ...(isPlainObject(raw.audioFrontend) ? { audioFrontend: raw.audioFrontend } : {}),
-    ...(isPlainObject(raw.lastDiagnostics) ? { lastDiagnostics: raw.lastDiagnostics } : {}),
-    ...(isPlainObject(raw.telemetry) ? { telemetry: raw.telemetry } : {}),
-    ...(isPlainObject(raw.asrTelemetry) ? {
-      asrTelemetry: {
-        summary: isPlainObject(raw.asrTelemetry.summary) ? raw.asrTelemetry.summary : null,
-        recent: Array.isArray(raw.asrTelemetry.recent) ? raw.asrTelemetry.recent.slice(0, 30) : [],
-      },
-    } : {}),
-    ...(isPlainObject(raw.e2eTelemetry) ? {
-      e2eTelemetry: {
-        summary: sanitizeE2eTelemetry(raw.e2eTelemetry.summary),
-        recent: Array.isArray(raw.e2eTelemetry.recent)
-          ? raw.e2eTelemetry.recent.slice(0, 30).map(sanitizeE2eRecentRecord).filter(Boolean)
-          : [],
-      },
-    } : {}),
-    ...(sanitizeHardwareHealth(raw.hardwareHealth) ? { hardwareHealth: sanitizeHardwareHealth(raw.hardwareHealth) } : {}),
-    recentLogs,
-  };
-  try {
-    const serialized = JSON.stringify(out);
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_DIAGNOSTICS_JSON_BYTES) {
-      out.recentLogs = out.recentLogs.slice(-20);
-      if (out.asrTelemetry && Array.isArray(out.asrTelemetry.recent)) {
-        out.asrTelemetry.recent = out.asrTelemetry.recent.slice(0, 10);
-      }
-      if (out.e2eTelemetry && Array.isArray(out.e2eTelemetry.recent)) {
-        out.e2eTelemetry.recent = out.e2eTelemetry.recent.slice(0, 10);
-      }
-      out.truncated = true;
-    }
-  } catch {
-    return null;
+// Only project measurements and short machine labels. Never copy gateway objects,
+// speech previews, profile identities, file paths or error bodies into an RPC result.
+function measurements(raw, fields, labels = '') {
+  const out = {};
+  if (!isPlainObject(raw)) return out;
+  for (const key of fields.split(' ')) {
+    const value = raw[key];
+    if (typeof value === 'boolean' || (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER)) out[key] = value;
+  }
+  for (const key of labels.split(' ')) {
+    if (key && safeToolIdentifier(raw[key])) out[key] = raw[key];
+  }
+  for (const key of ['ts', 'at', 'updatedAt', 'lastSttAt', 'offlineSince', 'endAt']) {
+    const value = sanitizeIso(raw[key]);
+    if (value) out[key] = value;
   }
   return out;
+}
+
+function diagnosticMap(raw, project) {
+  if (!isPlainObject(raw)) return {};
+  const entries = Object.entries(raw).filter(([key]) => safeToolIdentifier(key)).slice(0, 16);
+  return Object.fromEntries(entries.map(([key, value]) => [key, project(value)]).filter(([, value]) => value != null));
+}
+
+function sanitizeLogMessage(raw) {
+  const text = cleanText(raw, 720);
+  if (/(?:transcript|prompt|utterance|speech|speakerName|lastSttText|reply|toolArgs|authorization|cookie|password|secret|token|api[_-]?key|bearer\s|gh[pousr]_|github_pat_|sk[-_]|eyJ[\w-]+\.|https?:\/\/|(?:\d{1,3}\.){3}\d{1,3}|\d{7,})/i.test(text)) return '[redacted]';
+  return redact(text, 360);
+}
+
+function boundDiagnostics(out) {
+  const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (bytes(out) <= MAX_DIAGNOSTICS_JSON_BYTES) return out;
+  out.truncated = true;
+  // Logs are oldest first; all telemetry rings are newest first.
+  const rings = [out.recentLogs, out.asrTelemetry?.recent, out.e2eTelemetry?.recent,
+    out.e2eTelemetry?.summary?.recent, out.doaTelemetry?.recent, out.recentFiltered].filter(Array.isArray);
+  while (rings.some((ring) => ring.length)) {
+    for (const ring of rings) {
+      if (!ring.length) continue;
+      const count = Math.ceil(ring.length / 2);
+      if (ring === out.recentLogs) ring.splice(0, count);
+      else ring.splice(-count);
+    }
+    if (bytes(out) <= MAX_DIAGNOSTICS_JSON_BYTES) return out;
+  }
+  // A large summary alone can exceed the byte budget.
+  for (const key of Object.keys(out).sort((a, b) => bytes(out[b]) - bytes(out[a]))) {
+    if (key !== 'truncated') delete out[key];
+    if (bytes(out) <= MAX_DIAGNOSTICS_JSON_BYTES) break;
+  }
+  return out;
+}
+
+function sanitizeDiagnosticsPayload(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  const recent = (rows) => Array.isArray(rows) ? rows.slice(0, 30).filter(isPlainObject) : [];
+  const counter = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+  if (Number.isInteger(raw.volume) && raw.volume >= 0 && raw.volume <= 100) out.volume = raw.volume;
+  if (isPlainObject(raw.turnTrace)) out.turnTrace = {
+    ...measurements(raw.turnTrace, 'total'), byDecision: diagnosticMap(raw.turnTrace.byDecision, counter),
+  };
+  if (isPlainObject(raw.ambientGate)) out.ambientGate = {
+    ...measurements(raw.ambientGate, 'enabled evaluated passed dropped deferred deferredMerged deferredExpired agentSilentAfterPass quietLockTriggered lastLatencyMs maxLatencyMs bufferedDevices'),
+    byCategory: diagnosticMap(raw.ambientGate.byCategory, counter),
+  };
+  if (isPlainObject(raw.cloudConnectivity)) out.cloudConnectivity = measurements(raw.cloudConnectivity, 'online alertActive consecutiveFailures');
+  if (isPlainObject(raw.audioFrontend)) out.audioFrontend = measurements(raw.audioFrontend,
+    'highpassHz denoiseAvailable vadAvailable vadThreshold streamingDenoiseEnabled', 'denoiseBackend denoiseModelType vadBackend streamingDenoiseMode');
+  if (isPlainObject(raw.audioDiag)) out.audioDiag = measurements(raw.audioDiag, 'enabled maxSamples maxBytes capturedCount', 'mode');
+  if (isPlainObject(raw.lastDiagnostics)) {
+    out.lastDiagnostics = measurements(raw.lastDiagnostics,
+      'lastSttBytes lastTtsPackets lastVadRms peakVadRms lastVadSilenceMs lastDenoiseMs lastDenoiseChunks lastDenoiseApplied lastTtsMuted',
+      'lastVadReason lastVadMethod lastDenoiseBackend lastDenoiseMode');
+    for (const key of ['lastSttError', 'lastTtsError', 'lastTurnError']) {
+      if (isPlainObject(raw.lastDiagnostics[key])) out.lastDiagnostics[key] = measurements(raw.lastDiagnostics[key], 'status upstreamStatus', 'stage provider code');
+    }
+  }
+  const telemetry = sanitizeDeviceTelemetry(raw.telemetry);
+  if (telemetry) out.telemetry = telemetry;
+  if (isPlainObject(raw.asrCircuit)) out.asrCircuit = {
+    ...measurements(raw.asrCircuit, 'enabled consecutiveFailures cooldownUntil fallbackActive tripped', 'state activeProvider'),
+    providers: diagnosticMap(raw.asrCircuit.providers, (p) => measurements(p, 'consecutiveFailures tripped trippedUntil remainingCooldownMs')),
+  };
+  if (isPlainObject(raw.asrTelemetry)) {
+    const { summary, recent: entries } = raw.asrTelemetry;
+    const asrStats = (s) => {
+      const stats = measurements(s, 'total ok failed failureRate retries retrySuccesses retrySuccessRate fallbacks emptyCount avgPartials avgFlickerRate totalAudioDurationMs', 'provider model');
+      for (const key of ['connectMs', 'ttftMs', 'e2fMs', 'totalMs']) {
+        const series = sanitizeLatencySeries(s?.[key]);
+        if (series) stats[key] = series;
+      }
+      return stats;
+    };
+    out.asrTelemetry = {
+      summary: isPlainObject(summary) ? { ...asrStats(summary), byProvider: diagnosticMap(summary.byProvider, asrStats) } : null,
+      recent: recent(entries).map((r) => measurements(r, 'ok usedStreaming fallback connectMs ttftMs e2fMs totalMs denoiseMs audioDurationMs transcriptChars', 'provider model')),
+    };
+  }
+  if (isPlainObject(raw.e2eTelemetry)) out.e2eTelemetry = {
+    summary: sanitizeE2eTelemetry(raw.e2eTelemetry.summary),
+    recent: recent(raw.e2eTelemetry.recent).map(sanitizeE2eRecentRecord).filter(Boolean),
+  };
+  if (isPlainObject(raw.doaTelemetry)) out.doaTelemetry = {
+    ...measurements(raw.doaTelemetry, 'enabled', 'arbitrationMode'),
+    summary: measurements(raw.doaTelemetry.summary, 'totalSamples turnSamples probeSamples markSamples availableSamples doaUpdateTurns doaTriggeredTurns effectiveTurns effectiveTurnTriggerCount effectiveTurnTriggerRate silentTurns silentFalseTriggerCount silentFalseTriggerRate visualComparedCount visualAgreeCount visualAgreeRate meanAbsDoaVisualDiffDeg visualOverrideCount visualOverrideRate'),
+    recent: recent(raw.doaTelemetry.recent).map((r) => ({
+      ...measurements(r, 'durationMs', 'kind arbitrationMode turnDecision'),
+      doa: measurements(r.doa, 'available enabled invert cooldownMs yaw lag ildDb ncc mic1Rms mic2Rms noiseFloor updates deltaUpdates turns deltaTurns turnTriggered'),
+      visual: measurements(r.visual, 'attempted found yaw latencyMs'),
+      finalHead: measurements(r.finalHead, 'yaw visualOverrodeDoa', 'source'),
+    })),
+  };
+  if (isPlainObject(raw.visionWatch)) out.visionWatch = {
+    ...measurements(raw.visionWatch, 'enabled remainingSec', 'phase effectiveMode'),
+    metrics: measurements(raw.visionWatch.metrics, 'attempts frames captureErrors skippedUnchanged vlmCalls vlmSuccesses vlmErrors postureErrors screenReadableFrames averageCaptureMs averageAnalysisMs'),
+  };
+  if (isPlainObject(raw.voiceprints)) out.voiceprints = measurements(raw.voiceprints, 'enabled minScore profileCount', 'backend gatePolicy');
+  if (Array.isArray(raw.recentFiltered)) out.recentFiltered = recent(raw.recentFiltered).slice(0, 15)
+    .map((r) => measurements(r, 'score minScore', 'kind'));
+  const health = sanitizeHardwareHealth(raw.hardwareHealth);
+  if (health) {
+    const { deviceId, wifiSsid, deviceIp, lastDisconnect, diagnosis, recentEvents, ...metrics } = health;
+    out.hardwareHealth = {
+      ...metrics, firmwareVersion: cleanText(metrics.firmwareVersion, 40).match(/^v?\d+(?:\.\d+)*$/)?.[0] || '',
+      ...(diagnosis ? { diagnosis: { code: diagnosis.code, status: diagnosis.status } } : {}),
+    };
+  }
+  if (Array.isArray(raw.recentLogs)) out.recentLogs = raw.recentLogs.slice(-60).filter(isPlainObject).map((l) => ({
+    ts: sanitizeIso(l.ts), level: ['debug', 'info', 'warn', 'error'].includes(l.level) ? l.level : 'info',
+    message: sanitizeLogMessage(l.message),
+  })).filter((l) => l.message);
+  return boundDiagnostics(out);
 }
 
 function sanitizeCommandResultsInput(raw, now = Date.now()) {

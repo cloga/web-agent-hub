@@ -29,6 +29,11 @@ import { PIPELINE_MODES, createPipelineModeController } from './pipelineMode.mjs
 
 export { PIPELINE_MODES };
 
+function diagnosticLimit(raw, fallback, max) {
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  return Number.isFinite(n) && n !== 0 ? Math.max(1, Math.min(max, Math.floor(n))) : fallback;
+}
+
 export function createStackChanGateway(options = {}) {
   const { wsPingIntervalMs, wsMaxMissedPongs, inactivityProbeTimeoutMs, inactivityProbeAttempts } = resolveGatewayLivenessOptions(options);
   const {
@@ -501,7 +506,7 @@ export function createStackChanGateway(options = {}) {
     getActivityState,
     getDiagnostics({ sections = 'all', logLimit = 15, asrLimit = 8 } = {}) {
       const want = (key) => sections === 'all' || (Array.isArray(sections) && (sections.includes('all') || sections.includes(key)));
-      const limit = Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 8)));
+      const limit = diagnosticLimit(asrLimit, 8, 30);
       const result = { ok: true };
       if (want('summary')) Object.assign(result, {
         volume: getVolume(), lastDiagnostics: snapshotLastDiagnostics(),
@@ -521,7 +526,7 @@ export function createStackChanGateway(options = {}) {
       };
       if (want('voiceprints')) Object.assign(result, { voiceprints: getVoiceprintSnapshot(), recentFiltered: recentFiltered.map((e) => ({ ...e })) });
       if (want('hardware')) Object.assign(result, { hardwareHealth: getHardwareHealthSnapshot(), visionWatch: visionWatch.getState() });
-      if (want('logs')) result.recentLogs = logRing.getRecent(Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 15))));
+      if (want('logs')) result.recentLogs = logRing.getRecent(diagnosticLimit(logLimit, 15, 60));
       return result;
     },
     manageVoiceprints, getSpeechProvider, setSpeechProvider, getSpeedPreset, setSpeedPreset, warmThinkingCues, warmOfflineAlertCues,

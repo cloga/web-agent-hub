@@ -32,6 +32,22 @@ const {
 
 const NOW_MS = Date.parse('2026-12-24T02:00:00Z');
 
+test('tool timing is preserved in direct and message-derived ledger entries without coercing missing samples', () => {
+  const row = { tool: 'list_devices', calls: 2, failures: 1, totalMs: 60, maxMs: 50, avgMs: 30 };
+  const toolSummary = { calls: 2, failures: 1, topTools: [{ ...row, args: 'PRIVATE' }] };
+  assert.deepEqual(sanitizeTurnTelemetryRecord({ toolSummary }).toolSummary.topTools, [row]);
+  assert.deepEqual(buildTurnRecordFromMessage({ body: { turnTelemetry: { toolSummary } } }).toolSummary.topTools, [row]);
+  const derived = buildTurnRecordFromMessage({ message: { reasoningMeta: { toolBreakdown: [
+    { tool: row.tool, calls: 2, failures: { timeout: 1 }, latency: { totalMs: 60, maxMs: 50 } },
+  ] } } });
+  assert.deepEqual(derived.toolSummary.topTools, [row]);
+  const clean = sanitizeTurnTelemetryRecord({ toolSummary: { topTools: [
+    { ...row, totalMs: '  ', maxMs: true, avgMs: -1 }, { tool: 'view', calls: 1, maxMs: 0, totalMs: 1e10 },
+  ] } });
+  assert.deepEqual(clean.toolSummary.topTools, [{ tool: row.tool, calls: 2, failures: 1 },
+    { tool: 'view', calls: 1, failures: 0, maxMs: 0, totalMs: 86_400_000 }]);
+});
+
 function baseEnv(extra = {}) {
   return {
     HUB_SESSION_SECRET: 'turn-telemetry-fixture-secret',

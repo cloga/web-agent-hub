@@ -2,6 +2,7 @@
 // derive a name from free-form progress text, tool inputs or error messages.
 export function toolIdentifier(value) {
   return typeof value === 'string' && /^[a-z][\w.:-]{0,63}$/i.test(value)
+    && value !== 'constructor' && value !== 'prototype'
     && !/(?:^|[:._-])(?:gh[pousr]_|github_pat_|sk[-_]|akia[0-9a-z]{16}|eyJ[a-z0-9_-]+\.)/i.test(value)
     ? value : '';
 }
@@ -50,7 +51,7 @@ export function observeTool(steps, event) {
   const at = count(event.at) ?? Date.now();
   const duration = milliseconds(event.durationMs) ?? (!running && prior?.running ? milliseconds(at - prior.at) : null);
   steps.set(key, {
-    tool, revision, running, at, calls: 1, failures: Number(event.status === 'failed' || event.success === false),
+    tool, revision, running, at, calls: 1, failures: event.status === 'failed' || event.success === false ? 1 : 0,
     totalMs: duration, maxMs: duration,
   });
 }

@@ -1,6 +1,6 @@
 'use strict';
 
-const { sanitizeLatencySeries, sanitizePlaybackPause, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
+const { sanitizeLatencySeries, sanitizePlaybackPause, sanitizeVoiceToolTiming, sanitizeE2eRecentRecord, sanitizeE2eTelemetry, buildE2eDedupKey, mergeE2eHistory, resolveEffectiveE2eTelemetry, mergeEffectiveTelemetry } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth, resolveLogicalHardwareHealth } = require('./deviceHealthProjection');
 const { pickRelayAvailabilitySummary, resolveLogicalAvailability } = require('./deviceAvailability');
 const { sanitizeVoiceprintMinScore } = require('./deviceCommandSanitizer');
@@ -74,8 +74,7 @@ function isPlainObjectLocal(value) {
 }
 
 function sanitizeBoundedNonNegInt(raw, max = 1_000_000_000) {
-  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
-  const num = Number(raw);
+  const num = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
   if (!Number.isFinite(num) || num < 0) return null;
   return Math.min(max, Math.floor(num));
 }
@@ -109,6 +108,7 @@ function sanitizeDeviceTelemetry(raw) {
     const ttsUnderruns = sanitizeBoundedNonNegInt(lt.ttsUnderruns, 10_000);
     const ttsMaxGapMs = sanitizeBoundedNonNegInt(lt.ttsMaxGapMs, 3_600_000);
     const toolCalls = sanitizeBoundedNonNegInt(lt.toolCalls, 1000);
+    const toolTiming = sanitizeVoiceToolTiming(lt);
     const spokenSentences = sanitizeBoundedNonNegInt(lt.spokenSentences, 1000);
     const updatedAt = sanitizeIsoLocal(lt.updatedAt);
     const asrProvider = cleanText(lt.asrProvider, 40);
@@ -121,7 +121,8 @@ function sanitizeDeviceTelemetry(raw) {
     const reasoningEffort = cleanText(lt.reasoningEffort, 32);
     const vadMethod = cleanText(lt.vadMethod, 40);
     const hasOk = typeof lt.ok === 'boolean';
-    if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk || asrProvider || ttsProvider) {
+    if (sttMs !== null || ttfaMs !== null || totalMs !== null || sttBytes !== null || updatedAt || hasOk || asrProvider || ttsProvider
+      || toolCalls !== null || Object.keys(toolTiming).length) {
       lastTurn = {
         sttMs, ttfaMs, totalMs, sttBytes, ok: Boolean(lt.ok), updatedAt,
         ...(asrProvider ? { asrProvider } : {}),
@@ -148,6 +149,7 @@ function sanitizeDeviceTelemetry(raw) {
         ...(ttsUnderruns !== null ? { ttsUnderruns } : {}),
         ...(ttsMaxGapMs !== null ? { ttsMaxGapMs } : {}),
         ...sanitizePlaybackPause(lt),
+        ...toolTiming,
         ...(toolCalls !== null ? { toolCalls } : {}),
         ...(typeof lt.streamed === 'boolean' ? { streamed: lt.streamed } : {}),
         ...(spokenSentences !== null ? { spokenSentences } : {}),

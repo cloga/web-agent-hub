@@ -75,8 +75,7 @@ function parseBoolEnv(raw, defaultValue) {
 }
 
 function parseMaxCharsEnv(raw, defaultValue) {
-  if (raw === undefined || raw === null || raw === '') return defaultValue;
-  const n = Number(String(raw).trim());
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
   if (!Number.isFinite(n) || n < 0) return defaultValue;
   if (n === 0) return 0;
   return Math.max(MIN_POSITIVE_OUTPUT_MAX_CHARS, Math.floor(n));

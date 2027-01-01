@@ -22,7 +22,7 @@ function readKey(name, args) {
 }
 
 export function createReadonlyToolExecutor({ concurrency = process.env.HUB_READONLY_TOOL_CONCURRENCY, signal } = {}) {
-  const n = Number(concurrency);
+  const n = typeof concurrency === 'string' && concurrency.trim() ? Number(concurrency) : concurrency;
   const cap = Number.isFinite(n) ? Math.max(1, Math.min(8, Math.floor(n))) : 4;
   const flights = new Map();
   const queue = [];

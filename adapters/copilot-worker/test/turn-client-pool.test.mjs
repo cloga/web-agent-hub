@@ -152,6 +152,20 @@ function makeSdkFixture(t, {
   return { root, clients, runner };
 }
 
+test('read concurrency defaults to four for absent or nonnumeric settings and clamps explicit limits', async () => {
+  for (const [concurrency, expected] of [[null, 4], [true, 4], [false, 4], ['', 4], ['  ', 4], [[], 4], ['2', 2], [0, 1], [100, 8]]) {
+    const gate = Promise.withResolvers();
+    let started = 0;
+    const batch = createReadonlyToolExecutor({ concurrency }).executeBatch(Array.from({ length: 9 }, (_, id) => ({
+      name: 'list_devices', args: { id }, run() { started++; return gate.promise; },
+    })));
+    await new Promise(setImmediate);
+    gate.resolve();
+    assert.equal(started, expected);
+    await batch;
+  }
+});
+
 test('read batches enforce dependencies, failure isolation, ordered results, bounded work and abort', async () => {
   const started = [];
   const gate = Promise.withResolvers();

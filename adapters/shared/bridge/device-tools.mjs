@@ -39,6 +39,7 @@ const READ_DEVICE_ACTIONS = new Set(['get_diagnostics', 'smart_home_list', 'weat
 
 // One session-bound lookup per tool set. Never reuse an ACL snapshot across turns.
 function createDeviceLookup(bridge, sessionId, ttlMs = 8000, signal) {
+  const lifetime = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : 8000;
   let current;
   return {
     signal,
@@ -46,7 +47,7 @@ function createDeviceLookup(bridge, sessionId, ttlMs = 8000, signal) {
       if (current && Date.now() < current.expires) return current.promise;
       const entry = { expires: Infinity };
       entry.promise = fetchAccessibleDevices(bridge, sessionId, signal).then((result) => {
-        entry.expires = result.ok ? Date.now() + ttlMs : 0;
+        entry.expires = result.ok ? Date.now() + lifetime : 0;
         return result;
       }, (err) => {
         entry.expires = 0;
@@ -188,7 +189,8 @@ async function waitForDeviceCommandResult(bridge, {
   const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 18_000);
   const query = new URLSearchParams({ sessionId });
   const url = `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}?${query.toString()}`;
-  let interval = Math.min(50, pollIntervalMs);
+  const pollCap = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 400;
+  let interval = Math.min(50, pollCap);
   while (Date.now() < deadline) {
     if (signal?.aborted) return { ok: false, status: 'aborted', error: 'Capture aborted.' };
     let res;
@@ -203,7 +205,7 @@ async function waitForDeviceCommandResult(bridge, {
     }
     if (res?.httpStatus === 403) return { ok: false, status: 'forbidden', code: res.data?.code, error: res.data?.error || 'Forbidden' };
     await sleepWithAbort(Math.min(interval, deadline - Date.now()), signal);
-    interval = Math.min(pollIntervalMs, interval * 2);
+    interval = Math.min(pollCap, interval * 2);
   }
   lookup?.invalidate();
   return { ok: false, status: 'timeout', error: 'Timed out waiting for device camera capture result.' };

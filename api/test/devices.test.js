@@ -1299,9 +1299,10 @@ test('heartbeat and projection preserve rich E2E telemetry & diagnostics while s
     const cmdRes = await handlePostDeviceCommand({
       headers: { 'x-hub-host-token': 'tok-agent' },
       params: { deviceId: 'stackchan-dell' },
-      json: async () => ({ sessionId: ownerSession.sessionId, action: 'get_diagnostics', payload: { asrLimit: 5, logLimit: 5 } }),
+      json: async () => ({ sessionId: ownerSession.sessionId, action: 'get_diagnostics', payload: { asrLimit: 5, logLimit: 5, sections: ['audio', 'e2e', 'logs', 'e2e'] } }),
     });
     assert.equal(cmdRes.status, 202);
+    assert.deepEqual(cmdRes.jsonBody.command.payload.sections, ['audio', 'e2e', 'logs']);
     const commandId = cmdRes.jsonBody.command.commandId;
     await handlePostDeviceHeartbeat({
       headers: { 'x-hub-host-token': 'tok-relay' },

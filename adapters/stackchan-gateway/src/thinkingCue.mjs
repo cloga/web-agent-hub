@@ -67,7 +67,7 @@ export function resolveSlowProgressCueMs(raw) {
 }
 
 export function resolveToolWaitCueMs(raw) {
-  const ms = Number(raw);
+  const ms = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
   return Number.isFinite(ms) && ms > 0 ? Math.max(50, Math.min(180_000, Math.round(ms))) : 0;
 }
 

@@ -25,6 +25,7 @@ import {
   TOOL_CUE_PHRASES,
   classifyToolCueCategory,
   resolveSlowProgressCueMs,
+  resolveToolWaitCueMs,
   createThinkingCueController,
 } from '../src/thinkingCue.mjs';
 import { resolveFirmwareEmotion, createHardwareController, speakToDevice } from '../src/deviceSpeaker.mjs';
@@ -1202,6 +1203,12 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
 
   await gateway.stop();
   assert.equal(hubClosed, true, 'gateway.stop() must close hubClient persistent PubSub resources');
+});
+
+test('tool wait delay accepts only positive numeric settings', () => {
+  for (const raw of [undefined, null, true, false, '', '  ', [2500], {}, Infinity]) assert.equal(resolveToolWaitCueMs(raw), 0);
+  assert.equal(resolveToolWaitCueMs('2500'), 2500);
+  assert.equal(resolveToolWaitCueMs(1), 50);
 });
 
 for (const calls of [1, 14]) {

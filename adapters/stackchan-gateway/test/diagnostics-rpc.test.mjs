@@ -32,6 +32,7 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
   assert.deepEqual(Object.keys(gw.getDiagnostics({ sections: ['all'] })), Object.keys(diag));
   for (let i = 0; i < 35; i++) store.record({ ok: true, totalMs: i });
   assert.equal(gw.getDiagnostics().e2eTelemetry.recent.length, 8);
+  assert.equal(gw.getDiagnostics({ asrLimit: true }).e2eTelemetry.recent.length, 8);
   assert.equal(gw.getDiagnostics({ sections: ['e2e'], asrLimit: 30 }).e2eTelemetry.recent.length, 30);
 
   const postedBodies = [];
@@ -77,6 +78,14 @@ test('gateway.getDiagnostics and hubDeviceSync expose heartbeat diagnostics and 
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/e2eTelemetry.mjs'));
 });
 
+test('measured zero ranks above missing durations in voice comparisons', async () => {
+  const { compareE2eTelemetryWindows } = await import('../src/e2eTelemetry.mjs');
+  const { after } = compareE2eTelemetryWindows([], [{ toolBreakdown: [
+    { tool: 'unmeasured', calls: 4 }, { tool: 'measured', calls: 1, totalMs: 0 },
+  ] }]);
+  assert.deepEqual(after.byTool.map((item) => item.tool), ['measured', 'unmeasured']);
+});
+
 test('voice telemetry preserves timing without tool content and compares windows by tool and turn', async () => {
   const { createE2eTelemetryStore, recordGatewayE2eTurn, compareE2eTelemetryWindows } = await import('../src/e2eTelemetry.mjs');
   const store = createE2eTelemetryStore();
@@ -93,6 +102,7 @@ test('voice telemetry preserves timing without tool content and compares windows
   assert.equal(record.slowestTool, 'weather_get');
   assert.equal(record.slowestToolMs, 400);
   assert.equal(record.toolBreakdown.length, 2);
+  assert.deepEqual(lastTurn.toolBreakdown, record.toolBreakdown);
   store.record({ ok: true, ttfaMs: 100, toolCalls: 0 });
   const summary = store.getSummary();
   assert.equal(summary.toolTurnRatio, 0.5);

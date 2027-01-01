@@ -2,8 +2,7 @@ import { isRealToolExecutionEvent } from './spokenFilter.mjs';
 import { observeTool, voiceToolMetrics } from './toolTiming.mjs';
 
 function finiteNonNeg(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const n = Number(value);
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 

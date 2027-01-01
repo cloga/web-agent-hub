@@ -11,8 +11,7 @@ const MAX_RELOAD_BYTES = 1024 * 1024;
 const COMPACT_MULTIPLIER = 5;
 
 function toFiniteNonNeg(value) {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-  const n = Number(value);
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
@@ -99,7 +98,7 @@ function summarizeTools(entries) {
     avgToolCalls: ratio(entries.reduce((n, item) => n + (item.toolCalls ?? 0), 0), entries.length),
     failureRate: ratio(entries.filter((item) => !item.ok).length, entries.length),
     toolFailureRate: ratio(sum('failures'), sum('calls')),
-    byTool: rows.sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls || a.tool.localeCompare(b.tool))
+    byTool: rows.sort((a, b) => (b.totalMs ?? -1) - (a.totalMs ?? -1) || b.calls - a.calls || a.tool.localeCompare(b.tool))
       .slice(0, 10).map((row) => ({ ...row, avgMs: row.totalMs === null ? null : Math.round(row.totalMs / row.calls) })),
   };
 }
@@ -533,6 +532,7 @@ export function recordGatewayE2eTurn(store, {
     ...(record.ttsUnderruns !== null ? { ttsUnderruns: record.ttsUnderruns } : {}),
     ...(record.ttsMaxGapMs !== null ? { ttsMaxGapMs: record.ttsMaxGapMs } : {}),
     ...(record.toolCalls !== null ? { toolCalls: record.toolCalls } : {}),
+    ...(record.toolBreakdown.length ? { toolBreakdown: record.toolBreakdown } : {}),
     ...(record.toolWaitMs !== null ? { toolWaitMs: record.toolWaitMs } : {}),
     ...(record.slowestTool ? { slowestTool: record.slowestTool, slowestToolMs: record.slowestToolMs } : {}),
     streamed: record.streamed,

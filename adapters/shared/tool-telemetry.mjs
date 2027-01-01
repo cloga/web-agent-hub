@@ -7,6 +7,7 @@ export const MAX_TOOL_EXECUTIONS = 4096;
 
 export function safeToolIdentifier(value) {
   return typeof value === 'string' && /^[a-z][\w.:-]{0,63}$/i.test(value)
+    && value !== 'constructor' && value !== 'prototype'
     && !/(?:^|[:._-])(?:gh[pousr]_|github_pat_|sk[-_]|akia[0-9a-z]{16}|eyJ[a-z0-9_-]+\.)/i.test(value)
     ? value : '';
 }

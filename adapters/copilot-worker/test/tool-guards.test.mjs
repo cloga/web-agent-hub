@@ -33,6 +33,7 @@ const fakeGhToken = () => ['ghp', '1234567890abcdefghijklmnopQRSTUV'].join('_');
 
 test('voice budget is configurable, respects tighter host limits and spans DSH text blocks', () => {
   const voice = { isVoiceTurn: true };
+  assert.equal(resolveToolGuardConfig({ WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS: '   ' }, voice).maxOutputChars, 12_000);
   const config = resolveToolGuardConfig({ WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS: '6000' }, voice);
   const result = { content: [
     { type: 'text', text: `start ${fakeGhToken()} ${'x'.repeat(5000)}` },

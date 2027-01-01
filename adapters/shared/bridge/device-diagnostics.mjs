@@ -5,6 +5,11 @@ const DIAGNOSTIC_FIELDS = {
 };
 const DIAGNOSTIC_SECTIONS = [...Object.keys(DIAGNOSTIC_FIELDS), 'all'];
 
+function diagnosticLimit(raw, fallback, max) {
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  return Number.isFinite(n) && n !== 0 ? Math.max(1, Math.min(max, Math.floor(n))) : fallback;
+}
+
 // Older gateways may ignore section filters; the relay can also add empty fields.
 function selectDiagnostics(raw, sections) {
   if (!raw || !Array.isArray(sections) || sections.includes('all')) return raw ?? null;
@@ -36,8 +41,8 @@ export function buildDeviceDiagnosticsTool({
       }
       notify('直连拉取设备实时诊断、ASR 遥测与近期日志（零 LLM）…');
       const payload = {
-        logLimit: Math.max(1, Math.min(60, Math.floor(Number(logLimit) || 15))),
-        asrLimit: Math.max(1, Math.min(30, Math.floor(Number(asrLimit) || 8))),
+        logLimit: diagnosticLimit(logLimit, 15, 60),
+        asrLimit: diagnosticLimit(asrLimit, 8, 30),
         ...(Array.isArray(sections) ? { sections: [...new Set(sections)] } : {}),
         ...(relayId ? { relayId: String(relayId).trim() } : {}),
       };

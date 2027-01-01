@@ -70,6 +70,8 @@ test('device_get_diagnostics dispatches get_diagnostics and returns zero-LLM dia
   assert.deepEqual(calls.filter((c) => c.method === 'POST').at(-1).body.payload, { logLimit: 20, asrLimit: 10 });
   assert.equal(diagRes.ok, true);
   assert.equal(diagRes.diagnostics.recentLogs[0].message, '401');
+  await diagTool.execute({ logLimit: true, asrLimit: [3] });
+  assert.deepEqual(calls.filter((c) => c.method === 'POST').at(-1).body.payload, { logLimit: 15, asrLimit: 8 });
 });
 
 test('device lookups isolate sessions, expire, and invalidate on commands and errors; polling backs off', async (t) => {

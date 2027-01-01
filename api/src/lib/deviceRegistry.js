@@ -388,7 +388,7 @@ function evictOldestOfflineIfNeeded(devices, now) {
 }
 
 const sanitizeCommandPayload = createCommandPayloadSanitizer({
-  isPlainObject, cleanText, sanitizeSafeId, sanitizeLanUrl, sanitizeSpeechVoice,
+  isPlainObject, cleanText, sanitizeSafeId, sanitizeDeviceId, sanitizeLanUrl, sanitizeSpeechVoice,
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
 });
