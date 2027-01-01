@@ -213,13 +213,13 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   assert.equal(hasDeepThinkIntent('这个问题你仔细想想再回答我'), true);
   assert.equal(hasDeepThinkIntent('讲个笑话'), false);
 
-  // Fast mode casual chat -> readonly + disableSkills=true + none + fast promptHint (never no_tools)
+  // Default/fast voice mode -> readonly + skills enabled (disableSkills=false) + none + concise promptHint
   const fastChat = resolveTurnExecutionOptions({
     computeBinding: { speedPreset: 'fast', toolPolicy: 'safe_readonly' },
     transcript: '讲个笑话',
   });
   assert.equal(fastChat.executionMode, 'readonly');
-  assert.equal(fastChat.disableSkills, true);
+  assert.equal(fastChat.disableSkills, false);
   assert.equal(fastChat.reasoningEffort, 'none');
   assert.equal(fastChat.presetId, 'fast');
   assert.equal(fastChat.effectivePreset, 'fast');
@@ -342,8 +342,12 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   assert.equal(legacy.effectivePreset, '');
   assert.equal(legacy.promptHint, '');
 
-  // buildVoiceTurnPrompt appends presetHint cleanly and mentions speed modes in prefix
-  assert.match(VOICE_TURN_PROMPT_PREFIX, /快速模式 \/ 均衡模式 \/ 深入思考模式/);
+  // buildVoiceTurnPrompt appends presetHint cleanly, guides single-turn deep thinking & skill delegation
+  assert.doesNotMatch(VOICE_TURN_PROMPT_PREFIX, /快速模式 \/ 均衡模式 \/ 深入思考模式/);
+  assert.match(VOICE_TURN_PROMPT_PREFIX, /认真想想/);
+  const promptWithSkills = buildVoiceTurnPrompt('帮我查一下楼盘网签', { readonlyFrontDesk: true });
+  assert.match(promptWithSkills, /已启用 Skill/);
+  assert.match(promptWithSkills, /只读查询类 Skill/);
   const promptWithHint = buildVoiceTurnPrompt('你好', { presetHint: SPEED_PRESETS.fast.promptHint });
   assert.equal(promptWithHint, `${VOICE_TURN_PROMPT_PREFIX}\n${SPEED_PRESETS.fast.promptHint}\n\n用户语音：你好`);
   const promptNoHint = buildVoiceTurnPrompt('你好', { presetHint: '' });
@@ -424,10 +428,10 @@ test('voiceCommands & sessionRouter: parse/execute speed presets, prevent false 
     assert.equal(reloaded.getComputeBinding().speedPreset, 'deep');
     assert.equal(reloaded.getComputeBinding().reasoningEffort, 'high');
 
-    // voice_help mentions the 3 speed preset commands
+    // voice_help guides single-turn deep thinking instead of 3-tier mode switching
     await executeLayer1VoiceCommand({ command: 'voice_help', topic: 'all' }, { device, speakToDevice: speakStub });
-    assert.match(spoken.at(-1), /快速模式/);
-    assert.match(spoken.at(-1), /深入思考模式/);
+    assert.match(spoken.at(-1), /认真想想/);
+    assert.doesNotMatch(spoken.at(-1), /快速模式、深入思考模式/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -655,7 +659,7 @@ test('gateway integration: fast reply skips cue, slow cache-hit cue drains befor
   const fastSentences = dev.textMessages.filter((m) => m.type === 'tts' && m.state === 'sentence_start').map((m) => m.text);
   assert.deepEqual(fastSentences, ['这是来自助手的真实回复。']);
   assert.equal(sentTurns[0].executionMode, 'readonly');
-  assert.equal(sentTurns[0].disableSkills, true);
+  assert.equal(sentTurns[0].disableSkills, undefined);
   assert.equal(sentTurns[0].reasoningEffort, 'none');
   assert.match(sentTurns[0].prompt, /极简自然口语/);
 
@@ -1020,10 +1024,11 @@ test('event-driven tool cue: silent by default, suppresses handoff_to_chief/requ
 
 test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-start PubSub prewarm (Issue #1162)', async (t) => {
   // 1. resolveDeepModel & resolveTurnExecutionOptions model routing
-  assert.equal(DEEP_MODEL_UPGRADE_MAP['deepseek-official/deepseek-flash'], 'deepseek-official/deepseek-v4-pro');
+  // DeepSeek Flash stays on itself under deep escalation (reasoningEffort: high) to avoid 22-42s Pro latency unless deepModel is explicitly configured
+  assert.equal(DEEP_MODEL_UPGRADE_MAP['deepseek-official/deepseek-flash'], undefined);
   assert.deepEqual(resolveDeepModel('deepseek-official/deepseek-flash'), {
-    model: 'deepseek-official/deepseek-v4-pro',
-    upgraded: true,
+    model: 'deepseek-official/deepseek-flash',
+    upgraded: false,
   });
   assert.deepEqual(resolveDeepModel('volcengine/doubao-seed-2-2-turbo-261215'), {
     model: 'volcengine/doubao-seed-2-1-pro-260915',
@@ -1048,6 +1053,7 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   });
   assert.equal(fastExec.model, 'deepseek-official/deepseek-flash');
   assert.equal(fastExec.modelUpgraded, false);
+  assert.equal(fastExec.disableSkills, false);
 
   const deepEscalatedExec = resolveTurnExecutionOptions({
     computeBinding: { model: 'deepseek-official/deepseek-flash', speedPreset: 'fast', toolPolicy: 'safe_readonly' },
@@ -1055,8 +1061,16 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   });
   assert.equal(deepEscalatedExec.effectivePreset, 'deep');
   assert.equal(deepEscalatedExec.reasoningEffort, 'high');
-  assert.equal(deepEscalatedExec.model, 'deepseek-official/deepseek-v4-pro');
-  assert.equal(deepEscalatedExec.modelUpgraded, true);
+  assert.equal(deepEscalatedExec.disableSkills, false);
+  assert.equal(deepEscalatedExec.model, 'deepseek-official/deepseek-flash');
+  assert.equal(deepEscalatedExec.modelUpgraded, false);
+
+  const explicitDeepExec = resolveTurnExecutionOptions({
+    computeBinding: { model: 'deepseek-official/deepseek-flash', speedPreset: 'fast', toolPolicy: 'safe_readonly', deepModel: 'gpt-6.2-sol' },
+    transcript: '认真想想为什么量子纠缠不能超光速通信',
+  });
+  assert.equal(explicitDeepExec.model, 'gpt-6.2-sol');
+  assert.equal(explicitDeepExec.modelUpgraded, true);
 
   const envCfg = loadConfigFromEnv({ STACKCHAN_DEEP_MODEL: 'deepseek-official/deepseek-v4-pro' });
   assert.equal(envCfg.deepModel, 'deepseek-official/deepseek-v4-pro');
@@ -1137,13 +1151,13 @@ test('deep-mode per-preset model routing, compact voice prompt prefix, and turn-
   assert.equal(callOrder[0], 'prewarm:s_opt_1');
   assert.equal(callOrder[1], 'sendTurn:s_opt_1');
 
-  // Turn 2 (same session): compact prefix + deep escalation upgrades model to deepseek-v4-pro!
+  // Turn 2 (same session): compact prefix + deep escalation elevates reasoningEffort=high while keeping deepseek-flash
   dev.reset();
   dev.sendJson({ type: 'listen', state: 'stop', text: '认真想想为什么天空是蓝色的' });
   await dev.waitForJson((m) => m.type === 'tts' && m.state === 'stop');
   assert.equal(sentTurns.length, 2);
   assert.ok(sentTurns[1].prompt.startsWith(VOICE_TURN_PROMPT_COMPACT_PREFIX), 'Turn 2 must use compact voice prompt prefix');
-  assert.equal(sentTurns[1].model, 'deepseek-official/deepseek-v4-pro');
+  assert.equal(sentTurns[1].model, 'deepseek-official/deepseek-flash');
   assert.equal(sentTurns[1].reasoningEffort, 'high');
 
   // Turn 3: computeBinding.deepModel='off' survives bindCompute() and disables deep model upgrade
