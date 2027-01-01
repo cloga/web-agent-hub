@@ -10,7 +10,7 @@ test('DSH readonly voice session receives a projected cost result and cannot run
   const bridge = { async _hubApiRequest(method, path) {
     calls.push([method, path]);
     return { ok: true, data: {
-      ok: true, provider: 'volcengine', days: 14, configured: true, currency: 'CNY',
+      ok: true, provider: 'volcengine', days: path.endsWith('&days=30') ? 30 : 14, configured: true, currency: 'CNY',
       totals: { totalCost: 1 }, scopeLabel: 'omit-me', topServices: [], daily: [],
     } };
   } };
@@ -24,12 +24,20 @@ test('DSH readonly voice session receives a projected cost result and cannot run
   registry.register({ register(spec) { if (spec.name === 'cloud_cost_get') tool = spec; return () => {}; } },
     'voice', active.hubTools, false);
   assert.ok(tool);
-  const run = async () => JSON.parse(await tool.execute({ provider: 'volcengine' }, { agent: active.agent }));
-  const result = await run();
-  assert.equal(result.currency, 'CNY');
-  assert.equal(result.totals.totalCost, 1);
-  assert.equal(result.scopeLabel, undefined);
+  const run = async (days) => JSON.parse(await tool.execute({ provider: 'volcengine', days }, { agent: active.agent }));
+  for (const days of [14, 30]) {
+    const result = await run(String(days));
+    assert.equal(result.ok, true);
+    assert.equal(result.days, days);
+    assert.equal(result.currency, 'CNY');
+    assert.equal(result.totals.totalCost, 1);
+    assert.equal(result.scopeLabel, undefined);
+  }
+  assert.equal((await run('030')).code, 'INVALID_COST_PARAMS');
   active.executionMode = 'no_tools';
-  assert.equal((await run()).code, 'READONLY_POLICY_DENIED');
-  assert.deepEqual(calls, [['GET', '/api/cost-telemetry?sessionId=voice&provider=volcengine&days=14']]);
+  assert.equal((await run('30')).code, 'READONLY_POLICY_DENIED');
+  assert.deepEqual(calls, [
+    ['GET', '/api/cost-telemetry?sessionId=voice&provider=volcengine&days=14'],
+    ['GET', '/api/cost-telemetry?sessionId=voice&provider=volcengine&days=30'],
+  ]);
 });

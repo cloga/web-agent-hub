@@ -67,15 +67,29 @@ test('shared cost tool binds the session, projects nested fields and keeps indep
   assert.doesNotMatch(JSON.stringify(result), /omit-me|privateField|scopeLabel/);
 });
 
-test('cost schema and execution reject coercion, unknown keys and attempts to override the session', async () => {
+test('cost tool normalizes canonical string days to the same query and result as integers', async () => {
+  for (const days of [14, 30]) {
+    for (const input of [days, String(days)]) {
+      const { tool, calls } = fixture({ ok: true, data: { ...report, days } });
+      const result = await tool.execute({ provider: 'azure', days: input });
+      assert.equal(result.ok, true, `days: ${JSON.stringify(input)}`);
+      assert.equal(result.days, days);
+      assert.deepEqual(calls, [['GET', `/api/cost-telemetry?sessionId=s_owner&provider=azure&days=${days}`, null, { timeoutMs: 15_000 }]]);
+    }
+  }
+});
+
+test('cost tool keeps the integer schema and rejects non-canonical days, extra keys and session overrides', async () => {
   const { tool, calls } = fixture();
   assert.equal(tool.parameters.additionalProperties, false);
   const { provider, days, refresh } = tool.parameters.properties;
   assert.deepEqual(provider.enum, ['all', 'azure', 'volcengine']);
-  assert.deepEqual(days.enum, [14, 30]);
-  assert.deepEqual([provider.default, days.default, refresh.default], ['all', 14, false]);
-  for (const args of [null, [], 'azure', { provider: 'other' }, { days: '14' }, { days: 7 }, { refresh: 1 }, { sessionId: 'other' }]) {
-    assert.equal((await tool.execute(args)).code, 'INVALID_COST_PARAMS');
+  assert.deepEqual(days, { type: 'integer', enum: [14, 30], default: 14 });
+  assert.deepEqual([provider.default, refresh.default], ['all', false]);
+  const invalidDays = ['7', '014', ' 14', '14.0', '', 7, 14.5, true, null];
+  for (const args of [null, [], 'azure', { provider: 'other' }, { refresh: 1 }, { unexpected: true }, { sessionId: 'other' },
+    ...invalidDays.map((value) => ({ days: value }))]) {
+    assert.equal((await tool.execute(args)).code, 'INVALID_COST_PARAMS', JSON.stringify(args));
   }
   assert.equal(calls.length, 0);
 });
