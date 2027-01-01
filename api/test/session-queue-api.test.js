@@ -799,7 +799,7 @@ for (const mode of ['dispatch', 'reuse', 'registration rejection']) {
     // Clear the in-flight verification turn on `s` so single-flight permits the terminal follow-up wake on the next sweep.
     await store.updateSession('s', { queueActiveTurns: {}, superMasterActiveTurns: {} });
     await reconcileAllExpiredRoomBatches(store);
-    if (mode !== 'registration failure') {
+    if (mode !== 'registration rejection') {
       assert.equal((await store.getWorkOrder('s', orderId)).followupHook.wakeAttempts, 0,
         'the completed foreground turns still protect the human cooldown');
     }
