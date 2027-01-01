@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const rover = 'adapters/rover-device/src/index.mjs';
 const camera = 'adapters/camera-device/src/index.mjs';
 const gateway = 'adapters/stackchan-gateway/src/hubDeviceSync.mjs';
-const workspace = 'web/rover-workspace.js';
+const workspace = 'web/rover-command.js';
 const tools = 'adapters/shared/bridge/device-tools.mjs';
 const command = 'adapters/shared/bridge/device-command.mjs';
 const bundle = 'adapters/copilot-worker/src/releaseBundle.mjs';
@@ -29,7 +29,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wah-device-contract-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = path.join(dir, 'red');
-  for (const file of [rover, camera, gateway, workspace, bundle, contract, 'AGENTS.md', 'api/src/functions/devices.js']) {
+  for (const file of [rover, camera, gateway, workspace, 'web/rover-workspace.js', 'web/index.html', bundle, contract, 'AGENTS.md', 'api/src/functions/devices.js']) {
     fs.cpSync(path.join(root, file), path.join(repo, file));
   }
   for (const [dir, pattern] of [['api/src/lib', /^device\w+\.js$/], ['adapters/shared', /\.mjs$/]]) {
@@ -61,6 +61,8 @@ for (const [label, file, before, after, error] of [
   ['structured error', camera, 'error: String(result.error)', 'omitted: String(result.error)', /camera-device.*error/],
   ['Web receipt URL', workspace, '/commands/', '/other/', /rover-workspace.*receipt/],
   ['Web receipt consumption', workspace, 'await waitForReceipt(', 'await other(', /rover-workspace.*receipt/],
+  ['Web receipt wiring', 'web/rover-workspace.js', 'commands.sendAction(', 'commands.other(', /rover-workspace.*receipt/],
+  ['Web receipt asset', 'web/index.html', 'src="/rover-command.js"', 'src="/other.js"', /rover-workspace.*receipt/],
   ['receipt endpoint', 'api/src/functions/devices.js', '/commands/{commandId}', '/other/{commandId}', /Hub command receipt/],
   ['mandatory reference', 'AGENTS.md', contract, 'other.md', /AGENTS\.md/],
 ]) {

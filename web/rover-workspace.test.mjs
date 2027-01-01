@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
+function readRoverSource() {
+  return ['rover-command.js', 'rover-workspace.js']
+    .map(file => fs.readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')).join('\n');
+}
+
 function createMiniDom() {
   const docListeners = new Map();
   class MiniElement {
@@ -73,7 +78,7 @@ function createMiniDom() {
 }
 
 test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls (LED PWM, OLED, tap/hold, keyboard, lock-free stop) (#1594)', () => {
-  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const src = readRoverSource();
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|style=/.test(src), false, 'strict CSP: zero HTML sinks or inline styles');
 
   // Verify every CSS var(--token) referenced in web/rover-workspace.css is defined in web/styles.css :root
@@ -94,7 +99,7 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
     removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
   };
   const doc = createMiniDom();
-  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval });
+  vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
 
   const sent = [];
   const card = win.RoverWorkspaceUi.renderRoverCard({
@@ -209,21 +214,21 @@ test('web/rover-workspace.js has zero HTML sinks and renders V2 cockpit controls
 });
 
 test('web/rover-workspace.js direct fetch pipeline polls real command receipts, surfaces errors, and updates telemetry in place (#1594)', async () => {
-  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const src = readRoverSource();
   const win = { addEventListener() {}, removeEventListener() {} };
   const doc = createMiniDom();
   vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
 
   const calls = [];
   let batteryNow = 55;
-  let nextReceipt = { ok: false, error: '电量过低 (10% < 阈值 15%)，已拒绝驱动并急停。' };
+  let nextReceipt = { commandId: 'cmd_r_1', action: 'drive', ok: false, error: '电量过低 (10% < 阈值 15%)，已拒绝驱动并急停。' };
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
     if (url.endsWith('/command')) {
       return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: 'cmd_r_1' } }) };
     }
     if (url.includes('/commands/cmd_r_1')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: nextReceipt }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, deviceId: 'rover-1', status: 'completed', result: nextReceipt }) };
     }
     if (url === '/api/devices') {
       batteryNow = 10;
@@ -278,7 +283,7 @@ test('web/rover-workspace.js direct fetch pipeline polls real command receipts, 
 });
 
 test('web/rover-workspace.js handles null IMU values, stale drive errors after stop, detached timer disposal, and hold-safe lifecycle (#1594)', async () => {
-  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const src = readRoverSource();
   const win = { addEventListener() {}, removeEventListener() {} };
   const doc = createMiniDom();
   vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
@@ -332,7 +337,8 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
         return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: 'cmd_stop_1' } }) };
       }
       if (url.includes('/commands/cmd_stop_1')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: { ok: true } }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, deviceId: 'rover-race', status: 'completed',
+          result: { commandId: 'cmd_stop_1', action: 'stop', ok: true } }) };
       }
       return { ok: true, status: 200, json: async () => ({ devices: [] }) };
     },
@@ -358,6 +364,10 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
   const holdMode = card.querySelectorAll('button').find((b) => b.dataset.roverMode === 'hold');
   const statusNode = card.querySelectorAll('*').find((n) => n.dataset.roverStatus === '1');
 
+  win.RoverWorkspaceUi.updateDevice({ deviceId: 'rover-race', online: true,
+    diagnostics: { hardwareHealth: { imu: { roll: null, pitch: 0, yaw: null } } } });
+  assert.equal(card.querySelectorAll('*').find(n => n.dataset.roverMetric === 'imu').textContent, '-- / 0° / --');
+
   // Fire slow drive, then emergency stop, then resolve slow drive with 504
   fwd.click();
   stopBtn.click();
@@ -381,7 +391,7 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
 });
 
 test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/timeout/failure and binds blur/visibilitychange on embedded cards (#1594)', async () => {
-  const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
+  const src = readRoverSource();
   const winListeners = new Map();
   const win = {
     addEventListener(ev, fn) {
@@ -412,10 +422,11 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
         return { ok: true, status: 202, json: async () => ({ ok: true, command: { commandId: `cmd_${mode}` } }) };
       }
       if (url.includes('/commands/cmd_ok')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'completed', result: { ok: true } }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, deviceId: 'rover-busy-reset', status: 'completed',
+          result: { commandId: 'cmd_ok', action: 'stop', ok: true } }) };
       }
       if (url.includes('/commands/cmd_timeout')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'pending' }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, deviceId: 'rover-busy-reset', status: 'pending' }) };
       }
       return { ok: true, status: 200, json: async () => ({ devices: [] }) };
     },
@@ -492,4 +503,109 @@ test('web/rover-workspace.js resets isInteractiveBusy after receipt completion/t
   win.RoverWorkspaceUi.stopDevice('rover-embedded');
   assert.equal(doc.listenerCount('visibilitychange'), 0, 'stopDevice must remove embedded visibilitychange listener');
   assert.equal(win.listenerCount('blur'), 0, 'stopDevice must remove embedded blur listener');
+});
+
+test('rover verifies receipt identity and actual failures before changing PWM, and retains five traces', async () => {
+  const win = {}, doc = createMiniDom();
+  vm.runInNewContext(readRoverSource(), {
+    window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  });
+  let number = 0, receipt = {}, postMode = 'ok', lookupMode = 'ok';
+  const card = win.RoverWorkspaceUi.renderRoverCard({ deviceId: 'car', kind: 'mobile_robot', online: true }, {
+    livePollMs: 0, receiptPollMs: 2, receiptTimeoutMs: 20,
+    fetchImpl: async (url, init = {}) => {
+      if (url.endsWith('/command')) {
+        number += 1;
+        if (postMode === 'network') throw new Error('network unavailable');
+        return Response.json({ ok: postMode !== 'denied', deviceOnline: postMode !== 'offline',
+          ...(postMode !== 'missing' && { command: { commandId: `cmd_${number}` } }),
+          error: postMode === 'denied' ? 'Forbidden' : '' }, { status: postMode === 'denied' ? 403 : 202 });
+      }
+      if (url.includes('/commands/')) {
+        if (lookupMode === 'denied') return Response.json({ error: 'Forbidden' }, { status: 403 });
+        if (lookupMode === 'network') throw new Error('receipt network failure');
+        if (lookupMode === 'hung') return new Promise(() => {});
+        const action = number === 2 ? 'drive' : 'set_led';
+        return Response.json({ deviceId: 'car', status: 'completed', ...receipt,
+          result: { commandId: `cmd_${number}`, action, ok: true, data: { pwm: 170 }, ...receipt.result } });
+      }
+      assert.equal(init.method || 'GET', 'GET');
+      return Response.json({ devices: [] });
+    },
+  });
+  const nodes = () => card.querySelectorAll('*');
+  const button = key => card.querySelectorAll('button').find(b => b.dataset.roverAction === key);
+  const led = value => card.querySelectorAll('button').find(b => b.dataset.roverLed === String(value));
+  const status = () => nodes().find(n => n.dataset.roverStatus === '1');
+  const tick = () => new Promise(resolve => setTimeout(resolve, 35));
+  try {
+    receipt = { result: { commandId: 'cmd_other' } };
+    led(170).click();
+    await tick();
+    assert.match(status().textContent, /不匹配/);
+    assert.equal(led(0).classList.contains('rover-ws-chip-active'), true, 'unverified PWM must stay unchanged');
+    receipt = { result: { data: { left: -0.35, right: 0.35, durationMs: 500 } } };
+    button('left').click();
+    await tick();
+    assert.match(status().textContent, /L=-0\.35 R=0\.35（500ms）/);
+    receipt = { result: { data: { pwm: 170, io4: 170, io5: 170 } } };
+    led(170).click();
+    await tick();
+    assert.match(status().textContent, /IO4=170 IO5=170.*12V/);
+    assert.equal(led(170).classList.contains('rover-ws-chip-active'), true);
+    for (const response of [
+      { result: { ok: false, errorCode: 'ROVER_LOW_BATTERY', error: '电量过低' } },
+      { deviceId: 'other' }, { result: { action: 'drive' } }, { result: { ok: undefined } },
+      { status: 'expired' }, { status: 'pending' },
+    ]) {
+      receipt = response;
+      led(0).click();
+      await tick();
+      assert.equal(status().classList.contains('is-error'), true, JSON.stringify(response));
+      assert.equal(led(170).classList.contains('rover-ws-chip-active'), true);
+      assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
+    }
+    for (const mode of ['offline', 'denied', 'network', 'missing']) {
+      postMode = mode;
+      led(0).click();
+      await tick();
+      assert.equal(status().classList.contains('is-error'), true, mode);
+      assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false);
+    }
+    postMode = 'ok';
+    for (const mode of ['denied', 'network', 'hung']) {
+      lookupMode = mode;
+      led(0).click();
+      await tick();
+      assert.equal(status().classList.contains('is-error'), true, mode);
+      assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, mode);
+      assert.equal(led(170).classList.contains('rover-ws-chip-active'), true);
+    }
+    const traces = nodes().filter(n => n.classList.contains('rover-ws-trace'));
+    assert.equal(traces.length, 5);
+    assert.match(traces[0].textContent, /超时/);
+  } finally { win.RoverWorkspaceUi.stopAll(); }
+});
+
+test('reopening and in-place telemetry retain the last confirmed PWM, not a pending off request', () => {
+  const win = {}, doc = createMiniDom();
+  vm.runInNewContext(readRoverSource(), {
+    window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController,
+  });
+  const device = { deviceId: 'car', kind: 'mobile_robot', online: true, commandTraces: [
+    { commandId: 'cmd_1', deviceId: 'car', action: 'set_led', status: 'completed', ok: true, data: { pwm: 170 }, createdAt: new Date(1).toISOString() },
+    { commandId: 'cmd_2', deviceId: 'car', action: 'set_led', status: 'pending', ok: null, payloadSummary: { brightness: 0 }, createdAt: new Date(2).toISOString() },
+  ] };
+  try {
+    const card = win.RoverWorkspaceUi.renderRoverCard(device, { livePollMs: 0 });
+    const trace = card.querySelectorAll('*').find(n => n.classList.contains('rover-ws-trace'));
+    const led = value => card.querySelectorAll('button').find(b => b.dataset.roverLed === String(value));
+    assert.equal(led(170).classList.contains('rover-ws-chip-active'), true);
+    assert.match(trace.textContent, /cmd_2/);
+    win.RoverWorkspaceUi.updateDevice({ ...device, commandTraces: [
+      { ...device.commandTraces[1], status: 'completed', ok: true, data: { pwm: 0 } }, device.commandTraces[0],
+    ] });
+    assert.equal(led(0).classList.contains('rover-ws-chip-active'), true);
+    assert.equal(card.querySelectorAll('*').find(n => n.classList.contains('rover-ws-trace')), trace);
+  } finally { win.RoverWorkspaceUi.stopAll(); }
 });

@@ -112,6 +112,15 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
   assert.equal(heartbeats[1].commandResults[0].action, 'drive');
   assert.equal(heartbeats[1].commandResults[0].data.effectiveDurationMs, 60);
   assert.equal(heartbeats[1].commandResults[2].ok, true);
+  assert.equal(heartbeats[1].commandResults[2].action, 'set_oled');
+  assert.equal(heartbeats[1].commandResults[2].commandId, 'cmd_oled_1');
+  assert.equal(heartbeats[1].commandResults[2].data.lineNum, 1);
+  for (const payload of [{ lineNum: 4, text: '' }, { lineNum: null, text: '' }, { lineNum: 1.5, text: '' },
+    { text: 'x'.repeat(25) }, { text: 'bad\ntext' }, { text: 'ok', extra: true }]) {
+    const invalid = await adapter.executeCommand({ commandId: 'cmd_invalid_oled', action: 'set_oled', payload });
+    assert.equal(invalid.errorCode, 'ROVER_INVALID_PAYLOAD');
+  }
+  assert.equal(calls.filter(c => c.op === 'set_oled').length, 1, 'invalid OLED payloads must never reach the chassis');
 
   // Low battery blocks drive
   batteryPct = 10;

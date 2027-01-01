@@ -95,6 +95,12 @@ test('rover RPC gates motion by owner, rejects excessive readonly motion and pre
   await beat(65);
   assert.equal((await command('voice', 'drive', drive)).jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
   assert.equal((await command('voice', 'set_led', { brightness: 20 })).status, 403);
+  assert.equal((await command('voice', 'set_oled', { lineNum: 0, text: 'PRIVATE' })).jsonBody.code, 'ROVER_VOICEPRINT_REQUIRED');
+  assert.equal((await command('desktop', 'set_oled', { lineNum: 0, text: 'OLED READY' })).status, 202);
+  for (const payload of [{ text: 'x'.repeat(25) }, { lineNum: 4, text: '' }, { lineNum: 1.5, text: '' },
+    { lineNum: null, text: '' }, { text: 'bad\ntext' }, { text: 'ok', extra: true }]) {
+    assert.equal((await command('desktop', 'set_oled', payload)).status, 400);
+  }
   assert.equal((await command('read', 'drive', { velocity: -0.5 })).status, 400);
   assert.equal((await command('read', 'drive', drive)).status, 202);
   const standard = await command('desktop', 'drive', { velocity: -0.5, angularVelocity: 2, durationMs: 5000 });
@@ -186,6 +192,7 @@ test('Hub preserves typed drive receipts, not raw adapter data or missing confir
     deviceId: 'car', kind: 'mobile_robot', commandResults: [
       { commandId: 'cmd', action: 'drive', ok: true, data: { durationMs: 125, velocity: 0.1, extra: 'omit-me' } },
       { commandId: 'missing', action: 'drive' },
+      { commandId: 'oled', action: 'set_oled', ok: true, data: { lineNum: 2, text: 'omit-me' } },
     ],
   } });
   const receipt = async commandId => (await handleGetDeviceCommandResult({
@@ -193,6 +200,34 @@ test('Hub preserves typed drive receipts, not raw adapter data or missing confir
   })).jsonBody.result;
   assert.deepEqual((await receipt('cmd')).data, { velocity: 0.1, durationMs: 125 });
   assert.equal((await receipt('missing')).ok, false);
+  assert.deepEqual((await receipt('oled')).data, { lineNum: 2 });
+  assert.doesNotMatch(JSON.stringify(await receipt('oled')), /omit-me/);
+});
+
+test('OLED retains safe line metadata in the durable trace and returns the matching hardware receipt', async t => {
+  const { store, member } = await setup(t);
+  const beat = commandResults => recordDeviceHeartbeat(store, { hostId: 'gateway', body: {
+    deviceId: 'car', kind: 'mobile_robot', supportedCommands: ['set_oled', 'stop', 'get_diagnostics'],
+    hardwareReachable: true, commandResults,
+  } });
+  await beat([]);
+  const posted = await handlePostDeviceCommand({
+    headers: member('owner'), params: { deviceId: 'car' },
+    json: async () => ({ action: 'set_oled', payload: { lineNum: 2, text: 'private-display' } }),
+  });
+  assert.equal(posted.status, 202);
+  const { commandId } = posted.jsonBody.command;
+  await beat([]);
+  await beat([{ commandId, action: 'set_oled', ok: true, data: { lineNum: 2, text: 'private-display' } }]);
+  const response = await handleGetDeviceCommandResult({
+    headers: member('owner'), params: { deviceId: 'car', commandId },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.jsonBody.status, 'completed');
+  assert.equal(response.jsonBody.result.commandId, commandId);
+  assert.deepEqual(response.jsonBody.trace.payloadSummary, { lineNum: 2 });
+  assert.deepEqual(response.jsonBody.trace.data, { lineNum: 2 });
+  assert.doesNotMatch(JSON.stringify(response.jsonBody), /private-display/);
 });
 
 test('owner-only dispatch and receipts; voice, bound and readonly hosts cannot access phone content', async t => {

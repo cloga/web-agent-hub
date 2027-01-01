@@ -22,6 +22,8 @@
 
 `GET /api/devices/{deviceId}/commands/{commandId}` requires authorized device/session access. On HTTP 200, envelope `ok` means **lookup** succeeded. Read `status`, `trace` and, on completion, `result.ok` (execution). Report HTTP errors separately. Save redacted evidence promptly: the trace window is bounded (30 minutes, last 24 per device).
 
+The Rover V2 cockpit delegates dispatch/receipt correlation and its five recent traces to `web/rover-command.js`, loaded before `rover-workspace.js`. Telemetry updates controls and trace nodes in place; emergency stop bypasses the command busy state. LED chips use native PWM 0/85/170/255 and reflect only confirmed receipts or completed traces. OLED accepts line 0–3 and up to 24 characters via the Web and shared `device_command` tool; owner/session and voice-attestation gates apply. Durable traces retain the OLED line number, not display text.
+
 ## Exceptions
 
 Only management/privacy-only actions or planned actions not implemented by hardware may omit Agent exposure. Record the exact pair, category and written `reason` in `AGENT_EXEMPTIONS` in `scripts/lib/device-capability-guardrails.mjs`. Review in the PR and remove when implemented or exposed. No wildcard, silent gap, Hub validation waiver or advertising planned commands.

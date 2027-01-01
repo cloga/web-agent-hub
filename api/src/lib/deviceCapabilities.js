@@ -86,6 +86,7 @@ const AGENT_FIELDS = Object.freeze({
   drive: ['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'],
   stop: [], dock: [],
   set_led: ['red', 'green', 'blue', 'brightness'],
+  set_oled: ['lineNum', 'text'],
   move_head: ['yaw', 'pitch', 'speed'],
   set_volume: ['volume'],
   stream_control: ['action', 'fps', 'resolution'],
@@ -124,6 +125,12 @@ function agentPayload(kind, action, payload = {}, conservative = false) {
     return drive;
   }
   if (action === 'set_led' && payload.brightness !== undefined && kind !== 'mobile_robot') return null;
+  if (action === 'set_oled') {
+    const lineNum = payload.lineNum === undefined ? 0 : payload.lineNum;
+    if (kind !== 'mobile_robot' || !Number.isInteger(lineNum) || lineNum < 0 || lineNum > 3
+      || typeof payload.text !== 'string' || payload.text.length > 24 || /[\x00-\x1f\x7f]/.test(payload.text)) return null;
+    return { lineNum, text: payload.text };
+  }
   if (['set_led', 'set_volume', 'move_head'].includes(action) && !Object.values(payload).every(Number.isInteger)) return null;
   return payload;
 }
@@ -193,6 +200,7 @@ function readBoundedNumber(src, key, { min, max, integer = false, required = tru
 function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
   const src = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload : out;
   if (action === 'stop' || action === 'dock') {
+    if (Object.keys(src).length) return { ok: false, error: `${action} takes no parameters.` };
     return { ok: true, payload: {} };
   }
   if (action === 'drive') {
@@ -233,6 +241,10 @@ function sanitizeMobileRobotCommand(action, out = {}, rawPayload = null) {
     return { ok: true, payload: out };
   }
   if (action === 'set_oled') {
+    if (Object.keys(src).some(key => !['lineNum', 'text'].includes(key))
+      || (src.lineNum !== undefined && !Number.isInteger(src.lineNum))) {
+      return { ok: false, error: 'set_oled requires only an integer lineNum and text.' };
+    }
     const lineNum = readBoundedNumber(src, 'lineNum', { min: 0, max: 3, integer: true, required: false, defaultValue: 0 });
     if (!lineNum.ok) return lineNum;
     if (typeof src.text !== 'string') {

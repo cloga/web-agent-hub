@@ -17,8 +17,8 @@
   const HOLD_DRIVE_DURATION_MS = 1200;
   const HOLD_RENEW_INTERVAL_MS = 700;
   const LIVE_TELEMETRY_POLL_MS = 3000;
-  const RECEIPT_POLL_INTERVAL_MS = 400;
-  const RECEIPT_TIMEOUT_MS = 6000;
+  const RECEIPT_POLL_INTERVAL_MS = 150;
+  const RECEIPT_TIMEOUT_MS = 10000;
   const OLED_MAX_LEN = 24;
 
   const uiPrefs = new Map();
@@ -34,41 +34,6 @@
     if (className) el.className = className;
     if (text !== undefined && text !== null) el.textContent = String(text);
     return el;
-  }
-
-  function describeResult(label, result) {
-    const data = result.data || {};
-    if (result.ok !== true) return `${result.errorCode ? `[${result.errorCode}] ` : ''}${result.error || '未确认执行成功'}`;
-    if (result.action === 'set_led') {
-      const channels = Number.isInteger(data.io4) && Number.isInteger(data.io5)
-        ? ` IO4=${data.io4} IO5=${data.io5}` : Number.isInteger(data.pwm) ? ` PWM=${data.pwm}` : '';
-      return `车灯指令已下发${channels}（需确认车体已接 12V 车灯）`;
-    }
-    const wheels = Number.isFinite(data.left) && Number.isFinite(data.right) ? ` L=${data.left} R=${data.right}` : '';
-    const duration = Number.isFinite(data.durationMs) ? `（${data.durationMs}ms）` : '';
-    return `执行成功：${label}${wheels}${duration}`;
-  }
-
-  function mergeRecent(prefs, traces) {
-    const labels = { drive: '行驶', stop: '急停', dock: '停车', set_led: '车灯', get_diagnostics: '遥测' };
-    for (const trace of traces) {
-      const existing = prefs.traces.find(t => t.commandId === trace.commandId);
-      if (existing?.local && (!existing.finished || !['completed', 'expired'].includes(trace.status))) continue;
-      const at = Date.parse(trace.createdAt);
-      if (trace.action === 'set_led' && trace.status === 'completed' && trace.ok === true
-        && Number.isInteger(trace.data?.pwm) && at >= prefs.ledAt && !prefs.ledPending) {
-        prefs.ledBrightness = trace.data.pwm;
-        prefs.ledAt = at;
-      }
-      const label = existing?.label || labels[trace.action] || trace.action;
-      const text = trace.status === 'completed' ? describeResult(label, trace)
-        : trace.status === 'expired' ? '指令已过期' : trace.status === 'pending' ? '排队中' : '执行中';
-      const item = { label, commandId: trace.commandId, text, at, failed: trace.ok === false || trace.status === 'expired' };
-      if (existing) Object.assign(existing, item);
-      else prefs.traces.push(item);
-    }
-    prefs.traces.sort((a, b) => b.at - a.at);
-    prefs.traces.splice(5);
   }
 
   function buildChipRow({ label, items, activeValue, dataKey, onSelect }) {
@@ -215,21 +180,6 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable === true;
   }
 
-  function delayMs(ms, signal) {
-    return new Promise((resolve) => {
-      if (signal?.aborted) { resolve(); return; }
-      const timer = setTimeout(() => {
-        signal?.removeEventListener?.('abort', onAbort);
-        resolve();
-      }, ms);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      signal?.addEventListener?.('abort', onAbort, { once: true });
-    });
-  }
-
   function stopDevice(deviceId, opts = {}) {
     const id = String(deviceId || '').trim();
     if (!id) return;
@@ -277,7 +227,7 @@
     stopDevice(deviceId);
 
     const prefs = getPrefs(deviceId);
-    mergeRecent(prefs, device.commandTraces || []);
+    window.RoverCommandUi.mergeRecent(prefs, device.commandTraces || [], deviceId);
     let currentDevice = device;
     let tel = extractRoverTelemetry(currentDevice);
     let disposed = false;
@@ -285,12 +235,10 @@
     let holdTimer = null;
     let livePollTimer = null;
     let livePollInFlight = false;
-    let pollAbort = null;
-    let commandSeq = 0;
 
     const fetchFn = typeof ctx.fetchImpl === 'function'
       ? ctx.fetchImpl
-      : (typeof ctx.sendCommand === 'function' ? null : (typeof fetch === 'function' ? fetch.bind(globalThis) : null));
+      : (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
     const receiptPollMs = Number(ctx.receiptPollMs) > 0 ? Number(ctx.receiptPollMs) : RECEIPT_POLL_INTERVAL_MS;
     const receiptTimeoutMs = Number(ctx.receiptTimeoutMs) > 0 ? Number(ctx.receiptTimeoutMs) : RECEIPT_TIMEOUT_MS;
     const livePollMs = ctx.livePollMs === 0 ? 0 : (Number(ctx.livePollMs) > 0 ? Number(ctx.livePollMs) : LIVE_TELEMETRY_POLL_MS);
@@ -384,6 +332,13 @@
       statusLine.classList.toggle('is-pending', tone === 'pending');
     }
 
+    const commands = window.RoverCommandUi.createController({
+      deviceId, prefs, fetchImpl: fetchFn, sendCommand: ctx.sendCommand, getDevice: () => currentDevice,
+      setStatus, setFeedback: ctx.setFeedback, onRefresh: refreshTelemetryInPlace,
+      onStop: () => stopHoldLoop({ sendStop: false }), receiptPollMs, receiptTimeoutMs,
+    });
+    const sendAction = (action, payload, label, opts) => commands.sendAction(action, payload, label, opts);
+
     const dirButtons = new Map();
     let stopBtn = null;
     let diagBtn = null;
@@ -428,9 +383,10 @@
 
       tiltPill.textContent = tel.tilt.label;
       tiltPill.className = `rover-ws-tilt-pill is-${tel.tilt.tone}`;
-      imuValEl.textContent = tel.imu && tel.imu.yaw !== null && tel.imu.yaw !== undefined
-        ? `${tel.imu.roll ?? 0}° / ${tel.imu.pitch ?? 0}° / ${tel.imu.yaw ?? 0}°`
-        : '--';
+      imuValEl.textContent = tel.imu ? ['roll', 'pitch', 'yaw'].map(axis => {
+        const value = parseOptNum(tel.imu[axis]);
+        return Number.isFinite(value) ? `${value}°` : '--';
+      }).join(' / ') : '--';
       headingSub.textContent = `航向：${tel.heading}`;
 
       stateValEl.textContent = tel.stateText;
@@ -438,6 +394,7 @@
       tempSub.textContent = updatedLabel ? `${tempPart} · ${updatedLabel}` : tempPart;
 
       syncControlAvailability();
+      commands.refresh(nextDevice.commandTraces || []);
     }
 
     async function refreshTelemetryInPlace() {
@@ -458,90 +415,6 @@
         return false;
       } finally {
         livePollInFlight = false;
-      }
-    }
-
-    async function pollCommandReceipt(commandId, pendingLabel, seq, controller) {
-      const signal = controller?.signal;
-      if (!fetchFn || !commandId) { if (controller && pollAbort === controller) pollAbort = null; return; }
-      try {
-        const deadline = Date.now() + receiptTimeoutMs;
-        while (!disposed && !signal?.aborted && Date.now() < deadline) {
-          await delayMs(receiptPollMs, signal);
-          if (disposed || signal?.aborted || seq !== commandSeq) return;
-          try {
-            const res = await fetchFn(
-              `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}`,
-              { method: 'GET', credentials: 'same-origin', ...(signal ? { signal } : {}) },
-            );
-            if (!res || !res.ok) continue;
-            const data = await res.json().catch(() => null);
-            if (data?.status === 'completed') {
-              const result = data.result || {};
-              if (result.ok === false) {
-                const errMsg = result.error || '底盘执行失败';
-                setStatus(`✗ ${errMsg}`, 'error');
-                ctx.setFeedback?.(errMsg, 'error');
-              } else {
-                const okText = pendingLabel.replace(/^已发送[:：]?|^正在/, '✓ 已完成：');
-                setStatus(okText, 'ok');
-              }
-              void refreshTelemetryInPlace();
-              return;
-            }
-          } catch {
-            if (signal?.aborted) return;
-          }
-        }
-      } finally {
-        if (controller && pollAbort === controller) pollAbort = null;
-      }
-    }
-
-    async function sendAction(action, payload, label, opts = {}) {
-      const isStop = action === 'stop';
-      if (isStop) stopHoldLoop({ sendStop: false });
-      if (pollAbort) { pollAbort.abort(); pollAbort = null; }
-      const seq = ++commandSeq;
-      setStatus(label, isStop ? 'ok' : 'pending');
-
-      if (!fetchFn) {
-        ctx.sendCommand?.(currentDevice, action, payload, label, { bypassBusy: isStop || opts.bypassBusy === true });
-        return true;
-      }
-
-      const controller = !opts.skipReceipt && typeof AbortController === 'function' ? new AbortController() : null;
-      if (controller) pollAbort = controller;
-      let handedOff = false;
-
-      try {
-        const res = await fetchFn(`/api/devices/${encodeURIComponent(deviceId)}/command`, {
-          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, payload }),
-        });
-        if (disposed || seq !== commandSeq) return false;
-        const data = await res.json().catch(() => null);
-        if (disposed || seq !== commandSeq) return false;
-        if (!res.ok) {
-          const errText = data?.error || `指令失败 (${res.status})`;
-          setStatus(`✗ ${errText}`, 'error');
-          ctx.setFeedback?.(errText, 'error');
-          return false;
-        }
-        const cmdId = data?.command?.commandId || '';
-        if (cmdId && !opts.skipReceipt) {
-          handedOff = true;
-          void pollCommandReceipt(cmdId, label, seq, controller);
-        } else if (action === 'get_diagnostics') void refreshTelemetryInPlace();
-        return true;
-      } catch (err) {
-        if (disposed || seq !== commandSeq) return false;
-        const errText = err?.message ? `发送指令失败：${err.message}` : '网络错误，未能发送指令';
-        setStatus(`✗ ${errText}`, 'error');
-        ctx.setFeedback?.(errText, 'error');
-        return false;
-      } finally {
-        if (!handedOff && controller && pollAbort === controller) pollAbort = null;
       }
     }
 
@@ -660,13 +533,12 @@
     syncDurationChipsMode();
 
     const ledBuilt = buildChipRow({
-      label: '补光灯亮度',
+      label: '车灯 PWM',
       items: LED_PRESETS.map((p) => ({ value: p.brightness, label: p.label })),
       activeValue: prefs.ledBrightness,
       dataKey: 'roverLed',
       onSelect: (item) => {
-        prefs.ledBrightness = item.value;
-        const msg = item.value === 0 ? '已发送：关闭补光灯' : `已发送：补光灯调至「${item.label}」`;
+        const msg = item.value === 0 ? '关闭车灯' : `车灯调至「${item.label}」`;
         void sendAction('set_led', { brightness: item.value }, msg);
       },
     });
@@ -738,13 +610,18 @@
     controls.appendChild(statusLine);
     const history = createEl('ol', 'rover-ws-history');
     controls.appendChild(history);
+    const traceRows = new Map();
     prefs.update = () => {
       for (const btn of ledButtons) btn.classList.toggle('rover-ws-chip-active', Number(btn.dataset.roverLed) === prefs.ledBrightness);
-      history.replaceChildren(...prefs.traces.map(t => {
-        const row = createEl('li', 'rover-ws-trace', `${t.commandId || '—'} · ${t.label} · ${t.text}`);
+      const rows = prefs.traces.map(t => {
+        const row = traceRows.get(t) || createEl('li', 'rover-ws-trace');
+        traceRows.set(t, row);
+        row.textContent = `${t.commandId || '—'} · ${t.label} · ${t.text}`;
         row.classList.toggle('rover-ws-error', Boolean(t.failed));
         return row;
-      }));
+      });
+      for (const item of traceRows.keys()) if (!prefs.traces.includes(item)) traceRows.delete(item);
+      if (rows.length !== history.children.length || rows.some((row, i) => history.children[i] !== row)) history.replaceChildren(...rows);
     };
     prefs.update();
     card.appendChild(controls);
@@ -801,16 +678,16 @@
     if (bindVisibilityListener) document.addEventListener('visibilitychange', onVisibility);
     if (bindBlurListener) window.addEventListener('blur', onBlur);
 
-    if (fetchFn && livePollMs > 0 && !ctx.embedded) {
+    if (fetchFn && livePollMs > 0) {
       livePollTimer = setInterval(() => {
         if (disposed) return;
         if (typeof card.isConnected === 'boolean' && !card.isConnected) { stopDevice(deviceId); return; }
-        if (!document.hidden && !holdDirection) void refreshTelemetryInPlace();
+        if (!document.hidden) void refreshTelemetryInPlace();
       }, livePollMs);
     }
 
     activeControllers.set(deviceId, {
-      isBusy: () => Boolean(!disposed && (holdDirection || pollAbort)),
+      isBusy: () => Boolean(!disposed && (holdDirection || commands.isBusy())),
       update: (nextDevice) => {
         if (disposed || (typeof card.isConnected === 'boolean' && !card.isConnected)) return false;
         applyTelemetryToDom(nextDevice);
@@ -821,7 +698,7 @@
         stopHoldLoop({ sendStop: true });
         disposed = true;
         if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
-        if (pollAbort) { pollAbort.abort(); pollAbort = null; }
+        commands.dispose();
         if (bindKeyListeners && typeof document.removeEventListener === 'function') { document.removeEventListener('keydown', onKeyDown); document.removeEventListener('keyup', onKeyUp); }
         if (bindVisibilityListener && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisibility);
         if (bindBlurListener && typeof window.removeEventListener === 'function') window.removeEventListener('blur', onBlur);

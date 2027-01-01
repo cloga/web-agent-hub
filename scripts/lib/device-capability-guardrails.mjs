@@ -196,10 +196,15 @@ export async function verifyDeviceCapabilityGuardrails(repoRoot) {
   await verifyAgent(load, hub, pairs);
   verifyAdapters(read);
   const web = read('web/rover-workspace.js');
-  check(/await fetch\(`\/api\/devices\/\$\{encodeURIComponent\(deviceId\)\}\/commands\/\$\{encodeURIComponent\(commandId\)\}`/.test(web)
-    && web.includes("body.status === 'completed'") && web.includes('result?.commandId !== commandId')
-    && web.includes('await waitForReceipt(device.deviceId, item.commandId, action)')
-    && web.includes('item.failed = result.ok !== true') && web.includes('item.text = describeResult('),
+  const receipt = read('web/rover-command.js');
+  const index = read('web/index.html');
+  check(/await fetchImpl\(`\/api\/devices\/\$\{encodeURIComponent\(deviceId\)\}\/commands\/\$\{encodeURIComponent\(commandId\)\}`/.test(receipt)
+    && receipt.includes("body.status === 'completed'") && receipt.includes('result?.commandId !== commandId')
+    && receipt.includes('body.deviceId !== deviceId') && receipt.includes('(result.action || body.action) !== action')
+    && receipt.includes('await waitForReceipt(deviceId, item.commandId, action,')
+    && receipt.includes('item.failed = result.ok !== true') && receipt.includes('item.text = describeResult(')
+    && web.includes('window.RoverCommandUi.createController(') && web.includes('commands.sendAction(')
+    && index.includes('src="/rover-command.js"') && index.indexOf('src="/rover-command.js"') < index.indexOf('src="/rover-workspace.js"'),
     'web/rover-workspace.js: missing command receipt lookup or rendering');
   const doc = 'docs/device-capability-contract.md';
   check(read(doc).trim() && read('AGENTS.md').includes(`](${doc})`), `AGENTS.md must reference ${doc}`);

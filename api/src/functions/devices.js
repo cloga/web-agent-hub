@@ -248,7 +248,7 @@ async function handlePostDeviceCommand(request) {
   }
   const kind = normalizeDeviceKind(device.kind);
   let rover;
-  if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(body.action)) {
+  if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led', 'set_oled'].includes(body.action)) {
     rover = await roverGuard(store, caller, body.sourceTurnId);
     if (!rover) return { status: 403, headers: NO_STORE_HEADERS, jsonBody: VOICEPRINT_REQUIRED };
   }

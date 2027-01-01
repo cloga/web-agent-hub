@@ -549,7 +549,7 @@
       card.append(buildConfigSection(device), actions); return card;
     }
     if (normalizeKind(device) === 'mobile_robot' && window.RoverWorkspaceUi?.renderRoverCard) {
-      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, makeDeleteBtn, setFeedback, onRefresh: refresh });
+      return window.RoverWorkspaceUi.renderRoverCard(device, { embedded: Boolean(opts?.embedded), isBusy, sendCommand, makeDeleteBtn, setFeedback, onRefresh: refresh });
     }
 
     const activeTab = getDeviceTab(device.deviceId), tabBar = createEl('div', 'dc-tab-bar');
@@ -629,6 +629,7 @@
     sessionBar.classList.remove('hidden');
     const isCamera = isCameraDevice(device);
     const drawerOpen = sessionDrawerDeviceId === device.deviceId;
+    if (drawerOpen && normalizeKind(device) === 'mobile_robot' && sessionBar.querySelector('[data-rover-workspace]') && window.RoverWorkspaceUi?.updateDevice?.(device)) { syncFeedbackNodes(); return; }
     const prevDrawerScroll = sessionBar.querySelector('.device-session-drawer')?.scrollTop || 0;
     sessionBar.replaceChildren(window.DeviceWorkspaceUi.buildSessionBarFragment(device, {
       isCamera, drawerOpen, isBusy,
