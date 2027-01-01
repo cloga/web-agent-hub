@@ -2,12 +2,13 @@
 
 const {
   isStalledTurnActivity, reportedTurnState, isWorkOrderTurnOrphaned, hasRecentWorkOrderTurnActivity, ORPHAN_RUNNING_REASON,
-  normalizeDrainingSessions, evaluateDrainRecoveryState,
+  normalizeDrainingSessions, evaluateDrainRecoveryState, restartedPastDrain,
 } = require('../lib/turnLiveness');
 
 const { isDeepStrictEqual } = require('node:util');
 const { randomUUID } = require('node:crypto');
 const { canRecoverRunningAppend } = require('../lib/dueWorkOrderSweep');
+const { reconcileSilentExecution } = require('../lib/dueWorkOrderSweep/silentExecution');
 const {
   appendDispatchLeaseSeq, bindWorkOrderTurn, findBoundAppend, findBoundMainNode, findStoredAppendReceipt, getMainReceipt, isActiveAppend,
   isFencedAppendPending, matchesAppendRegistration, persistExecutionReceipt,
@@ -987,7 +988,7 @@ async function recoverHostQueues(store, hostId, {
     .filter((sample) => activeTurnSet?.has(sample.turnId) && isStalledTurnActivity(sample, now))
     .map((sample) => sample.turnId));
   const drainingSessions = normalizeDrainingSessions(drainingSessionIds, sanitizeId);
-  const hostIsDraining = Boolean(hostDraining || drainingSessions.size > 0);
+  const hostIsDraining = hostDraining;
   const hostStartedMs = hostStartedAt ? Date.parse(hostStartedAt) : NaN;
   const legacyPerSessionSweep = Boolean(forceStaleSweep && typeof store.listAllQueueOutboxes !== 'function');
   const sessions = await store.listSessionsForMember('', true);
@@ -1190,10 +1191,8 @@ async function recoverHostQueues(store, hostId, {
           );
           const hostRestartedPastDrain = !incompleteActivity && !hostIsDraining && !inventoryIncomplete && !activeTurnSet?.has(turnId)
             && !(turn.followupWakeTurnId && turn.idleObservedAt)
-            && Number.isFinite(hostStartedMs)
-            && Number.isFinite(turnTs)
-            && (hostStartedMs - turnTs) >= DRAIN_RECOVERY_GRACE_MS
-            && !sessionListedActive;
+            && restartedPastDrain({ sessionId: session.sessionId, drainingSessions, activeSessionSet, activeTurnSet,
+              sessionListedActive, hostStartedMs, turnTs, now, graceMs: DRAIN_RECOVERY_GRACE_MS });
           if (!turnUnavailable(turnId) && !hostRestartedPastDrain) continue;
           if (outboxTurnIds.has(turnId) || await store.getPendingTurn(hostId, turnId)) continue;
           const confirmedWorkerRestart = !stalled && (restartObservedIdle || hostRestartedPastDrain);
@@ -1203,7 +1202,7 @@ async function recoverHostQueues(store, hostId, {
             const append = findBoundAppend(order, hostId, session.sessionId, turnId);
             if (isActiveAppend(append) && !append.backgroundWait) {
               // Retire only the stale queue registration. The append ledger owns replay and its retry budget.
-              if (!incompleteActivity && appendOrphanReason(append, await store.getHost(hostId), now)) {
+              if (!incompleteActivity && appendOrphanReason(append, await store.getHost(hostId), now, session.sessionId)) {
                 await store.mutateSession(session.sessionId, async (latest) => {
                   const current = latest.queueActiveTurns?.[turnId];
                   if (latest.archivedAt || latest.hostId !== hostId || !isDeepStrictEqual(current, turn)
@@ -1217,6 +1216,9 @@ async function recoverHostQueues(store, hostId, {
               continue;
             }
             const node = findBoundMainNode(order, hostId, session.sessionId, turnId);
+            if (node && confirmedWorkerRestart && heartbeatSeenAt && await reconcileSilentExecution(
+              store, order, hostId, await store.getHost(hostId), now, require('./sessions').handleAppendMessage,
+            )) continue;
             if (node && !confirmedWorkerRestart && !(Date.parse(node.backgroundWait?.deadlineAt || '') <= now)) {
               if (!isWorkOrderTurnOrphaned(await store.getHost(hostId), node, now)
                 || hasRecentWorkOrderTurnActivity(messages, turnId, now, 500)) continue;
@@ -1252,7 +1254,7 @@ async function recoverHostQueues(store, hostId, {
             if (orphanedWorkOrder) {
               if (!isWorkOrderTurnOrphaned(latestHost, orphanedWorkOrder, now)) continue;
             } else if (latestHost?.lastSeenAt !== heartbeatSeenAt
-              && (reportedTurnState(latestHost, turnId, Date.now()) !== (stalled ? 'stalled' : 'absent')
+              && (reportedTurnState(latestHost, turnId, Date.now(), session.sessionId) !== (stalled ? 'stalled' : 'absent')
                 || (confirmedWorkerRestart && latestHost?.startedAt !== hostStartedAt))) continue;
           }
           if (isSilentInternalWake(session, turnId)) {

@@ -941,6 +941,24 @@ test('workOrders API: single-assignee enforcement, frozen snapshot, fail-closed 
     assert.equal(multiTargetRes.status, 400);
     assert.match(multiTargetRes.jsonBody.error, /仅支持指定 1 位执行人/);
 
+    const readyHost = await store.getHost('node-ok');
+    for (const [fault, code] of [
+      [{ draining: true, drainingSessionIds: [] }, 'TARGET_HOST_DRAINING'],
+      [{ status: 'offline' }, 'TARGET_HOST_OFFLINE'],
+      [{ controlPlane: { probes: { spawnPipe: { ok: false } } } }, 'TARGET_HOST_UNHEALTHY'],
+    ]) {
+      await store.upsertHost({ ...readyHost, status: 'online', draining: false, ...fault });
+      const rejected = await handleCreateWorkOrder(makeReq({
+        headers: { cookie: ownerCookie }, params: { sessionId: roomId },
+        body: { title: 'Unavailable target', prompt: 'Should not dispatch', targetHostId: 'node-ok', executionMode: 'hitl' },
+      }));
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.jsonBody.code, code);
+      assert.equal(rejected.jsonBody.hostId, 'node-ok');
+    }
+    assert.deepEqual(await store.listWorkOrders(roomId), []);
+    await store.upsertHost({ draining: false, status: 'online', controlPlane: {}, ...readyHost });
+
     // 2b. Create a single-target WorkOrder via targetHostId (ready node)
     const createRes = await handleCreateWorkOrder(
       makeReq({

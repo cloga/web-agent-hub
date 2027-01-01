@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { redact } = require('./anomalyInbox');
+const { silentRestartTarget } = require('./dueWorkOrderSweep/silentExecution');
 const { isRetiredWorkOrder, reconcileClosedHumanBoundary } = require('./humanBoundaryGate');
 const {
   DUE_SWEEP_PAGE_SIZE,
@@ -536,7 +537,7 @@ function createRoomBatchReconciler({
     };
     const turnStillRunning = (hosts, hostId, turnId) => {
       const host = hosts.get(hostId);
-      const state = reportedTurnState(host, turnId, nowMs);
+      const state = reportedTurnState(host, turnId, nowMs, session.sessionId);
       return state === 'active' || (state === 'unknown' && (host?.draining || host?.turnInventoryComplete === false) && isHostOnline(host, nowMs));
     };
     const dispatchPendingSummary = async (target) => {
@@ -1015,8 +1016,8 @@ function createRoomBatchReconciler({
         hosts: host ? [{ ...host, online: isHostOnline(host, nowMs) }] : [],
       });
     };
-    const reconcileAppends = async (room, order) => {
-      const next = await reconcileWorkOrderLiveness(store, room.sessionId, order, nowMs, { hostMap, appendOnly: true });
+    const reconcileExecution = async (room, order, silentHostId) => {
+      const next = await reconcileWorkOrderLiveness(store, room.sessionId, order, nowMs, { hostMap, appendOnly: !silentHostId, silentHostId });
       const advanced = workOrderGeneration(next).key !== workOrderGeneration(order).key;
       if (advanced) workOrdersReconciled += 1;
       return { next, advanced };
@@ -1062,7 +1063,7 @@ function createRoomBatchReconciler({
         }
         await loadMaps();
         if (appendOnly) {
-          await reconcileAppends(room, wo);
+          await reconcileExecution(room, wo);
           failureMap.delete(failureKey);
           return;
         }
@@ -1524,8 +1525,9 @@ function createRoomBatchReconciler({
               effectiveMeta = classifyDueWorkOrder(current, nowMs, hostMap, isHostOnline, room);
             }
           }
-          if (canRecoverRunningAppend(current)) {
-            const { next, advanced } = await reconcileAppends(room, current);
+          const silentHostId = silentRestartTarget(current, hostMap, nowMs);
+          if (silentHostId || canRecoverRunningAppend(current)) {
+            const { next, advanced } = await reconcileExecution(room, current, silentHostId);
             current = next;
             checkDeadline();
             if (advanced) continue;

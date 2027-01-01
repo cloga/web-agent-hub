@@ -239,7 +239,7 @@ async function handlePostMessage(request) {
 }
 
 async function handleAppendMessage(request, {
-  authenticatedHost = null, persistedMessage = null, orphanedAt, orphanSnapshot = null, store = getStore(), leaseWaitMs = 10000,
+  authenticatedHost = null, persistedMessage = null, orphanedAt, orphanSnapshot = null, silentStall, store = getStore(), leaseWaitMs = 10000,
 } = {}) {
   const sessionId = sanitizeId(request.params && request.params.sessionId);
   if (!sessionId) return { status: 400, jsonBody: { error: 'Missing sessionId' } };
@@ -1307,7 +1307,7 @@ async function handleAppendMessage(request, {
   if (body.turnId && !isWorkOrderExecution) await settleQueue();
   await publishDispatchSessionMessage(sendToGroup, session, message);
   if (isWorkOrderExecution) {
-    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery });
+    await settleWorkOrderExecutionReceipt({ store, session, sessionId, hostAuth, body, message, settleQueue, orphanRecovery, silentStall });
   }
 
   if (session.isSuperMaster && body.turnId) await require('../lib/chiefHandoffCallback').publishChiefHandoffCallbacksIfNeeded(store, { chiefSession: session, turnIds: [body.turnId, ...savedSteers, ...steeredTurnIds], message, sendToGroup }).catch((error) => console.warn('[chief.handoff] Callback claim failed:', error.message));

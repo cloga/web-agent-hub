@@ -168,6 +168,7 @@ function mergeStoredHostTelemetry(existing = {}, incoming = {}, nowMs = Date.now
 
 function fleetHeartbeatEvidence(host, previous) {
   return {
+    drainingSessionIds: Array.isArray(host.drainingSessionIds) ? host.drainingSessionIds : [],
     // A partial write can preserve a veto, but cannot refresh earlier proof of idle.
     activeTurnsReported: host.activeTurnsReported === true && measuredQueue(host.activeTurnsCount) !== null,
     fleetUpdateVeto: typeof host.fleetUpdateVeto === 'boolean' ? host.fleetUpdateVeto : previous.fleetUpdateVeto === true,
@@ -243,13 +244,14 @@ function normalizeHostCapacity(host = {}, { legacyBusy = false } = {}) {
     Array.isArray(workspace?.sessions) && workspace.sessions.some((session) => session?.busy)
   ));
   const reportsBusy = host.busy || host.status === 'busy' || legacyBusy || treeBusy;
-  const draining = Array.isArray(host.drainingSessionIds)
-    ? host.drainingSessionIds.slice(0, 200).some((id) => typeof id === 'string' && /^[\w.-]{1,64}$/.test(id))
-    : host.draining;
+  const sessionsDraining = Array.isArray(host.drainingSessionIds)
+    && host.drainingSessionIds.slice(0, 200).some((id) => typeof id === 'string' && /^[\w.-]{1,64}$/.test(id));
+  // A legacy drain without an inventory cannot establish that a successor is accepting work.
+  const draining = sessionsDraining && !Array.isArray(host.activeTurnIds) ? true : host.draining;
   const activeTurnsCount = host.activeTurnsCount === null
     ? null
-    : count(host.activeTurnsCount, reportsBusy || draining === true ? null : 0);
-  const busy = draining === true || (activeTurnsCount === null ? Boolean(reportsBusy) : activeTurnsCount > 0);
+    : count(host.activeTurnsCount, reportsBusy || sessionsDraining || draining === true ? null : 0);
+  const busy = draining === true || sessionsDraining || (activeTurnsCount === null ? Boolean(reportsBusy) : activeTurnsCount > 0);
   return {
     activeTurnsCount,
     ...(typeof draining === 'boolean' ? { draining } : {}),

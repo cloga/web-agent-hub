@@ -51,8 +51,8 @@ function fakeChild(status = { activeTurns: 0, queuedTurns: 0 }) {
   return child;
 }
 
-test('drain preserves live work for hours and reaps only after consecutive misses', async (t) => {
-  const f = fixture(t, { drainPollIntervalMs: 60_000, drainStallTimeoutMs: 600_000, drainMaxMissedProbes: 3 });
+test('drain preserves live work within an extended cap and reaps only after consecutive misses', async (t) => {
+  const f = fixture(t, { drainHardCapMs: 13 * 3600_000, drainPollIntervalMs: 60_000, drainStallTimeoutMs: 600_000, drainMaxMissedProbes: 3 });
   const old = fakeChild({ activeTurns: 1, queuedTurns: 0 });
   const progress = { activeTurns: 1, queuedTurns: 0, maxIdleMs: 12 * 3600_000, inFlightToolCount: 1 };
   let status = progress;
@@ -75,6 +75,61 @@ test('drain preserves live work for hours and reaps only after consecutive misse
   assert.equal(stopped, 0);
   await poll();
   assert.equal(stopped, 1);
+});
+
+for (const approval of [false, true]) {
+  test(`bounded drain releases a stuck tool and notifies its successor (approval=${approval})`, async (t) => {
+    const { supervisor, children } = fixture(t, { drainPollIntervalMs: 60_000 });
+    supervisor.start();
+    const old = children[0];
+    old.status = { activeTurns: 1, queuedTurns: 0, inFlightToolCount: 1, hasLiveProgress: false,
+      maxIdleMs: 30 * 60_000, awaitingApprovalCount: Number(approval) };
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    supervisor._drainChild(old, ['execution']);
+    supervisor._spawnWorker();
+    const successor = children[1];
+    t.mock.timers.tick(60_000);
+    await tick();
+    if (approval) {
+      assert.equal(old.exitCode, null);
+      assert.deepEqual(supervisor._getAllDrainingSessionIds(), ['execution']);
+      supervisor.queryWorkerStatus = () => new Promise(() => {});
+      t.mock.timers.tick(59 * 60_000);
+      await tick();
+    }
+    assert.equal(old.exitCode, 0);
+    assert.equal(supervisor.drainingChildren.size, 0);
+    assert.deepEqual(successor.received.filter((m) => m.type === 'draining-sessions').at(-1),
+      { type: 'draining-sessions', sessionIds: [] });
+  });
+}
+
+test('an explicit drain cap must be a positive integer', () => {
+  for (const value of ['0', '-1', '1.5', 'Infinity', '2147483648']) {
+    assert.throws(() => createSupervisorFromEnv({ COPILOT_HUB_URL: 'https://hub.example.test',
+      COPILOT_WORKER_DRAIN_HARD_CAP_MS: value }), /DRAIN_HARD_CAP_MS/);
+  }
+});
+
+test('an unresponsive child retains its session until forced exit after the cap', async (t) => {
+  const { supervisor, children } = fixture(t, { drainHardCapMs: 10, shutdownTimeoutMs: 1000 });
+  supervisor.start();
+  const old = children[0];
+  old.send = () => {};
+  old.kill = (signal) => {
+    old.signalCode = signal;
+    old.emit('exit', null, signal);
+    return true;
+  };
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  supervisor._drainChild(old, ['locked']);
+  supervisor._spawnWorker();
+  t.mock.timers.tick(10);
+  assert.deepEqual(supervisor._getAllDrainingSessionIds(), ['locked']);
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(old.signalCode, 'SIGKILL');
+  assert.deepEqual(children[1].received.filter((m) => m.type === 'draining-sessions').at(-1)?.sessionIds, []);
 });
 
 test('drain distinguishes all-stalled children from one stalled session with a live sibling', async (t) => {

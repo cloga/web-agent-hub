@@ -2363,7 +2363,61 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     assert.equal((await store.listMessages('s', 500)).length, 0);
   });
 
-  test(`${adapterType}: active host drain or turnInventoryComplete=false exempts pre-restart turns from orphan reclamation until drain finishes`, async (t) => {
+  test(`${adapterType}: by-turn drain protects only its own session and expires after the restart window`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    const { reportedTurnState, isWorkOrderTurnOrphaned } = require('../src/lib/turnLiveness');
+    const { appendOrphanReason } = require('../src/lib/hostRestartRecovery');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const startedAt = new Date(now - 10 * 60_000).toISOString();
+    const turn = { turnId: 'lost', status: 'running', startedAt: new Date(now - 53 * 60_000).toISOString() };
+    await store.updateSession('s', { queueActiveTurns: { lost: { hostId: 'home-pc', createdAt: turn.startedAt } } });
+    for (const withSibling of [true, false]) {
+      for (let i = 0; i < 3; i++) {
+        now += 15_000;
+        const response = await handleHostHeartbeat(request({ host: 'home-pc', body: {
+          adapterType, startedAt, busy: true, activeTurnsCount: Number(withSibling), queuedTurnsCount: 0,
+          activeSessionIds: withSibling ? ['old', 'live'] : ['old'], drainingSessionIds: ['old'],
+          activeTurnIds: withSibling ? ['current'] : [], turnInventoryComplete: false, turnActivity: [],
+        } }));
+        assert.equal(response.status, 200);
+      }
+      const host = await store.getHost('home-pc');
+      assert.equal(host.draining, false);
+      assert.deepEqual(host.drainingSessionIds, ['old']);
+      assert.equal(host.turnInventory.length, 3);
+      for (const execSessionId of ['old', 's']) {
+        const node = { ...turn, execSessionId };
+        assert.equal(reportedTurnState(host, turn.turnId, now, execSessionId), execSessionId === 'old' ? 'unknown' : 'absent');
+        assert.equal(isWorkOrderTurnOrphaned(host, node, now), execSessionId !== 'old');
+        assert.equal(appendOrphanReason(node, host, now), execSessionId === 'old' ? '' : 'host_restart');
+      }
+      const later = Date.parse(startedAt) + 60 * 60_000;
+      const expired = { ...host, lastSeenAt: new Date(later).toISOString(),
+        turnInventory: host.turnInventory.map((sample) => ({ ...sample, at: sample.at + later - now })) };
+      assert.equal(isWorkOrderTurnOrphaned(expired, { ...turn, execSessionId: 'old' }, later), true);
+    }
+    assert.equal((await store.listMessages('s', 10))[0]?.failurePhase, 'orphan');
+  });
+
+  test(`${adapterType}: only a bounded named drain protects an absent queue turn, not a shutdown or a live turn`, async (t) => {
+    const { store } = await fixture(t, adapterType);
+    const now = Date.now();
+    const startedAt = new Date(now - 61 * 60_000).toISOString();
+    const createdAt = new Date(now - 65 * 60_000).toISOString();
+    await store.updateSession('s', { queueActiveTurns: { old: { hostId: 'home-pc', createdAt } } });
+    const beat = (overrides) => handleHostHeartbeat(request({ host: 'home-pc', body: {
+      adapterType, startedAt, busy: true, activeTurnsCount: 0, queuedTurnsCount: 0, activeTurnIds: [],
+      activeSessionIds: ['s'], drainingSessionIds: ['s'], turnInventoryComplete: false, ...overrides,
+    } }));
+    await beat({ draining: true });
+    await beat({ activeTurnsCount: 1, activeTurnIds: ['old'] });
+    assert.ok((await store.getSession('s')).queueActiveTurns.old);
+    await beat({});
+    assert.equal((await store.listMessages('s', 10))[0]?.interruption?.reason, 'worker_restart');
+  });
+
+  test(`${adapterType}: named drain or unscoped incomplete inventory exempts pre-restart turns until drain finishes`, async (t) => {
     const { store } = await fixture(t, adapterType);
     const now = Date.now();
     const createdAt = new Date(now - 50 * 60000).toISOString();
@@ -2379,8 +2433,8 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
         busy: true,
         activeTurnsCount: 1,
         queuedTurnsCount: 0,
-        activeSessionIds: ['s_other', 's_draining_peer'],
-        drainingSessionIds: ['s_draining_peer'],
+        activeSessionIds: ['s_other', 's'],
+        drainingSessionIds: ['s'],
         activeTurnIds: ['t_new_other'],
         turnInventoryComplete: false,
         turnActivity: [{ turnId: 't_new_other', lastActivityAt: now }],

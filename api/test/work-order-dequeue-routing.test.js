@@ -55,6 +55,7 @@ test('execution health gates apply in both modes; GitHub probe and Git capabilit
     [{ lastSeenAt: new Date(nowMs - 90_000).toISOString() }, 'host_offline'],
     [{ status: 'offline' }, 'host_offline'],
     [{ health: 'failed' }, 'host_unhealthy'],
+    [{ draining: true, drainingSessionIds: [] }, 'host_draining'],
     [{ drainingSessionIds: ['session'] }, 'host_draining'],
     [{ controlPlane: { probes: { spawnPipe: { ok: false } } } }, 'spawn_pipe_unhealthy'],
   ]) {
@@ -78,6 +79,14 @@ test('execution health gates apply in both modes; GitHub probe and Git capabilit
   assert.ok(evaluate(host()).candidate);
   assert.ok(evaluate(host({ workspaceTree: [{ workspaceId: repo, path: '/legacy' }] })).candidate);
   assert.equal(evaluate(host({ workspaceTree: [] })).reason, 'workspace_not_found');
+});
+
+test('shortlist excludes shutting-down and offline workers even when the directory drops their flags', () => {
+  const hostMap = new Map([['closing', host({ activeTurnsCount: 0, draining: true })], ['offline', host({ status: 'offline' })],
+    ['ready', host({ activeTurnsCount: 2 })]]);
+  const selection = selectDequeueHost({ ...inputs, hostMap, isWriteTask: false,
+    candidateHostIds: [...hostMap.keys()], mergeHost: (_, heartbeat) => ({ ...heartbeat, draining: false }) });
+  assert.equal(selection.chosen.hostId, 'ready');
 });
 
 test('ambiguous matches prefer verified, then managed, then lexical workspace IDs, after removing ineligible matches', () => {

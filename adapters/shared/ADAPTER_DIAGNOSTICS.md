@@ -252,8 +252,9 @@ Shared heartbeats report `busy`, `status`, `activeTurnsCount`, `queuedTurnsCount
 and a bounded `activeTurnIds` list. IDs include direct and work-order turns
 from preparation through settlement, plus locally queued turns. Active counts
 are occupied slots on the current worker; `busy` can stay true at zero local
-slots while a previous worker drains. Drain and capped inventories are not
-proof that a turn is absent.
+slots while a previous worker drains. A shutting-down host or malformed/capped
+inventory cannot prove absence. A replacement's validated inventory covers
+other sessions even when `turnInventoryComplete` is false due to a named drain.
 Diagnostic/upgrade `sessionIds` remain unqualified outer session IDs.
 Room-scoped MCP controls reuse the first still-live participant session instead
 of creating an unrelated idle SDK session; steering remains participant-exact.
@@ -356,6 +357,19 @@ API allowlists preserve only these public scalars, never upgrade paths.
 DSH retains its existing thin-shell handover; Copilot supervisor fields are
 absent rather than invented for DSH. For both adapters, `drainingSessionIds`
 keeps the host busy while `activeTurnsCount` still counts only this worker's turns.
+
+### Bounded upgrade drain (verified_at: 2027-01-01)
+
+Recheck when the bridge's inventory format or supervisor timeouts change.
+As in [Kubernetes liveness vs readiness](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#liveness-probe),
+being alive does not imply progress. The Copilot supervisor bounds drain independently
+of IPC; [sending a signal is not proof of exit](https://nodejs.org/docs/latest-v24.x/api/child_process.html#subprocesskillsignal).
+`supervisor-upgrade.test.mjs` checks lock release on exit rather than on timeout.
+Hub protects named sessions for 60 minutes after replacement, not the entire host.
+For missing pre-restart main turns silent for at least 30 minutes, the queue and sweep
+share the execution receipt and `silent_work_order_stalled` alert. A still-locked
+session cannot hot-resume: existing bounded same-repo reassignment or handback applies.
+`session-queue-api.test.js` and `super-master-verifier.test.js` cover these paths.
 
 ## Query and turn deadlines
 
