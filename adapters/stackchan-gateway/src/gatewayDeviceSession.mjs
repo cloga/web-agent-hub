@@ -427,7 +427,8 @@ export function createGatewayDeviceSession({
     clearPendingPlaceChoice(device);
     cancelPhotoPose(device, { clearEmotion: !setIdle });
     const { activeTurnSessionId, activeTurnId, activeTurnAbort, activeStreamSpeaker } = device;
-    if (reason === 'voice_barge_in' && device.dialogPlayback) listenMode.enterActive(device.id);
+    device.bargeInProbe?.cancel();
+    if (reason === 'device_abort') pendingTurnRecovery?.onAbort(device);
     if (onsetAt === null && device.replyPlayback) onsetAt = Date.now();
     if (reason === 'voice_barge_in' && audioFocus.getForeground()?.channel === AUDIO_CHANNELS.CONTENT) {
       if (werewolf.isActive()) werewolf.interruptNarration();
@@ -441,7 +442,7 @@ export function createGatewayDeviceSession({
     device.activeStreamSpeaker = null;
     playback.interrupt(device, onsetAt);
     void activeStreamSpeaker?.abort?.().catch((err) => logger.warn?.(`[stackchan-gateway] stream abort failed: ${err?.message || err}`));
-    activeTurnAbort?.abort(Object.assign(new Error('Device barge-in abort'), { code: 'voice_barge_in' }));
+    activeTurnAbort?.abort(Object.assign(new Error('Device turn aborted'), { code: reason }));
     lastDiagnostics.lastAbortReason = reason; lastDiagnostics.lastAbortAt = new Date().toISOString();
     logger.info?.(`[stackchan-gateway] abortDeviceTurn reason=${reason} session=${activeTurnSessionId || '-'} hadActiveTurn=${Boolean(activeTurnAbort)}`);
     if (activeTurnId) void stopVoiceTurn(activeTurnSessionId, activeTurnId);
@@ -453,6 +454,7 @@ export function createGatewayDeviceSession({
   }
 
   function disconnectAudio(device, disconnect) {
+    device.bargeInProbe?.cancel();
     const { activeTurnAbort, activeTurnSessionId, activeTurnId } = device;
     if (activeTurnAbort) {
       activeTurnAbort.abort(Object.assign(new Error('Device disconnected'), {
@@ -574,7 +576,7 @@ export function createGatewayDeviceSession({
       if (continuous && device.listening && sameMode) return;
       physicalInteraction.interrupt(device);
       const sameReplyEnded = poseRearm || (continuous && device.activeTurnAbort && device.replyStartedFor === device.activeTurnAbort);
-      if (device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
+      if (device.bargeInProbe || device.replyPlayback || (device.activeTurnAbort && !sameReplyEnded)) abortDeviceTurn(device, { setIdle: false, reason: 'listen_start' });
       acquireDialogFocus(device); stopDeviceVad(device); resetContinuationState(device);
       device.audioChunks = []; device.audioBytes = 0; device.listening = true; device.lastVadMethod = '';
       lastDiagnostics.peakVadRms = null;
@@ -592,8 +594,8 @@ export function createGatewayDeviceSession({
     } else if (msg.type === 'listen' && msg.state === 'stop') {
       device.musicListenPending = false;
       if (device.playbackWatch?.gapSignal) playback.stop(device);
-      // Local prompts own their final tts:stop (notably two-step confirmations).
-      if (msg.text && (device._musicPlayToken || device.activeTurnSessionId) && !isDraining()) {
+      if (device.bargeInProbe && !msg.text) return device.bargeInProbe.end();
+      if (msg.text && (device.bargeInProbe || device._musicPlayToken || device.activeTurnSessionId) && !isDraining()) {
         abortDeviceTurn(device, { setIdle: false, reason: 'listen_text' });
       }
       if (isDraining() ? isListeningForTurn(device) : (device.listening || !device.activeTurnAbort || msg.text)) void onListenStop(device, msg);
@@ -695,17 +697,14 @@ export function createGatewayDeviceSession({
       },
       onReplyPlayback: (started, musicSignal) => {
         if (started) {
-          device._musicPlayToken = null;
-          device.listening = false;
-          stopDeviceVad(device);
-          abortDeviceAsr(device);
-          resetContinuationState(device);
+          device._musicPlayToken = null; device.listening = false;
+          stopDeviceVad(device); abortDeviceAsr(device); resetContinuationState(device);
           device.audioChunks = []; device.audioBytes = 0; device.asrDebugTurn = null;
-          const dialog = Boolean(!musicSignal && device.activeTurnId && audioFocus.getForeground()?.channel !== AUDIO_CHANNELS.ALERT);
+          const remainder = device.remainderOwner && device.remainderOwner === device.activeTurnAbort;
+          const dialog = Boolean(!musicSignal && (device.activeTurnId || remainder) && audioFocus.getForeground()?.channel !== AUDIO_CHANNELS.ALERT);
+          if (!dialog || !device.voiceBargeIn) device.bargeInProbe?.cancel();
           playback.start(device, musicSignal, dialog);
-          if (dialog) listenMode.enterActive(device.id);
         } else {
-          if (device.dialogPlayback && device.replyStartedFor === device.activeTurnAbort) listenMode.enterActive(device.id);
           playback.stop(device);
           gameCompanion.noteDisplayChanged(device);
         }

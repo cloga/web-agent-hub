@@ -13,6 +13,7 @@ import { createOnnxVoiceprintExtractor } from './onnxVoiceprint.mjs';
 import { createAudioFrontendFromOptions, createHighpassState } from './audioFrontend.mjs';
 import { createUplinkListenController } from './continuationWatch.mjs';
 import { createPlaybackBargeIn, createVoiceTurnStop } from './playbackBargeIn.mjs';
+import { createBargeInGate } from './bargeInGate.mjs';
 import { createAudioFocusManager, AUDIO_CHANNELS } from './audioFocus.mjs';
 import { createControlSpeakCoordinator, selectPrimarySpeakTarget } from './controlSpeak.mjs';
 import { createThinkingCueController } from './thinkingCue.mjs';
@@ -199,6 +200,10 @@ export function createGatewayAudioRuntime({
     logger,
   });
 
+  const bargeInGate = createBargeInGate({
+    audioCodec, audioFrontend, asrAudioCapture, streamingAsr, vad, maxAudioBytesPerUtterance,
+    speakerProfiles, ambientGate, turnTrace, listenMode, uplink, onBargeInAbort, onVadSpeechEnd, logger,
+  });
   const playback = createPlaybackBargeIn({
     audioCodec,
     audioFrontend,
@@ -209,7 +214,10 @@ export function createGatewayAudioRuntime({
     lastDiagnostics,
     logger,
     onSpeech(device, carriedChunks, onsetAt, detail) {
-      if (device.dialogPlayback && device.replyStartedFor !== device.activeTurnAbort) return;
+      if (device.dialogPlayback) {
+        if (device.replyStartedFor === device.activeTurnAbort) bargeInGate.start(device, carriedChunks, { onsetAt, detail });
+        return;
+      }
       onBargeInAbort(device, { setIdle: false, reason: 'voice_barge_in', onsetAt });
       uplink.resumeAutoListening(device, { carriedChunks });
       if (device.listening && device.audioChunks[0] === carriedChunks[0]) markBargeInCapture(device.audioChunks, detail);
@@ -365,7 +373,7 @@ export function createGatewayAudioRuntime({
     audioFocus, acquireDialogFocus, releaseDialogFocus,
     lastDiagnostics, recentFiltered, recordFiltered, snapshotLastDiagnostics,
     telemetry, stopVoiceTurn,
-    audioFrontend, playback,
+    audioFrontend, playback, bargeInGate,
     asrTelemetry, audioDiagSampler, asrAudioCapture, e2eTelemetry, turnTrace, listenMode, ambientGate,
     streamingAsr,
     speakerProfiles, manageVoiceprints, getVoiceprintSnapshot,

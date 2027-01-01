@@ -45,7 +45,7 @@ test('only eligible unfinished turns occupy the single slot; persistence omits d
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const stateFile = join(dir, 'state.json');
   const store = createPendingTurnRecovery({ stateFile });
-  for (const invalid of [{ gatesPassed: false }, { transcript: ' ' }, { abortReason: 'voice_barge_in' },
+  for (const invalid of [{ gatesPassed: false }, { transcript: ' ' }, { abortReason: 'device_abort' },
     { completed: true }, { recoveryAttempts: 1 }, { replyText: 'DONE.', spokenChunks: ['DONE.'] }]) {
     assert.equal(store.savePending({ ...seed, ...invalid }), null);
   }
@@ -130,7 +130,10 @@ function fixture(t, options = {}) {
     startContinuationWatch(dev, opts) { return (dev.watch = { ...opts, active: true }); },
     stopContinuationWatch(dev) { dev.watch = null; },
     resolveTargetSession: () => state.resolve?.promise ?? Promise.resolve({ ok: true, sessionId: state.sessionId }),
-    speakToDevice: async (_dev, text) => { speech.push(text); await state.pauseSpeech?.promise; },
+    speakToDevice: async (_dev, text, opts) => {
+      if (state.deliver) return state.deliver(text, opts);
+      speech.push(text); await state.pauseSpeech?.promise;
+    },
     hubClient: {
       sendTurn(_sid, { prompt, voiceprintAttestation }) {
         state.attestation = voiceprintAttestation;
@@ -717,6 +720,20 @@ test('thinking recovery waits for quiet and never auto-resumes after a direct ne
   assert.equal(f.events().at(-1).reason, 'pending_superseded_new_topic');
 });
 
+test('a retry interrupted during delivery retains only its unheard tail', async (t) => {
+  const f = fixture(t);
+  await f.interrupt(); await f.say('');
+  f.state.reply = 'PART_A. PART_B. PART_C.';
+  f.state.deliver = (text, { agentTrace }) => {
+    f.speech.push(text.split(' ')[0]);
+    if (!text.includes(' ')) return;
+    agentTrace.spokenChunks.push(f.speech.at(-1));
+    f.device.activeTurnAbort.abort(Object.assign(new Error(), { code: 'listen_start' }));
+  };
+  for (let i = 0; i < 3; i++) { await f.tick(); if (i < 2) await f.say(''); }
+  assert.deepEqual(f.speech, ['PART_A.', 'PART_B.', 'PART_C.']);
+  assert.deepEqual(f.prompts, [original, original]);
+});
 for (const decision of ['empty_asr', 'noise_filtered', 'voiceprint_dropped', 'ambient_drop', 'silent']) {
   test(`irrelevant thinking interruption (${decision}) restores the original once`, async (t) => {
     const f = fixture(t);

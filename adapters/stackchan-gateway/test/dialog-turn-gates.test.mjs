@@ -57,18 +57,20 @@ function fixture({ profileCount = 1, gatePolicy = 'tag', ownerProfileId = '', al
   return { device, listenMode, capture, prompts, effects };
 }
 
-test('only dialog capture promotes short ASR replies; music, alerts and subsequent audio retain ambient filtering', async () => {
-  const { capture, prompts } = fixture();
+test('capture metadata alone cannot promote short ASR replies; a verified wake still can', async () => {
+  const { capture, prompts, listenMode, device } = fixture();
   const confirmations = [0x8981, 0x597d, 0x5bf9, 0x884c].map((n) => String.fromCodePoint(n));
   confirmations.push(String.fromCodePoint(0x53ef, 0x4ee5));
   const requests = [...confirmations, 'STATUS_QUERY?'];
   for (const text of requests) {
+    listenMode.enterActive(device.id);
     const trace = await capture(text, { bargeIn: { kind: 'tts' } });
     assert.equal(trace.listenState, 'active');
     assert.equal(trace.agent.dispatched, true);
   }
-  for (const bargeIn of [{ kind: 'music' }, { kind: 'tts', dialog: false }, undefined]) {
+  for (const bargeIn of [{ kind: 'tts', dialog: true }, { kind: 'music' }, { kind: 'tts', dialog: false }, undefined]) {
     const trace = await capture(confirmations[0], { bargeIn });
+    assert.equal(trace.listenState, 'ambient');
     assert.equal(trace.decision, 'ambient_drop');
   }
   assert.deepEqual(prompts, requests);

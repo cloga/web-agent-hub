@@ -205,7 +205,7 @@ export function createAsrDecisionTrace({
   return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason, pendingRecovery }) => {
     if (reported) return;
     reported = true;
-    if (['device_disconnected', 'voice_barge_in', 'thinking_barge_in', 'continuation_merge'].includes(abortReason?.code)) {
+    if (['device_disconnected', 'device_abort', 'listen_start', 'listen_text', 'voice_barge_in', 'thinking_barge_in', 'continuation_merge'].includes(abortReason?.code)) {
       decision = abortReason.code === 'continuation_merge' ? 'continuation_merged' : 'aborted';
       decisionReason = abortReason.code;
       agent ??= { dispatched: Boolean(turnId) };
