@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createFirmwareCache } from '../src/firmwareCache.mjs';
+import { buildHubFirmwareManifestUrl, createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from '../src/firmwareCache.mjs';
+import { loadConfigFromEnv } from '../src/index.mjs';
 
 const manifestUrl = 'https://firmware.example.test/manifest.json';
 const bin = Buffer.concat([Buffer.from([0xe9]), Buffer.alloc(127, 3)]);
@@ -205,4 +206,159 @@ test('promotion reloads verified shared bytes refreshed after standby constructi
     reader?.stop();
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
+});
+
+test('Hub-first primary URL sends X-Hub-Host-Token only to Hub origin and skips fallback on success', async () => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-cache-hub-first-'));
+  const hubUrl = 'https://hub.example.test///';
+  const hubManifestUrl = buildHubFirmwareManifestUrl(hubUrl);
+  assert.equal(hubManifestUrl, 'https://hub.example.test/api/devices/firmware/manifest');
+  assert.equal(buildHubFirmwareManifestUrl(''), '');
+  assert.equal(buildHubFirmwareManifestUrl('ftp://hub.example.test'), '');
+
+  const requests = [];
+  const cache = createFirmwareCache({
+    cacheDir,
+    manifestUrl: hubManifestUrl,
+    fallbackManifestUrls: [DEFAULT_FIRMWARE_MANIFEST_URL],
+    hubUrl,
+    hubHostToken: 'host-secret-token',
+    logger,
+    fetchImpl: async (url, init = {}) => {
+      requests.push({ url, headers: init.headers || null });
+      if (url === hubManifestUrl) return { ok: true, json: async () => manifest };
+      if (url === 'https://hub.example.test/api/devices/firmware/app.bin') return { ok: true, arrayBuffer: async () => bin };
+      assert.fail(`unexpected URL requested: ${url}`);
+    },
+  });
+  try {
+    const res = await cache.refresh();
+    assert.equal(res.ok, true);
+    assert.equal(res.updated, true);
+    assert.equal(res.manifestUrl, hubManifestUrl);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], {
+      url: hubManifestUrl,
+      headers: { 'X-Hub-Host-Token': 'host-secret-token' },
+    });
+    assert.deepEqual(requests[1], {
+      url: 'https://hub.example.test/api/devices/firmware/app.bin',
+      headers: { 'X-Hub-Host-Token': 'host-secret-token' },
+    });
+    assert.equal(cache.getCachedFirmware().sha256, manifest.sha256);
+  } finally {
+    cache.stop();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('Hub primary 502 or timeout falls back to GitHub Release without leaking X-Hub-Host-Token and avoids thrashing on restart', async () => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-cache-hub-fallback-'));
+  const hubUrl = 'https://hub.example.test';
+  const hubManifestUrl = buildHubFirmwareManifestUrl(hubUrl);
+  const ghManifestUrl = DEFAULT_FIRMWARE_MANIFEST_URL;
+  const ghBinUrl = new URL(manifest.appFile, ghManifestUrl).toString();
+  const requests = [];
+  const warnings = [];
+  let hubMode = '502';
+
+  const fetchImpl = async (url, init = {}) => {
+    requests.push({ url, headers: init.headers || null });
+    if (url === hubManifestUrl) {
+      if (hubMode === '502') return { ok: false, status: 502 };
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    }
+    if (url === ghManifestUrl) return { ok: true, json: async () => manifest };
+    if (url === ghBinUrl) return { ok: true, arrayBuffer: async () => bin };
+    assert.fail(`unexpected URL requested: ${url}`);
+  };
+
+  const cache = createFirmwareCache({
+    cacheDir,
+    manifestUrl: hubManifestUrl,
+    fallbackManifestUrls: [ghManifestUrl, ghManifestUrl, ''],
+    hubUrl,
+    hubHostToken: 'host-secret-token',
+    timeoutMs: 30,
+    logger: { log() {}, warn: (msg) => warnings.push(msg) },
+    fetchImpl,
+  });
+  try {
+    const res502 = await cache.refresh();
+    assert.equal(res502.ok, true);
+    assert.equal(res502.manifestUrl, ghManifestUrl);
+    assert.equal(warnings.length, 1);
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[0].headers, { 'X-Hub-Host-Token': 'host-secret-token' });
+    assert.equal(requests[1].url, ghManifestUrl);
+    assert.equal(requests[1].headers, null, 'must never leak host token to GitHub manifest URL');
+    assert.equal(requests[2].url, ghBinUrl);
+    assert.equal(requests[2].headers, null, 'must never leak host token to GitHub binary URL');
+
+    // Persisted manifestUrl from fallback must be considered fresh on restart
+    const restarted = createFirmwareCache({
+      cacheDir,
+      manifestUrl: hubManifestUrl,
+      fallbackManifestUrls: [ghManifestUrl],
+      hubUrl,
+      hubHostToken: 'host-secret-token',
+      logger,
+      fetchImpl: async () => { assert.fail('fresh fallback cache must not re-fetch on restart'); },
+    });
+    restarted.start();
+    assert.equal(restarted.getCachedFirmware().sha256, manifest.sha256);
+    restarted.stop();
+
+    // Timeout on Hub primary also falls back cleanly and verifies upToDate without leaking token
+    hubMode = 'timeout';
+    requests.length = 0;
+    const resTimeout = await cache.refresh();
+    assert.equal(resTimeout.ok, true);
+    assert.equal(resTimeout.upToDate, true);
+    assert.equal(resTimeout.manifestUrl, ghManifestUrl);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0].headers, { 'X-Hub-Host-Token': 'host-secret-token' });
+    assert.equal(requests[1].url, ghManifestUrl);
+    assert.equal(requests[1].headers, null, 'must never leak host token on timeout fallback');
+  } finally {
+    cache.stop();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test('loadConfigFromEnv selects Hub firmware proxy with GitHub fallback, respects overrides, and falls back without Hub creds', () => {
+  const hubDefault = loadConfigFromEnv({
+    HUB_URL: 'https://hub.example.test/',
+    HUB_HOST_TOKEN: 'secret-token',
+  });
+  assert.equal(hubDefault.firmwareManifestUrl, 'https://hub.example.test/api/devices/firmware/manifest');
+  assert.deepEqual(hubDefault.firmwareFallbackManifestUrls, [DEFAULT_FIRMWARE_MANIFEST_URL]);
+
+  const explicitUrl = loadConfigFromEnv({
+    HUB_URL: 'https://hub.example.test',
+    HUB_HOST_TOKEN: 'secret-token',
+    STACKCHAN_FIRMWARE_MANIFEST_URL: 'https://custom.example.test/manifest.json',
+  });
+  assert.equal(explicitUrl.firmwareManifestUrl, 'https://custom.example.test/manifest.json');
+  assert.deepEqual(explicitUrl.firmwareFallbackManifestUrls, []);
+
+  const disabled = loadConfigFromEnv({
+    HUB_URL: 'https://hub.example.test',
+    HUB_HOST_TOKEN: 'secret-token',
+    STACKCHAN_FIRMWARE_MANIFEST_URL: 'off',
+  });
+  assert.equal(disabled.firmwareManifestUrl, 'off');
+  assert.deepEqual(disabled.firmwareFallbackManifestUrls, []);
+
+  const noToken = loadConfigFromEnv({
+    HUB_URL: 'https://hub.example.test',
+  });
+  assert.equal(noToken.firmwareManifestUrl, DEFAULT_FIRMWARE_MANIFEST_URL);
+  assert.deepEqual(noToken.firmwareFallbackManifestUrls, []);
+
+  const noHub = loadConfigFromEnv({});
+  assert.equal(noHub.firmwareManifestUrl, DEFAULT_FIRMWARE_MANIFEST_URL);
+  assert.deepEqual(noHub.firmwareFallbackManifestUrls, []);
 });
