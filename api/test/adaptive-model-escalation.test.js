@@ -157,6 +157,56 @@ test('live, non-truncated entitlement only; no hidden second escalation', () => 
   assert.equal(route('天气', { rawUserUtterance: '天气', prompt: '全力思考' }).escalationMeta.triggered, false);
 });
 
+test('elevated routing never replaces strong, same-rank or unknown baselines with a weaker configured model', () => {
+  assert.equal(route('认真想想', { deepModel: false }).escalationMeta.toModel, host.defaultModel);
+  for (const baseModel of ['gpt-6.3-astra', 'github-copilot/gpt-6.2-sol', 'gpt-6.2-sol',
+    'private/custom', 'other/gemini-4-neon']) {
+    const result = route('认真想想', { baseModel, deepModel: 'gemini-4-neon' });
+    assert.equal(result.model, baseModel, baseModel);
+    assert.equal(result.escalationMeta.toModel, baseModel);
+    assert.equal(result.reasoningEffort, 'high');
+  }
+});
+
+test('max uses capability, not catalog order; only strictly stronger live matches can switch models', () => {
+  const choose = (baseModel, models, maxModel) => route('全力思考', { host: { ...host, models }, baseModel, maxModel });
+  const lesser = ['gpt-6.1-terra', 'gemini-4-neon'];
+  for (const base of ['claude-opus-4.6', 'provider/claude-opus-4.5', 'gpt-6.3-astra', 'custom/unranked']) {
+    const result = choose(base, [...lesser, base]);
+    assert.equal(result.model, base);
+    assert.equal(result.reasoningEffort, 'max');
+    assert.equal(choose(base, [...lesser, 'gpt-6.2-sol'], 'gemini-4-neon').model, base);
+  }
+  assert.equal(choose('gpt-6.3-astra', ['provider/claude-opus-4.6']).model, 'gpt-6.3-astra');
+  assert.equal(choose('provider/gpt-6.2-sol', ['private/unranked'], 'private/unranked').model, 'provider/gpt-6.2-sol');
+  assert.equal(choose('gemini-4-carbon', [...lesser, 'provider/claude-opus-4.6']).model, 'provider/claude-opus-4.6');
+  assert.equal(choose('provider/gpt-6.2-sol', ['provider/gpt-6.3-astra']).model, 'provider/gpt-6.3-astra');
+  assert.equal(route('认真想想', { baseModel: 'provider/gemini-4-carbon' }).model, 'gemini-4-neon');
+  assert.equal(route('认真想想', { baseModel: 'volcengine/doubao-seed-2-2-turbo-261215',
+    host: { ...host, models: ['volcengine/doubao-seed-2-1-pro-260915'] } }).model, 'volcengine/doubao-seed-2-1-pro-260915');
+});
+
+test('direct and relay routing share exclusions for orchestrators, work orders, recovery and callbacks', () => {
+  const prompt = '全力思考';
+  const excluded = [
+    ...[{ isSuperMaster: true }, { sessionRole: 'project_coordinator' }, { kind: 'room' },
+      { workOrderId: 'work' }, { targetWorkOrderId: 'target' }, { hidden: true }].map(session => ({ session })),
+    { options: { nativeReplayMessageId: 'source' } }, { options: { internalCallback: true } },
+    { body: { recoverOfTurnId: 'source' } }, { body: { nativeReplayMessageId: 'source' } },
+    { body: { internalCallback: { afterSeq: 1 } } },
+  ];
+  for (const { session = {}, options = {}, body = {} } of excluded) {
+    const result = route(prompt, { session, options, body });
+    assert.equal(result.escalationMeta.mode, 'ineligible', JSON.stringify({ session, options, body }));
+    assert.equal(result.escalationMeta.triggered, false);
+    assert.deepEqual(routeAdmittedTurn({ member, host, session, options,
+      body: { ...prepareAdaptiveTurn({ prompt }), ...body } }), {});
+  }
+  const admitted = prepareAdaptiveTurn({ prompt, rawUserUtterance: prompt, reasoningEffort: 'adaptive',
+    adaptiveEscalation: { mode: 'auto' } }, null, null, { isSuperMaster: true });
+  assert.deepEqual(admitted, { prompt, reasoningEffort: 'adaptive' });
+});
+
 test('device proof, client metadata and durable preferences cannot bypass admission', () => {
   const { parseInitialChatPreferences } = require('../src/lib/chatPreferences');
   const session = { chatPreferences: parseInitialChatPreferences({
@@ -177,6 +227,75 @@ test('device proof, client metadata and durable preferences cannot bypass admiss
   assert.equal(routeAdmittedTurn({ body: injected, session: {}, member, host }).escalationMeta.triggered, false);
 });
 
+test('runner-ledger direct turns and native replay bypass adaptive input and keep their model and policy', async () => {
+  const { MemoryStore } = require('../src/lib/store');
+  const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
+  const { PROJECT_COORDINATOR_ROLE } = require('../src/lib/protocol');
+  const { applyProjectInput } = require('../src/lib/projects');
+  const submitDirectTurn = createDirectTurnSubmitter({});
+  const lead = { sessionRole: PROJECT_COORDINATOR_ROLE, projectId: 'proj_test', projectRepo: 'acme/test' };
+  for (const role of [{ isSuperMaster: true }, lead]) {
+    const store = new MemoryStore();
+    await store.saveSuperMasterPolicy(member.memberId, { reasoningEffort: 'low' });
+    const created = await store.createSession({ memberId: member.memberId, kind: 'direct', hostId: 'runner', ...role });
+    const session = await store.updateSession(created.sessionId, { preferredModel: 'gemini-4-neon' });
+    if (role === lead) {
+      const project = applyProjectInput({ name: 'Test', slug: 'test', primaryRepo: lead.projectRepo },
+        { ownerMemberId: member.memberId, projectId: lead.projectId, nowMs: Date.now() });
+      await store.saveProject(member.memberId, { ...project, coordinatorSessionId: session.sessionId });
+    }
+    const body = prepareAdaptiveTurn({ prompt: '全力思考', rawUserUtterance: '全力思考' });
+    let reads = 0;
+    const input = body.adaptiveInput;
+    Object.defineProperty(body, 'adaptiveInput', { get() { reads++; return input; } });
+    let source;
+    for (const replay of [false, true]) {
+      let payload;
+      const result = await submitDirectTurn({
+        store, session, member, hostMap: new Map([['runner', { ...host, adapterType: 'copilot-cli' }]]),
+        nodeMap: new Map(), body, prompt: body.prompt, attachments: [], executionMode: 'readonly',
+        deliveryMode: 'normal', memberPayload: member, messageIdentity: {},
+        options: replay ? { nativeReplayMessageId: source } : {},
+        dispatchPreparedTurn: async (_store, _host, env) => { payload = env.payload; return { sent: true }; },
+      });
+      assert.equal(result.status, 202);
+      if (role === lead) assert.equal(payload.projectId, lead.projectId);
+      else assert.equal(payload.isSuperMaster, true);
+      assert.equal(payload.model, 'gemini-4-neon');
+      assert.equal(payload.reasoningEffort, 'low');
+      assert.equal(payload.reasoningEffortSource, 'policy');
+      assert.equal(payload.escalationMeta, undefined);
+      assert.equal(result.jsonBody.message.escalationMeta, undefined);
+      if (replay) assert.equal(result.jsonBody.message.messageId, source);
+      else source = result.jsonBody.message.messageId;
+    }
+    assert.equal(reads, 0, 'runner policy must not consult direct routing input');
+  }
+});
+
+test('legacy direct runtimes keep the authenticated gateway baseline, not its cue prediction or a session pin', async () => {
+  const { MemoryStore } = require('../src/lib/store');
+  const { submitTurnForMember } = require('../src/functions/sessions');
+  const store = new MemoryStore();
+  const adapterType = 'custom-legacy';
+  await store.upsertHost({ ...host, hostId: 'legacy', adapterType });
+  await store.saveAgentNode({ agentId: 'legacy', adapterType, allowedMembers: ['*'] });
+  const session = await store.createSession({ hostId: 'legacy', memberId: 'owner', kind: 'direct',
+    chatPreferences: { model: { value: { mode: 'pinned', id: 'pinned' } } } });
+  for (const mode of ['auto', 'off']) {
+    const body = prepareAdaptiveTurn({ prompt: '全力思考', model: 'custom/deep', reasoningEffort: 'high',
+      adaptiveEscalation: { mode, voice: true, baseModel: 'custom/deep', baseEffort: 'high' } }, {});
+    let payload;
+    const res = await submitTurnForMember(store, session, { ...member, allowedHosts: ['*'] }, body, {
+      dispatch: async (_store, _hostId, env) => { payload = env.payload; return { sent: true }; },
+    });
+    assert.equal(res.status, 202);
+    assert.equal(payload.model, 'custom/deep');
+    assert.equal(payload.reasoningEffort, 'high');
+    assert.equal(payload.escalationMeta, undefined);
+  }
+});
+
 test('real queue dispatch uses current host and a single sanitized user row for both runners', async () => {
   const { MemoryStore } = require('../src/lib/store');
   const { createQueueService } = require('../src/lib/sessionQueue');
@@ -195,28 +314,6 @@ test('real queue dispatch uses current host and a single sanitized user row for 
       dispatch: async (_store, _id, env) => { sent.push(env); return { sent: true }; },
     });
 
-    test('legacy direct runtimes keep the authenticated gateway baseline, not its cue prediction or a session pin', async () => {
-      const { MemoryStore } = require('../src/lib/store');
-      const { submitTurnForMember } = require('../src/functions/sessions');
-      const store = new MemoryStore();
-      const adapterType = 'custom-legacy';
-      await store.upsertHost({ ...host, hostId: 'legacy', adapterType });
-      await store.saveAgentNode({ agentId: 'legacy', adapterType, allowedMembers: ['*'] });
-      const session = await store.createSession({ hostId: 'legacy', memberId: 'owner', kind: 'direct',
-        chatPreferences: { model: { value: { mode: 'pinned', id: 'pinned' } } } });
-      for (const mode of ['auto', 'off']) {
-        const body = prepareAdaptiveTurn({ prompt: '全力思考', model: 'custom/deep', reasoningEffort: 'high',
-          adaptiveEscalation: { mode, voice: true, baseModel: 'custom/deep', baseEffort: 'high' } }, {});
-        let payload;
-        const res = await submitTurnForMember(store, session, { ...member, allowedHosts: ['*'] }, body, {
-          dispatch: async (_store, _hostId, env) => { payload = env.payload; return { sent: true }; },
-        });
-        assert.equal(res.status, 202);
-        assert.equal(payload.model, 'custom/deep');
-        assert.equal(payload.reasoningEffort, 'high');
-        assert.equal(payload.escalationMeta, undefined);
-      }
-    });
     const body = prepareAdaptiveTurn({ clientItemId: 'c1', prompt: 'wrapper', rawUserUtterance: '设计高可用架构' });
     if (adapterType === 'dsh') await queue.mutate('s', owner, 'POST', '', body);
     await store.upsertHost({ ...record, ...host });

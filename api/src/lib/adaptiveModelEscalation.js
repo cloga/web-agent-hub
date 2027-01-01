@@ -18,6 +18,18 @@ const DEFAULT_MODEL_UPGRADE_LADDER = Object.freeze({
   'gpt-6.1-terra': 'gpt-6.2-sol',
   'gpt-6.2-sol': 'gpt-6.3-astra',
 });
+// Host preference order is not a capability ranking. Equal ranks are not upgrades.
+const MODEL_RANK = new Map([
+  ['gemini-4-carbon', 'doubao-seed-2-2-turbo-261215', 'doubao-seed-2-1-lite-260915',
+    'mai-code-2-flash', 'mai-code-1.1-flash', 'deepseek-flash'],
+  ['gemini-4-neon', 'doubao-seed-2-1-pro-260915', 'mai-code-2', 'gpt-6.1-terra'],
+  ['gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+  ['gpt-6.3-astra', 'claude-opus-4.6', 'claude-opus-4.5'],
+].flatMap((models, rank) => models.map(id => [id, rank])));
+const modelName = (id) => typeof id === 'string' ? id.trim().toLowerCase().split('/').at(-1) : '';
+const modelRank = (id) => MODEL_RANK.get(modelName(id));
+const STRONG_MODELS = MODEL_TIER_PREFERENCES.strong.filter(id => modelRank(id) > 0)
+  .sort((a, b) => modelRank(b) - modelRank(a));
 const off = (value) => ['string', 'boolean', 'number'].includes(typeof value)
   && /^(?:false|0|off|disabled?|none)$/i.test(String(value).trim());
 const modelId = (value) => typeof value === 'string' && /^[a-z0-9][a-z0-9._:/+-]{0,119}$/i.test(value)
@@ -136,10 +148,19 @@ function classify(input) {
   return { ...decision, classifierMs: Math.round((performance.now() - start) * 1000) / 1000 };
 }
 
+function excludedTurn({ session, options, body, nativeReplayMessageId, internalCallback, recoverOfTurnId }) {
+  return session?.isSuperMaster || session?.sessionRole || session?.kind === 'room'
+    || session?.workOrderId || session?.targetWorkOrderId || session?.hidden
+    || options?.nativeReplayMessageId || options?.internalCallback
+    || body?.nativeReplayMessageId || body?.internalCallback || body?.recoverOfTurnId
+    || nativeReplayMessageId || internalCallback || recoverOfTurnId;
+}
+
 // Called only at HTTP admission. Replace any client-supplied decision, and discard the
 // separate ASR field before sessionQueue writes its durable input outbox.
-function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = null) {
+function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = null, session = null) {
   const { rawUserUtterance, adaptiveEscalation: prefs, escalationMeta, adaptiveInput, voiceprintAttestation: rawProof, ...rest } = body;
+  if (excludedTurn({ session, body })) return rest;
   const voice = Boolean(deviceAuth);
   const binding = voice && prefs?.voice === true;
   const unsafe = unsafeSource({ ...body, deviceAuth, voiceprintAttestation }) || unsafeSource(rawProof || {})
@@ -165,17 +186,19 @@ function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = nu
 }
 
 function upgradeModel(host, base, tier, { maxModel, deepModel }) {
-  if (off(deepModel) && tier !== 'max') return '';
-  const ladder = DEFAULT_MODEL_UPGRADE_LADDER[base] || DEFAULT_MODEL_UPGRADE_LADDER[base.split('/').at(-1)];
-  const top = MODEL_TIER_PREFERENCES.strong.filter((m) => m !== 'gemini-4-carbon');
-  const candidates = tier === 'max' ? [maxModel, ...top, deepModel, ladder]
-    : [deepModel, ladder, ...(!base || base.includes('deepseek-flash') ? ['gpt-6.2-sol', ...top] : [])];
+  const baseline = modelRank(base);
+  if (baseline === undefined) return '';
+  if (tier !== 'max' && (off(deepModel) || modelRank(deepModel) <= baseline)) return '';
+  const name = modelName(base);
+  const ladder = DEFAULT_MODEL_UPGRADE_LADDER[base] || DEFAULT_MODEL_UPGRADE_LADDER[name];
+  const candidates = tier === 'max' ? [maxModel, ...STRONG_MODELS, deepModel, ladder]
+    : [deepModel, ladder, ...(name === 'deepseek-flash' ? ['gpt-6.2-sol', ...STRONG_MODELS] : [])];
   for (const candidate of candidates) {
     if (!modelId(candidate)) continue;
     const match = matchHostModel(host, candidate, {
       liveOnly: true, emptyCatalogPolicy: 'fail_closed', allowSuffixMatch: !candidate.includes('/'),
     });
-    if (match.matched) return modelId(match.modelId);
+    if (match.matched && modelRank(match.modelId) > baseline) return modelId(match.modelId);
   }
   return '';
 }
@@ -217,7 +240,7 @@ function resolveTurnModelEscalation(input = {}) {
   if (config.enabled === false || off(input.adaptiveModelEscalation) || off(session?.adaptiveModelEscalation)
     || off(session?.chatPreferences?.adaptiveModelEscalation?.value)
     || off(input.deviceAuth?.adaptiveModelEscalation) || off(input.deviceAuth?.desiredConfig?.adaptiveModelEscalation)) return result('disabled');
-  if (member?.role !== 'owner' || unsafeSource(input) || session?.workOrderId || session?.targetWorkOrderId || session?.hidden
+  if (member?.role !== 'owner' || unsafeSource(input) || excludedTurn(input)
     || input.escalationsThisTurn >= 1 || input.escalationMeta?.triggered) return result('ineligible');
   if (explicit || input.locked || pref.mode === 'pinned' || pinned?.mode === 'pinned' || (fixed && !['auto', 'adaptive'].includes(fixed))) {
     return result('manual_downgrade', model, fromEffort, { reasons: ['locked'] });
@@ -238,9 +261,9 @@ function resolveTurnModelEscalation(input = {}) {
 // Queue retries reuse the original baseline. Only the dispatch host's current live
 // catalogue can authorize a switch. Internal submissions have no HTTP admission.
 function routeAdmittedTurn({ body, member, session, host, options = {}, supported = true }) {
-  const input = body.adaptiveInput;
-  if (!input || options.internalCallback || options.nativeReplayMessageId || body.recoverOfTurnId
-    || session.isSuperMaster || session.kind === 'room' || session.sessionRole || session.workOrderId || session.hidden) return {};
+  if (excludedTurn({ session, options, body })) return {};
+  const input = body?.adaptiveInput;
+  if (!input) return {};
   if (!supported) {
     const effort = body.reasoningEffort || input.baseEffort;
     return input.voice ? {

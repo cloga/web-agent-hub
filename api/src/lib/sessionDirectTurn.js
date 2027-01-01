@@ -178,8 +178,10 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       directChatReasoningEffort = directResolved.reasoningEffort;
     }
 
-    const routing = routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options,
-      supported: DIRECT_CHAT_REASONING_ADAPTERS.has(turnHostAdapter) });
+    const routing = !usesRunnerLedger && !options.nativeReplayMessageId
+      ? routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options,
+        supported: DIRECT_CHAT_REASONING_ADAPTERS.has(turnHostAdapter) })
+      : {};
     // The original request and a reclaiming heartbeat can both reach the first transcript write.
     const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
       ...messageIdentity, ...projectSender,
