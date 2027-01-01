@@ -79,6 +79,20 @@ test('readonly policy allows read_image without enabling write or execution tool
   for (const name of ['bash', 'write_file', 'apply_patch', 'exec']) assert.equal(isToolAllowedUnderLocalEditPolicy(name, 'readonly'), false);
 });
 
+test('repeated image outputs reuse the first block without rewriting prior renders', async (t) => {
+  const h = await fixture(t);
+  h.active.imageHashes = new Set();
+  const capture = () => h.spec.execute({}, { agent: h.agent, signal: h.signal });
+  const first = await capture();
+  const previous = h.spec.output.render({}, first);
+  const next = await capture();
+  assert.equal(h.saves.length, 1);
+  assert.equal(previous[1].type, 'image');
+  assert.deepEqual(h.spec.output.render({}, first), previous);
+  assert.deepEqual(h.spec.output.render({}, next).map((block) => block.type), ['text']);
+  assert.equal(JSON.parse(next).imageReused, true);
+});
+
 test('Hub tools emit durable image blocks for the exact routed image model and retain string output', async (t) => {
   const h = await fixture(t);
   const result = await h.spec.execute({}, { agent: h.agent, signal: h.signal });

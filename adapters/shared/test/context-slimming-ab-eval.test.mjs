@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 import { buildToolOutputSlice, createTurnToolContext } from '../bridge/tool-output-slice.mjs';
 import { guardCopilotToolResult, guardDshToolResult, guardToolOutput, resolveToolGuardConfig, truncateToolOutput } from '../toolGuards.mjs';
 import { createReadonlyToolExecutor } from '../readonlyToolExecutor.mjs';
 import { createTurnRunawayGuard, fingerprintRunawayArgs } from '../runawayGuard.mjs';
-import { prepareToolImageOutput, renderToolImageOutput } from '../../dsh-plugin/src/toolImageOutput.mjs';
+import { reserveToolImages } from '../tool-image-files.mjs';
 
 function turn(t, session = 'fixture') {
   const context = createTurnToolContext(session, {});
@@ -172,19 +170,13 @@ test('turn capability, LRU, disposal and explicit oversize/rollback behavior', (
   assert.match(over.text, /NOT recoverable/);
 });
 
-test('A/B: identical image frames are injected once, without changing prior rendered output', async (t) => {
-  const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'image-ab-'));
-  t.after(() => fs.rmSync(workspaceDir, { recursive: true, force: true }));
-  const localPath = path.join(workspaceDir, '.hub-uploads', 'frame.jpg');
-  fs.mkdirSync(path.dirname(localPath));
-  fs.writeFileSync(localPath, Buffer.from([255, 216, 255, 217]));
-  const ctx = { attachments: { saveImages: async () => [{ attachmentId: 'frame' }] } };
-  const frames = async (imageHashes) => {
-    const frame = () => prepareToolImageOutput(ctx, { localPath }, { workspaceDir, supported: true, imageHashes });
-    const first = await frame();
-    const second = await frame();
-    return [first, second].flatMap(renderToolImageOutput).filter((block) => block.type === 'image').length;
-  };
-  assert.equal(await frames(), 2);
-  assert.equal(await frames(turn(t).imageHashes), 1);
+test('A/B: same image bytes are admitted once per turn; failed saves can retry', (t) => {
+  const frames = (seen) => ['first', 'second'].flatMap((name) =>
+    reserveToolImages([{ name, data: Buffer.from([255, 216, 255, 217]) }], seen).fresh);
+  const seen = turn(t).imageHashes;
+  assert.equal(frames().length, 2);
+  assert.equal(frames(seen).length, 1);
+  const other = turn(t).imageHashes;
+  reserveToolImages(frames(), other).rollback();
+  assert.equal(frames(other).length, 1);
 });
