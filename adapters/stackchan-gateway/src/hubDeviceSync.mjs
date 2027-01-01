@@ -278,16 +278,26 @@ export function createHubDeviceSync({
   const inFlightCommandIds = new Set();
   const inFlightCapturePhotos = new Map();
 
+  function commandTrace(commandId, action) {
+    return { commandId: /^cmd_[a-f0-9]{16}$/.test(commandId) ? commandId : '',
+      action: /^[a-z_]{1,48}$/.test(action) ? action : 'unknown', at: new Date().toISOString() };
+  }
+
   function enqueueCommandResult(commandId, action, result) {
     if (!commandId) return;
     const fields = projectConnectorCommandResult(action, result);
     if (action.startsWith('phone_')) result = { ok: fields.ok === true };
     if (action === 'screen_push') result = fields;
     if (action === 'device_show_image') result = { ok: fields.displayed === true || fields.cleared === true };
+    const entry = { event: 'stackchan.command.completed', ...commandTrace(commandId, action), ok: result?.ok !== false,
+      errorCode: result?.ok === false ? 'GATEWAY_COMMAND_FAILED' : '' };
+    if (entry.ok) logger.info?.(JSON.stringify(entry));
+    else logger.warn?.(JSON.stringify(entry));
     pendingCommandResults.push({
       commandId,
       action,
-      ok: result?.ok !== false,
+      ok: entry.ok,
+      ...(!entry.ok && { errorCode: entry.errorCode }),
       ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
       ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
       ...(typeof result?.frameCount === 'number' ? { frameCount: result.frameCount } : {}),
@@ -549,12 +559,10 @@ export function createHubDeviceSync({
           if (CONNECTOR_COMMAND_ACTIONS.has(type)) {
             return await executeConnectorCommand(type, payload, gateway);
           }
-          logger.warn?.(`[stackchan-device-sync] ignoring unknown remote command: ${type || '(empty)'}`);
-          return { ok: false, error: `Unknown command: ${type}` };
+          return { ok: false, error: 'Unknown gateway command.' };
       }
     } catch (err) {
       if (type.startsWith('phone_')) return { ok: false, code: 'PHONE_COMMAND_FAILED' };
-      logger.warn?.(`[stackchan-device-sync] command ${type || '(unknown)'} failed: ${err?.message || err}`);
       return { ok: false, error: err?.message || String(err) };
     }
   }
@@ -723,6 +731,7 @@ export function createHubDeviceSync({
         if (commandId && inFlightCommandIds.has(commandId)) {
           continue;
         }
+        logger.info?.(JSON.stringify({ event: 'stackchan.command.received', ...commandTrace(commandId, action) }));
         if (ASYNC_COMMANDS.has(action)) {
           launchAsyncCommand(cmd, commandId, action, { allowFollowup: !isFollowup });
           results.push({ id: commandId || null, type: action, result: { ok: true, async: true } });

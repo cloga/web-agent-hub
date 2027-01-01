@@ -31,6 +31,16 @@ Preserve the mobile-first PWA (360–430px phones and desktop) and equivalent be
 2. **Audit runner-specific seams on both sides**: Whenever a feature touches runner execution, session history/tree sync, model discovery, approvals, interactive questions, or attachments, explicitly check and update both `adapters/dsh-plugin/src/index.mjs` and `adapters/copilot-worker/src/runner.mjs` / `index.mjs` (and run both `npm run test:dsh` and `npm run test:copilot`).
 3. **Document intentional gaps explicitly**: If an upstream runtime genuinely lacks a seam on one side (e.g., an event not exposed by one SDK), record the exact limitation and fallback rather than silently omitting that adapter.
 
+## Device Capability Contract (Mandatory)
+
+Every new device kind or capability must ship all of the following together. Follow the [device checklist and exemption rules](docs/device-capability-contract.md).
+
+1. Register each pair only in `DEVICE_KIND_CAPABILITIES` in `api/src/lib/deviceCapabilities.js`. Adapter heartbeats must advertise only implemented `supportedCommands`.
+2. Enforce Hub parameter allowlists, safety limits and role ACLs. Persist each command's `commandId`, `deviceId`, `action`, redacted `payloadSummary`, pseudonymous `requestedBy`, timestamps, `pending` → `in_progress` → `completed`, `ok`, `errorCode`, `error` and `data`. Keep it queryable via `GET /api/devices/{deviceId}/commands/{commandId}`.
+3. Expose `device_command` or a shared device tool through `adapters/shared/bridge/device-command.mjs` / `adapters/shared/bridge/device-tools.mjs` consistently on DSH Plugin and Copilot Worker, in voice and ordinary sessions, subject to ACLs. No Web-only or voice-only tools. Record any permitted exception with a reason.
+4. Log receipt, execution outcome and failures as redacted structured events; return heartbeat `commandResults`. Web must look up the `commandId` and show actual success or a specific failure (offline, low battery, chassis unreachable, access denied, timeout), never just “sent”.
+5. **Definition of done for additions and fixes:** offline tests and merge mean code ready only. Before claiming end-to-end availability, retain auditable post-deploy probe evidence and real-device evidence for each affected command, matching dispatch → adapter logs → receipt by the same `commandId`.
+
 ## A2A Large Payload Protocol (Zero Silent Truncation — Mandatory)
 
 Follow `docs/architecture/a2a-payload-protocol.md` (`a2a-payload-v1`) on every Agent-to-Agent, Host-to-Host, and Chief-to-Host result-return path:
