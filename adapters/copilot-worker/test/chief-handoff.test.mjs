@@ -236,6 +236,7 @@ test('read_session_reference is allowlisted under readonly policy and delegates 
 test('WebAgentHubBridge exposes read_session_reference to trusted interactive ordinary direct chats (including Pure Relay) but not no_tools', async (t) => {
   const capturedTools = [];
   const bridge = new WebAgentHubBridge({
+    workspacesMap: { family: process.cwd(), kid: process.cwd() },
     hubUrl: 'https://hub.example.test',
     hostId: 'h_local',
     hostToken: 'tok_local',
@@ -269,6 +270,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   await dispatchTurn('s_direct_1', 't_direct_1', { prompt: 'Take over s_old', executionMode: 'autopilot' });
   assert.deepEqual(capturedTools[0].sort(), [
     'ask_host_readonly',
+    'cloud_cost_get',
     'device_get_diagnostics',
     'device_move_head',
     'device_set_led',
@@ -303,6 +305,15 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
   assert.deepEqual(capturedTools[2], []);
+
+  for (const role of ['owner', 'family', 'kid']) {
+    const previous = capturedTools.length;
+    await dispatchTurn(`s_${role}`, `t_${role}`, {
+      prompt: 'Telemetry', executionMode: 'readonly', member: { memberId: role, role, workspaceKey: role },
+    });
+    assert.equal(capturedTools.length, previous + 1);
+    assert.equal(capturedTools.at(-1).includes('cloud_cost_get'), role === 'owner');
+  }
 });
 
 test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated cleanly instead of approved=true (#1521)', async () => {
