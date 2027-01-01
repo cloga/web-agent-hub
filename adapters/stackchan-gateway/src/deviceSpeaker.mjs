@@ -670,10 +670,8 @@ export async function speakToDevice(
           try {
             const streamOut = await streamDirectTtsToDevice({
               device, text: sentence, synthOpts, speechProvider, audioCodec,
-              volume,
-              pacer,
-              encodeFrame: encodeStackChanFrame,
-              opusMsgType: STACKCHAN_MSG.OPUS,
+              volume, pacer,
+              encodeFrame: encodeStackChanFrame, opusMsgType: STACKCHAN_MSG.OPUS,
               expectedAudioEpoch: myEpoch,
               signal,
               pacing: downlinkPacing,

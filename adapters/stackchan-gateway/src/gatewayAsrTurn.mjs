@@ -4,7 +4,7 @@ import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
 import { classifySpeechError, syncDiagnosticsLastError, toStreamError, isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { speakErrorWithNetworkFallback } from './networkAlert.mjs';
 import { parseStageVoiceControl } from './stageHub.mjs';
-import { isPendingRecallAlias, unspokenText } from './pendingTurnRecovery.mjs';
+import { isPendingRecallAlias, speakPendingRemainder, unspokenText } from './pendingTurnRecovery.mjs';
 import { isContinuousListen, deferPlaybackListening, getBargeInCapture } from './playbackBargeIn.mjs';
 import { recordGatewayAsrTurn, updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { buildVoiceprintAttestation, createAsrDecisionTrace, createUtteranceAudioPrep, hasEnrolledSpeakerProfiles, prepareTurnVoiceprint, recordSpeakerDiagnostics, reportTurnError, recordAgentTurnTelemetry } from './asrTurnDiagnostics.mjs';
@@ -625,12 +625,7 @@ export function createGatewayAsrTurnHandler({
         if (p.hadPartialReply) agentTrace.filterReplay = (reply) => unspokenText(reply, p);
         if (attempt.action !== 'merge' && p.remainingReplyText) {
           disarmOwnWatch();
-          await speakToDevice(device, p.remainingReplyText, { emotion: 'happy', signal: abortController.signal });
-          if (!abortController.signal.aborted) {
-            device.lastAssistantReply = p.remainingReplyText;
-            listenMode?.markReplied?.(device.id);
-            logTrace('replied', 'pending_remainder', { dispatched: false, spoken: p.remainingReplyText });
-          }
+          await speakPendingRemainder(device, p.remainingReplyText, { speakToDevice, signal: abortController.signal, listenMode, logTrace });
           return;
         }
       }

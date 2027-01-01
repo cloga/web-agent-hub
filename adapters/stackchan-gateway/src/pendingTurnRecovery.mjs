@@ -65,6 +65,14 @@ export function unspokenText(reply, { spokenChunks, heard = [] }) {
   return extractSpokenSentences(rest).sentences.filter((s) => !excluded.has(fingerprint(s))).join(' ');
 }
 
+export async function speakPendingRemainder(device, text, { speakToDevice, signal, listenMode, logTrace }) {
+  await speakToDevice(device, text, { emotion: 'happy', signal });
+  if (signal.aborted) return;
+  device.lastAssistantReply = text;
+  listenMode?.markReplied?.(device.id);
+  logTrace('replied', 'pending_remainder', { dispatched: false, spoken: text });
+}
+
 const clipped = (v, n) => typeof v === 'string' ? redactLogText(v, n) : '';
 const SENSITIVE = /(?:\b(?:authorization|password|token|secret|api[_-]?key)\s*[:=]|\b(?:bearer|basic)\s+|密码|密钥|验证码)/iu;
 // Allowlist disk fields: never serialize the live turn, its audio, or delivered reply.
