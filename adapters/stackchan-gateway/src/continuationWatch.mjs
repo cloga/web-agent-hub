@@ -193,11 +193,12 @@ export function createUplinkListenController({
     device.vad.start();
   }
 
-  function startContinuationWatch(device, { onContinued } = {}) {
+  function startContinuationWatch(device, { onContinued, suppressInput, allowListenStart = false } = {}) {
     stopContinuationWatch(device);
-    if (!continuationCaptureEnabled || safeMaxMerges <= 0) return null;
+    if (!continuationCaptureEnabled) return null;
     if (!device || !isContinuousListen(device.mode) || device.conn?.readyState !== 'open') return null;
-    if ((device.continuationCount || 0) >= safeMaxMerges) return null;
+    // The budget limits concatenation, never the ability to interrupt a wait.
+    const mergeLimitReached = (device.continuationCount || 0) >= safeMaxMerges;
 
     const watchDevice = {
       audioFormat: device.audioFormat || 'opus',
@@ -229,7 +230,7 @@ export function createUplinkListenController({
     const contIgnoreFrames = Number.isFinite(explicitContIgnore) && explicitContIgnore >= 0
       ? Math.floor(explicitContIgnore)
       : 0;
-    const watch = { active: true, device: watchDevice, vad: null, ignoreFramesRemaining: contIgnoreFrames };
+    const watch = { active: true, device: watchDevice, vad: null, ignoreFramesRemaining: contIgnoreFrames, suppressInput, allowListenStart };
     lastDiagnostics.lastContinuationReason = 'armed';
     lastDiagnostics.lastContinuationRms = null;
     lastDiagnostics.lastContinuationRmsThreshold = contRmsThreshold;
@@ -246,6 +247,7 @@ export function createUplinkListenController({
       minSpeechFrames: contMinSpeechFrames,
       preRollFrames: Math.max(10, contMinSpeechFrames + 4),
       keepListeningOnNoSpeech: true,
+      detectorResetMs: 45_000,
       noSpeechTimeoutMs: 4000,
       inactivityTimeoutMs: 12_000,
       maxUtteranceMs: 30_000,
@@ -262,7 +264,7 @@ export function createUplinkListenController({
         const carriedChunks = watchDevice.audioChunks.slice();
         stopContinuationWatch(device);
         try {
-          onContinued?.(carriedChunks);
+          onContinued?.(carriedChunks, mergeLimitReached);
         } catch (err) {
           logger.warn?.(`[stackchan-gateway] continuation handler error: ${err?.message || err}`);
         }
@@ -421,6 +423,7 @@ export function createUplinkListenController({
     }
     const watch = device.continuationWatch;
     if (watch?.active && watch.device.audioBytes + payload.length <= maxAudioBytesPerUtterance) {
+      if (watch.suppressInput?.()) return;
       if (watch.ignoreFramesRemaining > 0) {
         watch.ignoreFramesRemaining -= 1;
         return;

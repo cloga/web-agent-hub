@@ -320,7 +320,9 @@ An active companion session defers normal relay handoff and counts as `game_comp
 
 ## Thinking continuation and voice interruption
 
-Before reply audio starts, sustained speech continues the current utterance. A firmware `listen:start` reassertion does not reset an open microphone. Only an audible cue can arm the cue-tail control-message guard, for at most 120 ms; it does not discard audio frames. During VAD-ended thinking on half-duplex firmware, use the existing visual thinking feedback rather than a cue that would mute the input.
+After a VAD stop, sustained speech within six seconds continues the current utterance until the first real tool event or the merge budget (default three) is exhausted. After any of those boundaries the same detector stays armed: new speech cancels the waiting turn as `thinking_barge_in` and starts a fresh request with its onset audio. Explicit controls and wake calls bypass a saved text prefix even inside the short window. A firmware `listen:start` reassertion does not reset an open microphone. Only an audible cue can arm the cue-tail control-message guard, for at most 120 ms; it does not discard audio frames. During VAD-ended thinking on half-duplex firmware, use visual feedback rather than a cue that would mute the input.
+
+After the slow progress threshold (default 30 seconds), the existing elapsed-time display reminds users that they can interrupt. Silent tools such as `handoff_to_chief` do not add a spoken cue. The gateway keeps `thinking_barge_in` and `device_disconnected` in local traces, mapping both to the Hub's scoped `voice_barge_in` wire reason with the exact turn ID.
 
 Between turns, an open realtime microphone leaves content playback (such as Werewolf narration) in the foreground. Once VAD confirms new speech, dialog takes audio focus until the utterance is handled.
 

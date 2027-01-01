@@ -555,7 +555,8 @@ export function createGatewayDeviceSession({
       if (continuous) {
         if (device.powerTransitionUntil > Date.now()) return;
         if (device.suppressAutoListenUntil > Date.now()) { telemetry.postCueSuppressed += 1; return; }
-        if (deferPlaybackListening(device) || device.continuationWatch || hasPendingPhotoPose(device)) return;
+        const micAlreadyOpen = device.continuationWatch && !device.continuationWatch.allowListenStart;
+        if (deferPlaybackListening(device) || micAlreadyOpen || hasPendingPhotoPose(device)) return;
       }
       device.musicListenPending = false;
       const poseRearm = consumePhotoPoseListenRearm(device, mode);

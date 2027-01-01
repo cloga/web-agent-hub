@@ -419,10 +419,12 @@ export function createThinkingCueController({
         }
       },
       fired: () => fired,
+      playing: () => sentStart && !sentStop,
     };
   }
 
   return {
+    slowProgressCueMs: effectiveSlowCueMs,
     getCacheSize,
     warmPhrase,
     warmUp,
