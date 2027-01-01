@@ -186,10 +186,8 @@ idle stall checks. Both adapters share `adapters/shared/runawayGuard.mjs` inside
   lease/budget renewals, checkpoints) whenever any tool or subagent activity
   occurred—even on healthy turns with zero warnings—and attaches
   `turnTelemetry.subagentToolBreakdown` aggregated from subagent `step` /
-  `tool_finish` events. Because the upstream DSH Cordis SDK emits generic
-  `tool/call` events without structured `subagent.*` streams, DSH inherits
-  unconditional root `stepStats` while `copilot-worker` also populates subagent
-  step stats and `subagentToolBreakdown`.
+  `tool_finish` events. Both `copilot-worker` and DSH plugin (`>= 0.2.148`)
+  populate root and subagent `stepStats` plus `subagentToolBreakdown`.
 - **Repeated Critic subagent rounds in one turn**: warn above `3` (`2+1`,
   `HUB_CRITIC_ROUND_WARN=3`); hard cap defaults to `0` (`HUB_CRITIC_ROUND_CAP`)
   so legitimate multi-PR orchestration turns are not false-positively killed.
@@ -507,9 +505,15 @@ profile allowlist. A merged commit is not proof that a live host has upgraded.
   `（第 N 步）` immediately after the subagent label (and `（共 N 步）` on
   completion/failure) so step counts survive the 160-character wire summary limit
   without inflating root `ToolTrace` step counts.
-- **DSH Desktop**: Upstream DSH Cordis isolates subagents into separate
-  `origin: 'subagent'` sessions and does not stream nested subagent tool events
-  into the parent turn. Both adapters share the Web UI running-tool silence
+- **DSH Desktop (DSH plugin `>= 0.2.148`)**:
+  Subscribes to unscoped Cordis `subagent/start`, `subagent/end`, parent
+  `subagent/catalog`, child `subagent/descriptor`, descendant `origin: 'subagent'`
+  `session/event` (`tool/call` / `tool/result`), and throttled child
+  `reasoning-delta` streams while keeping child prose (`text-delta`) and usage
+  strictly isolated from the parent bubble. Emits the same `子代理启动/完成/失败`
+  and `子代理 <label>（第 N 步）：正在调用 <tool>：<detail>` progress notes and
+  unthrottled `onSubagentEvent` telemetry as Copilot without inflating root
+  `ToolTrace` counts. Both adapters also share the Web UI running-tool silence
   duration (`静默 <duration>` after 60s without progress events) and interleaved
   prompt context (`正在回应：…`) as the uniform fallback.
 

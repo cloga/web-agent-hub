@@ -21,9 +21,10 @@ import { isAdoMcpTool, isBuiltinReadTool, isReadonlyDiagnosticTool, isRestricted
 import { applyDshAgentModelSelection, openDshAgentWithEffortFallback, runDshTurnWithEffortFallback } from './dshReasoningFallback.mjs';
 import { buildDshAttachmentBlocks, deliverDshSteer } from './promptBlocks.mjs';
 import { createHubToolRegistry, resolveAgentToolsService } from './hubToolRegistry.mjs';
+import { createDshSubagentCatalogCache, createDshSubagentObserver } from './subagentProgress.mjs';
 import { createUnsupportedWorkflowResumeError } from '../../shared/workflow.mjs';
 
-export const RUNTIME_VERSION = '0.2.147';
+export const RUNTIME_VERSION = '0.2.148';
 
 // DSH's scoped tool guards only identify tools by name, not as Copilot built-ins.
 const isDshReadonlyTool = (name) => !isTurnLifecycleToolName(name) && isToolAllowedUnderLocalEditPolicy(name, 'readonly');
@@ -503,6 +504,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
     formatHubToolError,
   });
   const appliedPermissions = new Map();
+  const subagentCatalogCache = createDshSubagentCatalogCache();
   const asksLifetime = new AbortController();
   const activeAsks = new Set();
   const releaseCopilotSchemaHook = installCopilotToolSchemaSanitizer(ctx);
@@ -801,7 +803,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onSubagentEvent, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -1048,8 +1050,9 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         }) : null;
 
         let textBoundary = 0;
+        const subagentObserver = createDshSubagentObserver({ ctx, rootSessionId: effectiveSessionId, catalogCache: subagentCatalogCache, isTurnActive: () => !nativeEnded && !signal.aborted && (!trackPrompt || ownNativeTurn !== undefined), onTool, onSubagentEvent, onDeliveryLifecycle });
         const unsubStream = ctx.on('agent/assistant-stream', ({ agent: evAgent, frame } = {}) => {
-          if (resolveAgentSessionId(evAgent) !== effectiveSessionId) return;
+          if (resolveAgentSessionId(evAgent) !== effectiveSessionId) { subagentObserver.observeAssistantStream(evAgent, frame); return; }
           if (trackPrompt) {
             if (evAgent !== agent || ownNativeTurn === undefined || nativeEnded) return;
             if (frame?.type === 'start' && frame.turn === ownNativeTurn) ownAttemptId = frame.attemptId;
@@ -1076,7 +1079,9 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         });
 
         const unsubSessionEvent = ctx.on('session/event', (session, event) => {
-          if (!session || session.id !== effectiveSessionId || !event) return;
+          if (!session || !event) return;
+          subagentObserver.observeSessionEvent(session, event);
+          if (session.id !== effectiveSessionId) return;
           // Upstream DSH session/turn events may omit token usage when unavailable.
           const evUsage = extractDshUsage(event);
           if (evUsage) rt.recordUsage(evUsage);
@@ -1306,6 +1311,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           signal.removeEventListener('abort', onAbort);
           if (typeof unsubStream === 'function') unsubStream();
           if (typeof unsubSessionEvent === 'function') unsubSessionEvent();
+          subagentObserver.dispose();
           if (typeof unsubError === 'function') unsubError();
           if (typeof unsubClaim === 'function') unsubClaim();
           if (askHandle) lastAskToolDisposers = toolDisposers;
