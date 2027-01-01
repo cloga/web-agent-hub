@@ -194,7 +194,7 @@ test('music clears the card before the first packet and no old timer resets play
   const musicDir = mkdtempSync(join(tmpdir(), 'scenery-track-'));
   t.after(() => rmSync(musicDir, { recursive: true, force: true }));
   writeFileSync(join(musicDir, 'test.mp3'), 'test');
-  const player = createMusicPlayer({ musicDir, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
+  const player = createMusicPlayer({ musicDir, prefsFile: null, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
   t.after(() => player.stop());
   await h.run('带我去海边');
   assert.equal((await player.play({ track: 'test.mp3' })).ok, true);

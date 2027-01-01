@@ -196,7 +196,7 @@ test('music revokes the pending post-stream redraw before its first audio packet
   child.kill = () => { child.stdin.destroy(); child.stdout.destroy(); child.emit('close', 0); };
   h.device.audioFormat = 'opus';
   h.device.conn.sendBinary = () => h.frames.push({ type: 'audio' });
-  const player = createMusicPlayer({ musicDir, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
+  const player = createMusicPlayer({ musicDir, prefsFile: null, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
   t.after(() => player.stop());
   await h.reply('难住我了！', ['难住我了！']);
   assert.ok(hasActivePhotoPose(h.device));

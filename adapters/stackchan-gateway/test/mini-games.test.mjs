@@ -238,7 +238,7 @@ for (const legacy of [false, true]) {
     const binary = [];
     h.device.audioFormat = 'opus';
     h.device.conn.sendBinary = (packet) => binary.push(packet);
-    const player = createMusicPlayer({ musicDir, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
+    const player = createMusicPlayer({ musicDir, prefsFile: null, getTargetDevice: () => h.device, pacing: false, spawnImpl: () => child });
     t.after(() => { player.stop(); fs.rmSync(musicDir, { recursive: true, force: true }); });
     await h.run('吃辣椒');
     const snapshot = h.sent.length;

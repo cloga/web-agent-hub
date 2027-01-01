@@ -41,7 +41,7 @@ function makeFakeSpawn() {
   };
 }
 
-test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallback, and SSRF checks', async (t) => {
+test('ytdlpMedia uses strict -- separator, CJK bilisearch5 with ytsearch1 fallback, and SSRF checks', async (t) => {
   const proxy = 'socks5h://127.0.0.1:1080';
   const originalProxy = process.env.STACKCHAN_YTDLP_PROXY;
   process.env.STACKCHAN_YTDLP_PROXY = proxy;
@@ -61,7 +61,7 @@ test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallba
         cb(null, '2026.12.01\n', '');
         return;
       }
-      if (target.startsWith('bilisearch1:')) {
+      if (target.startsWith('bilisearch5:')) {
         cb(new Error('bilibili temporarily unavailable'), '', 'HTTP Error 412');
         return;
       }
@@ -77,7 +77,7 @@ test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallba
   assert.equal(flagArgs[flagArgs.length - 2], '--');
   assert.equal(flagArgs[flagArgs.length - 1], '--exec=rm');
 
-  // CJK query tries bilisearch1 first, then falls back to ytsearch1
+  // CJK query tries bilisearch5 first, then falls back to ytsearch1
   const res = await client.searchAndResolve('稻香');
   assert.equal(res.ok, true);
   assert.equal(res.track.source, 'ytdlp');
@@ -85,7 +85,7 @@ test('ytdlpMedia uses strict -- separator, CJK bilisearch1 with ytsearch1 fallba
   assert.equal(res.track.input, 'https://cdn.example.com/audio/daoxiang.m4a');
   assert.ok(res.track.urlExpiresAtMs > 1_700_000_000_000);
   const searchTargets = calls.filter((c) => !c.args.includes('--version')).map((c) => c.args[c.args.length - 1]);
-  assert.deepEqual(searchTargets, ['bilisearch1:稻香', 'ytsearch1:稻香']);
+  assert.deepEqual(searchTargets, ['bilisearch5:稻香', 'ytsearch1:稻香']);
   assert.equal(calls[1].args.includes('--proxy'), false);
   assert.match(calls[1].args[calls[1].args.indexOf('--user-agent') + 1], /^Mozilla\/5\.0/);
   assert.equal(calls[2].args.includes('--user-agent'), false);
@@ -211,6 +211,7 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
   } };
 
   const player = createMusicPlayer({
+    prefsFile: null,
     neteaseMusic: failingNetease,
     ytdlpMedia,
     devices,
@@ -225,13 +226,16 @@ test('musicPlayer automatically falls back to ytdlpMedia when Netease fails or i
   assert.equal(res1.ok, true);
   assert.equal(res1.track.source, 'ytdlp');
   assert.equal(res1.ytdlp.enabled, true);
-  assert.deepEqual(ytdlpCalls[0], { query: '晴天', opts: { source: 'auto' } });
+  assert.equal(ytdlpCalls[0].query, '晴天');
+  assert.equal(ytdlpCalls[0].opts.source, 'auto');
+  assert.ok(ytdlpCalls[0].opts.signal instanceof AbortSignal);
   player.stop();
 
   // 2. Explicit source='bilibili' bypasses Netease
   const res2 = await player.play({ query: '孤勇者', source: 'bilibili' });
   assert.equal(res2.ok, true);
-  assert.deepEqual(ytdlpCalls[1], { query: '孤勇者', opts: { source: 'bilibili' } });
+  assert.equal(ytdlpCalls[1].query, '孤勇者');
+  assert.equal(ytdlpCalls[1].opts.source, 'bilibili');
   player.stop();
 
   // 3. Explicit source='netease' does NOT fall back to ytdlpMedia

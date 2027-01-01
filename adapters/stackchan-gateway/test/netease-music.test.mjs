@@ -110,7 +110,7 @@ function makeQueuePlayer(t, { autoComplete = false } = {}) {
   let resolveOverride;
   const fakeSpawn = makeFakeSpawn();
   const player = createMusicPlayer({
-    musicDir, devices: new Map([['queue-device', makeFakeDevice('queue-device')]]),
+    musicDir, prefsFile: null, devices: new Map([['queue-device', makeFakeDevice('queue-device')]]),
     neteaseMusic: {
       isEnabled: () => true,
       searchAndResolve: async (query) => query === 'missing' ? { ok: false, error: 'no results' } : {
@@ -463,6 +463,7 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
 
     const player = createMusicPlayer({
       musicDir: tmpDir,
+      prefsFile: null,
       neteaseMusic,
       devices,
       spawnImpl,
@@ -490,6 +491,7 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
 
     // SSRF defense: private IP returned by DNS lookup must be rejected
     const ssrfPlayer = createMusicPlayer({
+      prefsFile: null,
       musicDir: tmpDir,
       neteaseMusic,
       devices,
@@ -519,6 +521,7 @@ test('musicPlayer plays Netease query, enforces SSRF check, and refreshes expire
     const vipTailClient = createNeteaseMusicClient({ apiBaseUrl: 'http://127.0.0.1:18792', authFile, fetchImpl: vipTailFetch });
     const tailPlayer = createMusicPlayer({
       musicDir: tmpDir,
+      prefsFile: null,
       neteaseMusic: vipTailClient,
       devices,
       spawnImpl: makeFakeSpawn().spawnImpl,

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { musicIntent, neteaseTrack, rankMusic, sourceFailure } from './musicSourceResolver.mjs';
 import {
   renderNeteaseLoginCss,
   renderNeteaseLoginHtml,
@@ -55,6 +56,22 @@ function formatTrackName(name, artists) {
   const cleanArtists = String(artists || '').trim();
   if (!cleanName) return cleanArtists || '未知曲目';
   return cleanArtists ? `${cleanName} - ${cleanArtists}` : cleanName;
+}
+
+function parseSongs(raw, limit = 10) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, limit).map((s) => {
+    const id = Number(s?.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const artists = formatArtists(s);
+    const title = String(s.name || '').trim();
+    return {
+      id, title, artists, name: formatTrackName(title, artists),
+      album: String(s.al?.name || s.album?.name || '').trim(),
+      durationMs: Number(s.dt || s.duration || 0) || 0,
+      fee: Number(s.fee || 0) || 0,
+    };
+  }).filter(Boolean);
 }
 
 function isTrialOnlyEntry(item) {
@@ -151,7 +168,7 @@ export function createNeteaseMusicClient({
     }
   }
 
-  async function apiRequest(endpoint, { method = 'POST', query = null, body = null } = {}) {
+  async function apiRequest(endpoint, { method = 'POST', query = null, body = null, signal } = {}) {
     if (!baseUrl) return { ok: false, error: '网易云音乐本机服务未配置（STACKCHAN_NETEASE_API_URL）' };
     if (typeof fetchImpl !== 'function') return { ok: false, error: 'fetch unavailable' };
     const url = new URL(`${baseUrl}${endpoint}`);
@@ -168,7 +185,7 @@ export function createNeteaseMusicClient({
       const init = {
         method,
         headers: { Accept: 'application/json' },
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       };
       if (method === 'POST') {
         init.headers['Content-Type'] = 'application/json';
@@ -271,45 +288,36 @@ export function createNeteaseMusicClient({
     return { ok: true, auth: getAuthStatus() };
   }
 
-  async function search(rawQuery, { limit = 5 } = {}) {
+  async function search(rawQuery, { limit = 10, signal } = {}) {
     if (!isEnabled()) return { ok: false, error: '网易云音乐本机服务未启用' };
     const keywords = String(rawQuery || '').trim();
     if (!keywords) return { ok: false, error: '搜索关键词不能为空' };
     const safeLimit = Math.max(1, Math.min(10, Math.floor(Number(limit) || 5)));
     const body = { keywords, type: 1, limit: safeLimit, ...(auth.cookie ? { cookie: auth.cookie } : {}) };
-    const res = await apiRequest('/cloudsearch', { method: 'POST', body });
+    const res = await apiRequest('/cloudsearch', { method: 'POST', body, signal });
     if (!res.ok) return { ok: false, error: res.error || '搜索歌曲失败' };
-    const rawSongs = Array.isArray(res.data?.result?.songs) ? res.data.result.songs : [];
-    const songs = rawSongs
-      .map((s) => {
-        const id = Number(s?.id || 0);
-        if (!Number.isInteger(id) || id <= 0) return null;
-        const artists = formatArtists(s);
-        const title = String(s?.name || '').trim();
-        return {
-          id,
-          title,
-          artists,
-          name: formatTrackName(title, artists),
-          album: String(s?.al?.name || s?.album?.name || '').trim(),
-          durationMs: Number(s?.dt || s?.duration || 0) || 0,
-          fee: Number(s?.fee || 0) || 0,
-        };
-      })
-      .filter(Boolean);
-    return { ok: true, query: keywords, songs };
+    return { ok: true, query: keywords, songs: parseSongs(res.data?.result?.songs, safeLimit) };
   }
 
-  async function resolveSongUrl(rawSongId, { level = 'standard' } = {}) {
+  async function getSimilarSongs(songId, { signal } = {}) {
+    const id = Number(songId);
+    if (!Number.isSafeInteger(id) || id <= 0) return { ok: false, error: '无效的歌曲 ID' };
+    const body = { id, ...(auth.cookie ? { cookie: auth.cookie } : {}) };
+    const res = await apiRequest('/simi/song', { body, signal });
+    return res.ok ? { ok: true, songs: parseSongs(res.data?.songs) } : { ok: false, error: '获取相似歌曲失败' };
+  }
+
+  async function resolveSongUrl(rawSongId, { level = 'standard', signal } = {}) {
     if (!isEnabled()) return { ok: false, code: 'DISABLED', error: '网易云音乐本机服务未启用' };
     const songId = Number(rawSongId);
     if (!Number.isInteger(songId) || songId <= 0) return { ok: false, code: 'INVALID_ID', error: '无效的歌曲 ID' };
     const song = { id: songId, ...(auth.cookie ? { cookie: auth.cookie } : {}) };
-    let res = await apiRequest('/song/url/v1', { body: { ...song, level } });
+    let res = await apiRequest('/song/url/v1', { body: { ...song, level }, signal });
+    if (signal?.aborted) return { ok: false, error: '已取消' };
     const primaryFailure = songUrlUpstreamFailure(res);
     if (primaryFailure) {
       const br = CLASSIC_SONG_BITRATES.get(level) ?? 320000;
-      res = await apiRequest('/song/url', { body: { ...song, br } });
+      res = await apiRequest('/song/url', { body: { ...song, br }, signal });
       const fallbackFailure = songUrlUpstreamFailure(res);
       if (fallbackFailure) {
         const keyHint = primaryFailure.includes('Not Found') ? '与 xeapi 密钥' : '';
@@ -346,47 +354,40 @@ export function createNeteaseMusicClient({
     };
   }
 
-  async function searchAndResolve(rawQuery, { limit = 5, level = 'standard' } = {}) {
-    const found = await search(rawQuery, { limit });
+  async function searchAndResolve(rawQuery, { limit = 10, level = 'standard', signal } = {}) {
+    const found = await search(rawQuery, { limit, signal });
     if (!found.ok) return found;
     if (found.songs.length === 0) return { ok: false, error: `没有找到与「${found.query}」相关的歌曲` };
+    const intent = musicIntent(found.query, found.songs);
+    const candidates = rankMusic(found.songs, intent);
+    const original = candidates.find((s) => s.isOriginal === true);
+    const seed = original || (intent.artists ? intent : candidates[0]);
+    const sourceFailures = [];
     let vipBlocked = 0;
     let lastErr = '';
-    for (let i = 0; i < found.songs.length; i += 1) {
-      const song = found.songs[i];
-      const resolved = await resolveSongUrl(song.id, { level });
+    for (const [i, song] of candidates.entries()) {
+      if (signal?.aborted) return { ok: false, error: '已取消' };
+      const resolved = await resolveSongUrl(song.id, { level, signal });
       if (resolved.ok) {
         return {
-          ok: true,
-          track: {
-            kind: 'url',
-            source: 'netease',
-            songId: song.id,
-            title: song.title,
-            artists: song.artists,
-            album: song.album || '',
-            durationMs: song.durationMs || 0,
-            name: song.name,
-            input: resolved.url,
-            urlExpiresAtMs: resolved.expiresAtMs,
-          },
-          candidates: found.songs,
-          candidateIndex: i,
+          ok: true, track: neteaseTrack(song, resolved), candidates, candidateIndex: i, seed, sourceFailures,
         };
       }
+      sourceFailures.push(sourceFailure('netease', resolved));
+      if (resolved.code === 'UPSTREAM_ERROR') return { ...resolved, seed, sourceFailures };
       if (resolved.code === 'VIP_TRIAL_ONLY') vipBlocked += 1;
       lastErr = resolved.error || lastErr;
     }
     if (vipBlocked > 0) {
       return {
-        ok: false,
+        ok: false, seed, sourceFailures,
         code: 'VIP_TRIAL_ONLY',
         error: auth.cookie
           ? `「${found.query}」匹配曲目均为会员专享或仅支持试听，已跳过`
           : `「${found.query}」需要网易云会员或登录账号，请先扫码登录`,
       };
     }
-    return { ok: false, code: 'UNAVAILABLE', error: lastErr || `「${found.query}」暂无可播放音源` };
+    return { ok: false, code: 'UNAVAILABLE', seed, sourceFailures, error: lastErr || `「${found.query}」暂无可播放音源` };
   }
 
   async function handleHttpRequest(req, res, pathname, reqUrl, {
@@ -477,6 +478,7 @@ export function createNeteaseMusicClient({
     checkQrLogin,
     logout,
     search,
+    getSimilarSongs,
     resolveSongUrl,
     searchAndResolve,
     handleHttpRequest,
