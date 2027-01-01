@@ -195,7 +195,7 @@ export function buildAsrHealthSnapshot(status, gateway) {
 }
 
 const ASYNC_COMMANDS = new Set([
-  'capture_photo', 'tv_capture_screen', 'device_show_image', 'speak', 'phone_snapshot', 'phone_screenshot', 'phone_action',
+  'capture_photo', 'tv_capture_screen', 'device_show_image', 'screen_push', 'speak', 'phone_snapshot', 'phone_screenshot', 'phone_action',
 ]);
 
 function capturePhotoCoalesceKey(payload) {
@@ -282,6 +282,7 @@ export function createHubDeviceSync({
     if (!commandId) return;
     const fields = projectConnectorCommandResult(action, result);
     if (action.startsWith('phone_')) result = { ok: fields.ok === true };
+    if (action === 'screen_push') result = fields;
     if (action === 'device_show_image') result = { ok: fields.displayed === true || fields.cleared === true };
     pendingCommandResults.push({
       commandId,

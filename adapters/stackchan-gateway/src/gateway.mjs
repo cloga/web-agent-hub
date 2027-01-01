@@ -10,6 +10,7 @@ import { createSpeechProvider } from './speech.mjs';
 import { createHubClient } from './hubClient.mjs';
 import { createAndroidPhoneConnector } from './androidPhoneConnector.mjs';
 import { createScreenImage } from './screenImage.mjs';
+import { createScreenTargets } from './screenTargets.mjs';
 import { normalizeSpeakerVolume } from './speakerVolume.mjs';
 import { createStageHub } from './stageHub.mjs';
 import { recordGatewayE2eTurn } from './e2eTelemetry.mjs';
@@ -428,8 +429,12 @@ export function createStackChanGateway(options = {}) {
     return screenImage.showImage(payload);
   }
 
+  const screens = createScreenTargets({
+    screenImage, showImage, stage: stageFacade, homeAssistant, lanUrl, externalPort, forwardDeviceControl,
+    fetchAttachment: hubClient.fetchScreenAttachment, logger,
+  });
   const handleHttpRequest = createGatewayHttpHandler({
-    screenImage,
+    screenImage, screens,
     getStatus, getPipelineMode, setPipelineMode, setDevicePipelineMode, pipelineModes: PIPELINE_MODES,
     isDraining: () => draining, forwardDeviceControl,
     sessionRouter, werewolf, bindWerewolf, unbindWerewolf, homework, musicOutput, neteaseMusic, homeAssistant, weatherGet: weatherLocation.weatherGet, tvVideoRouter, stage: stageFacade, speak, setSpeechProvider,
@@ -473,7 +478,7 @@ export function createStackChanGateway(options = {}) {
   const getActivityState = () => computeGatewayActivity({
     devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
     homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
-    gameCompanionActive: gameCompanion.isActive(),
+    gameCompanionActive: gameCompanion.isActive(), screenActive: screens.isActive(),
   });
   const closeGateway = (reason) => new Promise((resolve) => {
     const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
@@ -487,7 +492,7 @@ export function createStackChanGateway(options = {}) {
     wss.close({ reason: closeReason });
     pendingTurnRecovery.close();
     backgroundTurnWatcher.stop();
-    devices.clear(); screenImage.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
+    devices.clear(); screenImage.close(); screens.close(); hardwareCtrl.stopAllPulses(); unbindWerewolf(); stage.close?.(); hubClient?.close?.();
     if (!httpServer.listening) return resolve();
     httpServer.close(() => resolve()); httpServer.closeIdleConnections?.(); httpServer.closeAllConnections?.();
   });
@@ -547,7 +552,7 @@ export function createStackChanGateway(options = {}) {
     musicControl, getMusicStatus: musicOutput.getStatus, stageShow, stageControl, getStageState: stage.getState,
     smartHomeStatus: homeAssistant.getStatus, smartHomeList: homeAssistant.listDevices, smartHomeControl: homeAssistant.controlDevice,
     weatherGet: weatherLocation.weatherGet,
-    showImage,
+    showImage, screenPush: screens.push, screenCapabilities: screens.capabilities,
     tvPlayVideo: tvVideoRouter.playVideo,
     tvCaptureScreen: tvScreenRemote.captureScreen,
     tvRemoteControl: tvScreenRemote.remoteControl,

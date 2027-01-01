@@ -234,7 +234,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const ok = inner.ok !== false && entry.ok !== false;
     const error = cleanText(inner.error || entry.error || '', 240);
     const action = cleanText(entry.action || entry.type || '', 40);
-    if (action === 'device_show_image' || PHONE_COMMANDS.includes(action)) {
+    if (action === 'device_show_image' || action === 'screen_push' || PHONE_COMMANDS.includes(action)) {
       const fields = sanitizeConnectorResultFields(action, entry.ok === false ? { ...inner, ok: false } : inner);
       if (action === 'phone_screenshot' && fields.ok) {
         const [image] = sanitizeCommandResultAttachments(inner.attachments);

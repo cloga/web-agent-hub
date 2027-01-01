@@ -468,9 +468,9 @@ export function createGatewayDeviceSession({
     releaseDialogFocus(device, 'disconnect');
   }
 
-  const stageShow = (opts) => {
+  const stageShow = (opts, temporary) => {
     clearStaleWerewolfUi();
-    const res = stage.show(opts);
+    const res = stage.show(opts, temporary);
     if (res?.ok && opts?.kind === 'camera') cameraStream.setDesiredStreaming(true, { reason: 'stage_show' });
     else if (res?.ok && opts?.kind !== 'camera' && cameraStream.getState().streaming) cameraStream.setDesiredStreaming(false, { reason: 'stage_switch' });
     return res;

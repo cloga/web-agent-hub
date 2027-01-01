@@ -1,6 +1,7 @@
 'use strict';
 const { screenPayload, screenResult } = require('./deviceScreenImage');
 const { PHONE_COMMANDS, phonePayload, phoneDiagnostics, phoneResult } = require('./devicePhoneSanitizer');
+const { screenPushPayload, screenPushResult } = require('./deviceScreenPush');
 
 const CONNECTOR_COMMAND_ACTIONS = new Set([
   ...PHONE_COMMANDS,
@@ -8,6 +9,7 @@ const CONNECTOR_COMMAND_ACTIONS = new Set([
   'smart_home_list',
   'weather_get',
   'device_show_image',
+  'screen_push',
   'smart_home_control',
   'music_control',
   'netease_status',
@@ -221,6 +223,7 @@ function sanitizeConnectorCommandPayload(action, out, rawPayload) {
   if (PHONE_COMMANDS.includes(action)) return phonePayload(action, rawPayload);
   const src = isPlainObject(rawPayload) ? rawPayload : {};
   if (action === 'device_show_image') return screenPayload(src);
+  if (action === 'screen_push') return screenPushPayload(src);
   if (action === 'weather_get') {
     if (Object.keys(src).some((key) => !['city', 'days', 'relayId'].includes(key))) {
       return { ok: false, error: 'weather_get only accepts city, days and relayId.' };
@@ -534,6 +537,7 @@ function sanitizeConnectorResultFields(action, inner) {
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !isPlainObject(inner)) return {};
   if (PHONE_COMMANDS.includes(action)) return phoneResult(action, inner);
   if (action === 'device_show_image') return screenResult(inner);
+  if (action === 'screen_push') return screenPushResult(inner);
   let out = {};
   if (action === 'smart_home_status') {
     out = sanitizeSmartHomeDiagnostics(inner) || {};

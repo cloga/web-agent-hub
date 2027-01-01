@@ -272,6 +272,14 @@ test('rolling image preview uses the preserved WebSocket and its one-use LAN fra
     assert.equal(bytes.toString('ascii', 0, 4), 'SCIM');
     assert.equal(bytes.readUInt16LE(12 + (120 * 320 + 160) * 2), 0xf800);
   }
+  const push = (payload) => executeConnectorCommand('screen_push', {
+    target: 'stackchan', deviceId: edge.getStats().devices.find((d) => d.status === 'preserved').deviceId, ...payload,
+  }, green);
+  assert.equal((await push({ kind: 'image', ...body })).displayed, true);
+  assert.equal((await push({ kind: 'card', title: 'Status', bullets: ['Ready'] })).displayed, true);
+  assert.equal((await push({ clear: true })).cleared, true);
+  assert.deepEqual(frames.slice(-8).map((f) => f.status), [404, 404, 200, 404, 404, 404, 200, 404]);
+  assert.equal(frames.at(-2).bytes.toString('ascii', 0, 4), 'SCIM');
 });
 
 test('SCIM header, RGB565 native byte order, transparency and exact length', () => {
@@ -301,6 +309,7 @@ test('early stdin EPIPE still requires a clean ffmpeg exit and exact first frame
     return { stdin };
   };
   assert.equal((await convertImage(png, run('EPIPE', null))).length, 153612);
+  assert.equal((await convertImage(png, run('EOF', null))).length, 153612);
   for (const runner of [run('EPIPE', new Error('decode failed')), run('EPIPE', null, 1), run('EIO', null)]) {
     await assert.rejects(convertImage(png, runner), /TRANSCODE_FAILED/);
   }

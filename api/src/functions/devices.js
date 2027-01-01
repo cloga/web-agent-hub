@@ -31,7 +31,7 @@ const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   ...PHONE_COMMANDS,
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
-  'weather_get', 'device_show_image',
+  'weather_get', 'device_show_image', 'screen_push',
   'music_assistant_status', 'music_assistant_players', 'music_assistant_play', 'music_assistant_control',
   'tv_play_video',
   'tv_capture_screen', 'tv_remote_control',
@@ -254,7 +254,7 @@ async function handlePostDeviceCommand(request) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden: kid role cannot control restricted smart-home domains.' } };
   }
 
-  if (body.action === 'device_show_image' && (effectivePayload?.sessionId !== undefined
+  if (['device_show_image', 'screen_push'].includes(body.action) && (effectivePayload?.sessionId !== undefined
     || (typeof effectivePayload?.url === 'string' && effectivePayload.url.startsWith('/api/attachments/')))) {
     const sid = viaHost ? caller.sessionId : sanitizeSafeId(body.sessionId);
     if (effectivePayload.sessionId !== undefined && effectivePayload.sessionId !== sid) {

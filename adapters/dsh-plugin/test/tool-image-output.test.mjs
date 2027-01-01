@@ -48,12 +48,12 @@ async function fixture(t, { modalities = ['text', 'image'], saveError, resolveEr
     setPaths(value) { outputPaths = value; } };
 }
 
-test('safe_readonly StackChan voice turns can register and execute device_show_image in the DSH registry', async (t) => {
-  const name = 'device_show_image';
+for (const name of ['device_show_image', 'screen_push']) test(`safe_readonly DSH voice turns can register and execute ${name}`, async (t) => {
   const bridge = { async _hubApiRequest(method, path) {
     if (path.startsWith('/api/devices?')) return { ok: true, data: { ok: true, devices: [{ deviceId: 'sc', supportedCommands: [name] }] } };
     if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd' } } };
-    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 15 } } };
+    return { ok: true, data: { ok: true, status: 'completed', result: { ok: true, displayed: true, durationSec: 15,
+      ...(name === 'screen_push' ? { target: 'stackchan', route: 'rgb565', cleared: false, code: 'OK' } : {}) } } };
   } };
   const agent = {};
   const registry = createHubToolRegistry({ ctx: {}, activeByDshSession: new Map([['voice', { agent, executionMode: 'readonly' }]]),
@@ -62,7 +62,8 @@ test('safe_readonly StackChan voice turns can register and execute device_show_i
   let tool;
   registry.register({ register(spec) { if (spec.name === name) tool = spec; return () => {}; } },
     'voice', buildDeviceSensoryTools(bridge, { sessionId: 'current' }), false);
-  const result = JSON.parse(await tool.execute({ url: 'https://img.example/p.png' }, { agent }));
+  const result = JSON.parse(await tool.execute({ url: 'https://img.example/p.png',
+    ...(name === 'screen_push' ? { target: 'stackchan', kind: 'image' } : {}) }, { agent }));
   assert.equal(result.displayed, true);
   assert.match(result.hint, /原图/);
 });

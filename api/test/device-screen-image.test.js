@@ -25,10 +25,11 @@ test('screen image payload accepts only a bounded URL/duration or a boolean clea
   }
 });
 
-async function fixture(t) {
+async function fixture(t, action = 'device_show_image', environment = {}) {
   const store = new MemoryStore();
   resetStoreForTest(store);
   const env = {
+    ...environment,
     HUB_HOST_TOKENS_JSON: JSON.stringify({ compute: 'test-compute', robot: 'test-robot', other: 'test-other' }),
     HUB_MEMBERS_JSON: JSON.stringify([{ memberId: 'me', displayName: 'Me', role: 'owner', allowedHosts: ['*'], passcode: '1111' }]),
   };
@@ -56,6 +57,77 @@ async function fixture(t) {
   const download = (host, sid, attachmentId = saved.attachmentId) => handleDownloadAttachment({ params: { memberId: 'me', attachmentId }, headers: headers(host, sid) });
   return { store, saved, path, headers, send, download, deviceId, heartbeat };
 }
+
+test('both adapters receive screen_push capability for interactive readonly Chief turns', async (t) => {
+  const { handleSubmitTurn } = require('../src/functions/sessions');
+  const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
+  const { store } = await fixture(t, 'screen_push', {
+    HUB_SESSION_SECRET: require('node:crypto').randomUUID(), WEB_PUBSUB_CONNECTION_STRING: '',
+  });
+  const cookie = buildSessionCookie(signSessionToken('me'), { secure: false }).split(';')[0];
+  for (const adapterType of ['dsh', 'copilot-cli']) {
+    const hostId = adapterType;
+    const sessionId = `chief-${adapterType}`;
+    await store.saveAgentNode({ agentId: hostId, adapterType, allowedMembers: ['me'] });
+    await store.upsertHost({ hostId, adapterType });
+    await store.createSession({ sessionId, hostId, memberId: 'me', isSuperMaster: true, sessionRole: 'super_master' });
+    const response = await handleSubmitTurn({ method: 'POST', params: { sessionId }, headers: { cookie },
+      json: async () => ({ prompt: 'Preview', executionMode: 'readonly' }) });
+    assert.equal(response.status, 202);
+    const { payload } = (await store.listPendingTurns(hostId)).find((p) => p.turnId === response.jsonBody.turnId).envelope;
+    assert.equal(payload.executionMode, 'readonly');
+    assert.equal(payload.member.screenPushEnabled, true);
+  }
+});
+
+test('screen_push accepts exactly one bounded target and input, with target-specific duration and selectors', () => {
+  const check = (payload) => sanitizeCommandPayload('screen_push', payload);
+  const tv = { target: 'tv', kind: 'image', url };
+  assert.deepEqual(check(tv).payload, { ...tv, durationSec: 60 });
+  assert.equal(check({ ...tv, target: 'stackchan' }).payload.durationSec, 15);
+  assert.equal(check({ target: 'stage', kind: 'card', title: 'Summary', bullets: ['Ready'], theme: 'light' }).ok, true);
+  assert.equal(check({ target: 'tv', clear: true }).ok, true);
+  assert.equal(check({ target: 'tv', kind: 'clear' }).ok, true);
+  for (const bad of [{ url }, { ...tv, target: ['tv'] }, { ...tv, title: 'Extra' }, { ...tv, sessionId: 'other' },
+    { ...tv, kind: 'clear' }, { ...tv, clear: true }, { ...tv, __drainForwarded: true },
+    { ...tv, playerEntityId: 'all' }, { ...tv, target: 'stage', playerEntityId: `media_player.${'a'.repeat(8)}` },
+    { ...tv, target: 'stackchan', durationSec: 121 }, { ...tv, url: 'file:///image' },
+    { ...tv, url: 'http://[::1]/image' }, { ...tv, url: `http://${[10, 0, 0, 1].join('.')}/image` },
+    ...[4, 601, 6.5, '60', null].map((durationSec) => ({ ...tv, durationSec })),
+    ...[{}, { title: ' ' }, { title: 'a'.repeat(121) }, { markdown: 'a'.repeat(4097) }, { body: 'a', markdown: 'b' },
+      { title: 'Status', theme: 'bad' }, { bullets: [false] }, { bullets: Array(13).fill('a') },
+      { title: 'Status', footer: '\0' }].map((fields) => ({ kind: 'card', target: 'stage', ...fields }))]) {
+    assert.equal(check(bad).ok, false);
+  }
+});
+
+test('screen_push grants only the session attachment and rejects mismatched or unconfirmed receipts', async (t) => {
+  const action = 'screen_push';
+  const { store, saved, path, headers, send, download, deviceId, heartbeat } = await fixture(t, action);
+  await store.appendMessage('a', { role: 'user', attachments: [{ ...saved, url: path }] });
+  const payload = { target: 'stage', kind: 'image', url: path };
+  assert.equal((await send('b', payload)).status, 403);
+  assert.equal((await send('a', { ...payload, sessionId: 'b' })).status, 403);
+  const accepted = await send('a', payload);
+  assert.equal(accepted.status, 202);
+  const { commandId } = accepted.jsonBody.command;
+  assert.equal((await heartbeat()).commands[0].payload.sessionId, 'a');
+  assert.equal((await download('robot', 'b')).status, 403);
+  assert.equal((await download('robot', 'a')).headers['X-Hub-Screen-Session'], 'a');
+  const read = async (fields) => {
+    await heartbeat([{ commandId, action, url, error: url, attachments: [saved], sessionId: 'a', ...fields }]);
+    const res = await handleGetDeviceCommandResult({ headers: headers('compute', 'a'), params: { deviceId, commandId }, query: { sessionId: 'a' } });
+    assert.doesNotMatch(JSON.stringify(res.jsonBody.result), /https:|attachments|sessionId/);
+    return res.jsonBody.result;
+  };
+  const valid = { ok: true, code: 'OK', target: 'stage', route: 'stage', durationSec: 60, displayed: true, cleared: false };
+  assert.equal((await read(valid)).displayed, true);
+  for (const patch of [{ route: 'dlna' }, { cleared: true }, { durationSec: 601 }, { ok: false, code: 'IMAGE_ATTACHMENT_DENIED' }]) {
+    const result = await read({ ...valid, ...patch });
+    assert.equal(result.ok, false);
+    assert.equal(result.displayed, false);
+  }
+});
 
 test('local control may fetch a session image via an authorized binding, not via heartbeat or another member', async (t) => {
   const { store, saved, path, deviceId, download } = await fixture(t);

@@ -227,6 +227,20 @@ The `/stage` top bar uses the same RSSI scale and distinguishes gateway reconnec
 
 Hub `device_show_image` waits for firmware confirmation. Keep the original Markdown image/link in the web reply; the preview is temporary. Requires a direct LAN gateway, ffmpeg and firmware with `self.screen.show_image` (built with the HUD patch). For devices connecting via mDNS behind the supervisor, configure the gateway LAN URL with its private IPv4 address and external port.
 
+**Unified previews (`screen_push`).** DSH and Copilot can request `{"target":"stage","kind":"card","title":"Status","bullets":["Ready"]}`. Always choose one target explicitly; never redirect a failed request to `tv`. Use `kind: "image"` with `url` (public image or current-session attachment), `kind: "card"` with title, subtitle, `markdown` or `body`, bullets, footer and optional `light`/`dark` theme, or `kind: "clear"` / `clear: true`. `deviceId` selects the gateway. Only TV accepts `playerEntityId`.
+
+Both adapters expose the tool on direct sensory turns (including readonly). For Super Master, the Hub sets `member.screenPushEnabled` on interactive turns only. Background and legacy Chief envelopes retain the previous tool list. Dispatch also requires the gateway to advertise `screen_push`.
+
+| Target | Duration (seconds) | Delivery evidence |
+| --- | --- | --- |
+| `stackchan` | 3–120, default 15 | Firmware acknowledges the same single-use RGB565 frame or clear as `device_show_image`. |
+| `tv` | 5–600, default 60 | Home Assistant accepts JPEG playback on a discovered DLNA renderer, without ADB. Configure a direct HTTP gateway LAN URL with a numeric private IPv4 host and external port. LAN-only HEAD/GET expires after at most 60 seconds. Clear revokes the frame and requests media stop. |
+| `stage` | 5–600, default 60 | A connected Stage client receives a state broadcast. Images use authenticated temporary media, not the source URL. Cards use the existing Markdown view and its theme. |
+
+TV and Stage receipts do not verify physical display. Rendering uses local ffmpeg with `drawtext`; install a supported system font (Noto Sans CJK, WenQuanYi Zen Hei, Microsoft YaHei, SimHei or PingFang for CJK). No font download or cloud rendering. See [delivery constraints](../../docs/research/2027-01-screen-push.md).
+
+**Live acceptance (`canary_observation`):** Within 24 hours of authorized API, adapter and gateway rollout, correlate deployed revisions and readonly receipts from both adapters with the paired test screens. Verify a public image, a session image, a card, replacement, timed clearing and explicit clearing on each; observe actual pixels, no cross-target fallback, and successful LAN fetch during a rolling handover. Do not count an unobserved case as a pass.
+
 Public JPEG/PNG/WebP/GIF inputs are limited to 8 MiB, 10 seconds and three revalidated redirects. Animated images display their first frame. Local control and stdio can read attachments only from the active Hub-authorized session. Each single-use device-bound download contains a 12-byte `SCIM` header (little-endian uint16 version 1, width 320, height 240, flags 0) and exactly 153600 bytes of little-endian RGB565 pixels.
 
 During a rolling update, the gateway holding the device WebSocket handles the image command and serves the one-use frame. Only internal forwarding retains the Hub-authorized attachment session. The edge proxy routes frame reads by device peer; an older supervisor must load the updated proxy on its next normal restart, not just update its child bundle.

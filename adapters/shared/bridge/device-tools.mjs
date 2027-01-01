@@ -3,6 +3,7 @@ import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
 import { buildPhoneTools } from './phone-tools.mjs';
+import { buildScreenPushTools } from './device-screen-push.mjs';
 
 const TV_REMOTE_ACTIONS = Object.freeze([
   'home', 'back', 'menu', 'settings', 'up', 'down', 'left', 'right', 'ok', 'volume_up', 'volume_down',
@@ -11,7 +12,7 @@ const TV_REMOTE_ACTIONS = Object.freeze([
 const REPEATABLE_TV_ACTIONS = new Set(['up', 'down', 'left', 'right', 'volume_up', 'volume_down']);
 
 export const GLOBAL_CONNECTOR_TOOL_NAMES = Object.freeze([
-  'device_show_image',
+  'device_show_image', 'screen_push',
   'smart_home_list',
   'weather_get',
   'cloud_cost_get',
@@ -471,7 +472,7 @@ async function sendConnectorCommand(bridge, lookup, {
     return { ok: false, code: 'DEVICE_NOT_ACCESSIBLE', deviceId: resolved.deviceId, error: '目标设备不存在或当前会话无权访问。' };
   }
   const supported = target.supportedCommands;
-  if ((action === 'device_show_image' || action.startsWith('phone_') || (Array.isArray(supported) && supported.length > 0))
+  if ((['device_show_image', 'screen_push'].includes(action) || action.startsWith('phone_') || (Array.isArray(supported) && supported.length > 0))
     && !(Array.isArray(supported) && supported.includes(action))) {
     const gatewayVersion = target.connectorGatewayVersion || target.version;
     return {
@@ -554,6 +555,7 @@ export function buildGlobalConnectorTools(bridge, {
   return [
     buildCloudCostTool(bridge, { sessionId: sid, onTool }),
     buildScreenImageTool((deviceId, payload) => runConnector('device_show_image', deviceId, payload, '等待设备显示图片回执超时。')),
+    ...buildScreenPushTools(bridge, { sessionId: sid, turnId, member, dispatch: runConnector }),
     ...buildPhoneTools(bridge, { sessionId: sid, turnId, memberId, member, executionMode, phaseProfile,
       workspaceDir, signal, onToolAttachments, dispatch: runConnector }),
     {

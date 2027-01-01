@@ -589,9 +589,7 @@ export function createGatewayHttpHandler({
   unbindWerewolf,
   homework = null,
   musicOutput = null, neteaseMusic = null, homeAssistant = null, weatherGet = null, tvVideoRouter = null,
-  stage,
-  speak,
-  setSpeechProvider,
+  stage, speak, setSpeechProvider,
   capturePhoto,
   emoteMove,
   moveHead, setLed, setVolume, controlDeviceReboot,
@@ -605,9 +603,8 @@ export function createGatewayHttpHandler({
   isDraining = () => false,
   forwardDeviceControl = null,
   onVisionUpload,
-  checkStageAuth,
-  checkControlAuth,
-  screenImage,
+  checkStageAuth, checkControlAuth,
+  screenImage, screens,
   stageAuthOpts = null,
   otaConfig,
 }) {
@@ -620,6 +617,7 @@ export function createGatewayHttpHandler({
     }
     const { pathname } = reqUrl;
     if (screenImage && pathname.startsWith('/screen-image/')) return screenImage.serve(req, res);
+    if (screens && pathname.startsWith('/tv-screen-image/')) return screens.serve(req, res);
     const method = String(req.method || 'GET').toUpperCase();
     if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) {
       if (isPublicOrProxiedRequest(req)) {
@@ -769,7 +767,8 @@ export function createGatewayHttpHandler({
             ...(drainForwarded && { '/control/volume': () => setVolume(body.volume, body) }),
             '/control/speech': () => setSpeechProvider(body.provider || '', { ...(body.voice !== undefined ? { voice: body.voice } : {}), ...(body.asrProvider ? { asrProvider: body.asrProvider } : {}), ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}), ...(body.speed !== undefined ? { speed: body.speed } : {}), ...(body.pitch !== undefined ? { pitch: body.pitch } : {}) }),
             '/control/photo': () => capturePhoto(body),
-            '/control/show-image': () => screenImage.showImage({ ...body, sessionId: (drainForwarded ? body.sessionId : null) ?? sessionRouter.getActiveSession()?.sessionId }),
+            '/control/show-image': () => drainForwarded && body.target === 'stackchan' && body.kind === 'card'
+              ? screens.push(body, true) : screenImage.showImage({ ...body, sessionId: (drainForwarded ? body.sessionId : null) ?? sessionRouter.getActiveSession()?.sessionId }),
             '/control/emote': () => emoteMove(body),
             '/control/voiceprints': () => handleControlVoiceprints(speakerProfiles, body),
             '/control/werewolf/bind': () => (bindWerewolf || werewolf.bindGame)(body.gameId, {

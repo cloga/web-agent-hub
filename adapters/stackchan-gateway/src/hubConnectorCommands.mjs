@@ -1,5 +1,6 @@
 import { MAX_HA_ENTITY_ID_LEN } from './homeAssistant.mjs';
 import { phoneDiagnostics, projectPhoneResult } from './androidPhoneConnector.mjs';
+import { screenReceipt } from './screenTargets.mjs';
 
 const connectorHandlers = new Map([
   ['phone_status', { method: 'phoneStatus', withPayload: true }],
@@ -10,6 +11,7 @@ const connectorHandlers = new Map([
   ['smart_home_list', { method: 'smartHomeList', withPayload: true }],
   ['weather_get', { method: 'weatherGet', withPayload: true }],
   ['device_show_image', { method: 'showImage', withPayload: true }],
+  ['screen_push', { method: 'screenPush', withPayload: true }],
   ['smart_home_control', { method: 'smartHomeControl', withPayload: true }],
   ['music_control', { method: 'musicControl', withPayload: true }],
   ['netease_status', { method: 'neteaseStatus' }],
@@ -150,6 +152,7 @@ export async function executeConnectorCommand(type, payload, gateway) {
 
 export function projectConnectorCommandResult(action, result) {
   if (CONNECTOR_COMMAND_ACTIONS.has(action) && action.startsWith('phone_')) return projectPhoneResult(action, result);
+  if (action === 'screen_push') return screenReceipt(result?.target, result);
   if (!CONNECTOR_COMMAND_ACTIONS.has(action) || !result || typeof result !== 'object') return {};
   if (action === 'device_show_image') {
     if (result.ok !== true) return { code: /^(IMAGE_[A-Z_]{1,48}|FIRMWARE_SCREEN_IMAGE_UNSUPPORTED)$/.test(result.code) ? result.code : 'IMAGE_DEVICE_FAILED' };

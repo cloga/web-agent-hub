@@ -17,6 +17,7 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
     smart_home_list: 'smartHomeList',
     weather_get: 'weatherGet',
     device_show_image: 'showImage',
+    screen_push: 'screenPush',
     smart_home_control: 'smartHomeControl',
     music_control: 'musicControl',
     netease_status: 'neteaseStatus',
@@ -50,6 +51,8 @@ test('createStackChanGateway exposes all global connector methods and bundle inc
   assert.equal(typeof gw.smartHomeList, 'function');
   assert.equal(typeof gw.weatherGet, 'function');
   assert.equal(typeof gw.showImage, 'function');
+  assert.equal(typeof gw.screenPush, 'function');
+  for (const module of ['screenTargets', 'screenRenderer', 'tvScreenCast']) assert.ok(GATEWAY_BUNDLE_FILES.includes(`src/${module}.mjs`));
   assert.ok(GATEWAY_BUNDLE_FILES.includes('src/screenImage.mjs'));
   assert.equal(typeof gw.smartHomeControl, 'function');
   assert.equal(typeof gw.musicControl, 'function');
@@ -116,24 +119,25 @@ test('TV wakeup RPC projects only allowed wake methods and retains offline/capab
   }
 });
 
-test('device_show_image runs outside the heartbeat and reports only the confirmed result', async (t) => {
+for (const action of ['device_show_image', 'screen_push']) test(`${action} runs outside the heartbeat and reports only the confirmed result`, async (t) => {
   const { promise, resolve } = Promise.withResolvers();
   const confirmed = Promise.withResolvers();
   const sync = createHubDeviceSync({
     hubUrl: 'https://hub.example.test', hostToken: 'fixture-only', deviceId: 'gateway',
-    gateway: { getStatus: () => ({ connectedDevices: [] }), showImage: () => confirmed.promise },
+    gateway: { getStatus: () => ({ connectedDevices: [] }), showImage: () => confirmed.promise, screenPush: () => confirmed.promise },
     async fetchImpl(_url, init) {
       const body = JSON.parse(init.body);
       if (body.commandResults?.length) {
         resolve(body.commandResults[0]);
         return Response.json({ ok: true });
       }
-      return Response.json({ ok: true, commands: [{ commandId: 'cmd', action: 'device_show_image', payload: { clear: true } }] });
+      const payload = action === 'screen_push' ? { target: 'stackchan', clear: true } : { clear: true };
+      return Response.json({ ok: true, commands: [{ commandId: 'cmd', action, payload }] });
     },
   });
   t.after(() => sync.stop());
   await sync.beat();
-  confirmed.resolve({ ok: false, code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'DROP', url: 'DROP', sessionId: 'DROP' });
+  confirmed.resolve({ ok: false, target: 'stackchan', code: 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED', error: 'DROP', url: 'DROP', sessionId: 'DROP' });
   const result = await promise;
   assert.equal(result.ok, false);
   assert.equal(result.code, 'FIRMWARE_SCREEN_IMAGE_UNSUPPORTED');
