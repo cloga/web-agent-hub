@@ -2,7 +2,10 @@ import test from 'node:test';
 import { createHubToolRegistry } from '../src/hubToolRegistry.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
-import { checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
+import { buildDshPluginBundle } from '../scripts/build-release.mjs';
+import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
+
+test('DSH release ships the shared device modules', () => checkDeviceBundle(repoRoot => buildDshPluginBundle({ repoRoot })));
 
 for (const executionMode of ['readonly', 'hitl']) {
   test(`DSH registers the shared device contract in ${executionMode}`, async t => {

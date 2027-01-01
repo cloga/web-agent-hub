@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
+import { gunzipSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { readBundleSource } from '../releaseBundle.mjs';
 import { buildOrdinaryDirectChatTools } from '../bridge/chief-handoff.mjs';
 
 const names = ['device_command', 'list_devices'];
+
+export function checkDeviceBundle(build) {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const { files } = JSON.parse(gunzipSync(build(root).bytes));
+  for (const path of ['adapters/shared/bridge/device-command.mjs', 'adapters/shared/bridge/device-tools.mjs']) {
+    assert.equal(files[path], readBundleSource(root, path));
+  }
+  assert.equal('adapters/shared/bridge/rover-tools.mjs' in files, false);
+}
 
 export function deviceFixture(overrides = {}) {
   const context = {

@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { gunzipSync } from 'node:zlib';
-import { fileURLToPath } from 'node:url';
 import { buildCopilotWorkerBundle } from '../src/releaseBundle.mjs';
-import { buildDshPluginBundle } from '../../dsh-plugin/scripts/build-release.mjs';
 import { createCopilotRunner } from '../src/runner.mjs';
 import { buildGlobalConnectorTools } from '../../shared/bridge/device-tools.mjs';
 import { createReadonlyToolExecutor, isIndependentRead } from '../../shared/readonlyToolExecutor.mjs';
-import { checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
+import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
 
 for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' }]) {
   test(`Copilot registers the shared device contract in ${options.executionMode}`, async t => {
@@ -190,14 +187,4 @@ test('202, timeout, mismatch and device refusal never count as execution or perm
   }
 });
 
-test('both release artifacts ship the same device modules without legacy rover tools', () => {
-  const root = fileURLToPath(new URL('../../../', import.meta.url));
-  const files = bundle => JSON.parse(gunzipSync(bundle.bytes)).files;
-  const copilot = files(buildCopilotWorkerBundle(root));
-  const dsh = files(buildDshPluginBundle({ repoRoot: root }));
-  for (const path of ['adapters/shared/bridge/device-command.mjs', 'adapters/shared/bridge/device-tools.mjs']) {
-    assert.ok(copilot[path]);
-    assert.equal(copilot[path], dsh[path]);
-  }
-  for (const bundle of [copilot, dsh]) assert.equal('adapters/shared/bridge/rover-tools.mjs' in bundle, false);
-});
+test('Copilot release ships the shared device modules', () => checkDeviceBundle(buildCopilotWorkerBundle));
