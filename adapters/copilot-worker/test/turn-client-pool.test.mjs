@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createCopilotRunner } from '../src/runner.mjs';
-import { createCordisRunner } from '../../dsh-plugin/src/runtime.mjs';
+import { readonlyParityFixture } from '../../shared/test/readonlyParity.mjs';
 import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { createFleetLifecycleTracker, createTaskCompleteSettleGuard } from '../src/fleet.mjs';
 import { createTurnClientPool } from '../src/turn-client-pool.mjs';
@@ -192,60 +192,17 @@ test('read batches enforce dependencies, failure isolation, ordered results, bou
   assert.equal(runs, 1);
 });
 
-for (const adapter of ['dsh', 'copilot']) {
-  test(`${adapter} Hub handlers overlap independent reads, coalesce duplicates and fence writes`, async (t) => {
-    const gate = Promise.withResolvers();
-    const started = [];
-    const hubTools = ['list_devices', 'smart_home_list', 'device_set_volume'].map((name) => ({
-      name,
-      async execute({ n }) {
-        started.push(n);
-        if (n <= 4) await gate.promise;
-        if (n === 2) throw new Error('test failure');
-        return { n };
-      },
-    }));
-    let observed;
-    const exercise = async (invoke) => {
-      const calls = [1, 1, 2, 3, 4, 5, 6, 1].map((n, i) => invoke(
-        n === 6 ? 'device_set_volume' : n === 2 ? 'smart_home_list' : 'list_devices',
-        i === 1 ? { k: true, n } : { n, k: true },
-      ));
-      await new Promise(setImmediate);
-      observed = started.slice();
-      gate.resolve();
-      const results = (await Promise.all(calls)).map((text) => JSON.parse(text));
-      assert.deepEqual(results.map((r) => r.n ?? r.code), [1, 1, 'TOOL_EXECUTION_ERROR', 3, 4, 5, 6, 1]);
-    };
-    const session = { id: 'parity' };
-    const ctx = {
-      sessionId: session.id, turnId: 'turn', prompt: 'test', executionMode: 'hitl', hubTools,
-      signal: new AbortController().signal, member: { role: 'owner' }, onDelta() {}, onTool() {},
-    };
-    if (adapter === 'copilot') {
-      const { runner, root } = makeSdkFixture(t, {
-        async onSend({ options, emit }) {
-          await exercise((name, args) => options.tools.find((s) => s.name === name).handler(args));
-          emit({ type: 'assistant.message', data: { messageId: 'm', content: 'ok' } });
-          emit({ type: 'session.idle', data: {} });
-        },
-      });
-      await runner.runTurn({ ...ctx, workspaceDir: root });
-    } else {
-      const specs = new Map();
-      let done;
-      const agent = {
-        session, tools: { register(spec) { specs.set(spec.name, spec); } },
-        followup() { done = exercise((name, args) => specs.get(name).execute(args)); },
-        whenIdle() { return done; },
-      };
-      const runner = createCordisRunner({ agents: { get: () => agent, open: async () => agent }, on: () => () => {} });
-      await runner.runTurn({ ...ctx, externalSessionId: session.id, workspaceDir: process.cwd() });
-    }
-    assert.deepEqual(observed, [1, 2, 3, 4]);
-    assert.deepEqual(started, [1, 2, 3, 4, 5, 6, 1]);
+test('Copilot Hub handlers overlap independent reads, coalesce duplicates and fence writes', async (t) => {
+  const { ctx, exercise } = readonlyParityFixture();
+  const { runner, root } = makeSdkFixture(t, {
+    async onSend({ options, emit }) {
+      await exercise((name, args) => options.tools.find((s) => s.name === name).handler(args));
+      emit({ type: 'assistant.message', data: { messageId: 'm', content: 'ok' } });
+      emit({ type: 'session.idle', data: {} });
+    },
   });
-}
+  await runner.runTurn({ ...ctx, workspaceDir: root });
+});
 
 test('turnPool reuses warm CopilotClient + CopilotSession across consecutive Hub turns and routes per-turn callbacks via activeTurnRef', async (t) => {
   const toolLog = [];

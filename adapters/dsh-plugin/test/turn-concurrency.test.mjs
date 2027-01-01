@@ -8,6 +8,21 @@ import { setImmediate } from 'node:timers/promises';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
 import { createCopilotRunner } from '../../copilot-worker/src/runner.mjs';
 import { createCordisRunner } from '../src/runtime.mjs';
+import { readonlyParityFixture } from '../../shared/test/readonlyParity.mjs';
+
+test('DSH Hub handlers overlap independent reads, coalesce duplicates and fence writes', async () => {
+  const { ctx, exercise } = readonlyParityFixture();
+  const specs = new Map();
+  let done;
+  const agent = {
+    session: { id: ctx.sessionId }, tools: { register(spec) { specs.set(spec.name, spec); } },
+    followup() { done = exercise((name, args) => specs.get(name).execute(args)); },
+    whenIdle() { return done; },
+  };
+  const runner = createCordisRunner({ agents: { get: () => agent, open: async () => agent }, on: () => () => {} });
+  await runner.runTurn({ ...ctx, externalSessionId: ctx.sessionId, workspaceDir: process.cwd() });
+  assert.ok(done);
+});
 
 async function until(predicate) {
   for (let i = 0; i < 200; i += 1) {
