@@ -382,7 +382,7 @@ export function createMusicPlayer({
         preparation?.abort();
         killActiveStream(meta.userPaused ? 'user_pause' : 'focus_preempt');
         disarmMusicPlayback(resolveDevice(activeDeviceId || targetDeviceId));
-        if (meta.userPaused) { preparationRevision += 1; userPaused = true; state = 'paused'; }
+        if (meta.userPaused) { userPaused = true; state = 'paused'; }
         else if (!userPaused) { state = 'paused_by_focus'; }
         notifyState();
       },
@@ -550,7 +550,7 @@ export function createMusicPlayer({
               queue.replace(replacement);
               continue;
             }
-            if (queue.failed()) throw new Error('连续 5 首歌曲无法播放');
+            if (queue.failed({ current: true })) throw new Error('连续 5 首歌曲无法播放');
             if (sourcePlan.queued) {
               const advanced = await stepRemotePlaylist(1, { automatic: true });
               if (advanced.ok || !isCurrent()) return;
@@ -700,16 +700,21 @@ export function createMusicPlayer({
   async function stepRemotePlaylist(delta, { deviceId = '', automatic = false } = {}, options) {
     const signal = beginPreparation();
     if (!automatic && delta > 0) queue.skip();
-    const steps = await queue.steps(delta, automatic, signal);
-    if (signal.aborted) return superseded();
-    for (const step of steps) {
+    let steps = await queue.steps(delta, automatic, signal);
+    while (steps.length) {
+      if (signal.aborted) return superseded();
+      const step = steps.shift();
       const song = step.song;
       const query = [song.artists, song.title || song.name].filter(Boolean).join(' ');
       const res = await play({ query, deviceId: deviceId || targetDeviceId }, { ...options, step, signal });
       if (signal.aborted) return superseded();
       if (res.ok || res.code === 'TV_HANDOFF_FAILED') return res;
-      if (automatic && queue.failed()) throw new Error('连续 5 首歌曲无法播放');
+      if (automatic) {
+        if (queue.failed()) throw new Error('连续 5 首歌曲无法播放');
+        steps = await queue.steps(delta, true, signal);
+      }
     }
+    if (signal.aborted) return superseded();
     return { ok: false, error: '列表中的候选歌曲均无法播放' };
   }
 

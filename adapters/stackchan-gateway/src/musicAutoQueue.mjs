@@ -79,8 +79,9 @@ export function createMusicAutoQueue({ query, seed, track, candidates, neteaseMu
   append(diverseBatch(fresh(candidates), track, Math.min(BATCH_SIZE, maxAutoTracks - 1), preferences, true));
 
   async function refill(signal) {
-    const capacity = Math.min(BATCH_SIZE, maxAutoTracks - items.length);
-    if (capacity <= 0 || items.length - index - 1 > 2 || signal.aborted) return;
+    const remaining = items.length - index - 1;
+    const capacity = Math.min(BATCH_SIZE, maxAutoTracks - playedCount - remaining);
+    if (capacity <= 0 || remaining > 2 || signal.aborted) return;
     const pool = [];
     const pick = () => diverseBatch(fresh(pool), items.at(-1), capacity, preferences);
     const collect = async (request) => {
@@ -150,7 +151,13 @@ export function createMusicAutoQueue({ query, seed, track, candidates, neteaseMu
     if (listenedMs >= 45_000 && !recorded) feedback(1);
   }
 
-  function failed() {
+  function failed({ current = false } = {}) {
+    // Retire the failed slot, keeping its keys in the dedup set. A failed
+    // startup already advanced the cursor; a failed URL resolution did not.
+    if (current && index > 0) {
+      items.splice(index, 1);
+      index--;
+    } else if (!current) items.splice(index + 1, 1);
     if (++failures < 5) return false;
     lastRefillReason = 'consecutive_failures';
     return true;

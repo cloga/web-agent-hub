@@ -9,6 +9,7 @@ import { packOpusPacketsToOgg } from '../src/audioCodec.mjs';
 import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { createMusicAutoQueue } from '../src/musicAutoQueue.mjs';
 import { createMusicPreferences } from '../src/musicPreferences.mjs';
+import { createAudioFocusManager } from '../src/audioFocus.mjs';
 import { createNeteaseMusicClient } from '../src/neteaseMusic.mjs';
 import { createYtdlpMediaClient } from '../src/ytdlpMedia.mjs';
 import { projectConnectorCommandResult } from '../src/hubConnectorCommands.mjs';
@@ -20,6 +21,121 @@ const playable = (id) => ({ ok: true, url: stream(id), expiresAtMs: Infinity });
 const query = '于和伟 只字不提';
 const original = 2002733994;
 const logger = { warn() {} };
+
+function audioClient(execFileImpl) {
+  return createYtdlpMediaClient({ enabled: true, lookupImpl, logger, execFileImpl });
+}
+
+test('partial yt-dlp exit 1 keeps validated complete search rows but not unsafe or malformed ones', async () => {
+  const rows = [
+    `"broken\tnull\t182\t${stream(1)}`,
+    '"晴天"\tnull\t200\thttp://127.0.0.1/music',
+    `"晴天"\t"周杰伦"\t12\t${stream(2)}`,
+    `"晴天"\tnull\t221\t${stream(3)}`,
+    `null\t"歌手"\t240\t${stream(4)}`,
+  ];
+  const err = Object.assign(new Error('partial'), { code: 1 });
+  const client = audioClient((_, args, opts, cb) => cb(err, rows.join('\n'), 'HTTP Error 403: stderr-secret'));
+  const res = await client.searchAndResolve('晴天', { source: 'bilibili' });
+  assert.equal(res.ok, true);
+  assert.equal(res.track.input, stream(3));
+  assert.equal(res.track.artists, '');
+  assert.deepEqual(res.alternatives.map((s) => [s.title, s.input]), [['晴天', stream(4)]]);
+  assert.deepEqual(res.sourceFailures, [{ source: 'bilibili', reason: 'http_403' }]);
+  assert.doesNotMatch(JSON.stringify(res), /stderr-secret/);
+});
+
+test('missing JSON title and uploader are not strings; quoted literal "null" remains a string', async () => {
+  const client = audioClient((_, args, opts, cb) => cb(null, `null\tnull\tNA\t${stream(1)}\n"null"\t"null"\tNA\t${stream(2)}`));
+  const res = await client.searchAndResolve('稻香', { source: 'bilibili' });
+  assert.equal(res.track.name, '稻香');
+  assert.equal(res.track.artists, '');
+  assert.equal(res.alternatives[0].title, 'null');
+});
+
+test('fatal extractor exits, cancellation and video errors never consume partial audio', async () => {
+  const row = `"晴天"\tnull\t220\t${stream(1)}`;
+  for (const failure of [{ code: 1, killed: true }, { code: 1, signal: 'SIGTERM' }, { code: 2 },
+    { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }, { code: 'ENOENT' }]) {
+    const client = audioClient((_, args, opts, cb) => cb(failure, row));
+    assert.equal((await client.searchAndResolve('晴天', { source: 'bilibili' })).ok, false);
+  }
+  const abort = new AbortController();
+  const client = audioClient((_, args, opts, cb) => { abort.abort(); cb({ code: 1 }, row); });
+  assert.equal((await client.searchAndResolve('晴天', { signal: abort.signal })).ok, false);
+  assert.equal((await client.resolveVideo('晴天', { source: 'bilibili' })).ok, false);
+});
+
+test('partial search with no usable row falls through and reports only the failure category', async () => {
+  const client = audioClient((_, args, opts, cb) => {
+    if (args.at(-1).startsWith('bilisearch')) cb({ code: 1 }, '"晴天"\tnull\t10\thttps://cdn.example.org/short', 'HTTP Error 403: stderr-secret');
+    else cb(null, `"晴天"\t"周杰伦"\t200\t${stream(2)}`);
+  });
+  const res = await client.searchAndResolve('晴天');
+  assert.equal(res.track.sourcePlatform, 'youtube');
+  assert.deepEqual(res.sourceFailures, [{ source: 'bilibili', reason: 'http_403' }]);
+});
+
+function catalogSearch(songs) {
+  return createNeteaseMusicClient({
+    apiBaseUrl: 'http://127.0.0.1:18792', authFile: path.join(import.meta.dirname, 'missing-radio-auth.json'), logger,
+    fetchImpl: async (url, { body }) => ({
+      ok: true, json: async () => new URL(url).pathname === '/cloudsearch'
+        ? { result: { songs } } : { data: [{ url: stream(JSON.parse(body).id) }] },
+    }),
+  });
+}
+
+test('artist, genre and era queries keep playable catalog results without claiming an original', async () => {
+  for (const [term, artist, title] of [
+    ['周杰伦的歌', '周杰伦', '晴天'], ['赵雷 民谣', '赵雷', '成都'],
+    ['经典 老歌', '罗大佑', '童年'], ['许巍 经典', '许巍', '曾经的你'],
+    ['李宗盛 经典抒情', '李宗盛', '山丘'],
+  ]) {
+    const res = await catalogSearch([{ id: 1, name: title, ar: [{ name: artist }] }]).searchAndResolve(term);
+    assert.equal(res.ok, true, term);
+    assert.equal(res.track.title, title);
+    assert.equal(res.track.isOriginal, 'unknown');
+    assert.equal(res.seed.id, 1);
+  }
+});
+
+test('duet secondary artist qualifies over a same-title cover, in both query orders', async () => {
+  const client = catalogSearch([
+    { id: 1, name: '珊瑚海', ar: [{ name: '其他' }] },
+    { id: 2, name: '珊瑚海', ar: [{ name: '周杰伦' }, { name: '梁心颐' }] },
+  ]);
+  for (const term of ['梁心颐的珊瑚海', '珊瑚海 梁心颐', '梁心颐《珊瑚海》']) {
+    const res = await client.searchAndResolve(term);
+    assert.equal(res.track.songId, 2);
+    assert.equal(res.track.isOriginal, true);
+    assert.equal(res.seed.id, 2);
+    assert.equal(res.track.artists, '周杰伦 / 梁心颐');
+  }
+});
+
+test('bare video titles containing 的 and broad queries preserve the actual credits', async () => {
+  for (const [term, title, artist] of [
+    ['曾经的你', '曾经的你', '许巍'], ['突然的自我', '突然的自我', '伍佰'],
+    ['赵雷 民谣', '成都', '赵雷'], ['周杰伦的歌', '晴天', '周杰伦'],
+  ]) {
+    const client = audioClient((_, args, opts, cb) => cb(null, `"${artist}《${title}》"\t"频道"\t200\t${stream(1)}`));
+    const res = await client.searchAndResolve(term, { source: 'bilibili' });
+    assert.equal(res.ok, true, term);
+    assert.equal(res.track.artists, artist);
+    assert.equal(res.track.title, title);
+  }
+});
+
+test('a genre in video metadata is not a song title, but explicit artist and title credits are evidence', async () => {
+  const client = audioClient((_, args, opts, cb) => cb(null, `"赵雷《成都》民谣经典"\t"频道"\t200\t${stream(1)}`));
+  const broad = await client.searchAndResolve('赵雷 民谣', { source: 'bilibili' });
+  assert.equal(broad.track.isOriginal, 'unknown');
+  assert.equal(broad.track.title, '成都');
+  const specific = await client.searchAndResolve('赵雷的成都', { source: 'bilibili' });
+  assert.equal(specific.track.isOriginal, true);
+  assert.equal(specific.track.artists, '赵雷');
+});
 
 function fixture(t, options, respond = () => 200) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stackchan-radio-'));
@@ -231,6 +347,53 @@ test('discovery exhaustion loops only successful history without adjacent repeat
   assert.equal(status.queue.playedCount, 9);
   assert.ok(status.queue.autoRefillCount >= 2);
   assert.ok(tracks.every((s, i) => [1, 2, 3].includes(s.songId) && s.songId !== tracks[i - 1]?.songId));
+});
+
+for (const failure of ['VIP', 'HTTP 403']) {
+  test(`${failure} at queue tail frees playback budget for history without repeating the last success`, async (t) => {
+    const neteaseMusic = catalog([song(2), song(3)]);
+    neteaseMusic.search = async () => ({ ok: true, songs: [] });
+    const seen = [];
+    neteaseMusic.resolveSongUrl = async (id) => {
+      seen.push(id);
+      return id === 3 && failure === 'VIP' ? { ok: false, code: 'VIP_TRIAL_ONLY' } : playable(id);
+    };
+    const { player, finish } = fixture(t, { neteaseMusic, maxAutoTracks: 3 }, ({ path }) => path.startsWith('/3?') ? 403 : 200);
+    await player.play({ query: 'seed' });
+    const status = await finish();
+    assert.deepEqual(seen, [2, 3, 1]);
+    assert.equal(status.queue.playedCount, 3);
+    assert.equal(status.queue.remaining, 0);
+    assert.equal(status.queue.lastRefillReason, 'limit');
+  });
+}
+
+test('failed resolutions free capacity for fresh songs even when the original queue filled the limit', async (t) => {
+  const neteaseMusic = catalog([song(2), song(3)]);
+  neteaseMusic.getSimilarSongs = async () => ({ ok: true, songs: [song(4), song(5), song(6)] });
+  neteaseMusic.resolveSongUrl = async (id) => id < 4 ? { ok: false } : playable(id);
+  const { player, finish, tracks } = fixture(t, { neteaseMusic, maxAutoTracks: 3 });
+  await player.play({ query: 'seed' });
+  const status = await finish();
+  assert.deepEqual(tracks.map((s) => s.songId), [1, 4, 5]);
+  assert.equal(status.queue.remaining, 0);
+  assert.equal(status.queue.total, 3);
+});
+
+test('focus user pause cancels pending queue lookup and preserves pause through stale results', async (t) => {
+  const audioFocus = createAudioFocusManager();
+  const entered = Promise.withResolvers(), pending = Promise.withResolvers();
+  const neteaseMusic = catalog();
+  neteaseMusic.getSimilarSongs = async (_, { signal }) => { entered.resolve(signal); return pending.promise; };
+  const { player, requests } = fixture(t, { neteaseMusic, audioFocus, maxAutoTracks: 3 });
+  await player.play({ query: 'seed' });
+  const signal = await entered.promise;
+  audioFocus.pauseContent({ reason: 'music_pause' });
+  pending.resolve({ ok: true, songs: [song(2)] });
+  await player.waitForIdle();
+  assert.equal(signal.aborted, true);
+  assert.equal(player.getStatus().state, 'paused');
+  assert.equal(requests.length, 1);
 });
 
 test('five consecutive resolution and startup failures trip the same circuit breaker', async (t) => {

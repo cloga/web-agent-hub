@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import dns from 'node:dns';
 import { validatePublicStreamUrl } from './musicPlayer.mjs';
 import { BILIBILI_USER_AGENT } from './musicStreamInput.mjs';
-import { musicIntent, rankMusic, sourceFailure } from './musicSourceResolver.mjs';
+import { rankMusic, sourceFailure, videoIntent } from './musicSourceResolver.mjs';
 
 export const DEFAULT_YTDLP_BIN = 'yt-dlp';
 export const DEFAULT_YTDLP_TIMEOUT_MS = 15_000;
@@ -84,14 +84,14 @@ export function buildYtdlpVideoArgs(target, validatedProxy = '', { bilibiliCooki
 
 function parseYtdlpOutput(stdout, fallbackTitle) {
   const tracks = [];
-  const lines = String(stdout || '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (const line of lines.slice(0, 5)) {
+  const read = (value) => {
+    if (value === 'NA' || value === 'null') return '';
+    return value.startsWith('"') ? JSON.parse(value) : value;
+  };
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (tracks.length === 5) break;
     const parts = line.split('\t');
-    if (parts.length < 3 || parts.length > 4) continue;
-    const read = (value) => value === 'NA' ? '' : value.startsWith('"') ? String(JSON.parse(value) || '') : value;
+    if (parts.length < 3 || parts.length > 4 || !isDirectHttpUrl(parts.at(-1))) continue;
     try {
       const title = read(parts[0]) || fallbackTitle || '未知音频';
       const artists = read(parts[1]);
@@ -141,6 +141,8 @@ function runExecFile(execFileImpl, bin, args, opts) {
             ok: false,
             code: err.code || '',
             killed: Boolean(err.killed),
+            // --ignore-errors can yield complete rows alongside per-item failures.
+            stdout: err.code === 1 && !err.killed && !err.signal ? String(stdout || '') : '',
             error: String(stderr || err.message || err).trim().slice(0, 240),
           });
           return;
@@ -207,6 +209,7 @@ export function createYtdlpMediaClient({
   }
 
   async function resolveTarget(target, fallbackTitle, sourcePlatform, { intent, discovery, signal }) {
+    if (signal?.aborted) return { ok: false, error: '已取消' };
     const args = buildYtdlpArgs(target, validatedProxy, { bilibiliCookiesFile: resolveBilibiliCookiesFile() });
     const res = await runExecFile(execFileImpl, resolvedBin, args, {
       timeout: safeTimeoutMs,
@@ -214,7 +217,9 @@ export function createYtdlpMediaClient({
       maxBuffer: safeMaxBuffer,
       signal,
     });
-    if (!res.ok) {
+    if (signal?.aborted) return { ok: false, error: '已取消' };
+    const partial = !res.ok && res.stdout && /^bilisearch\d+:/.test(target);
+    if (!res.ok && !partial) {
       if (res.code === 'ENOENT') {
         cachedAvailable = false;
         return { ok: false, missingBin: true, error: `yt-dlp 未安装或不可用（${resolvedBin}）` };
@@ -224,17 +229,21 @@ export function createYtdlpMediaClient({
     }
     cachedAvailable = true;
     const parsed = parseYtdlpOutput(res.stdout, fallbackTitle);
-    const ranked = intent ? rankMusic(parsed, intent, { video: true, discovery }) : parsed;
+    const ranked = isDirectHttpUrl(target) ? parsed
+      : rankMusic(parsed, intent || videoIntent(fallbackTitle, parsed), { video: true, discovery });
     const tracks = [];
-    let error = !parsed.length && res.stderr ? `yt-dlp 解析音频失败：${sourceFailure(sourcePlatform, res.stderr).reason}`
+    let error = !ranked.length && (res.stderr || res.error) ? `yt-dlp 解析音频失败：${sourceFailure(sourcePlatform, res.stderr || res.error).reason}`
       : 'yt-dlp 未返回可用的音频流地址';
     for (const song of ranked) {
       if (signal?.aborted) break;
       const validated = await validatePublicStreamUrl(song.input, { lookupImpl });
+      if (signal?.aborted) return { ok: false, error: '已取消' };
       if (!validated.ok) { error = validated.error; continue; }
       tracks.push({ ...song, kind: 'url', source: 'ytdlp', sourcePlatform, input: validated.url, urlExpiresAtMs: nowImpl() + urlTtlMs });
     }
-    return tracks.length ? { ok: true, track: tracks[0], alternatives: tracks.slice(1) } : { ok: false, error };
+    if (!tracks.length) return { ok: false, error };
+    return { ok: true, track: tracks[0], alternatives: tracks.slice(1),
+      ...(partial ? { partialFailure: sourceFailure(sourcePlatform, res) } : {}) };
   }
 
   async function searchAndResolve(query, { source = 'auto', intent, discovery = false, signal } = {}) {
@@ -267,8 +276,10 @@ export function createYtdlpMediaClient({
     for (const [index, platform] of platforms.entries()) {
       if (signal?.aborted) return { ok: false, error: '已取消' };
       const target = `${platform === 'bilibili' ? 'bilisearch5' : 'ytsearch1'}:${cleanQuery}`;
-      const res = await resolveTarget(target, cleanQuery, platform, { intent: intent || musicIntent(cleanQuery), discovery, signal });
+      const res = await resolveTarget(target, cleanQuery, platform, { intent, discovery, signal });
+      if (signal?.aborted) return { ok: false, error: '已取消' };
       if (res.ok) {
+        if (res.partialFailure) sourceFailures.push(res.partialFailure);
         if (res.track.isOriginal !== false) return { ...res, sourceFailures, nextSource: platforms[index + 1] };
         substitute ||= res;
         continue;

@@ -367,7 +367,6 @@ export function createNeteaseMusicClient({
     let lastErr = '';
     for (const [i, song] of candidates.entries()) {
       if (signal?.aborted) return { ok: false, error: '已取消' };
-      if (intent.artists && song.isOriginal === 'unknown') continue;
       const resolved = await resolveSongUrl(song.id, { level, signal });
       if (resolved.ok) {
         return {
