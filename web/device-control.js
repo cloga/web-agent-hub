@@ -5,7 +5,7 @@
   const MAX_SESSIONS = 30;
   const BUILTIN_DEVICE_TYPES = ['stackchan', 'camera'];
   let devices = [], sessions = [], hosts = [], speechCapabilities = null;
-  let isOpen = false, isBusy = false, focusSetupOnOpen = false;
+  let isOpen = false, isBusy = false, focusSetupOnOpen = false, refreshSeq = 0, inFlightRefresh = null;
   let canManageOwner = false;
   let auditSessions = [];
   let sectionCollapsed = window.HubWorkspaceShell?.initialSectionCollapsed?.('devices', true) ?? true;
@@ -62,6 +62,8 @@
     return [...map.entries()].map(([kind, items]) => ({ kind, items }));
   }
 
+  function setCollapsed(v) { sectionCollapsed = Boolean(v); if (!sectionCollapsed && devices.length === 0 && isLoggedIn() && !inFlightRefresh) void refresh(); }
+
   function renderSection({ createSidebarSection, createSidebarAddButton, renderSessions, selectSession, activeSession } = {}) {
     if (typeof createSidebarSection !== 'function') return null;
     if (typeof renderSessions === 'function') sidebarRenderFn = renderSessions;
@@ -70,7 +72,7 @@
     const { section, header } = createSidebarSection({
       key: 'devices', className: 'devices-section', icon: createDeviceIcon(),
       collapsed: sectionCollapsed, count: devices.length, hasActive: isOpen || Boolean(activeDevice),
-      setCollapsed: (value) => { sectionCollapsed = Boolean(value); },
+      setCollapsed,
     });
     if (typeof createSidebarAddButton === 'function') {
       header.appendChild(createSidebarAddButton(tNav('addDevice', '接入新外设', 'Add device'), (e) => {
@@ -722,30 +724,32 @@
     if (prevScroll > 0) workspace.scrollTop = prevScroll;
   }
 
-  async function fetchJsonSilent(url) {
-    try { const res = await fetch(url, { credentials: 'same-origin' }); return res.ok ? await res.json() : null; } catch { return null; }
+  const fetchJsonSilent = async (url) => { try { const res = await fetch(url, { credentials: 'same-origin' }); return res.ok ? await res.json() : null; } catch { return null; } };
+
+  async function refresh(opts = {}) {
+    if (opts?.ifIdle && !canAutoRefresh()) return devices;
+    const seq = ++refreshSeq;
+    const req = Promise.all([fetchJsonSilent('/api/devices'), fetchJsonSilent('/api/speech/capabilities'), fetchJsonSilent('/api/sessions'), fetchJsonSilent('/api/hosts')]);
+    inFlightRefresh = req;
+    try {
+      const [devData, capData, sessData, hostData] = await req;
+      if (seq !== refreshSeq || !isLoggedIn()) return devices;
+      canManageOwner = devData?.canManageVoiceprintOwner === true;
+      if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
+      const normalizedCaps = window.DeviceWorkspaceUi?.normalizeSpeechCapabilities?.(capData);
+      if (normalizedCaps) speechCapabilities = normalizedCaps;
+      const rawSessions = Array.isArray(sessData) ? sessData : sessData?.sessions;
+      auditSessions = canManageOwner && Array.isArray(rawSessions) ? rawSessions.filter((s) => s?.chiefHandoffs?.length) : [];
+      const remote = normalizeSessions(rawSessions);
+      sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
+      const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
+      hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);
+      updateSidebarTrigger(); if (isOpen) renderPopover(); renderSessionBar();
+      return devices;
+    } finally { if (inFlightRefresh === req) inFlightRefresh = null; }
   }
 
-  async function refresh() {
-    const [devData, capData, sessData, hostData] = await Promise.all([
-      fetchJsonSilent('/api/devices'), fetchJsonSilent('/api/speech/capabilities'),
-      fetchJsonSilent('/api/sessions'), fetchJsonSilent('/api/hosts'),
-    ]);
-    canManageOwner = devData?.canManageVoiceprintOwner === true;
-    if (devData) devices = Array.isArray(devData.devices) ? devData.devices : [];
-    const normalizedCaps = window.DeviceWorkspaceUi?.normalizeSpeechCapabilities?.(capData);
-    if (normalizedCaps) speechCapabilities = normalizedCaps;
-    const rawSessions = Array.isArray(sessData) ? sessData : sessData?.sessions;
-    auditSessions = canManageOwner && Array.isArray(rawSessions) ? rawSessions.filter((s) => s?.chiefHandoffs?.length) : [];
-    const remote = normalizeSessions(rawSessions);
-    sessions = remote.length > 0 ? remote : (getFixtureSessions().length > 0 ? getFixtureSessions() : sessions);
-    const remoteHosts = normalizeHosts(Array.isArray(hostData) ? hostData : hostData?.hosts);
-    hosts = remoteHosts.length > 0 ? remoteHosts : (getFixtureHosts().length > 0 ? getFixtureHosts() : hosts);
-    updateSidebarTrigger();
-    if (isOpen) renderPopover();
-    renderSessionBar();
-    return devices;
-  }
+  const reset = () => { refreshSeq += 1; inFlightRefresh = null; devices = []; sessions = []; hosts = []; auditSessions = []; canManageOwner = false; speechCapabilities = null; activeChatSessionId = null; draftBindings.clear(); close({ skipSidebar: true }); };
 
   function open(opts = {}) {
     isOpen = true; focusSetupOnOpen = Boolean(opts?.focusSetup);
@@ -767,29 +771,23 @@
   }
 
   const isUserEditingDeviceUi = () => Boolean(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName) && document.activeElement.closest?.('#device-workspace-view, #device-session-bar'));
+  const canAutoRefresh = () => isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi();
 
   function init() {
-    window.HubWorkspaceShell?.registerPane?.('device', {
-      elementId: 'device-workspace-view',
-      onDeactivate: () => close({ fromShell: true, skipSidebar: true }),
-    });
+    window.HubWorkspaceShell?.registerPane?.('device', { elementId: 'device-workspace-view', onDeactivate: () => close({ fromShell: true, skipSidebar: true }) });
     document.getElementById('session-list')?.addEventListener('click', (e) => { if (isOpen && e.target && !e.target.closest?.('.devices-section')) close(); });
     document.addEventListener('keydown', (e) => {
       const ignoreEsc = window.HubWorkspaceShell?.shouldIgnoreEscape ? window.HubWorkspaceShell.shouldIgnoreEscape(e) : Boolean(e.defaultPrevented || document.querySelector('dialog[open], .modal-backdrop:not(.hidden), [role="dialog"][aria-modal="true"]:not(.hidden)'));
       if (e.key === 'Escape' && isOpen && !ignoreEsc && !isUserEditingDeviceUi()) close({ preserveSelection: true });
     });
     if (isLoggedIn()) refresh();
-    setInterval(() => { if (isLoggedIn() && !document.hidden && !window.DeviceTelemetryUi?.isInteractiveBusy?.() && !window.CameraWorkspaceUi?.isLiveStreaming?.() && !window.CameraWorkspaceUi?.isCapturing?.() && !window.RoverWorkspaceUi?.isInteractiveBusy?.() && !isUserEditingDeviceUi()) refresh(); }, POLL_INTERVAL_MS);
+    setInterval(() => { if (canAutoRefresh()) refresh(); }, POLL_INTERVAL_MS);
   }
 
   window.DeviceControlUi = {
-    refresh, open, close, renderSection, syncActiveSession, setSessionHandler, hasActiveDevice, clearSelectedDevice,
-    isWorkspaceOpen: () => isOpen,
-    isCollapsed: () => sectionCollapsed,
-    setCollapsed: (v) => { sectionCollapsed = Boolean(v); },
-    getDevices: () => devices.slice(),
-    buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '',
-    buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
+    refresh, reset, open, close, renderSection, syncActiveSession, setSessionHandler, hasActiveDevice, clearSelectedDevice, setCollapsed,
+    isWorkspaceOpen: () => isOpen, isCollapsed: () => sectionCollapsed, getDevices: () => devices.slice(),
+    buildStackChanSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildStackChanSetupPrompt?.(...a) || '', buildCameraSetupPrompt: (...a) => window.DeviceWorkspaceUi?.buildCameraSetupPrompt?.(...a) || '',
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
   else init();

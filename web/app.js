@@ -1166,7 +1166,7 @@
   function showLogin(mode = 'standard') {
     globalThis.HubToolTelemetry?.reset();
     globalThis.HubTodayView?.reset?.();
-    globalThis.HumanDecisionsUi?.reset?.(); window.PwaTtsUi?.reset?.();
+    globalThis.HumanDecisionsUi?.reset?.(); window.PwaTtsUi?.reset?.(); window.DeviceControlUi?.reset?.();
     globalThis.__hubActiveSessionId = '';
     adminConsole.destroyAzureAuthPanel();
     githubAuth?.destroy();
@@ -12023,7 +12023,7 @@
     }
     els.devicesBtn.classList.remove('hidden');
     renderExecutionModes();
-    showApp();
+    showApp(); window.DeviceControlUi?.refresh?.();
     if (msgParam || turnParam) {
       state.pendingScrollMessageId = msgParam;
       state.pendingScrollTurnId = turnParam;
@@ -13263,7 +13263,7 @@
         && (!state.wsLastActivityAt || (Date.now() - state.wsLastActivityAt) < 60000),
       );
       const shouldReconnect = forceReconnect || !wsHealthy || hiddenMs > 8000;
-      loadHosts().catch(() => {});
+      loadHosts().catch(() => {}); if (!embedMode) window.DeviceControlUi?.refresh?.({ ifIdle: true });
       if (shouldReconnect) {
         // Reconnect & re-join `session:<id>` BEFORE requesting `/messages`
         // so half-open mobile TCP sockets are replaced and `session.history` is never dropped.
