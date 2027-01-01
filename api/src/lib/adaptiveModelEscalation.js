@@ -5,7 +5,7 @@ const {
 } = require('./modelPolicy');
 
 const EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-const MODES = ['base', 'automatic', 'manual_upgrade', 'manual_downgrade', 'disabled', 'ineligible'];
+const MODES = ['base', 'automatic', 'manual_upgrade', 'manual_downgrade', 'disabled', 'ineligible', 'mid_turn_agent'];
 const QUEUED_INPUT = Symbol('admitted adaptive input');
 const DEFAULT_MODEL_UPGRADE_LADDER = Object.freeze({
   'gemini-4-carbon': 'gemini-4-neon',
@@ -132,7 +132,8 @@ function evaluateSemanticComplexity(raw) {
 
 function unsafeSource(input) {
   const { deviceAuth, voiceprintAttestation: proof } = input;
-  if (input.isPeerMessage || input.isBackgroundWake || input.isCallbackWake || input.internalCallback
+  if (input.isPeerMessage || input.isBackgroundWake || input.isCallbackWake || input.callbackWake || input.internalCallback
+    || input.workOrderId || input.targetWorkOrderId || input.turnProfile === 'super_master_background'
     || input.isInternalWorkOrder || input.isBackgroundNoise || input.backgroundNoise || input.unsafeAudio || input.isAmbient
     || input.multiSpeaker || input.mixedSpeakers || input.speakerCount > 1 || input.ambient || input.hasEarlierAudio
     || ['ambient', 'passive'].includes(input.listenState)) return true;
@@ -158,9 +159,9 @@ function excludedTurn({ session, options, body, nativeReplayMessageId, internalC
 
 // Called only at HTTP admission. Replace any client-supplied decision, and discard the
 // separate ASR field before sessionQueue writes its durable input outbox.
-function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = null, session = null) {
+function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = null, session = null, { admissionOnly = false } = {}) {
   const { rawUserUtterance, adaptiveEscalation: prefs, escalationMeta, adaptiveInput, voiceprintAttestation: rawProof, ...rest } = body;
-  if (excludedTurn({ session, body })) return rest;
+  if (excludedTurn({ session: admissionOnly ? null : session, body })) return rest;
   const voice = Boolean(deviceAuth);
   const binding = voice && prefs?.voice === true;
   const unsafe = unsafeSource({ ...body, deviceAuth, voiceprintAttestation }) || unsafeSource(rawProof || {})
@@ -168,6 +169,7 @@ function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = nu
     || (!voice && (prefs?.voice || rawProof || /^\[StackChan 语音对话/i.test(rest.prompt)));
   const input = {
     ...(unsafe ? { unsafeAudio: true } : {}),
+    ...(rawUserUtterance !== undefined && !directText(rawUserUtterance) ? { noDirectInput: true } : {}),
     ...(off(body.adaptiveModelEscalation) || off(prefs) || off(prefs?.mode) || prefs?.enabled === false || off(deviceAuth?.adaptiveModelEscalation)
       || off(deviceAuth?.desiredConfig?.adaptiveModelEscalation) ? { adaptiveModelEscalation: 'off' } : {}),
     ...(voice ? { voice } : {}),
@@ -175,13 +177,14 @@ function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = nu
       locked: prefs.locked === true } : {}),
     ...(prefs?.deepModel ? { deepModel: modelId(prefs.deepModel) } : {}),
     ...(prefs?.maxModel ? { maxModel: modelId(prefs.maxModel) } : {}),
-    ...(prefs?.manualDowngrade === true ? { manualDowngrade: true } : {}),
+    ...(prefs?.manualDowngrade === true || prefs?.mode === 'manual_downgrade' || body.manualDowngrade === true
+      ? { manualDowngrade: true } : {}),
     ...(rawUserUtterance !== undefined && !unsafe ? { decision: classify({ rawUserUtterance }) } : {}),
   };
   // Separate the authenticated device baseline from a different, explicit per-turn override.
   if (binding && input.baseEffort && rest.reasoningEffort === input.baseEffort) delete rest.reasoningEffort;
   // Preserve legacy direct-chat validation outside the opt-in adaptive wire contract.
-  if (prefs && rest.reasoningEffort === 'adaptive') rest.reasoningEffort = 'auto';
+  if (!admissionOnly && prefs && rest.reasoningEffort === 'adaptive') rest.reasoningEffort = 'auto';
   return { ...rest, adaptiveInput: input, [QUEUED_INPUT]: input };
 }
 
@@ -208,6 +211,8 @@ function sanitizeEscalationMeta(meta) {
   const ms = Number.isFinite(meta.classifierMs) ? Math.max(0, Math.min(meta.classifierMs, 60000)) : 0;
   return {
     triggered: meta.triggered === true, mode: meta.mode,
+    ...(meta.mode === 'mid_turn_agent' && Number.isFinite(meta.latencyMs)
+      ? { latencyMs: Math.max(0, Math.min(60000, Math.round(meta.latencyMs))) } : {}),
     fromModel: modelId(meta.fromModel), toModel: modelId(meta.toModel),
     fromEffort: EFFORTS.includes(meta.fromEffort) ? meta.fromEffort : '',
     toEffort: EFFORTS.includes(meta.toEffort) ? meta.toEffort : '',
@@ -217,8 +222,14 @@ function sanitizeEscalationMeta(meta) {
   };
 }
 
+function escalationDisabled({ session, deviceAuth, adaptiveModelEscalation, config = readAdaptiveEscalationConfig() }) {
+  return config.enabled === false || off(adaptiveModelEscalation) || off(session?.adaptiveModelEscalation)
+    || off(session?.chatPreferences?.adaptiveModelEscalation?.value)
+    || off(deviceAuth?.adaptiveModelEscalation) || off(deviceAuth?.desiredConfig?.adaptiveModelEscalation);
+}
+
 function resolveTurnModelEscalation(input = {}) {
-  const { member, host, session, config = readAdaptiveEscalationConfig() } = input;
+  const { member, host, session } = input;
   const pref = readSessionConfiguredModel(session);
   const pinned = session?.chatPreferences?.reasoning?.value;
   const explicit = sanitizeModelId(input.model, { rejectAuto: true });
@@ -237,9 +248,7 @@ function resolveTurnModelEscalation(input = {}) {
       }),
     };
   };
-  if (config.enabled === false || off(input.adaptiveModelEscalation) || off(session?.adaptiveModelEscalation)
-    || off(session?.chatPreferences?.adaptiveModelEscalation?.value)
-    || off(input.deviceAuth?.adaptiveModelEscalation) || off(input.deviceAuth?.desiredConfig?.adaptiveModelEscalation)) return result('disabled');
+  if (escalationDisabled(input)) return result('disabled');
   if (member?.role !== 'owner' || unsafeSource(input) || excludedTurn(input)
     || input.escalationsThisTurn >= 1 || input.escalationMeta?.triggered) return result('ineligible');
   if (explicit || input.locked || pref.mode === 'pinned' || pinned?.mode === 'pinned' || (fixed && !['auto', 'adaptive'].includes(fixed))) {
@@ -286,6 +295,7 @@ function routeAdmittedTurn({ body, member, session, host, options = {}, supporte
 }
 
 module.exports = {
+  directText, escalationDisabled, upgradeModel, unsafeSource, EFFORTS,
   DEFAULT_MODEL_UPGRADE_LADDER, readAdaptiveEscalationConfig, evaluateSemanticComplexity,
   QUEUED_INPUT, prepareAdaptiveTurn, routeAdmittedTurn, resolveTurnModelEscalation, sanitizeEscalationMeta,
 };

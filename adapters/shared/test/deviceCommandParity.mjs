@@ -3,13 +3,15 @@ import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { readBundleSource } from '../releaseBundle.mjs';
 import { buildOrdinaryDirectChatTools } from '../bridge/chief-handoff.mjs';
+import { buildGlobalConnectorTools } from '../bridge/device-tools.mjs';
 
-const names = ['device_command', 'list_devices'];
+const names = ['device_command', 'list_devices', 'request_model_escalation'];
 
 export function checkDeviceBundle(build) {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
   const { files } = JSON.parse(gunzipSync(build(root).bytes));
-  for (const path of ['adapters/shared/bridge/device-command.mjs', 'adapters/shared/bridge/device-tools.mjs']) {
+  for (const path of ['adapters/shared/bridge/device-command.mjs', 'adapters/shared/bridge/device-tools.mjs',
+    'adapters/shared/bridge/model-escalation.mjs']) {
     assert.equal(files[path], readBundleSource(root, path));
   }
   assert.equal('adapters/shared/bridge/rover-tools.mjs' in files, false);
@@ -38,6 +40,10 @@ export function deviceFixture(overrides = {}) {
       if (path === '/api/devices?sessionId=current') return { ok: true, data: { ok: true, devices } };
       if (method === 'POST') {
         posts.push({ path, ...body });
+        if (path === '/api/sessions/current/turns/turn/escalate') {
+          return { ok: true, httpStatus: 202, data: { ok: true, queued: true, escalatedOnce: true,
+            continuationTurnId: 't_next', model: 'gemini-4-neon', reasoningEffort: 'high', extra: 'omit-me' } };
+        }
         return { ok: true, httpStatus: 202, data: { ok: true, deviceOnline: true, command: { commandId: 'cmd', action: body.action } } };
       }
       const { path: target, action } = posts.at(-1);
@@ -46,7 +52,14 @@ export function deviceFixture(overrides = {}) {
       return { ok: true, data: { ok: true, status: 'completed', result: { commandId: 'cmd', action, ok: true, data } } };
     },
   };
-  const hubTools = buildOrdinaryDirectChatTools(bridge, context).filter(t => names.includes(t.name) || t.name.startsWith('rover_'));
+  if (context.chief) {
+    context.member.deviceCommandMode = context.executionMode;
+    bridge.activeTurns = new Map([[context.turnId, context]]);
+  }
+  const specs = context.chief ? buildGlobalConnectorTools(bridge, {
+    sessionId: context.sessionId, turnId: context.turnId, memberId: context.member.memberId, signal: context.signal,
+  }) : buildOrdinaryDirectChatTools(bridge, context);
+  const hubTools = specs.filter(t => names.includes(t.name) || t.name.startsWith('rover_'));
   const tools = Object.fromEntries(hubTools.map(t => [t.name, t]));
   return { context, hubTools, tools, bridge, devices, health, posts, approvals };
 }
@@ -97,4 +110,10 @@ export async function checkDeviceRegistration(fixture, registered, invoke) {
   assert.equal((await invoke('device_command', { action: 'get_diagnostics', deviceId: 'car' })).ok, true);
   assert.equal(approvals.length, 0);
   assert.deepEqual(posts.map(p => p.action), ['drive', 'set_led', 'stop', 'get_diagnostics']);
+  const escalation = await invoke('request_model_escalation', { reason: '需要排查竞态' });
+  assert.equal(escalation.continuationTurnId, 't_next');
+  assert.equal(escalation.doNotRetry, true);
+  assert.doesNotMatch(JSON.stringify(escalation), /omit-me/);
+  assert.equal(posts.at(-1).path, '/api/sessions/current/turns/turn/escalate');
+  assert.equal(posts.at(-1).targetEffort, 'high');
 }

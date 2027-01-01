@@ -404,6 +404,7 @@ function summarizeEscalations(turns) {
   const switches = {};
   const base = [];
   const elevated = [];
+  const midTurnLatency = [];
   let total = 0;
   let triggered = 0;
   for (const turn of turns) {
@@ -413,6 +414,7 @@ function summarizeEscalations(turns) {
     byMode[meta.mode] = (byMode[meta.mode] || 0) + 1;
     if (meta.triggered) {
       triggered++;
+      if (meta.mode === 'mid_turn_agent' && Number.isFinite(meta.latencyMs)) midTurnLatency.push(meta.latencyMs);
       if (meta.fromModel !== meta.toModel) {
         const key = `${meta.fromModel || 'default'} -> ${meta.toModel}`;
         switches[key] = (switches[key] || 0) + 1;
@@ -422,6 +424,7 @@ function summarizeEscalations(turns) {
     if (Number.isFinite(ms)) (meta.triggered ? elevated : base).push(ms);
   }
   return { total, triggered, hitRate: rate(triggered, total), byMode, switches,
+    ...(midTurnLatency.length ? { midTurnDecisionP50Ms: percentile(midTurnLatency, 50) } : {}),
     baseP50Ms: percentile(base, 50), escalatedP50Ms: percentile(elevated, 50) };
 }
 

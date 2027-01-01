@@ -6,8 +6,9 @@ import { buildGlobalConnectorTools } from '../../shared/bridge/device-tools.mjs'
 import { createReadonlyToolExecutor, isIndependentRead } from '../../shared/readonlyToolExecutor.mjs';
 import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
 
-for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' }]) {
-  test(`Copilot registers the shared device contract in ${options.executionMode}`, async t => {
+for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' },
+  { executionMode: 'readonly', chief: true }]) {
+  test(`Copilot registers shared device and escalation tools in ${options.chief ? 'Chief' : options.executionMode}`, async t => {
     const fixture = deviceFixture(options);
     class Client {
       async start() {}
@@ -37,6 +38,31 @@ for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' },
 
 const drive = { action: 'drive', payload: { velocity: 0.2 } };
 const rgb = { red: 0, green: 168, blue: 10 };
+
+test('interactive Chief escalation is bound to the owner, serial, redacted and never retried', async () => {
+  const name = 'request_model_escalation';
+  assert.equal(isIndependentRead(name), false);
+  assert.equal(deviceFixture({ executionMode: 'no_tools' }).tools[name], undefined);
+  assert.equal(deviceFixture({ member: { role: 'family' } }).tools[name], undefined);
+  const { bridge, context, tools, posts } = deviceFixture();
+  bridge.activeTurns = new Map([['turn', context]]);
+  const connectors = () => buildGlobalConnectorTools(bridge, { sessionId: 'current', turnId: 'turn', memberId: 'account' });
+  assert.equal(connectors().some(t => t.name === name), false);
+  context.member.deviceCommandMode = 'readonly';
+  const chief = connectors().find(t => t.name === name);
+  assert.deepEqual(chief.parameters, tools[name].parameters);
+  bridge._hubApiRequest = async (_method, path, body) => {
+    posts.push({ path, body });
+    return { ok: false, data: { code: 'MANUAL_DOWNGRADE_LOCKED', error: 'private-error' } };
+  };
+  const result = await chief.execute({ reason: 'token=private-value', focusSummary: 'report@example.org' });
+  assert.equal(result.code, 'MANUAL_DOWNGRADE_LOCKED');
+  assert.equal(result.doNotRetry, true);
+  assert.doesNotMatch(JSON.stringify([posts, result]), /private-|example\.org/);
+  assert.equal((await chief.execute({ reason: 'again' })).ok, false);
+  assert.equal((await tools[name].execute({ reason: 'request', model: 'other' })).code, 'INVALID_PARAMS');
+  assert.equal(posts.length, 1);
+});
 
 test('global Chief tools resolve the active session owner, no_tools does not register devices', async () => {
   assert.deepEqual(deviceFixture({ executionMode: 'no_tools' }).hubTools, []);

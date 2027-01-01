@@ -224,7 +224,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
   const voiceprintAttestation = sanitizeVoiceprintAttestation(body.voiceprintAttestation, deviceAuth);
-  body = prepareAdaptiveTurn(body, deviceAuth, routingVoiceprint(voiceprintAttestation, deviceAuth), session);
+  // Keep admission evidence for interactive Chief turns, without replacing their runner policy.
+  body = prepareAdaptiveTurn(body, deviceAuth, routingVoiceprint(voiceprintAttestation, deviceAuth), session,
+    { admissionOnly: isOrdinarySuperMaster(session) });
   if (deviceAuth) {
     body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
   }

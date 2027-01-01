@@ -1,4 +1,5 @@
 import { buildCloudCostTool } from './cloud-cost.mjs';
+import { buildModelEscalationTool } from './model-escalation.mjs';
 import { buildDevicePhotoTool, presentDeviceImages } from './device-photo.mjs';
 import { buildDeviceDiagnosticsTool } from './device-diagnostics.mjs';
 import { buildScreenImageTool } from './device-screen-image.mjs';
@@ -527,6 +528,8 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
+    ...(turnId && allowDevices && (member || chief)?.role === 'owner'
+      ? [buildModelEscalationTool(bridge, { sessionId: sid, turnId, signal, onTool })] : []),
     ...(allowDevices ? [
       buildListDevices(lookup, notify),
       buildDeviceCommand(bridge, { sessionId: sid, turnId, member: sharedLookup ? member : chief, memberId,
