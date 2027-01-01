@@ -48,6 +48,22 @@ export function bindMusicStream(device, signal) {
 const ROTATE_AFTER_MS = 45_000;
 const MAX_BACKLOG_MS = 1500;
 const REPLAY_MS = 960;
+const STARTUP_MS = 240;
+
+function playbackFloor(vad, music) {
+  const configured = music ? vad?.playbackMusicRms : vad?.playbackTtsRms;
+  const fallback = music ? 580 : 760;
+  const floor = Number.isFinite(configured) ? Math.min(1600, Math.max(450, Math.round(configured))) : fallback;
+  return Math.max(floor, 2 * (Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD));
+}
+
+function countByKind(telemetry, name, kind, key) {
+  const totals = telemetry[name] ??= {};
+  const byKind = telemetry[`${name}ByKind`] ??= {};
+  const counts = byKind[kind] ??= {};
+  totals[key] = (totals[key] || 0) + 1;
+  counts[key] = (counts[key] || 0) + 1;
+}
 
 export function isListeningForTurn(device) {
   return Boolean(device.listening && (
@@ -58,10 +74,12 @@ export function isListeningForTurn(device) {
   ));
 }
 
-export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, telemetry = {}, lastDiagnostics = {}, logger, onSpeech }) {
+export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCapture, vad, getVolume, telemetry = {}, lastDiagnostics = {}, logger, onSpeech }) {
   function stop(device) {
     clearWatch(device);
     device.replyPlayback = false;
+    device.onFirstPlaybackPacket = null;
+    device.playbackStartedAt = null;
   }
 
   function start(device, musicSignal) {
@@ -69,6 +87,12 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     if (musicSignal && device.playbackWatch?.gapSignal === musicSignal) device.playbackWatch.gapSignal = null;
     else clearWatch(device);
     device.replyPlayback = true;
+    device.playbackStartedAt = Date.now();
+    // tts:start can precede synthesis by seconds. Re-anchor once, not per sentence.
+    device.onFirstPlaybackPacket = () => {
+      device.playbackStartedAt = Date.now();
+      device.onFirstPlaybackPacket = null;
+    };
     device.replyStartedFor = device.activeTurnAbort;
     device.playbackSuppressionReported = false;
   }
@@ -93,19 +117,35 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
     const detector = audioFrontend.createVadSession();
     const gapSignal = !device.replyPlayback && pendingMusic(device) ? device.musicStreamSignal : null;
     const music = Boolean(device._musicPlayToken || gapSignal);
+    const kind = music ? 'music' : 'tts';
+    const baseRms = playbackFloor(vad, music);
+    const clearPeak = music ? 950 : 1100;
     // Silero already needs ~250 ms before declaring speech. Keep two full
     // positive windows for music, but don't relax TTS or energy-only fallback.
     const windowFrames = frames(120);
     const minSpeechFrames = music && detector ? 2 * windowFrames : frames(360);
     const onsetFrames = frames(music ? 360 : 120);
     const watch = { times, input, frameMs, pendingFrames: audioChunks.length, gapSignal };
-    let rms = null;
+    let rms = null, peakRms = 0, echoFloorRms = 0;
+    let volume = null, absoluteRms = baseRms, echoMargin = 0, threshold = baseRms;
     watch.vad = createAutoListenVad({
       device: input,
       audioCodec,
       speechDetector: detector,
       preprocessPcm16: (pcm, opts) => audioFrontend.preprocessChunkPcm16(pcm, { ...opts, state: hp }),
-      speechRmsThreshold: Math.max(350, 2 * (Number(vad?.speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD)),
+      speechRmsThreshold: baseRms,
+      getWindowRmsThreshold(firstChunk, lastChunk) {
+        const current = getVolume?.();
+        volume = Number.isFinite(current) ? Math.min(100, Math.max(0, current)) : null;
+        absoluteRms = baseRms + 4 * Math.max(0, (volume ?? 70) - 70);
+        echoMargin = Math.round(1.5 * echoFloorRms);
+        // Use receipt times, not async decode completion. Exclude pre-packet music gaps.
+        const startAt = device.playbackStartedAt;
+        const startup = startAt != null && times.get(lastChunk) >= startAt && times.get(firstChunk) < startAt + STARTUP_MS;
+        threshold = Math.max(absoluteRms, echoMargin, startup ? clearPeak : 0);
+        return threshold;
+      },
+      confirmSpeechStart: (speechFrames) => peakRms >= clearPeak || speechFrames >= minSpeechFrames + windowFrames,
       enforceMinRmsWithNeuralVad: true,
       strictSpeech: true,
       windowFrames, minSpeechFrames,
@@ -119,24 +159,39 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
       onWindowMetrics(metrics) {
         watch.pendingFrames -= windowFrames;
         rms = metrics.rms == null ? null : Math.round(metrics.rms);
-        if (metrics.isSpeech) return;
-        const reason = metrics.method === 'dtx' || rms === null || metrics.method === 'neural_unavailable'
-          ? metrics.method : rms < metrics.threshold ? 'below_rms' : 'not_speech';
-        const counts = telemetry.playbackRejectedWindows ??= {};
-        counts[reason] = (counts[reason] || 0) + 1;
+        if (metrics.isSpeech) {
+          peakRms = Math.max(peakRms, metrics.rms);
+          return;
+        }
+        peakRms = 0;
+        let reason = 'not_speech';
+        if (metrics.method === 'dtx' || rms === null || metrics.method === 'neural_unavailable') reason = metrics.method;
+        else if (metrics.rms < absoluteRms) reason = 'below_rms';
+        else if (metrics.rms < echoMargin) reason = 'below_echo_margin';
+        else if (metrics.rms < threshold) reason = 'startup_guard';
+        countByKind(telemetry, 'playbackRejectedWindows', kind, reason);
+        // Learn only from rejected windows. Clip before smoothing so a loud
+        // transient cannot mask speech or drive the music gate above RMS 900.
+        if (rms !== null && reason !== 'neural_unavailable') {
+          echoFloorRms += 0.3 * (Math.min(music ? 600 : 640, rms) - echoFloorRms);
+        }
       },
       logger,
-      onSpeechStart: ({ firstSpeechChunk }) => {
+      onSpeechStart: ({ firstSpeechChunk, speechFrames }) => {
         if (device.playbackWatch !== watch || suppressionReason(device)) return;
         if (!device.replyPlayback && !pendingMusic(device)) return;
         const first = audioChunks.indexOf(firstSpeechChunk);
         const carried = audioChunks.slice(Math.max(0, first - onsetFrames));
         lastDiagnostics.lastBargeInRms = rms;
-        const levels = telemetry.bargeInRmsBuckets ??= {};
+        const detail = {
+          at: new Date().toISOString(), kind, rms, threshold, echoFloorRms: Math.round(echoFloorRms),
+          volume, carriedFrames: carried.length, windowCount: speechFrames / windowFrames,
+        };
+        lastDiagnostics.lastBargeIn = detail;
         const bucket = rms < 600 ? 'below600' : rms < 1200 ? '600to1199' : '1200plus';
-        levels[bucket] = (levels[bucket] || 0) + 1;
-        logger?.info?.(`[stackchan-gateway] playback speech music=${music} rms=${rms} carriedFrames=${carried.length}`);
-        onSpeech(device, carried, times.get(firstSpeechChunk) ?? Date.now());
+        countByKind(telemetry, 'bargeInRmsBuckets', kind, bucket);
+        logger?.info?.(`[stackchan-gateway] playback speech music=${music} rms=${rms} carriedFrames=${carried.length} threshold=${threshold} echoFloorRms=${detail.echoFloorRms} volume=${volume} windowCount=${detail.windowCount}`);
+        onSpeech(device, carried, times.get(firstSpeechChunk) ?? Date.now(), detail);
       },
       onSpeechEnd(reason) {
         if (device.playbackWatch !== watch) return;

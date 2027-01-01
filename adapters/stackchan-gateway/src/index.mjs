@@ -210,6 +210,8 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       ...(env.STACKCHAN_VAD_INCOMPLETE_SILENCE_MS ? { incompleteSilenceMs: Number(env.STACKCHAN_VAD_INCOMPLETE_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_LONG_INCOMPLETE_SILENCE_MS ? { longIncompleteSilenceMs: Number(env.STACKCHAN_VAD_LONG_INCOMPLETE_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_RMS_THRESHOLD ? { speechRmsThreshold: Number(env.STACKCHAN_VAD_RMS_THRESHOLD) } : {}),
+      ...(env.STACKCHAN_PLAYBACK_TTS_RMS ? { playbackTtsRms: Number(env.STACKCHAN_PLAYBACK_TTS_RMS) } : {}),
+      ...(env.STACKCHAN_PLAYBACK_MUSIC_RMS ? { playbackMusicRms: Number(env.STACKCHAN_PLAYBACK_MUSIC_RMS) } : {}),
       ...(env.STACKCHAN_CONTINUATION_RMS_THRESHOLD ? { continuationRmsThreshold: Number(env.STACKCHAN_CONTINUATION_RMS_THRESHOLD) } : {}),
       ...(env.STACKCHAN_CONTINUATION_MIN_SPEECH_FRAMES ? { continuationMinSpeechFrames: Number(env.STACKCHAN_CONTINUATION_MIN_SPEECH_FRAMES) } : {}),
       ...(env.STACKCHAN_CONTINUATION_IGNORE_FRAMES !== undefined && String(env.STACKCHAN_CONTINUATION_IGNORE_FRAMES).trim() !== ''

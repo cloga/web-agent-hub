@@ -348,6 +348,13 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
   const diagAudio = raw.audio?.diagAudio && typeof raw.audio.diagAudio === 'object' && raw.audio.diagAudio.id
     ? { id: clip(raw.audio.diagAudio.id, 40), preWav: clip(raw.audio.diagAudio.preWav, 80), postWav: clip(raw.audio.diagAudio.postWav, 80) }
     : null;
+  const trigger = raw.audio?.bargeIn;
+  const bargeIn = trigger?.kind === 'music' || trigger?.kind === 'tts' ? {
+    at: clip(trigger.at, 32), kind: trigger.kind,
+    rms: toNonNegIntOrNull(trigger.rms), threshold: toNonNegIntOrNull(trigger.threshold),
+    echoFloorRms: toNonNegIntOrNull(trigger.echoFloorRms), volume: toNonNegIntOrNull(trigger.volume),
+    carriedFrames: toNonNegIntOrNull(trigger.carriedFrames), windowCount: toNonNegIntOrNull(trigger.windowCount),
+  } : null;
   const asrProvider = clip(raw.asr?.provider, 40);
   const asrModel = clip(raw.asr?.model, 64);
   const sttMs = toNonNegIntOrNull(raw.asr?.sttMs);
@@ -373,6 +380,7 @@ export function normalizeTurnTraceRecord(raw = {}, nowImpl = Date.now) {
       asrDurationMs: toFiniteNumberOrNull(raw.audio?.asrDurationMs),
       suspectedTruncation: raw.audio?.suspectedTruncation === true,
       playbackSuppressedFrames: toNonNegIntOrNull(raw.audio?.playbackSuppressedFrames) ?? 0,
+      ...(bargeIn ? { bargeIn } : {}),
       ...(raw.audio?.captureId ? { captureId: clip(raw.audio.captureId, 40) } : {}),
       ...(preDenoiseRmsDb !== null ? { preDenoiseRmsDb } : {}),
       ...(postDenoiseRmsDb !== null ? { postDenoiseRmsDb } : {}),

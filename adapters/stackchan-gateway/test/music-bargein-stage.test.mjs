@@ -16,7 +16,7 @@ import { createMusicPlayer } from '../src/musicPlayer.mjs';
 import { createStageHub } from '../src/stageHub.mjs';
 import { renderStageCss, renderStageJs } from '../src/stagePage.mjs';
 import { formatMusicScreenBanner, resolveMusicSourceLabel } from '../src/stageMusicFragment.mjs';
-import { createListenModeController } from '../src/turnTrace.mjs';
+import { createListenModeController, normalizeTurnTraceRecord } from '../src/turnTrace.mjs';
 import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
 
 function buildMinimalOggOpusPage(packetPayload = Buffer.from([0xf8, 0xff, 0xfe, 0x01])) {
@@ -462,6 +462,52 @@ for (const outcome of ['unavailable', 'rejected', 'stop', 'pause', 'replacement'
   });
 }
 
+for (const [text, decision] of [['', 'empty_asr'], ['a.', 'noise_filtered']]) {
+  test(`auto TTS ignores RMS 394 and attributes ${decision} only to the interrupting capture`, async (t) => {
+    await checkTtsInterruption(t, text, decision);
+  });
+}
+
+async function checkTtsInterruption(t, text, decision) {
+  const synth = Promise.withResolvers(), traces = [];
+  const { gateway, connect } = await gatewayFixture(t, {
+    initialVolume: 100,
+    turnTrace: { record: (entry) => traces.push(normalizeTurnTraceRecord(entry)) },
+    speechProvider: { configured: true, synthesize: () => synth.promise, transcribe: async () => ({ text }) },
+  });
+  const { ws, listen, send, messages } = await connect();
+  listen('auto');
+  const reply = gateway.speak({ text: '正在播报。' });
+  try {
+    await until(() => messages.some((m) => m.type === 'tts' && m.state === 'start'), 'tts started');
+    const frame = Buffer.alloc(1920).fill(Buffer.from([0x8a, 0x01]));
+    for (let i = 0; i < 8; i++) ws.send(frame);
+    const stats = () => gateway.getStatus().telemetry;
+    await until(() => stats().bargeIns || stats().playbackRejectedWindowsByKind?.tts?.below_rms === 4, 'echo classified');
+    assert.equal(stats().bargeIns, 0);
+    for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 7));
+    await until(() => messages.some((m) => m.interrupt), 'strong speech interrupted TTS');
+    for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920));
+    await until(() => traces.length === 1, 'ASR decision');
+    assert.equal(traces[0].decision, decision);
+    const detail = traces[0].audio.bargeIn;
+    assert.equal(detail.kind, 'tts');
+    assert.equal(detail.volume, 100);
+    assert.equal(detail.windowCount, 3);
+    assert.equal(detail.rms, 1799);
+    assert.equal(detail.carriedFrames, 8);
+    assert.equal(stats().bargeInOutcomes.tts[decision], 1);
+    assert.equal(stats().bargeInOutcomes.tts.suspectedFalse, 1);
+    send({ type: 'listen', state: 'stop', text: '停止' });
+    await until(() => traces.length === 2, 'independent command');
+    assert.equal(traces[1].audio.bargeIn, undefined);
+    assert.equal(stats().bargeInOutcomes.tts.layer1_cmd, undefined);
+  } finally {
+    synth.resolve({ audio: Buffer.from('ID3\x03ok') });
+    await reply;
+  }
+}
+
 test('ambient music interruptions carry short commands through ASR, confirmation, resume, skip and pause', async (t) => {
   let now = 1000;
   const listenMode = createListenModeController({ nowImpl: () => now });
@@ -481,6 +527,8 @@ test('ambient music interruptions carry short commands through ASR, confirmation
   await gateway.musicControl({ action: 'play' });
   await until(() => status().downlinkPackets === 1, 'play');
   listen('realtime');
+  for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920).fill(Buffer.from([0x76, 0x01])));
+  await until(() => gateway.getStatus().telemetry.playbackRejectedWindowsByKind?.music?.below_rms === 3, 'music residual');
   for (const [i, volume] of [50, 65, 50, 50, 50].entries()) {
     for (let j = 0; j < 4; j++) ws.send(Buffer.alloc(1920, 5));
     await until(() => gateway.getStatus().telemetry.bargeIns === i + 1, `barge-in ${i}`);
@@ -489,6 +537,9 @@ test('ambient music interruptions carry short commands through ASR, confirmation
     await until(() => traces.length > i, `command ${i}`);
     assert.equal(traces[i].decision, 'layer1_cmd');
     assert.equal(traces[i].listenState, 'ambient');
+    assert.equal(traces[i].audio.bargeIn.kind, 'music');
+    assert.equal(traces[i].audio.bargeIn.windowCount, 2);
+    assert.equal(gateway.getStatus().telemetry.bargeInOutcomes.music.layer1_cmd, i + 1);
     assert.equal(gateway.getStatus().volume, volume);
     assert.equal(status().mode, 'realtime');
     if (i < 4) {

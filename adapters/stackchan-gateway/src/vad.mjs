@@ -161,6 +161,8 @@ export function createAutoListenVad({
   onDetectorReset = null,
   preprocessPcm16 = null,
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
+  getWindowRmsThreshold = null,
+  confirmSpeechStart = null,
   enforceMinRmsWithNeuralVad = false,
   strictSpeech = false,
   preRollFrames = DEFAULT_PRE_ROLL_FRAMES,
@@ -203,7 +205,8 @@ export function createAutoListenVad({
   const safeInactivityMs = Math.max(200, Math.floor(Number(inactivityTimeoutMs) || DEFAULT_INACTIVITY_TIMEOUT_MS));
   const safeNoSpeechMs = Math.max(500, Math.floor(Number(noSpeechTimeoutMs) || 8000));
   const safeMaxUtteranceMs = Math.max(1000, Math.floor(Number(maxUtteranceMs) || DEFAULT_MAX_UTTERANCE_MS));
-  const safeRmsThreshold = Math.max(1, Number(speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD);
+  const baseRmsThreshold = Math.max(1, Number(speechRmsThreshold) || DEFAULT_SPEECH_RMS_THRESHOLD);
+  let safeRmsThreshold = baseRmsThreshold;
   const parsedPreRoll = Number(preRollFrames);
   const safePreRollFrames = Number.isFinite(parsedPreRoll) && parsedPreRoll >= 0
     ? Math.floor(parsedPreRoll)
@@ -463,6 +466,9 @@ export function createAutoListenVad({
     checkedIndex = windowEnd;
 
     try {
+      if (getWindowRmsThreshold) {
+        safeRmsThreshold = Math.max(baseRmsThreshold, getWindowRmsThreshold(windowChunks[0], windowChunks.at(-1)));
+      }
       const { isSpeech, anySpeech, trailingSilenceMs, rms, method } = await classifyWindow(windowChunks);
       if (!active || ended) return;
 
@@ -478,7 +484,7 @@ export function createAutoListenVad({
         if (!speechFrames) firstSpeechChunk = windowChunks[0];
         speechFrames += windowChunks.length;
         speechAudioMs += windowMs;
-        if (!speechDetected && speechFrames >= safeMinSpeechFrames) {
+        if (!speechDetected && speechFrames >= safeMinSpeechFrames && (!confirmSpeechStart || confirmSpeechStart(speechFrames))) {
           speechDetected = true;
           if (noSpeechTimer) {
             clearTimeout(noSpeechTimer);
