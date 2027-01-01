@@ -662,7 +662,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
           pending.add(message.id);
           if (errorMessage && kind === 'agent_error') {
             emit('agent/error', { agent, turn, error: new Error(errorMessage) });
-            sessionEvent('turn/end', { turn, reason: { kind: 'error', error: { message: errorMessage } } });
+            sessionEvent('turn/end', { turn, reason: { kind: 'error' } });
           } else {
             sessionEvent('turn/end', { turn, reason: errorMessage ? { kind, error: { message: errorMessage } } : { kind } });
           }
@@ -1234,6 +1234,7 @@ test('DSH surfaces pre-admission agent/error on claimedNativeTurn instead of gen
   const errors = h.events.filter((e) => e.type === 'turn.error');
   assert.equal(errors.length, 1);
   assert.match(errors[0].payload?.message || '', /DeepSeek API 400: invalid tool schema/);
+  assert.doesNotMatch(errors[0].payload?.message || '', /^DSH turn error:/);
   assert.doesNotMatch(errors[0].payload?.message || '', /did not confirm admission/);
 });
 
