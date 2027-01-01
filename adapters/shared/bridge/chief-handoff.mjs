@@ -250,8 +250,13 @@ export function buildHandoffToChiefTool(bridge, {
       const handoffTurnId = res.data?.turnId || null;
       const queued = Boolean(res.data?.queued);
       const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
+      const hasAsyncCallback = normalizedScope === 'action' || !shouldWait;
       if (handoffTurnId && submittedTurnIds) {
-        submittedTurnIds.add(String(handoffTurnId));
+        if (typeof submittedTurnIds.set === 'function') {
+          submittedTurnIds.set(String(handoffTurnId), { asyncCallback: hasAsyncCallback });
+        } else if (typeof submittedTurnIds.add === 'function') {
+          submittedTurnIds.add(String(handoffTurnId));
+        }
       }
 
       if (pendingApproval) {
@@ -402,6 +407,10 @@ export function buildReadChiefHandoffResultTool(bridge, {
         onTool(`读取 Chief 转交结果（${cleanTurnId}）…`);
       }
       const sameTurn = Boolean(submittedTurnIds && submittedTurnIds.has(cleanTurnId));
+      const sameTurnEntry = sameTurn && typeof submittedTurnIds.get === 'function'
+        ? submittedTurnIds.get(cleanTurnId)
+        : null;
+      const hasAsyncCallback = isVoiceTurn || (sameTurnEntry ? Boolean(sameTurnEntry.asyncCallback) : false);
       const disallowWait = isVoiceTurn || sameTurn;
       const rawSec = Number(waitSeconds);
       const waitMs = (!disallowWait && Number.isFinite(rawSec) && rawSec > 0)
@@ -419,8 +428,10 @@ export function buildReadChiefHandoffResultTool(bridge, {
           ...result,
           waitClampedToZero: true,
           doNotPollInSameTurn: true,
-          asyncCallback: true,
-          message: `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中，完成后会自动推回本会话；请立即先向用户简短说明并结束本轮，切勿继续轮询，以免堵塞后续对话。`,
+          ...(hasAsyncCallback ? { asyncCallback: true } : {}),
+          message: hasAsyncCallback
+            ? `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中，完成后会自动推回本会话；请立即先向用户简短说明并结束本轮，切勿继续轮询，以免堵塞后续对话。`
+            : `该后台任务（turnId=${cleanTurnId}，status=${result.status || 'running'}）仍在 Chief 队列/执行中；请立即先向用户简短说明并结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
         };
       }
       return result;
@@ -444,7 +455,7 @@ export function buildOrdinaryDirectChatTools(bridge, {
 } = {}) {
   const tools = [];
   if (!isRelayOnly) {
-    const submittedTurnIds = new Set();
+    const submittedTurnIds = new Map();
     tools.push(buildHandoffToChiefTool(bridge, { sessionId, turnId, participantId, member, executionMode, isVoiceTurn, submittedTurnIds, signal, onTool }));
     tools.push(buildReadChiefHandoffResultTool(bridge, { sessionId, isVoiceTurn, submittedTurnIds, signal, onTool }));
     tools.push(buildAskHostReadonlyTool(bridge, { sessionId, signal, onTool }));

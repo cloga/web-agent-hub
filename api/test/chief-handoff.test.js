@@ -837,7 +837,8 @@ test('approved action Chief handoff registers callback, pushes completion/failur
   assert.equal(wakes.length, 2);
   assert.match(wakes[1].prompt, /Chief 交接失败回调/);
   const ordMsgs2 = (await store.listMessages('s_ordinary')).filter((m) => m.role === 'assistant');
-  assert.match(ordMsgs2[1].content, /⚠️ Chief 交接执行失败/);
+  assert.equal(ordMsgs2.length, 3);
+  assert.match(ordMsgs2[2].content, /⚠️ Chief 交接执行失败/);
 
   // 4. Readonly source session receives card in stream but skips enqueueSessionTurn wake
   await store.createSession({
