@@ -16,6 +16,7 @@ const {
   dispatchChiefHandoffToChief,
   createDeferredChiefHandoffApproval,
 } = require('../lib/chiefHandoffApproval');
+const { classifyChiefHandoffSensitivity } = require('../lib/chiefHandoffPolicy');
 
 const MAX_REPLY_CHARS = 16000;
 const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
@@ -68,7 +69,21 @@ async function handleChiefHandoff(request) {
   }
 
   const deferApproval = scope === 'action' && body.deferApproval === true && body.userApproved !== true;
-  if (scope === 'action' && body.userApproved !== true && !deferApproval) {
+  const member = findMemberById(sourceSession.memberId);
+  if (!member) {
+    return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
+  }
+
+  const sensitivity = classifyChiefHandoffSensitivity({
+    summary,
+    prompt,
+    sourceSession,
+    scope,
+    member,
+    env: process.env,
+  });
+  const autoApproved = scope === 'action' && body.userApproved !== true && !deferApproval && sensitivity.autoApproveEligible;
+  if (scope === 'action' && body.userApproved !== true && !deferApproval && !autoApproved) {
     return {
       status: 403,
       jsonBody: {
@@ -76,11 +91,6 @@ async function handleChiefHandoff(request) {
         code: 'HANDOFF_APPROVAL_REQUIRED',
       },
     };
-  }
-
-  const member = findMemberById(sourceSession.memberId);
-  if (!member) {
-    return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
   }
 
   const memberSessions = await store.listSessionsForMember(member.memberId, false);
@@ -95,7 +105,7 @@ async function handleChiefHandoff(request) {
     };
   }
 
-  if (deferApproval) {
+  if (deferApproval || sensitivity.voicePrivacyGateRequired) {
     return createDeferredChiefHandoffApproval(store, {
       hostAuth,
       sourceSession,
@@ -105,6 +115,8 @@ async function handleChiefHandoff(request) {
       member,
       summary,
       prompt,
+      scope: sensitivity.voicePrivacyGateRequired ? 'readonly' : 'action',
+      privacyGated: sensitivity.voicePrivacyGateRequired,
     });
   }
 
@@ -132,6 +144,7 @@ async function handleChiefHandoff(request) {
       queued: dispatched.queued,
       scope,
       summary,
+      ...(autoApproved ? { autoApproved: true } : {}),
     },
   };
 }

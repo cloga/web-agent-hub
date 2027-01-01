@@ -211,10 +211,10 @@ export const VOICE_TURN_PROMPT_COMPACT_PREFIX =
   '[StackChan 语音对话] 自然口语简答，无 Markdown；工具调用静默执行仅说最终结论。';
 
 export const VOICE_FRONT_DESK_HINT =
-  '你当前作为只读语音前台运行：查询、诊断、设备控制和闲聊请直接快速完成；遇到改代码、修 Bug、提 PR、部署或跨机执行等写操作需求时，绝不自己动手，直接调用 handoff_to_chief(scope="action") 零阻塞提交到「待你拍板」，然后用 1~2 句自然口语告知用户已提交「待你拍板」，点一下批准即可由 Chief 安排执行。';
+  '你当前作为只读语音前台运行：非隐私的本地或跨机只读查询/日志/PR状态诊断请直接完成（需跨机协同查状态时可调 handoff_to_chief(scope="readonly")）；遇到改代码、修 Bug、提 PR、部署运维等写操作，或涉及财务实盘、公司机密、个人隐私的查询时，绝不自己动手也不公放敏感明细，调用 handoff_to_chief(scope="action") 零阻塞提交到「待你拍板」，且向公开仓库转交需求时严禁带入家人姓名、住址或个人隐私。';
 
 export const VOICE_FRONT_DESK_COMPACT_HINT =
-  '只读语音前台：查询直答，改代码/修Bug/运维任务直接调 handoff_to_chief(scope="action") 零阻塞提交「待你拍板」，告知用户点一下批准即由 Chief 安排。';
+  '只读语音前台：非隐私查询直答（跨机只读查状态可用 handoff_to_chief(scope="readonly")）；改代码/修Bug/运维或涉及财务隐私的查询调 handoff_to_chief(scope="action") 提交「待你拍板」且不公放敏感明细、不泄露隐私到公开仓库。';
 
 const PASSIVE_RULE = '仅用户明确要求安静、别插嘴、旁听或暂时休息时，才在开头加 [PASSIVE]；调音量、播放音乐、设备控制和正常问答严禁使用 [PASSIVE]。';
 

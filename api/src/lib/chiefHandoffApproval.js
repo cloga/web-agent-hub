@@ -7,6 +7,7 @@ const { isInteractiveSuperMasterSession } = require('./superMaster');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { createHumanDecision, recordHumanDecisionWake, resolveHumanDecision } = require('./humanDecisions');
 const { registerChiefHandoffCallback } = require('./chiefHandoffCallback');
+const { buildPublicRepoRedactionGuardrail } = require('./chiefHandoffPolicy');
 
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
@@ -77,11 +78,13 @@ function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, sco
   const title = String(sourceSession.title || '未命名会话').trim().slice(0, 120);
   const workspace = String(sourceSession.workspaceTitle || sourceSession.workspacePath || '').trim().slice(0, 160);
   const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : 'action · 用户已确认执行';
+  const redactionLine = buildPublicRepoRedactionGuardrail(sourceSession);
   const lines = [
     `[受控会话转交 · ${scopeLabel}]`,
     `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
     ...(sourceTurnId ? [`- 来源轮次：${sourceTurnId}`] : []),
     `- 摘要：${summary}`,
+    ...(redactionLine ? [`- ${redactionLine}`] : []),
     '',
     '[转交内容 — 来自单机工作区会话的提议，请按 Chief 权限边界与实际状态核验后处理]',
     prompt,
@@ -204,9 +207,12 @@ async function createDeferredChiefHandoffApproval(store, {
   member,
   summary,
   prompt,
+  scope = 'action',
+  privacyGated = false,
   sendToGroup = defaultSendToGroup,
   nowImpl = Date.now,
 }) {
+  const effectiveScope = scope === 'readonly' ? 'readonly' : 'action';
   if (!isChiefHandoffPolicyAllowed(member)) {
     return {
       status: 403,
@@ -233,8 +239,9 @@ async function createDeferredChiefHandoffApproval(store, {
         decisionId: existing.decisionId || '',
         chiefSessionId: existing.chiefSessionId || chiefSession.sessionId,
         turnId: existing.handoffTurnId || null,
-        scope: 'action',
+        scope: existing.scope || effectiveScope,
         summary: existing.summary || summary,
+        ...(privacyGated ? { privacyGated: true } : {}),
       },
     };
   }
@@ -242,10 +249,12 @@ async function createDeferredChiefHandoffApproval(store, {
   const now = nowImpl();
   const nowIso = new Date(now).toISOString();
   const approvalId = `apr_${runId}`;
-  const clientItemId = `handoff_${sourceSessionId}_${sourceTurnId}_action`.slice(0, 96);
-  const title = `转交 Chief · ${summary}`.slice(0, 120);
+  const clientItemId = `handoff_${sourceSessionId}_${sourceTurnId}_${effectiveScope}`.slice(0, 96);
+  const title = (privacyGated ? `隐私查询待确认 · ${summary}` : `转交 Chief · ${summary}`).slice(0, 120);
   const sourceLabel = String(sourceSession.title || sourceSessionId).replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 60);
-  const headerLine = `来源：${sourceLabel} · 需由已登录 Hub 账号批准后派发给 Chief 执行`;
+  const headerLine = privacyGated
+    ? `来源：${sourceLabel} · 涉及个人隐私/敏感数据，已拦截语音公放，需在已登录网页端确认后仅在网页返回`
+    : `来源：${sourceLabel} · 需由已登录 Hub 账号批准后派发给 Chief 执行`;
   const remainingForPrompt = Math.max(80, 496 - headerLine.length);
   const promptPreview = prompt.length > remainingForPrompt ? `${prompt.slice(0, remainingForPrompt - 1)}…` : prompt;
   const approvalSummary = `${headerLine}\n\n${promptPreview}`.slice(0, 500);
@@ -291,7 +300,8 @@ async function createDeferredChiefHandoffApproval(store, {
     memberId: member.memberId,
     summary,
     prompt,
-    scope: 'action',
+    scope: effectiveScope,
+    ...(privacyGated ? { privacyGated: true } : {}),
     clientItemId,
     approvalId,
     decisionId,
@@ -322,7 +332,8 @@ async function createDeferredChiefHandoffApproval(store, {
       decisionId,
       chiefSessionId: chiefSession.sessionId,
       turnId: null,
-      scope: 'action',
+      scope: effectiveScope,
+      ...(privacyGated ? { privacyGated: true } : {}),
       summary,
     },
   };
@@ -523,7 +534,7 @@ async function resolveChiefHandoffApproval({
       member: requester,
       summary: run.summary,
       prompt: run.prompt,
-      scope: 'action',
+      scope: run.scope === 'readonly' ? 'readonly' : 'action',
       clientItemId: run.clientItemId,
       submitInteractiveSessionTurnImpl,
     });
