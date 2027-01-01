@@ -723,7 +723,8 @@ export function createGatewayAsrTurnHandler({
           cueHandle?.triggerToolCue?.(ev);
           thinkingProgress?.onToolEvent?.(ev);
         },
-        ...backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch }),
+        ...backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch,
+          onTracked: () => { pendingRecovery ??= recovery?.finishIncoming(device, pending, 'backgrounded'); } }),
         logger, agentDispatchAt,
       });
       abortController.signal.removeEventListener('abort', capturePending);
@@ -783,8 +784,7 @@ export function createGatewayAsrTurnHandler({
       if (device.activeTurnAbort === abortController) {
         resetContinuationState?.(device);
         hardwareCtrl.stopPulse(device);
-        device.activeTurnAbort = null;
-        device.activeTurnSessionId = ''; device.activeTurnId = '';
+        device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
         device.suppressAutoListenUntil = 0;
         if (!device.listening) {
           releaseDialogFocus(device, 'turn_end');

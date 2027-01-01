@@ -8,7 +8,7 @@ export const DEFAULT_BG_POLL_INTERVAL_MS = 3000;
 export const DEFAULT_BG_MAX_WAIT_MS = 10 * 60 * 1000;
 export const DEFAULT_BG_MAX_PENDING_PER_DEVICE = 3;
 
-export function backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch }) {
+export function backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch, onTracked }) {
   if (!backgroundTurnWatcher?.track) return {};
   const synchronous = /waitForReply\s*=\s*true|同步(?:等待|回复)|(?:不要|别|不许)转(?:到)?后台|(?:等到|等你|等着)(?:查完|查好|出结果)|当场(?:回答|回复)/i.test(transcript);
   return {
@@ -19,6 +19,7 @@ export function backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs,
       disarmOwnWatch();
       device.activeTurnId = '';
       device.activeTurnSessionId = '';
+      onTracked?.();
       return true;
     },
   };
@@ -48,7 +49,7 @@ export function isDeviceIdleForAnnouncement(device, listenMode = null) {
   const state = listenMode?.getState?.(device.id);
   if (state?.mode === 'passive' || state?.mode === 'quiet_lock' || state?.quietUntilWake) return false;
   if (device.activeTurnAbort || device._speakingNow || device.replyPlayback || device.sleepTransition) return false;
-  if (device.activeStreamSpeaker || device.continuationWatch) return false;
+  if (device.activeStreamSpeaker || device.continuationWatch || device.continuationPrefix || device.bargeInProbe) return false;
   if (device.vad?.hasSpeech?.()) return false;
   const isContinuous = device.mode === 'auto' || device.mode === 'realtime';
   if (device.listening && !isContinuous) return false;
@@ -87,6 +88,13 @@ function findTerminalBackgroundReply(messages, turnId) {
     }
   }
   return null;
+}
+
+function delivered(receipt) {
+  if (!receipt || receipt.ok === false || receipt.preempted || receipt.deduplicated || receipt.skipped
+      || receipt.aborted || receipt.deviceCount === 0) return false;
+  if (receipt.sentPackets != null) return receipt.sentPackets > 0;
+  return receipt.ok === true && receipt.spokenSentences !== 0;
 }
 
 export function createBackgroundTurnWatcher({
@@ -162,6 +170,38 @@ export function createBackgroundTurnWatcher({
     return false;
   }
 
+  async function announce(item) {
+    const device = devices?.get?.(item.deviceId);
+    const idle = () => devices?.get?.(item.deviceId) === device && isDeviceIdleForAnnouncement(device, listenMode);
+    if (typeof speak !== 'function' || !idle()) return;
+    item.state = 'announcing';
+    let allowed = true;
+    try {
+      const receipt = await speak({
+        deviceId: item.deviceId, text: item.announcement, emotion: 'happy', signal: stopController.signal,
+        skipStageSubtitle: true,
+        shouldStart: () => {
+          allowed = allowed && item.state === 'announcing' && pending(item) && idle();
+          return allowed;
+        },
+      });
+      if (!allowed || !delivered(receipt) || !pending(item)) return;
+      // Commit audio delivery before the optional Stage update: a failed subtitle must never replay audio.
+      announced.add(item.turnId);
+      items.delete(item.turnId);
+      if (idle()) await stage?.updateSubtitle?.({
+        author: 'StackChan', text: item.announcement, emotion: 'happy', session: sessionRouter?.getActiveSession?.() ?? null,
+      });
+    } catch {
+      if (!stopped) logger?.warn?.(announced.has(item.turnId)
+        ? '[stackchan-gateway] Background subtitle failed'
+        : '[stackchan-gateway] Background announcement failed');
+    } finally {
+      allowed = false;
+      if (pending(item)) item.state = 'ready';
+    }
+  }
+
   async function tick() {
     if (stopped || ticking || items.size === 0) return;
     ticking = true;
@@ -193,39 +233,7 @@ export function createBackgroundTurnWatcher({
           item.announcement = announcement;
           item.state = 'ready';
         }
-        if (item.state === 'ready') {
-          const idle = () => isDeviceIdleForAnnouncement(devices?.get?.(item.deviceId), listenMode);
-          if (!idle()) continue;
-          item.state = 'announcing';
-          try {
-            stage?.updateSubtitle?.({
-              author: 'StackChan',
-              text: item.announcement,
-              emotion: 'happy',
-              session: typeof sessionRouter?.getActiveSession === 'function' ? sessionRouter.getActiveSession() : null,
-            });
-            if (typeof speak === 'function') {
-              await speak({
-                deviceId: item.deviceId, text: item.announcement, emotion: 'happy', signal: stopController.signal,
-                skipStageSubtitle: true,
-                // Focus or the speech queue can delay playback past a new turn or a quiet lock.
-                shouldStart: () => {
-                  if (!pending(item)) return false;
-                  if (idle()) return true;
-                  item.state = 'ready';
-                  return false;
-                },
-              });
-            }
-          } catch {
-            if (!stopped) logger?.warn?.('[stackchan-gateway] Background announcement failed');
-          } finally {
-            if (item.state === 'announcing' && items.get(item.turnId) === item) {
-              announced.add(item.turnId);
-              items.delete(item.turnId);
-            }
-          }
-        }
+        if (item.state === 'ready') await announce(item);
       }
     } finally {
       ticking = false;

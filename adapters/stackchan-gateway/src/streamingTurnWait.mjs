@@ -32,24 +32,26 @@ export async function waitForVoiceTurnReply({
   let firstRawDeltaAt = null, observedToolCount = 0, deltaSub = null, failed = false;
   const steps = new Map();
   // The activity lease can keep extending. This separate deadline owns only the local HTTP wait.
-  const handoff = voiceBgHandoffMs > 0 ? Promise.withResolvers() : null;
-  const poll = handoff ? new AbortController() : null;
+  const result = voiceBgHandoffMs > 0 ? Promise.withResolvers() : null;
+  const poll = result ? new AbortController() : null;
   const pollSignal = poll && signal ? AbortSignal.any([signal, poll.signal]) : poll?.signal ?? signal;
   let toolRunning = false, terminal = false;
   const deadline = agentDispatchAt + voiceBgHandoffMs;
   function checkHandoff() {
-    if (!handoff || terminal || pollSignal.aborted || Date.now() < deadline) return;
+    if (!result || terminal || pollSignal.aborted || Date.now() < deadline) return;
     const heavy = observedToolCount >= 3 || (observedToolCount >= 2 && toolRunning);
     if (!heavy) return;
     if (speaker.hasSentReplyAudio?.() || speaker.hasStartedReply?.()) return;
-    handoff.resolve({ status: 'background_handoff', content: '', message: null });
+    result.resolve({ status: 'background_handoff', content: '', message: null });
+    poll.abort();
   }
-  const timer = handoff ? setTimeout(checkHandoff, Math.max(0, deadline - Date.now())) : null;
+  const timer = result ? setTimeout(checkHandoff, Math.max(0, deadline - Date.now())) : null;
   try {
     const activityLease = typeof hubClient.createTurnLease === 'function' ? hubClient.createTurnLease() : null;
     if (typeof hubClient.subscribeTurnDeltas === 'function') {
       deltaSub = await hubClient.subscribeTurnDeltas(sessionId, turnId, {
         onDelta: (ev) => {
+          if (pollSignal?.aborted) return;
           if (typeof ev?.delta === 'string' && ev.delta.trim().length > 0) {
             if (firstRawDeltaAt === null) {
               firstRawDeltaAt = Date.now();
@@ -59,16 +61,19 @@ export async function waitForVoiceTurnReply({
           }
           speaker.pushDelta(ev);
         },
-        onTool: (ev) => {
+        onTool: (ev, reportedActiveCount = ev?.activeCount) => {
+          if (pollSignal?.aborted) return;
           activityLease?.touch('tool');
-          if (!signal?.aborted && isRealToolExecutionEvent(ev)) {
+          if (isRealToolExecutionEvent(ev)) {
+            const prior = steps.get(ev.ordinal || ev.id);
+            if (prior && Number.isInteger(ev.revision) && prior.revision >= ev.revision) return;
             observeTool(steps, ev);
             const total = finiteNonNeg(ev.totalCount);
             const start = String(ev.phase || '').trim().toLowerCase() === 'start';
             if (total) observedToolCount = Math.max(observedToolCount, total);
             else if (ev.ordinal || ev.id) observedToolCount = Math.max(observedToolCount, steps.size);
             else if (start) observedToolCount += 1;
-            const active = finiteNonNeg(ev.activeCount);
+            const active = finiteNonNeg(reportedActiveCount);
             toolRunning = active !== null ? active > 0 : start || [...steps.values()].some((step) => step.running);
             try { onToolEvent?.(ev); } catch { logger?.warn?.('[stackchan-gateway] Voice turn tool progress callback failed'); }
           }
@@ -82,20 +87,25 @@ export async function waitForVoiceTurnReply({
         signal,
       });
     }
-    const waiting = hubClient.waitForTurnReply(sessionId, turnId, { signal: pollSignal, wakeSource: deltaSub, ...(activityLease ? { activityLease } : {}) });
-    const reply = await (handoff ? Promise.race([waiting, handoff.promise]) : waiting);
-    if (reply.status === 'background_handoff') poll?.abort();
+    const wait = async () => hubClient.waitForTurnReply(sessionId, turnId, {
+      signal: pollSignal, wakeSource: deltaSub, ...(activityLease ? { activityLease } : {}),
+    });
+    // The subscription can hand off synchronously. Otherwise handle both outcomes
+    // immediately, even if abort rejects a request after the foreground has left.
+    if (result && !poll.signal.aborted) wait().then(result.resolve, result.reject);
+    const reply = await (result ? result.promise : wait());
     return { reply, firstRawDeltaAt, observedToolCount, observedTools: [...steps.values()] };
   } catch (err) {
     failed = true;
     throw err;
   } finally {
+    terminal = true;
     clearTimeout(timer);
     try {
-      deltaSub?.close?.();
+      await deltaSub?.close?.();
     } catch (err) {
-      if (!failed) throw err;
-      logger?.warn?.('[stackchan-gateway] Failed to close delta subscription after voice turn error');
+      if (!failed && !poll?.signal.aborted) throw err;
+      logger?.warn?.('[stackchan-gateway] Failed to close voice turn delta subscription');
     }
   }
 }

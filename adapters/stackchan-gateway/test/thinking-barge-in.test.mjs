@@ -7,8 +7,9 @@ import { createThinkingCueController } from '../src/thinkingCue.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 import { BACKGROUND_HANDOFF_PHRASE, createBackgroundTurnWatcher } from '../src/backgroundTurnWatcher.mjs';
 import { recordGatewayE2eTurn } from '../src/e2eTelemetry.mjs';
+import { createPendingTurnRecovery } from '../src/pendingTurnRecovery.mjs';
 
-function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true, voiceBgHandoffMs } = {}) {
+function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true, voiceBgHandoffMs, interruptNotice = false } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 100_000 });
   const device = {
     id: 'waiting', mode: 'auto', listening: true, audioFormat: 'pcm', audioFrameDurationMs: 60,
@@ -36,9 +37,18 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
   };
   const lastDiagnostics = {}, turnTrace = createTurnTraceStore(), listenMode = createListenModeController();
   const telemetry = { turns: 0 }, spoken = [], releases = [];
+  const resumed = [];
+  const recovery = interruptNotice && createPendingTurnRecovery({
+    getSessionId: () => sessionRouter.getActiveSession().sessionId, onResume: () => resumed.push(true),
+  });
+  if (recovery) {
+    t.after(recovery.close);
+    recovery.savePending({ device, deviceId: device.id, sessionId: sessionRouter.getActiveSession().sessionId,
+      transcript: 'OLD_QUERY', gatesPassed: true, abortReason: 'voice_barge_in' });
+  }
   const watcher = createBackgroundTurnWatcher({
     hubClient, listenMode, devices: new Map([[device.id, device]]), logger: {},
-    speak: ({ text }) => spoken.push(text),
+    speak: ({ text }) => { spoken.push(text); return { ok: true, sentPackets: 1 }; },
   });
   t.after(() => watcher.stop());
   const uplink = createUplinkListenController({
@@ -51,13 +61,19 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
   });
   const handler = createGatewayAsrTurnHandler({
     ...uplink, hubClient, sessionRouter, stage, hardwareCtrl, lastDiagnostics, turnTrace, listenMode, voicePromptHint,
-    telemetry, recordGatewayE2eTurn, backgroundTurnWatcher: watcher, voiceBgHandoffMs, logger: {}, werewolf: { isActive: () => false },
+    telemetry, recordGatewayE2eTurn, backgroundTurnWatcher: watcher, voiceBgHandoffMs, pendingTurnRecovery: recovery || null,
+    logger: {}, werewolf: { isActive: () => false },
     getDevicePipelineMode: () => 'agent', getAsrProvider: () => 'volcengine',
     resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
     visionBuffer: { sampleFrames: () => [] }, clearStaleWerewolfUi() {}, releaseDialogFocus: (_, reason) => releases.push(reason), schedulePostTurn() {},
     thinkingCue: createThinkingCueController({ slowProgressCueMs: 5000 }),
     stopVoiceTurn: (sid, tid, reason) => stops.push([sid, tid, reason]),
-    speakToDevice: async (_, text) => { spoken.push(text); if (text === BACKGROUND_HANDOFF_PHRASE) assert.equal(device.activeTurnId, ''); },
+    speakToDevice: async (_, text) => {
+      spoken.push(text);
+      if (text !== BACKGROUND_HANDOFF_PHRASE) return;
+      assert.equal(device.activeTurnId, '');
+      if (interruptNotice) device.activeTurnAbort.abort({ code: 'voice_barge_in' });
+    },
   });
   t.after(() => {
     device.activeTurnAbort?.abort();
@@ -65,7 +81,7 @@ function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true
     uplink.stopContinuationWatch(device);
   });
   return {
-    device, stops, prompts, subtitles, bubbles, pushed, turnTrace, listenMode, dispatch, hubClient, watcher, spoken, releases, telemetry,
+    device, stops, prompts, subtitles, bubbles, pushed, turnTrace, listenMode, dispatch, hubClient, watcher, spoken, releases, telemetry, resumed,
     say: (text, vadReason = 'silence') => handler(device, { vadReason, text }),
     tool: (event) => tool(event),
     async speakAgain() {
@@ -114,6 +130,21 @@ test('heavy tools release foreground without stopping the Hub turn; quiet comple
   assert.match(f.spoken[1], /RESULT/);
   assert.equal(f.watcher.getStatus().pendingCount, 0);
   assert.deepEqual(f.stops, []);
+});
+
+test('a barge-in during the notice cannot resurrect an older pending reply or stop the background turn', async (t) => {
+  const f = fixture(t, { voiceBgHandoffMs: 10, interruptNotice: true });
+  f.hubClient.listMessages = async () => [];
+  const turn = f.say('QUERY');
+  await new Promise(setImmediate);
+  f.tool({ phase: 'start', totalCount: 3 });
+  t.mock.timers.tick(10);
+  await turn;
+  t.mock.timers.tick(1500);
+  assert.deepEqual(f.spoken, [BACKGROUND_HANDOFF_PHRASE]);
+  assert.equal(f.watcher.getStatus().pendingCount, 1);
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(f.resumed, []);
 });
 
 test('explicit synchronous wait keeps heavy tools in the foreground until user cancellation', async (t) => {

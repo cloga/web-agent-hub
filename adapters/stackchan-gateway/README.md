@@ -4,7 +4,9 @@ Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + 
 
 ## Voice tool latency
 
-`STACKCHAN_VOICE_BG_HANDOFF_MS` defaults to 45000 ms from dispatch (5000–600000 ms; `0` or `false` disables early handoff). Before reply playback starts, three tool calls, or two with a tool still running, qualify for background follow-up unless synchronous waiting was requested. The gateway releases the foreground after a short notice, without stopping the Hub turn. It announces a brief result once when idle and out of passive/quiet mode, expiring silently after ten minutes. The full reply remains in web chat. Local E2E records mark `backgrounded` and `handoffReason` (`heavy_tools` or the existing `timeout` fallback).
+`STACKCHAN_VOICE_BG_HANDOFF_MS` defaults to 45000 ms from dispatch (5000–600000 ms; `0` or `false` disables early handoff). Before reply playback starts, three tool calls, or two with a tool still running, qualify for background follow-up unless synchronous waiting was requested. A draft discarded before playback does not count as speech. The gateway releases the foreground after a short notice, without stopping the Hub turn.
+
+The gateway announces a brief result once when idle and out of passive/quiet mode. Preempted, deduplicated or disconnected attempts remain eligible until the ten-minute deadline; the Stage subtitle follows confirmed delivery. The full reply remains in web chat. Local E2E records mark `backgrounded` and `handoffReason` (`heavy_tools` or the existing `timeout` fallback).
 
 Prefer context over tools and batch independent reads in one step. Three calls is a soft target, not a permission grant. Both host adapters schedule overlapping Hub callbacks per turn (`HUB_READONLY_TOOL_CONCURRENCY`, default 4, range 1–8); they cannot parallelize callbacks withheld by an upstream SDK. Writes fence reads. Device lookup snapshots expire after 8 seconds or at turn end; Home Assistant state snapshots expire after 5 seconds. Writes invalidate both relevant snapshots.
 

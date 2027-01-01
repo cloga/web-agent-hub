@@ -3,6 +3,11 @@ import { toolIdentifier } from './toolTiming.mjs';
 const PUBSUB_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const PUBSUB_DEFAULT_TTL_MS = 55 * 60 * 1000;
 
+function wireCount(value) {
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onActivity, onTerminalHint, triggerWake }) {
   if (!env || typeof env !== 'object') return;
   if (env.sessionId && env.sessionId !== safeId) return;
@@ -31,17 +36,21 @@ function dispatchPubSubEnvelope(env, { safeId, turnId, onDelta, onTool, onActivi
       try {
         const step = payload.step;
         const status = ['running', 'success', 'failed', 'finished'].includes(step?.status) ? step.status : '';
+        const phase = status ? (status === 'running' ? 'start' : 'finish')
+          : String(step?.phase || payload.phase || '').trim().toLowerCase();
+        const active = wireCount(payload.activeCount);
+        // Keep the numeric progress hint for existing listeners. Only the wire value
+        // can authoritatively clear other in-flight steps when one step finishes.
         onTool({
           label: typeof payload.label === 'string' ? payload.label : '',
-          totalCount: Number.isFinite(Number(payload.totalCount)) ? Number(payload.totalCount) : 0,
-          activeCount: Number.isFinite(Number(payload.activeCount)) ? Number(payload.activeCount) : 0,
-          phase: status ? (status === 'running' ? 'start' : 'finish')
-            : typeof step?.phase === 'string' ? step.phase : (typeof payload.phase === 'string' ? payload.phase : ''),
+          totalCount: wireCount(payload.totalCount) ?? 0,
+          activeCount: active ?? Number(phase === 'start'),
+          phase,
           name: toolIdentifier(step?.name || payload.name || step?.label),
           ...(status ? { status } : {}),
           ...(Number.isInteger(step?.ordinal) ? { ordinal: step.ordinal, revision: step.revision } : {}),
           ...(Number.isInteger(step?.durationMs) ? { durationMs: step.durationMs } : {}),
-        });
+        }, active);
       } catch {
         // Keep subscription resilient if caller callback throws
       }

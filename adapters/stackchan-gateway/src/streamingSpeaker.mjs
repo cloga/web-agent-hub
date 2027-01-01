@@ -43,6 +43,7 @@ export function createStreamingSpeaker({
   };
   const queue = [];
   const internalAbort = new AbortController(), settleAbort = new AbortController();
+  const discarded = Promise.withResolvers();
   internalAbort.signal.addEventListener('abort', () => { if (!settleAbort.signal.aborted) settleAbort.abort(internalAbort.signal.reason); }, { once: true });
   const onExternalAbort = () => {
     if (!internalAbort.signal.aborted) internalAbort.abort(signal?.reason || new Error('Aborted'));
@@ -347,7 +348,7 @@ export function createStreamingSpeaker({
 
             const job = item.prep || startSentencePreparation(prepareSentence, item.sentence);
             if (item.prefetched && job.hasAudio) ttsPrefetchHits += 1;
-            const prepared = await job.promise;
+            const prepared = await Promise.race([job.promise, discarded.promise]);
             activeNeedsPrep = false;
             fillPrefetchWindow();
             if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
@@ -535,6 +536,7 @@ export function createStreamingSpeaker({
     noteSuppression(reason);
     if (suppressMidTurnStreaming) return;
     suppressMidTurnStreaming = true;
+    discarded.resolve();
     if (agentTrace && !agentTrace.replyReady) agentTrace.reply = '';
     pendingRaw = '';
     coalesceBuf = '';
@@ -696,7 +698,8 @@ export function createStreamingSpeaker({
   }
 
   speakerApi = { pushDelta, notifyTool, finish, abort,
-    hasSentReplyAudio: () => firstAudioAt !== null, hasStartedReply: () => startedTts || enqueuedSentences > 0 };
+    hasSentReplyAudio: () => firstAudioAt !== null,
+    hasStartedReply: () => startedTts || (!suppressMidTurnStreaming && enqueuedSentences > 0) };
   return speakerApi;
 }
 
