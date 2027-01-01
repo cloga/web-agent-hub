@@ -16,6 +16,8 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
     private val socket = VoiceSocket(scope, ::event, ::downlink, ::disconnect)
     private var recording: Job? = null
     private var deadline: Job? = null
+    private var lastActivity = 0L
+    private var waitingForPlayer = false
     private var player: PcmAudioPlayer? = null
     private var receiving = false
     private var retainHeadset = false
@@ -54,8 +56,10 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
         recording = null
         preRoll = null
         deadline?.cancel()
-        player?.stop()
+        val previous = player
         player = null
+        previous?.stop()
+        waitingForPlayer = false
         receiving = false
         routes.clear()
         microphone = ""
@@ -129,9 +133,17 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
             if (!sendStop || !retainHeadset) routes.clear()
             if (sendStop) {
                 if (!socket.send(VoiceWireProtocol.stop)) return@launch
+                lastActivity = SystemClock.elapsedRealtime()
                 deadline = scope.launch {
-                    delay(120000)
-                    cancel("Turn timed out")
+                    while (true) {
+                        if (waitingForPlayer) lastActivity = SystemClock.elapsedRealtime()
+                        val remaining = 120000 - (SystemClock.elapsedRealtime() - lastActivity)
+                        if (remaining <= 0) {
+                            cancel("Turn timed out")
+                            break
+                        }
+                        delay(remaining)
+                    }
                 }
             } else {
                 notice = "Hold longer and wait for the mic"
@@ -140,7 +152,8 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
         }
     }
 
-    private fun event(message: VoiceEvent) {
+    private suspend fun event(message: VoiceEvent) {
+        lastActivity = SystemClock.elapsedRealtime()
         when (message.type) {
             "hello" -> { turn.connected(); notice = "" }
             "state" -> if (state == THINKING) notice = message.text.take(60)
@@ -150,11 +163,10 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
                 answer = (answer + message.text).takeLast(32768)
             }
             "tts_start" -> {
-                if (state != THINKING && state != SPEAKING) return
                 if (receiving) return cancel("Overlapping audio")
+                if (!turn.speechStarted()) return
                 notice = ""
                 sentence = message.text
-                turn.speechStarted()
                 receiving = true
                 if (player == null) {
                     player = PcmAudioPlayer(scope, routes.headset, {
@@ -163,15 +175,16 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
                         render()
                     }, { cancel("Playback failed") })
                 }
-                if (player?.start(requireNotNull(message.audio)) != true) return cancel("Playback queue full")
+                enqueue { start(requireNotNull(message.audio)) }
             }
             "tts_end" -> {
                 if (!receiving) return
                 receiving = false
-                if (player?.end() != true) return cancel("Playback queue full")
+                enqueue { end() }
             }
             "turn_done" -> {
                 if (receiving) return cancel("Missing audio end")
+                deadline?.cancel()
                 turn.done()
                 finishIfIdle()
             }
@@ -179,8 +192,18 @@ class VoiceSession(context: Context, private val scope: CoroutineScope, private 
         render()
     }
 
-    private fun downlink(bytes: ByteArray) {
-        if (receiving && player?.write(bytes) != true) cancel("Playback queue full")
+    private suspend fun downlink(bytes: ByteArray) {
+        if (receiving) enqueue { write(bytes) }
+    }
+
+    private suspend fun enqueue(send: suspend PcmAudioPlayer.() -> Boolean) {
+        val active = player ?: return
+        waitingForPlayer = true
+        val accepted = active.send()
+        if (player !== active) return
+        waitingForPlayer = false
+        lastActivity = SystemClock.elapsedRealtime()
+        if (!accepted) cancel("MP3 sentence too large")
     }
 
     private fun finishIfIdle() {

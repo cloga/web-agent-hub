@@ -40,11 +40,11 @@ class PttTurnStateMachine {
         return streaming
     }
 
-    fun speechStarted() {
-        if ((state == THINKING || state == SPEAKING) && !serverDone) {
-            pendingSpeech++
-            state = SPEAKING
-        }
+    fun speechStarted(): Boolean {
+        if (serverDone || (state != THINKING && state != SPEAKING)) return false
+        pendingSpeech++
+        state = SPEAKING
+        return true
     }
 
     fun speechDrained() {

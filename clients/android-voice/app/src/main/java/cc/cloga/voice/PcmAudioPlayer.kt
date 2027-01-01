@@ -8,7 +8,6 @@ import android.media.MediaPlayer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -24,22 +23,16 @@ class PcmAudioPlayer(
     private val drained: () -> Unit,
     private val failed: () -> Unit
 ) {
-    private sealed interface Packet {
-        class Start(val format: SpeechFormat) : Packet
-        class Bytes(val data: ByteArray) : Packet
-        data object End : Packet
-    }
-
-    private val queue = Channel<Packet>(256)
+    private val queue = SpeechQueue()
     private val attributes = AudioAttributes.Builder()
         .setUsage(if (hfp) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
     private val worker = scope.launch(Dispatchers.IO) {
         try {
-            for (packet in queue) {
-                check(packet is Packet.Start)
-                if (packet.format.format == "pcm16") playPcm(packet.format) else playMp3()
+            while (true) {
+                val format = queue.nextFormat()
+                if (format.format == "pcm16") playPcm(format) else playMp3()
                 withContext(Dispatchers.Main.immediate) { drained() }
             }
         } catch (_: IOException) {
@@ -54,19 +47,13 @@ class PcmAudioPlayer(
         }
     }
 
-    fun start(format: SpeechFormat) = queue.trySend(Packet.Start(format)).isSuccess
-    fun write(bytes: ByteArray) = queue.trySend(Packet.Bytes(bytes)).isSuccess
-    fun end() = queue.trySend(Packet.End).isSuccess
+    suspend fun start(format: SpeechFormat) = queue.start(format)
+    suspend fun write(bytes: ByteArray) = queue.write(bytes)
+    suspend fun end() = queue.end()
 
     fun stop() {
         worker.cancel()
-        queue.cancel()
-    }
-
-    private suspend fun nextBytes(): ByteArray? = when (val packet = queue.receive()) {
-        is Packet.Bytes -> packet.data
-        Packet.End -> null
-        is Packet.Start -> error("Missing speech end")
+        queue.stop()
     }
 
     private suspend fun playPcm(format: SpeechFormat) {
@@ -84,7 +71,7 @@ class PcmAudioPlayer(
             var frames = 0L
             var tail = ByteArray(0)
             while (true) {
-                val chunk = nextBytes() ?: break
+                val chunk = queue.nextBytes() ?: break
                 val block = if (tail.isEmpty()) chunk else tail + chunk
                 val aligned = block.size - block.size % frameBytes
                 track.writeBlock(block, aligned)
@@ -112,33 +99,56 @@ class PcmAudioPlayer(
 
     private suspend fun AudioTrack.writeBlock(bytes: ByteArray, length: Int) {
         var offset = 0
+        var lastProgress = System.nanoTime()
         while (offset < length) {
             currentCoroutineContext().ensureActive()
             val written = write(bytes, offset, length - offset, AudioTrack.WRITE_NON_BLOCKING)
             check(written >= 0)
-            if (written == 0) delay(8) else offset += written
+            if (written == 0) {
+                check(System.nanoTime() - lastProgress < 5_000_000_000L)
+                delay(8)
+            } else {
+                offset += written
+                lastProgress = System.nanoTime()
+            }
         }
     }
 
     private suspend fun playMp3() {
         val buffer = ByteArrayOutputStream()
         while (true) {
-            val bytes = nextBytes() ?: break
-            check(buffer.size() + bytes.size <= 4 * 1024 * 1024)
+            val bytes = queue.nextBytes() ?: break
             buffer.write(bytes)
         }
         val source = MemorySource(buffer.toByteArray())
         withContext(Dispatchers.Main.immediate) {
             val player = MediaPlayer()
             try {
+                val prepared = CompletableDeferred<Boolean>()
                 val complete = CompletableDeferred<Boolean>()
                 player.setAudioAttributes(attributes)
                 player.setDataSource(source)
-                player.setOnPreparedListener { it.start() }
-                player.setOnErrorListener { _, _, _ -> complete.complete(false); true }
+                player.setOnPreparedListener { prepared.complete(true) }
+                player.setOnErrorListener { _, _, _ ->
+                    prepared.complete(false)
+                    complete.complete(false)
+                    true
+                }
                 player.setOnCompletionListener { complete.complete(true) }
                 player.prepareAsync()
-                check(withTimeoutOrNull(120000) { complete.await() } == true)
+                check(withTimeoutOrNull(10000) { prepared.await() } == true)
+                player.start()
+                var previous = -1
+                while (true) {
+                    val result = withTimeoutOrNull(10000) { complete.await() }
+                    if (result != null) {
+                        check(result)
+                        break
+                    }
+                    val position = player.currentPosition
+                    check(position > previous)
+                    previous = position
+                }
             } finally {
                 player.release()
             }

@@ -30,6 +30,7 @@ class PttTurnStateMachineTest {
         turn.speechStarted()
         turn.speechStarted()
         turn.done()
+        assertFalse(turn.speechStarted())
         turn.speechDrained()
         assertEquals(SPEAKING, turn.state)
         turn.speechDrained()

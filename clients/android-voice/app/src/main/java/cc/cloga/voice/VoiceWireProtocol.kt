@@ -10,6 +10,7 @@ data class SpeechFormat(val format: String, val sampleRate: Int, val channels: I
 data class VoiceEvent(val type: String, val text: String = "", val audio: SpeechFormat? = null)
 
 object VoiceWireProtocol {
+    const val MAX_AUDIO_BYTES = 4 * 1024 * 1024
     const val hello = """{"type":"hello","clientId":"android-ptt","audio_params":{"format":"pcm16","sample_rate":16000,"channels":1},"tts_format":"pcm16"}"""
     const val start = """{"type":"listen","state":"start","mode":"manual"}"""
     const val stop = """{"type":"listen","state":"stop"}"""

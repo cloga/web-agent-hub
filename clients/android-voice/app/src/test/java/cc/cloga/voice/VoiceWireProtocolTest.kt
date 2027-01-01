@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -75,6 +76,54 @@ class VoiceWireProtocolTest {
             """{"type":"tts_start","format":"opus","sample_rate":16000,"channels":1}""",
             """{"type":"tts_start","format":"pcm16","sample_rate":0,"channels":3}"""
         )) assertThrows(IllegalArgumentException::class.java) { wire.decode(body) }
+    }
+
+    @Test fun stalledUiSurvivesLanBurstInOrder() = exerciseBurst(700, 1920)
+
+    @Test fun largeBinaryMessageFitsMp3Budget() = exerciseBurst(1, 4 * 1024 * 1024)
+
+    @Test fun oversizedBinaryIsRejectedBeforeDelivery() = exerciseBurst(1, 4 * 1024 * 1024 + 1, reject = true)
+
+    private fun exerciseBurst(count: Int, size: Int, reject: Boolean = false) = runBlocking {
+        val sent = CountDownLatch(1)
+        val received = Channel<Any>(count + 8)
+        val peer = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                webSocket.send("""{"type":"hello"}""")
+                repeat(count) { i -> webSocket.send(ByteArray(size) { i.toByte() }.toByteString()) }
+                webSocket.send("""{"type":"turn_done"}""")
+                sent.countDown()
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }
+        val session = VoiceSocket(this, {
+            if (it.type == "hello") assertTrue(sent.await(5, TimeUnit.SECONDS))
+            received.trySend(it.type)
+        }, { received.trySend(it) }, { received.trySend(it) })
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().withWebSocketUpgrade(peer))
+            server.start()
+            session.open(wire.request(origin, sample).newBuilder().url(server.url("/mobile/ws")).build())
+            try {
+                withTimeout(10000) {
+                    assertEquals("hello", received.receive())
+                    if (reject) {
+                        assertEquals("Invalid audio frame", received.receive())
+                        return@withTimeout
+                    }
+                    repeat(count) { i ->
+                        val data = received.receive()
+                        assertTrue("Audio interrupted at $i: $data", data is ByteArray)
+                        assertArrayEquals(ByteArray(size) { i.toByte() }, data as ByteArray)
+                    }
+                    assertEquals("turn_done", received.receive())
+                }
+            } finally {
+                session.close()
+            }
+        }
     }
 
     @Test fun webSocketHandshakeAndOrderedBinaryFrames() = runBlocking {

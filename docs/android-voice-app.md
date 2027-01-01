@@ -18,8 +18,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 On Windows use `.\gradlew.bat testDebugUnitTest assembleDebug` and
 `adb install -r app\build\outputs\apk\debug\app-debug.apk`. The debug key is local:
 updating an existing installation requires the same signer. Do not publish debug
-packages, keys, `local.properties` or SDK directories. The JVM tests include an
-OkHttp loopback handshake and binary exchange; they do not exercise phone hardware.
+packages, keys, `local.properties` or SDK directories. The JVM tests cover OkHttp
+loopback bursts, slow playback, cancellation and route changes, not physical hardware.
+After copying the APK outside the checkout, run `./gradlew clean` before the
+repository export scan: generated Android reports can contain local build paths.
 
 On Xiaomi MIUI/HyperOS, enable Developer options by tapping the OS version repeatedly
 in **About phone**. Under **Additional settings → Developer options**, enable USB
@@ -63,8 +65,11 @@ The client sends a header-only Bearer credential, then `hello` with `android-ptt
 PCM16 and a PCM16 reply preference. Manual `listen` start/stop frames bracket raw
 16 kHz mono PCM16LE (1,920 bytes per 60 ms). Recognition and reply text update the
 current screen. PCM speech streams to `AudioTrack`; MP3 fallback buffers at most
-4 MiB per sentence in memory for `MediaPlayer`. A `turn_done` does not cut off
-queued speech. `abort` interrupts an active turn.
+4 MiB per sentence in memory for `MediaPlayer`. Individual binary messages may be
+up to 4 MiB. The playback queue holds at most 4 MiB of audio payload. When full,
+the ordered receiver pauses the socket reader rather than dropping frames or
+blocking the UI. `turn_done` stops the network inactivity timer without cutting
+off queued speech. `abort` interrupts playback and releases pending writes.
 
 * The app writes **no recording or playback files**. It keeps audio and transcripts
   in RAM. Pausing cancels the turn; leaving the screen closes the connection. There
@@ -77,8 +82,11 @@ queued speech. `abort` interrupts an active turn.
   requests `startBluetoothSco`. The app declares only Internet, microphone and
   Bluetooth Connect. Android can ignore legacy SCO activation without
   `MODIFY_AUDIO_SETTINGS`; this client cannot force that profile or change global
-  audio mode. If selection fails or is unconfirmed after about 1.2 seconds, use
-  the phone mic. Wired headsets can also supply input.
+  audio mode. If selection fails or is unconfirmed after about 1.2 seconds, the
+  client switches to phone input. Each recorder has its own routing window: it
+  discards frames from unconfirmed inputs for up to 450 ms. If SCO still lingers,
+  the client reopens the phone recorder once, then reports a microphone error
+  rather than transmitting headset audio. Wired headsets can also supply input.
 * By default the recorder closes and the communication request clears before
   playback, leaving normal media routing (A2DP, wired or speaker) to Android.
   If the start of replies is clipped, try **Keep call audio (HFP)**. It retains

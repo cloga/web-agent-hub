@@ -13,6 +13,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CancellationException
@@ -23,7 +24,6 @@ import kotlinx.coroutines.withContext
 class AudioRouteController(private val context: Context) {
     private val audio = requireNotNull(context.getSystemService(AudioManager::class.java))
     private var requested = false
-    private var requestStarted = 0L
     var headset = false
         private set
 
@@ -54,7 +54,7 @@ class AudioRouteController(private val context: Context) {
             audio.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.bluetoothMic() }
                 ?: audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.bluetoothMic() }
         } ?: return false
-        requestStarted = SystemClock.elapsedRealtime()
+        val requestStarted = SystemClock.elapsedRealtime()
         requested = if (Build.VERSION.SDK_INT >= 31) {
             audio.setCommunicationDevice(device)
         } else {
@@ -82,12 +82,22 @@ class AudioRouteController(private val context: Context) {
         if (!requested) return
         requested = false
         // Own only the route request, never global mode. Normal media resumes on release.
-        if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice() else audio.stopBluetoothSco()
+        try {
+            if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice() else audio.stopBluetoothSco()
+        } catch (_: SecurityException) {
+            Log.w("AudioRoute", "No permission to release the headset route")
+        } catch (_: IllegalStateException) {
+            Log.w("AudioRoute", "Headset route unavailable during release")
+        }
     }
 
     suspend fun capture(enabled: Boolean, route: (String) -> Unit, frame: (ByteArray) -> Unit) {
         headset = try {
             requestHeadset(enabled)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: IllegalStateException) {
+            false
         } catch (_: SecurityException) {
             false
         } catch (_: IllegalArgumentException) {
@@ -109,7 +119,9 @@ class AudioRouteController(private val context: Context) {
         val fallback = requested
         clear()
         currentCoroutineContext().ensureActive()
-        readMicrophone(false, fallback, route, frame)
+        AudioRoutePolicy.capturePhone(fallback) { phoneOnly ->
+            readMicrophone(false, phoneOnly, route, frame)
+        }
     }
 
     private suspend fun readMicrophone(
@@ -137,13 +149,12 @@ class AudioRouteController(private val context: Context) {
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
             var lastRead = SystemClock.elapsedRealtime()
+            val window = CaptureWindow(bluetooth, lastRead)
             var lastDevice = -1
             val buffer = ByteArray(1920)
             var size = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
-                if (bluetooth && lastDevice == -1 &&
-                    SystemClock.elapsedRealtime() - requestStarted >= AudioRoutePolicy.TIMEOUT_MS) break
                 val count = recorder.read(buffer, size, buffer.size - size, AudioRecord.READ_NON_BLOCKING)
                 check(count >= 0)
                 if (count == 0) {
@@ -151,12 +162,19 @@ class AudioRouteController(private val context: Context) {
                     delay(10)
                     continue
                 }
-                lastRead = SystemClock.elapsedRealtime()
                 size += count
-                if (size < buffer.size) continue
+                if (size < buffer.size) {
+                    check(SystemClock.elapsedRealtime() - lastRead < 1000)
+                    continue
+                }
+                lastRead = SystemClock.elapsedRealtime()
+                size = 0
                 val actual = recorder.routedDevice
-                if (bluetooth && actual?.bluetoothMic() != true) break
-                if (!bluetooth) check(actual?.bluetoothMic() != true)
+                when (window.frame(lastRead, actual?.bluetoothMic())) {
+                    CaptureDecision.DISCARD -> continue
+                    CaptureDecision.RETRY, CaptureDecision.FALLBACK -> break
+                    CaptureDecision.READ -> Unit
+                }
                 withContext(Dispatchers.Main.immediate) {
                     if (lastDevice != (actual?.id ?: 0)) {
                         lastDevice = actual?.id ?: 0
@@ -168,7 +186,6 @@ class AudioRouteController(private val context: Context) {
                     }
                     frame(buffer.copyOf())
                 }
-                size = 0
             }
         } finally {
             try {
