@@ -26,7 +26,7 @@ export function buildAgentTimingMetrics(msg, { firstRawDeltaAt, agentDispatchAt,
   };
 }
 
-export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker, onToolEvent, logger }) {
+export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker, onFirstReplyDelta, onToolEvent, logger }) {
   let firstRawDeltaAt = null, observedToolCount = 0, deltaSub = null, failed = false;
   const steps = new Map();
   try {
@@ -35,7 +35,10 @@ export async function waitForVoiceTurnReply({ hubClient, sessionId, turnId, sign
       deltaSub = await hubClient.subscribeTurnDeltas(sessionId, turnId, {
         onDelta: (ev) => {
           if (typeof ev?.delta === 'string' && ev.delta.trim().length > 0) {
-            firstRawDeltaAt ??= Date.now();
+            if (firstRawDeltaAt === null) {
+              firstRawDeltaAt = Date.now();
+              onFirstReplyDelta?.();
+            }
             activityLease?.touch('delta');
           }
           speaker.pushDelta(ev);

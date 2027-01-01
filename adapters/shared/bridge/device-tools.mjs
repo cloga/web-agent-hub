@@ -188,7 +188,7 @@ async function waitForDeviceCommandResult(bridge, {
   const deadline = Date.now() + Math.max(1000, Number(timeoutMs) || 18_000);
   const query = new URLSearchParams({ sessionId });
   const url = `/api/devices/${encodeURIComponent(deviceId)}/commands/${encodeURIComponent(commandId)}?${query.toString()}`;
-  let interval = Math.min(80, pollIntervalMs);
+  let interval = Math.min(50, pollIntervalMs);
   while (Date.now() < deadline) {
     if (signal?.aborted) return { ok: false, status: 'aborted', error: 'Capture aborted.' };
     let res;

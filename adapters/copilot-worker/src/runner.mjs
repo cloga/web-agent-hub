@@ -21,7 +21,7 @@ import { githubChildEnvironment } from '../../shared/githubAuth.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { createReadonlyToolExecutor } from '../../shared/readonlyToolExecutor.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
-import { guardCopilotToolResult, guardToolInputArgs, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
+import { guardCopilotToolResult, guardToolInputArgs, isStackChanVoicePrompt, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { TOOL_TRACE_ID_LIMIT } from '../../shared/tool-trace.mjs';
 import { isHubImageTool } from '../../shared/tool-image-files.mjs';
 import { classifyToolFailure, safeToolIdentifier } from '../../shared/tool-telemetry.mjs';
@@ -2091,7 +2091,7 @@ export function createCopilotRunner({
     // The runtime reports 80% even with compaction disabled. Verify it applied our explicit setting.
     const nativeCompactionRatio = 0.81;
     const { interactiveWrap, runawayGuard } = ctx;
-    const toolGuardConfig = resolveToolGuardConfig();
+    const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn: ctx.isVoiceTurn ?? isStackChanVoicePrompt(ctx.prompt) });
     const hasToolOutputGuard = Boolean(toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0);
     const hasPostToolHooks = Boolean(runawayGuard || interactiveWrap || superMasterMain);
     const hasPreToolHook = hasPostToolHooks || readonly || isNoTools || Boolean(ctx.restartReplayEligible);
@@ -2127,6 +2127,7 @@ export function createCopilotRunner({
       superMasterMain,
       hasPreToolHook,
       hasPostToolHooks,
+      hasToolOutputGuard,
       hasUserInputHandler,
       hasInteractiveWrap: !superMasterMain && Boolean(interactiveWrap),
       sessionDisabledMcps,

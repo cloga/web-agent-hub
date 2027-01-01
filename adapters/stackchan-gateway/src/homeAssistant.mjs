@@ -298,13 +298,14 @@ export function createHomeAssistantClient({
   denyKeywords = process.env.STACKCHAN_HA_DENY_KEYWORDS || '',
   fetchImpl = globalThis.fetch,
   timeoutMs = 8000,
-  statesTtlMs = 5000,
+  statesCacheTtlMs = 5000,
   logger = console,
 } = {}) {
   const cleanBaseUrl = validateHomeAssistantUrl(baseUrl);
   const resolvedAuthFile = String(authFile || DEFAULT_HA_AUTH_FILE).trim() || DEFAULT_HA_AUTH_FILE;
   const extraDenyList = parseCsvList(denyKeywords);
   const servicesWithoutResponses = new Set();
+  const ttlMs = Number.isFinite(statesCacheTtlMs) ? Math.max(0, statesCacheTtlMs) : 5000;
   let states;
 
   function loadToken() {
@@ -373,13 +374,14 @@ export function createHomeAssistantClient({
   }
 
   function getStates({ forControl = false } = {}) {
+    if (!ttlMs) return haRequest('/api/states');
     const auth = loadToken();
     // Controls can join a live request, but never authorize from a stale device name or state.
     if (auth && states?.auth === auth && Date.now() < states.expires
       && (!forControl || states.expires === Infinity)) return states.promise;
     const entry = { auth, expires: Infinity };
     entry.promise = haRequest('/api/states').then((res) => {
-      entry.expires = res.ok && Array.isArray(res.data) ? Date.now() + statesTtlMs : 0;
+      entry.expires = res.ok && Array.isArray(res.data) ? Date.now() + ttlMs : 0;
       return res;
     });
     states = entry;

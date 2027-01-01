@@ -704,7 +704,7 @@ export async function runStreamingTurnReply({
   hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
   speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
   downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, agentTrace = null,
-  telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
+  telemetry = null, onBeforeFirstSpeech = null, onFirstReplyDelta = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
 }) {
   let beforeFirstSpeechCalled = false;
   const ensureBeforeFirstSpeech = typeof onBeforeFirstSpeech === 'function'
@@ -724,7 +724,7 @@ export async function runStreamingTurnReply({
   });
   let waitResult;
   try {
-    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onToolEvent, logger });
+    waitResult = await waitForVoiceTurnReply({ hubClient, sessionId, turnId, signal, speaker: streamingSpeaker, onFirstReplyDelta, onToolEvent, logger });
   } catch (err) {
     try { await streamingSpeaker.abort(); } catch { logger?.warn?.('[stackchan-gateway] Failed to stop streaming after voice turn error'); }
     throw err;

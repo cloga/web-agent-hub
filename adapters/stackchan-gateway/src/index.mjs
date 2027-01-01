@@ -6,7 +6,7 @@ import { createStackChanGateway } from './gateway.mjs';
 import { createFirmwareCache, DEFAULT_FIRMWARE_MANIFEST_URL } from './firmwareCache.mjs';
 import { createSpeechProvider } from './speech.mjs';
 import { createHubClient, resolveTurnLeaseConfig } from './hubClient.mjs';
-import { resolveSlowProgressCueMs } from './thinkingCue.mjs';
+import { resolveSlowProgressCueMs, resolveToolWaitCueMs } from './thinkingCue.mjs';
 import { createHubDeviceSync, resolveGatewayDeviceId } from './hubDeviceSync.mjs';
 import { createStackChanMcpServer, createHttpControlClient } from './mcpServer.mjs';
 import { createRollingStatusController, forwardControlToDrainingChild } from './supervisorDrain.mjs';
@@ -208,6 +208,7 @@ export function loadConfigFromEnv(env = process.env, { networkInterfaces = os.ne
       ? { thinkingCueDelayMs: Number(env.STACKCHAN_THINKING_CUE_DELAY_MS) }
       : {}),
     slowProgressCueMs: resolveSlowProgressCueMs(env.STACKCHAN_SLOW_PROGRESS_CUE_MS),
+    toolWaitCueMs: resolveToolWaitCueMs(env.STACKCHAN_TOOL_WAIT_CUE_MS),
     vad: {
       ...(env.STACKCHAN_VAD_SILENCE_MS ? { silenceDurationMs: Number(env.STACKCHAN_VAD_SILENCE_MS) } : {}),
       ...(env.STACKCHAN_VAD_COMPLETE_SILENCE_MS ? { completeSilenceMs: Number(env.STACKCHAN_VAD_COMPLETE_SILENCE_MS) } : {}),
@@ -373,6 +374,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     toolCue: config.toolCue,
     ...(config.thinkingCueDelayMs !== undefined ? { thinkingCueDelayMs: config.thinkingCueDelayMs } : {}),
     slowProgressCueMs: config.slowProgressCueMs,
+    toolWaitCueMs: config.toolWaitCueMs,
     vad: config.vad,
     continuationCapture: config.continuationCapture,
     audioFrontendConfig: config.audioFrontendConfig,
@@ -436,7 +438,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     if (!activated) {
       activated = true;
       firmwareCache.start({ deferInitialRefresh: config.rollingStandby });
-      if ((config.thinkingCue || config.toolCue) && speechProvider?.configured) {
+      if ((config.thinkingCue || config.toolCue || config.toolWaitCueMs) && speechProvider?.configured) {
         void Promise.resolve(gateway.warmThinkingCues?.()).catch(() => {});
       }
       if (speechProvider?.configured) {

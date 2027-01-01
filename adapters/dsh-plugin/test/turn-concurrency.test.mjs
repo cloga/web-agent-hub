@@ -563,6 +563,7 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
               prompt, resumed, instructions: [systemMessage?.content, hooks?.onUserPromptSubmitted?.({ prompt })?.additionalContext]
                 .filter(Boolean).join('\n\n'),
               tool: (name) => tools.find((tool) => tool.name === name).handler,
+              guardOutput: (text) => hooks.onPostToolUse({ toolName: 'view', toolResult: { textResultForLlm: text } })?.modifiedResult?.textResultForLlm ?? text,
               deny: (name, args) => hooks.onPreToolUse({ toolName: name, toolArgs: args })?.permissionDecisionReason,
               boundary: (name = 'view', args = {}, code) => code
                 ? hooks.onPostToolUseFailure({ toolName: name, toolArgs: args, error: 'MCP error -32601: Method not found' })?.additionalContext
@@ -620,6 +621,12 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
         prompt: content[0].text, instructions: content[0].text,
         hasTool: (name) => registry.has(name),
         tool: (name) => registry.get(name).execute,
+        async guardOutput(content) {
+          const result = { content, isError: false };
+          const handler = [...listeners.get('tools/post-execute')][0];
+          await handler({ name: 'view', agent }, result, async () => ({ kind: 'accept' }));
+          return result.content;
+        },
         deny: (name, args) => [...guards].map((guard) => guard({ name, agent, arguments: args })).find(Boolean),
         async boundary(name = 'view', args = {}, code) {
           const exec = { name, agent, callId: 'native-tool', arguments: args };
@@ -666,6 +673,31 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
 }
 
 for (const adapterType of ['dsh', 'copilot-cli']) {
+  test(`${adapterType}: native post-tool hook caps only voice turns and redacts before truncation`, async (t) => {
+    const turns = [];
+    t.after(() => turns.forEach((turn) => turn.finish()));
+    const h = harness(t, adapterType, { runner: interactiveRunner(adapterType, (turn) => turns.push(turn)) });
+    const text = `head ${'x'.repeat(15_000)} tail`;
+    for (const [i, prompt] of ['[StackChan 语音对话] test', 'ordinary turn'].entries()) {
+      const pending = h.start(`guard-${i}`, '', {
+        prompt, isSuperMaster: true, executionMode: 'readonly', member: { role: 'owner', workspaceKey: 'family' },
+        ...(i === 1 ? { sessionRole: 'super_master', turnProfile: 'super_master_interactive', sourceMessageId: 'human' } : {}),
+        ...(adapterType === 'dsh' ? { dshSessionId: 'native' } : {}),
+      });
+      await until(() => turns.length === i + 1);
+      const turn = turns[i];
+      turn.admit?.();
+      const output = await turn.guardOutput(text);
+      if (i === 0) {
+        assert.ok(output.length <= 12_000);
+        assert.match(output, /^head [\s\S]*truncated[\s\S]* tail$/);
+        assert.match(await turn.guardOutput(['ghp', 'z'.repeat(36)].join('_')), /REDACTED:GITHUB_TOKEN/);
+      } else assert.equal(output, text);
+      turn.finish();
+      await pending;
+    }
+  });
+
   test(`${adapterType}: a structured PR candidate is scoped to this executor turn, including on resume`, async (t) => {
     const turns = [];
     t.after(() => turns.forEach((turn) => turn.finish()));

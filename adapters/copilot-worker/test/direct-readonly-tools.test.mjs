@@ -84,7 +84,7 @@ test('device lookups isolate sessions, expire, and invalidate on commands and er
       }
       if (method === 'POST') return { ok: true, data: { ok: true, deviceOnline: true, command: { commandId: 'test' } } };
       polls.push(Date.now());
-      return { ok: true, data: { ok: true, status: polls.length < 4 ? 'pending' : 'completed', result: { ok: false, error: 'offline' } } };
+      return { ok: true, data: { ok: true, status: polls.length < 5 ? 'pending' : 'completed', result: { ok: false, error: 'offline' } } };
     },
   };
   const tools = (sessionId) => Object.fromEntries(buildDeviceSensoryTools(bridge, { sessionId, deviceCacheTtlMs: 1000 }).map((s) => [s.name, s]));
@@ -98,12 +98,12 @@ test('device lookups isolate sessions, expire, and invalidate on commands and er
   await a.list_devices.execute();
   assert.equal(lists, 4);
   const diag = a.device_get_diagnostics.execute();
-  for (const ms of [0, 80, 160, 250]) {
+  for (const ms of [0, 50, 100, 200, 250]) {
     t.mock.timers.tick(ms);
     await new Promise(setImmediate);
   }
   assert.equal((await diag).error, 'offline');
-  assert.deepEqual(polls, [2001, 2081, 2241, 2491]);
+  assert.deepEqual(polls, [2001, 2051, 2151, 2351, 2601]);
   await a.list_devices.execute();
   assert.equal(lists, 5);
 });

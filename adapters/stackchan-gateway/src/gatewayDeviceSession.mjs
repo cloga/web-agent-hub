@@ -312,6 +312,7 @@ export function createGatewayDeviceSession({
     logger,
   });
   const homeAssistant = options.homeAssistant || createHomeAssistantClient({
+    statesCacheTtlMs: options.statesCacheTtlMs,
     baseUrl: options.haUrl !== undefined ? options.haUrl : env.STACKCHAN_HA_URL,
     token: options.haToken !== undefined ? options.haToken : env.STACKCHAN_HA_TOKEN,
     ...(options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE ? { authFile: options.haAuthFile || env.STACKCHAN_HA_AUTH_FILE } : {}),

@@ -9,7 +9,7 @@ import { SleepInhibitor, shouldPreventSleep } from '../../shared/sleepInhibitor.
 import { GITHUB_USER_ENV_KEYS, mergeWindowsUserEnv } from '../../shared/winEnv.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { fingerprintRunawayArgs, fingerprintRunawayOutcome, hasRunawayOutcome } from '../../shared/runawayGuard.mjs';
-import { guardDshToolResult, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
+import { guardDshToolResult, isStackChanVoicePrompt, resolveToolGuardConfig } from '../../shared/toolGuards.mjs';
 import { classifyToolFailure } from '../../shared/tool-telemetry.mjs';
 import { installCopilotToolSchemaSanitizer } from './copilotToolSchema.mjs';
 import { createDshControlPlaneInfo } from './controlPlane.mjs';
@@ -801,7 +801,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
     },
 
     askAttemptEvidence: true,
-    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
+    async runTurn({ sessionId, hubSessionId = sessionId, participantId = '', turnId, externalSessionId, model, useHostDefaultModel = false, sessionEpoch = 0, executionMode = 'hitl', localEditPolicy = '', reasoningEffort = '', contextTier = '', fleetMode = false, isSuperMasterAsk = false, isHostAction = false, allowReadonlyDiagnostics = false, watchBatchReport = false, requiredMcp = '', prompt, isVoiceTurn = isStackChanVoicePrompt(prompt), systemPrompt = '', attachments = [], member, workspaceDir, signal, hubTools = [], onDelta, onReset, onTool, onMcpStatus, onDeliveryLifecycle, askLifecycle, interactiveWrap, runawayGuard }) {
       if (contextTier === 'long_context') {
         // Upstream DSH Desktop agent.model.select() only supports { provider, model, reasoningEffort };
         // no contextTier seam exists in DSH Cordis runtime yet, so fall back to the host's default window.
@@ -1007,8 +1007,8 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
         let openNativeTurn;
         let claimedNativeTurn;
         let ownAttemptId;
-        const toolGuardConfig = resolveToolGuardConfig();
-        const hasToolOutputGuard = Boolean(trackPrompt && (toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0));
+        const toolGuardConfig = resolveToolGuardConfig(process.env, { isVoiceTurn });
+        const hasToolOutputGuard = Boolean((trackPrompt || isVoiceTurn) && (toolGuardConfig.redactOutput || toolGuardConfig.maxOutputChars > 0));
         if (interactiveWrap || runawayHooks || hasToolOutputGuard) {
           const observeFailure = (exec, result) => {
             if (interactiveWrap && isOwnTool(exec) && result.isError && !ownHubNames.has(exec.name)) {
@@ -1081,6 +1081,12 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           const evUsage = extractDshUsage(event);
           if (evUsage) rt.recordUsage(evUsage);
           if (event.type === 'turn/start') askLifecycle?.started?.();
+          // Scope unbound voice hooks to this native message without changing admission or cancellation.
+          if (isVoiceTurn && !trackPrompt && session === agent.session) {
+            if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
+            if (event.type === 'user/message' && event.data?.id === submittedPromptId) ownNativeTurn = openNativeTurn;
+            if (event.type === 'turn/end' && event.data?.turn === ownNativeTurn) ownNativeTurn = undefined;
+          }
           if (trackPrompt) {
             if (session !== agent.session || !submittedPromptId || nativeEnded) return;
             if (event.type === 'turn/start') openNativeTurn = event.data?.turn;
@@ -1223,6 +1229,7 @@ export function createCordisRunner(ctx, { modelContextLimits = null } = {}) {
           const extraBlocks = await buildDshAttachmentBlocks(ctx, attachments);
 
           const message = createUserPromptMessage(finalPrompt, extraBlocks);
+          if (isVoiceTurn) submittedPromptId = message.id;
           if (trackPrompt) {
             if (typeof agent.inbox?.remove !== 'function' || typeof agent.whenIdle !== 'function'
               || typeof agent.cancel !== 'function') {

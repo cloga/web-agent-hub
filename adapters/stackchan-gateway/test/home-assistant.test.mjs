@@ -35,7 +35,7 @@ test('state reads share one request before filtering, expire, and invalidate on 
   t.mock.timers.enable({ apis: ['Date'], now: 100 });
   let reads = 0;
   const client = createHomeAssistantClient({
-    baseUrl: 'http://localhost:8123', token: 'test', statesTtlMs: 50,
+    baseUrl: 'http://localhost:8123', token: 'test', statesCacheTtlMs: 50,
     fetchImpl: async (url) => {
       if (url.endsWith('/api/states')) {
         reads++;
@@ -57,6 +57,15 @@ test('state reads share one request before filtering, expire, and invalidate on 
   assert.equal((await client.listDevices()).ok, false);
   assert.equal((await client.listDevices()).ok, true);
   assert.equal(reads, 5);
+  await client.callService('light', 'turn_off', { entity_id: 'light.living_room' });
+  await client.listDevices();
+  assert.equal(reads, 6);
+  const uncached = createHomeAssistantClient({
+    baseUrl: 'http://localhost:8123', token: 'test', statesCacheTtlMs: 0,
+    fetchImpl: async () => { reads++; return Response.json(SAMPLE_STATES); },
+  });
+  await Promise.all([uncached.listDevices(), uncached.listDevices()]);
+  assert.equal(reads, 8);
 });
 
 test('validateHomeAssistantUrl accepts loopback/LAN only and rejects public or malformed URLs', () => {

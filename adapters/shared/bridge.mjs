@@ -21,6 +21,7 @@ import { ensureWorkspaceDir, evaluateApprovalPolicy, isToolAllowedUnderLocalEdit
 import { classifyL3ToolApproval } from './l3ToolRisk.mjs';
 import { collectNewDeliverables, extractReferencedDeliverables, formatAttachmentPromptPrefix, uploadDeliverables } from './attachments.mjs';
 import { TOOL_TRACE_ID_LIMIT, ToolTrace } from './tool-trace.mjs';
+import { isStackChanVoicePrompt } from './toolGuards.mjs';
 import { createTurnTraceTracker } from './turnTrace.mjs';
 import {
   createRearviewLedger,
@@ -2981,6 +2982,7 @@ export class WebAgentHubBridge {
           activeTurnEntry.lastActivityAt = activeState.lastActivityAt = lastActivityAt;
           activeState.runnerToolCount = inFlightToolCount;
         },
+        isVoiceTurn: isStackChanVoicePrompt(userPrompt),
         prompt: this._annotateTurnPrompt(turnPromptWithPacks, payload, githubContext, {
           directChat: directChat && !isProjectLeadTurn, azureScoped: copilotDirectChat && Boolean(azureConfigDir),
           githubScoped: copilotDirectChat && !isProjectLeadTurn && Boolean(githubConfigDir),
