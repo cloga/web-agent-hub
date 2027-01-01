@@ -2561,15 +2561,9 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         assert.equal(await stageLink.getAttribute('href'), 'http://192.168.1.50:8765/stage');
         assert.equal(await stageLink.getAttribute('rel'), 'noopener noreferrer');
 
-        const fastPresetBtn = popover.locator('[data-device-speed-preset-btn="fast"]');
-        const balancedPresetBtn = popover.locator('[data-device-speed-preset-btn="balanced"]');
-        const deepPresetBtn = popover.locator('[data-device-speed-preset-btn="deep"]');
-        await fastPresetBtn.waitFor({ state: 'visible' });
-        await balancedPresetBtn.waitFor({ state: 'visible' });
-        await deepPresetBtn.waitFor({ state: 'visible' });
-        assert.equal(await fastPresetBtn.textContent(), '⚡ 快速');
-        assert.equal(await balancedPresetBtn.textContent(), '⚖️ 均衡');
-        assert.equal(await deepPresetBtn.textContent(), '🧠 深入思考');
+        // Single unified voice mode: no 3-tier speed preset switcher row or preset pill
+        assert.equal(await popover.locator('[data-device-speed-preset-btn]').count(), 0);
+        assert.equal(await popover.locator('.device-badges .device-pill.is-preset').count(), 0);
 
         // Touch-safe volume stepper: no accidental range slider, explicit -/+/静音 controls
         assert.equal(await popover.locator('[data-device-volume-slider]').count(), 0);
@@ -2708,13 +2702,10 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.getByText('已下发算力大脑配置', { exact: true }).waitFor();
         assert.equal(await popover.locator('[data-device-config-footer-hint].is-dirty').count(), 0);
 
-        // Switch back to 'quick' tab for speed preset + bind_session
+        // Switch back to 'quick' tab for bind_session
         await tabBar.locator('[data-device-tab="quick"]').click();
-        await popover.locator('[data-device-speed-preset-btn="fast"]').click();
-        await popover.getByText('已切换为⚡ 快速模式', { exact: true }).waitFor();
-        assert.equal(await popover.locator('[data-device-speed-preset-btn="fast"]').getAttribute('aria-pressed'), 'true');
-        await popover.locator('.device-badges .device-pill.is-preset').getByText('⚡ 快速', { exact: true }).waitFor();
-        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px speed preset active overflow`);
+        assert.equal(await popover.locator('[data-device-speed-preset-btn]').count(), 0);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `${width}px quick tab overflow`);
 
         await popover.getByRole('button', { name: '绑定当前会话', exact: true }).click();
         await popover.getByText('已发送绑定指令', { exact: true }).waitFor();
@@ -2808,18 +2799,6 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
               contextTier: 'long_context',
               toolPolicy: 'safe_readonly',
               speedPreset: '',
-            },
-          },
-          {
-            action: 'bind_compute',
-            payload: {
-              hostId: 'home-dsh',
-              sessionId: 's_chief_1',
-              model: 'gemini-4-neon',
-              reasoningEffort: 'none',
-              contextTier: 'long_context',
-              toolPolicy: 'safe_readonly',
-              speedPreset: 'fast',
             },
           },
           { action: 'bind_session', payload: { sessionId: 'chat' } },

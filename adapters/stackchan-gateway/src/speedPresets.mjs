@@ -3,11 +3,11 @@ export const ALLOWED_SPEED_PRESETS = Object.freeze(['', 'fast', 'balanced', 'dee
 export const SPEED_PRESETS = Object.freeze({
   fast: Object.freeze({
     id: 'fast',
-    label: '快速模式',
-    shortLabel: '快速',
+    label: '默认语音模式',
+    shortLabel: '默认',
     reasoningEffort: 'none',
     preferNoTools: false,
-    disableSkills: true,
+    disableSkills: false,
     promptHint: '请用极简自然口语直接回答，优先 1~2 句，不寒暄不展开长列表。',
   }),
   balanced: Object.freeze({
@@ -78,8 +78,6 @@ export function hasDeepThinkIntent(transcript) {
 }
 
 export const DEEP_MODEL_UPGRADE_MAP = Object.freeze({
-  'deepseek-official/deepseek-flash': 'deepseek-official/deepseek-v4-pro',
-  'volcengine/deepseek-v4-1-flash-261214': 'volcengine/deepseek-v4-pro-ga-260813',
   'volcengine/doubao-seed-2-2-turbo-261215': 'volcengine/doubao-seed-2-1-pro-260915',
   'volcengine/doubao-seed-2-1-lite-260915': 'volcengine/doubao-seed-2-1-pro-260915',
   'mai-code-2-flash': 'mai-code-2',
@@ -133,7 +131,7 @@ export function resolveTurnExecutionOptions({ computeBinding = null, transcript 
   } else if (presetId === 'fast') {
     toolEscaped = hasToolIntent(transcript);
     executionMode = basePolicy;
-    disableSkills = true;
+    disableSkills = false;
     reasoningEffort = boundEffort || 'none';
     effectivePreset = 'fast';
   } else if (presetId === 'balanced') {

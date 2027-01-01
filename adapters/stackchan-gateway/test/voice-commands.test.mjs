@@ -76,7 +76,7 @@ test('parseLayer1VoiceCommand matches all 6 short Layer-1 commands and avoids fa
   assert.ok(catalog.layer1.some((c) => c.id === 'media'));
   assert.ok(catalog.layer1.some((c) => c.id === 'listen_mode'));
   assert.ok(catalog.layer1.some((c) => c.id === 'homework'));
-  assert.ok(catalog.layer1.some((c) => c.id === 'speed_preset'));
+  assert.equal(catalog.layer1.some((c) => c.id === 'speed_preset'), false);
   assert.ok(catalog.layer1.some((c) => c.id === 'voiceprint'));
   assert.ok(catalog.layer1.some((c) => c.id === 'voice_help'));
   assert.ok(catalog.layer1.some((c) => c.id === 'power'));

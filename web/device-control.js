@@ -438,7 +438,7 @@
     grid.appendChild(tuningRow);
 
     const policyRow = createEl('div', 'device-config-row');
-    const policyBadge = createEl('span', 'device-config-static', '只读前台 · 仅查询与控机，改代码自动转交 Chief 拍板');
+    const policyBadge = createEl('span', 'device-config-static', '只读前台 · 支持 Skill · 说「认真想想」单轮深思，改代码转交 Chief');
     policyBadge.setAttribute('data-device-tool-policy-locked', 'safe_readonly');
     policyRow.append(createEl('span', 'device-config-label', '权限'), policyBadge);
     grid.appendChild(policyRow);
@@ -471,13 +471,7 @@
   }
 
   function buildQuickControlSection(device) {
-    const grid = createEl('div', 'device-config-grid'), binding = getComputeBinding(device);
-    const sendCompute = (cur, msg) => sendCommand(device, 'bind_compute', { hostId: cur.hostId, sessionId: cur.sessionId, model: cur.model, reasoningEffort: cur.reasoningEffort, contextTier: cur.contextTier, toolPolicy: cur.toolPolicy, speedPreset: cur.speedPreset }, msg);
-    const presetRow = window.DeviceWorkspaceUi?.buildSpeedPresetRow?.(device, { activePreset: binding.speedPreset, isBusy, onSelect: (preset, spec) => {
-      const hadDraft = draftBindings.has(device.deviceId), nextEffort = preset === 'deep' ? 'high' : 'none', cur = { ...getComputeBinding(device), speedPreset: preset, reasoningEffort: nextEffort };
-      if (!hadDraft && (cur.hostId || cur.sessionId)) sendCompute(cur, `已切换为${spec.label}模式`); else { draftBindings.set(device.deviceId, cur); renderViews(); }
-    } });
-    if (presetRow) grid.appendChild(presetRow);
+    const grid = createEl('div', 'device-config-grid');
     const volRow = window.DeviceWorkspaceUi?.buildVolumeRow?.(device, { isBusy, onChange: (v) => sendCommand(device, 'set_volume', { volume: v }, v === 0 ? '已静音 (0%)' : `已下发音量调整 (${v}%)`) });
     if (volRow) grid.appendChild(volRow);
     return grid;
@@ -495,8 +489,6 @@
     badges.appendChild(createEl('span', 'device-pill', hwLabel));
     const relayPillText = !isCamera ? window.DeviceWorkspaceUi?.formatRelayPillText?.(device) : '';
     if (relayPillText) badges.appendChild(createEl('span', 'device-pill', relayPillText));
-    const presetLabel = !isCamera ? window.DeviceWorkspaceUi?.formatSpeedPresetLabel?.(getComputeBinding(device).speedPreset) : '';
-    if (presetLabel) badges.appendChild(createEl('span', 'device-pill is-preset', presetLabel));
     if (device.version) badges.appendChild(createEl('span', 'device-pill is-version', `v${String(device.version).replace(/^v/i, '')}`));
     if (!isCamera && device.cachedFirmware?.version) {
       const fwVer = `v${String(device.cachedFirmware.version).replace(/^v/i, '')}`;

@@ -60,7 +60,6 @@ export const VOICE_COMMAND_CATALOG = Object.freeze({
     Object.freeze({ id: 'mini_game', title: '喂食与小互动', examples: Object.freeze(['吃点东西', '喂你吃辣条', '喝点水', '打个盹', '变个魔术']) }),
     Object.freeze({ id: 'birthday', title: '生日蛋糕', examples: Object.freeze(['开启生日模式', '今天是妹妹的生日', '吹蜡烛']) }),
     Object.freeze({ id: 'place_scenery', title: '风景明信片', examples: Object.freeze(['我现在来到了北京', '带我去海边看风景', '我在哪里']) }),
-    Object.freeze({ id: 'speed_preset', title: '响应速度模式', examples: Object.freeze(['快速模式', '均衡模式', '深入思考模式']) }),
     Object.freeze({ id: 'homework', title: '陪写作业模式', examples: Object.freeze(['开始写作业', '开始写作业20分钟', '休息一下', '写完了']) }),
     Object.freeze({ id: 'game_companion', title: '游戏陪玩模式', examples: Object.freeze(['我们来玩游戏', '我们来打游戏', '退出陪玩']) }),
     Object.freeze({ id: 'vision_watch', title: '定时视觉观察', examples: Object.freeze(['开始定时观察', '观察10分钟', '每10秒观察5分钟', '暂停观察', '继续观察', '停止观察', '汇报观察结果']) }),
@@ -614,7 +613,7 @@ export async function executeLayer1VoiceCommand(cmd, {
     case 'voice_help': {
       const text = cmd.topic === 'voiceprint'
         ? '对我说「记住我的声音，我是你的名字」就能录入声纹；还可以说「开启声纹过滤」只听熟人，「关闭声纹过滤」或「清空声纹」。'
-        : '本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；重启设备说「重启机器人」，再说「确认重启」或「取消」，需登记家人声纹。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；模式与声纹说「快速模式、深入思考模式、记住我的声音」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」；摆拍说「一起拍照、茄子」；小游戏说「吃点东西」后说食物名或点屏幕，也可说「吃面包、喝点水、打个盹、变个魔术」。说「开启生日模式」或「今天是妹妹的生日」，许愿后说「吹」或点屏幕吹蜡烛。';
+        : '本地快口令：休息说「退下、休眠、晚安息屏、彻底关机」；重启设备说「重启机器人」，再说「确认重启」或「取消」，需登记家人声纹。生活说「5分钟后提醒我、现在几点、还剩多少电、亮一点、深色模式、再说一遍」；点歌说「放一首周杰伦的晴天、暂停、下一首」；控家电说「关电视、打开风扇、打开客厅灯、关闭空调」；声纹说「记住我的声音」；需要多想想直接说「认真想想…」；控制说「大声点、换个音色、看我、回正、新开对话、玩狼人杀」；摆拍说「一起拍照、茄子」；小游戏说「吃点东西」后说食物名或点屏幕，也可说「吃面包、喝点水、打个盹、变个魔术」。说「开启生日模式」或「今天是妹妹的生日」，许愿后说「吹」或点屏幕吹蜡烛。';
       await speakToDevice(device, text, { emotion: 'happy', signal });
       return true;
     }
