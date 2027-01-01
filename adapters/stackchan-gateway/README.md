@@ -4,6 +4,10 @@ Zero-dependency Node.js gateway bridging **StackChan** (xiaozhi-esp32 v2 JSON + 
 
 ## Voice tool latency
 
+`STACKCHAN_VOICE_BG_HANDOFF_MS` defaults to 45000 ms from dispatch (5000–600000 ms; `0` or `false` disables early handoff). Before reply playback starts, three tool calls, or two with a tool still running, qualify for background follow-up unless synchronous waiting was requested. A draft discarded before playback does not count as speech. The gateway releases the foreground after a short notice, without stopping the Hub turn.
+
+The gateway announces a brief result once when idle and out of passive/quiet mode. Preempted, deduplicated or disconnected attempts remain eligible until the ten-minute deadline; the Stage subtitle follows confirmed delivery. The full reply remains in web chat. Local E2E records mark `backgrounded` and `handoffReason` (`heavy_tools` or the existing `timeout` fallback).
+
 Prefer context over tools and batch independent reads in one step. Three calls is a soft target, not a permission grant. Both host adapters schedule overlapping Hub callbacks per turn (`HUB_READONLY_TOOL_CONCURRENCY`, default 4, range 1–8); they cannot parallelize callbacks withheld by an upstream SDK. Writes fence reads. Device lookup snapshots expire after 8 seconds or at turn end; Home Assistant state snapshots expire after 5 seconds. Writes invalidate both relevant snapshots.
 
 Use `list_devices` for compact status (`includeDiagnostics: true` for details). Request just the relevant `device_get_diagnostics` sections, for example `["asr","e2e"]`; omitted sections return all, with 15 log lines and 8 recent turns by default. Narrow `smart_home_list` by `domain`, `query` and `limit`. `STACKCHAN_TOOL_CUE` opts into a single spoken transition on a tool start; handoffs and human decisions remain silent.

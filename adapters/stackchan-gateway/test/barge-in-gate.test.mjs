@@ -200,6 +200,17 @@ function recovery(t) {
   return { store, seed, device, resumed, drop };
 }
 
+test('background acceptance retires provisional barge-in replies and their pending timers', (t) => {
+  const { store, seed, device, resumed, drop } = recovery(t);
+  for (const abortReason of ['listen_start', 'thinking_barge_in', 'voice_barge_in']) {
+    store.savePending({ ...seed, device, abortReason });
+    drop('backgrounded');
+    t.mock.timers.tick(1000);
+    assert.deepEqual(resumed, []);
+    assert.equal(store.beginIncoming(device), null);
+  }
+});
+
 test('an interrupted provisional turn cannot evict a queued original; explicit abort cancels its timer', (t) => {
   const { store, seed, device, resumed } = recovery(t);
   store.savePending({ ...seed, device, abortReason: 'listen_start' });

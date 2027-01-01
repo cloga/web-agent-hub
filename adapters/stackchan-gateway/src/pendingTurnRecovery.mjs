@@ -296,7 +296,7 @@ export function createPendingTurnRecovery(options = {}) {
     if (!slot || slots.get(device.id) !== slot || !INTERRUPTIONS.has(slot.entry.abortReason)) return;
     if (DROPPED.has(decision)) {
       schedule(device, slot, 500, 'resumed_barge_in', decision);
-    } else if (decision === 'replied' || decision === 'agent_incomplete' || decision === 'turn_error') {
+    } else if (decision === 'replied' || decision === 'backgrounded' || decision === 'agent_incomplete' || decision === 'turn_error') {
       remove(slot);
       return describe(slot.entry, 'discarded', 'pending_superseded_new_topic');
     }

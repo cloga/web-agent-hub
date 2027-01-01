@@ -48,6 +48,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
   return {
     ts: raw.ts ? String(raw.ts) : new Date(nowImpl()).toISOString(),
     ok: Boolean(raw.ok),
+    ...(raw.backgrounded === true ? { backgrounded: true, handoffReason: raw.handoffReason === 'heavy_tools' ? 'heavy_tools' : 'timeout' } : {}),
     ...(raw.error ? { error: 'turn_failed' } : {}),
     vadMethod: cleanStr(raw.vadMethod, 40),
     ...normalizeDenoiseMetrics(raw),
@@ -465,7 +466,8 @@ export function recordGatewayE2eTurn(store, {
   const audioBytes = Math.max(0, Number(wavLen || 0) - 44);
   const recInput = {
     ts: new Date(now).toISOString(),
-    ok: Boolean(completed && !error),
+    ok: Boolean((completed || turnMetrics?.backgrounded) && !error),
+    ...(turnMetrics?.backgrounded ? { backgrounded: true, handoffReason: reply?.status === 'background_handoff' ? 'heavy_tools' : 'timeout' } : {}),
     ...(error ? { error: 'turn_failed' } : {}),
     vadMethod: lastDiagnostics?.lastVadMethod || '',
     ...normalizeDenoiseMetrics(asrTurnSummary?.denoiseMs != null ? asrTurnSummary : { denoiseMs: lastDiagnostics?.lastDenoiseMs }),
@@ -511,6 +513,7 @@ export function recordGatewayE2eTurn(store, {
     totalMs: record.totalMs,
     sttBytes: Math.max(0, Number(wavLen || 0)),
     ok: record.ok,
+    ...(record.backgrounded ? { backgrounded: true, handoffReason: record.handoffReason } : {}),
     updatedAt: record.ts,
     ...(record.asrProvider ? { asrProvider: record.asrProvider } : {}),
     ...(record.asrModel ? { asrModel: record.asrModel } : {}),

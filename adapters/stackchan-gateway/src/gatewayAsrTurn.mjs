@@ -12,6 +12,7 @@ import { resolveTurnExecutionOptions, isLikelyBackgroundNoiseTranscript } from '
 import { rmsToDbfs, formatSilentStatusSummary, isUserRequestingPassive, isExplicitWakeOrDirectCall } from './turnTrace.mjs';
 import { isMusicActive } from './musicOutputControl.mjs';
 import { createThinkingProgressTracker } from './thinkingProgress.mjs';
+import { backgroundTurnOptions } from './backgroundTurnWatcher.mjs';
 import { isCompleteLongRequest, joinContinuationTranscript } from './vad.mjs';
 import { resolveContinuationInput, takeContinuationPrefix } from './continuationWatch.mjs';
 import { startInactivityProbe } from './wsLiveness.mjs';
@@ -39,7 +40,7 @@ export function createGatewayAsrTurnHandler({
   getDevicePipelineMode, getSpeechProvider, getAsrProvider, getSpeechVoice, setSpeechProvider,
   getSpeedPreset, setSpeedPreset, getVolume, setVolume,
   speechProvider, audioCodec, audioFrontend, asrTelemetry, audioDiagSampler = null, e2eTelemetry = null, recordGatewayE2eTurn = null,
-  thinkingCue = null, networkAlert = null, backgroundTurnWatcher = null, speakerProfiles, speakerGaze,
+  thinkingCue = null, networkAlert = null, backgroundTurnWatcher = null, voiceBgHandoffMs, speakerProfiles, speakerGaze,
   listenMode = null, ambientGate = null, turnTrace = null, doaTelemetry = null, hardwareCtrl, requestDeviceReboot, stage, sessionRouter, hubClient, visionWatch, gameCompanion,
   werewolf, unbindWerewolf, homework = null, musicOutput = null, neteaseMusic = null, homeAssistant = null, clearWerewolfUi, clearStaleWerewolfUi,
   audioFocus, visionBuffer, resolveTargetSession, speakToDevice, stopVoiceTurn,
@@ -722,7 +723,8 @@ export function createGatewayAsrTurnHandler({
           cueHandle?.triggerToolCue?.(ev);
           thinkingProgress?.onToolEvent?.(ev);
         },
-        onBackgroundTimeout: ({ sessionId: sid, turnId: tid, deviceId: did }) => backgroundTurnWatcher?.track?.({ deviceId: did, sessionId: sid, turnId: tid, transcript }),
+        ...backgroundTurnOptions({ backgroundTurnWatcher, voiceBgHandoffMs, transcript, device, disarmOwnWatch,
+          onTracked: () => { pendingRecovery ??= recovery?.finishIncoming(device, pending, 'backgrounded'); } }),
         logger, agentDispatchAt,
       });
       abortController.signal.removeEventListener('abort', capturePending);
@@ -749,7 +751,7 @@ export function createGatewayAsrTurnHandler({
         return;
       }
       const replyReason = ignored ? 'passive_directive_ignored' : enterPassive ? 'passive_ack' : 'ok';
-      logTrace(completed ? 'replied' : 'agent_incomplete', completed ? replyReason : (reply?.status || 'incomplete'), { dispatched: true, reply: reply?.content || '', spoken: spokenText || reply?.content || '', toolCalls: turnMetrics?.toolCalls ?? 0 });
+      logTrace(completed ? 'replied' : turnMetrics?.backgrounded ? 'backgrounded' : 'agent_incomplete', completed ? replyReason : (reply?.status || 'incomplete'), { dispatched: true, reply: reply?.content || '', spoken: spokenText || reply?.content || '', toolCalls: turnMetrics?.toolCalls ?? 0 });
       recordAgentTurnTelemetry(telemetry, recordGatewayE2eTurn, e2eTelemetry, {
         turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
         computeBinding: effectiveBindingForTelemetry, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
@@ -782,8 +784,7 @@ export function createGatewayAsrTurnHandler({
       if (device.activeTurnAbort === abortController) {
         resetContinuationState?.(device);
         hardwareCtrl.stopPulse(device);
-        device.activeTurnAbort = null;
-        device.activeTurnSessionId = ''; device.activeTurnId = '';
+        device.activeTurnAbort = null; device.activeTurnSessionId = ''; device.activeTurnId = '';
         device.suppressAutoListenUntil = 0;
         if (!device.listening) {
           releaseDialogFocus(device, 'turn_end');

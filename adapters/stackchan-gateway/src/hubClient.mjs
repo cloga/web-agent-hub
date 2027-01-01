@@ -3,6 +3,16 @@ import { createHubPubSubClient } from './hubPubSub.mjs';
 export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
 export const DEFAULT_TURN_MAX_TIMEOUT_MS = 240_000;
 export const DEFAULT_TURN_LEASE_EXTEND_MS = 60_000;
+export const DEFAULT_VOICE_BG_HANDOFF_MS = 45_000;
+
+export function resolveVoiceBgHandoffMs(raw) {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === '0' || value === 'false') return 0;
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0
+    ? Math.max(5000, Math.min(600_000, Math.round(ms)))
+    : DEFAULT_VOICE_BG_HANDOFF_MS;
+}
 
 export function resolveTurnLeaseConfig({
   turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,

@@ -35,6 +35,8 @@ const TTFT_WARNING_MS = PHASE_ROLLOVER_PROFILES.direct.ttftWarningMs;
 const TTFT_WARNING_WINDOW = PHASE_ROLLOVER_PROFILES.direct.ttftWarningWindow;
 const TTFT_WARNING_MIN_SLOW = PHASE_ROLLOVER_PROFILES.direct.ttftWarningMinSlow;
 const MESSAGE_WARNING_COUNT = PHASE_ROLLOVER_PROFILES.direct.messageWarningCount;
+// Even after tool wait is deducted, a multi-step turn can include several model passes before any text.
+const HEAVY_TOOL_CALLS = 6;
 
 function normalizePhaseProfile(value) {
   const clean = String(value || '').trim().toLowerCase();
@@ -80,6 +82,28 @@ function finiteNonNeg(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   const num = Number(value);
   return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function messageToolCalls(msg) {
+  const tel = msg.turnTelemetry;
+  const meta = msg.reasoningMeta;
+  const count = (value) => {
+    const n = finiteNonNeg(value);
+    return Number.isSafeInteger(n) ? n : 0;
+  };
+  // These are overlapping views of the same calls; never sum across sources or count step revisions twice.
+  let calls = Math.max(count(tel?.toolCalls), count(meta?.toolCalls), count(msg.toolCallCount));
+  for (const rows of [tel?.toolBreakdown, meta?.toolBreakdown, msg.toolBreakdown]) {
+    if (Array.isArray(rows)) calls = Math.max(calls, rows.reduce((sum, row) => sum + count(row?.calls), 0));
+  }
+  if (Array.isArray(msg.toolEvents)) {
+    const steps = new Set();
+    for (const event of msg.toolEvents) {
+      if (event && typeof event === 'object') steps.add(event.ordinal ?? event.id ?? Symbol());
+    }
+    calls = Math.max(calls, steps.size);
+  }
+  return calls;
 }
 
 function sumToolWaitMs(msg) {
@@ -149,6 +173,7 @@ function evaluateSessionPhaseRolloverRecommendation(session, messages = [], opti
       if (activeSid && m._phaseSessionId && sanitizeId(m._phaseSessionId) !== activeSid) continue;
       currentPhaseListCount += 1;
       if (checkedCount >= profile.ttftWarningWindow || m.role !== 'assistant' || m.status === 'failed') continue;
+      if (messageToolCalls(m) >= HEAVY_TOOL_CALLS) continue;
       const ttftMs = extractMessageTtftMs(m);
       if (ttftMs === null) continue;
       checkedCount += 1;
