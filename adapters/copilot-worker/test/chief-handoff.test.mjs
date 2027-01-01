@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WebAgentHubBridge } from '../../shared/bridge.mjs';
-import { buildHandoffToChiefTool, buildReadChiefHandoffResultTool, buildReadSessionReferenceTool } from '../../shared/bridge/chief-handoff.mjs';
+import { buildHandoffToChiefTool, buildOrdinaryDirectChatTools, buildReadChiefHandoffResultTool, buildReadSessionReferenceTool } from '../../shared/bridge/chief-handoff.mjs';
 import { isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
 
 test('handoff_to_chief and read_chief_handoff_result are allowed as registered hub tools under readonly policy without external MCP spoofing', () => {
@@ -353,3 +353,70 @@ test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated clea
   assert.equal(out.decisionId, 'dec_priv_1');
   assert.match(out.message, /隐私|待你拍板/);
 });
+
+test('voice turns force handoff_to_chief(scope=readonly) fire-and-forget and clamp same-turn read_chief_handoff_result polling to zero wait (#1541)', async () => {
+  const apiCalls = [];
+  const bridge = {
+    async _hubApiRequest(method, url, body) {
+      apiCalls.push({ method, url, body });
+      if (method === 'POST') {
+        return { ok: true, httpStatus: 202, data: { chiefSessionId: 's_chief', turnId: 't_voice_bg_1', queued: true } };
+      }
+      return { ok: true, httpStatus: 200, data: { status: 'queued', turnId: 't_voice_bg_1', chiefSessionId: 's_chief', reply: null } };
+    },
+  };
+
+  // 1. Voice turn: handoff_to_chief(scope=readonly) returns immediately without GET polling even if waitForReply=true
+  const voiceTools = buildOrdinaryDirectChatTools(bridge, {
+    sessionId: 's_sc_voice',
+    turnId: 't_v1',
+    executionMode: 'readonly',
+    isVoiceTurn: true,
+  });
+  const voiceHandoff = voiceTools.find((t) => t.name === 'handoff_to_chief');
+  const voiceRead = voiceTools.find((t) => t.name === 'read_chief_handoff_result');
+
+  const hRes = await voiceHandoff.execute({
+    summary: '查跨机日志',
+    prompt: '帮我查所有节点状态',
+    scope: 'readonly',
+    waitForReply: true,
+    timeoutSeconds: 90,
+  });
+  assert.equal(hRes.ok, true);
+  assert.equal(hRes.turnId, 't_voice_bg_1');
+  assert.equal(hRes.waitForReply, false);
+  assert.equal(hRes.asyncCallback, true);
+  assert.equal(hRes.doNotPollInSameTurn, true);
+  assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 0, 'voice readonly handoff must not synchronously poll');
+
+  // 2. Calling read_chief_handoff_result(waitSeconds=60) in the same turn is clamped to 0s (single GET, instant return)
+  const t0 = Date.now();
+  const rRes = await voiceRead.execute({ turnId: 't_voice_bg_1', waitSeconds: 60 });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(rRes.ok, true);
+  assert.equal(rRes.status, 'queued');
+  assert.equal(rRes.waitClampedToZero, true);
+  assert.equal(rRes.doNotPollInSameTurn, true);
+  assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 1);
+  assert.ok(elapsedMs < 1500, `same-turn read_chief_handoff_result must not block (took ${elapsedMs}ms)`);
+
+  // 3. Non-voice turn: same-turn read_chief_handoff_result after handoff_to_chief(waitForReply=false) is also clamped to 0s
+  apiCalls.length = 0;
+  const webTools = buildOrdinaryDirectChatTools(bridge, {
+    sessionId: 's_web_1',
+    turnId: 't_w1',
+    executionMode: 'autopilot',
+    isVoiceTurn: false,
+  });
+  const webHandoff = webTools.find((t) => t.name === 'handoff_to_chief');
+  const webRead = webTools.find((t) => t.name === 'read_chief_handoff_result');
+  await webHandoff.execute({ summary: 'Async check', prompt: 'Check fleet', scope: 'readonly', waitForReply: false });
+  const t1 = Date.now();
+  const webReadRes = await webRead.execute({ turnId: 't_voice_bg_1', waitSeconds: 60 });
+  assert.equal(webReadRes.waitClampedToZero, true);
+  assert.equal(webReadRes.doNotPollInSameTurn, true);
+  assert.equal(apiCalls.filter((c) => c.method === 'GET').length, 1);
+  assert.ok(Date.now() - t1 < 1500);
+});
+

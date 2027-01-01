@@ -184,7 +184,7 @@ export class WebAgentHubBridge {
     relayOnly = false,
     capabilities = null,
     fetchFile = null,
-    version = '0.2.146',
+    version = '0.2.147',
     interactiveQueueGraceMs = process.env.WEB_AGENT_HUB_INTERACTIVE_QUEUE_GRACE_MS,
     maxConcurrentTurns = process.env.WEB_AGENT_HUB_MAX_CONCURRENT_TURNS,
     maxInteractiveOverflowSlots = process.env.WEB_AGENT_HUB_INTERACTIVE_OVERFLOW_SLOTS ?? 1,
@@ -2922,7 +2922,8 @@ export class WebAgentHubBridge {
         hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'project_lead' }));
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
-        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
+        const isVoiceTurn = payload.voiceTurn === true || (typeof promptText === 'string' && promptText.includes('[StackChan 语音对话]'));
+        hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, isVoiceTurn, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
       activeState.githubProfileId = githubContext?.profileId || '';

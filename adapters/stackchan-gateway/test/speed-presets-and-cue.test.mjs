@@ -348,6 +348,8 @@ test('speedPresets: 3-tier presets, Tool-Intent Escape Valve, deep escalation, a
   const promptWithSkills = buildVoiceTurnPrompt('帮我查一下楼盘网签', { readonlyFrontDesk: true });
   assert.match(promptWithSkills, /已启用 Skill/);
   assert.match(promptWithSkills, /只读查询类 Skill/);
+  assert.match(promptWithSkills, /waitForReply=false/);
+  assert.match(promptWithSkills, /严禁在同一轮调用 read_chief_handoff_result/);
   const promptWithHint = buildVoiceTurnPrompt('你好', { presetHint: SPEED_PRESETS.fast.promptHint });
   assert.equal(promptWithHint, `${VOICE_TURN_PROMPT_PREFIX}\n${SPEED_PRESETS.fast.promptHint}\n\n用户语音：你好`);
   const promptNoHint = buildVoiceTurnPrompt('你好', { presetHint: '' });
