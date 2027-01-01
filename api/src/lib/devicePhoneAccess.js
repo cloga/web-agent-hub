@@ -19,6 +19,11 @@ async function canUsePhoneTools(store, session, member, executionMode, user) {
 async function phoneAccessError(store, caller, action) {
   if (caller.member.role !== ROLES.OWNER) return { code: 'PHONE_OWNER_REQUIRED', error: 'Owner role required.' };
   if (!caller.viaHost || action === 'phone_status') return null;
+  if (await hasWritableOwnerTurn(store, caller)) return null;
+  return { code: 'PHONE_VOICE_APPROVAL_REQUIRED', error: 'Phone access requires a writable owner session. Request human approval.' };
+}
+
+async function hasWritableOwnerTurn(store, caller) {
   const { session, member, sessionId } = caller;
   // Execution mode normally lives on the submitted user turn, not the session.
   const messages = await store.listMessages(sessionId, 20);
@@ -27,11 +32,11 @@ async function phoneAccessError(store, caller, action) {
   const mode = user ? user.executionMode : session.executionMode;
   if ((!active.length || (active.length === 1 && active[0] === user?.turnId))
     && !user?.superMasterOrchestrateOnly && await canUsePhoneTools(store, session, member, mode, user)) {
-    if (!session.isSuperMaster) return null;
+    if (!session.isSuperMaster) return true;
     const { loadSuperMasterPolicy } = require('./superMasterVerificationHandlers');
-    if ((await loadSuperMasterPolicy(store, member)).localEditPolicy === 'allow_edit') return null;
+    return (await loadSuperMasterPolicy(store, member)).localEditPolicy === 'allow_edit';
   }
-  return { code: 'PHONE_VOICE_APPROVAL_REQUIRED', error: 'Phone access requires a writable owner session. Request human approval.' };
+  return false;
 }
 
-module.exports = { canUsePhoneTools, phoneAccessError };
+module.exports = { canUsePhoneTools, phoneAccessError, hasWritableOwnerTurn };

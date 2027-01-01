@@ -20,7 +20,7 @@ const {
   CORE_DEVICE_COMMANDS, DEVICE_KIND_CAPABILITIES, ALLOWED_DEVICE_COMMANDS,
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
-  normalizeDeviceKind, isCommandAllowedForKind,
+  normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand,
 } = require('./deviceCapabilities');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
@@ -311,7 +311,8 @@ const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { .
 function isCommandFresh(cmd, now) {
   if (!isPlainObject(cmd)) return false;
   const createdMs = Date.parse(cmd.createdAt || '');
-  return Number.isFinite(createdMs) && now - createdMs <= COMMAND_TTL_MS;
+  // Never deliver stale motion on reconnect; allow one normal rover heartbeat (3 s) plus jitter.
+  return Number.isFinite(createdMs) && now - createdMs <= (cmd.action === 'drive' ? 5000 : COMMAND_TTL_MS);
 }
 
 function projectDevice(record, now) {
@@ -537,6 +538,7 @@ async function getDevice(store, deviceId, { now = Date.now() } = {}) {
 
 async function dispatchDeviceCommand(store, {
   deviceId,
+  expectedKind, viaHost = false,
   action,
   payload = {},
   requestedBy = '',
@@ -551,8 +553,6 @@ async function dispatchDeviceCommand(store, {
   if (typeof action !== 'string' || !ALLOWED_DEVICE_COMMANDS.includes(action)) {
     return { ok: false, status: 400, error: 'Unsupported device command action.' };
   }
-  const checked = sanitizeCommandPayload(action, payload);
-  if (!checked.ok) return { ok: false, status: 400, error: checked.error, ...(action === 'screen_push' && { code: checked.code }) };
   const allowSet = accessibleRelayIds instanceof Set ? accessibleRelayIds : null;
 
   for (let attempt = 0; attempt <= CAS_MAX_RETRIES; attempt += 1) {
@@ -560,6 +560,10 @@ async function dispatchDeviceCommand(store, {
     const registry = normalizeRegistry(current?.value);
     const existing = registry.devices[safeDeviceId];
     if (!existing) return { ok: false, status: 404, error: 'Device not found.' };
+    const kind = normalizeDeviceKind(existing.kind);
+    if (expectedKind && normalizeDeviceKind(expectedKind) !== kind) return { ok: false, status: 409, error: 'Device kind changed.' };
+    const checked = sanitizeCommandPayload(action, payload, kind);
+    if (!checked.ok) return { ok: false, status: 400, error: checked.error, ...(action === 'screen_push' && { code: checked.code }) };
     if (!isCommandAllowedForKind(existing.kind, action)) {
       return { ok: false, status: 400, error: `Action "${action}" is not allowed for device kind "${normalizeDeviceKind(existing.kind)}".` };
     }
@@ -574,6 +578,10 @@ async function dispatchDeviceCommand(store, {
       const ms = Date.parse(rec?.lastSeenAt || '');
       return Boolean(Number.isFinite(ms) && now - ms <= DEVICE_ONLINE_WINDOW_MS);
     };
+    if (viaHost && kind === 'mobile_robot' && ['drive', 'set_led'].includes(action)) {
+      const error = checkAgentRoverCommand(action, payload, existing, isOnline(existing));
+      if (error) return { ok: false, status: 400, error };
+    }
     const targetIds = selectRelayCommandTargets({
       existing,
       siblingRelays,
@@ -600,7 +608,8 @@ async function dispatchDeviceCommand(store, {
     for (const tid of targetIds) {
       const rec = registry.devices[tid];
       if (!rec) continue;
-      const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) => isCommandFresh(c, now));
+      const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) =>
+        isCommandFresh(c, now) && !(action === 'stop' && ['drive', 'patrol'].includes(c.action)));
       const nextGrant = authorizedGrant !== undefined
         ? sanitizeAuthorizedGrant(authorizedGrant)
         : sanitizeAuthorizedGrant(rec.authorizedGrant);

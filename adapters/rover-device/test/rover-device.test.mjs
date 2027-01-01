@@ -119,3 +119,27 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
 
   await adapter.stop();
 });
+
+test('rover watchdog runs even before the drive acknowledgement, never drives on missing telemetry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  const ack = Promise.withResolvers();
+  const adapter = createRoverDeviceAdapter({
+    hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), roverClient: {
+      baseUrl: 'http://localhost', fetchTelemetry: async () => ({ batteryPct: 80 }),
+      drive: () => { calls.push('drive'); return ack.promise; }, stop: async () => calls.push('stop'),
+    },
+  });
+  const drive = () => adapter.executeCommand({ action: 'drive', payload: { velocity: 0.1, durationMs: 5000, watchdogTimeoutMs: 100 } });
+  const unknown = drive();
+  await new Promise(setImmediate);
+  assert.ok(!calls.includes('drive'));
+  assert.equal((await unknown).ok, false);
+  await adapter.refreshTelemetry();
+  calls.length = 0;
+  const pending = drive();
+  t.mock.timers.tick(100);
+  assert.deepEqual(calls, ['drive', 'stop']);
+  ack.resolve({});
+  assert.equal((await pending).ok, false);
+});

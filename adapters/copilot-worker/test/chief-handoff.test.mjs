@@ -287,6 +287,10 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'read_session_reference',
     'read_tool_output_slice',
     'request_human_decision',
+    'rover_drive',
+    'rover_set_led',
+    'rover_status',
+    'rover_stop',
     'run_host_action',
     'screen_push',
     'smart_home_control',
@@ -307,6 +311,8 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   // no_tools mode: neither hub tool is exposed
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
   assert.deepEqual(capturedTools[2], []);
+  await dispatchTurn('s_voice', 't_voice', { prompt: 'Status', phaseProfile: 'stackchan', executionMode: 'autopilot' });
+  assert.deepEqual(capturedTools.at(-1).filter(name => name.startsWith('rover_')).sort(), ['rover_status', 'rover_stop']);
 
   for (const role of ['owner', 'family', 'kid']) {
     const previous = capturedTools.length;

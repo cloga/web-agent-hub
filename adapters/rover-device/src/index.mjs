@@ -53,9 +53,9 @@ export function createRoverDeviceAdapter({
 
   async function emergencyStop(reason = 'watchdog') {
     clearWatchdog();
-    moving = false;
     try {
       await client.stop();
+      moving = false;
       return { ok: true, reason };
     } catch (err) {
       lastError = err?.message || String(err);
@@ -93,14 +93,14 @@ export function createRoverDeviceAdapter({
       }
 
       if (action === 'drive') {
-        const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, 10, 100, DEFAULT_MIN_BATTERY_PCT);
+        const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
         const currentBat = lastTelemetry?.batteryPct;
-        if (typeof currentBat === 'number' && currentBat < minBat) {
+        if (!roverReachable || !Number.isFinite(currentBat) || currentBat > 100 || currentBat < minBat) {
           await emergencyStop('low_battery');
           return {
             commandId: id,
             ok: false,
-            error: `电量过低 (${currentBat}% < 阈值 ${minBat}%)，已拒绝驱动并急停。`,
+            error: '电量过低或遥测不可用，已拒绝驱动并请求急停。',
           };
         }
 
@@ -109,16 +109,17 @@ export function createRoverDeviceAdapter({
         const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
         const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
 
-        // Hardware safety: cap continuous motion window to durationMs and guarantee local auto-stop.
-        const stopAfterMs = Math.min(durationMs, MAX_DRIVE_DURATION_MS);
+        // Arm before sending: a stalled acknowledgement must not extend the motion window.
+        const stopAfterMs = Math.min(durationMs, watchdogTimeoutMs);
         clearWatchdog();
-        const driven = await client.drive({ velocity, angularVelocity });
         moving = velocity !== 0 || angularVelocity !== 0;
-
-        stopTimer = setTimeout(() => {
-          stopTimer = null;
-          emergencyStop('duration_complete').catch(() => {});
-        }, stopAfterMs);
+        const timer = setTimeout(() => emergencyStop('watchdog'), stopAfterMs);
+        stopTimer = timer;
+        const driven = await client.drive({ velocity, angularVelocity });
+        if (stopTimer !== timer) {
+          await emergencyStop('late_drive_ack');
+          return { commandId: id, ok: false, error: 'Drive acknowledgement arrived after stop.' };
+        }
 
         return {
           commandId: id,

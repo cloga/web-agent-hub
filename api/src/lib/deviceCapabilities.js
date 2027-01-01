@@ -96,6 +96,23 @@ const PATROL_BOUNDS = Object.freeze({
   minBatteryPct: Object.freeze({ min: 10, max: 100 }),
 });
 
+// Agent motion is intentionally narrower than the manual controller's API envelope.
+function checkAgentRoverCommand(action, payload, device, online) {
+  if (!online || device.hardwareReachable === false) return 'Rover is offline or unreachable.';
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'Invalid rover payload.';
+  if (action === 'set_led') {
+    if (Object.hasOwn(payload, 'brightness')) return null; // The kind-specific sanitizer already checked this shape.
+    return Object.keys(payload).length === 3 && ['red', 'green', 'blue'].every(key => Number.isInteger(payload[key]))
+      ? null : 'Invalid rover LED channels.';
+  }
+  if (Object.entries(payload).some(([key, value]) => !Object.hasOwn(DRIVE_BOUNDS, key)
+    || !Number.isFinite(value) || (!['velocity', 'angularVelocity'].includes(key) && !Number.isInteger(value)))
+    || Math.abs(payload.velocity) > 0.5 || (payload.minBatteryPct ?? 15) < 15) return 'Invalid agent drive limits.';
+  const level = device.diagnostics?.hardwareHealth?.battery?.level;
+  if (!Number.isFinite(level) || level < (payload.minBatteryPct ?? 15)) return 'Rover battery unknown or below minimum.';
+  return null;
+}
+
 function normalizeDeviceKind(kind) {
   if (typeof kind !== 'string') return 'stackchan';
   const normalized = kind.trim().toLowerCase();
@@ -192,5 +209,6 @@ module.exports = {
   MOBILE_ROBOT_COMMAND_ACTIONS,
   normalizeDeviceKind,
   isCommandAllowedForKind,
+  checkAgentRoverCommand,
   sanitizeMobileRobotCommand,
 };

@@ -83,6 +83,42 @@ async function setup(t) {
   return { store, heartbeat, post, read, member, host };
 }
 
+test('rover RPC shares the writable owner boundary, but emergency stop is available to all device callers', async t => {
+  const { store, host, post } = await setup(t);
+  const beat = (level, now = Date.now()) => recordDeviceHeartbeat(store, { hostId: 'gateway', now, body: {
+    deviceId: 'car', kind: 'mobile_robot', hardwareReachable: true, hardwareHealth: { battery: { level } },
+  } });
+  const command = (sessionId, action, payload) => handlePostDeviceCommand({
+    headers: host('compute'), params: { deviceId: 'car' }, json: async () => ({ sessionId, action, payload }),
+  });
+  const drive = { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 };
+  await beat(65);
+  for (const sid of ['voice', 'read', 'family', 'kid']) {
+    assert.equal((await command(sid, 'drive', drive)).status, 403);
+    assert.equal((await command(sid, 'set_led', { red: 0, green: 1, blue: 2 })).status, 403);
+    assert.equal((await command(sid, 'stop', {})).status, 202);
+  }
+  await beat(65);
+  for (const fields of [{ velocity: 0.51 }, { velocity: -0.51 }, { velocity: '0.1' }, { angularVelocity: 2.1 },
+    { watchdogTimeoutMs: 501 }, { durationMs: 5001 }, { durationMs: 60.2 }, { minBatteryPct: 14 }, { extra: true }]) {
+    assert.equal((await command('desktop', 'drive', { ...drive, ...fields })).status, 400, JSON.stringify(fields));
+  }
+  assert.equal((await command('desktop', 'set_led', { brightness: 256 })).status, 400);
+  assert.equal((await post('set_led', 'desktop', { brightness: 255 })).status, 400);
+  assert.equal((await beat(10)).commands.length, 0);
+  assert.notEqual((await command('desktop', 'drive', drive)).status, 202);
+  assert.equal((await beat(65)).commands.length, 0);
+  assert.equal((await command('desktop', 'set_led', { brightness: 255 })).status, 202);
+  assert.equal((await command('desktop', 'drive', drive)).status, 202);
+  const { commands } = await beat(65);
+  assert.deepEqual(commands.map(c => c.payload), [{ brightness: 255 }, drive]);
+  assert.equal((await command('desktop', 'drive', drive)).status, 202);
+  assert.equal((await command('voice', 'stop', {})).status, 202);
+  assert.deepEqual((await beat(65)).commands.map(c => c.action), ['stop']);
+  assert.equal((await command('desktop', 'drive', drive)).status, 202);
+  assert.equal((await beat(65, Date.now() + 5001)).commands.length, 0, 'never replay expired motion on reconnect');
+});
+
 test('owner-only dispatch and receipts; voice, bound and readonly hosts cannot access phone content', async t => {
   const { store, heartbeat, post, read, member } = await setup(t);
   await heartbeat([], { activeSession: { sessionId: 'bound' } });

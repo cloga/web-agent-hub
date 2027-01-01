@@ -19,7 +19,7 @@ const {
 const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
-const { phoneAccessError } = require('../lib/devicePhoneAccess');
+const { phoneAccessError, hasWritableOwnerTurn } = require('../lib/devicePhoneAccess');
 const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const { NETEASE_AUTH_MUTATION_ACTIONS, BILIBILI_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
@@ -30,6 +30,7 @@ const MAX_HEARTBEAT_USAGE_DELTA_ENTRIES = 24;
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 const HOST_SENSORY_DEVICE_ACTIONS = new Set([
   ...PHONE_COMMANDS,
+  'drive', 'stop',
   'capture_photo', 'move_head', 'set_led', 'set_volume', 'speak', 'bind_werewolf', 'unbind_werewolf', 'get_diagnostics',
   'smart_home_status', 'smart_home_list', 'smart_home_control', 'music_control', 'netease_status', 'bilibili_status',
   'weather_get', 'device_show_image', 'screen_push',
@@ -242,6 +243,11 @@ async function handlePostDeviceCommand(request) {
   if (!canMemberAccessAgentNode(member, device.hostId, agentNode)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Forbidden' } };
   }
+  if (normalizeDeviceKind(device.kind) === 'mobile_robot' && ['drive', 'set_led'].includes(body.action)) {
+    if (member.role !== ROLES.OWNER || (viaHost && (body.sessionId !== caller.sessionId || !await hasWritableOwnerTurn(store, caller)))) {
+      return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Writable rover owner session required.' } };
+    }
+  }
   if (body.action === 'trigger_update' && member.role !== ROLES.OWNER) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only an owner may trigger device updates.' } };
   }
@@ -338,6 +344,7 @@ async function handlePostDeviceCommand(request) {
   const requestedBy = member.memberId || member.displayName || member.role || '';
   const result = await dispatchDeviceCommand(store, {
     deviceId,
+    expectedKind: device.kind, viaHost,
     action: body.action,
     payload: effectivePayload,
     requestedBy,
