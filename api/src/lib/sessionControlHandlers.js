@@ -127,11 +127,17 @@ async function handleStopSession(request, { superMasterLease = false, stopBody }
     if (scopedTurnId && !Object.keys(matchedTurns).length && !cancelPreparing) {
       return { abort: true, result: {} };
     }
+    // A granted escalation still belongs to the stopped turn, unlike the user's queued messages.
+    const queued = latest.queuedTurns || [];
+    const remaining = queued.filter(item => !(cancelPreparing && item.id === preparing.itemId)
+      && !(item.escalatedOnce && matchedTurns[item.escalationSourceTurnId]));
     return {
       patch: {
+        ...(remaining.length !== queued.length ? {
+          queuedTurns: remaining, queueVersion: Number(latest.queueVersion || 0) + 1,
+        } : {}),
         ...(cancelPreparing ? {
           queueDispatch: null,
-          queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== preparing.itemId),
           queueError: 'Preparing command cancelled by Stop.',
         } : {}),
         queueActiveTurns: nextQueueActiveTurns,

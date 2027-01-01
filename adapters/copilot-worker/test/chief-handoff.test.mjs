@@ -288,6 +288,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     'read_session_reference',
     'read_tool_output_slice',
     'request_human_decision',
+    'request_model_escalation',
     'run_host_action',
     'screen_push',
     'smart_home_control',
@@ -310,6 +311,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   assert.deepEqual(capturedTools[2], []);
   await dispatchTurn('s_voice', 't_voice', { prompt: 'Status', phaseProfile: 'stackchan', executionMode: 'autopilot' });
   assert.ok(capturedTools.at(-1).includes('device_command'));
+  assert.ok(capturedTools.at(-1).includes('request_model_escalation'));
 
   for (const role of ['owner', 'family', 'kid']) {
     const previous = capturedTools.length;
@@ -318,6 +320,7 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
     });
     assert.equal(capturedTools.length, previous + 1);
     assert.equal(capturedTools.at(-1).includes('cloud_cost_get'), role === 'owner');
+    assert.equal(capturedTools.at(-1).includes('request_model_escalation'), role === 'owner');
   }
 
   const chief = {
@@ -330,7 +333,8 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   assert.ok(legacy.includes('device_show_image') && !legacy.includes('screen_push'));
   await dispatchTurn('chief', 'interactive', { ...chief,
     member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });
-  assert.deepEqual(capturedTools.at(-1).sort(), [...legacy, 'screen_push', 'list_devices', 'device_command'].sort());
+  assert.deepEqual(capturedTools.at(-1).sort(),
+    [...legacy, 'screen_push', 'list_devices', 'device_command', 'request_model_escalation'].sort());
 
   await dispatchTurn('chief', 'handoff', { ...chief, chiefReadonly: true,
     member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });

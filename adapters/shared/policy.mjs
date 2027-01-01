@@ -111,6 +111,7 @@ export const SUPER_MASTER_HUB_ORCHESTRATION_TOOLS = new Set([
   'read_a2a_payload',
   'read_memory_entries',
   'get_host_telemetry',
+  'request_model_escalation',
   'cloud_cost_get',
   'list_devices',
   'device_command',

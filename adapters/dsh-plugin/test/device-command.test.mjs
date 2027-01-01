@@ -7,9 +7,10 @@ import { checkDeviceBundle, checkDeviceRegistration, deviceFixture } from '../..
 
 test('DSH release ships the shared device modules', () => checkDeviceBundle(repoRoot => buildDshPluginBundle({ repoRoot })));
 
-for (const executionMode of ['readonly', 'hitl']) {
-  test(`DSH registers the shared device contract in ${executionMode}`, async t => {
-    const fixture = deviceFixture({ executionMode, phaseProfile: executionMode === 'readonly' ? 'stackchan' : '' });
+for (const options of [{ executionMode: 'readonly', phaseProfile: 'stackchan' }, { executionMode: 'hitl' },
+  { executionMode: 'readonly', chief: true }]) {
+  test(`DSH registers shared device and escalation tools in ${options.chief ? 'Chief' : options.executionMode}`, async t => {
+    const fixture = deviceFixture(options);
     const active = { ...fixture.context, agent: {}, hubTools: fixture.hubTools,
       ownsTool: spec => fixture.hubTools.includes(spec) };
     const registry = createHubToolRegistry({

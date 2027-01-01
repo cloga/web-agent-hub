@@ -17,6 +17,7 @@ const {
 const { coordinatorContextSwitchReason } = require('./coordinatorContext');
 const { sanitizeTurnOptions } = require('./cloudAgentSanitizers');
 const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
+const { admissionPolicy, queuedEscalation } = require('./turnEscalationPolicy');
 const { resolveInteractiveTurnPolicy } = require('./interactiveTurnPolicy');
 const { canUsePhoneTools } = require('./devicePhoneAccess');
 const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionModelPreference, resolveDirectChatReasoning, resolveSessionContextTier } = require('./chatPreferences');
@@ -93,6 +94,11 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       return { status: 409, jsonBody: { error: '待处理指令较多，请等待当前轮次或切换宿主后重试。', code: 'SUPER_MASTER_QUEUE_FULL' } };
     }
     const turnId = options.turnId || `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const host = hostMap.get(session.hostId);
+    const continuation = await queuedEscalation(store, session, turnId, member, host, deliveryMode);
+    if (continuation?.denied) {
+      return { status: 403, jsonBody: { error: 'Model escalation is no longer authorized for this turn.' } };
+    }
     const rawReplyToMessageId = sanitizeId(body.replyToMessageId);
     let replyCtx = rawReplyToMessageId
       ? await resolveReplyToContext(store, sessionId, rawReplyToMessageId)
@@ -106,7 +112,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     }
     const replyToMessageId = replyCtx ? replyCtx.messageId : '';
     const { project, effectivePrompt, projectSender, projectTurnFields } = await prepareProjectCoordinatorTurn(
-      store, session, member, buildPromptWithReplyQuote(prompt, replyCtx));
+      store, session, member, continuation?.prompt || buildPromptWithReplyQuote(prompt, replyCtx));
     const canEdit = project && canRequestProjectLeadLocalEdit(session, member);
     const projectDefault = getProjectLeadLocalEditPolicy(canEdit ? project : null);
     const localEditOverride = canEdit && projectDefault === 'orchestrate_only' && body.allowLocalEditOnce === true
@@ -124,7 +130,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
     const chiefReadonly = isSuperMasterTurn && (body.chiefReadonly === true || replaySource?.chiefReadonly === true
       || options.preparedUserMessage?.chiefReadonly === true);
     if (chiefReadonly && executionMode !== 'no_tools') executionMode = 'readonly';
-    const model = resolveSessionModelPreference({ session, host: hostMap.get(session.hostId), bodyModel: body.model });
+    const model = resolveSessionModelPreference({ session, host, bodyModel: continuation?.routing.model ?? body.model });
     const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
     const { isInteractiveHumanSession } = require('./sessionQueue');
     const isDirectChatTurn = !usesRunnerLedger && session.kind !== 'room' && !session.dshSessionId && isInteractiveHumanSession(session);
@@ -178,16 +184,30 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       directChatReasoningEffort = directResolved.reasoningEffort;
     }
 
-    const routing = !usesRunnerLedger && !options.nativeReplayMessageId
-      ? routeAdmittedTurn({ body, member, session, host: hostMap.get(session.hostId), options,
+    const routing = continuation?.routing || (!usesRunnerLedger && !options.nativeReplayMessageId
+      ? routeAdmittedTurn({ body, member, session, host, options,
         supported: DIRECT_CHAT_REASONING_ADAPTERS.has(turnHostAdapter) })
-      : {};
+      : {});
+    const turnPolicy = usesRunnerLedger ? await resolveInteractiveTurnPolicy({
+      store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
+      projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
+      prompt, effectivePrompt, attachments, pageContext,
+    }) : {};
+    const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,
+      localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource } = turnPolicy;
+    const superMasterRestrictedEdit = usesRunnerLedger
+      && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
+    const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
+    const midTurnPolicy = !continuation && admissionPolicy({ session, member, body, options, host, routing, model,
+      executionMode: effectiveExecutionMode, reasoningEffort: reasoningEffort || directChatReasoningEffort, reasoningEffortSource });
     // The original request and a reclaiming heartbeat can both reach the first transcript write.
     const userMessage = replaySource || options.preparedUserMessage || await store.appendMessage(sessionId, {
       ...messageIdentity, ...projectSender,
       turnId,
       role: 'user',
       content: prompt,
+      ...(midTurnPolicy ? { midTurnPolicy } : {}),
+      ...(continuation ? { senderType: 'agent', replyToTurnId: routing.escalationSourceTurnId } : {}),
       ...(routing.escalationMeta ? { escalationMeta: routing.escalationMeta } : {}),
       attachments,
       ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
@@ -206,16 +226,6 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       });
     }
 
-    const turnPolicy = usesRunnerLedger ? await resolveInteractiveTurnPolicy({
-      store, member, session, orchestrateOnly: superMasterOrchestrateOnly,
-      projectLead: isProjectLeadTurn, projectLeadLocalEditPolicy, history, turnOverrideEffort: rawSuperMasterTurnReasoningOverride,
-      prompt, effectivePrompt, attachments, pageContext,
-    }) : {};
-    const { reasoning: superMasterReasoningRouting, systemPrompt: superMasterSystemPrompt,
-      localEditPolicy: superMasterLocalEditPolicy, capabilityPacks = [], reasoningEffort, reasoningEffortSource } = turnPolicy;
-    const superMasterRestrictedEdit = usesRunnerLedger
-      && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
-    const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
     const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode, userMessage);
     const interactiveChiefDevices = !chiefReadonly && !options.internalCallback
       && isInteractiveSuperMasterSession(session) && effectiveExecutionMode !== 'no_tools';
@@ -242,7 +252,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         deliveryMode,
         ...((body.fleetMode === true || /^\/(?:fleet|team)(?:\s+[\s\S]*)?$/i.test(String(body.prompt || '').trim())) && effectiveExecutionMode !== 'readonly' && !isSuperMasterTurn && session.kind !== 'room' ? { fleetMode: true } : {}),
         ...(!isSuperMasterTurn && !session.workOrderId && !session.hidden && (!session.sessionRole || isProjectLeadTurn)
-          && deliveryMode === 'normal' && !options.internalCallback && !pageContext && !attachments.length && !replyToMessageId
+          && deliveryMode === 'normal' && !continuation && !options.internalCallback && !pageContext && !attachments.length && !replyToMessageId
           ? { restartReplayEligible: true } : {}),
         reportFailureToHub: true,
         autoApprove: effectiveExecutionMode === 'autopilot',
