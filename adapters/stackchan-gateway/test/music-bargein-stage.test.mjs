@@ -133,6 +133,67 @@ async function gatewayFixture(t, overrides = {}) {
   return { connect, gateway, children, status: () => gateway.getStatus().connectedDevices[0] };
 }
 
+test('active expiry defers timer and lazy transitions while a dialog owns the device', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
+  const expired = [];
+  let busy = true;
+  const mode = createListenModeController({ isBusy: (id) => busy && id === 'dialog', onActiveExpire: (id) => expired.push(id) });
+  mode.enterActive('dialog');
+  mode.enterActive('idle');
+  t.mock.timers.tick(26_000);
+  assert.deepEqual(expired, ['idle']);
+  assert.equal(mode.getState('dialog').mode, 'active');
+  busy = false;
+  mode.enterActive('dialog');
+  t.mock.timers.tick(25_000);
+  assert.equal(mode.getState('dialog').mode, 'ambient');
+  assert.deepEqual(expired, ['idle', 'dialog']);
+});
+
+test('dialog TTS interruption carries a single-character confirmation through late playback cleanup', async (t) => {
+  const traces = [], stops = [], prompts = [];
+  const confirmation = String.fromCodePoint(0x8981);
+  const first = 'Synthetic response segment alpha。';
+  const response = `${first}Synthetic response segment beta。`;
+  const pending = Promise.withResolvers();
+  const listenMode = createListenModeController();
+  const { connect, status } = await gatewayFixture(t, {
+    listenMode, voicePromptHint: false, turnTrace: { record: (entry) => traces.push(entry) },
+    hubClient: {
+      sendTurn(_sid, { prompt }) { prompts.push(prompt); return { turnId: `turn-${prompts.length}` }; },
+      waitForTurnReply: async (_sid, id) => ({ status: 'completed', content: id === 'turn-1' ? response : 'Result。', message: { toolCallCount: 2 } }),
+      stopTurn: async (_sid, opts) => { stops.push(opts); },
+    },
+    speechProvider: {
+      configured: true, transcribe: async () => ({ text: confirmation }),
+      synthesize: async (text) => text.includes('beta') ? pending.promise : { audio: Buffer.from('ID3\x03test') },
+    },
+  });
+  t.after(() => pending.resolve({}));
+  const { ws, messages, send, listen } = await connect();
+  listen('auto');
+  send({ type: 'listen', state: 'stop', text: 'INITIAL_REQUEST' });
+  await until(() => messages.some((m) => m.state === 'sentence_start'), 'initial playback');
+  assert.equal(listenMode.getState('player').mode, 'active');
+  listenMode.exitActive('player');
+  for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920, 5));
+  await until(() => messages.some((m) => m.interrupt) && status().listening, 'capture handoff');
+  assert.equal(listenMode.getState('player').mode, 'active');
+  listen('auto');
+  for (let i = 0; i < 6; i++) ws.send(Buffer.alloc(1920));
+  await until(() => prompts.length === 2, 'fresh dispatch before old synthesis settles');
+  pending.resolve({});
+  await until(() => traces.length === 2, 'independent traces');
+  assert.deepEqual(prompts, ['INITIAL_REQUEST', confirmation]);
+  assert.deepEqual(stops, [{ turnId: 'turn-1', reason: 'voice_barge_in' }]);
+  const prior = traces.find((entry) => entry.turnId === 'turn-1');
+  assert.equal(prior.decisionReason, 'voice_barge_in');
+  assert.deepEqual(prior.agent, { dispatched: true, reply: response, spoken: first, toolCalls: 2 });
+  const next = traces.find((entry) => entry.turnId === 'turn-2');
+  assert.equal(next.audio.bargeIn.kind, 'tts');
+  assert.equal(next.decision, 'replied');
+});
+
 test('reconnect during external playback syncs mode without stealing focus; wake abort hands off to dialog', async (t) => {
   const { gateway, connect, status } = await gatewayFixture(t);
   const old = await connect();

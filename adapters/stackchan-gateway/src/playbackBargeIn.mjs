@@ -5,6 +5,11 @@ import { createAutoListenVad, DEFAULT_SPEECH_RMS_THRESHOLD } from './vad.mjs';
 
 export const isContinuousListen = (mode) => mode === 'auto' || mode === 'realtime';
 
+// Bind interruption evidence to one capture, never to the device's next turn.
+const bargeInCaptures = new WeakMap();
+export const markBargeInCapture = (chunks, detail) => { bargeInCaptures.set(chunks, detail); };
+export const getBargeInCapture = (chunks) => bargeInCaptures.get(chunks);
+
 function suppressionReason(device) {
   if (device.voiceBargeIn !== true) return 'device_aec_unavailable';
   if (!isContinuousListen(device.mode)) return 'not_realtime';
@@ -78,15 +83,17 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
   function stop(device) {
     clearWatch(device);
     device.replyPlayback = false;
+    device.dialogPlayback = false;
     device.onFirstPlaybackPacket = null;
     device.playbackStartedAt = null;
   }
 
-  function start(device, musicSignal) {
+  function start(device, musicSignal, dialogPlayback = false) {
     // Preserve confirmed onset windows across the first packet of this run only.
     if (musicSignal && device.playbackWatch?.gapSignal === musicSignal) device.playbackWatch.gapSignal = null;
     else clearWatch(device);
     device.replyPlayback = true;
+    device.dialogPlayback = dialogPlayback;
     device.playbackStartedAt = Date.now();
     // tts:start can precede synthesis by seconds. Re-anchor once, not per sentence.
     device.onFirstPlaybackPacket = () => {
@@ -185,6 +192,7 @@ export function createPlaybackBargeIn({ audioCodec, audioFrontend, asrAudioCaptu
         lastDiagnostics.lastBargeInRms = rms;
         const detail = {
           at: new Date().toISOString(), kind, rms, threshold, echoFloorRms: Math.round(echoFloorRms),
+          ...(kind === 'tts' ? { dialog: device.dialogPlayback } : {}),
           volume, carriedFrames: carried.length, windowCount: speechFrames / windowFrames,
         };
         lastDiagnostics.lastBargeIn = detail;

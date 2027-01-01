@@ -7,7 +7,16 @@ export const DEFAULT_TURN_TRACE_MAX_ENTRIES = 0; // 0 = unlimited append-only re
 const CONTROL_DIRECTIVES = Object.freeze(['[SILENT]', '[NO_REPLY]', '[IGNORE]', '[PASSIVE]']);
 const SILENT_PREFIX_RE = /^\s*\[(?:SILENT|NO_REPLY|IGNORE)\](?:$|[\s.。!！?？,，:：;；\-—–_()（）【】[\]]+([\s\S]*)$)/iu;
 const PASSIVE_PREFIX_RE = /^\s*\[PASSIVE\][\s:：,，。!！-]*([\s\S]*)$/iu;
-const WAKE_OR_DIRECT_CALL_RE = /(?:小智|小志|小治|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|喂小智|你好小智|嘿小智|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+const WAKE_OR_DIRECT_CALL_RE = /(?:小智|小志|小治|栈酱|stack\s*chan|小机器人|机器人|小助手|语音助手|助手|退出旁听|继续聊|可以说话了|正常模式|醒醒|出来吧)/iu;
+// Restrict extra ASR aliases to the address position, not embedded vocabulary.
+export function normalizeWakePrefix(text) {
+  return text.replace(/^((?:你好|嗨|嘿|喂)?[，,\s]*)(?:小[志治致芝]|小知(?!识)|晓智)/u, '$1小智');
+}
+
+export function isBareWakeWord(text) {
+  const compact = normalizeWakePrefix(text.trim()).replace(/[\p{P}\s]/gu, '');
+  return /^(?:(?:你好|嗨|嘿|喂)?(?:小智|栈酱|小?机器人|小助手|语音助手|助手){1,2}|(?:hey|hello)?stackchan)$/iu.test(compact);
+}
 
 function cleanSilentReason(raw) {
   let s = String(raw || '').replace(/[\r\n]+/g, ' ').trim();
@@ -107,7 +116,7 @@ export function parseAgentReplyDirective(rawContent) {
 export function isExplicitWakeOrDirectCall(transcript) {
   const clean = String(transcript || '').trim();
   if (!clean) return false;
-  return WAKE_OR_DIRECT_CALL_RE.test(clean);
+  return WAKE_OR_DIRECT_CALL_RE.test(normalizeWakePrefix(clean));
 }
 
 // Match requests, not mentions (e.g. "播放安静的音乐", "怎么退出旁听模式").
@@ -128,6 +137,7 @@ export function isUserRequestingPassive(transcript) {
  */
 export function createListenModeController({
   activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
+  isBusy = null,
   onActiveExpire = null,
   nowImpl = Date.now,
 } = {}) {
@@ -147,7 +157,7 @@ export function createListenModeController({
       expireTimers.delete(key);
       const st = states.get(key);
       if (!st || st.mode !== 'active') return;
-      if (st.activeUntilMs > nowImpl()) {
+      if (st.activeUntilMs > nowImpl() || isBusy?.(deviceId)) {
         scheduleExpireTimer(key, deviceId);
         return;
       }
@@ -177,8 +187,8 @@ export function createListenModeController({
     if (st.mode === 'passive') {
       return { mode: 'passive', remainingActiveMs: 0, passiveReason: st.passiveReason, quietUntilWake: Boolean(st.quietUntilWake) };
     }
-    if (st.mode === 'active' && st.activeUntilMs > now) {
-      return { mode: 'active', remainingActiveMs: st.activeUntilMs - now, passiveReason: '', quietUntilWake: false };
+    if (st.mode === 'active' && (st.activeUntilMs > now || isBusy?.(deviceId))) {
+      return { mode: 'active', remainingActiveMs: Math.max(0, st.activeUntilMs - now), passiveReason: '', quietUntilWake: false };
     }
     st.mode = 'ambient';
     st.activeUntilMs = 0;

@@ -23,7 +23,7 @@ export function createStreamingSpeaker({
   device, emotion = 'happy', style = '', voice = '', rate = '', speed = null, pitch = '', volume = null,
   signal = null, speechProvider = null, audioCodec = null, downlinkPacing = true, downlinkPrebufferFrames = 5,
   ttsStartAudioDelayMs = downlinkPacing ? DEFAULT_TTS_START_AUDIO_DELAY_MS : 0, leadInSilenceMs = undefined,
-  hardwareCtrl = null, lastDiagnostics = null, preservePrimaryError = false, onTtsError = null,
+  hardwareCtrl = null, lastDiagnostics = null, preservePrimaryError = false, onTtsError = null, agentTrace = null,
   onBeforeFirstSpeech = null, logger = console, maxSentences = DEFAULT_SPOKEN_MAX_SENTENCES, maxChars = DEFAULT_SPOKEN_MAX_CHARS,
 } = {}) {
   let activeEpoch = 0, audioEpoch = null, speakerApi = null, epochRawReceived = 0, epochFullText = '';
@@ -35,7 +35,10 @@ export function createStreamingSpeaker({
   let firstDeltaAt = null, ttsStartAt = null, firstAudioAt = null, firstSubtitleAt = null, ttsFirstMs = null;
   let streamTruncated = false, detailHintQueued = false, holdStumped = false;
   const enqueuedChunkTexts = [];
-
+  const startSentence = (text) => {
+    if (agentTrace) agentTrace.spoken += text;
+    device.conn.sendJson(buildTtsState('sentence_start', text));
+  };
   const queue = [];
   const internalAbort = new AbortController(), settleAbort = new AbortController();
   internalAbort.signal.addEventListener('abort', () => { if (!settleAbort.signal.aborted) settleAbort.abort(internalAbort.signal.reason); }, { once: true });
@@ -106,7 +109,7 @@ export function createStreamingSpeaker({
           ensureTtsStarted();
           if (isStaleEpoch()) return false;
           bidiSubtitle = bidiSentences[bidiSentences.length - 1] || '';
-          if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_start', bidiSubtitle));
+          if (bidiSubtitle) startSentence(bidiSubtitle);
           await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, settleAbort.signal);
           return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
         },
@@ -293,7 +296,7 @@ export function createStreamingSpeaker({
                     if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') return false;
                     ensureTtsStarted();
                     if (isStaleEpoch()) return false;
-                    device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+                    startSentence(item.sentence);
                     sentenceStarted = true;
                     await waitForTtsStartSettle(ttsStartAt, ttsStartAudioDelayMs, streamCtrl.signal);
                     return !(suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open');
@@ -324,7 +327,7 @@ export function createStreamingSpeaker({
                   if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
                   ensureTtsStarted();
                   if (isStaleEpoch()) break;
-                  device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+                  startSentence(item.sentence);
                   sentenceStarted = true;
                 }
                 recordTtsFailure(streamErr);
@@ -350,7 +353,7 @@ export function createStreamingSpeaker({
             if (suppressMidTurnStreaming || effectiveSignal.aborted || isStaleEpoch() || device?.conn?.readyState !== 'open') break;
             ensureTtsStarted();
             if (isStaleEpoch()) break;
-            device.conn.sendJson(buildTtsState('sentence_start', item.sentence));
+            startSentence(item.sentence);
             if (prepared.error) {
               recordTtsFailure(prepared.error);
             } else if (prepared.audio?.length > 0) {
@@ -444,7 +447,7 @@ export function createStreamingSpeaker({
       if (startedTts && !suppressMidTurnStreaming && !effectiveSignal.aborted && !isStaleEpoch() && device?.conn?.readyState === 'open') {
         if (bidiSubtitle) device.conn.sendJson(buildTtsState('sentence_end', bidiSubtitle));
         bidiSubtitle = clean;
-        device.conn.sendJson(buildTtsState('sentence_start', clean));
+        startSentence(clean);
       }
       return 1;
     }
@@ -568,6 +571,7 @@ export function createStreamingSpeaker({
     }
     epochRawReceived += delta.length;
     epochFullText += delta;
+    if (agentTrace) agentTrace.reply = epochFullText;
     pendingRaw += delta;
     if (!startedTts && countAllocatedSentences() === 0 && isPotentialControlPrefix(stripStumpedMarkers(epochFullText))) return;
     const { readyRaw, remainder } = splitCompletedStreamingSentences(pendingRaw, { earlySplit: countAllocatedSentences() === 0 });
@@ -699,7 +703,7 @@ export function createStreamingSpeaker({
 export async function runStreamingTurnReply({
   hubClient, sessionId, turnId, device, signal, stage, sessionRouter, speakToDevice,
   speechProvider, audioCodec, volume, rate = '', speed = null, pitch = '',
-  downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics,
+  downlinkPacing, downlinkPrebufferFrames, hardwareCtrl, lastDiagnostics, agentTrace = null,
   telemetry = null, onBeforeFirstSpeech = null, onToolEvent = null, onBackgroundTimeout = null, logger, agentDispatchAt = Date.now(),
 }) {
   let beforeFirstSpeechCalled = false;
@@ -713,7 +717,7 @@ export async function runStreamingTurnReply({
   const streamingSpeaker = createStreamingSpeaker({
     device, emotion: 'happy', rate, speed, pitch, volume, signal,
     speechProvider, audioCodec, downlinkPacing, downlinkPrebufferFrames,
-    hardwareCtrl, lastDiagnostics,
+    hardwareCtrl, lastDiagnostics, agentTrace,
     onTtsError: () => { if (telemetry) telemetry.ttsErrors += 1; },
     onBeforeFirstSpeech: ensureBeforeFirstSpeech,
     logger,
@@ -731,13 +735,11 @@ export async function runStreamingTurnReply({
   }
   const replyReadyAt = Date.now();
   const baseAgentMetrics = buildAgentTimingMetrics(reply?.message, { firstRawDeltaAt, agentDispatchAt, replyReadyAt, observedToolCount });
+  if (agentTrace) agentTrace.toolCalls = baseAgentMetrics.toolCalls ?? 0;
+  const noSpeechMetrics = { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null };
   if (signal?.aborted || reply.status === 'aborted') {
     await streamingSpeaker.abort();
-    return {
-      reply,
-      completed: false,
-      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
-    };
+    return { reply, completed: false, metrics: noSpeechMetrics };
   }
   if (reply.status !== 'completed' || !reply.content) {
     await streamingSpeaker.abort();
@@ -760,7 +762,7 @@ export async function runStreamingTurnReply({
       reply,
       completed: false,
       ...(handedOff ? { backgrounded: true } : {}),
-      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
+      metrics: noSpeechMetrics,
     };
   }
   const { text, stumped } = analyzeStumpedReply(reply.content);
@@ -769,17 +771,18 @@ export async function runStreamingTurnReply({
     await streamingSpeaker.abort();
     return {
       reply, completed: true, silent: true, enterPassive: directive.enterPassive, silentReason: directive.silentReason || '', spokenText: '',
-      metrics: { ...baseAgentMetrics, streamed: false, spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: null, firstAudioAt: null },
+      metrics: noSpeechMetrics,
     };
   }
   const effectiveReplyText = directive.spokenText || (stumped ? STUMPED_LINE : text);
+  if (agentTrace) agentTrace.reply = text || effectiveReplyText;
   const voice = { ...(rate ? { rate } : {}), ...(speed != null ? { speed } : {}), ...(pitch != null && pitch !== '' ? { pitch } : {}) };
   stage.updateSubtitle({ author: 'StackChan', text: effectiveReplyText, emotion: stumped ? stumpedEmotion(device) : 'happy', session: sessionRouter.getActiveSession() });
   const speakResult = await streamingSpeaker.finish(reply.content, {
     stumped,
     fallbackSpeak: () => stumped
       ? speakStumpedReply(device, effectiveReplyText, { signal, hardwareCtrl, speakToDevice, logger, ...voice })
-      : speakToDevice(device, effectiveReplyText, { emotion: 'happy', ...voice, signal }),
+      : speakToDevice(device, effectiveReplyText, { emotion: 'happy', ...voice, signal, agentTrace }),
   });
   return {
     reply: { ...reply, content: text || effectiveReplyText }, completed: true, silent: false, enterPassive: directive.enterPassive, spokenText: effectiveReplyText,

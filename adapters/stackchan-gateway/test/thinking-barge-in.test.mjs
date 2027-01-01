@@ -6,7 +6,7 @@ import { createListenModeController, createTurnTraceStore } from '../src/turnTra
 import { createThinkingCueController } from '../src/thinkingCue.mjs';
 import { createHubClient } from '../src/hubClient.mjs';
 
-function fixture(t, { count = 0, delayedDispatch = false } = {}) {
+function fixture(t, { count = 0, delayedDispatch = false, voicePromptHint = true } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 100_000 });
   const device = {
     id: 'waiting', mode: 'auto', listening: true, audioFormat: 'pcm', audioFrameDurationMs: 60,
@@ -42,7 +42,7 @@ function fixture(t, { count = 0, delayedDispatch = false } = {}) {
     audioFrontend: { createVadSession: () => null, preprocessChunkPcm16: (pcm) => pcm },
   });
   const handler = createGatewayAsrTurnHandler({
-    ...uplink, hubClient, sessionRouter, stage, hardwareCtrl, lastDiagnostics, turnTrace, listenMode,
+    ...uplink, hubClient, sessionRouter, stage, hardwareCtrl, lastDiagnostics, turnTrace, listenMode, voicePromptHint,
     telemetry: { turns: 0 }, logger: {}, werewolf: { isActive: () => false },
     getDevicePipelineMode: () => 'agent', getAsrProvider: () => 'volcengine',
     resolveTargetSession: async () => ({ ok: true, sessionId: 's1' }),
@@ -57,7 +57,7 @@ function fixture(t, { count = 0, delayedDispatch = false } = {}) {
   });
   return {
     device, stops, prompts, subtitles, bubbles, pushed, turnTrace, listenMode, dispatch,
-    say: (text) => handler(device, { vadReason: 'silence', text }),
+    say: (text, vadReason = 'silence') => handler(device, { vadReason, text }),
     tool: (event) => tool(event),
     async speakAgain() {
       for (let i = 0; i < 3; i++) uplink.pushUplinkAudio(device, Buffer.alloc(1920, 5));
@@ -98,11 +98,75 @@ for (const [scenario, elapsed, count] of [
     assert.equal(f.device.continuationCount, merge ? 1 : 0);
     assert.equal(Boolean(f.device.continuationPrefix), merge);
     const updates = f.subtitles.length;
-    t.mock.timers.tick(10_000);
+    t.mock.timers.tick(merge ? 6000 : 10_000);
     assert.equal(f.subtitles.length, updates);
     await f.say('再查一下新问题');
     assert.equal(f.prompts[1].includes('旧问题'), merge);
     assert.match(f.prompts[1], /新问题/);
+  });
+}
+
+test('neural wait watch rejects RMS 150 even with a positive classifier', async (t) => {
+  const device = { mode: 'auto', audioFormat: 'pcm', conn: { readyState: 'open' } };
+  const diagnostics = {};
+  const uplink = createUplinkListenController({
+    lastDiagnostics: diagnostics,
+    audioFrontend: {
+      createVadSession: () => ({ acceptPcm16: () => ({ isSpeech: true }) }),
+      preprocessChunkPcm16: (pcm) => pcm,
+    },
+  });
+  const watch = uplink.startContinuationWatch(device);
+  t.after(() => uplink.stopContinuationWatch(device));
+  for (let i = 0; i < 3; i++) uplink.pushUplinkAudio(device, Buffer.alloc(1920, Buffer.from([150, 0])));
+  await new Promise(setImmediate);
+  assert.equal(diagnostics.lastContinuationRmsThreshold, 180);
+  assert.equal(diagnostics.lastContinuationReason, 'below_rms');
+  assert.equal(watch.active, true);
+});
+
+for (const [scenario, suffix, elapsed, expected] of [
+  ['empty', '', 12_000, 'PREFIX'], ['noise', '...', 21_000, 'PREFIX'],
+  ['inactivity', '', 29_000, 'PREFIX'], ['failed probe', '', 10_000, null],
+  ['bare wake', 'StackChan!', 10_000, 'PREFIX'], ['bare ASR alias', '小芝。', 500, 'PREFIX'],
+  ['wake with request', 'StackChan, NEW_QUERY', 500, 'StackChan, NEW_QUERY'],
+  ['overdue', 'NEW_QUERY', 6001, 'NEW_QUERY'], ['within deadline', 'SUFFIX', 6000, 'PREFIX SUFFIX'],
+]) {
+  test(`continuation capture resolves exactly once: ${scenario}`, async (t) => {
+    const f = fixture(t, { voicePromptHint: false });
+    const first = f.say('PREFIX');
+    await new Promise(setImmediate);
+    await f.speakAgain();
+    await first;
+    assert.deepEqual(f.stops, [['s1', 't1', 'continuation_merge']]);
+    assert.equal(f.device.continuationPrefixDispatched, true);
+    t.mock.timers.tick(elapsed);
+    let probes = 0;
+    f.device.conn.probeAlive = async () => { probes++; return scenario !== 'failed probe'; };
+    f.device.asrSession.finish = async () => suffix ? { ok: true, text: suffix } : { ok: false, reason: 'no_final_phrase' };
+    const inactivity = scenario === 'inactivity' || scenario === 'failed probe';
+    await f.say('', inactivity ? 'inactivity' : 'silence');
+    assert.equal(probes, Number(inactivity));
+    assert.deepEqual(f.prompts, expected ? ['PREFIX', expected] : ['PREFIX']);
+    assert.equal(f.device.continuationPrefix, '');
+    assert.equal(f.device.continuationPrefixDispatched, false);
+  });
+}
+
+for (const [scenario, text, merge] of [
+  ['complete long request', 'REQUEST_SEGMENT_'.repeat(3) + 'COMPLETE?', false],
+  ['explicit handoff', 'REQUEST_SEGMENT_'.repeat(2) + String.fromCodePoint(0x8bf7, 0x4f60, 0x5206, 0x6790, 0x4e00, 0x4e0b), false],
+  ['incomplete long request', 'REQUEST_SEGMENT_'.repeat(3) + '，', true],
+]) {
+  test(`wait watch respects VAD completeness: ${scenario}`, async (t) => {
+    const f = fixture(t);
+    const first = f.say(text);
+    await new Promise(setImmediate);
+    await f.speakAgain();
+    await first;
+    assert.deepEqual(f.stops, [['s1', 't1', merge ? 'continuation_merge' : 'thinking_barge_in']]);
+    assert.equal(f.device.continuationPrefix, merge ? text : '');
+    assert.equal(f.pushed.length, 3);
   });
 }
 

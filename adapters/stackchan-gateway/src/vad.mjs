@@ -87,6 +87,13 @@ function isIncomplete(core) {
     || NEW_CLAUSE_RE.test(core);
 }
 
+// A completed request can still be interrupted, but must not seed another merge.
+export function isCompleteLongRequest(text) {
+  const core = String(text || '').replace(/\s+/g, '').replace(/。+$/, '');
+  return LONG_HANDOFF_RE.test(core)
+    || (core.length >= 35 && (EXPLICIT_QUESTION_END_RE.test(core) || !isIncomplete(core)));
+}
+
 // Normalize once, before storing a prefix: cumulative partials must still start
 // with the exact saved prefix when the user continues more than once.
 export function prepareContinuationPrefix(text) {

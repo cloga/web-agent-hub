@@ -1,4 +1,6 @@
 import { createAsrAudioMeter } from './asrAudioMetrics.mjs';
+import { getBargeInCapture } from './playbackBargeIn.mjs';
+export { markBargeInCapture } from './playbackBargeIn.mjs';
 import { updateLastDenoiseDiagnostics } from './asrTelemetry.mjs';
 import { prepareUplinkPcm16, prepareUplinkWav } from './audioCodec.mjs';
 import { MAX_DIARIZATION_SEGMENTS, MAX_VOICEPRINT_AUDIO_MS, SHORT_VOICEPRINT_TURN_MS } from './voiceprintDiarization.mjs';
@@ -138,19 +140,13 @@ export function hasEnrolledSpeakerProfiles(speakerProfiles) {
   return true;
 }
 
-// A late abort trace and a fresh manual listen must never inherit the interruption.
-const bargeInCaptures = new WeakMap();
-export function markBargeInCapture(chunks, detail) {
-  bargeInCaptures.set(chunks, detail);
-}
-
 export function createAsrDecisionTrace({
   capture, rawChunks, device, turnStartedAt, vadMethod, vadReason, peakRmsDb, playbackSuppressedFrames, priorAudioMs,
   speakerProfiles, listenMode, entryListenState = '', turnTrace, doaTelemetry, speakerGaze, hardwareCtrl, telemetry, logger,
   audioDiagSampler = null, prepareDiagPcm = null,
 }) {
   const deviceMode = device.mode, voiceBargeIn = device.voiceBargeIn === true;
-  const bargeIn = bargeInCaptures.get(rawChunks);
+  const bargeIn = getBargeInCapture(rawChunks);
   let reported = false;
   return ({ transcript, asrFinal, summary, sttMs, speakerMatch, savedPrefix, turnId, sessionId, decision, decisionReason = '', agent, abortReason }) => {
     if (reported) return;

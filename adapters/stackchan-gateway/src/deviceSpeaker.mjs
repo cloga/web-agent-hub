@@ -484,11 +484,8 @@ export async function speakToDevice(
     preserveEmotion = false,
     skipFeedbackState = false,
     physicalFeedback = false,
-    hardwareCtrl = null,
-    gazeCtrl = null,
-    lastDiagnostics = null,
-    preservePrimaryError = false,
-    logger = console,
+    hardwareCtrl = null, gazeCtrl = null, agentTrace = null,
+    lastDiagnostics = null, preservePrimaryError = false, logger = console,
   } = {},
 ) {
   if (signal?.aborted || device?.conn?.readyState !== 'open') return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
@@ -500,7 +497,10 @@ export async function speakToDevice(
   const items = hasPreAudio ? [cleanText] : (coalesced.length > 0 ? coalesced : [cleanText].filter(Boolean));
   if (items.length === 0 && !hasPreAudio) return { spokenSentences: 0, sentPackets: 0, ttsFirstMs: null, ttsTotalMs: 0, firstAudioAt: null, ttsErrors: 0 };
   const markPerformancePlayback = physicalFeedback ? null : prepareQueuedPhotoPosePlayback(device, signal);
-  const sendTts = (state, text) => !physicalFeedback && device.conn.sendJson(buildTtsState(state, text));
+  const sendTts = (state, text) => {
+    if (agentTrace && state === 'sentence_start') agentTrace.spoken += text;
+    return !physicalFeedback && device.conn.sendJson(buildTtsState(state, text));
+  };
   const prefix = String(subtitlePrefix || '');
   const formatSubtitle = (chunk) => {
     const body = String(chunk || '').trim();
