@@ -180,7 +180,11 @@ async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { n
     if (!canMemberAccessSession(member, session, sessionNode, effectiveNodeMap)) continue;
     const dispatchPerm = canMemberDispatchHost(member, session.hostId, session, effectiveNodeMap);
     if (!dispatchPerm || !dispatchPerm.allowed) continue;
-    return { member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant, desiredConfig: confirmedOwnerSettings(record) };
+    return {
+      member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant, desiredConfig: confirmedOwnerSettings(record),
+      ...(record.desiredConfig?.ownerProfileId ? { ownerVoiceprintBound: true } : {}),
+      ...(record.desiredConfig?.computeBinding?.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}),
+    };
   }
   return null;
 }

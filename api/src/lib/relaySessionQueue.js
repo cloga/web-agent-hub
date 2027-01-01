@@ -15,6 +15,7 @@ const { canMemberDispatchHost } = require('./auth');
 const { resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
 const { sanitizeRelayInlineAttachments } = require('./cloudAgentSanitizers');
 const { sanitizeExternalSessionId, sanitizeTurnOptions } = require('./storeShared');
+const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
 
 function sanitizeRelayReplyTo(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -143,7 +144,7 @@ async function handleRelayOnlyQueueCommand({
     turnId = `t_${generatedItemId}`;
     const resolvedModel = resolveSessionModelPreference({ session, host: hostRecord, bodyModel: payload.model });
     const model = typeof resolvedModel.effectiveModel === 'string' ? resolvedModel.effectiveModel.trim().slice(0, 120) : '';
-    const turnOptions = sanitizeTurnOptions(payload);
+    const turnOptions = sanitizeTurnOptions(payload, { dispatch: true });
     const externalSessionId = sanitizeExternalSessionId(payload.externalSessionId || session.dshSessionId || '');
     const rawExecMode = String(payload.executionMode || '').trim().toLowerCase();
     const executionMode = Object.values(EXECUTION_MODES).includes(rawExecMode)
@@ -178,6 +179,7 @@ async function handleRelayOnlyQueueCommand({
       ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...routeAdmittedTurn({ body: payload, session, member, host: hostRecord }),
       ...(contextTier ? { contextTier } : {}),
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       ...(replyTo ? { replyTo } : {}),

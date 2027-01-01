@@ -281,14 +281,21 @@ export function createHubClient({
     };
   }
 
-  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false, voiceprintAttestation } = {}) {
+  async function sendTurn(sessionId, { prompt, attachments = [], model = '', reasoningEffort = '', contextTier = '', executionMode = '', disableSkills = false, voiceprintAttestation, rawUserUtterance, adaptiveEscalation } = {}) {
     const safeId = assertSafeSessionId(sessionId);
     const payload = { prompt: String(prompt || '') };
     if (Array.isArray(attachments) && attachments.length > 0) {
       payload.attachments = attachments;
     }
-    if (model) payload.model = model;
-    if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+    if (typeof rawUserUtterance === 'string') payload.rawUserUtterance = rawUserUtterance;
+    if (adaptiveEscalation?.voice) {
+      // Local cue predictions must not become explicit model/effort overrides.
+      payload.adaptiveEscalation = adaptiveEscalation;
+      if (adaptiveEscalation.locked) payload.reasoningEffort = adaptiveEscalation.baseEffort;
+    } else {
+      if (model) payload.model = model;
+      if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+    }
     if (contextTier) payload.contextTier = contextTier;
     if (executionMode) payload.executionMode = executionMode;
     if (disableSkills === true) payload.disableSkills = true;

@@ -9,6 +9,7 @@ const {
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { sanitizeVoiceprintAttestation } = require('../lib/voiceprintAttestation');
+const { prepareAdaptiveTurn, routeAdmittedTurn } = require('../lib/adaptiveModelEscalation');
 const { voiceResponseForViewer } = require('../lib/sessionVoicePrivacy');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
@@ -94,7 +95,8 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
     };
   }
   const contextTier = resolvedContextTier.contextTier;
-  const turnOptions = sanitizeTurnOptions(body);
+  const turnOptions = sanitizeTurnOptions(body, { dispatch: true });
+  const routing = routeAdmittedTurn({ body, member, session, host: targetHostRecord });
   const externalSessionId = sanitizeExternalSessionId(body.externalSessionId || session.dshSessionId || '');
   const deliveryMode = String(body.deliveryMode || '').trim().toLowerCase() === 'steer' ? 'steer' : 'normal';
   const rawExecMode = String(body.executionMode || '').trim().toLowerCase();
@@ -118,6 +120,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...(contextTier ? { contextTier } : {}),
       ...turnOptions,
+      ...routing,
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       relayOnly: true,
       sessionGroup: sGroup,
@@ -160,6 +163,7 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
       turnId,
       relayOnly: true,
       realtimeDispatched: true,
+      ...(routing.escalationMeta ? { escalationMeta: routing.escalationMeta } : {}),
       message: {
         messageId,
         ...(clientMessageId ? { clientMessageId, optimisticId: clientMessageId } : {}),
@@ -218,7 +222,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
   const voiceprintAttestation = sanitizeVoiceprintAttestation(body.voiceprintAttestation, deviceAuth);
-  delete body.voiceprintAttestation;
+  body = prepareAdaptiveTurn(body, deviceAuth, voiceprintAttestation);
   if (deviceAuth) {
     body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
   }

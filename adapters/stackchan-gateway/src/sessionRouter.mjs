@@ -80,6 +80,8 @@ export function createSessionRouter({ defaultSessionId = '', aliases = {}, state
       toolPolicy,
       speedPreset,
       ...(deepModel ? { deepModel } : {}),
+      ...(typeof raw.maxModel === 'string' && raw.maxModel.trim() ? { maxModel: raw.maxModel.trim().slice(0, 120) } : {}),
+      ...(raw.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}),
     };
   }
 

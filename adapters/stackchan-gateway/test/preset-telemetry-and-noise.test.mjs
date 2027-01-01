@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { createStackChanGateway } from '../src/gateway.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
 import { createE2eTelemetryStore, recordGatewayE2eTurn } from '../src/e2eTelemetry.mjs';
 import {
   isLikelyBackgroundNoiseTranscript,
@@ -16,6 +17,53 @@ import {
 } from '../src/speedPresets.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { parseBenchArgs, runBenchmark } from '../scripts/bench-speed-presets.mjs';
+
+test('voice previews respect brief/locked/ambient turns and mark max without changing the baseline', () => {
+  const binding = { speedPreset: 'fast', model: 'gemini-4-carbon', reasoningEffort: 'none' };
+  const preview = (transcript, opts) => resolveTurnExecutionOptions({ computeBinding: binding, transcript, ...opts });
+  assert.equal(preview('设计分布式系统架构').adaptiveEscalation.automatic, true);
+  const max = preview('全力思考', { maxModel: 'custom/max' });
+  assert.equal(max.reasoningEffort, 'max');
+  assert.equal(max.model, 'custom/max');
+  assert.equal(max.adaptiveEscalation.baseModel, binding.model);
+  assert.equal(max.adaptiveEscalation.baseEffort, 'none');
+  assert.equal(preview('简单说，认真想想').deepEscalated, false);
+  assert.equal(preview('max reasoning', { unsafeAudio: true }).deepEscalated, false);
+  assert.equal(preview('max reasoning', { env: { STACKCHAN_ADAPTIVE_MODEL_ESCALATION: 'off' } }).deepEscalated, false);
+  assert.equal(preview('认真想想', { computeBinding: { ...binding, reasoningEffort: 'low' } }).reasoningEffort, 'low');
+});
+
+test('Hub receives ASR separately from preview; only redacted confirmed routing reaches JSONL', async (t) => {
+  const transcript = '最强模式';
+  let wire;
+  const client = createHubClient({ hubUrl: 'https://example.invalid', hostToken: 'test', deviceId: 'unit',
+    fetchImpl: async (_, opts) => {
+      wire = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ turnId: 't_unit' }));
+    } });
+  const opts = resolveTurnExecutionOptions({ computeBinding: { speedPreset: 'fast', model: 'gemini-4-carbon' }, transcript });
+  await client.sendTurn('s_unit', { ...opts, rawUserUtterance: transcript, prompt: 'wrapper', voiceprintAttestation: { multiSpeaker: false } });
+  assert.equal(wire.rawUserUtterance, transcript);
+  assert.equal(wire.voiceprintAttestation.multiSpeaker, false);
+  assert.equal(wire.model, undefined);
+  assert.equal(wire.reasoningEffort, undefined);
+  assert.equal(wire.adaptiveEscalation.baseModel, 'gemini-4-carbon');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-route-'));
+  const logFile = path.join(dir, 'turns.jsonl');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createE2eTelemetryStore({ logFile });
+  for (const [mode, ttfaMs] of [['base', 100], ['automatic', 300], ['manual_upgrade', 400]]) {
+    store.record({ ok: true, ttfaMs, escalationMeta: { mode, triggered: mode !== 'base', rawUserUtterance: transcript,
+      fromModel: transcript, toModel: 'gpt-6.2-sol', costTier: 'elevated', classifierMs: 0.03 } });
+  }
+  assert.doesNotMatch(fs.readFileSync(logFile, 'utf8'), /最强模式|rawUserUtterance/);
+  const summary = store.getSummary().escalation;
+  assert.equal(summary.automatic, 1);
+  assert.equal(summary.manual, 1);
+  assert.equal(summary.hitRate, 2 / 3);
+  assert.equal(summary.baseTtfaMs.p50, 100);
+  assert.equal(summary.escalatedTtfaMs.p50, 300);
+});
 
 test('fast billing intents allow tools without leaving readonly mode', () => {
   const fast = (transcript) => resolveTurnExecutionOptions({ computeBinding: { speedPreset: 'fast' }, transcript });

@@ -17,7 +17,7 @@ import {
 import { encodeWsFrame } from '../src/wsServer.mjs';
 
 const SPEED_PRESET_IDS = Object.freeze(['fast', 'balanced', 'deep']);
-const DEFAULT_PROMPT = '请用一句话简洁回答：现在适合喝水吗？';
+const DEFAULT_PROMPT = '现在适合喝水吗？';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

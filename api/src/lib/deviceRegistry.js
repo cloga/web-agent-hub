@@ -109,11 +109,11 @@ function sanitizeComputeBinding(raw) {
   const hostId = sanitizeSafeId(raw.hostId), sessionId = sanitizeSafeId(raw.sessionId), model = cleanText(raw.model, 120);
   const reasoningEffort = pick(raw.reasoningEffort, ALLOWED_REASONING_EFFORTS);
   const contextTier = pick(raw.contextTier, ALLOWED_CONTEXT_TIERS);
-  const rawPolicy = cleanText(raw.toolPolicy, 32).toLowerCase();
-  const toolPolicy = (rawPolicy === 'safe_readonly' || rawPolicy === 'full_with_approval') ? 'safe_readonly' : '';
+  const toolPolicy = pick(raw.toolPolicy, ['safe_readonly', 'full_with_approval']) ? 'safe_readonly' : '';
   const speedPreset = pick(raw.speedPreset, ALLOWED_SPEED_PRESETS);
   if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy && !speedPreset) return null;
-  return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}), ...(speedPreset ? { speedPreset } : {}) };
+  return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}), ...(speedPreset ? { speedPreset } : {}),
+    ...(raw.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}) };
 }
 
 function sanitizeWerewolf(raw) {

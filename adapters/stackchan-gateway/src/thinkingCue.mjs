@@ -441,6 +441,7 @@ export function createThinkingCueController({
     return {
       cancel,
       triggerToolCue,
+      setDeepThinking(active) { isDeepOrTool = active; },
       async waitForIdle() {
         if (!playingPromise) return;
         try {

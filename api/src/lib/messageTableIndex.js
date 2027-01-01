@@ -30,6 +30,7 @@ function queuedMessageCreatedAt(createdAt, precedingCreatedAt) {
 
 function queuedMessageFields(message) {
   return {
+    ...(message.role === 'user' && message.escalationMeta ? { escalationMeta: message.escalationMeta } : {}),
     ...(message.enqueuedAt ? { enqueuedAt: message.enqueuedAt } : {}),
     ...(message.hidden === true && message.callbackMeta ? { callbackMeta: message.callbackMeta } : {}),
   };

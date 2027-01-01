@@ -661,7 +661,8 @@ export function createGatewayAsrTurnHandler({
       hardwareCtrl.setFeedbackState(device, 'thinking');
       const keyframes = attempt ? [] : visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-      const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript, deepModel });
+      const unsafeAudio = Boolean(attempt || pendingSpeaker.multiSpeaker || sttResult?.backgroundNoise || (isContinuousListen(device.mode) && entryListenState !== 'active'));
+      const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript: userTranscript, deepModel, unsafeAudio });
       const agentDispatchAt = Date.now();
       if (canWatch && !turnWatch?.active) armWatch(false);
       thinkingProgress = createThinkingProgressTracker({
@@ -682,13 +683,12 @@ export function createGatewayAsrTurnHandler({
       const hwPromptHint = homework?.isActive?.() ? (homework.getPromptHint?.() || '') : '';
       if (homework?.isActive?.()) homework.recordQuestion?.(transcript);
       const combinedPresetHint = [turnExec.promptHint, hwPromptHint, getRiddlePromptHint(device.id)].filter(Boolean).join('\n');
-      const prevPromptTurns = sessionPromptTurns.get(resolved.sessionId) || 0;
-      const useCompactPrompt = prevPromptTurns > 0 && (prevPromptTurns % FULL_VOICE_PROMPT_EVERY_N_TURNS) !== 0;
-      const effectiveBindingForTelemetry = turnExec.model ? { ...(cb || {}), model: turnExec.model } : cb;
+      const useCompactPrompt = (sessionPromptTurns.get(resolved.sessionId) || 0) % FULL_VOICE_PROMPT_EVERY_N_TURNS !== 0;
       const dispatched = await dispatchTurnWithPhaseFollow({
         sessionId: resolved.sessionId, followPhase: !attempt,
         keyframes,
         turnOpts: {
+          rawUserUtterance: userTranscript, adaptiveEscalation: turnExec.adaptiveEscalation,
           voiceprintAttestation: buildVoiceprintAttestation(speakerMatch, { hasEarlierAudio, speakerCount: sttResult?.speakerCount }),
           prompt: buildVoiceTurnPrompt(transcript, {
             enabled: voicePromptHint, speakerCount: sttResult?.speakerCount || 0, formattedText: sttResult?.formattedText || '',
@@ -705,6 +705,7 @@ export function createGatewayAsrTurnHandler({
         hubClient, sessionRouter, device, signal: abortController.signal,
       });
       if (!dispatched) return;
+      if (dispatched.escalationMeta) cueHandle?.setDeepThinking?.(dispatched.escalationMeta.triggered || turnExec.toolEscaped);
       currentTurnSessionId = dispatched.sessionId || currentTurnSessionId;
       currentTurnId = dispatched.turnId || '';
       if (abortController.signal.aborted) {
@@ -754,8 +755,8 @@ export function createGatewayAsrTurnHandler({
       logTrace(completed ? 'replied' : turnMetrics?.backgrounded ? 'backgrounded' : 'agent_incomplete', completed ? replyReason : (reply?.status || 'incomplete'), { dispatched: true, reply: reply?.content || '', spoken: spokenText || reply?.content || '', toolCalls: turnMetrics?.toolCalls ?? 0 });
       recordAgentTurnTelemetry(telemetry, recordGatewayE2eTurn, e2eTelemetry, {
         turnStartedAt, sttMs, wavLen, transcript, sttResult, asrTurnSummary, lastDiagnostics,
-        computeBinding: effectiveBindingForTelemetry, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '',
-        executionMode: turnExec.executionMode, reasoningEffort: turnExec.reasoningEffort,
+        computeBinding: cb, speedPreset: turnExec.effectivePreset || cb?.speedPreset || '', escalationMeta: dispatched.escalationMeta,
+        executionMode: turnExec.executionMode, reasoningEffort: dispatched.escalationMeta?.toEffort || turnExec.reasoningEffort,
         speechProvider, reply, completed, turnMetrics, logger,
       });
       if (!completed) return;

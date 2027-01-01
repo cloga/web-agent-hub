@@ -139,6 +139,9 @@ function createCommandPayloadSanitizer({
     if (action === 'bind_session' && !out.sessionId) return { ok: false, error: 'bind_session requires sessionId.' };
     if (action === 'bind_compute') {
       if (!out.hostId && !out.sessionId) return { ok: false, error: 'bind_compute requires hostId or sessionId.' };
+      if (out.adaptiveModelEscalation !== undefined && !['off', 'auto'].includes(out.adaptiveModelEscalation)) {
+        return { ok: false, error: 'adaptiveModelEscalation must be auto or off.' };
+      }
       if (out.reasoningEffort !== undefined) {
         const effort = String(out.reasoningEffort).toLowerCase();
         if (!ALLOWED_REASONING_EFFORTS.includes(effort)) {

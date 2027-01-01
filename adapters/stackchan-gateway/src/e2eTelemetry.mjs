@@ -20,6 +20,30 @@ function cleanStr(value, maxLen = 80) {
   return s ? s.slice(0, maxLen) : '';
 }
 
+function safeEscalation(raw) {
+  if (!['automatic', 'manual_upgrade', 'manual_downgrade', 'disabled', 'ineligible', 'base'].includes(raw?.mode)) return null;
+  const model = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9._:/+-]{0,119}$/i.test(id) ? id : '';
+  const effort = (e) => ['none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(e) ? e : '';
+  return {
+    triggered: raw.triggered === true, mode: raw.mode, fromModel: model(raw.fromModel), toModel: model(raw.toModel),
+    fromEffort: effort(raw.fromEffort), toEffort: effort(raw.toEffort),
+    classifierMs: Number.isFinite(raw.classifierMs) ? Math.max(0, raw.classifierMs) : null,
+    costTier: ['elevated', 'max'].includes(raw.costTier) ? raw.costTier : 'base',
+  };
+}
+
+function summarizeEscalations(entries) {
+  const known = entries.filter((row) => row.escalationMeta);
+  const hits = known.filter((row) => row.escalationMeta.triggered);
+  return {
+    total: known.length, triggered: hits.length, hitRate: known.length ? hits.length / known.length : 0,
+    automatic: hits.filter((row) => row.escalationMeta.mode === 'automatic').length,
+    manual: hits.filter((row) => row.escalationMeta.mode === 'manual_upgrade').length,
+    baseTtfaMs: summarizeLatencySeries(known.filter((row) => !row.escalationMeta.triggered).map((row) => row.ttfaMs)),
+    escalatedTtfaMs: summarizeLatencySeries(hits.map((row) => row.ttfaMs)),
+  };
+}
+
 function computePercentile(sorted, p) {
   if (!sorted.length) return null;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
@@ -43,6 +67,7 @@ export function summarizeLatencySeries(values) {
  * Normalize a single voice-turn end-to-end telemetry record (timings & metadata only; no raw speech/reply PII).
  */
 export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
+  const escalationMeta = safeEscalation(raw.escalationMeta);
   const audioBytes = toFiniteNonNeg(raw.audioBytes) ?? 0;
   const estimatedAudioMs = audioBytes > 0 ? Math.round((audioBytes / 32000) * 1000) : null;
   return {
@@ -65,6 +90,7 @@ export function normalizeE2eTurnRecord(raw = {}, nowImpl = Date.now) {
     audioDurationMs: toFiniteNonNeg(raw.audioDurationMs) ?? estimatedAudioMs,
     transcriptChars: toFiniteNonNeg(raw.transcriptChars) ?? 0,
     model: cleanStr(raw.model, 80),
+    ...(escalationMeta ? { escalationMeta } : {}),
     speedPreset: cleanStr(raw.speedPreset, 32),
     reasoningEffort: cleanStr(raw.reasoningEffort, 32),
     executionMode: cleanStr(raw.executionMode, 32),
@@ -377,6 +403,7 @@ export function createE2eTelemetryStore({
 
     return {
       total: entries.length,
+      escalation: summarizeEscalations(entries),
       ok: okCount,
       failed: failedCount,
       streamedCount,
@@ -429,6 +456,7 @@ export function recordGatewayE2eTurn(store, {
   speedPreset = '',
   executionMode = '',
   reasoningEffort = '',
+  escalationMeta = null,
   speechProvider = null,
   reply = null,
   completed = false,
@@ -455,6 +483,7 @@ export function recordGatewayE2eTurn(store, {
     || rm?.configuredModel
     || msg?.turnTelemetry?.effectiveModel
     || msg?.model
+    || safeEscalation(escalationMeta)?.toModel
     || computeBinding?.model
     || '',
     80,
@@ -482,6 +511,7 @@ export function recordGatewayE2eTurn(store, {
     sttMs,
     audioBytes,
     transcriptChars: String(transcript || '').length,
+    escalationMeta,
     model,
     speedPreset: resolveTelemetryPresetKey(speedPreset || computeBinding),
     reasoningEffort: reasoningEffort || computeBinding?.reasoningEffort || '',
