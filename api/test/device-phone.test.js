@@ -128,7 +128,7 @@ test('rover RPC gates motion by owner, rejects excessive readonly motion and pre
   assert.equal((await command('voice', 'stop', {})).status, 202);
   assert.deepEqual((await beat(65)).commands.map(c => c.action), ['stop']);
   assert.equal((await command('desktop', 'drive', drive)).status, 202);
-  assert.equal((await beat(65, Date.now() + 5001)).commands.length, 0, 'never replay expired motion on reconnect');
+  assert.equal((await beat(65, Date.now() + 10001)).commands.length, 0, 'never replay expired motion on reconnect');
 });
 
 test('device discovery and generic dispatch honor capabilities, Chief, host session and owner ACL', async t => {

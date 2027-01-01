@@ -12,7 +12,10 @@ const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintComm
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
 const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
-const { CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, mergeCommandResults, findCommandResultInRecords } = require('./deviceCommandResults');
+const {
+  CAPTURE_UPLOAD_GRANT_TTL_MS, sanitizeCaptureUploadGrant, findCommandResultInRecords,
+  isCommandFresh, enqueueCommandState, heartbeatCommandState, recentRoverTraces,
+} = require('./deviceCommandResults');
 const { sanitizeUpdateStatus, sanitizeAsrHealth, emitDeviceHeartbeatAnomalies } = require('./deviceHeartbeatAnomalies');
 const { mergeE2eHistory, applyDeviceE2eProjection } = require('./deviceE2eTelemetry');
 const { mergeHardwareHealth } = require('./deviceHealthProjection');
@@ -27,7 +30,6 @@ const {
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
 const MAX_DEVICES = 32;
 const MAX_PENDING_COMMANDS_PER_DEVICE = 20;
-const COMMAND_TTL_MS = 5 * 60 * 1000;
 const CAS_MAX_RETRIES = 4;
 
 const DEVICE_ID_RE = /^[a-zA-Z0-9_.:-]{1,80}$/;
@@ -308,13 +310,6 @@ function resolveRestoreConfig(existing) {
 
 const normalizeRegistry = (raw) => ({ devices: isPlainObject(raw?.devices) ? { ...raw.devices } : {} });
 
-function isCommandFresh(cmd, now) {
-  if (!isPlainObject(cmd)) return false;
-  const createdMs = Date.parse(cmd.createdAt || '');
-  // Never deliver stale motion on reconnect; allow one normal rover heartbeat (3 s) plus jitter.
-  return Number.isFinite(createdMs) && now - createdMs <= (cmd.action === 'drive' ? 5000 : COMMAND_TTL_MS);
-}
-
 function projectDevice(record, now) {
   const lastSeenMs = Date.parse(record?.lastSeenAt || '');
   const offlineAgeMs = Number.isFinite(lastSeenMs) ? Math.max(0, now - lastSeenMs) : null;
@@ -336,6 +331,7 @@ function projectDevice(record, now) {
     hostId: record.hostId || record.deviceId,
     displayName: record.displayName || record.deviceId,
     kind: record.kind || 'stackchan',
+    ...recentRoverTraces(record, now),
     role: sanitizeDeviceRole(record.role) || (isEdgeRelayDevice(record) ? 'relay' : 'device'),
     ...(Array.isArray(record.supportedKinds) && record.supportedKinds.length > 0 ? { supportedKinds: record.supportedKinds } : {}),
     ...(supportedCommands ? { supportedCommands } : {}),
@@ -508,7 +504,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       authorizedGame: sanitizeAuthorizedGame(existing?.authorizedGame),
       captureUploadGrant: sanitizeCaptureUploadGrant(existing?.captureUploadGrant, now),
       ...screenGrants(existing, now, null, MAX_PENDING_COMMANDS_PER_DEVICE),
-      commandResults: mergeCommandResults(existing?.commandResults, body?.commandResults, now),
+      ...heartbeatCommandState(existing, body?.commandResults, commands, candidateForRole.kind, now),
       desiredConfig: inheritedDesired,
       lastSeenAt: new Date(now).toISOString(),
       pendingCommands: [],
@@ -608,8 +604,6 @@ async function dispatchDeviceCommand(store, {
     for (const tid of targetIds) {
       const rec = registry.devices[tid];
       if (!rec) continue;
-      const fresh = (Array.isArray(rec.pendingCommands) ? rec.pendingCommands : []).filter((c) =>
-        isCommandFresh(c, now) && !(action === 'stop' && ['drive', 'patrol'].includes(c.action)));
       const nextGrant = authorizedGrant !== undefined
         ? sanitizeAuthorizedGrant(authorizedGrant)
         : sanitizeAuthorizedGrant(rec.authorizedGrant);
@@ -628,7 +622,7 @@ async function dispatchDeviceCommand(store, {
         captureUploadGrant: nextCaptureGrant,
         ...screenGrants(rec, now, command, MAX_PENDING_COMMANDS_PER_DEVICE),
         desiredConfig: nextDesiredConfig,
-        pendingCommands: [...fresh, scopeCameraCommand(command, registry.devices, allowSet)].slice(-MAX_PENDING_COMMANDS_PER_DEVICE),
+        ...enqueueCommandState(rec, scopeCameraCommand(command, registry.devices, allowSet), MAX_PENDING_COMMANDS_PER_DEVICE, now),
       };
       if (isOnline(rec)) anyTargetOnline = true;
     }
@@ -640,7 +634,8 @@ async function dispatchDeviceCommand(store, {
     }
 
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      return { ok: true, command, deviceOnline: anyTargetOnline, targetDeviceIds: targetIds };
+      const wakeTargets = targetIds.map(deviceId => ({ deviceId, hostId: registry.devices[deviceId].hostId }));
+      return { ok: true, command, deviceOnline: anyTargetOnline, targetDeviceIds: targetIds, wakeTargets };
     }
   }
   return { ok: false, status: 409, error: 'Device registry updated concurrently. Please retry.' };
@@ -772,7 +767,7 @@ async function getDeviceCommandResult(store, { deviceId, commandId, accessibleRe
   const peers = isStackChanKind(existing.kind)
     ? Object.values(registry.devices).filter((r) => r && r.deviceId !== safeDeviceId && isStackChanRelayDevice(r) && (!allowSet || allowSet.has(r.deviceId)))
     : [];
-  return findCommandResultInRecords([existing, ...peers], commandId, { isCommandFresh, now });
+  return findCommandResultInRecords([existing, ...peers], commandId, { now });
 }
 
 async function getDeviceAuthorizedGrant(store, deviceId) {

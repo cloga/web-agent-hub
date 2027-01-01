@@ -271,12 +271,12 @@ function createCommandPayloadSanitizer({
       }
     }
     if (action === 'set_led') {
-      if (kind === 'mobile_robot' && Object.hasOwn(rawPayload, 'brightness')) {
-        const { brightness } = rawPayload;
-        if (Object.keys(rawPayload).length !== 1 || !Number.isInteger(brightness) || brightness < 0 || brightness > 255) {
-          return { ok: false, error: 'Rover brightness must be an integer between 0 and 255, without RGB.' };
+      if (kind === 'mobile_robot' && ['brightness', 'io4', 'io5'].some(key => Object.hasOwn(rawPayload, key))) {
+        if (Object.entries(rawPayload).some(([key, value]) => !['brightness', 'io4', 'io5'].includes(key)
+          || !Number.isInteger(value) || value < 0 || value > 255)) {
+          return { ok: false, error: 'Rover brightness and IO PWM must be integers between 0 and 255, without RGB.' };
         }
-        return { ok: true, payload: { brightness } };
+        return { ok: true, payload: { ...rawPayload } };
       }
       for (const ch of ['red', 'green', 'blue']) {
         const raw = out[ch];

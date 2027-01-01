@@ -9,13 +9,13 @@ import {
 import { createRoverDeviceAdapter } from '../src/index.mjs';
 
 test('assertSafeLanRoverUrl allows RFC1918/loopback HTTP and rejects public or non-HTTP URLs (#1579)', () => {
-  assert.equal(assertSafeLanRoverUrl('http://192.168.31.38'), 'http://192.168.31.38');
+  assert.equal(assertSafeLanRoverUrl('http://localhost'), 'http://localhost');
   assert.equal(assertSafeLanRoverUrl('http://10.0.0.12:8080/'), 'http://10.0.0.12:8080');
   assert.equal(assertSafeLanRoverUrl('http://127.0.0.1:8000'), 'http://127.0.0.1:8000');
   assert.throws(() => assertSafeLanRoverUrl('http://8.8.8.8'), /private LAN/);
   assert.throws(() => assertSafeLanRoverUrl('http://169.254.169.254'), /private LAN/);
-  assert.throws(() => assertSafeLanRoverUrl('https://192.168.31.38'), /http:\/\//);
-  assert.throws(() => assertSafeLanRoverUrl('http://user:pass@192.168.31.38'), /credentials/);
+  assert.throws(() => assertSafeLanRoverUrl('https://localhost'), /http:\/\//);
+  assert.throws(() => assertSafeLanRoverUrl('http://user:pass@localhost'), /credentials/);
 });
 
 test('parseTelemetryResponse converts WAVE ROVER T:130 voltage and Fahrenheit temperature cleanly (#1579)', () => {
@@ -30,10 +30,10 @@ test('parseTelemetryResponse converts WAVE ROVER T:130 voltage and Fahrenheit te
   assert.deepEqual(parsed.imu, { roll: -21, pitch: -23.4, yaw: -76.7 });
 });
 
-test('createWaveshareRoverClient sends T:130, T:13, T:1, and T:132 without ever calling T:405 (#1579)', async () => {
+test('chassis defaults to differential motion and only uses safe endpoints', async () => {
   const seen = [];
   const client = createWaveshareRoverClient({
-    baseUrl: 'http://192.168.31.38',
+    baseUrl: 'http://localhost',
     fetchImpl: async (url) => {
       seen.push(decodeURIComponent(url));
       return {
@@ -52,7 +52,7 @@ test('createWaveshareRoverClient sends T:130, T:13, T:1, and T:132 without ever 
 
   assert.equal(seen.length, 4);
   assert.match(seen[0], /"T":130/);
-  assert.match(seen[1], /"T":13,"X":0\.25,"Z":-0\.5/);
+  assert.match(seen[1], /"T":1,"L":0\.5,"R":0/);
   assert.match(seen[2], /"T":1,"L":0,"R":0/);
   assert.match(seen[3], /"T":132,"IO4":200,"IO5":200/);
   assert.equal(seen.some((u) => u.includes('"T":405')), false, 'must never fetch Wi-Fi password endpoint T:405');
@@ -62,7 +62,7 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
   const calls = [];
   let batteryPct = 65;
   const fakeRover = {
-    baseUrl: 'http://192.168.31.38',
+    baseUrl: 'http://localhost',
     fetchTelemetry: async () => ({ voltage: 11.4, batteryPct, tempC: 21, imu: { roll: 0, pitch: 0, yaw: 0 } }),
     drive: async (p) => { calls.push({ op: 'drive', ...p }); return p; },
     stop: async () => { calls.push({ op: 'stop' }); return { stopped: true }; },
@@ -118,6 +118,7 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
     payload: { velocity: 0.2, durationMs: 200, watchdogTimeoutMs: 500, minBatteryPct: 15 },
   });
   assert.equal(lowRes.ok, false);
+  assert.equal(lowRes.errorCode, 'ROVER_LOW_BATTERY');
   assert.match(lowRes.error, /电量过低/);
 
   await adapter.stop();
@@ -148,5 +149,160 @@ test('rover watchdog runs even before the drive acknowledgement, never drives on
   t.mock.timers.tick(100);
   assert.deepEqual(calls, ['drive', 'stop']);
   ack.resolve({});
-  assert.equal((await pending).ok, false);
+  const late = await pending;
+  assert.equal(late.ok, false);
+  assert.equal(late.errorCode, 'ROVER_LATE_ACK');
+});
+
+test('T:1 gives opposed wheel power at every turn preset, scales arcs and supports inverted and T:13 calibration', async () => {
+  const sent = [];
+  const client = (options = {}) => createWaveshareRoverClient({
+    baseUrl: 'http://localhost', ...options, fetchImpl: async url => {
+      sent.push(JSON.parse(new URL(url).searchParams.get('json')));
+      return new Response('');
+    },
+  });
+  for (const [velocity, angularVelocity, left, right] of [
+    [0, 0.45, -0.225, 0.225], [0, 0.7, -0.35, 0.35], [0, -1, 0.45, -0.45],
+    [1, 0, 0.5, 0.5], [-1, 0, -0.5, -0.5], [0.4, 1, -0.029, 0.5],
+  ]) {
+    const result = await client().drive({ velocity, angularVelocity });
+    assert.deepEqual(sent.at(-1), { T: 1, L: left, R: right });
+    assert.deepEqual([result.protocol, result.left, result.right], ['t1', left, right]);
+  }
+  await client({ invertTurn: true }).drive({ angularVelocity: 0.7 });
+  await client({ protocol: 't13' }).drive({ velocity: 0.25, angularVelocity: -0.5 });
+  assert.deepEqual(sent.slice(-2), [{ T: 1, L: 0.35, R: -0.35 }, { T: 13, X: 0.25, Z: -0.5 }]);
+});
+
+test('T:132 validates a real HTTP 200 and reports each channel, brightness and legacy RGB', async () => {
+  const sent = [];
+  let status = 200;
+  const client = createWaveshareRoverClient({ baseUrl: 'http://localhost', fetchImpl: async url => {
+    sent.push(JSON.parse(new URL(url).searchParams.get('json')));
+    return new Response(null, { status });
+  } });
+  const receipt = await client.setLed({ io4: 0, io5: 73, brightness: 255 });
+  assert.deepEqual(receipt, { protocol: 't132', io4: 0, io5: 73, pwm: 73, httpStatus: 200 });
+  await client.setLed({ brightness: 0, red: 168 });
+  await client.setLed({ blue: 168 });
+  assert.deepEqual(sent, [{ T: 132, IO4: 0, IO5: 73 }, { T: 132, IO4: 0, IO5: 0 }, { T: 132, IO4: 255, IO5: 255 }]);
+  status = 202;
+  await assert.rejects(client.setLed({ brightness: 255 }), { code: 'ROVER_HTTP_ERROR' });
+});
+
+test('structured command logs and failures exclude transport details and unknown payload fields', async () => {
+  const lines = [];
+  const log = entry => lines.push(entry);
+  let status = 200;
+  const adapter = createRoverDeviceAdapter({
+    hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), roverBaseUrl: 'http://localhost',
+    logger: { info: log, warn: log }, fetchImpl: async () => {
+      if (!status) throw new Error('sensitive-string');
+      return new Response('sensitive-string', { status });
+    },
+  });
+  const led = () => adapter.executeCommand({ commandId: 'cmd_light', action: 'set_led', payload: { io4: 1, io5: 2, token: 'sensitive-string' } });
+  const ok = await led();
+  assert.equal(ok.data.io5, 2);
+  assert.ok(Number.isFinite(Date.parse(ok.completedAt)));
+  assert.equal(ok.action, 'set_led');
+  assert.equal(lines.length, 2);
+  assert.deepEqual([lines[1].commandId, lines[1].ok, lines[1].io4, lines[1].io5], ['cmd_light', true, 1, 2]);
+  status = 503;
+  const failed = await led();
+  assert.equal(failed.errorCode, 'ROVER_HTTP_ERROR');
+  status = 0;
+  const lost = await led();
+  assert.equal(lost.errorCode, 'ROVER_UNREACHABLE');
+  assert.ok(lines.at(-1).elapsedMs >= 0);
+  assert.doesNotMatch(JSON.stringify({ lines, failed, lost }), /sensitive-string|localhost/);
+});
+
+test('server-only PubSub hints pull and flush immediately; reconnect, refresh, fast polls and shutdown stay bounded', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10000 });
+  const sockets = [], beats = [];
+  let telemetry = 0, commands = [];
+  class Socket extends EventTarget {
+    constructor(url, protocol) {
+      super();
+      assert.equal(protocol, 'json.webpubsub.azure.v1');
+      sockets.push(this);
+    }
+    close() { this.closed = true; this.dispatchEvent(new Event('close')); }
+    hint(deviceId, from = 'server') {
+      const data = { type: 'device.command.pending', deviceId, commandId: 'cmd_light', action: 'set_led' };
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'message', from, dataType: 'json', data }) }));
+    }
+  }
+  const adapter = createRoverDeviceAdapter({
+    deviceId: 'car', hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), WebSocketImpl: Socket,
+    roverClient: { baseUrl: 'http://localhost', fetchTelemetry: async () => { telemetry++; return { batteryPct: 50 }; },
+      setLed: async () => ({ io4: 1, io5: 1 }), stop: async () => {} },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/api/pubsub/negotiate')) return Response.json({ mode: 'webpubsub', url: 'wss://fixture.invalid',
+        protocol: 'json.webpubsub.azure.v1', expiresAt: new Date(Date.now() + 120000).toISOString() });
+      beats.push(JSON.parse(init.body));
+      return Response.json({ commands: commands.splice(0) });
+    },
+  });
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  adapter.start();
+  t.after(() => adapter.stop());
+  await tick(0);
+  assert.equal(sockets.length, 1);
+  sockets[0].hint('other');
+  sockets[0].hint('car', 'group');
+  await tick(0);
+  assert.equal(beats.length, 1);
+  commands.push({ action: 'set_led', commandId: 'cmd_light', payload: { brightness: 1 } });
+  sockets[0].hint('car');
+  await tick(0);
+  await tick(0);
+  assert.equal(beats[2].commandResults[0].commandId, 'cmd_light');
+  assert.equal(telemetry, 1);
+  await tick(299);
+  assert.equal(beats.length, 3);
+  await tick(1);
+  assert.equal(beats.length, 4);
+  commands.push({ action: 'get_diagnostics', commandId: 'cmd_diag' });
+  sockets[0].hint('car');
+  await tick(0);
+  assert.equal(telemetry, 2);
+  sockets[0].close();
+  await tick(1000);
+  assert.equal(sockets.length, 2);
+  assert.ok(telemetry >= 3);
+  await tick(119999);
+  assert.ok(sockets.length >= 3 && sockets[1].closed);
+  await adapter.stop();
+  const counts = [sockets.length, beats.length];
+  sockets.at(-1).hint('car');
+  await tick(120000);
+  assert.deepEqual([sockets.length, beats.length], counts);
+});
+
+test('storage fallback polls after one second and enforces the 250ms floor', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'] });
+  for (const [pollIntervalMs, expected] of [[undefined, 1000], [1, 250]]) {
+    let beats = 0;
+    const adapter = createRoverDeviceAdapter({
+      hubUrl: 'https://hub.example', hostToken: crypto.randomUUID(), pollIntervalMs,
+      roverClient: { baseUrl: 'http://localhost', fetchTelemetry: async () => ({ batteryPct: 50 }), stop: async () => {} },
+      fetchImpl: async url => {
+        if (url.endsWith('/negotiate')) return Response.json({ mode: 'storage_fallback' });
+        beats++;
+        return Response.json({ commands: [] });
+      },
+    });
+    adapter.start();
+    await new Promise(setImmediate);
+    t.mock.timers.tick(expected - 1);
+    await new Promise(setImmediate);
+    assert.equal(beats, 1);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    assert.equal(beats, 2);
+    await adapter.stop();
+  }
 });
