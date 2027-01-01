@@ -15,13 +15,14 @@ const {
   findPrimaryChiefSession,
   dispatchChiefHandoffToChief,
   createDeferredChiefHandoffApproval,
+  latestChiefReply,
+  recentHandoff,
   isChiefHandoffPolicyAllowed,
 } = require('../lib/chiefHandoffApproval');
-const { classifyChiefHandoffSensitivity } = require('../lib/chiefHandoffPolicy');
-const { voiceSource, authorizeVoiceHandoff } = require('../lib/voiceChiefHandoff');
+const { classifyChiefHandoffSensitivity, VOICE_LOW_RISK_MODE } = require('../lib/chiefHandoffPolicy');
+const { DEV_INTAKE, voiceSource, authorizeVoiceHandoff } = require('../lib/voiceChiefHandoff');
 
 const MAX_REPLY_CHARS = 16000;
-const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
 
 async function handleChiefHandoff(request) {
   const store = getStore();
@@ -56,6 +57,9 @@ async function handleChiefHandoff(request) {
   if (!scope) {
     return { status: 400, jsonBody: { error: 'scope must be "readonly" or "action".', code: 'INVALID_SCOPE' } };
   }
+  if (body.actionCategory !== undefined && (scope !== 'action' || body.actionCategory !== DEV_INTAKE)) {
+    return { status: 400, jsonBody: { error: 'Invalid actionCategory for this scope.', code: 'INVALID_ACTION_CATEGORY' } };
+  }
 
   const sourceSession = await store.getSession(sourceSessionId);
   if (!sourceSession || sourceSession.hostId !== hostAuth.hostId) {
@@ -77,7 +81,9 @@ async function handleChiefHandoff(request) {
 
   const voice = await voiceSource(store, sourceSession, sourceTurnId);
   const isVoice = Boolean(voice);
-  const deferApproval = scope === 'action' && (isVoice || (body.deferApproval === true && body.userApproved !== true));
+  if (body.actionCategory === DEV_INTAKE && !isVoice) {
+    return { status: 400, jsonBody: { error: '纯研发需求声纹直转仅适用于语音会话。', code: 'INVALID_ACTION_CATEGORY' } };
+  }
   const sensitivity = classifyChiefHandoffSensitivity({
     summary,
     prompt,
@@ -87,13 +93,18 @@ async function handleChiefHandoff(request) {
     member,
     env: process.env,
   });
-  const autoApproved = scope === 'action' && body.userApproved !== true && !deferApproval && sensitivity.autoApproveEligible;
-  if (scope === 'action' && body.userApproved !== true && !deferApproval && !autoApproved) {
+  const directAction = !isVoice && scope === 'action' && body.userApproved !== true && body.deferApproval !== true;
+  const autoApproved = directAction && sensitivity.autoApproveEligible && isChiefHandoffPolicyAllowed(member)
+    && typeof body.summary === 'string' && body.summary.trim() === summary
+    && typeof body.prompt === 'string' && body.prompt.trim() === prompt;
+  if (directAction && !autoApproved) {
     return {
       status: 403,
       jsonBody: {
         error: 'Action handoffs to Chief require explicit user approval.',
         code: 'HANDOFF_APPROVAL_REQUIRED',
+        decisionExplanation: sensitivity.highPrivacy ? '涉及隐私，须由用户确认转交。'
+          : sensitivity.highRisk ? '涉及高风险操作，须由用户确认转交。' : '未启用或不符合 Owner 低风险自动放行条件，须由用户确认转交。',
       },
     };
   }
@@ -113,7 +124,13 @@ async function handleChiefHandoff(request) {
   const voiceprintAudit = isVoice && isChiefHandoffPolicyAllowed(member)
     ? await authorizeVoiceHandoff(store, { sourceSession, sourceTurnId, voice, body, scope, summary, prompt, sensitivity })
     : null;
-  if (deferApproval || (isVoice && voiceprintAudit?.authMode !== 'voiceprint_owner_auto')) {
+  const voiceAuto = voiceprintAudit?.authMode === (scope === 'action' ? VOICE_LOW_RISK_MODE : 'voiceprint_owner_auto');
+  if (voiceAuto && scope === 'action') {
+    const prior = await recentHandoff(store, { sourceSession, sourceTurnId, scope, summary, prompt });
+    if (prior) return prior;
+  }
+  const deferApproval = isVoice ? !voiceAuto : scope === 'action' && body.deferApproval === true && body.userApproved !== true;
+  if (deferApproval) {
     return createDeferredChiefHandoffApproval(store, {
       hostAuth,
       sourceSession,
@@ -143,6 +160,7 @@ async function handleChiefHandoff(request) {
     isVoice,
     asyncCallback,
     voiceprintAudit,
+    autoApproved,
   });
   if (!dispatched.ok) {
     return dispatched.response;
@@ -157,9 +175,12 @@ async function handleChiefHandoff(request) {
       turnId: dispatched.turnId,
       queued: dispatched.queued,
       scope,
-      summary,
-      ...(autoApproved ? { autoApproved: true } : {}),
-      ...(voiceprintAudit ? { authMode: voiceprintAudit.authMode } : {}),
+      summary: voiceprintAudit?.summary || summary,
+      ...(autoApproved ? { autoApproved: true, decisionExplanation: 'Owner 低风险自动放行，已转交 Chief。' } : {}),
+      ...(voiceprintAudit ? {
+        authMode: voiceprintAudit.authMode, decisionExplanation: voiceprintAudit.decisionExplanation,
+        status: dispatched.queued ? 'queued' : 'dispatched',
+      } : {}),
     },
   };
 }
@@ -240,12 +261,7 @@ async function handleChiefHandoffReadback(request) {
     };
   }
 
-  const messages = await store.listMessages(chiefSession.sessionId, HANDOFF_MESSAGE_SCAN_LIMIT);
-  const assistantMessages = (messages || []).filter(
-    (m) => m && !m.hidden && (m.turnId === turnId || m.steeredTurnIds?.includes(turnId)) && (m.role === 'assistant' || m.role === 'system')
-      && !['streaming', 'interrupted'].includes(m.status),
-  );
-  const replyMsg = assistantMessages.length > 0 ? assistantMessages[assistantMessages.length - 1] : null;
+  const replyMsg = await latestChiefReply(store, chiefSession.sessionId, turnId);
 
   if (replyMsg) {
     const rawContent = String(replyMsg.content || '');

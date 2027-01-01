@@ -224,6 +224,7 @@
         : (Array.isArray(vp.recentFiltered) ? vp.recentFiltered : []));
     return { isOnnx, engineLabel, gatePolicy, minScore, profiles, recentFiltered,
       deviceId: vp.deviceId, ownerProfileId: vp.ownerProfileId, ownerSyncPending: vp.ownerSyncPending === true,
+      voiceprintAutoDevIntakeHandoff: vp.voiceprintAutoDevIntakeHandoff === true,
       voiceprintAutoReadonlyHandoff: vp.voiceprintAutoReadonlyHandoff === true };
   }
 

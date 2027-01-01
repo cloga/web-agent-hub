@@ -8,7 +8,7 @@ const {
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSettings, relayPreferences } = require('./deviceCommandSanitizer');
-const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
+const { ownerSettings, resolveOwnerCommand, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
 const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
@@ -428,11 +428,11 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const wantsRestore = body?.needsConfigRestore === true;
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     const restoring = wantsRestore || body?.needsVoiceprintRestore === true;
-    if (!restoring || body?.localAudioSettings?.voiceprintOwner === true) {
-      inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, rawSanitizedDiagnostics?.voiceprints);
-    }
+    const ownerReport = !restoring || body?.localAudioSettings?.voiceprintOwner === true ? rawSanitizedDiagnostics?.voiceprints : null;
+    inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, ownerReport);
     let restoreConfig = wantsRestore ? resolveRestoreConfig({ ...existing, desiredConfig: inheritedDesired })
       : restoring ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
+    if (restoreConfig) delete restoreConfig.voiceprintAutoDevIntakeHandoff;
     if (isRelay && !inheritedDesired) {
       const canonical = Object.values(registry.devices).find(
         (r) => r && r.deviceId !== deviceId && isStackChanKind(r.kind) && !isStackChanRelayDevice(r),
@@ -588,9 +588,9 @@ async function dispatchDeviceCommand(store, {
     const targetIds = viaHost && GENERIC_DEVICE_ACTIONS.includes(action)
       ? targets.filter(id => registry.devices[id].supportedCommands?.includes(action) !== false) : targets;
     if (!targetIds.length) return { ok: false, status: 400, error: 'Device does not advertise this action.' };
-    const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';
-    const ownerTarget = bindingOwner && resolveOwnerTarget(checked.payload, existing);
-    if (bindingOwner && !ownerTarget) return { ok: false, status: 400, error: 'Missing or ambiguous voiceprint profile.' };
+    const { ownerTarget, serverOnly, error } = action === 'manage_voiceprints'
+      ? resolveOwnerCommand(checked.payload, existing) : {};
+    if (error) return { ok: false, status: 400, error };
     const command = {
       commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
       action,
@@ -600,10 +600,18 @@ async function dispatchDeviceCommand(store, {
     };
 
     let anyTargetOnline = false;
+    const wakeTargets = [];
     const targetSet = new Set(targetIds);
     for (const tid of targetIds) {
       const rec = registry.devices[tid];
       if (!rec) continue;
+      if (isOnline(rec)) anyTargetOnline = true;
+      const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
+      const desiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload, ownerTarget);
+      if (serverOnly) {
+        registry.devices[tid] = { ...rec, desiredConfig };
+        continue;
+      }
       const nextGrant = authorizedGrant !== undefined
         ? sanitizeAuthorizedGrant(authorizedGrant)
         : sanitizeAuthorizedGrant(rec.authorizedGrant);
@@ -613,20 +621,18 @@ async function dispatchDeviceCommand(store, {
       const nextCaptureGrant = captureUploadGrant !== undefined
         ? sanitizeCaptureUploadGrant(captureUploadGrant, now)
         : sanitizeCaptureUploadGrant(rec.captureUploadGrant, now);
-      const seedDesired = rec.desiredConfig || resolveRestoreConfig(rec);
-      const nextDesiredConfig = mergeDesiredConfigFromCommand(seedDesired, action, checked.payload, ownerTarget);
       registry.devices[tid] = {
         ...rec,
         authorizedGrant: nextGrant,
         authorizedGame: nextGame,
         captureUploadGrant: nextCaptureGrant,
         ...screenGrants(rec, now, command, MAX_PENDING_COMMANDS_PER_DEVICE),
-        desiredConfig: nextDesiredConfig,
+        desiredConfig,
         ...enqueueCommandState(rec, scopeCameraCommand(command, registry.devices, allowSet), MAX_PENDING_COMMANDS_PER_DEVICE, now),
       };
-      if (isOnline(rec)) anyTargetOnline = true;
+      wakeTargets.push({ deviceId: tid, hostId: rec.hostId });
     }
-    if (authorizedGame !== undefined) {
+    if (!serverOnly && authorizedGame !== undefined) {
       for (const peer of [existing, ...siblingRelays]) {
         if (!peer || targetSet.has(peer.deviceId) || !registry.devices[peer.deviceId]?.authorizedGame) continue;
         registry.devices[peer.deviceId] = { ...registry.devices[peer.deviceId], authorizedGame: null };
@@ -634,7 +640,6 @@ async function dispatchDeviceCommand(store, {
     }
 
     if (await store.saveDeviceRegistry(current?.etag, registry)) {
-      const wakeTargets = targetIds.map(deviceId => ({ deviceId, hostId: registry.devices[deviceId].hostId }));
       return { ok: true, command, deviceOnline: anyTargetOnline, targetDeviceIds: targetIds, wakeTargets };
     }
   }

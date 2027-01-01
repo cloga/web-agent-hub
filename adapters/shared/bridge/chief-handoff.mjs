@@ -91,7 +91,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master). Follow the 4-layer order: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for structured status/telemetry/logs; (2) use ask_host_readonly for a single remote host; (3) use run_host_action for approved single-host writes outside the voice front desk; (4) use handoff_to_chief for multi-host orchestration, PR work orders, Chief-only synthesis or front-desk engineering requests. Voice: send scope="readonly" with an exact readonlyCategory for diagnostics only. Owner voice verification can return results inline. All writes use scope="action" and require approval. For pending_approval tell the user to approve in 待你拍板 and stop. Call at most once; do not poll read_chief_handoff_result in the same turn.',
+    description: 'Hand off a redacted structured request to Chief. Prefer list_devices, get_host_telemetry or device_get_diagnostics for status/logs, ask_host_readonly for one host, run_host_action for approved writes outside voice. Voice: use scope="readonly" with readonlyCategory for diagnostics. Low-risk research, requirements or isolated development/PR may use scope="action" without actionCategory. Only the Hub decides Owner auto-approval; never copy speech or private details. 用一句话如实转述 decisionExplanation；pending_approval 去网页「待你拍板」，deduplicated 已复用，alreadySubmitted 已提交执行中。Call once; do not poll read_chief_handoff_result in the same turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -119,6 +119,11 @@ export function buildHandoffToChiefTool(bridge, {
           enum: ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly'],
           description: 'Only for scope="readonly": redacted logs, host/service checks, device/ASR telemetry, work order/PR/CI status, or code and non-sensitive configuration analysis, respectively.',
         },
+        actionCategory: {
+          type: 'string',
+          enum: ['dev_requirement_intake'],
+          description: 'Optional voice-only hint for development intake. It never authorizes a handoff or overrides risk checks.',
+        },
         deferApproval: {
           type: 'boolean',
           description: 'For scope="action" only: submit a zero-blocking approval card to the global Decision Inbox ("待你拍板") and return immediately without holding the current turn open. Automatically true when executionMode is "readonly".',
@@ -135,12 +140,22 @@ export function buildHandoffToChiefTool(bridge, {
         },
       },
     },
-    async execute({ summary, prompt, scope = 'action', readonlyCategory, deferApproval = false, waitForReply, timeoutSeconds } = {}) {
+    async execute({ summary, prompt, scope = 'action', readonlyCategory, actionCategory, deferApproval = false, waitForReply, timeoutSeconds } = {}) {
       const cleanSummary = String(summary || '').trim().slice(0, MAX_SUMMARY_CHARS);
       const cleanPrompt = String(prompt || '').trim().slice(0, MAX_PROMPT_CHARS);
       const normalizedScope = String(scope || 'action').trim().toLowerCase() === 'readonly' ? 'readonly' : 'action';
       const wantsReply = normalizedScope === 'readonly' && waitForReply !== false && (!isVoiceTurn || Boolean(readonlyCategory));
+      const useDeferredInbox = normalizedScope === 'action' && (isVoiceTurn || executionMode === 'readonly' || deferApproval === true);
+      const interactiveAction = normalizedScope === 'action' && !useDeferredInbox;
+      const tryAutoApprove = interactiveAction && member?.role === 'owner';
 
+      if (actionCategory !== undefined && (normalizedScope !== 'action' || actionCategory !== 'dev_requirement_intake')) {
+        return { ok: false, error: 'Invalid actionCategory for this scope.' };
+      }
+      if ((isVoiceTurn || actionCategory || tryAutoApprove) && (typeof summary !== 'string' || typeof prompt !== 'string'
+        || summary.trim() !== cleanSummary || prompt.trim() !== cleanPrompt)) {
+        return { ok: false, error: 'Provide a redacted request within the summary and prompt limits.' };
+      }
       if (!cleanSummary || !cleanPrompt) {
         return { ok: false, error: 'summary and prompt are required.' };
       }
@@ -154,62 +169,36 @@ export function buildHandoffToChiefTool(bridge, {
         };
       }
 
-      const useDeferredInbox = normalizedScope === 'action' && (isVoiceTurn || executionMode === 'readonly' || deferApproval === true);
-
       if (typeof onTool === 'function') {
-        onTool(normalizedScope === 'action'
+        onTool(isVoiceTurn || tryAutoApprove ? '正在核验 Chief 转交条件' : normalizedScope === 'action'
           ? (useDeferredInbox
             ? `提交转交 Chief 审批到「待你拍板」：${cleanSummary}`
             : `等待用户确认转交 Chief：${cleanSummary}`)
           : `向 Chief 发起只读查询：${cleanSummary}`);
       }
 
-      if (useDeferredInbox) {
-        const res = await bridge._hubApiRequest('POST', '/api/super-master/handoff', {
-          sourceSessionId: sessionId,
-          sourceTurnId: turnId,
-          summary: cleanSummary,
-          prompt: cleanPrompt,
-          scope: 'action',
-          userApproved: false,
-          deferApproval: true,
-        }, { signal });
-        if (!res?.ok) {
-          return {
-            ok: false,
-            approved: false,
-            httpStatus: res?.httpStatus || 500,
-            code: res?.code || res?.data?.code || 'HANDOFF_FAILED',
-            error: res?.error || res?.data?.error || 'Failed to submit Chief handoff approval.',
-          };
-        }
-        const decisionId = res.data?.decisionId || '';
-        const runId = res.data?.runId || '';
-        const chiefSessionId = res.data?.chiefSessionId || '';
-        const status = String(res.data?.status || 'pending_approval');
-        return {
-          ok: true,
-          approved: status === 'dispatched' || status === 'queued',
-          pending: status === 'pending_approval',
-          pendingApproval: status === 'pending_approval',
-          status,
-          runId,
-          approvalId: res.data?.approvalId || '',
-          decisionId,
-          chiefSessionId,
-          turnId: res.data?.turnId || null,
-          scope: 'action',
-          summary: cleanSummary,
-          message: status === 'pending_approval'
-            ? `已提交转交 Chief 审批单到「待你拍板」（${cleanSummary}${decisionId ? ` · decisionId=${decisionId}` : ''}）；本轮无需阻塞等待，用户点一下批准后系统将自动派发给 Chief 执行。`
-            : `该转交 Chief 请求已处理（status=${status}）：${cleanSummary}`,
-        };
-      }
+      const submit = (userApproved) => bridge._hubApiRequest('POST', '/api/super-master/handoff', {
+        sourceSessionId: sessionId,
+        sourceTurnId: turnId,
+        summary: cleanSummary,
+        prompt: cleanPrompt,
+        scope: normalizedScope,
+        userApproved,
+        ...(!userApproved && tryAutoApprove ? { tryAutoApprove: true } : {}),
+        ...(useDeferredInbox ? { deferApproval: true } : {}),
+        ...(actionCategory ? { actionCategory } : {}),
+        ...(normalizedScope === 'readonly' && readonlyCategory ? { readonlyCategory } : {}),
+        ...(normalizedScope === 'readonly' && !wantsReply ? { asyncCallback: true } : {}),
+      }, { signal });
 
-      if (normalizedScope === 'action') {
+      // A successful first POST already dispatched. Only an explicit policy refusal is safe to resubmit.
+      let res = !interactiveAction || tryAutoApprove ? await submit(false) : null;
+      const needsApproval = !res?.ok && res?.httpStatus === 403 && (res.code || res.data?.code) === 'HANDOFF_APPROVAL_REQUIRED';
+      if (interactiveAction && (!tryAutoApprove || needsApproval)) {
         const preview = cleanPrompt.length > APPROVAL_PREVIEW_CHARS
           ? `${cleanPrompt.slice(0, APPROVAL_PREVIEW_CHARS)}…`
           : cleanPrompt;
+        const reason = res?.data?.decisionExplanation;
         const outcome = await bridge.requestWebApproval({
           sessionId,
           participantId,
@@ -217,7 +206,7 @@ export function buildHandoffToChiefTool(bridge, {
           member,
           toolName: 'handoff_to_chief',
           title: '确认转交 Chief 执行',
-          summary: `${cleanSummary}\n\n${preview}`,
+          summary: `${reason ? `${reason}\n` : ''}${cleanSummary}\n\n${preview}`,
           executionMode,
           forcePrompt: true,
           signal,
@@ -230,22 +219,13 @@ export function buildHandoffToChiefTool(bridge, {
             message: '用户未批准此次转交 Chief。请向用户说明并停止重试。',
           };
         }
+        res = await submit(true);
       }
-
-      const res = await bridge._hubApiRequest('POST', '/api/super-master/handoff', {
-        sourceSessionId: sessionId,
-        sourceTurnId: turnId,
-        summary: cleanSummary,
-        prompt: cleanPrompt,
-        scope: normalizedScope,
-        userApproved: normalizedScope === 'action',
-        ...(normalizedScope === 'readonly' && readonlyCategory ? { readonlyCategory } : {}),
-        ...(normalizedScope === 'readonly' && !wantsReply ? { asyncCallback: true } : {}),
-      }, { signal });
 
       if (!res?.ok) {
         return {
           ok: false,
+          approved: false,
           httpStatus: res?.httpStatus || 500,
           code: res?.code || res?.data?.code || 'HANDOFF_FAILED',
           error: res?.error || res?.data?.error || 'Failed to hand off to Chief.',
@@ -255,6 +235,28 @@ export function buildHandoffToChiefTool(bridge, {
       const chiefSessionId = res.data?.chiefSessionId || '';
       const handoffTurnId = res.data?.turnId || null;
       const queued = Boolean(res.data?.queued);
+      const explanation = res.data?.decisionExplanation;
+      const decision = {
+        ...(explanation ? { decisionExplanation: explanation } : {}),
+        ...(res.data?.autoApproved === true ? { autoApproved: true } : {}),
+        ...(res.data?.authMode ? { authMode: res.data.authMode } : {}),
+        ...(res.data?.deduplicated ? { deduplicated: true } : {}),
+        ...(res.data?.alreadySubmitted ? { alreadySubmitted: true } : {}),
+      };
+      const resultSummary = res.data?.summary || cleanSummary;
+      if (useDeferredInbox || res.data?.alreadySubmitted || res.data?.authMode === 'voiceprint_owner_low_risk_auto') {
+        const status = res.data?.status || 'pending_approval';
+        const pending = status === 'pending_approval';
+        return {
+          ok: true, ...decision, approved: status === 'dispatched' || status === 'queued',
+          pending, pendingApproval: pending, status, queued, doNotPollInSameTurn: true,
+          runId: res.data?.runId || '', approvalId: res.data?.approvalId || '', decisionId: res.data?.decisionId || '',
+          ...(res.data?.fallbackReason ? { fallbackReason: res.data.fallbackReason } : {}),
+          chiefSessionId, turnId: handoffTurnId, scope: normalizedScope, summary: resultSummary,
+          message: explanation || res.data?.message || (pending ? '已提交转交 Chief 审批单，请在网页「待你拍板」批准。'
+            : `该转交 Chief 请求已处理（status=${status}）。`),
+        };
+      }
       const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
       const shouldWait = wantsReply && (!isVoiceTurn || res.data?.authMode === 'voiceprint_owner_auto');
       const hasAsyncCallback = normalizedScope === 'action' || !shouldWait;
@@ -273,6 +275,7 @@ export function buildHandoffToChiefTool(bridge, {
         const approvalId = res.data?.approvalId || '';
         return {
           ok: true,
+          ...decision,
           approved: false,
           pending: true,
           pendingApproval: true,
@@ -285,10 +288,10 @@ export function buildHandoffToChiefTool(bridge, {
           ...(approvalId ? { approvalId } : {}),
           chiefSessionId,
           scope: res.data?.scope || normalizedScope,
-          summary: cleanSummary,
-          message: privacyGated
+          summary: resultSummary,
+          message: explanation || (privacyGated
             ? '涉及隐私，请去网页「待你拍板」批准后在网页查看，不要公放。'
-            : '请只说一句“这次需要确认，请去网页「待你拍板」点一下批准。”然后结束本轮，不等待、不重试。',
+            : '请只说一句“这次需要确认，请去网页「待你拍板」点一下批准。”然后结束本轮，不等待、不重试。'),
         };
       }
 
@@ -314,68 +317,72 @@ export function buildHandoffToChiefTool(bridge, {
         if (polled?.ok && TERMINAL_HANDOFF_STATUSES.has(polled.status)) {
           return {
             ok: true,
+            ...decision,
             approved: true,
             chiefSessionId,
             turnId: handoffTurnId,
             queued: false,
             scope: normalizedScope,
-            summary: cleanSummary,
+            summary: resultSummary,
             status: polled.status,
             reply: polled.reply ?? null,
             replyTruncated: Boolean(polled.replyTruncated),
             ...extractA2aPayloadFields(polled),
             messageId: polled.messageId || null,
             timedOut: false,
-            message: polled.status === 'completed'
-              ? `已收到 Chief 回复：${cleanSummary}`
-              : `Chief 执行结束（status=${polled.status}）：${cleanSummary}`,
+            message: (explanation || '') + (polled.status === 'completed'
+              ? `已收到 Chief 回复：${resultSummary}`
+              : `Chief 执行结束（status=${polled.status}）：${resultSummary}`),
           };
         }
         return {
           ok: true,
+          ...decision,
           approved: true,
           chiefSessionId,
           turnId: handoffTurnId,
           queued: polled?.status === 'queued' || queued,
           scope: normalizedScope,
-          summary: cleanSummary,
+          summary: resultSummary,
           status: polled?.status || (queued ? 'queued' : 'running'),
           reply: null,
           timedOut: Boolean(polled?.timedOut),
           doNotPollInSameTurn: true,
           ...(polled?.aborted ? { aborted: true } : {}),
           ...(polled?.ok === false && !polled?.aborted ? { readbackError: polled.error } : {}),
-          message: `Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
+          message: `${explanation || ''}Chief 仍在后台处理该只读查询（turnId=${handoffTurnId}）；请先向用户简要说明后台仍在处理并立即结束本轮，待用户后续追问时再调 read_chief_handoff_result(waitSeconds=0) 查看，切勿在同一轮内继续轮询等待。`,
         };
       }
 
       if (isVoiceTurn && normalizedScope === 'readonly') {
         return {
           ok: true,
+          ...decision,
           approved: true,
           chiefSessionId,
           turnId: handoffTurnId,
           queued,
           scope: normalizedScope,
-          summary: cleanSummary,
+          summary: resultSummary,
           waitForReply: false,
           asyncCallback: true,
           doNotPollInSameTurn: true,
-          message: `已零阻塞转交后台 Chief 异步查询（turnId=${handoffTurnId || 'pending'}）：${cleanSummary}。完成后会自动推回本会话；请立即用 1~2 句自然口语告知用户已转后台查并结束本轮，切勿调用 read_chief_handoff_result 等待，以免阻塞后续语音。`,
+          message: `${explanation || ''}已零阻塞转交后台 Chief 异步查询（turnId=${handoffTurnId || 'pending'}）：${resultSummary}。完成后会自动推回本会话；请立即用 1~2 句自然口语告知用户已转后台查并结束本轮，切勿调用 read_chief_handoff_result 等待，以免阻塞后续语音。`,
         };
       }
 
       return {
         ok: true,
+        ...decision,
         approved: true,
         chiefSessionId,
         turnId: handoffTurnId,
         queued,
         scope: normalizedScope,
-        summary: cleanSummary,
-        message: queued
+        summary: resultSummary,
+        message: explanation || (queued
           ? `已转交 Chief（已加入 Chief 队列等待执行）：${cleanSummary}`
-          : `已转交 Chief 并触发执行：${cleanSummary}`,
+          : `已转交 Chief 并触发执行：${cleanSummary}`),
       };
     },
   };
