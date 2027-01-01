@@ -1,5 +1,6 @@
 'use strict';
 
+const { isIPv6 } = require('node:net');
 const { sanitizeDeviceTelemetry, sanitizeE2eTelemetry, sanitizeE2eRecentRecord } = require('./deviceRelayProjection');
 const { sanitizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
@@ -98,9 +99,18 @@ function diagnosticMap(raw, project) {
   return Object.fromEntries(entries.map(([key, value]) => [key, project(value)]).filter(([, value]) => value != null));
 }
 
+// Match content fields rather than status strings such as "reply sent" or "speechProvider".
+const LOG_CONTENT_RE = /transcript|prompt|utterance|speaker[_-]?name|last[_-]?stt[_-]?text|tool[_-]?args|(?:speech|reply)(?:[._-]?(?:text|body|content|payload|preview|message|delta)|["']?\s*[:=：])/i;
+const LOG_SPOKEN_BODY_RE = /(?:speech|reply)\s+(?!(?:config|provider|music|started|ended|sent|received|queued|timed out|failed|ready|latency|duration)\b)\S/i;
+const LOG_CREDENTIAL_RE = /authorization|cookie|password|secret|token|api[_-]?key|(?:basic|bearer)\s|gh[pousr]_|github_pat_|(?:^|[^a-z0-9])sk[-_]|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]+\./i;
+const LOG_ADDRESS_RE = /(?:https?|wss?|ftp):\/\/|(?:\d{1,3}\.){3}\d{1,3}|\S+@\S+\.\S+/i;
+const LOG_PHONE_RE = /(?:\b(?:phone|mobile|tel)|手机|电话)(?:[_ -]?number)?["']?[\s:=：'"+(-]*\d|(?<!\d)(?:86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)|\+(?:[ ()-]*\d){7,15}|\b\d{3}[-. ]\d{3}[-. ]\d{4}\b/i;
+
 function sanitizeLogMessage(raw) {
   const text = cleanText(raw, 720);
-  if (/(?:transcript|prompt|utterance|speech|speakerName|lastSttText|reply|toolArgs|authorization|cookie|password|secret|token|api[_-]?key|bearer\s|gh[pousr]_|github_pat_|sk[-_]|eyJ[\w-]+\.|https?:\/\/|(?:\d{1,3}\.){3}\d{1,3}|\d{7,})/i.test(text)) return '[redacted]';
+  if (LOG_CONTENT_RE.test(text) || LOG_SPOKEN_BODY_RE.test(text) || LOG_CREDENTIAL_RE.test(text)
+    || LOG_ADDRESS_RE.test(text) || LOG_PHONE_RE.test(text)
+    || (text.includes(':') && text.split(/[^a-f0-9:]+/i).some(isIPv6))) return '[redacted]';
   return redact(text, 360);
 }
 
@@ -198,8 +208,10 @@ function sanitizeDiagnosticsPayload(raw) {
   const health = sanitizeHardwareHealth(raw.hardwareHealth);
   if (health) {
     const { deviceId, wifiSsid, deviceIp, lastDisconnect, diagnosis, recentEvents, ...metrics } = health;
+    // Validate before the health projection's 40-character truncation can hide a bad suffix.
+    const version = cleanText(raw.hardwareHealth.firmwareVersion, 41);
     out.hardwareHealth = {
-      ...metrics, firmwareVersion: cleanText(metrics.firmwareVersion, 40).match(/^v?\d+(?:\.\d+)*$/)?.[0] || '',
+      ...metrics, firmwareVersion: version.length <= 40 && /^v?\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]{1,24})?$/.test(version) ? version : '',
       ...(diagnosis ? { diagnosis: { code: diagnosis.code, status: diagnosis.status } } : {}),
     };
   }

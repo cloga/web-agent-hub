@@ -35,6 +35,36 @@ function rpc(diagnostics) {
   return sanitizeCommandResultsInput([{ commandId: 'diag', action: 'get_diagnostics', diagnostics }])[0].diagnostics;
 }
 
+test('diagnostic logs retain operational speech and reply status, long durations and identifiers', () => {
+  const messages = [
+    'speechProvider=local ready', 'reply sent elapsedMs=1234567', 'Turn reply timed out after 12345678ms',
+    'task-12345678 complete requestId=1234567890', 'speech config loaded at 1700000000000', 'microphone 1 ready',
+  ];
+  const out = rpc({ recentLogs: messages.map((message) => ({ message })) });
+  assert.deepEqual(out.recentLogs.map((entry) => entry.message), messages);
+});
+
+test('diagnostic logs block speech bodies, sensitive keys, credentials and contact data even in status lines', () => {
+  const messages = [
+    ...['transcript', 'prompt', 'utterance', 'speech', 'speechText', 'speakerName', 'lastSttText', 'reply',
+      'reply_body', 'toolArgs', 'secret', 'token', 'password', 'authorization', 'cookie', 'api_key']
+      .map((key) => JSON.stringify({ [key]: 'PRIVATE' })),
+    'reply sent speech: PRIVATE', 'reply = PRIVATE', 'reply PRIVATE', 'speech PRIVATE', 'speechProvider ready Bearer PRIVATE',
+    'ghp_PRIVATE', 'sk-PRIVATE', 'https://example.test/path', 'peer=192.0.2.1', 'peer=[2001:db8::1]',
+    'mobile 13800000000', 'call +1 (202) 555-0100', 'phone: 555-0100', 'user@example.test',
+  ];
+  const out = rpc({ recentLogs: messages.map((message) => ({ message })) });
+  assert.deepEqual(out.recentLogs.map((entry) => entry.message), messages.map(() => '[redacted]'));
+});
+
+test('diagnostic hardware preserves bounded firmware prereleases but rejects free text and oversized suffixes', () => {
+  const version = (firmwareVersion) => rpc({ hardwareHealth: { updatedAt: ts, firmwareVersion } }).hardwareHealth.firmwareVersion;
+  for (const value of ['1.2.3', 'v1.2.3-rc.1', '2.0-beta.2', `v1-${'a'.repeat(24)}`]) assert.equal(version(value), value);
+  for (const value of ['v1.0-rc.1 extra', '1.0-rc/token', `v1-${'a'.repeat(25)}`, `v2026.12.31.1234-${'a'.repeat(25)}`]) {
+    assert.equal(version(value), '');
+  }
+});
+
 test('diagnostic RPC keeps structured sections, not speech, paths, credentials or arbitrary maps', () => {
   const unsafe = JSON.parse('{"__proto__":{"polluted":true},"constructor":"PRIVATE","token":"PRIVATE","text":"PRIVATE"}');
   const input = {

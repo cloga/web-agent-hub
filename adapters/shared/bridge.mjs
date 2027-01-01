@@ -2813,6 +2813,7 @@ export class WebAgentHubBridge {
       touchActivity();
       const attachmentPrefix = formatAttachmentPromptPrefix(downloaded);
       const userPrompt = String(payload.prompt || '');
+      const isVoiceTurn = payload.voiceTurn === true || isStackChanVoicePrompt(userPrompt);
       const basePromptText = attachmentPrefix
         ? `${attachmentPrefix}${userPrompt || '请查看并处理以上上传的文件。'}`
         : userPrompt;
@@ -2923,7 +2924,6 @@ export class WebAgentHubBridge {
         hubTools.push(...buildHumanDecisionTools(this, { sessionId, turnId, onTool: emitTool, role: 'project_lead' }));
       }
       if (!watchBatchReport && ordinaryDirectChat && !payload.sessionRole && env[TRUSTED_INTERACTIVE_START] === true && executionMode !== 'no_tools') {
-        const isVoiceTurn = payload.voiceTurn === true || (typeof promptText === 'string' && promptText.includes('[StackChan 语音对话]'));
         hubTools.push(...buildOrdinaryDirectChatTools(this, { sessionId, turnId, participantId, member, executionMode, isRelayOnly, isVoiceTurn, workspaceDir, signal: abortController.signal, onTool: emitTool, onToolAttachments, buildGetHostTelemetryTool }));
       }
       const githubContext = await this._githubContextForTurn(payload, workspaceDir, sessionId, turnId, preflightContext);
@@ -2982,7 +2982,7 @@ export class WebAgentHubBridge {
           activeTurnEntry.lastActivityAt = activeState.lastActivityAt = lastActivityAt;
           activeState.runnerToolCount = inFlightToolCount;
         },
-        isVoiceTurn: isStackChanVoicePrompt(userPrompt),
+        isVoiceTurn,
         prompt: this._annotateTurnPrompt(turnPromptWithPacks, payload, githubContext, {
           directChat: directChat && !isProjectLeadTurn, azureScoped: copilotDirectChat && Boolean(azureConfigDir),
           githubScoped: copilotDirectChat && !isProjectLeadTurn && Boolean(githubConfigDir),

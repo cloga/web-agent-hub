@@ -12,7 +12,7 @@ The Hub validates diagnostic sections and limits (60 logs, 30 recent samples max
 
 Set `STACKCHAN_TOOL_WAIT_CUE_MS=2500` for a delayed transition instead of an immediate cue. It defaults to off and does not require `STACKCHAN_TOOL_CUE`. Finishing the last non-silent tool cancels only this short transition. The `STACKCHAN_SLOW_PROGRESS_CUE_MS` fallback runs from the first non-silent tool start (30 seconds by default), even across fast calls and subsequent reply generation. With delayed transitions enabled, the first reply delta cancels both timers. At most one cue plays per turn. Set the Home Assistant client option `statesCacheTtlMs` to `0` to disable snapshot reuse.
 
-Both hosts recognize the StackChan voice prompt prefix before host annotations. They redact secrets and retain the head and tail of long tool results within 12,000 characters (`WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS`, `0` uses the regular host limit). A stricter host limit still applies. Non-voice turns retain the normal 64,000-character default.
+Both hosts recognize `voiceTurn: true` even without a prompt prefix, or the StackChan voice prefix before host annotations. They redact secrets and retain the head and tail of long tool results within 12,000 characters (`WEB_AGENT_HUB_VOICE_TOOL_OUTPUT_MAX_CHARS`, `0` uses the regular host limit). A stricter host limit still applies. Non-voice turns retain the normal 64,000-character default.
 
 Compare local metadata windows with `compareE2eTelemetryWindows(beforeEntries, afterEntries)` from `src/e2eTelemetry.mjs`. Deltas are after minus before. `failureRate` counts failed turns; `toolFailureRate` uses attributed calls. `toolWaitMs` falls back to summed tool durations, which may overlap; use TTFA percentiles for wall-clock impact.
 

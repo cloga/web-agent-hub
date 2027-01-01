@@ -678,17 +678,22 @@ for (const adapterType of ['dsh', 'copilot-cli']) {
     t.after(() => turns.forEach((turn) => turn.finish()));
     const h = harness(t, adapterType, { runner: interactiveRunner(adapterType, (turn) => turns.push(turn)) });
     const text = `head ${'x'.repeat(15_000)} tail`;
-    for (const [i, prompt] of ['[StackChan 语音对话] test', 'ordinary turn'].entries()) {
+    const cases = [
+      { prompt: '[StackChan 语音对话] test', voice: true },
+      { prompt: 'unprefixed turn', voiceTurn: true, voice: true },
+      { prompt: 'ordinary turn', voice: false },
+    ];
+    for (const [i, { prompt, voiceTurn, voice }] of cases.entries()) {
       const pending = h.start(`guard-${i}`, '', {
-        prompt, isSuperMaster: true, executionMode: 'readonly', member: { role: 'owner', workspaceKey: 'family' },
-        ...(i === 1 ? { sessionRole: 'super_master', turnProfile: 'super_master_interactive', sourceMessageId: 'human' } : {}),
+        prompt, voiceTurn, isSuperMaster: true, executionMode: 'readonly', member: { role: 'owner', workspaceKey: 'family' },
+        ...(!voice ? { sessionRole: 'super_master', turnProfile: 'super_master_interactive', sourceMessageId: 'human' } : {}),
         ...(adapterType === 'dsh' ? { dshSessionId: 'native' } : {}),
       });
       await until(() => turns.length === i + 1);
       const turn = turns[i];
       turn.admit?.();
       const output = await turn.guardOutput(text);
-      if (i === 0) {
+      if (voice) {
         assert.ok(output.length <= 12_000);
         assert.match(output, /^head [\s\S]*truncated[\s\S]* tail$/);
         assert.match(await turn.guardOutput(['ghp', 'z'.repeat(36)].join('_')), /REDACTED:GITHUB_TOKEN/);
