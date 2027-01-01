@@ -51,6 +51,7 @@ const {
 } = require('../lib/sessionQueue');
 const { VERIFIER_ROLE } = require('../lib/superMasterVerifier');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
+const { voiceResponseForViewer } = require('../lib/sessionVoicePrivacy');
 const { checkpointRecoveryNotice } = require('../lib/coordinatorContext');
 const { buildSuperMasterSystemPrompt, isOrdinarySuperMaster, isInteractiveSuperMasterSession, MAX_RUNNER_EPOCH, runnerEpoch,
   isBackgroundWake, isNativeWakeReplay, nativeWakeOutboxId, superMasterRunnerPayload } = require('../lib/superMaster');
@@ -1442,11 +1443,11 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
         const drained = await service.drain(sessionId, { steerItemId: itemId, member }) ?? await service.drain(sessionId);
         const receipt = drained?.jsonBody.turnId === `t_${itemId}` ? drained : null;
         const snapshot = queueSnapshot(await store.getSession(sessionId));
-        return {
+        return voiceResponseForViewer(member, {
           status: receipt?.status ?? 202,
           headers: { 'Cache-Control': 'no-store' },
           jsonBody: { ...receipt?.jsonBody, ...snapshot, queued: snapshot.queuedTurns.some((item) => item.id === itemId) },
-        };
+        });
       }
       const response = await service.drain(sessionId, { steerItemId: itemId, member });
       if (!response) throw new QueueError(409, 'Queue is being edited or dispatched in another window.');
@@ -1478,19 +1479,19 @@ async function handleSessionQueue(request, { operation, body: suppliedBody, stee
       const steered = current.queuedTurns?.some((item) => item.id === steerItemId)
         ? await service.drain(sessionId, { steerItemId, member }) : null;
       const drained = steered ?? await service.drain(sessionId);
-      return withAutomaticPhase({
+      return voiceResponseForViewer(member, withAutomaticPhase({
         status: 202, headers: { 'Cache-Control': 'no-store' },
         jsonBody: await queuedSubmissionBody(store, await store.getSession(sessionId), member, clientItemId, drained),
-      }, phase);
+      }, phase));
     }
     // Editing, clearing or sorting while idle can be the last event after the previous host turn ended.
     const drained = await service.drain(sessionId);
     const latest = await store.getSession(sessionId);
-    return withAutomaticPhase({
+    return voiceResponseForViewer(member, withAutomaticPhase({
       status: method === 'POST' ? 201 : 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: internalCallback ? callbackQueueResult(latest, internalCallback, drained) : queueSnapshot(latest),
-    }, phase);
+    }, phase));
   } catch (error) {
     return errorResponse(error, { method, isCollapseToggle });
   }

@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { voiceSessionForViewer } = require('./sessionVoicePrivacy');
 const { isHostExecutionHealthy, isHostOnline } = require('./hostCapacity');
 const {
   parseChatPreferenceEdits, applyChatPreferenceEdits, parseInitialChatPreferences, withSuperMasterEffectiveModel,
@@ -114,7 +115,7 @@ async function openFavoriteSession(store, member, body) {
   const ref = record.refs.find(({ key }) => key === body.favoriteKey);
   const target = ref && resolve(ref);
   if (!target) return favoriteResponse(404, { error: 'Favorite session is not available.' });
-  if (target.sessionId) return favoriteResponse(200, { session: sessions.find((session) => session.sessionId === target.sessionId) });
+  if (target.sessionId) return favoriteResponse(200, { session: voiceSessionForViewer(member, sessions.find((s) => s.sessionId === target.sessionId)) });
   if (!target.online) return favoriteResponse(409, { error: 'The original Agent is offline.' });
   const adapterType = maps.nodeMap.get(target.hostId)?.adapterType || maps.hostMap.get(target.hostId)?.adapterType || 'dsh';
   const adapterLabel = sanitizeAdapterLabel(maps.nodeMap.get(target.hostId)?.adapterLabel || maps.hostMap.get(target.hostId)?.adapterLabel || '');
@@ -131,7 +132,7 @@ async function openFavoriteSession(store, member, body) {
   if (!createFavoriteResolver(member, [session], maps)({ ...ref, sessionId: session.sessionId })) {
     return favoriteResponse(404, { error: 'Favorite session is not available.' });
   }
-  return favoriteResponse(201, { session });
+  return favoriteResponse(201, { session: voiceSessionForViewer(member, session) });
 }
 
 async function updateSessionChatPreferences(store, sessionId, member, body, hostMap) {
@@ -164,7 +165,7 @@ async function updateSessionChatPreferences(store, sessionId, member, body, host
     } };
   }
   await recordDirectChatPreferenceDefaults(store, session, edits);
-  return { status: 200, headers, jsonBody: { session: withSuperMasterEffectiveModel(session, hostMap.get(session.hostId)) } };
+  return { status: 200, headers, jsonBody: { session: voiceSessionForViewer(member, withSuperMasterEffectiveModel(session, hostMap.get(session.hostId))) } };
 }
 
 function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeout }) {
@@ -208,7 +209,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
             recent.filter((m) => m && m.role !== 'user' && m.turnId).map((m) => m.turnId),
           );
         }
-        sessions.push({ ...cur, ...computeRoomBusyMeta(cur, completedTurnIds, hostMap) });
+        sessions.push({ ...voiceSessionForViewer(member, cur), ...computeRoomBusyMeta(cur, completedTurnIds, hostMap) });
       } else {
         const host = hostMap.get(cur.hostId);
         const hostActive = Boolean(
@@ -216,7 +217,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
           && Array.isArray(host.activeSessionIds)
           && host.activeSessionIds.includes(cur.sessionId),
         );
-        const projected = withSuperMasterEffectiveModel(cur, host);
+        const projected = voiceSessionForViewer(member, withSuperMasterEffectiveModel(cur, host));
         sessions.push(hostActive ? { ...projected, busy: true } : projected);
       }
     }
@@ -259,9 +260,9 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       if (gw.error) return gw.error;
       ({ member, recordCreated: recordDeviceSession, phaseProfile: devicePhaseProfile = '' } = gw);
     }
+    const viewer = recordDeviceSession ? null : member;
     if (Object.hasOwn(body || {}, 'favoriteKey')) return openFavoriteSession(store, member, body);
     const isRoom = body.kind === 'room';
-
     if (isRoom) {
       if (body.relayOnly === true) return cloud.RELAY_ONLY_DIRECT_ONLY_RESPONSE;
       const { hostMap, nodeMap } = await loadNodeAndHostMaps(store);
@@ -463,9 +464,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         return {
           status: 200,
           headers: { 'Cache-Control': 'no-store' },
-          jsonBody: {
-            session: withSuperMasterEffectiveModel(reusable, targetHostRec),
-          },
+          jsonBody: { session: voiceSessionForViewer(viewer, withSuperMasterEffectiveModel(reusable, targetHostRec)) },
         };
       }
     }
@@ -480,7 +479,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
         return {
           status: 200,
           headers: { 'Cache-Control': 'no-store' },
-          jsonBody: { session: existing },
+          jsonBody: { session: voiceSessionForViewer(viewer, existing) },
         };
       }
     }
@@ -523,7 +522,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     if (reused) {
       if (devicePhaseProfile && reused.phaseProfile !== devicePhaseProfile) { await store.updateSession(reused.sessionId, { phaseProfile: devicePhaseProfile }).catch(() => {}); reused.phaseProfile = devicePhaseProfile; }
       if (recordDeviceSession) await recordDeviceSession(reused.sessionId);
-      return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: reused, reused: true } };
+      return { status: 200, headers: { 'Cache-Control': 'no-store' }, jsonBody: { session: voiceSessionForViewer(viewer, reused), reused: true } };
     }
 
     const session = await store.createSession({
@@ -611,7 +610,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
       status: 201,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        session,
+        session: voiceSessionForViewer(viewer, session),
         ...(dispatchNoticeMessage ? { dispatchNoticeMessage } : {}),
       },
     };
@@ -781,7 +780,7 @@ function createSessionCrudHandlers({ pickRandomLeadHost, reconcileRoomBatchTimeo
     return {
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
-      jsonBody: { session: require('./copilotQuota').redactCopilotAccountForMember(member, { session: sessionOut }).session },
+      jsonBody: { session: voiceSessionForViewer(member, require('./copilotQuota').redactCopilotAccountForMember(member, { session: sessionOut }).session) },
     };
   }
 

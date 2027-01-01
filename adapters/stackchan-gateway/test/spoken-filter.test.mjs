@@ -37,6 +37,18 @@ test('full and compact voice screen requests route explicitly and retain tool di
   }
 });
 
+test('both front desk prompts route five diagnostic categories and keep writes behind approval', () => {
+  for (const compact of [true, false]) {
+    const prompt = buildVoiceTurnPrompt('查日志', { compact, readonlyFrontDesk: true });
+    assert.match(prompt, /scope="readonly".*readonlyCategory/);
+    for (const category of ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly']) {
+      assert.ok(prompt.includes(category), category);
+    }
+    assert.match(prompt, /Owner 声纹.*待你拍板.*批准/);
+    assert.match(prompt, /改代码.*重启.*scope="action".*待你拍板/);
+  }
+});
+
 test('voice prompt includes time-bounded labels for multi-speaker turns and never labels mixed speech as one person', () => {
   const prompt = buildVoiceTurnPrompt('Hi there. Hello.', { speakerMatch: {
     multiSpeaker: true, speakerName: 'Dad', segments: [

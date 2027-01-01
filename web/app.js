@@ -7553,6 +7553,8 @@
         row.appendChild(bubble);
       }
       window.HubDispatchSessionLinks?.append(row, m.dispatchedSessions);
+      const voiceAudits = isUser && state.member?.role === 'owner'
+        ? window.HubVoiceprintAudit?.appendForTurn(row, activeSession, m.turnId) : undefined;
       const attNodes = buildAttachmentNodes(m.attachments);
       if (attNodes) row.appendChild(attNodes);
       if (!isUser) window.CloudAgentUi.appendMessageRichMetadata(row, m);
@@ -7717,7 +7719,7 @@
       }
       // Copy-turn actions close over the whole bundle, not just this message.
       appendRow(row);
-      row._renderSignature = `${computeMessagesRenderSignature([m, msgToTurnBundle.get(m)])}:${JSON.stringify(replyContext || null)}`;
+      row._renderSignature = `${computeMessagesRenderSignature([m, msgToTurnBundle.get(m), voiceAudits])}:${JSON.stringify(replyContext || null)}`;
     }
 
     renderingMessage = null;
@@ -10919,6 +10921,7 @@
       }
     }
     const active = getActiveSession();
+    if (JSON.stringify(active?.chiefHandoffs) !== JSON.stringify(previous?.chiefHandoffs)) renderMessages();
     if (active?.preferredModel !== previous?.preferredModel || active?.hostId !== previous?.hostId
       || active?.archivedAt !== previous?.archivedAt || active?.runnerEpoch !== previous?.runnerEpoch
       || ['model', 'reasoning', 'contextTier'].some((field) => active?.chatPreferences?.[field]?.revision !== previous?.chatPreferences?.[field]?.revision)) {
@@ -11503,6 +11506,7 @@
       paging.nextBeforeCursor = data.nextBeforeCursor;
     }
     const active = data.session || state.sessions.find((session) => session.sessionId === sessionId);
+    const handoffsChanged = data.session?.chiefHandoffs && JSON.stringify(active.chiefHandoffs) !== JSON.stringify(getActiveSession()?.chiefHandoffs);
     forgetProvisionalFinals(sessionId, incoming);
     const isRelaySession = typeof getActiveCapabilities === 'function' ? getActiveCapabilities(typeof getHostInfo === 'function' ? getHostInfo(active?.hostId) : null, active).relayOnly : Boolean(active?.relayOnly);
     const prevMessagesForGuard = state.messages;
@@ -11522,6 +11526,7 @@
       renderBackToSourceButton(data.session);
       syncPeerControls(data.session);
       const existing = state.sessions.find((s) => s.sessionId === data.session.sessionId);
+      if (existing && handoffsChanged) existing.chiefHandoffs = data.session.chiefHandoffs;
       if ((existing?.isSuperMaster || isProjectLead(existing))
         && String(data.session.updatedAt || '') >= String(existing.updatedAt || '')) {
         rememberSuperMasterTransition(data.session);
@@ -11686,6 +11691,7 @@
     const nextSignature = computeMessagesRenderSignature(state.messages);
     if (
       isPoll
+      && !handoffsChanged
       && nextSignature === prevSignature
       && paging.hasMore === prevHasMore && paging.hasNewer === prevHasNewer
       && !prunedRoom

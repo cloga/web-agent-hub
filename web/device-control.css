@@ -720,6 +720,19 @@
 .dvp-inline-select { flex: 1 1 140px; min-width: 0; max-width: 100%; }
 .dvp-inline-hint { font-size: 11px; line-height: 1.4; color: var(--text-muted); overflow-wrap: anywhere; }
 .dvp-inline-hint.is-error { color: var(--danger); }
+.voice-handoff-audit {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  max-width: min(100%, 36rem);
+  box-sizing: border-box;
+  border-inline-start: 2px solid var(--text-muted);
+  padding: 4px 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.voice-handoff-audit summary { cursor: pointer; line-height: 32px; color: var(--text-muted); }
 
 .dvp-filtered-row {
   display: flex; flex-direction: column; gap: 3px;

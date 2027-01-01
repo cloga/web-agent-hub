@@ -6,7 +6,7 @@ const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
-const { consumeSourceCallback, isVoiceCallbackSession } = require('../lib/callbackReceipts');
+const { consumeSourceCallback } = require('../lib/callbackReceipts');
 const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
 const {
   MAX_SUMMARY_CHARS,
@@ -15,8 +15,10 @@ const {
   findPrimaryChiefSession,
   dispatchChiefHandoffToChief,
   createDeferredChiefHandoffApproval,
+  isChiefHandoffPolicyAllowed,
 } = require('../lib/chiefHandoffApproval');
-const { classifyChiefHandoffSensitivity, isVoiceFrontDeskSession } = require('../lib/chiefHandoffPolicy');
+const { classifyChiefHandoffSensitivity } = require('../lib/chiefHandoffPolicy');
+const { voiceSource, authorizeVoiceHandoff } = require('../lib/voiceChiefHandoff');
 
 const MAX_REPLY_CHARS = 16000;
 const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
@@ -68,13 +70,14 @@ async function handleChiefHandoff(request) {
     return { status: 403, jsonBody: { error: 'Handoff to Chief is only allowed from ordinary direct sessions.', code: 'HANDOFF_SOURCE_NOT_ALLOWED' } };
   }
 
-  const deferApproval = scope === 'action' && body.deferApproval === true && body.userApproved !== true;
   const member = findMemberById(sourceSession.memberId);
   if (!member) {
     return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
   }
 
-  const isVoice = isVoiceFrontDeskSession(sourceSession) || await isVoiceCallbackSession(store, sourceSession);
+  const voice = await voiceSource(store, sourceSession, sourceTurnId);
+  const isVoice = Boolean(voice);
+  const deferApproval = scope === 'action' && (isVoice || (body.deferApproval === true && body.userApproved !== true));
   const sensitivity = classifyChiefHandoffSensitivity({
     summary,
     prompt,
@@ -107,7 +110,10 @@ async function handleChiefHandoff(request) {
     };
   }
 
-  if (deferApproval || sensitivity.voicePrivacyGateRequired) {
+  const voiceprintAudit = isVoice && isChiefHandoffPolicyAllowed(member)
+    ? await authorizeVoiceHandoff(store, { sourceSession, sourceTurnId, voice, body, scope, summary, prompt, sensitivity })
+    : null;
+  if (deferApproval || (isVoice && voiceprintAudit?.authMode !== 'voiceprint_owner_auto')) {
     return createDeferredChiefHandoffApproval(store, {
       hostAuth,
       sourceSession,
@@ -117,7 +123,8 @@ async function handleChiefHandoff(request) {
       member,
       summary,
       prompt,
-      scope: sensitivity.voicePrivacyGateRequired ? 'readonly' : 'action',
+      scope,
+      voiceprintAudit,
       privacyGated: sensitivity.voicePrivacyGateRequired,
       isVoice,
     });
@@ -135,6 +142,7 @@ async function handleChiefHandoff(request) {
     scope,
     isVoice,
     asyncCallback,
+    voiceprintAudit,
   });
   if (!dispatched.ok) {
     return dispatched.response;
@@ -151,6 +159,7 @@ async function handleChiefHandoff(request) {
       scope,
       summary,
       ...(autoApproved ? { autoApproved: true } : {}),
+      ...(voiceprintAudit ? { authMode: voiceprintAudit.authMode } : {}),
     },
   };
 }

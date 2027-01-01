@@ -1,5 +1,6 @@
 'use strict';
 
+const { voiceResponseForViewer } = require('./sessionVoicePrivacy');
 const crypto = require('node:crypto');
 const { authenticateHostRequestAsync, authenticateMemberRequest, canMemberAccessSession } = require('./auth');
 const { authorizeDeviceGatewaySessionAccess, resolveDeviceGatewayArchivedPhase } = require('./deviceGatewayAuth');
@@ -22,6 +23,19 @@ const {
   evaluateSessionPhaseRolloverRecommendation,
 } = require('./phaseRolloverPolicy');
 
+function stackChanSessionDevices(devices, sessionId) {
+  return Object.values(devices || {}).filter((rec) => {
+    if (!rec || typeof rec !== 'object' || !isStackChanKind(rec.kind)) return false;
+    if (rec.authorizedGrant || rec.desiredConfig?.activeSession || rec.desiredConfig?.computeBinding) {
+      return rec.authorizedGrant?.allowedSessionId === sessionId
+        || rec.authorizedGrant?.createdSessionId === sessionId
+        || rec.desiredConfig?.activeSession?.sessionId === sessionId
+        || rec.desiredConfig?.computeBinding?.sessionId === sessionId;
+    }
+    return rec.activeSession?.sessionId === sessionId || rec.computeBinding?.sessionId === sessionId;
+  });
+}
+
 async function isSessionBoundToStackChan(store, sessionId, { failClosed = false } = {}) {
   const safeSid = sanitizeId(sessionId);
   if (!safeSid || !store || typeof store.getDeviceRegistry !== 'function') return failClosed;
@@ -29,32 +43,7 @@ async function isSessionBoundToStackChan(store, sessionId, { failClosed = false 
     const current = await store.getDeviceRegistry();
     const devices = current?.value?.devices;
     if (!devices || typeof devices !== 'object' || Array.isArray(devices)) return failClosed;
-    for (const rec of Object.values(devices)) {
-      if (!rec || typeof rec !== 'object' || !isStackChanKind(rec.kind)) continue;
-      const hasServerBinding = Boolean(
-        rec.authorizedGrant
-        || rec.desiredConfig?.activeSession
-        || rec.desiredConfig?.computeBinding,
-      );
-      if (hasServerBinding) {
-        if (
-          rec.authorizedGrant?.allowedSessionId === safeSid
-          || rec.authorizedGrant?.createdSessionId === safeSid
-          || rec.desiredConfig?.activeSession?.sessionId === safeSid
-          || rec.desiredConfig?.computeBinding?.sessionId === safeSid
-        ) {
-          return true;
-        }
-        continue;
-      }
-      if (
-        rec.activeSession?.sessionId === safeSid
-        || rec.computeBinding?.sessionId === safeSid
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return stackChanSessionDevices(devices, safeSid).length > 0;
   } catch (error) {
     if (failClosed) console.warn('[phone] Device binding lookup failed; denying access.', error?.name);
     return failClosed;
@@ -306,7 +295,7 @@ async function handleDirectSessionRollover(request) {
         nextSessionId: result.sessionId,
       });
     }
-    return { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: result };
+    return voiceResponseForViewer(hostAuth ? null : member, { status: 201, headers: { 'Cache-Control': 'no-store' }, jsonBody: result });
   } catch (error) {
     if (error.status && error.code) {
       return { status: error.status, jsonBody: { error: error.message, code: error.code } };
@@ -341,6 +330,7 @@ module.exports = {
   normalizeDirectPhaseProfile,
   resolveDirectPhaseProfile,
   isSessionBoundToStackChan,
+  stackChanSessionDevices,
   persistDirectPhaseSessionTelemetry,
   directPhaseCreateFields,
   normalizeJournalBytes,

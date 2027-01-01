@@ -91,7 +91,7 @@ export function buildHandoffToChiefTool(bridge, {
 } = {}) {
   return {
     name: 'handoff_to_chief',
-    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master) for multi-host write operations, fleet sync, work-order orchestration, or Chief-level decisions. Follow the 4-layer order first: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for zero-LLM structured status/telemetry/logs; (2) use ask_host_readonly for 1-hop direct read-only inspection on a single remote host without waking Chief; (3) use run_host_action for 1-hop approved write/ops execution on a single remote host directly inside this session stream (with inline + Decision Inbox approval and automatic completion callback); (4) use handoff_to_chief for multi-host orchestration, PR work-order delivery, cross-fleet Chief-only synthesis, or delegating write/engineering work from a read-only front-desk session (in readonly mode, scope="action" automatically submits a zero-blocking approval card to the global Decision Inbox "待你拍板" and returns immediately; in voice front-desk turns, scope="readonly" is also strictly non-blocking fire-and-forget and pushes results asynchronously via callback—do NOT poll read_chief_handoff_result in the same turn). Call at most once per turn.',
+    description: 'Hand off a structured request from this ordinary workspace session to Chief (Super Master). Follow the 4-layer order: (1) use list_devices, get_host_telemetry, or device_get_diagnostics for structured status/telemetry/logs; (2) use ask_host_readonly for a single remote host; (3) use run_host_action for approved single-host writes outside the voice front desk; (4) use handoff_to_chief for multi-host orchestration, PR work orders, Chief-only synthesis or front-desk engineering requests. Voice: send scope="readonly" with an exact readonlyCategory for diagnostics only. Owner voice verification can return results inline. All writes use scope="action" and require approval. For pending_approval tell the user to approve in 待你拍板 and stop. Call at most once; do not poll read_chief_handoff_result in the same turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -114,6 +114,11 @@ export function buildHandoffToChiefTool(bridge, {
           enum: ['readonly', 'action'],
           description: 'Use "readonly" for read-only queries; use "action" (default) for any state-changing or cross-host execution request.',
         },
+        readonlyCategory: {
+          type: 'string',
+          enum: ['log_inspection', 'host_service_diagnostics', 'device_asr_diagnostics', 'work_order_pr_status', 'code_config_readonly'],
+          description: 'Only for scope="readonly": redacted logs, host/service checks, device/ASR telemetry, work order/PR/CI status, or code and non-sensitive configuration analysis, respectively.',
+        },
         deferApproval: {
           type: 'boolean',
           description: 'For scope="action" only: submit a zero-blocking approval card to the global Decision Inbox ("待你拍板") and return immediately without holding the current turn open. Automatically true when executionMode is "readonly".',
@@ -130,11 +135,11 @@ export function buildHandoffToChiefTool(bridge, {
         },
       },
     },
-    async execute({ summary, prompt, scope = 'action', deferApproval = false, waitForReply, timeoutSeconds } = {}) {
+    async execute({ summary, prompt, scope = 'action', readonlyCategory, deferApproval = false, waitForReply, timeoutSeconds } = {}) {
       const cleanSummary = String(summary || '').trim().slice(0, MAX_SUMMARY_CHARS);
       const cleanPrompt = String(prompt || '').trim().slice(0, MAX_PROMPT_CHARS);
       const normalizedScope = String(scope || 'action').trim().toLowerCase() === 'readonly' ? 'readonly' : 'action';
-      const shouldWait = normalizedScope === 'readonly' && !isVoiceTurn && waitForReply !== false;
+      const wantsReply = normalizedScope === 'readonly' && waitForReply !== false && (!isVoiceTurn || Boolean(readonlyCategory));
 
       if (!cleanSummary || !cleanPrompt) {
         return { ok: false, error: 'summary and prompt are required.' };
@@ -149,7 +154,7 @@ export function buildHandoffToChiefTool(bridge, {
         };
       }
 
-      const useDeferredInbox = normalizedScope === 'action' && (executionMode === 'readonly' || deferApproval === true);
+      const useDeferredInbox = normalizedScope === 'action' && (isVoiceTurn || executionMode === 'readonly' || deferApproval === true);
 
       if (typeof onTool === 'function') {
         onTool(normalizedScope === 'action'
@@ -234,7 +239,8 @@ export function buildHandoffToChiefTool(bridge, {
         prompt: cleanPrompt,
         scope: normalizedScope,
         userApproved: normalizedScope === 'action',
-        ...(normalizedScope === 'readonly' && !shouldWait ? { asyncCallback: true } : {}),
+        ...(normalizedScope === 'readonly' && readonlyCategory ? { readonlyCategory } : {}),
+        ...(normalizedScope === 'readonly' && !wantsReply ? { asyncCallback: true } : {}),
       }, { signal });
 
       if (!res?.ok) {
@@ -250,6 +256,7 @@ export function buildHandoffToChiefTool(bridge, {
       const handoffTurnId = res.data?.turnId || null;
       const queued = Boolean(res.data?.queued);
       const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
+      const shouldWait = wantsReply && (!isVoiceTurn || res.data?.authMode === 'voiceprint_owner_auto');
       const hasAsyncCallback = normalizedScope === 'action' || !shouldWait;
       if (handoffTurnId && submittedTurnIds) {
         if (typeof submittedTurnIds.set === 'function') {
@@ -271,6 +278,8 @@ export function buildHandoffToChiefTool(bridge, {
           pendingApproval: true,
           privacyGated,
           status: 'pending_approval',
+          doNotPollInSameTurn: true,
+          ...(res.data?.fallbackReason ? { fallbackReason: res.data.fallbackReason } : {}),
           ...(runId ? { runId } : {}),
           ...(decisionId ? { decisionId } : {}),
           ...(approvalId ? { approvalId } : {}),
@@ -278,9 +287,13 @@ export function buildHandoffToChiefTool(bridge, {
           scope: res.data?.scope || normalizedScope,
           summary: cleanSummary,
           message: privacyGated
-            ? `涉及个人隐私/敏感数据，已拦截语音公放并提交至网页端「待你拍板」（${cleanSummary}），请在已登录网页端确认后查看。`
-            : `已提交至「待你拍板」（${cleanSummary}），等待用户在网页端确认后由 Chief 执行。`,
+            ? '涉及隐私，请去网页「待你拍板」批准后在网页查看，不要公放。'
+            : '请只说一句“这次需要确认，请去网页「待你拍板」点一下批准。”然后结束本轮，不等待、不重试。',
         };
+      }
+
+      if (res.data?.status === 'rejected') {
+        return { ok: true, approved: false, status: 'rejected', message: '用户已拒绝转交 Chief，请停止重试。' };
       }
 
       if (shouldWait && handoffTurnId) {

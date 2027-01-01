@@ -20,6 +20,7 @@ const { normalizeDeviceKind } = require('../lib/deviceCapabilities');
 const { sessionHasImage } = require('../lib/deviceScreenImage');
 const { PHONE_COMMANDS } = require('../lib/devicePhoneSanitizer');
 const { phoneAccessError } = require('../lib/devicePhoneAccess');
+const { CHIEF_READONLY, deniesChiefMutation } = require('../lib/chiefTurnAccess');
 const { NETEASE_AUTH_MUTATION_ACTIONS, BILIBILI_AUTH_MUTATION_ACTIONS, isKidBlockedSmartHomeControl } = require('../lib/deviceConnectorSanitizer');
 const { recordCapabilityUsageBatch } = require('../lib/capabilityUsage');
 const { getHubRuntimeMetricsRing } = require('../lib/runtimeMetricsRing');
@@ -184,6 +185,9 @@ async function handlePostDeviceCommand(request) {
     return { status: 401, headers: NO_STORE_HEADERS, jsonBody: { error: 'Unauthorized' } };
   }
   const { member, viaHost } = caller;
+  if (viaHost && body.action !== 'get_diagnostics' && await deniesChiefMutation(store, caller.session, null, body.action)) {
+    return { status: 403, headers: NO_STORE_HEADERS, jsonBody: CHIEF_READONLY };
+  }
   if (body.action === 'manage_voiceprints' && typeof body.payload?.action === 'string'
     && OWNER_VOICEPRINT_ACTIONS.includes(body.payload.action.trim().toLowerCase()) && (viaHost || member.role !== ROLES.OWNER)) {
     return { status: 403, headers: NO_STORE_HEADERS, jsonBody: { error: 'Only a signed-in owner can manage voiceprint ownership.' } };

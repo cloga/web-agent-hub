@@ -1,5 +1,6 @@
 'use strict';
 
+const { voiceSessionForViewer } = require('./sessionVoicePrivacy');
 const crypto = require('node:crypto');
 const { redact } = require('./anomalyInbox');
 const { isHostOnline } = require('./hostCapacity');
@@ -314,7 +315,7 @@ function createListMessagesHandler({ reconcileRoomBatchTimeout, computeRoomBusyM
       status: 200,
       headers: { 'Cache-Control': 'no-store' },
       jsonBody: {
-        session: redacted.session,
+        session: voiceSessionForViewer(member, redacted.session),
         ...(page || {}), messages: isRelayOnly ? [] : redacted.messages,
         ...(isRelayOnly ? { relayOnly: true } : {}),
         ...(rolloverRecommendation ? { rolloverRecommendation } : {}),

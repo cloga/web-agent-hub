@@ -156,6 +156,7 @@ function sanitizeQueuedReplyTo(raw) {
 function persistedQueueExecutionOptions(record) {
   return {
     ...(EXECUTION_MODES.includes(record.executionMode) ? { executionMode: record.executionMode } : {}),
+    ...(record.chiefReadonly === true ? { chiefReadonly: true } : {}),
     ...(record.superMasterOrchestrateOnly === true ? { superMasterOrchestrateOnly: true } : {}),
   };
 }
@@ -434,7 +435,7 @@ function createQueueService({
         queue.push({
           id: newId, sessionId, prompt: body.prompt, attachments, replyTo: sanitizeQueuedReplyTo(body.replyTo),
           model: String(body.model || '').slice(0, 100), ...require('./cloudAgentSanitizers').sanitizeTurnOptions(body),
-          ...(pageContext ? { pageContext } : {}), ...(body.executionMode ? { executionMode: body.executionMode } : {}),
+          ...(pageContext ? { pageContext } : {}), ...persistedQueueExecutionOptions({ executionMode: body.executionMode, chiefReadonly: latest.isSuperMaster && body.chiefReadonly }),
           ...(body.fleetMode === true ? { fleetMode: true } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(ctxResolved.contextTier ? { contextTier: ctxResolved.contextTier } : {}),
           ...(body.allowLocalEditOnce === true ? { allowLocalEditOnce: true } : {}),
@@ -828,7 +829,7 @@ function createQueueService({
       let superMasterSteerParentTurnId = previous?.superMasterSteerParentTurnId;
       if (!previous && steerSuperMaster) {
         // Native Steer runs under the parent turn's tool policy, not the queued item's policy.
-        if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext
+        if (latest.memberId !== member.memberId || item.attachments?.length || item.pageContext || item.chiefReadonly
           || item.superMasterOrchestrateOnly === true
           || (item.executionMode && item.executionMode !== 'autopilot')) return { abort: true };
         const parent = Object.entries(latest.superMasterActiveTurns || {}).find(([, turn]) =>

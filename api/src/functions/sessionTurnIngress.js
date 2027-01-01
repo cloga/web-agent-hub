@@ -9,6 +9,7 @@ const {
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
 const { sanitizeVoiceprintAttestation } = require('../lib/voiceprintAttestation');
+const { voiceResponseForViewer } = require('../lib/sessionVoicePrivacy');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -258,7 +259,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const response = target.isSuperMaster
     ? await queue.submitInteractiveSessionTurn(store, target, member, body)
     : await queue.submitSessionTurn(store, target.sessionId, member, body, { voiceprintAttestation });
-  return withAutomaticPhase(response, phase);
+  return voiceResponseForViewer(hostAuth ? null : member, withAutomaticPhase(response, phase));
 }
 
 module.exports = { handleSubmitTurn, projectLocalEditForbidden };

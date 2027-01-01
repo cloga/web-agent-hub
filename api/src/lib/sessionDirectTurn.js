@@ -119,6 +119,10 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       return { status: 409, jsonBody: { error: '原始消息不可用，无法安全重放。' } };
     }
     const isSuperMasterTurn = Boolean(session.isSuperMaster);
+    // A readonly handoff restricts orchestration too, unlike the local-edit policy of a normal Chief turn.
+    const chiefReadonly = isSuperMasterTurn && (body.chiefReadonly === true || replaySource?.chiefReadonly === true
+      || options.preparedUserMessage?.chiefReadonly === true);
+    if (chiefReadonly && executionMode !== 'no_tools') executionMode = 'readonly';
     const model = resolveSessionModelPreference({ session, host: hostMap.get(session.hostId), bodyModel: body.model });
     const superMasterOrchestrateOnly = isSuperMasterTurn && options.superMasterOrchestrateOnly === true;
     const { isInteractiveHumanSession } = require('./sessionQueue');
@@ -183,6 +187,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       ...(replyToMessageId ? { replyToMessageId, replyToMeta: replyCtx.replyToMeta } : {}),
       ...(model.explicitModel ? { requestedModel: model.explicitModel } : {}),
       ...(executionMode ? { executionMode } : {}),
+      ...(chiefReadonly ? { chiefReadonly: true } : {}),
       ...(superMasterOrchestrateOnly ? { superMasterOrchestrateOnly: true } : {}),
       ...(localEditOverride ? { localEditOverride } : {}),
     }, { insertOnly: Boolean(inputOutboxId) });
@@ -206,7 +211,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
       && (superMasterLocalEditPolicy === 'orchestrate_only' || superMasterLocalEditPolicy === 'readonly');
     const effectiveExecutionMode = superMasterRestrictedEdit && executionMode !== 'no_tools' ? 'readonly' : executionMode;
     const phoneToolsEnabled = !options.internalCallback && await canUsePhoneTools(store, session, member, effectiveExecutionMode, userMessage);
-    const screenPushEnabled = !options.internalCallback && isInteractiveSuperMasterSession(session) && effectiveExecutionMode !== 'no_tools';
+    const screenPushEnabled = !chiefReadonly && !options.internalCallback && isInteractiveSuperMasterSession(session) && effectiveExecutionMode !== 'no_tools';
     const phase = isInteractiveSuperMasterSession(session) ? selectPhaseHandover(session, turnId) : null;
     const handoverPhase = phase?.base || phase?.brief ? phase : undefined;
     const handover = isSuperMasterTurn
@@ -251,6 +256,7 @@ function createDirectTurnSubmitter({ submitTurnForMember }) {
         ...(isProjectLeadTurn ? { superMasterSystemPrompt, localEditPolicy: superMasterLocalEditPolicy } : {}),
         ...(isSuperMasterTurn ? {
           isSuperMaster: true,
+          ...(chiefReadonly ? { chiefReadonly: true } : {}),
           ...(handoverPhase ? { handoverPhase } : {}),
           ...superMasterRunnerPayload(session),
           ...(isInteractiveSuperMasterSession(session)
