@@ -503,6 +503,11 @@ export function buildGlobalConnectorTools(bridge, {
   if (!sid) return [];
   const lookup = sharedLookup ?? createDeviceLookup(bridge, sid, deviceCacheTtlMs, signal);
   const notify = (text) => { if (typeof onTool === 'function') onTool(text); };
+  // Chief also runs background callbacks. Only a matching interactive envelope grants physical tools.
+  const active = bridge.activeTurns?.get(turnId);
+  const chief = active?.sessionId === sid && active.member?.memberId === memberId ? active.member : null;
+  const deviceMode = sharedLookup ? executionMode : chief?.deviceCommandMode;
+  const allowDevices = executionMode !== 'no_tools' && (sharedLookup || ['readonly', 'hitl', 'autopilot'].includes(deviceMode));
   const dispatchAndWaitConnectorCommand = async (client, command) => {
     let result;
     try {
@@ -522,11 +527,12 @@ export function buildGlobalConnectorTools(bridge, {
   };
 
   return [
-    ...(executionMode === 'no_tools' ? [] : [
+    ...(allowDevices ? [
       buildListDevices(lookup, notify),
-      buildDeviceCommand(bridge, { sessionId: sid, turnId, member, memberId, executionMode, phaseProfile, signal, lookup,
+      buildDeviceCommand(bridge, { sessionId: sid, member: sharedLookup ? member : chief, memberId,
+        executionMode: deviceMode, phaseProfile, signal, lookup,
         dispatch: (client, command) => sendDeviceCommand(client, lookup, command), wait: waitForDeviceCommandResult }),
-    ]),
+    ] : []),
     buildCloudCostTool(bridge, { sessionId: sid, onTool }),
     buildScreenImageTool((deviceId, payload) => runConnector('device_show_image', deviceId, payload, '等待设备显示图片回执超时。')),
     ...buildScreenPushTools(bridge, { sessionId: sid, turnId, member, dispatch: runConnector }),

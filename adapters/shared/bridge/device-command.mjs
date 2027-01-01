@@ -149,11 +149,9 @@ function receiptError(result) {
 }
 
 export function buildDeviceCommand(bridge, {
-  sessionId, turnId, member, memberId, executionMode, phaseProfile, signal, lookup, dispatch, wait,
+  sessionId, member, memberId, executionMode, phaseProfile, signal, lookup, dispatch, wait,
 }) {
-  const active = bridge.activeTurns?.get(turnId);
-  const caller = member ?? (active?.sessionId === sessionId ? active.member : null);
-  const owner = caller?.role === 'owner' && caller.memberId && caller.memberId === memberId;
+  const owner = member?.role === 'owner' && member.memberId && member.memberId === memberId;
   const conservative = executionMode === 'readonly' || phaseProfile === 'stackchan';
   const uncertain = new Set();
   let motion = new AbortController();

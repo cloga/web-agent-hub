@@ -58,7 +58,7 @@ async function fixture(t, action = 'device_show_image', environment = {}) {
   return { store, saved, path, headers, send, download, deviceId, heartbeat };
 }
 
-test('both adapters receive screen_push capability for interactive readonly Chief turns', async (t) => {
+test('both adapters receive screen_push and conservative device commands for interactive readonly Chief turns', async (t) => {
   const { handleSubmitTurn } = require('../src/functions/sessions');
   const { signSessionToken, buildSessionCookie } = require('../src/lib/auth');
   const { store } = await fixture(t, 'screen_push', {
@@ -77,6 +77,7 @@ test('both adapters receive screen_push capability for interactive readonly Chie
     const { payload } = (await store.listPendingTurns(hostId)).find((p) => p.turnId === response.jsonBody.turnId).envelope;
     assert.equal(payload.executionMode, 'readonly');
     assert.equal(payload.member.screenPushEnabled, true);
+    assert.equal(payload.member.deviceCommandMode, 'readonly');
   }
 });
 

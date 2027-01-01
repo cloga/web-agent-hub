@@ -48,10 +48,14 @@ test('global Chief tools resolve the active session owner, no_tools does not reg
   bridge.activeTurns = new Map([['turn', context]]);
   const command = () => buildGlobalConnectorTools(bridge, { sessionId: 'current', turnId: 'turn', memberId: 'account' })
     .find(t => t.name === 'device_command');
+  assert.equal(command(), undefined);
+  context.member.deviceCommandMode = 'readonly';
   assert.equal((await command().execute(drive)).ok, true);
   assert.deepEqual(posts[0].payload, { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 });
+  await command().execute({ action: 'drive', payload: { velocity: 0.5 } });
+  assert.equal(posts.at(-1).payload.velocity, 0.35);
   context.sessionId = 'other';
-  assert.equal((await command().execute(drive)).code, 'DEVICE_FORBIDDEN');
+  assert.equal(command(), undefined);
 });
 
 test('discovery intersects advertisements, projects only compact telemetry and routes without implicit binding', async () => {

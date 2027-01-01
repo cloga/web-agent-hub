@@ -152,7 +152,7 @@ async function conservativeDrive(store, { session, sessionId }) {
   const active = Object.keys(session.queueActiveTurns || {});
   const user = (await store.listMessages(sessionId, 20)).findLast(message => message.role === 'user');
   return !user || (active.length && (active.length !== 1 || active[0] !== user.turnId))
-    || !['hitl', 'autopilot'].includes(user.executionMode) || user.voiceTurn === true
+    || !['hitl', 'autopilot'].includes(user.executionMode) || user.superMasterOrchestrateOnly || user.voiceTurn === true
     || user.phaseProfile === 'stackchan' || String(user.content || '').includes('[StackChan 语音对话]')
     || await isSessionBoundToStackChan(store, sessionId, { failClosed: true });
 }

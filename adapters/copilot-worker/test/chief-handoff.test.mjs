@@ -326,14 +326,14 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   };
   await dispatchTurn('chief', 'legacy', chief);
   const legacy = capturedTools.at(-1);
-  assert.ok(legacy.includes('device_command') && legacy.includes('list_devices'));
+  assert.ok(!legacy.includes('device_command') && !legacy.includes('list_devices'));
   assert.ok(legacy.includes('device_show_image') && !legacy.includes('screen_push'));
   await dispatchTurn('chief', 'interactive', { ...chief,
-    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true } });
-  assert.deepEqual(capturedTools.at(-1).sort(), [...legacy, 'screen_push'].sort());
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });
+  assert.deepEqual(capturedTools.at(-1).sort(), [...legacy, 'screen_push', 'list_devices', 'device_command'].sort());
 
   await dispatchTurn('chief', 'handoff', { ...chief, chiefReadonly: true,
-    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true } });
+    member: { memberId: 'owner', role: 'owner', workspaceKey: 'owner', screenPushEnabled: true, deviceCommandMode: 'readonly' } });
   const readonly = capturedTools.at(-1);
   assert.ok(readonly.includes('get_task_status') && readonly.includes('ask_agents') && readonly.includes('get_host_telemetry'));
   assert.deepEqual(readonly.filter((name) => ![
