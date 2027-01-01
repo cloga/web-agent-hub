@@ -14,6 +14,7 @@ import {
   extractMcpDeviceStatus,
   extractOtaSystemInfo,
 } from '../src/deviceHealth.mjs';
+import * as healthFields from '../src/deviceHealthFields.mjs';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { GATEWAY_BUNDLE_FILES } from '../scripts/build-release.mjs';
@@ -481,6 +482,64 @@ test('Critic R1 regression: 1,440 60s device_status polls over 24h do not thrash
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('AXP2101 reset causes decode every defined bit and distinguish zero from invalid data', () => {
+  const { decodeAxp2101ResetCauses } = healthFields;
+  assert.deepEqual(decodeAxp2101ResetCauses({ powerOnStatus: '0xff', powerOffStatus: 255 }), {
+    powerOn: ['poweron_key', 'irq_pin', 'vbus_insert', 'bat_charge', 'bat_insert', 'en_mode'],
+    powerOff: ['poweroff_key_long', 'sw_poweroff', 'vsys_uvlo', 'bat_over_discharge', 'dcdc_ovp_uvp', 'die_over_temp', 'en_low', 'vbus_drop_or_reset'],
+  });
+  assert.deepEqual(decodeAxp2101ResetCauses({ powerOnStatus: 0, powerOffStatus: '0x100' }), {
+    powerOn: [], powerOff: null,
+  });
+  assert.equal(decodeAxp2101ResetCauses({ powerOnStatus: true, powerOffStatus: 4.5 }), null);
+});
+
+test('AXP2101 telemetry from OTA and MCP survives replay and enriches power diagnoses', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-pmic-test-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const logFile = path.join(tmpDir, 'health.jsonl');
+  let now = Date.UTC(2026, 11, 30);
+  const options = { logFile, nowImpl: () => now };
+  const store = createDeviceHealthStore(options);
+  const device = { deviceId: 'sc-test' };
+  const ota = extractOtaSystemInfo({
+    application: { version: 'test-build' },
+    system: { reset_reason: 'poweron', uptime_s: 4, pmic_pwron_status: '0x04' },
+    battery: { level: 64, pmic_pwron_status: 1, pmic_pwroff_status: '0x84' },
+  }, device);
+  assert.equal(ota.pmicPowerOnStatus, 4);
+  assert.equal(ota.pmicPowerOffStatus, 132);
+  const first = store.recordOtaCheck(ota);
+  assert.match(first.diagnosis.summary, /复位 poweron.*vbus_insert.*vsys_uvlo, vbus_drop_or_reset/);
+  assert.equal(first.battery.level, 64);
+
+  for (let i = 0; i < 2; i += 1) {
+    now += 60_000;
+    store.recordOtaCheck(ota);
+  }
+  const mcp = extractMcpDeviceStatus({
+    system: { uptimeS: 5, pmicPowerOnStatus: 256, pmicPowerOffStatus: 2 },
+    battery: { level: 64, pmicPowerOnStatus: 4 },
+  }, device);
+  assert.equal(mcp.pmicPowerOnStatus, 4);
+  assert.equal(mcp.pmicPowerOffStatus, 2);
+  store.recordDeviceStatus(mcp);
+  now += 1_000;
+  store.recordDeviceStatus(extractMcpDeviceStatus({ system: { uptimeS: 6, pmicPowerOffStatus: '0x04' } }, device));
+  const replay = createDeviceHealthStore(options).getSnapshot();
+  assert.equal(replay.pmicPowerOffStatus, 4);
+  assert.equal(replay.pmicPowerOnStatus, 4);
+  assert.equal(replay.diagnosis.code, 'power_reboot_loop');
+  assert.match(replay.diagnosis.summary, /vbus_insert.*vsys_uvlo/);
+
+  const legacy = extractMcpDeviceStatus({ system: { resetReason: 'poweron', uptimeS: 1 }, battery: { level: 64 } }, device);
+  assert.ok(!Object.hasOwn(legacy, 'pmicPowerOnStatus'));
+  const laterBoot = store.recordDeviceStatus(legacy);
+  assert.ok(!Object.hasOwn(laterBoot, 'pmicPowerOffStatus'));
+  assert.doesNotMatch(laterBoot.diagnosis.summary, /AXP2101/);
+  assert.equal(classifyHardwareHealthDiagnosis({ resetReason: 'poweron' }).summary, '复位 poweron');
 });
 
 test('power telemetry accepts both wire spellings, records VBUS transitions, and reloads millivolts', (t) => {
