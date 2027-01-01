@@ -8,7 +8,7 @@ const {
   projectLogicalDevices, selectRelayCommandTargets,
 } = require('./deviceRelayProjection');
 const { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintSettings, relayPreferences } = require('./deviceCommandSanitizer');
-const { ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
+const { ownerSettings, resolveOwnerCommand, reconcileOwnerRemoval, voiceprintCommandSettings, projectOwnerSettings } = require('./deviceVoiceprintOwner');
 const { sanitizeSupportedCommands } = require('./deviceConnectorSanitizer');
 const { screenGrants } = require('./deviceScreenImage');
 const { cameraMetadata, scopeCameraCommand, deliverCameraCommand } = require('./deviceScreenPush');
@@ -428,9 +428,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
     const wantsRestore = body?.needsConfigRestore === true;
     const rawSanitizedDiagnostics = sanitizeHeartbeatDiagnostics(body);
     const restoring = wantsRestore || body?.needsVoiceprintRestore === true;
-    if (!restoring || body?.localAudioSettings?.voiceprintOwner === true) {
-      inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, rawSanitizedDiagnostics?.voiceprints);
-    }
+    const ownerReport = !restoring || body?.localAudioSettings?.voiceprintOwner === true ? rawSanitizedDiagnostics?.voiceprints : null;
+    inheritedDesired = reconcileOwnerRemoval(inheritedDesired, existing, ownerReport);
     let restoreConfig = wantsRestore ? resolveRestoreConfig({ ...existing, desiredConfig: inheritedDesired })
       : restoring ? sanitizeDesiredConfig(ownerSettings(inheritedDesired)) : null;
     if (restoreConfig) delete restoreConfig.voiceprintAutoDevIntakeHandoff;
@@ -589,13 +588,9 @@ async function dispatchDeviceCommand(store, {
     const targetIds = viaHost && GENERIC_DEVICE_ACTIONS.includes(action)
       ? targets.filter(id => registry.devices[id].supportedCommands?.includes(action) !== false) : targets;
     if (!targetIds.length) return { ok: false, status: 400, error: 'Device does not advertise this action.' };
-    const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';
-    const ownerTarget = bindingOwner && resolveOwnerTarget(checked.payload, existing);
-    if (bindingOwner && !ownerTarget) return { ok: false, status: 400, error: 'Missing or ambiguous voiceprint profile.' };
-    const serverOnly = action === 'manage_voiceprints' && checked.payload.action === 'set_auto_dev_intake';
-    if (serverOnly && checked.payload.enabled && !existing.desiredConfig?.ownerProfileId) {
-      return { ok: false, status: 400, error: '请先绑定 Owner 声纹。' };
-    }
+    const { ownerTarget, serverOnly, error } = action === 'manage_voiceprints'
+      ? resolveOwnerCommand(checked.payload, existing) : {};
+    if (error) return { ok: false, status: 400, error };
     const command = {
       commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
       action,
@@ -637,7 +632,7 @@ async function dispatchDeviceCommand(store, {
       };
       wakeTargets.push({ deviceId: tid, hostId: rec.hostId });
     }
-    if (authorizedGame !== undefined) {
+    if (!serverOnly && authorizedGame !== undefined) {
       for (const peer of [existing, ...siblingRelays]) {
         if (!peer || targetSet.has(peer.deviceId) || !registry.devices[peer.deviceId]?.authorizedGame) continue;
         registry.devices[peer.deviceId] = { ...registry.devices[peer.deviceId], authorizedGame: null };

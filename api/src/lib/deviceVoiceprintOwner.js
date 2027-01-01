@@ -31,12 +31,19 @@ function ownerSettings(raw) {
 }
 
 // Pin names to an existing ID in the same registry CAS as the command. Never restore by display name.
-function resolveOwnerTarget(payload, record) {
+function resolveOwnerCommand(payload, record) {
+  if (payload.action === 'set_auto_dev_intake') {
+    if (payload.enabled && !record.desiredConfig?.ownerProfileId) return { error: '请先绑定 Owner 声纹。' };
+    return { serverOnly: true };
+  }
+  if (payload.action !== 'bind_owner') return {};
   const profiles = record.diagnostics?.voiceprints?.profiles || [];
   const matches = profiles.filter((p) => payload.id ? p.id === payload.id : p.name.toLowerCase() === payload.name.toLowerCase());
   const target = matches[0];
-  if (matches.length !== 1 || !validId(target.id) || profiles.filter((p) => p.id === target.id).length !== 1) return null;
-  return target;
+  if (matches.length !== 1 || !validId(target.id) || profiles.filter((p) => p.id === target.id).length !== 1) {
+    return { error: 'Missing or ambiguous voiceprint profile.' };
+  }
+  return { ownerTarget: target };
 }
 
 function reconcileOwnerRemoval(desired, existing, reported) {
@@ -96,6 +103,6 @@ function projectOwnerSettings(vp, record) {
 }
 
 module.exports = {
-  OWNER_VOICEPRINT_ACTIONS, sanitizeOwnerCommand, ownerSettings, resolveOwnerTarget, reconcileOwnerRemoval,
+  OWNER_VOICEPRINT_ACTIONS, sanitizeOwnerCommand, ownerSettings, resolveOwnerCommand, reconcileOwnerRemoval,
   confirmedOwnerProfileId, confirmedOwnerSettings, voiceprintCommandSettings, projectOwnerSettings,
 };
