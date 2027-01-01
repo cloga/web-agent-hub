@@ -8,7 +8,7 @@ const {
   findMemberById,
 } = require('./auth');
 const { recordDeviceCreatedSession } = require('./deviceRegistry');
-const { confirmedOwnerSettings } = require('./deviceVoiceprintOwner');
+const { confirmedOwnerProfileId, confirmedOwnerSettings } = require('./deviceVoiceprintOwner');
 const { ROUTED_FOLLOWUP_ROLE, sanitizeId } = require('./protocol');
 
 function isDirectDeviceBindableSession(session) {
@@ -182,6 +182,7 @@ async function authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { n
     if (!dispatchPerm || !dispatchPerm.allowed) continue;
     return {
       member, deviceId: record.deviceId, deviceKind: record.kind || 'stackchan', grant, desiredConfig: confirmedOwnerSettings(record),
+      routingOwnerProfileId: confirmedOwnerProfileId(record),
       ...(record.desiredConfig?.ownerProfileId ? { ownerVoiceprintBound: true } : {}),
       ...(record.desiredConfig?.computeBinding?.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}),
     };

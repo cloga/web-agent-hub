@@ -661,7 +661,7 @@ export function createGatewayAsrTurnHandler({
       hardwareCtrl.setFeedbackState(device, 'thinking');
       const keyframes = attempt ? [] : visionBuffer.sampleFrames({ maxFrames: maxKeyframesPerTurn });
       const cb = typeof sessionRouter.getComputeBinding === 'function' ? sessionRouter.getComputeBinding() : null;
-      const unsafeAudio = Boolean(attempt || pendingSpeaker.multiSpeaker || sttResult?.backgroundNoise || (isContinuousListen(device.mode) && entryListenState !== 'active'));
+      const unsafeAudio = Boolean(attempt || hasEarlierAudio || pendingSpeaker.multiSpeaker || sttResult?.multiSpeaker || sttResult?.mixedSpeakers || sttResult?.backgroundNoise || sttResult?.isAmbient || (isContinuousListen(device.mode) && entryListenState !== 'active'));
       const turnExec = resolveTurnExecutionOptions({ computeBinding: cb, transcript: userTranscript, deepModel, unsafeAudio });
       const agentDispatchAt = Date.now();
       if (canWatch && !turnWatch?.active) armWatch(false);

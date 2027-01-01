@@ -111,8 +111,10 @@ function sanitizeComputeBinding(raw) {
   const contextTier = pick(raw.contextTier, ALLOWED_CONTEXT_TIERS);
   const toolPolicy = pick(raw.toolPolicy, ['safe_readonly', 'full_with_approval']) ? 'safe_readonly' : '';
   const speedPreset = pick(raw.speedPreset, ALLOWED_SPEED_PRESETS);
+  const deepModel = cleanText(raw.deepModel, 120), maxModel = cleanText(raw.maxModel, 120);
   if (!hostId && !sessionId && !model && !reasoningEffort && !contextTier && !toolPolicy && !speedPreset) return null;
   return { hostId, sessionId, model, reasoningEffort, contextTier, ...(toolPolicy ? { toolPolicy } : {}), ...(speedPreset ? { speedPreset } : {}),
+    ...(deepModel ? { deepModel } : {}), ...(maxModel ? { maxModel } : {}),
     ...(raw.adaptiveModelEscalation === 'off' ? { adaptiveModelEscalation: 'off' } : {}) };
 }
 
@@ -289,13 +291,10 @@ function resolveRestoreConfig(existing) {
     if (grant.allowedHostId || sid) {
       const prevCb = sanitizeComputeBinding(existing.computeBinding) || {};
       fallback.computeBinding = {
+        ...prevCb,
         hostId: grant.allowedHostId || prevCb.hostId || '',
         sessionId: sid,
-        model: prevCb.model || '',
-        reasoningEffort: prevCb.reasoningEffort || '',
-        contextTier: prevCb.contextTier || '',
         toolPolicy: grant.toolPolicy || 'safe_readonly',
-        ...(prevCb.speedPreset ? { speedPreset: prevCb.speedPreset } : {}),
       };
     }
     if (sid) fallback.activeSession = { sessionId: sid, alias: existing.activeSession?.alias || '' };

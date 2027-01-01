@@ -12,7 +12,7 @@ const {
 } = require('./protocol');
 const { sendToUser } = require('./webPubSub');
 const { canMemberDispatchHost } = require('./auth');
-const { resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
+const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionModelPreference, resolveSessionContextTier } = require('./chatPreferences');
 const { sanitizeRelayInlineAttachments } = require('./cloudAgentSanitizers');
 const { sanitizeExternalSessionId, sanitizeTurnOptions } = require('./storeShared');
 const { routeAdmittedTurn } = require('./adaptiveModelEscalation');
@@ -152,9 +152,10 @@ async function handleRelayOnlyQueueCommand({
       : resolveDefaultExecutionMode(member.role);
     const replyTo = sanitizeRelayReplyTo(payload.replyTo);
     const reasoningEffort = typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort.trim().slice(0, 32) : '';
+    const hostAdapterType = hostRecord?.adapterType || resolvedNodeMap.get(session.hostId)?.adapterType || session.agentType || '';
     const resolvedContextTier = resolveSessionContextTier({
       session,
-      hostAdapterType: hostRecord?.adapterType || resolvedNodeMap.get(session.hostId)?.adapterType || session.agentType || '',
+      hostAdapterType,
       bodyContextTier: payload.contextTier,
     });
     if (!resolvedContextTier.ok) {
@@ -179,7 +180,8 @@ async function handleRelayOnlyQueueCommand({
       ...(resolvedModel.useHostDefaultModel ? { useHostDefaultModel: true } : {}),
       ...turnOptions,
       ...(reasoningEffort ? { reasoningEffort } : {}),
-      ...routeAdmittedTurn({ body: payload, session, member, host: hostRecord }),
+      ...routeAdmittedTurn({ body: payload, session, member, host: hostRecord,
+        supported: DIRECT_CHAT_REASONING_ADAPTERS.has(hostAdapterType) }),
       ...(contextTier ? { contextTier } : {}),
       ...(externalSessionId ? { externalSessionId, dshSessionId: externalSessionId } : {}),
       ...(replyTo ? { replyTo } : {}),

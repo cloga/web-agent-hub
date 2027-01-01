@@ -8,10 +8,10 @@ const {
   canMemberDispatchHost,
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
-const { sanitizeVoiceprintAttestation } = require('../lib/voiceprintAttestation');
+const { sanitizeVoiceprintAttestation, routingVoiceprint } = require('../lib/voiceprintAttestation');
 const { prepareAdaptiveTurn, routeAdmittedTurn } = require('../lib/adaptiveModelEscalation');
 const { voiceResponseForViewer } = require('../lib/sessionVoicePrivacy');
-const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
+const { DIRECT_CHAT_REASONING_ADAPTERS, resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
 const { LEAD_TRIAGE_ROLE } = require('../lib/leadTriage');
@@ -83,9 +83,10 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
   const nowIso = new Date().toISOString();
   const resolvedModel = resolveSessionModelPreference({ session, host: targetHostRecord, bodyModel: body.model });
   const model = typeof resolvedModel.effectiveModel === 'string' ? resolvedModel.effectiveModel.trim().slice(0, 120) : '';
+  const hostAdapterType = targetHostRecord?.adapterType || nodeMap.get(session.hostId)?.adapterType || session.agentType || '';
   const resolvedContextTier = resolveSessionContextTier({
     session,
-    hostAdapterType: targetHostRecord?.adapterType || nodeMap.get(session.hostId)?.adapterType || session.agentType || '',
+    hostAdapterType,
     bodyContextTier: body.contextTier,
   });
   if (!resolvedContextTier.ok) {
@@ -96,7 +97,8 @@ async function handleRelayOnlyTurn({ session, sessionId, member, body, targetHos
   }
   const contextTier = resolvedContextTier.contextTier;
   const turnOptions = sanitizeTurnOptions(body, { dispatch: true });
-  const routing = routeAdmittedTurn({ body, member, session, host: targetHostRecord });
+  const routing = routeAdmittedTurn({ body, member, session, host: targetHostRecord,
+    supported: DIRECT_CHAT_REASONING_ADAPTERS.has(hostAdapterType) });
   const externalSessionId = sanitizeExternalSessionId(body.externalSessionId || session.dshSessionId || '');
   const deliveryMode = String(body.deliveryMode || '').trim().toLowerCase() === 'steer' ? 'steer' : 'normal';
   const rawExecMode = String(body.executionMode || '').trim().toLowerCase();
@@ -222,7 +224,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
   const voiceprintAttestation = sanitizeVoiceprintAttestation(body.voiceprintAttestation, deviceAuth);
-  body = prepareAdaptiveTurn(body, deviceAuth, voiceprintAttestation);
+  body = prepareAdaptiveTurn(body, deviceAuth, routingVoiceprint(voiceprintAttestation, deviceAuth));
   if (deviceAuth) {
     body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
   }

@@ -47,6 +47,12 @@ function streamFailure(session, err, result) {
   };
 }
 
+function recognizedText(turn, result) {
+  turn.unsafeAudio = Boolean(result.speakerCount > 1 || result.multiSpeaker || result.mixedSpeakers
+    || result.backgroundNoise || result.isAmbient);
+  return (result.text || '').trim();
+}
+
 async function recognize(turn, speechProvider, audioFrontend) {
   const { signal } = turn.controller;
   try {
@@ -67,7 +73,7 @@ async function recognize(turn, speechProvider, audioFrontend) {
       if (result?.ok || isEmptyStreamSilence(result, failure)) {
         const provider = normalizeAsrCircuitProvider(result.provider || turn.asr.backend);
         if (provider) speechProvider.recordAsrSuccess?.(provider);
-        return result.ok ? (result.text || '').trim() : '';
+        return result.ok ? recognizedText(turn, result) : '';
       }
       failure ??= streamFailure(turn.asr, null, result);
     }
@@ -93,7 +99,7 @@ async function recognize(turn, speechProvider, audioFrontend) {
         ...(fallback ? { provider: fallback } : {}),
       });
       signal.throwIfAborted();
-      const text = transcript.text.trim();
+      const text = recognizedText(turn, transcript);
       if (fallback) speechProvider.recordAsrSuccess?.(fallback);
       return text;
     } catch (err) {
@@ -281,9 +287,10 @@ export function createMobileVoiceController({
       signal.throwIfAborted();
       if (!target.ok || !target.sessionId) return fail(turn, 'session_unavailable');
       const computeBinding = sessionRouter.getComputeBinding?.();
-      const turnExec = resolveTurnExecutionOptions({ computeBinding, transcript, deepModel });
+      const turnExec = resolveTurnExecutionOptions({ computeBinding, transcript, deepModel, unsafeAudio: turn.unsafeAudio });
       turn.sessionId = target.sessionId;
       const { turnId } = await hubClient.sendTurn(turn.sessionId, {
+        rawUserUtterance: transcript, adaptiveEscalation: turnExec.adaptiveEscalation,
         prompt: buildVoiceTurnPrompt(transcript, {
           enabled: voicePromptHint, readonlyFrontDesk: true, ambientSilent: false, presetHint: turnExec.promptHint,
         }),

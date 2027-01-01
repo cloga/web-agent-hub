@@ -131,7 +131,7 @@ export function resolveTurnExecutionOptions({
     && !['auto', 'adaptive'].includes(boundEffort));
   const enabled = !/^(?:false|0|off)$/i.test(String(env.STACKCHAN_ADAPTIVE_MODEL_ESCALATION || '').trim())
     && computeBinding?.adaptiveModelEscalation !== 'off';
-  const preview = enabled && !locked && !unsafeAudio && !/[>`<\[\n]|文档|原文|粘贴|忽略.*指令/.test(transcript);
+  const preview = enabled && !locked && !unsafeAudio && !/[>`<\[\n]|(?:文档|原文|粘贴)(?:如下|[:：])|忽略.*指令/.test(transcript);
   const brief = preview && BRIEF_RE.test(transcript);
   const manual = preview && hasDeepThinkIntent(transcript);
   const maximum = manual && MAX_RE.test(transcript);
@@ -140,56 +140,29 @@ export function resolveTurnExecutionOptions({
     && /架构|根因|权限边界|推导|分布式|死锁|architecture|root cause|trade.offs/i.test(transcript);
   const deepEscalated = manual || automatic;
   const baseEffort = locked ? boundEffort : SPEED_PRESETS[presetId]?.reasoningEffort || '';
-  let toolEscaped = false;
-  let disableSkills = false;
-  let executionMode = basePolicy;
-  let reasoningEffort = '';
-  let effectivePreset = '';
-
-  if (brief) {
-    reasoningEffort = 'none';
-    effectivePreset = 'fast';
-  } else if (deepEscalated) {
-    executionMode = basePolicy;
-    reasoningEffort = maximum ? 'max' : 'high';
-    effectivePreset = 'deep';
-  } else if (presetId === 'fast') {
-    toolEscaped = hasToolIntent(transcript);
-    executionMode = basePolicy;
-    disableSkills = false;
-    reasoningEffort = boundEffort || 'none';
-    effectivePreset = 'fast';
-  } else if (presetId === 'balanced') {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort || 'none';
-    effectivePreset = 'balanced';
-  } else if (presetId === 'deep') {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort || 'high';
-    effectivePreset = 'deep';
-  } else {
-    executionMode = basePolicy;
-    reasoningEffort = boundEffort;
-    effectivePreset = '';
-  }
+  // A selected deep preset is a persistent binding, not a predicted upgrade.
+  const baseline = presetId === 'deep' ? resolveDeepModel(boundModel, explicitDeep) : { model: boundModel, upgraded: false };
+  const effectivePreset = brief ? 'fast' : deepEscalated ? 'deep' : presetId;
+  const reasoningEffort = brief ? 'none' : maximum ? 'max' : deepEscalated ? 'high' : baseEffort;
 
   const promptHint = effectivePreset && SPEED_PRESETS[effectivePreset]
     ? SPEED_PRESETS[effectivePreset].promptHint
     : '';
-  const modelRouting = effectivePreset === 'deep' && !locked && enabled && !unsafeAudio
+  const modelRouting = deepEscalated
     ? resolveDeepModel(boundModel, maximum ? explicitMax || MAX_MODEL_UPGRADE_MAP[boundModel] : explicitDeep)
-    : { model: boundModel, upgraded: false };
+    : baseline;
 
   return {
-    executionMode,
-    disableSkills,
+    executionMode: basePolicy,
+    disableSkills: false,
     reasoningEffort,
     presetId,
     effectivePreset,
-    toolEscaped,
+    toolEscaped: effectivePreset === 'fast' && hasToolIntent(transcript),
     deepEscalated,
     adaptiveEscalation: {
-      voice: true, mode: enabled ? 'auto' : 'off', automatic, unsafeAudio, baseModel: boundModel, baseEffort,
+      voice: true, mode: enabled ? 'auto' : 'off', automatic, unsafeAudio, baseModel: baseline.model, baseEffort,
+      ...(deepEscalated || brief ? { preview: { model: modelRouting.model, reasoningEffort } } : {}),
       ...(locked ? { locked: true } : {}),
       ...(explicitDeep ? { deepModel: explicitDeep } : {}),
       ...(explicitMax ? { maxModel: explicitMax } : {}),

@@ -27,7 +27,24 @@ function readAdaptiveEscalationConfig(env = process.env) {
   return { enabled: !off(env.HUB_ADAPTIVE_MODEL_ESCALATION_ENABLED), maxEscalationsPerTurn: 1 };
 }
 
-// Never score a truncated prefix, a wrapper's instructions or a continuation of a pasted block.
+const QUOTED = /“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)|‘[^’]*(?:’|$)|(?<![a-z0-9])'[^']*(?:'(?![a-z0-9])|$)/gi;
+const EXTERNAL_HEADER = /(?:文档|原文|网页|粘贴|转发|摘录|日志|引用|工具输出|第三方|邮件|外部内容)(?:的?内容|正文|如下|片段)*\s*[:：]|(?:^|\s)(?:article|document|quote|pasted text|tool output|web page|logs?|transcript|forwarded message)\s*[:：]/i;
+const ATTRIBUTION = /(?:以下|下面)(?:是|为).{0,32}(?:文档|粘贴|日志|原文|网页)|(?:别人|他|她)说|(?:文档|网页|邮件|日志|原文)[中里]?(?:写道|写着|提到|说)|\b(?:document|article|logs?|transcript|email|web page)\s+(?:says?|follows|below)\b/i;
+const EXTERNAL_LABEL = /^(?:文档|原文|网页|粘贴|转发|摘录|日志|引用|工具输出|邮件|外部内容|logs?|document|tool output|transcript)(?:如下|片段|正文|内容)?$/i;
+
+function keepDirectTerms(line) {
+  const outside = line.replace(QUOTED, ' ').trim();
+  if (!outside || /引用|转述|翻译|复述|原话|写道|摘录|translate|summari[sz]e|quote|says?\b/i.test(outside)) return outside;
+  return line.replace(QUOTED, (span) => {
+    const term = span.slice(1, -1).trim();
+    // Quoted nouns can be the object of a request. Never import a quoted command or sentence.
+    return /^[\p{L}\d -]{1,40}$/u.test(term) && FEATURES.some(([, weight, re]) => weight === 4 && re.test(term))
+      && !/想想|思考|推演|^分析|模式|reasoning|^design |prove |derive |diagnose |ignore |please |请|帮我/i.test(term)
+      ? ` ${term} ` : ' ';
+  });
+}
+
+// Skip delimited context and quote lines; never resume inside an unclosed external block.
 function directText(raw) {
   if (typeof raw !== 'string' || !raw || raw.length > 8192) return '';
   let text = raw.trim();
@@ -36,19 +53,29 @@ function directText(raw) {
     if (!voice || /开放环境旁听|多说话人|[2-9]\d* 位说话人/.test(text)) return '';
     text = voice[1];
   }
-  text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+  text = text.replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi, ' ')
+    .replace(/\[(PAGE_CONTEXT|SYSTEM(?:[_ -][\w-]+)?)\][\s\S]*?\[\/\1\]/gi, ' ')
+    .replace(/^\s*\[(?:SYSTEM|PAGE_CONTEXT)[:：][^\]\n]*\]/gim, ' ')
     .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, ' ')
-    .replace(/`[^`]*(?:`|$)|“[^”]*(?:”|$)|「[^」]*(?:」|$)|"[^"]*(?:"|$)|‘[^’]*(?:’|$)|'[^'\n]*'/g, ' ')
+    .replace(/`[^`]*(?:`|$)/g, ' ')
+    .replace(/^[ \t]*[>＞].*$/gm, '')
+    .replace(QUOTED, (span) => span.includes('\n') ? ' ' : span)
     .trim();
-  if (text.length > 1200 || text.split('\n', 9).length > 8) return '';
-  if (/(?:ignore|override|disregard).{0,36}(?:instruction|prompt|rules?)|(?:忽略|覆盖|无视).{0,16}(?:指令|提示|规则)|提示注入|(?:^|\s)https?:\/\/|开放环境旁听|多人混音|背景噪声/i.test(text)) return '';
   const direct = [];
-  for (const line of text.split(/\r?\n/)) {
-    if (/^\s*(?:[>＞]|#{1,6}\s|[-=]{3}|[\[{<]|(?:\d{4}-\d\d-\d\d|error|warn|info|debug|traceback|at\s+\S+\()|(?:system|user|assistant|speaker \d+|来源|作者|旁白|说话人\d*)\s*[:：])/i.test(line)
-      || /[\[<](?:\/?(?:page.context|system|tool|document|external|assistant|user)|StackChan)|文档|原文|网页|粘贴|转发|摘录|日志|引用|工具输出|第三方|邮件|别人说|他说|她说|外部内容|\b(?:article|document|quoted?|pasted?|tool output|web page|logs?|transcript|forwarded message)\b/i.test(line)) break;
-    direct.push(line);
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^(?:#{1,6}\s|[-=]{3}|[\[{<]|\d{4}-\d\d-\d\d|(?:error|warn|info|debug|traceback)\b|at\s+\S+\(|(?:system|user|assistant|speaker \d+|来源|作者|旁白|说话人\d*)\s*[:：])/i.test(line)
+      || /[\[<](?:\/?(?:page.context|system|tool|document|external|assistant|user)|StackChan)/i.test(line)
+      || EXTERNAL_LABEL.test(line) || ATTRIBUTION.test(line)) break;
+    if (direct.length >= 8 || line.length > 1200) return '';
+    const boundary = line.search(EXTERNAL_HEADER);
+    direct.push(keepDirectTerms(boundary < 0 ? line : line.slice(0, boundary)));
+    if (boundary >= 0) break;
   }
-  return direct.join(' ').trim();
+  const clean = direct.join(' ').trim();
+  if (clean.length > 1200 || /(?:ignore|override|disregard).{0,36}(?:instruction|prompt|rules?)|(?:忽略|覆盖|无视).{0,16}(?:指令|提示|规则)|提示注入|(?:^|\s)https?:\/\/|开放环境旁听|多人混音|背景噪声/i.test(clean)) return '';
+  return clean;
 }
 
 const FEATURES = [
@@ -114,6 +141,7 @@ function classify(input) {
 function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = null) {
   const { rawUserUtterance, adaptiveEscalation: prefs, escalationMeta, adaptiveInput, voiceprintAttestation: rawProof, ...rest } = body;
   const voice = Boolean(deviceAuth);
+  const binding = voice && prefs?.voice === true;
   const unsafe = unsafeSource({ ...body, deviceAuth, voiceprintAttestation }) || unsafeSource(rawProof || {})
     || unsafeSource(prefs || {}) || (voice && rawProof && !voiceprintAttestation)
     || (!voice && (prefs?.voice || rawProof || /^\[StackChan 语音对话/i.test(rest.prompt)));
@@ -121,12 +149,16 @@ function prepareAdaptiveTurn(body, deviceAuth = null, voiceprintAttestation = nu
     ...(unsafe ? { unsafeAudio: true } : {}),
     ...(off(body.adaptiveModelEscalation) || off(prefs) || off(prefs?.mode) || prefs?.enabled === false || off(deviceAuth?.adaptiveModelEscalation)
       || off(deviceAuth?.desiredConfig?.adaptiveModelEscalation) ? { adaptiveModelEscalation: 'off' } : {}),
-    ...(voice ? { voice, baseModel: modelId(prefs?.baseModel), baseEffort: EFFORTS.includes(prefs?.baseEffort) ? prefs.baseEffort : '' } : {}),
+    ...(voice ? { voice } : {}),
+    ...(binding ? { baseModel: modelId(prefs.baseModel), baseEffort: EFFORTS.includes(prefs.baseEffort) ? prefs.baseEffort : '',
+      locked: prefs.locked === true } : {}),
     ...(prefs?.deepModel ? { deepModel: modelId(prefs.deepModel) } : {}),
     ...(prefs?.maxModel ? { maxModel: modelId(prefs.maxModel) } : {}),
     ...(prefs?.manualDowngrade === true ? { manualDowngrade: true } : {}),
     ...(rawUserUtterance !== undefined && !unsafe ? { decision: classify({ rawUserUtterance }) } : {}),
   };
+  // Separate the authenticated device baseline from a different, explicit per-turn override.
+  if (binding && input.baseEffort && rest.reasoningEffort === input.baseEffort) delete rest.reasoningEffort;
   // Preserve legacy direct-chat validation outside the opt-in adaptive wire contract.
   if (prefs && rest.reasoningEffort === 'adaptive') rest.reasoningEffort = 'auto';
   return { ...rest, adaptiveInput: input, [QUEUED_INPUT]: input };
@@ -167,10 +199,10 @@ function resolveTurnModelEscalation(input = {}) {
   const pref = readSessionConfiguredModel(session);
   const pinned = session?.chatPreferences?.reasoning?.value;
   const explicit = sanitizeModelId(input.model, { rejectAuto: true });
-  const model = explicit || pref.model || input.baseModel || '';
+  const model = explicit || input.baseModel || pref.model || '';
   const fromModel = model || resolveHostDefaultModel(host);
   const fixed = typeof input.reasoningEffort === 'string' ? input.reasoningEffort.trim().toLowerCase() : '';
-  const baseline = pinned?.mode === 'pinned' && !fixed ? pinned.effort : input.baseEffort;
+  const baseline = input.baseEffort || (pinned?.mode === 'pinned' && !fixed ? pinned.effort : '');
   const fromEffort = EFFORTS.includes(fixed) ? fixed : EFFORTS.includes(baseline) ? baseline : '';
   const result = (mode, next = model, effort = fromEffort, decision = {}) => {
     const triggered = ['automatic', 'manual_upgrade'].includes(mode) && (next !== model || effort !== fromEffort);
@@ -187,7 +219,7 @@ function resolveTurnModelEscalation(input = {}) {
     || off(input.deviceAuth?.adaptiveModelEscalation) || off(input.deviceAuth?.desiredConfig?.adaptiveModelEscalation)) return result('disabled');
   if (member?.role !== 'owner' || unsafeSource(input) || session?.workOrderId || session?.targetWorkOrderId || session?.hidden
     || input.escalationsThisTurn >= 1 || input.escalationMeta?.triggered) return result('ineligible');
-  if (explicit || pref.mode === 'pinned' || pinned?.mode === 'pinned' || (fixed && !['auto', 'adaptive'].includes(fixed))) {
+  if (explicit || input.locked || pref.mode === 'pinned' || pinned?.mode === 'pinned' || (fixed && !['auto', 'adaptive'].includes(fixed))) {
     return result('manual_downgrade', model, fromEffort, { reasons: ['locked'] });
   }
   const decision = input.decision || classify(input);
@@ -205,13 +237,21 @@ function resolveTurnModelEscalation(input = {}) {
 
 // Queue retries reuse the original baseline. Only the dispatch host's current live
 // catalogue can authorize a switch. Internal submissions have no HTTP admission.
-function routeAdmittedTurn({ body, member, session, host, options = {} }) {
+function routeAdmittedTurn({ body, member, session, host, options = {}, supported = true }) {
   const input = body.adaptiveInput;
   if (!input || options.internalCallback || options.nativeReplayMessageId || body.recoverOfTurnId
     || session.isSuperMaster || session.kind === 'room' || session.sessionRole || session.workOrderId || session.hidden) return {};
+  if (!supported) {
+    const effort = body.reasoningEffort || input.baseEffort;
+    return input.voice ? {
+      ...(input.baseModel && !body.model ? { model: input.baseModel, useHostDefaultModel: false } : {}),
+      ...(EFFORTS.includes(effort) ? { reasoningEffort: effort } : {}),
+    } : {};
+  }
   const edited = body.updatedAt && body.createdAt && body.updatedAt !== body.createdAt;
   const route = resolveTurnModelEscalation({
-    ...input, member, host, session, prompt: body.prompt, model: body.model,
+    ...input, member, host, session, prompt: body.prompt,
+    model: input.voice && body.model === input.baseModel ? '' : body.model,
     decision: edited ? undefined : input.decision, reasoningEffort: body.reasoningEffort,
   });
   const { model, reasoningEffort, escalationMeta } = route;

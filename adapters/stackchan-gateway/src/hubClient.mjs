@@ -289,13 +289,14 @@ export function createHubClient({
     }
     if (typeof rawUserUtterance === 'string') payload.rawUserUtterance = rawUserUtterance;
     if (adaptiveEscalation?.voice) {
-      // Local cue predictions must not become explicit model/effort overrides.
-      payload.adaptiveEscalation = adaptiveEscalation;
-      if (adaptiveEscalation.locked) payload.reasoningEffort = adaptiveEscalation.baseEffort;
-    } else {
-      if (model) payload.model = model;
-      if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
+      // Send the effective binding even to older Hubs. A cue prediction is not a caller override.
+      const { preview, ...binding } = adaptiveEscalation;
+      payload.adaptiveEscalation = binding;
+      if (preview && model === preview.model) model = binding.baseModel;
+      if (preview && reasoningEffort === preview.reasoningEffort) reasoningEffort = binding.baseEffort;
     }
+    if (model) payload.model = model;
+    if (reasoningEffort) payload.reasoningEffort = reasoningEffort;
     if (contextTier) payload.contextTier = contextTier;
     if (executionMode) payload.executionMode = executionMode;
     if (disableSkills === true) payload.disableSkills = true;

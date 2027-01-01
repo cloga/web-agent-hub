@@ -170,6 +170,49 @@ test('a kid on a bound session can always stop and diagnose but cannot issue rov
   for (const action of ['stop', 'dock', 'get_diagnostics']) assert.equal((await send(action)).status, 202);
 });
 
+test('device restore keeps preset model choices and the routing opt-out', async (t) => {
+  const { command, owner, sessionId, beat } = await fixture(t);
+  const binding = { sessionId, model: 'fast', speedPreset: 'deep', deepModel: 'custom/deep',
+    maxModel: 'custom/max', adaptiveModelEscalation: 'off' };
+  assert.equal((await command(owner, binding, 'bind_compute')).status, 202);
+  const restored = (await beat()).jsonBody.restoreConfig.computeBinding;
+  for (const [key, value] of Object.entries(binding)) assert.equal(restored[key], value, key);
+});
+
+test('routing verifies live owner audio independently of Chief handoff consent', async (t) => {
+  const { store, sessionId, owner, gateway, command } = await fixture(t);
+  await store.upsertHost({ hostId: 'compute', adapterType: 'copilot-cli', modelsSource: 'live',
+    models: ['gemini-4-carbon', 'gemini-4-neon', 'gpt-6.3-astra'] });
+  await command(owner, { action: 'bind_owner', id: profile.id });
+  await command(owner, { action: 'set_auto_handoff', enabled: false });
+  const beat = (ownerProfileId) => handlePostDeviceHeartbeat({ headers: gateway, json: async () => ({
+    deviceId, kind: 'stackchan', diagnostics: { voiceprints: { ownerProfileId, profiles: [profile], voiceprintAutoReadonlyHandoff: false } },
+  }) });
+  await beat(profile.id);
+  const submit = async (rawUserUtterance, patch = {}) => {
+    const res = await handleSubmitTurn({ headers: gateway, params: { sessionId }, json: async () => ({
+      prompt: 'voice wrapper', rawUserUtterance, model: 'gemini-4-carbon', reasoningEffort: 'none',
+      adaptiveEscalation: { voice: true, baseModel: 'gemini-4-carbon', baseEffort: 'none' },
+      voiceprintAttestation: patch && { ...proof(), autoReadonlyEnabled: false, ...patch },
+    }) });
+    assert.equal(res.status, 202);
+    const { turnId, message } = res.jsonBody;
+    const entry = (await store.getSession(sessionId)).turnVoiceprintAttestations?.[turnId];
+    assert.notEqual(entry?.verifiedOwner, true, 'routing must not mint a Chief handoff grant');
+    assert.equal(await require('../src/lib/voiceprintAttestation').readVerifiedOwnerTurn(store, sessionId, turnId), null);
+    return message.escalationMeta;
+  };
+  assert.equal((await submit('设计分布式架构')).toModel, 'gemini-4-neon');
+  assert.equal((await submit('全力思考')).toEffort, 'max');
+  for (const patch of [null, { deviceId: 'other' }, { profileId: 'other' }, { multiSpeaker: true }, { matched: false },
+    { stickyUsed: true }, { score: 0.4 }, { complete: false }, { verifiedAt: 1 }, { secondBestScore: 'bad' },
+    { backgroundNoise: true }, { reason: 'ambiguous_speaker' }, { margin: 0.01, verifiedOwner: true }]) {
+    assert.equal((await submit('全力思考', patch)).triggered, false);
+  }
+  await beat('different');
+  assert.equal((await submit('全力思考')).triggered, false);
+});
+
 test('voice Chief handoff consumes exact owner evidence once and audits both immediate and queued readonly turns', async (t) => {
   const { store, gateway, sessionId, turn, chief, send } = await handoffFixture(t);
   const cases = [

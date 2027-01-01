@@ -35,6 +35,18 @@ async function stores(count = 251) {
 }
 
 for (const kind of ['memory', 'azure']) {
+  test(`${kind}: adaptive metadata survives point and page reads without injected text`, async () => {
+    const store = (await stores(0))[kind];
+    const escalationMeta = { triggered: true, mode: 'automatic', toModel: 'gpt-6.2-sol', reasons: ['logic', 'private text'],
+      rawUserUtterance: 'private text', classifierMs: 0.12, fromEffort: 'none', toEffort: 'high', costTier: 'elevated' };
+    await store.appendMessage('page', { messageId: 'm_t_voice', turnId: 't_voice', role: 'user', content: 'wrapper', escalationMeta });
+    const row = await store.getMessage('page', 'm_t_voice');
+    assert.deepEqual(row.escalationMeta.reasons, ['logic']);
+    assert.equal(row.escalationMeta.toModel, 'gpt-6.2-sol');
+    assert.doesNotMatch(JSON.stringify(row), /private text|rawUserUtterance/);
+    assert.deepEqual((await store.listMessagePage('page', { limit: 1 })).messages[0].escalationMeta, row.escalationMeta);
+  });
+
   test(`${kind}: phase notices keep reset metadata in point and paginated reads`, async () => {
     const store = (await stores(0))[kind];
     const append = (messageId, meta = {}) => store.appendMessage('page',

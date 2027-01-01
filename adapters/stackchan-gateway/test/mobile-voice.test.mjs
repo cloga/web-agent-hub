@@ -172,7 +172,7 @@ test('live PCM, read-only routing, partial, ordered early speech, final tail and
         options = opts;
         return {
           pushChunk(chunk) { inputs.push(chunk); opts.onPartial('partial'); },
-          async finish() { return { ok: true, text: '  transcript  ' }; },
+          async finish() { return { ok: true, text: '  transcript  ', speakerCount: 2 }; },
           abort() {},
         };
       },
@@ -212,6 +212,8 @@ test('live PCM, read-only routing, partial, ordered early speech, final tail and
   assert.equal(payload.executionMode, 'readonly');
   assert.equal(payload.model, 'bound-model');
   assert.equal(payload.reasoningEffort, 'low');
+  assert.equal(payload.rawUserUtterance, 'transcript');
+  assert.equal(payload.adaptiveEscalation.unsafeAudio, true);
   assert.match(payload.prompt, /handoff_to_chief/);
   assert.match(payload.prompt, /transcript$/);
   assert.doesNotMatch(payload.prompt, /\[SILENT\]/);
@@ -272,17 +274,17 @@ test('real streaming manager sends raw PCM to Volcengine without decoding and fa
 });
 
 test('unavailable ASR uses mono WAV and final-only replies reach Android as text and MP3', async (t) => {
-  let wav, streamAttempts = 0;
+  let wav, sent, streamAttempts = 0;
   const formats = [];
   const { connect } = await setup(t, {
     streamingAsr: false,
     speechProvider: {
-      async transcribe(input) { wav = Buffer.from(input); return { text: 'input' }; },
+      async transcribe(input) { wav = Buffer.from(input); return { text: 'input', backgroundNoise: true }; },
       async synthesizeStream() { streamAttempts++; return null; },
       async synthesize(text, opts) { formats.push(opts.outputFormat); return { audio, contentType: 'audio/mpeg' }; },
     },
     hubClient: {
-      sendTurn: async () => ({ turnId: 'turn' }),
+      async sendTurn(id, payload) { sent = payload; return { turnId: 'turn' }; },
       waitForTurnReply: async () => ({ status: 'completed', content: 'Result.' }),
     },
   });
@@ -297,6 +299,7 @@ test('unavailable ASR uses mono WAV and final-only replies reach Android as text
     assert.equal(wav.readUInt16LE(22), 1);
     assert.deepEqual(wav.subarray(44), audio);
     assert.deepEqual(await client.next(), { type: 'reply_delta', delta: 'Result.' });
+    assert.equal(sent.adaptiveEscalation.unsafeAudio, true);
     assert.deepEqual(await client.next(), {
       type: 'tts_start', format: 'mp3', mime: 'audio/mpeg', sample_rate: 24000, channels: 1, sentence: 'Result.',
     });

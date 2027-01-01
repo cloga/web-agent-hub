@@ -45,9 +45,20 @@ test('Hub receives ASR separately from preview; only redacted confirmed routing 
   await client.sendTurn('s_unit', { ...opts, rawUserUtterance: transcript, prompt: 'wrapper', voiceprintAttestation: { multiSpeaker: false } });
   assert.equal(wire.rawUserUtterance, transcript);
   assert.equal(wire.voiceprintAttestation.multiSpeaker, false);
-  assert.equal(wire.model, undefined);
-  assert.equal(wire.reasoningEffort, undefined);
+  assert.equal(wire.model, 'gemini-4-carbon');
+  assert.equal(wire.reasoningEffort, 'none');
   assert.equal(wire.adaptiveEscalation.baseModel, 'gemini-4-carbon');
+  for (const mode of ['auto', 'off']) {
+    const deep = resolveTurnExecutionOptions({ computeBinding: { model: 'fast', deepModel: 'custom/deep',
+      speedPreset: 'deep', adaptiveModelEscalation: mode }, transcript: 'hello' });
+    await client.sendTurn('s_unit', { ...deep, prompt: 'wrapper' });
+    assert.equal(wire.model, 'custom/deep');
+    assert.equal(wire.reasoningEffort, 'high');
+    await client.sendTurn('s_unit', { prompt: 'wrapper', model: 'bound', reasoningEffort: 'medium',
+      adaptiveEscalation: { voice: true, mode } });
+    assert.equal(wire.model, 'bound');
+    assert.equal(wire.reasoningEffort, 'medium');
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-route-'));
   const logFile = path.join(dir, 'turns.jsonl');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
