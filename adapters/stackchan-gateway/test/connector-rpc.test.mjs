@@ -37,7 +37,7 @@ test('gateway advertises all connector RPCs and the two sensory tool aliases', a
     tv_capture_screen: 'tvCaptureScreen',
     tv_remote_control: 'tvRemoteControl',
   };
-  const sensoryActions = ['device_take_photo', 'capture_photo', 'device_get_diagnostics', 'get_diagnostics'];
+  const sensoryActions = ['device_take_photo', 'capture_photo', 'device_get_diagnostics', 'get_diagnostics', 'move_head', 'set_led', 'set_volume'];
   assert.deepEqual([...advertised].sort(), [...Object.keys(connectorMethods), ...sensoryActions].sort());
   for (const [action, method] of Object.entries(connectorMethods)) {
     const gateway = { [method]: () => ({ ok: true, method }) };

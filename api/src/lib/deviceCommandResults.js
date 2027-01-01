@@ -6,6 +6,7 @@ const { sanitizeLatencySeries } = require('./deviceE2eTelemetry');
 const { sanitizeHardwareHealth } = require('./deviceHealthProjection');
 const { sanitizeConnectorResultFields } = require('./deviceConnectorSanitizer');
 const { validStreamResolution } = require('./deviceCommandSanitizer');
+const { GENERIC_DEVICE_ACTIONS } = require('./deviceCapabilities');
 const { PHONE_COMMANDS } = require('./devicePhoneSanitizer');
 const { safeToolIdentifier } = require('./toolTelemetry');
 const { redact } = require('./anomalyInbox');
@@ -224,12 +225,27 @@ function sanitizeDiagnosticsPayload(raw) {
 }
 
 function cameraStatus(action, raw) {
-  if (!['stream_control', 'privacy_mode'].includes(action) || !isPlainObject(raw)) return {};
+  if (!['stream_control', 'privacy_mode', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
   const { streaming, privacyMode, fps, resolution, clients, lastFrameAgeMs, frameSeq, hasActiveSession } = raw;
   if (![streaming, privacyMode, hasActiveSession].every(value => typeof value === 'boolean')
     || !Number.isInteger(fps) || fps < 1 || fps > 15 || !validStreamResolution(resolution)
     || ![clients, frameSeq, lastFrameAgeMs ?? 0].every(value => Number.isSafeInteger(value) && value >= 0)) return {};
   return { stream: { streaming, privacyMode, fps, resolution, clients, lastFrameAgeMs, frameSeq, hasActiveSession } };
+}
+
+function roverData(action, raw) {
+  if (!['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'].includes(action) || !isPlainObject(raw)) return {};
+  const data = {};
+  for (const key of ['velocity', 'angularVelocity', 'pwm', 'batteryPct', 'voltage', 'tempC']) {
+    if (Number.isFinite(raw[key])) data[key] = raw[key];
+  }
+  for (const key of ['durationMs', 'effectiveDurationMs', 'watchdogTimeoutMs']) {
+    if (Number.isInteger(raw[key]) && raw[key] >= 0 && raw[key] <= 500) data[key] = raw[key];
+  }
+  for (const key of ['moving', 'reachable', 'stopped']) {
+    if (typeof raw[key] === 'boolean') data[key] = raw[key];
+  }
+  return Object.keys(data).length ? { data } : {};
 }
 
 function sanitizeCommandResultsInput(raw, now = Date.now()) {
@@ -241,9 +257,10 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
     const commandId = sanitizeSafeId(entry.commandId || entry.id || '');
     if (!commandId) continue;
     const inner = isPlainObject(entry.result) ? entry.result : entry;
-    const ok = inner.ok !== false && entry.ok !== false;
     const error = cleanText(inner.error || entry.error || '', 240);
     const action = cleanText(entry.action || entry.type || '', 40);
+    const requiresAck = !action || GENERIC_DEVICE_ACTIONS.includes(action);
+    const ok = entry.ok !== false && (requiresAck ? inner.ok === true : inner.ok !== false);
     if (action === 'device_show_image' || action === 'screen_push' || PHONE_COMMANDS.includes(action)) {
       const fields = sanitizeConnectorResultFields(action, entry.ok === false ? { ...inner, ok: false } : inner);
       if (action === 'phone_screenshot' && fields.ok) {
@@ -275,6 +292,7 @@ function sanitizeCommandResultsInput(raw, now = Date.now()) {
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(diagnostics ? { diagnostics } : {}),
       ...cameraStatus(action, inner.stream),
+      ...roverData(action, inner.data),
       ...sanitizeConnectorResultFields(action, inner),
       completedAt,
     });

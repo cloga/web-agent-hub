@@ -1,6 +1,7 @@
 'use strict';
 
 const { isOrdinarySuperMaster } = require('./superMaster');
+const { GENERIC_DEVICE_ACTIONS } = require('./deviceCapabilities');
 
 const CHIEF_READONLY = Object.freeze({
   ok: false, status: 403, code: 'CHIEF_READONLY', error: 'This Chief turn only permits read-only queries.',
@@ -11,8 +12,8 @@ function restrictedSource(session, source, action) {
   if (source.chiefReadonly === true || source.executionMode === 'no_tools'
     || session.chiefHandoffs?.some((receipt) => receipt.scope === 'readonly'
       && receipt.handoffTurnId && receipt.handoffTurnId === source.turnId)) return true;
-  // A direct human Chief turn can preview content even under a local readonly policy.
-  return source.executionMode === 'readonly' && action !== 'screen_push';
+  // Local edit restrictions on a direct Chief turn do not prohibit scoped device RPCs.
+  return source.executionMode === 'readonly' && action !== 'screen_push' && !GENERIC_DEVICE_ACTIONS.includes(action);
 }
 
 // Some connectors only bind the session. A newer message or a different source ID must

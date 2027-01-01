@@ -135,10 +135,6 @@ export function classifyL3ToolApproval({ toolName = '', summary = '', permission
     const normalizedTool = String(toolName || '').trim().toLowerCase();
     const summaryText = typeof summary === 'string' ? summary : '';
 
-    if (normalizedTool === 'rover_drive' || normalizedTool === 'rover_patrol') {
-      return { isL3: true, category: 'host_action', reason: 'Physical rover motion requires human approval' };
-    }
-
     if (READ_ONLY_TOOLS.has(normalizedTool)) {
       return { isL3: false, category: 'host_action', reason: '' };
     }

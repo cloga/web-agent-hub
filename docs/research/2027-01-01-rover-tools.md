@@ -1,10 +1,10 @@
-# Rover tools: physical safety boundary
+# Capability-driven device commands and physical safety
 
 verified_at: 2027-01-01
 
-recheck_trigger: device heartbeat cadence, drive limits, approval policy, or runner registration changes
+recheck_trigger: heartbeat cadence, drive limits, role policy, or runner registration changes
 
-related_assets: `adapters/shared/bridge/rover-tools.mjs`, `api/src/lib/deviceCapabilities.js`, `adapters/rover-device/src/index.mjs`, `adapters/shared/test/roverParity.mjs`
+related_assets: `adapters/shared/bridge/device-command.mjs`, `api/src/lib/deviceCapabilities.js`, `adapters/rover-device/src/index.mjs`, `adapters/shared/test/deviceCommandParity.mjs`
 
 ## References and gap
 
@@ -13,16 +13,15 @@ related_assets: `adapters/shared/bridge/rover-tools.mjs`, `api/src/lib/deviceCap
 
 ## Adopted
 
-1. Both runners consume the same session-bound tools. Readonly, voice and non-owner sessions receive only `rover_status` and `rover_stop`. The separate StackChan LED tool cannot target a rover.
-2. Read fresh `diagnostics.hardwareHealth`; do not return raw diagnostics or transport errors. Require a unique online `mobile_robot` or an explicit accessible ID. Fail closed on missing or insufficient battery.
-3. Require explicit velocity, prefer ≤0.25 m/s, enforce ±0.5 m/s, ±2 rad/s, 50–5000 ms duration, 50–500 ms watchdog and ≥15% battery for agents. Owner `hitl` and `autopilot` motion require one Web approval each, followed by a fresh target and battery check.
-4. Stop preempts the turn's approval and queued drives. A Hub 202 is not proof of execution. Unconfirmed motion locks that target against further drive attempts for the turn; stop and verify status. The Hub drops pending motion on stop and expires drive after 5 s (normal polling interval: 3 s).
-5. The device requests a local stop after the shorter of duration and watchdog, even with a stalled acknowledgement. Polling and network latency mean a remote stop is not an instantaneous mechanical interlock.
+1. DSH, Copilot, direct chat, voice and interactive Chief use `list_devices` and `device_command({action, deviceId?, kind?, payload?})`. No tools in `no_tools`. Discover by kind intersected with advertised actions. Never guess between online matches; ask for the ID. Camera stream/privacy and rover telemetry are compact summaries. Capture, phone, media and management remain separate.
+2. The Hub verifies the calling session and device ACL. Only owners can drive, change rover lights or control camera streaming/privacy. No per-command Web prompt. Local readonly is not a cross-session `chiefReadonly` grant: the latter cannot mutate. Accessible members can stop, dock or request diagnostics. Rover `dock` means stop, not autonomous docking.
+3. Prefer ≤0.25 m/s. Agent limits: ±0.5 m/s, ±2 rad/s, 50–5000 ms duration, 50–500 ms watchdog, fresh battery ≥15%. Voice/readonly clamps to ±0.35 m/s and ≤3000 ms. Missing battery refuses motion. A local timer armed before acknowledgement requests stop after the shorter duration; `effectiveDurationMs` reports that window, not measured travel.
+4. HTTP 202 only queues. Wait for a matching adapter result. Failure or timeout locks that rover for the turn: honor `doNotRetry`, issue `stop` and verify with `get_diagnostics`. Stop bypasses the runner queue, interrupts pending drive waits and removes queued motion. Hub drive TTL is 5 s. Polling and network delays mean remote stop is not an instantaneous mechanical interlock.
 
 ## Rejected / deferred
 
 No automatic drive retries, keepalive movement, patrol tool, SDK-specific authorization, ROS dependency or firmware changes. A local software timer is not an independently verified MCU failsafe.
 
-Offline gates: `node --test adapters/copilot-worker/test/rover-tools.test.mjs adapters/dsh-plugin/test/rover-tools.test.mjs adapters/copilot-worker/test/l3-approval-hook.test.mjs adapters/rover-device/test/rover-device.test.mjs api/test/device-phone.test.js` and `npm run verify:fast`.
+Offline gates: `node --test adapters/copilot-worker/test/device-command.test.mjs adapters/dsh-plugin/test/device-command.test.mjs adapters/rover-device/test/rover-device.test.mjs api/test/device-phone.test.js` and `npm run verify:fast`.
 
-Post-deploy `live_e2e` (authorized stationary test rig only, 60 s per runner): compare heartbeat fields, verify voice tool isolation, reject a drive and observe no queued motion, then confirm a stop receipt. Do not move production hardware.
+Post-deploy `live_e2e` (authorized stationary rig only, wheels raised, local power cutoff attended): verify IDs and battery, confirm stop, check a rejected over-limit request queues nothing. On each runner test one low-speed short pulse, observe watchdog stop, verify receipt duration and stationary telemetry. Cut power on uncertainty. Do not test on production hardware.

@@ -2,11 +2,11 @@ import test from 'node:test';
 import { createHubToolRegistry } from '../src/hubToolRegistry.mjs';
 import { formatHubToolError } from '../../shared/interactive-wrap.mjs';
 import { isReadonlyDiagnosticTool, isRestrictedToolMode, isToolAllowedUnderLocalEditPolicy } from '../../shared/policy.mjs';
-import { checkRoverRegistration, roverFixture } from '../../shared/test/roverParity.mjs';
+import { checkDeviceRegistration, deviceFixture } from '../../shared/test/deviceCommandParity.mjs';
 
 for (const executionMode of ['readonly', 'hitl']) {
-  test(`DSH registers and enforces the shared rover contract in ${executionMode}`, async t => {
-    const fixture = roverFixture({ executionMode });
+  test(`DSH registers the shared device contract in ${executionMode}`, async t => {
+    const fixture = deviceFixture({ executionMode, phaseProfile: executionMode === 'readonly' ? 'stackchan' : '' });
     const active = { ...fixture.context, agent: {}, hubTools: fixture.hubTools,
       ownsTool: spec => fixture.hubTools.includes(spec) };
     const registry = createHubToolRegistry({
@@ -17,7 +17,7 @@ for (const executionMode of ['readonly', 'hitl']) {
     const registered = new Map();
     registry.register({ register(spec) { registered.set(spec.name, spec); return () => registered.delete(spec.name); } },
       'current', fixture.hubTools, true);
-    await checkRoverRegistration(fixture, [...registered.values()],
+    await checkDeviceRegistration(fixture, [...registered.values()],
       async (name, args) => JSON.parse(await registered.get(name).execute(args)));
   });
 }

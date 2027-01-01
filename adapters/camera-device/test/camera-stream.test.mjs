@@ -206,6 +206,7 @@ test('photo bursts reuse the stream, privacy closes clients and clears state, st
   assert.equal(child.killed, true);
   child.stdout.write(jpeg(4));
   const { stream } = await cam.control('status');
+  assert.equal((await cam.command('get_diagnostics', {})).stream.privacyMode, true);
   assert.equal(stream.streaming, false);
   assert.equal(stream.privacyMode, true);
   assert.equal(stream.clients, 0);

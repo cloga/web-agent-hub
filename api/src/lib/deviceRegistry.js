@@ -21,7 +21,7 @@ const {
   CORE_DEVICE_COMMANDS, DEVICE_KIND_CAPABILITIES, ALLOWED_DEVICE_COMMANDS,
   ALLOWED_SPEECH_PROVIDERS, ALLOWED_RELAY_MODES, ALLOWED_REASONING_EFFORTS,
   ALLOWED_CONTEXT_TIERS, ALLOWED_TOOL_POLICIES, ALLOWED_SPEED_PRESETS,
-  normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand,
+  normalizeDeviceKind, isCommandAllowedForKind, checkAgentRoverCommand, GENERIC_DEVICE_ACTIONS, cameraTelemetry,
 } = require('./deviceCapabilities');
 
 const DEVICE_ONLINE_WINDOW_MS = 45_000;
@@ -357,7 +357,7 @@ function projectDevice(record, now) {
     speechVoice: sanitizeSpeechVoice(record.speechVoice), speechSpeed: sanitizeSpeechSpeed(record.speechSpeed), speechPitch: sanitizeSpeechPitch(record.speechPitch),
     volume: sanitizeVolume(record.volume),
     voiceCommands: sanitizeVoiceCommands(record.voiceCommands),
-    telemetry,
+    telemetry: record.kind === 'camera' ? cameraTelemetry(record.telemetry) : telemetry,
     diagnostics,
     asrHealth: sanitizeAsrHealth(record.asrHealth),
     cachedFirmware: sanitizeCachedFirmware(record.cachedFirmware),
@@ -453,7 +453,8 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
         ...(local.voiceprintGatePolicy === true && rawSanitizedDiagnostics?.voiceprints?.gatePolicy ? { voiceprintGatePolicy: undefined } : {}),
         ...(local.voiceprintMinScore === true && rawSanitizedDiagnostics?.voiceprints?.minScore != null ? { voiceprintMinScore: undefined } : {}) });
     }
-    const mergedHardwareHealth = mergeHardwareHealth(existing?.diagnostics?.hardwareHealth, (isPlainObject(body?.diagnostics) && body.diagnostics.hardwareHealth !== undefined ? body.diagnostics.hardwareHealth : body?.hardwareHealth) ?? rawSanitizedDiagnostics?.hardwareHealth);
+    const previousHealth = normalizeDeviceKind(candidateForRole.kind) === 'mobile_robot' ? null : existing?.diagnostics?.hardwareHealth;
+    const mergedHardwareHealth = mergeHardwareHealth(previousHealth, (isPlainObject(body?.diagnostics) && body.diagnostics.hardwareHealth !== undefined ? body.diagnostics.hardwareHealth : body?.hardwareHealth) ?? rawSanitizedDiagnostics?.hardwareHealth);
     const sanitizedDiagnostics = mergedHardwareHealth ? { ...(rawSanitizedDiagnostics || {}), hardwareHealth: mergedHardwareHealth } : rawSanitizedDiagnostics;
     const nextHardwareReachable = typeof body?.hardwareReachable === 'boolean' ? body.hardwareReachable : (connectedHardware.length > 0 ? true : null);
     const nextUpdateStatus = sanitizeUpdateStatus(body?.updateStatus);
@@ -497,7 +498,7 @@ async function recordDeviceHeartbeat(store, { hostId, body, egressIp = '', now =
       speechPitch: restoreConfig?.speechPitch !== undefined ? restoreConfig.speechPitch : sanitizeSpeechPitch(body?.speechPitch),
       volume: restoreConfig?.volume ?? reportedVolume,
       voiceCommands: sanitizeVoiceCommands(body?.voiceCommands),
-      telemetry: sanitizeDeviceTelemetry(body?.telemetry),
+      telemetry: candidateForRole.kind === 'camera' ? cameraTelemetry(body?.health) : sanitizeDeviceTelemetry(body?.telemetry),
       diagnostics: sanitizedDiagnostics,
       availabilityState,
       ...(e2eHistory.length > 0 ? { e2eHistory } : {}),
@@ -584,11 +585,13 @@ async function dispatchDeviceCommand(store, {
       const error = checkAgentRoverCommand(action, payload, existing, isOnline(existing));
       if (error) return { ok: false, status: 400, error };
     }
-    const targetIds = selectRelayCommandTargets({
+    const targets = selectRelayCommandTargets({
       existing, siblingRelays, action, payload: checked.payload,
       isOnline, sanitizeDeviceId, sanitizeSafeId,
     });
-
+    const targetIds = viaHost && GENERIC_DEVICE_ACTIONS.includes(action)
+      ? targets.filter(id => registry.devices[id].supportedCommands?.includes(action) !== false) : targets;
+    if (!targetIds.length) return { ok: false, status: 400, error: 'Device does not advertise this action.' };
     const bindingOwner = action === 'manage_voiceprints' && checked.payload.action === 'bind_owner';
     const ownerTarget = bindingOwner && resolveOwnerTarget(checked.payload, existing);
     if (bindingOwner && !ownerTarget) return { ok: false, status: 400, error: 'Missing or ambiguous voiceprint profile.' };

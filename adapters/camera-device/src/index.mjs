@@ -272,6 +272,7 @@ export function createCameraDeviceClient({
         activeSessionId = nextSessionId;
         return { ok: true, sessionId: activeSessionId };
       }
+      if (type === 'get_diagnostics') return { ok: true, stream: server.status() };
       if (type === 'stream_control') {
         if (payload.action === 'start') await server.start(payload);
         else if (payload.action === 'stop') await server.stop();

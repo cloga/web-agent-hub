@@ -5,7 +5,7 @@ const { test } = require('node:test');
 const { MemoryStore, resetStoreForTest } = require('../src/lib/store');
 const { signSessionToken } = require('../src/lib/auth');
 const { recordDeviceHeartbeat, sanitizeCommandPayload } = require('../src/lib/deviceRegistry');
-const { handlePostDeviceCommand, handleGetDeviceCommandResult } = require('../src/functions/devices');
+const { handlePostDeviceCommand, handleGetDeviceCommandResult, handleGetDevices } = require('../src/functions/devices');
 const { handleUploadTvAttachment, handleDownloadAttachment } = require('../src/functions/attachments');
 const { createDirectTurnSubmitter } = require('../src/lib/sessionDirectTurn');
 const { classifyChiefHandoffSensitivity } = require('../src/lib/chiefHandoffPolicy');
@@ -83,7 +83,7 @@ async function setup(t) {
   return { store, heartbeat, post, read, member, host };
 }
 
-test('rover RPC shares the writable owner boundary, but emergency stop is available to all device callers', async t => {
+test('rover RPC gates motion by owner, clamps voice/readonly and preempts pending drives', async t => {
   const { store, host, post } = await setup(t);
   const beat = (level, now = Date.now()) => recordDeviceHeartbeat(store, { hostId: 'gateway', now, body: {
     deviceId: 'car', kind: 'mobile_robot', hardwareReachable: true, hardwareHealth: { battery: { level } },
@@ -93,10 +93,18 @@ test('rover RPC shares the writable owner boundary, but emergency stop is availa
   });
   const drive = { velocity: 0.2, angularVelocity: 0, durationMs: 500, watchdogTimeoutMs: 500, minBatteryPct: 15 };
   await beat(65);
-  for (const sid of ['voice', 'read', 'family', 'kid']) {
+  for (const sid of ['voice', 'read']) {
+    const sent = await command(sid, 'drive', { velocity: -0.5, durationMs: 5000 });
+    assert.equal(sent.status, 202);
+    assert.deepEqual(sent.jsonBody.command.payload, { ...drive, velocity: -0.35, durationMs: 3000 });
+    assert.equal((await command(sid, 'set_led', { brightness: 20 })).status, 202);
+  }
+  for (const sid of ['family', 'kid']) {
     assert.equal((await command(sid, 'drive', drive)).status, 403);
     assert.equal((await command(sid, 'set_led', { red: 0, green: 1, blue: 2 })).status, 403);
     assert.equal((await command(sid, 'stop', {})).status, 202);
+    assert.equal((await command(sid, 'dock', {})).status, 202);
+    assert.equal((await command(sid, 'get_diagnostics', {})).status, 202);
   }
   await beat(65);
   for (const fields of [{ velocity: 0.51 }, { velocity: -0.51 }, { velocity: '0.1' }, { angularVelocity: 2.1 },
@@ -107,6 +115,9 @@ test('rover RPC shares the writable owner boundary, but emergency stop is availa
   assert.equal((await post('set_led', 'desktop', { brightness: 255 })).status, 400);
   assert.equal((await beat(10)).commands.length, 0);
   assert.notEqual((await command('desktop', 'drive', drive)).status, 202);
+  await beat(65);
+  await beat(null);
+  assert.notEqual((await command('desktop', 'drive', drive)).status, 202, 'missing battery must not reuse a previous reading');
   assert.equal((await beat(65)).commands.length, 0);
   assert.equal((await command('desktop', 'set_led', { brightness: 255 })).status, 202);
   assert.equal((await command('desktop', 'drive', drive)).status, 202);
@@ -117,6 +128,60 @@ test('rover RPC shares the writable owner boundary, but emergency stop is availa
   assert.deepEqual((await beat(65)).commands.map(c => c.action), ['stop']);
   assert.equal((await command('desktop', 'drive', drive)).status, 202);
   assert.equal((await beat(65, Date.now() + 5001)).commands.length, 0, 'never replay expired motion on reconnect');
+});
+
+test('device discovery and generic dispatch honor capabilities, Chief, host session and owner ACL', async t => {
+  const { store, host, member, post } = await setup(t);
+  const beat = (deviceId, kind, extra) => recordDeviceHeartbeat(store, { hostId: 'gateway', body: { deviceId, kind, ...extra } });
+  await beat('cam', 'camera', { health: { streaming: false, privacyMode: true, extra: 'omit-me' } });
+  await beat('bot', 'mobile_robot', { supportedCommands: ['stop', 'patrol', 'drive'], hardwareHealth: { battery: { level: 70 } } });
+  const devices = (await handleGetDevices({ headers: member('owner') })).jsonBody.devices;
+  assert.deepEqual(devices.find(d => d.deviceId === 'cam').telemetry, { streaming: false, privacyMode: true });
+  assert.deepEqual(devices.find(d => d.deviceId === 'bot').capabilities.sort(), ['drive', 'stop']);
+  const send = (deviceId, sessionId, action, payload, headers = host('compute')) =>
+    handlePostDeviceCommand({ headers, params: { deviceId }, json: async () => ({ action, payload, sessionId }) });
+  await store.createSession({ sessionId: 'chief', isSuperMaster: true, memberId: 'owner', hostId: 'compute' });
+  await store.appendMessage('chief', { role: 'user', executionMode: 'readonly' });
+  const direct = await send('bot', 'chief', 'drive', { velocity: 0.5 });
+  assert.equal(direct.status, 202);
+  assert.equal(direct.jsonBody.command.payload.velocity, 0.35);
+  await store.appendMessage('chief', { role: 'user', executionMode: 'readonly', chiefReadonly: true });
+  for (const [action, payload] of [['stream_control', { action: 'start' }], ['privacy_mode', { enabled: true }]]) {
+    for (const role of ['kid', 'family']) {
+      assert.equal((await send('cam', role, action, payload)).status, 403);
+      assert.equal((await send('cam', '', action, payload, member(role))).status, 403);
+      assert.equal((await send('bot', '', 'patrol', {}, member(role))).status, 403);
+    }
+    assert.equal((await send('cam', 'chief', action, payload)).status, 403);
+    assert.equal((await send('cam', 'voice', action, payload)).status, 202);
+    assert.equal((await send('cam', 'voice', action, { ...payload, relayId: 'other' })).status, 400);
+  }
+  assert.equal((await send('bot', undefined, 'drive', { sessionId: 'desktop', velocity: 0.1 })).status, 403);
+  assert.equal((await send('bot', 'chief', 'drive', { velocity: 0.1 })).status, 403);
+  assert.equal((await send('bot', 'desktop', 'dock', {})).status, 400);
+  assert.equal((await send('bot', 'desktop', 'stop', { extra: true })).status, 400);
+  for (const action of ['bind_session', 'trigger_update', 'manage_voiceprints', 'bilibili_cookie_set', 'patrol']) {
+    assert.equal((await post(action, 'desktop', {})).status, 403);
+  }
+  for (const [action, payload] of [['move_head', { yaw: 0 }], ['set_volume', { volume: 10 }], ['set_led', { red: 0, green: 1, blue: 2 }]]) {
+    assert.equal((await post(action, 'voice', payload)).status, 202);
+    assert.equal((await post(action, 'voice', { ...payload, extra: true })).status, 400);
+  }
+});
+
+test('Hub preserves typed drive receipts, not raw adapter data or missing confirmations', async t => {
+  const { store, host } = await setup(t);
+  await recordDeviceHeartbeat(store, { hostId: 'gateway', body: {
+    deviceId: 'car', kind: 'mobile_robot', commandResults: [
+      { commandId: 'cmd', action: 'drive', ok: true, data: { durationMs: 125, velocity: 0.1, extra: 'omit-me' } },
+      { commandId: 'missing', action: 'drive' },
+    ],
+  } });
+  const receipt = async commandId => (await handleGetDeviceCommandResult({
+    headers: host('compute'), params: { deviceId: 'car', commandId }, query: new URLSearchParams({ sessionId: 'voice' }),
+  })).jsonBody.result;
+  assert.deepEqual((await receipt('cmd')).data, { velocity: 0.1, durationMs: 125 });
+  assert.equal((await receipt('missing')).ok, false);
 });
 
 test('owner-only dispatch and receipts; voice, bound and readonly hosts cannot access phone content', async t => {

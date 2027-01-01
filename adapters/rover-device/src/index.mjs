@@ -93,6 +93,14 @@ export function createRoverDeviceAdapter({
       }
 
       if (action === 'drive') {
+        // Keep the manual controller's wider envelope, but never infer motion from malformed input.
+        if (!Number.isFinite(payload.velocity) || Math.abs(payload.velocity) > 1
+          || Object.keys(payload).some(key => !['velocity', 'angularVelocity', 'durationMs', 'watchdogTimeoutMs', 'minBatteryPct'].includes(key))
+          || ('angularVelocity' in payload && (!Number.isFinite(payload.angularVelocity) || Math.abs(payload.angularVelocity) > 2))
+          || ['durationMs', 'watchdogTimeoutMs', 'minBatteryPct'].some(key => key in payload && !Number.isInteger(payload[key]))) {
+          await emergencyStop('invalid_drive');
+          return { commandId: id, ok: false, error: 'Invalid drive payload.' };
+        }
         const minBat = clampNumber(payload.minBatteryPct ?? DEFAULT_MIN_BATTERY_PCT, DEFAULT_MIN_BATTERY_PCT, 100, DEFAULT_MIN_BATTERY_PCT);
         const currentBat = lastTelemetry?.batteryPct;
         if (!roverReachable || !Number.isFinite(currentBat) || currentBat > 100 || currentBat < minBat) {
@@ -104,8 +112,7 @@ export function createRoverDeviceAdapter({
           };
         }
 
-        const velocity = clampNumber(payload.velocity ?? 0, -1.0, 1.0, 0);
-        const angularVelocity = clampNumber(payload.angularVelocity ?? 0, -2.0, 2.0, 0);
+        const { velocity, angularVelocity = 0 } = payload;
         const durationMs = Math.round(clampNumber(payload.durationMs ?? 500, 50, MAX_DRIVE_DURATION_MS, 500));
         const watchdogTimeoutMs = Math.round(clampNumber(payload.watchdogTimeoutMs ?? MAX_WATCHDOG_MS, 50, MAX_WATCHDOG_MS, MAX_WATCHDOG_MS));
 
@@ -127,6 +134,7 @@ export function createRoverDeviceAdapter({
           data: {
             ...driven,
             durationMs: stopAfterMs,
+            effectiveDurationMs: stopAfterMs,
             watchdogTimeoutMs,
           },
         };
@@ -153,11 +161,11 @@ export function createRoverDeviceAdapter({
           commandId: id,
           ok: Boolean(fresh),
           data: {
-            roverBaseUrl: client.baseUrl,
             reachable: roverReachable,
             moving,
-            telemetry: fresh || lastTelemetry,
-            lastError,
+            batteryPct: fresh?.batteryPct,
+            voltage: fresh?.voltage,
+            tempC: fresh?.tempC,
           },
         };
       }
@@ -173,12 +181,13 @@ export function createRoverDeviceAdapter({
   function buildHeartbeatPayload() {
     const nowIso = new Date().toISOString();
     const batch = pendingResults.slice(0, MAX_COMMAND_RESULTS_PER_BEAT);
-    const battery = typeof lastTelemetry?.batteryPct === 'number' ? { level: lastTelemetry.batteryPct } : null;
+    const battery = roverReachable && Number.isFinite(lastTelemetry?.batteryPct) ? { level: lastTelemetry.batteryPct } : null;
     return {
       batchCount: batch.length,
       body: {
         deviceId,
         kind: 'mobile_robot',
+        supportedCommands: ['drive', 'stop', 'dock', 'set_led', 'get_diagnostics'],
         displayName,
         version: '0.1.0',
         startedAt,
@@ -228,7 +237,7 @@ export function createRoverDeviceAdapter({
       const commands = Array.isArray(data?.commands) ? data.commands : [];
       for (const cmd of commands) {
         const result = await executeCommand(cmd);
-        pendingResults.push(result);
+        pendingResults.push({ ...result, action: cmd.action });
       }
       if (commands.length > 0 && running) {
         flushRequested = true;
