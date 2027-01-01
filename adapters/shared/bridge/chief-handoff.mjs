@@ -246,6 +246,31 @@ export function buildHandoffToChiefTool(bridge, {
       const chiefSessionId = res.data?.chiefSessionId || '';
       const handoffTurnId = res.data?.turnId || null;
       const queued = Boolean(res.data?.queued);
+      const pendingApproval = res.data?.pendingApproval === true || res.data?.status === 'pending_approval';
+
+      if (pendingApproval) {
+        const privacyGated = Boolean(res.data?.privacyGated);
+        const runId = res.data?.runId || '';
+        const decisionId = res.data?.decisionId || '';
+        const approvalId = res.data?.approvalId || '';
+        return {
+          ok: true,
+          approved: false,
+          pending: true,
+          pendingApproval: true,
+          privacyGated,
+          status: 'pending_approval',
+          ...(runId ? { runId } : {}),
+          ...(decisionId ? { decisionId } : {}),
+          ...(approvalId ? { approvalId } : {}),
+          chiefSessionId,
+          scope: res.data?.scope || normalizedScope,
+          summary: cleanSummary,
+          message: privacyGated
+            ? `涉及个人隐私/敏感数据，已拦截语音公放并提交至网页端「待你拍板」（${cleanSummary}），请在已登录网页端确认后查看。`
+            : `已提交至「待你拍板」（${cleanSummary}），等待用户在网页端确认后由 Chief 执行。`,
+        };
+      }
 
       if (shouldWait && handoffTurnId) {
         const rawSec = Number(timeoutSeconds);

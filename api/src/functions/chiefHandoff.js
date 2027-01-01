@@ -6,7 +6,7 @@ const { sanitizeId } = require('../lib/protocol');
 const { getStore } = require('../lib/store');
 const { spillA2aTextPayload, buildA2aPayloadMeta } = require('../lib/a2aPayload');
 const { isInteractiveSuperMasterSession } = require('../lib/superMaster');
-const { consumeSourceCallback } = require('../lib/callbackReceipts');
+const { consumeSourceCallback, isVoiceCallbackSession } = require('../lib/callbackReceipts');
 const { createDispatchSessionLinkResolver, withDispatchSessionLinks } = require('../lib/dispatchSessionLinks');
 const {
   MAX_SUMMARY_CHARS,
@@ -16,6 +16,7 @@ const {
   dispatchChiefHandoffToChief,
   createDeferredChiefHandoffApproval,
 } = require('../lib/chiefHandoffApproval');
+const { classifyChiefHandoffSensitivity, isVoiceFrontDeskSession } = require('../lib/chiefHandoffPolicy');
 
 const MAX_REPLY_CHARS = 16000;
 const HANDOFF_MESSAGE_SCAN_LIMIT = 100;
@@ -68,7 +69,23 @@ async function handleChiefHandoff(request) {
   }
 
   const deferApproval = scope === 'action' && body.deferApproval === true && body.userApproved !== true;
-  if (scope === 'action' && body.userApproved !== true && !deferApproval) {
+  const member = findMemberById(sourceSession.memberId);
+  if (!member) {
+    return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
+  }
+
+  const isVoice = isVoiceFrontDeskSession(sourceSession) || await isVoiceCallbackSession(store, sourceSession);
+  const sensitivity = classifyChiefHandoffSensitivity({
+    summary,
+    prompt,
+    sourceSession,
+    isVoice,
+    scope,
+    member,
+    env: process.env,
+  });
+  const autoApproved = scope === 'action' && body.userApproved !== true && !deferApproval && sensitivity.autoApproveEligible;
+  if (scope === 'action' && body.userApproved !== true && !deferApproval && !autoApproved) {
     return {
       status: 403,
       jsonBody: {
@@ -76,11 +93,6 @@ async function handleChiefHandoff(request) {
         code: 'HANDOFF_APPROVAL_REQUIRED',
       },
     };
-  }
-
-  const member = findMemberById(sourceSession.memberId);
-  if (!member) {
-    return { status: 403, jsonBody: { error: 'Source session member is no longer active.', code: 'MEMBER_NOT_FOUND' } };
   }
 
   const memberSessions = await store.listSessionsForMember(member.memberId, false);
@@ -95,7 +107,7 @@ async function handleChiefHandoff(request) {
     };
   }
 
-  if (deferApproval) {
+  if (deferApproval || sensitivity.voicePrivacyGateRequired) {
     return createDeferredChiefHandoffApproval(store, {
       hostAuth,
       sourceSession,
@@ -105,6 +117,9 @@ async function handleChiefHandoff(request) {
       member,
       summary,
       prompt,
+      scope: sensitivity.voicePrivacyGateRequired ? 'readonly' : 'action',
+      privacyGated: sensitivity.voicePrivacyGateRequired,
+      isVoice,
     });
   }
 
@@ -117,6 +132,7 @@ async function handleChiefHandoff(request) {
     summary,
     prompt,
     scope,
+    isVoice,
   });
   if (!dispatched.ok) {
     return dispatched.response;
@@ -132,6 +148,7 @@ async function handleChiefHandoff(request) {
       queued: dispatched.queued,
       scope,
       summary,
+      ...(autoApproved ? { autoApproved: true } : {}),
     },
   };
 }

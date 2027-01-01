@@ -304,3 +304,41 @@ test('WebAgentHubBridge exposes read_session_reference to trusted interactive or
   await dispatchTurn('s_notools_1', 't_notools_1', { prompt: 'Just answer', executionMode: 'no_tools' });
   assert.deepEqual(capturedTools[2], []);
 });
+
+test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated cleanly instead of approved=true (#1521)', async () => {
+  const bridge = {
+    _hubApiRequest: async (method, path) => {
+      assert.equal(method, 'POST');
+      assert.equal(path, '/api/super-master/handoff');
+      return {
+        ok: true,
+        httpStatus: 202,
+        data: {
+          ok: true,
+          pending: true,
+          pendingApproval: true,
+          privacyGated: true,
+          status: 'pending_approval',
+          runId: 'chh_priv_1',
+          decisionId: 'dec_priv_1',
+          approvalId: 'apr_chh_priv_1',
+          chiefSessionId: 's_chief',
+          turnId: null,
+          scope: 'readonly',
+        },
+      };
+    },
+  };
+  const handoff = buildHandoffToChiefTool(bridge, { sessionId: 's_sc_1', turnId: 't_1', executionMode: 'readonly' });
+  const out = await handoff.execute({
+    summary: '查实盘持仓',
+    prompt: '查 Trinity-Alpha 实盘账户持仓',
+    scope: 'readonly',
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.approved, false, 'privacy-gated readonly handoff must NOT report approved=true');
+  assert.equal(out.pendingApproval, true);
+  assert.equal(out.privacyGated, true);
+  assert.equal(out.decisionId, 'dec_priv_1');
+  assert.match(out.message, /隐私|待你拍板/);
+});
