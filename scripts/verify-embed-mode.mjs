@@ -22,6 +22,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
   const roomMembersUiJs = readFileSync(new URL('../web/room-members-ui.js', import.meta.url), 'utf8');
   const hostUpdateUiJs = readFileSync(new URL('../web/host-update-ui.js', import.meta.url), 'utf8');
   const sidebarReorderJs = readFileSync(new URL('../web/sidebar-reorder.js', import.meta.url), 'utf8');
+  const pwaTtsScripts = ['pwa-tts.js', 'pwa-tts-ui.js'].map((n) => readFileSync(new URL(`../web/${n}`, import.meta.url), 'utf8'));
   const messageActionsUiJs = readFileSync(new URL('../web/message-actions-ui.js', import.meta.url), 'utf8');
   const superMasterPolicyUiJs = readFileSync(new URL('../web/super-master-policy-ui.js', import.meta.url), 'utf8');
   const peerControlsUiJs = readFileSync(new URL('../web/peer-controls-ui.js', import.meta.url), 'utf8');
@@ -151,6 +152,7 @@ export async function verifyEmbedMode(evaluate, appJs, queueJs, i18nJs, timeline
       win.eval(${JSON.stringify(roomMembersUiJs)});
       win.eval(${JSON.stringify(hostUpdateUiJs)});
       win.eval(${JSON.stringify(sidebarReorderJs)});
+      for (const script of ${JSON.stringify(pwaTtsScripts)}) win.eval(script);
       win.eval(${JSON.stringify(messageActionsUiJs)});
       win.eval(${JSON.stringify(superMasterPolicyUiJs)});
       win.eval(${JSON.stringify(peerControlsUiJs)});

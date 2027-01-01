@@ -1,0 +1,41 @@
+.pwa-tts-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.pwa-tts-notice.hidden,
+.pwa-tts-button.hidden {
+  display: none;
+}
+
+#pwa-tts-status {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pwa-tts-notice.is-error {
+  color: var(--danger);
+}
+
+.pwa-tts-button {
+  min-height: 34px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.msg-action-voice[aria-pressed="true"] {
+  color: var(--accent);
+}

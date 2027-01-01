@@ -41,6 +41,138 @@ async function fixture(width, ...options) {
   }
 }
 
+test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects syncing/pagination, and fits 360/390/1280px (#1609)', async () => {
+  for (const width of [360, 390, 1280]) {
+    const f = await fixture(width), { page } = f;
+    const ttsCalls = [];
+    try {
+      await page.route('**/api/speech/tts', (route) => {
+        ttsCalls.push(route.request().postDataJSON());
+        return route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg', 'X-Speech-Provider': 'azure' },
+          body: Buffer.from('mock-azure-mp3'),
+        });
+      });
+      await page.evaluate(() => {
+        window.SidebarI18n.setLanguage('zh-CN');
+        window.Audio = class extends EventTarget {
+          src = '';
+          constructor() { super(); window.__ttsAudio = this; }
+          pause() {}
+          async play() {
+            if (!window.__ttsAllowed) {
+              window.__ttsAllowed = true;
+              throw new DOMException('User gesture required', 'NotAllowedError');
+            }
+          }
+        };
+      });
+
+      // Pure Azure TTS: zero microphone/ASR buttons in composer
+      assert.equal(await page.locator('#pwa-voice-record').count(), 0);
+
+      for (const adapter of ['dsh', 'copilot-cli']) {
+        await page.evaluate((adapterType) => {
+          const app = window.uxFixture;
+          app.state.hosts[0].adapterType = adapterType;
+          app.state.sessions[0].agentType = adapterType;
+          app.state.activeSessionId = 'chat';
+          app.state.loadingSession = false;
+          app.state.syncingSessionState = false;
+          app.state.messagePaging = { viewingOlder: false };
+          app.state.messages = [{
+            messageId: `reply-${adapterType}`,
+            role: 'assistant',
+            turnId: `turn-${adapterType}`,
+            content: '可读正文 **摘要** 与 [文档](HTTPS://EXAMPLE.TEST/private?k=1)。\n````md\n```js\nprivateCode()\n```\n````\n双反引号 ``secretInline()`` 和未闭合围栏：\n```py\nleakToEof()',
+          }];
+          app.renderMessages();
+          window.PwaTtsUi.sync();
+          window.__ttsAllowed = false;
+        }, adapter);
+
+        const readBtn = page.locator(`[data-pwa-speak="reply-${adapter}"]`);
+        if (await readBtn.isVisible()) await readBtn.click();
+        else {
+          await readBtn.locator('..').locator('.msg-action-more').click();
+          await page.locator('.msg-action-sheet-item').filter({ hasText: '朗读' }).click();
+        }
+        await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'blocked');
+        const req = ttsCalls.at(-1);
+        assert.equal(req.provider, 'azure');
+        assert.equal(req.fallback, false);
+        assert.equal(req.featureTag, 'pwa_tts');
+        assert.match(req.text, /可读正文 摘要 与 文档/);
+        assert.doesNotMatch(req.text, /privateCode|secretInline|leakToEof|EXAMPLE\.TEST/i);
+
+        await page.locator('#pwa-tts-play').click();
+        await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
+        await page.locator('#pwa-tts-stop').click();
+        assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().phase), 'idle');
+
+        // Opt-in auto-read: must skip syncingSessionState and viewingOlder/return-to-latest, then read only truly new reply
+        const countBefore = ttsCalls.length;
+        await page.locator('#composer-more-btn').click();
+        await page.locator('#pwa-tts-auto').click();
+        await page.locator('#composer-more-btn').click();
+        await page.evaluate(() => {
+          const app = window.uxFixture;
+          app.state.syncingSessionState = true;
+          app.state.messages.push({ messageId: 'sync-hist', role: 'assistant', turnId: 'sync-t', content: '同步中到达的历史消息。' });
+          app.renderMessages();
+          app.state.syncingSessionState = false;
+          app.state.messagePaging = { viewingOlder: true };
+          const latestSaved = [...app.state.messages];
+          app.state.messages = [{ messageId: 'older-1', role: 'assistant', turnId: 'old-t', content: '更早历史消息。' }];
+          app.renderMessages();
+          app.state.messagePaging = { viewingOlder: false };
+          app.state.messages = latestSaved;
+          app.renderMessages();
+        });
+        assert.equal(ttsCalls.length, countBefore, 'syncing and pagination return-to-latest must never auto-read history');
+
+        await page.evaluate((adapterType) => {
+          const app = window.uxFixture;
+          app.state.messages.push({ messageId: `fresh-${adapterType}`, role: 'assistant', turnId: `fresh-t-${adapterType}`, content: '刚刚到达的新回复。' });
+          app.renderMessages();
+        }, adapter);
+        await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
+        assert.equal(ttsCalls.length, countBefore + 1);
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('pagehide'));
+          window.PwaTtsUi.controller.setAutoRead(false);
+        });
+        assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().phase), 'idle');
+
+        const layout = await page.evaluate(() => {
+          const input = document.getElementById('prompt-input');
+          const toolbar = document.querySelector('.composer-toolbar');
+          return {
+            overflow: document.documentElement.scrollWidth > innerWidth,
+            inputAboveToolbar: input.getBoundingClientRect().bottom <= toolbar.getBoundingClientRect().top + 1,
+          };
+        });
+        assert.equal(layout.overflow, false, `no horizontal overflow at ${width}px (${adapter})`);
+        assert.equal(layout.inputAboveToolbar, true, `textarea stays above toolbar at ${width}px (${adapter})`);
+      }
+
+      // Readonly watch view (hidden composer): reply button itself becomes resumable Play / Stop
+      await page.evaluate(renderLocalState, 'readonly');
+      await page.evaluate(() => { window.__ttsAllowed = false; window.PwaTtsUi.sync(); });
+      const watchBtn = page.locator('[data-pwa-speak="two"]');
+      await watchBtn.click();
+      await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'blocked');
+      assert.equal(await watchBtn.getAttribute('aria-label'), '播放语音');
+      await watchBtn.click();
+      await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
+      await watchBtn.click();
+      assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().phase), 'idle');
+      assert.deepEqual(f.browserErrors, { console: [], requestfailed: [], http: [] });
+    } finally { await f.close(); }
+  }
+});
+
 async function setupFixture(context, profileId = PROFILE_ID, multiHost = false, deviceLoginConfigured = true, remote = false,
   login = LOGIN) {
   const page = await context.newPage();

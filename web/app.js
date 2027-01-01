@@ -4817,7 +4817,7 @@
   }
 
   const messageActionsUI = window.HubMessageActionsUI.create({
-    state, els,
+    state, els, ttsHooks: { getActiveSession, isHiddenSuperMasterReceipt },
     setRenderedUserTurns: (entries) => { renderedUserTurns = entries; },
     hideTurnRailPreview: (...a) => hideTurnRailPreview(...a),
     showTurnRailPreview: (...a) => showTurnRailPreview(...a),
@@ -4829,7 +4829,7 @@
     renderMessages: (...a) => renderMessages(...a),
   });
   const {
-    renderTurnRail, copyRawText, createActionSvg, createSidebarSectionIcon, createSidebarLeadingIcon,
+    pwaTts, renderTurnRail, copyRawText, createActionSvg, createSidebarSectionIcon, createSidebarLeadingIcon,
     showMsgActionToast, copyTextWithFeedback, flashMsgActionBtnCopied, createMsgIconActionBtn,
     createMessageCopyButton, closeMsgMoreMenu, isMobileActionSheetViewport, openMsgMoreMenu,
     formatThemedUserSenderName, formatTurnMessageHeading, formatTurnBundleForCopy,
@@ -6906,6 +6906,7 @@
   }
 
   function renderMessages({ forceScroll = false } = {}) {
+    pwaTts?.sync();
     if (!forceScroll && hasActiveSelectionInMessages()) {
       state.deferredRenderMessages = true;
       ensureSelectionDeferredRenderListener();
@@ -7586,6 +7587,7 @@
             },
           });
         }
+        const ttsAction = pwaTts?.createReplyAction(m); if (ttsAction) { actions.appendChild(ttsAction.button); primaryItems.push(ttsAction); }
         if (canReplyQuote) {
           const replyQuoteBtn = createMsgIconActionBtn({
             icon: 'reply',
@@ -8839,7 +8841,7 @@
   function renderStreamingControls() {
     syncComposerActionButtons();
     renderExecutionModes();
-    renderReadonlyWatchBanner();
+    renderReadonlyWatchBanner(); pwaTts?.sync();
     renderQueueBanner();
     renderMcpNoticeBar();
   }
@@ -11010,6 +11012,7 @@
     exitGameRoomView(); window.DeviceControlUi?.close?.({ skipSidebar: true }); window.IntegrationsUi?.close?.(); window.DeviceControlUi?.syncActiveSession?.(sessionId, { deviceSource });
     const prevSessionId = state.activeSessionId;
     const changed = prevSessionId !== sessionId;
+    if (changed) pwaTts?.cancel();
     if (changed) {
       pinnedCoordinatorPhase = isArchivedChatPhase(state.sessions.find((s) => s.sessionId === sessionId)) ? sessionId : '';
     }
