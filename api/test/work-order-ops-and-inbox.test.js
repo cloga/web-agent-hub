@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { explainVerificationStrategy, isHostOpsWorkOrder, VERIFICATION_STRATEGIES } = require('../src/lib/workOrders');
-const { isUnfulfillableReadonlyGap } = require('../src/lib/workOrderOpsClassification');
+const { isUnfulfillableReadonlyGap, detectReadonlyDispatchContradiction } = require('../src/lib/workOrderOpsClassification');
 const { buildMergedIssueIndex, resolveRelatedMergedPr } = require('../src/lib/humanDecisionEvidence');
 const { parseWorkOrderTitlePrefixes } = require('../src/lib/workOrderInbox');
 const { recoverTimedOutWorkOrder } = require('../src/lib/superMasterTimeout');
@@ -132,4 +132,41 @@ test('recoverTimedOutWorkOrder skips autonomous reassignment for readonly unfulf
   assert.equal(res.handled, false);
   assert.equal(res.reason, 'readonly_unfulfillable_evidence_gap');
   assert.equal(dispatched, false);
+});
+
+test('detectReadonlyDispatchContradiction rejects impossible readonly+host-CLI dispatches and ignores negations/reviews (#1553)', () => {
+  const badHa = detectReadonlyDispatchContradiction({
+    executionMode: 'readonly',
+    taskType: 'research',
+    title: 'ops(home-dell-7400): verify Xiaomi TV ADB foreground app',
+    prompt: '读取本地 ~/.web-agent-hub/home-assistant-auth.json 并调用 127.0.0.1:8123 androidtv.adb_command 核验电视前台应用',
+  });
+  assert.equal(badHa.contradictory, true);
+  assert.equal(badHa.code, 'READONLY_EXECUTION_CONTRADICTION');
+  assert.ok(badHa.matchedSignals.includes('local_ha_api'));
+  assert.ok(badHa.matchedSignals.includes('local_credential_file'));
+
+  const negated = detectReadonlyDispatchContradiction({
+    executionMode: 'readonly',
+    taskType: 'research',
+    title: '只读核验电视状态',
+    prompt: '禁止读取 home-assistant-auth.json 或执行 systemctl；请直接用内置 smart_home_list 与 tv_capture_screen 核验。',
+  });
+  assert.equal(negated.contradictory, false);
+
+  const reviewOrder = detectReadonlyDispatchContradiction({
+    executionMode: 'readonly',
+    taskType: 'review',
+    title: 'PR Critic review',
+    prompt: 'Review diff touching systemctl unit and 127.0.0.1:8123 test fixture.',
+  });
+  assert.equal(reviewOrder.contradictory, false);
+
+  const writableOrder = detectReadonlyDispatchContradiction({
+    executionMode: 'autopilot',
+    taskType: 'host_ops',
+    title: '[Host Ops] verify HA',
+    prompt: '调用 127.0.0.1:8123 androidtv.adb_command',
+  });
+  assert.equal(writableOrder.contradictory, false);
 });

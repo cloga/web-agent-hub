@@ -149,6 +149,7 @@ const {
 const { getStore, pendingTurnDigest } = require('../lib/store');
 const { sendToGroup, sendToUser } = require('../lib/webPubSub');
 const { contextForSession } = require('../lib/azureRouting');
+const { detectReadonlyDispatchContradiction } = require('../lib/workOrderOpsClassification');
 const { createSuperMasterVerificationHandlers } = require('../lib/superMasterVerificationHandlers');
 const {
   LEAD_TRIAGE,
@@ -1907,6 +1908,10 @@ async function createWorkOrder(request, { automaticActor = null, recoveryLease, 
     });
   };
 
+  const readonlyContradiction = !continuationOf ? detectReadonlyDispatchContradiction({ executionMode, taskType, title, prompt, acceptanceCriteria }) : null;
+  if (readonlyContradiction?.contradictory) {
+    return { status: 400, jsonBody: { error: readonlyContradiction.error, code: readonlyContradiction.code, matchedSignals: readonlyContradiction.matchedSignals, hint: readonlyContradiction.hint } };
+  }
   // Native dependsOn[] + conflictScope / conflictPaths validation and persistent queued_blocked enqueue
   const depNorm = normalizeDependsOn(body.dependsOn, {
     defaultRoomId: sessionId,

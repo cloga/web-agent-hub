@@ -2287,6 +2287,49 @@ test('HumanDecisionsUi humanizes internal PR-gate jargon and promotes close CTA 
   assert.equal(doaClose.textContent, '确认已完结并关闭');
 });
 
+test('HumanDecisionsUi humanizes EXECUTION_MODE_ESCALATION_BLOCKED and demotes dead-end rework CTA (#1553)', async () => {
+  const h = createHarness(async (url) => {
+    if (url.startsWith('/api/decisions')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            decisions: [{
+              id: 'wo_att_esc_blocked',
+              decisionId: 'wo_att_esc_blocked',
+              status: 'pending',
+              category: 'other',
+              sourceKind: 'work_order',
+              workOrderId: 'wo_esc_1',
+              title: 'ops(home-dell-7400): verify Xiaomi TV ADB foreground app',
+              decisionBrief: {
+                decisionKind: 'approval_or_choice',
+                whyNeedYou: '绑定为 executionMode=readonly，Hub 门禁禁止在 continuation 中提权为 autopilot (EXECUTION_MODE_ESCALATION_BLOCKED)，且 LEAD_TRIAGE_HANDBACK_SCOPE_DENIED。',
+                whatToDo: '请查看交付详情。',
+              },
+              actionTarget: { kind: 'work_order_decision', workOrderId: 'wo_esc_1', roomId: 'r1', decisionKind: 'approval_or_choice', canRework: true, canResolve: true },
+            }],
+          };
+        },
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  h.api.open();
+  await new Promise((r) => setImmediate(r));
+  const backdrop = h.body.findAll((n) => n.id === 'human-decisions-drawer-backdrop')[0];
+  const card = backdrop.findAll((n) => n.getAttribute('data-decision-id') === 'wo_att_esc_blocked')[0];
+  const text = card.findAll(() => true).map((n) => n.textContent).join(' ');
+  assert.equal(/EXECUTION_MODE_ESCALATION_BLOCKED|LEAD_TRIAGE_HANDBACK_SCOPE_DENIED/.test(text), false, 'raw internal error codes must be humanized');
+  assert.match(text, /只读模式派发.*允许执行/);
+  const reworkBtn = card.findAll((n) => n.getAttribute('data-action') === 'wo-write-direction')[0];
+  const closeBtn = card.findAll((n) => n.getAttribute('data-action') === 'wo-resolve')[0];
+  assert.equal(reworkBtn.classList.contains('hd-btn-primary'), false, 'dead-end rework button must be demoted');
+  assert.equal(closeBtn.classList.contains('hd-btn-primary'), true, 'close button must be primary');
+});
+
 test('HumanDecisionsUi renders clear type pills, prioritizes PR/design decisions above stale/merged noise, and marks low-priority cards (#1409)', async () => {
   const staleIso = new Date(Date.now() - 48 * 3600_000).toISOString();
   const nowIso = new Date().toISOString();
@@ -2579,4 +2622,3 @@ test('HumanDecisionsUi localizes stale_review_base and already_merged mergeDispa
     assert.match(verifyingFb.text, /重新发起基于最新基线的独立审校/);
   }
 });
-
