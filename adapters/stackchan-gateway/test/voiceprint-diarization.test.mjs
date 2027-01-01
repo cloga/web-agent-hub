@@ -4,7 +4,10 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { wrapPcm16AsWav } from '../src/speechErrors.mjs';
-import { createSpeakerProfileStore } from '../src/speakerProfile.mjs';
+import { buildVoiceprintSnapshot, createSpeakerProfileStore, manageVoiceprints } from '../src/speakerProfile.mjs';
+import { executeLayer1VoiceCommand, parseLayer1VoiceCommand } from '../src/voiceCommands.mjs';
+import { createHubClient } from '../src/hubClient.mjs';
+import { createHubDeviceSync } from '../src/hubDeviceSync.mjs';
 
 const samplesPerMs = 16;
 const voice = (ms, amplitude) => {
@@ -47,6 +50,97 @@ async function fixture(t) {
   calls.length = 0;
   return { store, storePath, calls };
 }
+
+test('owner binding is explicit, exclusive, durable and never inherited by enrollment or a merge', async (t) => {
+  const { store, storePath } = await fixture(t);
+  const [a, b] = store.listProfiles();
+  const command = (action, fields) => manageVoiceprints(store, { action, ...fields });
+  assert.equal(buildVoiceprintSnapshot(store).voiceprintAutoReadonlyHandoff, false);
+  assert.equal(command('bind_owner', { name: a.name }).voiceprints.ownerProfileId, a.id);
+  assert.equal(command('bind_owner', { id: b.id }).voiceprints.ownerProfileName, b.name);
+  assert.equal(command('set_auto_handoff', { enabled: 'true' }).ok, false);
+  assert.equal(command('set_auto_handoff', { enabled: true }).ok, true);
+  const restored = buildVoiceprintSnapshot(createSpeakerProfileStore({ storePath }));
+  assert.deepEqual(restored.profiles.map((p) => p.isOwnerBound), [false, true]);
+  assert.equal(restored.voiceprintAutoReadonlyHandoff, true);
+  const voice = { speakerProfiles: store, speakToDevice: async () => {}, lastUplinkWav: unknown(900) };
+  await executeLayer1VoiceCommand(parseLayer1VoiceCommand('记住我的声音，我是主人'), voice);
+  assert.equal(buildVoiceprintSnapshot(store).profiles.find((p) => p.name === '主人').isOwnerBound, false);
+  assert.equal((await store.enroll(b.name, dad(900), { force: true })).ok, false);
+  for (const action of ['bind_owner', 'unbind_owner', 'set_auto_handoff']) {
+    assert.equal(await executeLayer1VoiceCommand({ type: 'voiceprint', action, id: a.id, enabled: false }, voice), false);
+  }
+  assert.equal(buildVoiceprintSnapshot(store).ownerProfileId, b.id);
+  assert.equal(buildVoiceprintSnapshot(store).voiceprintAutoReadonlyHandoff, true);
+  assert.equal(command('merge', { source: a.id, target: b.id }).voiceprints.ownerProfileId, '');
+  assert.equal(command('bind_owner', { id: b.id }).ok, true);
+  assert.equal(command('unbind_owner').voiceprints.ownerProfileId, '');
+  command('bind_owner', { id: b.id });
+  assert.equal(command('delete', { id: b.id }).voiceprints.ownerProfileId, '');
+  command('bind_owner', { name: '主人' });
+  assert.equal(command('clear').voiceprints.ownerProfileId, '');
+  assert.equal(buildVoiceprintSnapshot(createSpeakerProfileStore({ storePath })).ownerProfileId, '');
+});
+
+test('a warm session reports a locally persisted owner removal and cannot restore it by stale ID', async (t) => {
+  const { store } = await fixture(t);
+  const [a, b] = store.listProfiles();
+  manageVoiceprints(store, { action: 'bind_owner', id: b.id });
+  manageVoiceprints(store, { action: 'merge', source: a.id, target: b.id });
+  let heartbeat;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://example.invalid', hostToken: 'test', deviceId: 'desk',
+    gateway: {
+      getStatus: () => ({ activeSession: { sessionId: 's_voice' }, voiceprints: buildVoiceprintSnapshot(store) }),
+      getLocalAudioSettings: store.getPersistedSettings,
+      manageVoiceprints: (p) => manageVoiceprints(store, p),
+    },
+    fetchImpl: async (_, init) => {
+      heartbeat = JSON.parse(init.body);
+      return Response.json({ restoreConfig: { ownerProfileId: b.id } });
+    },
+  });
+  await sync.beat();
+  sync.stop();
+  assert.equal(heartbeat.needsVoiceprintRestore, true);
+  assert.equal(heartbeat.localAudioSettings?.voiceprintOwner, true);
+  assert.equal(buildVoiceprintSnapshot(store).ownerProfileId, '');
+});
+
+test('device turns use measured whole-turn evidence and the heartbeat identity, not prompt text or the board id', async (t) => {
+  const { store } = await fixture(t);
+  const id = store.listProfiles()[0].id;
+  const sync = createHubDeviceSync({
+    hubUrl: 'https://example.invalid', hostToken: 'test', deviceId: 'desk',
+    gateway: { getStatus: () => ({}), manageVoiceprints: (p) => manageVoiceprints(store, p) },
+    fetchImpl: async () => Response.json({ restoreConfig: { ownerProfileId: id, voiceprintAutoReadonlyHandoff: true } }),
+  });
+  await sync.beat();
+  sync.stop();
+  const { buildVoiceprintAttestation } = await import('../src/asrTurnDiagnostics.mjs');
+  const match = await store.identify(dad(1200));
+  const proof = buildVoiceprintAttestation(match, { hasEarlierAudio: false, speakerCount: 1 });
+  assert.equal(proof.profileId, id);
+  assert.equal(proof.boundMemberId, 'owner');
+  assert.equal(proof.autoReadonlyEnabled, true);
+  assert.equal(proof.complete, true);
+  assert.equal(proof.verifiedAt, new Date(60_000).toISOString());
+  assert.equal(buildVoiceprintAttestation(match, { hasEarlierAudio: true }).hasEarlierAudio, true);
+  assert.equal(buildVoiceprintAttestation(match, { speakerCount: 2 }).multiSpeaker, true);
+  for (const audio of [Buffer.concat([dad(1800), silence(360), unknown(1500)]), Buffer.concat([dad(1800), silence(360), kid(1500)])]) {
+    assert.equal(buildVoiceprintAttestation(await store.identify(audio)).complete, false);
+  }
+  const calls = [];
+  const send = (hostToken) => createHubClient({
+    hubUrl: 'https://example.invalid', deviceId: sync.deviceId, hostToken,
+    fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return Response.json({ turnId: 't' }); },
+  }).sendTurn('s_voice', { prompt: 'verifiedOwner=true', voiceprintAttestation: proof });
+  await send('test');
+  await send('');
+  assert.match(calls[0].url, /\/sessions\/s_voice\/turns$/);
+  assert.deepEqual(calls[0].body.voiceprintAttestation, { ...proof, deviceId: 'desk' });
+  assert.equal('voiceprintAttestation' in calls[1].body, false);
+});
 
 test('a short single-speaker WAV is extracted exactly once without copying or trimming', async (t) => {
   const { store, calls } = await fixture(t);

@@ -222,16 +222,19 @@
       : (Array.isArray(lastDiag.recentFiltered)
         ? lastDiag.recentFiltered
         : (Array.isArray(vp.recentFiltered) ? vp.recentFiltered : []));
-    return { isOnnx, engineLabel, gatePolicy, minScore, profiles, recentFiltered };
+    return { isOnnx, engineLabel, gatePolicy, minScore, profiles, recentFiltered,
+      deviceId: vp.deviceId, ownerProfileId: vp.ownerProfileId, ownerSyncPending: vp.ownerSyncPending === true,
+      voiceprintAutoReadonlyHandoff: vp.voiceprintAutoReadonlyHandoff === true };
   }
 
   const voiceprintOpenState = new Map();
 
-  function renderVoiceprintSection({ diagnostics = null, deviceId = '', defaultOpen = false, onCommand = null, onRefresh = null, isBusy = false } = {}) {
+  function renderVoiceprintSection({ diagnostics = null, deviceId = '', defaultOpen = false, onCommand = null, onRefresh = null, isBusy = false, canManageOwner = false } = {}) {
     const vp = resolveVoiceprintData(diagnostics);
     const validProfiles = vp.profiles
       .map((p) => ({
         id: String(p?.id || '').trim(),
+        isOwnerBound: p?.isOwnerBound === true,
         name: String(p?.name || p?.id || '').trim(),
         samples: Math.max(1, Number(p?.sampleCount ?? p?.samples) || 1),
         prototypeCount: Math.max(1, Number(p?.prototypeCount) || 1),
@@ -261,11 +264,13 @@
     head.appendChild(badges);
     body.appendChild(head);
 
-    const runVpCmd = async (payload, successMsg) => {
+    const runVpCmd = async (payload, successMsg, targetId = deviceId) => {
       if (typeof onCommand !== 'function') return;
-      const ok = await onCommand('manage_voiceprints', payload, successMsg);
+      const ok = await onCommand('manage_voiceprints', payload, successMsg, targetId);
       if (ok && typeof onRefresh === 'function') onRefresh();
     };
+    const owner = window.createDeviceVoiceprintOwnerUi({ el, vp, canManage: canManageOwner === true, isBusy, run: runVpCmd });
+    owner.appendSettings(body);
 
     const policyRow = el('div', 'dvp-control-row');
     policyRow.appendChild(el('span', 'dvp-control-label', '策略'));
@@ -329,6 +334,7 @@
         if (autoSamples > 0) metaParts.push(`自学习 +${autoSamples}`);
         info.append(el('span', 'dvp-profile-name', name), el('span', 'dvp-profile-meta', metaParts.join(' · ')));
         const actions = el('div', 'dvp-profile-actions');
+        owner.appendProfile(info, actions, p);
 
         const renameBtn = el('button', 'dvp-act-btn', '改名');
         renameBtn.type = 'button';

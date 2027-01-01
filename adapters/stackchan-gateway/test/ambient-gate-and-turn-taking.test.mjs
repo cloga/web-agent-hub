@@ -11,6 +11,7 @@ function buildTurnHarness({
   mode = 'auto',
   listenMode = createListenModeController(),
   ambientGate = createAmbientGate(),
+  speakerProfiles = null,
   turnTrace = createTurnTraceStore(),
   hubReply = { status: 'completed', content: '好的。' },
   onSendTurn = null,
@@ -37,8 +38,8 @@ function buildTurnHarness({
     getSpeechVoice: () => '', setSpeechProvider: () => {}, getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
     getVolume: () => 80, setVolume: () => {},
     speechProvider: { textToSpeech: async () => { ttsCalls += 1; return Buffer.alloc(0); } },
-    audioCodec: {}, audioFrontend: {}, asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
-    thinkingCue: null, networkAlert: null, speakerProfiles: null, speakerGaze: null,
+    audioCodec: {}, audioFrontend: { processUtterancePcm16: (pcm) => ({ pcm }) }, asrTelemetry: null, e2eTelemetry: null, recordGatewayE2eTurn: null,
+    thinkingCue: null, networkAlert: null, speakerProfiles, speakerGaze: null,
     listenMode, ambientGate, turnTrace,
     hardwareCtrl: {
       setFeedbackState: (_d, st) => feedbackStates.push(st),
@@ -89,6 +90,31 @@ function buildTurnHarness({
 
 test('GATEWAY_BUNDLE_FILES registers src/ambientGate.mjs', () => {
   assert.equal(GATEWAY_BUNDLE_FILES.includes('src/ambientGate.mjs'), true);
+});
+
+test('ASR dispatch marks raw continuations and ambient deferred prefixes as earlier audio even without saved text', async () => {
+  const { createSpeakerProfileStore, manageVoiceprints } = await import('../src/speakerProfile.mjs');
+  const speakerProfiles = createSpeakerProfileStore({
+    externalExtractor: async () => ({ ok: true, embedding: [1, 0], rms: 600, voicedFrames: 16 }),
+  });
+  const audio = Buffer.alloc(32000, 2);
+  await speakerProfiles.enroll('Alex', audio);
+  manageVoiceprints(speakerProfiles, { action: 'bind_owner', name: 'Alex' });
+  for (const kind of ['clean', 'raw', 'prefix', 'ambient']) {
+    let evidence;
+    const { device, sendUtterance, ambientGate } = buildTurnHarness({
+      speakerProfiles, onSendTurn: (_sid, opts) => { evidence = opts.voiceprintAttestation; },
+    });
+    if (kind === 'ambient') ambientGate.evaluate({ deviceId: device.id, transcript: '那个', listenState: 'ambient' });
+    Object.assign(device, {
+      audioFormat: 'pcm', audioSampleRate: 16000, audioChannels: 1, audioChunks: [audio], audioBytes: audio.length,
+      continuationMode: kind === 'raw', continuationPrefix: kind === 'prefix' ? '我想知道' : '',
+      asrSession: { finish: async () => ({ ok: true, text: '北京明天会下雨吗', provider: 'volcengine-ws' }), abort() {} },
+    });
+    await sendUtterance('');
+    assert.equal(evidence?.boundMemberId, 'owner', kind);
+    assert.equal(evidence.hasEarlierAudio, kind !== 'clean', kind);
+  }
 });
 
 test('verbal shut-up commands enter hard silent lock (quietUntilWake) with ZERO TTS and ZERO LLM, and unlock on wake word or resume command', async () => {

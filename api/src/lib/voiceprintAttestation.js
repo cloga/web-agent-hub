@@ -1,0 +1,79 @@
+'use strict';
+
+const { ROLES } = require('./protocol');
+const { findMemberById } = require('./auth');
+const { isPlainObject } = require('./pageContext');
+const { isStackChanKind } = require('./deviceRelayProjection');
+const { confirmedOwnerSettings } = require('./deviceVoiceprintOwner');
+
+const MAX_AGE_MS = 60_000;
+const MAX_TURNS = 30;
+const reasons = new Set(['matched', 'sticky_followup', 'partial_coverage', 'ambiguous_speaker',
+  'multi_speaker', 'mixed_speakers', 'below_threshold', 'low_rms']);
+const number = (n, min = 0, max = 1) => Number.isFinite(n) && n >= min && n <= max ? n : null;
+const flag = (value) => typeof value === 'boolean' ? value : null;
+const text = (s, limit) => typeof s === 'string' && s.length <= limit && !/[\x00-\x1f\x7f]/.test(s) ? s : '';
+
+function parseTimestamp(value) {
+  if (Number.isSafeInteger(value)) return Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : '';
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return '';
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : '';
+}
+
+function rejection(e, auth, now) {
+  if (!e.deviceId || e.deviceId !== auth.deviceId || !isStackChanKind(auth.deviceKind)) return 'device_mismatch';
+  if (e.autoReadonlyEnabled !== true || auth.desiredConfig?.voiceprintAutoReadonlyHandoff !== true) return 'disabled';
+  if (e.boundMemberId !== 'owner' || !e.profileId || e.profileId !== auth.desiredConfig.ownerProfileId) return 'not_bound';
+  if (e.matched !== true || e.multiSpeaker !== false || e.stickyUsed !== false || e.complete !== true
+    || e.hasEarlierAudio !== false || e.reason !== 'matched' || !e.segmentCount) return 'unsafe_audio';
+  if (e.score === null || e.effectiveMinScore === null || e.score < Math.max(0.68, e.effectiveMinScore)) return 'low_score';
+  if (e.minMargin === null) return 'invalid_margin';
+  if (e.secondBestScore !== null && e.secondBestScore >= 0) {
+    const floor = Math.max(0.08, e.minMargin);
+    if (e.margin === null || e.margin < floor || e.score - e.secondBestScore + Number.EPSILON < floor) return 'low_margin';
+  }
+  if (!e.verifiedAt || Math.abs(now - Date.parse(e.verifiedAt)) > MAX_AGE_MS) return 'stale';
+  return '';
+}
+
+function sanitizeVoiceprintAttestation(raw, deviceAuth, now = Date.now()) {
+  if (deviceAuth?.member?.role !== ROLES.OWNER || !isPlainObject(raw)) return null;
+  const e = {
+    deviceId: text(raw.deviceId, 80), profileId: text(raw.profileId, 64), profileName: text(raw.profileName, 64),
+    boundMemberId: raw.boundMemberId === 'owner' ? 'owner' : '', autoReadonlyEnabled: flag(raw.autoReadonlyEnabled),
+    matched: flag(raw.matched), multiSpeaker: flag(raw.multiSpeaker), stickyUsed: flag(raw.stickyUsed),
+    complete: flag(raw.complete), hasEarlierAudio: flag(raw.hasEarlierAudio), reason: reasons.has(raw.reason) ? raw.reason : '',
+    score: number(raw.score), effectiveMinScore: number(raw.effectiveMinScore), secondBestScore: number(raw.secondBestScore, -1),
+    margin: number(raw.margin, 0, 2), minMargin: number(raw.minMargin, 0, 2),
+    segmentCount: Number.isInteger(raw.segmentCount) ? number(raw.segmentCount, 1, 8) : null,
+    verifiedAt: parseTimestamp(raw.verifiedAt),
+  };
+  // An invalid or absent competitor field must not become the explicit "no competitor" sentinel.
+  const rejectionReason = raw.secondBestScore !== null && e.secondBestScore === null
+    ? 'invalid_competitor' : rejection(e, deviceAuth, now);
+  return { ...e, verifiedOwner: !rejectionReason, rejectionReason };
+}
+
+function voiceprintTurnPatch(session, turnId, evidence) {
+  if (!evidence) return {};
+  const entries = Object.entries(session.turnVoiceprintAttestations || {}).slice(1 - MAX_TURNS);
+  return { turnVoiceprintAttestations: {
+    ...Object.fromEntries(entries),
+    [turnId]: { ...evidence, sourceSessionId: session.sessionId, sourceTurnId: turnId, recordedAt: new Date().toISOString() },
+  } };
+}
+
+// Historical evidence does not grant ongoing consent. Recheck the current binding on every use.
+async function readVerifiedOwnerTurn(store, sourceSessionId, sourceTurnId) {
+  const session = await store.getSession(sourceSessionId);
+  const e = session?.turnVoiceprintAttestations?.[sourceTurnId];
+  if (e?.verifiedOwner !== true || e.sourceSessionId !== sourceSessionId || e.sourceTurnId !== sourceTurnId) return null;
+  const record = (await store.getDeviceRegistry())?.value?.devices?.[e.deviceId];
+  const grant = record?.authorizedGrant;
+  if (!grant || findMemberById(grant.memberId)?.role !== ROLES.OWNER
+    || (grant.allowedSessionId !== sourceSessionId && grant.createdSessionId !== sourceSessionId)) return null;
+  return rejection(e, { deviceId: record.deviceId, deviceKind: record.kind, desiredConfig: confirmedOwnerSettings(record) }, Date.now()) ? null : e;
+}
+
+module.exports = { sanitizeVoiceprintAttestation, voiceprintTurnPatch, readVerifiedOwnerTurn };

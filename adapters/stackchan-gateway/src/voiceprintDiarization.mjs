@@ -225,8 +225,16 @@ export function resolveVoiceprintTurn({ samples, complete }, profiles, options) 
   const matched = singleMatch || multiSpeaker || sticky;
   const speakers = speakerDetails(scored);
   const cleanMatch = singleMatch && hits.length === scored.length ? representative : null;
+  // The display score is the strongest rounded hit. Attest the conservative bounds instead.
+  const score = Math.min(1, ...scored.map((s) => s.score));
+  const secondBestScore = profiles.length > 1 ? Math.max(...scored.map((s) => s.secondBestScore)) : null;
   return {
     cleanMatch, sticky, representative,
+    evidence: {
+      complete: complete && Boolean(cleanMatch), score, secondBestScore,
+      margin: secondBestScore === null ? null : score - secondBestScore,
+      effectiveMinScore: Math.max(...scored.map((s) => s.effectiveMinScore)),
+    },
     voicedDurationMs: hits.reduce((sum, hit) => sum + hit.durationMs, 0),
     summary: {
       matched, multiSpeaker, speakerName: singleMatch || sticky ? representative.bestProfile.name : '',

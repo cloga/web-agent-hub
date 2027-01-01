@@ -8,6 +8,7 @@ const {
   canMemberDispatchHost,
 } = require('../lib/auth');
 const { authorizeDeviceGatewaySessionAccess, clampDeviceGatewayExecutionMode, resolveDeviceGatewayArchivedPhase } = require('../lib/deviceGatewayAuth');
+const { sanitizeVoiceprintAttestation } = require('../lib/voiceprintAttestation');
 const { resolveSessionContextTier, resolveSessionModelPreference } = require('../lib/chatPreferences');
 const { sanitizeClientMessageId, sanitizeRelayInlineAttachments, stripRelayInlineAttachmentData } = require('../lib/cloudAgentSanitizers');
 const { prepareCoordinatorIngress, withAutomaticPhase } = require('../lib/coordinatorPhase');
@@ -188,19 +189,9 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   const { hostMap, nodeMap } = await loadNodeAndHostMapsForSession(store, session);
   const targetAgentNode = nodeMap.get(session.hostId) || null;
   const targetHostRecord = hostMap.get(session.hostId) || null;
-  let deviceAuth = null;
-  if (hostAuth) {
-    deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, { nodeMap });
-    if (!deviceAuth) {
-      const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session, { nodeMap });
-      if (archivedFollow) return archivedFollow;
-      return { status: 403, jsonBody: { error: 'Host not permitted.' } };
-    }
-    member = deviceAuth.member;
-  } else if (!canMemberAccessSession(member, session, targetAgentNode, nodeMap)) {
+  if (!hostAuth && !canMemberAccessSession(member, session, targetAgentNode, nodeMap)) {
     return { status: 403, jsonBody: { error: 'Host not permitted.' } };
   }
-
   let body;
   try {
     body = await request.json();
@@ -208,11 +199,25 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
     return { status: 400, jsonBody: { error: 'Invalid JSON body.' } };
   }
   if (!isPlainObject(body)) return { status: 400, jsonBody: { error: 'JSON body must be an object.' } };
+  let deviceAuth = null;
+  if (hostAuth) {
+    deviceAuth = await authorizeDeviceGatewaySessionAccess(store, hostAuth, session, {
+      nodeMap, preferredDeviceId: body.voiceprintAttestation?.deviceId,
+    });
+    if (!deviceAuth) {
+      const archivedFollow = await resolveDeviceGatewayArchivedPhase(store, hostAuth, session, { nodeMap });
+      if (archivedFollow) return archivedFollow;
+      return { status: 403, jsonBody: { error: 'Host not permitted.' } };
+    }
+    member = deviceAuth.member;
+  }
   if (allowContentAlias && Object.hasOwn(body, 'prompt') && Object.hasOwn(body, 'content') && body.prompt !== body.content) {
     return { status: 400, jsonBody: { error: 'Specify either prompt or content, not conflicting values.' } };
   }
   const prompt = allowContentAlias && !Object.hasOwn(body, 'prompt') ? body.content : body.prompt;
   body = { ...body, prompt: String(prompt || '').trim() };
+  const voiceprintAttestation = sanitizeVoiceprintAttestation(body.voiceprintAttestation, deviceAuth);
+  delete body.voiceprintAttestation;
   if (deviceAuth) {
     body = { ...body, executionMode: clampDeviceGatewayExecutionMode(body.executionMode, deviceAuth.grant) };
   }
@@ -252,7 +257,7 @@ async function handleSubmitTurn(request, { allowContentAlias = false } = {}) {
   }
   const response = target.isSuperMaster
     ? await queue.submitInteractiveSessionTurn(store, target, member, body)
-    : await queue.submitSessionTurn(store, target.sessionId, member, body);
+    : await queue.submitSessionTurn(store, target.sessionId, member, body, { voiceprintAttestation });
   return withAutomaticPhase(response, phase);
 }
 

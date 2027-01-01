@@ -233,8 +233,8 @@ export function extractSpectralVoiceprint(pcm16Buffer, { sampleRate = 16000 } = 
   return { ok: true, embedding: l2Normalize(rawVec), rms: Math.round(voicedRmsSum / voicedFrames), voicedFrames };
 }
 
-const sanitizeProfile = ({ id, name, samples, updatedAt, prototypes, autoSamples }) => ({
-  id, name, samples, updatedAt,
+const sanitizeProfile = ({ id, name, samples, updatedAt, prototypes, autoSamples, boundMemberId }) => ({
+  id, name, samples, updatedAt, boundMemberId,
   ...(Array.isArray(prototypes) && prototypes.length > 0 ? { prototypeCount: prototypes.length } : {}),
   ...(Number(autoSamples) > 0 ? { autoSamples: Math.floor(Number(autoSamples)) } : {}),
 });
@@ -249,6 +249,7 @@ export function createSpeakerProfileStore({
   const safeMinMargin = Number.isFinite(minMargin) && minMargin >= 0 && minMargin <= 2 ? minMargin : 0.05;
   const activeBackend = String(backend || (typeof externalExtractor === 'function' ? 'external' : 'spectral'));
   let activeGatePolicy = VALID_GATE_POLICIES.has(gatePolicy) ? gatePolicy : 'tag';
+  let voiceprintAutoReadonlyHandoff = false;
   let profiles = [];
   const persistedSettings = {};
   const stickySpeakers = new Map();
@@ -271,6 +272,12 @@ export function createSpeakerProfileStore({
         .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && Array.isArray(p.embedding) && p.embedding.length > 0)
         .slice(0, MAX_PROFILES)
         .map(normalizeAdaptiveProfile);
+      const owners = profiles.filter((p) => p.boundMemberId === 'owner');
+      if (owners.length !== 1 || profiles.filter((p) => p.id === owners[0].id).length !== 1) {
+        for (const p of owners) p.boundMemberId = '';
+      }
+      voiceprintAutoReadonlyHandoff = parsed?.voiceprintAutoReadonlyHandoff === true;
+      if (typeof parsed?.voiceprintAutoReadonlyHandoff === 'boolean') persistedSettings.voiceprintOwner = true;
       logger?.info?.(`[speaker-profile] restored ${profiles.length} profile(s), gatePolicy=${activeGatePolicy}, minScore=${activeMinScore} from ${safeStorePath}`);
     } catch (err) {
       logger?.warn?.(`[speaker-profile] failed to load ${safeStorePath}: ${err.message}`);
@@ -278,14 +285,14 @@ export function createSpeakerProfileStore({
     }
   }
 
-  function persist({ gatePolicy = activeGatePolicy, minScore = activeMinScore } = {}) {
+  function persist({ gatePolicy = activeGatePolicy, minScore = activeMinScore, nextProfiles = profiles, auto = voiceprintAutoReadonlyHandoff } = {}) {
     if (!safeStorePath) return;
     const dir = dirname(safeStorePath);
     if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
     const tmpPath = `${safeStorePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy, minScore, profiles }, null, 2), 'utf8');
+    writeFileSync(tmpPath, JSON.stringify({ version: 1, gatePolicy, minScore, profiles: nextProfiles, voiceprintAutoReadonlyHandoff: auto }, null, 2), 'utf8');
     renameSync(tmpPath, safeStorePath);
-    Object.assign(persistedSettings, { voiceprintGatePolicy: true, voiceprintMinScore: true });
+    Object.assign(persistedSettings, { voiceprintGatePolicy: true, voiceprintMinScore: true, voiceprintOwner: true });
   }
 
   const extract = (pcm16Buffer, sampleRate) => (
@@ -295,10 +302,31 @@ export function createSpeakerProfileStore({
   );
 
   return {
-    getInfo: () => ({ backend: activeBackend, minScore: activeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length }),
+    getInfo: () => ({ backend: activeBackend, minScore: activeMinScore, minRms: safeMinRms, gatePolicy: activeGatePolicy, profileCount: profiles.length, voiceprintAutoReadonlyHandoff }),
     listProfiles: () => profiles.map(sanitizeProfile),
     getGatePolicy: () => activeGatePolicy,
     getPersistedSettings: () => ({ ...persistedSettings }),
+    setOwnerBinding(target) {
+      let owner;
+      if (target) {
+        const { id, name } = target;
+        if (Boolean(id) === Boolean(name)) return { ok: false, error: 'Specify one profile id or name.' };
+        const hits = profiles.filter((p) => id ? p.id === id : p.name.toLowerCase() === name.trim().toLowerCase());
+        if (hits.length !== 1 || !hits[0].id) return { ok: false, error: 'Missing or ambiguous owner profile.' };
+        owner = hits[0];
+      }
+      const nextProfiles = profiles.map((p) => ({ ...p, boundMemberId: p === owner ? 'owner' : '' }));
+      persist({ nextProfiles });
+      profiles = nextProfiles;
+      stickySpeakers.clear();
+      return { ok: true };
+    },
+    setAutoHandoff(enabled) {
+      if (typeof enabled !== 'boolean') return { ok: false, error: 'enabled must be a boolean.' };
+      persist({ auto: enabled });
+      voiceprintAutoReadonlyHandoff = enabled;
+      return { ok: true };
+    },
     setGatePolicy(policy) {
       if (!VALID_GATE_POLICIES.has(policy)) throw new Error(`Invalid gatePolicy "${policy}". Expected "off", "tag", or "enrolled_only".`);
       persist({ gatePolicy: policy });
@@ -321,6 +349,7 @@ export function createSpeakerProfileStore({
       if (!cleanName || cleanName.length > MAX_NAME_LENGTH) return { ok: false, error: `Name must be 1..${MAX_NAME_LENGTH} characters.` };
       const extracted = await extractVoiceprintSegments(pcm16Buffer, { sampleRate, extract, minRms: safeMinRms, enrollment: true });
       const existing = profiles.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+      if (existing?.boundMemberId === 'owner') return { ok: false, error: 'Unbind the owner before re-enrollment.' };
       const sample = resolveEnrollmentSample(extracted, profiles, existing, {
         minScore: activeMinScore, minFloor: MIN_VOICEPRINT_SCORE, minRms: safeMinRms, minMargin: safeMinMargin,
       }, force === true);
@@ -352,9 +381,10 @@ export function createSpeakerProfileStore({
       const lower = key.toLowerCase();
       const idx = profiles.findIndex((p) => p.id === key || p.name.toLowerCase() === lower);
       if (idx === -1) return { ok: true, removed: false };
-      profiles.splice(idx, 1);
+      const nextProfiles = profiles.filter((_, i) => i !== idx);
+      persist({ nextProfiles });
+      profiles = nextProfiles;
       stickySpeakers.clear();
-      persist();
       return { ok: true, removed: true };
     },
 
@@ -466,6 +496,8 @@ export function createSpeakerProfileStore({
         const finalName = hasExplicitNewName ? explicitNewName : target.name;
         const mergedTarget = normalizeAdaptiveProfile({
           id: target.id,
+          // Combining embeddings changes identity; require a new explicit binding.
+          boundMemberId: '',
           name: finalName,
           embedding: mergedEmbedding,
           anchor: mergedEmbedding,
@@ -476,14 +508,9 @@ export function createSpeakerProfileStore({
         const nextProfiles = profiles
           .filter((_, i) => i !== sourceIdx)
           .map((p) => (p.id === target.id ? mergedTarget : p));
-        const prevProfiles = profiles;
+        persist({ nextProfiles });
         profiles = nextProfiles;
-        try {
-          persist();
-        } catch (err) {
-          profiles = prevProfiles;
-          throw err;
-        }
+        stickySpeakers.clear();
         return {
           ok: true,
           merged: true,
@@ -506,18 +533,14 @@ export function createSpeakerProfileStore({
       const now = new Date().toISOString();
       const updatedSource = {
         ...source,
+        boundMemberId: '',
         name: nameCheck.value,
         updatedAt: now,
       };
       const nextProfiles = profiles.map((p, i) => (i === sourceIdx ? updatedSource : p));
-      const prevProfiles = profiles;
+      persist({ nextProfiles });
       profiles = nextProfiles;
-      try {
-        persist();
-      } catch (err) {
-        profiles = prevProfiles;
-        throw err;
-      }
+      stickySpeakers.clear();
       return {
         ok: true,
         merged: false,
@@ -529,10 +552,10 @@ export function createSpeakerProfileStore({
 
     clearProfiles() {
       const count = profiles.length;
+      persist({ nextProfiles: [] });
       profiles = [];
       stickySpeakers.clear();
       lastAdaptedAt.clear();
-      persist();
       return { ok: true, count };
     },
 
@@ -551,7 +574,7 @@ export function createSpeakerProfileStore({
       const requiredMargin = Number.isFinite(turnMinMargin) && turnMinMargin >= 0 && turnMinMargin <= 2 ? turnMinMargin : safeMinMargin;
       const nowMs = now();
       const cleanStickyKey = String(stickyKey || '').trim();
-      const { cleanMatch, sticky, representative, voicedDurationMs, summary } = resolveVoiceprintTurn(extracted, profiles, {
+      const { cleanMatch, sticky, representative, voicedDurationMs, summary, evidence } = resolveVoiceprintTurn(extracted, profiles, {
         minScore: activeMinScore, minFloor: MIN_VOICEPRINT_SCORE, minRms: safeMinRms, minMargin: requiredMargin,
         gatePolicy: activeGatePolicy,
         stickyFallback: ({ bestProfile, score, secondBestScore, effectiveMinScore, rms }) => Boolean(cleanStickyKey) && evaluateStickyFallback({
@@ -564,7 +587,7 @@ export function createSpeakerProfileStore({
       if (cleanMatch || sticky) {
         const { bestProfile, embedding, score, secondBestScore, effectiveMinScore, rms } = cleanMatch || representative;
         if (cleanStickyKey) stickySpeakers.set(cleanStickyKey, { id: bestProfile.id, name: bestProfile.name, atMs: nowMs, score });
-        if (!sticky && turnAutoAdapt !== false) {
+        if (!sticky && bestProfile.boundMemberId !== 'owner' && turnAutoAdapt !== false) {
           const adaptRes = tryAdaptiveSelfEnroll(bestProfile, embedding, {
             bestScore: score, secondBestScore, profileCount: profiles.length, effectiveMinScore,
             durationMs: voicedDurationMs, rms, backend: activeBackend,
@@ -579,6 +602,11 @@ export function createSpeakerProfileStore({
       }
       return {
         ...summary, enrolledCount: profiles.length, gatePolicy: activeGatePolicy, minScore: activeMinScore,
+        evidence: {
+          ...evidence, minMargin: requiredMargin, verifiedAt: new Date(nowMs).toISOString(),
+          profileId: cleanMatch?.bestProfile.id || '', boundMemberId: cleanMatch?.bestProfile.boundMemberId || '',
+          autoReadonlyEnabled: voiceprintAutoReadonlyHandoff,
+        },
         ...(sticky ? { sticky: true } : {}),
         ...(adapted ? { adapted: true } : {}),
       };
@@ -593,12 +621,16 @@ export function buildVoiceprintSnapshot(speakerProfiles) {
   const profiles = (Array.isArray(rawList) ? rawList : []).map((p) => ({
     id: String(p?.id || ''),
     name: String(p?.name || ''),
+    isOwnerBound: p?.boundMemberId === 'owner',
     sampleCount: Math.max(1, Math.floor(Number(p?.sampleCount ?? p?.samples) || 1)),
     ...(Number(p?.prototypeCount) > 1 ? { prototypeCount: Math.floor(Number(p.prototypeCount)) } : {}),
     ...(Number(p?.autoSamples) > 0 ? { autoSamples: Math.floor(Number(p.autoSamples)) } : {}),
     updatedAt: typeof p?.updatedAt === 'string' ? p.updatedAt : '',
   }));
+  const owner = profiles.find((p) => p.isOwnerBound);
   return {
+    ownerProfileId: owner?.id || '', ownerProfileName: owner?.name || '',
+    voiceprintAutoReadonlyHandoff: info.voiceprintAutoReadonlyHandoff === true,
     backend: String(info.backend || 'spectral'),
     minScore: Number.isFinite(Number(info.minScore)) ? Number(info.minScore) : DEFAULT_VOICEPRINT_MIN_SCORE,
     gatePolicy: String(info.gatePolicy || (typeof speakerProfiles.getGatePolicy === 'function' ? speakerProfiles.getGatePolicy() : 'tag')),
@@ -614,6 +646,14 @@ export function manageVoiceprints(speakerProfiles, payload = {}) {
     switch (action) {
       case 'list':
         return { ok: true, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      case 'bind_owner':
+      case 'unbind_owner':
+      case 'set_auto_handoff': {
+        const result = action === 'set_auto_handoff'
+          ? speakerProfiles.setAutoHandoff(payload.enabled)
+          : speakerProfiles.setOwnerBinding(action === 'bind_owner' ? payload : null);
+        return { ...result, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };
+      }
       case 'set_policy': {
         const gatePolicy = speakerProfiles.setGatePolicy(payload?.gatePolicy);
         return { ok: true, gatePolicy, voiceprints: buildVoiceprintSnapshot(speakerProfiles) };

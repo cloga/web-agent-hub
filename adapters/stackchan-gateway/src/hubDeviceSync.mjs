@@ -11,7 +11,8 @@ import {
   projectConnectorCommandResult,
 } from './hubConnectorCommands.mjs';
 
-function defaultDeviceId() {
+export function resolveGatewayDeviceId(deviceId) {
+  if (String(deviceId || '').trim()) return String(deviceId).trim();
   const host = os.hostname().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'host';
   return `stackchan-${host}`;
 }
@@ -259,7 +260,7 @@ export function createHubDeviceSync({
   const resolvedStartedAt = String(startedAt || '').trim() || new Date().toISOString();
   const cleanRelayLifecycle = buildRelayLifecycleSnapshot(relayLifecycle);
   const configured = Boolean(baseUrl && cleanHostToken);
-  const resolvedDeviceId = String(deviceId || '').trim() || defaultDeviceId();
+  const resolvedDeviceId = resolveGatewayDeviceId(deviceId);
   const resolvedDisplayName = String(displayName || '').trim() || resolvedDeviceId;
   const resolvedRole = String(role || '').trim().toLowerCase() === 'relay'
     ? 'relay'
@@ -393,6 +394,18 @@ export function createHubDeviceSync({
     if (!local.voiceprintMinScore && cfg.voiceprintMinScore !== undefined && cfg.voiceprintMinScore !== null && typeof gateway.manageVoiceprints === 'function') {
       const r = gateway.manageVoiceprints({ action: 'set_min_score', minScore: cfg.voiceprintMinScore });
       if (r?.ok) applied = true;
+    }
+    if (typeof gateway.manageVoiceprints === 'function') {
+      const restore = (payload) => {
+        const result = gateway.manageVoiceprints(payload);
+        if (result?.ok) applied = true;
+        else logger?.warn?.(`[stackchan] ${payload.action} restore failed: ${result?.error}`);
+      };
+      if (cfg.ownerProfileId === '') restore({ action: 'unbind_owner' });
+      else if (cfg.ownerProfileId && !local.voiceprintOwner) restore({ action: 'bind_owner', id: cfg.ownerProfileId });
+      if (typeof cfg.voiceprintAutoReadonlyHandoff === 'boolean') {
+        restore({ action: 'set_auto_handoff', enabled: cfg.voiceprintAutoReadonlyHandoff });
+      }
     }
     return applied;
   }
@@ -558,6 +571,7 @@ export function createHubDeviceSync({
       const localAudioSettings = gateway.getLocalAudioSettings?.();
       const hasLocalBinding = Boolean(status?.computeBinding?.hostId || status?.activeSession?.sessionId);
       const needsConfigRestore = !configRestored && !hasLocalBinding;
+      const needsVoiceprintRestore = !configRestored && hasLocalBinding && Boolean(status?.voiceprints);
       const resultsToSend = pendingCommandResults.slice(0, 8);
       const audioFrontend = buildAudioFrontendSnapshot(status?.audioFrontend);
       const asrHealth = buildAsrHealthSnapshot(status, gateway);
@@ -606,7 +620,7 @@ export function createHubDeviceSync({
         ...(typeof status?.speechSpeed === 'number' && Number.isFinite(status.speechSpeed) ? { speechSpeed: status.speechSpeed } : {}),
         ...(typeof status?.speechPitch === 'number' && Number.isFinite(status.speechPitch) ? { speechPitch: status.speechPitch } : {}),
         volume: status?.volume ?? null,
-        ...(needsConfigRestore && localAudioSettings ? { localAudioSettings } : {}),
+        ...((needsConfigRestore || needsVoiceprintRestore) && localAudioSettings ? { localAudioSettings } : {}),
         voiceCommands: status?.voiceCommands || null,
         telemetry: status?.telemetry || null,
         audioFrontend,
@@ -627,6 +641,7 @@ export function createHubDeviceSync({
         updateStatus,
         ...(usageDeltaItems && usageDeltaItems.length > 0 ? { capabilityUsageDelta: usageDeltaItems } : {}),
         ...(needsConfigRestore ? { needsConfigRestore: true } : {}),
+        ...(needsVoiceprintRestore ? { needsVoiceprintRestore: true } : {}),
         ...(resultsToSend.length > 0 ? { commandResults: resultsToSend } : {}),
       };
 
@@ -677,8 +692,9 @@ export function createHubDeviceSync({
       }
 
       configRestored = true;
-      if (needsConfigRestore && data?.restoreConfig) {
-        await applyRestoreConfig(data.restoreConfig);
+      if ((needsConfigRestore || needsVoiceprintRestore) && data?.restoreConfig) {
+        const { ownerProfileId, voiceprintAutoReadonlyHandoff } = data.restoreConfig;
+        await applyRestoreConfig(needsConfigRestore ? data.restoreConfig : { ownerProfileId, voiceprintAutoReadonlyHandoff });
       }
 
       const relayRouting = data?.relayRouting && typeof data.relayRouting === 'object' && !Array.isArray(data.relayRouting)

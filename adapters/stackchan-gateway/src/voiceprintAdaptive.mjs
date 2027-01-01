@@ -97,6 +97,7 @@ export function normalizeAdaptiveProfile(raw) {
   return {
     id: raw.id,
     name: raw.name,
+    boundMemberId: raw.boundMemberId === 'owner' ? 'owner' : '',
     embedding: baseEmb,
     anchor: anchorRaw,
     prototypes,

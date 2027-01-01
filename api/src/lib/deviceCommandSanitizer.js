@@ -2,6 +2,7 @@
 
 const { MOBILE_ROBOT_COMMAND_ACTIONS, sanitizeMobileRobotCommand } = require('./deviceCapabilities');
 const { CONNECTOR_COMMAND_ACTIONS, sanitizeConnectorCommandPayload } = require('./deviceConnectorSanitizer');
+const { OWNER_VOICEPRINT_ACTIONS, sanitizeOwnerCommand, ownerSettings } = require('./deviceVoiceprintOwner');
 
 function sanitizeVolume(raw) {
   if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null;
@@ -18,8 +19,31 @@ function sanitizeVoiceprintMinScore(raw) {
 }
 
 const BLOCKED_PAYLOAD_KEYS = new Set(['token', 'secret', 'password', 'authorization', 'cookie', 'apikey']);
-const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'merge', 'clear']);
+const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min_score', 'delete', 'rename', 'merge', 'clear', ...OWNER_VOICEPRINT_ACTIONS]);
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
+
+function sanitizeVoiceprintSettings(raw) {
+  const policy = String(raw.voiceprintGatePolicy || '').trim().toLowerCase();
+  const minScore = sanitizeVoiceprintMinScore(raw.voiceprintMinScore);
+  return {
+    ...ownerSettings(raw),
+    ...(ALLOWED_VOICEPRINT_POLICIES.includes(policy) ? { voiceprintGatePolicy: policy } : {}),
+    ...(minScore !== null ? { voiceprintMinScore: minScore } : {}),
+  };
+}
+
+// Only non-privileged preferences may follow a sibling relay. Never copy a grant or owner consent.
+function relayPreferences(config) {
+  if (!config) return null;
+  const {
+    speechProvider, asrProvider, ttsProvider, speechVoice, speechSpeed, speechPitch,
+    volume, relayMode, preferredRelayHostId, voiceprintGatePolicy, voiceprintMinScore,
+  } = config;
+  return {
+    speechProvider, asrProvider, ttsProvider, speechVoice, speechSpeed, speechPitch,
+    volume, relayMode, preferredRelayHostId, voiceprintGatePolicy, voiceprintMinScore,
+  };
+}
 
 function createCommandPayloadSanitizer({
   isPlainObject,
@@ -203,10 +227,11 @@ function createCommandPayloadSanitizer({
       }
     }
     if (action === 'manage_voiceprints') {
-      const vpAction = typeof out.action === 'string' ? out.action.trim().toLowerCase() : '';
+      const vpAction = typeof rawPayload.action === 'string' ? rawPayload.action.trim().toLowerCase() : '';
       if (!ALLOWED_VOICEPRINT_ACTIONS.includes(vpAction)) {
-        return { ok: false, error: 'manage_voiceprints action must be one of: list, set_policy, set_min_score, delete, rename, merge, clear.' };
+        return { ok: false, error: `manage_voiceprints action must be one of: ${ALLOWED_VOICEPRINT_ACTIONS.join(', ')}.` };
       }
+      if (OWNER_VOICEPRINT_ACTIONS.includes(vpAction)) return sanitizeOwnerCommand(vpAction, rawPayload);
       out.action = vpAction;
       if (vpAction === 'set_policy') {
         const policy = typeof out.gatePolicy === 'string' ? out.gatePolicy.trim().toLowerCase() : '';
@@ -323,4 +348,4 @@ function createCommandPayloadSanitizer({
   };
 }
 
-module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore };
+module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore, sanitizeVoiceprintSettings, relayPreferences };

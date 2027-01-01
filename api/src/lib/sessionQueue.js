@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('node:util');
 const crypto = require('node:crypto');
 const { EXECUTION_MODES, sanitizeId } = require('./protocol');
 const { sanitizePageContext } = require('./pageContext');
+const { voiceprintTurnPatch } = require('./voiceprintAttestation');
 const { VERIFIER_ROLE } = require('./superMasterVerifier');
 const { LEAD_TRIAGE_ROLE } = require('./leadTriage');
 const {
@@ -845,6 +846,7 @@ function createQueueService({
         outboxId: previous?.outboxId && !rebuildInput
           ? previous.outboxId : `ob_${crypto.randomUUID()}`,
         ...(previous?.inputOutboxId ? { inputOutboxId: previous.inputOutboxId } : {}),
+        ...(previous?.voiceprintAttestation ? { voiceprintAttestation: previous.voiceprintAttestation } : {}),
         createdAt: previous?.createdAt || new Date(now).toISOString(),
         memberId: item.createdBy || previous?.memberId,
         ...(Number.isInteger(Number(item.autoRetryCount)) && Number(item.autoRetryCount) > 0
@@ -879,7 +881,7 @@ function createQueueService({
     return result?.jsonBody?.callbackSkipped ? drain(sessionId) : result;
   }
 
-  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly } = {}) {
+  async function submitImmediate(sessionId, member, body, { superMasterLeaseToken = '', superMasterOrchestrateOnly, voiceprintAttestation } = {}) {
     const owner = crypto.randomUUID();
     const turnId = `t_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const inputOutboxId = `input_${crypto.randomUUID()}`;
@@ -892,6 +894,7 @@ function createQueueService({
     await store.putQueueOutbox(sessionId, inputOutboxId, { createdAt, memberId: member.memberId, body: input });
     const reservation = {
       itemId: turnId, turnId, outboxId: `ob_${crypto.randomUUID()}`, inputOutboxId,
+      ...(voiceprintAttestation ? { voiceprintAttestation } : {}),
       createdAt, memberId: member.memberId, deliveryMode: body.deliveryMode === 'steer' ? 'steer' : 'normal',
       ...(superMasterLeaseToken ? { superMasterLeaseToken } : {}),
       leaseOwner: owner, leaseExpiresAt: new Date(Date.now() + PREPARATION_TTL_MS).toISOString(),
@@ -1065,6 +1068,7 @@ function createQueueService({
         if (handover === null) return { abort: true };
         return {
           patch: { ...queuePatch(latest, {
+            ...voiceprintTurnPatch(latest, claim.reservation.turnId, latest.queueDispatch.voiceprintAttestation),
             queuedTurns: (latest.queuedTurns || []).filter((item) => item.id !== claim.item.id),
             queueDispatch: null,
             queueEditLock: !claim.reservation.inputOutboxId && claim.item.nativeReplayMessageId ? liveEditLock(latest) : null,
