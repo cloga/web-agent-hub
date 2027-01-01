@@ -123,7 +123,7 @@ export function createAzureSpeechProvider({
         headers: {
           'Ocp-Apim-Subscription-Key': cleanKey,
           'Content-Type': 'application/ssml+xml',
-          'X-Microsoft-OutputFormat': outputFormat,
+          'X-Microsoft-OutputFormat': outputFormat === 'mp3' ? 'audio-24khz-48kbitrate-mono-mp3' : outputFormat,
           'User-Agent': 'web-agent-hub-stackchan-gateway',
         },
         body: ssml,
@@ -545,8 +545,9 @@ export function createHubSpeechProvider({
         defaultProvider: capabilitiesCache?.data?.defaultProvider || '',
       });
       if (targetProvider === 'volcengine' || targetProvider === 'azure') {
+        const canProxy = (err) => isDirectTokenUnavailableError(err, outputFormat === 'mp3' ? ['SPEECH_NOT_CONFIGURED'] : []);
         try {
-          const directRes = await trackDirectSpeechCall(usageTracker, { capability: 'speech.tts', provider: targetProvider, model: targetProvider === 'volcengine' ? 'doubao-seed-tts-3.0' : 'azure-tts-v1', units: input.length, isFallbackError: isDirectTokenUnavailableError, nowImpl }, () => (
+          const directRes = await trackDirectSpeechCall(usageTracker, { capability: 'speech.tts', provider: targetProvider, model: targetProvider === 'volcengine' ? 'doubao-seed-tts-3.0' : 'azure-tts-v1', units: input.length, isFallbackError: canProxy, nowImpl }, () => (
             targetProvider === 'volcengine'
               ? directClient.synthesizeVolcengineDirect({ text: input, voice, rate: effectiveRate, pitch: effectivePitch, outputFormat })
               : directClient.synthesizeAzureDirect({ text: input, voice, lang, style, rate: effectiveRate, pitch: effectivePitch, outputFormat })
@@ -554,7 +555,7 @@ export function createHubSpeechProvider({
           lastTtsProvider = targetProvider;
           return directRes;
         } catch (err) {
-          if (!isDirectTokenUnavailableError(err)) throw err;
+          if (!canProxy(err)) throw err;
           logger?.debug?.(`[stackchan-gateway] direct ${targetProvider} TTS fallback to Hub: ${err?.message || err}`);
         }
       }
@@ -575,7 +576,8 @@ export function createHubSpeechProvider({
           ...(style ? { style } : {}),
           ...(effectiveRate ? { rate: effectiveRate } : {}),
           ...(effectivePitch !== '' ? { pitch: effectivePitch } : {}),
-          ...(outputFormat ? { outputFormat } : {}),
+          // Hub defaults to MP3 for both providers, but only Volcengine accepts the literal "mp3".
+          ...(outputFormat && outputFormat !== 'mp3' ? { outputFormat } : {}),
           provider,
         }),
       },

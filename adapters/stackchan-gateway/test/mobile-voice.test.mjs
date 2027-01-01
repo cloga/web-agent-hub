@@ -3,9 +3,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { test } from 'node:test';
+import { synthesizeSpeech } from '../../../api/src/lib/speechBroker.js';
 import { createStackChanGateway } from '../src/gateway.mjs';
 import { loadConfigFromEnv } from '../src/index.mjs';
 import { createMobileVoiceController } from '../src/mobileVoice.mjs';
+import { createAzureSpeechProvider, createHubSpeechProvider } from '../src/speech.mjs';
 import { encodeWsFrame } from '../src/wsServer.mjs';
 import { createFakeVolcWebSocketClass, flushMicrotasks } from './fakeAsrSocket.mjs';
 
@@ -306,6 +308,165 @@ test('unavailable ASR uses mono WAV and final-only replies reach Android as text
   assert.deepEqual(formats, ['mp3', 'mp3']);
 });
 
+for (const [provider, route] of [
+  ['azure', 'cold'], ['volcengine', 'cold'],
+  ['azure', 'circuit'], ['volcengine', 'circuit'],
+  ['azure', 'direct'], ['volcengine', 'direct'],
+  ['azure', 'token-unavailable'], ['volcengine', 'token-unavailable'],
+]) {
+  test(`MP3 reaches the ${provider} wire format via ${route} speech routing`, async (t) => {
+    const formats = [], broker = [];
+    const azure = provider === 'azure';
+    const env = { HUB_SPEECH_DEFAULT_PROVIDER: provider, HUB_AZURE_SPEECH_KEY: randomUUID(), HUB_VOLCENGINE_API_KEY: randomUUID() };
+    async function upstream(url, init) {
+      if (init.headers['X-Microsoft-OutputFormat']) {
+        formats.push(init.headers['X-Microsoft-OutputFormat']);
+        return new Response(audio);
+      }
+      const { format, sample_rate } = JSON.parse(init.body).output_format;
+      formats.push(`${format}:${sample_rate}`);
+      return Response.json({ event: 'audio', audio: audio.toString('base64') });
+    }
+    const speechProvider = createHubSpeechProvider({
+      hubUrl: 'https://hub.example.test', hostToken: randomUUID(), asrCircuitFailureThreshold: 1,
+      directSpeech: route === 'direct' || route === 'token-unavailable', logger: {},
+      async fetchImpl(url, init) {
+        if (url.endsWith('/capabilities')) return Response.json(route === 'cold' ? {} : {
+          defaultProvider: provider, providers: { azure: { configured: true }, volcengine: { configured: true } },
+        });
+        if (url.endsWith('/token')) {
+          if (route === 'token-unavailable') return Response.json({ code: 'SPEECH_NOT_CONFIGURED' }, { status: 503 });
+          return Response.json({ provider, region: 'eastus', token: randomUUID() });
+        }
+        if (!url.endsWith('/api/speech/tts')) return upstream(url, init);
+        const response = await synthesizeSpeech(JSON.parse(init.body), { env, fetchImpl: upstream });
+        broker.push(response.ok ? response.provider : response.code);
+        return response.ok
+          ? new Response(response.audio, { headers: { 'content-type': response.contentType } })
+          : Response.json(response, { status: response.status });
+      },
+    });
+    await speechProvider.getCapabilities();
+    if (route === 'circuit') {
+      speechProvider.recordAsrFailure(provider, new Error('unavailable'));
+      assert.notEqual(speechProvider.getCachedCapabilities().defaultProvider, provider);
+    }
+    const { connect } = await setup(t, {
+      speechProvider,
+      streamingAsrManager: {
+        isAvailable: () => true,
+        startSession: () => ({ pushChunk() {}, finish: async () => ({ ok: true, text: 'input' }) }),
+      },
+      hubClient: {
+        sendTurn: async () => ({ turnId: 'turn' }),
+        waitForTurnReply: async () => ({ status: 'completed', content: 'Result.' }),
+      },
+    });
+    const client = await connect({ ...hello, tts_format: route === 'direct' ? 'mp3' : 'pcm16' });
+    await listen(client);
+    client.send(audio);
+    client.send(stop);
+    assert.equal((await client.next()).type, 'stt_final');
+    assert.equal((await client.next()).type, 'reply_delta');
+    const speech = await client.next();
+    assert.deepEqual(broker, route === 'direct' ? [] : [provider]);
+    assert.deepEqual(formats, [azure ? 'audio-24khz-48kbitrate-mono-mp3' : 'mp3:24000']);
+    assert.deepEqual(speech, {
+      type: 'tts_start', format: 'mp3', mime: 'audio/mpeg', sample_rate: 24000, channels: 1, sentence: 'Result.',
+    });
+    assert.deepEqual(await client.next(), audio);
+    assert.equal((await client.next()).type, 'tts_end');
+    assert.equal((await client.next()).type, 'turn_done');
+  });
+}
+
+test('auto ASR falls back once across providers, never replays cancellation or permanent same-provider errors', async (t) => {
+  const rest = [], failures = [], successes = [];
+  let attempt;
+  const { connect } = await setup(t, {
+    speechProvider: {
+      configured: true, getAsrProvider: () => attempt.mode ?? 'auto',
+      resolveAsrProvider: () => 'azure',
+      getAsrCircuitState: () => ({ providers: { azure: { tripped: attempt.tripped } } }),
+      getCachedCapabilities: () => ({ providers: { azure: { configured: !attempt.disabled } } }),
+      recordAsrFailure(provider, error) { failures.push([provider, error.message]); },
+      recordAsrSuccess(provider) { successes.push(provider); },
+      async transcribe(wav, opts) {
+        rest.push([opts.provider, Buffer.from(wav.subarray(44))]);
+        if (attempt.restFailure) throw Object.assign(new Error('private-rest-detail'), attempt.restFailure);
+        return { provider: 'azure', text: '' };
+      },
+    },
+    streamingAsrManager: {
+      isAvailable: () => true,
+      startSession() {
+        const { backend = 'volcengine', fault, stage } = attempt;
+        function reject() { throw Object.assign(new Error('private-stream-detail'), { provider: backend, ...fault }); }
+        if (stage === 'start') reject();
+        return {
+          backend, abort() {},
+          pushChunk() { if (stage === 'push') reject(); },
+          async finish() {
+            if (stage === 'finish') reject();
+            return { ok: false, provider: `${backend}-ws`, ...fault };
+          },
+        };
+      },
+    },
+  });
+  const client = await connect();
+  async function run(input, expectRest, expectError = !expectRest) {
+    attempt = input;
+    rest.length = failures.length = successes.length = 0;
+    await listen(client);
+    client.send(audio);
+    client.send(stop);
+    const result = await client.next();
+    assert.deepEqual(rest, expectRest ? [['azure', audio]] : [], JSON.stringify(input));
+    if (expectError) assert.equal(result.type, 'error');
+    else {
+      assert.deepEqual(result, { type: 'stt_final', text: '' });
+      assert.deepEqual(await client.next(), { type: 'turn_done', ok: true, empty: true });
+    }
+    assert.doesNotMatch(JSON.stringify([failures, result]), /private-/);
+  }
+  for (const fault of [
+    { status: 400 }, { status: 401 }, { upstreamStatus: 403 }, { status: 503 },
+    { code: 'SPEECH_NOT_CONFIGURED' }, { errorCode: 'SPEECH_CAPABILITY_UNAVAILABLE' }, { code: 'WS_4401' },
+  ]) {
+    await run({ fault }, true);
+    assert.deepEqual(failures.map(([provider]) => provider), ['volcengine']);
+    assert.deepEqual(successes, ['azure']);
+    await run({ fault, backend: 'azure' }, false);
+  }
+  const fault = { status: 403 };
+  for (const stage of ['start', 'push', 'finish']) {
+    await run({ fault, stage }, true);
+    await run({ fault, stage, backend: 'azure' }, false);
+  }
+  await run({ fault, restFailure: { status: 502 } }, true, true);
+  assert.deepEqual(failures.map(([provider]) => provider), ['volcengine', 'azure']);
+  await run({ fault, mode: 'volcengine' }, false);
+  await run({ fault, disabled: true }, false);
+  await run({ fault, tripped: true }, false);
+  await run({ fault: { metrics: { fallbackUsed: true } } }, false);
+  await run({ fault: { reason: 'aborted' } }, false);
+  await run({ fault: { name: 'AbortError' }, stage: 'finish' }, false);
+  await run({ fault: { code: 'ABORT_ERR' } }, false);
+  assert.deepEqual(failures, []);
+  await run({ fault: { reason: 'empty_transcript' } }, false, false);
+  await run({ fault: { reason: 'no_final_phrase', text: 'discard' } }, false, false);
+  await run({ fault: { status: 502 }, backend: 'azure' }, true);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(successes, ['azure']);
+  await run({ fault: { status: 502 }, mode: 'azure', backend: 'azure' }, true);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(successes, ['azure']);
+  await run({ fault: { status: 502 }, backend: 'azure', restFailure: { code: 'ABORT_ERR' } }, true, true);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(successes, []);
+});
+
 test('disconnect and abort stop only the exact turn, including a late dispatch and active TTS', async (t) => {
   const first = Promise.withResolvers(), dispatch = Promise.withResolvers(), release = Promise.withResolvers();
   const stops = [];
@@ -444,11 +605,11 @@ test('failed Hub or speech turns produce one safe error and allow a new recordin
   const { connect } = await setup(t, {
     streamingAsr: false,
     speechProvider: {
-      provider: 'azure', transcribe: async () => ({ text: 'input' }),
-      async synthesize(text, opts) {
-        outputFormat = opts.outputFormat;
+      ...createAzureSpeechProvider({ key: randomUUID(), region: 'eastus', async fetchImpl(url, init) {
+        outputFormat = init.headers['X-Microsoft-OutputFormat'];
         throw new Error('private-provider-detail');
-      },
+      } }),
+      transcribe: async () => ({ text: 'input' }),
     },
     hubClient: {
       sendTurn: async () => ({ turnId: `turn-${++count}` }),

@@ -1,5 +1,5 @@
 import { safeTokenEqual } from './httpSecurity.mjs';
-import { inferDirectTtsProvider } from './directSpeech.mjs';
+import { normalizeAsrCircuitProvider } from './asrCircuitBreaker.mjs';
 import { wrapPcm16AsWav } from './speech.mjs';
 import { isEmptyStreamSilence, isNonRetriableAsrError } from './speechErrors.mjs';
 import { resolveAutoRestFallbackProvider } from './streamingAsr.mjs';
@@ -33,6 +33,20 @@ function releaseAudio(turn) {
   turn.wav = null;
 }
 
+function isAsrAbort(value) {
+  return value?.reason === 'aborted' || value?.name === 'AbortError'
+    || value?.code === 'ABORT_ERR' || value?.errorCode === 'ABORT_ERR';
+}
+
+function streamFailure(session, err, result) {
+  return {
+    provider: normalizeAsrCircuitProvider(session?.backend || result?.provider || err?.provider),
+    aborted: isAsrAbort(err) || isAsrAbort(result),
+    recoveryAttempted: Boolean(result?.metrics?.fallbackUsed || err?.metrics?.fallbackUsed),
+    permanent: isNonRetriableAsrError(err, result),
+  };
+}
+
 async function recognize(turn, speechProvider, audioFrontend) {
   const { signal } = turn.controller;
   try {
@@ -40,34 +54,54 @@ async function recognize(turn, speechProvider, audioFrontend) {
       turn.asr?.abort();
       return '';
     }
-    let result, failure;
+    let failure = turn.streamFailure;
     if (turn.asr) {
+      let result;
       try {
         result = await turn.asr.finish({ signal });
       } catch (err) {
-        failure = err;
-        turn.asr.abort();
+        failure = streamFailure(turn.asr, err);
+        if (!signal.aborted) turn.asr.abort();
       }
       signal.throwIfAborted();
-      if (isEmptyStreamSilence(result, failure)) return '';
-      if (result?.ok) return result.text.trim();
-      if (result?.metrics?.fallbackUsed || isNonRetriableAsrError(failure, result)) {
-        throw new Error('Recognition failed');
+      if (result?.ok || isEmptyStreamSilence(result, failure)) {
+        const provider = normalizeAsrCircuitProvider(result.provider || turn.asr.backend);
+        if (provider) speechProvider.recordAsrSuccess?.(provider);
+        return result.ok ? (result.text || '').trim() : '';
       }
+      failure ??= streamFailure(turn.asr, null, result);
     }
-    const mode = speechProvider.getAsrProvider?.();
-    const fallback = resolveAutoRestFallbackProvider(speechProvider, mode);
+    if (failure?.aborted) throw new Error('Recognition ended');
+    const mode = speechProvider.getAsrProvider?.() || speechProvider.getProvider?.() || speechProvider.provider;
+    const fallback = mode === 'azure' ? 'azure' : resolveAutoRestFallbackProvider(speechProvider, mode);
+    // A permanent Volcengine failure forbids replay there, not a separate eligible Azure request.
+    const crossProvider = mode === 'auto' && failure?.provider === 'volcengine' && fallback === 'azure';
+    const terminal = failure?.recoveryAttempted || (failure?.permanent && !crossProvider);
+    if (failure?.provider && (terminal || failure.provider !== fallback)) {
+      speechProvider.recordAsrFailure?.(failure.provider, new Error('Streaming recognition failed'));
+    }
+    if (terminal) throw new Error('Recognition failed');
     if (mode === 'volcengine' || (mode === 'auto' && !fallback)) throw new Error('REST unavailable');
     const input = turn.pcm.subarray(0, turn.bytes);
     const processed = audioFrontend?.processUtterancePcm16(input, { sampleRate: PCM.sample_rate });
     turn.wav = wrapPcm16AsWav(processed?.pcm ?? input);
     turn.pcm.fill(0, 0, turn.bytes);
     turn.pcm = null;
-    const transcript = await speechProvider.transcribe(turn.wav, {
-      contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000', signal,
-      ...(fallback ? { provider: fallback } : {}),
-    });
-    return transcript.text.trim();
+    try {
+      const transcript = await speechProvider.transcribe(turn.wav, {
+        contentType: 'audio/wav; codecs=audio/pcm; samplerate=16000', signal,
+        ...(fallback ? { provider: fallback } : {}),
+      });
+      signal.throwIfAborted();
+      const text = transcript.text.trim();
+      if (fallback) speechProvider.recordAsrSuccess?.(fallback);
+      return text;
+    } catch (err) {
+      if (fallback && !signal.aborted && !isAsrAbort(err)) {
+        speechProvider.recordAsrFailure?.(fallback, new Error('REST recognition failed'));
+      }
+      throw err;
+    }
   } finally {
     turn.asr = null;
     releaseAudio(turn);
@@ -99,13 +133,7 @@ async function speakSentence(turn, sentence, speechProvider, send, sendBinary) {
     }
     if (!sent) throw new Error('Empty speech stream');
   } else {
-    // Both gateway providers default to Opus. Azure requires its full format name.
-    const provider = inferDirectTtsProvider({
-      provider: speechProvider.getTtsProvider?.() || speechProvider.provider,
-      voice: speechProvider.getVoice?.(), defaultProvider: speechProvider.getCachedCapabilities?.()?.defaultProvider,
-    });
-    const outputFormat = provider === 'azure' ? 'audio-24khz-48kbitrate-mono-mp3' : 'mp3';
-    const { audio, contentType = 'audio/mpeg' } = await speechProvider.synthesize(sentence, { outputFormat, signal });
+    const { audio, contentType = 'audio/mpeg' } = await speechProvider.synthesize(sentence, { outputFormat: 'mp3', signal });
     signal.throwIfAborted();
     if (!audio?.length || !/^audio\/(?:mpeg|mp3)(?:;|$)/i.test(contentType)) throw new Error('Invalid MP3');
     send({ type: 'tts_start', format: 'mp3', mime: contentType, sample_rate: 24000, channels: 1, sentence });
@@ -211,8 +239,9 @@ export function createMobileVoiceController({
             },
           });
         }
-      } catch {
-        logger?.warn?.('[mobile-voice] ASR start failed; using REST');
+      } catch (err) {
+        turn.streamFailure = streamFailure(null, err);
+        logger?.warn?.('[mobile-voice] ASR start failed');
       }
       send({ type: 'state', state: 'listening' });
     }
@@ -227,10 +256,11 @@ export function createMobileVoiceController({
       turn.bytes += chunk.length;
       try {
         turn.asr?.pushChunk(input);
-      } catch {
+      } catch (err) {
+        turn.streamFailure = streamFailure(turn.asr, err);
         turn.asr.abort();
         turn.asr = null;
-        logger?.warn?.('[mobile-voice] ASR input failed; using REST');
+        logger?.warn?.('[mobile-voice] ASR input failed');
       }
     });
 

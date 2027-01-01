@@ -76,9 +76,16 @@ the bound Hub session receives the transcript as a read-only turn. This is not
 a promise about downstream service retention. Writes still require the existing
 approval handoff. Phones never become robot camera, playback or display targets.
 
+In automatic mode, a failed Volcengine stream can fall back once to Azure
+REST when available, even if retrying Volcengine would be pointless. Silence,
+cancellation and attempts already recovered by the streaming recognizer do not
+trigger a second transcription.
+
 Use each `tts_start` for the actual format, sample rate and channel count:
 PCM16LE streams when available; `tts_format: "mp3"` or unavailable streaming
-selects MP3 instead. `tts_end` closes one sentence. `turn_done` closes the turn;
+selects 24 kHz mono MP3 instead. For MP3 the gateway lets the Hub select the
+provider's default encoding, independently of ASR routing.
+`tts_end` closes one sentence. `turn_done` closes the turn;
 `error` ends failed processing. A rolling drain rejects new recordings but
 allows active ones to finish within the existing gateway deadline.
 
