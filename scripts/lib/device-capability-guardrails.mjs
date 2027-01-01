@@ -170,8 +170,9 @@ function verifyAdapters(read) {
         `${file}: missing structured error receipt`);
     }
     check(source.includes(`event: '${name}.command.received'`) && source.includes(`event: '${name}.command.completed'`)
-      && /logger\.info\?\.\(\{ event: '[a-z]+\.command\.received',/.test(source)
-      && /logger\.info\?\.\(entry\)/.test(source) && /logger\.warn\?\.\(entry\)/.test(source)
+      && /logger\.info\?\.\((?:JSON\.stringify\()?\{ event: '[a-z]+\.command\.received',/.test(source)
+      && /logger\.info\?\.\((?:JSON\.stringify\()?entry\)/.test(source)
+      && /logger\.warn\?\.\((?:JSON\.stringify\()?entry\)/.test(source)
       && /event: '[a-z]+\.command\.completed',[^}]*ok:[^}]*errorCode/.test(source),
       `${file}: missing structured command receipt, success or failure log`);
   }

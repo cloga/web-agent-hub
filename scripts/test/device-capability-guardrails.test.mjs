@@ -87,7 +87,7 @@ for (const [name, create, action] of [
   test(`${name} correlates safe logs and heartbeat failures without logging inputs`, async t => {
     const beats = [];
     const events = [];
-    const record = entry => events.push(entry);
+    const record = entry => events.push(name === 'stackchan' ? JSON.parse(entry) : entry);
     const commandId = 'cmd_0123456789abcdef';
     const commands = [{ commandId, action, payload: { action: 'private-input', volume: 20 } }];
     const client = create({

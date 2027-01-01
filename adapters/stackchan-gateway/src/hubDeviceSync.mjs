@@ -291,8 +291,8 @@ export function createHubDeviceSync({
     if (action === 'device_show_image') result = { ok: fields.displayed === true || fields.cleared === true };
     const entry = { event: 'stackchan.command.completed', ...commandTrace(commandId, action), ok: result?.ok !== false,
       errorCode: result?.ok === false ? 'GATEWAY_COMMAND_FAILED' : '' };
-    if (entry.ok) logger.info?.(entry);
-    else logger.warn?.(entry);
+    if (entry.ok) logger.info?.(JSON.stringify(entry));
+    else logger.warn?.(JSON.stringify(entry));
     pendingCommandResults.push({
       commandId,
       action,
@@ -731,7 +731,7 @@ export function createHubDeviceSync({
         if (commandId && inFlightCommandIds.has(commandId)) {
           continue;
         }
-        logger.info?.({ event: 'stackchan.command.received', ...commandTrace(commandId, action) });
+        logger.info?.(JSON.stringify({ event: 'stackchan.command.received', ...commandTrace(commandId, action) }));
         if (ASYNC_COMMANDS.has(action)) {
           launchAsyncCommand(cmd, commandId, action, { allowFollowup: !isFollowup });
           results.push({ id: commandId || null, type: action, result: { ok: true, async: true } });
