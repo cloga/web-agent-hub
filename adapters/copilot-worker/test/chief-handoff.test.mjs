@@ -384,23 +384,47 @@ test('handoff_to_chief(scope=readonly) reports pendingApproval/privacyGated clea
   assert.match(out.message, /隐私|待你拍板/);
 });
 
-test('voice dev intake forwards the category and explains direct, reused and running decisions without polling', async () => {
+test('Owner auto-approval attempts never retry on ambiguous failure, unrelated 403 or user rejection', async () => {
+  for (const [httpStatus, code, expectedPrompts] of [
+    [0, 'TIMEOUT', 0], [503, 'HANDOFF_APPROVAL_REQUIRED', 0], [403, 'SOURCE_SESSION_FORBIDDEN', 0],
+    [403, 'HANDOFF_APPROVAL_REQUIRED', 1],
+  ]) {
+    let prompts = 0;
+    const posts = [];
+    const tool = buildHandoffToChiefTool({
+      async requestWebApproval() { prompts++; return 'rejected'; },
+      async _hubApiRequest(method, path, body) {
+        posts.push(body);
+        return { ok: false, httpStatus, data: { code, decisionExplanation: '请确认' } };
+      },
+    }, { member: { role: 'owner' }, sessionId: 's', turnId: 't' });
+    const result = await tool.execute({ summary: '评估', prompt: '比较方案' });
+    assert.equal(result.approved, false);
+    assert.equal(prompts, expectedPrompts);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].tryAutoApprove, true);
+    assert.equal(posts[0].userApproved, false);
+  }
+});
+
+test('voice actions forward optional dev intake and explain direct, reused and running decisions without polling', async () => {
   const actionCategory = 'dev_requirement_intake';
   for (const data of [
-    { status: 'dispatched', turnId: 't_auto', authMode: 'voiceprint_owner_dev_intake_auto', decisionExplanation: '已免审立项，仍走 PR' },
+    { status: 'dispatched', turnId: 't_auto', authMode: 'voiceprint_owner_low_risk_auto', decisionExplanation: '低风险免审，仍走 PR' },
     { status: 'pending_approval', decisionId: 'dec_pending', deduplicated: true, decisionExplanation: '已有审批，请在待你拍板确认' },
     { status: 'queued', turnId: 't_prev', deduplicated: true, alreadySubmitted: true, decisionExplanation: '已提交，执行中' },
   ]) {
     const tool = buildHandoffToChiefTool({
       async _hubApiRequest(method, path, body) {
         assert.equal(method, 'POST');
-        assert.equal(body.actionCategory, actionCategory);
+        assert.equal(body.actionCategory, data.authMode ? undefined : actionCategory);
+        assert.equal(body.tryAutoApprove, undefined);
         assert.equal(body.userApproved, false);
         return { ok: true, data };
       },
-    }, { sessionId: 's_voice', turnId: 't_source', isVoiceTurn: true, executionMode: 'readonly' });
+    }, { sessionId: 's_voice', turnId: 't_source', member: { role: 'owner' }, isVoiceTurn: true, executionMode: 'readonly' });
     assert.deepEqual(tool.parameters.properties.actionCategory.enum, [actionCategory]);
-    const result = await tool.execute({ scope: 'action', actionCategory, summary: '分页', prompt: '新增分页' });
+    const result = await tool.execute({ scope: 'action', actionCategory: data.authMode ? undefined : actionCategory, summary: '分页', prompt: '新增分页' });
     assert.equal(result.approved, data.status !== 'pending_approval');
     for (const key of ['authMode', 'decisionExplanation', 'deduplicated', 'alreadySubmitted']) assert.equal(result[key], data[key]);
     assert.ok(result.message.includes(data.decisionExplanation));

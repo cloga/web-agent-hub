@@ -7,13 +7,17 @@ const { isInteractiveSuperMasterSession } = require('./superMaster');
 const { sendToGroup: defaultSendToGroup } = require('./webPubSub');
 const { createHumanDecision, recordHumanDecisionWake, resolveHumanDecision } = require('./humanDecisions');
 const { registerChiefHandoffCallback } = require('./chiefHandoffCallback');
-const { buildPublicRepoRedactionGuardrail } = require('./chiefHandoffPolicy');
+const { buildPublicRepoRedactionGuardrail, VOICE_LOW_RISK_MODE } = require('./chiefHandoffPolicy');
 
 const MAX_SUMMARY_CHARS = 200;
 const MAX_PROMPT_CHARS = 8000;
 const MAX_STORED_HANDOFF_RECEIPTS = 30;
 const DEDUP_WINDOW_MS = 15 * 60_000;
 const ALREADY_SUBMITTED = '该请求已提交并正在执行中，无需重复审批。';
+const LOW_RISK_GUARDRAILS = [
+  '仅限低风险非隐私调研、需求整理或隔离 worktree 开发与提 PR，须走 CI 与独立 Critic，不得自行合入或发布。',
+  '涉及 L3、部署、运维、花钱、实盘、隐私、破坏性操作、外联、自修改或权限变更，必须停下转网页「待你拍板」。不得扩大授权。',
+];
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' });
 
 async function broadcastChiefHandoffInboxChanged(memberId, sendToGroup = defaultSendToGroup) {
@@ -83,20 +87,23 @@ async function saveHandoffReceipt(store, sessionId, receipt) {
   if (!session) throw new Error('Chief handoff receipt session no longer exists.');
 }
 
-function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope, isVoice = null, voiceprintAudit }) {
+function voiceLowRiskLabel(auditId) {
+  return `Owner 声纹低风险自动直转 · 审计编号 ${auditId}`;
+}
+
+function formatHandoffPrompt({ sourceSession, sourceTurnId, summary, prompt, scope, isVoice = null, voiceprintAudit, autoApproved = false }) {
   const title = String(sourceSession.title || '未命名会话').trim().slice(0, 120);
   const workspace = String(sourceSession.workspaceTitle || sourceSession.workspacePath || '').trim().slice(0, 160);
-  const devIntake = voiceprintAudit?.authMode === 'voiceprint_owner_dev_intake_auto';
-  const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : devIntake ? 'action · 纯研发需求立项' : 'action · 用户已确认执行';
+  const voiceAuto = voiceprintAudit?.authMode === VOICE_LOW_RISK_MODE;
+  const scopeLabel = scope === 'readonly' ? 'readonly · 只读查询' : voiceAuto ? 'action · Owner 声纹低风险自动直转'
+    : autoApproved ? 'action · Owner 低风险自动放行' : 'action · 用户已确认执行';
   const redactionLine = buildPublicRepoRedactionGuardrail(sourceSession, { isVoice });
   const lines = [
     `[受控会话转交 · ${scopeLabel}]`,
     ...(voiceprintAudit?.authMode === 'voiceprint_owner_auto'
       ? [`- 已通过 Owner 声纹自动直转 · 审计编号 ${voiceprintAudit.auditId} · ${voiceprintAudit.readonlyCategory}。仅限只读排查，不得派写单或执行任何更改。`] : []),
-    ...(devIntake ? [
-      `- voiceprint_owner_dev_intake_auto · 审计编号 ${voiceprintAudit.auditId}。仅限隔离 worktree 开发与提 PR，须走 CI 与独立 Critic，不得自行合入或发布。`,
-      '- 涉及 L3、部署、运维、花钱、实盘、隐私、删除、外联或权限变更，必须停下转网页「待你拍板」。不得扩大授权。',
-    ] : []),
+    ...(voiceAuto ? [`- ${voiceLowRiskLabel(voiceprintAudit.auditId)} · ${VOICE_LOW_RISK_MODE}`] : []),
+    ...(voiceAuto || autoApproved ? LOW_RISK_GUARDRAILS.map(rule => `- ${rule}`) : []),
     voiceprintAudit ? `- 来源会话：${sourceSession.sessionId}`
       : `- 来源会话：${title} (${sourceSession.sessionId}${sourceSession.hostId ? `, host=${sourceSession.hostId}` : ''}${workspace ? `, workspace=${workspace}` : ''})`,
     ...(sourceTurnId ? [`- 来源轮次：${sourceTurnId}`] : []),
@@ -181,6 +188,7 @@ async function dispatchChiefHandoffToChief(store, {
   isVoice = null,
   asyncCallback = false,
   voiceprintAudit = null,
+  autoApproved = false,
   runId = null,
   clientItemId,
   submitInteractiveSessionTurnImpl = null,
@@ -196,6 +204,7 @@ async function dispatchChiefHandoffToChief(store, {
     scope,
     isVoice,
     voiceprintAudit,
+    autoApproved,
   });
   const effectiveClientItemId = clientItemId || voiceprintAudit?.auditId || `handoff_${sourceSessionId}_${sourceTurnId}_${scope}`.slice(0, 96);
   const turnBody = {
@@ -230,6 +239,7 @@ async function dispatchChiefHandoffToChief(store, {
     } } };
   }
   if (resolvedTurnId || effectiveClientItemId) {
+    const voiceAuto = voiceprintAudit?.authMode === VOICE_LOW_RISK_MODE;
     const receipt = {
       handoffTurnId: resolvedTurnId,
       queueItemId,
@@ -239,11 +249,14 @@ async function dispatchChiefHandoffToChief(store, {
       summary: voiceprintAudit?.summary || summary,
       sourceTurnId,
       createdAt: new Date().toISOString(),
-      ...(runId || voiceprintAudit?.authMode === 'voiceprint_owner_dev_intake_auto' ? {
+      ...(runId || voiceAuto ? {
         runId, requestFingerprint: handoffFingerprint(sourceSessionId, scope, summary, prompt),
         status: queued ? 'queued' : 'dispatched',
       } : {}),
-      ...(voiceprintAudit ? { voiceprintAudit: { ...voiceprintAudit, handoffTurnId: resolvedTurnId } } : {}),
+      ...(voiceprintAudit ? { voiceprintAudit: {
+        ...voiceprintAudit, handoffTurnId: resolvedTurnId,
+        ...(voiceAuto ? { auditLabel: voiceLowRiskLabel(voiceprintAudit.auditId), guardrails: LOW_RISK_GUARDRAILS.join('') } : {}),
+      } } : {}),
     };
     await saveHandoffReceipt(store, sourceSessionId, receipt);
     if (voiceprintAudit) await saveHandoffReceipt(store, targetChiefSessionId, receipt);

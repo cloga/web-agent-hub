@@ -19,9 +19,10 @@
     card.className = 'voice-handoff-audit';
     card.dataset.voiceprintAudit = audit.auditId;
     const heading = document.createElement('strong');
-    const devIntake = audit.authMode === 'voiceprint_owner_dev_intake_auto';
-    const automatic = devIntake || audit.authMode === 'voiceprint_owner_auto';
-    heading.textContent = devIntake ? 'Chief · 纯研发需求直转' : automatic ? 'Chief · Owner 声纹只读直转' : 'Chief · 转人工审批';
+    const automatic = ['voiceprint_owner_auto', 'voiceprint_owner_low_risk_auto', 'voiceprint_owner_dev_intake_auto'].includes(audit.authMode);
+    heading.textContent = audit.authMode === 'voiceprint_owner_low_risk_auto' ? 'Chief · Owner 声纹低风险自动直转'
+      : audit.authMode === 'voiceprint_owner_dev_intake_auto' ? 'Chief · 纯研发需求直转'
+        : automatic ? 'Chief · Owner 声纹只读直转' : 'Chief · 转人工审批';
     card.appendChild(heading);
     const line = (text) => {
       const item = document.createElement('span');
@@ -95,8 +96,8 @@
         'Owner 声纹通过后，只读诊断免审直转 Chief',
         '默认关闭，需先绑定 Owner。仅限日志、主机服务、设备语音、工单与 PR 状态、代码与配置只读分析。多人混音、低置信或隐私查询须在「待你拍板」批准。');
       appendToggle(body, vp.voiceprintAutoDevIntakeHandoff === true, 'set_auto_dev_intake',
-        'Owner 声纹通过后，纯研发需求免逐单审批直转 Chief',
-        '默认关闭，仅限隔离开发、提 PR，仍须通过 CI 和独立审校。花钱、实盘、隐私、运维、部署重启、删除、外联和权限变更仍须在网页「待你拍板」确认。');
+        'Owner 声纹通过后，低风险非隐私请求免拍板直转 Chief',
+        '适用于调研、需求整理、隔离开发提 PR。默认关闭，开发仍须通过 CI 和独立审校。L3、运维、破坏性操作、外联、隐私、财务和自修改仍须在网页「待你拍板」确认。');
       if (vp.ownerSyncPending) body.appendChild(el('div', 'dvp-inline-hint', 'Owner 绑定或只读开关尚未与网关同步，绑定不一致时不能直转。'));
       if (handoffAudits.length) {
         body.appendChild(el('strong', 'dvp-control-label', '最近的 Chief 转交'));

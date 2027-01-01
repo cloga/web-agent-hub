@@ -19,7 +19,7 @@ const {
   recentHandoff,
   isChiefHandoffPolicyAllowed,
 } = require('../lib/chiefHandoffApproval');
-const { classifyChiefHandoffSensitivity } = require('../lib/chiefHandoffPolicy');
+const { classifyChiefHandoffSensitivity, VOICE_LOW_RISK_MODE } = require('../lib/chiefHandoffPolicy');
 const { DEV_INTAKE, voiceSource, authorizeVoiceHandoff } = require('../lib/voiceChiefHandoff');
 
 const MAX_REPLY_CHARS = 16000;
@@ -84,7 +84,6 @@ async function handleChiefHandoff(request) {
   if (body.actionCategory === DEV_INTAKE && !isVoice) {
     return { status: 400, jsonBody: { error: '纯研发需求声纹直转仅适用于语音会话。', code: 'INVALID_ACTION_CATEGORY' } };
   }
-  const deferApproval = scope === 'action' && (isVoice || (body.deferApproval === true && body.userApproved !== true));
   const sensitivity = classifyChiefHandoffSensitivity({
     summary,
     prompt,
@@ -94,13 +93,18 @@ async function handleChiefHandoff(request) {
     member,
     env: process.env,
   });
-  const autoApproved = scope === 'action' && body.userApproved !== true && !deferApproval && sensitivity.autoApproveEligible;
-  if (scope === 'action' && body.userApproved !== true && !deferApproval && !autoApproved) {
+  const directAction = !isVoice && scope === 'action' && body.userApproved !== true && body.deferApproval !== true;
+  const autoApproved = directAction && sensitivity.autoApproveEligible && isChiefHandoffPolicyAllowed(member)
+    && typeof body.summary === 'string' && body.summary.trim() === summary
+    && typeof body.prompt === 'string' && body.prompt.trim() === prompt;
+  if (directAction && !autoApproved) {
     return {
       status: 403,
       jsonBody: {
         error: 'Action handoffs to Chief require explicit user approval.',
         code: 'HANDOFF_APPROVAL_REQUIRED',
+        decisionExplanation: sensitivity.highPrivacy ? '涉及隐私，须由用户确认转交。'
+          : sensitivity.highRisk ? '涉及高风险操作，须由用户确认转交。' : '未启用或不符合 Owner 低风险自动放行条件，须由用户确认转交。',
       },
     };
   }
@@ -120,11 +124,13 @@ async function handleChiefHandoff(request) {
   const voiceprintAudit = isVoice && isChiefHandoffPolicyAllowed(member)
     ? await authorizeVoiceHandoff(store, { sourceSession, sourceTurnId, voice, body, scope, summary, prompt, sensitivity })
     : null;
-  const devIntake = voiceprintAudit?.authMode === 'voiceprint_owner_dev_intake_auto';
-  if (devIntake) {
+  const voiceAuto = voiceprintAudit?.authMode === (scope === 'action' ? VOICE_LOW_RISK_MODE : 'voiceprint_owner_auto');
+  if (voiceAuto && scope === 'action') {
     const prior = await recentHandoff(store, { sourceSession, sourceTurnId, scope, summary, prompt });
     if (prior) return prior;
-  } else if (deferApproval || (isVoice && voiceprintAudit?.authMode !== 'voiceprint_owner_auto')) {
+  }
+  const deferApproval = isVoice ? !voiceAuto : scope === 'action' && body.deferApproval === true && body.userApproved !== true;
+  if (deferApproval) {
     return createDeferredChiefHandoffApproval(store, {
       hostAuth,
       sourceSession,
@@ -154,6 +160,7 @@ async function handleChiefHandoff(request) {
     isVoice,
     asyncCallback,
     voiceprintAudit,
+    autoApproved,
   });
   if (!dispatched.ok) {
     return dispatched.response;
@@ -169,7 +176,7 @@ async function handleChiefHandoff(request) {
       queued: dispatched.queued,
       scope,
       summary: voiceprintAudit?.summary || summary,
-      ...(autoApproved ? { autoApproved: true } : {}),
+      ...(autoApproved ? { autoApproved: true, decisionExplanation: 'Owner 低风险自动放行，已转交 Chief。' } : {}),
       ...(voiceprintAudit ? {
         authMode: voiceprintAudit.authMode, decisionExplanation: voiceprintAudit.decisionExplanation,
         status: dispatched.queued ? 'queued' : 'dispatched',

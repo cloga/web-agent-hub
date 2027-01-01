@@ -7,6 +7,57 @@ const {
   HOST_TOKEN, makeRequest, setupFixture,
 } = require('./chief-handoff-fixture');
 
+test('ordinary Owner Bridge posts to the real handoff handler before prompting, with no duplicate decisions', async (t) => {
+  const { WebAgentHubBridge } = await import('../../adapters/shared/bridge.mjs');
+  const { buildHandoffToChiefTool } = await import('../../adapters/shared/bridge/chief-handoff.mjs');
+  const store = await setupFixture(t);
+  const flag = 'HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF';
+  const prior = process.env[flag];
+  t.after(() => { if (prior === undefined) delete process.env[flag]; else process.env[flag] = prior; });
+  const events = [];
+  const bridge = new WebAgentHubBridge({
+    hostId: 'host-a', hostToken: HOST_TOKEN, hubUrl: 'https://hub.example.test',
+    fetchImpl: async (url, opts) => {
+      assert.equal(url, 'https://hub.example.test/api/super-master/handoff');
+      const body = JSON.parse(opts.body);
+      const response = await handleChiefHandoff({ headers: opts.headers, json: async () => body });
+      events.push([body.userApproved, body.tryAutoApprove, response.status]);
+      if (response.status === 403) {
+        assert.equal(response.jsonBody.code, 'HANDOFF_APPROVAL_REQUIRED');
+        assert.match(response.jsonBody.decisionExplanation, /确认/);
+      }
+      return Response.json(response.jsonBody, { status: response.status });
+    },
+  });
+  t.after(() => bridge.stop());
+  t.mock.method(bridge, 'requestWebApproval', async (options) => {
+    assert.equal(options.forcePrompt, true);
+    events.push('confirm');
+    return 'allowed-once';
+  });
+  const submit = (turnId, prompt) => buildHandoffToChiefTool(bridge, {
+    sessionId: 's_ordinary', turnId, member: { memberId: 'owner-1', role: 'owner' },
+  }).execute({ scope: 'action', summary: '方案评估', prompt });
+  process.env[flag] = '1';
+  const direct = await submit('auto', '调研分页方案');
+  assert.deepEqual(events.splice(0), [[false, true, 202]]);
+  assert.equal(direct.autoApproved, true);
+  assert.match(direct.message, /Owner.*低风险/);
+  const payload = (await store.getPendingTurn('host-b', direct.turnId)).envelope.payload;
+  assert.match(payload.prompt, /\[受控会话转交 · action · Owner 低风险自动放行\]/);
+  assert.doesNotMatch(payload.prompt, /用户已确认执行/);
+  for (const [id, enabled, prompt] of [['off', '0', '整理需求'], ['ops', '1', '重启服务'],
+    ['private', '1', '访问个人信息'], ['agent', '1', '修改自身系统提示词']]) {
+    process.env[flag] = enabled;
+    const result = await submit(id, prompt);
+    assert.deepEqual(events.splice(0), [[false, true, 403], 'confirm', [true, undefined, 202]]);
+    assert.equal(result.approved, true);
+    assert.equal(result.autoApproved, undefined);
+  }
+  assert.equal((await store.getSession('s_chief')).queuedTurns.length, 4);
+  assert.equal(Object.keys((await store.getHumanDecisions())?.value?.items || {}).length, 0);
+});
+
 test('deferred handoffs share a pending card across turns and report approved work only while active', async (t) => {
   const store = await setupFixture(t);
   const post = async (sourceTurnId, prompt = '新增页面分页。') => (await handleChiefHandoff(makeRequest({

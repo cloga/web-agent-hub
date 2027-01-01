@@ -34,8 +34,8 @@ export async function verifyOwnerVoiceprintControls(page, section) {
     return route.fulfill({ status: 202, json: { ok: true } });
   };
   await page.route('**/api/devices', devices);
-  const dev = { deviceId: 'voice-relay', auditId: 'vch_dev', authMode: 'voiceprint_owner_dev_intake_auto',
-    decisionExplanation: '已通过 Owner 声纹验证，免审立项，仍走 PR 和独立审校' };
+  const dev = { deviceId: 'voice-relay', auditId: 'vch_dev', authMode: 'voiceprint_owner_low_risk_auto',
+    decisionExplanation: '已通过 Owner 声纹验证，低风险免审，仍走 PR 和独立审校' };
   const sessions = (route) => route.fulfill({ json: { sessions: [
     { sessionId: 'chat', chiefHandoffs: [auto, fallback, dev, { ...auto, deviceId: 'other', auditId: 'other' }].map((voiceprintAudit) => ({ voiceprintAudit })) },
     { sessionId: 'chief', isSuperMaster: true, chiefHandoffs: [{ voiceprintAudit: auto }] },
@@ -46,7 +46,7 @@ export async function verifyOwnerVoiceprintControls(page, section) {
   try {
     await refresh();
     const toggle = section.getByRole('switch', { name: /只读诊断/ });
-    const devToggle = section.getByRole('switch', { name: /纯研发需求/ });
+    const devToggle = section.getByRole('switch', { name: /低风险非隐私请求/ });
     assert.equal(await devToggle.count(), 1);
     assert.ok(await devToggle.isDisabled());
     assert.equal(await devToggle.getAttribute('aria-checked'), 'false');
@@ -57,7 +57,8 @@ export async function verifyOwnerVoiceprintControls(page, section) {
     await section.locator('[role="switch"][aria-checked="true"]').waitFor();
     const audits = section.locator('[data-voiceprint-audit]');
     assert.equal(await audits.count(), 3);
-    assert.match(await section.locator('[data-voiceprint-audit="vch_dev"]').innerText(), /纯研发需求.*免审立项.*独立审校/s);
+    assert.match(await section.locator('[data-voiceprint-audit="vch_dev"]').innerText(), /低风险自动直转.*免审.*独立审校/s);
+    assert.match(await section.innerText(), /调研.*需求.*隔离开发.*PR.*默认关闭.*L3.*自修改/s);
     assert.match(await audits.allTextContents().then((items) => items.join(' ')), /自动直转已关闭/);
     assert.match(await section.locator('[data-voiceprint-audit="vch_test"]').innerText(), /Alex.*0\.81.*0\.13/s);
     assert.ok(await section.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));

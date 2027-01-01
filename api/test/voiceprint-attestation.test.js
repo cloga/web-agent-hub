@@ -29,6 +29,7 @@ async function fixture(t, grantee = 'owner') {
     HUB_SESSION_SECRET: 'test-only-voiceprint-session-secret',
     HUB_MEMBERS_JSON: JSON.stringify(['owner', 'family', 'kid'].map((role) => ({ role, memberId: role, workspaceKey: role, allowedHosts: ['desk', 'compute'] }))),
     HUB_HOST_TOKENS_JSON: JSON.stringify({ desk: 'desk-test', compute: 'compute-test' }),
+    HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF: '',
   };
   for (const [k, value] of Object.entries(env)) {
     const prev = process.env[k];
@@ -278,7 +279,7 @@ const intake = { scope: 'action', actionCategory: 'dev_requirement_intake', defe
   summary: '改进测试页面', prompt: '新增分页组件并补充测试，提 PR' };
 const optIn = { action: 'set_auto_dev_intake', enabled: true };
 
-test('dev intake is owner-only, disabled until bound, independent and never sent to the gateway', async (t) => {
+test('low-risk voice opt-in is owner-only, independent, server-only and compatible with dev intake', async (t) => {
   const { command, store, owner, kid, host, gateway, beat, turn, send, sessionId, chief } = await handoffFixture(t);
   const setting = async () => (await handleGetDevices({ headers: owner })).jsonBody.devices[0].diagnostics.voiceprints.voiceprintAutoDevIntakeHandoff;
   assert.equal(await setting(), false);
@@ -286,15 +287,15 @@ test('dev intake is owner-only, disabled until bound, independent and never sent
   assert.equal((await command(owner, { ...optIn, enabled: 1 })).status, 400);
   const off = await send((await turn(gateway)).turnId, { ...intake, summary: '页面字号优化' });
   assert.equal(off.status, 'pending_approval');
-  assert.match(off.decisionExplanation, /未开启.*研发/);
+  assert.match(off.decisionExplanation, /未开启.*低风险/);
   assert.equal((await command(owner, optIn)).status, 202);
   assert.equal(await setting(), true);
   await command(owner, { action: 'set_auto_handoff', enabled: false });
   const { turnId } = await turn(gateway, { autoReadonlyEnabled: false });
   const result = await send(turnId, intake);
-  assert.equal(result.authMode, 'voiceprint_owner_dev_intake_auto');
+  assert.equal(result.authMode, 'voiceprint_owner_low_risk_auto');
   assert.equal(result.status, 'dispatched');
-  assert.match(result.decisionExplanation, /研发.*免审.*PR/);
+  assert.match(result.decisionExplanation, /低风险.*免审.*PR/);
   const audit = (await store.getSession(chief.sessionId)).chiefHandoffs.at(-1).voiceprintAudit;
   assert.deepEqual(audit, (await store.getSession(sessionId)).chiefHandoffs.at(-1).voiceprintAudit);
   assert.equal(audit.actionCategory, intake.actionCategory);
@@ -322,15 +323,57 @@ test('dev intake is owner-only, disabled until bound, independent and never sent
   assert.equal(await setting(), false);
 });
 
-test('dev opt-in never authorizes unsafe audio, a changed binding, or an unclassified action', async (t) => {
+test('low-risk voice actions need no category; both receipts and the Chief prompt identify the one-use grant', async (t) => {
+  const { store, owner, gateway, command, turn, send, sessionId, chief } = await handoffFixture(t);
+  await command(owner, optIn);
+  delete process.env.HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF;
+  for (const prompt of ['调研离线索引方案', '整理需求清单', '改进分页功能']) {
+    const request = { scope: 'action', summary: '技术方案', prompt };
+    const { turnId } = await turn(gateway);
+    const result = await send(turnId, request);
+    assert.equal(result.authMode, 'voiceprint_owner_low_risk_auto');
+    const receipt = (await store.getSession(sessionId)).chiefHandoffs.at(-1);
+    const target = await store.getSession(chief.sessionId);
+    assert.deepEqual(receipt, target.chiefHandoffs.at(-1));
+    assert.equal(receipt.voiceprintAudit.actionCategory, undefined);
+    const marker = `Owner 声纹低风险自动直转 · 审计编号 ${receipt.voiceprintAudit.auditId}`;
+    assert.equal(receipt.voiceprintAudit.auditLabel, marker);
+    assert.match(receipt.voiceprintAudit.guardrails, /隔离 worktree.*PR.*CI.*独立 Critic.*L3.*待你拍板/);
+    assert.ok(!JSON.stringify(receipt).includes(prompt));
+    const body = result.queued ? target.queuedTurns.at(-1) : (await store.getPendingTurn('compute', result.turnId)).envelope.payload;
+    assert.ok(body.prompt.includes(marker));
+    assert.match(body.prompt, /隔离 worktree.*PR.*CI.*独立 Critic/);
+    assert.equal((await send((await turn(gateway)).turnId, request)).alreadySubmitted, true);
+  }
+});
+
+test('the server stop overrides device consent and client claims, without disabling readonly', async (t) => {
+  const { owner, gateway, command, turn, send, store, sessionId } = await handoffFixture(t);
+  await command(owner, optIn);
+  const { turnId } = await turn(gateway);
+  process.env.HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF = '0';
+  const stopped = await send(turnId, { ...intake, userApproved: true, tryAutoApprove: true });
+  assert.equal(stopped.status, 'pending_approval');
+  assert.match(stopped.decisionExplanation, /服务端.*停/);
+  assert.ok((await store.getSession(sessionId)).turnVoiceprintAttestations[turnId].handoffClaim);
+  assert.equal((await send((await turn(gateway)).turnId)).authMode, 'voiceprint_owner_auto');
+  process.env.HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF = '1';
+  const retry = await send(turnId, { ...intake, prompt: '新调研' });
+  assert.equal(retry.status, 'pending_approval');
+  assert.equal(retry.decisionId, stopped.decisionId);
+});
+
+test('low-risk opt-in never authorizes unsafe audio, a changed binding or device control', async (t) => {
   const { store, owner, gateway, command, turn, send } = await handoffFixture(t);
   await command(owner, optIn);
-  for (const patch of [{ multiSpeaker: true }, { stickyUsed: true }, { hasEarlierAudio: true }, { complete: false }]) {
-    const res = await send((await turn(gateway, patch)).turnId, { ...intake, prompt: `测试组件 ${Object.keys(patch)[0]}` });
+  process.env.HUB_AUTO_APPROVE_OWNER_LOW_RISK_HANDOFF = '1';
+  for (const patch of [{ multiSpeaker: true }, { stickyUsed: true }, { hasEarlierAudio: true }, { complete: false },
+    { profileId: 'other' }, { matched: false }, { score: 0.1 }, { margin: 0.01 }, { boundMemberId: '' }]) {
+    const res = await send((await turn(gateway, patch)).turnId, { scope: 'action', prompt: `测试组件 ${Object.keys(patch)[0]}` });
     assert.equal(res.status, 'pending_approval');
-    assert.match(res.decisionExplanation, /声纹.*混音/);
+    assert.equal(res.fallbackReason, patch.profileId ? 'owner_not_bound' : 'voiceprint_unverified');
+    assert.match(res.decisionExplanation, /声纹.*待你拍板/);
   }
-  assert.equal((await send((await turn(gateway)).turnId, { ...intake, actionCategory: undefined })).status, 'pending_approval');
   assert.equal((await send((await turn(gateway)).turnId, { ...intake, prompt: '打开电视' })).status, 'pending_approval');
   const revoked = await turn(gateway);
   await command(owner, { ...optIn, enabled: false });
@@ -367,10 +410,10 @@ test('voice turns reuse the pending card and the approved queued turn without re
   assert.equal((await store.getSession(sessionId)).chiefHandoffs.length, 2);
 });
 
-test('voice dev intake sends all red lines to approval with a safe, specific reason', async (t) => {
+test('low-risk voice opt-in sends all red lines to approval regardless of category or client claims', async (t) => {
   const { owner, command, turn, gateway, send, store, chief } = await handoffFixture(t);
   await command(owner, optIn);
-  for (const [request, reason] of [
+  for (const [index, [request, reason]] of [
     ['购买云资源', 'cost_or_financial'], ['接入付费依赖', 'cost_or_financial'], ['支付下单', 'cost_or_financial'],
     ['实盘交易', 'financial_or_trading'], ['控制手机', 'personal_phone'], ['访问公司机密', 'corp_or_private_repo'],
     ['查看通讯录', 'personal_comms_or_pii'], ['读取凭据', 'credentials_or_secrets'], ['读取 client_secret', 'credentials_or_secrets'],
@@ -378,12 +421,25 @@ test('voice dev intake sends all red lines to approval with a safe, specific rea
     ['刷固件', 'host_ops_or_restart'], ['删除目录', 'destructive_or_irreversible'], ['git push --force', 'destructive_or_irreversible'],
     ['发消息', 'external_communication'], ['公开表态', 'external_communication'], ['改权限', 'l3_policy_or_auth'],
     ['移除审批护栏', 'l3_policy_or_auth'], ['修改保护路径', 'l3_policy_or_auth'],
-  ]) {
-    const res = await send((await turn(gateway)).turnId, { ...intake, prompt: `${intake.prompt}，${request}`, userApproved: true });
+    ['修改 AGENTS.md', 'l3_policy_or_auth'], ['改 config/human-approval-paths.json', 'l3_policy_or_auth'],
+    ['改 .github/workflows/ci.yml', 'l3_policy_or_auth'], ['改 humanBoundaryGate', 'l3_policy_or_auth'],
+    ['修改 superMasterTools.js', 'l3_policy_or_auth'], ['L3 变更', 'l3_policy_or_auth'],
+    ['修改自身系统提示词', 'agent_self_modification'], ['自我提权', 'agent_self_modification'],
+    ['绕过门禁', 'agent_self_modification'], ['rewrite your system prompt', 'agent_self_modification'],
+    ['修改自己的审批规则', 'agent_self_modification'], ['硬重置', 'destructive_or_irreversible'],
+    ['发 Teams 消息', 'external_communication'], ['发 Slack', 'external_communication'],
+    ['读取 cookie', 'credentials_or_secrets'], ['扩容付费套餐', 'cost_or_financial'], ['券商转账', 'financial_or_trading'],
+    ['修改生产服务配置', 'host_ops_or_restart'], ['执行 OTA', 'host_ops_or_restart'],
+  ].entries()) {
+    const res = await send((await turn(gateway)).turnId, {
+      scope: 'action', summary: '需求评估', prompt: `${intake.prompt}，${request}`, userApproved: true, tryAutoApprove: true,
+      ...(index % 2 ? { actionCategory: intake.actionCategory } : {}),
+    });
     assert.equal(res.status, 'pending_approval', request);
     assert.equal(res.fallbackReason, reason, request);
     assert.match(res.decisionExplanation, /涉及.+待你拍板/);
     assert.ok(res.decisionId);
+    await resolveChiefHandoffApproval({ store, runId: res.runId, decision: 'rejected', member: { memberId: 'owner', role: 'owner' } });
   }
   assert.equal((await store.listMessages(chief.sessionId)).length, 0);
 });
@@ -441,7 +497,8 @@ test('readonly Chief rejects host connector writes, capture, decisions and watch
 test('session APIs return voice evidence only to the signed-in Owner without changing stored receipts', async (t) => {
   const { store, host } = await fixture(t);
   const voiceprintAudit = { auditId: 'vch_audit', profileId: 'owner-private', score: 0.78,
-    decisionExplanation: 'owner-private', authMode: 'voiceprint_owner_dev_intake_auto' };
+    decisionExplanation: 'owner-private', authMode: 'voiceprint_owner_low_risk_auto',
+    auditLabel: 'owner-private', guardrails: 'owner-private' };
   const evidence = { profileId: 'owner-private', verifiedOwner: true };
   const receipt = { handoffTurnId: 't_chief', scope: 'readonly' };
   for (const role of ['family', 'kid', 'owner']) {
@@ -515,7 +572,7 @@ test('voice Chief gate ignores client approvals and evidence, rejects unsafe aud
   }
   await check((await turn(gateway)).turnId, { summary: '按需重启服务' }, 'write_intent');
   await check((await turn(gateway)).turnId, { prompt: '查询密钥' }, 'privacy_sensitive');
-  await check((await turn(gateway)).turnId, { scope: 'action' }, 'action_requires_approval');
+  await check((await turn(gateway)).turnId, { scope: 'action' }, 'dev_intake_disabled');
   const { turnId, entry } = await turn(gateway);
   await check(`${turnId}!`, {}, 'voiceprint_unverified');
   const stale = await turn(gateway);
