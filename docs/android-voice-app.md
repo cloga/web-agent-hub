@@ -1,8 +1,8 @@
 # Android push-to-talk voice client
 
 `clients/android-voice` is a foreground-only Kotlin client for Android 8.0 or later.
-It needs a **mobile voice gateway** implementing `/mobile/ws`. The device WebSocket
-and the Hub web app are not substitutes. This project does not install that gateway.
+It connects to `/mobile/ws` on `adapters/stackchan-gateway`. The device WebSocket
+and the Hub web app are not substitutes. Installing the app does not install the gateway.
 
 ## Build and install
 
@@ -32,8 +32,8 @@ USB debugging after testing.
 
 ## Connect and talk
 
-1. On a gateway build supporting the mobile endpoint, provision a dedicated random
-   `STACKCHAN_MOBILE_TOKEN` through its private environment and restart the gateway.
+1. Provision a dedicated random `STACKCHAN_MOBILE_TOKEN` through the gateway's
+   private environment and apply it at the next safe gateway restart.
    Never put the value in commands, logs, links, screenshots or repository files.
 2. Open **Settings**. Enter a base URL without `/mobile/ws`, credentials, query or
    fragment. Enter the matching token without the `Bearer` prefix. Changing the
@@ -58,6 +58,36 @@ disposable token and rotate it after testing. Android's network security XML can
 express arbitrary subnets, so it permits cleartext at the platform layer; the
 client checks the literal address before creating a request, bypasses proxies and
 rejects public addresses and DNS names for `ws://`. Use `wss://` elsewhere.
+
+## Gateway contract (protocol 1)
+
+The gateway accepts `Authorization: Bearer` or `X-Mobile-Token`, never a URL
+token. A dedicated mobile token takes precedence. If blank, the **owner control
+token** (`STACKCHAN_CONTROL_TOKEN`) is the only fallback; prefer a dedicated token
+instead of distributing control credentials. Without either, upgrades return
+401 even on loopback. Use one header only. Up to eight phones can connect.
+
+`hello` identifies a connection, not a hardware device or a selectable Hub
+session. Only manual push-to-talk is supported. Each recording is limited to
+60 seconds and 1,920,000 bytes. The gateway keeps input in memory, bypasses
+audio capture and diagnostic sampling, and clears the recording on recognition,
+abort, timeout or disconnect. Speech services receive audio for recognition;
+the bound Hub session receives the transcript as a read-only turn. This is not
+a promise about downstream service retention. Writes still require the existing
+approval handoff. Phones never become robot camera, playback or display targets.
+
+Use each `tts_start` for the actual format, sample rate and channel count:
+PCM16LE streams when available; `tts_format: "mp3"` or unavailable streaming
+selects MP3 instead. `tts_end` closes one sentence. `turn_done` closes the turn;
+`error` ends failed processing. A rolling drain rejects new recordings but
+allows active ones to finish within the existing gateway deadline.
+
+Contract references (verified 2027-01-01; revisit when changing authentication,
+audio framing or playback): [Bearer headers](https://www.rfc-editor.org/rfc/rfc6750#section-2.1),
+[WebSocket authentication and TLS](https://www.rfc-editor.org/rfc/rfc6455#section-10.5)
+and [Android PCM format](https://developer.android.com/reference/android/media/AudioFormat#ENCODING_PCM_16BIT).
+The gateway's `test/mobile-voice.test.mjs` exercises the header, isolation,
+PCM, fallback and cancellation boundaries without a live provider.
 
 ## Audio, routing and privacy
 

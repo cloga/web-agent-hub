@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWebSocketServer } from './wsServer.mjs';
+import { checkMobileWsAuth, createMobileVoiceController } from './mobileVoice.mjs';
 import { resolveGatewayLivenessOptions, ROLLING_DRAIN_CLOSE_REASON } from './wsLiveness.mjs';
 import { STACKCHAN_MSG, encodeStackChanFrame } from './protocol.mjs';
 import { createVisionRingBuffer } from './visionBuffer.mjs';
@@ -43,6 +44,7 @@ export function createStackChanGateway(options = {}) {
     port = 18790,
     deviceToken = '',
     controlToken = '',
+    mobileToken = '',
     otaToken = '',
     allowedDeviceMacs = [],
     publicBaseUrl = '',
@@ -90,6 +92,7 @@ export function createStackChanGateway(options = {}) {
 
   const cleanDeviceToken = String(deviceToken || '').trim();
   const cleanControlToken = String(controlToken || '').trim();
+  const cleanMobileToken = String(mobileToken || '').trim();
   const cleanOtaToken = String(otaToken || '').trim();
   const cleanPublicBaseUrl = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
   const allowedMacSet = parseAllowedMacSet(allowedDeviceMacs);
@@ -448,20 +451,27 @@ export function createStackChanGateway(options = {}) {
     otaConfig: { otaToken: cleanOtaToken, allowedMacSet, publicBaseUrl: cleanPublicBaseUrl, lanUrl, host, port, deviceToken: cleanDeviceToken, version, firmwareVersion, firmwareUrl, firmwareForce, getCachedFirmware, getRelayRouting: relayHandoff.getState, onStandbyOtaRedirect: relayHandoff.clearPending, onOtaTelemetry, onOtaDownloadIdle: () => relayHandoff.schedulePostTurn('ota_download_end'), logger },
   });
 
+  const mobileVoice = createMobileVoiceController({
+    sessionRouter, hubClient, speechProvider, streamingAsr: audioRuntime.streamingAsr, audioFrontend,
+    resolveTargetSession, stopVoiceTurn, e2eTelemetry, deepModel, voicePromptHint, logger, isDraining: () => draining,
+  });
   const httpServer = http.createServer((req, res) => { void handleHttpRequest(req, res); });
   const wss = createWebSocketServer({
     httpServer,
     pingIntervalMs: wsPingIntervalMs,
     maxMissedPongs: wsMaxMissedPongs,
     acceptUpgrade: () => !draining,
-    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws',
-    authenticate: (req, url) => (
-      url.pathname === '/stage/ws'
-        ? (checkStageAuth(req, url) ? { authenticated: true, stage: true } : false)
-        : checkDeviceWsAuth(req, url, { deviceToken: cleanDeviceToken, controlToken: cleanControlToken })
-    ),
+    pathMatcher: (p) => p === '/ws' || p === '/stackChan/ws' || p === '/stage/ws' || p === '/mobile/ws',
+    authenticate: (req, url) => {
+      if (url.pathname === '/mobile/ws') return checkMobileWsAuth(req, url, { mobileToken: cleanMobileToken, controlToken: cleanControlToken });
+      if (url.pathname === '/stage/ws') return checkStageAuth(req, url) ? { authenticated: true, stage: true } : false;
+      return checkDeviceWsAuth(req, url, { deviceToken: cleanDeviceToken, controlToken: cleanControlToken });
+    },
   });
-  wss.on('connection', handleWsConnection);
+  wss.on('connection', (conn) => {
+    if (conn.url.pathname === '/mobile/ws') return mobileVoice.handleWsConnection(conn);
+    handleWsConnection(conn);
+  });
 
   const start = () => new Promise((resolve, reject) => {
     httpServer.once('error', reject);
@@ -475,11 +485,18 @@ export function createStackChanGateway(options = {}) {
     });
   });
 
-  const getActivityState = () => computeGatewayActivity({
-    devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
-    homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
-    gameCompanionActive: gameCompanion.isActive(), screenActive: screens.isActive(),
-  });
+  const getActivityState = () => {
+    const activity = computeGatewayActivity({
+      devices, audioFocus, listenMode: draining ? null : listenMode, otaDownloads: getActiveOtaDownloads(),
+      homeworkActive: homework.isActive(), werewolfActive: werewolf.isActive(), musicActive: musicPlayer.isActive(), visionWatchActive: visionWatch.isActive(),
+      gameCompanionActive: gameCompanion.isActive(), screenActive: screens.isActive(),
+    });
+    if (mobileVoice.hasActiveTurn()) {
+      activity.busy = true;
+      activity.reasons.push('mobile_voice');
+    }
+    return activity;
+  };
   const closeGateway = (reason) => new Promise((resolve) => {
     const closeReason = reason === 'rolling_drain' ? ROLLING_DRAIN_CLOSE_REASON : undefined;
     relayHandoff.stop(); lanPresence.stop(); healthSampler.stop();
@@ -489,6 +506,7 @@ export function createStackChanGateway(options = {}) {
       if (dev.activeTurnAbort) { dev.activeTurnAbort.abort(new Error('Gateway shutting down')); dev.activeTurnAbort = null; }
       releaseDialogFocus(dev, 'shutdown');
     }
+    mobileVoice.closeAll(closeReason);
     wss.close({ reason: closeReason });
     pendingTurnRecovery.close();
     backgroundTurnWatcher.stop();
