@@ -2537,7 +2537,7 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         await popover.waitFor({ state: 'visible' });
         assert.equal(await page.locator('#messages-stage').evaluate((el) => el.classList.contains('hidden')), true);
         await popover.getByText('Dell 7400 StackChan', { exact: true }).waitFor();
-        await popover.getByText('对话中', { exact: true }).waitFor();
+        await popover.getByText('在线', { exact: true }).waitFor();
         await popover.getByText('已连 1 台 StackChan', { exact: true }).waitFor();
         await popover.getByText('v0.1.0', { exact: true }).waitFor();
         await popover.getByText('会话：客厅助手', { exact: true }).waitFor();
@@ -2911,6 +2911,14 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
             version: '0.1.0',
             activeSession: { sessionId: 'chat', alias: '主会话' },
           },
+          {
+            deviceId: 'rover-01',
+            kind: 'mobile_robot',
+            displayName: '微雪越野小车',
+            online: true,
+            hardwareConnected: true,
+            version: '0.1.0',
+          },
         ];
         await page.evaluate(() => window.DeviceControlUi.refresh());
         const stackchanGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="stackchan"]');
@@ -2930,6 +2938,24 @@ describe('isolated GitHub browser contexts', { concurrency: 2 }, () => {
         const camGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="camera"]');
         const camRow = camGroup.locator('.sidebar-device-row[data-device-id="cam-usb-01"]');
         assert.equal(await camRow.evaluate((el) => el.classList.contains('is-online')), true);
+        const roverGroup = devicesSec.locator('.sidebar-device-type-group[data-device-type="mobile_robot"]');
+        const roverRow = roverGroup.locator('.sidebar-device-row[data-device-id="rover-01"]');
+        assert.equal(await roverRow.evaluate((el) => el.classList.contains('is-online')), true);
+        // Both zh-CN and en sidebars render unified Online / 在线 across StackChan, Camera, and Mobile Robot (never Active / 对话中)
+        const prevLang = await page.evaluate(() => window.SidebarI18n.getLanguage());
+        for (const [lang, expectedOnline, expectedRoverType] of [
+          ['zh-CN', '在线', '智能小车'],
+          ['en', 'Online', 'Mobile Robot'],
+        ]) {
+          await page.evaluate((targetLang) => window.SidebarI18n.setLanguage(targetLang), lang);
+          await page.evaluate(() => window.DeviceControlUi.refresh());
+          assert.equal(await stackchanGroup.locator('.sidebar-device-row[data-device-id="stackchan-study"] .sidebar-device-meta').textContent(), expectedOnline);
+          assert.equal(await camRow.locator('.sidebar-device-meta').textContent(), expectedOnline);
+          assert.equal(await roverGroup.locator('.sidebar-device-type-name').textContent(), expectedRoverType);
+          assert.equal(await roverRow.locator('.sidebar-device-meta').textContent(), expectedOnline);
+        }
+        await page.evaluate((lang) => window.SidebarI18n.setLanguage(lang), prevLang);
+        await page.evaluate(() => window.DeviceControlUi.refresh());
 
         await page.keyboard.press('Escape');
         await modal.waitFor({ state: 'hidden' });

@@ -370,17 +370,19 @@
     return en ? `Last connected ${hrs}h ago` : `上次连接：${hrs} 小时前`;
   }
   function getPresenceLabels(d, en = false) {
-    const isCamera = isCameraDevice(d);
+    const kind = normalizeKind(d);
+    const isCamera = kind === 'camera';
+    const isStackChan = kind === 'stackchan';
     const presence = getDevicePresence(d);
     const hwCount = getHardwareCount(d);
     const sidebar = presence === 'offline' ? (en ? 'Offline' : '离线')
       : (presence === 'ready' ? (en ? 'Standby' : '待命')
         : (presence === 'standby' ? (en ? 'Idle' : '未连接')
-          : (isCamera ? (en ? 'Online' : '在线') : (hwCount > 1 ? (en ? `${hwCount} active` : `${hwCount} 台对话中`) : (en ? 'Active' : '对话中')))));
-    const badge = presence === 'online' ? (isCamera ? '在线' : '对话中') : (presence === 'ready' ? '待命' : (presence === 'standby' ? '未连接' : '离线'));
+          : (hwCount > 1 ? (en ? `${hwCount} online` : `${hwCount} 台在线`) : (en ? 'Online' : '在线'))));
+    const badge = presence === 'online' ? '在线' : (presence === 'ready' ? '待命' : (presence === 'standby' ? '未连接' : '离线'));
     const hardware = isCamera
       ? (hwCount > 0 ? '已连摄像头' : '未连摄像头')
-      : (hwCount > 0 ? `已连 ${hwCount} 台 StackChan` : (presence === 'ready' ? '局域网在线（唤醒秒连）' : (d?.online && d?.hardwareReachable === false ? '未连硬件（局域网离线）' : '未连硬件')));
+      : (hwCount > 0 ? (isStackChan ? `已连 ${hwCount} 台 StackChan` : `已连 ${hwCount} 台硬件`) : (presence === 'ready' ? (isStackChan ? '局域网在线（唤醒秒连）' : '局域网在线（待命）') : (d?.online && d?.hardwareReachable === false ? '未连硬件（局域网离线）' : '未连硬件')));
     return { presence, hwCount, sidebar, badge, hardware, title: presence === 'online' ? '' : formatLastSeenTitle(d, en) };
   }
 
