@@ -50,7 +50,12 @@ const {
   resolveFollowupOwnerSession,
   summarizeFollowupHook,
 } = require('../src/lib/workOrderFollowup');
-const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE } = require('../src/lib/leadTriage');
+const { LEAD_TRIAGE, LEAD_TRIAGE_INCOMPLETE, LEAD_TRIAGE_HANDBACK, handbackIncompleteLeadTriage, handbackIds } = require('../src/lib/leadTriage');
+const { withRoomSweepDeadline, roomSweepSignal } = require('../src/lib/roomSweepDeadline');
+const { pendingWakeYieldPatch, reconcileDeferredBackgroundWake } = require('../src/lib/backgroundWakePriority');
+const { dispatchTurnStartReliably } = require('../src/lib/sessionTurnDispatch');
+const { buildEnvelope, EVENT_TYPES } = require('../src/lib/protocol');
+const { followupWakeIds } = require('../src/lib/workOrderFollowup');
 
 test('quiet follow-up assistant receipts are durable but do not replace the chat preview', async () => {
   const { store, sm } = await seedFixture();
@@ -1074,4 +1079,439 @@ test('AC1-AC4 HTTP E2E: API register/query/cancel/stop + verified wake + followu
     if (prevMembers === undefined) delete process.env.HUB_MEMBERS_JSON;
     else process.env.HUB_MEMBERS_JSON = prevMembers;
   }
+});
+
+test('aborted room sweep during recordEnqueued / recordBatchEnqueued / recordDelivery rolls back session, pendingTurn and lease', async () => {
+  // 1. Single follow-up wake aborted right after recordFollowupWakeDelivery, before recordEnqueued commits
+  {
+    const { store, sm } = await seedFixture();
+    await store.updateSession(sm.sessionId, { nativeContextSessionId: 'sdk_warm_single' });
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_abort_single',
+      title: 'Single abort',
+      status: 'completed',
+      verificationStatus: 'verified',
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      followupHook: {
+        followupId: 'fu_abort_single',
+        ownerSuperMasterSessionId: sm.sessionId,
+        status: FOLLOWUP_STATUSES.WAKE_PENDING,
+        wakeTrigger: 'terminal_completed',
+        wakeEventKey: 'terminal:completed:1:0',
+        wakeAttempts: 0,
+        maxWakeAttempts: 3,
+        wakeLeaseUntil: 0,
+        wakeLeaseSeq: 0,
+        registeredAt: '2027-01-01T00:00:00.000Z',
+      },
+    });
+    const origMutate = store.mutateWorkOrder.bind(store);
+    const origSessionMutate = store.mutateSession.bind(store);
+    store.mutateSession = async (...args) => {
+      roomSweepSignal()?.throwIfAborted();
+      return origSessionMutate(...args);
+    };
+    let recordCallCount = 0;
+    let sawActiveBeforeAbort = false;
+    store.mutateWorkOrder = async (roomId, workOrderId, mutator) => {
+      if (roomId === sm.sessionId && workOrderId === 'wo_abort_single') {
+        recordCallCount += 1;
+        // Call 1: claimFollowupWake; Call 2: recordEnqueued after pendingTurn + superMasterActiveTurns committed
+        if (recordCallCount === 2) {
+          const mid = await store.getSession(sm.sessionId);
+          sawActiveBeforeAbort = Object.keys(mid.superMasterActiveTurns || {}).length === 1
+            && (await store.listPendingTurns(sm.hostId)).length === 1;
+          await new Promise((r) => setTimeout(r, 80));
+          roomSweepSignal()?.throwIfAborted();
+        }
+      }
+      roomSweepSignal()?.throwIfAborted();
+      return origMutate(roomId, workOrderId, mutator);
+    };
+    await assert.rejects(() => withRoomSweepDeadline(Date.now() + 50, () => wakeWorkOrderFollowup({
+      store,
+      order: { roomId: sm.sessionId, workOrderId: 'wo_abort_single' },
+      dispatch: dispatchTurnStartReliably,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async (runner) => ({
+        runnerSession: runner, member: { memberId: 'owner', role: 'owner' },
+        policy: {}, superMasterSystemPrompt: 'prompt', handoverContext: '',
+      }),
+      nowMs: Date.now(),
+    })), /Room sweep deadline reached/);
+    assert.equal(sawActiveBeforeAbort, true, 'must simulate abort after pendingTurn + superMasterActiveTurns committed');
+
+    const sessAfter = await store.getSession(sm.sessionId);
+    assert.deepEqual(sessAfter.superMasterActiveTurns || {}, {});
+    assert.deepEqual(sessAfter.queueActiveTurns || {}, {});
+    assert.equal(sessAfter.nativeContextSessionId, 'sdk_warm_single');
+    assert.deepEqual(await store.listPendingTurns(sm.hostId), []);
+    assert.deepEqual(await store.listQueueOutboxes(sm.sessionId), []);
+    const woAfter = await store.getWorkOrder(sm.sessionId, 'wo_abort_single');
+    assert.equal(woAfter.followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+    assert.equal(woAfter.followupHook.wakeLeaseUntil, 0);
+    assert.equal(woAfter.followupHook.wakeAttempts, 0);
+  }
+
+  // 2. Batch follow-up wake aborted on 2nd item in recordBatchEnqueued rolls back 1st item + session + pendingTurn + leases
+  {
+    const { store, sm } = await seedFixture();
+    await store.upsertHost({
+      hostId: sm.hostId, adapterType: 'copilot-cli', status: 'idle', online: true,
+      modelsSource: 'live', models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gemini-4-neon'],
+      controlPlane: { sdkAvailable: true },
+    });
+    const nowMs = Date.now();
+    for (const id of ['wo_batch_1', 'wo_batch_2']) {
+      await store.createWorkOrder(sm.sessionId, {
+        workOrderId: id,
+        title: `Batch ${id}`,
+        status: 'completed',
+        verificationStatus: 'verified',
+        dispatchedBySuperMasterSessionId: sm.sessionId,
+        followupHook: {
+          followupId: `fu_${id}`,
+          ownerMemberId: 'owner',
+          ownerSuperMasterSessionId: sm.sessionId,
+          status: FOLLOWUP_STATUSES.WAKE_PENDING,
+          wakeOnTerminal: true,
+          wakeQueuedAtMs: nowMs - FOLLOWUP_BATCH_WINDOW_MS - 5000,
+          wakeTrigger: 'terminal_completed',
+          wakeEventKey: `terminal:${id}`,
+          wakeAttempts: 0,
+          maxWakeAttempts: 3,
+          wakeLeaseUntil: 0,
+          wakeLeaseSeq: 0,
+          registeredAt: '2027-01-01T00:00:00.000Z',
+        },
+      });
+    }
+    const origMutate = store.mutateWorkOrder.bind(store);
+    let batch2Calls = 0;
+    let sawBatch1EnqueuedAndActive = false;
+    store.mutateWorkOrder = async (roomId, workOrderId, mutator) => {
+      if (workOrderId === 'wo_batch_2') {
+        batch2Calls += 1;
+        // Call 1: claimFollowupWake; Call 2: recordBatchEnqueued after wo_batch_1 already committed ENQUEUED!
+        if (batch2Calls === 2) {
+          const b1 = await store.getWorkOrder(sm.sessionId, 'wo_batch_1');
+          const mid = await store.getSession(sm.sessionId);
+          sawBatch1EnqueuedAndActive = b1.followupHook.status === FOLLOWUP_STATUSES.ENQUEUED
+            && Object.keys(mid.superMasterActiveTurns || {}).length === 1;
+          await new Promise((r) => setTimeout(r, 80));
+          roomSweepSignal()?.throwIfAborted();
+        }
+      }
+      roomSweepSignal()?.throwIfAborted();
+      return origMutate(roomId, workOrderId, mutator);
+    };
+    const orders = [
+      await store.getWorkOrder(sm.sessionId, 'wo_batch_1'),
+      await store.getWorkOrder(sm.sessionId, 'wo_batch_2'),
+    ];
+    await assert.rejects(() => withRoomSweepDeadline(Date.now() + 50, () => flushCoalescedFollowupBatches({
+      store,
+      orders,
+      nowMs,
+      dispatch: dispatchTurnStartReliably,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async (runner) => ({
+        runnerSession: runner, member: { memberId: 'owner', role: 'owner' },
+        policy: {}, superMasterSystemPrompt: 'prompt', handoverContext: '',
+      }),
+    })), /Room sweep deadline reached/);
+    assert.equal(sawBatch1EnqueuedAndActive, true, 'must simulate abort after wo_batch_1 ENQUEUED and session active');
+
+    const sessAfter = await store.getSession(sm.sessionId);
+    assert.deepEqual(sessAfter.superMasterActiveTurns || {}, {});
+    assert.deepEqual(sessAfter.queueActiveTurns || {}, {});
+    assert.deepEqual(await store.listPendingTurns(sm.hostId), []);
+    assert.deepEqual(await store.listQueueOutboxes(sm.sessionId), []);
+    for (const id of ['wo_batch_1', 'wo_batch_2']) {
+      const wo = await store.getWorkOrder(sm.sessionId, id);
+      assert.equal(wo.followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING, `${id} should refund to wake_pending`);
+      assert.equal(wo.followupHook.wakeLeaseUntil, 0, `${id} lease must be cleared`);
+      assert.equal(wo.followupHook.wakeAttempts, 0, `${id} attempts must be refunded`);
+    }
+  }
+
+  // 3. Lead triage handback aborted during recordDelivery rolls back session, pendingTurn, and handback lease
+  {
+    const { store, sm } = await seedFixture();
+    await store.createWorkOrder(sm.sessionId, {
+      workOrderId: 'wo_triage_abort',
+      title: 'Triage abort',
+      status: 'failed',
+      verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+      triageAttempts: 1,
+      triageParentHandbackLeaseUntil: 0,
+      dispatchedBySuperMasterSessionId: sm.sessionId,
+      configSnapshot: { projectRepo: { repo: 'cloga/web-agent-hub' } },
+    });
+    const origMutate = store.mutateWorkOrder.bind(store);
+    let calls = 0;
+    let sawHandbackActiveBeforeAbort = false;
+    store.mutateWorkOrder = async (roomId, workOrderId, mutator) => {
+      if (workOrderId === 'wo_triage_abort') {
+        calls += 1;
+        if (calls === 2) {
+          const mid = await store.getSession(sm.sessionId);
+          sawHandbackActiveBeforeAbort = Object.keys(mid.superMasterActiveTurns || {}).length === 1
+            && (await store.listPendingTurns(sm.hostId)).length === 1;
+          await new Promise((r) => setTimeout(r, 80));
+          roomSweepSignal()?.throwIfAborted();
+        }
+      }
+      roomSweepSignal()?.throwIfAborted();
+      return origMutate(roomId, workOrderId, mutator);
+    };
+    const order = await store.getWorkOrder(sm.sessionId, 'wo_triage_abort');
+    await assert.rejects(() => withRoomSweepDeadline(Date.now() + 50, () => handbackIncompleteLeadTriage({
+      store,
+      order,
+      reason: 'child stopped',
+      dispatch: dispatchTurnStartReliably,
+      authorizeRunner: async () => true,
+      buildRunnerContext: async (runner) => ({
+        runnerSession: runner, member: { memberId: 'owner', role: 'owner' },
+        policy: {}, superMasterSystemPrompt: 'prompt', handoverContext: '',
+      }),
+      nowMs: Date.now(),
+    })), /Room sweep deadline reached/);
+    assert.equal(sawHandbackActiveBeforeAbort, true, 'must simulate abort after handback pendingTurn + session active');
+
+    const sessAfter = await store.getSession(sm.sessionId);
+    assert.deepEqual(sessAfter.superMasterActiveTurns || {}, {});
+    assert.deepEqual(sessAfter.queueActiveTurns || {}, {});
+    assert.deepEqual(await store.listPendingTurns(sm.hostId), []);
+    const woAfter = await store.getWorkOrder(sm.sessionId, 'wo_triage_abort');
+    assert.equal(woAfter.triageParentHandbackLeaseUntil, 0);
+  }
+});
+
+test('hard-crash dead unactivated follow-up wake is reclaimed by pendingWakeYieldPatch and filterQueuePendingTurns while respecting live leases & pollExposedAt', async () => {
+  const { store, sm } = await seedFixture();
+  const nowMs = Date.now();
+  await store.updateSession(sm.sessionId, { nativeContextSessionId: 'sdk_warm_keep' });
+  const hook = {
+    followupId: 'fu_zombie_1',
+    ownerSuperMasterSessionId: sm.sessionId,
+    status: FOLLOWUP_STATUSES.WAKE_PENDING,
+    wakeTrigger: 'terminal_completed',
+    wakeEventKey: 'terminal:completed:1:0',
+    wakeAttempts: 0,
+    maxWakeAttempts: 3,
+    wakeLeaseUntil: nowMs + 60_000, // initially LIVE lease
+    wakeLeaseSeq: 3,
+    wakeTurnId: '',
+    wakeMessageId: '',
+    registeredAt: '2027-01-01T00:00:00.000Z',
+  };
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_zombie_1',
+    title: 'Hard crash zombie',
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    followupHook: hook,
+  });
+  const { messageId, turnId } = followupWakeIds(sm.sessionId, 'wo_zombie_1', hook, 1);
+  const trigger = await store.appendMessage(sm.sessionId, {
+    messageId, role: 'system', hidden: false, // also verify non-hidden/L3 dead wake is still reclaimed!
+    content: 'zombie wake',
+    superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, roomId: sm.sessionId, workOrderId: 'wo_zombie_1',
+      followupId: hook.followupId, wakeEventKey: hook.wakeEventKey, wakeAttempt: 1,
+      quietPolicy: { hidden: false, redDotAllowed: true },
+    },
+  });
+  const outboxId = `wake_${turnId}_1_3`;
+  await store.putQueueOutbox(sm.sessionId, outboxId, { createdAt: new Date(nowMs).toISOString(), nativeWake: { turnId } });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: trigger.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    quietPolicy: { hidden: false, redDotAllowed: true }, member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  await store.enqueuePendingTurn(sm.hostId, turnId, envelope, { dispatchLeaseUntil: nowMs + 60_000, dispatchLeaseSeq: 3 });
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [turnId]: { hostId: sm.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: outboxId } },
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: outboxId } },
+  });
+
+  // Safety fence 1: while wakeLeaseUntil > nowMs, MUST NOT reclaim via yield or poll!
+  const pending = await store.getPendingTurn(sm.hostId, turnId);
+  assert.equal(await pendingWakeYieldPatch(store, await store.getSession(sm.sessionId), { nowMs }), null);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId], 'live lease must not be reclaimed');
+  assert.ok(await store.getPendingTurn(sm.hostId, turnId));
+
+  // Expire the lease -> now definitively dead!
+  await store.mutateWorkOrder(sm.sessionId, 'wo_zombie_1', (wo) => ({
+    patch: { followupHook: { ...wo.followupHook, wakeLeaseUntil: nowMs - 1000 } },
+  }));
+
+  // Safety fence 2: if pollExposedAt is set, MUST NOT reclaim!
+  await store.updateSession(sm.sessionId, {
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: outboxId, pollExposedAt: new Date(nowMs).toISOString() } },
+  });
+  assert.equal(await pendingWakeYieldPatch(store, await store.getSession(sm.sessionId), { nowMs }), null);
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId], 'poll-exposed wake must not be reclaimed');
+
+  // Clear pollExposedAt -> pendingWakeYieldPatch immediately yields dead wake to human turn & preserves nativeContextSessionId!
+  await store.updateSession(sm.sessionId, {
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: outboxId } },
+  });
+  const yieldPatch = await pendingWakeYieldPatch(store, await store.getSession(sm.sessionId), { nowMs });
+  assert.ok(yieldPatch, 'dead unactivated wake must yield immediately to human input');
+  assert.deepEqual(yieldPatch.superMasterActiveTurns, {});
+  assert.deepEqual(yieldPatch.queueActiveTurns, {});
+  assert.deepEqual(yieldPatch.deferredBackgroundWake.targets, []);
+  await store.updateSession(sm.sessionId, yieldPatch);
+  await reconcileDeferredBackgroundWake(store, await store.getSession(sm.sessionId));
+  const afterYield = await store.getSession(sm.sessionId);
+  assert.equal(afterYield.deferredBackgroundWake, null);
+  assert.equal(afterYield.nativeContextSessionId, 'sdk_warm_keep');
+  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
+  assert.deepEqual(await store.listQueueOutboxes(sm.sessionId), []);
+
+  // Re-seed dead wake with higher seq=4 and verify filterQueuePendingTurns (heartbeat/poll) reclaims it with zero human turn!
+  await store.putQueueOutbox(sm.sessionId, `${outboxId}_2`, { createdAt: new Date(nowMs).toISOString(), nativeWake: { turnId } });
+  const pending2 = await store.enqueuePendingTurn(sm.hostId, turnId, envelope, { dispatchLeaseUntil: nowMs + 60_000, dispatchLeaseSeq: 4 });
+  assert.ok(pending2, 'retiredUnsent tombstone must allow future retry with higher dispatchLeaseSeq');
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [turnId]: { hostId: sm.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: `${outboxId}_2` } },
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString(), nativeWakeOutboxId: `${outboxId}_2` } },
+  });
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending2]), []);
+  const afterPoll = await store.getSession(sm.sessionId);
+  assert.deepEqual(afterPoll.superMasterActiveTurns, {});
+  assert.deepEqual(afterPoll.queueActiveTurns, {});
+  assert.equal(afterPoll.nativeContextSessionId, 'sdk_warm_keep');
+  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
+  assert.deepEqual(await store.listQueueOutboxes(sm.sessionId), []);
+});
+
+test('filterQueuePendingTurns reclaims partial-batch dead wake and rearms still-enqueued sibling order', async () => {
+  const { store, sm } = await seedFixture();
+  const nowMs = Date.now();
+  const turnId = 't_followup_batch_abcdef0123456789abcdef01';
+  const msgId = 'm_followup_batch_abcdef0123456789abcdef01';
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_sib_alive',
+    title: 'Sibling A',
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    followupHook: {
+      followupId: 'fu_sib_alive',
+      ownerSuperMasterSessionId: sm.sessionId,
+      status: FOLLOWUP_STATUSES.ENQUEUED,
+      wakeTrigger: 'terminal_completed',
+      wakeEventKey: 'terminal:a',
+      wakeAttempts: 1,
+      maxWakeAttempts: 3,
+      wakeLeaseUntil: 0,
+      wakeLeaseSeq: 1,
+      wakeTurnId: turnId,
+      wakeMessageId: msgId,
+      wakeSessionId: sm.sessionId,
+      wakeHostId: sm.hostId,
+      registeredAt: '2027-01-01T00:00:00.000Z',
+    },
+  });
+  await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_sib_cancelled',
+    title: 'Sibling B cancelled',
+    status: 'completed',
+    verificationStatus: 'verified',
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+    followupHook: {
+      followupId: 'fu_sib_cancelled',
+      ownerSuperMasterSessionId: sm.sessionId,
+      status: FOLLOWUP_STATUSES.CANCELLED,
+      wakeTrigger: 'terminal_completed',
+      wakeEventKey: 'terminal:b',
+      wakeAttempts: 0,
+      maxWakeAttempts: 3,
+      wakeLeaseUntil: 0,
+      wakeLeaseSeq: 1,
+      registeredAt: '2027-01-01T00:00:00.000Z',
+    },
+  });
+  const trigger = await store.appendMessage(sm.sessionId, {
+    messageId: msgId, role: 'system', hidden: true, content: 'batch wake',
+    superMasterVerificationMeta: {
+      kind: FOLLOWUP_MESSAGE_KIND, roomId: sm.sessionId, workOrderId: 'wo_sib_alive', followupId: 'fu_sib_alive',
+      batchItems: [
+        { roomId: sm.sessionId, workOrderId: 'wo_sib_alive', followupId: 'fu_sib_alive' },
+        { roomId: sm.sessionId, workOrderId: 'wo_sib_cancelled', followupId: 'fu_sib_cancelled' },
+      ],
+      quietPolicy: { hidden: true, redDotAllowed: false },
+    },
+  });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: trigger.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    quietPolicy: { hidden: true, redDotAllowed: false }, member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  const pending = await store.enqueuePendingTurn(sm.hostId, turnId, envelope);
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [turnId]: { hostId: sm.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  const sessAfter = await store.getSession(sm.sessionId);
+  assert.deepEqual(sessAfter.superMasterActiveTurns, {});
+  assert.deepEqual(sessAfter.queueActiveTurns, {});
+  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
+  const sibA = await store.getWorkOrder(sm.sessionId, 'wo_sib_alive');
+  assert.equal(sibA.followupHook.status, FOLLOWUP_STATUSES.WAKE_PENDING);
+  assert.equal(sibA.followupHook.wakeAttempts, 0);
+  assert.equal(sibA.followupHook.wakeTurnId, '');
+});
+
+test('filterQueuePendingTurns and pendingWakeYieldPatch reclaim dead unactivated triage handback after lease expiry', async () => {
+  const { store, sm } = await seedFixture();
+  const nowMs = Date.now();
+  const order = await store.createWorkOrder(sm.sessionId, {
+    workOrderId: 'wo_triage_zombie',
+    title: 'Dead triage handback',
+    status: 'failed',
+    verificationStatus: LEAD_TRIAGE_INCOMPLETE,
+    triageAttempts: 1,
+    triageParentHandbackLeaseUntil: nowMs + 60_000, // initially LIVE
+    dispatchedBySuperMasterSessionId: sm.sessionId,
+  });
+  const { messageId, turnId } = handbackIds(order);
+  const trigger = await store.appendMessage(sm.sessionId, {
+    messageId, role: 'system', hidden: true, content: '内部自治分诊接管',
+    superMasterVerificationMeta: {
+      kind: LEAD_TRIAGE_HANDBACK, roomId: sm.sessionId, workOrderId: 'wo_triage_zombie', triageAttempts: 1,
+    },
+  });
+  const envelope = buildEnvelope(EVENT_TYPES.TURN_START, {
+    isSuperMaster: true, runnerEpoch: 1, sourceMessageId: trigger.messageId,
+    executionMode: 'readonly', deliveryMode: 'queue', autoApprove: false, queueManaged: true,
+    member: { memberId: 'owner', role: 'owner' },
+  }, { sessionId: sm.sessionId, turnId, hostId: sm.hostId, sessionGroup: sessionGroup(sm.sessionId) });
+  const pending = await store.enqueuePendingTurn(sm.hostId, turnId, envelope);
+  await store.updateSession(sm.sessionId, {
+    superMasterActiveTurns: { [turnId]: { hostId: sm.hostId, sourceMessageId: trigger.messageId, runnerEpoch: 1, startedAt: new Date(nowMs).toISOString() } },
+    queueActiveTurns: { [turnId]: { hostId: sm.hostId, createdAt: new Date(nowMs).toISOString() } },
+  });
+
+  // Live lease: must NOT reclaim
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.ok((await store.getSession(sm.sessionId)).superMasterActiveTurns[turnId]);
+
+  // Expire handback lease: filterQueuePendingTurns reclaims immediately
+  await store.mutateWorkOrder(sm.sessionId, 'wo_triage_zombie', () => ({
+    patch: { triageParentHandbackLeaseUntil: nowMs - 1000 },
+  }));
+  assert.deepEqual(await filterQueuePendingTurns(store, [pending]), []);
+  assert.deepEqual((await store.getSession(sm.sessionId)).superMasterActiveTurns, {});
+  assert.deepEqual((await store.getSession(sm.sessionId)).queueActiveTurns, {});
+  assert.equal(await store.getPendingTurn(sm.hostId, turnId), null);
 });

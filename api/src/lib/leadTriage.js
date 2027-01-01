@@ -4,7 +4,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { buildEnvelope, EVENT_TYPES, sessionGroup } = require('./protocol');
 const { canMemberAccessSession } = require('./auth');
 const { evaluateHumanBoundaryGate, humanDecisionPatch } = require('./humanBoundaryGate');
-const { deferBackgroundWakeForHuman, isUrgentBackgroundWake } = require('./backgroundWakePriority');
+const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, rollbackUnactivatedHandback } = require('./backgroundWakePriority');
 const { canAccessWorkOrderTargets } = require('./workOrderContinuation');
 const { redact } = require('./anomalyInbox');
 const { ledgerExcerpt } = require('./workOrderLedgerEvidence');
@@ -572,20 +572,17 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
   };
   const { withSuperMasterLease, recordSuperMasterDelivery } = require('./superMasterSessions');
   const { queueRoutingBinding } = require('./sessionQueue');
-  const leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
+  let leaseResult;
+  try {
+    leaseResult = await withSuperMasterLease(store, parent.sessionId, async (runner) => {
     if (!await authorizeDispatch()) return {};
     if (runner.superMasterCompletedTurns?.[turnId]) return { saved: await recordDelivery() };
     const activate = async (trigger) => {
       if (!await authorizeDispatch()) return null;
       await recordSuperMasterDelivery(store, runner, trigger, turnId, 'queue', { registerQueueActive: true });
-      const saved = await recordDelivery();
-      if (!saved.result) {
-        await store.mutateSession(parent.sessionId, (session) => {
-          const { [turnId]: queued, ...queueActiveTurns } = session.queueActiveTurns || {};
-          const { [turnId]: active, ...superMasterActiveTurns } = session.superMasterActiveTurns || {};
-          return queued || active ? { patch: { queueActiveTurns, superMasterActiveTurns } } : { abort: true };
-        });
-      }
+      let saved;
+      try { saved = await recordDelivery(); } catch (err) { await rollbackUnactivatedHandback(store, parent, turnId, messageId); throw err; }
+      if (!saved.result) await rollbackUnactivatedHandback(store, parent, turnId, messageId);
       return saved;
     };
     const existingTrigger = await store.getMessage(parent.sessionId, messageId);
@@ -667,6 +664,10 @@ async function handbackIncompleteLeadTriage({ store, order, reason, dispatch, bu
     }
     return { saved };
   });
+  } catch (err) {
+    await withRoomSweepCleanup(() => store.mutateWorkOrder(roomId, workOrderId, (c) => (ownsLease(c) ? { patch: { triageParentHandbackLeaseUntil: 0 } } : { abort: true }))).catch(() => {});
+    throw err;
+  }
   if (leaseResult?.status === 409 && leaseResult?.jsonBody?.code === 'SUPER_MASTER_TRANSITION_BUSY') {
     deferredByBusyRunner = true;
   }

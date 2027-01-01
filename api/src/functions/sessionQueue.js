@@ -61,6 +61,7 @@ const { authorizeFollowupReplay, authorizeFollowupWake, isFollowupWakeMessage } 
 const { isDependencyStallWake, isDependencyStallWakeMessage, authorizeDependencyStallWake } = require('../lib/workOrderDependencyWake');
 const { loadSuperMasterPolicy } = require('../lib/superMasterVerificationHandlers');
 const { activeProjectForLead, canRequestProjectLeadLocalEdit, isInteractiveProjectLead, isProjectCoordinator } = require('../lib/projects');
+const { reclaimDeadBackgroundWake } = require('../lib/backgroundWakePriority');
 const { projectCheckpointInputs, projectCheckpointPatch, projectHandoverContext } = require('../lib/projectCoordinator');
 const { projectLocalEditForbidden } = require('./sessionTurnIngress');
 
@@ -577,7 +578,7 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
         const meta = source.superMasterVerificationMeta;
         const order = await store.getWorkOrder(meta.roomId, meta.workOrderId);
         // Do not let polling acknowledge an enqueue before the durable handback receipt exists.
-        if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) continue;
+        if (needsLeadTriageHandback(order) && Number(order.triageAttempts || 1) === meta.triageAttempts) { await reclaimDeadBackgroundWake(store, session, record); continue; }
       }
     }
     if (bound.append && await findStoredAppendReceipt(store, bound.order, bound.append)) continue;
@@ -633,7 +634,7 @@ async function filterQueuePendingTurns(store, records, { forHostPoll = false } =
         }
         return { patch: { queueActiveTurns }, result: true };
       });
-      if (authorized === 'stale') continue;
+      if (authorized === 'stale') { if (isBackgroundWake(record.turnId)) await reclaimDeadBackgroundWake(store, session, record); continue; }
       if (!authorized) {
         if (fencedAppend && bound.append?.dispatchStatus === 'pending') continue;
         if (isSilentInternalWake(session, record.turnId)) {

@@ -8,6 +8,7 @@ const { isHostOnline } = require('./hostCapacity');
 const { parseAdoGitRepo } = require('./adoGit.cjs');
 const { isRetiredWorkOrder } = require('./humanBoundaryGate');
 const { deferBackgroundWakeForHuman, isUrgentBackgroundWake, isUrgentFollowupTrigger } = require('./backgroundWakePriority');
+const { withRoomSweepCleanup } = require('./roomSweepDeadline');
 const { hasPendingMergeReceipt } = require('./workOrderInbox');
 const { normalizeGithubRepo } = require('./githubRepoAddress');
 const {
@@ -1059,6 +1060,7 @@ async function withdrawUnsentWake(store, runner, turnId, messageId, claims, unch
     if (!ownsAttempt
       || latest.hostId !== hostId || active?.hostId !== hostId || latest.queueActiveTurns?.[turnId]?.hostId !== hostId
       || active?.sourceMessageId !== messageId || active.deliveredAt || latest.queueActiveTurns?.[turnId]?.deliveredAt
+      || active.pollExposedAt || latest.queueActiveTurns?.[turnId]?.pollExposedAt
       || latest.superMasterCompletedTurns?.[turnId]) return { abort: true };
     const { [turnId]: queued, ...queueActiveTurns } = latest.queueActiveTurns || {};
     const { [turnId]: removed, ...superMasterActiveTurns } = latest.superMasterActiveTurns;
@@ -1366,8 +1368,10 @@ async function wakeWorkOrderFollowup({
     const activate = async (trigger, payload, prompt) => {
       if (!(await authorizeDispatch())) return null;
       const packetId = await recordFollowupWakeDelivery(store, runner, trigger, turnId, payload, prompt, hook.wakeLeaseSeq);
-      const saved = await recordEnqueued(new Date().toISOString());
-      if (!saved.result) await withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder], packetId);
+      const rollback = () => withRoomSweepCleanup(() => withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder], packetId)).catch(() => {});
+      let saved;
+      try { saved = await recordEnqueued(new Date().toISOString()); } catch (err) { await rollback(); throw err; }
+      if (!saved.result) await rollback();
       return saved;
     };
     const dispatchFence = () => ({
@@ -1389,8 +1393,9 @@ async function wakeWorkOrderFollowup({
       const retry = await store.enqueuePendingTurn(parent.hostId, turnId, existingPending.envelope, dispatchFence());
       if (!retry) return {};
       const payload = retry.envelope.payload;
-      const saved = await activate(existingTrigger, payload, payload.prompt);
-      if (!saved) await retireUnsent(retry);
+      let saved;
+      try { saved = await activate(existingTrigger, payload, payload.prompt); } catch (err) { await withRoomSweepCleanup(() => retireUnsent(retry)).catch(() => {}); throw err; }
+      if (!saved) await withRoomSweepCleanup(() => retireUnsent(retry)).catch(() => {});
       return { saved };
     }
     if (existingPending && !await retireUnsent(existingPending)) return {};
@@ -1509,7 +1514,7 @@ async function wakeWorkOrderFollowup({
       ...(hook.precondition?.kind === 'pr_merged' ? { authorizeTransport: async () => {
         const latest = await store.getWorkOrder(roomId, workOrderId);
         if (isCurrentFollowupClaim(latest, saved.workOrder.followupHook, nowMs)) return true;
-        if (await withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder])) saved = null;
+        if (await withRoomSweepCleanup(() => withdrawUnsentWake(store, runner, turnId, messageId, [claimed.workOrder]))) saved = null;
         return false;
       } } : {}),
     });
@@ -1527,7 +1532,7 @@ async function wakeWorkOrderFollowup({
     return { saved };
   }, { waitMs: 5000 });
   } catch (err) {
-    await releaseClaimedWakeLease(false).catch(() => {});
+    await withRoomSweepCleanup(() => releaseClaimedWakeLease(false)).catch(() => {});
     throw err;
   }
 
@@ -1732,14 +1737,8 @@ module.exports = {
   FOLLOWUP_MESSAGE_KIND,
   recordFollowupWakeDelivery,
   withdrawUnsentWake,
-  retireStaleWakeTurns,
-  authorizeFollowupReplay,
-  authorizeFollowupWake,
-  withFollowupWakeDelivery,
-  FOLLOWUP_LEASE_MS,
-  FOLLOWUP_MISSED_CHECK_MS,
-  FOLLOWUP_COALESCE_WINDOW_MS,
-  MAX_FOLLOWUP_WAKE_ATTEMPTS,
+  retireStaleWakeTurns, authorizeFollowupReplay, authorizeFollowupWake, withFollowupWakeDelivery,
+  FOLLOWUP_LEASE_MS, FOLLOWUP_MISSED_CHECK_MS, FOLLOWUP_COALESCE_WINDOW_MS, MAX_FOLLOWUP_WAKE_ATTEMPTS,
   normalizeRepo,
   normalizeFollowupSpec,
   hasTrustedPrMergedEvidence,
@@ -1764,13 +1763,7 @@ module.exports = {
   markFollowupWakePending,
   notifyProjectFollowup,
   resolveFollowupOwnerSession,
-  isFollowupWakeMessage,
-  followupYieldTargets,
-  rearmYieldedFollowup,
-  followupWakeIds,
-  reserveUnactivatedFollowup,
-  wakeWorkOrderFollowup,
-  reconcileFollowupTurnCompleted,
-  reconcileWorkOrderFollowup,
-  summarizeFollowupHook,
+  isFollowupWakeMessage, followupWakeTargets, ownsFollowupDelivery, followupYieldTargets, rearmYieldedFollowup,
+  followupWakeIds, reserveUnactivatedFollowup, wakeWorkOrderFollowup,
+  reconcileFollowupTurnCompleted, reconcileWorkOrderFollowup, summarizeFollowupHook,
 };
