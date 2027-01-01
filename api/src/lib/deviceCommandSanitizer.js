@@ -23,6 +23,31 @@ const ALLOWED_VOICEPRINT_ACTIONS = Object.freeze(['list', 'set_policy', 'set_min
 const ALLOWED_VOICEPRINT_POLICIES = Object.freeze(['off', 'tag', 'enrolled_only']);
 const DIAGNOSTIC_SECTIONS = new Set(['summary', 'asr', 'e2e', 'logs', 'doa', 'hardware', 'voiceprints', 'audio', 'all']);
 
+function validStreamResolution(value) {
+  return typeof value === 'string' && /^\d{2,5}x\d{2,5}$/.test(value)
+    && value.split('x').every(size => Number(size) >= 10 && Number(size) <= 4096);
+}
+
+function sanitizeCameraControl(action, raw) {
+  if (action === 'privacy_mode') {
+    if (Object.keys(raw).length !== 1 || typeof raw.enabled !== 'boolean') {
+      return { ok: false, error: 'privacy_mode requires only a boolean enabled.' };
+    }
+    return { ok: true, payload: { enabled: raw.enabled } };
+  }
+  if (Object.keys(raw).some(key => !['action', 'fps', 'resolution'].includes(key))
+    || !['start', 'stop', 'status'].includes(raw.action)) {
+    return { ok: false, error: 'Expected stream_control start, stop or status with optional fps and resolution.' };
+  }
+  if ('fps' in raw && (!Number.isInteger(raw.fps) || raw.fps < 1 || raw.fps > 15)) {
+    return { ok: false, error: 'fps must be an integer from 1 to 15.' };
+  }
+  if ('resolution' in raw && !validStreamResolution(raw.resolution)) {
+    return { ok: false, error: 'Invalid stream resolution. Each dimension must be 10-4096.' };
+  }
+  return { ok: true, payload: { ...raw } };
+}
+
 function sanitizeDiagnosticsCommand(raw, sanitizeDeviceId) {
   const payload = {};
   if (raw.sections !== undefined) {
@@ -85,6 +110,7 @@ function createCommandPayloadSanitizer({
   return function sanitizeCommandPayload(action, rawPayload) {
     if (rawPayload === undefined || rawPayload === null) rawPayload = {};
     if (!isPlainObject(rawPayload)) return { ok: false, error: 'Command payload must be an object.' };
+    if (action === 'stream_control' || action === 'privacy_mode') return sanitizeCameraControl(action, rawPayload);
     if (action === 'get_diagnostics') return sanitizeDiagnosticsCommand(rawPayload, sanitizeDeviceId);
     if (CONNECTOR_COMMAND_ACTIONS.has(action)) return sanitizeConnectorCommandPayload(action, {}, rawPayload);
     const out = {};
@@ -373,4 +399,4 @@ function createCommandPayloadSanitizer({
   };
 }
 
-module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore, sanitizeVoiceprintSettings, relayPreferences };
+module.exports = { createCommandPayloadSanitizer, sanitizeVolume, sanitizeVoiceprintMinScore, sanitizeVoiceprintSettings, relayPreferences, validStreamResolution };

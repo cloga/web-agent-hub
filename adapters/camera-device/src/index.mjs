@@ -1,7 +1,9 @@
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { captureFrames, captureSingleFrame, validateWarmupFrames } from './capture.mjs';
+import { createStreamServer, loadStreamConfig } from './streamServer.mjs';
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const VERSION = '0.1.0';
@@ -45,6 +47,7 @@ export function loadCameraConfig(env = process.env) {
     displayName: String(env.CAMERA_DISPLAY_NAME || '').trim() || 'USB Camera',
     source: String(env.CAMERA_SOURCE || '').trim(),
     resolution: String(env.CAMERA_RESOLUTION || '').trim() || '1280x720',
+    stream: loadStreamConfig(env),
     ...(warmupFrames ? {
       warmupFrames: validateWarmupFrames(/^\d+$/.test(warmupFrames) ? Number(warmupFrames) : NaN, 'CAMERA_WARMUP_FRAMES'),
     } : {}),
@@ -68,6 +71,9 @@ export function createCameraDeviceClient({
   timeoutMs = 10_000,
   platform = process.platform,
   captureFrame = captureSingleFrame,
+  stream = {},
+  spawnImpl,
+  now,
   fetchImpl = globalThis.fetch,
   logger = console,
 } = {}) {
@@ -88,6 +94,12 @@ export function createCameraDeviceClient({
   const configured = Boolean(baseUrl && cleanHostToken);
 
   let activeSessionId = sanitizeSessionId(defaultSessionId);
+  const server = createStreamServer({
+    ...stream, token: stream.token || cleanHostToken, source: resolvedSource, platform, warmupFrames,
+    getSessionId: () => activeSessionId, spawnImpl, now, logger,
+  });
+  let autoStart = stream.enabled === true;
+  let lifetime = new AbortController();
   const maxClientProtocol = String(process.env.HUB_PROTOCOL_VERSION || '').trim() === '1' ? 1 : 2;
   let negotiatedProtocol = 1;
   let timer = null;
@@ -110,7 +122,7 @@ export function createCameraDeviceClient({
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, lifetime.signal]),
       });
       const data = await res.json().catch(() => ({}));
       return { ok: res.ok, status: res.status, data };
@@ -137,7 +149,7 @@ export function createCameraDeviceClient({
         method: 'POST',
         headers,
         body: buffer,
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, lifetime.signal]),
       });
       const data = await res.json().catch(() => ({}));
       return { ok: res.ok, status: res.status, data };
@@ -147,6 +159,8 @@ export function createCameraDeviceClient({
   }
 
   async function handleCapturePhoto(payload, cmd = null) {
+    const { privacyMode, streaming, fps } = server.status();
+    if (privacyMode) return { ok: false, error: 'Camera privacy mode is enabled.' };
     const requestedSession = payload.sessionId !== undefined ? sanitizeSessionId(payload.sessionId) : '';
     const targetSessionId = requestedSession || activeSessionId;
     if (!targetSessionId) return { ok: false, error: 'No session bound for capture_photo.' };
@@ -154,6 +168,15 @@ export function createCameraDeviceClient({
     const targetMemberId = sanitizeSessionId(payload.memberId || cmd?.requestedBy || cleanDefaultMemberId);
     if (!targetMemberId) return { ok: false, error: 'memberId is required for host attachment upload.' };
 
+    const { signal } = lifetime;
+    if (!streaming) await server.whenReleased();
+    let sampled = 0;
+    function sampleStream() {
+      const frame = server.snapshot();
+      if (!frame || frame.frameSeq === sampled) throw new Error('No fresh camera stream frame available.');
+      sampled = frame.frameSeq;
+      return frame;
+    }
     const frames = await captureFrames({
       maxFrames: payload.maxFrames,
       source: resolvedSource,
@@ -161,7 +184,11 @@ export function createCameraDeviceClient({
       resolution: String(payload.resolution || '').trim() || resolvedResolution,
       warmupFrames,
       timeoutMs: resolvedTimeoutMs,
-    }, { captureFrame });
+      signal,
+    }, streaming ? {
+      captureFrame: sampleStream,
+      delay: ms => sleep(Math.max(ms, Math.ceil(1000 / fps)), undefined, { signal }),
+    } : { captureFrame });
     const fallbackName = `camera-${resolvedDeviceId.replace(/[^a-zA-Z0-9_-]/g, '-')}-${Date.now()}.jpg`;
     const baseFilename = sanitizeFilename(payload.filename, fallbackName);
     const uploadPath = `/api/sessions/${encodeURIComponent(targetSessionId)}/attachments`;
@@ -169,6 +196,7 @@ export function createCameraDeviceClient({
     const attachments = [];
     let firstUpload = null;
     for (const [index, frame] of frames.entries()) {
+      signal.throwIfAborted();
       const filename = frames.length === 1 ? baseFilename : baseFilename.replace(/(\.jpe?g)$/i, `-${index + 1}$1`);
       let uploadRes = null;
       if (negotiatedProtocol >= 2) {
@@ -240,24 +268,47 @@ export function createCameraDeviceClient({
       if (type === 'bind_session') {
         const nextSessionId = sanitizeSessionId(payload.sessionId);
         if (!nextSessionId) return { ok: false, error: 'Invalid sessionId.' };
+        if (activeSessionId !== nextSessionId) server.disconnect();
         activeSessionId = nextSessionId;
         return { ok: true, sessionId: activeSessionId };
+      }
+      if (type === 'stream_control') {
+        if (payload.action === 'start') await server.start(payload);
+        else if (payload.action === 'stop') await server.stop();
+        else if (payload.action !== 'status') return { ok: false, error: 'Invalid stream_control action.' };
+        return { ok: true, stream: server.status() };
+      }
+      if (type === 'privacy_mode') {
+        await server.setPrivacy(payload.enabled);
+        return { ok: true, stream: server.status() };
       }
       if (type === 'capture_photo') return await handleCapturePhoto(payload, cmd);
       logger.warn?.(`[camera-device] ignoring unknown command: ${type || '(empty)'}`);
       return { ok: false, error: `Unknown command: ${type}` };
     } catch (err) {
-      logger.warn?.(`[camera-device] command ${type || '(unknown)'} failed: ${err?.message || err}`);
-      return { ok: false, error: err?.message || String(err) };
+      const error = type === 'capture_photo' && sourceType === 'rtsp'
+        ? 'Network camera capture failed.' : err?.message || String(err);
+      logger.warn?.(`[camera-device] command ${type || '(unknown)'} failed: ${error}`);
+      return { ok: false, error };
     }
   }
 
   async function beat({ isFollowup = false } = {}) {
     if (!configured) return { ok: false, skipped: true, reason: 'not_configured' };
+    if (stopped) return { ok: false, skipped: true, reason: 'stopped' };
     if (inFlight) return { ok: false, skipped: true, reason: 'in_flight' };
     inFlight = true;
 
     try {
+      if (autoStart) {
+        autoStart = false;
+        try {
+          await server.start();
+        } catch (err) {
+          logger.warn?.(`[camera-device] ${err.message}`);
+        }
+      }
+      const state = server.status();
       const mode = /^rtsps?:\/\//i.test(resolvedSource) ? 'rtsp' : 'uvc';
       const commandResults = pendingCommandResults.slice(0, 8);
       const body = {
@@ -272,9 +323,16 @@ export function createCameraDeviceClient({
           freeMemBytes: os.freemem(),
           rssBytes: process.memoryUsage().rss,
           sourceType,
+          streaming: state.streaming,
+          privacyMode: state.privacyMode,
+          streamFps: state.fps,
+          streamResolution: state.resolution,
+          streamClients: state.clients,
+          streamPort: server.port,
+          streamPath: '/stream.mjpeg',
         },
         connectedHardware: [{
-          id: resolvedSource || 'default-camera',
+          id: sourceType === 'rtsp' ? 'network-camera' : resolvedSource || 'default-camera',
           mode,
           listening: false,
           lastSeenAt: new Date().toISOString(),
@@ -298,18 +356,23 @@ export function createCameraDeviceClient({
         : 1;
 
       const commands = Array.isArray(res.data?.commands) ? res.data.commands : [];
+      // Do not start a burst ahead of a privacy request already delivered in this batch.
+      const privacyIndex = commands.findLastIndex(cmd => (cmd?.type || cmd?.action) === 'privacy_mode' && cmd.payload?.enabled === true);
+      if (privacyIndex >= 0) await server.setPrivacy(true);
       const results = [];
-      for (const cmd of commands) {
+      for (const [index, cmd] of commands.entries()) {
         if (stopped) break;
         const commandId = String(cmd?.commandId || cmd?.id || '').trim();
         const action = String(cmd?.type || cmd?.action || '').trim();
-        const result = await executeCommand(cmd);
+        const result = index < privacyIndex && action === 'privacy_mode' && cmd.payload?.enabled === false
+          ? { ok: false, error: 'Superseded by privacy mode.' } : await executeCommand(cmd);
         results.push({ id: commandId || null, type: action, result });
         if (commandId) {
           pendingCommandResults.push({
             commandId,
             action,
             ok: result?.ok !== false,
+            ...(result?.stream ? { stream: result.stream } : {}),
             ...(result?.error ? { error: String(result.error).slice(0, 240) } : {}),
             ...(result?.sessionId ? { sessionId: String(result.sessionId) } : {}),
             ...(Number.isFinite(Number(result?.frameCount)) ? { frameCount: Number(result.frameCount) } : {}),
@@ -340,6 +403,7 @@ export function createCameraDeviceClient({
   function start() {
     if (!configured || timer) return false;
     stopped = false;
+    if (lifetime.signal.aborted) lifetime = new AbortController();
     void beat();
     timer = setInterval(() => {
       if (!stopped) void beat();
@@ -349,10 +413,12 @@ export function createCameraDeviceClient({
 
   function stop() {
     stopped = true;
+    lifetime.abort();
     if (timer) {
       clearInterval(timer);
       timer = null;
     }
+    return server.stop();
   }
 
   return {
@@ -365,6 +431,8 @@ export function createCameraDeviceClient({
       source: resolvedSource,
       resolution: resolvedResolution,
       activeSessionId,
+      streamPort: server.port,
+      stream: server.status(),
       configured,
     }),
   };
@@ -381,10 +449,10 @@ if (isMain) {
   }
   const client = createCameraDeviceClient(config);
   client.start();
-  console.log(`[camera-device] started deviceId=${config.deviceId} source=${config.source || 'default'}`);
-  const shutdown = () => {
-    client.stop();
-    process.exit(0);
+  console.log('[camera-device] started');
+  const shutdown = async () => {
+    await client.stop();
+    process.exitCode = 0;
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
