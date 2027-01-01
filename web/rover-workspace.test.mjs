@@ -284,7 +284,10 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
   vm.runInNewContext(src, { window: win, document: doc, setTimeout, clearTimeout, setInterval, clearInterval, AbortController });
 
   // P2 #2: null/empty IMU values must never coerce to 0°
-  assert.deepEqual(win.RoverWorkspaceUi.classifyTilt({ roll: null, pitch: null, yaw: null }), { label: '无姿态', tone: 'muted', maxDeg: null });
+  const nullTilt = win.RoverWorkspaceUi.classifyTilt({ roll: null, pitch: null, yaw: null });
+  assert.equal(nullTilt.label, '无姿态');
+  assert.equal(nullTilt.tone, 'muted');
+  assert.equal(nullTilt.maxDeg, null);
   assert.equal(win.RoverWorkspaceUi.formatCompassHeading(null), '--');
   assert.equal(win.RoverWorkspaceUi.formatCompassHeading(''), '--');
 
@@ -337,7 +340,7 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
     livePollMs: 3000,
   });
 
-  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), true);
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), false, 'idle rover allows 30s refresh to update in-place');
   // In-place updateDevice updates telemetry without tearing down controller
   assert.equal(win.RoverWorkspaceUi.updateDevice({
     deviceId: 'rover-race',
@@ -369,6 +372,7 @@ test('web/rover-workspace.js handles null IMU values, stale drive errors after s
   holdMode.click();
   const stopCountBefore = posted.filter((p) => p.action === 'stop').length;
   fwd.dispatch('pointerdown', { pointerId: 2, preventDefault() {} });
+  assert.equal(win.RoverWorkspaceUi.isInteractiveBusy(), true, 'active hold must mark rover interactive busy');
   win.RoverWorkspaceUi.syncVisibleDevices([]);
   const stopCountAfter = posted.filter((p) => p.action === 'stop').length;
   assert.equal(stopCountAfter, stopCountBefore + 1, 'disposing an active hold must automatically send stop');

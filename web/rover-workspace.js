@@ -25,9 +25,7 @@
   const activeControllers = new Map();
 
   function getPrefs(deviceId) {
-    if (!uiPrefs.has(deviceId)) {
-      uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, controlMode: 'tap', ledBrightness: 0, ledAt: 0, traces: [], oledLine: 0, oledText: '', statusText: '', statusTone: '' });
-    }
+    if (!uiPrefs.has(deviceId)) uiPrefs.set(deviceId, { speedId: 'normal', durationMs: 1000, controlMode: 'tap', ledBrightness: 0, ledAt: 0, traces: [], oledLine: 0, oledText: '', statusText: '', statusTone: '' });
     return uiPrefs.get(deviceId);
   }
 
@@ -98,10 +96,7 @@
     if (typeof document.createElementNS !== 'function') return null;
     const ns = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('class', 'rover-ws-pad-icon');
-    svg.setAttribute('viewBox', '0 0 20 20');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
+    for (const [k, v] of [['class', 'rover-ws-pad-icon'], ['viewBox', '0 0 20 20'], ['fill', 'none'], ['aria-hidden', 'true']]) svg.setAttribute(k, v);
     const paths = {
       forward: 'M10 15V5M5.5 9.5L10 5l4.5 4.5',
       backward: 'M10 5v10M5.5 10.5L10 15l4.5-4.5',
@@ -110,11 +105,7 @@
       stop: 'M7 3h6l4 4v6l-4 4H7l-4-4V7l4-4z',
     };
     const pathEl = document.createElementNS(ns, 'path');
-    pathEl.setAttribute('d', paths[kind] || paths.stop);
-    pathEl.setAttribute('stroke', 'currentColor');
-    pathEl.setAttribute('stroke-width', '1.8');
-    pathEl.setAttribute('stroke-linecap', 'round');
-    pathEl.setAttribute('stroke-linejoin', 'round');
+    for (const [k, v] of [['d', paths[kind] || paths.stop], ['stroke', 'currentColor'], ['stroke-width', '1.8'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) pathEl.setAttribute(k, v);
     svg.appendChild(pathEl);
     return svg;
   }
@@ -768,10 +759,7 @@
     // Global keyboard & focus/visibility safety bindings
     const onKeyDown = (e) => {
       if (disposed || !e || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (typeof card.isConnected === 'boolean' && !card.isConnected) {
-        stopDevice(deviceId);
-        return;
-      }
+      if (typeof card.isConnected === 'boolean' && !card.isConnected) { stopDevice(deviceId); return; }
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       const key = String(e.key || '').toLowerCase();
       if (key === ' ' || e.code === 'Space') {
@@ -784,11 +772,8 @@
       if (!dir || !tel.canDrive) return;
       e.preventDefault?.();
       if (e.repeat) return;
-      if (prefs.controlMode === 'hold') {
-        startHoldLoop(dir);
-      } else {
-        void sendAction('drive', buildDrivePayload(dir, prefs), `键盘驾驶：${DIRECTION_LABELS[dir]}`);
-      }
+      if (prefs.controlMode === 'hold') startHoldLoop(dir);
+      else void sendAction('drive', buildDrivePayload(dir, prefs), `键盘驾驶：${DIRECTION_LABELS[dir]}`);
     };
 
     const onKeyUp = (e) => {
@@ -816,7 +801,7 @@
     }
 
     activeControllers.set(deviceId, {
-      isBusy: () => Boolean(!disposed && (holdDirection || pollAbort || (!ctx.embedded && livePollTimer))),
+      isBusy: () => Boolean(!disposed && (holdDirection || pollAbort)),
       update: (nextDevice) => {
         if (disposed || (typeof card.isConnected === 'boolean' && !card.isConnected)) return false;
         applyTelemetryToDom(nextDevice);
