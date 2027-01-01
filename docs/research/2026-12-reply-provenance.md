@@ -1,6 +1,6 @@
 # Reply execution provenance
 
-Single-chat and Super Master footers use the authenticated completion record, not the current session settings or the host's runtime model hints. The API snapshots the registered node display alias (or a session-scoped pseudonym) and keeps the existing message ACL. The host relays the saved metadata after completion; the browser reads the same record on reconnect and reload. Group/room metadata and routing are unchanged.
+Single-chat, work-order execution, and Super Master footers use the authenticated completion record, not the current session settings or the host's runtime model hints. The API snapshots the registered node display alias (or a session-scoped pseudonym) and keeps the existing message ACL. The host relays the saved metadata after completion; the browser reads the same record on reconnect and reload. Group/room metadata and routing are unchanged.
 
 Actions and provenance share one line: Quote, Copy, Cross-session reference, Create work order, and Copy turn. On touch layouts, secondary actions move into `···`; on desktop, the least important actions move there first as space runs out. The remaining metadata truncates with an ellipsis. Hover over the metadata or open the overflow menu for the complete breakdown.
 
