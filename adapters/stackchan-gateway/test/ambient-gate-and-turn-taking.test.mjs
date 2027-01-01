@@ -519,3 +519,78 @@ test('empty_asr never flushes a continuationPrefix beyond the recovery window', 
   assert.equal(recorded.at(-1)?.decision, 'empty_asr');
   assert.equal(recorded.at(-1)?.decisionReason, 'stale_continuation_prefix');
 });
+
+test('gatewayAsrTurn: [SILENT] ambient turn still triggers auto phase rollover when recommended (#1574)', async () => {
+  const rolloverCalls = [];
+  const boundSessions = [];
+  const spoken = [];
+  const recorded = [];
+  const device = {
+    id: 'sc-silent-rollover',
+    conn: { sendJson() {}, readyState: 'open' },
+    audioChunks: [],
+    activeTurnAbort: null,
+    activeTurnId: 0,
+    activeTurnSessionId: '',
+    listening: false,
+  };
+  let activeSid = 's_phase_29';
+  const sessionRouter = {
+    getActiveSession: () => ({ sessionId: activeSid, alias: 'stackchan', computeBindingSessionId: activeSid }),
+    getComputeBinding: () => ({ hostId: 'h1', sessionId: activeSid, speedPreset: 'fast' }),
+    bindSession: (sid, opts) => { activeSid = sid; boundSessions.push({ sid, opts }); },
+  };
+  const hubClient = {
+    async sendTurn(sid) { return { turnId: 't_silent_1', sessionId: sid }; },
+    async subscribeTurnDeltas() { return { close() {}, isConnected: () => false, getWakeSeq: () => 0, onWake: () => () => {} }; },
+    async waitForTurnReply() {
+      return {
+        status: 'completed',
+        content: '[SILENT] 原因：旁人闲聊未呼唤我',
+        rolloverRecommendation: { recommended: true, reason: 'message_count' },
+      };
+    },
+    async rolloverSession(sid, opts) {
+      rolloverCalls.push({ sid, reason: opts?.reason });
+      return { ok: true, sessionId: 's_phase_30', phase: 30 };
+    },
+  };
+  const handler = createGatewayAsrTurnHandler({
+    captureCameraOnListen: false, maxKeyframesPerTurn: 0, voicePromptHint: true, deepModel: '',
+    downlinkPacing: false, downlinkPrebufferFrames: 0,
+    supportsStackChanFrames: () => true, stopDeviceVad: () => {}, abortDeviceAsr: () => {},
+    createDeferredAsrSession: () => null, releaseDialogFocus: () => {},
+    resumeAutoListening: () => {},
+    startContinuationWatch: () => {}, stopContinuationWatch: () => {}, resetContinuationState: () => {},
+    computePreSttMergePlan: () => ({ savedPrefix: '' }), resumeContinuationListening: () => {},
+    schedulePostTurn: () => {},
+    getDevicePipelineMode: () => 'chat', getSpeechProvider: () => 'volcengine', getAsrProvider: () => 'volcengine',
+    getSpeechVoice: () => '', setSpeechProvider: () => {},
+    getSpeedPreset: () => 'fast', setSpeedPreset: () => {},
+    getVolume: () => 80, setVolume: () => {},
+    speechProvider: { configured: false }, audioCodec: {}, audioFrontend: {}, asrTelemetry: null,
+    e2eTelemetry: null, recordGatewayE2eTurn: null, thinkingCue: null, networkAlert: null,
+    speakerProfiles: null, speakerGaze: null, listenMode: null, ambientGate: null,
+    turnTrace: { record: (entry) => recorded.push(entry) },
+    hardwareCtrl: { setFeedbackState: () => {}, stopPulse: () => {}, getVolume: () => 80 },
+    stage: { updateSubtitle: () => {} },
+    sessionRouter, hubClient,
+    werewolf: { isActive: () => false }, unbindWerewolf: () => {}, homework: null,
+    clearWerewolfUi: () => {}, clearStaleWerewolfUi: () => {},
+    audioFocus: { release: () => {} }, visionBuffer: { sampleFrames: () => [] },
+    resolveTargetSession: async () => ({ ok: true, sessionId: activeSid }),
+    speakToDevice: async (_d, text) => { spoken.push(text); return { sentPackets: 1 }; },
+    stopVoiceTurn: async () => {},
+    lastDiagnostics: {}, telemetry: { turns: 0, sttErrors: 0, ttsErrors: 0, overlaps: 0, disconnects: 0, noiseFiltered: 0, continuations: 0, lastTurn: null },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  await handler(device, { text: '今天中午吃什么呀' });
+
+  assert.equal(spoken.length, 0, '[SILENT] turn must not speak aloud');
+  assert.equal(recorded.at(-1)?.decision, 'silent');
+  assert.deepEqual(rolloverCalls, [{ sid: 's_phase_29', reason: 'auto_message_count' }]);
+  assert.equal(boundSessions.length, 1);
+  assert.equal(boundSessions[0].sid, 's_phase_30');
+  assert.equal(activeSid, 's_phase_30');
+});

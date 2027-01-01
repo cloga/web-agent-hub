@@ -730,6 +730,9 @@ export function createGatewayAsrTurnHandler({
       const ignored = passiveTag && !enterPassive;
       if (enterPassive) listenMode?.enterPassive?.(device.id, 'agent_directive');
       else if (completed && (!silent || ignored)) listenMode?.markReplied?.(device.id);
+      const runAutoRollover = () => (!abortController.signal.aborted && reply?.rolloverRecommendation?.recommended
+        ? maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger, signal: abortController.signal })
+        : null);
       if (silent) {
         if (!passiveTag && !wokeFromPassive && listenMode?.getState?.(device.id)?.mode === 'active') listenMode?.exitActive?.(device.id);
         const baseSilentReason = ignored ? 'passive_directive_ignored' : enterPassive ? 'agent_passive_silent' : 'agent_silent_tag';
@@ -741,7 +744,7 @@ export function createGatewayAsrTurnHandler({
         logTrace('silent', detailedReason, { dispatched: true, reply: reply?.content || '', spoken: '', toolCalls: turnMetrics?.toolCalls ?? 0 });
         recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
         applySilentVisualCue('agent_silent', { isPassive: enterPassive, reason: baseSilentReason, silentReason });
-        return;
+        await runAutoRollover(); return;
       }
       const replyReason = ignored ? 'passive_directive_ignored' : enterPassive ? 'passive_ack' : 'ok';
       logTrace(completed ? 'replied' : 'agent_incomplete', completed ? replyReason : (reply?.status || 'incomplete'), { dispatched: true, reply: reply?.content || '', spoken: spokenText || reply?.content || '', toolCalls: turnMetrics?.toolCalls ?? 0 });
@@ -757,9 +760,7 @@ export function createGatewayAsrTurnHandler({
       recordSessionPromptTurn(dispatched.sessionId || resolved.sessionId);
       lastDiagnostics.lastTurnError = null;
       syncDiagnosticsLastError(lastDiagnostics);
-      if (!abortController.signal.aborted && reply.rolloverRecommendation?.recommended) {
-        await maybeAutoRolloverAfterTurn({ sessionId: dispatched.sessionId, rolloverRecommendation: reply.rolloverRecommendation, sessionRouter, hubClient, logger, signal: abortController.signal });
-      }
+      await runAutoRollover();
     } catch (err) {
       if (capturePending) abortController.signal.removeEventListener('abort', capturePending);
       await stopActiveCue();
