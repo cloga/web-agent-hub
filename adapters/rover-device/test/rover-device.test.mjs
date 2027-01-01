@@ -90,7 +90,10 @@ test('createRoverDeviceAdapter enforces low-battery floor, auto-stops after dura
 
   await adapter.heartbeatOnce();
   assert.equal(heartbeats[0].kind, 'mobile_robot');
-  assert.equal(heartbeats[0].health.batteryPct, 65);
+  assert.equal(heartbeats[0].hardwareReachable, true);
+  assert.equal(heartbeats[0].hardwareHealth.battery.level, 65);
+  assert.equal(heartbeats[0].hardwareHealth.packVoltageV, 11.4);
+  assert.equal(heartbeats[0].hardwareHealth.tempC, 21);
   assert.equal(calls.some((c) => c.op === 'drive' && c.velocity === 0.3), true);
   assert.equal(calls.some((c) => c.op === 'set_led'), true);
 

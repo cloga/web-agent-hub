@@ -49,12 +49,21 @@
   function renderRoverCard(device, ctx = {}) {
     const prefs = getPrefs(device.deviceId);
     const online = Boolean(device.online);
-    const health = (device.health && typeof device.health === 'object') ? device.health : {};
-    const batteryPct = typeof health.batteryPct === 'number' ? health.batteryPct : null;
-    const voltage = typeof health.voltage === 'number' ? health.voltage : null;
-    const tempC = typeof health.tempC === 'number' ? health.tempC : null;
-    const imu = (health.imu && typeof health.imu === 'object') ? health.imu : null;
-    const roverUrl = typeof health.roverUrl === 'string' ? health.roverUrl : '';
+    const hw = (device.diagnostics?.hardwareHealth && typeof device.diagnostics.hardwareHealth === 'object')
+      ? device.diagnostics.hardwareHealth
+      : {};
+    const batteryPct = typeof hw.batteryLevel === 'number'
+      ? hw.batteryLevel
+      : (typeof hw.battery?.level === 'number' ? hw.battery.level : null);
+    const voltage = typeof hw.packVoltageV === 'number'
+      ? hw.packVoltageV
+      : (typeof hw.battery?.voltageMv === 'number' ? Math.round((hw.battery.voltageMv / 1000) * 100) / 100 : null);
+    const tempC = typeof hw.tempC === 'number' ? hw.tempC : null;
+    const imu = (hw.imu && typeof hw.imu === 'object') ? hw.imu : null;
+    const roverHost = Array.isArray(device.connectedHardware) && device.connectedHardware[0]?.id
+      ? String(device.connectedHardware[0].id)
+      : '';
+    const reachable = device.hardwareReachable !== false;
     const disabled = !online || Boolean(ctx.isBusy);
 
     const card = createEl('section', 'rover-ws');
@@ -71,8 +80,8 @@
       titleGroup.appendChild(createEl('span', `rover-ws-badge ${lowClass}`, batText));
     }
     header.appendChild(titleGroup);
-    if (roverUrl) {
-      header.appendChild(createEl('span', 'rover-ws-badge', roverUrl.replace(/^https?:\/\//, '')));
+    if (roverHost) {
+      header.appendChild(createEl('span', 'rover-ws-badge', roverHost));
     }
     card.appendChild(header);
 
@@ -87,7 +96,7 @@
     addMetric('电量 / 电压', batteryPct !== null ? `${batteryPct}% (${voltage !== null ? `${voltage.toFixed(2)}V` : '--'})` : '未上报');
     addMetric('姿态 (R/P/Y)', imu && imu.yaw !== null ? `${imu.roll ?? 0}° / ${imu.pitch ?? 0}° / ${imu.yaw ?? 0}°` : '--');
     addMetric('温度', tempC !== null ? `${tempC}°C` : '--');
-    addMetric('状态', health.moving ? '行驶中' : (health.reachable === false ? '底盘失联' : '待机'));
+    addMetric('状态', hw.moving ? '行驶中' : (!reachable ? '底盘失联' : '待机'));
     card.appendChild(metrics);
 
     const statusLine = createEl('div', 'rover-ws-status', prefs.statusText || '安全保护已启用：单次最长 5s，超时自动急停');

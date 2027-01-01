@@ -102,6 +102,17 @@ function sanitizeHardwareHealth(raw) {
   const lanPingLossPct = sanitizeBoundedInt(raw.lanPingLossPct, 0, 100);
   const reconnects24h = sanitizeBoundedInt(raw.reconnects24h, 0, 100_000);
   const lastDisconnectDurationMs = sanitizeBoundedInt(raw.lastDisconnectDurationMs, 0, 365 * 86400 * 1000);
+  const packVoltageV = (typeof raw.packVoltageV === 'number' && Number.isFinite(raw.packVoltageV) && raw.packVoltageV >= 0 && raw.packVoltageV <= 60)
+    ? Math.round(raw.packVoltageV * 100) / 100 : null;
+  const tempC = (typeof raw.tempC === 'number' && Number.isFinite(raw.tempC) && raw.tempC >= -40 && raw.tempC <= 125)
+    ? Math.round(raw.tempC * 10) / 10 : null;
+  const moving = boolOrNull(raw.moving);
+  const rawImu = isPlainObject(raw.imu) ? raw.imu : null;
+  const imu = rawImu ? {
+    roll: (typeof rawImu.roll === 'number' && Number.isFinite(rawImu.roll) && rawImu.roll >= -360 && rawImu.roll <= 360) ? Math.round(rawImu.roll * 10) / 10 : null,
+    pitch: (typeof rawImu.pitch === 'number' && Number.isFinite(rawImu.pitch) && rawImu.pitch >= -360 && rawImu.pitch <= 360) ? Math.round(rawImu.pitch * 10) / 10 : null,
+    yaw: (typeof rawImu.yaw === 'number' && Number.isFinite(rawImu.yaw) && rawImu.yaw >= -360 && rawImu.yaw <= 360) ? Math.round(rawImu.yaw * 10) / 10 : null,
+  } : null;
 
   const c = isPlainObject(raw.counts24h) ? raw.counts24h : {};
   const counts24h = {
@@ -181,6 +192,7 @@ function sanitizeHardwareHealth(raw) {
     updatedAt || relayStartedAt || wifiRssi !== null || wifiSignal || battery || recentPowerResetBurst10m !== null
     || resetReason || lanPingRttMs !== null || diagnosis || lastDisconnect
     || reconnects24h !== null || lastDisconnectDurationMs !== null
+    || packVoltageV !== null || tempC !== null || moving !== null || imu !== null
     || counts24h.otaChecks > 0 || counts24h.pingTimeouts > 0 || counts24h.abnormalDisconnects > 0
     || counts24h.relayShutdowns > 0 || counts24h.normalDisconnects > 0
     || counts24h.powerResets > 0 || counts24h.powerResetBurst10m > 0,
@@ -211,6 +223,10 @@ function sanitizeHardwareHealth(raw) {
     lastDisconnectDurationMs,
     lastDisconnect,
     diagnosis,
+    ...(packVoltageV !== null ? { packVoltageV } : {}),
+    ...(tempC !== null ? { tempC } : {}),
+    ...(moving !== null ? { moving } : {}),
+    ...(imu !== null ? { imu } : {}),
     recentEvents,
   };
 }

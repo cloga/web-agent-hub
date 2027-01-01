@@ -40,6 +40,7 @@ export function createRoverDeviceAdapter({
   let pendingResults = [];
   let running = false;
   let heartbeatTimer = null;
+  let flushTimer = null;
   let inFlightBeat = false;
   let flushRequested = false;
 
@@ -171,6 +172,7 @@ export function createRoverDeviceAdapter({
   function buildHeartbeatPayload() {
     const nowIso = new Date().toISOString();
     const batch = pendingResults.slice(0, MAX_COMMAND_RESULTS_PER_BEAT);
+    const battery = typeof lastTelemetry?.batteryPct === 'number' ? { level: lastTelemetry.batteryPct } : null;
     return {
       batchCount: batch.length,
       body: {
@@ -180,19 +182,17 @@ export function createRoverDeviceAdapter({
         version: '0.1.0',
         startedAt,
         activeSessionId,
+        hardwareReachable: roverReachable,
         connectedHardware: roverReachable
           ? [{ id: roverHost, mode: 'wifi-http', listening: false, lastSeenAt: nowIso }]
           : [],
-        health: {
+        hardwareHealth: {
           uptimeS: Math.floor((Date.now() - startedMs) / 1000),
-          reachable: roverReachable,
           moving,
-          roverUrl: client.baseUrl,
-          batteryPct: lastTelemetry?.batteryPct ?? null,
-          voltage: lastTelemetry?.voltage ?? null,
-          tempC: lastTelemetry?.tempC ?? null,
-          imu: lastTelemetry?.imu ?? null,
-          ...(lastError ? { lastError: lastError.slice(0, 200) } : {}),
+          ...(battery ? { battery } : {}),
+          ...(typeof lastTelemetry?.voltage === 'number' ? { packVoltageV: lastTelemetry.voltage } : {}),
+          ...(typeof lastTelemetry?.tempC === 'number' ? { tempC: lastTelemetry.tempC } : {}),
+          ...(lastTelemetry?.imu ? { imu: lastTelemetry.imu } : {}),
         },
         ...(batch.length > 0 ? { commandResults: batch } : {}),
       },
@@ -237,7 +237,12 @@ export function createRoverDeviceAdapter({
       inFlightBeat = false;
       if (flushRequested && running) {
         flushRequested = false;
-        setTimeout(() => { heartbeatOnce().catch((e) => logger.warn?.(`[rover-device] flush error: ${e.message}`)); }, 150);
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          if (!running) return;
+          heartbeatOnce().catch((e) => logger.warn?.(`[rover-device] flush error: ${e.message}`));
+        }, 150);
       }
     }
   }
@@ -253,6 +258,11 @@ export function createRoverDeviceAdapter({
 
   async function stop() {
     running = false;
+    flushRequested = false;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;

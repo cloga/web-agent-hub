@@ -48,6 +48,15 @@ test('web/rover-workspace.js has zero HTML sinks and renders safe bounded drive/
   const src = fs.readFileSync(new URL('./rover-workspace.js', import.meta.url), 'utf8');
   assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|style=/.test(src), false, 'strict CSP: zero HTML sinks or inline styles');
 
+  // Verify every CSS var(--token) referenced in web/rover-workspace.css is defined in web/styles.css :root
+  const roverCss = fs.readFileSync(new URL('./rover-workspace.css', import.meta.url), 'utf8');
+  const stylesCss = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+  const usedTokens = new Set([...roverCss.matchAll(/var\((--[a-z0-9-]+)\)/gi)].map((m) => m[1]));
+  assert.ok(usedTokens.size > 0);
+  for (const token of usedTokens) {
+    assert.ok(stylesCss.includes(`${token}:`), `CSS token ${token} must be defined in web/styles.css`);
+  }
+
   const win = {};
   const doc = createMiniDom();
   vm.runInNewContext(src, { window: win, document: doc });
@@ -58,10 +67,26 @@ test('web/rover-workspace.js has zero HTML sinks and renders safe bounded drive/
     displayName: '微雪越野小车',
     kind: 'mobile_robot',
     online: true,
-    health: { batteryPct: 68, voltage: 10.93, tempC: 20.2, imu: { roll: 0, pitch: 0, yaw: 12 }, roverUrl: 'http://192.168.31.38' },
+    hardwareReachable: true,
+    connectedHardware: [{ id: '192.168.31.38', mode: 'wifi-http' }],
+    diagnostics: {
+      hardwareHealth: {
+        batteryLevel: 68,
+        battery: { level: 68 },
+        packVoltageV: 10.93,
+        tempC: 20.2,
+        imu: { roll: 0, pitch: 0, yaw: 12 },
+        moving: false,
+      },
+    },
   }, {
     sendCommand: (_dev, action, payload) => sent.push({ action, payload }),
   });
+
+  const renderedText = card.querySelectorAll('*').map((n) => n.textContent).join(' ');
+  assert.match(renderedText, /68%.*10\.93V/);
+  assert.match(renderedText, /20\.2°C/);
+  assert.match(renderedText, /192\.168\.31\.38/);
 
   const buttons = card.querySelectorAll('button');
   const fwd = buttons.find((b) => b.dataset.roverAction === 'forward');

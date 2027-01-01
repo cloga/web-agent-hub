@@ -40,14 +40,14 @@
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
-  background: var(--surface-2);
-  color: var(--muted);
+  background: var(--surface-muted);
+  color: var(--text-muted);
   border: 1px solid var(--border);
 }
 
 .rover-ws-badge-online {
-  color: var(--ok);
-  border-color: var(--ok);
+  color: var(--online);
+  border-color: var(--online);
 }
 
 .rover-ws-badge-low {
@@ -66,7 +66,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 10px 12px;
-  background: var(--surface-2);
+  background: var(--surface-muted);
   border: 1px solid var(--border);
   border-radius: 10px;
   min-width: 0;
@@ -74,7 +74,7 @@
 
 .rover-ws-metric-label {
   font-size: 11px;
-  color: var(--muted);
+  color: var(--text-muted);
 }
 
 .rover-ws-metric-value {
@@ -110,7 +110,7 @@
   min-height: 48px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface-muted);
   color: var(--text);
   font-size: 14px;
   font-weight: 600;
@@ -130,7 +130,7 @@
 
 .rover-ws-stop-btn {
   background: var(--danger);
-  color: var(--text);
+  color: #ffffff;
   border-color: var(--danger);
 }
 
@@ -155,7 +155,7 @@
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface-muted);
   color: var(--text);
   font-size: 12px;
   cursor: pointer;
@@ -169,7 +169,7 @@
 
 .rover-ws-status {
   font-size: 12px;
-  color: var(--muted);
+  color: var(--text-muted);
   min-height: 18px;
 }
 
