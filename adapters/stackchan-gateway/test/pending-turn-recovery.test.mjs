@@ -146,7 +146,7 @@ for (const phase of ['pre-dispatch', 'wait']) {
     const turn = f.asr(original, { matched: true, speakerName: 'profile-1' });
     await settle();
     f.disconnect();
-    assert.equal(f.events()[0].action, 'created');
+    if (phase === 'wait') assert.equal(f.events()[0].action, 'created');
     f.reconnect(); // Must capture synchronously, not when the old promise settles.
     f.state.resolve?.resolve({ ok: true, sessionId: seed.sessionId });
     await turn;

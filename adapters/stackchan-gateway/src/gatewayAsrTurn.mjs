@@ -640,7 +640,7 @@ export function createGatewayAsrTurnHandler({
           turnId: currentTurnId, transcript, gatesPassed: true, ...pendingSpeaker, completed: agentTrace.completed,
           abortReason: abortController.signal.reason?.code, spokenChunks: agentTrace.spokenChunks,
           replyText: agentTrace.replyReady || agentTrace.spokenChunks.length ? agentTrace.reply : '' });
-        if (pendingRecovery) logTrace('aborted', pendingRecovery.reason);
+        if (pendingRecovery && currentTurnId) logTrace('aborted', pendingRecovery.reason);
       };
       if (!attempt && recovery?.enabled) abortController.signal.addEventListener('abort', capturePending, { once: true });
       if (probeBeforeDispatch && (!await livenessProbePromise || abortController.signal.aborted || device.conn.readyState !== 'open')) {
