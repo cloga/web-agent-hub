@@ -658,9 +658,14 @@ function interactiveRunner(adapterType, started, onCancel = () => assert.fail('B
           sessionEvent('turn/end', { turn, reason: { kind: 'completed' } });
           if (resolveIdle !== false) resolve();
         },
-        async failUnadmitted(kind) {
+        async failUnadmitted(kind, errorMessage = '') {
           pending.add(message.id);
-          sessionEvent('turn/end', { turn, reason: { kind } });
+          if (errorMessage && kind === 'agent_error') {
+            emit('agent/error', { agent, turn, error: new Error(errorMessage) });
+            sessionEvent('turn/end', { turn, reason: { kind: 'error', error: { message: errorMessage } } });
+          } else {
+            sessionEvent('turn/end', { turn, reason: errorMessage ? { kind, error: { message: errorMessage } } : { kind } });
+          }
           await Promise.resolve();
           return [...pending];
         },
@@ -1197,16 +1202,40 @@ for (const cancel of [false, true]) {
         await until(() => cancellations.length === 1);
         assert.deepEqual(cancellations, [[{ kind: 'user' }, { keepInbox: true }]]);
       }
-      assert.deepEqual(await turn.failUnadmitted(cancel ? 'aborted' : 'error'), ['unrelated']);
+      assert.deepEqual(await turn.failUnadmitted(cancel ? 'aborted' : 'error', cancel ? '' : 'upstream prepareRequest failed'), ['unrelated']);
       await until(() => !h.bridge.hasActiveWork());
     } finally {
       turn.finish();
       await active;
     }
     assert.equal(h.events.filter((e) => e.type === 'turn.done').length, 0);
-    assert.equal(h.events.filter((e) => e.type === 'turn.error').length, 1);
+    const errors = h.events.filter((e) => e.type === 'turn.error');
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].payload?.message || '', cancel ? /DSH turn cancelled/ : /DSH turn error: upstream prepareRequest failed/);
   });
 }
+
+test('DSH surfaces pre-admission agent/error on claimedNativeTurn instead of generic admission failure (#1613)', async (t) => {
+  let turn;
+  const runner = interactiveRunner('dsh', (value) => { turn = value; });
+  const h = harness(t, 'dsh', { runner });
+  const active = h.start('preadmit-agent-err', '', {
+    isSuperMaster: true, sourceMessageId: 'human', turnProfile: 'super_master_interactive', reportFailureToHub: true,
+  });
+  await until(() => !!turn);
+  try {
+    turn.claim();
+    assert.deepEqual(await turn.failUnadmitted('agent_error', 'DeepSeek API 400: invalid tool schema'), ['unrelated']);
+    await until(() => !h.bridge.hasActiveWork());
+  } finally {
+    turn.finish();
+    await active;
+  }
+  const errors = h.events.filter((e) => e.type === 'turn.error');
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].payload?.message || '', /DeepSeek API 400: invalid tool schema/);
+  assert.doesNotMatch(errors[0].payload?.message || '', /did not confirm admission/);
+});
 
 test('DSH cancels only the pending Hub prompt and does not wait for unrelated native work', async (t) => {
   let turn;
