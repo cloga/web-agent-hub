@@ -88,6 +88,17 @@
     return out;
   }
 
+  function stripBareUrls(text) {
+    const trimUrl = window.HubMarkdownRender?.trimBareUrl;
+    return text.replace(/\b(?:https?:\/\/|www\.)[^\s<>()[\]"'`\\\x00-\x1f\x7f\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/gi, (match) => {
+      if (typeof trimUrl === 'function') {
+        const core = trimUrl(match);
+        return match.slice(core.length) || ' ';
+      }
+      return ' ';
+    });
+  }
+
   function extractSpeechText(content) {
     const raw = String(content || '').replace(/\r\n?/g, '\n');
     if (!raw.trim()) return '';
@@ -97,28 +108,30 @@
     const proseLines = [];
     let activeCloseRe = null;
     for (const line of raw.split('\n')) {
+      const unquoted = line.replace(/^(?:[ \t]*>[ \t]?)+/, '');
       if (activeCloseRe) {
-        if (activeCloseRe.test(line)) activeCloseRe = null;
+        if (activeCloseRe.test(unquoted)) activeCloseRe = null;
         continue;
       }
-      const fence = matchFence(line);
+      const fence = matchFence(unquoted);
       if (fence) {
         activeCloseRe = fenceClose(fence);
         continue;
       }
-      if (/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$/.test(line)) continue;
-      proseLines.push(line);
+      if (/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$/.test(unquoted)) continue;
+      proseLines.push(unquoted);
     }
 
     let cleaned = stripInlineCode(proseLines.join('\n'));
     cleaned = stripMarkdownLinks(cleaned);
+    cleaned = cleaned.replace(/<https?:\/\/[^>\s]+>/gi, ' ');
+    cleaned = stripBareUrls(cleaned);
     cleaned = cleaned
-      .replace(/<https?:\/\/[^>\s]+>/gi, ' ')
-      .replace(/\b(?:https?:\/\/|www\.)[^\s<>()]+/gi, ' ')
-      .replace(/<[^>]*>/g, ' ')
-      .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+)/gm, '')
+      .replace(/<\/?[a-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, ' ')
+      .replace(/^[ \t]*(?:#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+)/gm, '')
       .replace(/[*_~|]/g, ' ')
       .replace(/\s+/g, ' ')
+      .replace(/\s+([。！？，；：、])/g, '$1')
       .trim();
     return cleaned;
   }
@@ -176,6 +189,7 @@
     let sequence = 0;
     let audio = null;
     let audioUrl = '';
+    let detachAudioListeners = null;
     let rejectPlayback = null;
     let resumePlayback = null;
     let seenIds = new Set();
@@ -190,8 +204,22 @@
     const abortError = () => Object.assign(new Error('Speech cancelled'), { name: 'AbortError' });
     const isCurrent = (token) => token === sequence && contextKey === keyOf(getContext()) && Boolean(getContext()?.memberId);
 
-    function releaseAudio() {
-      if (audio) { audio.pause(); audio.src = ''; audio = null; }
+    function ensureAudio() {
+      if (!audio) audio = createAudio();
+      return audio;
+    }
+
+    function releaseAudio({ keepElement = true } = {}) {
+      if (detachAudioListeners) {
+        const detach = detachAudioListeners;
+        detachAudioListeners = null;
+        detach();
+      }
+      if (audio) {
+        audio.pause();
+        audio.src = '';
+        if (!keepElement) audio = null;
+      }
       if (audioUrl) { revokeUrl(audioUrl); audioUrl = ''; }
       if (rejectPlayback) {
         const stop = rejectPlayback;
@@ -218,18 +246,38 @@
     function cancel() {
       sequence += 1;
       abortAllRequests();
-      releaseAudio();
+      releaseAudio({ keepElement: true });
       recordVisibleIds(lastMessages);
       setState({ phase: 'idle', error: '', messageId: '', provider: '' });
+    }
+
+    function reset() {
+      sequence += 1;
+      abortAllRequests();
+      releaseAudio({ keepElement: false });
+      contextKey = '';
+      seenIds = new Set();
+      baselineInitialized = false;
+      autoErrorBlocked = false;
+      lastMessages = [];
+      setState({ phase: 'idle', error: '', messageId: '', provider: '', autoRead: false });
+    }
+
+    function markSyncing() {
+      baselineInitialized = false;
     }
 
     function sync() {
       const ctx = getContext() || {};
       const nextKey = keyOf(ctx);
-      if (nextKey !== contextKey || !ctx.memberId) {
+      if (!ctx.memberId) {
+        if (contextKey || state.autoRead || state.phase !== 'idle' || state.error) reset();
+        return ctx;
+      }
+      if (nextKey !== contextKey) {
         sequence += 1;
         abortAllRequests();
-        releaseAudio();
+        releaseAudio({ keepElement: true });
         contextKey = nextKey;
         seenIds = new Set();
         baselineInitialized = false;
@@ -292,18 +340,27 @@
     }
 
     function playUrl(url, token, onStarted) {
-      const player = createAudio();
-      audio = player;
+      const player = ensureAudio();
+      if (detachAudioListeners) {
+        const detach = detachAudioListeners;
+        detachAudioListeners = null;
+        detach();
+      }
       player.src = url;
       return new Promise((resolve, reject) => {
-        const cleanup = () => {
+        const detachOnly = () => {
           player.removeEventListener('ended', onEnded);
           player.removeEventListener('error', onError);
+          if (detachAudioListeners === detachOnly) detachAudioListeners = null;
+        };
+        const cleanup = () => {
+          detachOnly();
           if (rejectPlayback === stop) { rejectPlayback = null; resumePlayback = null; }
         };
         const onEnded = () => { cleanup(); resolve(); };
         const onError = () => { cleanup(); reject(new Error('音频播放失败，请重试。')); };
         const stop = (err) => { cleanup(); reject(err); };
+        detachAudioListeners = detachOnly;
         rejectPlayback = stop;
         player.addEventListener('ended', onEnded);
         player.addEventListener('error', onError);
@@ -399,9 +456,14 @@
     function observe(messages, { ready = true } = {}) {
       sync();
       lastMessages = Array.isArray(messages) ? messages.filter((m) => Boolean(messageKey(m))) : [];
-      if (!baselineInitialized || !ready) {
+      if (!ready) {
         recordVisibleIds(lastMessages);
-        if (ready) baselineInitialized = true;
+        baselineInitialized = false;
+        return;
+      }
+      if (!baselineInitialized) {
+        recordVisibleIds(lastMessages);
+        baselineInitialized = true;
         return;
       }
       if (!state.autoRead) {
@@ -411,11 +473,11 @@
       processAutoRead();
     }
 
-    function setAutoRead(enabled, messages = lastMessages) {
+    function setAutoRead(enabled, messages = lastMessages, { ready = true } = {}) {
       sync();
       if (Array.isArray(messages)) lastMessages = messages.filter((m) => Boolean(messageKey(m)));
       recordVisibleIds(lastMessages);
-      baselineInitialized = true;
+      baselineInitialized = Boolean(ready);
       autoErrorBlocked = false;
       setState({ autoRead: Boolean(enabled), ...(enabled ? { error: '' } : {}) });
     }
@@ -423,6 +485,8 @@
     return {
       speak,
       cancel,
+      reset,
+      markSyncing,
       sync,
       observe,
       setAutoRead,

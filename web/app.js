@@ -1166,7 +1166,7 @@
   function showLogin(mode = 'standard') {
     globalThis.HubToolTelemetry?.reset();
     globalThis.HubTodayView?.reset?.();
-    globalThis.HumanDecisionsUi?.reset?.();
+    globalThis.HumanDecisionsUi?.reset?.(); window.PwaTtsUi?.reset?.();
     globalThis.__hubActiveSessionId = '';
     adminConsole.destroyAzureAuthPanel();
     githubAuth?.destroy();
@@ -4502,7 +4502,7 @@
       clearTimeout(state.syncingSessionTimer);
       state.syncingSessionTimer = null;
     }
-    state.syncingSessionState = Boolean(syncing);
+    state.syncingSessionState = Boolean(syncing); if (state.syncingSessionState) pwaTts?.markSyncing?.();
     state.syncingSessionLabel = state.syncingSessionState ? String(label || '正在同步宿主机最新进度…') : '';
     if (state.syncingSessionState && timeoutMs > 0) {
       state.syncingSessionTimer = setTimeout(() => {
@@ -4521,7 +4521,7 @@
       clearTimeout(state.loadingSessionTimer);
       state.loadingSessionTimer = null;
     }
-    state.loadingSession = Boolean(loading);
+    state.loadingSession = Boolean(loading); if (state.loadingSession) pwaTts?.markSyncing?.();
     if (state.loadingSession && timeoutMs > 0) {
       state.loadingSessionTimer = setTimeout(() => {
         state.loadingSessionTimer = null;
@@ -13454,7 +13454,7 @@
   globalThis.HubTodayView?.init({ selectSession, toggleSidebar, openWorkOrderDetail });
   globalThis.HubPhoneAlertGate?.bindServiceWorkerFocus?.((sid) => selectSession(sid));
   window.HubWorkspaceShell?.setRenderCallback?.(({ prevPaneId, nextPaneId } = {}) => {
-    if (nextPaneId === 'chat' && prevPaneId && prevPaneId !== 'chat') { const s = getActiveSession(); if (els.chatTitle && s && !isRoomSession(s)) els.chatTitle.textContent = s.title || (s.isSuperMaster ? branding.displayRole('chief') : nav('newChat')); renderHosts(); syncRoomSubviewUI(); renderReadonlyWatchBanner(); renderApproval(); renderQuestion(); }
+    if (nextPaneId && nextPaneId !== 'chat') pwaTts?.cancel?.(); if (nextPaneId === 'chat' && prevPaneId && prevPaneId !== 'chat') { const s = getActiveSession(); if (els.chatTitle && s && !isRoomSession(s)) els.chatTitle.textContent = s.title || (s.isSuperMaster ? branding.displayRole('chief') : nav('newChat')); renderHosts(); syncRoomSubviewUI(); renderReadonlyWatchBanner(); renderApproval(); renderQuestion(); }
     if (els.sessionList) renderSessions();
   });
   window.DeviceControlUi?.setSessionHandler?.(selectSession); window.HumanDecisionsUi?.bindAppNavigation?.({ state, els, embedMode, loadSessions, loadEarlierMessages, selectSession, toggleSidebar, closeAdminModal, closeSuperMasterLedgerModal, maybeScrollToPendingTurn, setSessionLoading, renderMessages, showTurnRailPreview, formatSyncNetworkError, ...(window.HumanDecisionsWorkOrders?.createAppWorkOrderActions?.({ state, els, api, serverQueue, isQueueSnapshot: QueueManager.isQueueSnapshot, isWritableSuperMasterSession, getCurrentSuperMasterSession, isRoomSession, isReadonlyWatchSession, selectSession, closeSuperMasterLedgerModal, openSuperMasterLedgerModal, openWorkOrderDetail, saveDraft, autoResizePrompt, syncComposerActionButtons, upsertSuperMasterWorkOrder, refreshProjectLedger: () => window.HubProjects?.refreshLedger() }) || {}) });

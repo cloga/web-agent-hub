@@ -28,19 +28,27 @@
     if (toolbar) toolbar.before(notice);
 
     let autoBtn = null;
-    let heading = null;
+    let autoTitleEl = null;
     if (menu) {
-      const group = document.createElement('div');
-      group.className = 'composer-menu-group';
-      heading = document.createElement('div');
-      heading.className = 'composer-menu-title';
       autoBtn = document.createElement('button');
       autoBtn.type = 'button';
       autoBtn.id = 'pwa-tts-auto';
       autoBtn.className = 'composer-menu-option';
       autoBtn.setAttribute('role', 'menuitemcheckbox');
-      group.append(heading, autoBtn);
-      menu.appendChild(group);
+      autoBtn.tabIndex = -1;
+      const svgNs = 'http://www.w3.org/2000/svg';
+      const ico = document.createElementNS(svgNs, 'svg');
+      for (const [k, v] of [['width', '15'], ['height', '15'], ['viewBox', '0 0 24 24'], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.9'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true']]) ico.setAttribute(k, v);
+      const path = document.createElementNS(svgNs, 'path');
+      path.setAttribute('d', 'M11 5 6 9H3v6h3l5 4V5ZM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14');
+      ico.appendChild(path);
+      autoTitleEl = document.createElement('span');
+      autoBtn.append(ico, autoTitleEl);
+      const toolsGroup = document.getElementById('composer-tools-group');
+      const mcpBtn = document.getElementById('mcp-settings-btn');
+      if (toolsGroup && mcpBtn && mcpBtn.parentNode === toolsGroup) toolsGroup.insertBefore(autoBtn, mcpBtn);
+      else if (toolsGroup) toolsGroup.appendChild(autoBtn);
+      else menu.appendChild(autoBtn);
     }
 
     const getContext = () => ({
@@ -89,9 +97,9 @@
       stopBtn.textContent = t('ttsStop');
       stopBtn.classList.toggle('hidden', s.phase === 'idle');
 
-      if (heading) heading.textContent = t('ttsSettings');
       if (autoBtn) {
-        autoBtn.textContent = t('ttsAuto');
+        if (autoTitleEl) autoTitleEl.textContent = t('ttsAutoTitle');
+        autoBtn.title = t('ttsAutoDesc');
         autoBtn.setAttribute('aria-checked', String(s.autoRead));
         autoBtn.disabled = !ctx.canRead;
       }
@@ -99,16 +107,20 @@
       for (const btn of document.querySelectorAll('[data-pwa-speak]')) {
         const active = btn.dataset.pwaSpeak === s.messageId && ['preparing', 'playing', 'blocked'].includes(s.phase);
         const label = active && s.phase === 'blocked' ? t('ttsPlay') : (active ? t('ttsStop') : t('ttsRead'));
-        btn.setAttribute('aria-pressed', String(active));
-        btn.setAttribute('aria-label', label);
-        btn.title = label;
+        const nextTitle = active ? label : t('ttsPrivacy');
+        const nextPressed = String(active);
+        if (btn.getAttribute('aria-pressed') !== nextPressed) btn.setAttribute('aria-pressed', nextPressed);
+        if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
+        if (btn.title !== nextTitle) btn.title = nextTitle;
         const lblEl = btn.querySelector('.msg-action-label');
-        if (lblEl) lblEl.textContent = label;
+        if (lblEl && lblEl.textContent !== label) lblEl.textContent = label;
       }
     }
 
     controller = window.HubPwaTts.create({ getContext, onState: render });
     const cancel = () => controller.cancel();
+    const reset = () => controller.reset();
+    const markSyncing = () => controller.markSyncing();
     const sync = () => {
       const observed = getObservedMessages();
       controller.observe(observed.messages, { ready: observed.ready });
@@ -121,14 +133,15 @@
       autoBtn.addEventListener('click', () => {
         const enabled = !controller.getState().autoRead;
         if (!enabled) cancel();
-        controller.setAutoRead(enabled, getObservedMessages().messages);
+        const observed = getObservedMessages();
+        controller.setAutoRead(enabled, observed.messages, { ready: observed.ready });
       });
     }
 
     document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
     window.addEventListener('pagehide', cancel);
     window.addEventListener('offline', cancel);
-    document.getElementById('logout-btn')?.addEventListener('click', cancel);
+    document.getElementById('logout-btn')?.addEventListener('click', reset);
     window.addEventListener('hub:language-change', render);
 
     function createReplyAction(message) {
@@ -155,11 +168,17 @@
         }
       };
       btn.addEventListener('click', onSelect);
-      return { button: btn, icon: 'speaker', title: initLabel, desc: t('ttsPrivacy'), onSelect };
+      return {
+        button: btn,
+        icon: 'speaker',
+        get title() { return btn.getAttribute('aria-label') || t('ttsRead'); },
+        get desc() { return t('ttsPrivacy'); },
+        onSelect,
+      };
     }
 
     render();
-    const api = { sync, cancel, createReplyAction, controller };
+    const api = { sync, cancel, reset, markSyncing, createReplyAction, controller };
     window.PwaTtsUi = api;
     return api;
   }

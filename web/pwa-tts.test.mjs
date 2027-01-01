@@ -94,8 +94,16 @@ test('extractSpeechText removes nested/unterminated code fences, multi-backtick 
     const HubPwaTts = loadPwaTtsModule({ withMarkdownRender });
     const markdown = [
       '第一段 **加粗** 和 [查看文档](HTTPS://EXAMPLE.TEST/secret?token=1) 及 [维基](https://en.wikipedia.org/wiki/Foo_(bar))。',
+      '请看https://example.com/doc。然后重启服务并验证结果。',
+      '当 x < 10 且 y > 5 时，返回 true。',
+      '第一条：latency < 200ms。',
+      '第二条：请确认 timeout > 1000ms。',
       '双反引号行内代码 ``privateCode(`nested`)`` 与单反引号 `secretFn()` 都不朗读。',
       '图片 ![架构图](https://img.example.test/a.png) 和裸链接 HTTPS://API.EXAMPLE.TEST/v1?x=1 以及 www.example.org/foo。',
+      '> ~~~sh',
+      '> echo quotedSecretToken',
+      '> ~~~',
+      '> 引用内正文保留。',
       '````md',
       '外层四反引号开始',
       '```js',
@@ -107,16 +115,20 @@ test('extractSpeechText removes nested/unterminated code fences, multi-backtick 
       'echo tildeSecret',
       '~~~',
       '尾段正文保留。',
-      '```python',
-      'unterminatedSecret()',
-      'print("must not leak to EOF")',
+      '> ```python',
+      '> unterminatedSecret()',
+      '> print("must not leak to EOF")',
     ].join('\n');
 
     const prose = HubPwaTts.extractSpeechText(markdown);
     assert.match(prose, /第一段 加粗 和 查看文档 及 维基/);
+    assert.match(prose, /请看。然后重启服务并验证结果/);
+    assert.match(prose, /当 x < 10 且 y > 5 时，返回 true/);
+    assert.match(prose, /第一条：latency < 200ms。 第二条：请确认 timeout > 1000ms/);
+    assert.match(prose, /引用内正文保留/);
     assert.match(prose, /中间正文保留/);
     assert.match(prose, /尾段正文保留/);
-    assert.doesNotMatch(prose, /privateCode|secretFn|nestedPrivateCode|tildeSecret|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|wikipedia\.org/i);
+    assert.doesNotMatch(prose, /privateCode|secretFn|nestedPrivateCode|tildeSecret|quotedSecretToken|unterminatedSecret|must not leak|HTTPS?:\/\/|example\.test|example\.org|example\.com|wikipedia\.org/i);
 
     assert.equal(HubPwaTts.extractSpeechText('```js\nonlyCode()\n```'), '');
   }
@@ -178,10 +190,12 @@ test('speak uses pure Azure TTS (provider=azure, fallback=false), prefetches nex
   await flush(5);
   f.players[0].emitEnded();
   await flush(10);
-  assert.equal(f.players.length, 2);
+  // Single HTMLAudioElement reused across chunks so mobile WebKit keeps gesture unlock
+  assert.equal(f.players.length, 1, 'must reuse a single HTMLAudioElement across multi-chunk playback');
+  assert.equal(f.players[0].playCalls, 2);
   assert.equal(f.controller.getState().phase, 'playing');
 
-  f.players[1].emitEnded();
+  f.players[0].emitEnded();
   assert.equal(await speakPromise, true);
   assert.equal(f.controller.getState().phase, 'idle');
   assert.deepEqual(f.revokedUrls.sort(), f.createdUrls.sort(), 'every created Blob URL must be revoked');
@@ -298,6 +312,28 @@ test('auto-read is opt-in, preserves seen IDs across pagination/return-to-latest
   f.controller.sync();
   assert.equal(f.controller.getState().autoRead, false);
   f.controller.observe([{ messageId: 's2-1', content: '新会话回复。' }], { ready: true });
+  await flush(10);
+  assert.equal(f.calls.length, 1);
+
+  // Opting into autoRead while loadingSession (ready: false) must baseline arriving history without speaking it
+  f.controller.setAutoRead(true, [], { ready: false });
+  f.controller.observe([{ messageId: 's2-h1', content: '加载完成后的历史一。' }, { messageId: 's2-h2', content: '加载完成后的历史二。' }], { ready: true });
+  await flush(10);
+  assert.equal(f.calls.length, 1, 'history arriving when loadingSession completes must not be auto-read');
+
+  // Same-session markSyncing() -> history replay rendered after syncing clears must also baseline without speaking
+  f.controller.markSyncing();
+  f.controller.observe([{ messageId: 's2-h1', content: '加载完成后的历史一。' }, { messageId: 's2-h2', content: '加载完成后的历史二。' }, { messageId: 's2-replayed', content: '重连回放的历史。' }], { ready: true });
+  await flush(10);
+  assert.equal(f.calls.length, 1, 'session.history replay after markSyncing() must not be auto-read');
+
+  // Sign-out reset() clears autoRead even if same member/session later logs back in via SPA
+  assert.equal(f.controller.getState().autoRead, true);
+  f.controller.reset();
+  assert.equal(f.controller.getState().autoRead, false);
+  f.controller.sync();
+  assert.equal(f.controller.getState().autoRead, false);
+  f.controller.observe([{ messageId: 's2-after-login', content: '重新登录后的消息。' }], { ready: true });
   await flush(10);
   assert.equal(f.calls.length, 1);
 });

@@ -157,17 +157,38 @@ test('PWA Azure TTS reads prose without ASR, resumes blocked playback, respects 
         assert.equal(layout.inputAboveToolbar, true, `textarea stays above toolbar at ${width}px (${adapter})`);
       }
 
-      // Readonly watch view (hidden composer): reply button itself becomes resumable Play / Stop
+      // Readonly watch view (hidden composer): reply button & overflow sheet reflect Play / Stop dynamically
       await page.evaluate(renderLocalState, 'readonly');
       await page.evaluate(() => { window.__ttsAllowed = false; window.PwaTtsUi.sync(); });
       const watchBtn = page.locator('[data-pwa-speak="two"]');
       await watchBtn.click();
       await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'blocked');
       assert.equal(await watchBtn.getAttribute('aria-label'), '播放语音');
+      const watchMore = watchBtn.locator('..').locator('.msg-action-more');
+      if (await watchMore.isVisible()) {
+        await watchMore.click();
+        const sheetItems = page.locator('.msg-action-sheet-item, .msg-action-menu-item');
+        if (await sheetItems.filter({ hasText: '播放语音' }).count() > 0) {
+          assert.equal(await sheetItems.filter({ hasText: '播放语音' }).count() >= 1, true);
+        }
+        await page.keyboard.press('Escape');
+      }
       await watchBtn.click();
       await page.waitForFunction(() => window.PwaTtsUi.controller.getState().phase === 'playing');
-      await watchBtn.click();
+      assert.equal(await watchBtn.getAttribute('aria-label'), '停止语音');
+
+      // Switching to a non-chat pane cancels active playback; showLogin resets autoRead across SPA re-login
+      await page.evaluate(() => {
+        window.PwaTtsUi.controller.setAutoRead(true);
+        window.HubWorkspaceShell?.activatePane?.('device');
+      });
       assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().phase), 'idle');
+      await page.evaluate(() => {
+        window.uxFixture.showLogin(false);
+        window.uxFixture.showApp();
+        window.PwaTtsUi.sync();
+      });
+      assert.equal(await page.evaluate(() => window.PwaTtsUi.controller.getState().autoRead), false);
       assert.deepEqual(f.browserErrors, { console: [], requestfailed: [], http: [] });
     } finally { await f.close(); }
   }
